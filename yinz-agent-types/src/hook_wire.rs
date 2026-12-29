@@ -236,6 +236,9 @@ pub(crate) struct HookEvent {
     pub agent_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_id: Option<String>,
+    /// Original time for a transcript message delivered in multiple batches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_created_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<u64>,
     #[serde(default, rename = "final", skip_serializing_if = "Option::is_none")]
@@ -410,6 +413,7 @@ impl From<&HookEvent> for AgentHook {
             agent_id,
             agent_type,
             message_id,
+            message_created_at_ms,
             index,
             final_batch,
             delta,
@@ -452,6 +456,7 @@ impl From<&HookEvent> for AgentHook {
                 last_assistant_message: written(last_assistant_message),
                 message: written(message),
                 message_id: skipped(message_id),
+                message_created_at_ms: skipped(message_created_at_ms),
                 index: skipped(index),
                 final_batch: skipped(final_batch),
                 delta: skipped(delta),
@@ -554,6 +559,7 @@ impl From<&AgentHook> for HookEvent {
             agent_id: envelope.agent_id.get().cloned(),
             agent_type: envelope.agent_type.get().cloned(),
             message_id: message.message_id.get().cloned(),
+            message_created_at_ms: message.message_created_at_ms.value(),
             index: message.index.value(),
             final_batch: message.final_batch.value(),
             delta: message.delta.get().cloned(),

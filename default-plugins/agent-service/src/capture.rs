@@ -14,8 +14,8 @@ use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use yinz_types::agent::hook_model::HookField;
+use yinz_types::agent::MESSAGE_STREAM_BYTES as STREAM_BYTES;
 
-const STREAM_BYTES: usize = 1024 * 1024;
 const STREAM_BATCHES: usize = 16_384;
 const INCOMPLETE: &str = "\n[incomplete message: missing or truncated content]";
 const OMITTED: &str = "[earlier assistant content omitted from bounded hook payload]";
@@ -33,11 +33,13 @@ struct StreamKey {
     run: String,
     turn: String,
     source: String,
+    codex_item: bool,
 }
 
 #[derive(Clone, Debug, Default)]
 struct Stream {
     worker: Option<String>,
+    created_at_ms: Option<i64>,
     batches: BTreeMap<u64, String>,
     bytes: usize,
     last: Option<u64>,
@@ -81,12 +83,16 @@ impl Stream {
             return;
         }
         let message = Message {
-            id: message_id(&key.turn, &key.source),
+            id: if key.codex_item {
+                format!("codex-item:{}", json!([key.turn, key.source]))
+            } else {
+                message_id(&key.turn, &key.source)
+            },
             text: &self.batches.into_values().collect::<String>(),
             turn: (!cut_off).then_some(key.turn.as_str()),
             worker,
             incomplete: cut_off || self.incomplete,
-            created_at_ms: now_ms,
+            created_at_ms: self.created_at_ms.unwrap_or(now_ms),
         };
         message.push(run);
     }
@@ -139,6 +145,9 @@ impl Capture {
             run: run.id.clone(),
             turn,
             source,
+            codex_item: run.kind == "codex"
+                && event.archive_only()
+                && event.source() == Some("codex-item"),
         };
         if conversation::message_source_exists(&key.source, worker, &run.entries) {
             self.streams.remove(&key);
@@ -146,6 +155,7 @@ impl Capture {
         }
         let mut stream = self.streams.remove(&key).unwrap_or_else(|| Stream {
             worker: worker.map(str::to_owned),
+            created_at_ms: event.message_created_at_ms(),
             ..Default::default()
         });
         let overflow = stream.add(event, index, is_last, delta);
@@ -235,10 +245,18 @@ impl Message<'_> {
     /// Append this message unless the run has it, or has the same text as the result of its turn.
     fn push(self, run: &mut AgentRun) {
         let mut text = sanitize(self.text);
+        // Codex item/completed and JSONL can arrive in either order. The
+        // bridge has an item id where JSONL often has only a byte offset.
+        // Match across the two feeds only. Two items with the same words
+        // in a single feed are still two distinct messages.
+        let live = |id: &str| id.starts_with("codex-item:");
         let recorded = run.entries.iter().any(|entry| {
             entry.event_id.as_ref() == Some(&self.id)
                 || self.turn.is_some()
-                    && entry.kind == RunEntryKind::Result
+                    && (entry.kind == RunEntryKind::Result
+                        || run.kind == "codex"
+                            && entry.kind == RunEntryKind::Message
+                            && live(&self.id) != entry.event_id.as_deref().is_some_and(live))
                     && says(entry, self.worker, self.turn, &text)
         });
         if recorded {
@@ -274,7 +292,9 @@ fn says(entry: &RunEntry, worker: Option<&str>, turn: Option<&str>, text: &str) 
 /// Record the assistant messages an event carries, from a transcript or as a worker's last reply.
 fn supplied_messages(run: &mut AgentRun, event: &AgentHook, now_ms: i64) {
     let supplied = event.assistant_messages();
-    if event.messages_omitted() {
+    // Preserve the legacy Claude replay sequence. Conversation readers exclude
+    // these transport records, including those stored by older Codex reporters.
+    if event.messages_omitted() && run.kind != "codex" {
         let omitted = Message {
             id: format!("omitted:{}", json!([event.session_id(), event.turn_id()])),
             text: OMITTED,
@@ -400,7 +420,12 @@ fn prose(run: &mut AgentRun, event: &AgentHook, now_ms: i64) {
         && turn.is_some()
         && run.entries.iter().any(|entry| {
             matches!(entry.kind, RunEntryKind::Message | RunEntryKind::Result)
-                && says(entry, event.agent_id(), turn.as_deref(), &text)
+                && (says(entry, event.agent_id(), turn.as_deref(), &text)
+                    || run.kind == "codex"
+                        && event.message_incomplete()
+                        && entry.worker_id.as_deref() == event.agent_id()
+                        && entry.conversation_turn_id == turn
+                        && entry.text.trim().starts_with(&text))
         });
     let repeated = match &event_id {
         Some(id) => run

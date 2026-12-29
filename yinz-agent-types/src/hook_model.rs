@@ -233,6 +233,7 @@ pub struct MessagePayload {
     pub last_assistant_message: HookField<String>,
     pub message: HookField<String>,
     pub message_id: HookField<String>,
+    pub message_created_at_ms: HookField<i64>,
     pub index: HookField<u64>,
     /// The wire's `final`.
     pub final_batch: HookField<bool>,
@@ -384,6 +385,7 @@ impl AgentHook {
             last_assistant_message: fields.nullable("last_assistant_message")?,
             message: fields.nullable("message")?,
             message_id: fields.nullable("message_id")?,
+            message_created_at_ms: fields.nullable("message_created_at_ms")?,
             index: fields.nullable("index")?,
             final_batch: fields.nullable("final")?,
             delta: fields.nullable("delta")?,
@@ -610,6 +612,10 @@ impl AgentHook {
         self.message.as_ref()?.message_id.as_str()
     }
 
+    pub fn message_created_at_ms(&self) -> Option<i64> {
+        self.message.as_ref()?.message_created_at_ms.value()
+    }
+
     pub fn index(&self) -> Option<u64> {
         self.message.as_ref()?.index.value()
     }
@@ -749,6 +755,7 @@ impl MessagePayload {
         put(flat, "last_assistant_message", &self.last_assistant_message);
         put(flat, "message", &self.message);
         put(flat, "message_id", &self.message_id);
+        put(flat, "message_created_at_ms", &self.message_created_at_ms);
         put(flat, "index", &self.index);
         put(flat, "final", &self.final_batch);
         put(flat, "delta", &self.delta);

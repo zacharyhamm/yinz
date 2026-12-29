@@ -1248,14 +1248,18 @@ fn hits_for(
         Some(pred) => request.filter(pred),
         None => request,
     };
-    let text = scoped(FetchRequest::entity(rows::ENTRY_ENTITY).select([
-        "run_id",
-        "revision",
-        "kind",
-        "text",
-        "created_at_ms",
-        "host_id",
-    ]));
+    let text = scoped(
+        FetchRequest::entity(rows::ENTRY_ENTITY)
+            .filter(crate::conversation::visible_entry())
+            .select([
+                "run_id",
+                "revision",
+                "kind",
+                "text",
+                "created_at_ms",
+                "host_id",
+            ]),
+    );
     // Preserve relevance for FTS and recency for the substring fallback. Neither
     // ordering supports an id cursor, so advance by the rows actually returned.
     let mut request = text.clone().search(query).limit(want);

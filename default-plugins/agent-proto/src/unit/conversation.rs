@@ -77,6 +77,30 @@ fn conversation_selects_prose_before_tool_budgets_and_attributes_workers() {
     assert_eq!(workers(&b, "run").unwrap(), ["worker"]);
 }
 #[test]
+fn historical_transport_notices_are_neither_messages_nor_activity_boundaries() {
+    let b = backend();
+    let text = "[earlier assistant content omitted from bounded hook payload]";
+    let quoted = entry(1, RunEntryKind::Message, Some(1), None, Some("one"), text);
+    let mut notice = entry(2, RunEntryKind::Message, Some(2), None, None, text);
+    notice.event_id = Some(r#"omitted:["s","one"]"#.into());
+    save(&b, &[quoted.clone(), notice]);
+    let (hits, _) = crate::run_history::search_run_page(&b, "run", "omitted", 1).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].revision, 1);
+    for after in [None, Some(1), Some(2)] {
+        let page = page(&b, "run", None, None, after).unwrap();
+        assert_eq!(page.latest_received_revision, 2);
+        if after == Some(2) {
+            assert!(page.entries.is_empty());
+        } else {
+            assert_eq!(page.entries, std::slice::from_ref(&quoted));
+            let ranges = activity_ranges(&b, "run", None, &page.entries).unwrap();
+            assert!(ranges.last().unwrap().end.is_none());
+        }
+    }
+}
+
+#[test]
 fn conversation_pages_by_timestamp_and_revision_while_delivery_uses_revision() {
     let b = backend();
     let entries: Vec<_> = (1..=65)

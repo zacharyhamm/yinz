@@ -339,3 +339,59 @@ fn tracking_resume_history_prunes_only_proven_terminal_review_parents() {
         Some(("selected", "review-2"))
     );
 }
+
+#[test]
+fn completed_assistant_items_reach_history_only_for_the_visible_active_turn() {
+    let root = tempfile::tempdir().unwrap();
+    let registration = registration(root.path(), "aaaaaaaaaaaa");
+    let mut conversations = loaded_conversations(&registration, &["other", "selected"]);
+    conversations
+        .response(
+            &json!({"method":"turn/started","params":{
+                "threadId":"selected","turn":{"id":"active"}
+            }}),
+            &registration,
+        )
+        .unwrap();
+    let item = json!({"method":"item/completed","params":{
+        "threadId":"selected","turnId":"active",
+        "item":{"type":"agentMessage","phase":"commentary","text":"Checking","id":"m1"}
+    }});
+    for pointer in [
+        "/params/threadId",
+        "/params/turnId",
+        "/params/item/type",
+        "/params/item/phase",
+        "/method",
+    ] {
+        let mut ignored = item.clone();
+        *ignored.pointer_mut(pointer).unwrap() = json!("other");
+        assert!(conversations
+            .response(&ignored, &registration)
+            .unwrap()
+            .is_empty());
+    }
+    for phase in ["commentary", "final_answer"] {
+        let mut value = item.clone();
+        value["params"]["item"]["phase"] = json!(phase);
+        let messages = conversations.response(&value, &registration).unwrap();
+        assert_eq!(messages.len(), 1);
+        let hook = yinz_types::agent::AgentHook::from_json(&messages[0].to_string()).unwrap();
+        assert!(hook.archive_only());
+        assert_eq!(hook.state_for("codex"), None);
+        assert_eq!(hook.turn_id(), Some("active"));
+        assert_eq!(hook.delta(), Some("Checking"));
+        assert_eq!(hook.final_batch(), Some(true));
+        assert_eq!(
+            conversations.outstanding_turn(),
+            Some(("selected", "active"))
+        );
+    }
+    conversations
+        .response(&completed("selected", "active", "completed"), &registration)
+        .unwrap();
+    assert!(conversations
+        .response(&item, &registration)
+        .unwrap()
+        .is_empty());
+}

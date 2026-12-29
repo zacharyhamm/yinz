@@ -584,6 +584,9 @@ pub const WAITING_DETAIL_CHARS: usize = 80;
 /// The surrounding event also carries typed fields and can be larger.
 pub const HOOK_BROADCAST_MAX_BYTES: usize = 256 * 1024;
 
+/// Maximum unescaped text assembled by the agent service for one MessageDisplay stream.
+pub const MESSAGE_STREAM_BYTES: usize = 1024 * 1024;
+
 /// The largest native provider hook payload an intake accepts before parsing.
 ///
 /// The broadcast cap bounds the *normalized* event, not the provider's own bytes: a
@@ -856,6 +859,7 @@ impl AgentHook {
                     last_assistant_message: cut(&message.last_assistant_message),
                     message: cut(&message.message),
                     message_id: message.message_id.clone(),
+                    message_created_at_ms: message.message_created_at_ms.clone(),
                     index: message.index.clone(),
                     final_batch: message.final_batch.clone(),
                     message_incomplete: (message.message_incomplete == Some(true)

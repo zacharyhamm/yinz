@@ -715,3 +715,51 @@ fn text_is_sanitized_and_empty_text_is_dropped() {
     assert!(run.event("StopFailure", json!({})));
     assert_eq!(run.texts(), ["Turn failed"]);
 }
+
+#[test]
+fn streamed_backfill_keeps_the_original_message_time() {
+    let mut run = Recorder::new();
+    run.run.kind = "codex".into();
+    for index in [1, 0] {
+        run.event(
+            "MessageDisplay",
+            json!({"archive_only":true,"turn_id":"old","message_id":"m",
+                "index":index,"final":index==1,"delta":"words","message_created_at_ms":5}),
+        );
+    }
+    assert_eq!(run.run.entries[0].created_at_ms, Some(5));
+}
+
+#[test]
+fn codex_live_items_transcript_and_stop_reconcile_in_either_order() {
+    let item = |turn: &str, id: &str, text: &str| {
+        json!({"archive_only":true, "source":"codex-item", "turn_id":turn,
+            "message_id":id, "index":0, "final":true, "delta":text})
+    };
+    let transcript = json!({"turn_id":"t", "messages_omitted":true, "assistant_messages":[
+        {"source_id":"s:offset:1","turn_id":"t","text":"checking"},
+        {"source_id":"s:offset:2","turn_id":"t","text":"checking"},
+        {"source_id":"s:offset:3","turn_id":"t","text":"done"}
+    ]});
+    for transcript_first in [true, false] {
+        let mut run = Recorder::new();
+        run.run.kind = "codex".into();
+        if transcript_first {
+            assert!(run.event("PostToolUse", transcript.clone()));
+        }
+        for (id, text) in [("1", "checking"), ("2", "checking"), ("3", "done")] {
+            assert_eq!(
+                run.event("MessageDisplay", item("t", id, text)),
+                !transcript_first
+            );
+            assert!(!run.event("MessageDisplay", item("t", id, text)));
+        }
+        assert!(!run.event(
+            "Stop",
+            json!({"turn_id":"t","last_assistant_message":"done"})
+        ));
+        assert!(!run.event("PostToolUse", transcript.clone()));
+        assert!(run.event("MessageDisplay", item("next", "4", "done")));
+        assert_eq!(run.texts(), ["checking", "checking", "done", "done"]);
+    }
+}

@@ -234,6 +234,7 @@ fn every_hookevent_key_has_exactly_one_owner() {
         agent_id: Some("worker".into()),
         agent_type: Some("general-purpose".into()),
         message_id: Some("message".into()),
+        message_created_at_ms: Some(5),
         index: Some(1),
         final_batch: Some(true),
         delta: Some("chunk".into()),
@@ -245,7 +246,7 @@ fn every_hookevent_key_has_exactly_one_owner() {
         panic!("a hook serializes as an object")
     };
     // Every field is set to a value its skip_serializing_if keeps.
-    assert_eq!(flat.len(), 48);
+    assert_eq!(flat.len(), 49);
     let hook = AgentHook::from_flat(flat.clone()).unwrap();
     assert!(hook.unrecognised.is_empty(), "{:?}", hook.unrecognised);
 

@@ -470,6 +470,20 @@ impl Conversations {
                                 && value["method"] == "turn/completed"
                         }))
             }) {
+                // An item can reach the UI after the last native hook, or before
+                // its response_item has been flushed to disk. Only the selected
+                // visible turn may supply prose. This is never completion evidence.
+                if value["method"] == "item/completed"
+                    && let Some((thread, turn)) = self.outstanding_turn()
+                    && params["turnId"] == turn
+                {
+                    return yinz_agent_runtime::hooks::codex_item_reports(
+                        thread,
+                        turn,
+                        &params["item"],
+                    )
+                    .context("prepare completed Codex message");
+                }
                 let turn = &params["turn"];
                 if let Some(id) = turn["id"].as_str().filter(|id| !id.is_empty()) {
                     match value["method"].as_str() {
@@ -1590,17 +1604,61 @@ pub fn report(yinz: &Path, agent: &AgentEnvironment) -> Result<()> {
                 env
             },
         };
-        let raw = prune_for_forward(raw)?;
-        tokio::runtime::Builder::new_current_thread()
+        let position = event["transcript_path"].as_str().and_then(|_| {
+            let dir = agent.log_dir.join("codex-positions");
+            (agent.ensure_secure_dir)(&dir).ok()?;
+            // Never put pane references or remote routing tokens in filenames.
+            use std::hash::{DefaultHasher, Hash, Hasher};
+            let mut key = DefaultHasher::new();
+            thread.hash(&mut key);
+            for name in yinz_agent_runtime::report::ROUTE_ENV {
+                env.get(*name).hash(&mut key);
+            }
+            Some(dir.join(format!("{:016x}.json", key.finish())))
+        });
+        let mut previous = position.as_ref().and_then(|path| {
+            use std::os::unix::fs::OpenOptionsExt;
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+                .open(path)
+                .ok()?;
+            serde_json::from_reader(file.take(16 * 1024)).ok()
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .context("start Codex hook forwarding")?
-            .block_on(forward(yinz, &env, raw.as_bytes()))
+            .context("start Codex hook forwarding")?;
+        let started = trace
+            .lock()
+            .map_err(|_| anyhow!("Codex trace poisoned"))?
+            .started;
+        loop {
+            let (mut reports, cursor) = yinz_agent_runtime::hooks::codex_reports(&raw, previous)
+                .context("prepare Codex conversation reports")?;
+            let native = reports.pop().context("missing native Codex report")?;
+            for report in reports {
+                runtime.block_on(forward(yinz, &env, report.as_bytes()))?;
+            }
+            // Leave time for the native report under the one-second watchdog.
+            // The next hook resumes an unusually large backlog at this window.
+            let resume = cursor.as_ref().is_some_and(|cursor| cursor.more)
+                && started.elapsed() < yinz_agent_runtime::report::REPORT_DEADLINE / 2;
+            if !resume {
+                runtime.block_on(forward(yinz, &env, native.as_bytes()))?;
+            }
+            if let (Some(path), Some(cursor)) = (&position, &cursor) {
+                registry::write_json(path, cursor)
+                    .context("save Codex transcript position")
+                    .non_fatal();
+            }
+            if !resume {
+                break;
+            }
+            previous = cursor;
+        }
+        Ok(())
     })
-}
-
-fn prune_for_forward(raw: String) -> Result<String> {
-    yinz_agent_runtime::hooks::prune_for_forward("codex", raw).context("invalid Codex hook JSON")
 }
 
 /// Deliver one raw Codex hook to the pane that `env` identifies.

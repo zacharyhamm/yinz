@@ -1,0 +1,462 @@
+//! Read Codex prose only on the reporting host. Resume at the last complete
+//! record delivered to this pane, retaining the turn across large tool outputs.
+use super::*;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::io::{BufRead, BufReader};
+use yinz_types::agent::{AgentSettings, CapturedMessage, MESSAGE_STREAM_BYTES};
+
+fn verified_transcript(hook: &Value) -> Option<(File, std::fs::Metadata)> {
+    let session = hook["session_id"].as_str().filter(|id| !id.is_empty())?;
+    let path = hook["transcript_path"].as_str()?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    // A substituted FIFO must not block the reporting process before the file-type check.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let mut file = options.open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let mut first = Vec::new();
+    BufReader::new((&mut file).take(METADATA_BYTES))
+        .read_until(b'\n', &mut first)
+        .ok()?;
+    if first.last() != Some(&b'\n') {
+        return None;
+    }
+    let first: Value = serde_json::from_slice(&first).ok()?;
+    if first["type"] != "session_meta" || first["payload"]["id"].as_str() != Some(session) {
+        return None;
+    }
+
+    Some((file, metadata))
+}
+
+fn reviewer(hook: &Value, file: &mut File, len: u64) -> Option<String> {
+    // Reviewer evidence has a separate, fail-closed read budget.
+    let start = len.saturating_sub(TAIL_BYTES);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut tail = Vec::new();
+    (&mut *file).take(len - start).read_to_end(&mut tail).ok()?;
+    if tail.len() as u64 != len - start {
+        return None;
+    }
+    if start > 0 {
+        let first_end = tail.iter().position(|byte| *byte == b'\n')? + 1;
+        return transcript_reviewer(hook, start + first_end as u64, &tail[first_end..], file);
+    }
+    transcript_reviewer(hook, start, &tail, file)
+}
+
+fn transcript_reviewer(hook: &Value, start: u64, tail: &[u8], file: &mut File) -> Option<String> {
+    let turn = hook["turn_id"].as_str().filter(|id| !id.is_empty())?;
+    if tail.last() != Some(&b'\n') {
+        return None;
+    }
+    let mut end = start;
+    let mut remaining = REVIEWER_BYTES.saturating_sub(tail.len() as u64);
+    let mut records = std::borrow::Cow::Borrowed(tail);
+    loop {
+        for line in records.split_inclusive(|byte| *byte == b'\n').rev() {
+            let record: Value = serde_json::from_slice(line).ok()?;
+            if record["type"] == "turn_context"
+                && record["payload"]["turn_id"].as_str() == Some(turn)
+            {
+                // The newest matching context is authoritative even when its reviewer is absent.
+                return record["payload"]["approvals_reviewer"]
+                    .as_str()
+                    .filter(|reviewer| !reviewer.is_empty())
+                    .map(str::to_owned);
+            }
+        }
+        if end == 0 || remaining == 0 {
+            return None;
+        }
+        // Scan older complete records on the same identity-verified file.
+        // ponytail: scan at most 64 MiB in 4 MiB windows; prefer a native reviewer hook
+        // field if larger transcripts need support. Oversized records fail closed.
+        let bytes = end.min(TAIL_BYTES).min(remaining);
+        let begin = end - bytes;
+        file.seek(SeekFrom::Start(begin)).ok()?;
+        let mut older = Vec::new();
+        (&mut *file).take(bytes).read_to_end(&mut older).ok()?;
+        if older.len() as u64 != bytes || older.last() != Some(&b'\n') {
+            return None;
+        }
+        remaining -= bytes;
+        let first = if begin == 0 {
+            0
+        } else {
+            older.iter().position(|byte| *byte == b'\n')? + 1
+        };
+        if first == older.len() {
+            return None;
+        }
+        end = begin + first as u64;
+        older.drain(..first);
+        records = std::borrow::Cow::Owned(older);
+    }
+}
+
+/// The installed router persists only position and turn identity after successful
+/// delivery. A restart without a cursor replays the same provider ids and offsets.
+#[derive(Default, Serialize, Deserialize)]
+pub struct TranscriptCursor {
+    session: String,
+    #[cfg(unix)]
+    file: (u64, u64),
+    offset: u64,
+    turn: Option<String>,
+    settings: AgentSettings,
+    /// More complete records may be available in this snapshot.
+    #[serde(skip)]
+    pub more: bool,
+}
+
+pub(super) enum Replay {
+    /// A direct, single-report caller can only carry a recent snapshot.
+    Latest,
+    /// The installed router drains successive windows and checkpoints each.
+    From(Option<TranscriptCursor>),
+}
+
+pub(super) fn read(
+    hook: &AgentHook,
+    raw: &mut Value,
+    replay: Replay,
+) -> Option<(Vec<CapturedMessage>, AgentSettings, TranscriptCursor)> {
+    let (mut file, metadata) = verified_transcript(raw)?;
+    let len = metadata.len();
+    if hook.hook_event_name() == "PermissionRequest"
+        && hook.approvals_reviewer().is_none()
+        && let Some(reviewer) = reviewer(raw, &mut file, len)
+    {
+        raw["approvals_reviewer"] = reviewer.into();
+    }
+    let session = hook.session_id();
+    #[cfg(unix)]
+    let identity = {
+        use std::os::unix::fs::MetadataExt;
+        (metadata.dev(), metadata.ino())
+    };
+    let incremental = matches!(replay, Replay::From(_));
+    let window = 2 * TAIL_BYTES;
+    let cursor = match replay {
+        Replay::From(previous) => previous,
+        Replay::Latest => None,
+    }
+    .filter(|c| {
+        #[cfg(unix)]
+        if c.file != identity {
+            return false;
+        }
+        c.session == session && c.offset <= len
+    })
+    .unwrap_or_default();
+    let mut turn = cursor.turn;
+    let mut context = cursor.settings;
+    let mut settings = if turn.is_some() && turn.as_deref() == hook.turn_id() {
+        context.clone()
+    } else {
+        AgentSettings::default()
+    };
+    let mut offset = if incremental {
+        cursor.offset
+    } else {
+        len.saturating_sub(window)
+    };
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut reader = BufReader::new(file.take(len - offset));
+    if !incremental && offset != 0 {
+        offset += reader.skip_until(b'\n').ok()? as u64;
+    }
+    let start = offset;
+    let mut more = false;
+    let mut prose_bytes = 0;
+    let mut messages = Vec::new();
+    let mut line = Vec::new();
+    // Keep a single record in memory. Tool output can span many windows.
+    while offset < len {
+        if incremental
+            && (offset - start >= window
+                || prose_bytes >= 2 * HOOK_BROADCAST_MAX_BYTES
+                || messages.len() >= 512)
+        {
+            more = true;
+            break;
+        }
+        let record_offset = offset;
+        line.clear();
+        let bytes = (&mut reader)
+            .take(TAIL_BYTES)
+            .read_until(b'\n', &mut line)
+            .ok()?;
+        if line.last() != Some(&b'\n') {
+            if offset + bytes as u64 >= len {
+                break;
+            }
+            let skipped = reader.skip_until(b'\n').ok()?;
+            let end = offset + (bytes + skipped) as u64;
+            if end == len {
+                // An unterminated record must be retried on the next hook.
+                break;
+            }
+            offset = end;
+            continue;
+        }
+        offset += bytes as u64;
+        let Ok(record) = serde_json::from_slice::<Value>(&line) else {
+            turn = None;
+            continue;
+        };
+        let payload = &record["payload"];
+        match record["type"].as_str() {
+            Some("turn_context") => {
+                turn = payload["turn_id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned);
+                context = AgentSettings::new(payload["model"].as_str(), payload["effort"].as_str());
+                if turn.is_some() && turn.as_deref() == hook.turn_id() {
+                    settings = context.clone();
+                }
+            },
+            Some("event_msg") => match payload["type"].as_str() {
+                Some("task_started") => {
+                    context = AgentSettings::default();
+                    turn = payload["turn_id"]
+                        .as_str()
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned);
+                },
+                Some("task_complete" | "task_interrupted") => turn = None,
+                _ => {},
+            },
+            Some("response_item")
+                if payload["type"] == "message" && payload["role"] == "assistant" =>
+            {
+                let Some(turn_id) = turn.as_ref() else {
+                    continue;
+                };
+                if !visible_prose(payload) {
+                    continue;
+                }
+                let Some(content) = payload["content"].as_array() else {
+                    continue;
+                };
+                let text: String = content
+                    .iter()
+                    .filter(|part| part["type"] == "output_text")
+                    .filter_map(|part| part["text"].as_str())
+                    .collect();
+                if text.is_empty() {
+                    continue;
+                }
+                let id = payload["id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("offset:{record_offset}"));
+                prose_bytes += text.len();
+                messages.push(CapturedMessage {
+                    source_id: format!("{session}:{id}"),
+                    worker_id: None,
+                    created_at_ms: record["timestamp"]
+                        .as_str()
+                        .and_then(|s| s.parse::<jiff::Timestamp>().ok())
+                        .map(|time| time.as_millisecond()),
+                    turn_id: turn_id.clone(),
+                    text,
+                    incomplete: false,
+                });
+            },
+            _ => {},
+        }
+    }
+    Some((
+        messages,
+        settings,
+        TranscriptCursor {
+            session: session.to_owned(),
+            #[cfg(unix)]
+            file: identity,
+            offset,
+            turn,
+            settings: context,
+            more,
+        },
+    ))
+}
+
+/// The last report carries the native hook exactly once. Earlier reports carry
+/// only archive data and cannot change pane state or satisfy a prompt wait.
+pub fn codex_reports(
+    json: &str,
+    previous: Option<TranscriptCursor>,
+) -> serde_json::Result<(Vec<String>, Option<TranscriptCursor>)> {
+    let mut raw: Value = serde_json::from_str(json)?;
+    let hook = AgentHook::from_json(json)?;
+    let Some((messages, settings, cursor)) = read(&hook, &mut raw, Replay::From(previous)) else {
+        return Ok((vec![prune_for_forward("codex", json.to_owned())?], None));
+    };
+    // The forwarding child must not replay the transcript again on top of this batch.
+    raw.as_object_mut().unwrap().remove("transcript_path");
+    if let Some(model) = settings.model {
+        raw["model"] = model.into();
+    }
+    if let Some(effort) = settings.effort {
+        raw["effort"] = effort.into();
+    }
+    // Account for the tool preview and JSON escaping before deciding what fits.
+    let (bounded, native) = parse_hook_event("codex", serde_json::to_string(&raw)?)?;
+    if messages.is_empty() {
+        return Ok((vec![native], Some(cursor)));
+    }
+    let mut raw: Value = serde_json::from_str(&native)?;
+    let mut reports = Vec::new();
+    let session = hook.session_id();
+    let mut archive = json!({"hook_event_name":"MessageDisplay", "archive_only":true,
+            "session_id":session, "assistant_messages":[]});
+    let overhead = serde_json::to_vec(&archive)?.len();
+    let mut batch = Vec::new();
+    let mut size = overhead;
+    for message in messages {
+        let bytes = serde_json::to_vec(&message)?.len() + 1;
+        if !batch.is_empty() && size + bytes > HOOK_BROADCAST_MAX_BYTES {
+            archive["assistant_messages"] = serde_json::to_value(&batch)?;
+            reports.push(serde_json::to_string(&archive)?);
+            batch.clear();
+            size = overhead;
+        }
+        if overhead + bytes > HOOK_BROADCAST_MAX_BYTES {
+            let id = &message.source_id[session.len() + 1..];
+            let batches = display_batches(
+                session,
+                &message.turn_id,
+                id,
+                &message.text,
+                false,
+                message.created_at_ms,
+            )?;
+            reports.extend(batches.iter().map(Value::to_string));
+        } else {
+            size += bytes;
+            batch.push(message);
+        }
+    }
+    if !batch.is_empty() {
+        raw["assistant_messages"] = serde_json::to_value(&batch)?;
+        // A worker hook carrying the parent's transcript must not claim it.
+        if cursor.more
+            || hook.is_worker()
+            || serde_json::to_vec(&raw)?.len() > HOOK_BROADCAST_MAX_BYTES
+        {
+            archive["assistant_messages"] = raw["assistant_messages"].take();
+            raw.as_object_mut().unwrap().remove("assistant_messages");
+            reports.push(serde_json::to_string(&archive)?);
+        }
+    }
+    // Keep the native Stop for lifecycle readers, but identify a clipped
+    // copy when its full text was already sent through the archive stream.
+    if hook.hook_event_name() == "Stop"
+        && hook.last_assistant_message() != bounded.last_assistant_message()
+    {
+        raw["message_incomplete"] = true.into();
+    }
+    reports.push(prune_for_forward("codex", serde_json::to_string(&raw)?)?);
+    Ok((reports, Some(cursor)))
+}
+
+/// Only assistant prose directed to the user belongs in history.
+fn visible_prose(item: &Value) -> bool {
+    (item["phase"].is_null()
+        || matches!(item["phase"].as_str(), Some("commentary" | "final_answer")))
+        && (item["recipient"].is_null() || item["recipient"] == "all")
+        && (item["channel"].is_null()
+            || matches!(
+                item["channel"].as_str(),
+                Some("commentary" | "final" | "final_answer")
+            ))
+}
+
+/// Bridge notifications can precede the transcript flush or follow the last
+/// native hook. A completed display item is never evidence of turn completion.
+pub fn codex_item_reports(
+    session: &str,
+    turn: &str,
+    item: &Value,
+) -> serde_json::Result<Vec<Value>> {
+    if item["type"] != "agentMessage" || !visible_prose(item) {
+        return Ok(Vec::new());
+    }
+    let (Some(id), Some(text)) = (
+        item["id"].as_str().filter(|id| !id.is_empty()),
+        item["text"].as_str().filter(|text| !text.trim().is_empty()),
+    ) else {
+        return Ok(Vec::new());
+    };
+    display_batches(session, turn, id, text, true, None)
+}
+
+/// A single long reply uses the existing ordered stream protocol. Keep the
+/// source identical to a one-shot transcript replay, including offset ids.
+fn display_batches(
+    session: &str,
+    turn: &str,
+    id: &str,
+    text: &str,
+    live: bool,
+    created_at_ms: Option<i64>,
+) -> serde_json::Result<Vec<Value>> {
+    // Longer messages need distinct streams: otherwise the first overflow
+    // closes the entire source and later batches are ignored as replays.
+    let mut reports = Vec::new();
+    let mut remaining = text;
+    let mut part = 0;
+    while !remaining.is_empty() {
+        let end = remaining.floor_char_boundary(MESSAGE_STREAM_BYTES);
+        let (mut rest, next) = remaining.split_at(end);
+        remaining = next;
+        let message_id = if part == 0 {
+            id.to_owned()
+        } else {
+            format!("{id}:part:{part}")
+        };
+        part += 1;
+        let mut batch = json!({"hook_event_name":"MessageDisplay", "archive_only":true,
+            "session_id":session, "turn_id":turn, "message_id":message_id,
+            "index":u64::MAX, "final":false, "delta":""});
+        if live {
+            batch["source"] = "codex-item".into();
+        }
+        if let Some(time) = created_at_ms {
+            batch["message_created_at_ms"] = time.into();
+        }
+        let overhead = serde_json::to_vec(&batch)?.len();
+        let capacity = HOOK_BROADCAST_MAX_BYTES.saturating_sub(overhead);
+        let start = reports.len();
+        while !rest.is_empty() {
+            // Measure the escaped string, leaving room for the widest index.
+            let mut end = rest.floor_char_boundary(capacity);
+            while serde_json::to_vec(&rest[..end])?.len() > capacity + 2 {
+                end = rest.floor_char_boundary(end / 2);
+            }
+            if end == 0 {
+                return Err(<serde_json::Error as serde::ser::Error>::custom(
+                    "oversized message identity",
+                ));
+            }
+            batch["delta"] = rest[..end].into();
+            rest = &rest[end..];
+            batch["index"] = (reports.len() - start).into();
+            batch["final"] = rest.is_empty().into();
+            reports.push(batch.clone());
+        }
+    }
+    Ok(reports)
+}

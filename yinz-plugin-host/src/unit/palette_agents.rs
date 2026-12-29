@@ -1947,6 +1947,36 @@ fn live_agent_last_reply_selects_assistant_prose_and_bounds_literal_previews() {
         .unwrap();
     assert_eq!(preview(true).unwrap().revision, 31);
     assert_eq!(preview(false).unwrap().revision, 32);
+    let mut notice = recorded_run(temp.path()).entries.remove(0);
+    notice.revision = 33;
+    notice.event_id = Some(r#"omitted:["archived","turn"]"#.into());
+    data.plugin_data()
+        .apply(
+            project_data::store::SHARED,
+            &[rows::entry_mutation(
+                &recorded.id,
+                &recorded.host_id,
+                &notice,
+            )],
+        )
+        .unwrap();
+    assert_eq!(preview(true).unwrap().revision, 31);
+    assert_eq!(preview(false).unwrap().revision, 32);
+    let mut backfill = notice;
+    backfill.event_id = Some("older".into());
+    backfill.revision = 34;
+    backfill.created_at_ms = Some(3);
+    data.plugin_data()
+        .apply(
+            project_data::store::SHARED,
+            &[rows::entry_mutation(
+                &recorded.id,
+                &recorded.host_id,
+                &backfill,
+            )],
+        )
+        .unwrap();
+    assert_eq!(preview(true).unwrap().revision, 31);
     for count in [512, 513] {
         append(count as u64, RunEntryKind::Message, &"雪".repeat(count));
         let reply = preview(false).unwrap();

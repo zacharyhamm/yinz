@@ -1232,7 +1232,49 @@ fn routed_native_hooks_preserve_small_payloads_and_bound_large_ones() {
         "{{\"padding\": \"{}",
         "x".repeat(yinz_types::agent::HOOK_BROADCAST_MAX_BYTES)
     );
-    assert!(prune_for_forward(malformed).is_err());
+    assert!(yinz_agent_runtime::hooks::codex_reports(&malformed, None).is_err());
+    // Use the installed reporter path through the same remote pane binding.
+    // The reporter must checkpoint only complete lines across processes.
+    let path = root.path().join("conversation.jsonl");
+    let mut transcript = std::fs::File::create(&path).unwrap();
+    writeln!(
+        transcript,
+        "{}",
+        json!({"type":"session_meta","payload":{"id":session}})
+    )
+    .unwrap();
+    writeln!(
+        transcript,
+        "{}",
+        json!({"type":"turn_context","payload":{"turn_id":"turn-1"}})
+    )
+    .unwrap();
+    let reply = |text: &str| {
+        json!({"type":"response_item","payload":{
+            "type":"message", "role":"assistant", "content":[{"type":"output_text", "text":text}]
+        }})
+    };
+    writeln!(transcript, "{}", reply("Earlier")).unwrap();
+    write!(transcript, "{}", reply("Latest")).unwrap();
+    let hook = json!({"hook_event_name":"Stop","session_id":session,"turn_id":"turn-1",
+        "transcript_path":path})
+    .to_string();
+    for expected in [Some("Earlier"), Some("Latest"), None] {
+        let raw = forward(&hook);
+        let event = yinz_types::agent::AgentHook::from_json(&raw).unwrap();
+        assert_eq!(
+            event
+                .assistant_messages()
+                .iter()
+                .map(|message| message.text.as_str())
+                .collect::<Vec<_>>(),
+            expected.into_iter().collect::<Vec<_>>()
+        );
+        assert!(!event.messages_omitted());
+        if expected == Some("Earlier") {
+            writeln!(transcript).unwrap();
+        }
+    }
 }
 
 #[test]

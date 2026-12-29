@@ -320,7 +320,7 @@ pub(super) fn list_history(
         main_only,
         ..Default::default()
     };
-    let reply = read_assistant_reply(data, entries, &filter)?;
+    let reply = read_assistant_reply(data, entries, &filter, main_only)?;
     labels.last_reply = reply.map(|reply| {
         let plain: String = reply
             .text
@@ -366,7 +366,7 @@ pub(crate) fn assistant_reply(
     let Some(entries) = owned_entries(data, source)? else {
         return Ok(None);
     };
-    read_assistant_reply(data, entries, filter)
+    read_assistant_reply(data, entries, filter, false)
 }
 
 /// The run header must belong to this host and session in the shared archive.
@@ -401,14 +401,20 @@ fn read_assistant_reply(
     data: &DataAccess,
     entries: FetchRequest,
     filter: &ReplyFilter,
+    chronological: bool,
 ) -> Result<Option<AssistantReply>, String> {
     use agent_proto::agents::rows;
     let backend = Reader(data);
     let mut request = entries
         .filter(Pred::is_in("kind", ["message", "result"]))
-        .select(["run_id", "kind", "revision", "text", "created_at_ms"])
-        .sort_by("revision", SortDir::Desc)
-        .limit(1);
+        .filter(agent_proto::conversation::visible_entry())
+        .select(["run_id", "kind", "revision", "text", "created_at_ms"]);
+    // The card previews Timeline's chronological tail. A backfilled reply can
+    // have a higher delivery revision than the latest message on screen.
+    if chronological {
+        request = request.sort_by("created_at_ms", SortDir::Desc);
+    }
+    request = request.sort_by("revision", SortDir::Desc).limit(1);
     let main_only = filter.main_only || filter.turn.is_some();
     if main_only {
         request = request.filter(Pred::is_null("worker_id")).select(["tool"]);
@@ -450,9 +456,18 @@ fn read_assistant_reply(
                 text: entry.text,
             }));
         }
-        next = page
-            .truncated
-            .then(|| request.clone().filter(Pred::lt("revision", entry.revision)));
+        next = page.truncated.then(|| {
+            let before = if chronological {
+                agent_proto::conversation::Cursor {
+                    created_at_ms: entry.created_at_ms,
+                    revision: entry.revision,
+                }
+                .before()
+            } else {
+                Pred::lt("revision", entry.revision)
+            };
+            request.clone().filter(before)
+        });
     }
     Ok(None)
 }
@@ -1201,6 +1216,7 @@ pub(crate) fn read_event(
         &backend,
         &FetchRequest::entity(agent_proto::agents::rows::ENTRY_ENTITY)
             .filter(Pred::eq("run_id", id))
+            .filter(agent_proto::conversation::visible_entry())
             .filter(Pred::eq("revision", revision as i64))
             .limit(1),
     )

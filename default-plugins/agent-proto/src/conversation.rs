@@ -25,6 +25,20 @@ fn read(backend: &impl Backend, id: &str, request: &FetchRequest) -> Result<Vec<
         .remove(id)
         .unwrap_or_default())
 }
+/// Legacy transport notices have reserved event ids. Filter before paging so
+/// they cannot displace a reply or split an activity range. An actual message
+/// quoting the same words remains visible. Delivery still counts all revisions.
+pub fn visible_entry() -> Pred {
+    Pred::is_null("event_id").or(Pred::Not(Box::new(Pred::prefix("event_id", "omitted:"))))
+}
+
+fn prose() -> Pred {
+    visible_entry().and(Pred::Not(Box::new(Pred::is_in(
+        "kind",
+        ["tool_call", "tool_result"],
+    ))))
+}
+
 /// Select prose in storage before applying either browser budget. Legacy worker
 /// attribution is resolved before limiting the visible conversation.
 pub fn page(
@@ -71,10 +85,7 @@ pub fn page_with_watermark(
     }
     let request = FetchRequest::entity(rows::ENTRY_ENTITY)
         .filter(Pred::eq("run_id", id))
-        .filter(Pred::Not(Box::new(Pred::is_in(
-            "kind",
-            ["tool_call", "tool_result"],
-        ))))
+        .filter(prose())
         .sort_by("created_at_ms", SortDir::Desc)
         .sort_by("revision", SortDir::Desc)
         .limit(100);
@@ -132,10 +143,7 @@ fn delivery(
 ) -> Result<Page, String> {
     let base = FetchRequest::entity(rows::ENTRY_ENTITY)
         .filter(Pred::eq("run_id", id))
-        .filter(Pred::Not(Box::new(Pred::is_in(
-            "kind",
-            ["tool_call", "tool_result"],
-        ))))
+        .filter(prose())
         .sort_by("revision", SortDir::Asc)
         .limit(100);
     let mut from = after;
@@ -253,10 +261,7 @@ pub fn activity_ranges(
                     id,
                     &range
                         .request(id)
-                        .filter(Pred::Not(Box::new(Pred::is_in(
-                            "kind",
-                            ["tool_call", "tool_result"],
-                        ))))
+                        .filter(prose())
                         .sort_by("created_at_ms", dir)
                         .sort_by("revision", dir)
                         .limit(100),
@@ -564,10 +569,7 @@ pub fn workers(backend: &impl Backend, id: &str) -> Result<Vec<String>, String> 
     let mut workers = std::collections::BTreeSet::new();
     let request = FetchRequest::entity(rows::ENTRY_ENTITY)
         .filter(Pred::eq("run_id", id))
-        .filter(Pred::Not(Box::new(Pred::is_in(
-            "kind",
-            ["tool_call", "tool_result"],
-        ))))
+        .filter(prose())
         .limit(100);
     let mut offset = 0;
     loop {

@@ -77,10 +77,7 @@ fn codex_permission_finds_the_newest_turn_context_before_the_message_tail() {
         );
         let broadcast: AgentHook = serde_json::from_str(&raw).unwrap();
         assert_eq!(broadcast.approvals_reviewer(), event.approvals_reviewer());
-        assert!(
-            event.messages_omitted(),
-            "reviewer lookup must not expand the message tail"
-        );
+        assert!(!event.messages_omitted());
     }
 }
 
@@ -316,21 +313,15 @@ fn codex_messages_replay_completed_prose_in_turn_order_and_ignore_partial_writes
 }
 
 #[test]
-fn codex_message_tail_and_payload_limits_are_marked_and_keep_newest_in_order() {
+fn codex_long_turns_keep_their_boundary_and_forward_complete_ordered_batches() {
     let padding = json!({"type":"unused","text":"x".repeat(TAIL_BYTES as usize)});
     let (_file, hook) = fixture(&format!(
         "{META}{AUTO}{padding}\n{}",
-        assistant(None, "commentary", "no boundary")
+        assistant(None, "commentary", "still in this turn")
     ));
-    assert!(parse_hook_event("codex", hook.to_string())
-        .unwrap()
-        .0
-        .assistant_messages()
-        .is_empty());
-    assert!(parse_hook_event("codex", hook.to_string())
-        .unwrap()
-        .0
-        .messages_omitted());
+    let (event, _) = parse_hook_event("codex", hook.to_string()).unwrap();
+    assert_eq!(event.assistant_messages()[0].text, "still in this turn");
+    assert!(!event.messages_omitted());
     let body: String = (0..100)
         .map(|n| {
             assistant(
@@ -341,25 +332,82 @@ fn codex_message_tail_and_payload_limits_are_marked_and_keep_newest_in_order() {
         })
         .collect();
     let (_file, hook) = fixture(&format!("{META}{padding}\n{AUTO}{body}"));
-    let (event, raw) = parse_hook_event("codex", hook.to_string()).unwrap();
-    assert!(raw.len() <= yinz_types::agent::HOOK_BROADCAST_MAX_BYTES);
-    assert!(event.messages_omitted());
-    assert!(!event.assistant_messages().is_empty());
-    assert_eq!(
-        event.assistant_messages().last().unwrap().source_id,
-        "session:m99"
-    );
-    assert!(event
+    let mut cursor = None;
+    let mut messages = Vec::new();
+    let mut windows = 0;
+    loop {
+        let (reports, next) = codex_reports(&hook.to_string(), cursor).unwrap();
+        windows += 1;
+        cursor = next;
+        let more = cursor.as_ref().unwrap().more;
+        for (index, raw) in reports.iter().enumerate() {
+            assert!(raw.len() <= HOOK_BROADCAST_MAX_BYTES);
+            let (event, _) = parse_hook_event("codex", raw.clone()).unwrap();
+            assert_eq!(event.archive_only(), index + 1 < reports.len());
+            if more && !event.archive_only() {
+                assert!(event.assistant_messages().is_empty());
+            }
+            assert!(!event.messages_omitted());
+            messages.extend_from_slice(event.assistant_messages());
+        }
+        if !more {
+            break;
+        }
+    }
+    assert!(windows > 1);
+    assert_eq!(messages.len(), 100);
+    for (n, message) in messages.iter().enumerate() {
+        assert_eq!(message.source_id, format!("session:m{n}"));
+        assert!(!message.incomplete);
+        assert_eq!(message.text, "雪".repeat(OVERSIZE_CHARS / 25));
+    }
+    let (reports, _) = codex_reports(&hook.to_string(), cursor).unwrap();
+    assert_eq!(reports.len(), 1);
+    assert!(AgentHook::from_json(&reports[0])
+        .unwrap()
         .assistant_messages()
-        .windows(2)
-        .all(|pair| { pair[0].source_id < pair[1].source_id }));
-    let (_file, hook) = fixture(&format!(
+        .is_empty());
+}
+
+#[test]
+fn codex_incremental_reports_retry_partial_lines_and_split_one_long_reply() {
+    let (mut file, mut hook) = fixture(&format!(
         "{META}{AUTO}{}",
-        assistant(Some("huge"), "final_answer", &"雪".repeat(OVERSIZE_CHARS))
+        assistant(None, "commentary", "early")
     ));
-    let (event, raw) = parse_hook_event("codex", hook.to_string()).unwrap();
-    assert!(raw.len() <= yinz_types::agent::HOOK_BROADCAST_MAX_BYTES);
-    assert!(event.assistant_messages()[0].incomplete);
+    hook["hook_event_name"] = "Stop".into();
+    let text = "雪\"\n".repeat(OVERSIZE_CHARS);
+    let last = assistant(None, "final_answer", &text).replacen(
+        '{',
+        r#"{"timestamp":"1970-01-01T00:00:00.005Z","#,
+        1,
+    );
+    let offset = file.as_file().metadata().unwrap().len();
+    file.write_all(last.trim_end().as_bytes()).unwrap();
+    let (reports, cursor) = codex_reports(&hook.to_string(), None).unwrap();
+    assert_eq!(
+        AgentHook::from_json(&reports[0])
+            .unwrap()
+            .assistant_messages()[0]
+            .text,
+        "early"
+    );
+    file.write_all(b"\n").unwrap();
+    let (mut reports, _) = codex_reports(&hook.to_string(), cursor).unwrap();
+    let stop = AgentHook::from_json(&reports.pop().unwrap()).unwrap();
+    assert_eq!(stop.hook_event_name(), "Stop");
+    let mut reply = String::new();
+    for (index, raw) in reports.iter().enumerate() {
+        assert!(raw.len() <= HOOK_BROADCAST_MAX_BYTES);
+        let event = AgentHook::from_json(raw).unwrap();
+        assert!(event.archive_only());
+        assert_eq!(event.message_id().unwrap(), format!("offset:{offset}"));
+        assert_eq!(event.message_created_at_ms(), Some(5));
+        assert_eq!(event.index(), Some(index as u64));
+        assert_eq!(event.final_batch(), Some(index + 1 == reports.len()));
+        reply.push_str(event.delta().unwrap());
+    }
+    assert_eq!(reply, text);
 }
 
 #[test]
@@ -1237,4 +1285,24 @@ fn retired_provider_only_accepts_flat_reports() {
         r#"{"type":"session.created","properties":{}}"#.into()
     )
     .is_err());
+}
+
+#[test]
+fn codex_completed_item_continues_beyond_one_archive_stream() {
+    let text = "雪".repeat(yinz_types::agent::MESSAGE_STREAM_BYTES / 3 + 8);
+    let item = json!({"type":"agentMessage","id":"item","text":text,"phase":"final_answer"});
+    let reports = codex_item_reports("session", "turn", &item).unwrap();
+    let mut actual = String::new();
+    let mut ids = Vec::new();
+    for report in reports {
+        let raw = report.to_string();
+        assert!(raw.len() <= HOOK_BROADCAST_MAX_BYTES);
+        let event = AgentHook::from_json(&raw).unwrap();
+        if event.index() == Some(0) {
+            ids.push(event.message_id().unwrap().to_owned());
+        }
+        actual.push_str(event.delta().unwrap());
+    }
+    assert_eq!(ids, ["item", "item:part:1"]);
+    assert_eq!(actual, text);
 }
