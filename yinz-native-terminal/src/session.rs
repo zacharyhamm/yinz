@@ -811,8 +811,11 @@ pub(crate) const OPENING_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 pub(crate) enum Handshake {
+    /// A headless reader.
     #[default]
     Opening,
+    /// Recording and timed windows keep the headless frame vocabulary but handle mouse input.
+    GridlessOpening,
     /// `input_acks` requests counts and reports for predictive echo.
     /// Remote navigation also requests counts independently of that setting.
     GraphicalOpening {
@@ -835,7 +838,7 @@ impl Handshake {
     /// Whether nothing was offered yet, and if so whether the offer asks for the counts.
     fn opening(&self) -> Option<bool> {
         match self {
-            Self::Opening => Some(false),
+            Self::Opening | Self::GridlessOpening => Some(false),
             Self::GraphicalOpening { input_acks } | Self::CaptureOpening { input_acks } => {
                 Some(*input_acks)
             },
@@ -845,7 +848,10 @@ impl Handshake {
 
     pub fn timeout(&self, endpoint: &Endpoint, name: &str) -> anyhow::Error {
         match self {
-            Self::Opening | Self::GraphicalOpening { .. } | Self::CaptureOpening { .. } => anyhow!(
+            Self::Opening
+            | Self::GridlessOpening
+            | Self::GraphicalOpening { .. }
+            | Self::CaptureOpening { .. } => anyhow!(
                 "session {name:?} did not answer its native attachment within {}s; its server may \
                  be busy or wedged, or too old to advertise native negotiation; retry, or {}",
                 OPENING_TIMEOUT.as_secs(),
@@ -900,9 +906,17 @@ impl Handshake {
                 if matches!(endpoint, Endpoint::Forwarded(_)) && tx.quic_viewer() {
                     offer.features |= caps::QUIC_ZSTD;
                 }
-                if !matches!(self, Self::Opening) && tx.tagged_viewer() {
-                    offer.features |=
-                        caps::PANE_GRIDS | caps::COMPACT_TAB_BAR | caps::PANE_TEXT_SCALES | caps::PANE_TITLES | caps::TALL_TABS;
+                if !matches!(self, Self::Opening) {
+                    offer.features |= caps::CTRL_WHEEL_TEXT_SIZE;
+                }
+                if matches!(self, Self::GraphicalOpening { .. } | Self::CaptureOpening { .. })
+                    && tx.tagged_viewer()
+                {
+                    offer.features |= caps::PANE_GRIDS
+                        | caps::COMPACT_TAB_BAR
+                        | caps::PANE_TEXT_SCALES
+                        | caps::PANE_TITLES
+                        | caps::TALL_TABS;
                 }
                 if matches!(endpoint, Endpoint::Forwarded(_)) && offer.features & caps::PANE_GRIDS != 0 {
                     offer.features |= caps::NAVIGATION | caps::INPUT_ACKS;

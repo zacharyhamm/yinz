@@ -570,6 +570,8 @@ pub struct Tab {
     plugin_hover_pane_id: HashMap<ClientId, PaneId>,
     mouse_last_pane_id: HashMap<ClientId, PaneId>,
     mouse_help_text_visible: HashMap<ClientId, bool>,
+    /// Keep the last pass's choice for hints emitted between frames, e.g. on resume.
+    ctrl_wheel_text_clients: HashSet<ClientId>,
     last_mouse_activity_time: HashMap<ClientId, Instant>,
     last_hint_text: HashMap<ClientId, SentHint>,
     last_active_pane_scroll: HashMap<ClientId, Option<(usize, usize)>>,
@@ -828,6 +830,7 @@ impl Tab {
             plugin_hover_pane_id: HashMap::new(),
             mouse_last_pane_id: HashMap::new(),
             mouse_help_text_visible: HashMap::new(),
+            ctrl_wheel_text_clients: HashSet::new(),
             last_mouse_activity_time: HashMap::new(),
             last_hint_text: HashMap::new(),
             last_active_pane_scroll: HashMap::new(),
@@ -1058,7 +1061,8 @@ impl Tab {
                 let focused_pane_is_floating = self.floating_panes.panes_are_visible();
                 return resize_hint_variants(
                     focused_pane_is_floating,
-                    self.mouse_options.mouse_scroll_resize,
+                    self.mouse_options.mouse_scroll_resize
+                        && !self.ctrl_wheel_text_clients.contains(&client_id),
                     bar,
                 );
             }

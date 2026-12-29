@@ -46,6 +46,9 @@ pub const POINTER_LEAVE: u32 = 65536;
 pub const QUIC_ZSTD: u32 = 1 << 17;
 /// A complete viewer navigation snapshot on native pane-grid frames.
 pub const NAVIGATION: u32 = 1 << 18;
+/// The window reserves Ctrl+wheel for text sizing even without pane grids. Omit it
+/// from pane resize hints.
+pub const CTRL_WHEEL_TEXT_SIZE: u32 = 1 << 19;
 pub const INLINE: u32 = 1;
 pub const SHARED: u32 = 2;
 /// Portable Kitty images split into ACK-paced transfer chunks. Selected only with Kitty,
@@ -70,7 +73,8 @@ const READABLE: u32 = PRODUCED
     | TALL_TABS
     | ECHO_REPORTS
     | QUIC_ZSTD
-    | NAVIGATION;
+    | NAVIGATION
+    | CTRL_WHEEL_TEXT_SIZE;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaProof {

@@ -105,6 +105,50 @@ fn fill(tab: &mut Tab, letter: char) {
 }
 
 #[test]
+fn resize_hints_follow_each_clients_ctrl_wheel_reservation_in_a_shared_tab() {
+    let tty = ClientId::new(2);
+    let gridless = ClientId::new(3);
+    let older_window = ClientId::new(4);
+    let mut tab = create_new_tab(SIZE, ModeInfo::default());
+    tab.set_pane_frames(PaneFrameStyle::Full);
+    let bottom = PaneId::Terminal(TerminalId::new(2));
+    tab.horizontal_split(bottom, None, None, CLIENT, None, None)
+        .unwrap();
+    for client in [tty, gridless, older_window] {
+        tab.add_client(client, None).unwrap();
+    }
+    let clients = [CLIENT, tty, gridless, older_window];
+    tab.mouse_help_text_visible
+        .extend(clients.map(|client| (client, true)));
+    let mut window = inputs(SIZE);
+    window.scales.clear();
+    let mut output = Output::default();
+    output.set_pane_grid_inputs(
+        HashMap::from([(CLIENT, window.clone()), (older_window, window)]),
+        true,
+    );
+    output.ctrl_wheel_text_clients.extend([CLIENT, gridless]);
+    tab.render(&mut output, None).unwrap();
+    let frames = output.serialize().unwrap();
+    for client in clients {
+        let offers_scroll = client == tty || client == older_window;
+        let frame = take_snapshot(&frames[&client], SIZE.rows, SIZE.cols, Palette::default());
+        assert!(frame.contains("drag borders"), "{frame}");
+        assert_eq!(
+            frame.contains("MouseScroll"),
+            offers_scroll,
+            "{client}: {frame}"
+        );
+        let hints = &tab.last_hint_text[&client].plain;
+        assert!(!hints.is_empty());
+        for hint in hints.values() {
+            assert!(hint.text.contains("drag borders"));
+            assert_eq!(hint.text.contains("MouseScroll"), offers_scroll, "{client}");
+        }
+    }
+}
+
+#[test]
 fn compact_pane_stays_so_while_floating_but_not_while_that_layer_is_hidden() {
     let (mut tab, _receiver) = compact_tab();
     let tiled = grid_size(&tab, CLIENT);

@@ -1076,6 +1076,8 @@ pub struct Output {
     /// these: the images themselves stay in `client_kitty_chunks`.
     overlay_kitty_tags: HashMap<ClientId, Vec<OverlayKittyTag>>,
     native_scroll: HashMap<ClientId, Vec<NativePaneScroll>>,
+    /// Windows that reserve Ctrl+wheel for text sizing, including those without pane grids.
+    pub ctrl_wheel_text_clients: HashSet<ClientId>,
     /// What decides each native client's pane grid sizes this frame. The regular and watcher
     /// outputs carry the same inputs, so both passes size a pane alike.
     pane_grid_inputs: HashMap<ClientId, PaneGridInputs>,

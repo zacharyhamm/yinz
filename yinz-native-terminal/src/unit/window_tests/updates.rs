@@ -1115,6 +1115,18 @@ fn mouse_button(app: &mut App, button: MouseButton, state: ElementState) {
     .unwrap();
 }
 
+fn wheel(app: &mut App, delta: MouseScrollDelta) {
+    app.event(
+        WindowEvent::MouseWheel {
+            device_id: winit::event::DeviceId::dummy(),
+            delta,
+            phase: winit::event::TouchPhase::Moved,
+        },
+        || panic!("unexpected exit during scroll"),
+    )
+    .unwrap();
+}
+
 pub(super) fn point_at(app: &mut App, row: usize, column: usize) {
     let metrics = app.cache.metrics();
     point_at_pixel(
@@ -1321,15 +1333,7 @@ fn mouse_mode_wheel_focus_and_pointer_crossings_reset_motion() {
 
     // Every wheel step is sent, and the next same-cell motion is too.
     for _ in 0..2 {
-        app.event(
-            WindowEvent::MouseWheel {
-                device_id: winit::event::DeviceId::dummy(),
-                delta: MouseScrollDelta::LineDelta(0.0, 2.0),
-                phase: winit::event::TouchPhase::Moved,
-            },
-            || panic!("unexpected exit during scroll"),
-        )
-        .unwrap();
+        wheel(&mut app, MouseScrollDelta::LineDelta(0.0, 2.0));
     }
     point_at(&mut app, 0, 1);
     point_at(&mut app, 0, 1);

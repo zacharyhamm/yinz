@@ -1384,6 +1384,51 @@ fn render_negotiation_legacy_toggle_preserves_sequence_until_detach() {
 }
 
 #[test]
+fn render_negotiation_updates_a_visible_ctrl_wheel_hint_without_pane_grids() {
+    use yinz_types::mouse::MouseEvent;
+    use yinz_types::render_negotiation::{Offer, Request, CTRL_WHEEL_TEXT_SIZE};
+
+    let (mut screen, capture) = create_new_screen_with_theme_capture(Size { cols: 80, rows: 24 });
+    let _server = screen_wired_to_server(&mut screen);
+    let tab = TabId::new(0);
+    new_tab(&mut screen, 1, tab);
+    add_pane_to_tab(
+        &mut screen,
+        tab,
+        PaneId::Terminal(TerminalId::new(2)),
+        false,
+    );
+    let focused = screen.core.tabs[&tab].get_active_pane(CLIENT_1).unwrap();
+    let inside = Position::new(focused.y() as i32 + 2, focused.x() as u16 + 2);
+    screen.handle_mouse_event(MouseEvent::new_buttonless_motion(inside), CLIENT_1);
+
+    let offers_scroll = |screen: &mut Screen| {
+        screen.render_to_clients().unwrap();
+        let hint = capture
+            .drain_plugin_updates()
+            .into_iter()
+            .find_map(|(_, client, event)| match event {
+                Event::HintText(hints) if client == Some(CLIENT_1) => hints.into_values().next(),
+                _ => None,
+            })
+            .expect("the tab bar received a new hint");
+        assert!(hint.text.contains("drag borders"), "{}", hint.text);
+        hint.text.contains("MouseScroll")
+    };
+    assert!(offers_scroll(&mut screen));
+    let mut offer = Offer::reader(None);
+    offer.features |= CTRL_WHEEL_TEXT_SIZE;
+    screen
+        .negotiate_render(CLIENT_1, Request::Offer(offer))
+        .unwrap();
+    assert!(!offers_scroll(&mut screen));
+    screen
+        .negotiate_render(CLIENT_1, Request::Withdraw)
+        .unwrap();
+    assert!(offers_scroll(&mut screen));
+}
+
+#[test]
 fn render_negotiation_profiles_survive_reload_withdraw_and_detach() {
     use yinz_types::render_negotiation::{Decision, Offer, Request};
     let size = Size { cols: 80, rows: 24 };

@@ -663,6 +663,8 @@ impl<'a> PaneContentsAndUi<'a> {
         let show_group_tip =
             self.hover.effects.tips && self.hover.panes.get(&client_id) == Some(&self.pane.pid());
         let title_density = self.output.title_density(client_id);
+        let mouse_scroll_resize =
+            self.mouse_scroll_resize && !self.output.ctrl_wheel_text_clients.contains(&client_id);
         let frame_params = if session_is_mirrored {
             FrameParams {
                 focused_client,
@@ -690,7 +692,7 @@ impl<'a> PaneContentsAndUi<'a> {
                 stack_list_entry: stack_list_entry.clone(),
                 blank_title: self.blank_title,
                 same_worktree: self.same_worktree,
-                mouse_scroll_resize: self.mouse_scroll_resize,
+                mouse_scroll_resize,
                 dimmed: frame_is_dimmed,
                 guest_choice_indicator,
                 opening_ripple: self.opening_ripple,
@@ -723,7 +725,7 @@ impl<'a> PaneContentsAndUi<'a> {
                 stack_list_entry,
                 blank_title: self.blank_title,
                 same_worktree: self.same_worktree,
-                mouse_scroll_resize: self.mouse_scroll_resize,
+                mouse_scroll_resize,
                 dimmed: frame_is_dimmed,
                 guest_choice_indicator,
                 opening_ripple: self.opening_ripple,

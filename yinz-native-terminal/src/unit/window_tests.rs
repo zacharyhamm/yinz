@@ -14475,22 +14475,31 @@ fn notch_band_geometry_origins_and_pointer() {
 #[test]
 fn pane_grid_only_tagged_graphical_offers_opt_in_and_accept_old_agreements() {
     use yinz_types::render_negotiation as caps;
-    for (tagged, mut handshake, expected) in [
-        (
-            false,
-            session::Handshake::GraphicalOpening { input_acks: false },
-            false,
-        ),
-        (true, session::Handshake::Opening, false),
-        (
-            true,
-            session::Handshake::GraphicalOpening { input_acks: false },
-            true,
-        ),
+    let endpoint = session::Endpoint::Forwarded(Some("old".into()));
+    let mut app = switch_app(Default::default());
+    let mut window = |record, duration_secs| {
+        app.args.record = record;
+        app.args.duration_secs = duration_secs;
+        app.opening_handshake(&endpoint)
+    };
+    let wheel = caps::CTRL_WHEEL_TEXT_SIZE;
+    let grids = caps::PANE_GRIDS
+        | caps::COMPACT_TAB_BAR
+        | caps::PANE_TEXT_SCALES
+        | caps::PANE_TITLES
+        | caps::TALL_TABS
+        | caps::NAVIGATION
+        | caps::INPUT_ACKS;
+    for (tagged, mut handshake, extra_features) in [
+        (true, session::Handshake::Opening, 0),
+        (false, window(None, None), wheel),
+        (true, window(Some("recording.frames".into()), None), wheel),
+        (true, window(None, Some(5)), wheel),
+        (true, window(None, None), wheel | grids),
         (
             true,
             session::Handshake::CaptureOpening { input_acks: false },
-            true,
+            wheel | grids,
         ),
     ] {
         let (sender, mut peer) = switch_peer();
@@ -14509,7 +14518,6 @@ fn pane_grid_only_tagged_graphical_offers_opt_in_and_accept_old_agreements() {
             .send_server_msg(advertisement(Some(caps::REVISION)))
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
-        let endpoint = session::Endpoint::Forwarded(Some("old".into()));
         let mut receive = || {
             let message = reader
                 .recv_native_server_msg(Some(deadline))
@@ -14533,17 +14541,9 @@ fn pane_grid_only_tagged_graphical_offers_opt_in_and_accept_old_agreements() {
         // The whole offer: the yinz `native_terminal` test of a forwarded window pins the same
         // features against a real session, so a new one belongs in both.
         let mut whole = caps::Offer::reader(None);
-        if expected {
-            whole.features |= caps::PANE_GRIDS
-                | caps::COMPACT_TAB_BAR
-                | caps::PANE_TEXT_SCALES
-                | caps::PANE_TITLES
-                | caps::TALL_TABS
-                | caps::NAVIGATION
-                | caps::INPUT_ACKS;
-        }
+        whole.features |= extra_features;
         assert_eq!(offer, whole);
-        offer.features &= !(caps::PANE_GRIDS | caps::INPUT_ACKS);
+        offer.features &= !(caps::PANE_GRIDS | caps::INPUT_ACKS | wheel);
         server
             .send_server_msg(ServerToClientMsg::NativeRenderResult(
                 caps::Decision::Selected(offer.select(None).unwrap()),
@@ -14552,6 +14552,7 @@ fn pane_grid_only_tagged_graphical_offers_opt_in_and_accept_old_agreements() {
         assert!(receive());
         let mut state = crate::emulation::terminal::TerminalState::new(1, 1);
         handshake.begin_frames(&mut state).unwrap();
+        assert!(!state.negotiated(wheel));
         assert!(!state.negotiated(caps::PANE_GRIDS));
         assert!(!state.negotiated(caps::NAVIGATION));
         assert!(!state.negotiated(caps::INPUT_ACKS));

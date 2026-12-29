@@ -270,6 +270,24 @@ fn pane_grid_requires_explicit_v4_geometry() {
 }
 
 #[test]
+fn ctrl_wheel_text_size_is_optional_and_independent_of_pane_grids() {
+    for grids in [0, PANE_GRIDS] {
+        let mut reader = Offer::reader(None);
+        reader.features |= grids;
+        let without = reader.select(None).unwrap();
+        assert_eq!(without.features & CTRL_WHEEL_TEXT_SIZE, 0);
+
+        let mut window = reader.clone();
+        window.features |= CTRL_WHEEL_TEXT_SIZE;
+        let selected = window.select(None).unwrap();
+        assert_eq!(selected.features, without.features | CTRL_WHEEL_TEXT_SIZE);
+        assert!(window.accepts(&selected, None));
+        assert!(!reader.accepts(&selected, None));
+        assert!(window.accepts(&without, None));
+    }
+}
+
+#[test]
 fn compact_tab_bar_requires_pane_grids_and_is_optional() {
     let mut offer = Offer::reader(None);
     offer.features |= COMPACT_TAB_BAR;

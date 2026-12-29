@@ -7,7 +7,7 @@ use crate::render::cursor_trail::{TrailGrid, TrailPane};
 use crate::render::renderer::{PaneLayer, PanePass};
 use crate::render::scene::{margin_places, CellRect, HeldOut};
 use crate::text::font::{CellAdjust, CellMetrics};
-use yinz_types::structured_render::{PaneMetrics, PaneMouse, PaneTextSize, ScaledCells, TextScale};
+use yinz_types::structured_render::{PaneMetrics, PaneMouse, ScaledCells, TextScale};
 
 /// The grid containing the cursor, positioned relative to the frame.
 pub(super) struct CursorGrid<'a> {
@@ -1006,13 +1006,16 @@ impl App {
         }
     }
 
-    /// Take the text size shortcut if the focused pane has a choice of sizes. Otherwise the
-    /// same keys zoom the window. The choice is sent on every press and not remembered here:
-    /// the server applies it to the pane focused when it arrives.
+    /// Let the same keys zoom the window if the pane has no choice of sizes.
     pub(super) fn text_size_key(&mut self, press: &keyboard::Press) -> Result<bool> {
         let Some(choice) = text_size_chord(press) else {
             return Ok(false);
         };
+        self.change_pane_text_size(choice)
+    }
+
+    /// The server applies each key press or wheel step to the pane focused when it arrives.
+    pub(super) fn change_pane_text_size(&mut self, choice: PaneTextSize) -> Result<bool> {
         let changeable = self.state.pane_grids.as_ref().is_some_and(|grids| {
             // Popups are painted last, so a focused one is found first.
             self.state

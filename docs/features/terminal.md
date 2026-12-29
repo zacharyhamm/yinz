@@ -37,6 +37,9 @@ On a machine without a desktop, use your usual terminal or
 
 ## Resize text
 
+In `yinz terminal`, hold `Ctrl` and scroll up to enlarge the focused
+pane's text or down to shrink it. The pointer can be over another pane.
+
 Hold the modifier keys below and press `+` to enlarge, `-` to shrink
 or `0` to reset.
 
@@ -48,7 +51,8 @@ or `0` to reset.
 Each tiled or floating pane can use 50% to 300% of the window's font size.
 Your choice lasts until you reset it, close the pane or detach. A pane
 showing an image temporarily uses normal text. With an overlay focused,
-the pane shortcuts zoom the whole window. Use `plugin_text_sizes` to set
+the pane keys zoom the whole window and `Ctrl`-scroll does nothing.
+Use `plugin_text_sizes` to set
 [plugin defaults](plugins.md#set-plugin-text-sizes).
 
 ### Pan a shared shell

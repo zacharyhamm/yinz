@@ -836,6 +836,8 @@ impl Tab {
             );
         }
 
+        self.ctrl_wheel_text_clients
+            .clone_from(&output.ctrl_wheel_text_clients);
         self.emit_hint_text_if_changed().with_context(err_context)?;
         self.emit_active_pane_scroll_if_changed()
             .with_context(err_context)?;

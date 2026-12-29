@@ -1222,7 +1222,8 @@ fn forwarded_window_round_trips_input_host_replies_resize_and_effects() {
         assert_forwarded_opening(log.opening.as_ref().unwrap(), opening, true);
         assert_portable_offer(
             log.offer.as_ref().unwrap(),
-            caps::PANE_GRIDS
+            caps::CTRL_WHEEL_TEXT_SIZE
+                | caps::PANE_GRIDS
                 | caps::COMPACT_TAB_BAR
                 | caps::PANE_TEXT_SCALES
                 | caps::PANE_TITLES

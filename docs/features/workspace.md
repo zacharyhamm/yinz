@@ -109,9 +109,11 @@ You can also [move panes and tabs between sessions](sessions.md#move-running-wor
   `mouse_click_through` to pass that click to the program or
   `focus_follows_mouse` to focus on hover.
 - **Move and resize.** Drag a tiled pane edge to resize it. Drag a floating
-  frame to move it or `Ctrl`-drag its edge to resize it. `Ctrl`-scroll resizes
-  the pane under the pointer. Set `pane_frame_style "full"` for borders
-  on all sides.
+  frame to move it or `Ctrl`-drag its edge to resize it. Set
+  `pane_frame_style "full"` for borders on all sides.
+- **Ctrl+wheel.** In `yinz terminal`, [resize the focused pane's text](terminal.md#resize-text).
+  In other clients, resize the pane under the pointer unless
+  `mouse_scroll_resize` is off.
 - **Open the menu.** Right-click to split a pane, move it to a new tab,
   copy a URL or duplicate an agent. If a program takes the click, try
   the frame. By default Yinz keeps the menu available over agents.

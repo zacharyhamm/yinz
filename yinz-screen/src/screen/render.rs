@@ -1050,7 +1050,7 @@ impl Screen {
     }
 
     fn empty_output(&self) -> Output {
-        Output::new(
+        let mut output = Output::new(
             self.core.sixel_image_store.clone(),
             self.core.character_cell_size.clone(),
             self.core.styled_underlines,
@@ -1060,7 +1060,17 @@ impl Screen {
             self.core.client_kitty_host_state.clone(),
             self.core.sixel_host_capabilities.clone(),
             self.core.synchronized_output_capabilities.clone(),
-        )
+        );
+        output.ctrl_wheel_text_clients = self
+            .core
+            .native_render_clients
+            .iter()
+            .filter(|(_, state)| {
+                state.agreement.features & yinz_types::render_negotiation::CTRL_WHEEL_TEXT_SIZE != 0
+            })
+            .map(|(&client, _)| client)
+            .collect();
+        output
     }
 
     /// Tell a regular output, before any pane renders, which cells the overlays will cover.

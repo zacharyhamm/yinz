@@ -71,7 +71,7 @@ use yinz_types::input::options::Options;
 use yinz_types::mouse::{MouseEvent, MouseEventType};
 use yinz_types::pane_size::{Size, SizeInPixels};
 use yinz_types::position::Position;
-use yinz_types::structured_render::TextScale;
+use yinz_types::structured_render::{PaneTextSize, TextScale};
 use yinz_types::update_client;
 
 mod blur;
@@ -91,6 +91,11 @@ use recovery::{Attempt, Recovery};
 
 #[cfg(target_os = "linux")]
 mod x11_fullscreen;
+
+fn wheel_resizes_text(modifiers: ModifiersState) -> bool {
+    // Alt+wheel takes precedence on the server for shell prompt navigation.
+    modifiers.control_key() && !modifiers.alt_key()
+}
 
 #[derive(Default)]
 struct ScrollAccumulator {
@@ -3663,7 +3668,7 @@ impl App {
         } else if self.args.record.is_none() && self.args.duration_secs.is_none() {
             session::Handshake::GraphicalOpening { input_acks }
         } else {
-            session::Handshake::Opening
+            session::Handshake::GridlessOpening
         }
     }
     fn sample_normal_bounds(&mut self) {
@@ -5742,6 +5747,10 @@ impl App {
 
     fn event_at(&mut self, event: WindowEvent, now: Instant, exit: impl FnOnce()) -> Result<()> {
         if let WindowEvent::ModifiersChanged(modifiers) = event {
+            // A partial trackpad scroll must not count toward a text size step or vice versa.
+            if wheel_resizes_text(self.modifiers) != wheel_resizes_text(modifiers.state()) {
+                self.scroll.y = 0.0;
+            }
             self.modifiers = modifiers.state();
             self.alt_keys = keyboard::AltKeys::of(&modifiers);
             return self.send_modifiers_if_ready();
@@ -5979,7 +5988,17 @@ impl App {
                 // Wheel directions are separate events: the server handles only one
                 // direction per event, so combining axes would lose horizontal steps.
                 for _ in 0..y.abs() {
-                    self.mouse(MouseEventType::Press, (y > 0, y < 0, false, false))?;
+                    if wheel_resizes_text(self.modifiers) {
+                        // Never pass Ctrl+wheel through as a layout resize, even on a popup.
+                        self.last_mouse = None;
+                        self.change_pane_text_size(if y > 0 {
+                            PaneTextSize::Larger
+                        } else {
+                            PaneTextSize::Smaller
+                        })?;
+                    } else {
+                        self.mouse(MouseEventType::Press, (y > 0, y < 0, false, false))?;
+                    }
                 }
                 for _ in 0..x.abs() {
                     self.mouse(MouseEventType::Press, (false, false, x < 0, x > 0))?;

@@ -283,7 +283,7 @@ const CATALOG: &[(&str, &[Entry])] = &[
             on("context_menu_override_agent_mouse", "Right-click menu over agents",
                 "Open the pane menu even when an agent uses the mouse."),
             on("mouse_scroll_resize", "Ctrl+wheel resizes panes",
-                "Resize the pane under the pointer. When off, Ctrl+wheel does nothing."),
+                "Resize the pane under the pointer. Native windows use Ctrl+wheel for the focused pane's text."),
             on("advanced_mouse_actions", "Alt mouse actions",
                 "Alt+click groups panes and Alt+wheel jumps between prompts. Pane hover needs this."),
             off("mouse_click_through", "Click through",

@@ -1445,6 +1445,94 @@ fn a_window_that_may_have_a_notch_does_not_report_that_it_has_none() {
 }
 
 #[test]
+fn ctrl_wheel_steps_the_focused_panes_text_even_over_another_pane() {
+    for (mut fixture, larger, smaller) in [
+        (
+            Fixture::scaled(150),
+            PaneTextSize::Larger,
+            PaneTextSize::Smaller,
+        ),
+        (Fixture::new(), PaneTextSize::Normal, PaneTextSize::Compact),
+    ] {
+        let zoom = fixture.app.zoom;
+        fixture.app.modifiers = ModifiersState::CONTROL;
+        // Only the right pane is focused and changeable. Point at the left one.
+        point_at(&mut fixture.app, 2, 2);
+        assert!(matches!(
+            fixture.peer.receive(),
+            ClientToServerMsg::PaneMouse(_)
+        ));
+        wheel(&mut fixture.app, MouseScrollDelta::LineDelta(0.0, 2.0));
+        wheel(&mut fixture.app, MouseScrollDelta::LineDelta(0.0, -1.0));
+        assert_eq!(
+            sent(&mut fixture),
+            [larger, larger, smaller].map(ClientToServerMsg::PaneTextSize)
+        );
+        assert_eq!(fixture.app.zoom, zoom);
+    }
+}
+
+#[test]
+fn ctrl_wheel_does_nothing_when_the_focused_pane_cannot_scale() {
+    let mut fixture = Fixture::scaled(150);
+    let zoom = fixture.app.zoom;
+    fixture.app.modifiers = ModifiersState::CONTROL;
+    fixture.cover_first_row();
+    fixture.geometry.panes.last_mut().unwrap().flags |= PANE_FOCUSED;
+    fixture.frame();
+    wheel(&mut fixture.app, MouseScrollDelta::LineDelta(0.0, 1.0));
+    // Without pane grids a forwarded Ctrl+wheel would still resize the layout.
+    fixture.app.state = TerminalState::new(6, 20);
+    wheel(&mut fixture.app, MouseScrollDelta::LineDelta(0.0, -1.0));
+    assert!(sent(&mut fixture).is_empty());
+    assert_eq!(fixture.app.zoom, zoom);
+}
+
+#[test]
+fn ctrl_wheel_keeps_fractional_steps_separate_from_scrolling() {
+    let mut fixture = Fixture::scaled(150);
+    let half = MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(
+        0.0,
+        f64::from(fixture.app.cache.metrics().height) / 2.0,
+    ));
+    wheel(&mut fixture.app, half);
+    fixture
+        .app
+        .event(
+            WindowEvent::ModifiersChanged(ModifiersState::CONTROL.into()),
+            || panic!(),
+        )
+        .unwrap();
+    wheel(&mut fixture.app, half);
+    assert!(matches!(
+        sent(&mut fixture).as_slice(),
+        [ClientToServerMsg::ModifiersHeld { .. }]
+    ));
+    wheel(&mut fixture.app, half);
+    assert_eq!(
+        sent(&mut fixture),
+        [ClientToServerMsg::PaneTextSize(PaneTextSize::Larger)]
+    );
+}
+
+#[test]
+fn ctrl_wheel_preserves_horizontal_scrolling_and_alt_prompt_navigation() {
+    let mut fixture = Fixture::scaled(150);
+    fixture.app.modifiers = ModifiersState::CONTROL;
+    wheel(&mut fixture.app, MouseScrollDelta::LineDelta(-1.0, 1.0));
+    fixture.app.modifiers |= ModifiersState::ALT;
+    wheel(&mut fixture.app, MouseScrollDelta::LineDelta(0.0, -1.0));
+    assert!(matches!(
+        sent(&mut fixture).as_slice(),
+        [
+            ClientToServerMsg::PaneTextSize(PaneTextSize::Larger),
+            ClientToServerMsg::PaneMouse(horizontal),
+            ClientToServerMsg::PaneMouse(prompt),
+        ] if horizontal.event.wheel_left && prompt.event.alt && prompt.event.wheel_down
+    ));
+}
+
+#[test]
 fn pane_text_chord_steps_with_a_server_that_knows_every_size() {
     let control = ModifiersState::CONTROL | ModifiersState::ALT | ModifiersState::SHIFT;
     let mut fixture = Fixture::scaled(150);
