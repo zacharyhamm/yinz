@@ -5,6 +5,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Component, Path, PathBuf},
+    sync::LazyLock,
 };
 
 use regex::Regex;
@@ -184,6 +185,38 @@ fn static_url_exists(url: &str) -> bool {
         && static_dir().join(relative).is_file()
 }
 
+// The host mounts live section assets at runtime. Scripts compare and rewrite
+// these directory prefixes before importing the registered module.
+fn is_section_mount(path: &str, url: &str) -> bool {
+    static MOUNT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^/static/plugins/(?:(?:_/)?\$\{[a-zA-Z0-9_.]+\}/)?$").unwrap()
+    });
+    extension(path) == "js" && MOUNT.is_match(url)
+}
+
+#[test]
+fn only_script_section_prefixes_are_exempt_from_file_checks() {
+    assert!(is_section_mount("views/section.js", "/static/plugins/"));
+    assert!(is_section_mount("api.js", "/static/plugins/${s.id}/"));
+    assert!(is_section_mount(
+        "views/section.js",
+        "/static/plugins/_/${section.registration}/"
+    ));
+    for url in [
+        "/static/plugins/lab/main.js",
+        "/static/plugins/${section}/missing.js",
+        "/static/plugins/_/${section.registration}/lab/main.js",
+        "/static/plugins/../",
+        "/static/plugins/lab/",
+        "/static/vendor/",
+    ] {
+        assert!(!is_section_mount("app.js", url), "{url}");
+    }
+    for path in ["app.css", "manifest.webmanifest"] {
+        assert!(!is_section_mount(path, "/static/plugins/"));
+    }
+}
+
 #[test]
 fn page_and_manifest_references_exist() {
     let source = web_app_source();
@@ -212,7 +245,7 @@ fn page_and_manifest_references_exist() {
             "pages no longer load {expected}"
         );
     }
-    // Every `/static/` literal inside the static tree must exist too.
+    // Every embedded reference to a static file must exist too.
     let embedded = Regex::new(r#"(/static/[^"'`)\s]+)"#).unwrap();
     for path in tree_files(&static_dir()) {
         if !matches!(extension(&path), "js" | "css" | "webmanifest") {
@@ -220,11 +253,11 @@ fn page_and_manifest_references_exist() {
         }
         let text = read_static(&path);
         for capture in embedded.captures_iter(&text) {
-            assert!(
-                static_url_exists(&capture[1]),
-                "{path} references missing {}",
-                &capture[1]
-            );
+            let url = &capture[1];
+            if is_section_mount(&path, url) {
+                continue;
+            }
+            assert!(static_url_exists(url), "{path} references missing {url}");
         }
     }
 }
