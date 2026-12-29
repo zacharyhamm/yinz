@@ -224,6 +224,11 @@ impl Screen {
             return false;
         };
         self.close_context_menu(client_id);
+        if let Some(tab) = self.core.tabs.get_mut(&tab_id) {
+            self.palette
+                .palette_providers
+                .hold_status_bar_modes(tab, client_id);
+        }
         self.core
             .bus
             .senders
@@ -2385,6 +2390,7 @@ impl super::CommandPaletteController {
         }
         // Also restores clipped graphics and any cells exposed by a tab switch.
         for tab in core.tabs.values_mut() {
+            tab.release_palette_bar_modes(client_id);
             tab.set_should_clear_display_before_rendering();
             tab.set_force_render();
         }

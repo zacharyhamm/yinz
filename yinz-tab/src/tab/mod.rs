@@ -485,6 +485,8 @@ pub struct Tab {
     /// Each connected client's mode. Only the tab writes it; the pane collections read it when
     /// the tab passes it to their `render`.
     mode_info: HashMap<ClientId, ModeInfo>,
+    // A palette's temporary input lock must not reflow the buttons it just offered.
+    palette_bar_modes: HashMap<(ClientId, PluginId), InputMode>,
     /// Where this tab starts in each client's terminal, as of that client's last frame: a tab
     /// smaller than the terminal is centred in it.
     client_offsets: HashMap<ClientId, (usize, usize)>,
@@ -778,6 +780,7 @@ impl Tab {
             client_repaints: HashMap::new(),
             style,
             mode_info,
+            palette_bar_modes: HashMap::new(),
             client_offsets: HashMap::new(),
             sent_top_cutouts: HashMap::new(),
             cell_densities: HashMap::new(),
@@ -946,6 +949,16 @@ impl Tab {
         }
         self.update_input_modes()
     }
+    pub fn hold_palette_bar_mode(&mut self, client: ClientId, plugin: PluginId) {
+        if let Some(mode) = self.get_client_input_mode(client) {
+            self.palette_bar_modes.insert((client, plugin), mode);
+        }
+    }
+
+    pub fn release_palette_bar_modes(&mut self, client: ClientId) {
+        self.palette_bar_modes.retain(|(id, _), _| *id != client);
+    }
+
     pub fn update_input_modes(&mut self) -> Result<()> {
         // this updates only this tab's plugins with the client's input mode
         let mode_infos = &self.mode_info;
@@ -966,6 +979,11 @@ impl Tab {
             mode_info.max_agent_width = Some(self.max_agent_width);
             for plugin_id in &tab_plugin_ids {
                 let mut mode_info = mode_info.clone();
+                if mode_info.mode == InputMode::Locked
+                    && let Some(mode) = self.palette_bar_modes.get(&(*client_id, *plugin_id))
+                {
+                    mode_info.mode = *mode;
+                }
                 mode_info.top_cutout = self.plugin_top_cutout(*plugin_id, *client_id);
                 if let Some(cutout) = mode_info.top_cutout {
                     sent_top_cutouts.push(((*client_id, *plugin_id), cutout));
@@ -1638,6 +1656,7 @@ impl Tab {
         // The entry goes, as `drain_single_client` does: `add_client` supplies a fresh
         // `ModeInfo` on reattach, and one left behind per detach lived as long as the tab.
         self.mode_info.remove(&client_id);
+        self.release_palette_bar_modes(client_id);
         self.cutouts_awaited.remove(&client_id);
         self.client_offsets.remove(&client_id);
         self.sent_top_cutouts
@@ -1671,6 +1690,7 @@ impl Tab {
     }
     pub fn drain_single_client(&mut self, client_id: ClientId) -> (ClientId, ModeInfo) {
         self.remember_departing_focus(client_id);
+        self.release_palette_bar_modes(client_id);
         let client_mode_info = self
             .mode_info
             .remove(&client_id)

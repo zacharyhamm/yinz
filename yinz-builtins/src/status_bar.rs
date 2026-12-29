@@ -624,7 +624,7 @@ impl Plugin for StatusBar {
                 let actions = actions(&context, &scope)
                     .map(|(range, label, handle)| palette::Action {
                         id: range.start.to_string(),
-                        label: format!("Status bar: {label}"),
+                        label: format!("Status bar: {}", palette::escape_literal(label)),
                         handle: handle.to_owned(),
                         description: String::new(),
                         aliases: vec![],

@@ -1136,8 +1136,9 @@ fn wide_bar_keeps_actions_beyond_one_palette_reply() {
     let mut s = bar_in_active_tab();
     assert!(s.segments(
         A,
-        (0..101)
+        (0..100)
             .map(|n| segment("x", Some(&n.to_string())))
+            .chain([segment("**Build**", Some("100"))])
             .collect()
     ));
     s.provider(true);
@@ -1161,7 +1162,7 @@ fn wide_bar_keeps_actions_beyond_one_palette_reply() {
     };
     let action = palette::Action {
         id: buttons[100].0.start.to_string(),
-        label: "Status bar: x".into(),
+        label: r"Status bar: \*\*Build\*\*".into(),
         handle: "100".into(),
         description: String::new(),
         aliases: vec![],

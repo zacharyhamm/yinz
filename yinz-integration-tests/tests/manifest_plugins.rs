@@ -2409,3 +2409,157 @@ fn builtin_status_bar_build_indicator() {
     peer.quit();
     session.quit();
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn status_bar_session(
+    directory: &std::path::Path,
+    cols: usize,
+    label: &str,
+    layout: &str,
+) -> yinz_integration_tests::TestSession {
+    let publisher = yinz_integration_tests::test_env::stage_example(directory, "status-publisher");
+    let session = TestRunner::new(yinz_integration_tests::Size { cols, rows: 30 })
+        .with_config(&format!(
+            r#"simplified_ui false
+            load_plugins clear-defaults=true {{
+                "file:{}" {{ shared true; label "{label}"; }}
+            }}"#,
+            publisher.display()
+        ))
+        .with_layout(LayoutInfo::Stringified(layout.into()))
+        .start();
+    wait_for_plugin_state(&session, &publisher, yinz_types::cli::PluginState::Running);
+    session.wait_until("status button published", |g| g.contains(label));
+    session
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn search_status_bar(session: &yinz_integration_tests::TestSession, query: &str) {
+    session.send_stdin(b"\x1b[112;7u");
+    session.wait_until("palette open", |g| g.contains("Do · Project:"));
+    session.send_stdin(query.as_bytes());
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn classic_status_bar_palette_keeps_action_through_input_lock() {
+    use yinz_integration_tests::client_screen::palette_choice_ready;
+    let directory = tempfile::tempdir().unwrap();
+    let mut session = status_bar_session(
+        directory.path(),
+        50,
+        "Build CI",
+        r#"layout {
+            pane
+            pane size=2 borderless=true { plugin location="status-bar" { classic true; }; }
+        }"#,
+    );
+    let select = || {
+        search_status_bar(&session, "Build CI");
+        session.wait_until("classic button selected", |g| {
+            palette_choice_ready(&g.text, "Build CI", "Status bar: Build CI")
+        });
+    };
+    select();
+    // At 54 columns the Normal strip fits again and displaces the button.
+    session.resize(yinz_integration_tests::Size { cols: 54, rows: 30 });
+    session.wait_until("resize removes the clipped action", |g| {
+        g.contains("No matches for \"Build CI\"") && g.contains("Ctrl +")
+    });
+    session.resize(yinz_integration_tests::Size { cols: 50, rows: 30 });
+    session.wait_until("button returns in the open palette", |g| {
+        palette_choice_ready(&g.text, "Build CI", "Status bar: Build CI")
+    });
+    session.send_stdin(b"\x1b");
+    session.wait_until("cancel keeps the original button", |g| {
+        !g.contains("Do · Project:") && g.contains("Build CI") && !g.contains("Build CI=")
+    });
+
+    // At 50 columns only the Locked strip fits. A genuine lock after
+    // cancellation must still replace the button with that strip.
+    session.send_stdin(b"\x07");
+    session.wait_until("manual lock clips the button", |g| {
+        g.contains("INTERFACE LOCKED") && !g.contains("Build CI")
+    });
+    session.send_stdin(b"\x07");
+    session.wait_until("unlock restores the button", |g| g.contains("Build CI"));
+    select();
+    session.send_stdin(b"\r");
+    session.wait_until("classic action executed once", |g| {
+        !g.contains("Do · Project:") && g.contains("Build CI=1")
+    });
+    session.quit();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn status_bar_palette_requires_visible_ui_and_matches_literal_label() {
+    use yinz_integration_tests::client_screen::palette_choice_ready;
+    let directory = tempfile::tempdir().unwrap();
+    let mut session = status_bar_session(
+        directory.path(),
+        220,
+        "**Build**",
+        r#"layout {
+            pane focus=true
+            pane
+            pane size=1 borderless=true { plugin location="yinz:status-bar" { shared true; }; }
+        }"#,
+    );
+    for _ in 0..2 {
+        session.expect_pty_spawn().output(b"BUILD SHELL");
+    }
+    // The two panes each print this marker once. Either may be the focused shell.
+    session.wait_until("both terminals visible", |g| {
+        g.text.matches("BUILD SHELL").count() == 2
+    });
+    session.send_stdin(b"\x10F");
+    session.wait_until("fullscreen hides UI", |g| {
+        g.text.matches("BUILD SHELL").count() == 1 && !g.contains("**Build**")
+    });
+    // A plain query would also find an incorrectly unescaped button.
+    search_status_bar(&session, "Build");
+    session.wait_until("hidden bar has no actions", |g| {
+        g.contains("No matches for \"Build\"")
+    });
+    session.send_stdin(b"\x1b");
+    session.wait_until("palette dismissed", |g| !g.contains("Do · Project:"));
+    session.send_stdin(b"\x10f");
+    session.wait_until("ordinary fullscreen restores UI", |g| {
+        g.text.matches("BUILD SHELL").count() == 1 && g.contains("**Build**")
+    });
+    search_status_bar(&session, "**Build**");
+    session.wait_until("literal button selected", |g| {
+        palette_choice_ready(&g.text, "**Build**", "Status bar: **Build**")
+    });
+    session.send_stdin(b"\r");
+    session.wait_until("visible button activated", |g| {
+        !g.contains("Do · Project:") && g.contains("**Build**=1")
+    });
+
+    // The palette owns the keyboard. Hide the UI from the CLI after discovery.
+    search_status_bar(&session, "**Build**");
+    session.wait_until("button selected again", |g| {
+        palette_choice_ready(&g.text, "**Build**", "Status bar: **Build**")
+    });
+    let (code, output) = session.run_actions_reporting(vec![
+        yinz_types::input::actions::Action::ToggleFocusNoUiFullscreen,
+    ]);
+    assert_eq!(code, 0, "{output}");
+    session.wait_until("selected result outlives its bar", |g| {
+        g.contains("Status bar: **Build**") && !g.contains("**Build**=1")
+    });
+    session.send_stdin(b"\r");
+    session.wait_until("hidden button rejected", |g| {
+        g.contains("This status action is no longer available")
+    });
+    session.send_stdin(b"\x1b");
+    session.wait_until("palette closes after rejection", |g| {
+        !g.contains("Do · Project:")
+    });
+    session.send_stdin(b"\x10F");
+    session.wait_until("count unchanged on return", |g| {
+        g.text.matches("BUILD SHELL").count() == 2 && g.contains("**Build**=1")
+    });
+    session.quit();
+}

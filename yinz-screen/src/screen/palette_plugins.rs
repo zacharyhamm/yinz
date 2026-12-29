@@ -10,9 +10,12 @@ use yinz_bus::plugins::PluginInstruction;
 use yinz_bus::screen::ScreenInstruction;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::command_palette::{self as wire, Command, Message, Reply, Scope, View};
-use yinz_types::internal_ids::ClientId;
+use yinz_types::data::PaneId;
+use yinz_types::input::layout::Run;
+use yinz_types::internal_ids::{ClientId, PluginId};
 
 use super::{CommandPaletteState, Screen};
+use crate::tab::Tab;
 use crate::ui::command_palette::{
     no_matches, plain_text, Entry, EntryKind, Field, Form, FormAction, Outcome, PluginSection,
 };
@@ -41,6 +44,38 @@ pub(crate) struct Registry {
     providers: BTreeMap<ProviderKey, Provider>,
     next_opening: u64,
     closed: HashMap<(Owner, ClientId, Scope), String>,
+}
+
+fn is_status_bar(tab: &Tab, plugin: PluginId) -> bool {
+    tab.get_pane_with_id(PaneId::Plugin(plugin)).is_some_and(|pane| {
+        matches!(pane.invoked_with(), Some(Run::Plugin(run)) if run.presentation().status_bar)
+    })
+}
+
+impl Registry {
+    pub(super) fn hold_status_bar_modes(&self, tab: &mut Tab, client: ClientId) {
+        for (owner, _) in self.providers.keys() {
+            if owner.client_id.is_none_or(|id| id == client) && is_status_bar(tab, owner.plugin_id)
+            {
+                tab.hold_palette_bar_mode(client, owner.plugin_id);
+            }
+        }
+    }
+}
+
+// Hidden UI panes remain unsuppressed in the plugin manifest. Check the actual
+// surface both when accepting discovery results and before dispatching Enter.
+fn hidden_status_bar(core: &crate::screen::ScreenCore, client: ClientId, plugin: PluginId) -> bool {
+    core.active_tab_ids
+        .get(&client)
+        .and_then(|id| core.tabs.get(id))
+        .is_some_and(|tab| {
+            is_status_bar(tab, plugin)
+                && (tab.fullscreen_covers_ui()
+                    || !tab
+                        .kitty_visible_pane_ids()
+                        .contains(&PaneId::Plugin(plugin)))
+        })
 }
 
 #[derive(Default)]
@@ -830,6 +865,12 @@ impl Screen {
         {
             return true;
         }
+        if hidden_status_bar(&self.core, client, provider.0.plugin_id) {
+            state
+                .widget
+                .set_error("This status action is no longer available".into());
+            return true;
+        }
         let label = state.widget.action_label(id);
         state.cancel_requests(&self.core.bus.senders, client);
         state.request(
@@ -1347,6 +1388,12 @@ impl Screen {
                 },
                 None,
             );
+        }
+        if let Ok(Reply::Actions { actions }) = &mut result
+            && !actions.is_empty()
+            && hidden_status_bar(&self.core, client, owner.plugin_id)
+        {
+            actions.clear();
         }
         if let Ok(reply) = &result
             && let Err(error) = reply.validate()
