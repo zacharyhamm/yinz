@@ -56,6 +56,10 @@ pub(crate) fn broadcast_agent_providers(senders: &ThreadSenders) {
 }
 
 pub(super) fn subscribe(env: &PluginEnv, event_list: HashSet<EventType>) -> Result<()> {
+    if event_list.contains(&EventType::StatusSegments) {
+        env.subscribe_status()
+            .context("subscribe to status segments")?;
+    }
     let wants_timezones = event_list.contains(&EventType::ClientTimezoneChanged);
     let background_subscriptions = {
         let mut subscriptions = env.subscriptions.lock().to_anyhow()?;
@@ -147,6 +151,11 @@ pub(super) fn message_to_plugin(
 }
 
 pub(super) fn unsubscribe(env: &PluginEnv, event_list: HashSet<EventType>) -> Result<()> {
+    if event_list.contains(&EventType::StatusSegments)
+        && let (Some(ui), Some(generation)) = (&env.ui, env.generation)
+    {
+        ui.unsubscribe(generation);
+    }
     let background_subscriptions = {
         let mut subscriptions = env.subscriptions.lock().to_anyhow()?;
         subscriptions.retain(|k| !event_list.contains(k));

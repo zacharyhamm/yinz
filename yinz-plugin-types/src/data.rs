@@ -157,6 +157,55 @@ pub struct StyledText {
     pub indices: Vec<Vec<usize>>,
 }
 
+/// Where the acting client must be able to see a status segment.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum StatusTarget {
+    Session,
+    Tab(TabId),
+    Pane(PaneId),
+}
+
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StatusStyle {
+    Plain,
+    Emphasis,
+    Warning,
+}
+
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StatusAudience {
+    Actor,
+    /// Only shared instances can publish across attachments.
+    All,
+}
+
+/// A publisher-local ID replaces its previous segment atomically.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StatusSegment {
+    pub id: String,
+    pub audience: StatusAudience,
+    pub target: StatusTarget,
+    pub priority: i16,
+    pub text: String,
+    pub style: StatusStyle,
+    pub actionable: bool,
+}
+
+/// Display data for one renderer and attachment. Return the handle unchanged to activate.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StatusSegmentView {
+    pub text: String,
+    pub style: StatusStyle,
+    pub handle: Option<String>,
+}
+
 /// Events delivered to plugins through their `update` callback.
 // Keeping ModeInfo inline preserves the public Rust signature of Event::ModeUpdate.
 #[allow(clippy::large_enum_variant)]
@@ -372,6 +421,10 @@ pub enum Event {
         modifiers: BTreeSet<KeyModifier>,
         is_live: bool,
     },
+    /// Ordered replacement snapshot, including an empty initial view.
+    StatusSegments(Vec<StatusSegmentView>),
+    /// The originating publisher's local ID, under the activating client.
+    StatusSegmentActivated(String),
 }
 
 impl EventType {
@@ -494,6 +547,9 @@ pub enum Permission {
     /// authority a plugin that writes other plugins needs, and nothing wider: `WriteFiles`
     /// still covers the write itself, so a plugin that only reads `/plugins` needs `ReadFiles`.
     AuthorPlugins,
+    PublishStatusSegments,
+    ViewStatusSegments,
+    ActivateStatusSegments,
 }
 
 impl PermissionType {
@@ -531,6 +587,11 @@ impl PermissionType {
             },
             PermissionType::ReadFiles => "Read files in its own folders".to_owned(),
             PermissionType::WriteFiles => "Write files in its own folders".to_owned(),
+            PermissionType::PublishStatusSegments => {
+                "Publish status segments and receive activations".to_owned()
+            },
+            PermissionType::ViewStatusSegments => "Read visible status segments".to_owned(),
+            PermissionType::ActivateStatusSegments => "Activate visible status segments".to_owned(),
             PermissionType::AuthorPlugins => {
                 "Write and reload plugins in your plugin folder".to_owned()
             },
@@ -4192,6 +4253,9 @@ pub enum PluginCommand {
     },
     /// The revision that InspectConfiguration would return, without the rest of the snapshot.
     GetConfigurationRevision,
+    PutStatusSegment(StatusSegment),
+    RemoveStatusSegment(String),
+    ActivateStatusSegment(String),
 }
 
 #[cfg(feature = "schema")]

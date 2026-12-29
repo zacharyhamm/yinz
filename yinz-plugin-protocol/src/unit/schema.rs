@@ -217,7 +217,7 @@ fn plugin_schema_inventory_and_message_goldens() {
     }
     references(&DOCUMENT);
     let variants = tags("Event");
-    assert_eq!(variants.len(), 63);
+    assert_eq!(variants.len(), 65);
     assert_eq!(
         variants,
         EventType::iter()

@@ -76,7 +76,7 @@ const GROUPS: &[(&str,&str)] = &[
     ("DataWatch","DataWatch:O"),
     ("DataCatalog","DataCatalog:O"),
     ("GitProbe","GetPaneGitProbe:O"),
-    ("Unit","CommandPalette:N Subscribe:N Unsubscribe:N SetSelectable:N ShowCursor:N SwitchTabTo:N
+    ("Unit","PutStatusSegment:N RemoveStatusSegment:N ActivateStatusSegment:N CommandPalette:N Subscribe:N Unsubscribe:N SetSelectable:N ShowCursor:N SwitchTabTo:N
         SetTimeout:N ExecCmd:N PostMessageTo:N PostMessageToPlugin:N HideSelf:U ShowSelf:N
         SwitchToMode:N ToggleFloatingPanes:O NewPane:U GoToNextTab:U GoToPreviousTab:U Resize:N
         ResizeWithDirection:N FocusNextPane:U FocusPreviousPane:U FocusLastPane:U MoveFocus:N
@@ -160,8 +160,8 @@ fn verify(document: &Value, guide: &str) -> anyhow::Result<()> {
             );
         }
     }
-    ensure!(expected.len() == 298 && models.len() == 58);
-    ensure!(expected.values().filter(|(m, _)| *m == "Unit").count() == 170);
+    ensure!(expected.len() == 301 && models.len() == 58);
+    ensure!(expected.values().filter(|(m, _)| *m == "Unit").count() == 173);
     ensure!(
         expected
             .values()
@@ -169,7 +169,7 @@ fn verify(document: &Value, guide: &str) -> anyhow::Result<()> {
             .count()
             == 29
     );
-    for (form, count) in [("U", 61), ("N", 107), ("T", 56), ("O", 74)] {
+    for (form, count) in [("U", 61), ("N", 110), ("T", 56), ("O", 74)] {
         ensure!(expected.values().filter(|(_, f)| *f == form).count() == count);
     }
     let defs = &document["definitions"];
@@ -188,7 +188,7 @@ fn verify(document: &Value, guide: &str) -> anyhow::Result<()> {
             "wrong reply {name}"
         );
     }
-    ensure!(kinds.len() == 298 && lookup.len() == 298);
+    ensure!(kinds.len() == 301 && lookup.len() == 301);
     let union = defs["GrantedSuccess"]["anyOf"].as_array().unwrap();
     ensure!(
         union.len() == 58
@@ -244,7 +244,7 @@ fn verify(document: &Value, guide: &str) -> anyhow::Result<()> {
         }
     }
     ensure!(
-        seen.len() == 298
+        seen.len() == 301
             && seen == rows(guide, "CommandArgs")
             && seen == rows(guide, "CommandReplies")
     );
@@ -264,7 +264,7 @@ fn verify(document: &Value, guide: &str) -> anyhow::Result<()> {
         units
             == r#""BeforeClose" | "ConfigWasWrittenToDisk" | "InputReceived" | "SystemClipboardFailure""#
     );
-    ensure!(events.len() == 63 && payloads.len() == 59);
+    ensure!(events.len() == 65 && payloads.len() == 61);
     for unit in units.split(" | ") {
         ensure!(events.remove(unit.trim_matches('"')));
     }

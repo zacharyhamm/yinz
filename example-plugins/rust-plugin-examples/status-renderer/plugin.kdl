@@ -1,0 +1,4 @@
+runner "exec"
+command "./status-renderer"
+pane
+permissions "ViewStatusSegments" "ActivateStatusSegments"

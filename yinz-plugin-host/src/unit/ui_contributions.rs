@@ -1,6 +1,37 @@
 use super::*;
-use crate::{PluginId, TerminalId};
-use yinz_types::internal_ids::AttachmentGeneration;
+use crate::{PaneId, PluginId, TerminalId};
+use yinz_runtime::envs::SessionState;
+use yinz_types::internal_ids::{AttachmentGeneration, TabId};
+
+impl Registry {
+    pub(crate) fn set_targets(&self, client: ClientId, targets: BTreeSet<Target>) {
+        let state = self.0.lock().unwrap();
+        if state.viewers.contains_key(&client) {
+            let mut current = state.targets.read().clone();
+            current.insert(client, targets);
+            state.targets.replace(current);
+        }
+    }
+
+    // Observe the host rows through a synthetic renderer with an initially empty view.
+    pub(crate) fn take_updates(&self, session: &SessionState) -> BTreeMap<ClientId, Vec<Row>> {
+        let mut state = self.0.lock().unwrap();
+        let clients: Vec<_> = state.viewers.keys().copied().collect();
+        let mut updates = BTreeMap::new();
+        for client in clients {
+            if !session.owns_attachment(client) {
+                continue;
+            }
+            let initial = !state.viewers[&client].views.contains_key(&0);
+            if let Some(rows) = state.snapshot(client, 0)
+                && !(initial && rows.is_empty())
+            {
+                updates.insert(client, state.viewers[&client].views[&0].rows.clone());
+            }
+        }
+        updates
+    }
+}
 
 const FIRST: ClientId = ClientId::for_attachment(1, AttachmentGeneration([1; 16]));
 const SECOND: ClientId = ClientId::for_attachment(2, AttachmentGeneration([2; 16]));
@@ -93,7 +124,8 @@ fn updates_include_clients_losing_visibility_and_skip_unchanged_views() {
     assert_eq!(rows[&SECOND][0].style, Style::Emphasis);
     assert_eq!(rows[&SECOND][0].target, PANE);
     put(Audience::All, TAB);
-    assert_eq!(updates().len(), 2);
+    // The second client still sees the same text and style. Target is private.
+    assert_eq!(updates().keys().copied().collect::<Vec<_>>(), [FIRST]);
     put(Audience::Actor, TAB);
     assert_eq!(updates(), BTreeMap::from([(FIRST, vec![])]));
     ui.set_targets(SECOND, [PANE].into());
@@ -167,6 +199,8 @@ fn quotas_allow_replacement_and_reclaim_retired_entries() {
     }
     let other = shared(&ui, 1000);
     assert!(other.put_ui(item("extra", "over session")).is_err());
+    other.subscribe_status().unwrap();
+    assert_eq!(other.status_snapshot(FIRST).unwrap().len(), MAX_TOTAL);
     first.put_ui(item("0", "replace")).unwrap();
     assert!(first.remove_ui("0").unwrap());
     other.put_ui(item("extra", "fits")).unwrap();
@@ -205,4 +239,82 @@ fn per_client_instances_cannot_publish_or_remove_for_other_attachments() {
     assert!(env.put_ui(private()).is_err());
     ui.detach(FIRST);
     assert!(ui.0.lock().unwrap().entries.is_empty());
+}
+
+#[test]
+fn status_segment_views_are_independent_bounded_and_revision_scoped() {
+    use crate::yinz_exports::run_plugin_command;
+    use yinz_types::data::{EventType, PermissionType::*, PluginCommand as C};
+
+    let ui = Registry::default();
+    ui.attach(FIRST);
+    ui.attach(SECOND);
+    let mut publisher = shared(&ui, 1);
+    let mut renderer = shared(&ui, 2);
+    let mut late = shared(&ui, 3);
+    let subscribe = || C::Subscribe([EventType::StatusSegments].into());
+    let put = |actionable| {
+        C::PutStatusSegment(Contribution {
+            actionable,
+            ..item("secret-id", "ready")
+        })
+    };
+    let activate = |token: &str| C::ActivateStatusSegment(token.into());
+    publisher.set_permissions([PublishStatusSegments].into());
+    renderer.set_permissions([ActivateStatusSegments].into());
+    assert!(run_plugin_command(&mut renderer, subscribe()).is_err());
+    assert!(run_plugin_command(&mut renderer, put(true)).is_err());
+    assert!(run_plugin_command(&mut publisher, subscribe()).is_err());
+    renderer.set_permissions([ViewStatusSegments, ActivateStatusSegments].into());
+    run_plugin_command(&mut renderer, subscribe()).unwrap();
+    assert_eq!(renderer.status_snapshot(FIRST), Some(vec![]));
+    assert!(renderer.status_snapshot(FIRST).is_none());
+    run_plugin_command(&mut publisher, put(false)).unwrap();
+    assert_eq!(renderer.status_snapshot(FIRST).unwrap()[0].handle, None);
+    run_plugin_command(&mut publisher, put(false)).unwrap();
+    assert!(renderer.status_snapshot(FIRST).is_none());
+    run_plugin_command(&mut publisher, put(true)).unwrap();
+    let token = |env: &PluginEnv, client| {
+        env.status_snapshot(client).unwrap()[0]
+            .handle
+            .clone()
+            .unwrap()
+    };
+    let first = token(&renderer, FIRST);
+    let second = token(&renderer, SECOND);
+    assert_ne!(first, second);
+    assert!(!first.contains("secret-id"));
+    assert!(run_plugin_command(&mut renderer, activate(&second)).is_err());
+    late.set_permissions([ViewStatusSegments].into());
+    run_plugin_command(&mut late, subscribe()).unwrap();
+    let other = token(&late, FIRST);
+    assert_ne!(first, other);
+    assert!(run_plugin_command(&mut renderer, activate(&other)).is_err());
+    assert!(run_plugin_command(&mut late, activate(&other)).is_err());
+    for _ in 0..2 {
+        run_plugin_command(&mut renderer, activate(&first)).unwrap();
+    }
+    run_plugin_command(&mut publisher, put(true)).unwrap();
+    assert!(run_plugin_command(&mut renderer, activate(&first)).is_err());
+    let next = token(&renderer, FIRST);
+    assert_ne!(first, next);
+    run_plugin_command(
+        &mut renderer,
+        C::Unsubscribe([EventType::StatusSegments].into()),
+    )
+    .unwrap();
+    assert!(run_plugin_command(&mut renderer, activate(&next)).is_err());
+    run_plugin_command(&mut renderer, subscribe()).unwrap();
+    let live = token(&renderer, FIRST);
+    assert_ne!(next, live);
+    ui.detach(FIRST);
+    let replacement = ClientId::for_attachment(FIRST.get(), AttachmentGeneration([4; 16]));
+    ui.attach(replacement);
+    renderer.client_id = replacement;
+    assert_ne!(live, token(&renderer, replacement));
+    assert!(run_plugin_command(&mut renderer, activate(&live)).is_err());
+    run_plugin_command(&mut publisher, C::RemoveStatusSegment("secret-id".into())).unwrap_err();
+    publisher.client_id = SECOND;
+    run_plugin_command(&mut publisher, C::RemoveStatusSegment("secret-id".into())).unwrap();
+    assert_eq!(renderer.status_snapshot(replacement), Some(vec![]));
 }

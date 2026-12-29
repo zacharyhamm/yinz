@@ -29,7 +29,43 @@ impl Drop for LayoutWatcher {
 }
 
 impl Screen {
+    // TabUpdate and PaneUpdate can have no subscribers and include hidden panes.
+    // Derive the actual visible set independently of guest subscriptions.
+    pub(super) fn report_status_targets(&self) -> Result<()> {
+        use yinz_types::data::StatusTarget;
+        if self.migration_reports_suspended() {
+            return Ok(());
+        }
+        let targets = self
+            .core
+            .active_tab_ids
+            .iter()
+            .filter_map(|(&client, &id)| {
+                let tab = self.core.tabs.get(&id)?;
+                let visible = [StatusTarget::Session, StatusTarget::Tab(id)]
+                    .into_iter()
+                    .chain(
+                        tab.kitty_visible_pane_ids()
+                            .into_iter()
+                            .map(StatusTarget::Pane),
+                    )
+                    .collect();
+                Some((client, visible))
+            })
+            .collect();
+        let senders = &self.core.bus.senders;
+        if senders.session.status_targets.replace(targets)
+            && senders.session.status_targets.watched()
+        {
+            senders
+                .send_to_plugin(PluginInstruction::StatusSegmentsChanged)
+                .context("refresh status segments for visible targets")?;
+        }
+        Ok(())
+    }
+
     pub fn generate_and_report_tab_state(&mut self) -> Result<Vec<TabInfo>> {
+        self.report_status_targets()?;
         let mut plugin_updates = vec![];
         let mut tab_infos_for_screen_state = BTreeMap::new();
         let plugin_tab_names = self.plugin_tab_names();
@@ -199,6 +235,7 @@ impl Screen {
     }
 
     pub(super) fn generate_and_report_pane_state(&mut self) -> Result<PaneManifest> {
+        self.report_status_targets()?;
         // A tab switch may already be publishing the new geometry before the render pass.
         if std::mem::take(&mut self.core.cutout_resize_pending) {
             self.core.pane_subscriber_snapshots_dirty = true;

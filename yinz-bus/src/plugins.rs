@@ -182,6 +182,13 @@ pub enum PluginInstruction {
     UpdateReadiness,
     PluginTick(PluginId, ClientId, u64),
     PluginPalette(crate::command_palette::Delivery),
+    StatusSegmentsChanged,
+    ActivateStatusSegment {
+        owner: crate::command_palette::Owner,
+        client: ClientId,
+        id: String,
+        revision: u64,
+    },
     PaletteAgent(Box<crate::command_palette::AgentRequest>),
     PaletteAgentLabels(crate::command_palette::AgentLabelsRequest),
     /// Mobile web interface: requests, activation and agent-view calls. See `crate::web`.

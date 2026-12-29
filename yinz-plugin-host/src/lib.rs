@@ -39,10 +39,6 @@ mod plugin_panes;
 #[path = "unit/reply_verifier.rs"]
 mod reply_verifier;
 pub(crate) mod response;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "host-only UI contribution API until #832")
-)]
 mod ui_contributions;
 mod watch_filesystem;
 mod web_agent_tasks;
@@ -585,6 +581,20 @@ pub fn plugin_thread_main(
                     yinz_exports::palette_agents::labels(request, &senders, &data);
                 });
             },
+            PluginInstruction::StatusSegmentsChanged => {
+                plugin_bridge.refresh_status_segments(&shutdown_send);
+            },
+            PluginInstruction::ActivateStatusSegment {
+                owner,
+                client,
+                id,
+                revision,
+            } => {
+                plugin_bridge.activate_status_segment(
+                    ui_contributions::Action::new(owner, client, id, revision),
+                    shutdown_send.clone(),
+                );
+            },
             PluginInstruction::PluginPalette(delivery) => {
                 plugin_bridge.plugin_palette(delivery, shutdown_send.clone());
             },
@@ -809,6 +819,7 @@ pub fn plugin_thread_main(
                     let started_at = std::time::Instant::now();
                     log::info!("attach trace: plugin thread client_id={client_id} AddClient begin");
                     let result = plugin_bridge.add_client(client_id);
+                    plugin_bridge.refresh_status_segments(&shutdown_send);
                     log::info!(
                         "attach trace: plugin thread client_id={client_id} AddClient finished after {:?} ({})",
                         started_at.elapsed(),
@@ -853,6 +864,7 @@ pub fn plugin_thread_main(
             },
             PluginInstruction::RemoveClient(client_id) => {
                 plugin_bridge.remove_client(client_id);
+                plugin_bridge.refresh_status_segments(&shutdown_send);
             },
             PluginInstruction::ResolveAgentEventProjects {
                 version,
@@ -1227,6 +1239,9 @@ pub fn plugin_thread_main(
                         subscriptions,
                         instance,
                     );
+                }
+                if events.contains(&EventType::StatusSegments) {
+                    plugin_bridge.refresh_status_segments(&shutdown_send);
                 }
                 if events.contains(&EventType::CellPixelSizeChanged) {
                     bus.senders

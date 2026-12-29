@@ -473,3 +473,36 @@ fn call_command_takes_an_id_a_name_and_optional_text() {
         command(&json!({ "CallCommand": fields }), false);
     }
 }
+
+#[test]
+fn status_segment_wire() {
+    use yinz_types::data::{StatusSegmentView, StatusStyle};
+    let put = json!({"PutStatusSegment":{
+        "id":"jobs","audience":"All","target":{"Tab":7},"priority":-1,
+        "text":"Ready","style":"Emphasis","actionable":true
+    }});
+    for wire in [
+        put.clone(),
+        json!({"RemoveStatusSegment":"jobs"}),
+        json!({"ActivateStatusSegment":"token"}),
+    ] {
+        assert_eq!(encode(decode_command(wire.clone()).unwrap()), wire);
+    }
+    command(
+        &replace(&put, "/PutStatusSegment/priority", json!("1")),
+        false,
+    );
+    let view = roundtrip(&Event::StatusSegments(vec![StatusSegmentView {
+        text: "Ready".into(),
+        style: StatusStyle::Emphasis,
+        handle: Some("token".into()),
+    }]));
+    assert_eq!(
+        view,
+        json!({"StatusSegments":[{"text":"Ready","style":"Emphasis","handle":"token"}]})
+    );
+    assert_eq!(
+        roundtrip(&Event::StatusSegmentActivated("jobs".into())),
+        json!({"StatusSegmentActivated":"jobs"})
+    );
+}

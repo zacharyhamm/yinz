@@ -312,7 +312,10 @@ pub use v1::{json, Actor, Json, Permission, PermissionStatus};
 pub use yinz_plugin_protocol::{self as protocol, reply_model, v1, ReplyModel, TypedReply};
 pub use yinz_types::{
     self as types,
-    data::{CommandType, Event, PermissionType, PipeMessage, PluginCommand, PluginIds},
+    data::{
+        CommandType, Event, PermissionType, PipeMessage, PluginCommand, PluginIds, StatusAudience,
+        StatusSegment, StatusSegmentView, StatusStyle, StatusTarget,
+    },
 };
 
 /// A local refusal sends nothing. A wire failure ends the connection.

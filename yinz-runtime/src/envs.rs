@@ -1,9 +1,10 @@
 //! Uniformly operates YINZ* environment variables.
 use anyhow::Result;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env::var;
 use std::sync::{Arc, RwLock};
 use yinz_types::data::SessionIncarnation;
+use yinz_types::data::StatusTarget;
 use yinz_types::internal_ids::{ClientId, SessionName};
 
 pub const YINZ_ENV_KEY: &str = "YINZ";
@@ -39,9 +40,50 @@ pub fn get_socket_dir() -> Result<String> {
     Ok(var(SOCKET_DIR_ENV_KEY)?)
 }
 
+/// Screen publishes the current targets directly so a queued callback can check
+/// visibility even when the plugin thread has yet to process the change notification.
+#[derive(Clone, Debug, Default)]
+pub struct StatusTargets {
+    visible: Arc<RwLock<BTreeMap<ClientId, BTreeSet<StatusTarget>>>>,
+    watched: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl StatusTargets {
+    /// Only scoped rows need a feed wakeup for a change of viewport.
+    pub fn set_watched(&self, watched: bool) {
+        self.watched
+            .store(watched, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn watched(&self) -> bool {
+        self.watched.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn replace(&self, targets: BTreeMap<ClientId, BTreeSet<StatusTarget>>) -> bool {
+        let mut current = self
+            .visible
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        if *current == targets {
+            return false;
+        }
+        *current = targets;
+        true
+    }
+
+    pub fn read(
+        &self,
+    ) -> std::sync::RwLockReadGuard<'_, BTreeMap<ClientId, BTreeSet<StatusTarget>>> {
+        self.visible
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+}
+
 /// Mutable identity belongs to one server, never to the process environment.
 #[derive(Clone, Debug)]
 pub struct SessionState {
+    pub status_targets: StatusTargets,
     name: Arc<RwLock<SessionName>>,
     incarnation: Arc<RwLock<SessionIncarnation>>,
     watched_source: Arc<RwLock<Option<ClientId>>>,
@@ -59,6 +101,7 @@ impl SessionState {
     /// A session with an incarnation of its own.
     pub fn new(name: SessionName) -> Self {
         Self {
+            status_targets: StatusTargets::default(),
             name: Arc::new(RwLock::new(name)),
             incarnation: Arc::new(RwLock::new(SessionIncarnation {
                 id: uuid::Uuid::new_v4().to_string(),

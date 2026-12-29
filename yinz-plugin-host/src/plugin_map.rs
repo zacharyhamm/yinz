@@ -1311,8 +1311,13 @@ impl PluginEnv {
     pub(crate) fn retire_services(&self) {
         self.unavailable.store(true, Ordering::Release);
         if let Some(generation) = self.generation {
-            if let Some(ui) = &self.ui {
-                ui.retire(generation);
+            if let Some(ui) = &self.ui
+                && ui.retire(generation)
+            {
+                self.senders
+                    .send_to_plugin(PluginInstruction::StatusSegmentsChanged)
+                    .context("withdraw retired status segments")
+                    .non_fatal();
             }
             self.web.retire(generation);
         }

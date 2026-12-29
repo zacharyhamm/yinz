@@ -107,7 +107,11 @@ pub(crate) fn denied(
         | ProjectConfigWrite
         | SpawnAgent
         | ReadPluginLog => Err(anyhow!("yinz answered with nothing")),
-        PaneTabs
+        Subscribe
+        | PutStatusSegment
+        | RemoveStatusSegment
+        | ActivateStatusSegment
+        | PaneTabs
         | ArrangePanes
         | CreateMultipane
         | UpdateMultipane

@@ -7,7 +7,7 @@ use std::sync::atomic;
 use yinz_config::permission::PermissionCache;
 use yinz_plugin_protocol::command_permission;
 use yinz_runtime::errors::prelude::*;
-use yinz_types::data::{CommandType, PermissionStatus, PermissionType, PluginCommand};
+use yinz_types::data::{CommandType, EventType, PermissionStatus, PermissionType, PluginCommand};
 
 /// What a layout file may do once loaded. A file is trusted without inspecting it - it can change
 /// after any check, and its templates and swap layouts apply later - so applying or writing one
@@ -136,6 +136,31 @@ pub(crate) fn check_command_permission(
     plugin_env: &PluginEnv,
     command: &PluginCommand,
 ) -> (PermissionStatus, Option<PermissionType>) {
+    if let PluginCommand::Subscribe(events) = command {
+        for (event, permission) in [
+            (
+                EventType::StatusSegments,
+                PermissionType::ViewStatusSegments,
+            ),
+            (
+                EventType::StatusSegmentActivated,
+                PermissionType::PublishStatusSegments,
+            ),
+        ] {
+            if events.contains(&event) && !has_permission(plugin_env, permission) {
+                return (PermissionStatus::Denied, Some(permission));
+            }
+        }
+    }
+    // Activation additionally needs the view grant that issued this handle.
+    if matches!(command, PluginCommand::ActivateStatusSegment(_))
+        && !has_permission(plugin_env, PermissionType::ViewStatusSegments)
+    {
+        return (
+            PermissionStatus::Denied,
+            Some(PermissionType::ViewStatusSegments),
+        );
+    }
     if matches!(command, PluginCommand::Pick(command) if !matches!(command, yinz_types::pick::PickCommand::Start { .. }))
     {
         return (PermissionStatus::Granted, None);

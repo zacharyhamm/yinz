@@ -92,6 +92,44 @@ error leaves the outcome unknown. The command needs the `Reconfigure` permission
 Before offering a chord such as Ctrl+Shift+A, check
 `mode_info.capabilities.kitty_keyboard`. Only `Some(true)` means the client can send it.
 
+### Status segments
+
+With the matching checkout and the `PublishStatusSegments` manifest grant,
+a parent plugin can publish a single line during Load.
+
+```rust
+use yinz_plugin_sdk::{Error, Host, StatusAudience, StatusSegment, StatusStyle, StatusTarget};
+
+fn publish(host: &mut Host<'_>) -> Result<(), Error> {
+    host.subscribe_status_activations()?;
+    host.put_status_segment(StatusSegment {
+        id: "jobs".into(),
+        audience: StatusAudience::Actor,
+        target: StatusTarget::Session,
+        priority: 10,
+        text: "3 jobs".into(),
+        style: StatusStyle::Emphasis,
+        actionable: true,
+    })
+}
+```
+
+Handle `Event::StatusSegmentActivated(id)` in `update`. The host sets
+`host.actor()` to the client that activated the segment. Put the same
+ID again to replace it or call `host.remove_status_segment("jobs")`.
+
+A renderer with `ViewStatusSegments` calls `host.subscribe_status_segments()`.
+On each `Event::StatusSegments(rows)`, replace the displayed rows for
+the current actor, including when the list is empty. With the additional
+`ActivateStatusSegments` grant, pass the selected row's handle to
+`host.activate_status_segment(handle)`. Keep handles with their attachment
+and use the latest snapshot even when only a handle changed.
+
+See the [publisher](../example-plugins/rust-plugin-examples/src/bin/status-publisher.rs)
+and [renderer](../example-plugins/rust-plugin-examples/src/bin/status-renderer.rs)
+for complete examples. Run the publisher with `shared true` and open the
+renderer as a pane. Press `s` to subscribe and `a` to activate the first button.
+
 ### Rust command palette
 
 The [standalone greeting example](../yinz-plugin-sdk/src/unit/consumer/examples/palette.rs)

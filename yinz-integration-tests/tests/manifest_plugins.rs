@@ -2197,3 +2197,120 @@ fn a_detach_lets_a_plugin_save_and_a_reattach_starts_it_again() {
     second.quit();
     session.quit();
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn status_segment_session() {
+    use yinz_integration_tests::{test_env::stage_example, TestClient};
+    use yinz_types::cli::{PluginOperation, PluginState};
+    let directory = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let low = stage_example(directory.path(), "status-publisher");
+    let high = stage_example(second.path(), "status-publisher");
+    let renderer = stage_example(directory.path(), "status-renderer");
+    let mut session = TestRunner::new(TERMINAL_SIZE)
+        .with_config(&format!(
+            r#"load_plugins clear-defaults=true {{
+            "file:{}" {{ shared true; label "Low"; priority "1"; }}
+            "file:{}" {{ shared true; label "High"; priority "5"; }}
+        }}"#,
+            low.display(),
+            high.display()
+        ))
+        .with_layout(LayoutInfo::Stringified(format!(
+            r#"layout {{ pane focus=true {{ plugin location="file:{}"; }}; }}"#,
+            renderer.display()
+        )))
+        .start();
+    for publisher in [&low, &high] {
+        wait_for_plugin_state(&session, publisher, PluginState::Running);
+    }
+    let subscribe = |client: &TestClient, expected: &str| {
+        client.wait_until("renderer loaded", |grid| {
+            grid.contains("Press s to subscribe")
+        });
+        client.send_stdin(b"s");
+        client.wait_until("late subscription", |grid| grid.contains(expected));
+    };
+    let first = session.main_client();
+    subscribe(first, "View 1 [High | Low]");
+    let peer = session.attach_client(TERMINAL_SIZE);
+    subscribe(&peer, "View 1 [High | Low]");
+    // The first click changes only the actor's count. The second renews
+    // the shared handle, the only change visible to the other attachment.
+    peer.send_stdin(b"a");
+    peer.wait_until("private action", |grid| {
+        grid.contains("[High | Low | High=1]")
+    });
+    peer.send_stdin(b"a");
+    peer.wait_until("repeated activation", |grid| {
+        grid.contains("[High | Low | High=2]")
+    });
+    first.wait_until("same text with a new handle", |grid| {
+        grid.contains("View 2 [High | Low]")
+    });
+    first.send_stdin(b"p");
+    first.wait_until("stale handle refused", |grid| grid.contains("Refused"));
+    first.send_stdin(b"a");
+    first.wait_until("withdrawn by its publisher", |grid| {
+        grid.contains("[Low | High=3]")
+    });
+    peer.wait_until("private counts stay with their actors", |grid| {
+        grid.contains("[Low | High=2]")
+    });
+    session.detach_main_client();
+    let replacement = session.attach_client(TERMINAL_SIZE);
+    subscribe(&replacement, "View 1 [Low]");
+    lifecycle(&session, PluginOperation::Stop, &high, None);
+    peer.wait_until("unload withdraws private segments", |grid| {
+        grid.contains("[Low]")
+    });
+    lifecycle(&session, PluginOperation::Stop, &low, None);
+    replacement.wait_until("last segment withdrawn", |grid| grid.contains("View 2 []"));
+    peer.quit();
+    replacement.quit();
+    session.quit();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn status_segment_manifest_grants_and_empty_snapshot() {
+    use yinz_integration_tests::test_env::stage_example;
+    for view in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let renderer = stage_example(directory.path(), "status-renderer");
+        let permissions = if view {
+            "permissions \"ViewStatusSegments\""
+        } else {
+            ""
+        };
+        fs::write(
+            renderer.join("plugin.kdl"),
+            format!("runner \"exec\"\ncommand \"./status-renderer\"\npane\n{permissions}\n"),
+        )
+        .unwrap();
+        let mut session = TestRunner::new(TERMINAL_SIZE)
+            .with_config("load_plugins clear-defaults=true {}")
+            .with_layout(LayoutInfo::Stringified(format!(
+                r#"layout {{ pane focus=true {{ plugin location="file:{}"; }}; }}"#,
+                renderer.display()
+            )))
+            .start();
+        session.wait_until("renderer ready", |grid| {
+            grid.contains("Press s to subscribe")
+        });
+        session.send_stdin(b"s");
+        if view {
+            session.wait_until("initial empty snapshot", |grid| grid.contains("View 1 []"));
+            session.send_stdin(b"a");
+            session.wait_until("activation requires a separate grant", |grid| {
+                grid.contains("Refused") && grid.contains("ActivateStatusSegments")
+            });
+        } else {
+            session.wait_until("view requires a grant", |grid| {
+                grid.contains("Refused") && grid.contains("ViewStatusSegments")
+            });
+        }
+        session.quit();
+    }
+}

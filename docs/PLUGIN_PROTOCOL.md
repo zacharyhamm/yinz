@@ -225,6 +225,8 @@ interface EventPayloads {
   RunCommandOutput: { context: Record<string, string>; data: CompactBytes; stderr: boolean };
   RunCommandResult: [Integer | null, CompactBytes, CompactBytes, Record<string, string>];
   SessionUpdate: [Wire<"SessionInfo">[], [string, Wire<"Duration">][]];
+  StatusSegmentActivated: string;
+  StatusSegments: Wire<"StatusSegmentView">[];
   TabUpdate: Wire<"TabInfo">[];
   Timer: number | null;
   UserAction: [Wire<"Action">, Integer, Integer | null, Integer | null];
@@ -266,6 +268,7 @@ type StringMap = Record<string, string>;
 
 // BEGIN generated CommandArgs
 interface CommandArgs {
+  ActivateStatusSegment: string;
   AdoptOrphanedPane: { host_id: string; placement: Wire<"WarpPlacement"> };
   AgentControl: { id: string; request: string };
   AgentView: { id: string; request: string };
@@ -456,6 +459,7 @@ interface CommandArgs {
   ProjectConfigRead: { directory: string };
   ProjectConfigWrite: { directory: string; expected: string | null; source: string };
   PublishProjectLocations: JsonValue;
+  PutStatusSegment: Wire<"StatusSegment">;
   QuitYinz: undefined;
   ReadPluginLog: { lines: Integer; name: string };
   RebindKeys: { keys_to_rebind: [Wire<"InputMode">, Wire<"KeyWithModifier">, Wire<"Action">[]][]; keys_to_unbind: [Wire<"InputMode">, Wire<"KeyWithModifier">][]; write_config_to_disk: boolean };
@@ -467,6 +471,7 @@ interface CommandArgs {
   ReloadPlugin: Integer;
   ReloadPluginByUrl: string;
   RemovePaneMetadata: [Wire<"PaneId">, string];
+  RemoveStatusSegment: string;
   RenameLayout: { new_layout_name: string; old_layout_name: string };
   RenamePluginPane: [Integer, string];
   RenameSession: string;
@@ -573,6 +578,7 @@ interface CommandArgs {
 
 // BEGIN generated CommandReplies
 interface CommandReplies {
+  ActivateStatusSegment: null;
   AdoptOrphanedPane: string;
   AgentControl: null;
   AgentView: null;
@@ -759,6 +765,7 @@ interface CommandReplies {
   ProjectConfigRead: Wire<"ProjectConfigSnapshot">;
   ProjectConfigWrite: Wire<"ProjectConfigSnapshot">;
   PublishProjectLocations: null;
+  PutStatusSegment: null;
   QuitYinz: null;
   ReadPluginLog: string;
   RebindKeys: null;
@@ -770,6 +777,7 @@ interface CommandReplies {
   ReloadPlugin: null;
   ReloadPluginByUrl: null;
   RemovePaneMetadata: boolean;
+  RemoveStatusSegment: null;
   RenameLayout: boolean;
   RenamePluginPane: null;
   RenameSession: null;
@@ -1683,6 +1691,31 @@ built from manifest order. Updates that were already queued still arrive one by 
 after an arrangement, and the hidden members of a stack list have no defined order in
 the manifest. Such a plugin can alternate between two trees forever. The
 [`agent-stack` example](PLUGINS.md#rust-manifest-examples) compares groups.
+
+## Status segments
+
+`PutStatusSegment` adds or replaces a publisher-local ID. `RemoveStatusSegment`
+takes that ID. Both require `PublishStatusSegments`. Use nonblank, single-line
+IDs up to 64 bytes and text up to 1,024 bytes, without control characters.
+Each parent instance can publish 64 segments, up to 512 per session.
+`Actor` limits visibility to the publishing attachment. Only shared instances
+can use `All`. A `Tab` must be active and a `Pane` rendered on that tab for
+the acting client at publication and for each viewer at delivery. A `Session`
+segment can also be staged during startup until the client attaches.
+
+Subscribe to `StatusSegments` with `ViewStatusSegments` to receive a full
+snapshot per attachment, even when empty. Higher priorities come first.
+Ties follow publisher identity and local ID. Intermediate snapshots can
+coalesce. Unchanged display rows are suppressed. Each actionable put issues
+a fresh opaque handle, including replacements with unchanged text.
+
+`ActivateStatusSegment` takes a handle from that renderer and attachment.
+It requires both `ViewStatusSegments` and `ActivateStatusSegments`. Success
+acknowledges queueing. Each activation is checked again before delivery.
+Only the original publisher subscribed to `StatusSegmentActivated` receives
+the local ID under the acting client. The publisher keeps its own permissions.
+Removal, replacement, loss of visibility, detach and unload can invalidate
+an activation before delivery.
 
 ## Data watch delivery
 

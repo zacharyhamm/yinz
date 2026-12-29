@@ -346,7 +346,10 @@ pub fn reply_model(command: &CommandType) -> ReplyModel {
         DataWatch => ReplyModel::DataWatch,
         DataCatalog => ReplyModel::DataCatalog,
         GetPaneGitProbe => ReplyModel::GitProbe,
-        CommandPalette
+        PutStatusSegment
+        | RemoveStatusSegment
+        | ActivateStatusSegment
+        | CommandPalette
         | Subscribe
         | Unsubscribe
         | SetSelectable

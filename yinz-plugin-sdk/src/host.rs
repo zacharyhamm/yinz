@@ -96,6 +96,37 @@ impl Host<'_> {
             _ => None,
         })
     }
+    /// Add or replace a segment by publisher-local ID. Replacing an actionable
+    /// segment invalidates its previous handle, even when its text is unchanged.
+    pub fn put_status_segment(&mut self, segment: crate::StatusSegment) -> Result<(), Error> {
+        self.call_unit(PluginCommand::PutStatusSegment(segment))
+    }
+
+    /// Remove this publisher's segment if present.
+    pub fn remove_status_segment(&mut self, id: &str) -> Result<(), Error> {
+        self.call_unit(PluginCommand::RemoveStatusSegment(id.to_owned()))
+    }
+
+    /// Receive this publisher's local IDs in Event::StatusSegmentActivated.
+    pub fn subscribe_status_activations(&mut self) -> Result<(), Error> {
+        self.call_unit(PluginCommand::Subscribe(
+            [crate::types::data::EventType::StatusSegmentActivated].into(),
+        ))
+    }
+
+    /// Receive an initial Event::StatusSegments and subsequent replacement snapshots.
+    pub fn subscribe_status_segments(&mut self) -> Result<(), Error> {
+        self.call_unit(PluginCommand::Subscribe(
+            [crate::types::data::EventType::StatusSegments].into(),
+        ))
+    }
+
+    /// Queue an activation from the current attachment. The publisher's executor
+    /// checks visibility and revision again before delivering it.
+    pub fn activate_status_segment(&mut self, handle: &str) -> Result<(), Error> {
+        self.call_unit(PluginCommand::ActivateStatusSegment(handle.to_owned()))
+    }
+
     /// Register a provider with a caller-owned token. Success only acknowledges the command.
     pub fn palette_register(
         &mut self,

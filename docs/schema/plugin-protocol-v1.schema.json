@@ -5595,6 +5595,9 @@
     "CommandReplies": {
       "additionalProperties": false,
       "properties": {
+        "ActivateStatusSegment": {
+          "$ref": "#/definitions/ReplyUnit"
+        },
         "AdoptOrphanedPane": {
           "$ref": "#/definitions/ReplyString"
         },
@@ -6153,6 +6156,9 @@
         "PublishProjectLocations": {
           "$ref": "#/definitions/ReplyUnit"
         },
+        "PutStatusSegment": {
+          "$ref": "#/definitions/ReplyUnit"
+        },
         "QuitYinz": {
           "$ref": "#/definitions/ReplyUnit"
         },
@@ -6185,6 +6191,9 @@
         },
         "RemovePaneMetadata": {
           "$ref": "#/definitions/ReplyBoolean"
+        },
+        "RemoveStatusSegment": {
+          "$ref": "#/definitions/ReplyUnit"
         },
         "RenameLayout": {
           "$ref": "#/definitions/ReplyBoolean"
@@ -8871,6 +8880,33 @@
             "ModifiersHeld"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "StatusSegments": {
+              "items": {
+                "$ref": "#/definitions/StatusSegmentView"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "StatusSegments"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "StatusSegmentActivated": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "StatusSegmentActivated"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -9161,6 +9197,14 @@
         },
         {
           "const": "ModifiersHeld",
+          "type": "string"
+        },
+        {
+          "const": "StatusSegments",
+          "type": "string"
+        },
+        {
+          "const": "StatusSegmentActivated",
           "type": "string"
         }
       ]
@@ -15155,7 +15199,10 @@
             "PluginData",
             "SharedPluginData",
             "ReadFiles",
-            "WriteFiles"
+            "WriteFiles",
+            "PublishStatusSegments",
+            "ViewStatusSegments",
+            "ActivateStatusSegments"
           ],
           "type": "string"
         },
@@ -20708,6 +20755,42 @@
         {
           "const": "GetConfigurationRevision",
           "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "PutStatusSegment": {
+              "$ref": "#/definitions/StatusSegment"
+            }
+          },
+          "required": [
+            "PutStatusSegment"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "RemoveStatusSegment": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "RemoveStatusSegment"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "ActivateStatusSegment": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "ActivateStatusSegment"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -27765,6 +27848,124 @@
         "finished"
       ],
       "type": "object"
+    },
+    "StatusAudience": {
+      "oneOf": [
+        {
+          "enum": [
+            "Actor"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "All",
+          "type": "string"
+        }
+      ]
+    },
+    "StatusSegment": {
+      "additionalProperties": false,
+      "properties": {
+        "actionable": {
+          "type": "boolean"
+        },
+        "audience": {
+          "$ref": "#/definitions/StatusAudience"
+        },
+        "id": {
+          "type": "string"
+        },
+        "priority": {
+          "format": "int16",
+          "maximum": 32767,
+          "minimum": -32768,
+          "type": "integer"
+        },
+        "style": {
+          "$ref": "#/definitions/StatusStyle"
+        },
+        "target": {
+          "$ref": "#/definitions/StatusTarget"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "audience",
+        "target",
+        "priority",
+        "text",
+        "style",
+        "actionable"
+      ],
+      "type": "object"
+    },
+    "StatusSegmentView": {
+      "additionalProperties": false,
+      "properties": {
+        "handle": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "style": {
+          "$ref": "#/definitions/StatusStyle"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "text",
+        "style",
+        "handle"
+      ],
+      "type": "object"
+    },
+    "StatusStyle": {
+      "enum": [
+        "Plain",
+        "Emphasis",
+        "Warning"
+      ],
+      "type": "string"
+    },
+    "StatusTarget": {
+      "oneOf": [
+        {
+          "enum": [
+            "Session"
+          ],
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "Tab": {
+              "$ref": "#/definitions/TabId"
+            }
+          },
+          "required": [
+            "Tab"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "Pane": {
+              "$ref": "#/definitions/PaneId"
+            }
+          },
+          "required": [
+            "Pane"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "Style": {
       "additionalProperties": false,

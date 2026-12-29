@@ -190,6 +190,8 @@ impl TestRun {
             "marker-project",
             "agent-stack",
             "busy-agent-guard",
+            "status-publisher",
+            "status-renderer",
             "palette-table",
             "notification-policy",
             "agent-waiting",

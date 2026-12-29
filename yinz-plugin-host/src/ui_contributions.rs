@@ -1,49 +1,24 @@
 //! Session-local UI state. Only the host supplies viewers and their visible targets.
 //! No guest commands, screen protocol or timers are needed by the registry.
 use crate::plugin_map::{PluginEnv, RunningPlugin};
-use crate::{ClientId, PaneId};
+use crate::{ClientId, PluginInstruction};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use yinz_bus::command_palette::Owner;
-use yinz_runtime::envs::SessionState;
+use yinz_runtime::envs::StatusTargets;
 use yinz_runtime::errors::prelude::*;
-use yinz_types::internal_ids::TabId;
+use yinz_types::data::StatusSegmentView;
 
 const MAX_ID_BYTES: usize = 64;
 const MAX_TEXT_BYTES: usize = 1024;
 const MAX_PER_OWNER: usize = 64;
 const MAX_TOTAL: usize = 512;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Target {
-    Session,
-    Tab(TabId),
-    Pane(PaneId),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Style {
-    Plain,
-    Emphasis,
-    Warning,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum Audience {
-    Actor,
-    All,
-}
-
-pub(crate) struct Contribution {
-    pub id: String,
-    pub audience: Audience,
-    pub target: Target,
-    pub priority: i16,
-    pub text: String,
-    pub style: Style,
-    pub actionable: bool,
-}
+pub(crate) use yinz_types::data::{
+    StatusAudience as Audience, StatusSegment as Contribution, StatusStyle as Style,
+    StatusTarget as Target,
+};
 
 type Key = (Owner, String);
 
@@ -74,21 +49,37 @@ struct Entry {
     unavailable: Arc<AtomicBool>,
 }
 
+#[derive(Default)]
 struct Viewer {
-    targets: BTreeSet<Target>,
-    last: Vec<Row>,
+    // One cursor and handle namespace per parent generation on this attachment.
+    views: BTreeMap<u64, View>,
 }
 
-impl Viewer {
-    fn sees(&self, client: ClientId, entry: &Entry) -> bool {
-        entry.staged_by.is_none()
-            && entry.client.is_none_or(|only| only == client)
-            && self.targets.contains(&entry.target)
+struct View {
+    rows: Vec<Row>,
+    handles: BTreeMap<u64, String>,
+}
+
+fn sees(targets: Option<&BTreeSet<Target>>, target: Target) -> bool {
+    targets.map_or(target == Target::Session, |visible| {
+        visible.contains(&target)
+    })
+}
+
+impl Entry {
+    fn visible(&self, client: ClientId, targets: Option<&BTreeSet<Target>>) -> bool {
+        !self.unavailable.load(Ordering::Acquire)
+            && self.staged_by.is_none()
+            && self.client.is_none_or(|only| only == client)
+            && sees(targets, self.target)
     }
 }
 
 #[derive(Default)]
 struct State {
+    targets: StatusTargets,
+    renderers: BTreeSet<Owner>,
+    queued: BTreeSet<u64>,
     entries: BTreeMap<Key, Entry>,
     reserved: BTreeSet<ClientId>,
     viewers: BTreeMap<ClientId, Viewer>,
@@ -96,6 +87,14 @@ struct State {
 }
 
 impl State {
+    fn watch_targets(&self) {
+        self.targets.set_watched(
+            self.entries
+                .values()
+                .any(|entry| entry.target != Target::Session),
+        );
+    }
+
     // Map retirement marks an instance unavailable before its executor can dispose it.
     fn prune(&mut self) {
         self.entries
@@ -164,10 +163,7 @@ impl Registry {
                     }
                 }
             }
-            state.viewers.entry(client).or_insert_with(|| Viewer {
-                targets: [Target::Session].into(),
-                last: vec![],
-            });
+            state.viewers.entry(client).or_default();
         }
     }
 
@@ -178,59 +174,113 @@ impl Registry {
         state
             .entries
             .retain(|_, entry| entry.client != Some(client) && entry.staged_by != Some(client));
+        state.watch_targets();
     }
 
-    pub fn retire(&self, generation: u64) {
-        self.0
-            .lock()
-            .unwrap()
+    pub fn bind_targets(&self, targets: StatusTargets) {
+        self.0.lock().unwrap().targets = targets;
+    }
+
+    pub fn unsubscribe(&self, generation: u64) {
+        let mut state = self.0.lock().unwrap();
+        state
+            .renderers
+            .retain(|owner| owner.generation != generation);
+        for viewer in state.viewers.values_mut() {
+            viewer.views.remove(&generation);
+        }
+    }
+
+    pub fn retire(&self, generation: u64) -> bool {
+        self.unsubscribe(generation);
+        let mut state = self.0.lock().unwrap();
+        let previous = state.entries.len();
+        state
             .entries
             .retain(|(owner, _), _| owner.generation != generation);
+        state.watch_targets();
+        previous != state.entries.len()
     }
 
-    /// A late visibility update cannot recreate a departed attachment.
-    pub fn set_targets(&self, client: ClientId, targets: BTreeSet<Target>) {
-        if let Some(viewer) = self.0.lock().unwrap().viewers.get_mut(&client) {
-            viewer.targets = targets;
-        }
-    }
-
-    /// Drain changed snapshots after a host event. Coalesce intervening changes, including
-    /// a registration withdrawn before it was ever shown. An empty snapshot clears the view.
-    pub fn take_updates(&self, session: &SessionState) -> BTreeMap<ClientId, Vec<Row>> {
+    // A queued job will read the latest registry on its own executor. Only
+    // snapshots coalesce. Activations always have their own job.
+    pub fn schedule(&self) -> Vec<Owner> {
         let mut state = self.0.lock().unwrap();
-        state.prune();
         let State {
-            viewers, entries, ..
+            renderers, queued, ..
         } = &mut *state;
-        let mut ordered: Vec<_> = entries.iter().collect();
-        // Stable sort preserves the map's owner and local ID order for equal priorities.
+        renderers
+            .iter()
+            .filter(|owner| queued.insert(owner.generation))
+            .cloned()
+            .collect()
+    }
+
+    pub fn begin(&self, generation: u64) {
+        self.0.lock().unwrap().queued.remove(&generation);
+    }
+}
+
+impl State {
+    fn snapshot(&mut self, client: ClientId, generation: u64) -> Option<Vec<StatusSegmentView>> {
+        let State {
+            viewers,
+            entries,
+            targets,
+            ..
+        } = self;
+        let viewer = viewers.get_mut(&client)?;
+        let targets = targets.read();
+        let mut ordered: Vec<_> = entries
+            .iter()
+            .filter(|(_, entry)| entry.visible(client, targets.get(&client)))
+            .collect();
+        // Stable sort preserves owner and local ID order at equal priorities.
         ordered.sort_by_key(|(_, entry)| std::cmp::Reverse(entry.priority));
-        let mut updates = BTreeMap::new();
-        for (&client, viewer) in viewers {
-            if !session.owns_attachment(client) {
-                continue;
-            }
-            let rows: Vec<_> = ordered
+        let rows: Vec<_> = ordered
+            .into_iter()
+            .map(|(key, entry)| Row {
+                target: entry.target,
+                text: entry.text.clone(),
+                style: entry.style,
+                action: entry
+                    .action
+                    .map(|revision| Action::new(key.0.clone(), client, key.1.clone(), revision)),
+            })
+            .collect();
+        let previous = viewer.views.get(&generation);
+        if previous.is_some_and(|view| {
+            view.rows
                 .iter()
-                .filter(|(_, entry)| viewer.sees(client, entry))
-                .map(|(key, entry)| Row {
-                    target: entry.target,
-                    text: entry.text.clone(),
-                    style: entry.style,
-                    action: entry.action.map(|revision| Action {
-                        key: (*key).clone(),
-                        client,
-                        revision,
-                    }),
-                })
-                .collect();
-            if rows != viewer.last {
-                viewer.last.clone_from(&rows);
-                updates.insert(client, rows);
-            }
+                .map(Row::display)
+                .eq(rows.iter().map(Row::display))
+        }) {
+            return None;
         }
-        updates
+        let mut handles = BTreeMap::new();
+        let display = rows
+            .iter()
+            .map(|row| StatusSegmentView {
+                text: row.text.to_string(),
+                style: row.style,
+                handle: row.action.as_ref().map(|action| {
+                    let handle = previous
+                        .and_then(|view| view.handles.get(&action.revision))
+                        .cloned()
+                        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                    handles.insert(action.revision, handle.clone());
+                    handle
+                }),
+            })
+            .collect();
+        viewer.views.insert(generation, View { rows, handles });
+        Some(display)
+    }
+}
+
+impl Row {
+    fn display(&self) -> (&str, Style, Option<&Action>) {
+        (&self.text, self.style, self.action.as_ref())
     }
 }
 
@@ -239,6 +289,54 @@ impl PluginEnv {
         self.ui
             .as_ref()
             .context("UI contributions require a registered parent")
+    }
+
+    pub fn subscribe_status(&self) -> Result<()> {
+        let mut state = self.ui_registry()?.0.lock().unwrap();
+        let owner = state.owner(self, self.client_id)?;
+        state.renderers.insert(owner);
+        Ok(())
+    }
+
+    pub fn status_snapshot(&self, client: ClientId) -> Option<Vec<StatusSegmentView>> {
+        let mut state = self.ui.as_ref()?.0.lock().unwrap();
+        let owner = state.owner(self, client).ok()?;
+        if !state.renderers.contains(&owner) {
+            return None;
+        }
+        state.snapshot(client, owner.generation)
+    }
+
+    pub fn activate_status(&self, handle: &str) -> Result<()> {
+        let client = self.client_id;
+        let action = {
+            let state = self.ui_registry()?.0.lock().unwrap();
+            let renderer = state.owner(self, client)?;
+            let view = state
+                .viewers
+                .get(&client)
+                .and_then(|viewer| viewer.views.get(&renderer.generation))
+                .context("status segment view unavailable")?;
+            view.rows
+                .iter()
+                .filter_map(|row| row.action.as_ref())
+                .find(|action| {
+                    view.handles
+                        .get(&action.revision)
+                        .is_some_and(|token| token == handle)
+                })
+                .filter(|action| action.current(&state))
+                .cloned()
+                .context("invalid or expired status segment handle")?
+        };
+        self.senders
+            .send_to_plugin(PluginInstruction::ActivateStatusSegment {
+                owner: action.key.0,
+                client,
+                id: action.key.1,
+                revision: action.revision,
+            })
+            .context("queue status segment activation")
     }
 
     pub fn put_ui(&self, item: Contribution) -> Result<()> {
@@ -259,7 +357,7 @@ impl PluginEnv {
         let viewer = state.viewers.get(&self.client_id);
         anyhow::ensure!(
             match viewer {
-                Some(viewer) => viewer.targets.contains(&item.target),
+                Some(_) => sees(state.targets.read().get(&self.client_id), item.target),
                 None => item.target == Target::Session,
             },
             "UI contribution target is not visible to the acting client"
@@ -305,6 +403,7 @@ impl PluginEnv {
                 unavailable: self.unavailable.clone(),
             },
         );
+        state.watch_targets();
         Ok(())
     }
 
@@ -312,11 +411,33 @@ impl PluginEnv {
         validate(id, MAX_ID_BYTES).context("invalid UI contribution ID")?;
         let mut state = self.ui_registry()?.0.lock().unwrap();
         let owner = state.owner(self, self.client_id)?;
-        Ok(state.entries.remove(&(owner, id.to_owned())).is_some())
+        let removed = state.entries.remove(&(owner, id.to_owned())).is_some();
+        state.watch_targets();
+        Ok(removed)
     }
 }
 
 impl Action {
+    pub fn new(owner: Owner, client: ClientId, id: String, revision: u64) -> Self {
+        Self {
+            key: (owner, id),
+            client,
+            revision,
+        }
+    }
+
+    pub fn client(&self) -> ClientId {
+        self.client
+    }
+
+    fn current(&self, state: &State) -> bool {
+        state.viewers.contains_key(&self.client)
+            && state.entries.get(&self.key).is_some_and(|entry| {
+                entry.action == Some(self.revision)
+                    && entry.visible(self.client, state.targets.read().get(&self.client))
+            })
+    }
+
     pub fn owner(&self) -> &Owner {
         &self.key.0
     }
@@ -338,17 +459,8 @@ impl Action {
                     && self.owner() == &state.owner(env, client)?,
                 "stale UI action owner or attachment"
             );
-            let viewer = state
-                .viewers
-                .get(&client)
-                .context("UI action requires an attached viewer")?;
             anyhow::ensure!(
-                state
-                    .entries
-                    .get(&self.key)
-                    .is_some_and(
-                        |entry| entry.action == Some(self.revision) && viewer.sees(client, entry)
-                    ),
+                self.current(&state),
                 "UI action expired or no longer visible"
             );
         }

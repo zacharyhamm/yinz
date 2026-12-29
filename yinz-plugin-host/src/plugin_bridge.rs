@@ -1,4 +1,5 @@
 mod lifecycle;
+mod status_segments;
 #[cfg(test)]
 use lifecycle::{arm_unload_watchdog, handle_plugin_loading_failure, PaneTicket};
 pub use lifecycle::{handle_plugin_crash, LoadingContext};
@@ -431,6 +432,7 @@ impl PluginBridge {
         );
         let plugin_map = PluginMap::default();
         let ui = plugin_map.ui.clone();
+        ui.bind_targets(senders.session.status_targets.clone());
         let connected_clients = plugin_map.connected_clients.clone();
         let plugin_map = Arc::new(Mutex::new(plugin_map));
         let max_threads = executor_threads();
@@ -4048,6 +4050,8 @@ pub(crate) fn check_event_permission(
         // doing, which is more than `InputReceived`'s bare "something happened" - so it sits
         // with the rest of the session state rather than with the ungated group below.
         | EventType::ModifiersHeld => PermissionType::ReadApplicationState,
+        EventType::StatusSegments => PermissionType::ViewStatusSegments,
+        EventType::StatusSegmentActivated => PermissionType::PublishStatusSegments,
         EventType::PluginDataChanged => PermissionType::PluginData,
         // What an agent said and was asked is session state, and more of it than the manifest
         // carries: a plugin that may read the panes may read this.
@@ -4265,7 +4269,11 @@ pub(crate) fn apply_events_to_plugin(
     for (client_id, event, admission) in events {
         if matches!(
             event,
-            Event::ModifiersHeld { .. } | Event::PermissionRequestResult(_) | Event::ModeUpdate(_)
+            Event::ModifiersHeld { .. }
+                | Event::PermissionRequestResult(_)
+                | Event::ModeUpdate(_)
+                | Event::StatusSegments(_)
+                | Event::StatusSegmentActivated(_)
         ) && !senders.session.owns_attachment(*client_id)
         {
             continue;

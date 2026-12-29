@@ -2074,3 +2074,24 @@ fn moving_past_a_fullscreen_edge_enters_the_nearest_pane_of_the_adjacent_tab() {
         Some(terminal(3))
     );
 }
+
+#[test]
+fn status_segment_targets_follow_the_active_tab_without_state_subscribers() {
+    use yinz_types::data::StatusTarget::{Pane, Session, Tab};
+    let mut screen = create_non_mirrored_screen(Size { cols: 80, rows: 24 });
+    let client = ClientId::new(1);
+    let targets = screen.core.bus.senders.session.status_targets.clone();
+    new_tab(&mut screen, 1, TabId::new(0));
+    new_tab(&mut screen, 2, TabId::new(1));
+    let expected = |tab, terminal| -> std::collections::BTreeSet<yinz_types::data::StatusTarget> {
+        [
+            Session,
+            Tab(TabId::new(tab)),
+            Pane(PaneId::Terminal(TerminalId::new(terminal))),
+        ]
+        .into()
+    };
+    assert_eq!(targets.read()[&client], expected(1, 2));
+    screen.switch_tab_prev(None, true, client).unwrap();
+    assert_eq!(targets.read()[&client], expected(0, 1));
+}

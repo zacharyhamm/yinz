@@ -331,6 +331,23 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
     }
     match permission {
         (PermissionStatus::Granted, _) => match command {
+            PluginCommand::PutStatusSegment(segment) => {
+                env.put_ui(segment).context("publish status segment")?;
+                env.senders
+                    .send_to_plugin(PluginInstruction::StatusSegmentsChanged)
+                    .context("refresh published status segment")?;
+            },
+            PluginCommand::RemoveStatusSegment(id) => {
+                if env.remove_ui(&id).context("remove status segment")? {
+                    env.senders
+                        .send_to_plugin(PluginInstruction::StatusSegmentsChanged)
+                        .context("refresh removed status segment")?;
+                }
+            },
+            PluginCommand::ActivateStatusSegment(handle) => {
+                env.activate_status(&handle)
+                    .context("activate status segment")?;
+            },
             PluginCommand::CommandPalette(mut command) => {
                 env.require_capability("palette")?;
                 let generation = env

@@ -8,6 +8,10 @@ use yinz_types::data::{CommandType, PermissionType};
 /// `None`, so a catch-all arm would make every variant added later fail open. Each `None` says why below.
 pub fn command_permission(kind: CommandType) -> Option<PermissionType> {
     Some(match kind {
+        CommandType::PutStatusSegment | CommandType::RemoveStatusSegment => {
+            PermissionType::PublishStatusSegments
+        },
+        CommandType::ActivateStatusSegment => PermissionType::ActivateStatusSegments,
         // Bootstrap and the plugin's own pane: nothing here reaches outside the plugin.
         CommandType::ResolveNotification
         | CommandType::RequestPluginPermissions
