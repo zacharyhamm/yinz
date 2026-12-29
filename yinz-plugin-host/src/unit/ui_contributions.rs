@@ -427,6 +427,36 @@ fn context_menu_bounds_permissions_and_custom_hook_isolation() {
 }
 
 #[test]
+fn context_menu_duplicate_labels_keep_public_publisher_ids_when_clipped() {
+    use yinz_panes::ui::context_menu::context_menu_layout;
+    use yinz_types::pane_size::Size;
+    use yinz_types::position::Position;
+
+    let ui = Registry::default();
+    ui.attach(FIRST);
+    let label = "Share".repeat(20);
+    let first = publisher(&ui, 12);
+    let second = publisher(&ui, 13);
+    first.put_menu_entry(menu_entry(&label)).unwrap();
+    second.put_menu_entry(menu_entry(&label)).unwrap();
+    let hook = builtin(&ui);
+    let mut context = click(1);
+    hook.prepare_menu(&mut context).unwrap();
+    let layout = context_menu_layout(
+        &context.items,
+        Position::new(0, 0),
+        Size { cols: 13, rows: 6 }.into(),
+        None,
+    );
+    assert_eq!(layout.rows[0].label, "#12 Share");
+    assert_eq!(layout.rows[1].label, "#13 Share");
+    second.remove_menu_entry("0").unwrap();
+    let mut updated = click(2);
+    hook.prepare_menu(&mut updated).unwrap();
+    assert_eq!(updated.items[0].label, label);
+}
+
+#[test]
 fn context_menu_conditions_handles_and_once_only_owner_delivery() {
     let ui = Registry::default();
     ui.attach(FIRST);

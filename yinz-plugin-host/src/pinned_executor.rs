@@ -17,7 +17,7 @@ pub struct PinnedExecutor {
     // All pool bookkeeping under one lock. See `ExecutorState`.
     state: Arc<Mutex<ExecutorState>>,
 
-    // Maximum threads allowed
+    // General pool size. The builtin context menu has one additional lazy slot.
     max_threads: usize,
 
     // state to send to plugins (to be kept on execution threads)
@@ -490,42 +490,36 @@ impl PinnedExecutor {
         }
     }
 
-    /// Register a plugin and assign it to a thread
-    /// Called from plugin_bridge when loading a plugin
     pub fn register_plugin(&self, plugin_id: PluginId) -> usize {
-        let mut state = self.state.lock().unwrap();
+        self.register(plugin_id, false)
+    }
 
-        // If already assigned (shouldn't happen, but defensive)
-        if let Some(&thread_idx) = state.assignments.get(&plugin_id) {
-            return thread_idx;
+    /// The builtin must be able to answer while every publisher is busy.
+    /// All its instances share one slot outside the general pool, with the
+    /// same pinning, pause and retirement rules as other slots.
+    pub(crate) fn register_context_menu(&self, plugin_id: PluginId) -> usize {
+        self.register(plugin_id, true)
+    }
+
+    fn register(&self, plugin_id: PluginId, context_menu: bool) -> usize {
+        let mut state = self.state.lock().unwrap();
+        if let Some(&idx) = state.assignments.get(&plugin_id) {
+            return idx;
         }
 
-        // A thread of one's own while threads are to be had: a plugin's jobs
-        // queue strictly behind its thread-mates', so co-tenancy is what a busy
-        // plugin's latency is made of. The old policy preferred any *currently
-        // idle* thread, which at load time — when every thread is idle — piled
-        // the whole session onto thread 0.
-        let empty_thread = state
-            .threads
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, t)| t.as_ref().map(|_| idx))
-            .find(|&idx| state.load_of(idx) == 0);
-
-        let thread_idx = if let Some(idx) = empty_thread {
-            idx
-        } else if state.threads.iter().flatten().count() < self.max_threads {
-            // Every live thread has a tenant and we may grow: reuse the first vacant
-            // slot left by a prior shrink, else append. Counting live threads (not the
-            // vector length, which includes reclaimed `None` slots) is what keeps a
-            // churned pool from being wrongly seen as full and pinning everything on
-            // thread 0. The spawn happens under the lock on purpose; see
-            // `ExecutorState`.
-            let idx = state
-                .threads
-                .iter()
-                .position(Option::is_none)
-                .unwrap_or(state.threads.len());
+        let idx = if context_menu {
+            self.max_threads
+        } else {
+            // Prefer an unused slot, then the least loaded general thread.
+            // A vacant slot has no assignments and can be reused after shrink.
+            (0..self.max_threads)
+                .min_by_key(|&idx| state.load_of(idx))
+                .unwrap_or(0)
+        };
+        if idx >= state.threads.len() {
+            state.threads.resize_with(idx + 1, || None);
+        }
+        if state.threads[idx].is_none() {
             let new_thread = self.build_thread(idx);
             if let Some(gate) = &state.update_pause
                 && (!gate.resumed() || gate.retired())
@@ -533,30 +527,10 @@ impl PinnedExecutor {
                 let (reply, _) = channel();
                 let _ = new_thread.sender.send(Job::Pause(gate.clone(), reply));
             }
-            if idx < state.threads.len() {
-                state.threads[idx] = Some(new_thread);
-            } else {
-                state.threads.push(Some(new_thread));
-            }
-            idx
-        } else {
-            // At capacity: assign to the least-loaded live thread.
-            state
-                .threads
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, t)| t.as_ref().map(|_| idx))
-                .min_by_key(|&idx| state.load_of(idx))
-                // Unreachable: this branch runs only when live threads >=
-                // max_threads >= 1, and thread 0 is never reclaimed
-                // (`unregister_plugin` shrinks from index 1 up), so there is always
-                // a live thread to pick. The `0` only spares an `unwrap`.
-                .unwrap_or(0)
-        };
-
-        state.assignments.insert(plugin_id, thread_idx);
-
-        thread_idx
+            state.threads[idx] = Some(new_thread);
+        }
+        state.assignments.insert(plugin_id, idx);
+        idx
     }
 
     #[cfg(test)]

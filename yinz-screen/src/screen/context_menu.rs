@@ -50,7 +50,7 @@ use crate::route::{
     actions_leave_clipboard_message, explain_unresolved_layout, route_action, ActionCaller,
 };
 use crate::ui::context_menu::{
-    context_menu_chunks, context_menu_contains, context_menu_item_at, context_menu_layout,
+    context_menu_chunks, context_menu_contains, context_menu_item_at, context_menu_layout_from,
     next_selectable, ContextMenuLayout,
 };
 use crate::ui::damage::CellRect;
@@ -255,23 +255,19 @@ impl Screen {
         };
         let inside = context_menu_contains(&layout, event.position);
         let hit = context_menu_item_at(&layout, event.position);
+        let Some(menu) = self.menus.context_menus.get_mut(&client_id) else {
+            return;
+        };
+        // Commit any keyboard or resize scroll before changing the highlight.
+        menu.window_start = layout.window_start;
 
         match event.event_type {
             MouseEventType::Motion => {
                 // Hovering off the rows clears the highlight rather than leaving a stale one - a
                 // menu that still shows a selection the pointer has left looks like it is about to
                 // run that item.
-                let changed = self
-                    .menus
-                    .context_menus
-                    .get_mut(&client_id)
-                    .map(|menu| {
-                        let changed = menu.selected != hit;
-                        menu.selected = hit;
-                        changed
-                    })
-                    .unwrap_or(false);
-                if changed {
+                if menu.selected != hit {
+                    menu.selected = hit;
                     self.render().non_fatal();
                 }
             },
@@ -279,12 +275,27 @@ impl Screen {
                 if !inside {
                     self.close_context_menu(client_id);
                     self.render().non_fatal();
+                } else if event.wheel_up || event.wheel_down {
+                    if event.wheel_up && layout.more_above {
+                        menu.window_start -= 1;
+                    } else if event.wheel_down && layout.more_below {
+                        menu.window_start += 1;
+                    } else {
+                        return;
+                    }
+                    menu.selected = None;
+                    self.render().non_fatal();
+                } else if event.left {
+                    menu.pressed = Some(hit);
                 }
-                // A press on a row does nothing yet; the release is what activates. Dragging onto
-                // an item and off again should leave the menu exactly as it was.
             },
             MouseEventType::Release => {
-                if let Some(index) = hit.filter(|_| event.left) {
+                // A scroll or reflow between press and release can put a different
+                // action under the pointer. Keep supporting release-only clients.
+                if event.left
+                    && menu.pressed.take().is_none_or(|pressed| pressed == hit)
+                    && let Some(index) = hit
+                {
                     self.activate_context_menu_item(client_id, index);
                 }
             },
@@ -327,9 +338,14 @@ impl Screen {
                 if has_items && key.key_modifiers.is_empty() =>
             {
                 let forward = matches!(key.bare_key, BareKey::Down | BareKey::Char('j'));
+                let layout = self
+                    .client_surface(client_id)
+                    .and_then(|view| self.menus.context_menu_layout_for(client_id, view));
                 if let Some(menu) = self.menus.context_menus.get_mut(&client_id) {
-                    let items = menu.items.visible().to_vec();
-                    menu.selected = next_selectable(&items, menu.selected, forward);
+                    if let Some(layout) = layout {
+                        menu.window_start = layout.window_start;
+                    }
+                    menu.selected = next_selectable(menu.items.visible(), menu.selected, forward);
                 }
                 self.render().non_fatal();
                 true
@@ -729,7 +745,13 @@ impl crate::screen::ContextMenuController {
         if items.is_empty() {
             return None;
         }
-        let layout = context_menu_layout(items, menu.anchor, viewport, menu.selected);
+        let layout = context_menu_layout_from(
+            items,
+            menu.anchor,
+            viewport,
+            menu.window_start,
+            menu.selected,
+        );
         (!layout.is_empty()).then_some(layout)
     }
     /// The cells these clients' menus will paint into `viewport`.
@@ -841,6 +863,8 @@ impl super::ContextMenuController {
                 plugin_id: None,
                 items: ContextMenuItems::AwaitingPlugin { configured },
                 selected: None,
+                window_start: 0,
+                pressed: None,
             },
         );
         request_id

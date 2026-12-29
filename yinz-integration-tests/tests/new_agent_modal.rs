@@ -1147,7 +1147,7 @@ context_menu {{
 "#, first.display(), second.display()))
         .start_with_plugin_server("#!/bin/sh\nprintf 'menu shell$ '\nwhile read -r line; do printf 'received %s\\n' \"$line\"; done\n");
     session.wait_until("shell ready", |s| s.contains("menu shell$"));
-    wait_for_plugins(&session, "both menu publishers loaded", |plugins| {
+    let plugins = wait_for_plugins(&session, "both menu publishers loaded", |plugins| {
         plugins
             .iter()
             .filter(|p| {
@@ -1159,14 +1159,27 @@ context_menu {{
             .count()
             == 2
     });
-    let labels = ["Configured", "Choose Alpha", "Choose Beta"];
+    // Both publish "Share" with the same local ID. Find the displayed
+    // identities from the host, independently of load order and priority.
+    let [alpha, beta] = ["Alpha", "Beta"].map(|name| {
+        let plugin = plugins
+            .iter()
+            .find(|p| {
+                p.configuration
+                    .get("label")
+                    .is_some_and(|label| label == name)
+            })
+            .unwrap();
+        format!("#{} Share", plugin.id)
+    });
+    let labels = ["Configured", &alpha, &beta];
     open_hook_menu(session.main_client(), &labels);
     session.send_stdin(b"\x1b[B\x1b[B\r");
     session.wait_until("higher priority action selected by key", |s| {
         s.contains("received Beta-1")
     });
     let menu = open_hook_menu(session.main_client(), &labels);
-    let row = menu.row_of_line("Choose Alpha").unwrap() + 1;
+    let row = menu.row_of_line(&alpha).unwrap() + 1;
     session.send_stdin(format!("\x1b[<0;8;{row}M\x1b[<0;8;{row}m").as_bytes());
     session.wait_until("other publisher selected by pointer", |s| {
         s.contains("received Alpha-1")

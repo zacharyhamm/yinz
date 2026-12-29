@@ -1323,6 +1323,10 @@ pub(crate) struct ContextMenuState {
     items: ContextMenuItems,
     /// Index into `items`, once they are `Ready`. Separators and disabled rows are never here.
     selected: Option<usize>,
+    /// First visible item, independent of the hover highlight.
+    window_start: usize,
+    /// A left press and its hit (possibly a border or separator).
+    pressed: Option<Option<usize>>,
 }
 
 /// Whether a menu yet knows what it says.

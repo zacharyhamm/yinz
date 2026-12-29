@@ -1653,3 +1653,106 @@ fn queued_menu_choice_expires_when_focus_moves_within_the_tab() {
     screen.update_active_pane_ids();
     assert!(queued.upgrade().is_none());
 }
+
+#[test]
+fn queued_menu_choice_expires_on_buttonless_hover_focus_change() {
+    let client = ClientId::new(1);
+    let mut screen = screen_with_menu_configured();
+    let left = screen.active_pane_id(client).unwrap();
+    let right = PaneId::Terminal(crate::TerminalId::new(2));
+    let tab = screen.get_active_tab_mut(client).unwrap();
+    tab.vertical_split(right, None, None, client, None, None)
+        .unwrap();
+    tab.update_focus_follows_mouse(true);
+    assert_eq!(screen.active_pane_id(client), Some(right));
+
+    let (tx, rx) = channels::unbounded();
+    screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(tx));
+    let request = screen.open_context_menu(click_context(right, (60, 5)), client);
+    let mut item = ContextMenuItem::new("Share", vec![]);
+    item.published = Some("share".into());
+    screen.set_context_menu_items(request, vec![item], Some(crate::PluginId::new(7)), client);
+    for key in [BareKey::Down, BareKey::Enter] {
+        assert!(screen.context_menu_handles_key(&Some(KeyWithModifier::new(key)), client));
+    }
+    let queued = rx
+        .try_iter()
+        .find_map(|(msg, _)| match msg {
+            PluginInstruction::ActivateContextMenuEntry { live, .. } => Some(live),
+            _ => None,
+        })
+        .unwrap();
+    for (column, expected, live) in [(60, right, true), (10, left, false), (60, right, false)] {
+        screen.handle_mouse_event(
+            MouseEvent::new_buttonless_motion(Position::new(5, column)),
+            client,
+        );
+        assert_eq!(screen.active_pane_id(client), Some(expected));
+        assert_eq!(queued.upgrade().is_some(), live);
+    }
+}
+
+fn overflowing_menu() -> (Screen, ClientId, Viewport) {
+    let size = Size { cols: 80, rows: 24 };
+    let mut screen = create_non_mirrored_screen(size);
+    let client = ClientId::new(1);
+    new_tab(&mut screen, 1, TabId::new(0));
+    screen.menus.context_menu = ContextMenu::defaults();
+    let mut context = click_context(screen.active_pane_id(client).unwrap(), (5, 8));
+    context.selected_text = Some("text".into());
+    let request = screen.open_context_menu(context, client);
+    let mut items = screen.menus.context_menu.items_for_plugin();
+    items.push(ContextMenuItem::separator());
+    for n in 1..=16 {
+        let mut item = ContextMenuItem::new(format!("Plugin action {n}"), vec![]);
+        item.published = Some(n.to_string());
+        items.push(item);
+    }
+    screen.set_context_menu_items(request, items, Some(crate::PluginId::new(7)), client);
+    (screen, client, size.into())
+}
+
+#[test]
+fn overflow_hover_keeps_the_published_row_under_the_click() {
+    let (mut screen, client, view) = overflowing_menu();
+    let (tx, rx) = channels::unbounded();
+    screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(tx));
+    let (tx, instructions) = channels::unbounded();
+    screen.core.bus.senders.to_screen = Some(SenderWithContext::new(tx));
+    let pos = Position::new(8, 6);
+    assert!(screen.context_menu_handles_key(&Some(KeyWithModifier::new(BareKey::Up)), client));
+    for event in [
+        MouseEvent::new_buttonless_motion(pos),
+        MouseEvent::new_left_press_event(pos),
+        MouseEvent::new_left_release_event(pos),
+    ] {
+        let layout = screen.menus.context_menu_layout_for(client, view).unwrap();
+        assert_eq!(layout.window_start, 3);
+        assert_eq!(layout.rows[7].label, "Plugin action 2");
+        screen.handle_mouse_event(event, client);
+    }
+    assert!(rx.try_iter().any(|(msg, _)| matches!(msg,
+        PluginInstruction::ActivateContextMenuEntry { handle, .. } if handle == "2")));
+    assert!(!instructions
+        .try_iter()
+        .any(|(msg, _)| matches!(msg, ScreenInstruction::ActivateContextMenuItem { .. })));
+}
+
+#[test]
+fn overflow_wheel_reaches_the_tail_and_cannot_retarget_a_press() {
+    let (mut screen, client, view) = overflowing_menu();
+    let pos = Position::new(8, 6);
+    for _ in 0..3 {
+        screen.handle_mouse_event(MouseEvent::new_scroll_down_event(pos), client);
+    }
+    let layout = screen.menus.context_menu_layout_for(client, view).unwrap();
+    assert_eq!(layout.rows.last().unwrap().label, "Plugin action 16");
+    screen.handle_mouse_event(MouseEvent::new_left_press_event(pos), client);
+    for _ in 0..3 {
+        screen.handle_mouse_event(MouseEvent::new_scroll_up_event(pos), client);
+    }
+    let layout = screen.menus.context_menu_layout_for(client, view).unwrap();
+    assert_eq!(layout.rows[7].label, "Close pane");
+    screen.handle_mouse_event(MouseEvent::new_left_release_event(pos), client);
+    assert!(screen.menus.context_menu_is_open(client));
+}

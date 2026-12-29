@@ -241,6 +241,24 @@ fn test_plugin_name_does_not_wait_for_plugin_map() {
 }
 
 #[test]
+fn context_menu_slot_is_exclusive_bounded_and_reclaimed() {
+    let executor = create_test_executor(2);
+    let first = PluginId::new(1);
+    let second = PluginId::new(2);
+    let menu = executor.register_context_menu(first);
+    assert_eq!(executor.register_context_menu(second), menu);
+    for id in 3..=8 {
+        assert_ne!(executor.register_plugin(PluginId::new(id)), menu);
+    }
+    assert_eq!(executor.thread_count(), 3);
+    executor.unregister_plugin(first);
+    assert_eq!(executor.thread_count(), 3);
+    executor.unregister_plugin(second);
+    assert_eq!(executor.thread_count(), 2);
+    assert_eq!(executor.register_context_menu(first), menu);
+}
+
+#[test]
 fn test_plugins_spread_across_threads_before_sharing() {
     // A plugin's jobs queue strictly behind its thread-mates', so plugins
     // only share a thread once every thread has a tenant. The old policy

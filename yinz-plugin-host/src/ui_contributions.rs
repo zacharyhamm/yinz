@@ -12,6 +12,7 @@ use yinz_types::data::StatusSegmentView;
 use yinz_types::internal_ids::ContextMenuRequestId;
 
 mod menu;
+pub(crate) use menu::is_builtin_menu;
 use menu::{MenuEntry, MenuRequest};
 
 const MAX_ID_BYTES: usize = 64;

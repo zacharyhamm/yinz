@@ -471,7 +471,7 @@ impl Plugin for MenuPublisher {
         host.subscribe_context_menu_activations().unwrap();
         host.put_context_menu_entry(yinz_plugin_sdk::ContextMenuEntry {
             id: "fork_agent".into(),
-            label: format!("Choose {}", self.name),
+            label: "Share".into(),
             audience: yinz_plugin_sdk::StatusAudience::Actor,
             priority: config["priority"].parse().unwrap(),
             pane_type: Some(yinz_plugin_sdk::MenuPaneType::Terminal),

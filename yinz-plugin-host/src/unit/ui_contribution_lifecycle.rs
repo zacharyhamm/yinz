@@ -498,18 +498,40 @@ fn context_menu_snapshot_does_not_wait_for_busy_publisher_and_reload_expires_cho
     use yinz_types::data::{ContextMenuContext, ContextMenuEntry};
     use yinz_types::input::layout::RunPluginLocation;
     use yinz_types::pane_id::PaneId;
-    let mut test = TestBridge::new();
+    // Saturate the general pool with one publisher before loading the builtin.
+    let mut test = TEST_EXECUTOR_THREADS.with(|threads| {
+        let previous = threads.replace(1);
+        let test = TestBridge::new();
+        threads.set(previous);
+        test
+    });
+    test.bridge.worker_image = Some(
+        crate::plugin_authoring::worker::pin_server_executable()
+            .unwrap()
+            .into_test_companion(),
+    );
     test.bridge.add_client(FIRST).unwrap();
     let context = test.peer_context(1, 1, "idle");
     test.load(context).unwrap();
     let ui = test.bridge.ui.clone();
     let pane = PaneId::Plugin(PLUGIN);
     ui.set_targets(FIRST, [Target::Pane(pane)].into());
-    let mut hook = crate::test_env::test_env();
-    hook.plugin_config.location = RunPluginLocation::Yinz(PluginTag::new("context-menu"));
-    hook.ui = Some(ui.clone());
-    hook.generation = Some(100);
-    hook.plugin_id = PluginId::new(2);
+    let (hook, _) = test
+        .bridge
+        .load_plugin(
+            &Some(RunPlugin {
+                location: RunPluginLocation::Yinz(PluginTag::new("context-menu")),
+                ..Default::default()
+            }),
+            None,
+            Size { rows: 1, cols: 80 },
+            None,
+            false,
+            Some(FIRST),
+            shown(),
+        )
+        .unwrap();
+    test.finish_reload(hook);
     let old = instance(&test);
     let publish = |plugin: &mut RunningPlugin| {
         plugin
@@ -529,23 +551,51 @@ fn context_menu_snapshot_does_not_wait_for_busy_publisher_and_reload_expires_cho
     };
     publish(&mut old.lock().unwrap());
     let release = test.hold_executor(PLUGIN);
-    let mut click = ContextMenuContext {
-        pane_id: pane,
-        client_id: FIRST,
-        ..Default::default()
-    };
+    let request = yinz_types::internal_ids::ContextMenuRequestId::new(1);
+    let mut bus = crate::Bus::new(vec![], None, None, None, None, None, None, None);
+    bus.senders = test.bridge.senders.clone();
     {
-        // Neither the executor nor the guest lock is available during snapshotting.
+        // Neither the executor nor the guest lock is available. Require the
+        // actual directed answer before releasing either, without a timing race.
         let _busy = old.lock().unwrap();
-        hook.prepare_menu(&mut click).unwrap();
+        crate::request_context_menu(
+            ContextMenuContext {
+                request_id: request,
+                pane_id: pane,
+                client_id: FIRST,
+                ..Default::default()
+            },
+            FIRST,
+            &Default::default(),
+            &Default::default(),
+            &mut test.bridge,
+            &Default::default(),
+            &bus,
+            &tokio::sync::mpsc::channel(1).0,
+        );
+        test.settle(hook);
     }
+    let items = test
+        .receiver::<ScreenInstruction>()
+        .try_iter()
+        .find_map(|(msg, _)| match msg {
+            ScreenInstruction::SetContextMenu {
+                request_id,
+                plugin_id: Some(id),
+                client_id,
+                items,
+            } if (request_id, id, client_id) == (request, hook, FIRST) => Some(items),
+            _ => None,
+        })
+        .expect("builtin answered before the publisher resumed");
+    assert_eq!(items[0].label, "Action");
     let live = Arc::new(());
     let choice = ui
         .choose_menu_entry(
             FIRST,
-            click.request_id,
+            request,
             pane,
-            click.items[0].published.as_ref().unwrap(),
+            items[0].published.as_ref().unwrap(),
             Arc::downgrade(&live),
         )
         .unwrap();
@@ -560,4 +610,5 @@ fn context_menu_snapshot_does_not_wait_for_busy_publisher_and_reload_expires_cho
     publish(&mut new.lock().unwrap());
     rejected(&choice, FIRST, &mut new.lock().unwrap());
     test.bridge.unload_plugin(PLUGIN).unwrap();
+    test.bridge.unload_plugin(hook).unwrap();
 }

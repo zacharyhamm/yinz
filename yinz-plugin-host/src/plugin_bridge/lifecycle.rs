@@ -756,7 +756,11 @@ impl PluginBridge {
                     reload: false,
                 });
 
-                self.plugin_executor.register_plugin(plugin_id);
+                if crate::ui_contributions::is_builtin_menu(&loading_context.plugin_config) {
+                    self.plugin_executor.register_context_menu(plugin_id);
+                } else {
+                    self.plugin_executor.register_plugin(plugin_id);
+                }
                 if let Err(error) = self.prepare_manifest(
                     plugin_id,
                     loading_context.plugin_config.clone(),

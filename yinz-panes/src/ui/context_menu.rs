@@ -148,6 +148,17 @@ pub fn context_menu_layout(
     viewport: Viewport,
     selected: Option<usize>,
 ) -> ContextMenuLayout {
+    context_menu_layout_from(items, anchor, viewport, 0, selected)
+}
+
+/// Keep the current window until the selection leaves it or the viewport changes.
+pub fn context_menu_layout_from(
+    items: &[ContextMenuItem],
+    anchor: Position,
+    viewport: Viewport,
+    start: usize,
+    selected: Option<usize>,
+) -> ContextMenuLayout {
     let empty = ContextMenuLayout {
         x: viewport.x,
         y: viewport.y,
@@ -169,7 +180,14 @@ pub fn context_menu_layout(
 
     // How many rows there is room for, once the borders have taken theirs.
     let max_rows = viewport.rows.saturating_sub(BORDER_ROWS);
-    let (window_start, window_len) = window_for(items.len(), max_rows, selected);
+    let window_len = items.len().min(max_rows);
+    let mut window_start = start.min(items.len() - window_len);
+    if let Some(index) = selected {
+        // PageDown in the permission dialog can request a bottom row past
+        // the list. Keep the final page visible in that case.
+        let index = index.min(items.len() - 1);
+        window_start = window_start.clamp((index + 1).saturating_sub(window_len), index);
+    }
     let more_above = window_start > 0;
     let more_below = window_start + window_len < items.len();
 
@@ -213,26 +231,6 @@ pub fn context_menu_layout(
         more_above,
         more_below,
     }
-}
-
-/// Which slice of a too-long item list to show, keeping `selected` on screen.
-///
-/// The window is anchored at the top until the selection would fall off the bottom, then follows
-/// it. Simpler than centring the selection, and it means a menu the user has not touched shows its
-/// first item first - which is the one they are most likely to want.
-fn window_for(item_count: usize, max_rows: usize, selected: Option<usize>) -> (usize, usize) {
-    if max_rows == 0 {
-        return (0, 0);
-    }
-    if item_count <= max_rows {
-        return (0, item_count);
-    }
-    let start = match selected {
-        Some(selected) if selected >= max_rows => selected + 1 - max_rows,
-        _ => 0,
-    };
-    let start = start.min(item_count - max_rows);
-    (start, max_rows)
 }
 
 /// Where the box's top-left corner goes: at the anchor, flipped at an edge, clamped

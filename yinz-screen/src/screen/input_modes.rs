@@ -471,6 +471,9 @@ impl Screen {
         for (client, old, scrolled) in before {
             let new = self.active_pane_id(client);
             if old != new {
+                // Hover focus can change without a session report. A queued
+                // menu callback must not act on the newly focused pane.
+                self.menus.menu_choices.remove(&client);
                 if let (Some(old), Some(new)) = (old, new) {
                     self.report_key_passthrough_state(client, old, new);
                 }

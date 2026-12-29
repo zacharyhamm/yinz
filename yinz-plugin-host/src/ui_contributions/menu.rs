@@ -64,6 +64,10 @@ pub(super) struct MenuRequest {
     chosen: Option<(Action, Weak<()>)>,
 }
 
+pub(crate) fn is_builtin_menu(config: &yinz_config::plugins::PluginConfig) -> bool {
+    matches!(&config.location, yinz_types::input::layout::RunPluginLocation::Yinz(tag) if tag.as_str() == "context-menu")
+}
+
 impl PluginEnv {
     pub(crate) fn put_menu_entry(&self, entry: ContextMenuEntry) -> Result<()> {
         validate(&entry.id, MAX_ID_BYTES).context("invalid menu entry ID")?;
@@ -131,21 +135,32 @@ impl PluginEnv {
             "stale menu request"
         );
         let mut handles = BTreeMap::new();
-        if self.plugin_config.is_builtin()
-            && self.plugin_config.location.display() == "yinz:context-menu"
-        {
+        if is_builtin_menu(&self.plugin_config) {
             let mut rows: Vec<_> = menus
                 .iter()
                 .filter(|(_, row)| row.visible(client) && row.matches(context))
                 .collect();
             rows.sort_by_key(|(_, row)| std::cmp::Reverse(row.entry.priority));
+            let mut seen = HashSet::new();
+            let mut duplicates = HashSet::new();
+            for (_, row) in &rows {
+                if !seen.insert(&row.entry.label) {
+                    duplicates.insert(&row.entry.label);
+                }
+            }
             for ((owner, id), row) in rows {
                 let token = uuid::Uuid::new_v4().to_string();
                 let mut action = Action::new(owner.clone(), client, id.clone(), row.revision);
                 action.menu_request = Some(context.request_id);
                 handles.insert(token.clone(), action);
                 context.items.push(ContextMenuItem {
-                    label: row.entry.label.clone(),
+                    // The renderer trims the right edge. Put the public plugin
+                    // ID first so long, identical labels remain distinguishable.
+                    label: if duplicates.contains(&row.entry.label) {
+                        format!("#{} {}", owner.plugin_id, row.entry.label)
+                    } else {
+                        row.entry.label.clone()
+                    },
                     published: Some(token),
                     ..Default::default()
                 });

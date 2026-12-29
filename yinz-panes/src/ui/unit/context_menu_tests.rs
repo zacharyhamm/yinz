@@ -104,6 +104,23 @@ fn the_window_follows_the_selection_down_the_list() {
 }
 
 #[test]
+fn a_scrolled_window_moves_only_to_reveal_selection_or_fit_the_viewport() {
+    let items = items(&["1", "2", "3", "4", "5", "6", "7", "8"]);
+    let start = |rows, selected| {
+        context_menu_layout_from(&items, Position::new(0, 0), viewport(40, rows), 2, selected)
+            .window_start
+    };
+    assert_eq!(start(6, None), 2);
+    assert_eq!(start(6, Some(2)), 2);
+    assert_eq!(start(6, Some(5)), 2);
+    assert_eq!(start(6, Some(1)), 1);
+    assert_eq!(start(6, Some(6)), 3);
+    assert_eq!(start(6, Some(10)), 4);
+    assert_eq!(start(5, Some(5)), 3);
+    assert_eq!(start(10, Some(5)), 0);
+}
+
+#[test]
 fn hit_testing_agrees_with_the_layout_for_every_row() {
     let items = items(&["Copy", "-", "Paste", "Close"]);
     let layout = context_menu_layout(&items, Position::new(3, 7), viewport(80, 24), None);
