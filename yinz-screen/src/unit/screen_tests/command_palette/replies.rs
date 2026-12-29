@@ -619,6 +619,41 @@ fn enter_pressed_while_the_session_list_opens_chooses_its_best_match() {
 }
 
 #[test]
+fn enter_rejects_a_selected_status_action_before_discovery_refreshes() {
+    let mut screen = screen();
+    let bar = yinz_runtime::plugin_location::run_plugin_from_url("yinz:status-bar").unwrap();
+    screen
+        .get_active_tab_mut(CLIENT)
+        .unwrap()
+        .new_tiled_pane(
+            PaneId::Plugin(PluginId::new(50)),
+            None,
+            Some(Run::Plugin(RunPluginOrAlias::RunPlugin(bar))),
+            false,
+            false,
+            true,
+            Some(CLIENT),
+            None,
+            Some(true),
+        )
+        .unwrap();
+    let mut view = SourceView::root(screen);
+    view.reply(&["unique-build"]);
+    view.type_text("unique-build");
+    assert!(view.paint().contains("› unique-build"));
+
+    // Hide the bar and press Enter without delivering another provider reply.
+    view.screen
+        .get_active_tab_mut(CLIENT)
+        .unwrap()
+        .toggle_active_pane_no_ui_fullscreen(CLIENT);
+    assert_eq!(view.enter(), None);
+    assert!(view
+        .paint()
+        .contains("This status action is no longer available"));
+}
+
+#[test]
 fn enter_at_the_root_waits_for_every_plugin() {
     let mut view = SourceView::closed(screen());
     view.register("one", "1");

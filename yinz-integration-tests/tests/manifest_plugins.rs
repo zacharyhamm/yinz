@@ -2546,12 +2546,17 @@ fn status_bar_palette_requires_visible_ui_and_matches_literal_label() {
         yinz_types::input::actions::Action::ToggleFocusNoUiFullscreen,
     ]);
     assert_eq!(code, 0, "{output}");
-    session.wait_until("selected result outlives its bar", |g| {
-        g.contains("Status bar: **Build**") && !g.contains("**Build**=1")
+    // Discovery can remove the selection before either render or Enter.
+    // The screen test exercises Enter before refresh with controlled replies.
+    let removed = r#"No matches for "**Build**""#;
+    session.wait_until("bar hidden with palette open", |g| {
+        !g.contains("**Build**=1")
+            && (palette_choice_ready(&g.text, "**Build**", "Status bar: **Build**")
+                || g.contains(removed))
     });
     session.send_stdin(b"\r");
     session.wait_until("hidden button rejected", |g| {
-        g.contains("This status action is no longer available")
+        g.contains("This status action is no longer available") || g.contains(removed)
     });
     session.send_stdin(b"\x1b");
     session.wait_until("palette closes after rejection", |g| {
