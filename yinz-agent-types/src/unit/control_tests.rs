@@ -3,6 +3,45 @@ use crate::hook_wire::{flat::FlatHook, HookEvent};
 use yinz_core::internal_ids::TerminalId;
 
 #[test]
+fn terminal_frame_preserves_bytes_as_padded_base64() {
+    for (bytes, encoded) in [
+        (&b""[..], ""),
+        (b"\xe2", "4g=="),
+        (b"\x98\x83", "mIM="),
+        (b"\x1b[H\xe2\x98\x83", "G1tI4piD"),
+        (b"\xfb\xff\0\x80", "+/8AgA=="),
+    ] {
+        let frame = TerminalFrame {
+            cols: 80,
+            rows: 24,
+            cursor: "g:1".into(),
+            snapshot: false,
+            snapshot_continues: false,
+            supports_kitty_keyboard_protocol: true,
+            data: bytes.to_vec(),
+        };
+        let wire = serde_json::json!({
+            "cols":80, "rows":24, "cursor":"g:1", "snapshot":false,
+            "snapshot_continues":false, "supports_kitty_keyboard_protocol":true, "data":encoded
+        });
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+        assert_eq!(
+            serde_json::from_value::<TerminalFrame>(wire).unwrap(),
+            frame
+        );
+    }
+}
+
+#[test]
+fn terminal_frame_rejects_invalid_base64_and_byte_arrays() {
+    use serde_json::json;
+    for data in [json!("!"), json!("4g"), json!("-_8="), json!([226])] {
+        let wire = json!({"cols":80,"rows":24,"cursor":"g:1","snapshot":false,"data":data});
+        assert!(serde_json::from_value::<TerminalFrame>(wire).is_err());
+    }
+}
+
+#[test]
 fn provider_usage_responses_preserve_legacy_and_unavailable_shapes() {
     let legacy = serde_json::to_value(AgentResponse::new(AgentOutcome::Ok)).unwrap();
     assert!(legacy.get("usage").is_none());

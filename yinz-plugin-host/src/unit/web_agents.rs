@@ -2977,6 +2977,101 @@ fn web_agents_annotations_projection_admits_whole_entries_in_budget_order() {
 }
 
 #[test]
+fn web_terminal_polling_and_admission_encode_the_same_bytes_as_native_reads() {
+    use yinz_types::agent::control::TerminalFrame;
+
+    let (_dir, data) = data();
+    let agent = live("session", AgentState::Idle, true);
+    let identity = json!({"id": agent.id, "kind": "codex", "session_id": "conversation"});
+    let (tx, rx) = channels::unbounded();
+    let senders = ThreadSenders {
+        context: Some(crate::test_env::test_context()),
+        to_screen: Some(SenderWithContext::new(tx)),
+        ..Default::default()
+    };
+    let chunks = [&b"\x1b[H\xe2"[..], b"\x98\x83", b"\0\xff\x80", b""];
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let next = || rx.recv_timeout(Duration::from_secs(5)).unwrap().0;
+            let lookup = || {
+                let ScreenInstruction::WebLiveAgents { reply } = next() else {
+                    panic!("expected live agents lookup");
+                };
+                reply.send(vec![agent.clone()]).unwrap();
+            };
+            let answer = |bytes: &[u8], cursor: &str, expected| {
+                let ScreenInstruction::AgentControlReply(
+                    AgentRequest::WebGuarded { action, .. },
+                    reply,
+                ) = next()
+                else {
+                    panic!("expected guarded read");
+                };
+                assert_eq!(action, expected);
+                reply
+                    .send(AgentResponse {
+                        terminal: Some(TerminalFrame {
+                            cols: 80,
+                            rows: 24,
+                            cursor: cursor.into(),
+                            snapshot: false,
+                            snapshot_continues: false,
+                            supports_kitty_keyboard_protocol: false,
+                            data: bytes.to_vec(),
+                        }),
+                        ..AgentResponse::new(AgentOutcome::Ok)
+                    })
+                    .unwrap();
+            };
+            for _ in 0..2 {
+                lookup();
+                answer(
+                    "\x1b[H☃".as_bytes(),
+                    "g:6",
+                    WebAgentAction::Terminal {
+                        after: Some("g:0".into()),
+                    },
+                );
+            }
+            lookup();
+            let mut offset = 6;
+            for bytes in chunks {
+                let after = Some(format!("g:{offset}"));
+                offset += bytes.len();
+                answer(
+                    bytes,
+                    &format!("g:{offset}"),
+                    WebAgentAction::TerminalWait {
+                        after,
+                        wait_ms: 1000,
+                    },
+                );
+            }
+        });
+        for op in ["terminal", "terminal_stream"] {
+            let request = json!({"op":op, "agent":identity, "after":"g:0"});
+            let reply = handle(
+                &request.to_string(),
+                true,
+                ClientId::new(1),
+                &senders,
+                &data,
+            );
+            let frame = &reply["ok"]["response"]["terminal"];
+            assert_eq!(frame["data"], "G1tI4piD", "{reply}");
+            assert_eq!(frame["cursor"], "g:6");
+        }
+        let terminal = WebTerminal::open(identity, senders, Arc::new(data)).unwrap();
+        let mut cursor = "g:6".to_owned();
+        for bytes in chunks {
+            let frame = terminal.read(Some(cursor), 1000).terminal.unwrap();
+            assert_eq!(frame.data, bytes);
+            cursor = frame.cursor;
+        }
+    });
+}
+
+#[test]
 fn web_terminal_resolves_once_and_guards_every_read_and_write() {
     let (_dir, data) = data();
     let data = Arc::new(data);

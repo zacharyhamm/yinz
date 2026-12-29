@@ -39,7 +39,7 @@ struct Fake {
     released: Watched<usize>,
 }
 
-fn frame(cursor: &str, data: &str, snapshot: bool) -> TerminalFrame {
+fn frame(cursor: &str, data: &[u8], snapshot: bool) -> TerminalFrame {
     TerminalFrame {
         cols: 80,
         rows: 24,
@@ -61,7 +61,7 @@ impl Fake {
     fn new() -> (Arc<Self>, std_mpsc::Sender<AgentResponse>) {
         let (frames, receiver) = std_mpsc::channel();
         let fake = Arc::new(Fake {
-            gate: Mutex::new(Gate::Frame(frame("g:0", "c25hcHNob3Q=", true))),
+            gate: Mutex::new(Gate::Frame(frame("g:0", b"snapshot", true))),
             gate_input: Mutex::new(Some(true.into())),
             gate_requests: Mutex::default(),
             refusal: Mutex::default(),
@@ -96,7 +96,7 @@ impl TerminalSession for FakeTerminal {
         let frames = self.frames.lock().unwrap();
         frames
             .recv_timeout(Duration::from_millis(wait_ms.into()))
-            .unwrap_or_else(|_| ok(frame(&after.unwrap_or_default(), "", false)))
+            .unwrap_or_else(|_| ok(frame(&after.unwrap_or_default(), b"", false)))
     }
     fn input(&self, data: WebTerminalInput) -> AgentResponse {
         self.inputs.lock().push(data);
@@ -324,6 +324,7 @@ async fn terminal_socket_streams_frames_and_writes_input_in_order() {
     let first = first_frame(&mut client).await;
     assert_eq!(first["terminal"]["cursor"], "g:0");
     assert_eq!(first["terminal"]["snapshot"], true);
+    assert_eq!(first["terminal"]["data"], "c25hcHNob3Q=");
     assert_eq!(first["input"], true);
     {
         // The plugin admitted the stream as this session, for this agent and cursor.
@@ -336,7 +337,7 @@ async fn terminal_socket_streams_frames_and_writes_input_in_order() {
         assert_eq!(requests[0].method, WebMethod::Post);
         assert_eq!(requests[0].auth.label, "Phone");
     }
-    frames.send(ok(frame("g:3", "YWJj", false))).unwrap();
+    frames.send(ok(frame("g:3", b"abc", false))).unwrap();
     let delta = next_json(&mut client).await;
     assert_eq!(delta["terminal"]["data"], "YWJj");
     assert_eq!(delta["terminal"]["cursor"], "g:3");
@@ -419,7 +420,7 @@ async fn terminal_socket_refuses_bad_credentials_and_plugin_refusals() {
             "gate status {status}"
         );
     }
-    *backend.gate.lock().unwrap() = Gate::Frame(frame("g:0", "", true));
+    *backend.gate.lock().unwrap() = Gate::Frame(frame("g:0", b"", true));
     *backend.refusal.lock().unwrap() = Some(TerminalRefusal {
         code: "target_changed".into(),
         message: "gone".into(),
@@ -481,7 +482,7 @@ async fn terminal_socket_pings_past_the_idle_timeout_and_closes_on_stop() {
     .await
     .expect("pings");
     assert_eq!(pings, 6);
-    frames.send(ok(frame("g:1", "eA==", false))).unwrap();
+    frames.send(ok(frame("g:1", b"x", false))).unwrap();
     assert_eq!(next_json(&mut client).await["terminal"]["data"], "eA==");
     served.server.stop();
     assert_eq!(close_code(&mut client).await, code::GOING_AWAY);
@@ -534,7 +535,7 @@ async fn terminal_socket_drops_a_peer_that_stops_reading() {
     // The peer keeps its connection open and reads nothing more. Output past what the
     // connection's buffers hold then blocks the server's send, where neither the pings
     // nor the peer timeout run: the send itself must give up on the peer.
-    let output = "A".repeat(1 << 20);
+    let output = vec![0; 3 * (1 << 18)]; // 1 MiB of base64
     for _ in 0..32 {
         frames.send(ok(frame("g:1", &output, false))).unwrap();
     }
@@ -603,14 +604,16 @@ async fn terminal_socket_limits_open_sockets_per_session() {
 #[tokio::test(flavor = "multi_thread")]
 async fn terminal_socket_settles_multipart_snapshots_without_waiting() {
     let (backend, frames) = Fake::new();
-    let mut part = frame("part:1", "cGFydA==", true);
+    let mut part = frame("part:1", b"part", true);
     part.snapshot_continues = true;
     *backend.gate.lock().unwrap() = Gate::Frame(part);
     let served = serve(backend.clone()).await;
     let mut client = connect(served.addr).await;
-    frames.send(ok(frame("capture", "ZW5k", false))).unwrap();
+    frames.send(ok(frame("capture", b"end", false))).unwrap();
     hello(&mut client, &served.token, None).await;
-    assert_eq!(next_json(&mut client).await["terminal"]["cursor"], "part:1");
+    let first = next_json(&mut client).await;
+    assert_eq!(first["terminal"]["cursor"], "part:1");
+    assert_eq!(first["terminal"]["data"], "cGFydA==");
     let body: serde_json::Value = serde_json::from_str(
         backend.gate_requests.lock().unwrap()[0]
             .body
@@ -648,7 +651,7 @@ async fn terminal_socket_settles_the_first_frame_of_a_resumed_stream() {
     let (backend, _frames) = Fake::new();
     // A client resuming a multipart snapshot can receive its final part first. That
     // part is no snapshot, and the client still withholds input until the next read.
-    *backend.gate.lock().unwrap() = Gate::Frame(frame("g:9", "ZW5k", false));
+    *backend.gate.lock().unwrap() = Gate::Frame(frame("g:9", b"end", false));
     let served = serve(backend.clone()).await;
     let mut client = connect(served.addr).await;
     hello(&mut client, &served.token, Some("part:2")).await;
@@ -729,7 +732,7 @@ async fn terminal_socket_takes_input_only_when_the_plugin_grants_it() {
         assert_eq!(first["input"], false, "grant {grant:?}");
         if step == 0 {
             // Output still streams. Later steps read from a closed fake, which is idle.
-            frames.send(ok(frame("g:5", "eA==", false))).unwrap();
+            frames.send(ok(frame("g:5", b"x", false))).unwrap();
             assert_eq!(next_json(&mut client).await["terminal"]["data"], "eA==");
         }
         client.send(input("x")).await.unwrap();

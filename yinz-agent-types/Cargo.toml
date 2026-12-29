@@ -14,6 +14,7 @@ schema = ["dep:schemars", "yinz-core/schema"]
 # Only `yinz-core` among workspace crates: the agent contracts sit above the core identities and
 # below `yinz-types`, and must not depend on layout or plugin contracts.
 [dependencies]
+base64 = { workspace = true }
 schemars = { workspace = true, optional = true }
 yinz-core = { workspace = true }
 serde = { workspace = true }

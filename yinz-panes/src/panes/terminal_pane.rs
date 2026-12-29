@@ -18,7 +18,6 @@ use crate::panes::{
 use crate::pty::VteBytes;
 use crate::route::NotificationEnd;
 use crate::ClientId;
-use base64::{engine::general_purpose::STANDARD, Engine};
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -139,7 +138,7 @@ impl WebTerminalSnapshot {
             snapshot: offset == 0,
             snapshot_continues: continues,
             supports_kitty_keyboard_protocol: self.supports_kitty_keyboard_protocol,
-            data: STANDARD.encode(&self.bytes[offset..end]),
+            data: self.bytes[offset..end].to_vec(),
         }
     }
 }
@@ -1513,7 +1512,7 @@ impl TerminalPaneOps for TerminalPane {
         let delta = after.and_then(|after| log.suffix(after));
         let snapshot = delta.is_none();
         let data = match delta {
-            Some(bytes) => STANDARD.encode(bytes),
+            Some(bytes) => bytes,
             None => {
                 if !self.parser_boundary.is_ground() || self.grid.is_mid_frame() {
                     return None;
@@ -1540,7 +1539,7 @@ impl TerminalPaneOps for TerminalPane {
                     });
                     return Some(snapshot.part(0, &log.generation));
                 }
-                STANDARD.encode(bytes)
+                bytes
             },
         };
         Some(TerminalFrame {

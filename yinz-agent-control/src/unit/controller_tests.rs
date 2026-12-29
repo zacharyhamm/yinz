@@ -113,7 +113,7 @@ impl AgentHost for RecordingHost {
             snapshot: false,
             snapshot_continues: false,
             supports_kitty_keyboard_protocol: false,
-            data: "x".repeat(output.saturating_sub(web_offset(after)) as usize),
+            data: vec![b'x'; output.saturating_sub(web_offset(after)) as usize],
         })
     }
 
@@ -1419,7 +1419,8 @@ fn terminal_waits_hold_until_output_deadline_or_target_change() {
     let response = last(&host);
     assert_eq!(response.outcome, AgentOutcome::Ok);
     let frame = response.terminal.unwrap();
-    assert_eq!((frame.cursor.as_str(), frame.data.as_str()), ("g:3", "xxx"));
+    assert_eq!(frame.cursor, "g:3");
+    assert_eq!(frame.data, b"xxx");
     assert!(agents.web_terminal_waits.is_empty());
 
     // A read behind the live end is answered at once.
@@ -1427,7 +1428,7 @@ fn terminal_waits_hold_until_output_deadline_or_target_change() {
         .handle(&mut host, wait("g:1"), client.clone(), start)
         .is_none());
     assert_eq!(replies(&host), 2);
-    assert_eq!(last(&host).terminal.unwrap().data, "xx");
+    assert_eq!(last(&host).terminal.unwrap().data, b"xx");
 
     // The deadline answers an idle read with an empty delta.
     assert!(agents
@@ -1436,7 +1437,8 @@ fn terminal_waits_hold_until_output_deadline_or_target_change() {
     agents.release_web_terminal_waits(&mut host, start + Duration::from_millis(1000));
     assert_eq!(replies(&host), 3);
     let frame = last(&host).terminal.unwrap();
-    assert_eq!((frame.cursor.as_str(), frame.data.as_str()), ("g:3", ""));
+    assert_eq!(frame.cursor, "g:3");
+    assert_eq!(frame.data, b"");
 
     // A pane that disappears answers its reader with target_changed.
     assert!(agents
@@ -1478,7 +1480,7 @@ fn terminal_waits_hold_until_output_deadline_or_target_change() {
         .handle(&mut host, wait("g:3"), client.clone(), start)
         .is_none());
     assert_eq!(replies(&host), 6);
-    assert_eq!(last(&host).terminal.unwrap().data, "");
+    assert_eq!(last(&host).terminal.unwrap().data, b"");
 }
 
 #[test]

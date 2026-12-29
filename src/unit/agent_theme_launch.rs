@@ -480,10 +480,7 @@ printf '\r\nSHELL_STATUS=%s\r\nPROMPT> echo ok\r\nok' "$?"
     );
     let frame = pane.web_terminal_frame(None).unwrap();
     assert!(frame.snapshot);
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(frame.data)
-        .unwrap();
-    assert!(String::from_utf8_lossy(&bytes).contains("PROMPT> echo ok"));
+    assert!(String::from_utf8_lossy(&frame.data).contains("PROMPT> echo ok"));
 }
 
 #[test]

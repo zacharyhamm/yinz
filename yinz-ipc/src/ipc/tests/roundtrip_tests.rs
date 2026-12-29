@@ -6553,6 +6553,57 @@ fn agent_create_project_roundtrip() {
 }
 
 #[test]
+fn terminal_frame_agent_control_json_is_compatible_with_older_peers() {
+    use crate::client_server_contract::client_server_contract::{
+        server_to_client_msg::Message::AgentControlJson, ServerToClientMsg as Wire,
+    };
+    use serde_json::json;
+    use yinz_types::agent::control::{AgentResponse, TerminalFrame};
+
+    // Older peers omit the continuation and keyboard flags.
+    let mut legacy = json!({
+        "outcome":"ok", "agents":[], "spawned":null, "output":null,
+        "message":null, "acknowledged":false, "turn_id":null,
+        "terminal":{"cols":80,"rows":24,"cursor":"g:4","snapshot":true,"data":"+/8AgA=="}
+    });
+    let wire = |response: &serde_json::Value| Wire {
+        message: Some(AgentControlJson(response.to_string())),
+        ..Default::default()
+    };
+    let mut frame = TerminalFrame {
+        cols: 80,
+        rows: 24,
+        cursor: "g:4".into(),
+        snapshot: true,
+        snapshot_continues: false,
+        supports_kitty_keyboard_protocol: false,
+        data: b"\xfb\xff\0\x80".to_vec(),
+    };
+    let response = |frame| {
+        ServerToClientMsg::AgentControl(AgentResponse {
+            terminal: Some(frame),
+            ..Default::default()
+        })
+    };
+    let decoded = ServerToClientMsg::try_from(wire(&legacy)).unwrap();
+    assert_eq!(decoded, response(frame.clone()));
+    test_server_roundtrip!(decoded);
+
+    frame.snapshot_continues = true;
+    frame.supports_kitty_keyboard_protocol = true;
+    let current = response(frame);
+    let Some(AgentControlJson(encoded)) = Wire::from(current.clone()).message else {
+        panic!("expected AgentControlJson");
+    };
+    let encoded: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(encoded["terminal"]["data"], legacy["terminal"]["data"]);
+    test_server_roundtrip!(current);
+
+    legacy["terminal"]["data"] = json!("not base64");
+    assert!(ServerToClientMsg::try_from(wire(&legacy)).is_err());
+}
+
+#[test]
 fn web_peer_guarded_agent_control_roundtrip() {
     use yinz_types::agent::control::{AgentRequest, WebAgentAction};
     use yinz_types::internal_ids::TerminalId;

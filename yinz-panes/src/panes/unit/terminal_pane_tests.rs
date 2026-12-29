@@ -2326,7 +2326,6 @@ fn provider_marker(id: &str, action: JobMarker, provider: &str) -> Vec<u8> {
 
 #[test]
 fn theme_job_markers_preserve_application_parser_and_replay_order() {
-    use base64::{engine::general_purpose::STANDARD, Engine};
     let resume = theme_marker("shell-job", JobMarker::Start);
     let pause = theme_marker("shell-job", JobMarker::Pause);
     let mut pane = make_pane_for_ingest();
@@ -2373,15 +2372,11 @@ fn theme_job_markers_preserve_application_parser_and_replay_order() {
         );
     }
     let delta = pane.web_terminal_frame(Some(&initial.cursor)).unwrap();
-    assert_eq!(
-        STANDARD.decode(delta.data).unwrap(),
-        b"\xc3\xa9\x1b]52;c;?\x07\x1b[38;5;42mTEXT"
-    );
+    assert_eq!(delta.data, b"\xc3\xa9\x1b]52;c;?\x07\x1b[38;5;42mTEXT");
 }
 
 #[test]
 fn theme_job_markers_end_abandoned_sequences_before_shell_output() {
-    use base64::{engine::general_purpose::STANDARD, Engine};
     for partial in [
         &b"\x1b]2;unfinished"[..],
         b"\x1b[38;",
@@ -2416,7 +2411,7 @@ fn theme_job_markers_end_abandoned_sequences_before_shell_output() {
             if !partial.starts_with(b"\x1b_G") {
                 assert!(frame.snapshot);
             }
-            let data = String::from_utf8(STANDARD.decode(frame.data).unwrap()).unwrap();
+            let data = String::from_utf8(frame.data).unwrap();
             assert!(data.contains("PROMPT> echo ok"), "{data:?}");
             assert!(!data.contains("yinz-agent-theme"));
         }
@@ -2425,7 +2420,6 @@ fn theme_job_markers_end_abandoned_sequences_before_shell_output() {
 
 #[test]
 fn theme_job_markers_isolate_exit_reply_from_shell_and_active_title() {
-    use base64::{engine::general_purpose::STANDARD, Engine};
     use JobMarker::*;
     let mut pane = make_pane_for_ingest();
     let initial = pane.web_terminal_frame(None).unwrap();
@@ -2450,10 +2444,7 @@ fn theme_job_markers_isolate_exit_reply_from_shell_and_active_title() {
         Some(crate::panes::AnsiCode::ColorIndex(42))
     );
     let delta = pane.web_terminal_frame(Some(&initial.cursor)).unwrap();
-    assert_eq!(
-        STANDARD.decode(delta.data).unwrap(),
-        b"AGENTSHELL\x1b[38;5;42mTEXT"
-    );
+    assert_eq!(delta.data, b"AGENTSHELL\x1b[38;5;42mTEXT");
 
     pane.handle_pty_bytes(theme_marker("active", Start));
     pane.drain_agent_theme_updates();
@@ -2469,7 +2460,6 @@ fn theme_job_markers_isolate_exit_reply_from_shell_and_active_title() {
 
 #[test]
 fn theme_job_markers_abandon_only_the_paused_jobs_partial_input() {
-    use base64::{engine::general_purpose::STANDARD, Engine};
     use JobMarker::*;
     let mut pane = make_pane_for_ingest();
     let initial = pane.web_terminal_frame(None).unwrap();
@@ -2506,7 +2496,7 @@ fn theme_job_markers_abandon_only_the_paused_jobs_partial_input() {
         for after in [Some(cursor.as_str()), None] {
             let frame = terminal.web_terminal_frame(after).unwrap();
             assert!(frame.snapshot);
-            let data = String::from_utf8(STANDARD.decode(frame.data).unwrap()).unwrap();
+            let data = String::from_utf8(frame.data).unwrap();
             assert!(data.contains("PROMPT> echo ok"));
         }
     }
@@ -2626,7 +2616,6 @@ fn theme_job_markers_ignore_stale_and_paused_exits_during_a_live_command() {
 
 #[test]
 fn theme_job_markers_clean_exit_keeps_web_deltas_and_waits_for_host_reply() {
-    use base64::{engine::general_purpose::STANDARD, Engine};
     let mut pane = make_pane_for_ingest();
     let initial = pane.web_terminal_frame(None).unwrap();
     pane.handle_pty_bytes(
@@ -2649,10 +2638,7 @@ fn theme_job_markers_clean_exit_keeps_web_deltas_and_waits_for_host_reply() {
     assert!(updates[0].snapshot.is_none());
     let delta = pane.web_terminal_frame(Some(&initial.cursor)).unwrap();
     assert!(!delta.snapshot);
-    assert_eq!(
-        STANDARD.decode(delta.data).unwrap(),
-        b"AGENT\x1b]52;c;?\x07PROMPT>"
-    );
+    assert_eq!(delta.data, b"AGENT\x1b]52;c;?\x07PROMPT>");
 }
 
 #[test]
@@ -4680,8 +4666,8 @@ fn web_terminal_snapshot_replays_cells_and_cursor_in_xterm() {
         assert!(!update.snapshot);
         (
             cols,
-            snapshot.data,
-            update.data,
+            serde_json::json!(snapshot)["data"].take(),
+            serde_json::json!(update)["data"].take(),
             pane.grid.dump_screen(false),
         )
     };
@@ -4747,7 +4733,6 @@ fn web_terminal_modes_and_live_alternate_replays_cells_and_cursor_in_xterm() {
 
 #[test]
 fn web_terminal_repeat_replays_cells_and_cursor_in_xterm() {
-    use base64::{engine::general_purpose::STANDARD, Engine};
     use serde_json::json;
     use yinz_types::agent::control::TerminalFrame;
 
@@ -4789,7 +4774,7 @@ fn web_terminal_repeat_replays_cells_and_cursor_in_xterm() {
     pane.handle_pty_bytes(b"\x1b[2".to_vec());
     let partial = pane.web_terminal_frame(Some(&first.cursor)).unwrap();
     assert!(!partial.snapshot);
-    assert_eq!(STANDARD.decode(&partial.data).unwrap(), b"\x1b[2");
+    assert_eq!(partial.data, b"\x1b[2");
     record(&pane, &partial);
 
     pane.handle_pty_bytes(b"b\x1b[".to_vec());
@@ -4804,7 +4789,7 @@ fn web_terminal_repeat_replays_cells_and_cursor_in_xterm() {
     pane.handle_pty_bytes(b"Z".to_vec());
     let delta = pane.web_terminal_frame(Some(&replacement.cursor)).unwrap();
     assert!(!delta.snapshot);
-    assert_eq!(STANDARD.decode(&delta.data).unwrap(), b"Z");
+    assert_eq!(delta.data, b"Z");
     record(&pane, &delta);
 
     run_xterm_replay(json!({ "repeat": { "steps": steps } }));
@@ -4832,7 +4817,6 @@ fn run_xterm_replay(cases: serde_json::Value) {
 
 #[test]
 fn web_terminal_multipart_snapshot_replays_cells_and_cursor_in_xterm() {
-    use base64::{engine::general_purpose::STANDARD, Engine};
     use serde_json::json;
     use yinz_types::agent::control::{AgentOutcome, AgentResponse, TerminalFrame};
     use yinz_types::web::MAX_RESPONSE_BODY;
@@ -4880,12 +4864,13 @@ fn web_terminal_multipart_snapshot_replays_cells_and_cursor_in_xterm() {
     let mut after = String::new();
     loop {
         parts.push(envelope(&part));
-        let count = STANDARD.decode(&part.data).unwrap().len();
+        let count = part.data.len();
         assert!(count <= 256 * 1024);
         raw_len += count;
         if !part.snapshot_continues {
             break;
         }
+        assert_eq!(count, 256 * 1024);
         after = part.cursor;
         part = pane.web_terminal_frame(Some(&after)).unwrap();
         assert!(!part.snapshot);
@@ -4894,7 +4879,7 @@ fn web_terminal_multipart_snapshot_replays_cells_and_cursor_in_xterm() {
     assert!(raw_len.div_ceil(3) * 4 > MAX_RESPONSE_BODY);
     let delta = pane.web_terminal_frame(Some(&part.cursor)).unwrap();
     assert!(!delta.snapshot && !delta.snapshot_continues);
-    assert_eq!(STANDARD.decode(&delta.data).unwrap(), tail);
+    assert_eq!(delta.data, tail);
     let colors: Vec<_> = pane
         .grid
         .as_character_lines()
@@ -4937,12 +4922,11 @@ fn web_terminal_multipart_snapshot_replays_cells_and_cursor_in_xterm() {
 
 #[test]
 fn web_terminal_snapshot_and_incremental_reads_follow_the_native_pane() {
-    use base64::{engine::general_purpose::STANDARD, Engine};
     let mut pane = make_pane_for_ingest();
     pane.handle_pty_bytes(b"normal buffer\x1b[?1049h\x1b[?2004h\x1b[31m".to_vec());
     pane.handle_pty_bytes("wide 界".as_bytes().to_vec());
     let first = pane.web_terminal_frame(None).unwrap();
-    let snapshot = String::from_utf8(STANDARD.decode(&first.data).unwrap()).unwrap();
+    let snapshot = String::from_utf8(first.data).unwrap();
     assert!(first.snapshot);
     assert!(!first.snapshot_continues);
     for text in ["normal buffer", "\x1b[?1049h", "wide 界", "\x1b[?2004h"] {
@@ -4953,7 +4937,7 @@ fn web_terminal_snapshot_and_incremental_reads_follow_the_native_pane() {
     pane.handle_pty_bytes(tail.to_vec());
     let delta = pane.web_terminal_frame(Some(&first.cursor)).unwrap();
     assert!(!delta.snapshot);
-    assert_eq!(STANDARD.decode(delta.data).unwrap(), tail);
+    assert_eq!(delta.data, tail);
     assert!(pane
         .web_terminal_frame(Some(&delta.cursor))
         .unwrap()
@@ -4975,14 +4959,12 @@ fn web_terminal_snapshot_and_incremental_reads_follow_the_native_pane() {
 
 #[test]
 fn web_terminal_repeat_invalidates_only_with_a_saved_character_even_before_kitty() {
-    use base64::{engine::general_purpose::STANDARD, Engine};
-
     let mut pane = make_web_terminal_pane(8, 4);
     let first = pane.web_terminal_frame(None).unwrap();
     pane.handle_pty_bytes(b"\x1b[2b".to_vec());
     let delta = pane.web_terminal_frame(Some(&first.cursor)).unwrap();
     assert!(!delta.snapshot);
-    assert_eq!(STANDARD.decode(&delta.data).unwrap(), b"\x1b[2b");
+    assert_eq!(delta.data, b"\x1b[2b");
 
     let mut bytes = b"A\x1b[2b".to_vec();
     bytes.extend(apc_b64("a=t,f=32,s=1,v=1,i=1,q=2", &[255; 4]));
@@ -4996,15 +4978,13 @@ fn web_terminal_repeat_invalidates_only_with_a_saved_character_even_before_kitty
 
 #[test]
 fn web_terminal_snapshot_refreshes_only_after_effective_color_changes() {
-    use base64::{engine::general_purpose::STANDARD, Engine};
-
     let mut pane = make_web_terminal_pane(8, 4);
     let first = pane.web_terminal_frame(None).unwrap();
     let check_snapshot = |pane: &mut TerminalPane, after: &str, colors: &[&str]| {
         let frame = pane.web_terminal_frame(Some(after)).unwrap();
         assert!(frame.snapshot && !frame.snapshot_continues);
         assert_ne!(frame.cursor, after);
-        let data = String::from_utf8(STANDARD.decode(&frame.data).unwrap()).unwrap();
+        let data = String::from_utf8(frame.data).unwrap();
         for color in colors {
             assert!(data.contains(color), "missing {color:?} in {data:?}");
         }
@@ -5061,8 +5041,6 @@ fn web_terminal_snapshot_refreshes_only_after_effective_color_changes() {
 
 #[test]
 fn web_terminal_snapshot_replaces_cursors_after_kitty_movement_or_scroll() {
-    use base64::{engine::general_purpose::STANDARD, Engine};
-
     for (prefix, cols, position, viewport) in [
         (&b"top\r\nab"[..], 2, (5, 1, true), "top\nab  X"),
         (
@@ -5088,7 +5066,7 @@ fn web_terminal_snapshot_replaces_cursors_after_kitty_movement_or_scroll() {
         let replacement = pane.web_terminal_frame(Some(&first.cursor)).unwrap();
         assert!(replacement.snapshot && !replacement.snapshot_continues);
         assert_ne!(replacement.cursor, first.cursor);
-        let bytes = STANDARD.decode(&replacement.data).unwrap();
+        let bytes = replacement.data;
         assert!(!bytes.windows(3).any(|prefix| prefix == b"\x1b_G"));
         let mut replay = make_web_terminal_pane(8, 4);
         replay.handle_pty_bytes(bytes);
@@ -5101,8 +5079,6 @@ fn web_terminal_snapshot_replaces_cursors_after_kitty_movement_or_scroll() {
 
 #[test]
 fn web_terminal_snapshot_keeps_delta_cursor_for_kitty_commands_without_text_effects() {
-    use base64::{engine::general_purpose::STANDARD, Engine};
-
     let mut pane = make_web_terminal_pane(8, 4);
     let first = pane.web_terminal_frame(None).unwrap();
     let mut cursor = first.cursor;
@@ -5117,7 +5093,7 @@ fn web_terminal_snapshot_keeps_delta_cursor_for_kitty_commands_without_text_effe
         assert_eq!(pane.grid.kitty_placement_count(), placements);
         let delta = pane.web_terminal_frame(Some(&cursor)).unwrap();
         assert!(!delta.snapshot && !delta.snapshot_continues, "{control}");
-        assert_eq!(STANDARD.decode(delta.data).unwrap(), [text]);
+        assert_eq!(delta.data, [text]);
         cursor = delta.cursor;
     }
     assert_eq!(pane.grid.dump_screen(false).trim_end(), "ABC");
@@ -5135,8 +5111,6 @@ fn make_pane_with_multipart_web_snapshot() -> TerminalPane {
 
 #[test]
 fn web_terminal_multipart_snapshot_restarts_after_default_color_changes() {
-    use base64::{engine::general_purpose::STANDARD, Engine};
-
     let mut pane = make_pane_with_multipart_web_snapshot();
     let first = pane.web_terminal_frame(None).unwrap();
     assert!(first.snapshot && first.snapshot_continues);
@@ -5145,7 +5119,7 @@ fn web_terminal_multipart_snapshot_restarts_after_default_color_changes() {
     let replacement = pane.web_terminal_frame(Some(&first.cursor)).unwrap();
     assert!(replacement.snapshot && replacement.snapshot_continues);
     assert_ne!(replacement.cursor, first.cursor);
-    let bytes = STANDARD.decode(&replacement.data).unwrap();
+    let bytes = replacement.data;
     assert!(bytes.starts_with(b"\x1b[20l\x1b]10;#123456\x1b\\"));
 
     let mut baseline = pane.style.application;
@@ -5154,7 +5128,7 @@ fn web_terminal_multipart_snapshot_restarts_after_default_color_changes() {
     let updated = pane.web_terminal_frame(Some(&replacement.cursor)).unwrap();
     assert!(updated.snapshot && updated.snapshot_continues);
     assert_ne!(updated.cursor, replacement.cursor);
-    let bytes = STANDARD.decode(&updated.data).unwrap();
+    let bytes = updated.data;
     assert!(bytes.starts_with(b"\x1b[20l\x1b]10;#123456\x1b\\\x1b]11;#789abc\x1b\\"));
 }
 
@@ -5586,7 +5560,6 @@ fn theme_paused_codex_keeps_only_the_interrupted_query_samples() {
 
 #[test]
 fn theme_job_markers_protect_the_shell_before_a_paused_job_ends() {
-    use base64::{engine::general_purpose::STANDARD, Engine};
     use JobMarker::*;
     for partial in [
         b"\x1bP+q544e".as_slice(),
@@ -5632,7 +5605,7 @@ fn theme_job_markers_protect_the_shell_before_a_paused_job_ends() {
                 if !partial.starts_with(b"\x1b_G") {
                     assert!(frame.snapshot);
                 }
-                let data = String::from_utf8(STANDARD.decode(frame.data).unwrap()).unwrap();
+                let data = String::from_utf8(frame.data).unwrap();
                 assert!(data.contains(prompt), "{data:?}");
                 assert!(pane.web_terminal_frame(None).is_some());
                 assert!(pane.render(None).unwrap().is_some());

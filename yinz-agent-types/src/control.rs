@@ -723,8 +723,24 @@ pub struct TerminalFrame {
     pub snapshot_continues: bool,
     #[serde(default)]
     pub supports_kitty_keyboard_protocol: bool,
-    /// Base64 preserves split UTF-8 characters across reads.
-    pub data: String,
+    /// Raw terminal bytes, which can split a UTF-8 character across reads.
+    #[serde(with = "terminal_data")]
+    pub data: Vec<u8>,
+}
+
+mod terminal_data {
+    use base64::{display::Base64Display, engine::general_purpose::STANDARD, Engine};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(data: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&Base64Display::new(data, &STANDARD))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        STANDARD
+            .decode(String::deserialize(deserializer)?)
+            .map_err(serde::de::Error::custom)
+    }
 }
 
 impl AgentResponse {

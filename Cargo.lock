@@ -7141,6 +7141,7 @@ dependencies = [
 name = "yinz-agent-types"
 version = "0.1.7-alpha.5"
 dependencies = [
+ "base64 0.22.1",
  "schemars",
  "serde",
  "serde_json",

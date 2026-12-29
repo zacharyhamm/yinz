@@ -19485,7 +19485,6 @@ fn web_terminal_guarded_cursor_limit_precedes_snapshot_and_follows_identity_chec
 #[test]
 fn web_terminal_expires_idle_snapshot_even_if_the_pane_produces_no_output() {
     use crate::screen::agent_control::Reply;
-    use base64::{engine::general_purpose::STANDARD, Engine};
     use yinz_agent_control::host::AgentHost;
     use yinz_types::agent::control::WebAgentAction;
     let (mut screen, messages, _held) = setup("codex");
@@ -19497,7 +19496,7 @@ fn web_terminal_expires_idle_snapshot_even_if_the_pane_produces_no_output() {
         .unwrap();
     let native = screen.core.web_terminal_frame(PANE, None).unwrap();
     assert!(native.snapshot && !native.snapshot_continues);
-    let snapshot = String::from_utf8(STANDARD.decode(native.data).unwrap()).unwrap();
+    let snapshot = String::from_utf8(native.data).unwrap();
     assert!(snapshot.contains("initial contents"));
     let bytes = b"\x1b[3;4Hdelta";
     screen
@@ -19510,7 +19509,7 @@ fn web_terminal_expires_idle_snapshot_even_if_the_pane_produces_no_output() {
         .web_terminal_frame(PANE, Some(&native.cursor))
         .unwrap();
     assert!(!delta.snapshot);
-    assert_eq!(STANDARD.decode(delta.data).unwrap(), bytes);
+    assert_eq!(delta.data, bytes);
     let row = format!(
         "{}\r\n",
         "\x1b[38;2;201;202;203mA\x1b[38;2;204;205;206mB".repeat(36)
@@ -19549,7 +19548,6 @@ fn web_terminal_expires_idle_snapshot_even_if_the_pane_produces_no_output() {
 #[test]
 fn web_terminal_wait_answers_after_pty_output_for_local_and_peer_readers() {
     use crate::screen::agent_control::Reply;
-    use base64::{engine::general_purpose::STANDARD, Engine};
     use yinz_agent_control::host::AgentHost;
     use yinz_types::agent::control::WebAgentAction;
     let (mut screen, messages, _held) = setup("codex");
@@ -19558,7 +19556,12 @@ fn web_terminal_wait_answers_after_pty_output_for_local_and_peer_readers() {
     let first = screen.core.web_terminal_frame(PANE, None).unwrap();
     let now = Instant::now();
     let mut cursor = first.cursor;
-    for (peer, output) in [(false, &b"local"[..]), (true, &b"peer"[..])] {
+    for (peer, output) in [
+        (false, &b"local\xe2"[..]),
+        (false, b"\x98\x83\x1b["),
+        (false, b"31m\0\xff\x80"),
+        (true, b"peer"),
+    ] {
         let action = WebAgentAction::TerminalWait {
             after: Some(cursor.clone()),
             wait_ms: 5000,
@@ -19591,7 +19594,7 @@ fn web_terminal_wait_answers_after_pty_output_for_local_and_peer_readers() {
         assert_eq!(answered.len(), 1);
         let frame = answered.pop().unwrap().terminal.unwrap();
         assert!(!frame.snapshot);
-        assert_eq!(STANDARD.decode(frame.data).unwrap(), output);
+        assert_eq!(frame.data, output);
         cursor = frame.cursor;
     }
     // A read that times out returns an empty delta at the same cursor.
@@ -19605,7 +19608,7 @@ fn web_terminal_wait_answers_after_pty_output_for_local_and_peer_readers() {
     );
     screen.refresh_agent_controls_at(now + Duration::from_secs(5));
     let frame = replies(&messages, CLIENT).pop().unwrap().terminal.unwrap();
-    assert_eq!((frame.cursor, frame.data), (cursor, String::new()));
+    assert_eq!((frame.cursor, frame.data), (cursor, Vec::new()));
 }
 
 #[test]
@@ -19913,7 +19916,7 @@ fn web_terminal_pauses_until_desktop_scrollback_is_drained() {
         .unwrap();
     let frame = request(&mut screen, read).terminal.unwrap();
     assert!(!frame.snapshot);
-    assert_eq!(frame.data, "bmV3"); // "new"
+    assert_eq!(frame.data, b"new");
     for action in [raw, keys] {
         assert_eq!(request(&mut screen, action).outcome, AgentOutcome::Ok);
         assert_eq!(finish_paste(&writes), b"y");

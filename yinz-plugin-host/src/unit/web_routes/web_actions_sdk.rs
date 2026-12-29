@@ -762,7 +762,7 @@ fn terminal_stream_reselects_input_and_fences_canceled_deliveries() {
         snapshot: true,
         snapshot_continues: false,
         supports_kitty_keyboard_protocol: true,
-        data: "G1tI4piD".into(),
+        data: "\x1b[H☃".as_bytes().to_vec(),
     };
     let native = json!({"response": AgentResponse {
         terminal: Some(frame.clone()),
@@ -837,6 +837,7 @@ fn terminal_stream_reselects_input_and_fences_canceled_deliveries() {
             };
             assert_eq!(delivered.status, 200);
             let answer: Value = serde_json::from_str(&delivered.body).unwrap();
+            assert_eq!(answer["response"]["terminal"]["data"], "G1tI4piD");
             let response: AgentResponse =
                 serde_json::from_value(answer["response"].clone()).unwrap();
             assert_eq!(response.outcome, AgentOutcome::Ok);
