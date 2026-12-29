@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::io::{BufRead, BufReader};
 use std::time::Instant;
-use yinz_types::agent::{AgentSettings, CapturedMessage, MESSAGE_STREAM_BYTES};
+use yinz_types::agent::{message_sha256, AgentSettings, CapturedMessage, MESSAGE_STREAM_BYTES};
 
 fn verified_transcript(hook: &Value) -> Option<(File, std::fs::Metadata)> {
     let session = hook["session_id"].as_str().filter(|id| !id.is_empty())?;
@@ -340,25 +340,42 @@ pub fn codex_reports_until(
 ) -> serde_json::Result<(Vec<String>, Option<TranscriptCursor>)> {
     let mut raw: Value = serde_json::from_str(json)?;
     let hook = AgentHook::from_json(json)?;
-    let Some((messages, settings, cursor)) =
-        read(&hook, &mut raw, Replay::From(previous, deadline))
-    else {
-        return Ok((vec![prune_for_forward("codex", json.to_owned())?], None));
+    let (messages, cursor, json) = match read(&hook, &mut raw, Replay::From(previous, deadline)) {
+        Some((messages, settings, cursor)) => {
+            // The forwarding child must not replay the transcript on top of this batch.
+            raw.as_object_mut().unwrap().remove("transcript_path");
+            if let Some(model) = settings.model {
+                raw["model"] = model.into();
+            }
+            if let Some(effort) = settings.effort {
+                raw["effort"] = effort.into();
+            }
+            (messages, Some(cursor), serde_json::to_string(&raw)?)
+        },
+        None if json.len() <= HOOK_BROADCAST_MAX_BYTES || hook.hook_event_name() != "Stop" => {
+            return Ok((vec![prune_for_forward("codex", json.to_owned())?], None));
+        },
+        None => (Vec::new(), None, json.to_owned()),
     };
-    // The forwarding child must not replay the transcript again on top of this batch.
-    raw.as_object_mut().unwrap().remove("transcript_path");
-    if let Some(model) = settings.model {
-        raw["model"] = model.into();
-    }
-    if let Some(effort) = settings.effort {
-        raw["effort"] = effort.into();
-    }
     // Account for the tool preview and JSON escaping before deciding what fits.
-    let (_, native) = parse_hook_event("codex", serde_json::to_string(&raw)?)?;
-    if messages.is_empty() {
-        return Ok((vec![native], Some(cursor)));
-    }
-    let mut raw: Value = serde_json::from_str(&native)?;
+    let (bounded, mut native) = parse_hook_event("codex", json)?;
+    let more = cursor.as_ref().is_some_and(|cursor| cursor.more);
+    // Standalone Codex can go idle before the last JSONL line is flushed.
+    // Keep the original prose separately from the one bounded lifecycle hook.
+    let fallback = hook
+        .turn_id()
+        .zip(hook.last_assistant_message())
+        .filter(|(turn, text)| {
+            hook.hook_event_name() == "Stop"
+                && !hook.is_worker()
+                && !hook.message_incomplete()
+                && !turn.is_empty()
+                && !more
+                && bounded.last_assistant_message() != Some(*text)
+                && !messages
+                    .iter()
+                    .any(|m| m.turn_id == *turn && m.text.trim() == text.trim())
+        });
     let mut reports = Vec::new();
     let session = hook.session_id();
     let mut archive = json!({"hook_event_name":"MessageDisplay", "archive_only":true,
@@ -384,7 +401,7 @@ pub fn codex_reports_until(
                 &message.turn_id,
                 id,
                 &message.text,
-                false,
+                None,
                 message.created_at_ms,
                 deadline,
             ) else {
@@ -398,21 +415,38 @@ pub fn codex_reports_until(
         }
     }
     if !batch.is_empty() {
+        let mut raw: Value = serde_json::from_str(&native)?;
         raw["assistant_messages"] = serde_json::to_value(&batch)?;
         // Only a root Stop can carry the last batch. In particular a late
         // tool hook can be acknowledged and then ignored after Interrupt.
         if hook.hook_event_name() != "Stop"
-            || cursor.more
+            || fallback.is_some()
+            || more
             || hook.is_worker()
             || serde_json::to_vec(&raw)?.len() > HOOK_BROADCAST_MAX_BYTES
         {
             archive["assistant_messages"] = raw["assistant_messages"].take();
-            raw.as_object_mut().unwrap().remove("assistant_messages");
             reports.push(serde_json::to_string(&archive)?);
+        } else {
+            native = serde_json::to_string(&raw)?;
         }
     }
-    reports.push(prune_for_forward("codex", serde_json::to_string(&raw)?)?);
-    Ok((reports, Some(cursor)))
+    if let Some((turn, text)) = fallback
+        && !expired(deadline)
+        && let Ok(batches) = display_batches(
+            session,
+            turn,
+            &message_sha256(text),
+            text,
+            Some("codex-stop"),
+            None,
+            deadline,
+        )
+    {
+        reports.extend(batches.iter().map(Value::to_string));
+    }
+    reports.push(native);
+    Ok((reports, cursor))
 }
 
 /// Only assistant prose directed to the user belongs in history.
@@ -443,7 +477,17 @@ pub fn codex_item_reports(
     ) else {
         return Ok(Vec::new());
     };
-    display_batches(session, turn, id, text, true, None, None)
+    // The bridge queues these frames independently of the native Stop.
+    let observed = jiff::Timestamp::now().as_millisecond();
+    display_batches(
+        session,
+        turn,
+        id,
+        text,
+        Some("codex-item"),
+        Some(observed),
+        None,
+    )
 }
 
 /// A single long reply uses the existing ordered stream protocol. Keep the
@@ -453,7 +497,7 @@ fn display_batches(
     turn: &str,
     id: &str,
     text: &str,
-    live: bool,
+    source: Option<&str>,
     created_at_ms: Option<i64>,
     deadline: Option<Instant>,
 ) -> serde_json::Result<Vec<Value>> {
@@ -475,13 +519,21 @@ fn display_batches(
         let mut batch = json!({"hook_event_name":"MessageDisplay", "archive_only":true,
             "session_id":session, "turn_id":turn, "message_id":message_id,
             "index":u64::MAX, "final":false, "delta":""});
-        if live {
-            batch["source"] = "codex-item".into();
+        if let Some(source) = source {
+            batch["source"] = source.into();
         }
         if let Some(time) = created_at_ms {
             batch["message_created_at_ms"] = time.into();
         }
-        let overhead = serde_json::to_vec(&batch)?.len();
+        // Include the same digest on every fragment. The receiver can be
+        // displaced after any batch, including a late final batch on its own.
+        let mut overhead = serde_json::to_vec(&batch)?.len();
+        if rest.len() + overhead > HOOK_BROADCAST_MAX_BYTES
+            || serde_json::to_vec(&rest)?.len() + overhead > HOOK_BROADCAST_MAX_BYTES + 2
+        {
+            batch["message_sha256"] = message_sha256(rest).into();
+            overhead = serde_json::to_vec(&batch)?.len();
+        }
         let capacity = HOOK_BROADCAST_MAX_BYTES.saturating_sub(overhead);
         let start = reports.len();
         while !rest.is_empty() {

@@ -72,10 +72,20 @@ pub fn parse_hook_event(kind: &str, json: String) -> serde_json::Result<(AgentHo
         json = serde_json::to_string(&raw)?;
     }
     if kind == "codex" {
+        // When the text alone exceeds the frame, include the marker in
+        // the first size search so the reporter still has time to stream it.
+        if event.hook_event_name() == "Stop"
+            && event
+                .last_assistant_message()
+                .is_some_and(|text| text.len() >= HOOK_BROADCAST_MAX_BYTES)
+        {
+            event.message_mut().message_incomplete = Some(true);
+        }
         let (bounded, json) = event.broadcast(json);
         // A Stop may arrive without a readable transcript or after its cursor
         // caught up. Mark a clipped copy wherever Codex is first bounded.
         if event.hook_event_name() == "Stop"
+            && !bounded.message_incomplete()
             && event.last_assistant_message() != bounded.last_assistant_message()
         {
             let mut bounded = bounded.into_owned();

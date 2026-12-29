@@ -34,13 +34,17 @@ impl Recorder {
     }
 
     /// Record an event of session `s`.
-    fn event(&mut self, name: &str, mut fields: Value) -> bool {
+    fn event(&mut self, name: &str, fields: Value) -> bool {
+        self.event_at(name, fields, 100)
+    }
+
+    fn event_at(&mut self, name: &str, mut fields: Value, now_ms: i64) -> bool {
         fields["hook_event_name"] = json!(name);
         fields["session_id"] = json!("s");
         let before = self.run.clone();
-        let added = self
-            .capture
-            .record(7, &mut self.run, &self.stored_tools, &hook(fields), 100);
+        let added =
+            self.capture
+                .record(7, &mut self.run, &self.stored_tools, &hook(fields), now_ms);
         assert_eq!(added, self.run != before);
         // Entries are only ever appended, and each takes the next revision.
         assert_eq!(self.run.entries[..before.entries.len()], before.entries[..]);
@@ -765,21 +769,56 @@ fn codex_live_items_transcript_and_stop_reconcile_in_either_order() {
 }
 
 #[test]
+fn codex_delayed_progress_stays_before_completion_and_replay() {
+    for (stop_first, observed, expected) in [(true, 75, 75), (false, 75, 75), (true, 100, 99)] {
+        let mut run = Recorder::new();
+        run.run.kind = "codex".into();
+        let stop = json!({"turn_id":"t", "last_assistant_message":"Done"});
+        if stop_first {
+            assert!(run.event("Stop", stop.clone()));
+        }
+        for (i, text) in ["Checking", "Done"].iter().enumerate() {
+            let item = json!({"archive_only":true,"source":"codex-item","turn_id":"t",
+                "message_id":format!("m{i}"),"index":0,"final":true,"delta":text,
+                "message_created_at_ms":if i == 0 { observed } else { 95 }});
+            assert_eq!(
+                run.event_at("MessageDisplay", item, 200 + i as i64),
+                i == 0 || !stop_first
+            );
+        }
+        assert!(!run.event_at("Stop", stop, 250));
+        let replay = json!({"archive_only":true,"assistant_messages":[
+            {"source_id":"s:offset:1","turn_id":"t","text":"Checking","created_at_ms":70},
+            {"source_id":"s:offset:2","turn_id":"t","text":"Done","created_at_ms":90}
+        ]});
+        assert!(!run.event_at("MessageDisplay", replay, 300));
+        run.run
+            .entries
+            .sort_by_key(|e| (e.created_at_ms, e.revision));
+        assert_eq!(run.texts(), ["Checking", "Done"]);
+        assert_eq!(run.run.entries[0].created_at_ms, Some(expected));
+    }
+}
+
+#[test]
 fn codex_asymmetric_feeds_pair_each_occurrence_once_across_windows() {
     for transcript_first in [false, true] {
         let mut run = Recorder::new();
         run.run.kind = "codex".into();
         let deliver = |run: &mut Recorder, live: bool, index: usize| {
             let text = ["Checking", "Retrying", "Checking"][index];
+            let observed = 210 + index as i64 * 10;
             let fields = if live {
                 json!({"archive_only":true, "source":"codex-item", "turn_id":"t",
-                    "message_id":format!("item-{index}"), "index":0, "final":true, "delta":text})
+                    "message_id":format!("item-{index}"), "index":0, "final":true, "delta":text,
+                    "message_created_at_ms":observed})
             } else {
                 json!({"archive_only":true, "assistant_messages":[
-                    {"source_id":format!("s:offset:{index}"), "turn_id":"t", "text":text}
+                    {"source_id":format!("s:offset:{index}"), "turn_id":"t", "text":text,
+                        "created_at_ms":observed}
                 ]})
             };
-            run.event("MessageDisplay", fields)
+            run.event_at("MessageDisplay", fields, 240 + index as i64)
         };
         for i in 0..2 {
             assert!(deliver(&mut run, !transcript_first, i));
@@ -797,11 +836,39 @@ fn codex_asymmetric_feeds_pair_each_occurrence_once_across_windows() {
             assert!(!deliver(&mut run, true, i));
         }
         assert_eq!(run.texts(), ["Checking", "Retrying", "Checking"]);
+        assert_eq!(
+            run.run
+                .entries
+                .iter()
+                .map(|e| e.created_at_ms.unwrap())
+                .collect::<Vec<_>>(),
+            [210, 220, 230]
+        );
     }
 }
 
 #[test]
-fn codex_clipped_stop_never_shadows_the_full_stream_in_either_order() {
+fn codex_cutoff_keeps_distinct_prose_with_the_same_prefix() {
+    let mut run = Recorder::new();
+    run.run.kind = "codex".into();
+    assert!(run.event(
+        "MessageDisplay",
+        json!({"archive_only":true,"assistant_messages":[
+            {"source_id":"s:offset:1","turn_id":"t","text":"Checking one"}
+        ]})
+    ));
+    assert!(!run.event(
+        "MessageDisplay",
+        json!({"archive_only":true,"source":"codex-item",
+        "turn_id":"t","message_id":"another","index":0,"final":false,"delta":"Checking ",
+        "message_sha256":message_sha256("Checking two")})
+    ));
+    assert!(run.cut_off());
+    assert_eq!(run.run.entries[1].text, format!("Checking {INCOMPLETE}"));
+}
+
+#[test]
+fn codex_clipped_stop_supplies_the_idle_answer_once_in_any_order() {
     let text = "a".repeat(300 * 1024);
     let raw = json!({"session_id":"s","turn_id":"t","hook_event_name":"Stop",
         "last_assistant_message":text})
@@ -815,27 +882,38 @@ fn codex_clipped_stop_never_shadows_the_full_stream_in_either_order() {
     let mut stop = serde_json::to_value(&bounded).unwrap();
     // The Codex reporter marks this change before forwarding.
     stop["message_incomplete"] = json!(true);
-    for first in [true, false] {
-        let mut run = Recorder::new();
-        run.run.kind = "codex".into();
-        if first {
-            assert!(!run.event("Stop", stop.clone()));
-        }
-        for (i, delta) in [&text[..200 * 1024], &text[200 * 1024..]]
-            .iter()
-            .enumerate()
-        {
-            assert_eq!(
-                run.event(
-                    "MessageDisplay",
-                    json!({
-                        "archive_only":true, "source":"codex-item", "turn_id":"t",
-                        "message_id":"answer", "index":i, "final":i==1, "delta":delta
-                    })
-                ),
-                i == 1
+    let digest = message_sha256(&text);
+    let deliver = |run: &mut Recorder, source: &str, id: &str| {
+        for (i, delta) in text.as_bytes().chunks(200 * 1024).enumerate() {
+            run.event(
+                "MessageDisplay",
+                json!({
+                    "archive_only":true, "source":source, "turn_id":"t",
+                    "message_id":id, "message_sha256":digest, "index":i,
+                    "final":i==1, "delta":std::str::from_utf8(delta).unwrap()
+                }),
             );
         }
+    };
+    for first in ["stop", "live", "transcript"] {
+        let mut run = Recorder::new();
+        run.run.kind = "codex".into();
+        match first {
+            "live" => deliver(&mut run, "codex-item", "answer"),
+            "transcript" => deliver(&mut run, "transcript", "offset:1"),
+            _ => {},
+        }
+        deliver(&mut run, "codex-stop", &digest);
+        assert!(!run.event("Stop", stop.clone()));
+        // No subsequent hook or transcript flush is needed while idle.
+        assert_eq!(run.texts(), [text.as_str()]);
+        assert_eq!(
+            run.run.entries[0].conversation_turn_id.as_deref(),
+            Some("t")
+        );
+        deliver(&mut run, "codex-item", "answer");
+        deliver(&mut run, "transcript", "offset:1");
+        deliver(&mut run, "codex-stop", &digest);
         assert!(!run.event("Stop", stop.clone()));
         assert_eq!(run.texts(), [text.as_str()]);
         assert!(run.event(

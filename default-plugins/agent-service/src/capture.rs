@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use yinz_types::agent::hook_model::HookField;
-use yinz_types::agent::MESSAGE_STREAM_BYTES as STREAM_BYTES;
+use yinz_types::agent::{message_sha256, MESSAGE_STREAM_BYTES as STREAM_BYTES};
 
 const STREAM_BATCHES: usize = 16_384;
 const INCOMPLETE: &str = "\n[incomplete message: missing or truncated content]";
@@ -36,13 +36,21 @@ struct StreamKey {
     run: String,
     turn: String,
     source: String,
-    codex_item: bool,
+    feed: Feed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Feed {
+    Message,
+    CodexItem,
+    CodexStop,
 }
 
 #[derive(Clone, Debug, Default)]
 struct Stream {
     worker: Option<String>,
     created_at_ms: Option<i64>,
+    digest: Option<String>,
     batches: BTreeMap<u64, String>,
     bytes: usize,
     last: Option<u64>,
@@ -89,22 +97,70 @@ impl Stream {
         now_ms: i64,
     ) {
         let worker = self.worker.as_deref();
-        if !key.codex_item && conversation::message_source_exists(&key.source, worker, &run.entries)
+        if key.feed == Feed::Message
+            && conversation::message_source_exists(&key.source, worker, &run.entries)
         {
             return;
         }
-        let message = Message {
-            id: if key.codex_item {
-                format!("codex-item:{}", json!([key.turn, key.source]))
-            } else {
-                message_id(&key.turn, &key.source)
+        let text = self.batches.into_values().collect::<String>();
+        let time = self.created_at_ms.unwrap_or(now_ms);
+        if key.feed == Feed::CodexStop {
+            // A partial fallback would shadow a later complete answer. A whole
+            // one stands in for the native Result in both directions of replay.
+            if cut_off || self.incomplete {
+                return;
+            }
+            let text = sanitize(&text);
+            if !text.trim().is_empty() && !answered(run, None, &key.turn, &text) {
+                append(
+                    run,
+                    RunEntry {
+                        revision: 0,
+                        kind: RunEntryKind::Result,
+                        event_id: Some(format!("codex-stop:{}", json!([key.turn, key.source]))),
+                        worker_id: None,
+                        conversation_turn_id: Some(key.turn.clone()),
+                        created_at_ms: Some(time),
+                        text,
+                        tool: None,
+                    },
+                );
+            }
+            return;
+        }
+        let mut message = Message {
+            id: match key.feed {
+                Feed::CodexItem => format!("codex-item:{}", json!([key.turn, key.source])),
+                _ => message_id(&key.turn, &key.source),
             },
-            text: &self.batches.into_values().collect::<String>(),
-            turn: (!cut_off).then_some(key.turn.as_str()),
+            text: &text,
+            turn: Some(&key.turn),
             worker,
             incomplete: cut_off || self.incomplete,
-            created_at_ms: self.created_at_ms.unwrap_or(now_ms),
+            created_at_ms: time,
         };
+        if cut_off {
+            // Match before stripping the turn. A late batch can be just the
+            // suffix, and a shared prefix alone does not identify a reply.
+            let same = |entry: &RunEntry| {
+                self.digest.as_ref().is_some_and(|digest| {
+                    entry.conversation_turn_id.as_deref() == Some(&key.turn)
+                        && entry.worker_id.is_none()
+                        && message_sha256(&entry.text) == *digest
+                })
+            };
+            if run.kind == "codex"
+                && worker.is_none()
+                && (message.paired(capture, run, same)
+                    || run
+                        .entries
+                        .iter()
+                        .any(|e| e.kind == RunEntryKind::Result && same(e)))
+            {
+                return;
+            }
+            message.turn = None;
+        }
         message.push(capture, run);
     }
 }
@@ -156,11 +212,18 @@ impl Capture {
             run: run.id.clone(),
             turn,
             source,
-            codex_item: run.kind == "codex"
-                && event.archive_only()
-                && event.source() == Some("codex-item"),
+            feed: if run.kind == "codex" && event.archive_only() && worker.is_none() {
+                match event.source() {
+                    Some("codex-item") => Feed::CodexItem,
+                    Some("codex-stop") => Feed::CodexStop,
+                    _ => Feed::Message,
+                }
+            } else {
+                Feed::Message
+            },
         };
-        if !key.codex_item && conversation::message_source_exists(&key.source, worker, &run.entries)
+        if key.feed == Feed::Message
+            && conversation::message_source_exists(&key.source, worker, &run.entries)
         {
             self.streams.remove(&key);
             return;
@@ -168,6 +231,7 @@ impl Capture {
         let mut stream = self.streams.remove(&key).unwrap_or_else(|| Stream {
             worker: worker.map(str::to_owned),
             created_at_ms: event.message_created_at_ms(),
+            digest: event.message_sha256().map(str::to_owned),
             ..Default::default()
         });
         let overflow = stream.add(event, index, is_last, delta);
@@ -261,7 +325,12 @@ impl Message<'_> {
     /// A JSONL offset and a live item can describe the same occurrence.
     /// Prefer the provider id when both feeds supply it. Otherwise consume
     /// one equal occurrence, remembering the alternate id across windows.
-    fn paired(&self, capture: &mut Capture, run: &AgentRun, text: &str) -> bool {
+    fn paired(
+        &self,
+        capture: &mut Capture,
+        run: &AgentRun,
+        same: impl Fn(&RunEntry) -> bool,
+    ) -> bool {
         if run.kind != "codex" || self.turn.is_none() || self.worker.is_some() {
             return false;
         }
@@ -294,7 +363,7 @@ impl Message<'_> {
                 candidate = Some(id);
                 break;
             }
-            if candidate.is_none() && says(entry, self.worker, self.turn, text) {
+            if candidate.is_none() && same(entry) {
                 candidate = Some(id);
             }
         }
@@ -311,7 +380,9 @@ impl Message<'_> {
                 || self.turn.is_some()
                     && entry.kind == RunEntryKind::Result
                     && says(entry, self.worker, self.turn, &text)
-        }) || self.paired(capture, run, &text);
+        }) || self.paired(capture, run, |entry| {
+            says(entry, self.worker, self.turn, &text)
+        });
         if recorded {
             return;
         }
@@ -321,6 +392,25 @@ impl Message<'_> {
         if text.trim().is_empty() {
             return;
         }
+        // A Stop can beat a queued live item, even in the same millisecond.
+        // The revision tie-break would otherwise put progress after the answer.
+        let mut created_at_ms = self.created_at_ms;
+        if run.kind == "codex"
+            && self.turn.is_some()
+            && self.id.starts_with("codex-item:")
+            && let Some(end) = run
+                .entries
+                .iter()
+                .rev()
+                .find(|entry| {
+                    entry.kind == RunEntryKind::Result
+                        && entry.conversation_turn_id.as_deref() == self.turn
+                        && entry.worker_id.as_deref() == self.worker
+                })
+                .and_then(|entry| entry.created_at_ms)
+        {
+            created_at_ms = created_at_ms.min(end.saturating_sub(1));
+        }
         let entry = RunEntry {
             worker_id: self.worker.map(str::to_owned),
             conversation_turn_id: self.turn.map(str::to_owned),
@@ -329,7 +419,7 @@ impl Message<'_> {
             event_id: Some(self.id),
             kind: RunEntryKind::Message,
             text,
-            created_at_ms: Some(self.created_at_ms),
+            created_at_ms: Some(created_at_ms),
         };
         append(run, entry);
     }
@@ -340,6 +430,13 @@ fn says(entry: &RunEntry, worker: Option<&str>, turn: Option<&str>, text: &str) 
     entry.worker_id.as_deref() == worker
         && entry.conversation_turn_id.as_deref() == turn
         && entry.text.trim() == text.trim()
+}
+
+fn answered(run: &AgentRun, worker: Option<&str>, turn: &str, text: &str) -> bool {
+    run.entries.iter().any(|entry| {
+        matches!(entry.kind, RunEntryKind::Message | RunEntryKind::Result)
+            && says(entry, worker, Some(turn), text)
+    })
 }
 
 /// Record the assistant messages an event carries, from a transcript or as a worker's last reply.
@@ -475,11 +572,9 @@ fn prose(run: &mut AgentRun, event: &AgentHook, now_ms: i64) {
     let turn = event_turn(run, event);
     let is_stop = matches!(event.hook_event_name(), "Stop" | "StopFailure");
     let answered = is_stop
-        && turn.is_some()
-        && run.entries.iter().any(|entry| {
-            matches!(entry.kind, RunEntryKind::Message | RunEntryKind::Result)
-                && says(entry, event.agent_id(), turn.as_deref(), &text)
-        });
+        && turn
+            .as_deref()
+            .is_some_and(|turn| answered(run, event.agent_id(), turn, &text));
     let repeated = match &event_id {
         Some(id) => run
             .entries

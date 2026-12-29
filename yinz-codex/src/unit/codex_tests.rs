@@ -1275,6 +1275,33 @@ fn routed_native_hooks_preserve_small_payloads_and_bound_large_ones() {
             writeln!(transcript).unwrap();
         }
     }
+
+    // Keep every forward for this Stop. No later hook or newline should
+    // be needed to deliver the full answer under the installed deadline.
+    let answer = "a".repeat(300 * 1024);
+    write!(transcript, "{}", reply(&answer)).unwrap();
+    let mut stop: Value = serde_json::from_str(&hook).unwrap();
+    stop["last_assistant_message"] = json!(answer);
+    std::fs::write(&delivered, "").unwrap();
+    yinz_test_support::write_warm_script(
+        &reporter,
+        &format!("cat >> '{0}'\nprintf '\\n' >> '{0}'", delivered.display()),
+    );
+    let forwarded = forward(&stop.to_string());
+    let mut reports = forwarded.lines().map(|line| {
+        assert!(line.len() <= yinz_types::agent::HOOK_BROADCAST_MAX_BYTES);
+        yinz_types::agent::AgentHook::from_json(line).unwrap()
+    });
+    let native = reports.next_back().unwrap();
+    assert_eq!(native.hook_event_name(), "Stop");
+    assert!(native.message_incomplete());
+    let mut received = String::new();
+    for batch in reports {
+        assert!(batch.archive_only());
+        assert_eq!(batch.source(), Some("codex-stop"));
+        received.push_str(batch.delta().unwrap());
+    }
+    assert_eq!(received, answer);
 }
 
 #[test]

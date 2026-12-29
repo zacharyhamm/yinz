@@ -587,6 +587,24 @@ pub const HOOK_BROADCAST_MAX_BYTES: usize = 256 * 1024;
 /// Maximum unescaped text assembled by the agent service for one MessageDisplay stream.
 pub const MESSAGE_STREAM_BYTES: usize = 1024 * 1024;
 
+/// Compare the entire text of one bounded stream, even when only a
+/// prefix or suffix has arrived from another source.
+pub fn message_sha256(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    // Match the text kept by the archive, including indentation and CRLF.
+    let normalized;
+    let text = if text.contains(['\t', '\r']) {
+        normalized = text.replace('\t', "    ").replace('\r', "");
+        &normalized
+    } else {
+        text
+    };
+    Sha256::digest(text.trim().as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 /// The largest native provider hook payload an intake accepts before parsing.
 ///
 /// The broadcast cap bounds the *normalized* event, not the provider's own bytes: a
@@ -860,6 +878,7 @@ impl AgentHook {
                     message: cut(&message.message),
                     message_id: message.message_id.clone(),
                     message_created_at_ms: message.message_created_at_ms.clone(),
+                    message_sha256: message.message_sha256.clone(),
                     index: message.index.clone(),
                     final_batch: message.final_batch.clone(),
                     message_incomplete: (message.message_incomplete == Some(true)

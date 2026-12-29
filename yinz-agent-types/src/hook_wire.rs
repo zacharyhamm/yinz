@@ -236,9 +236,12 @@ pub(crate) struct HookEvent {
     pub agent_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_id: Option<String>,
-    /// Original time for a transcript message delivered in multiple batches.
+    /// Time the message was seen before archive delivery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_created_at_ms: Option<i64>,
+    /// Whole stream identity for matching partial deliveries across Codex feeds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<u64>,
     #[serde(default, rename = "final", skip_serializing_if = "Option::is_none")]
@@ -414,6 +417,7 @@ impl From<&HookEvent> for AgentHook {
             agent_type,
             message_id,
             message_created_at_ms,
+            message_sha256,
             index,
             final_batch,
             delta,
@@ -457,6 +461,7 @@ impl From<&HookEvent> for AgentHook {
                 message: written(message),
                 message_id: skipped(message_id),
                 message_created_at_ms: skipped(message_created_at_ms),
+                message_sha256: skipped(message_sha256),
                 index: skipped(index),
                 final_batch: skipped(final_batch),
                 delta: skipped(delta),
@@ -560,6 +565,7 @@ impl From<&AgentHook> for HookEvent {
             agent_type: envelope.agent_type.get().cloned(),
             message_id: message.message_id.get().cloned(),
             message_created_at_ms: message.message_created_at_ms.value(),
+            message_sha256: message.message_sha256.get().cloned(),
             index: message.index.value(),
             final_batch: message.final_batch.value(),
             delta: message.delta.get().cloned(),

@@ -878,6 +878,63 @@ fn unbound_message_ends_with_its_panes_agent() {
 }
 
 #[test]
+fn codex_switch_between_batches_keeps_only_the_complete_reply() {
+    let pane = |session: &str| record(7, json!({"kind":"codex","session_id":session}));
+    let send = |server: &mut Server, fields: Value| {
+        let hook = crate::capture::tests::hook(fields);
+        let raw = serde_json::to_string(&hook).unwrap();
+        assert!(raw.len() <= yinz_types::agent::HOOK_BROADCAST_MAX_BYTES);
+        let event = AgentEvent::from_hook("codex", TerminalId::new(7), &hook, raw);
+        server
+            .runs
+            .record(&server.state, &event, 100, server.db)
+            .1
+            .unwrap();
+    };
+    let answer = "a".repeat(300 * 1024);
+    let digest = yinz_types::agent::message_sha256(&answer);
+    let batch = |live: bool, id: &str, index: usize, digest: Option<&str>| {
+        let mut fields = json!({"archive_only":true, "turn_id":"t", "message_id":id,
+            "index":index, "final":index==1, "message_sha256":digest,
+            "delta":if index==0 { &answer[..200*1024] } else { &answer[200*1024..] }});
+        if live {
+            fields["source"] = json!("codex-item");
+        }
+        event("MessageDisplay", "x", fields)
+    };
+    for live_first in [false, true] {
+        for shared_id in [true, false] {
+            let db = Db::new();
+            let (mut server, _) = Server::started(&db, vec![pane("x")]);
+            send(&mut server, start("x", "startup"));
+            let id = |live| {
+                if live || shared_id {
+                    "answer"
+                } else {
+                    "offset:1"
+                }
+            };
+            // Shared provider identity also works for older frames without a digest.
+            let hash = (!shared_id).then_some(digest.as_str());
+            for index in 0..2 {
+                send(&mut server, batch(live_first, id(live_first), index, hash));
+            }
+            send(&mut server, batch(!live_first, id(!live_first), 0, hash));
+            assert!(server.runs.capture.is_open("codex:x"));
+            server.update(vec![pane("y")]);
+            send(&mut server, start("y", "startup"));
+            assert!(!server.runs.capture.is_open("codex:x"));
+            server.persist().unwrap();
+            send(&mut server, batch(!live_first, id(!live_first), 1, hash));
+            server.persist().unwrap();
+            assert_eq!(db.texts("codex:x").len(), 1);
+            assert_eq!(db.texts("codex:x")[0].1, answer);
+            assert_eq!(server.bound(), [(7, "codex:y")]);
+        }
+    }
+}
+
+#[test]
 fn late_part_is_stored_as_incomplete_at_once() {
     let db = Db::new();
     let mut server = on_x(&db);

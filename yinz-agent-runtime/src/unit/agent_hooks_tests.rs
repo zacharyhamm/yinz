@@ -1292,12 +1292,14 @@ fn codex_completed_item_continues_beyond_one_archive_stream() {
     let text = "雪".repeat(yinz_types::agent::MESSAGE_STREAM_BYTES / 3 + 8);
     let item = json!({"type":"agentMessage","id":"item","text":text,"phase":"final_answer"});
     let reports = codex_item_reports("session", "turn", &item).unwrap();
+    let observed = reports[0]["message_created_at_ms"].as_i64().unwrap();
     let mut actual = String::new();
     let mut ids = Vec::new();
     for report in reports {
         let raw = report.to_string();
         assert!(raw.len() <= HOOK_BROADCAST_MAX_BYTES);
         let event = AgentHook::from_json(&raw).unwrap();
+        assert_eq!(event.message_created_at_ms(), Some(observed));
         if event.index() == Some(0) {
             ids.push(event.message_id().unwrap().to_owned());
         }
@@ -1372,8 +1374,29 @@ fn codex_incremental_marks_clipped_stops_with_or_without_backfill() {
         assert!(stop.message_incomplete(), "{state}");
         assert_eq!(stop.state_for("codex"), Some(AgentState::Idle));
         assert!(stop.last_assistant_message().unwrap().len() < text.len());
-        assert_eq!(!reports.is_empty(), state == "complete");
+        let mut answer = String::new();
+        let digest = yinz_types::agent::message_sha256(&text);
+        for (index, raw) in reports.iter().enumerate() {
+            assert!(raw.len() <= HOOK_BROADCAST_MAX_BYTES);
+            let (event, _) = parse_hook_event("codex", raw.clone()).unwrap();
+            assert!(event.archive_only());
+            assert_eq!(event.state_for("codex"), None);
+            assert_eq!(event.turn_id(), Some("turn"));
+            assert_eq!(event.message_sha256(), Some(digest.as_str()));
+            assert_eq!(event.index(), Some(index as u64));
+            assert_eq!(event.final_batch(), Some(index + 1 == reports.len()));
+            if state == "complete" {
+                assert_eq!(event.source(), None);
+            } else {
+                assert_eq!(event.source(), Some("codex-stop"));
+                assert_eq!(event.message_id(), Some(digest.as_str()));
+            }
+            answer.push_str(event.delta().unwrap());
+        }
+        assert_eq!(answer, text, "{state}");
     }
+    hook["agent_id"] = json!("worker");
+    assert_eq!(codex_reports(&hook.to_string(), None).unwrap().0.len(), 1);
 }
 
 #[test]
