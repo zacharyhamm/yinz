@@ -2015,6 +2015,16 @@ exec sleep 100000
     #[test]
     #[ignore = "requires the Docker SSH fixture"]
     fn quic_continuous_typing() {
+        continuous_typing(Profile::Rtt150);
+    }
+
+    #[test]
+    #[ignore = "requires the Docker SSH fixture"]
+    fn quic_continuous_typing_zeus() {
+        continuous_typing(Profile::Zeus);
+    }
+
+    fn continuous_typing(profile: Profile) {
         let _lease = fixture();
         let far = Far::new();
         let script = far.upload("echo.sh", ECHO_THEN_SECRET);
@@ -2022,7 +2032,7 @@ exec sleep 100000
             let screens = [true, false].map(|setting| {
                 let mut attempt = 1;
                 loop {
-                    match continuous_run(&far, &script, switched, setting) {
+                    match continuous_run(&far, &script, profile, switched, setting) {
                         Ok(screen) => break screen,
                         Err(reason) if attempt < 3 => {
                             println!("QUIC setup attempt {attempt} failed ({reason}), retrying");
@@ -2030,7 +2040,7 @@ exec sleep 100000
                         },
                         Err(reason) => panic!(
                             "QUIC setup failed after {attempt} attempts \
-                             (switched={switched}, predictive_echo={setting}): {reason}"
+                             ({profile:?}, switched={switched}, predictive_echo={setting}): {reason}"
                         ),
                     }
                 }
@@ -2045,6 +2055,7 @@ exec sleep 100000
     fn continuous_run(
         far: &Far,
         script: &str,
+        profile: Profile,
         switched: bool,
         setting: bool,
     ) -> Result<Vec<String>, &'static str> {
@@ -2056,11 +2067,7 @@ exec sleep 100000
         far.create(&name, "bash", &[script, &record]);
         let _relay = EndRelays(&name);
         let local = Local::new();
-        let initial = if switched {
-            Profile::Clean
-        } else {
-            Profile::Rtt150
-        };
+        let initial = if switched { Profile::Clean } else { profile };
         let mut link = LinkProfile::apply(&repo(), initial).unwrap();
         let settings = format!("remote_transport \"quic\"\n    predictive_echo {setting}");
         let mut window = configured_window(&local, &name, &settings, Instant::now() + TIMEOUT);
@@ -2085,7 +2092,7 @@ exec sleep 100000
             if setting && window.prediction_status().0 != WARM.len() {
                 return Err("slow or missing Clean echo sample");
             }
-            link.set(Profile::Rtt150).unwrap();
+            link.set(profile).unwrap();
         }
 
         let prefix = |rows: Vec<String>| {
@@ -2146,7 +2153,7 @@ exec sleep 100000
             far_direct(&format!("cat {record}")) == format!("{warm}{LINE}\n\n"),
             "remote input differed"
         );
-        trace.report(switched, setting);
+        trace.report(profile, switched, setting);
         Ok(screen)
     }
 

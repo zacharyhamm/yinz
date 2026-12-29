@@ -7,7 +7,7 @@
 # once any leftover shaping is gone, then reads one request per line and
 # answers each after it has taken effect:
 #
-#   shape <one-way delay ms> <loss %> <rate kbit/s> <queue packets>
+#   shape <one-way delay ms> <loss %> <rate kbit/s> <queue packets> [jitter ms]
 #   clean
 #
 # At end of input, or on HUP, INT or TERM, it removes all shaping and prints
@@ -59,11 +59,15 @@ clear_link() {
 shape() {
     local delay=$1 loss=$2 rate=$3 queue=$4 mtu
     shift 4
+    local -a variation=()
+    if [[ -n $jitter ]]; then
+        variation=("${jitter}ms")
+    fi
     mtu=$(cat "/sys/class/net/$DEV/mtu") || return 1
     tc qdisc replace "$@" handle 20: \
         tbf rate "${rate}kbit" burst $((mtu + 100)) limit 100000 || return 1
     tc qdisc replace "${@:1:2}" parent 20:1 handle 30: \
-        netem delay "${delay}ms" loss "${loss}%" limit "$queue"
+        netem delay "${delay}ms" "${variation[@]}" loss "${loss}%" limit "$queue"
 }
 
 # ARP belongs to the local segment, not to the slow link being imitated, so it
@@ -119,7 +123,7 @@ trap '' PIPE
 clear_link || fail "could not remove leftover shaping"
 echo ready
 
-while read -r verb delay loss rate queue; do
+while read -r verb delay loss rate queue jitter; do
     case $verb in
     clean)
         clear_link || fail "could not clean the link"
@@ -134,7 +138,7 @@ while read -r verb delay loss rate queue; do
             redirect_ingress; }; then
             fail "could not shape the link; the kernel needs netem, tbf, prio, ingress, matchall and mirred"
         fi
-        echo "applied shape $delay $loss $rate $queue"
+        echo "applied shape $delay $loss $rate $queue${jitter:+ $jitter}"
         ;;
     *) fail "unknown request: $verb" ;;
     esac

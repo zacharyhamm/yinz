@@ -77,6 +77,19 @@ const RTT500: Expected = Expected {
     tcp_kbit: (0.0, 134.4),
 };
 
+/// 100 ± 30 ms each way, 2%, 5 Mbit/s.
+const ZEUS: Expected = Expected {
+    rtt_ms: (138.0, 245.0),
+    datagrams: 4000,
+    in_flight: 128,
+    loss_percent: (0.9, 3.2),
+    offered_kbit: 10_000,
+    offered_for: Duration::from_secs(5),
+    udp_kbit: (4250.0, 5750.0),
+    tcp_bytes: 256 << 10,
+    tcp_kbit: (0.0, 5250.0),
+};
+
 fn assert_within(what: &str, value: f64, (low, high): (f64, f64)) {
     println!("{what}: {value:.2} (expected {low} to {high})");
     assert!(
@@ -147,16 +160,6 @@ fn receive(socket: &UdpSocket, limit: Duration) -> Option<String> {
 
 /// Repeat a request until a datagram starting with `prefix` comes back.
 fn ask(socket: &UdpSocket, request: &str, prefix: &str) -> String {
-    ask_counting(socket, request, prefix, |_| ())
-}
-
-/// The same, showing `other` every datagram that comes before the answer.
-fn ask_counting(
-    socket: &UdpSocket,
-    request: &str,
-    prefix: &str,
-    mut other: impl FnMut(&str),
-) -> String {
     let deadline = Instant::now() + ANSWER;
     while Instant::now() < deadline {
         let _ = socket.send(request.as_bytes());
@@ -165,7 +168,6 @@ fn ask_counting(
             if answer.starts_with(prefix) {
                 return answer;
             }
-            other(&answer);
         }
     }
     panic!("the link probe did not answer {request:?} within {ANSWER:?}");
@@ -254,32 +256,33 @@ fn loss_both_ways(count: u32, in_flight: u32, size: usize) -> [(&'static str, f6
     ask(&socket, &hello, &hello);
 
     let echo = format!("L {token} ");
-    let mut returned = 0;
-    let mut answered = 0;
+    // A later sequence can overtake an earlier one in either direction.
+    // Free a slot only for its own echo or after the loss timeout.
+    let mut pending = std::collections::BTreeMap::new();
+    let mut returned = std::collections::HashSet::new();
     let mut sent = 0;
-    while sent < count {
-        if sent - answered < in_flight {
+    while sent < count || !pending.is_empty() {
+        while sent < count && pending.len() < in_flight as usize {
             socket
                 .send(&numbered('L', &token, sent, size))
                 .expect("failed to send to the UDP relay");
+            pending.insert(sent, Instant::now() + STREAM_OVER);
             sent += 1;
-            continue;
         }
-        let datagram = receive(&socket, ANSWER)
-            .unwrap_or_else(|| panic!("none of {in_flight} datagrams came back"));
-        if datagram.starts_with(&echo) {
-            returned += 1;
-            // The link keeps order, so the ones before it are back or lost.
-            answered = answered.max(sequence(&datagram) + 1);
+        let deadline = *pending.first_key_value().unwrap().1;
+        if let Some(datagram) = receive(&socket, deadline.saturating_duration_since(Instant::now()))
+        {
+            if datagram.starts_with(&echo) {
+                let seq = sequence(&datagram);
+                pending.remove(&seq);
+                returned.insert(seq);
+            }
+        } else {
+            pending.pop_first();
         }
     }
-    // For the same reason the answer to a query follows every echo.
-    let query = format!("Q {token} 0 {count}");
-    let answer = format!("A {token} ");
-    let arrived = ask_counting(&socket, &query, &answer, |datagram| {
-        returned += u32::from(datagram.starts_with(&echo));
-    });
-    let arrived = parse_arrived(&arrived).count;
+    let returned = returned.len() as u32;
+    let arrived = arrived_far(&socket, &token, 0, count).count;
     let percent = |lost: u32, of: u32| f64::from(lost) * 100.0 / f64::from(of);
     [
         ("up", percent(count - arrived, count)),
@@ -297,7 +300,9 @@ fn stream_up(count: u32, size: usize, interval: Duration) -> Arrived {
         sleep_until(start + interval * seq.saturating_sub(QUEUE_FILL));
         let _ = socket.send(&numbered('D', &token, seq, size));
     }
-    // The link keeps datagrams in order, so an answer follows everything sent.
+    // The first query can overtake the tail by up to 60 ms on Zeus.
+    // Its round trip takes at least 140 ms, so query again after it returns.
+    arrived_far(&socket, &token, 0, count);
     arrived_far(&socket, &token, 0, count)
 }
 
@@ -350,12 +355,10 @@ fn stream_both(count: u32, size: usize, interval: Duration) -> [(&'static str, A
     })
 }
 
-/// The fastest of several round trips; the others include retransmissions.
-fn udp_rtt_ms() -> f64 {
+fn udp_samples(count: usize) -> Vec<f64> {
     let socket = udp();
     let token = token();
-    let mut best = f64::INFINITY;
-    let mut answered = 0;
+    let mut samples = Vec::new();
     for seq in 0..60 {
         let echo = format!("E {token} {seq} ");
         let sent = Instant::now();
@@ -365,16 +368,19 @@ fn udp_rtt_ms() -> f64 {
             Duration::from_secs(1).saturating_sub(sent.elapsed()),
         ) {
             if answer == echo {
-                best = best.min(sent.elapsed().as_secs_f64() * 1000.0);
-                answered += 1;
+                samples.push(sent.elapsed().as_secs_f64() * 1000.0);
                 break;
             }
         }
-        if answered == 10 {
-            return best;
+        if samples.len() == count {
+            return samples;
         }
     }
-    panic!("only {answered} of 60 UDP echoes came back");
+    panic!("only {} of 60 UDP echoes came back", samples.len());
+}
+
+fn udp_rtt_ms() -> f64 {
+    udp_samples(10).into_iter().fold(f64::INFINITY, f64::min)
 }
 
 fn tcp(request: &str) -> TcpStream {
@@ -396,11 +402,14 @@ fn tcp_echo(stream: &mut TcpStream, byte: u8) -> std::io::Result<()> {
 }
 
 fn tcp_rtt_ms() -> f64 {
-    let mut stream = tcp("echo");
+    fastest_echo(&mut tcp("echo"))
+}
+
+fn fastest_echo(stream: &mut TcpStream) -> f64 {
     (0..10)
         .map(|round| {
             let sent = Instant::now();
-            tcp_echo(&mut stream, round).expect("a TCP echo did not come back");
+            tcp_echo(stream, round).expect("a TCP echo did not come back");
             sent.elapsed().as_secs_f64() * 1000.0
         })
         .fold(f64::INFINITY, f64::min)
@@ -495,6 +504,34 @@ fn rtt150_has_its_delay_loss_and_rate_both_ways() {
 #[ignore = "requires the Docker SSH fixture"]
 fn rtt500_has_its_delay_loss_and_rate_both_ways() {
     measure(Profile::Rtt500, &RTT500);
+}
+
+#[test]
+#[ignore = "requires the Docker SSH fixture"]
+fn zeus_has_its_delay_loss_and_rate_both_ways() {
+    measure(Profile::Zeus, &ZEUS);
+}
+
+#[test]
+#[ignore = "requires the Docker SSH fixture"]
+fn zeus_adds_jitter_and_preserves_an_open_connection() {
+    let _probe = Probe::start();
+    let mut link = LinkProfile::apply(&repo_root(), Profile::Clean).unwrap();
+    let mut stream = tcp("echo");
+    assert_within("initial TCP RTT", fastest_echo(&mut stream), CLEAN.rtt_ms);
+    link.set(Profile::Zeus).unwrap();
+    assert_within("switched TCP RTT", fastest_echo(&mut stream), ZEUS.rtt_ms);
+
+    // Ignore isolated scheduling delays. A fixed delay cannot produce
+    // the lower tail of the sum of two independent 70–130 ms delays.
+    let mut samples = udp_samples(40);
+    samples.sort_unstable_by(f64::total_cmp);
+    assert_within("median UDP RTT", samples[20], (175.0, 225.0));
+    assert_within("UDP RTT spread", samples[36] - samples[3], (25.0, 150.0));
+
+    link.set(Profile::Clean).unwrap();
+    assert_within("restored TCP RTT", fastest_echo(&mut stream), CLEAN.rtt_ms);
+    assert_link_is_clean();
 }
 
 // ---------------------------------------------------------------------------

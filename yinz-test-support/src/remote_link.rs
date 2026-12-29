@@ -43,6 +43,8 @@ pub enum Profile {
     Rtt150,
     /// 500 ms round trip, 5% loss, 128 kbit/s.
     Rtt500,
+    /// Synthetic 100 ± 30 ms each way, 2% loss, 5 Mbit/s.
+    Zeus,
     /// Every packet is lost and nothing is told so. Unlike disabling the
     /// Toxiproxy entry, connections stay open.
     Cut,
@@ -50,7 +52,7 @@ pub enum Profile {
 
 impl Profile {
     /// The request line for the holder: one-way delay in milliseconds, loss in
-    /// percent, rate in kbit/s and the queue in packets.
+    /// percent, rate in kbit/s the queue in packets and optional jitter in milliseconds.
     ///
     /// The queue holds the packets in flight as well as those waiting for the
     /// rate limit, so it must stay well above the first or it adds loss.
@@ -59,6 +61,7 @@ impl Profile {
             Profile::Clean => "clean",
             Profile::Rtt150 => "shape 75 1 512 100",
             Profile::Rtt500 => "shape 250 5 128 64",
+            Profile::Zeus => "shape 100 2 5000 256 30",
             Profile::Cut => "shape 0 100 512 100",
         }
     }

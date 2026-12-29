@@ -2,6 +2,8 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use yinz_test_support::remote_link::Profile;
+
 #[derive(Default)]
 pub(super) struct Trace(Vec<Key>);
 
@@ -39,14 +41,14 @@ impl Trace {
         self.0.split_at(12)
     }
 
-    pub(super) fn report(&self, switched: bool, prediction: bool) {
-        let scenario = if switched { "Clean->Rtt150" } else { "Rtt150" };
+    pub(super) fn report(&self, profile: Profile, switched: bool, prediction: bool) {
+        let start = if switched { "Clean->" } else { "" };
         let first = if switched { "transition" } else { "startup" };
         let (early, steady) = self.phases();
         for (phase, keys) in [(first, early), ("steady", steady)] {
             let stats = summarize(keys);
             println!(
-                "QUIC {scenario} predictive_echo={prediction} {phase} median/p95 ms \
+                "QUIC {start}{profile:?} predictive_echo={prediction} {phase} median/p95 ms \
                  appearance={:.2}/{:.2} confirmation={:.2}/{:.2} preview={}/{} \
                  longest_miss={} missed_at_press={:?}",
                 stats.appearance[0],
