@@ -27,6 +27,9 @@ pub(crate) struct Capture {
     // Both ids of each matched occurrence, scoped to the held run. The
     // first feed's id stays on the immutable archive entry.
     paired: BTreeMap<String, BTreeSet<String>>,
+    // A Stop can supply the first streams of an item before its other feed.
+    // Keep the time of the last matched part while the run is held.
+    stop_times: BTreeMap<StreamKey, i64>,
 }
 
 /// Two panes can be on one run, and the end of one must not cut off the other's message.
@@ -37,6 +40,44 @@ struct StreamKey {
     turn: String,
     source: String,
     feed: Feed,
+}
+
+impl StreamKey {
+    /// `display_batches` gives each continuation a fresh stream under the same item.
+    fn continuation_of(&self) -> Option<Self> {
+        let (source, part) = self.source.rsplit_once(":part:")?;
+        (part.parse::<usize>().ok()? > 0).then(|| Self {
+            source: source.to_owned(),
+            ..self.clone()
+        })
+    }
+
+    fn codex_time(&self, capture: &Capture, run: &AgentRun, observed: i64) -> i64 {
+        if let Some(item) = self.continuation_of()
+            && let Some(time) = capture.stop_times.get(&item)
+        {
+            // A later revision at the prefix's time keeps the answer in order
+            // even when the other feed observed the whole item before Stop.
+            return *time;
+        }
+        // A Stop can beat a queued live item, even in the same millisecond.
+        // The revision tie-break would otherwise put progress after the answer.
+        if self.feed == Feed::CodexItem
+            && let Some(end) = run
+                .entries
+                .iter()
+                .rev()
+                .find(|entry| {
+                    entry.kind == RunEntryKind::Result
+                        && entry.conversation_turn_id.as_ref() == Some(&self.turn)
+                        && entry.worker_id.is_none()
+                })
+                .and_then(|entry| entry.created_at_ms)
+        {
+            return observed.min(end.saturating_sub(1));
+        }
+        observed
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -137,7 +178,13 @@ impl Stream {
             turn: Some(&key.turn),
             worker,
             incomplete: cut_off || self.incomplete,
-            created_at_ms: time,
+            // A remote bridge's clock can be ahead of the service clock
+            // used for a subsequent Stop or StopFailure.
+            created_at_ms: if key.feed == Feed::CodexItem {
+                time.min(now_ms)
+            } else {
+                time
+            },
         };
         if cut_off {
             // Match before stripping the turn. A late batch can be just the
@@ -161,7 +208,8 @@ impl Stream {
             }
             message.turn = None;
         }
-        message.push(capture, run);
+        let codex_stream = (!cut_off && run.kind == "codex" && worker.is_none()).then_some(key);
+        message.push(capture, run, codex_stream);
     }
 }
 
@@ -244,6 +292,7 @@ impl Capture {
 
     pub(crate) fn retain_pairs(&mut self, held: impl Fn(&str) -> bool) {
         self.paired.retain(|run, _| held(run));
+        self.stop_times.retain(|key, _| held(&key.run));
     }
 
     /// Each pane and run with an open stream, once.
@@ -373,17 +422,31 @@ impl Message<'_> {
         true
     }
 
-    fn push(self, capture: &mut Capture, run: &mut AgentRun) {
+    fn push(self, capture: &mut Capture, run: &mut AgentRun, codex_stream: Option<&StreamKey>) {
         let mut text = sanitize(self.text);
-        let recorded = run.entries.iter().any(|entry| {
+        if let Some(entry) = run.entries.iter().find(|entry| {
             entry.event_id.as_ref() == Some(&self.id)
                 || self.turn.is_some()
                     && entry.kind == RunEntryKind::Result
                     && says(entry, self.worker, self.turn, &text)
-        }) || self.paired(capture, run, |entry| {
+        }) {
+            if let Some(key) = codex_stream
+                && !self.incomplete
+                && entry
+                    .event_id
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with("codex-stop:"))
+                && let Some(time) = entry.created_at_ms
+            {
+                let item = key.continuation_of().unwrap_or_else(|| key.clone());
+                let matched = capture.stop_times.entry(item).or_insert(time);
+                *matched = (*matched).max(time);
+            }
+            return;
+        }
+        if self.paired(capture, run, |entry| {
             says(entry, self.worker, self.turn, &text)
-        });
-        if recorded {
+        }) {
             return;
         }
         if self.incomplete {
@@ -392,25 +455,9 @@ impl Message<'_> {
         if text.trim().is_empty() {
             return;
         }
-        // A Stop can beat a queued live item, even in the same millisecond.
-        // The revision tie-break would otherwise put progress after the answer.
-        let mut created_at_ms = self.created_at_ms;
-        if run.kind == "codex"
-            && self.turn.is_some()
-            && self.id.starts_with("codex-item:")
-            && let Some(end) = run
-                .entries
-                .iter()
-                .rev()
-                .find(|entry| {
-                    entry.kind == RunEntryKind::Result
-                        && entry.conversation_turn_id.as_deref() == self.turn
-                        && entry.worker_id.as_deref() == self.worker
-                })
-                .and_then(|entry| entry.created_at_ms)
-        {
-            created_at_ms = created_at_ms.min(end.saturating_sub(1));
-        }
+        let created_at_ms = codex_stream.map_or(self.created_at_ms, |key| {
+            key.codex_time(capture, run, self.created_at_ms)
+        });
         let entry = RunEntry {
             worker_id: self.worker.map(str::to_owned),
             conversation_turn_id: self.turn.map(str::to_owned),
@@ -453,7 +500,7 @@ fn supplied_messages(capture: &mut Capture, run: &mut AgentRun, event: &AgentHoo
             incomplete: false,
             created_at_ms: now_ms,
         };
-        omitted.push(capture, run);
+        omitted.push(capture, run, None);
     }
     if !supplied.is_empty() {
         let recorded: Vec<_> = run
@@ -471,7 +518,7 @@ fn supplied_messages(capture: &mut Capture, run: &mut AgentRun, event: &AgentHoo
                 incomplete: message.incomplete,
                 created_at_ms: message.created_at_ms.unwrap_or(now_ms),
             };
-            message.push(capture, run);
+            message.push(capture, run, None);
         }
     }
     if event.hook_event_name() == "SubagentStop" && event.agent_type() != Some("") {
@@ -517,7 +564,7 @@ fn worker_reply(capture: &mut Capture, run: &mut AgentRun, event: &AgentHook, no
         incomplete: false,
         created_at_ms: now_ms,
     };
-    message.push(capture, run);
+    message.push(capture, run, None);
 }
 
 /// Record the call or the result of a tool.

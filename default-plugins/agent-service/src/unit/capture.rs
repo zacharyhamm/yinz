@@ -769,6 +769,78 @@ fn codex_live_items_transcript_and_stop_reconcile_in_either_order() {
 }
 
 #[test]
+fn codex_fast_live_clock_does_not_put_progress_after_failure() {
+    let mut run = Recorder::new();
+    run.run.kind = "codex".into();
+    let progress = json!({"archive_only":true,"source":"codex-item","turn_id":"t",
+        "message_id":"item","index":0,"final":true,"delta":"Checking",
+        "message_created_at_ms":2900});
+    assert!(run.event_at("MessageDisplay", progress.clone(), 1000));
+    assert!(run.event_at("StopFailure", json!({"turn_id":"t"}), 1500));
+    assert!(!run.event_at("MessageDisplay", progress, 3000));
+    run.run
+        .entries
+        .sort_by_key(|e| (e.created_at_ms, e.revision));
+    assert_eq!(run.texts(), ["Checking", "Turn failed"]);
+    assert_eq!(run.run.entries[0].created_at_ms, Some(1000));
+    assert_eq!(run.run.entries[1].created_at_ms, Some(1500));
+}
+
+#[test]
+fn codex_stop_prefix_precedes_interleaved_answer_continuation() {
+    let head = "a".repeat(STREAM_BYTES);
+    let digest = message_sha256(&format!("{head}END"));
+    let head_digest = message_sha256(&head);
+    let prefix = |run: &mut Recorder, source: &str, id: &str, observed: Option<i64>, now| {
+        let chunks = head.as_bytes().chunks(200 * 1024);
+        let count = chunks.len();
+        for (i, delta) in chunks.enumerate() {
+            run.event_at(
+                "MessageDisplay",
+                json!({"archive_only":true,"source":source,"turn_id":"t","message_id":id,
+                    "index":i,"final":i+1 == count,"delta":std::str::from_utf8(delta).unwrap(),
+                    "message_created_at_ms":observed,"message_sha256":head_digest}),
+                now,
+            );
+        }
+    };
+    let tail = |source: &str, id: &str, observed: Option<i64>| {
+        json!({"archive_only":true,"source":source,"turn_id":"t",
+            "message_id":format!("{id}:part:1"),"index":0,"final":true,"delta":"END",
+            "message_created_at_ms":observed})
+    };
+    for (source, observed) in [("codex-item", 100), ("codex-item", 80), ("transcript", 80)] {
+        let mut run = Recorder::new();
+        run.run.kind = "codex".into();
+        prefix(&mut run, "codex-stop", &digest, None, 100);
+        prefix(&mut run, source, "answer", Some(observed), 101);
+        let continuation = tail(source, "answer", Some(observed));
+        assert!(run.event_at("MessageDisplay", continuation.clone(), 102));
+        assert!(!run.event_at("MessageDisplay", tail("codex-stop", &digest, None), 103));
+        assert!(!run.event_at("MessageDisplay", continuation, 104));
+        // The suffix of a different, delayed item still belongs before the answer.
+        assert!(run.event_at(
+            "MessageDisplay",
+            json!({"archive_only":true,"source":"codex-item","turn_id":"t",
+                "message_id":"progress:part:1","index":0,"final":true,"delta":"Checking",
+                "message_created_at_ms":105}),
+            106,
+        ));
+        run.run
+            .entries
+            .sort_by_key(|e| (e.created_at_ms, e.revision));
+        let order: Vec<_> = run
+            .run
+            .entries
+            .iter()
+            .map(|e| (e.created_at_ms, e.revision))
+            .collect();
+        assert_eq!(order, [(Some(99), 3), (Some(100), 1), (Some(100), 2)]);
+        assert_eq!(run.texts(), ["Checking", head.as_str(), "END"]);
+    }
+}
+
+#[test]
 fn codex_delayed_progress_stays_before_completion_and_replay() {
     for (stop_first, observed, expected) in [(true, 75, 75), (false, 75, 75), (true, 100, 99)] {
         let mut run = Recorder::new();
