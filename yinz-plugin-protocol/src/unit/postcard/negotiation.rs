@@ -1,0 +1,163 @@
+use super::*;
+
+fn handshake() -> Handshake {
+    let mut ready = v1::Ready::fixture();
+    assert!(Handshake::after_ready(&ready).is_none());
+    ready.capabilities.push(CAPABILITY.into());
+    assert!(!ready.supports(CAPABILITY));
+    Handshake::after_ready(&ready).unwrap()
+}
+
+fn extra(inventory: &mut Inventory, id: u16, revision: u16) {
+    let old = inventory.revisions.iter().find(|r| r.id == id).unwrap();
+    inventory.revisions.push(Revision {
+        revision,
+        identity: format!("{revision:064x}"),
+        ..old.clone()
+    });
+}
+
+#[test]
+fn unequal_sets_pick_highest_matching_identity_per_message() {
+    let mut host = Inventory::local();
+    let mut runner = host.clone();
+    for id in [2, 3] {
+        extra(&mut host, id, 2);
+        extra(&mut runner, id, 2);
+    }
+    extra(&mut runner, 2, 3);
+    extra(&mut host, 3, 4);
+    extra(&mut host, 13, 6);
+    runner
+        .revisions
+        .iter_mut()
+        .find(|r| (r.id, r.revision) == (3, 2))
+        .unwrap()
+        .identity = "a".repeat(64);
+    runner.revisions.retain(|r| r.id != 14);
+    runner.revisions.reverse();
+    let chosen = select(&host, &runner).unwrap().unwrap();
+    assert!(chosen.contains(&(2, 2)));
+    assert!(chosen.contains(&(3, 1)));
+    assert!(chosen.contains(&(4, 1)));
+    assert!(chosen.contains(&(13, 1)));
+    assert!(!chosen.iter().any(|&(id, _)| id == 14));
+    assert_eq!(chosen, select(&runner, &host).unwrap().unwrap());
+}
+
+#[test]
+fn missing_command_reply_or_completion_and_incompatible_envelope_decline() {
+    for id in [2, 3, 4, 0] {
+        let mut peer = Inventory::local();
+        if id == 0 {
+            peer.envelope += 1;
+        } else {
+            peer.revisions.retain(|r| r.id != id);
+        }
+        let offer = Control::Offer(peer.clone()).frame().unwrap();
+        let (reply, negotiated) = handshake().respond(&offer).unwrap();
+        assert!(negotiated.is_none());
+        assert!(matches!(
+            Control::read(&reply).unwrap(),
+            Control::Decline(_)
+        ));
+        let decline = Control::Decline(peer).frame().unwrap();
+        assert!(handshake().accept(&decline).unwrap().is_none());
+    }
+}
+
+#[test]
+fn unsupported_optional_messages_are_unavailable_in_both_directions() {
+    let mut peer = Inventory::local();
+    peer.revisions
+        .iter_mut()
+        .find(|r| r.id == 13)
+        .unwrap()
+        .identity = "0".repeat(64);
+    let (_, negotiated) = handshake()
+        .respond(&Control::Offer(peer).frame().unwrap())
+        .unwrap();
+    let negotiated = negotiated.unwrap();
+    assert!(!negotiated.entries().any(|e| e.id == 13));
+    let full = handshake()
+        .respond(&handshake().offer().unwrap())
+        .unwrap()
+        .1
+        .unwrap();
+    let packet = crate::postcard::Packet::Render(crate::postcard::Render {
+        call: crate::postcard::Call {
+            exchange_id: 3,
+            generation: 1,
+            actor: None,
+            restore: false,
+            continued: false,
+        },
+        rows: 2,
+        columns: 3,
+    });
+    let dir = crate::postcard::Direction::HostToRunner;
+    assert!(negotiated.encode(dir, &packet).is_err());
+    assert!(negotiated
+        .decode(dir, &full.encode(dir, &packet).unwrap())
+        .is_err());
+}
+
+#[test]
+fn false_decline_wrong_grant_duplicate_forged_or_incomplete_selection_is_fatal() {
+    let local = Inventory::local();
+    assert!(handshake()
+        .accept(&Control::Decline(local.clone()).frame().unwrap())
+        .is_err());
+    let chosen = select(&local, &local).unwrap().unwrap();
+    for change in 0..9 {
+        let mut runner = local.clone();
+        let mut selected = chosen.clone();
+        match change {
+            0 => selected[0].1 += 1,
+            1 => selected.push(selected[0]),
+            2 => selected.retain(|&(id, _)| id != 2),
+            3 => runner.revisions[0].identity = "b".repeat(64),
+            4 => runner.exchange_id += 1,
+            5 => runner.revisions.push(runner.revisions[0].clone()),
+            6 => selected.push((60000, 1)),
+            7 => runner.revisions[0].id = 0,
+            _ => runner.revisions[0].identity = "z".repeat(64),
+        }
+        let frame = Control::Selection(Selection { runner, selected })
+            .frame()
+            .unwrap();
+        assert!(handshake().accept(&frame).is_err(), "case {change}");
+    }
+}
+
+#[test]
+fn bounded_control_rejects_excess_revisions_trailing_input_and_wrong_message() {
+    let mut peer = Inventory::local();
+    for revision in 2..=MAX_REVISIONS as u16 + 1 {
+        extra(&mut peer, 1, revision);
+    }
+    assert!(handshake()
+        .respond(&Control::Offer(peer).frame().unwrap())
+        .is_err());
+    let mut offer = handshake().offer().unwrap();
+    assert!(handshake().accept(&offer).is_err());
+    offer.push(0);
+    assert!(handshake().respond(&offer).is_err());
+    let oversized = (MAX_CONTROL as u32 + 1).to_be_bytes();
+    assert!(handshake().respond(&oversized).is_err());
+    assert!(handshake().accept(&oversized).is_err());
+    assert!(handshake().respond(&[0, 0, 0, 1, b'{']).is_err());
+}
+
+#[test]
+fn positional_records_cannot_trigger_a_decline() {
+    let r = Inventory::local().revisions.remove(0);
+    let positional = serde_json::json!([r.id, r.revision, r.required, r.identity]);
+    let inventory = serde_json::json!({"exchange_id":1,"envelope":1,"revisions":[positional]});
+    for invalid in [inventory, serde_json::json!([1, 1, [r]])] {
+        let frame = CONTROL
+            .encode_json(&serde_json::json!({"PostcardDecline":invalid}))
+            .unwrap();
+        assert!(handshake().accept(&frame).is_err());
+    }
+}

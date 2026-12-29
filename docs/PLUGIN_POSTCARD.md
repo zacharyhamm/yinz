@@ -1,0 +1,126 @@
+# Postcard runner contract
+
+This is the shared codec for a future transport upgrade. Process integration
+belongs to #1473. Existing [v1 runners](PLUGIN_RUNNERS.md) need no changes.
+
+## Handshake and grants
+
+The [wire transcript](../yinz-plugin-protocol/src/unit/postcard/transcript.jsonl)
+contains four complete JSON payloads in order. Prefix each with its unsigned
+four-byte big-endian length, without a newline. The transcript test compares
+the offer and selection byte for byte and verifies the table below.
+
+1. Host sends unchanged v1 Hello, grant 1, versions [1], no extensions,
+   maximum payload 100663296 bytes, stderr bound 65536 bytes and deadline
+   30000 ms.
+2. Runner sends v1 Ready for grant 1, version 1. Only the exact capability
+   `yinz-postcard/1` permits the host to offer the upgrade. After v1 validation
+   call `Handshake::after_ready`. Without the capability or if the next
+   message is a v1 Initialize, stay on JSON.
+3. Host sends PostcardOffer. Its inventory has exchange_id 1, envelope 1 and
+   at most 128 revisions. Each record carries a positive ID and revision,
+   whether the message is required, and a lowercase SHA-256 identity. Each
+   pair occurs once. Required status is consistent across an ID.
+4. Runner sends PostcardSelection containing its own inventory and the
+   selected [ID, revision] pairs sorted by ID. For each ID take the highest
+   common revision with identical identity. Skip unmatched optional IDs.
+   Require every mandatory ID on either side, including HostCall, HostReply
+   and Finished. Unknown optional IDs are harmless. For incompatible
+   envelopes or missing mandatory paths return PostcardDecline with the
+   runner inventory instead. Each of these control payloads, including the
+   offer, is limited to 65536 bytes. Use a correspondingly limited frame
+   reader before allocating.
+
+The host recomputes the result from both inventories. An invalid control
+frame, wrong grant, false decline or different selection terminates the
+exchange. A valid decline continues with JSON. Switch only after the complete
+selection is written and validated. Ready capabilities and permissions still
+apply independently. Never send an omitted ID or silently mix encodings.
+
+Negotiation consumes no new grant. For example, host Initialize(2), runner
+Finished(2), host Load(3), runner HostCall(3), host HostReply(3, next_id 4),
+runner Finished(4), host Tick(5). Keep all v1 grant, generation, actor,
+operation, port and permission checks in the session layer.
+
+## Envelope 1
+
+The same length prefix measures the entire binary payload, inclusive maximum
+96 MiB. Its first six bytes are envelope version u8, direction u8 (1 host to
+runner, 2 runner to host), message ID u16 big-endian and revision u16
+big-endian. Exactly one Postcard body follows. Check the sender against both
+the transport and registry. [Golden frames](../yinz-plugin-protocol/src/unit/postcard/frames.hex)
+include the prefix, one hexadecimal frame per row.
+
+| ID | Message | Direction | Revision | Required |
+|---|---|---|---|---|
+| 1 | Initialize | HostToRunner | 1 | yes |
+| 2 | HostCall | RunnerToHost | 1 | yes |
+| 3 | HostReply | HostToRunner | 1 | yes |
+| 4 | Finished | RunnerToHost | 1 | yes |
+| 5 | Load | HostToRunner | 1 | yes |
+| 6 | Update | HostToRunner | 1 | yes |
+| 7 | Tick | HostToRunner | 1 | yes |
+| 8 | RetireClient | HostToRunner | 1 | yes |
+| 9 | PermissionResult | HostToRunner | 1 | yes |
+| 10 | Unload | HostToRunner | 1 | yes |
+| 11 | UnloadStatus | HostToRunner | 1 | yes |
+| 12 | Cancel | HostToRunner | 1 | yes |
+| 13 | Render | HostToRunner | 1 | no |
+| 14 | Pipe | HostToRunner | 1 | no |
+| 15 | Palette | HostToRunner | 1 | no |
+| 16 | Web | HostToRunner | 1 | no |
+| 17 | Describe | HostToRunner | 1 | no |
+| 18 | DescribeNames | HostToRunner | 1 | no |
+| 19 | Message | HostToRunner | 1 | no |
+| 20 | Event | HostToRunner | 1 | no |
+
+## Payloads and evolution
+
+Use the [wire declarations](../yinz-plugin-protocol/src/postcard/wire.rs)
+in field order. Each call operation has its own ID. Call carries the grant,
+instance generation, optional actor, restore flag and group continuation flag.
+HostCall's outer actor option distinguishes bare scope from explicit scope.
+The inner option distinguishes detached from attached. Options always emit
+a 0 or 1 byte. Booleans use the same two bytes. Unsigned integers, enum tags
+(starting at zero), sequence counts and byte lengths use minimal Postcard
+varints. Counts, lengths and tags fit u32.
+
+Data uses explicit JSON, native byte, array and object variants. Use a JSON
+leaf for a complete opaque value, splitting containers into fields or array
+elements where a typed native buffer occurs. Use typed byte positions only.
+Never infer bytes from JSON contents. JSON is a length-prefixed UTF-8 slice
+validated without numeric conversion or marker expansion. Object fields
+carry UTF-8 names and preserve order. Validate the application value against
+the operation or original command separately.
+
+Per frame, allow 4 MiB of opaque JSON, 32 nested containers, 65536 total
+sequence elements and JSON container entries (empty JSON containers count
+once), and 8 MiB of sequence storage. Text and bytes borrow the frame.
+Check the remaining bytes, depth and cumulative budgets before reservation.
+Extra bytes, invalid tags and truncated fields fail the frame.
+
+The [registry](../yinz-plugin-protocol/src/postcard.rs) produces the
+dispatcher and both inventories. Each Entry exposes the expanded layout.
+The identity hashes the following UTF-8 string without a newline. Substitute
+decimal numbers, the exact registry name and layout, with no added spaces.
+`@Data` refers back to the enclosing recursive Data declaration.
+
+```text
+postcard/1;dir={direction};id={id};name={name};revision={revision};len=var-u32;tag=var-u32;items=65536;depth=32;allocation=8388608;{layout}
+```
+
+- Allocate a new positive ID for a new directional message. ID zero is
+  reserved. Never repurpose an ID or change its direction.
+- Freeze the existing declarations, including nested types, adapters and
+  option rules. Introduce new types and append a revision with a distinct
+  packet variant under the same ID. Keep unrelated identities unchanged.
+  Version incompatible envelope changes separately.
+- Add a reader and writer sample and independently checked frame per new
+  revision. Update the table and handshake transcript, reviewing the diff
+  against the published identities. Never replace old golden bytes to make
+  a changed layout pass. Run `cargo x test -p yinz-plugin-protocol -E 'test(postcard)'`.
+- To retire a revision, withdraw it from the advertised inventory while
+  retaining its codec, identity, historical transcript and golden test.
+  When withdrawing the last revision, reserve the ID permanently in
+  `RETIRED_IDS` and retain its historical reader and writer outside active
+  dispatch. A retired number never identifies another message.

@@ -20,6 +20,7 @@ mod launch_reply;
 mod permission;
 mod pick_request_reply;
 mod positions;
+pub mod postcard;
 mod reply;
 pub mod reply_models;
 mod reply_shape;

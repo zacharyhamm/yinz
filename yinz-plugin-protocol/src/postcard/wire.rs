@@ -1,0 +1,359 @@
+//! Frozen payloads. Only the primitives here go through a general deserializer.
+//! In particular no untrusted sequence length reaches Serde's Vec visitor.
+use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize, Serializer};
+
+use crate::v1::MAX_FRAME;
+
+pub const MAX_ITEMS: usize = 65_536;
+pub const MAX_DEPTH: usize = 32;
+pub const MAX_JSON: usize = 4 << 20;
+pub const MAX_ALLOCATION: usize = 8 << 20;
+
+#[derive(Default)]
+pub(super) struct Budget {
+    items: usize,
+    allocation: usize,
+    json: usize,
+    bytes: usize,
+}
+
+impl Budget {
+    fn sequence<T>(&mut self, n: usize, depth: usize) -> Result<()> {
+        ensure!(depth < MAX_DEPTH, "Postcard nesting limit");
+        ensure!(n <= MAX_ITEMS - self.items, "Postcard item limit");
+        self.items += n;
+        let size = n
+            .checked_mul(size_of::<T>())
+            .context("sequence size overflow")?;
+        ensure!(
+            size <= MAX_ALLOCATION - self.allocation,
+            "Postcard allocation limit"
+        );
+        self.allocation += size;
+        Ok(())
+    }
+
+    fn bytes(&mut self, n: usize) -> Result<()> {
+        ensure!(n <= MAX_FRAME - self.bytes, "Postcard byte limit");
+        self.bytes += n;
+        Ok(())
+    }
+
+    fn json(&mut self, text: &str, mut depth: usize) -> Result<()> {
+        ensure!(text.len() <= MAX_JSON - self.json, "opaque JSON byte limit");
+        self.json += text.len();
+        // Bound container nesting and elements before syntax validation. IgnoredAny
+        // skips numbers without converting them and never builds a JSON tree.
+        let mut quoted = false;
+        let mut escaped = false;
+        for b in text.bytes() {
+            if escaped {
+                escaped = false;
+            } else if quoted && b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                quoted = !quoted;
+            } else if !quoted {
+                match b {
+                    b'[' | b'{' => {
+                        depth += 1;
+                        ensure!(depth <= MAX_DEPTH, "opaque JSON nesting limit");
+                    },
+                    b']' | b'}' => depth = depth.saturating_sub(1),
+                    _ => (),
+                }
+                if matches!(b, b'[' | b'{' | b',') {
+                    ensure!(self.items < MAX_ITEMS, "opaque JSON item limit");
+                    self.items += 1;
+                }
+            }
+        }
+        serde_json::from_str::<serde::de::IgnoredAny>(text).context("invalid opaque JSON")?;
+        Ok(())
+    }
+}
+
+pub(super) struct Reader<'a> {
+    pub bytes: &'a [u8],
+    pub budget: Budget,
+}
+
+impl<'a> Reader<'a> {
+    fn slice(&mut self) -> Result<&'a [u8]> {
+        let n = self.take::<u32>()? as usize;
+        let (bytes, rest) = self
+            .bytes
+            .split_at_checked(n)
+            .context("truncated Postcard bytes")?;
+        self.bytes = rest;
+        Ok(bytes)
+    }
+
+    fn text(&mut self) -> Result<&'a str> {
+        std::str::from_utf8(self.slice()?).context("invalid Postcard UTF-8")
+    }
+
+    fn take<T: Deserialize<'a>>(&mut self) -> Result<T> {
+        let (value, rest) =
+            ::postcard::take_from_bytes(self.bytes).context("read Postcard primitive")?;
+        // Only unit, bool and unsigned varints use this primitive reader.
+        // Reject redundant high zero groups accepted by Postcard.
+        let n = self.bytes.len() - rest.len();
+        ensure!(
+            n < 2 || self.bytes[n - 1] != 0,
+            "noncanonical Postcard varint"
+        );
+        self.bytes = rest;
+        Ok(value)
+    }
+}
+
+// The same field list determines Serde serialization, bounded reads, checks
+// before serialization and the transitive layout used for the identity.
+pub(super) trait Wire<'a>: Serialize + Sized {
+    fn read(input: &mut Reader<'a>, depth: usize) -> Result<Self>;
+    fn check(&self, budget: &mut Budget, depth: usize) -> Result<()>;
+    fn layout() -> String;
+}
+
+macro_rules! scalar {
+    ($ty:ty, $name:literal) => {
+        impl<'a> Wire<'a> for $ty {
+            fn read(input: &mut Reader<'a>, _: usize) -> Result<Self> {
+                input.take()
+            }
+            fn check(&self, _: &mut Budget, _: usize) -> Result<()> {
+                Ok(())
+            }
+            fn layout() -> String {
+                $name.into()
+            }
+        }
+    };
+}
+scalar!((), "unit");
+scalar!(bool, "bool:0/1");
+scalar!(u32, "var-u32");
+scalar!(u64, "var-u64");
+
+impl<'a> Wire<'a> for &'a str {
+    fn read(input: &mut Reader<'a>, _: usize) -> Result<Self> {
+        input.text()
+    }
+    fn check(&self, b: &mut Budget, _: usize) -> Result<()> {
+        b.bytes(self.len())
+    }
+    fn layout() -> String {
+        "len+utf8".into()
+    }
+}
+
+/// A borrowed binary field, never interpreted as JSON or base64.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Bytes<'a>(pub &'a [u8]);
+
+impl Serialize for Bytes<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bytes(self.0)
+    }
+}
+
+impl<'a> Wire<'a> for Bytes<'a> {
+    fn read(input: &mut Reader<'a>, _: usize) -> Result<Self> {
+        Ok(Self(input.slice()?))
+    }
+    fn check(&self, b: &mut Budget, _: usize) -> Result<()> {
+        b.bytes(self.0.len())
+    }
+    fn layout() -> String {
+        "len+raw-bytes".into()
+    }
+}
+
+/// One complete UTF-8 JSON value. The original spelling survives both directions.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Json<'a>(pub &'a str);
+
+impl<'a> Wire<'a> for Json<'a> {
+    fn read(input: &mut Reader<'a>, depth: usize) -> Result<Self> {
+        let text = input.text()?;
+        input.budget.json(text, depth)?;
+        Ok(Self(text))
+    }
+    fn check(&self, b: &mut Budget, depth: usize) -> Result<()> {
+        b.json(self.0, depth)
+    }
+    fn layout() -> String {
+        format!("len+opaque-json-utf8(raw,max={MAX_JSON})")
+    }
+}
+
+impl<'a, T: Wire<'a>> Wire<'a> for Option<T> {
+    fn read(input: &mut Reader<'a>, depth: usize) -> Result<Self> {
+        input
+            .take::<bool>()?
+            .then(|| T::read(input, depth))
+            .transpose()
+    }
+    fn check(&self, b: &mut Budget, depth: usize) -> Result<()> {
+        if let Some(v) = self {
+            v.check(b, depth)?;
+        }
+        Ok(())
+    }
+    fn layout() -> String {
+        format!("option(0:none,1:{})", T::layout())
+    }
+}
+
+// Reserve only if the remaining payload can hold even the smallest
+// possible encoding of every element, including tags and length prefixes.
+trait SequenceItem {
+    const MIN_SIZE: usize;
+}
+impl SequenceItem for &str {
+    const MIN_SIZE: usize = 1;
+}
+impl SequenceItem for Child<'_> {
+    const MIN_SIZE: usize = 2; // Data tag plus length or count
+}
+impl SequenceItem for Field<'_> {
+    const MIN_SIZE: usize = 1 + Child::MIN_SIZE; // name length plus value
+}
+
+impl<'a, T: Wire<'a> + SequenceItem> Wire<'a> for Vec<T> {
+    fn read(input: &mut Reader<'a>, depth: usize) -> Result<Self> {
+        let n = input.take::<u32>()? as usize;
+        ensure!(
+            n <= input.bytes.len() / T::MIN_SIZE,
+            "truncated Postcard sequence"
+        );
+        input.budget.sequence::<T>(n, depth)?;
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(n)
+            .context("reserve Postcard sequence")?;
+        for _ in 0..n {
+            values.push(T::read(input, depth + 1)?);
+        }
+        Ok(values)
+    }
+    fn check(&self, b: &mut Budget, depth: usize) -> Result<()> {
+        b.sequence::<T>(self.len(), depth)?;
+        for v in self {
+            v.check(b, depth + 1)?;
+        }
+        Ok(())
+    }
+    fn layout() -> String {
+        format!("len*[{}]", T::layout())
+    }
+}
+
+macro_rules! record {
+    ($name:ident { $($field:ident : $ty:ty),+ $(,)? }) => {
+        #[derive(Debug, Clone, PartialEq, Serialize)]
+        pub struct $name<'a> { $(pub $field: $ty),+ }
+
+        impl<'a> Wire<'a> for $name<'a> {
+            fn read(input: &mut Reader<'a>, depth: usize) -> Result<Self> {
+                Ok(Self { $($field: <$ty>::read(input, depth)?),+ })
+            }
+            fn check(&self, b: &mut Budget, depth: usize) -> Result<()> {
+                $(self.$field.check(b, depth)?;)+
+                Ok(())
+            }
+            fn layout() -> String {
+                let fields = [$(format!("{}:{}", stringify!($field), <$ty>::layout())),+];
+                format!("{}{{{}}}", stringify!($name), fields.join(","))
+            }
+        }
+    };
+}
+
+// Postcard's Serde enum tags are zero-based indices in declaration order.
+type ReadVariant<'a, T> = fn(&mut Reader<'a>, usize) -> Result<T>;
+macro_rules! variants {
+    ($name:ident $(<$life:lifetime>)? { $($variant:ident($ty:ty)),+ $(,)? }) => {
+        #[derive(Debug, Clone, PartialEq, Serialize)]
+        pub enum $name $(<$life>)? { $($variant($ty)),+ }
+
+        impl<'a> Wire<'a> for $name $(<$life>)? {
+            fn read(input: &mut Reader<'a>, depth: usize) -> Result<Self> {
+                let tag = input.take::<u32>()? as usize;
+                let readers: &[ReadVariant<'a,Self>] =
+                    &[$(|r, d| Ok(Self::$variant(<$ty>::read(r, d)?))),+];
+                readers.get(tag).context("unknown Postcard variant")?(input, depth)
+            }
+            fn check(&self, b: &mut Budget, depth: usize) -> Result<()> {
+                match self { $(Self::$variant(v) => v.check(b, depth)),+ }
+            }
+            fn layout() -> String {
+                let tags = [$(format!("{}:{}", stringify!($variant), <$ty>::layout())),+];
+                format!("{}<{}>", stringify!($name), tags.iter().enumerate()
+                    .map(|(i,t)| format!("{i}={t}")).collect::<Vec<_>>().join(","))
+            }
+        }
+    };
+}
+
+// A named back-reference keeps recursive layout descriptions finite.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Child<'a>(pub Data<'a>);
+impl<'a> Wire<'a> for Child<'a> {
+    fn read(input: &mut Reader<'a>, depth: usize) -> Result<Self> {
+        Ok(Self(Data::read(input, depth)?))
+    }
+    fn check(&self, b: &mut Budget, depth: usize) -> Result<()> {
+        self.0.check(b, depth)
+    }
+    fn layout() -> String {
+        "@Data".into()
+    }
+}
+record!(Field { name: &'a str, value: Child<'a> });
+variants!(Data<'a> {
+    Json(Json<'a>),
+    Bytes(Bytes<'a>),
+    Array(Vec<Child<'a>>),
+    Object(Vec<Field<'a>>),
+});
+
+variants!(Role<'a> { Parent(()), Worker(&'a str) });
+record!(Initialize {
+    exchange_id: u64, plugin_id: u32, location: Json<'a>, generation: u64,
+    role: Role<'a>, entry: Option<&'a str>, root: &'a str,
+    binary: &'a str, session: Option<&'a str>, incarnation: Option<&'a str>, runner: Json<'a>,
+});
+record!(Actor { id: u32, generation: Option<&'a str> });
+record!(Call {
+    exchange_id: u64, generation: u64, actor: Option<Actor<'a>>, restore: bool, continued: bool,
+});
+record!(Load { call: Call<'a>, configuration: Json<'a>, initial_render: bool });
+record!(Delivery { call: Call<'a>, payload: Data<'a> });
+record!(RetireClient { call: Call<'a>, client: Actor<'a> });
+variants!(Permission<'a> { Granted(()), Denied(()), Error(&'a str) });
+record!(PermissionResult { call: Call<'a>, id: &'a str, outcome: Permission<'a> });
+record!(Render { call: Call<'a>, rows: u32, columns: u32 });
+record!(Message { call: Call<'a>, name: &'a str, payload: &'a str });
+
+record!(HostCall {
+    exchange_id: u64, actor: Option<Option<Actor<'a>>>, permission_id: Option<&'a str>,
+    command: Data<'a>,
+});
+variants!(Reply<'a> { Ok(Data<'a>), Err(&'a str) });
+record!(HostReply { exchange_id: u64, next_id: u64, reply: Reply<'a> });
+
+variants!(Completion<'a> {
+    Unit(()), Frame(&'a str), Unchanged(()), Status(bool), Pane(Json<'a>), Names(Json<'a>), Error(&'a str),
+});
+record!(WorkerInit { bind: bool, output: &'a str, diagnostics: &'a str });
+variants!(ErrorDetail<'a> { Entry(()), EvalLimit(()), Setup(Vec<&'a str>), InitErrorLimit(Origin) });
+variants!(Origin { Setup(()), Eval(()), Bind(()) });
+record!(Edit { written: u64, keep: u64, replace: Option<&'a str> });
+record!(Finished {
+    exchange_id: u64, value: Completion<'a>, render_requested: bool, loaded: bool,
+    output: &'a str, diagnostics: &'a str, busy: Option<bool>, worker_init: Option<WorkerInit<'a>>,
+    error_detail: Option<ErrorDetail<'a>>, edit: Option<Edit<'a>>,
+});

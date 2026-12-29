@@ -1,0 +1,198 @@
+//! Optional Postcard transport after a v1 Ready. No process or session state
+//! lives here. Validate grants, capabilities and operation semantics separately.
+mod negotiation;
+mod wire;
+
+use crate::frame::{FrameCodec, HEADER_LEN};
+use crate::v1::CODEC;
+use anyhow::{ensure, Context, Result};
+use sha2::{Digest, Sha256};
+use std::sync::LazyLock;
+use wire::{Budget, Reader, Wire};
+
+pub use negotiation::*;
+pub use wire::*;
+
+pub const ENVELOPE: u8 = 1;
+const ENVELOPE_LEN: usize = 6;
+const BODY: usize = HEADER_LEN + ENVELOPE_LEN;
+
+/// Never assign a reserved number, even in the opposite direction.
+pub const RETIRED_IDS: &[u16] = &[0];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Direction {
+    HostToRunner = 1,
+    RunnerToHost = 2,
+}
+
+pub struct Entry {
+    pub id: u16,
+    pub name: &'static str,
+    pub direction: Direction,
+    pub required: bool,
+    pub revision: u16,
+    pub layout: String,
+    pub identity: String,
+    decode: for<'a> fn(&mut Reader<'a>) -> Result<Packet<'a>>,
+}
+
+fn identity(id: u16, name: &str, direction: Direction, revision: u16, layout: &str) -> String {
+    let contract = format!(
+        "postcard/1;dir={};id={id};name={name};revision={revision};len=var-u32;tag=var-u32;items={MAX_ITEMS};depth={MAX_DEPTH};allocation={MAX_ALLOCATION};{layout}",
+        direction as u8
+    );
+    use std::fmt::Write;
+    let mut hex = String::with_capacity(64);
+    for byte in Sha256::digest(contract) {
+        write!(hex, "{byte:02x}").expect("format into string");
+    }
+    hex
+}
+
+fn check_ids(ids: &[u16]) -> Result<()> {
+    let mut used = std::collections::BTreeSet::from_iter(RETIRED_IDS.iter().copied());
+    for &id in ids {
+        ensure!(used.insert(id), "reused Postcard message ID {id}");
+    }
+    Ok(())
+}
+
+macro_rules! registry {
+    ($($id:literal $dir:ident $required:literal $name:ident {
+        $($revision:literal => $variant:ident($ty:ident)),+ $(,)?
+    })+) => {
+        #[derive(Debug, Clone, PartialEq)]
+        pub enum Packet<'a> {
+            $($($variant($ty<'a>)),+,)+
+        }
+
+        pub static REGISTRY: LazyLock<Vec<Entry>> = LazyLock::new(|| {
+            let mut entries = Vec::new();
+            check_ids(&[$($id),+]).expect("unique Postcard IDs");
+            $(
+                let mut revisions = std::collections::BTreeSet::new();
+                $(
+                    assert!($revision != 0 && revisions.insert($revision), "reused revision");
+                    let layout = $ty::layout();
+                    let direction = Direction::$dir;
+                    entries.push(Entry {
+                        id: $id, name: stringify!($name), direction, required: $required,
+                        revision: $revision,
+                        identity: identity($id, stringify!($name), direction, $revision, &layout),
+                        layout,
+                        decode: |r| Ok(Packet::$variant($ty::read(r, 0)?)),
+                    });
+                )+
+            )+
+            entries
+        });
+
+        impl Packet<'_> {
+            pub fn key(&self) -> (u16, u16) {
+                match self { $($(Self::$variant(_) => ($id, $revision)),+,)+ }
+            }
+            fn encode(&self, entry: &Entry) -> Result<Vec<u8>> {
+                match self { $($(Self::$variant(body) => encode_body(entry, body)),+,)+ }
+            }
+        }
+    }
+}
+
+registry! {
+    1 HostToRunner true Initialize { 1 => Initialize(Initialize) }
+    2 RunnerToHost true HostCall { 1 => HostCall(HostCall) }
+    3 HostToRunner true HostReply { 1 => HostReply(HostReply) }
+    4 RunnerToHost true Finished { 1 => Finished(Finished) }
+    5 HostToRunner true Load { 1 => Load(Load) }
+    6 HostToRunner true Update { 1 => Update(Delivery) }
+    7 HostToRunner true Tick { 1 => Tick(Call) }
+    8 HostToRunner true RetireClient { 1 => RetireClient(RetireClient) }
+    9 HostToRunner true PermissionResult { 1 => PermissionResult(PermissionResult) }
+    10 HostToRunner true Unload { 1 => Unload(Call) }
+    11 HostToRunner true UnloadStatus { 1 => UnloadStatus(Call) }
+    12 HostToRunner true Cancel { 1 => Cancel(Call) }
+    13 HostToRunner false Render { 1 => Render(Render) }
+    14 HostToRunner false Pipe { 1 => Pipe(Delivery) }
+    15 HostToRunner false Palette { 1 => Palette(Delivery) }
+    16 HostToRunner false Web { 1 => Web(Delivery) }
+    17 HostToRunner false Describe { 1 => Describe(Delivery) }
+    18 HostToRunner false DescribeNames { 1 => DescribeNames(Call) }
+    19 HostToRunner false Message { 1 => Message(Message) }
+    20 HostToRunner false Event { 1 => Event(Delivery) }
+}
+
+fn encode_body<'a>(entry: &Entry, body: &impl Wire<'a>) -> Result<Vec<u8>> {
+    body.check(&mut Budget::default(), 0)
+        .context("check Postcard value")?;
+    let n = ::postcard::experimental::serialized_size(body).context("measure Postcard body")?;
+    let size = CODEC
+        .checked_size(ENVELOPE_LEN + n)
+        .context("size Postcard frame")?;
+    let mut frame = Vec::new();
+    frame
+        .try_reserve_exact(size.frame_len())
+        .context("reserve Postcard frame")?;
+    frame.extend(size.header());
+    frame.extend([ENVELOPE, entry.direction as u8]);
+    frame.extend(entry.id.to_be_bytes());
+    frame.extend(entry.revision.to_be_bytes());
+    frame.resize(size.frame_len(), 0);
+    ::postcard::to_slice(body, &mut frame[BODY..]).context("write Postcard body")?;
+    Ok(frame)
+}
+
+fn payload(codec: FrameCodec, frame: &[u8]) -> Result<&[u8]> {
+    let (header, payload) = frame
+        .split_first_chunk::<HEADER_LEN>()
+        .context("missing frame header")?;
+    let size = codec.decode_header(*header).context("check frame size")?;
+    ensure!(
+        payload.len() == size.payload_len(),
+        "incorrect frame length"
+    );
+    Ok(payload)
+}
+
+impl Negotiated {
+    fn entry(&self, direction: Direction, key: (u16, u16)) -> Result<&'static Entry> {
+        let entry = self
+            .entries()
+            .find(|e| (e.id, e.revision) == key)
+            .context("unnegotiated message or revision")?;
+        ensure!(entry.direction == direction, "wrong message direction");
+        Ok(entry)
+    }
+
+    /// Stage a complete frame including the length prefix.
+    pub fn encode(&self, direction: Direction, packet: &Packet<'_>) -> Result<Vec<u8>> {
+        let entry = self.entry(direction, packet.key())?;
+        packet.encode(entry).context("encode negotiated packet")
+    }
+
+    /// Accept exactly one frame from the expected sender.
+    pub fn decode<'a>(&self, direction: Direction, frame: &'a [u8]) -> Result<Packet<'a>> {
+        let (header, bytes) = payload(CODEC, frame)?
+            .split_first_chunk::<ENVELOPE_LEN>()
+            .context("short envelope")?;
+        let &[version, sender, a, b, c, d] = header;
+        ensure!(version == ENVELOPE, "unsupported Postcard envelope");
+        ensure!(sender == direction as u8, "unexpected Postcard sender");
+        let entry = self.entry(
+            direction,
+            (u16::from_be_bytes([a, b]), u16::from_be_bytes([c, d])),
+        )?;
+        let mut input = Reader {
+            bytes,
+            budget: Budget::default(),
+        };
+        let packet = (entry.decode)(&mut input).context("decode negotiated packet")?;
+        ensure!(input.bytes.is_empty(), "trailing Postcard bytes");
+        Ok(packet)
+    }
+}
+
+#[cfg(test)]
+#[path = "unit/postcard.rs"]
+mod tests;

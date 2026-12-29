@@ -1,0 +1,336 @@
+use super::*;
+use crate::v1;
+use Direction::{HostToRunner, RunnerToHost};
+
+fn handshake() -> Handshake {
+    let mut ready = v1::Ready::fixture();
+    ready.capabilities.push(CAPABILITY.into());
+    Handshake::after_ready(&ready).unwrap()
+}
+
+fn negotiated() -> Negotiated {
+    let (reply, _) = handshake().respond(&handshake().offer().unwrap()).unwrap();
+    handshake().accept(&reply).unwrap().unwrap()
+}
+
+#[test]
+fn transcript_and_documented_registry_are_current() {
+    let mut lines = include_str!("postcard/transcript.jsonl").lines();
+    let v1::HostMessage::Hello(hello) = serde_json::from_str(lines.next().unwrap()).unwrap() else {
+        panic!()
+    };
+    let v1::RunnerMessage::Ready(ready) = serde_json::from_str(lines.next().unwrap()).unwrap()
+    else {
+        panic!()
+    };
+    let session = v1::Session::negotiate(&hello, ready).unwrap();
+    let host = Handshake::after_ready(session.ready()).unwrap();
+    let offer = host.offer().unwrap();
+    let (reply, runner) = handshake().respond(&offer).unwrap();
+    let negotiated = host.accept(&reply).unwrap().unwrap();
+    assert_eq!(session.next_id().unwrap(), 2);
+    assert_eq!(negotiated.entries().count(), REGISTRY.len());
+    assert_eq!(runner.unwrap().entries().count(), REGISTRY.len());
+    for frame in [offer, reply] {
+        assert_eq!(&frame[HEADER_LEN..], lines.next().unwrap().as_bytes());
+    }
+    assert_eq!(lines.next(), None);
+    let rows = REGISTRY
+        .iter()
+        .map(|e| {
+            format!(
+                "| {} | {} | {:?} | {} | {} |",
+                e.id,
+                e.name,
+                e.direction,
+                e.revision,
+                if e.required { "yes" } else { "no" }
+            )
+        })
+        .collect::<Vec<_>>();
+    let docs = include_str!("../../../docs/PLUGIN_POSTCARD.md");
+    assert!(docs.contains(&rows.join("\n")));
+}
+
+#[test]
+fn reject_reuse_and_detect_nested_drift_even_if_both_peers_agree() {
+    assert!(check_ids(&[1, 2, 1]).is_err());
+    assert!(check_ids(&[RETIRED_IDS[0]]).is_err());
+    let e = REGISTRY.iter().find(|e| e.name == "HostCall").unwrap();
+    let published: serde_json::Value = serde_json::from_str(
+        include_str!("postcard/transcript.jsonl")
+            .lines()
+            .nth(2)
+            .unwrap(),
+    )
+    .unwrap();
+    let pinned = published["PostcardOffer"]["revisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == e.id)
+        .unwrap();
+    assert_eq!(pinned["identity"], e.identity);
+    for (from, to) in [
+        ("id:var-u32", "id:var-u64"),
+        ("1=Bytes", "4=Bytes"),
+        ("option(0:none", "option(0:default"),
+        ("len+raw-bytes", "base64"),
+        (
+            "Actor{id:var-u32,generation:option(0:none,1:len+utf8)}",
+            "Actor{generation:option(0:none,1:len+utf8),id:var-u32}",
+        ),
+    ] {
+        let drift = e.layout.replace(from, to);
+        let changed = || identity(e.id, e.name, e.direction, e.revision, &drift);
+        let (host, runner) = (changed(), changed());
+        assert_eq!(host, runner);
+        assert_ne!(pinned["identity"], host, "{from}");
+    }
+}
+
+fn call() -> Call<'static> {
+    Call {
+        exchange_id: 3,
+        generation: 7,
+        actor: Some(Actor {
+            id: 2,
+            generation: None,
+        }),
+        restore: false,
+        continued: true,
+    }
+}
+
+fn samples() -> Vec<Packet<'static>> {
+    let delivery = || Delivery {
+        call: call(),
+        payload: Data::Json(Json("{}")),
+    };
+    vec![
+        Packet::Initialize(Initialize {
+            exchange_id: 2,
+            plugin_id: 3,
+            location: Json(r#"{"File":"/a"}"#),
+            generation: 7,
+            role: Role::Parent(()),
+            entry: Some("/a"),
+            root: "/",
+            binary: "yinz",
+            session: None,
+            incarnation: None,
+            runner: Json("null"),
+        }),
+        Packet::HostCall(HostCall {
+            exchange_id: 3,
+            actor: Some(None),
+            permission_id: Some("p"),
+            command: Data::Object(vec![Field {
+                name: "Write",
+                value: Child(Data::Bytes(Bytes(&[0, 255, 128]))),
+            }]),
+        }),
+        Packet::HostReply(HostReply {
+            exchange_id: 3,
+            next_id: 4,
+            reply: Reply::Ok(Data::Json(Json("true"))),
+        }),
+        Packet::Finished(Finished {
+            exchange_id: 4,
+            value: Completion::Unit(()),
+            render_requested: false,
+            loaded: true,
+            output: "",
+            diagnostics: "",
+            busy: None,
+            worker_init: None,
+            error_detail: None,
+            edit: None,
+        }),
+        Packet::Load(Load {
+            call: call(),
+            configuration: Json("{}"),
+            initial_render: true,
+        }),
+        Packet::Update(delivery()),
+        Packet::Tick(call()),
+        Packet::RetireClient(RetireClient {
+            call: call(),
+            client: Actor {
+                id: 128,
+                generation: Some("g"),
+            },
+        }),
+        Packet::PermissionResult(PermissionResult {
+            call: call(),
+            id: "p",
+            outcome: Permission::Denied(()),
+        }),
+        Packet::Unload(call()),
+        Packet::UnloadStatus(call()),
+        Packet::Cancel(call()),
+        Packet::Render(Render {
+            call: call(),
+            rows: 24,
+            columns: 132,
+        }),
+        Packet::Pipe(delivery()),
+        Packet::Palette(delivery()),
+        Packet::Web(delivery()),
+        Packet::Describe(delivery()),
+        Packet::DescribeNames(call()),
+        Packet::Message(Message {
+            call: call(),
+            name: "x",
+            payload: "y",
+        }),
+        Packet::Event(delivery()),
+    ]
+}
+
+#[test]
+fn every_revision_reads_and_writes_its_frozen_frame() {
+    let negotiated = negotiated();
+    let frames = include_str!("postcard/frames.hex")
+        .lines()
+        .collect::<Vec<_>>();
+    assert_eq!(frames.len(), REGISTRY.len());
+    let samples = samples();
+    assert_eq!(samples.len(), frames.len());
+    for (entry, (hex, packet)) in REGISTRY.iter().zip(frames.into_iter().zip(samples)) {
+        let bytes = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(packet.key(), (entry.id, entry.revision));
+        assert_eq!(
+            negotiated.encode(entry.direction, &packet).unwrap(),
+            bytes,
+            "{}",
+            entry.name
+        );
+        assert_eq!(negotiated.decode(entry.direction, &bytes).unwrap(), packet);
+        for n in BODY..bytes.len() {
+            let mut truncated = bytes[..n].to_vec();
+            truncated[..4].copy_from_slice(&((n - 4) as u32).to_be_bytes());
+            assert!(negotiated.decode(entry.direction, &truncated).is_err());
+        }
+    }
+}
+
+fn command(data: Data<'_>) -> Packet<'_> {
+    Packet::HostCall(HostCall {
+        exchange_id: u64::MAX,
+        actor: None,
+        permission_id: None,
+        command: data,
+    })
+}
+
+#[test]
+fn opaque_literals_and_native_buffers_survive_nested_round_trip() {
+    let n = negotiated();
+    let json = r#"{"$yinz-bytes":"AA==","n":18446744073709551615,"m":-9223372036854775808,"raw":[1.00,{"base64_utf8":"literal"}]}"#;
+    let packet = command(Data::Array(vec![
+        Child(Data::Json(Json(json))),
+        Child(Data::Bytes(Bytes(&[0, 255, 1]))),
+    ]));
+    let bytes = n.encode(RunnerToHost, &packet).unwrap();
+    assert!(bytes.ends_with(&[1, 3, 0, 255, 1]));
+    assert_eq!(n.decode(RunnerToHost, &bytes).unwrap(), packet);
+    assert!(n.encode(HostToRunner, &packet).is_err());
+}
+
+#[test]
+fn reject_bad_frame_envelope_direction_and_trailing_bytes() {
+    let n = negotiated();
+    let bytes = n.encode(HostToRunner, &Packet::Tick(call())).unwrap();
+    for (i, b) in [(3, 0), (4, 2), (5, 2), (7, 255), (9, 2), (12, 3)] {
+        let mut changed = bytes.clone();
+        changed[i] = b;
+        assert!(n.decode(HostToRunner, &changed).is_err());
+    }
+    assert!(n.decode(RunnerToHost, &bytes).is_err());
+    let mut forged = bytes.clone();
+    forged[5] = 2;
+    assert!(n.decode(RunnerToHost, &forged).is_err());
+    let mut extra = bytes;
+    extra.push(0);
+    extra[3] += 1;
+    assert!(n.decode(HostToRunner, &extra).is_err());
+    for i in 0..BODY {
+        assert!(n.decode(HostToRunner, &extra[..i]).is_err());
+    }
+    assert!(n
+        .decode(HostToRunner, &(v1::MAX_FRAME as u32 + 1).to_be_bytes())
+        .is_err());
+}
+
+fn raw_command(data: &[u8]) -> Vec<u8> {
+    let mut frame = vec![0, 0, 0, 0, 1, 2, 0, 2, 0, 1, 3, 0, 0];
+    frame.extend_from_slice(data);
+    let size = CODEC.checked_size(frame.len() - 4).unwrap();
+    frame[..4].copy_from_slice(&size.header());
+    frame
+}
+
+#[test]
+fn bound_counts_lengths_depth_and_json_before_materializing() {
+    let n = negotiated();
+    for bytes in [
+        &[9][..],
+        &[0, 1, 255],
+        &[0, 1, b'['],
+        &[0, 2, b'1', b'2', b'3'],
+        &[1, 255, 255, 255, 255, 15],
+        &[1, 128, 0],
+        &[2, 127, 0],
+        &[3, 255, 255, 255, 255, 255],
+    ] {
+        assert!(n.decode(RunnerToHost, &raw_command(bytes)).is_err());
+    }
+    let mut many = vec![2, 129, 128, 4]; // 65,537
+    many.resize(4 + 2 * (MAX_ITEMS + 1), 0);
+    assert!(n.decode(RunnerToHost, &raw_command(&many)).is_err());
+    let deep = [2, 1].repeat(MAX_DEPTH + 1);
+    assert!(n
+        .decode(RunnerToHost, &raw_command(&[deep, vec![1, 0]].concat()))
+        .is_err());
+    let deep_json = format!("{}{}", "[".repeat(MAX_DEPTH + 1), "]".repeat(MAX_DEPTH + 1));
+    let huge = " ".repeat(MAX_JSON) + "1";
+    for text in ["{", "null true", &deep_json, &huge] {
+        assert!(n
+            .encode(RunnerToHost, &command(Data::Json(Json(text))))
+            .is_err());
+        let mut data = vec![0; text.len() + 8];
+        let data = ::postcard::to_slice(&Data::Json(Json(text)), &mut data).unwrap();
+        assert!(n.decode(RunnerToHost, &raw_command(data)).is_err());
+    }
+}
+
+#[test]
+fn inclusive_payload_ceiling_excludes_only_the_prefix() {
+    let n = negotiated();
+    // Envelope, ten-byte grant, two absent options, bytes tag and four-byte length.
+    let len = v1::MAX_FRAME - ENVELOPE_LEN - 10 - 2 - 1 - 4;
+    let data = vec![0; len + 1];
+    let packet = command(Data::Bytes(Bytes(&data[..len])));
+    let bytes = n.encode(RunnerToHost, &packet).unwrap();
+    assert_eq!(bytes.len(), v1::MAX_FRAME + 4);
+    assert_eq!(n.decode(RunnerToHost, &bytes).unwrap(), packet);
+    assert!(n
+        .encode(RunnerToHost, &command(Data::Bytes(Bytes(&data))))
+        .is_err());
+}
+
+#[test]
+fn count_must_fit_before_reserving_sequence_storage() {
+    for bytes in [&[2, 2, 1, 0][..], &[3, 1, 0, 1]] {
+        let mut input = Reader {
+            bytes,
+            budget: Budget::default(),
+        };
+        let error = Data::read(&mut input, 0).unwrap_err();
+        assert_eq!(error.to_string(), "truncated Postcard sequence");
+    }
+}
