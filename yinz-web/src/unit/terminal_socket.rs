@@ -19,6 +19,7 @@ type Client = WebSocketStream<TcpStream>;
 #[derive(Clone)]
 enum Gate {
     Frame(TerminalFrame),
+    Malformed,
     Status(u16),
 }
 
@@ -33,8 +34,8 @@ struct Fake {
     inputs: Watched<Vec<WebTerminalInput>>,
     input_outcome: Mutex<AgentOutcome>,
     quiesced: AtomicBool,
-    /// Each read's `wait_ms`, in order.
-    waits: Watched<Vec<u32>>,
+    /// Each read's cursor and wait time, in order.
+    reads: Watched<Vec<(String, u32)>>,
     /// Terminals the listener has let go of, which it does once their socket has ended.
     released: Watched<usize>,
 }
@@ -69,7 +70,7 @@ impl Fake {
             inputs: Watched::default(),
             input_outcome: Mutex::new(AgentOutcome::Ok),
             quiesced: AtomicBool::new(false),
-            waits: Watched::default(),
+            reads: Watched::default(),
             released: Watched::default(),
         });
         (fake, frames)
@@ -80,7 +81,7 @@ struct FakeTerminal {
     frames: Mutex<std_mpsc::Receiver<AgentResponse>>,
     inputs: Watched<Vec<WebTerminalInput>>,
     input_outcome: AgentOutcome,
-    waits: Watched<Vec<u32>>,
+    reads: Watched<Vec<(String, u32)>>,
     released: Watched<usize>,
 }
 
@@ -92,11 +93,12 @@ impl Drop for FakeTerminal {
 
 impl TerminalSession for FakeTerminal {
     fn read(&self, after: Option<String>, wait_ms: u32) -> AgentResponse {
-        self.waits.lock().push(wait_ms);
+        let after = after.expect("reads must follow the admitted cursor");
+        self.reads.lock().push((after.clone(), wait_ms));
         let frames = self.frames.lock().unwrap();
         frames
             .recv_timeout(Duration::from_millis(wait_ms.into()))
-            .unwrap_or_else(|_| ok(frame(&after.unwrap_or_default(), b"", false)))
+            .unwrap_or_else(|_| ok(frame(&after, b"", false)))
     }
     fn input(&self, data: WebTerminalInput) -> AgentResponse {
         self.inputs.lock().push(data);
@@ -114,6 +116,12 @@ impl Backend for Fake {
                     if let Some(input) = self.gate_input.lock().unwrap().clone() {
                         body["input"] = input;
                     }
+                    (200, body)
+                },
+                Gate::Malformed => {
+                    let mut body =
+                        serde_json::json!({"response": ok(frame("g:0", b"", true)), "input": true});
+                    body["response"]["terminal"]["data"] = "%%%".into();
                     (200, body)
                 },
                 Gate::Status(status) => (status, serde_json::json!({"error": {"code": "x"}})),
@@ -147,7 +155,7 @@ impl Backend for Fake {
             frames: Mutex::new(self.frames.lock().unwrap().take().expect("one terminal")),
             inputs: self.inputs.clone(),
             input_outcome: *self.input_outcome.lock().unwrap(),
-            waits: self.waits.clone(),
+            reads: self.reads.clone(),
             released: self.released.clone(),
         }))
     }
@@ -217,17 +225,23 @@ async fn raw(addr: SocketAddr, text: &str) -> String {
 
 const KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
 
-fn upgrade_request(origin: &str) -> String {
+fn upgrade_request(origin: &str, query: &str) -> String {
     format!(
-        "GET {PATH} HTTP/1.1\r\nHost: localhost\r\nOrigin: {origin}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {KEY}\r\n\r\n"
+        "GET {PATH}{query} HTTP/1.1\r\nHost: localhost\r\nOrigin: {origin}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {KEY}\r\n\r\n"
     )
 }
 
 /// Upgrades a raw connection, reading the response head byte by byte so no frame is consumed.
 async fn connect(addr: SocketAddr) -> Client {
+    connect_with(addr, "").await
+}
+
+const BINARY: &str = "?output=binary-v1";
+
+async fn connect_with(addr: SocketAddr, query: &str) -> Client {
     let mut stream = TcpStream::connect(addr).await.unwrap();
     stream
-        .write_all(upgrade_request("http://localhost").as_bytes())
+        .write_all(upgrade_request("http://localhost", query).as_bytes())
         .await
         .unwrap();
     let mut head = Vec::new();
@@ -261,8 +275,8 @@ async fn hello(client: &mut Client, token: &str, after: Option<&str>) {
         .unwrap();
 }
 
-/// The next text message as JSON, answering pings while waiting.
-async fn next_json(client: &mut Client) -> serde_json::Value {
+/// Answer pings while waiting for the next message.
+async fn next_message(client: &mut Client) -> Message {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             match client
@@ -271,14 +285,36 @@ async fn next_json(client: &mut Client) -> serde_json::Value {
                 .expect("socket open")
                 .expect("socket message")
             {
-                Message::Text(text) => return serde_json::from_str(text.as_str()).unwrap(),
                 Message::Ping(_) | Message::Pong(_) => continue,
-                other => panic!("expected text, got {other:?}"),
+                message => return message,
             }
         }
     })
     .await
     .expect("socket message")
+}
+
+async fn next_json(client: &mut Client) -> serde_json::Value {
+    let Message::Text(text) = next_message(client).await else {
+        panic!("expected JSON text");
+    };
+    serde_json::from_str(text.as_str()).unwrap()
+}
+
+async fn expect_binary(client: &mut Client, expected: &TerminalFrame, input: Option<bool>) {
+    let Message::Binary(bytes) = next_message(client).await else {
+        panic!("expected binary output");
+    };
+    let len = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
+    let (header, data) = bytes[4..].split_at(len);
+    let header: serde_json::Value = serde_json::from_slice(header).unwrap();
+    let mut envelope = serde_json::json!({"type": "frame", "terminal": expected});
+    envelope["terminal"].as_object_mut().unwrap().remove("data");
+    if let Some(grant) = input {
+        envelope["input"] = grant.into();
+    }
+    assert_eq!(header, envelope);
+    assert_eq!(data, expected.data);
 }
 
 /// The admitted first frame, after checking the empty read that settles its snapshot.
@@ -374,7 +410,7 @@ async fn terminal_socket_streams_frames_and_writes_input_in_order() {
 async fn terminal_socket_upgrade_requires_same_origin_websocket_get() {
     let (backend, _frames) = Fake::new();
     let served = serve(backend.clone()).await;
-    let other = raw(served.addr, &upgrade_request("http://evil.example")).await;
+    let other = raw(served.addr, &upgrade_request("http://evil.example", "")).await;
     assert!(other.starts_with("HTTP/1.1 403"), "{other}");
     let plain = raw(
         served.addr,
@@ -634,15 +670,22 @@ async fn terminal_socket_settles_multipart_snapshots_without_waiting() {
         (&settled["terminal"]["cursor"], &settled["terminal"]["data"]),
         (&"capture".into(), &"".into())
     );
-    let waits = backend.waits.clone();
-    let waits = tokio::task::spawn_blocking(move || {
-        waits.wait_until("a waiting read", Duration::from_secs(10), |waits| {
-            (waits.len() >= 3).then(|| waits[..3].to_vec())
+    let reads = backend.reads.clone();
+    let reads = tokio::task::spawn_blocking(move || {
+        reads.wait_until("a waiting read", Duration::from_secs(10), |reads| {
+            (reads.len() >= 3).then(|| reads[..3].to_vec())
         })
     })
     .await
     .unwrap();
-    assert_eq!(waits, [1, 1, READ_WAIT_MS]);
+    assert_eq!(
+        reads,
+        [
+            ("part:1".into(), 1),
+            ("capture".into(), 1),
+            ("capture".into(), READ_WAIT_MS)
+        ]
+    );
     served.server.stop();
 }
 
@@ -745,5 +788,187 @@ async fn terminal_socket_takes_input_only_when_the_plugin_grants_it() {
         assert_eq!(close_code(&mut client).await, code::REFUSED);
     }
     assert!(backend.inputs.lock().is_empty());
+    served.server.stop();
+}
+
+#[test]
+fn only_one_normalized_binary_v1_hint_selects_binary() {
+    for (query, expected) in [
+        ("", Output::Text),
+        ("output", Output::Text),
+        ("output=binary-v2", Output::Text),
+        ("output=binary-v1&output=binary-v1", Output::Text),
+        ("output=unknown&output=binary-v1", Output::Text),
+        ("output=binary-v1&%6futput=", Output::Text),
+        ("output=binary-v1", Output::BinaryV1),
+        ("x=1&%6futput=binary%2Dv1", Output::BinaryV1),
+    ] {
+        let normalized = request::normalize(PATH, Some(query)).unwrap();
+        assert_eq!(Output::from_query(&normalized.query), expected, "{query}");
+    }
+}
+
+#[test]
+fn binary_v1_matches_the_shared_example_with_arbitrary_or_empty_output() {
+    let header = br#"{"type":"frame","terminal":{"cols":120,"rows":40,"cursor":"abc:1024","snapshot":false,"snapshot_continues":false,"supports_kitty_keyboard_protocol":false},"input":true}"#;
+    for data in [b"\x00\xff\x1b[".as_slice(), b""] {
+        let example = TerminalFrame {
+            cols: 120,
+            rows: 40,
+            ..frame("abc:1024", data, false)
+        };
+        let message = Output::BinaryV1.encode(&example, Some(true)).unwrap();
+        let expected = [b"\x00\x00\x00\xa8".as_slice(), header, data].concat();
+        assert_eq!(message, Message::Binary(expected.into()));
+    }
+}
+
+#[test]
+fn binary_v1_bounds_the_encoded_header_and_whole_message_including_prefix() {
+    let mut update = frame("é\n", b"", false);
+    let encode = |update: &TerminalFrame| Output::BinaryV1.encode(update, None);
+    let initial = encode(&update).unwrap().len() - 4;
+    update.cursor.push_str(&"x".repeat(1024 - initial));
+    assert_eq!(encode(&update).unwrap().len(), 4 + 1024);
+    update.cursor.push('x');
+    assert!(encode(&update).is_err());
+    update.cursor.pop();
+
+    let limit = 4 * 1024 * 1024;
+    update.data.resize(limit - 4 - 1024, 0xff);
+    assert_eq!(encode(&update).unwrap().len(), limit);
+    update.data.push(0);
+    assert!(encode(&update).is_err());
+    update.data.resize(limit, 0);
+    assert!(encode(&update).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn binary_replay_settles_suppresses_idle_reads_and_follows_rollover() {
+    let (backend, frames) = Fake::new();
+    let mut first = frame("part:1", b"\x00\xff", true);
+    first.snapshot_continues = true;
+    first.supports_kitty_keyboard_protocol = true;
+    *backend.gate.lock().unwrap() = Gate::Frame(first.clone());
+    let served = serve(backend.clone()).await;
+    let mut client = connect_with(served.addr, "?other=1&%6futput=binary%2Dv1").await;
+    let last = frame("g:0", b"end", false);
+    let settled = frame("g:0", b"", false);
+    let live = frame("g:1", b"\x80", false);
+    let rollover = frame("h:0", b"reset", true);
+    let caught_up = frame("h:0", b"", false);
+    // Queue the entire script before the hello so even the 1 ms reads have their answers.
+    for update in [&last, &settled, &settled, &live, &rollover, &caught_up] {
+        frames.send(ok(update.clone())).unwrap();
+    }
+    frames
+        .send(AgentResponse::new(AgentOutcome::TargetChanged))
+        .unwrap();
+    hello(&mut client, &served.token, Some("old:42")).await;
+    expect_binary(&mut client, &first, Some(true)).await;
+    for update in [&last, &settled, &live, &rollover, &caught_up] {
+        expect_binary(&mut client, update, None).await;
+    }
+    let error = next_json(&mut client).await;
+    assert_eq!(error["type"], "error");
+    assert_eq!(error["source"], "read");
+    assert_eq!(error["outcome"], "target_changed");
+    assert_eq!(close_code(&mut client).await, code::TARGET_CHANGED);
+    assert_eq!(backend.gate_requests.lock().unwrap().len(), 1);
+    assert_eq!(
+        *backend.reads.lock(),
+        [
+            ("part:1".into(), 1),
+            ("g:0".into(), 1),
+            ("g:0".into(), READ_WAIT_MS),
+            ("g:0".into(), READ_WAIT_MS),
+            ("g:1".into(), READ_WAIT_MS),
+            ("h:0".into(), 1),
+            ("h:0".into(), READ_WAIT_MS),
+        ]
+    );
+    served.server.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn binary_resume_settles_a_final_part_and_requires_an_explicit_grant() {
+    let (backend, _frames) = Fake::new();
+    let last = frame("g:9", b"end", false);
+    *backend.gate.lock().unwrap() = Gate::Frame(last.clone());
+    let served = serve(backend.clone()).await;
+    for grant in [
+        Some(false.into()),
+        Some("true".into()),
+        None,
+        Some(true.into()),
+    ] {
+        let granted = grant == Some(true.into());
+        *backend.gate_input.lock().unwrap() = grant;
+        backend
+            .frames
+            .lock()
+            .unwrap()
+            .get_or_insert_with(|| std_mpsc::channel().1);
+        let mut client = connect_with(served.addr, BINARY).await;
+        hello(&mut client, &served.token, Some("part:2")).await;
+        expect_binary(&mut client, &last, Some(granted)).await;
+        expect_binary(&mut client, &frame("g:9", b"", false), None).await;
+        client.send(input("x")).await.unwrap();
+        if granted {
+            let inputs = backend.inputs.clone();
+            tokio::task::spawn_blocking(move || {
+                inputs.wait_until("granted input", Duration::from_secs(10), |inputs| {
+                    (!inputs.is_empty()).then_some(())
+                })
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                *backend.inputs.lock(),
+                [WebTerminalInput::Bytes(STANDARD.encode("x"))]
+            );
+        } else {
+            let error = next_json(&mut client).await;
+            assert_eq!(error["type"], "error");
+            assert_eq!(error["source"], "input");
+            assert_eq!(close_code(&mut client).await, code::REFUSED);
+            assert!(backend.inputs.lock().is_empty());
+        }
+    }
+    served.server.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn binary_requires_a_strict_text_hello_and_valid_admission() {
+    let (backend, _frames) = Fake::new();
+    let served = serve(backend.clone()).await;
+    let extra = serde_json::json!({"token": served.token, "agent": {}, "output": "binary-v1"});
+    for invalid in [
+        Message::text(extra.to_string()),
+        Message::binary(b"{}".as_slice()),
+    ] {
+        let mut client = connect_with(served.addr, BINARY).await;
+        client.send(invalid).await.unwrap();
+        assert_eq!(close_code(&mut client).await, code::INVALID);
+    }
+    assert!(backend.gate_requests.lock().unwrap().is_empty());
+    for gate in [Gate::Malformed, Gate::Status(403)] {
+        *backend.gate.lock().unwrap() = gate;
+        let mut client = connect_with(served.addr, BINARY).await;
+        hello(&mut client, &served.token, None).await;
+        let Message::Close(Some(close)) = next_message(&mut client).await else {
+            panic!("refused gate must close without sending a frame");
+        };
+        assert_eq!(u16::from(close.code), code::REFUSED);
+    }
+    assert!(backend.frames.lock().unwrap().is_some());
+    *backend.gate.lock().unwrap() = Gate::Frame(frame(&"x".repeat(1024), b"", false));
+    let mut client = connect_with(served.addr, BINARY).await;
+    hello(&mut client, &served.token, None).await;
+    let error = next_json(&mut client).await;
+    assert_eq!(error["type"], "error");
+    assert_eq!(error["source"], "read");
+    assert_eq!(close_code(&mut client).await, code::FAILED);
+    assert!(backend.reads.lock().is_empty());
     served.server.stop();
 }

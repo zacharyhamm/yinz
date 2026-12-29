@@ -273,7 +273,8 @@ async fn handle(
     }
     // The socket authenticates with its first message: browsers cannot attach headers.
     if normalized.path == crate::terminal_socket::PATH {
-        return crate::terminal_socket::upgrade(&mut parts, peer, state, socket);
+        let output = crate::terminal_socket::Output::from_query(&normalized.query);
+        return crate::terminal_socket::upgrade(&mut parts, peer, state, socket, output);
     }
     let session = if normalized.path.starts_with("/api/")
         && !matches!(

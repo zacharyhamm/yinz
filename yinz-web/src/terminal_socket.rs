@@ -8,6 +8,9 @@
 //! straight from the owning screen through [`crate::Backend::open_terminal`], without a
 //! plugin round trip or per-message authentication.
 //!
+//! A single `output=binary-v1` query parameter selects binary output frames.
+//! The hello, input and error messages are always JSON text.
+//!
 //! Input takes the same path only when the plugin's answer grants it with
 //! `"input": true`. Admitting a read does not admit writes: a plugin may refuse
 //! `/api/agent/term/input` while it still serves output. Without that grant the socket
@@ -31,7 +34,7 @@ use futures_util::{
 use http::{header::HeaderMap, HeaderValue, Response, StatusCode};
 use hyper::upgrade::{OnUpgrade, Upgraded};
 use hyper_util::rt::TokioIo;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::sync::mpsc;
 use tokio_tungstenite::{
@@ -61,6 +64,8 @@ const READ_WAIT_MS: u32 = 15_000;
 const VALIDITY_INTERVAL: Duration = Duration::from_secs(5);
 /// Matches the largest API request body; input batches are at most 32 KiB of base64.
 const MAX_MESSAGE: usize = 64 * 1024;
+const MAX_BINARY_HEADER: usize = 1024;
+const MAX_BINARY_MESSAGE: usize = 4 * 1024 * 1024;
 const PER_SESSION: usize = 4;
 const TOTAL: usize = 16;
 /// Input messages per second for one socket. Typing, repeats and mouse motion fit.
@@ -145,6 +150,7 @@ impl Drop for Registration {
 pub(crate) struct Job {
     upgrade: OnUpgrade,
     state: Arc<State>,
+    output: Output,
 }
 
 fn has_token(headers: &HeaderMap, name: &str, token: &str) -> bool {
@@ -176,6 +182,7 @@ pub(crate) fn upgrade(
     peer: SocketAddr,
     state: &Arc<State>,
     slot: &Slot,
+    output: Output,
 ) -> (Response<Body>, bool) {
     if let Err(status) = policy::same_origin(&parts.headers, peer, &state.settings) {
         return (service::error(status, "request_rejected"), true);
@@ -199,6 +206,7 @@ pub(crate) fn upgrade(
     let job = Job {
         upgrade,
         state: state.clone(),
+        output,
     };
     let sent = slot
         .lock()
@@ -268,6 +276,7 @@ impl Job {
         let mut sink = Sink {
             socket,
             patience: peer_timeout(&self.state),
+            output: self.output,
         };
         // Outlives `serve`, which `stop` drops mid-flight. See below.
         let mut intake = None;
@@ -323,12 +332,27 @@ type Stream = SplitStream<Socket>;
 struct Sink {
     socket: SplitSink<Socket, Message>,
     patience: Duration,
+    output: Output,
 }
 
 /// The peer is gone, or has stopped reading.
 struct Unsent;
 
 impl Sink {
+    async fn send_frame(&mut self, frame: &TerminalFrame, input: Option<bool>) -> Result<(), End> {
+        match self.output.encode(frame, input) {
+            Ok(message) => self.send(message).await.map_err(|_| End::Gone),
+            Err(error) => {
+                Err::<(), _>(error)
+                    .context("encode terminal frame")
+                    .non_fatal();
+                let mut response = AgentResponse::new(AgentOutcome::Failed);
+                response.message = Some("Terminal frame is too large".into());
+                Err(fail(self, &response, "read").await)
+            },
+        }
+    }
+
     async fn send(&mut self, message: Message) -> Result<(), Unsent> {
         match tokio::time::timeout(self.patience, self.socket.send(message)).await {
             Ok(Ok(())) => Ok(()),
@@ -376,21 +400,78 @@ async fn next_text(stream: &mut Stream) -> Result<String, End> {
     }
 }
 
-fn frame_message(frame: &TerminalFrame) -> Message {
-    Message::Text(
-        serde_json::json!({"type": "frame", "terminal": frame})
-            .to_string()
-            .into(),
-    )
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Output {
+    Text,
+    BinaryV1,
 }
 
-/// The plugin's answer, which also tells the client whether this socket carries input.
-fn admission_message(admission: &Admission) -> Message {
-    Message::Text(
-        serde_json::json!({"type": "frame", "terminal": admission.frame, "input": admission.input})
-            .to_string()
-            .into(),
-    )
+#[derive(Serialize)]
+#[serde(tag = "type", rename = "frame")]
+struct Envelope<T> {
+    terminal: T,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct Metadata<'a> {
+    cols: usize,
+    rows: usize,
+    cursor: &'a str,
+    snapshot: bool,
+    snapshot_continues: bool,
+    supports_kitty_keyboard_protocol: bool,
+}
+
+impl Output {
+    pub(crate) fn from_query(query: &[(String, String)]) -> Self {
+        let mut hints = query
+            .iter()
+            .filter(|(key, _)| key == "output")
+            .map(|(_, value)| value.as_str());
+        match (hints.next(), hints.next()) {
+            (Some("binary-v1"), None) => Self::BinaryV1,
+            _ => Self::Text,
+        }
+    }
+
+    /// Only the plugin's admission frame carries the input grant.
+    fn encode(self, frame: &TerminalFrame, input: Option<bool>) -> Result<Message> {
+        if self == Self::Text {
+            let text = serde_json::to_string(&Envelope {
+                terminal: frame,
+                input,
+            })
+            .context("serialize terminal frame")?;
+            return Ok(Message::Text(text.into()));
+        }
+
+        // Bound even escaped cursor text by the space left after the prefix and payload.
+        const PREFIX: usize = size_of::<u32>();
+        let budget = (MAX_BINARY_MESSAGE - PREFIX)
+            .checked_sub(frame.data.len())
+            .context("terminal output exceeds binary message limit")?
+            .min(MAX_BINARY_HEADER);
+        let terminal = Metadata {
+            cols: frame.cols,
+            rows: frame.rows,
+            cursor: &frame.cursor,
+            snapshot: frame.snapshot,
+            snapshot_continues: frame.snapshot_continues,
+            supports_kitty_keyboard_protocol: frame.supports_kitty_keyboard_protocol,
+        };
+        let mut header = [0; MAX_BINARY_HEADER];
+        let mut remaining = &mut header[..budget];
+        serde_json::to_writer(&mut remaining, &Envelope { terminal, input })
+            .context("serialize bounded terminal header")?;
+        let len = budget - remaining.len();
+        let mut message = Vec::with_capacity(PREFIX + len + frame.data.len());
+        message.extend_from_slice(&(len as u32).to_be_bytes());
+        message.extend_from_slice(&header[..len]);
+        message.extend_from_slice(&frame.data);
+        Ok(Message::Binary(message.into()))
+    }
 }
 
 /// Sends a failed `read` or `input` as the polling client would show it. False when the
@@ -490,10 +571,13 @@ async fn serve(
                 return close(code::FAILED, "terminal unavailable").into();
             },
         };
-    if sink.send(admission_message(&admission)).await.is_err() {
-        return End::Gone;
+    if let Err(end) = sink
+        .send_frame(&admission.frame, Some(admission.input))
+        .await
+    {
+        return end;
     }
-    relay(state, &session, terminal, &admission, sink, stream, late).await
+    relay(state, &session, terminal, admission, sink, stream, late).await
 }
 
 async fn authenticate(state: &Arc<State>, token: Zeroizing<String>) -> Result<SessionInfo, Close> {
@@ -601,11 +685,15 @@ async fn admit(
         #[serde(default)]
         input: Option<serde_json::Value>,
     }
-    let Ok(Answer { response, input }) = serde_json::from_str::<Answer>(&reply.body) else {
+    let Ok(Answer {
+        mut response,
+        input,
+    }) = serde_json::from_str::<Answer>(&reply.body)
+    else {
         return Err(Refusal::Close(close(code::REFUSED, "stream refused")));
     };
     let input = input == Some(serde_json::Value::Bool(true));
-    match (&response.outcome, response.terminal.clone()) {
+    match (&response.outcome, response.terminal.take()) {
         (AgentOutcome::Ok, Some(frame)) => Ok(Admission { frame, input }),
         // Mid-escape: the pane cannot snapshot yet; the client retries.
         (AgentOutcome::Ok, None) => Err(Refusal::Close(close(code::TRY_AGAIN, "terminal busy"))),
@@ -620,19 +708,17 @@ fn settles(frame: &TerminalFrame, continued: bool) -> bool {
     frame.snapshot || frame.snapshot_continues || continued
 }
 
-/// Reads frames after `first` until the owning screen refuses or the receiver goes
+/// Reads frames after admission until the owning screen refuses or the receiver goes
 /// away. Timed-out reads with no output are not forwarded, except to settle a snapshot.
 async fn read_frames(
     terminal: Arc<dyn TerminalSession>,
-    first: TerminalFrame,
+    mut after: String,
+    mut continued: bool,
     frames: mpsc::Sender<AgentResponse>,
 ) {
-    let mut after = first.cursor.clone();
-    // A resumed client may have been replaying a multipart snapshot on its last socket,
-    // so `first` can be the final part, after which the client waits for the next read.
-    // This socket never saw the parts before it: settle after `first` regardless.
-    let mut settle = settles(&first, true);
-    let mut continued = first.snapshot_continues;
+    // Admission can be the final part of a snapshot started on a previous socket.
+    // Always settle it, even when neither snapshot flag is set.
+    let mut settle = true;
     loop {
         let reader = terminal.clone();
         let cursor = after.clone();
@@ -795,11 +881,13 @@ async fn relay(
     state: &Arc<State>,
     session: &SessionInfo,
     terminal: Arc<dyn TerminalSession>,
-    admission: &Admission,
+    admission: Admission,
     sink: &mut Sink,
     stream: &mut Stream,
     late: &mut Option<Intake>,
 ) -> End {
+    // Only the cursor and continuation flag are needed after sending admission.
+    drop(admission.frame.data);
     // One frame in flight: the next read starts after the previous frame is sent, so a
     // slow browser holds output in the pane's log, where an overrun becomes a snapshot.
     let (frames_tx, mut frames) = mpsc::channel(1);
@@ -808,7 +896,8 @@ async fn relay(
     let halt = CancellationToken::new();
     let _reader = Reader(tokio::spawn(read_frames(
         terminal.clone(),
-        admission.frame.clone(),
+        admission.frame.cursor,
+        admission.frame.snapshot_continues,
         frames_tx,
     )));
     tokio::spawn(write_input(
@@ -864,8 +953,8 @@ async fn relay(
             response = frames.recv() => match response {
                 Some(response) => match &response.terminal {
                     Some(frame) if response.outcome == AgentOutcome::Ok => {
-                        if sink.send(frame_message(frame)).await.is_err() {
-                            return End::Gone;
+                        if let Err(end) = sink.send_frame(frame, None).await {
+                            return end;
                         }
                     },
                     _ => return fail(sink, &response, "read").await,

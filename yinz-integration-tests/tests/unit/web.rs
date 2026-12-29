@@ -848,6 +848,7 @@ fn query(path: &str, pairs: &[(&str, &str)]) -> String {
 /// a multipart snapshot and its settling read, live output, and a guarded write's refusal.
 fn terminal_socket_streams_the_builtin_terminal(
     addr: SocketAddr,
+    binary: bool,
     token: &str,
     reference: &serde_json::Value,
     terminal: &Pane,
@@ -855,7 +856,8 @@ fn terminal_socket_streams_the_builtin_terminal(
 ) {
     use serde_json::json;
     use tungstenite::{client::IntoClientRequest, Message};
-    let mut request = format!("ws://{addr}/api/agent/term/socket")
+    let query = if binary { "?output=binary-v1" } else { "" };
+    let mut request = format!("ws://{addr}/api/agent/term/socket{query}")
         .into_client_request()
         .unwrap();
     request
@@ -871,37 +873,47 @@ fn terminal_socket_streams_the_builtin_terminal(
     socket.send(Message::text(hello.to_string())).unwrap();
     let next = |socket: &mut tungstenite::WebSocket<std::net::TcpStream>| loop {
         match socket.read().unwrap() {
-            Message::Text(text) => {
-                return serde_json::from_str::<serde_json::Value>(text.as_str()).unwrap()
-            },
             Message::Ping(_) | Message::Pong(_) => continue,
-            other => panic!("unexpected terminal socket message: {other:?}"),
+            message => return message,
         }
     };
-    let decode = |frame: &serde_json::Value| {
-        base64::Engine::decode(
-            &base64::engine::general_purpose::STANDARD,
-            frame["terminal"]["data"].as_str().unwrap(),
-        )
-        .unwrap()
+    let next_frame = |socket: &mut _, first: bool| {
+        let (frame, data) = match next(socket) {
+            Message::Text(text) if !binary => {
+                let frame: serde_json::Value = serde_json::from_str(text.as_str()).unwrap();
+                let data = base64::Engine::decode(
+                    &base64::engine::general_purpose::STANDARD,
+                    frame["terminal"]["data"].as_str().unwrap(),
+                )
+                .unwrap();
+                (frame, data)
+            },
+            Message::Binary(bytes) if binary => {
+                assert!(bytes.len() <= 4 * 1024 * 1024);
+                let len = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
+                assert!(len <= 1024);
+                let (header, data) = bytes[4..].split_at(len);
+                let frame: serde_json::Value = serde_json::from_slice(header).unwrap();
+                assert!(frame["terminal"].get("data").is_none());
+                (frame, data.to_vec())
+            },
+            other => panic!("unexpected terminal socket message: {other:?}"),
+        };
+        assert_eq!(frame["type"], "frame", "{frame}");
+        // The builtin plugin grants input on admission only.
+        if first {
+            assert_eq!(frame["input"], true);
+            assert_eq!(frame["terminal"]["snapshot_continues"], true);
+        } else {
+            assert!(frame.get("input").is_none());
+        }
+        assert_eq!(frame["terminal"]["snapshot"], first);
+        (frame, data)
     };
     let mut snapshot = Vec::new();
     loop {
-        let frame = next(&mut socket);
-        assert_eq!(frame["type"], "frame", "{frame}");
-        // The builtin plugin keeps the SDK's input route, so its answer grants input.
-        let grant = if snapshot.is_empty() {
-            json!(true)
-        } else {
-            json!(null)
-        };
-        assert_eq!(frame["input"], grant, "{frame}");
-        assert_eq!(
-            frame["terminal"]["snapshot"],
-            snapshot.is_empty(),
-            "{frame}"
-        );
-        snapshot.extend(decode(&frame));
+        let (frame, data) = next_frame(&mut socket, snapshot.is_empty());
+        snapshot.extend(data);
         if frame["terminal"]["snapshot_continues"] == false {
             break;
         }
@@ -909,27 +921,31 @@ fn terminal_socket_streams_the_builtin_terminal(
     assert!(String::from_utf8(snapshot)
         .unwrap()
         .contains("WEB MULTIPART COMPLETE"));
-    let settled = next(&mut socket);
-    assert_eq!(settled["terminal"]["snapshot"], false, "{settled}");
-    let update = b"STREAMED TERM UPDATE\r\n";
-    terminal.output(update);
-    session.wait_until("streamed terminal update", |s| {
-        s.contains("STREAMED TERM UPDATE")
-    });
-    let mut streamed = decode(&settled);
+    let (_, mut streamed) = next_frame(&mut socket, false);
+    // Use distinct markers so the first connection's output cannot satisfy the second.
+    let marker = if binary {
+        "STREAMED BINARY UPDATE"
+    } else {
+        "STREAMED TEXT UPDATE"
+    };
+    let update = format!("{marker}\r\n");
+    terminal.output(update.as_bytes());
+    session.wait_until("streamed terminal update", |s| s.contains(marker));
     while !streamed
         .windows(update.len())
-        .any(|window| window == update)
+        .any(|window| window == update.as_bytes())
     {
-        let frame = next(&mut socket);
-        assert_eq!(frame["terminal"]["snapshot"], false, "{frame}");
-        streamed.extend(decode(&frame));
+        let (_, data) = next_frame(&mut socket, false);
+        streamed.extend(data);
     }
     // The pane runs a shell rather than the agent, so the guarded write is refused and the
     // socket reports why before closing.
     let input = json!({"type": "input", "data": "eA=="});
     socket.send(Message::text(input.to_string())).unwrap();
-    let error = next(&mut socket);
+    let Message::Text(text) = next(&mut socket) else {
+        panic!("expected JSON text for the input error");
+    };
+    let error: serde_json::Value = serde_json::from_str(text.as_str()).unwrap();
     assert_eq!(
         (&error["type"], &error["source"], &error["outcome"]),
         (
@@ -1381,7 +1397,11 @@ fn web_builtin_production_http() {
     }
     assert!(String::from_utf8(snapshot).unwrap().contains(marker));
 
-    terminal_socket_streams_the_builtin_terminal(addr, &token, &reference, &terminal, &session);
+    for binary in [false, true] {
+        terminal_socket_streams_the_builtin_terminal(
+            addr, binary, &token, &reference, &terminal, &session,
+        );
+    }
 
     let input = call_ok(
         addr,
