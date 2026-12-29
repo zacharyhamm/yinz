@@ -259,9 +259,12 @@ if it stops running.
 If bookmark 1 was remote, it moves to 2. Each occupied shortcut in the
 way moves one place, stopping at the first gap. If the chosen local
 session already has a shortcut, its old number is available for the shift.
-If all nine bookmarks are remote, the window reports the problem and leaves
-the file unchanged. Press Ctrl+Shift+Alt with a digit from 2 through 9
-to clear an editable bookmark, even offline.
+
+If there’s no room to move the remote bookmark, the window leaves the
+file unchanged. Shortcuts 2–9 still work at their original numbers.
+To make room, remove one in **Manage session bookmarks…** or press
+Ctrl+Shift+Alt with its digit (2–9), even offline. For example, clearing
+4 moves the old bookmarks 1–3 to 2–4 and leaves 5–9 in place.
 
 Bookmark 1 stays reserved. Automatic removal of other bookmarks requires
 two checks at least five seconds apart confirming the session is neither

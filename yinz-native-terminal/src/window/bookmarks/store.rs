@@ -71,6 +71,12 @@ impl Snapshot {
             .find(|b| b.slot == 1 && b.destination == Destination::Local)
     }
 
+    // After validation, nine distinct slots without a local 1 imply a remote 1
+    // with no gap to shift into.
+    fn full_legacy_list(&self) -> bool {
+        self.records.len() == 9 && self.local_one().is_none()
+    }
+
     pub(super) fn can_confirm(&self, roots: Option<&LocalRoots>, bookmark: &Bookmark) -> bool {
         bookmark.destination != Destination::Local
             || roots.is_some()
@@ -106,8 +112,7 @@ fn read(dir: &Path) -> Result<Snapshot> {
     })
 }
 
-// Reads show the migrated numbers without changing the file. A cancelled
-// switch must leave even a legacy file untouched.
+// Automatic verification requires a complete, migratable snapshot.
 pub(super) fn snapshot(dir: &Path) -> Result<Snapshot> {
     let mut snapshot = read(dir)?;
     shift_remote_one(&mut snapshot.records)?;
@@ -127,7 +132,10 @@ fn shift_remote_one(records: &mut [Record]) -> Result<()> {
         let Some(next) = next else { return Ok(()) };
         displaced = next;
     }
-    bail!("Cannot reserve bookmark 1. All nine slots are occupied. The bookmark file is unchanged.")
+    bail!(
+        "Cannot reserve bookmark 1. All nine slots are occupied. The file is unchanged.\n\
+         Use Ctrl+Shift+Alt+2–9 to clear one slot and make room for the shift."
+    )
 }
 
 pub(super) fn local_name(dir: &Path) -> Result<Option<String>> {
@@ -166,7 +174,15 @@ pub(super) fn bind_local(paths: &RuntimePaths, name: &str) -> Result<()> {
 }
 
 pub(in crate::window) fn load(dir: &Path) -> Result<Vec<Bookmark>> {
-    Ok(snapshot(dir)?.into_list())
+    let mut snapshot = read(dir)?;
+    if snapshot.full_legacy_list() {
+        // Keep 2–9 usable at their original numbers. Never advertise remote 1
+        // as the local shortcut or persist this partial view.
+        snapshot.records.retain(|r| r.bookmark.slot != 1);
+    } else {
+        shift_remote_one(&mut snapshot.records)?;
+    }
+    Ok(snapshot.into_list())
 }
 
 fn validate(list: &[Record]) -> Result<()> {
@@ -297,6 +313,13 @@ pub(super) fn edit(paths: &RuntimePaths, edit: Edit<'_>) -> Result<(Vec<Bookmark
     // Saving the same slot again supersedes any absence observed before the save.
     let force_write = matches!(edit, Edit::Assign(..));
     update(paths.data_dir(), force_write, |snapshot| {
+        if snapshot.full_legacy_list() && matches!(edit, Edit::Clear(_) | Edit::Remove(_)) {
+            // The user saw the original numbers. Check and remove that target
+            // before shifting into the gap, all under the same lock.
+            let notice = apply(paths, &mut snapshot.records, edit)?;
+            shift_remote_one(&mut snapshot.records)?;
+            return Ok(notice);
+        }
         shift_remote_one(&mut snapshot.records)?;
         apply(paths, &mut snapshot.records, edit)
     })

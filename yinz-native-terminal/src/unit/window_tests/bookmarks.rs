@@ -205,11 +205,15 @@ fn legacy_slots_shift_once_through_the_first_gap_and_reuse_the_current_local_ses
     source.finish();
 }
 
+fn nine_remote_bookmarks() -> Vec<Bookmark> {
+    (1..=9)
+        .map(|slot| remote(slot, &format!("remote-{slot}")))
+        .collect()
+}
+
 #[test]
 fn full_legacy_list_reuses_the_selected_local_slot_before_shifting() {
-    let mut old: Vec<_> = (1..=9)
-        .map(|slot| remote(slot, &format!("remote-{slot}")))
-        .collect();
+    let mut old = nine_remote_bookmarks();
     old[3] = local(4, "source");
     let source = Source::local_with_bookmarks(&old);
     old[3].slot = 1;
@@ -222,21 +226,100 @@ fn full_legacy_list_reuses_the_selected_local_slot_before_shifting() {
 }
 
 #[test]
-fn nine_remote_bookmarks_report_migration_failure_without_writing() {
-    let old: Vec<_> = (1..=9)
-        .map(|slot| remote(slot, &format!("remote-{slot}")))
-        .collect();
+fn nine_remote_bookmarks_keep_original_shortcuts_until_an_offline_clear() {
+    let mut old = nine_remote_bookmarks();
     let original = serde_json::to_vec(&old).unwrap();
-    let source = Source::local_with_bookmarks(&old);
+    let mut source = Source::local_with_bookmarks(&old);
     let file = source.app.paths.data_dir().join("session-bookmarks.json");
-    assert!(source
-        .app
-        .switch_notice
-        .as_ref()
-        .unwrap()
-        .contains("Cannot reserve bookmark 1"));
-    assert!(bookmarks::load(source.app.paths.data_dir()).is_err());
-    assert_eq!(fs::read(file).unwrap(), original);
+    let notice = source.app.switch_notice.clone().unwrap();
+    assert!(notice.contains("Cannot reserve bookmark 1"));
+    assert!(notice.contains("Ctrl+Shift+Alt+2–9"));
+    source.assert_notice(&notice);
+    assert_eq!(list(&source), old[1..]);
+
+    let attempts = Replacements::default();
+    route::answer_with(attempts.reattach());
+    bookmark_key(&mut source, "9");
+    source.pump("offline bookmark", |app| app.switch_notice.is_some());
+    assert_eq!(*attempts.names.lock().unwrap(), ["remote-9"]);
+    assert_eq!(fs::read(&file).unwrap(), original);
+
+    let clear = keyboard::Press::new(
+        Key::Character("9".into()),
+        ModifiersState::CONTROL | ModifiersState::SHIFT | ModifiersState::ALT,
+    );
+    source.app.key_pressed(&clear, false).unwrap();
+    old.pop();
+    for bookmark in &mut old {
+        bookmark.slot += 1;
+    }
+    assert_eq!(fs::read(file).unwrap(), serde_json::to_vec(&old).unwrap());
+    assert_eq!(list(&source), old);
+    bookmark_key(&mut source, "1");
+    old.insert(0, local(1, "source"));
+    assert_eq!(list(&source), old);
+    source.finish();
+}
+
+#[test]
+fn full_legacy_list_checks_the_palette_target_before_shifting_into_its_slot() {
+    let mut old = nine_remote_bookmarks();
+    old[6] = local(7, "other");
+    let mut source = Source::local_with_bookmarks(&old);
+    let file = source.app.paths.data_dir().join("session-bookmarks.json");
+    let ClientReply::Inventory(inventory) =
+        request(&mut source, SwitchRequest::ListBookmarks).unwrap()
+    else {
+        panic!("expected the bookmark list")
+    };
+    assert_eq!(inventory.bookmarks, old[1..]);
+    let displayed = manager(&mut source, true).bookmarks;
+    assert_eq!(displayed, old[1..]);
+    let remove = SwitchRequest::RemoveBookmark(displayed[2].clone());
+    let lock = hold_lock(&source);
+    assert!(request(&mut source, remove.clone())
+        .unwrap_err()
+        .contains("lock"));
+    drop(lock);
+    assert!(request(
+        &mut source,
+        SwitchRequest::RemoveBookmark(remote(4, "remote-3"))
+    )
+    .unwrap_err()
+    .contains("changed"));
+    assert!(request(&mut source, SwitchRequest::RemoveBookmark(old[0].clone())).is_err());
+    assert_eq!(fs::read(&file).unwrap(), serde_json::to_vec(&old).unwrap());
+
+    assert_eq!(
+        request(&mut source, remove.clone()),
+        Ok(ClientReply::Complete)
+    );
+    old.remove(3);
+    for bookmark in &mut old[..3] {
+        bookmark.slot += 1;
+    }
+    assert!(request(&mut source, remove)
+        .unwrap_err()
+        .contains("changed"));
+    assert_eq!(list(&source), old);
+    assert_eq!(fs::read(file).unwrap(), serde_json::to_vec(&old).unwrap());
+    source.finish();
+}
+
+#[test]
+fn legacy_list_with_a_gap_removes_the_projected_target() {
+    let mut source = Source::local();
+    seed(&source, &[remote(1, "one"), remote(2, "two")]);
+    let displayed = manager(&mut source, false).bookmarks;
+    assert_eq!(displayed, [remote(2, "one"), remote(3, "two")]);
+    assert_eq!(
+        request(
+            &mut source,
+            SwitchRequest::RemoveBookmark(displayed[0].clone())
+        ),
+        Ok(ClientReply::Complete)
+    );
+    assert_eq!(list(&source), [remote(3, "two")]);
     source.finish();
 }
 
