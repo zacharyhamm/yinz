@@ -381,6 +381,29 @@ Claude composer on Zeus to check workload effects. This display-free
 probe measures what the window would draw. If both measures are prompt
 during reported lag, measure presentation in a real window.
 
+#### Sustained typing follow-up (#1416)
+
+At `77a064d4df36dca6f3ec71b25ec5d01c87c4b179` the Linux Docker probe
+again previewed 24/24 steady keys with a longest miss of zero for both
+starts. With prediction off each missed 24 in a row. The enabled runs
+missed one unproven startup key and seven fast-link transition keys.
+Remote input was exact and the final screens agreed.
+
+The first draw alone cannot detect a preview that disappears on a later
+frame. The test `continuous_typing_survives_partial_echoes_and_unrelated_frames`
+replays captured Codex and Claude output at the same typing cadence.
+With three keys still pending after each partial batch, the drawn line
+stayed intact through each echo and through frames with an unchanged
+cursor row. The last echo removed the overlay before the handled count
+advanced. The 250 ms quiet period delays that count. Render acknowledgments
+pace frames separately.
+
+Neither check reproduced an independent reconciliation gap. The window
+still suppresses the overlay while the cursor is hidden or displaced,
+and the predictor requires an unambiguous match. The replay exercises
+visible cursors and a single line, so it cannot rule out gaps during
+live composer redraws or wrapping.
+
 ### Sleep and wake
 
 Check sleep and network changes on a real client. Compare SSH recovery

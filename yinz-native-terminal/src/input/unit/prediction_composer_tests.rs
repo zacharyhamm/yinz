@@ -98,7 +98,13 @@ impl Replay {
     /// Show what the program printed for one key in one frame.
     fn show(&mut self, chunk: &Chunk, handled: Option<u64>) {
         self.now += Duration::from_millis(200);
-        self.parser.advance(&mut self.grid, chunk.output.as_bytes());
+        self.show_frame(std::slice::from_ref(chunk), handled);
+    }
+
+    fn show_frame(&mut self, batch: &[Chunk], handled: Option<u64>) {
+        for chunk in batch {
+            self.parser.advance(&mut self.grid, chunk.output.as_bytes());
+        }
         let chunks = self
             .grid
             .render(0, 0, &Style::default())
@@ -273,6 +279,59 @@ fn the_captures_contain_their_cases() {
             rows[fixture.chunks.len() - 1].1.starts_with(prompt),
             "{name}"
         );
+    }
+}
+
+/// Like the QUIC probe, type 36 keys at 50 ms intervals. Deliver three echoes
+/// together 150 ms after the last of them, before the handled count advances.
+#[test]
+fn continuous_typing_survives_partial_echoes_and_unrelated_frames() {
+    for fixture in fixtures() {
+        let start = long_line(&fixture);
+        let line = &fixture.chunks[start..start + 36];
+        let mut replay = replayed(&fixture, start);
+        let mut typed = String::new();
+        let mut echoed = 0;
+        for (index, chunk) in line.iter().enumerate() {
+            replay.now += Duration::from_millis(50);
+            replay.press(&fixture, start + index);
+            typed.push_str(&chunk.key);
+            let drawn = replay.drawn_row().expect("pending text");
+            let text: String = drawn.chars().skip(composer::TEXT_COLUMN).collect();
+            assert_eq!(
+                text.trim_end(),
+                typed.trim_end(),
+                "{} key {}",
+                replay.name,
+                index + 1
+            );
+            assert_eq!(
+                replay.predictor.prediction().unwrap().cursor_column,
+                composer::TEXT_COLUMN + typed.chars().count()
+            );
+            // A redraw elsewhere leaves the cursor row unchanged.
+            replay.compare(None);
+            assert_eq!(replay.drawn_row().as_ref(), Some(&drawn));
+            if index + 1 == echoed + 6 {
+                replay.show_frame(&line[echoed..echoed + 3], None);
+                echoed += 3;
+                assert_eq!(
+                    replay.drawn_row(),
+                    Some(drawn),
+                    "{} key {}",
+                    replay.name,
+                    index + 1
+                );
+            }
+        }
+        let predicted = replay.drawn_row().unwrap();
+        replay.now += Duration::from_millis(150);
+        replay.show_frame(&line[echoed..], None);
+        assert_eq!(replay.row(replay.screen.cursor_position().0), predicted);
+        assert_eq!(replay.drawn_row(), None);
+        replay.now += Duration::from_millis(250);
+        replay.compare(Some(line.len() as u64));
+        assert_eq!(replay.drawn_row(), None);
     }
 }
 
