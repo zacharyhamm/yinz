@@ -136,6 +136,7 @@ fn places(sessions: &SessionListSnapshot) -> Inventory {
         entries: live.chain(saved).collect(),
         bookmarks: Vec::new(),
         current_server_only: false,
+        supports_remote_session_listing: false,
     }
 }
 
@@ -1115,6 +1116,7 @@ fn a_failed_switch_to_another_machine_can_be_tried_again() {
         }],
         bookmarks: Vec::new(),
         current_server_only: false,
+        supports_remote_session_listing: false,
     };
     let machine = |status: &str| Row {
         status: true,
@@ -1204,6 +1206,7 @@ fn a_message_about_waiting_for_a_machine_ends_when_the_check_does() {
         }],
         bookmarks: Vec::new(),
         current_server_only: false,
+        supports_remote_session_listing: false,
     };
     let machine = |status: &str| Row {
         status: true,

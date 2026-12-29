@@ -40,6 +40,7 @@ fn inventory_deduplicates_only_the_current_machine_and_keeps_saved_sessions_on_i
                 ],
                 bookmarks: Vec::new(),
                 current_server_only: false,
+                supports_remote_session_listing: false,
             },
         );
         assert_eq!(
@@ -98,6 +99,7 @@ fn switch_forwards_tagged_inventory() {
                                 slot: 1,
                             }],
                             current_server_only: false,
+                            supports_remote_session_listing: true,
                         })),
                     )
                 }),
@@ -120,6 +122,7 @@ fn switch_forwards_tagged_inventory() {
                 }
             });
             if env.builtin_sdk {
+                expected["Inventory"]["supports_remote_session_listing"] = json!(true);
                 expected["Inventory"]["bookmarks"] =
                     json!([{"destination":"Local","name":"work","slot":1}]);
             }
@@ -199,12 +202,18 @@ fn get_session_inventory_returns_bare_merged_and_fallback() {
                     slot: 1,
                 }],
                 current_server_only: false,
+                supports_remote_session_listing: true,
             };
             answer_session_requests(
                 requests,
                 [
                     (
                         2,
+                        ClientRequest::Inventory("1:42:picker".into()),
+                        Ok(ClientReply::Inventory(inventory.clone())),
+                    ),
+                    (
+                        4,
                         ClientRequest::Inventory("1:42:picker".into()),
                         Ok(ClientReply::Inventory(inventory)),
                     ),
@@ -216,7 +225,8 @@ fn get_session_inventory_returns_bare_merged_and_fallback() {
                 ],
             );
         });
-        let replies = [2, 3].map(|client| {
+        let replies = [2, 4, 3].map(|client| {
+            env.builtin_sdk = client != 2;
             env.client_id = ClientId::new(client);
             crate::yinz_exports::run_plugin_command(
                 &mut env,
@@ -229,7 +239,12 @@ fn get_session_inventory_returns_bare_merged_and_fallback() {
     *scan.current_session_info.lock().unwrap() = old_info;
     responder.unwrap();
 
-    let [merged, fallback] = replies;
+    let [merged, builtin, fallback] = replies;
+    let DecodedResponse::Json(builtin) = builtin.unwrap() else {
+        panic!("expected inventory")
+    };
+    assert_eq!(builtin["supports_remote_session_listing"], json!(true));
+    assert_eq!(builtin["entries"][1]["destination"], json!("CurrentServer"));
     assert_eq!(
         merged.unwrap(),
         DecodedResponse::Json(json!({
@@ -254,9 +269,9 @@ fn get_session_inventory_returns_bare_merged_and_fallback() {
     );
 }
 
-fn answer_session_requests(
+fn answer_session_requests<const N: usize>(
     requests: channels::Receiver<(ServerInstruction, yinz_types::diagnostics::ErrorContext)>,
-    cases: [(u32, ClientRequest, Result<ClientReply, String>); 2],
+    cases: [(u32, ClientRequest, Result<ClientReply, String>); N],
 ) {
     let mut tokens = std::collections::HashSet::new();
     for (expected_client, expected_request, result) in cases {
@@ -305,6 +320,7 @@ fn requests_use_the_acting_client_and_unique_reply_tokens() {
                     entries: vec![],
                     bookmarks: Vec::new(),
                     current_server_only: false,
+                    supports_remote_session_listing: false,
                 })))
                 .unwrap();
         }
@@ -323,6 +339,7 @@ fn requests_use_the_acting_client_and_unique_reply_tokens() {
                 entries: vec![],
                 bookmarks: Vec::new(),
                 current_server_only: false,
+                supports_remote_session_listing: false,
             })
         );
     }
@@ -336,6 +353,10 @@ fn only_bundled_plugins_can_manage_client_sessions_and_bookmarks() {
     let mut env = crate::test_env::test_env();
     env.builtin_sdk = false;
     for operation in [
+        SwitchRequest::ListRemote {
+            id: "id".into(),
+            host: "box".into(),
+        },
         SwitchRequest::ListBookmarks,
         SwitchRequest::ManageBookmarks { refresh: true },
         SwitchRequest::AssignBookmark {
@@ -533,6 +554,7 @@ fn unsupported_client_falls_back_to_current_server_sessions() {
             entries: vec![],
             bookmarks: Vec::new(),
             current_server_only: true,
+            supports_remote_session_listing: false,
         }
     );
     // There is nothing to cancel on a client that cannot prepare a switch.
@@ -560,4 +582,40 @@ fn unsupported_client_falls_back_to_current_server_sessions() {
     assert_eq!(reply.to_string(), UNSUPPORTED_CLIENT);
     assert!(env.session_preparations.is_empty());
     worker.join().unwrap();
+}
+
+#[test]
+fn listing_scopes_the_request_and_returns_the_original_id_without_preparing() {
+    let (server, requests) = channels::unbounded();
+    let mut env = crate::test_env::test_env();
+    env.senders.to_server = Some(SenderWithContext::new(server));
+    env.client_id = ClientId::new(2);
+    env.generation = Some(42);
+    env.builtin_sdk = true;
+    let listing = |id: &str| SwitchRequest::ListRemote {
+        id: id.into(),
+        host: "box".into(),
+    };
+    let response = |id: &str| ClientReply::RemoteSessions {
+        id: id.into(),
+        host: "box".into(),
+        entries: vec![],
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            answer_session_requests(
+                requests,
+                [(
+                    2,
+                    ClientRequest::Switch(listing("1:42:picker")),
+                    Ok(response("1:42:picker")),
+                )],
+            )
+        });
+        let TypedReply::SessionSwitch(reply) = switch(&mut env, listing("picker")).unwrap() else {
+            panic!("expected tagged listing")
+        };
+        assert_eq!(reply, response("picker"));
+        assert!(env.session_preparations.is_empty());
+    });
 }

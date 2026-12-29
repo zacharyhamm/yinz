@@ -905,6 +905,7 @@ fn switch_replies_preserve_their_tags() {
                 }],
                 bookmarks: Vec::new(),
                 current_server_only: false,
+                supports_remote_session_listing: false,
             }),
         ),
     ] {
@@ -944,6 +945,7 @@ fn inventory_replies_are_bare_and_default_the_older_flag() {
             }],
             bookmarks: Vec::new(),
             current_server_only: true,
+            supports_remote_session_listing: false,
         }
     );
     assert_eq!(serde_json::to_value(decoded).unwrap(), fallback);
@@ -959,6 +961,7 @@ fn inventory_replies_are_bare_and_default_the_older_flag() {
             entries: vec![],
             bookmarks: Vec::new(),
             current_server_only: false,
+            supports_remote_session_listing: false,
         }
     );
     assert_eq!(

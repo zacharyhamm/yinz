@@ -1551,6 +1551,7 @@ pub(super) fn inventory(
             }],
             bookmarks: Vec::new(),
             current_server_only,
+            supports_remote_session_listing: false,
         },
     )
 }

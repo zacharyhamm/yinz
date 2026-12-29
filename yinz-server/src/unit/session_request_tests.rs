@@ -471,3 +471,109 @@ fn parked_update_delivery_failure_invalidates_inventory_before_notifying() {
         Err(uc::DISCONNECTED_CLIENT.into())
     );
 }
+
+#[test]
+fn remote_listing_requires_the_acting_clients_opt_in_and_matches_the_entire_reply() {
+    use yinz_types::session_destination::{
+        ClientReply, Destination, Entry, Inventory, Reply, SwitchRequest,
+    };
+    let state = Arc::new(RwLock::new(SessionState::new()));
+    let [older, capable] = [false, true].map(|enabled| {
+        let mut state = state.write().unwrap();
+        let client = state.new_client().unwrap();
+        state.attach_interactive(client, true);
+        state.update_client_assets.insert(
+            client,
+            CliAssets {
+                supports_session_requests: true,
+                supports_session_management: !enabled,
+                supports_bookmark_manager: !enabled,
+                supports_remote_session_listing: enabled,
+                ..Default::default()
+            },
+        );
+        client
+    });
+    let data = Arc::new(RwLock::new(None));
+    let capture = CapturingOs::default();
+    let mut os: Box<dyn ServerOsApi> = Box::new(capture.clone());
+    let mut route = |client, request| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        route_session_request(client, request, tx, &mut os, &state, &data);
+        rx
+    };
+    let answer = |client, token: &str, response| {
+        state.write().unwrap().complete_session_request(
+            client,
+            Reply {
+                token: token.into(),
+                result: Ok(response),
+            },
+        );
+    };
+    let listing = Request {
+        token: "token".into(),
+        request: ClientRequest::Switch(SwitchRequest::ListRemote {
+            id: "picker".into(),
+            host: "box".into(),
+        }),
+    };
+    assert!(route(older, listing.clone()).try_recv().unwrap().is_err());
+    assert!(state.read().unwrap().session_requests.is_empty());
+    let rx = route(capable, listing.clone());
+    assert_eq!(
+        *capture.server_to_client_messages.lock(),
+        HashMap::from([(
+            capable,
+            vec![ServerToClientMsg::SessionRequest(listing.clone())]
+        )])
+    );
+    let result = |id: &str, host: &str, destination: &str| ClientReply::RemoteSessions {
+        id: id.into(),
+        host: host.into(),
+        entries: vec![Entry {
+            destination: Destination::Remote(destination.into()),
+            name: Some("work".into()),
+            status: "Running".into(),
+            current: false,
+            saved: false,
+        }],
+    };
+    let valid = result("picker", "box", "box");
+    answer(older, "token", valid.clone());
+    answer(capable, "wrong", valid.clone());
+    assert!(matches!(
+        rx.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty)
+    ));
+    answer(capable, "token", valid.clone());
+    assert_eq!(rx.try_recv().unwrap(), Ok(valid));
+    for invalid in [
+        result("other", "box", "box"),
+        result("picker", "other", "other"),
+        result("picker", "box", "other"),
+        ClientReply::Complete,
+    ] {
+        let rx = route(capable, listing.clone());
+        answer(capable, "token", invalid);
+        assert!(rx.try_recv().unwrap().is_err());
+    }
+    for (client, enabled) in [(older, false), (capable, true)] {
+        let rx = route(client, request("inventory"));
+        answer(
+            client,
+            "inventory",
+            ClientReply::Inventory(Inventory {
+                current_machine: Destination::Local,
+                entries: vec![],
+                bookmarks: vec![],
+                current_server_only: false,
+                supports_remote_session_listing: !enabled,
+            }),
+        );
+        let ClientReply::Inventory(inventory) = rx.try_recv().unwrap().unwrap() else {
+            panic!("expected inventory")
+        };
+        assert_eq!(inventory.supports_remote_session_listing, enabled);
+    }
+}

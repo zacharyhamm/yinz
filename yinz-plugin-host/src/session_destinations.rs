@@ -79,6 +79,7 @@ fn request(env: &mut PluginEnv, request: ClientRequest) -> Result<ClientReply> {
         && let ClientReply::Inventory(inventory) = &mut reply
     {
         inventory.bookmarks.clear();
+        inventory.supports_remote_session_listing = false;
     }
     Ok(reply)
 }
@@ -117,6 +118,7 @@ fn client_inventory(env: &mut PluginEnv, id: String) -> Result<Inventory> {
             entries: Vec::new(),
             bookmarks: Vec::new(),
             current_server_only: true,
+            supports_remote_session_listing: false,
         }),
         Err(error) => Err(error),
     }
@@ -161,6 +163,21 @@ pub(crate) fn switch(env: &mut PluginEnv, mut operation: SwitchRequest) -> Resul
         "Only bundled plugins can create remote sessions or manage bookmarks"
     );
     let id = match &mut operation {
+        SwitchRequest::ListRemote { id, host } => {
+            ensure!(
+                env.builtin_sdk,
+                "Only bundled plugins can list remote sessions"
+            );
+            ensure!(!host.trim().is_empty(), "Missing SSH host");
+            let original = std::mem::replace(id, scoped_id(env, id)?);
+            let mut reply = request(env, ClientRequest::Switch(operation))?;
+            // The server checked the scoped ID. Return the caller's original ID.
+            let ClientReply::RemoteSessions { id, .. } = &mut reply else {
+                bail!("Invalid remote session listing")
+            };
+            *id = original;
+            return Ok(TypedReply::SessionSwitch(reply));
+        },
         SwitchRequest::Prepare { id, target } => {
             if target.saved {
                 ensure!(

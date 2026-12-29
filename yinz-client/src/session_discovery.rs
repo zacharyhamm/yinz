@@ -293,6 +293,7 @@ impl Discovery {
             current_machine,
             bookmarks: Vec::new(),
             current_server_only: false,
+            supports_remote_session_listing: false,
             entries,
         }
     }

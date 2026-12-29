@@ -455,6 +455,17 @@ fn test_client_messages() {
         Ok(ClientReply::Ready),
         Ok(ClientReply::Complete),
         Err("unreachable host".into()),
+        Ok(ClientReply::RemoteSessions {
+            id: "listing".into(),
+            host: "host-b".into(),
+            entries: vec![Entry {
+                destination: Destination::Remote("host-b".into()),
+                name: Some("work".into()),
+                status: "Running".into(),
+                current: false,
+                saved: false,
+            }],
+        }),
         Ok(ClientReply::Inventory(Inventory {
             current_machine: Destination::Remote("host-a".into()),
             entries: vec![Entry {
@@ -470,6 +481,7 @@ fn test_client_messages() {
                 slot: 3,
             }],
             current_server_only: false,
+            supports_remote_session_listing: false,
         })),
     ] {
         test_client_roundtrip!(ClientToServerMsg::SessionReply(Reply {
@@ -1011,6 +1023,7 @@ fn test_client_messages() {
             supports_session_requests: true,
             supports_session_management: true,
             supports_bookmark_manager: true,
+            supports_remote_session_listing: true,
             supports_open_url: true,
             supports_in_place_update: true,
             supports_source_update: true,
@@ -1055,6 +1068,7 @@ fn test_client_messages() {
             supports_session_requests: true,
             supports_session_management: true,
             supports_bookmark_manager: true,
+            supports_remote_session_listing: true,
             supports_open_url: true,
             supports_in_place_update: true,
             supports_source_update: true,
@@ -1173,6 +1187,7 @@ fn test_client_messages() {
             supports_session_requests: true,
             supports_session_management: true,
             supports_bookmark_manager: true,
+            supports_remote_session_listing: true,
             supports_open_url: true,
             supports_in_place_update: true,
             supports_source_update: true,
@@ -5356,6 +5371,10 @@ fn test_server_messages() {
                 saved: false,
             },
         }),
+        ClientRequest::Switch(SwitchRequest::ListRemote {
+            id: "listing".into(),
+            host: "host-b".into(),
+        }),
         ClientRequest::Switch(SwitchRequest::NewRemote {
             id: "new".into(),
             host: "host-b".into(),
@@ -6836,31 +6855,36 @@ fn client_capabilities_keep_their_independent_wire_tags() {
     check(&[0xa8, 1, 1], |a| a.supports_source_update = true); // 21
     check(&[0xf8, 1, 1], |a| a.supports_open_url = true); // 31
     check(&[0xa0, 2, 1], |a| a.supports_session_management = true); // 36
+    check(&[0xb8, 2, 1], |a| a.supports_remote_session_listing = true); // 39
 }
 
 #[test]
 fn attach_without_session_request_capability_decodes_as_unsupported() {
     use crate::client_server_contract::client_server_contract::CliAssets as WireCliAssets;
     use crate::ipc::ProtoClientToServerMsg;
-    let attach = |supports_session_requests| ClientToServerMsg::AttachClient {
-        cli_assets: CliAssets {
-            terminal_window_size: Size { rows: 24, cols: 80 },
-            supports_session_requests,
-            supports_session_management: supports_session_requests,
-            supports_bookmark_manager: supports_session_requests,
-            supports_open_url: supports_session_requests,
-            ..Default::default()
-        },
-        tab_number_to_focus: None,
-        pane_to_focus: None,
+    let attach = |supports_session_requests, supports_remote_session_listing| {
+        ClientToServerMsg::AttachClient {
+            cli_assets: CliAssets {
+                terminal_window_size: Size { rows: 24, cols: 80 },
+                supports_session_requests,
+                supports_session_management: supports_session_requests,
+                supports_bookmark_manager: supports_session_requests,
+                supports_remote_session_listing,
+                supports_open_url: supports_session_requests,
+                ..Default::default()
+            },
+            tab_number_to_focus: None,
+            pane_to_focus: None,
+        }
     };
-    for supports in [false, true] {
-        let proto: ProtoClientToServerMsg = attach(supports).try_into().unwrap();
+    // An older attach includes session and bookmark support but omits proto3 tag 39.
+    for (supports, listing) in [(false, false), (true, false), (true, true)] {
+        let proto: ProtoClientToServerMsg = attach(supports, listing).try_into().unwrap();
         let bytes = proto.encode_to_vec();
         let decoded = ProtoClientToServerMsg::decode(bytes.as_slice()).unwrap();
         assert_eq!(
             ClientToServerMsg::try_from(decoded).unwrap(),
-            attach(supports)
+            attach(supports, listing)
         );
     }
     // Clients built before tag 13 never write it; proto3 encodes `false` the same way.
@@ -6913,6 +6937,7 @@ fn attach_without_session_request_capability_decodes_as_unsupported() {
     assert!(!json.supports_session_requests);
     assert!(!json.supports_session_management);
     assert!(!json.supports_bookmark_manager);
+    assert!(!json.supports_remote_session_listing);
     assert!(!json.supports_open_url);
     assert!(!json.supports_in_place_update);
     assert!(!json.supports_source_update);

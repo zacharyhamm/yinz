@@ -41,6 +41,7 @@ fn inventory(entries: Vec<Entry>) -> Inventory {
         entries,
         bookmarks: Vec::new(),
         current_server_only: false,
+        supports_remote_session_listing: false,
     }
 }
 
@@ -402,6 +403,7 @@ fn a_search_for_a_name_does_not_match_the_counts_and_ages_of_other_rows() {
                 slot: 1,
             }],
             current_server_only,
+            supports_remote_session_listing: false,
             entries: names
                 .map(|name| Entry {
                     current: !is_saved && name == "work",
@@ -881,6 +883,10 @@ fn decodes_inventory_modes_and_preserves_successful_legacy_and_saved_routes() {
     };
     let modern = decode(wire.clone());
     assert!(!modern.current_server_only);
+    assert!(!modern.supports_remote_session_listing);
+    let mut capable = wire.clone();
+    capable["supports_remote_session_listing"] = json!(true);
+    assert!(decode(capable).supports_remote_session_listing);
     wire["current_server_only"] = json!(true);
     wire["current_machine"] = json!("CurrentServer");
     let legacy = decode(wire);
@@ -1598,6 +1604,7 @@ fn both_kinds(old_client: bool) -> [(SessionListSnapshot, Inventory, Intent); 2]
     let entry = entry(Destination::CurrentServer, Some("same"), "Running");
     let running = Inventory {
         current_server_only: old_client,
+        supports_remote_session_listing: false,
         ..inventory(vec![entry.clone()])
     };
     let saved = Inventory {

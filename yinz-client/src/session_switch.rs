@@ -381,6 +381,9 @@ impl<'a> Sessions<'a> {
             ClientRequest::Switch(
                 SwitchRequest::Prepare { .. } | SwitchRequest::NewRemote { .. },
             ) if self.preparation.is_some() => bail!("A session switch is already pending"),
+            ClientRequest::Switch(SwitchRequest::ListRemote { .. }) => {
+                bail!("This client cannot list sessions on a named SSH host")
+            },
             ClientRequest::Switch(SwitchRequest::NewRemote { id, host, name }) => {
                 crate::session_discovery::check_remote(&self.paths, &self.machine, &host)?;
                 if let Some(name) = &name {

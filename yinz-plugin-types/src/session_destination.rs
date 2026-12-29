@@ -72,6 +72,9 @@ pub struct Inventory {
     /// sessions on this server. Older replies that omit the flag decode to false.
     #[serde(default)]
     pub current_server_only: bool,
+    /// Set by the server from the acting client's attach capabilities.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_remote_session_listing: bool,
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -89,6 +92,11 @@ pub enum SwitchRequest {
     Prepare {
         id: String,
         target: SwitchTarget,
+    },
+    /// List sessions on one named SSH host without preparing a switch.
+    ListRemote {
+        id: String,
+        host: String,
     },
     /// Prepare a fresh session on a remembered SSH host. The host may choose the name.
     NewRemote {
@@ -150,6 +158,12 @@ pub enum ClientRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ClientReply {
     Inventory(Inventory),
+    /// Echo the listing request even when the host has no sessions.
+    RemoteSessions {
+        id: String,
+        host: String,
+        entries: Vec<Entry>,
+    },
     Pending,
     Ready,
     Complete,

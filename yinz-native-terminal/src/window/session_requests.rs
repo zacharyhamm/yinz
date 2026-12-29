@@ -134,6 +134,7 @@ impl ParkedManager {
             entries,
             bookmarks,
             current_server_only: false,
+            supports_remote_session_listing: false,
         })
     }
 }
@@ -185,6 +186,7 @@ pub(super) fn loading(machine: &Destination) -> Outcome {
         current_machine: Destination::Local,
         bookmarks: Vec::new(),
         current_server_only: false,
+        supports_remote_session_listing: false,
         entries: vec![Entry {
             destination: Destination::Local,
             name: None,
@@ -710,6 +712,9 @@ impl App {
             ClientRequest::Switch(SwitchRequest::Prepare { id, target }) => self
                 .prepare_switch(id, target)
                 .map_err(|error| format!("{error:#}")),
+            ClientRequest::Switch(SwitchRequest::ListRemote { .. }) => {
+                Err("This window cannot list sessions on a named SSH host".into())
+            },
             ClientRequest::Switch(SwitchRequest::NewRemote { id, host, name }) => self
                 .prepare_new_remote(id, host, name)
                 .map_err(|error| format!("{error:#}")),
@@ -731,6 +736,7 @@ impl App {
                         },
                         bookmarks,
                         current_server_only: false,
+                        supports_remote_session_listing: false,
                     };
                     checked_inventory(inventory)
                 }),

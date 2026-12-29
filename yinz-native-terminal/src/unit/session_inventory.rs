@@ -172,7 +172,14 @@ fn native_session_inventory_dispatch_correlates_polls_and_controls() {
         ),
     ] {
         let mut peer = Peer::open(label);
-        assert_eq!(peer.poll("id").current_machine, machine);
+        let listing = ClientRequest::Switch(SwitchRequest::ListRemote {
+            id: "listing".into(),
+            host: "box".into(),
+        });
+        assert!(peer.request(listing).unwrap_err().contains("cannot list"));
+        let inventory = peer.poll("id");
+        assert!(!inventory.supports_remote_session_listing);
+        assert_eq!(inventory.current_machine, machine);
         let deadline = Instant::now() + yinz_test_support::default_timeout();
         loop {
             let inventory = peer.poll("id");
@@ -830,6 +837,7 @@ fn native_session_inventory_reply_policy_exact_payload_boundary() {
         current_machine: Destination::CurrentServer,
         bookmarks: Vec::new(),
         current_server_only: false,
+        supports_remote_session_listing: false,
         entries: vec![row("here"), row("")],
     };
     let base = serde_json::to_vec(&template).unwrap().len();

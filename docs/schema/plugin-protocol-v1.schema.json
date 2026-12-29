@@ -5301,6 +5301,38 @@
             "Inventory"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "RemoteSessions": {
+              "additionalProperties": false,
+              "properties": {
+                "entries": {
+                  "items": {
+                    "$ref": "#/definitions/SessionEntry"
+                  },
+                  "type": "array"
+                },
+                "host": {
+                  "type": "string"
+                },
+                "id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "host",
+                "entries"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "RemoteSessions"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -10874,6 +10906,9 @@
             "$ref": "#/definitions/SessionEntry"
           },
           "type": "array"
+        },
+        "supports_remote_session_listing": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -28457,6 +28492,31 @@
           },
           "required": [
             "Prepare"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "ListRemote": {
+              "additionalProperties": false,
+              "properties": {
+                "host": {
+                  "type": "string"
+                },
+                "id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "host"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "ListRemote"
           ],
           "type": "object"
         },

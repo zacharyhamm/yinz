@@ -1026,7 +1026,15 @@ macro_rules! remove_client {
 type SessionReplySender =
     std::sync::mpsc::Sender<Result<yinz_types::session_destination::ClientReply, String>>;
 /// Plugin session requests awaiting their client's reply, by client and request token.
-type PendingSessionRequests = HashMap<(ClientId, String), (SessionReplySender, std::time::Instant)>;
+type PendingSessionRequests = HashMap<(ClientId, String), PendingSessionRequest>;
+
+#[derive(Clone, Debug)]
+struct PendingSessionRequest {
+    sender: SessionReplySender,
+    sent: std::time::Instant,
+    listing: Option<(String, String)>,
+}
+
 /// How long an unanswered session request is remembered. The plugin stops waiting sooner.
 const SESSION_REQUEST_RETENTION: Duration = Duration::from_secs(5);
 
@@ -1323,7 +1331,21 @@ fn route_session_request(
             ));
             return;
         }
-        if let yinz_types::session_destination::ClientRequest::Switch(operation) = &request.request
+        use yinz_types::session_destination::{ClientRequest, SwitchRequest};
+        let listing = if let ClientRequest::Switch(SwitchRequest::ListRemote { id, host }) =
+            &request.request
+        {
+            if !state.supports_remote_session_listing(&client) {
+                let _ = reply.send(Err(
+                    "This client cannot list sessions on a named SSH host".into()
+                ));
+                return;
+            }
+            Some((id.clone(), host.clone()))
+        } else {
+            None
+        };
+        if let ClientRequest::Switch(operation) = &request.request
             && operation.requires_session_management()
             && !state
                 .update_client_assets
@@ -1344,10 +1366,15 @@ fn route_session_request(
         }
         state
             .session_requests
-            .retain(|_, (_, at)| at.elapsed() < SESSION_REQUEST_RETENTION);
-        state
-            .session_requests
-            .insert(key.clone(), (reply, std::time::Instant::now()));
+            .retain(|_, pending| pending.sent.elapsed() < SESSION_REQUEST_RETENTION);
+        state.session_requests.insert(
+            key.clone(),
+            PendingSessionRequest {
+                sender: reply,
+                sent: std::time::Instant::now(),
+                listing,
+            },
+        );
     }
     if !send_to_client!(
         client,
@@ -1356,7 +1383,7 @@ fn route_session_request(
         session_state,
         session_data
     ) && let Ok(mut state) = session_state.write()
-        && let Some((sender, _)) = state.session_requests.remove(&key)
+        && let Some(PendingSessionRequest { sender, .. }) = state.session_requests.remove(&key)
     {
         let _ = sender.send(Err("Could not deliver the session request".into()));
     }
@@ -1589,15 +1616,56 @@ impl SessionState {
         }
     }
 
+    fn supports_remote_session_listing(&self, client: &ClientId) -> bool {
+        self.update_client_assets
+            .get(client)
+            .is_some_and(|a| a.supports_remote_session_listing)
+    }
+
+    fn complete_session_request(
+        &mut self,
+        client: ClientId,
+        reply: yinz_types::session_destination::Reply,
+    ) {
+        use yinz_types::session_destination::{ClientReply, Destination};
+        let Some(pending) = self.session_requests.remove(&(client, reply.token)) else {
+            return;
+        };
+        let result = reply.result.and_then(|mut response| {
+            match (pending.listing, &mut response) {
+                (
+                    Some((expected_id, expected_host)),
+                    ClientReply::RemoteSessions { id, host, entries },
+                ) if *id == expected_id
+                    && *host == expected_host
+                    && entries.iter().all(|entry| {
+                        matches!(&entry.destination, Destination::Remote(name) if *name == expected_host)
+                    }) => {},
+                (Some(_), _) | (None, ClientReply::RemoteSessions { .. }) => {
+                    return Err("Remote session listing does not match the request".into());
+                },
+                (None, ClientReply::Inventory(inventory)) => {
+                    // Only the attach handshake can enable discovery.
+                    inventory.supports_remote_session_listing =
+                        self.supports_remote_session_listing(&client);
+                },
+                _ => {},
+            }
+            Ok(response)
+        });
+        let _ = pending.sender.send(result);
+    }
+
     fn forget_session_requests(&mut self, client: ClientId) {
         self.session_request_clients.remove(&client);
         self.open_url_clients.remove(&client);
-        self.session_requests.retain(|(owner, _), (sender, _)| {
-            if *owner == client {
-                let _ = sender.send(Err("The requesting client is no longer attached".into()));
-            }
-            *owner != client
-        });
+        self.session_requests
+            .retain(|(owner, _), PendingSessionRequest { sender, .. }| {
+                if *owner == client {
+                    let _ = sender.send(Err("The requesting client is no longer attached".into()));
+                }
+                *owner != client
+            });
     }
 
     fn forget_interactive(&mut self, client_id: ClientId) {
@@ -3592,15 +3660,11 @@ fn run_server(
                     );
                 },
                 ServerInstruction::SessionReply(client, reply) => {
-                    if let Some((sender, _)) = session_state
+                    session_state
                         .write()
                         .to_anyhow()
                         .context("complete session request")?
-                        .session_requests
-                        .remove(&(client, reply.token))
-                    {
-                        let _ = sender.send(reply.result);
-                    }
+                        .complete_session_request(client, reply);
                 },
                 ServerInstruction::SwitchSession(
                     connect_to_session,
@@ -3992,7 +4056,7 @@ fn run_server(
     };
     if let Ok(mut state) = session_state.write() {
         state.update_requests.shutdown();
-        for (_, (sender, _)) in state.session_requests.drain() {
+        for (_, PendingSessionRequest { sender, .. }) in state.session_requests.drain() {
             let _ = sender.send(Err("Session is shutting down".into()));
         }
     }

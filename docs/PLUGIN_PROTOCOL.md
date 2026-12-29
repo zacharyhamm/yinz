@@ -1035,16 +1035,18 @@ interface ProjectConfig {default_branch: string | null; sections: Record<string,
 type SessionDestination = "CurrentServer" | "Local" | {Remote: string};
 interface SessionInventoryEntry {destination: SessionDestination; name: string | null; status: string; current: boolean; saved: boolean;}
 interface SessionBookmark {destination: SessionDestination; name: string; slot: number;}
-interface SessionInventory {current_machine: SessionDestination; entries: SessionInventoryEntry[]; bookmarks?: SessionBookmark[]; current_server_only: boolean;}
+interface SessionInventory {current_machine: SessionDestination; entries: SessionInventoryEntry[]; bookmarks?: SessionBookmark[]; current_server_only: boolean; supports_remote_session_listing?: boolean;}
 interface SessionSwitchTarget {destination: SessionDestination; name: string; saved: boolean;}
 type SessionSwitchRequest = {Prepare: {id: string; target: SessionSwitchTarget}} | {Status: string} | {Commit: string} | {Cancel: string}
   // Bundled plugins only
+  | {ListRemote: {id: string; host: string}}
   | {NewRemote: {id: string; host: string; name: string | null}}
   | "ListBookmarks" | {RemoveBookmark: SessionBookmark}
   | {ManageBookmarks: {refresh: boolean}}
   | {AssignBookmark: {bookmark: SessionBookmark; expected: SessionBookmark | null}}
   | {MoveBookmark: {bookmark: SessionBookmark; slot: number; expected: SessionBookmark | null}};
-type SessionSwitchReply = "Pending" | "Ready" | "Complete" | {Inventory: SessionInventory};
+type SessionSwitchReply = "Pending" | "Ready" | "Complete" | {Inventory: SessionInventory}
+  | {RemoteSessions: {id: string; host: string; entries: SessionInventoryEntry[]}};
 
 /** pane: null while the declaration is unknown, such as during a clone. */
 interface PluginInfo { pluginId: number; background: boolean; pane: boolean | null; }
@@ -1201,6 +1203,14 @@ replies to external v1 plugins for compatibility with older typed readers.
 its tag. Stock clients use `"Pending"`, `"Ready"` and `"Complete"` for switches.
 A successful client reply carrying an inventory keeps the `{"Inventory": ...}`
 tag.
+
+Bundled plugins can check `supports_remote_session_listing` in the merged
+inventory before sending `ListRemote` for one named SSH host. The flag defaults
+to false and is omitted from bare and tagged replies to external v1 plugins.
+The server requires the acting client's independent opt-in at attach time.
+It checks the client, token, scoped request ID, host and each entry's remote
+destination. `RemoteSessions` echoes the plugin's ID and host even for an empty
+list. Stock clients leave this disabled pending native confirmation support.
 
 The host reserves session management operations for bundled plugins and sends them only
 to clients advertising `supports_session_management`. `NewRemote` prepares
@@ -1383,7 +1393,8 @@ because older typed readers refuse a key that they do not know.
 The bare inventory fallback for an unsupported client emits
 `current_server_only: true`. A successful switch returns `"Pending"`,
 `"Ready"`, `"Complete"`, or the forwarded `{"Inventory": ...}`. The tagged
-inventory includes an explicit boolean `current_server_only`.
+inventory includes an explicit boolean `current_server_only`. A bundled
+`ListRemote` request instead receives a tagged `RemoteSessions` result.
 
 The host and SDK use `configuration::ConfigurationSnapshot` for both editor commands.
 Their `templates` map is required. A supplied override requires `path` and

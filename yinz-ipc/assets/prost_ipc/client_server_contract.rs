@@ -1687,6 +1687,9 @@ pub struct CliAssets {
     /// ManageBookmarks, AssignBookmark and MoveBookmark require independent opt-in.
     #[prost(bool, tag="38")]
     pub supports_bookmark_manager: bool,
+    /// ListRemote requires independent opt-in, even on clients with session management.
+    #[prost(bool, tag="39")]
+    pub supports_remote_session_listing: bool,
 }
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]

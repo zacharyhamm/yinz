@@ -1034,6 +1034,8 @@ message CliAssets {
   optional Options command_line_options = 37;
   // ManageBookmarks, AssignBookmark and MoveBookmark require independent opt-in.
   bool supports_bookmark_manager = 38;
+  // ListRemote requires independent opt-in, even on clients with session management.
+  bool supports_remote_session_listing = 39;
 }
 
 message LayoutInfo {
