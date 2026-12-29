@@ -340,7 +340,7 @@ function OutgoingItem({ message }) {
  * and a "New messages" control appears. More than a screen from the end, a quieter
  * "Latest" control returns there.
  */
-function Timeline({ items: events, notes, confirmed, cardRevision, full = null, live, draft, changeDraft, submit, stale, memory, earlier, loadingEarlier, onEarlier, onTools, onEvent, onRespondInTerminal, loaded, failed = false, waitingForAgent, layoutKey, beforeResize, activeReader = null, readerBlocked = false, answerFocus = null, outgoing = NO_ITEMS }) {
+function Timeline({ items: events, notes, confirmed, agentGone, cardRevision, full = null, live, draft, changeDraft, submit, stale, memory, earlier, loadingEarlier, onEarlier, onTools, onEvent, onRespondInTerminal, loaded, failed = false, waitingForAgent, layoutKey, beforeResize, activeReader = null, readerBlocked = false, answerFocus = null, outgoing = NO_ITEMS }) {
   const group = live?.pending_question;
   const permission = live?.pending_permission;
   // Today's name changes at midnight. An opened or closed message makes a new list too, so
@@ -383,16 +383,17 @@ function Timeline({ items: events, notes, confirmed, cardRevision, full = null, 
       }
     }
   }, [memory, cardRevision]);
-  // Cached rows may be shorter or entirely absent until the first live
+  // Cached rows may be shorter or entirely absent until the first history
   // read. Keep the original anchor separate from those layout captures.
   useLayoutEffect(() => {
     if (!memory.pending || !confirmed) return;
     const { target, position } = memory.pending;
     memory.pending = null;
-    const match = sameTarget(target, controlTarget(live));
+    // Retarget and archive rebuild clear pending. Agent exit alone leaves the same history.
+    const match = agentGone || sameTarget(target, controlTarget(live));
     memory.atBottom = match ? position.atBottom : true;
     memory.anchor = match ? position.anchor : null;
-  }, [memory, confirmed, live]);
+  }, [memory, confirmed, agentGone, live]);
   const restore = useCallback((el) => {
     // Write only when the position must change: assigning scrollTop during a touch
     // drag or fling can stop momentum scrolling.
@@ -2442,7 +2443,8 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
         <div id=${`panel-${centerTab}`} role="tabpanel" aria-labelledby=${`tab-${centerTab}`}
           class=${cx('panel', centerTab === 'split' && 'panel-split')} ref=${centerPanel}>
           ${timelineShown ? html`<${Timeline} notes=${display?.notes} items=${undecided ? NO_ITEMS : items} stale=${stale} live=${timelineLive} draft=${questionDraft?.key === questionKey ? questionDraft : null} changeDraft=${setQuestionDraft} submit=${submitQuestion} memory=${memory} loaded=${!undecided && (store ? store.loaded || store.confirmed : !pending)} failed=${stale} waitingForAgent=${waitingForAgent} layoutKey=${`${informationOpen}:${columnOpen}:${centerTab === 'split'}`} beforeResize=${beforeResize}
-            confirmed=${store?.confirmed && !waitingForDisplay} cardRevision=${cardRevision} earlier=${!undecided && store && !!store.earlierRequest()} loadingEarlier=${loadingEarlier} onEarlier=${loadEarlier}
+            confirmed=${store?.confirmed && !waitingForDisplay} agentGone=${store?.loaded && meta.agent_gone}
+            cardRevision=${cardRevision} earlier=${!undecided && store && !!store.earlierRequest()} loadingEarlier=${loadingEarlier} onEarlier=${loadEarlier}
             onRespondInTerminal=${needsTerminal ? respondInTerminal : null}
             onTools=${(item) => openReader('tools', item)} onEvent=${(item) => openReader('event', item)} full=${tier === 'desktop' ? fullMessages : null}
             activeReader=${inspector ? inspectorReader : null} readerBlocked=${tabsBlocked}

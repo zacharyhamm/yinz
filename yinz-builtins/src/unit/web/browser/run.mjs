@@ -7414,7 +7414,7 @@ function issueLink(registration, id) {
   return { id: 'issue', section: 'lab', registration, text: `#${id} · triaged`, badge: true, path: `issues/${id}` };
 }
 
-async function sectionsTimeline(open, width) {
+async function openSectionTimeline(open, width) {
   const { page, fx } = await open({ viewport: { width, height: 800 }, hasTouch: width === 320 });
   await useSlowPolling(page, { list_ms: 600000, tail_ms: 600000 });
   fx.live.state = 'busy';
@@ -7422,7 +7422,42 @@ async function sectionsTimeline(open, width) {
   // Desktop opens a preview on the first list read. Prepare its mapping before that read.
   await openApp(page, '#/s/lab');
   await fixtureReady(page);
-  const registration = await labRegistration(page);
+  return { page, fx, registration: await labRegistration(page) };
+}
+
+async function sectionsTimelineAgentGone(open, width) {
+  const { page, fx, registration } = await openSectionTimeline(open, width);
+  fx.timeline = () => ({ run: 'run-7', links: [issueLink(registration, 3618)], notes: [] });
+  await page.click('#fixture-timeline');
+  const link = page.locator('.timeline-links a');
+  await link.waitFor();
+  await page.locator('#timeline [data-key="e25"]').evaluate(el => el.scrollIntoView({ block: 'start' }));
+  await nextFrame(page);
+  const saved = await timelineAnchor(page);
+  check(saved.key === 'e25' && !(await scrollState(page)).atBottom, 'expected to be reading event 25 above the end');
+  const messages = page.locator('#timeline .event-body');
+  const before = await messages.allTextContents();
+  await link.press('Enter');
+  await fixtureReady(page, 'issues/3618');
+  fx.gone = true;
+  fx.rows = [];
+  fx.timeline = null;
+  await holdResponse(page, '/api/history');
+  await page.goBack();
+  await waitForHeldResponse(page);
+  await sameAnchor(page, saved, 'pending Back after agent exit');
+  check(!await exists(page, '.timeline-links, .timeline-note'), 'Back exposed unconfirmed plugin data');
+  await releaseResponse(page);
+  await page.locator('#banner-agent-gone').waitFor();
+  await sameAnchor(page, saved, 'Back to retained history after agent exit');
+  check(JSON.stringify(await messages.allTextContents()) === JSON.stringify(before), 'agent exit changed the transcript');
+  check(!await exists(page, '.timeline-links, .timeline-note, #composer-input, #overflow-button'),
+    'Back exposed plugin data or actions for a gone agent');
+  await focusedOn(page, 'tab-timeline', 'gone agent leaves focus on Timeline');
+}
+
+async function sectionsTimeline(open, width) {
+  const { page, fx, registration } = await openSectionTimeline(open, width);
   const labels = new Map([[8, 'Older note'], [22, '<b>Reviewed</b>']]);
   for (let i = 41; i <= 45; i++) labels.set(i, 'Tail note ' + i);
   const timeline = events => ({
@@ -16330,6 +16365,7 @@ async function main() {
   if (SUITE === 'sections') {
     for (const width of [320, 1280]) {
       await scenario(`sections Timeline at ${width}px`, (open) => sectionsTimeline(open, width));
+      await scenario(`sections Timeline after agent exit at ${width}px`, (open) => sectionsTimelineAgentGone(open, width));
     }
     await scenario('sections agent card links on phones', sectionsAgentCard);
     await scenario('sections phone Details fields and focus', (open) => sectionsAgentDetails(open, false));
