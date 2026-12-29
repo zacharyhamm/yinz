@@ -2566,6 +2566,38 @@ fn all_result_kinds_wrap_in_root_and_picker_views() {
 }
 
 #[test]
+fn narrow_remote_results_show_both_names_with_a_long_host_description() {
+    let mut palette = CommandPalette::default();
+    palette.push_view(42, "Remote sessions".into());
+    palette.set_sections(vec![PluginSection {
+        title: String::new(),
+        semantic: false,
+        status: None,
+        entries: ["work", "review"]
+            .into_iter()
+            .map(|name| {
+                let mut row = entry(name, name, EntryKind::Plugin);
+                row.description =
+                    "dev@production-build-worker-0123456789.us-east-1.corp.example.com".into();
+                row
+            })
+            .collect(),
+    }]);
+    let surface = Viewport {
+        cols: 36,
+        rows: 24,
+        ..Default::default()
+    };
+    for selected in ["work", "review"] {
+        palette.select_id(selected);
+        let screen = render_at(&mut palette, surface).join("\n");
+        assert!(screen.contains("work — dev@"), "{screen}");
+        assert!(screen.contains("review — dev@"), "{screen}");
+        assert!(screen.contains(&format!("› {selected}")), "{screen}");
+    }
+}
+
+#[test]
 fn wrapped_shortcuts_and_descriptions_share_the_available_columns() {
     let mut palette = CommandPalette::default();
     palette.set_query(" ".into());

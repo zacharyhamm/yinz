@@ -103,23 +103,22 @@ impl Listing {
 
     fn row(self: &Rc<Self>, index: usize, alias: &str, name: &str) -> Entry {
         let listing = self.clone();
-        let name = name.to_owned();
-        let label = format!("{alias} / {name}");
-        Entry {
-            search: format!("{} / {name} Running", ssh_display_alias(&self.alias)),
-            choice: action(&format!("remote:{index}"), &label, move |host, request| {
-                switch::start(host, &request, &listing.pickers, &listing.selection, |id| {
-                    SwitchRequest::Prepare {
-                        id,
-                        target: SwitchTarget {
-                            destination: Destination::Remote(listing.alias.clone()),
-                            name: name.clone(),
-                            saved: false,
-                        },
-                    }
-                })
-            }),
-        }
+        let search = format!("{} / {name} Running", ssh_display_alias(&self.alias));
+        let session = name.to_owned();
+        let mut choice = action(&format!("remote:{index}"), name, move |host, request| {
+            switch::start(host, &request, &listing.pickers, &listing.selection, |id| {
+                SwitchRequest::Prepare {
+                    id,
+                    target: SwitchTarget {
+                        destination: Destination::Remote(listing.alias.clone()),
+                        name: session.clone(),
+                        saved: false,
+                    },
+                }
+            })
+        });
+        choice.description = display(alias, DESCRIPTION_CHARS);
+        Entry { search, choice }
     }
 }
 

@@ -575,17 +575,18 @@ fn native_switch_lists_a_new_host_only_after_local_confirmation() {
     machines.window().press("enter");
     prompt(machines.window());
     machines.window().press("ctrl-shift-enter");
+    let result = "work — box-a";
     machines
         .window()
         .screen_until("only the requested host", |screen| {
-            screen.contains(ON_A) && !screen.contains(ON_B) && !screen.contains(ON_LOCAL)
+            screen.contains(result) && !screen.contains(ON_B) && !screen.contains(ON_LOCAL)
         });
     assert_eq!(yinz_runtime::remote_hosts::load(&cache).unwrap(), ["box-b"]);
     machines.window().type_field(ON_A);
     machines
         .window()
         .screen_until("the filtered remote session", |screen| {
-            screen.matches(ON_A).count() > 1 && screen.contains("Enter Choose")
+            screen.contains(ON_A) && screen.contains(result) && screen.contains("Enter Choose")
         });
     machines.window().press("enter");
     shows(machines.window(), "READY box-a work");

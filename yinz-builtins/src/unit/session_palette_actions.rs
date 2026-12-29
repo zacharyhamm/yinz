@@ -2576,6 +2576,42 @@ fn named_listing_rejects_stale_or_foreign_results_and_retries_empty_hosts() {
 }
 
 #[test]
+fn named_listing_keeps_long_hosts_out_of_session_labels() {
+    let host = "dev@production-build-worker-0123456789.us-east-1.corp.example.com";
+    let mut t = Test::start();
+    let form = connect_form(&mut t);
+    t.change(
+        SwitchRequest::ListRemote {
+            id: inventory_id(2),
+            host: host.into(),
+        },
+        ClientReply::RemoteSessions {
+            id: inventory_id(2),
+            host: host.into(),
+            entries: ["work", "review"]
+                .into_iter()
+                .map(|name| Place {
+                    destination: Destination::Remote(host.into()),
+                    name: Some(name.into()),
+                    status: "Running".into(),
+                    current: false,
+                    saved: false,
+                })
+                .collect(),
+        },
+    );
+    let results = t.run(&form, "", &[("host", host)], listing("Remote sessions", ""));
+    t.find(
+        &results,
+        "",
+        vec![
+            item("remote:0", "work", host),
+            item("remote:1", "review", host),
+        ],
+    );
+}
+
+#[test]
 fn backing_out_of_remote_results_releases_the_confirmed_listing() {
     let mut t = Test::start();
     let form = connect_form(&mut t);
@@ -2599,7 +2635,7 @@ fn backing_out_of_remote_results_releases_the_confirmed_listing() {
         &[("host", "box")],
         listing("Remote sessions", ""),
     );
-    let rows = t.find(&results, "", vec![item("remote:0", "box / work", "")]);
+    let rows = t.find(&results, "", vec![item("remote:0", "work", "box")]);
     t.cancels(2);
     t.message(Message::Release {
         handles: vec![handle(&rows, "remote:0"), handle(&results, "")],
