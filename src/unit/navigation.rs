@@ -764,9 +764,12 @@ fn two_viewers() {
     observe(&mut a, "warm", 0);
     a.key("a").unwrap();
     settle(&mut a, "HOME>07END-a", 0, false);
+    // Require a fresh WEST echo from B after A's switch to HOME.
+    b.key("8").unwrap();
+    settle(&mut b, "WEST>2456END-b8", 1, false);
     assert_ne!(
         a.state().navigation().unwrap().active,
         b.state().navigation().unwrap().active
     );
-    assert_eq!(histories(&far), ["07a", "2456b", "13c"]);
+    assert_eq!(histories(&far), ["07a", "2456b8", "13c"]);
 }
