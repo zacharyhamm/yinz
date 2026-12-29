@@ -4,6 +4,7 @@ fn status(mode: &ModeInfo) -> StatusSnapshot<'_> {
     StatusSnapshot {
         mode_info: mode,
         tabs: &[],
+        segments: &[],
         classic: false,
         hint_revealed: true,
         tip_name: "quicknav",

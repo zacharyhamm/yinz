@@ -2329,3 +2329,83 @@ fn status_segment_manifest_grants_and_empty_snapshot() {
         session.quit();
     }
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn builtin_status_bar_build_indicator() {
+    use yinz_integration_tests::{
+        client_screen::palette_choice_ready, test_env::stage_example, Size, TestClient,
+    };
+    use yinz_types::cli::{PluginOperation, PluginState};
+
+    let directory = tempfile::tempdir().unwrap();
+    let publisher = stage_example(directory.path(), "status-publisher");
+    let size = Size {
+        cols: 220,
+        rows: 30,
+    };
+    let mut session = TestRunner::new(size)
+        .with_config(&format!(
+            r#"mouse_mode true
+            load_plugins clear-defaults=true {{
+                "file:{}" {{ shared true; label "Build CI"; }}
+            }}"#,
+            publisher.display()
+        ))
+        .with_layout(LayoutInfo::Stringified(
+            r#"layout {
+            pane
+            pane size=1 borderless=true { plugin location="yinz:status-bar" { shared true; } }
+        }"#
+            .into(),
+        ))
+        .start();
+    let terminal = session.expect_pty_spawn();
+    terminal.output(b"BUILD SHELL");
+    wait_for_plugin_state(&session, &publisher, PluginState::Running);
+    let click = |client: &TestClient, label: &str| {
+        let grid = client.wait_until(label, |g| {
+            g.text.lines().last().is_some_and(|row| row.contains(label))
+        });
+        let row = grid.text.lines().last().unwrap();
+        let column = row[..row.find(label).unwrap()].chars().count() + 1;
+        let line = size.rows;
+        client.send_stdin(format!("\x1b[<0;{column};{line}M\x1b[<0;{column};{line}m").as_bytes());
+    };
+    let first = session.main_client();
+    let peer = session.attach_client(size);
+    peer.wait_until("build indicator on peer", |g| g.contains("Build CI"));
+    click(first, "Build CI");
+    first.wait_until("pointer action on first client", |g| {
+        g.contains("Build CI=1")
+    });
+    peer.send_stdin(b"\x1b[112;7u");
+    peer.wait_until("palette opened", |g| g.contains("Do · Project:"));
+    peer.send_stdin(b"Build CI");
+    peer.wait_until("visible button in palette", |g| {
+        palette_choice_ready(&g.text, "Build CI", "Status bar: Build CI")
+    });
+    peer.send_stdin(b"\r");
+    peer.wait_until("keyboard activation renews the button", |g| {
+        !g.contains("Do · Project:") && g.contains("Build CI=2") && !g.contains("Build CI=1")
+    });
+    click(&peer, "Build CI");
+    for (client, count) in [(first, 1), (&peer, 3)] {
+        client.wait_until("withdrawal leaves only the viewer's private count", |g| {
+            g.contains(&format!("Build CI={count}")) && g.text.matches("Build CI").count() == 1
+        });
+    }
+    lifecycle(&session, PluginOperation::Stop, &publisher, None);
+    first.wait_until("publisher stopped", |g| {
+        g.contains("BUILD SHELL") && !g.contains("Build CI")
+    });
+    first.send_stdin(format!("\x1b[<35;1;{}M", size.rows).as_bytes());
+    click(first, "New Pane");
+    let next = session.expect_pty_spawn();
+    next.output(b"NEW PANE WORKS");
+    first.wait_until("existing action after withdrawal", |g| {
+        g.contains("NEW PANE WORKS")
+    });
+    peer.quit();
+    session.quit();
+}

@@ -72,6 +72,7 @@ impl Status {
             ]
             .into(),
         ));
+        s.command(PluginCommand::Subscribe([StatusSegments].into()));
         if discover {
             s.bar
                 .expect(
@@ -154,11 +155,11 @@ impl Status {
             "total":busy+waiting+idle, "busy":busy, "waiting":waiting, "idle":idle,
             "held":0,"exited":0,"unknown":0
         });
-        self.count_message(42, self.bar.plugin().stream.seq + 1, payload)
+        self.count_message(42, self.bar.plugin().shared.stream.seq + 1, payload)
     }
 
     fn visible(&self) -> Value {
-        let c = self.bar.plugin().stream.counts;
+        let c = self.bar.plugin().shared.stream.counts;
         json!({"busy":c.busy,"waiting":c.waiting,"idle":c.idle})
     }
 
@@ -841,7 +842,7 @@ fn discovery_failure_and_unload_leave_no_live_timers() {
         .value
         .unwrap();
     assert!(s.bar.plugin().views.is_empty());
-    assert!(s.bar.plugin().stream.service.is_none());
+    assert!(s.bar.plugin().shared.stream.service.is_none());
     let before = s.bar.commands().len();
     let late = s
         .bar
@@ -892,5 +893,290 @@ fn hover_extends_live_alt_without_duplicate_redraws() {
     assert!(!s.advance(30000));
     assert!(s.advance(32000));
     assert_eq!(s.render(1, 200), normal);
+    s.bar.verify().unwrap();
+}
+
+fn segment(text: &str, handle: Option<&str>) -> StatusSegmentView {
+    StatusSegmentView {
+        text: text.into(),
+        style: yinz_plugin_sdk::StatusStyle::Emphasis,
+        handle: handle.map(str::to_owned),
+    }
+}
+
+impl Status {
+    fn segments(&mut self, actor: Actor, rows: Vec<StatusSegmentView>) -> bool {
+        self.bar
+            .update(actor, Event::StatusSegments(rows))
+            .unwrap()
+            .render_requested
+    }
+
+    fn provider(&mut self, visible: bool) {
+        self.provider_page(0, visible);
+    }
+
+    fn provider_page(&mut self, page: usize, visible: bool) {
+        self.command(PluginCommand::CommandPalette(if visible {
+            palette::Command::Register {
+                id: format!("status-bar-{page}"),
+                title: "Status bar".into(),
+                registration: format!("status-bar-{page}"),
+                static_actions: true,
+            }
+        } else {
+            palette::Command::Unregister {
+                registration: format!("status-bar-{page}"),
+            }
+        }));
+    }
+}
+
+#[test]
+fn renews_actions_without_redrawing_and_ignores_withdrawn_or_clipped_buttons() {
+    for (classic, rows) in [(false, 1), (true, 1), (true, 2)] {
+        let mut s = Status::new(classic);
+        s.tab();
+        let baseline = s.frame(A, rows, 100);
+        assert!(!s.segments(A, vec![]));
+        let build = |handle| segment("建造", Some(handle));
+        assert!(s.segments(A, vec![build("old")]));
+        s.provider(true);
+        let original = s.frame(A, rows, 100);
+        assert!(original.contains("建造"));
+        let range = s.bar.plugin().views[&(1, None)].frame.segment_actions[0]
+            .0
+            .clone();
+        assert_eq!(range.len(), 4);
+        let wide = segment(&"界".repeat(100), Some("hidden"));
+        assert!(!s.segments(A, vec![wide, build("new")]));
+        assert!(!s.event(json!({"Mouse":{"Hover":[0,range.start]}})));
+        s.command(PluginCommand::ActivateStatusSegment("new".into()));
+        assert!(!s.event(json!({"Mouse":{"LeftClick":[0,range.end-1]}})));
+        assert_eq!(s.frame(A, rows, 100), original);
+        s.provider(false);
+        s.frame(A, rows, 2);
+        assert!(!s.segments(A, vec![build("last")]));
+        assert!(s.bar.plugin().views[&(1, None)]
+            .frame
+            .segment_actions
+            .is_empty());
+        s.provider(true);
+        assert_eq!(s.frame(A, rows, 100), original);
+        assert!(s.segments(A, vec![]));
+        // Click before the host has repainted the batch.
+        s.timer(30.);
+        s.event(json!({"Mouse":{"LeftClick":[0,range.start]}}));
+        s.provider(false);
+        assert_eq!(s.frame(A, rows, 100), baseline);
+        s.bar.verify().unwrap();
+    }
+}
+
+#[test]
+fn timed_hints_mode_and_clipboard_recompute_the_available_cells() {
+    let mut s = Status::new(false);
+    let mut mode = ModeInfo {
+        keybinds: vec![(
+            InputMode::Normal,
+            vec![
+                (
+                    "Alt n".parse().unwrap(),
+                    vec![crate::bar_hints::new_pane(None)],
+                ),
+                ("Alt f".parse().unwrap(), vec![Action::ToggleFloatingPanes]),
+            ],
+        )],
+        ..Default::default()
+    };
+    s.mode(json!(mode));
+    let baseline = s.render(1, 46);
+    assert!(s.segments(A, vec![segment("Build 123456789", None)]));
+    let ordinary = s.render(1, 46);
+    assert!(
+        ordinary.contains("Build 123456789") && ordinary.contains("00:00"),
+        "{ordinary}"
+    );
+    s.timer(3.);
+    assert!(s.event(json!({"ModifiersHeld":{"modifiers":["Alt"],"is_live":false}})));
+    let hints = s.render(1, 46);
+    assert!(
+        hints.contains("Floating") && !hints.contains("Build"),
+        "{hints}"
+    );
+    assert!(!s.segments(A, vec![segment("Build 987654321", None)]));
+    assert!(s.advance(3000));
+    assert!(s.render(1, 46).contains("Build 987654321"));
+    mode.mode = InputMode::Pane;
+    s.mode(json!(mode));
+    let pane = s.render(1, 46);
+    assert!(pane.contains("Build") && !pane.contains("00:00"));
+    s.event(json!({"CopyToClipboard":"System"}));
+    assert!(s.render(1, 46).contains("Text copied"));
+    assert!(!s.segments(A, vec![]));
+    s.event(json!("InputReceived"));
+    mode.mode = InputMode::Normal;
+    s.mode(json!(mode));
+    assert_eq!(s.render(1, 46), baseline);
+    s.bar.verify().unwrap();
+}
+
+#[test]
+fn each_viewer_uses_its_own_handle_and_retirement_forgets_it() {
+    let mut s = Status::new(false);
+    let peer = Actor {
+        id: 2,
+        generation: Some("00000000-0000-0000-0000-000000000002".into()),
+    };
+    s.frame(A, 1, 100);
+    s.zone(0, Some(0));
+    s.timer(60.);
+    s.frame(peer.clone(), 1, 100);
+    s.provider(true);
+    for (actor, handle) in [(A, "one"), (peer.clone(), "two")] {
+        assert!(s.segments(actor.clone(), vec![segment("Build", Some(handle))]));
+        s.frame(actor, 1, 100);
+    }
+    let col = s.bar.plugin().views[&(1, None)].frame.segment_actions[0]
+        .0
+        .start;
+    let click = Event::Mouse(Mouse::LeftClick(0, col));
+    for (actor, handle) in [(peer.clone(), "two"), (A, "one")] {
+        s.command(PluginCommand::ActivateStatusSegment(handle.into()));
+        s.bar.update(actor.clone(), click.clone()).unwrap();
+        assert_eq!(
+            s.bar.commands().last().unwrap().call.actor,
+            Some(Some(actor))
+        );
+    }
+    s.bar
+        .call(
+            None,
+            v1::Operation::RetireClient(v1::Retire {
+                client: peer.clone(),
+            }),
+        )
+        .unwrap();
+    s.bar.update(peer, click.clone()).unwrap();
+    assert_eq!(s.bar.plugin().views.len(), 1);
+    s.bar
+        .call(Some(A), v1::Operation::Unload)
+        .unwrap()
+        .value
+        .unwrap();
+    s.bar.update(A, click).unwrap();
+    assert!(s.bar.plugin().views.is_empty());
+    s.bar.verify().unwrap();
+}
+
+fn bar_in_active_tab() -> Status {
+    let mut s = Status::new(false);
+    s.tab();
+    s.event(
+        json!({"PaneUpdate":{"panes":{"0":[yinz_types::data::PaneInfo {
+            id: PaneId::Plugin(PluginId::new(parent().plugin.id)),
+            ..Default::default()
+        }]}}}),
+    );
+    s.frame(A, 1, 80);
+    s
+}
+
+#[test]
+fn palette_rechecks_the_tab_and_current_visible_handle() {
+    let mut s = bar_in_active_tab();
+    assert!(s.segments(A, vec![segment("Build", Some("old"))]));
+    s.provider(true);
+    s.frame(A, 1, 80);
+    assert!(!s.segments(A, vec![segment("Build", Some("new"))]));
+    let scope = palette::Scope {
+        registration: "status-bar-0".into(),
+        opening: 1,
+        view: 1,
+        revision: 1,
+    };
+    let tab = TabInfo::default().tab_id.get() as u64;
+    for (tab_id, handle, valid) in [
+        (tab, "old", false),
+        (tab + 1, "new", false),
+        (tab, "new", true),
+        (tab, "new", false),
+    ] {
+        let context = palette::Context {
+            client_id: A.id,
+            pane_id: PaneId::from_legacy(1, false),
+            tab_id,
+            current_project: None,
+            timezone: None,
+            viewport: None,
+        };
+        let result = if valid {
+            s.command(PluginCommand::ActivateStatusSegment(handle.into()));
+            Ok(Reply::Close)
+        } else {
+            Err("This status action is no longer available".into())
+        };
+        s.command(PluginCommand::CommandPalette(palette::Command::Reply {
+            scope: scope.clone(),
+            result,
+        }));
+        s.bar
+            .execute(A, scope.clone(), context, handle.into(), None)
+            .unwrap();
+        if valid {
+            s.provider(false);
+            s.frame(A, 1, 2);
+        }
+    }
+    s.bar.verify().unwrap();
+}
+
+#[test]
+fn wide_bar_keeps_actions_beyond_one_palette_reply() {
+    let mut s = bar_in_active_tab();
+    assert!(s.segments(
+        A,
+        (0..101)
+            .map(|n| segment("x", Some(&n.to_string())))
+            .collect()
+    ));
+    s.provider(true);
+    s.provider_page(1, true);
+    s.frame(A, 1, 300);
+    let buttons = &s.bar.plugin().views[&(1, None)].frame.segment_actions;
+    assert_eq!(buttons.len(), 101);
+    let scope = palette::Scope {
+        registration: "status-bar-1".into(),
+        opening: 1,
+        view: 1,
+        revision: 1,
+    };
+    let context = palette::Context {
+        client_id: A.id,
+        pane_id: PaneId::from_legacy(1, false),
+        tab_id: TabInfo::default().tab_id.get() as u64,
+        current_project: None,
+        timezone: None,
+        viewport: None,
+    };
+    let action = palette::Action {
+        id: buttons[100].0.start.to_string(),
+        label: "Status bar: x".into(),
+        handle: "100".into(),
+        description: String::new(),
+        aliases: vec![],
+        cells: None,
+        status: false,
+        resolves: None,
+    };
+    s.command(PluginCommand::CommandPalette(palette::Command::Reply {
+        scope: scope.clone(),
+        result: Ok(Reply::Actions {
+            actions: vec![action],
+        }),
+    }));
+    s.bar.discover(A, scope, context, "", None).unwrap();
+    s.provider_page(1, false);
+    s.frame(A, 1, 80);
     s.bar.verify().unwrap();
 }

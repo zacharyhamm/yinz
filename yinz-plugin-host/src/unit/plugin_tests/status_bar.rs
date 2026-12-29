@@ -692,6 +692,7 @@ fn status_snapshot<'a>(
     StatusSnapshot {
         mode_info: mode,
         tabs,
+        segments: &[],
         classic: false,
         hint_revealed: false,
         tip_name: "quicknav",
@@ -1264,6 +1265,11 @@ pub(super) fn start(now: Rc<Cell<u64>>, session: SessionInfo, classic: bool) -> 
     )
     .unwrap();
     bar.expect(
+        PluginCommand::Subscribe([StatusSegments].into()),
+        TypedReply::Unit(()),
+    )
+    .unwrap();
+    bar.expect(
         PluginCommand::GetSessionList,
         TypedReply::SessionList(SessionListSnapshot {
             live_sessions: vec![session],
@@ -1719,4 +1725,62 @@ fn group_navigation_hint_follows_pane_navigation_and_distinct_group_ids() {
         .update(CLIENT, Event::ModeUpdate(mode.clone()))
         .unwrap();
     assert!(!draw(&mut status).contains("Switch group"));
+}
+
+#[test]
+fn status_segments_fit_in_grid_cells_without_moving_existing_buttons() {
+    use yinz_types::data::{StatusSegmentView, StatusStyle};
+    let tabs = [TabInfo {
+        active: true,
+        active_swap_layout_name: Some("vertical".into()),
+        ..Default::default()
+    }];
+    let segments = ["建造", "job", "x"].map(|text| StatusSegmentView {
+        text: text.into(),
+        style: StatusStyle::Warning,
+        handle: Some(text.into()),
+    });
+    for (classic, rows) in [(false, 1), (true, 1), (true, 2)] {
+        for mode in [InputMode::Normal, InputMode::Pane] {
+            let mode = shipped(mode);
+            let mut state = status_snapshot(&mode, &tabs);
+            state.classic = classic;
+            state.hint_revealed = true;
+            let mut saw_highest_alone = false;
+            for cols in 1..=210 {
+                state.segments = &[];
+                let (base, original) = check_status(&state, rows, cols);
+                state.segments = &segments;
+                let (frame, cells) = check_status(&state, rows, cols);
+                assert_eq!(base.new_pane, frame.new_pane);
+                assert_eq!(base.floating, frame.floating);
+                if frame.segment_actions.is_empty() {
+                    assert_eq!(frame.rows, base.rows);
+                }
+                if rows > 1 {
+                    assert_eq!(cells[1], original[1]);
+                }
+                let mut previous = None;
+                for (range, index) in &frame.segment_actions {
+                    assert!(previous.is_none_or(|i| i < *index));
+                    previous = Some(*index);
+                    let mut col = 0;
+                    let mut text = String::new();
+                    for cell in &cells[0] {
+                        if range.contains(&col) {
+                            text.push_str(&cell.text());
+                        }
+                        col += cell.width();
+                    }
+                    assert_eq!(text, segments[*index].text, "cols={cols}, range={range:?}");
+                }
+                saw_highest_alone |= matches!(frame.segment_actions.as_slice(), [(_, 0)]);
+            }
+            assert!(
+                saw_highest_alone,
+                "mode={:?} classic={classic} rows={rows}",
+                mode.mode
+            );
+        }
+    }
 }

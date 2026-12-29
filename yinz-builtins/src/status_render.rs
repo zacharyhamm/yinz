@@ -15,6 +15,7 @@ use yinz_plugin_sdk::{
         ui_components::mark_button,
     },
     ui::{serialize_ribbon, serialize_text, Text},
+    StatusSegmentView, StatusStyle,
 };
 
 use crate::{
@@ -42,6 +43,7 @@ pub enum WeeklyUsage {
 pub struct StatusSnapshot<'a> {
     pub mode_info: &'a ModeInfo,
     pub tabs: &'a [TabInfo],
+    pub segments: &'a [StatusSegmentView],
     pub classic: bool,
     pub hint_revealed: bool,
     pub tip_name: &'a str,
@@ -64,6 +66,8 @@ pub struct StatusFrame {
     pub new_pane: Option<Range<usize>>,
     /// Half-open columns on row zero.
     pub floating: Option<Range<usize>>,
+    /// Half-open columns on row zero and the index in this attachment's snapshot.
+    pub segment_actions: Vec<(Range<usize>, usize)>,
 }
 
 pub fn render(snapshot: &StatusSnapshot<'_>, rows: usize, cols: usize) -> StatusFrame {
@@ -84,14 +88,23 @@ pub fn render(snapshot: &StatusSnapshot<'_>, rows: usize, cols: usize) -> Status
     };
     if rows > 1 || snapshot.classic {
         if rows > 1 || (!bar.nested() && mode.mode == InputMode::Normal) {
-            frame.rows.push(bar.fill(bar.classic_strip(cols)));
+            let strip = bar.classic_strip(cols, snapshot.segments, &mut frame);
+            frame.rows.push(bar.fill(strip));
         }
         if rows > 1 || bar.nested() || mode.mode != InputMode::Normal {
-            let second = bar.classic_message(snapshot, cols);
+            let mut second = bar.classic_message(snapshot, cols);
+            if frame.rows.is_empty()
+                && !bar.nested()
+                && snapshot.copied.is_none()
+                && !snapshot.clipboard_failure
+            {
+                let space = cols.saturating_sub(second.room());
+                bar.segments(&mut second, space, snapshot.segments, &mut frame);
+            }
             frame.rows.push(format!("\x1b[m{}\x1b[0K", second.ansi));
         }
     } else {
-        let (line, new_pane, floating) = bar.adaptive(snapshot, cols);
+        let (line, new_pane, floating) = bar.adaptive(snapshot, cols, &mut frame);
         frame.rows.push(bar.fill(line));
         frame.new_pane = new_pane;
         frame.floating = floating;
@@ -545,7 +558,50 @@ impl Bar<'_> {
 }
 
 impl Bar<'_> {
-    fn classic_strip(&self, cols: usize) -> Line {
+    // Use only spare cells. Keep a gap on either side and skip labels that
+    // cannot fit whole, in the priority order already chosen by the host.
+    fn segments(
+        &self,
+        line: &mut Line,
+        space: usize,
+        segments: &[StatusSegmentView],
+        frame: &mut StatusFrame,
+    ) {
+        let colors = self.colors();
+        let mut left = space;
+        for (index, segment) in segments.iter().enumerate() {
+            if left < 3 {
+                break;
+            }
+            let text = strip_control_characters(&segment.text);
+            let width = grid_width(&text);
+            let room = width.max(ansi_len(&text));
+            let button = segment.handle.is_some();
+            if width == 0 || room + 2 > left {
+                continue;
+            }
+            let (fg, attrs) = match segment.style {
+                StatusStyle::Plain => (colors.base, if button { "4" } else { "" }),
+                StatusStyle::Emphasis => (colors.emphasis_1, if button { "1;4" } else { "1" }),
+                StatusStyle::Warning => (colors.emphasis_3, if button { "1;4" } else { "1" }),
+            };
+            line.add(self.padding(1, false));
+            if button {
+                frame
+                    .segment_actions
+                    .push((line.cols..line.cols + width, index));
+            }
+            line.add(paint(&text, Some(fg), Some(colors.background), attrs));
+            left -= room + 1;
+        }
+    }
+
+    fn classic_strip(
+        &self,
+        cols: usize,
+        segments: &[StatusSegmentView],
+        frame: &mut StatusFrame,
+    ) -> Line {
         use InputMode::*;
         let cols = cols.min(10_000);
         let mode = self.mode.mode;
@@ -700,10 +756,16 @@ impl Bar<'_> {
                 None
             };
             if let Some(fitted) = fitted {
-                line.add(self.padding((legacy - fitted.len).min(remaining - fitted.cols), false));
+                let space = (legacy - fitted.len).min(remaining - fitted.cols);
+                let end = line.cols + space;
+                self.segments(&mut line, space, segments, frame);
+                line.add(self.padding(end - line.cols, false));
                 line.add(fitted);
+                return line;
             }
         }
+        let space = cols.saturating_sub(line.room());
+        self.segments(&mut line, space, segments, frame);
         line
     }
 
@@ -1051,7 +1113,12 @@ impl Bar<'_> {
         Line::default()
     }
 
-    fn adaptive(&self, state: &StatusSnapshot<'_>, cols: usize) -> AdaptiveLine {
+    fn adaptive(
+        &self,
+        state: &StatusSnapshot<'_>,
+        cols: usize,
+        frame: &mut StatusFrame,
+    ) -> AdaptiveLine {
         if let Some(message) = self.override_message(state, cols) {
             return (message, None, None);
         }
@@ -1069,7 +1136,9 @@ impl Bar<'_> {
             let padding = legacy
                 .saturating_sub(right.len + 1)
                 .min(remaining - right.cols);
-            left.add(self.padding(padding, self.dimmed));
+            let end = left.cols + padding;
+            self.segments(&mut left, padding, state.segments, frame);
+            left.add(self.padding(end - left.cols, self.dimmed));
             let shift = |range: Range<usize>| range.start + left.cols..range.end + left.cols;
             let new_pane = new_pane.map(shift);
             let floating = floating.map(shift);
@@ -1092,6 +1161,8 @@ impl Bar<'_> {
             );
             left.add(Line::encoded(ansi, len, width));
         }
+        let space = cols.saturating_sub(left.room());
+        self.segments(&mut left, space, state.segments, frame);
         (left, None, None)
     }
 }

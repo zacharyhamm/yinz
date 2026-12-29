@@ -7,16 +7,18 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::{collections::BTreeMap, time::Instant};
 use yinz_plugin_sdk::{
+    palette::{self, Message, Reply},
     types::{
         data::{
-            CopyDestination, EventType, KeyModifier, MessageToPlugin, ModeInfo, Mouse,
+            CopyDestination, EventType, KeyModifier, MessageToPlugin, ModeInfo, Mouse, PaneId,
             PaneManifest, PipeSource, SessionInfo, TabInfo,
         },
         internal_ids::PluginId,
         json_bridge::{check_input, MAX_INPUT_BYTES},
         units::{FractionalSeconds, SignedUnixMillis},
     },
-    Actor, Capabilities, Event, Host, PipeMessage, Plugin, PluginCommand, TypedReply,
+    Actor, Capabilities, Event, Host, Json, PipeMessage, Plugin, PluginCommand, StatusSegmentView,
+    TypedReply,
 };
 
 #[derive(Default)]
@@ -26,6 +28,8 @@ struct View {
     panes: PaneManifest,
     quota_key: Option<String>,
     frame: StatusFrame,
+    segments: Vec<StatusSegmentView>,
+    rows: usize,
     cols: usize,
     hover: (bool, bool),
     alt_until: u64,
@@ -45,13 +49,19 @@ struct Stream {
     body: Value,
 }
 
-pub struct StatusBar {
-    views: BTreeMap<(u32, Option<String>), View>,
+#[derive(Default)]
+struct Shared {
     stream: Stream,
     copied: Option<CopyDestination>,
     failure: bool,
     classic: bool,
     tip: String,
+}
+
+pub struct StatusBar {
+    views: BTreeMap<(u32, Option<String>), View>,
+    shared: Shared,
+    providers: Vec<String>,
     now: Box<dyn Fn() -> (i64, u64)>,
 }
 
@@ -72,12 +82,34 @@ impl StatusBar {
     pub fn with_clock(now: impl Fn() -> (i64, u64) + 'static) -> Self {
         Self {
             views: BTreeMap::new(),
-            stream: Stream::default(),
-            copied: None,
-            failure: false,
-            classic: false,
-            tip: String::new(),
+            shared: Shared::default(),
+            providers: Vec::new(),
             now: Box::new(now),
+        }
+    }
+
+    fn sync_providers(&mut self, host: &mut Host<'_>) {
+        let needed = self
+            .views
+            .values()
+            .map(|v| v.frame.segment_actions.len())
+            .max()
+            .unwrap_or_default()
+            .div_ceil(ACTIONS_PER_PROVIDER);
+        while self.providers.len() < needed {
+            let id = format!("status-bar-{}", self.providers.len());
+            if let Err(error) = host.palette_register(&id, "Status bar", &id, true) {
+                host.log(&error.to_string());
+                return;
+            }
+            self.providers.push(id);
+        }
+        while self.providers.len() > needed {
+            if let Err(error) = host.palette_unregister(&self.providers[self.providers.len() - 1]) {
+                host.log(&error.to_string());
+                return;
+            }
+            self.providers.pop();
         }
     }
 
@@ -97,13 +129,21 @@ impl StatusBar {
     }
 
     fn replace(&mut self, next: Stream) -> bool {
-        let changed = self.stream.counts != next.counts
+        let changed = self.shared.stream.counts != next.counts
             || self
                 .views
                 .values()
-                .any(|v| v.usage(&self.stream) != v.usage(&next));
-        self.stream = next;
-        changed
+                .any(|v| v.usage(&self.shared.stream) != v.usage(&next));
+        self.shared.stream = next;
+        changed && self.shared_changed((self.now)().1)
+    }
+
+    fn shared_changed(&mut self, now: u64) -> bool {
+        let mut redraw = self.views.is_empty();
+        for view in self.views.values_mut() {
+            redraw |= view.segments.is_empty() || view.refresh(&self.shared, now);
+        }
+        redraw
     }
 
     fn discover(&mut self, sessions: &[SessionInfo], host: &mut Host<'_>) -> bool {
@@ -114,7 +154,7 @@ impl StatusBar {
             .filter(|(_, p)| p.location == "yinz:agent-service")
             .map(|(id, _)| *id);
         let service = ids.next().filter(|_| ids.next().is_none());
-        service != self.stream.service && self.reset(service, host)
+        service != self.shared.stream.service && self.reset(service, host)
     }
 }
 
@@ -151,7 +191,73 @@ fn send(host: &mut Host<'_>, command: PluginCommand) {
     }
 }
 
+// The palette accepts at most 100 actions per reply. A wide bar can
+// accommodate more than that across multiple publishers.
+const ACTIONS_PER_PROVIDER: usize = 100;
+
 impl View {
+    fn actions(&self) -> impl Iterator<Item = (&std::ops::Range<usize>, &str, &str)> {
+        self.frame
+            .segment_actions
+            .iter()
+            .filter_map(|(range, index)| {
+                let segment = self.segments.get(*index)?;
+                Some((range, segment.text.as_str(), segment.handle.as_deref()?))
+            })
+    }
+
+    // Inactive tabs can retain their last frame. Match the palette's tab and
+    // this particular bar's pane before offering or executing its actions.
+    fn in_tab(&self, tab_id: u64, plugin: PluginId) -> bool {
+        self.tabs.iter().any(|tab| {
+            tab.active
+                && tab.tab_id.get() as u64 == tab_id
+                && self.panes.panes.get(&tab.position).is_some_and(|panes| {
+                    panes
+                        .iter()
+                        .any(|p| p.id == PaneId::Plugin(plugin) && !p.focus.is_suppressed)
+                })
+        })
+    }
+
+    // Keep hit testing in sync even if the host batches several updates
+    // before the next render. Never route a click through obsolete indices.
+    fn refresh(&mut self, bar: &Shared, now: u64) -> bool {
+        let next = self.layout(bar, now);
+        if next.rows == self.frame.rows {
+            self.frame.segment_actions = next.segment_actions;
+            false
+        } else {
+            self.frame.segment_actions.clear();
+            true
+        }
+    }
+
+    fn layout(&self, bar: &Shared, now: u64) -> StatusFrame {
+        let usage = self.usage(&bar.stream);
+        render(
+            &StatusSnapshot {
+                mode_info: &self.mode,
+                tabs: &self.tabs,
+                segments: &self.segments,
+                classic: bar.classic,
+                hint_revealed: self.until() > now,
+                tip_name: &bar.tip,
+                counts: bar.stream.counts,
+                time: &self.time,
+                date: &self.date,
+                usage: usage.map(|u| u.0),
+                usage_stale: usage.is_some_and(|u| u.1),
+                copied: bar.copied,
+                clipboard_failure: bar.failure,
+                new_pane_hovered: self.hover.0,
+                floating_hovered: self.hover.1,
+            },
+            self.rows,
+            self.cols,
+        )
+    }
+
     fn focused_terminal(&self, host: &mut Host<'_>) -> Option<String> {
         let tab = self.tabs.iter().find(|tab| tab.active)?;
         let mut candidates = self.panes.panes.get(&tab.position)?.iter().filter(|p| {
@@ -305,6 +411,20 @@ impl View {
                 false
             },
             Event::Mouse(mouse @ (Mouse::Hover(row, col) | Mouse::LeftClick(row, col))) => {
+                // Moving onto a button must not replace it with shortcuts
+                // before the click arrives.
+                let action = self
+                    .actions()
+                    .find(|(range, _, _)| row == 0 && range.contains(&col));
+                if let Some((_, _, handle)) = action {
+                    if matches!(mouse, Mouse::LeftClick(..))
+                        && let Err(error) = host.activate_status_segment(handle)
+                    {
+                        host.log(&error.to_string());
+                    }
+                    let previous = std::mem::take(&mut self.hover);
+                    return previous != (false, false) || revealed != (self.until() > now);
+                }
                 self.hover_until = if col < self.cols { now + 30000 } else { 0 };
                 let pane = row == 0
                     && self
@@ -348,12 +468,13 @@ impl View {
 impl Plugin for StatusBar {
     const CAPABILITIES: Capabilities = Capabilities {
         render: true,
+        palette: true,
         pipe: true,
         ..Capabilities::NONE
     };
     fn load(&mut self, config: BTreeMap<String, String>, host: &mut Host<'_>) {
-        self.classic = config.get("classic").is_some_and(|s| s == "true");
-        self.tip = cached_tip(host, |n| Utc::now().timestamp_subsec_nanos() as usize % n);
+        self.shared.classic = config.get("classic").is_some_and(|s| s == "true");
+        self.shared.tip = cached_tip(host, |n| Utc::now().timestamp_subsec_nanos() as usize % n);
         send(host, PluginCommand::SetSelectable(false));
         let (wall, now) = (self.now)();
         let v = self
@@ -382,6 +503,9 @@ impl Plugin for StatusBar {
                 .into(),
             ),
         );
+        if let Err(error) = host.subscribe_status_segments() {
+            host.log(&error.to_string());
+        }
         if let Ok(sessions) = host.call(PluginCommand::GetSessionList, |r| match r {
             TypedReply::SessionList(s) => Some(s.live_sessions),
             _ => None,
@@ -394,12 +518,13 @@ impl Plugin for StatusBar {
         let PipeSource::Plugin(id) = msg.source else {
             return false;
         };
-        if Some(id) != self.stream.service {
+        if Some(id) != self.shared.stream.service {
             return false;
         }
         match msg.name.as_str() {
             "agent_hello" => self.reset(Some(id), host),
             "agent_counts" => self
+                .shared
                 .stream
                 .accept(&msg)
                 .is_some_and(|next| self.replace(next)),
@@ -413,8 +538,8 @@ impl Plugin for StatusBar {
         }
         let (wall, now) = (self.now)();
         let actor = (host.actor().id, host.actor().generation.clone());
-        // A late timeout must never recreate an unloaded or retired attachment.
-        let view = if matches!(event, Event::Timer(_)) {
+        // Late timers and clicks must never recreate a retired attachment.
+        let view = if matches!(event, Event::Timer(_) | Event::Mouse(_)) {
             let Some(view) = self.views.get_mut(&actor) else {
                 return false;
             };
@@ -422,17 +547,29 @@ impl Plugin for StatusBar {
         } else {
             self.views.entry(actor).or_default()
         };
+        if let Event::StatusSegments(segments) = event {
+            if view.segments == segments {
+                return false;
+            }
+            view.segments = segments;
+            return view.refresh(&self.shared, now);
+        }
         let clipboard_changed = match event {
-            Event::CopyToClipboard(dest) => self.copied.replace(dest) != Some(dest),
+            Event::CopyToClipboard(dest) => self.shared.copied.replace(dest) != Some(dest),
             Event::SystemClipboardFailure => {
-                !std::mem::replace(&mut self.failure, true) && self.copied.is_none()
+                !std::mem::replace(&mut self.shared.failure, true) && self.shared.copied.is_none()
             },
             Event::InputReceived => {
-                self.copied.take().is_some() | std::mem::take(&mut self.failure)
+                self.shared.copied.take().is_some() | std::mem::take(&mut self.shared.failure)
             },
             _ => false,
         };
-        view.update(event, &self.stream, wall, now, host) || clipboard_changed
+        let changed = view.update(event, &self.shared.stream, wall, now, host);
+        if clipboard_changed {
+            self.shared_changed(now)
+        } else {
+            changed && (view.segments.is_empty() || view.refresh(&self.shared, now))
+        }
     }
 
     fn render(&mut self, rows: usize, cols: usize, host: &mut Host<'_>) -> String {
@@ -445,34 +582,79 @@ impl Plugin for StatusBar {
             v.clock(wall, host);
             v.arm(wall, now, host);
         }
-        let usage = v.usage(&self.stream);
         if v.cols != cols {
             v.hover = (false, false);
         }
+        v.rows = rows;
         v.cols = cols;
-        v.frame = render(
-            &StatusSnapshot {
-                mode_info: &v.mode,
-                tabs: &v.tabs,
-                classic: self.classic,
-                hint_revealed: v.until() > now,
-                tip_name: &self.tip,
-                counts: self.stream.counts,
-                time: &v.time,
-                date: &v.date,
-                usage: usage.map(|u| u.0),
-                usage_stale: usage.is_some_and(|u| u.1),
-                copied: self.copied,
-                clipboard_failure: self.failure,
-                new_pane_hovered: v.hover.0,
-                floating_hovered: v.hover.1,
+        let frame = v.layout(&self.shared, now);
+        let output = frame.rows.join("\n\r");
+        v.hover.0 &= frame.new_pane.is_some();
+        v.hover.1 &= frame.floating.is_some();
+        v.frame = frame;
+        self.sync_providers(host);
+        output
+    }
+
+    fn palette(&mut self, message: Json, host: &mut Host<'_>) {
+        let Some(message) = palette::decode(message, host) else {
+            return;
+        };
+        let actor = host.actor();
+        let view = self.views.get(&(actor.id, actor.generation.clone()));
+        let actions = |context: &palette::Context, scope: &palette::Scope| {
+            let page = self
+                .providers
+                .iter()
+                .position(|id| id == &scope.registration);
+            view.filter(|v| {
+                context.client_id == actor.id
+                    && v.in_tab(context.tab_id, PluginId::new(host.context().plugin.id))
+            })
+            .zip(page)
+            .into_iter()
+            .flat_map(|(view, page)| {
+                view.actions()
+                    .skip(page * ACTIONS_PER_PROVIDER)
+                    .take(ACTIONS_PER_PROVIDER)
+            })
+        };
+        let (scope, result) = match message {
+            Message::Discover { scope, context, .. } => {
+                let actions = actions(&context, &scope)
+                    .map(|(range, label, handle)| palette::Action {
+                        id: range.start.to_string(),
+                        label: format!("Status bar: {label}"),
+                        handle: handle.to_owned(),
+                        description: String::new(),
+                        aliases: vec![],
+                        cells: None,
+                        status: false,
+                        resolves: None,
+                    })
+                    .collect();
+                (scope, Ok(Reply::Actions { actions }))
             },
-            rows,
-            cols,
-        );
-        v.hover.0 &= v.frame.new_pane.is_some();
-        v.hover.1 &= v.frame.floating.is_some();
-        std::mem::take(&mut v.frame.rows).join("\n\r")
+            Message::Execute {
+                scope,
+                context,
+                handle,
+                ..
+            } => {
+                let result = if actions(&context, &scope).any(|(_, _, current)| current == handle) {
+                    host.activate_status_segment(&handle)
+                        .map(|()| Reply::Close)
+                        .map_err(|error| error.into_user().to_string())
+                } else {
+                    Err("This status action is no longer available".into())
+                };
+                (scope, result)
+            },
+            _ => return,
+        };
+        if let Err(error) = host.palette_reply(scope, result) {
+            host.log(&error.to_string());
+        }
     }
 
     fn retire_client(&mut self, actor: Actor) {
@@ -481,9 +663,8 @@ impl Plugin for StatusBar {
 
     fn unload(&mut self, _: &mut Host<'_>) {
         self.views.clear();
-        self.copied = None;
-        self.failure = false;
-        self.stream = Stream::default();
+        self.providers.clear();
+        self.shared = Shared::default();
     }
 }
 

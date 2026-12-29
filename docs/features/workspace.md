@@ -7,6 +7,11 @@ from Normal mode. In `Ctrl+p`, `r`, release the first two keys before pressing
 `r`. Repeat the second key to cycle focus, move or resize, then press `Esc`.
 The status bar shows [shortcuts for the current mode](configuration.md#keyboard-modes-and-shortcuts).
 
+The default and classic status bars show [plugin status segments](../PLUGIN_SDK.md#status-segments)
+in priority order where they fit. Click an underlined label to activate it,
+or press `Ctrl+Alt+p`, search for the label under **Status bar** and press
+`Enter`. Only actions visible in your bar are available.
+
 ## Arrange panes
 
 | Task | Keys from Normal mode |
