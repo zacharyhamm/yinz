@@ -65,24 +65,6 @@ pub fn send_kitty_raw(
     drain_replies(grid)
 }
 
-/// [`send_kitty`], asserting the command produced at most one reply.
-pub fn send_kitty_one(
-    grid: &mut Grid,
-    vte_parser: &mut vte::Parser,
-    interceptor: &mut KittyApcInterceptor,
-    control: &str,
-    payload: &[u8],
-) -> Option<KittyReply> {
-    let replies = send_kitty(grid, vte_parser, interceptor, control, payload);
-    assert!(
-        replies.len() <= 1,
-        "expected at most one reply to {:?}, got {:?}",
-        control,
-        replies
-    );
-    replies.into_iter().next()
-}
-
 /// Take everything the grid has queued for the application and parse it as replies.
 pub fn drain_replies(grid: &mut Grid) -> Vec<KittyReply> {
     let queued: Vec<u8> = grid

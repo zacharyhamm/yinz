@@ -1,7 +1,6 @@
 //! Session listings and command diagnostics.
 use humantime::format_duration;
 use std::{collections::HashMap, io, process, time::Duration};
-use suggest::Suggest;
 use yinz_ipc::probe::SessionProbe;
 use yinz_runtime::RuntimePaths;
 use yinz_session::sessions::*;
@@ -253,15 +252,6 @@ pub fn undeliverable_kill_message(name: &str) -> String {
         kill_from_outside_remedy(name)
     )
 }
-/// What to tell a person whose `kill-session` reached the server and changed
-/// nothing: the request was accepted and then never acted on.
-pub fn unacted_kill_message(name: &str) -> String {
-    format!(
-        "Session {name:?} took the request to shut down but has not acted on it: \
-         its server accepts connections, but its main loop is not turning.\n\n{}",
-        kill_from_outside_remedy(name)
-    )
-}
 /// The one thing left to do about a server that cannot be told to stop.
 fn kill_from_outside_remedy(name: &str) -> String {
     format!(
@@ -370,31 +360,6 @@ pub fn list_sessions(
         },
     };
     process::exit(exit_code);
-}
-pub fn assert_session(paths: &RuntimePaths, name: &str) {
-    match session_status(paths, &SessionName::new(name)) {
-        Ok(SessionProbe::Alive) => return,
-        // Attaching would connect and then wait forever for a reply that is
-        // not coming; say so instead.
-        Ok(SessionProbe::Unresponsive) => eprintln!("{}", unresponsive_session_message(name)),
-        Ok(SessionProbe::Denied) => eprintln!("{}", denied_session_message(name)),
-        Ok(SessionProbe::Absent) => {
-            println!("No session named {:?} found.", name);
-            if let Ok(sessions) = get_sessions(paths)
-                && let Some(sugg) = sessions
-                    .into_iter()
-                    .map(|(name, _)| name)
-                    .collect::<Vec<_>>()
-                    .suggest(name)
-            {
-                println!("  help: Did you mean `{}`?", sugg);
-            }
-        },
-        Err(e) => {
-            eprintln!("Error occurred: {:?}", e);
-        },
-    };
-    process::exit(1);
 }
 pub fn assert_dead_session(paths: &RuntimePaths, name: &str, force: bool) {
     // An unresponsive server is still a running one: deleting under it needs

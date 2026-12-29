@@ -10,30 +10,6 @@ pub fn request(
     action: Action,
     caller: Option<yinz_types::internal_ids::TerminalId>,
 ) -> Result<serde_json::Value> {
-    pipe_request(session, action, caller, decode_reply)
-}
-
-pub fn raw_request(
-    session: &impl SessionEndpoint,
-    action: Action,
-    caller: Option<yinz_types::internal_ids::TerminalId>,
-) -> Result<serde_json::Value> {
-    pipe_request(session, action, caller, |output| {
-        let value: serde_json::Value =
-            serde_json::from_str(output).context("invalid service reply")?;
-        if let Some(error) = value.get("error") {
-            return Err(anyhow!("{error}"));
-        }
-        Ok(value)
-    })
-}
-
-fn pipe_request(
-    session: &impl SessionEndpoint,
-    action: Action,
-    caller: Option<yinz_types::internal_ids::TerminalId>,
-    decode: impl Fn(&str) -> Result<serde_json::Value>,
-) -> Result<serde_json::Value> {
     let timeout = Duration::from_secs(30);
     let Action::CliPipe { ref pipe_id, .. } = action else {
         return Err(anyhow!("expected a service pipe request"));
@@ -50,7 +26,7 @@ fn pipe_request(
         },
         |message| match message {
             ServerToClientMsg::CliPipeOutput { pipe_name, output } if pipe_name == pipe_id => {
-                Some(decode(&output))
+                Some(decode_reply(&output))
             },
             _ => None,
         },

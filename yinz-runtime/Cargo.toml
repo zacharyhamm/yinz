@@ -32,7 +32,6 @@ lazy_static = { workspace = true }
 log = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
-url = { workspace = true }
 uuid = { workspace = true }
 backtrace = { version = "0.3.55", default-features = false, features = ["std"] }
 colored = { version = "3.1", default-features = false }

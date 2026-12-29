@@ -7,9 +7,7 @@
 
 use yinz_tile::prelude::HostId;
 
-use super::{
-    summary_says_same, AgentRun, AgentRunHeader, RunEntry, RunEntryKind, Summaries, Summary,
-};
+use super::{AgentRun, AgentRunHeader, RunEntry, RunEntryKind, Summaries, Summary};
 use crate::store::Backend;
 use std::collections::{BTreeMap, BTreeSet};
 use yinz_tile::prelude::{
@@ -337,34 +335,6 @@ pub fn summaries_from_rows(rows: &DataRows) -> Summaries {
             ))
         })
         .collect()
-}
-
-/// The writes that turn `before` into `after`, ignoring the hash and the time it was
-/// made: an unchanged summary produces no write, so a poll that changes nothing is
-/// silent - and a summary the daemon re-stamped without changing a word of is unchanged.
-pub fn summary_diff_mutations(
-    owner: &Owner,
-    before: &Summaries,
-    after: &Summaries,
-) -> Vec<Mutation> {
-    let mut mutations: Vec<Mutation> = after
-        .iter()
-        .filter(|(pane_id, summary)| {
-            !before
-                .get(pane_id)
-                .is_some_and(|b| summary_says_same(b, summary))
-        })
-        .map(|(pane_id, summary)| summary_mutation(owner, *pane_id, summary))
-        .collect();
-    let gone: Vec<u32> = before
-        .keys()
-        .filter(|pane_id| !after.contains_key(pane_id))
-        .copied()
-        .collect();
-    if !gone.is_empty() {
-        mutations.push(summary_delete_mutation(owner, gone));
-    }
-    mutations
 }
 
 /// The columns a run is stored as. One list, so a `Put` and a guarded `Update` cannot

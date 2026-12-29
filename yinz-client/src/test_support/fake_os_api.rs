@@ -35,7 +35,6 @@ pub struct FakeClientOsApi {
     pub mouse_modes: Watched<Vec<bool>>,
     from_server: Arc<Mutex<VecDeque<IpcRecv<ServerToClientMsg>>>>,
     stdin_rx: Option<Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<Vec<u8>>>>>,
-    signal_rx: Option<Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<SignalEvent>>>>,
     blocking_signal_rx: Option<yinz_runtime::channels::Receiver<SignalEvent>>,
     signal_setup_error: bool,
     before_signal_listener: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -56,7 +55,6 @@ impl Default for FakeClientOsApi {
             mouse_modes: Watched::default(),
             from_server: Arc::new(Mutex::new(VecDeque::new())),
             stdin_rx: None,
-            signal_rx: None,
             blocking_signal_rx: None,
             signal_setup_error: false,
             before_signal_listener: None,
@@ -120,12 +118,6 @@ impl FakeClientOsApi {
     /// remote-client loop.
     pub fn with_async_stdin(mut self, rx: mpsc::UnboundedReceiver<Vec<u8>>) -> Self {
         self.stdin_rx = Some(Arc::new(tokio::sync::Mutex::new(rx)));
-        self
-    }
-
-    /// Deliver signals from `rx` to the async signal listener.
-    pub fn with_async_signals(mut self, rx: mpsc::UnboundedReceiver<SignalEvent>) -> Self {
-        self.signal_rx = Some(Arc::new(tokio::sync::Mutex::new(rx)));
         self
     }
 
@@ -223,16 +215,7 @@ impl AsyncStdin for FakeAsyncStdin {
     }
 }
 
-struct FakeAsyncSignals(Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<SignalEvent>>>);
-
-#[async_trait]
-impl AsyncSignals for FakeAsyncSignals {
-    async fn recv(&mut self) -> Option<SignalEvent> {
-        self.0.lock().await.recv().await
-    }
-}
-
-/// Never-ready signal source, for fakes that were not given a signal channel.
+/// The fake has no asynchronous signal source.
 struct NoSignals;
 
 #[async_trait]
@@ -403,10 +386,7 @@ impl SignalSource for FakeClientOsApi {
         )
     }
     fn get_async_signal_listener(&self) -> io::Result<Box<dyn AsyncSignals>> {
-        Ok(match &self.signal_rx {
-            Some(rx) => Box::new(FakeAsyncSignals(rx.clone())),
-            None => Box::new(NoSignals),
-        })
+        Ok(Box::new(NoSignals))
     }
 }
 

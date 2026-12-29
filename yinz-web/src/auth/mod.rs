@@ -51,14 +51,6 @@ impl Default for AuthConfig {
     }
 }
 
-/// Whether the server may serve: a password file must be present and valid.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PasswordStateKind {
-    Missing,
-    Invalid,
-    Ready,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AuthError {
     /// No bearer token, or one that names no valid session: 401.
@@ -151,15 +143,6 @@ impl Auth {
     #[cfg(test)]
     pub(crate) fn login_slots(&self) -> usize {
         self.admission.available_permits()
-    }
-
-    /// Missing, Invalid or Ready, from a fresh read; the listener polls off-runtime at most 500 ms apart.
-    pub fn password_state(&self) -> PasswordStateKind {
-        match password::read_state(&self.data_dir) {
-            password::PasswordState::Missing => PasswordStateKind::Missing,
-            password::PasswordState::Invalid(_) => PasswordStateKind::Invalid,
-            password::PasswordState::Ready(_) => PasswordStateKind::Ready,
-        }
     }
 
     pub fn authenticate(&self, bearer: Option<&str>) -> Result<SessionInfo, AuthError> {

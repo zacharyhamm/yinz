@@ -109,7 +109,6 @@ yinz-test-support = { path = "yinz-test-support", features = ["remote-fixture", 
 yinz-plugin-host = { path = "yinz-plugin-host", features = ["runner-tests"] }
 # The update coordinator's notices are checked against the toast that shows them.
 yinz-panes = { path = "yinz-panes" }
-rand = { workspace = true }
 regex = { workspace = true }
 vte = { workspace = true }
 # The agent_report test starts reporters in their own session and finds the socket directory by uid.

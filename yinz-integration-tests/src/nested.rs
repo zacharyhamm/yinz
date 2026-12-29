@@ -376,26 +376,12 @@ impl NestedHarness {
         self.wait_for_host_to_descend_into_guest_after(descended);
     }
 
-    pub fn zoom_into_guest_via_modal(&self) {
-        let descended = self.mark_host_to_guest();
-        self.host.send_stdin(b"1");
-        self.wait_for_host_to_descend_into_guest_after(descended);
-    }
-
-    pub fn wait_for_host_to_ascend_from_guest(&self) {
-        self.wait_for_host_to_ascend_from_guest_after(0);
-    }
-
     pub fn wait_for_host_to_ascend_from_guest_after(&self, since: usize) {
         self.host_to_guest.wait_for_after(
             since,
             "the outer (host) session to ascend back out of the guest pane and take its client's keys back",
             |message| matches!(message, NestedSessionMessage::FocusLost),
         );
-    }
-
-    pub fn wait_for_guest_to_request_host_focus(&self) {
-        self.wait_for_guest_to_request_host_focus_after(0);
     }
 
     pub fn wait_for_guest_to_request_host_focus_after(&self, since: usize) {
@@ -518,20 +504,6 @@ impl NestedDepthThreeHarness {
 
     pub fn inner_to_middle_frames(&self) -> &FrameLog {
         &self.inner_to_middle
-    }
-
-    pub fn wait_for_outer_to_descend_into_middle(&self) {
-        self.outer_to_middle.wait_for(
-            "the outer host to descend into the middle guest pane",
-            |message| matches!(message, NestedSessionMessage::FocusGained { .. }),
-        );
-    }
-
-    pub fn wait_for_middle_to_descend_into_inner(&self) {
-        self.middle_to_inner.wait_for(
-            "the middle guest to descend into the inner guest pane",
-            |message| matches!(message, NestedSessionMessage::FocusGained { .. }),
-        );
     }
 
     pub fn descend_outer_into_middle_via_modal(&self) {

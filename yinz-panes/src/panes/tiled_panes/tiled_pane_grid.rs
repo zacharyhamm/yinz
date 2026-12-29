@@ -1099,14 +1099,6 @@ impl<'a, G: TiledGridPane + ?Sized> TiledPaneGrid<'a, G> {
         panes.iter().map(|(id, _)| **id).collect()
     }
 
-    pub fn is_last_selectable_pane_id(&self, pane_id: &PaneId) -> bool {
-        self.sorted_selectable_pane_ids().last() == Some(pane_id)
-    }
-
-    pub fn is_first_selectable_pane_id(&self, pane_id: &PaneId) -> bool {
-        self.sorted_selectable_pane_ids().first() == Some(pane_id)
-    }
-
     /// The selectable pane after `current_pane_id` in grid order, wrapping to the first; `None`
     /// when the pane is not a selectable pane of this grid.
     pub fn next_selectable_pane_id(&self, current_pane_id: &PaneId) -> Option<PaneId> {

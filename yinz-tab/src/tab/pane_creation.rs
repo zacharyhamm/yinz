@@ -642,19 +642,6 @@ impl Tab {
             .and_then(|room| Some(self.get_pane_with_id(pane)?.logical_size_of(room)))
     }
 
-    /// Create the first controller worker in a region of its own.
-    pub fn new_separate_worker_pane(
-        &mut self,
-        pid: PaneId,
-        initial_pane_title: Option<String>,
-        invoked_with: Option<Run>,
-        blocking_notification: Option<NotificationEnd>,
-    ) -> Result<()> {
-        self.ensure_worker_pane_capacity()?;
-        let pane = self.build_pane(pid, initial_pane_title, invoked_with, blocking_notification)?;
-        self.add_tiled_pane_with_policy(pane, pid, false, NewPaneFocus::LeftAlone, true)
-    }
-
     /// Reject worker insertion at capacity without closing existing panes.
     pub fn ensure_worker_pane_capacity(&self) -> Result<()> {
         // Stack-list members are tiled panes even while parked behind their visible member.

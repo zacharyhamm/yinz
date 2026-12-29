@@ -2987,13 +2987,6 @@ impl Tab {
     pub fn get_selectable_floating_panes_count(&self) -> usize {
         self.get_selectable_floating_panes().count()
     }
-    pub fn get_visible_selectable_floating_panes_count(&self) -> usize {
-        if self.are_floating_panes_visible() {
-            self.get_selectable_floating_panes().count()
-        } else {
-            0
-        }
-    }
     fn get_next_terminal_position(&self) -> usize {
         let tiled_panes_count = self
             .tiled_panes

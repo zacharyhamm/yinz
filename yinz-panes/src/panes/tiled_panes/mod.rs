@@ -908,19 +908,6 @@ impl TiledPanes {
             })
             .collect()
     }
-    pub fn borderless_pane_geoms(&self) -> Vec<Viewport> {
-        self.panes
-            .values()
-            .filter_map(|p| {
-                let geom = p.position_and_size();
-                if p.borderless() {
-                    Some(geom.into())
-                } else {
-                    None
-                }
-            })
-            .collect()
-    }
     pub fn non_selectable_pane_geoms_inside_viewport(&self) -> Vec<Viewport> {
         self.panes
             .values()
@@ -1391,31 +1378,6 @@ impl TiledPanes {
             Ok(())
         } else {
             Err(anyhow!("Pane not found"))
-        }
-    }
-    pub fn focus_pane_at_position(&mut self, position_and_size: PaneGeom, client_id: ClientId) {
-        if let Some(pane_id) = self
-            .panes
-            .iter()
-            .find(|(_pid, pane)| pane.position_and_size() == position_and_size)
-            .map(|(pid, _p)| *pid)
-            && let Some(currently_active_pane_id) = self.active_panes.get(&client_id)
-        {
-            let prev_geom = {
-                if let Some(currently_focused_pane) = self.panes.get_mut(currently_active_pane_id) {
-                    let prev_geom = currently_focused_pane.position_and_size();
-                    currently_focused_pane.set_geom(position_and_size);
-                    Some(prev_geom)
-                } else {
-                    None
-                }
-            };
-            if let Some(prev_geom) = prev_geom
-                && let Some(previous_pane) = self.panes.get_mut(&pane_id)
-            {
-                previous_pane.set_geom(prev_geom);
-                self.reset_boundaries();
-            }
         }
     }
     pub fn focus_pane_if_client_not_focused(&mut self, pane_id: PaneId, client_id: ClientId) {
@@ -2324,34 +2286,6 @@ impl TiledPanes {
         result
     }
 
-    /// Whether the client's active pane is the last one in focus-cycling order (ie. the next
-    /// `focus_next_pane` would wrap around to the first pane).
-    pub fn active_pane_is_last_in_cycle(&mut self, client_id: ClientId) -> bool {
-        let Some(active_pane_id) = self.get_active_pane_id(client_id) else {
-            return false;
-        };
-        let pane_grid = TiledPaneGrid::new(
-            &mut self.panes,
-            &self.panes_to_hide,
-            display_area_viewport(&self.context.display_area),
-            self.context.viewport.get(),
-        );
-        pane_grid.is_last_selectable_pane_id(&active_pane_id)
-    }
-
-    pub fn active_pane_is_first_in_cycle(&mut self, client_id: ClientId) -> bool {
-        let Some(active_pane_id) = self.get_active_pane_id(client_id) else {
-            return false;
-        };
-        let pane_grid = TiledPaneGrid::new(
-            &mut self.panes,
-            &self.panes_to_hide,
-            display_area_viewport(&self.context.display_area),
-            self.context.viewport.get(),
-        );
-        pane_grid.is_first_selectable_pane_id(&active_pane_id)
-    }
-
     pub fn focus_next_pane(&mut self, client_id: ClientId) {
         let Some(active_pane_id) = self.get_active_pane_id(client_id) else {
             return;
@@ -3148,12 +3082,6 @@ impl TiledPanes {
     }
     pub fn visible_panes_count(&self) -> usize {
         self.panes.len().saturating_sub(self.panes_to_hide.len())
-    }
-    pub fn add_to_hidden_panels(&mut self, pid: PaneId) {
-        self.panes_to_hide.insert(pid);
-    }
-    pub fn remove_from_hidden_panels(&mut self, pid: PaneId) {
-        self.panes_to_hide.remove(&pid);
     }
     pub fn unfocus_all_panes(&mut self) {
         self.active_panes

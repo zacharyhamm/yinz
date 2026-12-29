@@ -306,30 +306,11 @@ impl GridSnapshot {
             .get(y)
             .is_some_and(|row| row.iter().any(|cell| cell.italic))
     }
-    pub fn row_has_bold(&self, y: usize) -> bool {
-        self.styles
-            .get(y)
-            .is_some_and(|row| row.iter().any(|cell| cell.bold))
-    }
     pub fn row_count(&self) -> usize {
         self.styles.len()
     }
     pub fn row_of_line(&self, needle: &str) -> Option<usize> {
         self.text.lines().position(|line| line.contains(needle))
-    }
-    pub fn region_has_dim(
-        &self,
-        x_range: std::ops::Range<usize>,
-        y_range: std::ops::Range<usize>,
-    ) -> bool {
-        for y in y_range {
-            for x in x_range.clone() {
-                if self.char_is_dim(x, y) {
-                    return true;
-                }
-            }
-        }
-        false
     }
     pub fn line_has_dim(&self, needle: &str) -> bool {
         match self.row_of_line(needle) {

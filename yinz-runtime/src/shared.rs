@@ -68,24 +68,6 @@ fn format_terminal_title(hostname: &str, session_name: Option<&str>, pane_title:
     )
 }
 
-pub struct ServerAddress {
-    pub ip: String,
-    pub port: u16,
-}
-
-pub fn parse_base_url(url: &str) -> Result<ServerAddress> {
-    let url = url::Url::parse(url)?;
-    let ip = url
-        .host_str()
-        .ok_or_else(|| anyhow!("No host in URL"))?
-        .to_string();
-    let port = url
-        .port_or_known_default()
-        .ok_or_else(|| anyhow!("No port in URL"))?;
-
-    Ok(ServerAddress { ip, port })
-}
-
 pub fn expand_path(raw: &str) -> Result<std::path::PathBuf, String> {
     shellexpand::full(raw)
         .map(|expanded| std::path::PathBuf::from(expanded.as_ref()))

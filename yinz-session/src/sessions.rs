@@ -728,17 +728,6 @@ pub fn read_session_state(
         .map_err(|error| anyhow::anyhow!("failed to parse session checkpoint metadata: {error}"))
 }
 
-pub fn read_live_session_states_default_dirs(
-    paths: &RuntimePaths,
-    current_session_name: &SessionName,
-) -> BTreeMap<SessionName, SessionInfo> {
-    read_live_session_states(
-        current_session_name,
-        paths.socket_dir(),
-        paths.session_info_dir(),
-    )
-}
-
 pub fn generate_unique_session_name(
     paths: &RuntimePaths,
 ) -> Result<Option<SessionName>, io::ErrorKind> {

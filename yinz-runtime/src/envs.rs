@@ -8,10 +8,6 @@ use yinz_types::data::StatusTarget;
 use yinz_types::internal_ids::{ClientId, SessionName};
 
 pub const YINZ_ENV_KEY: &str = "YINZ";
-pub fn get_yinz() -> Result<String> {
-    Ok(var(YINZ_ENV_KEY)?)
-}
-
 pub use yinz_types::envs::SESSION_NAME_ENV_KEY;
 
 pub fn get_session_name() -> Result<SessionName> {
@@ -36,10 +32,6 @@ pub fn child_session_env(session_name: &SessionName) -> [(String, String); 2] {
 pub use yinz_types::envs::SESSION_DATA_DIR_ENV_KEY;
 
 pub use yinz_types::envs::SOCKET_DIR_ENV_KEY;
-pub fn get_socket_dir() -> Result<String> {
-    Ok(var(SOCKET_DIR_ENV_KEY)?)
-}
-
 /// Each client sees one active tab. Its numeric ID can be reused after close.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StatusViewport {

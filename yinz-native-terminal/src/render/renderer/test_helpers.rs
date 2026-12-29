@@ -67,12 +67,4 @@ impl Renderer {
     pub fn image_textures(&self) -> usize {
         self.images.len()
     }
-
-    pub fn forget_uploads(&mut self) {
-        self.clear_images();
-        self.mask_atlas.uploaded = None;
-        self.color_atlas.uploaded = None;
-        self.retained = None;
-        self.image_batches.clear();
-    }
 }

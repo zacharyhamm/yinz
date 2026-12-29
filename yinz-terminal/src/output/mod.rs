@@ -1291,11 +1291,6 @@ impl Output {
             self.compositions.insert(*client, composition.clone());
         }
     }
-    pub fn is_translucent_layer(&self, client: ClientId, z_index: Option<usize>) -> bool {
-        self.compositions
-            .get(&client)
-            .is_some_and(|composition| composition.contains_layer(z_index.unwrap_or(0)))
-    }
     /// Keep background text out of the visible cursor's cell in a translucent pane.
     pub fn protect_translucent_cursor_cell(
         &mut self,
@@ -1457,9 +1452,6 @@ impl Output {
     }
     pub fn host_display_cleared_for_client(&self, client_id: ClientId) -> bool {
         self.clients_with_cleared_host_display.contains(&client_id)
-    }
-    pub fn any_host_display_cleared(&self) -> bool {
-        !self.clients_with_cleared_host_display.is_empty()
     }
     pub fn add_post_vte_instruction_to_client(
         &mut self,

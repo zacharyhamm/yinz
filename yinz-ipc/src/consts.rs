@@ -318,16 +318,6 @@ pub fn ipc_bind(path: &std::path::Path) -> std::io::Result<interprocess::local_s
     ListenerOptions::new().name(fs_name).create_sync()
 }
 
-#[cfg(unix)]
-pub fn ipc_bind_async(
-    path: &std::path::Path,
-) -> std::io::Result<interprocess::local_socket::tokio::Listener> {
-    use interprocess::local_socket::{prelude::*, GenericFilePath, ListenerOptions};
-    validate_socket_path(path, 0)?;
-    let fs_name = path.to_fs_name::<GenericFilePath>()?;
-    ListenerOptions::new().name(fs_name).create_tokio()
-}
-
 #[cfg(all(test, unix))]
 #[path = "unit/socket_address.rs"]
 mod socket_address;

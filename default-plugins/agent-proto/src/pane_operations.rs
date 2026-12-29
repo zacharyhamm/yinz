@@ -97,38 +97,6 @@ pub fn plan_swap(
     Ok(direction)
 }
 
-pub fn plan_move(
-    panes: &[PanePosition],
-    source_id: PaneId,
-    direction: PaneDirection,
-) -> Result<PaneId, String> {
-    let source = panes
-        .iter()
-        .find(|pane| pane.id == source_id)
-        .ok_or_else(|| "pane is not in the current session; call list_session again".to_owned())?;
-    if !source.can_move() {
-        return Err(
-            "move_pane only supports visible selectable tiled panes; use set_floating_pane_geometry for floating panes"
-                .to_owned(),
-        );
-    }
-    let mut neighbors = panes
-        .iter()
-        .filter(|pane| {
-            pane.id != source.id && pane.tab_position == source.tab_position && pane.can_move()
-        })
-        .filter(|pane| adjacent_direction(source, pane) == Some(direction));
-    let neighbor = neighbors
-        .next()
-        .ok_or_else(|| "there is no adjacent pane in that direction".to_owned())?;
-    if neighbors.next().is_some() {
-        return Err(
-            "the requested direction has multiple adjacent panes; move is ambiguous".to_owned(),
-        );
-    }
-    Ok(neighbor.id)
-}
-
 fn adjacent_direction(first: &PanePosition, second: &PanePosition) -> Option<PaneDirection> {
     let horizontal_overlap = first.y < second.y.saturating_add(second.rows)
         && second.y < first.y.saturating_add(first.rows);

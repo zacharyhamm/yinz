@@ -68,18 +68,6 @@ pub fn models_url(base: &str) -> String {
     format!("{}/models", api_root(base))
 }
 
-/// Whether `base_url` names OpenAI's own API, as opposed to a compatible proxy, a
-/// local model server, or another provider. Only OpenAI's endpoint understands
-/// `reasoning_effort` and `/v1/responses`, so this gates their defaults in agent.
-pub fn is_openai(base_url: &str) -> bool {
-    api_root(base_url)
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .split('/')
-        .next()
-        .is_some_and(|host| host.eq_ignore_ascii_case("api.openai.com"))
-}
-
 /// Whether `model` names one of OpenAI's reasoning models, which are the only ones that
 /// accept a `reasoning` object at all - every other model 400s on the field.
 ///

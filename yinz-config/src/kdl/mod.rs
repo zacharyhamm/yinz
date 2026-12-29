@@ -1601,10 +1601,6 @@ fn context_menu_from_kdl(
     Ok(ContextMenu::from_items(items))
 }
 
-pub fn context_menu_to_kdl(context_menu: &ContextMenu) -> Result<KdlNode, NotWritableIn> {
-    context_menu_to_kdl_with(context_menu, LayoutNotes::None)
-}
-
 fn context_menu_to_kdl_with(
     context_menu: &ContextMenu,
     notes: LayoutNotes<'_>,

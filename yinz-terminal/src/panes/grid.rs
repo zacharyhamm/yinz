@@ -1481,9 +1481,6 @@ impl Grid {
     pub(crate) fn invalidate_scroll_offset(&mut self) {
         self.scrollback_epoch = self.scrollback_epoch.wrapping_add(1);
     }
-    pub fn update_line_for_rendering(&mut self, line_index: usize) {
-        self.output_buffer.update_line(line_index);
-    }
     /// Resend a row the last render painted over outside the grid. After a full-height scroll
     /// the painted cell also moved up on viewers that apply row shifts, so that row is resent
     /// too.

@@ -310,20 +310,6 @@ impl RemoteTerminal {
     pub fn snapshot_contains(&self, text: &str) -> bool {
         self.last_snapshot.lock().unwrap().contains(text)
     }
-    #[allow(unused)]
-    pub fn current_snapshot(&self) -> String {
-        // convenience method for writing tests,
-        // this should only be used when developing,
-        // please prefer "snapsht_contains" instead
-        self.last_snapshot.lock().unwrap().clone()
-    }
-    #[allow(unused)]
-    pub fn current_cursor_position(&self) -> String {
-        // convenience method for writing tests,
-        // this should only be used when developing,
-        // please prefer "cursor_position_is" instead
-        format!("x: {}, y: {}", self.cursor_x, self.cursor_y)
-    }
     pub fn send_key(&mut self, key: &[u8]) {
         let mut channel = self.channel.lock().unwrap();
         channel.write_all(key).unwrap();
@@ -387,7 +373,6 @@ pub struct RemoteRunner {
     channel: Arc<Mutex<ssh2::Channel>>,
     currently_running_step: Option<String>,
     retries_left: usize,
-    retry_pause_ms: usize,
     last_snapshot: Arc<Mutex<String>>,
     cursor_coordinates: Arc<Mutex<(usize, usize)>>, // x, y
     reader_thread: (Arc<AtomicBool>, std::thread::JoinHandle<()>),
@@ -429,7 +414,6 @@ impl RemoteRunner {
             currently_running_step: None,
             current_step_index: 0,
             retries_left: RETRIES,
-            retry_pause_ms: 100,
             test_timed_out: false,
             last_snapshot,
             cursor_coordinates,
@@ -467,7 +451,6 @@ impl RemoteRunner {
             currently_running_step: None,
             current_step_index: 0,
             retries_left: RETRIES,
-            retry_pause_ms: 100,
             test_timed_out: false,
             last_snapshot,
             cursor_coordinates,
@@ -485,11 +468,6 @@ impl RemoteRunner {
         channel.flush().unwrap();
         sess.set_blocking(false);
         wait_for_shell_output(&mut channel, CLEANUP_DONE_MARKER);
-    }
-    #[allow(unused)]
-    pub fn retry_pause_ms(mut self, retry_pause_ms: usize) -> Self {
-        self.retry_pause_ms = retry_pause_ms;
-        self
     }
     pub fn add_step(mut self, step: Step) -> Self {
         self.steps.push(step);
@@ -515,7 +493,7 @@ impl RemoteRunner {
                 self.current_step_index += 1;
             } else {
                 self.retries_left = self.retries_left.saturating_sub(1);
-                std::thread::sleep(std::time::Duration::from_millis(self.retry_pause_ms as u64));
+                std::thread::sleep(std::time::Duration::from_millis(100));
             }
         }
     }

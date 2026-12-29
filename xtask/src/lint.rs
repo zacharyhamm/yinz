@@ -85,9 +85,6 @@ const FILE_LEVEL_ALLOWS: &[(&str, &str)] = &[
         "yinz-key-codec/src/vendored/termwiz/input.rs",
         "clippy::doc_lazy_continuation",
     ),
-    // the dockerised e2e smoke suite, `#[ignore]`d and behind the `e2e` feature; a scaffold
-    // of helpers only some of its five tests reach
-    ("src/tests/e2e/cases.rs", "unused"),
 ];
 
 /// Every `.rs` file under `dir`, as a path relative to `root`, skipping the build output, hidden

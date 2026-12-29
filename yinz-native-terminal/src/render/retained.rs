@@ -116,10 +116,6 @@ impl RetainedScene {
         }
     }
 
-    pub fn forget_contrast(&mut self) {
-        self.contrast = Contrast::new(self.contrast.minimum());
-    }
-
     pub fn rows(&self) -> &[RowScene] {
         &self.rows
     }
@@ -477,14 +473,6 @@ pub fn blink_damage(state: &TerminalState, cursor: CursorOptions) -> Damage {
         rows.push(state.cursor_position().0);
     }
     Damage::Rows(rows)
-}
-
-pub fn composing_rows(state: &TerminalState, drawn: Option<usize>) -> Vec<usize> {
-    let cursor = state.cursor_position().0;
-    match drawn {
-        Some(row) if row != cursor => vec![cursor, row],
-        _ => vec![cursor],
-    }
 }
 
 pub fn hover_rows(run: Option<&LinkRun>) -> Vec<usize> {

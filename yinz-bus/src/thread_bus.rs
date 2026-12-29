@@ -489,19 +489,6 @@ impl ThreadSenders {
     pub fn replace_to_screen(&mut self, new_to_screen: SenderWithContext<ScreenInstruction>) {
         self.to_screen.replace(new_to_screen);
     }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn replace_to_server(&mut self, new_to_server: SenderWithContext<ServerInstruction>) {
-        self.to_server.replace(new_to_server);
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn replace_to_background_jobs(
-        &mut self,
-        new_to_background_jobs: SenderWithContext<BackgroundJob>,
-    ) {
-        self.to_background_jobs.replace(new_to_background_jobs);
-    }
 }
 
 /// What a new pane runs when `options` names a default shell: that shell, started in the

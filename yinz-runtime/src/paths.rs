@@ -234,14 +234,6 @@ impl ConfigSearch {
         crate::home::get_layout_dir(self.find_default_config_dir())
     }
 
-    pub fn default_config_overlay_dir(&self) -> Option<PathBuf> {
-        crate::home::get_config_overlay_dir(self.find_default_config_dir())
-    }
-
-    pub fn default_theme_dir(&self) -> Option<PathBuf> {
-        crate::home::get_theme_dir(self.find_default_config_dir())
-    }
-
     pub fn default_user_plugin_dir(&self) -> Option<PathBuf> {
         crate::home::get_user_plugin_dir(self.find_default_config_dir())
     }
@@ -269,14 +261,6 @@ impl ConfigSearch {
             configured,
             config_dir.or_else(|| self.find_default_config_dir()),
         )
-    }
-
-    /// The config overlay dir (`config.d`) of `config_dir` or of the first existing conventional
-    /// config dir.
-    pub fn config_overlay_dir_or_default(&self, config_dir: Option<PathBuf>) -> Option<PathBuf> {
-        config_dir
-            .or_else(|| self.find_default_config_dir())
-            .map(|dir| dir.join(CONFIG_OVERLAY_DIR_NAME))
     }
 }
 

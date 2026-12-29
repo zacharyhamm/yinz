@@ -5,80 +5,19 @@
  * it tests the app as a whole, only mocking the OS interaction parts
  *
  */
-#![allow(unused)]
-
 use insta::assert_snapshot;
-use yinz_types::pane_size::Size;
-use yinz_types::position::{Column, Line, Position};
-
-use rand::RngExt;
 use regex::Regex;
-
-use std::fmt::Write;
-use std::path::Path;
+use yinz_types::pane_size::Size;
 
 use super::remote_runner::{RemoteRunner, RemoteTerminal, Step};
 
 #[path = "unit/cases.rs"]
 mod unit;
 
-pub const QUIT: [u8; 1] = [17]; // ctrl-q
-pub const ESC: [u8; 1] = [27];
-pub const ENTER: [u8; 1] = [13]; // '\r'
-pub const SPACE: [u8; 1] = [32];
-pub const LOCK_MODE: [u8; 1] = [7]; // ctrl-g
-
-pub const MOVE_FOCUS_LEFT_IN_NORMAL_MODE: [u8; 2] = [27, 104]; // alt-h
-pub const MOVE_FOCUS_RIGHT_IN_NORMAL_MODE: [u8; 2] = [27, 108]; // alt-l
-
-pub const PANE_MODE: [u8; 1] = [16]; // ctrl-p
-pub const TMUX_MODE: [u8; 1] = [2]; // ctrl-b
-pub const SPAWN_TERMINAL_IN_PANE_MODE: [u8; 1] = [110]; // n
-pub const MOVE_FOCUS_IN_PANE_MODE: [u8; 1] = [112]; // p
-pub const SPLIT_DOWN_IN_PANE_MODE: [u8; 1] = [100]; // d
-pub const SPLIT_RIGHT_IN_PANE_MODE: [u8; 1] = [114]; // r
-pub const SPLIT_RIGHT_IN_TMUX_MODE: [u8; 1] = [37]; // %
-pub const TOGGLE_ACTIVE_TERMINAL_FULLSCREEN_IN_PANE_MODE: [u8; 1] = [102]; // f
-pub const TOGGLE_FLOATING_PANES: [u8; 1] = [119]; // w
-pub const CLOSE_PANE_IN_PANE_MODE: [u8; 1] = [120]; // x
-pub const MOVE_FOCUS_DOWN_IN_PANE_MODE: [u8; 1] = [106]; // j
-pub const MOVE_FOCUS_UP_IN_PANE_MODE: [u8; 1] = [107]; // k
-pub const MOVE_FOCUS_LEFT_IN_PANE_MODE: [u8; 1] = [104]; // h
-pub const MOVE_FOCUS_RIGHT_IN_PANE_MODE: [u8; 1] = [108]; // l
-pub const RENAME_PANE_MODE: [u8; 1] = [99]; // c
-
-pub const SCROLL_MODE: [u8; 1] = [19]; // ctrl-s
-pub const SCROLL_UP_IN_SCROLL_MODE: [u8; 1] = [107]; // k
-pub const SCROLL_DOWN_IN_SCROLL_MODE: [u8; 1] = [106]; // j
-pub const SCROLL_PAGE_UP_IN_SCROLL_MODE: [u8; 1] = [2]; // ctrl-b
-pub const SCROLL_PAGE_DOWN_IN_SCROLL_MODE: [u8; 1] = [6]; // ctrl-f
-pub const EDIT_SCROLLBACK: [u8; 1] = [101]; // e
-
-pub const RESIZE_MODE: [u8; 1] = [14]; // ctrl-n
-pub const RESIZE_DOWN_IN_RESIZE_MODE: [u8; 1] = [106]; // j
-pub const RESIZE_UP_IN_RESIZE_MODE: [u8; 1] = [107]; // k
-pub const RESIZE_LEFT_IN_RESIZE_MODE: [u8; 1] = [104]; // h
-pub const RESIZE_RIGHT_IN_RESIZE_MODE: [u8; 1] = [108]; // l
-
-pub const TAB_MODE: [u8; 1] = [20]; // ctrl-t
-pub const NEW_TAB_IN_TAB_MODE: [u8; 1] = [110]; // n
-pub const SWITCH_NEXT_TAB_IN_TAB_MODE: [u8; 1] = [108]; // l
-pub const SWITCH_PREV_TAB_IN_TAB_MODE: [u8; 1] = [104]; // h
-pub const CLOSE_TAB_IN_TAB_MODE: [u8; 1] = [120]; // x
-pub const RENAME_TAB_MODE: [u8; 1] = [114]; // r
-
-pub const MOVE_TAB_LEFT: [u8; 2] = [27, 105]; // Alt + i
-pub const MOVE_TAB_RIGHT: [u8; 2] = [27, 111]; // Alt + o
-
-pub const SESSION_MODE: [u8; 1] = [15]; // ctrl-o
-pub const DETACH_IN_SESSION_MODE: [u8; 1] = [100]; // d
-
-pub const BRACKETED_PASTE_START: [u8; 6] = [27, 91, 50, 48, 48, 126]; // \u{1b}[200~
-pub const BRACKETED_PASTE_END: [u8; 6] = [27, 91, 50, 48, 49, 126]; // \u{1b}[201
-pub const SLEEP: [u8; 0] = [];
-
-pub const SECOND_TAB_CONTENT: [u8; 14] =
-    [84, 97, 98, 32, 35, 50, 32, 99, 111, 110, 116, 101, 110, 116]; // Tab #2 content
+const QUIT: [u8; 1] = [17]; // ctrl-q
+const ENTER: [u8; 1] = [13]; // '\r'
+const PANE_MODE: [u8; 1] = [16]; // ctrl-p
+const SPLIT_RIGHT_IN_PANE_MODE: [u8; 1] = [114]; // r
 
 // what we do here is adjust snapshots for various race conditions that should hopefully be
 // temporary until we can fix them - when adding stuff here, please add a detailed comment

@@ -570,9 +570,6 @@ impl Row {
         self.osc133_markers.retain(|marker| marker.column < columns);
         self.placeholder_marks.retain(|mark| mark.column < columns);
     }
-    pub fn position_accounting_for_widechars(&self, x: usize) -> usize {
-        self.character_index_and_start_column(x).0
-    }
     /// The index and first display column of the glyph containing `x`. Past
     /// the text, account for the implicit spaces before the requested column.
     pub(super) fn character_index_and_start_column(&self, x: usize) -> (usize, usize) {

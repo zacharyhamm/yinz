@@ -36,10 +36,6 @@ impl GlyphCache {
         self.flushes
     }
 
-    pub fn nominal_of(&mut self, style: FaceStyle, character: char) -> Option<GlyphId> {
-        self.fonts.lookup(style, character).map(|glyph| glyph.glyph)
-    }
-
     pub fn shaped_runs(&self) -> usize {
         self.fonts.shaped_runs()
     }

@@ -1462,12 +1462,6 @@ pub fn recv_protobuf_client_to_server(
     receiver.recv_client_msg().msg()
 }
 
-pub fn recv_protobuf_server_to_client(
-    receiver: &mut IpcReceiverWithContext<ServerToClientMsg>,
-) -> Option<(ServerToClientMsg, ErrorContext)> {
-    receiver.recv_server_msg().msg()
-}
-
 /// Asynchronously send `ClientToServerMsg::KillSession` to the peer at `path`
 /// and wait until the peer's existing shutdown path replies (or its socket
 /// closes). Either of those outcomes confirms the kill landed; the caller

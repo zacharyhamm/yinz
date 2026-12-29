@@ -407,14 +407,6 @@ impl FloatingPanes {
     pub fn get_pane_z_index(&self, pane_id: PaneId) -> Option<usize> {
         self.stack_layer_ids().iter().position(|id| id == &pane_id)
     }
-    pub fn active_pane_id_or_focused_pane_id(&self, client_id: Option<ClientId>) -> Option<PaneId> {
-        // returns the focused pane of any client_id - should be safe because the way things are
-        // set up at the time of writing, all clients are focused on the same floating pane due to
-        // z_index issues
-        client_id
-            .and_then(|client_id| self.active_panes.get(&client_id).copied())
-            .or_else(|| self.panes.keys().next().copied())
-    }
     pub fn toggle_show_panes(&mut self, should_show_floating_panes: bool) {
         self.show_panes = should_show_floating_panes;
         if should_show_floating_panes {
@@ -469,22 +461,6 @@ impl FloatingPanes {
             self.move_clients_out_of_pane(pane_id);
         }
     }
-    pub fn position_floating_pane_layout(
-        &mut self,
-        floating_pane_layout: &FloatingPaneLayout,
-    ) -> Result<PaneGeom> {
-        let pane_geoms: Vec<_> = self
-            .panes
-            .values()
-            .map(|pane| pane.position_and_size())
-            .collect();
-        Self::position_layout_in_viewport(
-            self.context.viewport.get(),
-            floating_pane_layout,
-            &pane_geoms,
-        )
-    }
-
     pub(crate) fn find_room_in_viewport(
         viewport: Viewport,
         pane_geoms: &[PaneGeom],
@@ -530,12 +506,6 @@ impl FloatingPanes {
             .y
             .min(bottom_edge.saturating_sub(position.rows.as_usize()));
         Ok(position)
-    }
-    pub fn first_floating_pane_id(&self) -> Option<PaneId> {
-        self.panes.keys().next().copied()
-    }
-    pub fn last_floating_pane_id(&self) -> Option<PaneId> {
-        self.panes.keys().last().copied()
     }
     pub fn last_selectable_floating_pane_id(&self) -> Option<PaneId> {
         self.panes
@@ -859,23 +829,6 @@ impl FloatingPanes {
         );
         floating_pane_grid.resize(new_screen_size).non_fatal();
         self.set_force_render();
-    }
-
-    // desired positions live in the same coordinate space as the panes themselves, so any caller
-    // that translates the panes must translate these too - otherwise the next resize restores them
-    // into the wrong space
-    pub fn translate_desired_positions(&mut self, x_offset: isize, y_offset: isize) {
-        fn translate_coordinate(coordinate: usize, offset: isize) -> usize {
-            if offset.is_negative() {
-                coordinate.saturating_sub(offset.unsigned_abs())
-            } else {
-                coordinate.saturating_add(offset as usize)
-            }
-        }
-        for desired_pane_position in self.desired_pane_positions.values_mut() {
-            desired_pane_position.x = translate_coordinate(desired_pane_position.x, x_offset);
-            desired_pane_position.y = translate_coordinate(desired_pane_position.y, y_offset);
-        }
     }
 
     pub fn resize_pty_all_panes(&mut self) -> Result<()> {

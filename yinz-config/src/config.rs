@@ -1808,11 +1808,6 @@ impl Config {
                 .map(|config_dir| config_dir.join(DEFAULT_CONFIG_FILE_NAME))
         })
     }
-    pub fn default_config_file_path(search: &ConfigSearch) -> Option<PathBuf> {
-        search
-            .find_default_config_dir()
-            .map(|config_dir| config_dir.join(DEFAULT_CONFIG_FILE_NAME))
-    }
     /// Write `config` - this configuration's own text, from `Config::to_string` - to
     /// `config_file_path`, backing the existing file up first. Refused before the file is
     /// touched when the text does not load back as this configuration's keybindings and
@@ -2601,48 +2596,6 @@ impl ConfigWatchDirs {
             Self::Opened { dirs, .. } => dirs.repository_dir(layers),
         }
     }
-
-    pub async fn watch<F, Fut>(self, config_file_path: PathBuf, on_config_change: F)
-    where
-        F: Fn(DiskConfigChange) -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = ()> + Send,
-    {
-        watch_config_file_changes_inner(
-            config_file_path,
-            self,
-            None,
-            move |change| {
-                let delivered = on_config_change(change);
-                async move {
-                    delivered.await;
-                    DiskConfigDelivery::Accepted
-                }
-            },
-            || {},
-            || {},
-            |_| {},
-        )
-        .await;
-    }
-}
-
-/// Watch the config file and its drop-ins. Without `config_dir`, each reload asks `search` for
-/// the first existing conventional config dir, so one created after startup is found.
-pub async fn watch_config_file_changes<F, Fut>(
-    config_file_path: PathBuf,
-    config_dir: Option<&Path>,
-    search: ConfigSearch,
-    on_config_change: F,
-) where
-    F: Fn(DiskConfigChange) -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = ()> + Send,
-{
-    ConfigWatchDirs::Session {
-        config_dir: config_dir.map(Path::to_path_buf),
-        search,
-    }
-    .watch(config_file_path, on_config_change)
-    .await;
 }
 
 #[derive(Default)]
