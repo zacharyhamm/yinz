@@ -2,7 +2,12 @@
 // Keep the bearer inside Firefox. Never trace the contents of the hello.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { firefox } from 'playwright';
+
+// Fail before loading Playwright or reading the password if the launcher regresses.
+for (const key of ['DEBUG', 'DEBUG_FILE', 'PWDEBUG']) {
+  assert.ok(!(key in process.env), `Unset ${key} before running the live browser check`);
+}
+const { firefox } = await import('playwright');
 
 const origin = process.argv[2];
 const password = readFileSync(0, 'utf8').trim();

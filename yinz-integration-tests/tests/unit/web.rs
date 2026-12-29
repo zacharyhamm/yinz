@@ -1,11 +1,13 @@
 use crate::hook_fixtures::flat_hook;
 use std::{
+    ffi::OsString,
     io::{Read, Write},
     net::{SocketAddr, TcpStream},
     path::{Path, PathBuf},
     time::Duration,
 };
 use yinz_integration_tests::{claim_first_terminal_and_wait_for_prompt, TestRunner, TERMINAL_SIZE};
+use yinz_runtime::errors::prelude::*;
 use yinz_test_support::{deadlines, default_timeout, Watched};
 use yinz_types::{input::actions::Action, internal_ids::TerminalId};
 use yinz_web::{auth::password, listener_file::ListenerRecord};
@@ -2523,34 +2525,57 @@ fn web_custom_app_dupes_a_remote_agent_on_its_host() {
 
 /// The worktree root, the browser package and the provisioned Playwright browsers.
 /// Missing tooling fails with the provisioning command and never skips.
-fn browser_tooling() -> (PathBuf, PathBuf, std::ffi::OsString) {
+fn browser_tooling() -> (PathBuf, PathBuf, OsString) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
         .to_owned();
-    const RERUN: &str = "env PLAYWRIGHT_BROWSERS_PATH=$PWD/target/web-browser cargo x \
-                         integration-test --run-ignored only -E \
-                         'test(web_builtin_browser_phone_flows)' -j 16";
     let package = root.join("yinz-builtins/src/unit/web/browser");
-    assert!(
+    let browsers = provisioned_browsers(
+        &root,
         package
             .join("node_modules/playwright/package.json")
             .is_file(),
-        "the test-only Playwright package is missing; from {} run:\n  npm ci --prefix \
-         yinz-builtins/src/unit/web/browser --ignore-scripts --no-audit --no-fund\nthen \
-         rerun with:\n  {RERUN}",
-        root.display()
-    );
-    let browsers = std::env::var_os("PLAYWRIGHT_BROWSERS_PATH").unwrap_or_else(|| {
-        panic!(
-            "PLAYWRIGHT_BROWSERS_PATH must name the provisioned browsers; from {} run:\n  env \
-             PLAYWRIGHT_BROWSERS_PATH=$PWD/target/web-browser node \
-             yinz-builtins/src/unit/web/browser/node_modules/playwright/cli.js install \
-             firefox\nthen rerun with the same PLAYWRIGHT_BROWSERS_PATH:\n  {RERUN}",
+        std::env::var_os("PLAYWRIGHT_BROWSERS_PATH"),
+    )
+    .expect("browser test setup");
+    (root, package, browsers)
+}
+
+fn provisioned_browsers(
+    root: &Path,
+    playwright_installed: bool,
+    browsers: Option<OsString>,
+) -> Result<OsString> {
+    const RERUN: &str =
+        "Then rerun your original command with PLAYWRIGHT_BROWSERS_PATH=target/web-browser.";
+    if !playwright_installed {
+        bail!(
+            "The test-only Playwright package is missing. From {} run\n  npm ci --prefix \
+             yinz-builtins/src/unit/web/browser --ignore-scripts --no-audit --no-fund\n{RERUN}",
+            root.display()
+        );
+    }
+    browsers.with_context(|| {
+        format!(
+            "PLAYWRIGHT_BROWSERS_PATH must name the provisioned browsers. From {} run\n  env \
+             PLAYWRIGHT_BROWSERS_PATH=\"$PWD/target/web-browser\" node \
+             yinz-builtins/src/unit/web/browser/node_modules/playwright/cli.js install firefox\n{RERUN}",
             root.display()
         )
-    });
-    (root, package, browsers)
+    })
+}
+
+#[test]
+fn browser_setup_preserves_test_selection() {
+    for (installed, command) in [(false, "npm ci"), (true, "install firefox")] {
+        let error = provisioned_browsers(Path::new("."), installed, None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(command));
+        assert!(error.contains("rerun your original command with PLAYWRIGHT_BROWSERS_PATH="));
+        assert!(!error.contains("web_builtin_browser_phone_flows"));
+    }
 }
 
 /// Which run.mjs suite a browser test drives.
@@ -2573,7 +2598,7 @@ const DEFAULT_SUITE_SELECTION: [&str; 3] = [
 
 /// Run run.mjs against `addr`, quit the session and assert that every scenario passed.
 fn run_browser_checks(
-    tooling: (PathBuf, PathBuf, std::ffi::OsString),
+    tooling: (PathBuf, PathBuf, OsString),
     addr: SocketAddr,
     suite: BrowserSuite,
     mut session: yinz_integration_tests::TestSession,
@@ -2741,6 +2766,10 @@ fn web_terminal_live_browser() {
         .current_dir(&root)
         .env("PLAYWRIGHT_BROWSERS_PATH", root.join(browsers))
         .env_remove("YINZ_WEB_PASSWORD")
+        // Playwright protocol logs include login credentials and socket hellos.
+        .env_remove("DEBUG")
+        .env_remove("DEBUG_FILE")
+        .env_remove("PWDEBUG")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
