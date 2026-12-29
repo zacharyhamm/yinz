@@ -13034,7 +13034,9 @@ fn open_sessions_keeps_loading_when_another_provider_goes_away() {
 fn open_sessions_falls_back_to_the_root_when_its_provider_goes_away() {
     let mut view = SourceView::with_two_providers();
     view.open_sessions();
-    view.answer_launch(&["work"]);
+    let session = "work-session";
+    view.answer_launch(&[session]);
+    view.assert_list(session);
     view.screen
         .command_palette_handles_input(&None, b"wo", false, CLIENT);
     view.unregister("1");
@@ -13043,7 +13045,7 @@ fn open_sessions_falls_back_to_the_root_when_its_provider_goes_away() {
         frame.contains(REMOVED) && frame.contains("New pane"),
         "{frame}"
     );
-    assert!(!frame.contains("work") && !frame.contains('›'), "{frame}");
+    assert!(!frame.contains(session) && !frame.contains('›'), "{frame}");
     assert_palette_query(&frame, "");
 
     // An Enter meant for a session runs no command.
