@@ -803,6 +803,7 @@ impl PluginLoader {
             runner: None,
             paths: self.paths.clone(),
             issued_actors: Default::default(),
+            ui: None,
             web: self.web.clone(),
             web_pending: Default::default(),
             yinz_data_dir: self.yinz_data_dir.clone(),

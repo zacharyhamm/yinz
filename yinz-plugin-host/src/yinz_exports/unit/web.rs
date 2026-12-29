@@ -80,7 +80,7 @@ fn command_permissions_identity_and_instance_slots() {
     env.web_pending.lock().unwrap().insert(1, slot.clone());
     respond(&mut peer, 1, "invalid".into()).unwrap();
     assert!(!slot.is_closed());
-    env.close_web();
+    env.retire_services();
     assert!(matches!(
         receiver.try_recv().unwrap(),
         WebReply::Unavailable { .. }

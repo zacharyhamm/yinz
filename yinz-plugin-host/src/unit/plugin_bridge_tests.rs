@@ -42,6 +42,8 @@ mod client_size_tests;
 mod detach_cleanup;
 #[path = "plugin_loader_tests.rs"]
 mod loader_tests;
+#[path = "ui_contribution_lifecycle.rs"]
+mod ui_contribution_lifecycle;
 
 #[test]
 fn update_readiness_waits_for_queued_loads_and_reports_failure_to_every_waiter() {

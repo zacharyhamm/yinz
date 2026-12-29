@@ -35,6 +35,7 @@ pub struct PluginMap {
     pub(crate) reload_data_dirs: HashMap<PluginId, Option<Arc<yinz_runtime::owned_dir::OwnedDir>>>,
     pub(crate) configuration_version: u64,
     pub(crate) client_configurations: ClientConfigurations,
+    pub(crate) ui: crate::ui_contributions::Registry,
     pub(crate) connected_clients: Arc<Mutex<Vec<ClientId>>>,
     pending_configuration_clients: HashMap<ClientId, usize>,
     plugin_assets: HashMap<(PluginId, ClientId), PluginAssets>,
@@ -825,11 +826,18 @@ impl PluginMap {
     ) -> Option<PluginAssets> {
         {
             // A poisoned guest still holds the identity and cwd needed to file it.
-            let plugin = running_plugin
+            let mut plugin = running_plugin
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            self.availability
-                .insert((plugin_id, client_id), plugin.env().unavailable.clone());
+            // Only registered parents can contribute, including during Load.
+            plugin.env_mut().ui = Some(self.ui.clone());
+            if let Some(previous) = self
+                .availability
+                .insert((plugin_id, client_id), plugin.env().unavailable.clone())
+                && !Arc::ptr_eq(&previous, &plugin.env().unavailable)
+            {
+                previous.store(true, Ordering::Release);
+            }
             self.instance_ids
                 .insert((plugin_id, client_id), plugin.instance_id);
             // Before `load` runs, and under the lock a size change takes, so neither a load, an
@@ -1134,6 +1142,7 @@ pub struct PluginEnv {
     pub(crate) runner: Option<yinz_plugin_protocol::v1::Ready>,
     /// The session's paths: the plugin `/tmp`, the log, caches and config search.
     pub paths: Arc<yinz_runtime::RuntimePaths>,
+    pub(crate) ui: Option<crate::ui_contributions::Registry>,
     pub(crate) web: crate::web_host::WebHost,
     pub(crate) web_pending: Arc<Mutex<crate::web_host::WebPending>>,
     pub yinz_data_dir: PathBuf,
@@ -1299,9 +1308,12 @@ impl PluginEnv {
         }
         Ok(())
     }
-    pub(crate) fn close_web(&self) {
+    pub(crate) fn retire_services(&self) {
         self.unavailable.store(true, Ordering::Release);
         if let Some(generation) = self.generation {
+            if let Some(ui) = &self.ui {
+                ui.retire(generation);
+            }
             self.web.retire(generation);
         }
         for (_, slot) in self
@@ -1678,7 +1690,7 @@ impl RunningPlugin {
     }
 
     pub fn mark_failed(&mut self) {
-        self.env().close_web();
+        self.env().retire_services();
         self.failed = true;
         self.env().unavailable.store(true, Ordering::Release);
     }

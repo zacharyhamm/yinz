@@ -39,6 +39,7 @@ pub(crate) fn test_env() -> PluginEnv {
         fixed_grants: false,
         paths: test_paths(),
         issued_actors: Default::default(),
+        ui: None,
         web: Default::default(),
         web_pending: Default::default(),
         yinz_data_dir: Default::default(),

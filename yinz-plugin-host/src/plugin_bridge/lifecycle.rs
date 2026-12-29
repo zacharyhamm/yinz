@@ -1747,6 +1747,7 @@ impl PluginBridge {
                 .lock()
                 .unwrap()
                 .insert(client_id, (version, self.plugin_configuration(client_id)));
+            self.ui.attach(client_id);
             self.connected_clients.lock().unwrap().push(client_id);
             map.plugin_ids()
         };
@@ -2035,6 +2036,7 @@ impl PluginBridge {
         // Remove the client before its token; loaders with an older snapshot skip missing tokens.
         let was_connected = {
             let mut clients = self.connected_clients.lock().unwrap();
+            self.ui.detach(client_id);
             let previous_len = clients.len();
             clients.retain(|client| *client != client_id);
             clients.len() != previous_len

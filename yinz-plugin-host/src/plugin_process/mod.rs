@@ -1316,7 +1316,7 @@ impl PluginProcess {
         if self.disposed {
             return;
         }
-        self.env().close_web();
+        self.env().retire_services();
         if run_unload && self.begin_cleanup() {
             self.env().cancel.store(false, Ordering::Release);
             let replies = self

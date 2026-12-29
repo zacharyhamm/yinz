@@ -39,6 +39,11 @@ mod plugin_panes;
 #[path = "unit/reply_verifier.rs"]
 mod reply_verifier;
 pub(crate) mod response;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "host-only UI contribution API until #832")
+)]
+mod ui_contributions;
 mod watch_filesystem;
 mod web_agent_tasks;
 mod web_assets;

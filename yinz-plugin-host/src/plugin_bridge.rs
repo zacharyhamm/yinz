@@ -214,6 +214,7 @@ pub struct PluginBridge {
     plugin_callers: HashMap<PluginId, yinz_types::internal_ids::TerminalId>,
     temporary_root: Arc<OwnedDir>,
     temporary_cleanup_done: Option<std::sync::mpsc::Receiver<()>>,
+    ui: crate::ui_contributions::Registry,
     connected_clients: Arc<Mutex<Vec<ClientId>>>,
     senders: ThreadSenders,
     yinz_data_dir: PathBuf,
@@ -428,8 +429,10 @@ impl PluginBridge {
                 .drop_notification()
                 .context("failed to observe plugin host cleanup")?,
         );
-        let plugin_map = Arc::new(Mutex::new(PluginMap::default()));
-        let connected_clients = plugin_map.lock().unwrap().connected_clients.clone();
+        let plugin_map = PluginMap::default();
+        let ui = plugin_map.ui.clone();
+        let connected_clients = plugin_map.connected_clients.clone();
+        let plugin_map = Arc::new(Mutex::new(plugin_map));
         let max_threads = executor_threads();
         let plugin_executor = Arc::new(PinnedExecutor::new(
             max_threads,
@@ -452,6 +455,7 @@ impl PluginBridge {
             plugin_callers: HashMap::new(),
             temporary_root,
             temporary_cleanup_done,
+            ui,
             connected_clients,
             senders,
             yinz_data_dir,
