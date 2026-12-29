@@ -191,6 +191,7 @@ impl App {
         &mut self,
         press: &keyboard::Press,
         repeat: bool,
+        now: std::time::Instant,
     ) -> bool {
         if !self.pane_ready() || self.awaiting_transition() || self.lost.borrow().is_some() {
             return false;
@@ -198,6 +199,10 @@ impl App {
         let approve = press.logical == Key::Named(NamedKey::Enter)
             && press.modifiers == (ModifiersState::CONTROL | ModifiersState::SHIFT);
         if !approve && press.logical != Key::Named(NamedKey::Escape) {
+            return false;
+        }
+        // The contact warning takes precedence over the prompt, including Esc.
+        if self.drawn_contact.is_some() || self.contact_overlay(now).is_some() {
             return false;
         }
         let Some(

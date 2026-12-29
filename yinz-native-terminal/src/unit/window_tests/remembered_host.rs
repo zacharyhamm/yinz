@@ -12,7 +12,7 @@ fn hosts(paths: &yinz_runtime::RuntimePaths) -> Vec<String> {
 
 /// Wait until the write this window started has ended.
 fn wait_for_write(app: &App) {
-    let write = app.remembering_host.as_ref().expect("no write was started");
+    let write = app.host_saves.get("host").expect("no write was started");
     assert_eq!(
         write.recv_timeout(yinz_test_support::default_timeout()),
         Err(RecvTimeoutError::Disconnected),
@@ -66,12 +66,12 @@ fn a_remote_window_remembers_its_host_once_its_frame_is_presented() {
             app.awaiting_live_presentation = true;
         });
     assert!(window.app.connection_geometry.received_frame);
-    assert!(window.app.remembering_host.is_none(), "saved on receipt");
+    assert!(window.app.host_saves.is_empty(), "saved on receipt");
     window
         .app
         .frame_presented(Instant::now(), true, None)
         .unwrap();
-    assert!(window.app.remembering_host.is_none(), "saved on the splash");
+    assert!(window.app.host_saves.is_empty(), "saved on the splash");
     assert!(hosts(&paths).is_empty());
 
     window.app.splash = None;
@@ -82,7 +82,7 @@ fn a_remote_window_remembers_its_host_once_its_frame_is_presented() {
     let worker = window.worker.take();
     window.app.finish_remote(&window.attachment, worker);
     assert!(
-        window.app.remembering_host.is_none(),
+        window.app.host_saves.is_empty(),
         "the closing window did not wait for its write"
     );
     assert_eq!(hosts(&paths), ["host"]);
@@ -108,7 +108,7 @@ fn a_connection_that_fails_before_it_is_presented_remembers_nothing() {
     assert!(notice.is_some());
     app.frame_presented(Instant::now(), false, notice.as_ref())
         .unwrap();
-    assert!(app.remembering_host.is_none(), "saved a failed connection");
+    assert!(app.host_saves.is_empty(), "saved a failed connection");
     app.finish_remote(&attachment, Some(worker));
 
     // A frame arrives, and the forward is lost before the window presents it.
@@ -124,7 +124,7 @@ fn a_connection_that_fails_before_it_is_presented_remembers_nothing() {
         .frame_presented(Instant::now(), false, notice.as_ref())
         .unwrap();
     assert!(window.app.connection_geometry.received_frame);
-    assert!(window.app.remembering_host.is_none(), "saved a lost frame");
+    assert!(window.app.host_saves.is_empty(), "saved a lost frame");
 
     let (replacement, prepared) = Fixture::start(TEST, Mode::Relay);
     replacements.push(Ok(prepared));
@@ -142,7 +142,7 @@ fn a_connection_that_fails_before_it_is_presented_remembers_nothing() {
     peer.select();
     peer.send(destination_frame());
     window.pump("the replacement's adoption", |app| !app.recovering());
-    assert!(window.app.remembering_host.is_none(), "saved on adoption");
+    assert!(window.app.host_saves.is_empty(), "saved on adoption");
     assert!(hosts(&paths).is_empty());
     present(&mut window.app);
     wait_for_write(&window.app);
@@ -173,7 +173,7 @@ fn only_an_unbounded_window_on_a_named_host_remembers_it() {
         let (mut app, _peer) = attached(&paths, endpoint);
         change(&mut app);
         present(&mut app);
-        assert!(app.remembering_host.is_none(), "{window}");
+        assert!(app.host_saves.is_empty(), "{window}");
     }
     assert!(hosts(&paths).is_empty());
 
@@ -191,20 +191,25 @@ fn a_locked_host_list_blocks_neither_the_window_nor_its_close() {
     let (mut app, _peer) = attached(&paths, named_forward());
     // On the window thread, the write would hang here.
     present(&mut app);
-    let write = app.remembering_host.as_ref().unwrap();
+    let write = app.host_saves.get("host").unwrap();
     assert_eq!(write.try_recv(), Err(TryRecvError::Empty));
+
+    // Switching while the first write is blocked must still start the second save.
+    app.endpoint = session::Endpoint::Forwarded(Some("other".into()));
+    present(&mut app);
+    assert_eq!(app.host_saves["other"].try_recv(), Err(TryRecvError::Empty));
 
     let closing = Instant::now();
     let warnings = logged_during(log::Level::Warn, || app.finish_remembering_host());
     assert!(closing.elapsed() >= REMEMBER_HOST_LIMIT);
     assert_eq!(warnings.len(), 1, "{warnings:?}");
-    assert!(app.remembering_host.is_none());
+    assert!(app.host_saves.is_empty());
     assert!(hosts(&paths).is_empty());
 
     // The window stopped listening to its worker, so the list itself shows the write.
     drop(lock);
     let limit = Instant::now() + yinz_test_support::default_timeout();
-    while hosts(&paths) != ["host"] {
+    while hosts(&paths) != ["host", "other"] {
         assert!(Instant::now() < limit, "the released write saved no host");
         std::thread::park_timeout(Duration::from_millis(1));
     }
@@ -223,7 +228,7 @@ fn a_failed_write_is_logged_once_and_changes_nothing_else() {
     // A second write would wait for this lock.
     let lock = lock_hosts(&paths);
     present(&mut app);
-    let write = app.remembering_host.as_ref().unwrap();
+    let write = app.host_saves.get("host").unwrap();
     assert_eq!(write.try_recv(), Err(TryRecvError::Disconnected));
     drop(lock);
     assert!(app.sender.is_some() && app.pane_ready());
@@ -278,7 +283,7 @@ fn every_remote_route_waits_for_its_host_to_be_saved() {
                     app.endpoint = named_forward();
                     app.connection_geometry.received_frame = true;
                     present(app);
-                    let write = app.remembering_host.as_ref().expect("no save was started");
+                    let write = app.host_saves.get("host").expect("no save was started");
                     assert_eq!(write.try_recv(), Err(TryRecvError::Empty));
                     report.send((peer, Instant::now())).unwrap();
                 },

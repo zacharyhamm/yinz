@@ -1068,6 +1068,13 @@ exec /bin/cat "$PATH/response"
     root
 }
 
+fn respond(root: &yinz_test_support::SyncedFixture, sessions: serde_json::Value) {
+    let body = serde_json::json!({"yinz_version":"test",
+            "contract_version":yinz_runtime::consts::CLIENT_SERVER_CONTRACT_VERSION,
+            "bootstrap_version":yinz_runtime::consts::REMOTE_BOOTSTRAP_VERSION,"sessions":sessions});
+    std::fs::write(root.path().join("response"), body.to_string()).unwrap();
+}
+
 fn prompt(source: &mut Source, id: &str, host: &str) {
     assert!(
         matches!(listing(source, id, host), Ok(ClientReply::RemoteSessions { id: got, host: alias, entries })
@@ -1142,13 +1149,7 @@ fn retry_lists_only_for_this_window_and_prepares_only_returned_sessions() {
         .unwrap_err()
         .contains("failed"));
     assert_released(&mut source);
-    let respond = |sessions: serde_json::Value| {
-        let body = serde_json::json!({"yinz_version":"test",
-            "contract_version":yinz_runtime::consts::CLIENT_SERVER_CONTRACT_VERSION,
-            "bootstrap_version":yinz_runtime::consts::REMOTE_BOOTSTRAP_VERSION,"sessions":sessions});
-        std::fs::write(root.path().join("response"), body.to_string()).unwrap();
-    };
-    respond(serde_json::json!([]));
+    respond(&root, serde_json::json!([]));
     assert_eq!(
         approved_listing(&mut source, "empty"),
         Ok(ClientReply::RemoteSessions {
@@ -1157,10 +1158,13 @@ fn retry_lists_only_for_this_window_and_prepares_only_returned_sessions() {
             entries: vec![]
         })
     );
-    respond(serde_json::json!([
-        ["next", Duration::ZERO, "Running"],
-        ["hidden", Duration::ZERO, "Denied"]
-    ]));
+    respond(
+        &root,
+        serde_json::json!([
+            ["next", Duration::ZERO, "Running"],
+            ["hidden", Duration::ZERO, "Denied"]
+        ]),
+    );
     assert!(
         matches!(approved_listing(&mut source, "retry"), Ok(ClientReply::RemoteSessions { id, host, entries })
         if id == "retry" && host == "other" && entries.len() == 1
@@ -1223,12 +1227,105 @@ fn retry_lists_only_for_this_window_and_prepares_only_returned_sessions() {
     assert_eq!(
         source
             .app
-            .remembering_host
-            .as_ref()
+            .host_saves
+            .get("other")
             .unwrap()
             .recv_timeout(default_timeout()),
         Err(mpsc::RecvTimeoutError::Disconnected)
     );
     assert_eq!(yinz_runtime::remote_hosts::load(&cache).unwrap(), ["other"]);
     source.finish();
+}
+
+#[test]
+fn embedded_fonts_show_distinct_ssh_destinations() {
+    let mut source = Source::local();
+    let root = listing_fixture(&mut source);
+    let mut previous = None;
+    for (host, displayed) in [
+        ("build\u{30000}", r"build\u{30000}"),
+        ("build\u{30001}", r"build\u{30001}"),
+    ] {
+        assert!(listing(&mut source, host, host).is_ok());
+        source.assert_notice(&format!("List sessions over SSH and allow switching to them?\n{displayed}\nCtrl+Shift+Enter allows  •  Esc refuses"));
+        let scene = source.overlay().unwrap();
+        assert_ne!(previous.as_ref(), Some(&scene));
+        previous = Some(scene);
+        cancel(&mut source, host);
+    }
+    source.finish();
+    assert!(!root.path().join("starts").exists());
+}
+
+#[test]
+fn contact_warning_routes_escape_to_the_session_until_the_prompt_returns() {
+    const TEST: &str = "window::tests::session_requests::contact_warning_routes_escape_to_the_session_until_the_prompt_returns";
+    if stub_ssh() {
+        return;
+    }
+    let mut source = Source::remote(TEST, Mode::Tunnel, &Replacements::default());
+    let root = listing_fixture(&mut source);
+    prompt(&mut source, "list", "other");
+    source.report("contact-lost");
+    source.assert_contact_notice("Typing will be sent when the link returns.");
+    let warning = source.overlay().unwrap();
+    source
+        .app
+        .frame_presented(Instant::now(), false, Some(&warning))
+        .unwrap();
+    listing_key(&mut source, false, false, false);
+    source.assert_received(BareKey::Esc);
+    source.report("contact-restored");
+    prompt(&mut source, "list", "other");
+    listing_key(&mut source, false, false, false);
+    assert!(listing(&mut source, "list", "other")
+        .unwrap_err()
+        .contains("refused"));
+    source.finish();
+    assert!(!root.path().join("starts").exists());
+}
+
+#[test]
+fn switching_from_a_displayed_host_remembers_the_next_only_after_presentation() {
+    const TEST: &str = "window::tests::session_requests::switching_from_a_displayed_host_remembers_the_next_only_after_presentation";
+    if stub_ssh() {
+        return;
+    }
+    let mut source = Source::remote(TEST, Mode::Relay, &Replacements::default());
+    // Keep the picker cache alive after the window and its fixture close.
+    let (_cache, paths) = own_paths();
+    source.app.paths = paths.clone();
+    let hosts = || yinz_client::session_discovery::remembered_hosts(&paths, &Destination::Local);
+    source
+        .app
+        .frame_presented(Instant::now(), false, None)
+        .unwrap();
+    assert_eq!(
+        source.app.host_saves["host"].recv_timeout(default_timeout()),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
+    assert_eq!(hosts(), ["host"]);
+    let root = listing_fixture(&mut source);
+    respond(
+        &root,
+        serde_json::json!([["next", Duration::ZERO, "Running"]]),
+    );
+    approved_listing(&mut source, "select").unwrap();
+    let (_held, _staged) = ssh_ready(&mut source, TEST, "switch");
+    assert_eq!(
+        ask(
+            &mut source,
+            ClientRequest::Switch(SwitchRequest::Commit("switch".into()))
+        ),
+        Ok(ClientReply::Complete)
+    );
+    assert_eq!(source.app.endpoint.machine(), other());
+    assert_eq!(hosts(), ["host"]);
+    assert!(!source.app.host_saves.contains_key("other"));
+    source
+        .app
+        .frame_presented(Instant::now(), false, None)
+        .unwrap();
+    source.finish();
+    assert_eq!(hosts(), ["host", "other"]);
 }

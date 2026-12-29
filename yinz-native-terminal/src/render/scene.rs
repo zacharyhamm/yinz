@@ -487,6 +487,9 @@ pub(crate) fn notice_scene(
     let mut first_row = 0;
     let text = match notice {
         Notice::Ssh(host, fits) => {
+            // The embedded fonts can map distinct letters to the same missing glyph.
+            // Valid hosts contain no backslash, so the escapes are unambiguous.
+            let host = host.escape_default();
             let prompt = format!("List sessions over SSH and allow switching to them?\n{host}\nCtrl+Shift+Enter allows  •  Esc refuses");
             *fits = notice_rows(&prompt, columns).count() <= rows as usize;
             if *fits {

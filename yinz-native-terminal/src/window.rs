@@ -41,7 +41,7 @@ use glutin_winit::DisplayBuilder;
 #[cfg(target_os = "linux")]
 pub(crate) use paste::PasteJob;
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
@@ -351,9 +351,8 @@ struct App {
     /// SSH connections that recovery or a staged switch gave up, or that an adopted switch left,
     /// still being released.
     teardowns: recovery::Teardowns,
-    /// Set once this window started saving its SSH host, see [`App::remember_host`]. The
-    /// worker sends nothing: it drops its sender when the write has ended.
-    remembering_host: Option<Receiver<()>>,
+    /// One attempt per displayed host. Each worker drops its sender when the write ends.
+    host_saves: HashMap<String, Receiver<()>>,
     #[cfg(test)]
     recovery_observer: Option<recovery::RecoveryObserver>,
     /// The loss a failed write on a recoverable attachment recorded, acted on in the same loop
@@ -2678,7 +2677,7 @@ impl App {
             recovery: None,
             suspend: recovery::SuspendDetector::default(),
             teardowns: Default::default(),
-            remembering_host: None,
+            host_saves: HashMap::new(),
             #[cfg(test)]
             recovery_observer: None,
             remote_updates: None,
@@ -2914,7 +2913,7 @@ impl App {
     /// An unlaunched restart's record is removed after them. Its files are unlinked before its
     /// directory is synced, which a busy disk can hold up past the grace.
     ///
-    /// The host save then gets up to [`REMEMBER_HOST_LIMIT`] (1 s). It began at the first frame, so
+    /// All host saves together get up to [`REMEMBER_HOST_LIMIT`] (1 s). Each began at its first frame, so
     /// only another process holding the list's lock or a slow disk uses that up. A run that overruns
     /// the grace with no attempt staged has released every forward, socket and worker by then and
     /// loses only the save, and perhaps the removal of that empty directory. With one staged, it may
@@ -2930,14 +2929,19 @@ impl App {
     }
 
     /// Save the SSH host of the session on screen, for the lists that offer remembered hosts.
-    /// Called for every presented session frame; one window saves its host once. The write takes
+    /// Called for every presented session frame; one window saves each host once. The write takes
     /// a file lock and syncs, so it runs on its own thread.
     fn remember_host(&mut self) {
-        if self.remembering_host.is_some()
-            || !self.connection_geometry.received_frame
+        if !self.connection_geometry.received_frame
             || self.sender.is_none()
             || self.args.duration_secs.is_some()
         {
+            return;
+        }
+        let session::Endpoint::Forwarded(Some(host)) = &self.endpoint else {
+            return;
+        };
+        if self.host_saves.contains_key(host) {
             return;
         }
         let yinz_types::session_destination::Destination::Remote(host) = self.endpoint.machine()
@@ -2946,7 +2950,7 @@ impl App {
         };
         let (done, remembering) = mpsc::channel();
         // Set even if the thread does not start, so a failure is not retried on every redraw.
-        self.remembering_host = Some(remembering);
+        self.host_saves.insert(host.clone(), remembering);
         let cache = self.paths.cache_dir().to_owned();
         std::thread::Builder::new()
             .name("native-remember-host".into())
@@ -2962,10 +2966,15 @@ impl App {
     /// Let a window that closes right after its first frame still save its host: the process
     /// exits without waiting for threads. Bounded, because another process can hold the lock.
     fn finish_remembering_host(&mut self) {
-        if let Some(remembering) = self.remembering_host.take()
-            && remembering.recv_timeout(REMEMBER_HOST_LIMIT) == Err(mpsc::RecvTimeoutError::Timeout)
-        {
-            log::warn!("closing before the SSH host was saved: its list is still locked or slow");
+        let deadline = Instant::now() + REMEMBER_HOST_LIMIT;
+        for (_, save) in self.host_saves.drain() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if save.recv_timeout(remaining) == Err(mpsc::RecvTimeoutError::Timeout) {
+                log::warn!(
+                    "closing before the SSH host was saved: its list is still locked or slow"
+                );
+                break;
+            }
         }
     }
 
@@ -5950,7 +5959,7 @@ impl App {
             self.exit_requested |= exit;
             return Ok(());
         }
-        if self.ssh_prompt_key(press, repeat) {
+        if self.ssh_prompt_key(press, repeat, now) {
             self.overlay_consumed_keys.insert(physical);
             return Ok(());
         }
