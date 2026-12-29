@@ -171,7 +171,12 @@ export function agentCardItems(raw, sections, agent = null, event = null) {
         sameTarget(agent, selection.agent) && (event ? target?.run === event.run && target.revision === event.revision &&
           target.kind === event.kind : target === null)) {
       // Echo only the verified selection. No publisher-supplied endpoint or submission fields.
-      mapped.action = { label, selection: { card: id, agent: targetOf(agent), event, token: selection.token } };
+      const ambiguous = sections.some(s => s.id !== owner.id && s.label === owner.label);
+      mapped.action = {
+        key: `${key}:${registration}:${selection.token}`,
+        publisher: ambiguous ? `${owner.label} (${owner.id})` : owner.label,
+        label, selection: { card: id, agent: targetOf(agent), event, token: selection.token },
+      };
     }
     items.push(mapped);
   }

@@ -19,7 +19,7 @@ import {
 } from '../app-route.js';
 import {
   html, useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback, usePoller, useNow, usePressed,
-  PluginActions, ServerHtml, StateBadge, UsageColumn, Banner, Loading, paneTitle, doneText, durationLabel, toneOf, plainClick, cx, FAILED,
+  PluginActions, PluginActionScope, ServerHtml, StateBadge, UsageColumn, Banner, Loading, paneTitle, doneText, durationLabel, toneOf, plainClick, cx, FAILED,
 } from './ui.js';
 import {
   StartSheet, LaunchWait, MoveSheet, CloseSheet, launchChoices, savedLaunch, submitAgentLaunch, useChoices, useSubmitLock,
@@ -1533,7 +1533,7 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
   const stale = lookup && ['offline', 'retrying', 'error'].includes(lookup.status);
   const pluginCards = () => {
     const pending = route.bind && (awaitingCardRead(list) || awaitingCardRead(lookup));
-    const fresh = actions && lookup?.status === 'ok' && list?.status === 'ok';
+    const fresh = actions && !peerStatus && lookup?.status === 'ok' && list?.status === 'ok';
     return html`<${PluginCards} api=${env.api} identity=${headerKey} origin=${cardOrigin?.timeline ? null : cardOrigin} remember=${env.rememberCard}
       detail=${{ target: currentRef, run: store?.run ?? null, tab }}
       groups=${pending ? null : fresh ? detailCardGroups(listed, live, store?.run, env.config.sections) : []} />`;
@@ -2364,9 +2364,12 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
   const centerTabs = tier === 'desktop' ? ['timeline', 'term', 'split'] : tier === 'split' ? ['timeline', 'term'] : ['timeline', 'term', 'details'];
   const timelineShown = centerTab === 'timeline' || centerTab === 'split';
   const waitingForDisplay = route.bind && !!store && awaitingCardRead(tail);
-  const displayReady = timelineShown && !!timelineLive && !waitingForDisplay && tail?.status === 'ok';
+  const confirmedDisplay = !waitingForDisplay && tail?.status === 'ok';
+  const displayReady = !peerStatus && !!timelineLive && confirmedDisplay;
   const display = useMemo(() => displayReady ? store.pluginItems(env.config.sections) : null,
     [store, version, displayReady, env.config.sections]);
+  const actionItems = useMemo(() => display ? [...display.notes.values()].flat()
+    : peerRejected || confirmedDisplay ? [] : null, [display, peerRejected, confirmedDisplay]);
   const termShown = centerTab === 'term' || centerTab === 'split';
   return html`<main class=${cx('page', 'detail-page', termShown && 'detail-term')}
     onClick=${openFile}
@@ -2415,7 +2418,7 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
           aria-describedby=${t === 'split' && splitReason ? 'split-unavailable' : null}
           onClick=${t === 'split' ? selectSplit : () => setTab(t)}>${t[0].toUpperCase()}${t.slice(1)}</button>`)}
       </div>
-      <${TimelineLinks} links=${waitingForDisplay ? null : display?.links ?? NO_ITEMS}
+      <${TimelineLinks} links=${waitingForDisplay ? null : timelineShown && display ? display.links : NO_ITEMS}
         origin=${cardOrigin} remember=${env.rememberCard} inspectorOpen=${!!inspector?.open} pane=${pane}
         detail=${{ target: currentRef, run: store?.run, tab: centerTab }} memory=${memory} />
       ${splitReason ? html`<span class="visually-hidden" id="split-unavailable">${splitReason}</span>` : null}
@@ -2444,6 +2447,7 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
       <div class=${cx('detail-body', stale && 'is-stale')}>
         <div id=${`panel-${centerTab}`} role="tabpanel" aria-labelledby=${`tab-${centerTab}`}
           class=${cx('panel', centerTab === 'split' && 'panel-split')} ref=${centerPanel}>
+          <${PluginActionScope} items=${actionItems}>
           ${timelineShown ? html`<${Timeline} api=${env.api} notes=${display?.notes} items=${undecided ? NO_ITEMS : items} stale=${stale} live=${timelineLive} draft=${questionDraft?.key === questionKey ? questionDraft : null} changeDraft=${setQuestionDraft} submit=${submitQuestion} memory=${memory} loaded=${!undecided && (store ? store.loaded || store.confirmed : !pending)} failed=${stale} waitingForAgent=${waitingForAgent} layoutKey=${`${informationOpen}:${columnOpen}:${centerTab === 'split'}`} beforeResize=${beforeResize}
             confirmed=${store?.confirmed && !waitingForDisplay} agentGone=${store?.loaded && meta.agent_gone}
             cardRevision=${cardRevision} earlier=${!undecided && store && !!store.earlierRequest()} loadingEarlier=${loadingEarlier} onEarlier=${loadEarlier}
@@ -2451,6 +2455,7 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
             onTools=${(item) => openReader('tools', item)} onEvent=${(item) => openReader('event', item)} full=${tier === 'desktop' ? fullMessages : null}
             activeReader=${inspector ? inspectorReader : null} readerBlocked=${tabsBlocked}
             answerFocus=${answerFocus} outgoing=${outgoing} />` : null}
+          <//>
           ${termShown ? (actions ? html`<${TermPanel} key=${JSON.stringify(currentRef)} env=${env}
             target=${currentRef} resumed=${!!document.activeElement?.matches('.xterm-helper-textarea')} onTargetGone=${onTargetGone} desktop=${tier === 'desktop'} wide=${tier !== 'phone'} onAllKeys=${inspector ? () => openInspectorTab('keys') : null}
             allKeysShown=${keysShown} allKeysBlocked=${tabsBlocked} />`

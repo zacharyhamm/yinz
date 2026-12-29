@@ -4,8 +4,8 @@ import {
   saveReturn, setNotice, takeNotice, logoutNotice, createPoller,
 } from './api.js';
 import { createSubmissions, outcomeNotice, sameTarget } from './submission.js';
-import { cardDetail, controlTarget, detailCardRow, detailHash, peerRow, parseHash, entryState, groupHash, resumeHash, validSectionPath, viewHash } from './app-route.js';
-import { html, render, useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback, useNow, usePoller, usePressed, Loading, paneTitle, cx, FAILED } from './views/ui.js';
+import { agentCardItems, cardDetail, controlTarget, detailCardRow, detailHash, peerRow, parseHash, entryState, groupHash, resumeHash, validSectionPath, viewHash } from './app-route.js';
+import { html, render, useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback, useNow, usePoller, usePressed, PluginActionScope, Loading, paneTitle, cx, FAILED } from './views/ui.js';
 import { finishKey, groupAgents, isFinished, trackFinished, visibleListCardControl, visibleListPosition, waitingAfter, ListView } from './views/list.js';
 import { DetailView } from './views/detail.js';
 import { Inspector } from './views/inspector.js';
@@ -298,6 +298,10 @@ function AgentPages({ route, env }) {
   const [seen, setSeen] = useState(seenAgents);
   const groups = useMemo(() => groupAgents(agents, seen), [agents, seen]);
   const session = data?.session;
+  const cardsReady = data && listState.status === 'ok' && !listState.paused && listState.dataRequestId > listState.pausedRequestId;
+  const cardItems = useMemo(() => cardsReady ? agents.flatMap(row =>
+    agentCardItems(row.plugin_cards, env.config.sections, controlTarget(row, session))) : null,
+    [cardsReady, agents, session, env.config.sections]);
   const waiting = Number.isInteger(data?.counts?.waiting) ? data.counts.waiting : agents.filter((a) => a.state === 'waiting').length;
   // The detail URL Next is opening beside the list ({ hash }), then the entry it opened
   // ({ entry }). Focus stays on that agent's card, so DetailView does not take it, even
@@ -555,7 +559,7 @@ function AgentPages({ route, env }) {
       }
     }}
     onLaunched=${(launch) => { setLauncher({ id: startForm.id, entry: window.history.state?.yinzIndex, launch }); refresh(); }} />` : null;
-  return html`<div class=${cx(wide && 'split-view', desktop && 'desktop-workbench',
+  return html`<${PluginActionScope} items=${cardItems}><div class=${cx(wide && 'split-view', desktop && 'desktop-workbench',
     desktop && ((inspectorOpen && detail) || startPanel) && 'inspector-open')}>
     ${showList && html`<${ListView} env=${env} state=${listState} refresh=${refresh} agentsRequestId=${agentsRequestId} setWaitingForLaunch=${setListWait}
       agents=${agents} groups=${groups} selected=${selected} currentRow=${currentRow} route=${route} entry=${entry}
@@ -572,7 +576,7 @@ function AgentPages({ route, env }) {
       reportBusy=${setDetailBusy} onEditStart=${editStart} others=${nextProps} />`}
     ${desktop && !detail && html`<${EmptyCenter} state=${listState} loaded=${!!data} group=${selected} refresh=${refresh} />`}
     ${startSheet}
-  </div>`;
+  </div><//>`;
 }
 
 function currentRoute() {

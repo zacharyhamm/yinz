@@ -1,8 +1,8 @@
 // Shared view primitives. This module owns the ONLY raw-HTML property use in the
 // app: ServerHtml renders server-produced, escaped `*html` fields. Every other
 // value (titles, errors, agent text, prompts) is rendered as text.
-import { h, render } from '../vendor/preact.module.js';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from '../vendor/hooks.module.js';
+import { createContext, h, render } from '../vendor/preact.module.js';
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from '../vendor/hooks.module.js';
 import htm from '../vendor/htm.module.js';
 import { createPoller, describeError, freshnessText } from '../api.js';
 
@@ -280,63 +280,91 @@ export function durationLabel(ms) {
   return `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, '0')}s`;
 }
 
-// Key all transient state (including edited text) to this publisher and selection.
-export function PluginActions({ api, items }) {
-  return items.filter(item => item.action).map(({ key, owner, action }) =>
-    html`<${PluginAction} key=${key + ':' + action.selection.token} api=${api} owner=${owner} action=${action} />`);
+// Card placements share a scope in AgentPages. Timeline keeps its own scope
+// for the detail visit, even while another tab is showing. A missing read
+// hides controls. Only a confirmed set of offers can invalidate an edit.
+const ActionContext = createContext(null);
+
+export function PluginActionScope({ items, children }) {
+  const [states] = useState(() => new Map());
+  const [, redraw] = useState(0);
+  function update(key, state) {
+    // Set the guard synchronously, before a second placement can activate.
+    if (state) states.set(key, state);
+    else states.delete(key);
+    redraw(n => n + 1);
+  }
+  useLayoutEffect(() => {
+    if (!items || !states.size) return;
+    const valid = new Set(items.map(item => item.action?.key));
+    for (const [key, state] of states) {
+      if (valid.has(key)) continue;
+      state.pending?.abort();
+      states.delete(key);
+    }
+  }, [items]);
+  useLayoutEffect(() => () => {
+    for (const state of states.values()) state.pending?.abort();
+    states.clear();
+  }, []);
+  return html`<${ActionContext.Provider} value=${items && { states, update }}>${children}<//>`;
 }
 
-function PluginAction({ api, owner, action }) {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
-  const [status, setStatus] = useState('');
-  const [draft, setDraft] = useState(null);
-  const pending = useRef(null);
+export function PluginActions({ api, items, overflow }) {
+  const scope = useContext(ActionContext);
+  if (!scope) return null;
+  const controls = items.filter(item => item.action).map(({ owner, action }) =>
+    html`<${PluginAction} key=${action.key} api=${api} owner=${owner} action=${action} scope=${scope} />`);
+  if (!overflow || !controls.length) return controls;
+  return html`<details class="card-overflow">
+    <summary aria-label="More plugin actions" class="icon-button">⋯</summary>
+    ${controls}
+  </details>`;
+}
+
+function PluginAction({ api, owner, action, scope }) {
+  const { key, publisher } = action;
+  const { pending, error, status, draft = null } = scope.states.get(key) ?? {};
+  const busy = !!pending;
   const opener = useRef(null);
   const editor = useRef(null);
-  useLayoutEffect(() => () => pending.current?.abort(), []);
+  const form = useRef(null);
   useLayoutEffect(() => {
     if (draft !== null && document.activeElement === opener.current) editor.current?.focus();
   }, [draft !== null]);
   async function invoke(comment) {
-    if (pending.current) return;
+    if (scope.states.get(key)?.pending) return;
     const controller = new AbortController();
-    pending.current = controller;
-    setBusy(true);
-    setError('');
-    setStatus('');
+    scope.update(key, { pending: controller, draft });
     try {
       const body = comment === undefined ? action.selection : { ...action.selection, comment };
       const result = await api.post(`/api/plugins/${owner.id}/yinz-agent-action`, body, { signal: controller.signal });
-      if (controller.signal.aborted || api.stale(result)) return;
-      if (!result.ok) return setError(describeError(result));
+      if (controller.signal.aborted) return;
+      if (api.stale(result)) return scope.update(key, null);
+      if (!result.ok) return scope.update(key, { draft, error: describeError(result) });
       if (comment === undefined && typeof result.data?.comment_draft === 'string') {
-        setDraft(result.data.comment_draft);
+        scope.update(key, { draft: result.data.comment_draft });
       } else {
-        setDraft(null);
-        setStatus(comment === undefined ? 'Done' : 'Comment posted');
-        if (comment !== undefined) opener.current?.focus();
+        if (form.current?.contains(document.activeElement)) opener.current?.focus();
+        scope.update(key, { status: comment === undefined ? 'Done' : 'Comment posted' });
       }
     } catch {
-      if (!controller.signal.aborted) setError('Could not complete the action.');
-    } finally {
-      pending.current = null;
-      setBusy(false);
+      if (!controller.signal.aborted) scope.update(key, { draft, error: 'Could not complete the action.' });
     }
   }
   return html`<div class="plugin-action">
     <button type="button" class="button" ref=${opener} aria-disabled=${busy || draft !== null}
-      onClick=${() => { if (draft === null) invoke(); }}>${owner.label} · ${action.label}</button>
+      onClick=${() => { if (draft === null) invoke(); }}>${publisher} · ${action.label}</button>
     <span role="status">${busy ? 'Working…' : status}</span>
     ${error ? html`<p role="alert" class="error-text">${error}</p>` : null}
-    ${draft !== null ? html`<div class="plugin-draft">
-      <label>Comment for ${owner.label}
+    ${draft !== null ? html`<div class="plugin-draft" ref=${form}>
+      <label>Comment for ${publisher}
         <textarea rows="5" ref=${editor} value=${draft} readOnly=${busy}
-          onInput=${event => setDraft(event.currentTarget.value)}></textarea>
+          onInput=${event => scope.update(key, { draft: event.currentTarget.value, error })}></textarea>
       </label>
-      <button class="button" type="button" disabled=${busy || !draft.trim()} onClick=${() => invoke(draft)}>Post comment</button>
+      <button class="button" type="button" aria-disabled=${busy} disabled=${!draft.trim()} onClick=${() => invoke(draft)}>Post comment</button>
       <button class="button" type="button" disabled=${busy}
-        onClick=${() => { setDraft(null); setError(''); opener.current?.focus(); }}>Cancel</button>
+        onClick=${() => { scope.update(key, null); opener.current?.focus(); }}>Cancel</button>
     </div>` : null}
   </div>`;
 }

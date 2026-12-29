@@ -513,3 +513,21 @@ test('action selections must match the displayed agent and exact event and never
     assert.equal(action(change), undefined);
   }
 });
+
+test('action selections distinguish identical publisher labels and expire with the offer', () => {
+  const sections = ['lab', 'rival'].map(id => ({ id, label: 'Lab', registration: 'a'.repeat(32) }));
+  const agent = { id: 'live:dev:7', kind: 'codex', session_id: 'conv-1' };
+  const cards = sections.map(({ id, registration }) => ({
+    id: 'issue', section: id, registration, text: '#1', badge: true,
+    action: { label: 'Check', selection: { token: 'b'.repeat(64), agent, card: 'issue', event: null } },
+  }));
+  const [first, second] = agentCardItems(cards, sections, agent).map(item => item.action);
+  assert.equal(first.publisher, 'Lab (lab)');
+  assert.equal(second.publisher, 'Lab (rival)');
+  assert.notEqual(first.key, second.key);
+  const [only] = agentCardItems(cards, sections.slice(0, 1), agent);
+  assert.equal(only.action.publisher, 'Lab');
+  assert.equal(only.action.key, first.key);
+  cards[0].action.selection.token = 'c'.repeat(64);
+  assert.notEqual(agentCardItems(cards, sections, agent)[0].action.key, first.key);
+});

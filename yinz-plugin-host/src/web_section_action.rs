@@ -84,6 +84,24 @@ pub(crate) fn prepare(
     .filter(|live| live.matches(&input.agent))
     .ok_or_else(stale)?;
     let mut invocation = input.validate(&card, &live).ok_or_else(stale)?;
+    // Peer snapshots come from checkpoints. Require the owning screen's read-only
+    // identity check before accessing retained text or dispatching either action.
+    if !live.current_session {
+        let remaining = request
+            .deadline_ms
+            .saturating_sub(agent_proto::agents::now_ms());
+        if remaining <= 0 {
+            return Err(stale());
+        }
+        let deadline = Instant::now() + Duration::from_millis(remaining.min(5000) as u64);
+        verify_peer_focus(
+            &socket_dir(&env.senders).map_err(|_| stale())?,
+            &live,
+            &input.agent,
+            deadline,
+        )
+        .map_err(|_| stale())?;
+    }
     if let Some(event) = &input.event {
         let source = live.label_source.run.as_ref().ok_or_else(stale)?;
         let reply = card

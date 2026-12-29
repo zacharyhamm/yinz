@@ -7608,6 +7608,87 @@ async function sectionsTimeline(open, width) {
   check(!fx.count('/api/event'), 'Timeline decorations requested individual events');
 }
 
+async function sectionsRejectedPeer(open) {
+  const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+  await useSlowPolling(page, { list_ms: 600000, tail_ms: 600000 });
+  const peer = { ...peerDetailRows(fx).published, run: 'run-7' };
+  fx.rows = [peer];
+  await openList(page);
+  peer.plugin_cards = [{ ...issueLink(await labRegistration(page), 3618),
+    action: { label: 'Check issue', selection: { agent: peer.ref, event: null, card: 'issue', token: 'a'.repeat(64) } } }];
+  await fixturePoll(page, fx, '/api/agents');
+  await page.click('.card-overflow summary');
+  await page.locator('.card-overflow button').waitFor();
+  fx.fail.set('/api/agent/keys', { mode: 'reply', times: 1, status: 409,
+    body: { error: { code: 'target_changed' } } });
+  // Opening the overflow moves the quick keys. Keyboard activation is
+  // independent of the pointer guard for recently moved keys.
+  await page.locator('.agent-card .quick-key').first().press('Enter');
+  await until('peer quick key sent', () => fx.count('/api/agent/keys') === 1);
+  await textUntil(page, '.detail-page .banners', 'The peer could not be verified', 'peer rejected');
+  await idle(page);
+  check(!await exists(page, '.card-overflow, .plugin-action'), 'cached peer action survived rejection');
+  await holdResponse(page, '/api/history');
+  await page.locator('.agent-open-area').press('Enter');
+  await waitForHeldResponse(page);
+  check(!await exists(page, '.card-overflow, .plugin-action'), 'cached action returned before verification');
+  await releaseResponse(page);
+  await page.locator('.card-overflow summary').waitFor();
+  await page.locator('#inspector-panel-info .plugin-action').waitFor();
+}
+
+async function sectionsMatchingLabels(open) {
+  const { page, fx } = await open({ viewport: { width: 320, height: 800 }, hasTouch: true });
+  await useSlowPolling(page, { list_ms: 600000, tail_ms: 600000 });
+  // Simulate two registered sections with the same allowed label.
+  const ids = ['lab', 'filler-4'];
+  await page.addInitScript(ids => {
+    document.addEventListener('readystatechange', () => {
+      const node = document.getElementById('yinz-config');
+      if (document.readyState !== 'interactive' || !node) return;
+      const config = JSON.parse(node.textContent);
+      for (const section of config.sections) if (ids.includes(section.id)) section.label = 'Lab';
+      node.textContent = JSON.stringify(config);
+    });
+  }, ids);
+  await openApp(page, '#/s/lab');
+  await fixtureReady(page);
+  const registrations = await page.evaluate(() => Object.fromEntries(
+    JSON.parse(document.getElementById('yinz-config').textContent).sections.map(s => [s.id, s.registration])));
+  const destinations = [];
+  await page.route(ORIGIN + '/api/plugins/*/yinz-agent-action', route => {
+    destinations.push(new URL(route.request().url()).pathname);
+    return route.fulfill({ json: { comment_draft: 'Selected' } });
+  });
+  const event = { run: 'run-7', revision: 43, kind: 'message' };
+  fx.live.state = 'busy';
+  fx.timeline = events => ({ run: event.run, links: [], notes: ids.map(section => ({
+    id: 'issue', section, registration: registrations[section], badge: false, versions: ['note'],
+    events: events.filter(e => e.revision === event.revision).map(({ revision }) => ({
+      revision, text: 'Note', version: 'note', action: { label: 'Draft comment',
+        selection: { card: 'issue', token: 'b'.repeat(64), agent: REF7, event } },
+    })),
+  })) });
+  await page.click('#fixture-timeline');
+  for (const id of ids) {
+    const publisher = `Lab (${id})`;
+    const button = page.getByRole('button', { name: publisher + ' · Draft comment', exact: true });
+    await button.tap();
+    const input = page.getByLabel('Comment for ' + publisher, { exact: true });
+    check(await input.inputValue() === 'Selected', 'wrong publisher on editor');
+    await noHorizontalOverflow(page, 'matching publisher labels');
+    await page.locator('.plugin-draft').getByRole('button', { name: 'Cancel' }).tap();
+    check(await isFocused(button) && !await input.count(), 'cancel failed to close the selected editor');
+  }
+  check(destinations.join() === ids.map(id => `/api/plugins/${id}/yinz-agent-action`).join(),
+    'matching publisher choices sent the wrong requests');
+  await page.locator('.plugin-action button').first().tap();
+  await page.fill('.plugin-draft textarea', 'Unsent');
+  fx.timeline = null;
+  await fixturePoll(page, fx);
+  check(!await exists(page, '.plugin-action'), 'removed selection still actionable');
+}
+
 // Exercise the real list, history, authenticated dispatcher and SDK fixture together.
 async function sectionsActions(open, width) {
   const phone = width === 320;
@@ -7638,7 +7719,13 @@ async function sectionsActions(open, width) {
   if (phone) {
     const { x, y, width, height } = await checkIssue.boundingBox();
     await page.touchscreen.tap(x + width / 2, y + height / 2);
-  } else await checkIssue.press('Enter');
+  } else {
+    await checkIssue.press('Enter');
+    const duplicate = page.locator('#inspector-panel-info .plugin-action button');
+    await textUntil(page, '#inspector-panel-info .plugin-action [role=status]', 'Working', 'shared progress');
+    check(await duplicate.getAttribute('aria-disabled') === 'true', 'Inspector action still enabled');
+    await duplicate.press('Enter');
+  }
   await releaseResponse(page);
   await textUntil(page, '.card-overflow [role=status]', 'Done', 'action finished');
   check(requests.length === 1 && requests[0].postDataJSON().event === null, 'card action submitted twice');
@@ -7646,6 +7733,7 @@ async function sectionsActions(open, width) {
   await activate(page.locator('.agent-card .agent-open-area'));
   if (phone) await page.tap('#tab-details');
   const panel = phone ? '.details-panel' : '#inspector-panel-info';
+  await textUntil(page, panel + ' .plugin-action [role=status]', 'Done', 'shared card result');
   await activate(page.locator(panel + ' .plugin-action button'));
   await textUntil(page, panel + ' .plugin-action [role=status]', 'Done', 'detail action finished');
   if (phone) await page.tap('#tab-timeline');
@@ -7658,13 +7746,54 @@ async function sectionsActions(open, width) {
   check(requests.length === 3 && requests[2].postDataJSON().event.revision === 1, 'draft posted or selected another event');
   await input.fill('My edited comment');
   await noHorizontalOverflow(page, 'comment draft');
+  if (phone) {
+    await page.tap('#tab-details');
+    await page.locator('.details-panel').waitFor();
+    await page.tap('#tab-timeline');
+    check(await input.inputValue() === 'My edited comment', 'Details lost the edit');
+    await setDocumentHidden(page, true);
+    await input.waitFor({ state: 'detached' });
+    await holdResponse(page, '/api/history');
+    await setDocumentHidden(page, false);
+    await waitForHeldResponse(page);
+    check(!await input.count(), 'paused draft was actionable before revalidation');
+    await releaseResponse(page);
+    check(await input.inputValue() === 'My edited comment', 'visibility pause lost the edit');
+    // Keep the poll unavailable until the assertion, even if automatic retry
+    // runs before the browser driver observes the first failed read.
+    const historyRoute = url => url.pathname === '/api/history';
+    await page.route(historyRoute,
+      route => route.fulfill({ status: 503, json: { error: { message: 'History unavailable' } } }));
+    await setDocumentHidden(page, false);
+    await page.locator('#banner-offline').waitFor();
+    check(!await input.count(), 'unverified draft remained actionable');
+    await page.unroute(historyRoute);
+    await setDocumentHidden(page, false);
+    check(await input.inputValue() === 'My edited comment' && requests.length === 3, 'poll recovery lost or resubmitted the edit');
+  }
   const submit = page.getByRole('button', { name: 'Post comment' });
   await page.route(ORIGIN + path, route => route.fulfill({ status: 503, json: { error: { message: 'Fixture unavailable' } } }), { times: 1 });
   await activate(submit);
   await textUntil(page, selected + ' [role=alert]', 'Fixture unavailable', 'action failure');
   check(await input.inputValue() === 'My edited comment', 'failure lost the edited draft');
+  await holdResponse(page, path);
   await activate(submit);
+  await waitForHeldResponse(page);
+  if (phone) {
+    await page.tap('#tab-details');
+    await page.locator('.details-panel').waitFor();
+    await page.tap('#tab-timeline');
+    await textUntil(page, selected + ' [role=status]', 'Working', 'pending post restored');
+    check(await submit.isDisabled(), 'pending post enabled after returning');
+  } else {
+    await page.fill('#composer-input', 'Writing another prompt');
+  }
+  await releaseResponse(page);
   await textUntil(page, selected + ' [role=status]', 'Comment posted', 'explicit submission');
+  if (!phone) {
+    await page.keyboard.type(' suffix');
+    check(await page.inputValue('#composer-input') === 'Writing another prompt suffix', 'post took focus from composer');
+  }
   check(requests.length === 5 && requests[4].postDataJSON().comment === 'My edited comment' &&
     requests.every(req => req.method() === 'POST' && req.url() === ORIGIN + path), 'wrong comment or reply in action URL');
 }
@@ -16429,6 +16558,8 @@ async function main() {
       await scenario(`sections Timeline at ${width}px`, (open) => sectionsTimeline(open, width));
       await scenario(`sections Timeline after agent exit at ${width}px`, (open) => sectionsTimelineAgentGone(open, width));
     }
+    await scenario('sections rejected peer actions', sectionsRejectedPeer);
+    await scenario('sections matching publisher labels', sectionsMatchingLabels);
     await scenario('sections agent card links on phones', sectionsAgentCard);
     await scenario('sections phone Details fields and focus', (open) => sectionsAgentDetails(open, false));
     await scenario('sections desktop Info fields and focus', (open) => sectionsAgentDetails(open, true));

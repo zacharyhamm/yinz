@@ -468,10 +468,7 @@ function AgentCard({ row, session, href, identity, current, desktop, env, onKeys
             if (plainClick(event)) env.rememberCard({ identity, key, href });
           }}>${text}</a>`
       : html`<span key=${key} class=${badge ? 'badge' : null}>${text}</span>`)}
-      ${items.some(item => item.action) ? html`<details class="card-overflow">
-        <summary aria-label="More plugin actions" class="icon-button">⋯</summary>
-        <${PluginActions} api=${env.api} items=${items} />
-      </details>` : null}
+      ${identity && !reopenRejected ? html`<${PluginActions} api=${env.api} items=${items} overflow />` : null}
     </div>` : null}
     ${onNext ? html`<button type="button" class="link-button card-waiting-next"
       aria-label="Next waiting agent" onClick=${onNext}>${desktop ? 'Next ›' : 'Next waiting agent'}</button>` : null}

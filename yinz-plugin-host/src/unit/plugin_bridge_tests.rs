@@ -8779,6 +8779,102 @@ fn web_section_action_preserves_the_initiating_client_and_rechecks_grants_after_
 }
 
 #[test]
+fn web_section_action_checks_the_peer_even_when_the_cached_card_still_matches() {
+    use crate::yinz_exports::web_agents::tests::{card_selection, live};
+    use nix::poll::{poll, PollFd, PollFlags};
+    use std::os::{fd::AsFd, unix::net::UnixListener};
+    use yinz_ipc::ipc::{ClientToServerMsg, IpcRecv, IpcSenderWithContext, ServerToClientMsg};
+    use yinz_types::agent::control::{AgentOutcome, AgentRequest, AgentResponse, WebAgentAction};
+
+    let mut host = SectionBridge::new();
+    let (lab, _) = host.load_with_permissions(
+        "issues",
+        "lab",
+        r#"permissions "RunCommands" "ReadApplicationState""#,
+    );
+    let socket = crate::test_env::test_paths()
+        .socket_dir()
+        .join("action-peer");
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let listener = UnixListener::bind(&socket).unwrap();
+    let mut cached = live("action-peer", yinz_types::agent::AgentState::Idle, false);
+    cached.pane.metadata.insert(
+        "swamp.issue".into(),
+        serde_json::json!({"id":42,"status":"open"}),
+    );
+    let cards = host
+        .test
+        .bridge
+        .web
+        .agent_cards(SECTION_APP, Some(SECTION_APP_GENERATION));
+    let body = card_selection(&cached, &cards);
+    assert!(body.is_object());
+    let witness = host.test.witness();
+    witness.watch(&[Cmd::HttpRespond]);
+    for outcome in [
+        Some(AgentOutcome::TargetChanged),
+        None,
+        Some(AgentOutcome::Ok),
+    ] {
+        let mut response = host.send(
+            1,
+            "/api/plugins/lab/yinz-agent-action",
+            Some(body.to_string()),
+        );
+        loop {
+            let (instruction, _) = host
+                .test
+                .receiver::<ScreenInstruction>()
+                .recv_timeout(rv::default_timeout())
+                .unwrap();
+            if let ScreenInstruction::WebLiveAgents { reply } = instruction {
+                reply.send(vec![cached.clone()]).unwrap();
+                break;
+            }
+        }
+        let mut sockets = [PollFd::new(listener.as_fd(), PollFlags::POLLIN)];
+        assert_eq!(poll(&mut sockets, 5000u16).unwrap(), 1);
+        let (connection, _) = listener.accept().unwrap();
+        let connection = interprocess::os::unix::uds_local_socket::Stream::from(connection).into();
+        let mut sender = IpcSenderWithContext::<ServerToClientMsg>::new(connection);
+        let mut receiver = sender.get_receiver::<ClientToServerMsg>().unwrap();
+        receiver
+            .set_recv_timeout(Some(rv::default_timeout()))
+            .unwrap();
+        let IpcRecv::Msg(ClientToServerMsg::AgentControl(request), _) = receiver.recv_client_msg()
+        else {
+            panic!("expected peer verification")
+        };
+        assert_eq!(
+            request,
+            AgentRequest::WebPeerGuarded {
+                expected_instance: cached.peer_instance.clone().unwrap(),
+                pane_id: cached.pane.id,
+                expected_kind: "codex".into(),
+                expected_session_id: "conversation".into(),
+                action: WebAgentAction::VerifyFocus,
+            }
+        );
+        let verified = outcome == Some(AgentOutcome::Ok);
+        if let Some(outcome) = outcome {
+            sender
+                .send_server_msg(ServerToClientMsg::AgentControl(AgentResponse::new(outcome)))
+                .unwrap();
+        }
+        drop(receiver);
+        drop(sender);
+        host.test.wait_for_executor(lab);
+        let result = section_body(response.try_recv().unwrap());
+        if verified {
+            assert_eq!(result["client"], host.client.get());
+        } else {
+            assert_eq!(result["error"]["code"], "action_unavailable");
+        }
+        assert_eq!(witness.snapshot().checked.len(), usize::from(verified));
+    }
+}
+
+#[test]
 fn web_section_real_peer_reload_keeps_its_id_until_a_replacement_drops_it() {
     use yinz_types::web::WebReply::Unavailable;
     let mut host = SectionBridge::new();
