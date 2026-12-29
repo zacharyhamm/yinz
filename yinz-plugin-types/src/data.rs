@@ -2171,6 +2171,9 @@ pub struct WebSection {
     pub label: String,
     /// The URL of the section's JavaScript module, below `/static/plugins/<id>/`.
     pub module: String,
+    /// Opaque identity for matching agent cards to this registration in an open page.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub registration: String,
 }
 
 /// One publisher's declarative mapping from a pane annotation to an agent card.

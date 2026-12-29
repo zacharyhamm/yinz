@@ -3060,6 +3060,7 @@ fn web_agent_card_mapping_only_emits_complete_bounded_displays() {
         "link":{"page":"issues","field":"id"}
     }))
     .unwrap();
+    let card = (card, "registration".to_owned());
     let project = |issue: Value, remaining: &mut usize| {
         let mut row = json!({"state":"busy","pane_annotations":{"swamp.issue":issue,"other.private":"private"}});
         map_agent_cards(&mut row, std::slice::from_ref(&card), remaining);
@@ -3067,7 +3068,7 @@ fn web_agent_card_mapping_only_emits_complete_bounded_displays() {
     };
     let valid = json!({"id":3618,"status":"triaged","extra":"private"});
     let expected = json!({"state":"busy","plugin_cards":[{
-        "id":"issue","section":"lab","text":"#3618 · triaged","badge":true,"path":"issues/3618"
+        "id":"issue","section":"lab","registration":"registration","text":"#3618 · triaged","badge":true,"path":"issues/3618"
     }]});
     let bare = json!({"state":"busy"});
     let mut remaining = expected.to_string().len() - bare.to_string().len();
@@ -3083,6 +3084,8 @@ fn web_agent_card_mapping_only_emits_complete_bounded_displays() {
         json!({"id":"../escape","status":"yes"}),
         json!({"id":1,"status":{"private":true}}),
         json!({"id":1,"status":"\n"}),
+        json!({"id":3618,"status":"\u{feff}"}),
+        json!({"id":3618,"status":" \u{feff} "}),
         json!({"id":1,"status":"x".repeat(128)}),
     ] {
         assert_eq!(project(issue, &mut remaining), bare);

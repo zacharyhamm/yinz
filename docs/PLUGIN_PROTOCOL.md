@@ -1799,8 +1799,9 @@ The web interface commands require `RunCommands`.
 - [`HttpAgentCard`](#agent-card-mappings) adds a label or link to live agent
   cards in the builtin app. It also requires `ReadApplicationState`. The reply is Unit.
 - `GetHttpSections` returns the registered sections in registration order, each
-  with `id`, `label` and the module's URL. It includes the reserved sections of a
-  plugin that is reloading or crashed.
+  with `id`, `label`, the module's URL and an opaque `registration` value that
+  changes each time a section is registered. It includes the reserved sections
+  of a plugin that is reloading or crashed.
 - `HttpRespond {request_id, response}` answers one web request delivered to
   this instance. `response` is JSON:
   `{"status":200,"headers":{"content-type":"…"},"body":"…"}`. An unknown or
@@ -1887,8 +1888,10 @@ Only the builtin list uses these mappings. The host checks the app's and
 each publisher's read permission, even for a shared key. It selects distinct
 keys once per list and discards raw annotations before replying to the app.
 A row with matches gains `plugin_cards`, an array of objects with `id`,
-`section`, `text`, `badge` and optional `path` such as `issues/3618`. The
-display fields together have a separate 64 KiB limit per response. A missing,
+`section`, `registration`, `text`, `badge` and optional `path` such as `issues/3618`.
+The app shows a contribution only when both the section ID and registration
+match the page's bootstrap. Reload the page after a section changes.
+The display fields together have a separate 64 KiB limit per response. A missing,
 invalid, denied or oversized contribution is omitted in full. Without
 registrations the list selects no keys and adds no fields.
 

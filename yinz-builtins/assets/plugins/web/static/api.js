@@ -67,7 +67,11 @@ function normalizeSections(raw) {
     const { id, label, module } = entry;
     if (!validSectionId(id) || !validSectionLabel(label) || !validSectionModule(module)) continue;
     if (sections.some((section) => section.id === id)) continue;
-    sections.push(Object.freeze({ id, label, module }));
+    const section = { id, label, module };
+    if (typeof entry.registration === 'string' && /^[a-f0-9]{32}$/.test(entry.registration)) {
+      section.registration = entry.registration;
+    }
+    sections.push(Object.freeze(section));
   }
   return Object.freeze(sections);
 }

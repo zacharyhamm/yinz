@@ -642,7 +642,12 @@ function App({ initialNotice }) {
       const pushed = markEntry();
       shortenFailure();
       const position = capturedScroll ?? (pushed ? visiblePosition() : null);
-      if (position) listScroll.set(previousEntry, position);
+      if (position) {
+        // A Forward traversal can revisit the same issue after focus moved in the list.
+        const card = listScroll.get(previousEntry)?.card;
+        if (card?.href === hash) position.card = card;
+        listScroll.set(previousEntry, position);
+      }
       lastHash = hash;
       const next = currentRoute();
       // `from` names the view being left, so views can move focus when the
@@ -673,6 +678,10 @@ function App({ initialNotice }) {
   }, [toast, logoutProgress]);
   const env = {
     agentTabs,
+    rememberCard(card) {
+      // Preserve the native link and keep the origin in this document only.
+      listScroll.set(lastEntry, { ...visibleListPosition(), card });
+    },
     rememberTab(key, tab) {
       setAgentTabs((tabs) => tabs.get(key) === tab ? tabs : new Map(tabs).set(key, tab));
     },

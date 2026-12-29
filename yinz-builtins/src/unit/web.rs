@@ -66,6 +66,7 @@ fn section(id: &str, label: &str) -> WebSection {
         id: id.into(),
         label: label.into(),
         module: format!("/static/plugins/{id}/main.js"),
+        registration: "a".repeat(32),
     }
 }
 

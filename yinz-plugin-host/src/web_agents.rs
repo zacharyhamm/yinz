@@ -699,15 +699,17 @@ fn project_annotations(
     }
 }
 
-fn card_display(card: &WebAgentCard, annotation: &Value) -> Option<Value> {
+fn card_display(card: &WebAgentCard, registration: &str, annotation: &Value) -> Option<Value> {
     let field = |name: &str| {
         let value = annotation.get(name)?;
         if let Some(n) = value.as_u64() {
             return Some(n.to_string());
         }
         let text = value.as_str()?;
-        (text.len() <= 128 && !text.trim().is_empty() && !text.chars().any(char::is_control))
-            .then(|| text.to_owned())
+        (text.len() <= 128
+            && crate::web_host::nonblank_label(text)
+            && !text.chars().any(char::is_control))
+        .then(|| text.to_owned())
     };
     let mut text = String::new();
     for part in &card.label {
@@ -717,8 +719,10 @@ fn card_display(card: &WebAgentCard, annotation: &Value) -> Option<Value> {
     if text.len() > 128 {
         return None;
     }
-    let mut display =
-        json!({"id":card.id, "section":card.section, "text":text, "badge":card.badge});
+    let mut display = json!({
+        "id":card.id, "section":card.section, "registration":registration,
+        "text":text, "badge":card.badge
+    });
     if let Some(link) = &card.link {
         let id = field(&link.field)?;
         if !id
@@ -732,7 +736,7 @@ fn card_display(card: &WebAgentCard, annotation: &Value) -> Option<Value> {
     Some(display)
 }
 
-fn map_agent_cards(row: &mut Value, cards: &[WebAgentCard], remaining: &mut usize) {
+fn map_agent_cards(row: &mut Value, cards: &[(WebAgentCard, String)], remaining: &mut usize) {
     // Remove the entire selection before returning to the builtin, even on invalid input.
     let Some(annotations) = row
         .as_object_mut()
@@ -741,10 +745,10 @@ fn map_agent_cards(row: &mut Value, cards: &[WebAgentCard], remaining: &mut usiz
         return;
     };
     let mut displays = Vec::new();
-    for card in cards {
+    for (card, registration) in cards {
         let Some(display) = annotations
             .get(&card.key)
-            .and_then(|a| card_display(card, a))
+            .and_then(|a| card_display(card, registration, a))
         else {
             continue;
         };
@@ -1864,7 +1868,7 @@ fn execute(
                 Vec::new()
             };
             let mut keys = pane_annotation_keys;
-            for card in &cards {
+            for (card, _) in &cards {
                 if !keys.contains(&card.key) {
                     keys.push(card.key.clone());
                 }

@@ -21,8 +21,8 @@ pub(super) struct Registration {
 }
 
 impl Registration {
-    fn owns_section(&self, state: &super::State) -> bool {
-        state.sections.iter().any(|s| {
+    fn owned_section<'a>(&self, state: &'a super::State) -> Option<&'a super::Section> {
+        state.sections.iter().find(|s| {
             s.plugin == self.plugin
                 && s.id == self.mapping.section
                 && WebHost::live_in(state, s).is_some_and(|live| live.generation == self.generation)
@@ -90,7 +90,7 @@ impl WebHost {
             grants,
         };
         anyhow::ensure!(
-            card.owns_section(&state),
+            card.owned_section(&state).is_some(),
             "agent card requires this instance's live web section"
         );
         if let Some(old) = state
@@ -114,7 +114,11 @@ impl WebHost {
 
     /// Called once after the native snapshot, including any wait for labels. Check each
     /// publisher independently even when another publisher selected the same key.
-    pub(crate) fn agent_cards(&self, app: PluginId, generation: Option<u64>) -> Vec<WebAgentCard> {
+    pub(crate) fn agent_cards(
+        &self,
+        app: PluginId,
+        generation: Option<u64>,
+    ) -> Vec<(WebAgentCard, String)> {
         let state = self.state();
         if state.cards.is_empty()
             || !Self::sections_active_in(&state)
@@ -127,8 +131,11 @@ impl WebHost {
         state
             .cards
             .iter()
-            .filter(|card| card.owns_section(&state) && card.permitted())
-            .map(|c| c.mapping.clone())
+            .filter_map(|card| {
+                let section = card.owned_section(&state)?;
+                card.permitted()
+                    .then(|| (card.mapping.clone(), section.registration.clone()))
+            })
             .collect()
     }
 }

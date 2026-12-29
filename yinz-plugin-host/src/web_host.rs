@@ -57,6 +57,8 @@ const MAX_SECTIONS: usize = 8;
 #[derive(Debug)]
 struct Section {
     id: String,
+    // IDs and module URLs can both be reused while an old tab still has the module cached.
+    registration: String,
     plugin: PluginId,
     /// Kept while the section is not live, so the app still lists it. Its page then says that it
     /// cannot be shown, and links to it work again once the plugin is back.
@@ -91,8 +93,7 @@ impl SectionRequest {
         anyhow::ensure!(
             label.chars().count() <= 32
                 && !label.chars().any(char::is_control)
-                // JavaScript's trim also removes U+FEFF.
-                && !label.chars().all(|c| c.is_whitespace() || c == '\u{feff}'),
+                && nonblank_label(&label),
             "invalid section label: use 1 to 32 characters without control characters"
         );
         let component = |part: &str| {
@@ -111,6 +112,11 @@ impl SectionRequest {
         Ok(Self { id, label, module })
     }
 }
+// JavaScript's trim also removes U+FEFF.
+pub(crate) fn nonblank_label(text: &str) -> bool {
+    !text.chars().all(|c| c.is_whitespace() || c == '\u{feff}')
+}
+
 fn valid_section_id(id: &str) -> bool {
     let mut letters = id.bytes();
     id.len() <= 32
@@ -545,12 +551,14 @@ impl WebHost {
             "only a running plugin can register a section"
         );
         let module = format!("{}{module}", section_prefix(&id));
+        let registration = uuid::Uuid::new_v4().simple().to_string();
         let live = Some(LiveSection { generation, files });
         if let Some(section) = state.sections.iter_mut().find(|section| section.id == id) {
             anyhow::ensure!(
                 section.plugin == plugin,
                 "section {id} belongs to another plugin"
             );
+            section.registration = registration;
             section.label = label;
             section.module = module;
             section.live = live;
@@ -562,6 +570,7 @@ impl WebHost {
             );
             state.sections.push(Section {
                 id,
+                registration,
                 plugin,
                 label,
                 module,
@@ -585,6 +594,7 @@ impl WebHost {
                 id: section.id.clone(),
                 label: section.label.clone(),
                 module: section.module.clone(),
+                registration: section.registration.clone(),
             })
             .collect())
     }

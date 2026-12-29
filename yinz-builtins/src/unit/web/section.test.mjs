@@ -9,15 +9,16 @@ const { agentCardItems, parseHash } = await import(staticUrl('app-route.js'));
 const SECTION = Object.freeze({ id: 'lab', label: 'Lab', module: '/static/plugins/lab/main.js' });
 
 test('agent cards accept plain text and build links only to known sections', () => {
-  const card = { id: 'issue', section: 'lab', text: '#3618 · triaged', badge: true, path: 'issues/3618' };
-  const rival = { ...card, section: 'rival', badge: false, text: '<b>', path: undefined };
-  const sections = [SECTION, { id: 'rival' }];
+  const card = { id: 'issue', section: 'lab', registration: 'a'.repeat(32), text: '#3618 · triaged', badge: true, path: 'issues/3618' };
+  const rival = { ...card, section: 'rival', registration: 'b'.repeat(32), badge: false, text: '<b>', path: undefined };
+  const sections = [{ ...SECTION, registration: card.registration }, { id: 'rival', registration: rival.registration }];
   assert.deepEqual(agentCardItems([card, rival, card], sections), [
     { key: 'lab:issue', text: '#3618 · triaged', badge: true, href: '#/s/lab/issues/3618' },
     { key: 'rival:issue', text: '<b>', badge: false, href: null },
   ]);
   assert.deepEqual(agentCardItems(undefined, sections), []);
-  for (const bad of [{ section: 'gone' }, { path: '../a' }, { path: 'https://x' }, { path: '%2F/x' },
+  assert.deepEqual(agentCardItems([card], [SECTION]), []);
+  for (const bad of [{ registration: undefined }, { registration: rival.registration }, { section: 'gone' }, { path: '../a' }, { path: 'https://x' }, { path: '%2F/x' },
     { path: null }, { text: 'x'.repeat(129) }, { text: '\n' }, { badge: 'yes' }, { id: '' }]) {
     assert.deepEqual(agentCardItems([{ ...card, ...bad }], sections), []);
   }

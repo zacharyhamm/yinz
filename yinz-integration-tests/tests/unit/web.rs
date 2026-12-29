@@ -2871,6 +2871,7 @@ fn web_registered_sections_map_live_agent_cards_and_drop_them_on_unload() {
     let dir = private_data();
     set(dir.path());
     let (_, url) = stage_section_plugin(dir.path(), "issues");
+    let (_, rival) = stage_section_plugin(dir.path(), "rival");
     let layout = r##"layout {
         pane metadata=r#"{"swamp.issue":{"id":3618,"status":"triaged","audit":"selected-private"},"other.secret":"unselected-private"}"#
     }"##;
@@ -2905,10 +2906,14 @@ fn web_registered_sections_map_live_agent_cards_and_drop_them_on_unload() {
         list()["agents"][0]["ref"]["session_id"] == "web-native"
     });
     let row = &list()["agents"][0];
+    let original = &page_sections(addr, "/").unwrap()[0];
+    let registration = original["registration"].as_str().unwrap();
+    assert!(!registration.is_empty());
     assert_eq!(
         row["plugin_cards"],
         serde_json::json!([{
-            "id":"issue","section":"lab","badge":true,"text":"#3618 · triaged","path":"issues/3618"
+            "id":"issue","section":"lab","registration":registration,
+            "badge":true,"text":"#3618 · triaged","path":"issues/3618"
         }])
     );
     assert_ne!(row["state"], "triaged");
@@ -2918,6 +2923,16 @@ fn web_registered_sections_map_live_agent_cards_and_drop_them_on_unload() {
     let after = &list()["agents"][0];
     assert_eq!(after["ref"], row["ref"]);
     assert!(after.get("plugin_cards").is_none());
+
+    start_section_plugin(&session, &rival, "lab");
+    wait_sections(addr, &["lab"]);
+    let replacement = &page_sections(addr, "/").unwrap()[0];
+    assert_eq!(replacement["module"], original["module"]);
+    let next = replacement["registration"].as_str().unwrap();
+    assert_ne!(registration, next);
+    wait_http("the new owner's agent card", || {
+        list()["agents"][0]["plugin_cards"][0]["registration"] == next
+    });
     session.quit();
     records.empty();
 }
@@ -2938,13 +2953,15 @@ fn web_registered_sections_join_the_builtin_app_with_assets_and_authenticated_ro
     wait_sections(addr, &["fixture", "fixture-broken", "rival"]);
     let sections = page_sections(addr, "/").unwrap();
     assert_eq!(sections, page_sections(addr, "/login").unwrap());
-    let fixture = serde_json::json!({
-        "id": "fixture", "label": "Fixture", "module": "/static/plugins/fixture/main.js",
-    });
-    assert!(
-        sections.as_array().unwrap().contains(&fixture),
-        "{sections}"
-    );
+    let fixture = sections
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "fixture")
+        .unwrap();
+    assert_eq!(fixture["label"], "Fixture");
+    assert_eq!(fixture["module"], "/static/plugins/fixture/main.js");
+    assert!(fixture["registration"].is_string());
 
     // The same policy as an app without sections, for the pages and the public modules.
     let page = fetch(addr, "GET", "/", "");

@@ -1133,6 +1133,8 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
       pane.current.focus({ preventScroll: true });
       return;
     }
+    // On wide screens the restored list owns focus after a visit from a card link.
+    if (wide && route.navigation?.from === 'section' && route.navigation.position?.card) return;
     // A Timeline opened from a section replaced the control that opened it.
     const fromSection = !implicit && route.navigation?.from === 'section' && !focusedNavigations.has(route.navigation);
     if (fromSection) focusedNavigations.add(route.navigation);

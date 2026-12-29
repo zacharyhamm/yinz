@@ -402,18 +402,16 @@ fn web_section_ids_belong_to_the_first_plugin_and_refusals_change_nothing() {
     assert_eq!((before.plugin_id, before.generation), (Some(APP), 1));
     assert_eq!(listed(&host), ["lab", "rival"]);
 
+    let previous = host.sections(APP, 1).unwrap();
     let renamed = SectionRequest::new("lab".into(), "Renamed".into(), "new.js".into()).unwrap();
     host.register_section(LAB, 2, renamed, [("new.js".to_owned(), page())].into())
         .unwrap();
     let sections = host.sections(APP, 1).unwrap();
-    assert_eq!(
-        sections[0],
-        WebSection {
-            id: "lab".into(),
-            label: "Renamed".into(),
-            module: "/static/plugins/lab/new.js".into(),
-        }
-    );
+    assert_eq!(sections[0].id, "lab");
+    assert_eq!(sections[0].label, "Renamed");
+    assert_eq!(sections[0].module, "/static/plugins/lab/new.js");
+    assert_ne!(sections[0].registration, previous[0].registration);
+    assert_eq!(sections[1], previous[1]);
     let current = site.current().unwrap();
     assert!(current.lookup("/static/plugins/lab/new.js").is_some());
     assert!(current.lookup("/static/plugins/lab/js/main.js").is_none());
@@ -629,7 +627,12 @@ fn mapping(section: &str, id: &str) -> yinz_types::data::WebAgentCard {
 fn web_agent_cards_follow_section_ownership_and_live_grants_even_for_shared_keys() {
     use yinz_types::data::PermissionType::{ReadApplicationState, RunCommands};
     let (host, _) = section_host();
-    let cards = || host.agent_cards(APP, Some(1));
+    let cards = || {
+        host.agent_cards(APP, Some(1))
+            .into_iter()
+            .map(|(mapping, _)| mapping)
+            .collect::<Vec<_>>()
+    };
     assert!(cards().is_empty());
     claim(&host, LAB, 2, "lab").unwrap();
     claim(&host, RIVAL, 3, "other").unwrap();

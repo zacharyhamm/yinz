@@ -116,7 +116,11 @@ export function SectionPage({ env, route, section, tiers }) {
     cancelRestore.current?.();
     cancelRestore.current = null;
     const saved = navigation.position;
-    if (saved?.section !== section.id || !Number.isFinite(saved.top)) return;
+    if (saved?.section !== section.id || !Number.isFinite(saved.top)) {
+      // A cached module can fill the shared document before the list offset is clamped.
+      if (navigation.pushed && navigation.from !== 'section') sectionScrollPort().scrollTop = 0;
+      return;
+    }
     cancelRestore.current = restoreScroll({ port: sectionScrollPort, top: saved.top, watch: watchContent(mountPoint.current) });
   }, [route, section.id]);
   useLayoutEffect(() => () => cancelRestore.current?.(), []);

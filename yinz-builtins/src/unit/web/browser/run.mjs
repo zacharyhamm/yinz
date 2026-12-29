@@ -7404,13 +7404,25 @@ function longList(fx) {
     ...Array.from({ length: 14 }, (_, i) => row(fx, `live:dev:${20 + i}`, 'busy', { title: `Long list agent ${20 + i}` }))];
 }
 
+async function labRegistration(page) {
+  return page.evaluate(() => JSON.parse(document.getElementById('yinz-config').textContent)
+    .sections.find((section) => section.id === 'lab').registration);
+}
+
+function issueLink(registration, id) {
+  return { id: 'issue', section: 'lab', registration, text: `#${id} · triaged`, badge: true, path: `issues/${id}` };
+}
+
 async function sectionsAgentCard(open) {
   const { page, fx } = await open({ viewport: { width: 320, height: 640 } });
-  fx.rows = [row(fx, AGENT_ID, 'busy', { plugin_cards: [
-    { id: 'issue', section: 'lab', text: '#3618 · triaged', badge: true, path: 'issues/3618' },
-    { id: 'note', section: 'lab', text: '<img src="x">' + 'x'.repeat(100), badge: false },
-  ] })];
+  fx.rows = [row(fx, AGENT_ID, 'busy')];
   await openList(page);
+  const registration = await labRegistration(page);
+  fx.rows[0].plugin_cards = [
+    issueLink(registration, 3618),
+    { id: 'note', section: 'lab', registration, text: '<img src="x">' + 'x'.repeat(100), badge: false },
+  ];
+  await fixturePoll(page, fx, '/api/agents');
   const home = hashOf(page);
   const main = page.locator('.agent-card > a.agent-open-area');
   const issue = page.getByRole('link', { name: '#3618 · triaged', exact: true });
@@ -7437,6 +7449,82 @@ async function sectionsAgentCard(open) {
   await until('card opens the agent', async () => hashOf(page) === detailHash() && await exists(page, '#timeline .event'));
   await page.goBack();
   await until('Back from the agent', async () => hashOf(page) === home && await issue.isVisible());
+}
+
+async function sectionsCardHistory(open, desktop) {
+  const viewport = desktop ? { width: 1280, height: 800 } : { width: 320, height: 640 };
+  const { page, fx } = await open({ viewport });
+  fx.rows = Array.from({ length: 23 }, (_, i) => row(fx, `live:dev:${20 + i}`, desktop && i >= 10 ? 'waiting' : 'busy'));
+  await openList(page);
+  const registration = await labRegistration(page);
+  const first = fx.rows[16];
+  const second = fx.rows[17];
+  first.plugin_cards = [issueLink(registration, 3618)];
+  second.plugin_cards = [issueLink(registration, 42)];
+  await fixturePoll(page, fx, '/api/agents');
+  if (desktop) await page.click('#list-filter-waiting');
+  const link = page.locator(`${cardSelector(first.id)} .card-sections a`);
+  await link.evaluate((el) => el.scrollIntoView({ block: 'center' }));
+  await link.focus();
+  check(await link.evaluate((el) => (el.closest('.split-view > .list-page') ?? document.scrollingElement).scrollTop > 100),
+    'issue must be below the fold');
+  await page.keyboard.press('Enter');
+  await fixtureReady(page, 'issues/3618');
+  // Wait for both font subsets before measuring, as in sectionsScrollReturn.
+  await waitForAppFont(page);
+  await waitForAppFont(page, 'U+100-10FFFF');
+  await scrollSectionTo(page, 500);
+  await nextFrame(page);
+  await page.goBack();
+  await until('Back restores focus to the visible issue', () => focusedListCardVisible(link));
+  if (desktop) {
+    check(await page.getAttribute('#list-filter-waiting', 'aria-pressed') === 'true' &&
+      (await shownCards(page)).length === 13, 'Back lost the Waiting filter');
+  } else {
+    await page.keyboard.press('Tab');
+    check(await activeIs(page, `${cardSelector(second.id)} .agent-open-area`), 'Tab restarted at the top of Agents');
+  }
+  await page.goForward();
+  await fixtureReady(page, 'issues/3618');
+  await nextFrame(page);
+  const restored = await sectionScrollTop(page);
+  check(Math.abs(restored - 500) < 2, `Forward restored the issue to ${restored} instead of 500`);
+  await page.goBack();
+  await until('Back restores the issue again', () => focusedListCardVisible(link));
+  if (desktop) {
+    await page.click(`${cardSelector(first.id)} .agent-open-area`);
+    await until('agent detail beside the filtered list', () => hashOf(page).startsWith('#/a/'));
+  }
+  const nextLink = page.locator(`${cardSelector(second.id)} .card-sections a`);
+  await nextLink.click();
+  await fixtureReady(page, 'issues/42');
+  check(await sectionScrollTop(page) === 0, 'a fresh issue inherited the list offset');
+  await page.goBack();
+  await until('Back to the tapped issue', () => focusedListCardVisible(nextLink));
+  await page.keyboard.press('Enter');
+  await fixtureReady(page, 'issues/42');
+  check(await sectionScrollTop(page) === 0, 'keyboard activation inherited the list offset');
+  delete second.plugin_cards;
+  await page.goBack();
+  await focusedOn(page, 'main', 'missing card link falls back to the list');
+
+  // A new publisher claims the same ID and module URL while this tab still caches the first.
+  const replacement = 'b'.repeat(32);
+  first.plugin_cards = [issueLink(replacement, 495)];
+  await fixturePoll(page, fx, '/api/agents');
+  check(!await exists(page, '.card-sections'), 'a stale bootstrap exposed the new publisher’s issue');
+  await page.addInitScript((registration) => {
+    document.addEventListener('readystatechange', () => {
+      const node = document.getElementById('yinz-config');
+      if (document.readyState !== 'interactive' || !node) return;
+      const config = JSON.parse(node.textContent);
+      config.sections.find((section) => section.id === 'lab').registration = registration;
+      node.textContent = JSON.stringify(config);
+    });
+  }, replacement);
+  await page.reload();
+  await page.getByRole('link', { name: '#495 · triaged' }).click();
+  await fixtureReady(page, 'issues/495');
 }
 
 async function sectionsPhoneNavigation(open) {
@@ -15873,6 +15961,8 @@ async function main() {
   }
   if (SUITE === 'sections') {
     await scenario('sections agent card links on phones', sectionsAgentCard);
+    await scenario('sections phone card history and ownership', (open) => sectionsCardHistory(open, false));
+    await scenario('sections desktop Waiting card history and ownership', (open) => sectionsCardHistory(open, true));
     await scenario('sections phone navigation, focus, reload and history', sectionsPhoneNavigation);
     await scenario('sections phone direct links, sign-out, 401 and failures', sectionsPhoneLinksAndSignOut);
     await scenario('sections phone link and menu while the plugin is down', sectionsPluginDown);

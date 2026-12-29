@@ -29844,6 +29844,9 @@
         },
         "module": {
           "type": "string"
+        },
+        "registration": {
+          "type": "string"
         }
       },
       "required": [

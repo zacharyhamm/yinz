@@ -182,7 +182,7 @@ export function listScrollPort() {
 
 export function visibleListPosition() {
   const pane = document.querySelector('.list-page');
-  return pane ? { top: listScrollPort().scrollTop, group: pane.dataset.listGroup } : null;
+  return pane ? { top: listScrollPort().scrollTop, group: pane.dataset.listGroup, filter: pane.dataset.listFilter } : null;
 }
 
 function revealControl(control, header) {
@@ -215,17 +215,19 @@ export function visibleListCardControl() {
   return focus?.wasVisible ? focus.control : null;
 }
 
+function matchingCardControl(main, { identity, kind, key }) {
+  if (!identity) return null;
+  const cards = [...main.querySelectorAll(CARD_SELECTOR)].filter((card) => card.dataset.agentRef === identity);
+  if (cards.length !== 1) return null;
+  const matches = [...cards[0].querySelectorAll(CARD_CONTROLS[kind])]
+    .filter((candidate) => candidate.dataset.key === key && !candidate.matches(':disabled'));
+  return matches.length === 1 ? matches[0] : null;
+}
+
 function restoreCardFocus(main, header, focus) {
   if (!focus || (document.activeElement !== document.body && document.activeElement !== focus.control)) return;
-  let control;
-  if (focus.identity) {
-    const cards = [...main.querySelectorAll(CARD_SELECTOR)].filter((card) => card.dataset.agentRef === focus.identity);
-    if (cards.length === 1) {
-      const matches = [...cards[0].querySelectorAll(CARD_CONTROLS[focus.kind])]
-        .filter((candidate) => candidate.dataset.key === focus.key && !candidate.matches(':disabled'));
-      if (matches.length === 1) [control] = matches;
-    }
-  } else if (focus.href && main.contains(focus.control) &&
+  let control = matchingCardControl(main, focus);
+  if (!focus.identity && focus.href && main.contains(focus.control) &&
     !focus.control.closest('.agent-card')?.dataset.agentRef &&
     focus.control.getAttribute('href') === focus.href) {
     control = focus.control;
@@ -466,7 +468,10 @@ function AgentCard({ row, session, href, identity, current, desktop, env, onKeys
     ${href ? html`<a class="card-main agent-open-area" href=${href} onClick=${onOpen} aria-current=${current ? 'page' : null} aria-label=${openLabel}>${content}</a>`
       : html`<div class="card-main">${content}</div>`}
     ${items.length ? html`<div class="card-sections">${items.map(({ key, text, href, badge }) => href
-      ? html`<a key=${key} data-key=${key} href=${href} class=${badge ? 'badge' : null}>${text}</a>`
+      ? html`<a key=${key} data-key=${key} href=${href} class=${badge ? 'badge' : null}
+          onClick=${(event) => {
+            if (plainClick(event)) env.rememberCard({ identity, key, href });
+          }}>${text}</a>`
       : html`<span key=${key} class=${badge ? 'badge' : null}>${text}</span>`)}</div>` : null}
     ${onNext ? html`<button type="button" class="link-button card-waiting-next"
       aria-label="Next waiting agent" onClick=${onNext}>${desktop ? 'Next ›' : 'Next waiting agent'}</button>` : null}
@@ -491,7 +496,8 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
   const [picker, setPicker] = useState(false);
   const [confirmAll, setConfirmAll] = useState(false);
   // In memory only, and only on desktop. Global counts and Next waiting ignore it.
-  const [cardFilter, setCardFilter] = useState('all');
+  const returningCard = navigation?.from === 'section' ? navigation.position?.card : null;
+  const [cardFilter, setCardFilter] = useState(returningCard ? navigation.position.filter : 'all');
   const [panelPinned, setPanelPinned] = useState(false);
   const filter = desktop ? cardFilter : 'all';
   const pickerFocus = useRef(null);
@@ -703,6 +709,12 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
     if (historyTop !== undefined || (pushed && !detail)) {
       listScrollPort().scrollTo({ top: historyTop ?? 0, behavior: 'instant' });
     }
+    if (returningCard) {
+      const link = historyTop !== undefined && matchingCardControl(main.current, { ...returningCard, kind: 'plugin' });
+      if (link && link.getAttribute('href') === returningCard.href) focusAndReveal(link, chrome());
+      else main.current.focus({ preventScroll: true });
+      return;
+    }
     // Leaving a section unmounts the control that was used, including at #/.
     if (navigation.from === 'section' && !detail) {
       main.current.focus({ preventScroll: true });
@@ -878,7 +890,7 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
 
   const switchGroup = groups.length > (selected ? 1 : 0) ? () => setPicker(true) : null;
   const stale = state && ['offline', 'retrying', 'error'].includes(state.status);
-  const pane = html`<div class=${cx('page list-page', singleSession && 'single-session')} data-list-group=${pageKey}>
+  const pane = html`<div class=${cx('page list-page', singleSession && 'single-session')} data-list-group=${pageKey} data-list-filter=${filter}>
     ${showPanel ? html`<nav id="tab-groups-panel" class=${cx('group-panel', panelPinned && 'group-panel-pinned')}
       aria-labelledby="tab-groups-title" ref=${panel}>
       <h2 class="group-panel-title" id="tab-groups-title">Tab Groups</h2>

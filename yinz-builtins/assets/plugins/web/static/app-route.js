@@ -153,9 +153,10 @@ export function agentCardItems(raw, sections) {
   const seen = new Set();
   for (const item of raw.slice(0, 8)) {
     if (!item || typeof item !== 'object') continue;
-    const { id, section, text, badge, path } = item;
+    const { id, section, registration, text, badge, path } = item;
     if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,32}$/.test(id) ||
-        !validSectionId(section) || !sections.some((s) => s.id === section) ||
+        !validSectionId(section) || typeof registration !== 'string' || !registration ||
+        !sections.some((s) => s.id === section && s.registration === registration) ||
         typeof text !== 'string' || !text.trim() || text.length > 128 || /[\u0000-\u001f\u007f-\u009f]/.test(text) ||
         typeof badge !== 'boolean') continue;
     if (path !== undefined && (typeof path !== 'string' || !/^[a-zA-Z0-9_-]{1,32}\/[a-zA-Z0-9_-]{1,128}$/.test(path))) continue;

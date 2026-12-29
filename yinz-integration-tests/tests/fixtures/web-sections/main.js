@@ -30,7 +30,8 @@ export function mount(element, ctx) {
   const rows = text(doc, 'ol', 'fixture-rows');
   let loaded = false;
   const showRows = () => {
-    const count = loaded && ctx.route.path === 'long' ? 80 : 0;
+    // Issues fill the document synchronously, including on a cached module visit.
+    const count = ctx.route.path.startsWith('issues/') || (loaded && ctx.route.path === 'long') ? 80 : 0;
     if (rows.children.length === count) return;
     rows.replaceChildren(...Array.from({ length: count }, (_, i) => {
       const item = doc.createElement('li');
@@ -71,6 +72,9 @@ export function mount(element, ctx) {
     button(doc, 'fixture-throw', 'Throw', () => ctx.navigate('throw')),
     rows,
   );
+  // Keep the asynchronous status below the synchronous discussion so a wrapped
+  // status cannot shift the rows after the browser restores a history entry.
+  if (ctx.route.path.startsWith('issues/')) root.append(status);
   element.append(root);
   const count = Number(doc.body.dataset.fixtureMounts || 0) + 1;
   doc.body.dataset.fixtureMounts = String(count);
