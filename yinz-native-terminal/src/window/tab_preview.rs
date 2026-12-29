@@ -372,8 +372,13 @@ impl App {
             && matches!(&message,
             ClientToServerMsg::PaneMouse(mouse)
                 if mouse.event.event_type == MouseEventType::Release && mouse.event.left);
-        let destination = self.tabs.destination(&self.state, &message);
-        if !self.write_message(message)? || release {
+        let destination =
+            if matches!(message, ClientToServerMsg::Key { .. }) && self.prefix_consumed() {
+                None
+            } else {
+                self.tabs.destination(&self.state, &message)
+            };
+        if !self.write_message(message, destination.is_some())? || release {
             return Ok(());
         }
         let count = counted.then(|| self.connection_geometry.sent.get());

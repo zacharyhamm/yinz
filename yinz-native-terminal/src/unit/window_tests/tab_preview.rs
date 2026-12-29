@@ -956,7 +956,7 @@ fn finalized_selection_keeps_the_live_bar_clickable_and_copy_on_the_source() {
 }
 
 #[test]
-fn predicted_shortcut_is_covered_by_the_warm_destination() {
+fn printable_shortcut_shows_the_warm_destination_without_echoing_in_the_source() {
     let mut r = remote_with_prediction(Some(true));
     frame(&mut r, "b", "ab", true, 0);
     assert_eq!(draw(&mut r), "b");
@@ -966,8 +966,9 @@ fn predicted_shortcut_is_covered_by_the_warm_destination() {
     r.refresh();
     r.sent();
     r.key('n');
-    r.draws(2, "$ ln");
-    assert_eq!(overlay_draw(&mut r), Some("b"));
+    r.draws(2, "$ l");
+    assert!(r.app.shown_preedit().is_none());
+    assert_eq!(draw(&mut r), "b");
     assert_eq!(r.app.state.screen().cell(2, 3).character(), ' ');
     let messages = r.sent();
     assert_eq!(messages.len(), 1);
@@ -1177,6 +1178,8 @@ fn preview_requires_a_fresh_live_click_to_open_a_link() {
                     target: if id == "a" { "b" } else { "a" }.into(),
                 }],
             )],
+            redirects: Some(vec![]),
+            held_prefix: false,
             non_navigation_plugins: vec![],
         }
         .append(&mut bytes);

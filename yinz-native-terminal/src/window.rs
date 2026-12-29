@@ -3176,10 +3176,10 @@ impl App {
     /// dropped; it is never queued or resent. A failed write on a recoverable attachment is a
     /// loss, not an error, and nothing more is written until the loop acts on it.
     fn send(&self, message: ClientToServerMsg) -> Result<()> {
-        self.write_message(message).map(|_| ())
+        self.write_message(message, false).map(|_| ())
     }
 
-    fn write_message(&self, message: ClientToServerMsg) -> Result<bool> {
+    fn write_message(&self, message: ClientToServerMsg, tab_navigation: bool) -> Result<bool> {
         if self.lost.borrow().is_some() || self.opening_writes.pending() {
             return Ok(false);
         }
@@ -3213,7 +3213,7 @@ impl App {
             sent.set(sent.get() + 1);
         }
         let navigation = focus.is_some_and(|input| self.focus_written(input));
-        self.input_written(written, navigation);
+        self.input_written(written, navigation || tab_navigation);
         Ok(true)
     }
     fn action(&self, action: Action) -> Result<()> {
@@ -5553,7 +5553,7 @@ impl App {
         let tab = self.tab_paint(
             side.is_some() || splash.is_some() || notice.is_some(),
             preedit.as_ref(),
-            scrolling || trail_active,
+            scrolling || trail_active || focus.is_some(),
         );
         let capture = self.tabs.prepare(&self.state, size, tab.capture).is_some()
             && self.prepare_tab_capture(size, origin, band);

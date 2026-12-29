@@ -14,6 +14,12 @@ fn tile(x: u16, y: u16, cols: u16, rows: u16) -> PaneRect {
 
 fn split(echo: bool, panes: Vec<PaneRect>) -> Remote {
     let mut r = Remote::open(Some(echo), forwarded(), caps::PANE_GRIDS | caps::NAVIGATION);
+    // Exercise older peers explicitly. Navigation requests counts even with echo off.
+    if !echo {
+        let mut offer = r.offer();
+        offer.features &= !caps::INPUT_ACKS;
+        r.app.handshake = session::Handshake::Selected(offer.select(None).unwrap(), None);
+    }
     r.number_panes(&(1..=panes.len() as u64).collect::<Vec<_>>());
     r.panes = panes;
     r
@@ -55,12 +61,20 @@ fn routed_frame(
     .map(|(k, d)| (k.parse().unwrap(), NavigationAction::Focus(d)))
     .chain([("n".parse().unwrap(), NavigationAction::NextTab)])
     .collect();
-    navigation_frame(r, focus, handled, prompt, redirects, shortcuts, false);
+    navigation_frame(
+        r,
+        ("a", focus),
+        handled,
+        prompt,
+        redirects,
+        shortcuts,
+        false,
+    );
 }
 
 fn navigation_frame(
     r: &mut Remote,
-    focus: usize,
+    (active, focus): (&str, usize),
     handled: u64,
     prompt: Option<&str>,
     redirects: Option<&[&str]>,
@@ -85,7 +99,7 @@ fn navigation_frame(
     }
     let mut bytes = b.finish();
     Navigation {
-        active: "a".into(),
+        active: active.into(),
         order: vec!["a".into(), "b".into()],
         non_navigation_plugins: vec![],
         bars: vec![],
@@ -260,7 +274,7 @@ fn held_focus_continuation_cannot_outlive_cancellation_or_consumption() {
             let normal = |r: &mut Remote, focus, handled| {
                 navigation_frame(
                     r,
-                    focus,
+                    ("a", focus),
                     handled,
                     None,
                     Some(&["g"]),
@@ -278,7 +292,7 @@ fn held_focus_continuation_cannot_outlive_cancellation_or_consumption() {
             let held = |r: &mut Remote| {
                 navigation_frame(
                     r,
-                    1,
+                    ("a", 1),
                     1,
                     None,
                     Some(&[]),
@@ -1082,4 +1096,56 @@ fn transient_notice_hides_click_without_forgetting_its_target() {
             assert_eq!(outline(&r), confirmed.then_some((16, 0)));
         }
     }
+}
+
+#[test]
+fn tab_preview_and_focus_share_one_input_sequence() {
+    let mut r = pair(true);
+    let update = |r: &mut Remote, active, handled, held| {
+        navigation_frame(
+            r,
+            (active, 0),
+            handled,
+            None,
+            Some(&[]),
+            vec![
+                ("l".parse().unwrap(), NavigationAction::Focus(Right)),
+                ("n".parse().unwrap(), NavigationAction::NextTab),
+            ],
+            held,
+        );
+    };
+    for tab in ["b", "a"] {
+        update(&mut r, tab, 0, false);
+        let app = &mut r.app;
+        let size = PIXELS.unwrap();
+        assert_eq!(app.tabs.prepare(&app.state, size, true), Some(tab));
+        assert!(app.prepare_tab_capture(size, (0, 0), None));
+    }
+    r.sent();
+    r.key('l');
+    assert_eq!(outline(&r), Some((9, 0)));
+    r.key('n');
+    assert_eq!(outline(&r), None);
+    assert_eq!(r.app.tabs.preview(), Some("b"));
+    assert_eq!(r.sent().len(), 2);
+    update(&mut r, "a", 1, false);
+    assert_eq!(r.app.tabs.preview(), Some("b"));
+    r.sent();
+    r.type_text("lx");
+    assert_eq!(r.sent().len(), 2);
+    assert_eq!(r.app.connection_geometry.sent.get(), 4);
+    assert_eq!(r.app.tabs.preview(), None);
+    assert_eq!(outline(&r), None);
+    assert!(r.app.shown_preedit().is_none());
+    update(&mut r, "b", 4, true);
+    r.key('n');
+    assert_eq!(r.app.tabs.preview(), Some("a"));
+    // An intervening repaint cannot rearm the one-shot binding.
+    update(&mut r, "b", 4, true);
+    r.key('n');
+    assert_eq!(r.app.tabs.preview(), None);
+    update(&mut r, "b", 6, false);
+    r.key('l');
+    assert_eq!(outline(&r), Some((9, 0)));
 }

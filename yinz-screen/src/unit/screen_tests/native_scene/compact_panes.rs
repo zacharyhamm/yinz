@@ -2350,7 +2350,9 @@ fn navigation_metadata_classifies_only_visible_floating_content() {
         .native_render_clients
         .get_mut(&NATIVE)
         .unwrap();
-    state.shortcuts.push((
+    let redirect = yinz_types::keys::KeyWithModifier::new(yinz_types::keys::BareKey::Char('g'));
+    state.shortcuts.redirects.push(redirect.clone());
+    state.shortcuts.direct.push((
         yinz_types::keys::KeyWithModifier::new(yinz_types::keys::BareKey::Char('n')),
         yinz_types::structured_render::NavigationAction::NextTab,
     ));
@@ -2364,6 +2366,7 @@ fn navigation_metadata_classifies_only_visible_floating_content() {
     assert_eq!(nav.non_navigation_plugins, [grid.token]);
     assert!(nav.bars.is_empty());
     assert!(nav.shortcuts.is_empty());
+    assert_eq!(nav.redirects, Some(vec![]));
 
     // A terminal can take focus without hiding the browser.
     add_pane_to_tab(&mut scene.screen, TAB, terminal(2), true);
@@ -2375,6 +2378,7 @@ fn navigation_metadata_classifies_only_visible_floating_content() {
     let nav = scene.windows[0].navigation.as_ref().unwrap();
     assert_eq!(nav.non_navigation_plugins, [grid.token]);
     assert_eq!(nav.shortcuts.len(), 1);
+    assert_eq!(nav.redirects, Some(vec![redirect]));
 
     scene.tab().hide_floating_panes();
     scene.settle();

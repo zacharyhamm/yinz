@@ -77,6 +77,12 @@ fn unique<T>(mut items: impl Iterator<Item = T>) -> Option<T> {
 }
 
 impl App {
+    pub(super) fn prefix_consumed(&self) -> bool {
+        self.state.navigation().is_some_and(|nav| nav.held_prefix)
+            && (!self.state.negotiated(caps::INPUT_ACKS)
+                || self.state.handled_inputs() != self.connection_geometry.sent.get())
+    }
+
     pub(super) fn focus_input(&self, message: &ClientToServerMsg) -> Option<Input> {
         if !self.state.negotiated(caps::NAVIGATION) {
             return None;
@@ -86,10 +92,7 @@ impl App {
                 let nav = self.state.navigation()?;
                 // Even a mismatch consumes a held sequence. Successful writes
                 // advance sent, so a repaint before the ack cannot rearm it.
-                if nav.held_prefix
-                    && (!self.state.negotiated(caps::INPUT_ACKS)
-                        || self.state.handled_inputs() != self.connection_geometry.sent.get())
-                {
+                if self.prefix_consumed() {
                     return Some(Input::Shortcut(None));
                 }
                 let redirects = nav.redirects.as_ref();
