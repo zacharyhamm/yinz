@@ -2056,6 +2056,8 @@ impl OpeningGeometry {
 struct ConnectionGeometry {
     /// Successful counted writes, retained with a live attachment across switches.
     sent: std::cell::Cell<u64>,
+    /// Last key whose routing must be confirmed before predicting relative tabs.
+    tab_routing_pending: Option<u64>,
     pane_metrics: Option<yinz_types::structured_render::PaneMetrics>,
     seed: Size,
     first_frame_deadline: Instant,
@@ -2071,6 +2073,7 @@ impl ConnectionGeometry {
     fn new(seed: Size, now: Instant) -> Self {
         Self {
             sent: Default::default(),
+            tab_routing_pending: None,
             pane_metrics: None,
             seed,
             first_frame_deadline: now + FIRST_FRAME_TIMEOUT,

@@ -372,16 +372,35 @@ impl App {
             && matches!(&message,
             ClientToServerMsg::PaneMouse(mouse)
                 if mouse.event.event_type == MouseEventType::Release && mouse.event.left);
-        let destination =
-            if matches!(message, ClientToServerMsg::Key { .. }) && self.prefix_consumed() {
-                None
-            } else {
-                self.tabs.destination(&self.state, &message)
-            };
+        // A redirect can start a sequence before the held-prefix frame arrives.
+        // Every key under uncertain routing can itself consume or extend it.
+        let uncertain = self.connection_geometry.tab_routing_pending.is_some();
+        let changes_routing = if let ClientToServerMsg::Key { key, .. } = &message {
+            uncertain
+                || self.state.navigation().is_some_and(|nav| {
+                    nav.held_prefix
+                        || nav
+                            .redirects
+                            .as_ref()
+                            .is_some_and(|keys| keys.contains(key))
+                })
+        } else {
+            false
+        };
+        let destination = if matches!(message, ClientToServerMsg::Key { .. })
+            && (uncertain || self.prefix_consumed())
+        {
+            None
+        } else {
+            self.tabs.destination(&self.state, &message)
+        };
         if !self.write_message(message, destination.is_some())? || release {
             return Ok(());
         }
         let count = counted.then(|| self.connection_geometry.sent.get());
+        if changes_routing {
+            self.connection_geometry.tab_routing_pending = count;
+        }
         let previous = self.tabs.pending.take();
         self.state.supersede_navigation();
         if self.tabs.layout.is_some()
@@ -413,6 +432,14 @@ impl App {
             self.tabs = Tabs::default();
             return;
         };
+        if nav.redirects.is_some()
+            && self
+                .connection_geometry
+                .tab_routing_pending
+                .is_some_and(|count| self.state.handled_inputs() >= count)
+        {
+            self.connection_geometry.tab_routing_pending = None;
+        }
         let layout = Layout {
             connection: self.connection_id,
             generation: self.state.negotiation_generation(),

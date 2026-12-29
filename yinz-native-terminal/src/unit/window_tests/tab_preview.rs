@@ -87,6 +87,18 @@ fn frame_with_metadata(
     bound: bool,
     ack: u64,
     prompt: Option<&str>,
+    metadata: (&str, Vec<u64>),
+) {
+    frame_with_routing(r, active, order, (bound, false), ack, prompt, metadata);
+}
+
+fn frame_with_routing(
+    r: &mut Remote,
+    active: &str,
+    order: &str,
+    (bound, held_prefix): (bool, bool),
+    ack: u64,
+    prompt: Option<&str>,
     (painted_order, non_navigation_plugins): (&str, Vec<u64>),
 ) {
     let tiles = if painted_order.is_empty() {
@@ -122,7 +134,9 @@ fn frame_with_metadata(
         builder.push_input_ack(ack);
     }
     let mut bytes = builder.finish();
-    let shortcuts = if bound {
+    let shortcuts = if held_prefix {
+        vec![("n".parse().unwrap(), NavigationAction::PreviousTab)]
+    } else if bound {
         vec![
             (
                 KeyWithModifier::new(BareKey::Char('n')),
@@ -140,8 +154,12 @@ fn frame_with_metadata(
         active: active.into(),
         order: order.chars().map(|c| c.to_string()).collect(),
         shortcuts,
-        redirects: Some(vec![]),
-        held_prefix: false,
+        redirects: Some(if bound && !held_prefix {
+            vec!["g".parse().unwrap()]
+        } else {
+            vec![]
+        }),
+        held_prefix,
         non_navigation_plugins,
         bars: vec![(
             r.grids.as_ref().unwrap().panes[0].token,
@@ -226,6 +244,81 @@ fn click(r: &mut Remote, column: u16) {
         app.mouse(event, (false, false, false, false)).unwrap();
     }
     app.buttons.0 = false;
+}
+
+fn held_frame(r: &mut Remote, ack: u64) {
+    frame_with_routing(r, "a", "abc", (true, true), ack, None, ("abc", vec![]));
+}
+
+#[test]
+fn rapid_prefix_waits_for_routing_through_repaints_and_immediate_typing() {
+    for repaint in [false, true] {
+        let mut r = warm();
+        r.sent();
+        r.key('g');
+        if repaint {
+            frame(&mut r, "a", "abc", true, 0);
+        }
+        r.key('n');
+        live(&mut r, "a");
+        r.key('x');
+        let mut sent = r.sent();
+        sent.retain(|message| !message.starts_with("RenderFrameAck"));
+        assert_eq!(sent.len(), 3, "{sent:?}");
+        assert_eq!(r.app.connection_geometry.sent.get(), 3);
+        for (message, byte) in sent.iter().zip(b"gnx") {
+            assert!(message.contains(&format!("raw_bytes: [{byte}]")));
+        }
+        held_frame(&mut r, 1);
+        live(&mut r, "a");
+        frame(&mut r, "c", "abc", true, 3);
+        live(&mut r, "c");
+        r.key('p');
+        assert_eq!(draw(&mut r), "b");
+    }
+}
+
+#[test]
+fn confirmed_prefix_is_consumed_once_even_on_mismatch() {
+    for key in ['n', 'x'] {
+        let mut r = warm();
+        r.key('g');
+        held_frame(&mut r, 1);
+        r.key(key);
+        let target = if key == 'n' { "c" } else { "a" };
+        assert_eq!(draw(&mut r), target);
+        frame(&mut r, "a", "abc", true, 1);
+        r.key('n');
+        live(&mut r, "a");
+        let last = if key == 'n' { "a" } else { "b" };
+        frame(&mut r, last, "abc", true, 3);
+        live(&mut r, last);
+        r.key('p');
+        assert_eq!(draw(&mut r), if last == "a" { "c" } else { "a" });
+    }
+}
+
+#[test]
+fn cancelled_prefix_restores_direct_routing_only_after_covering_ack() {
+    let mut r = warm();
+    r.type_text("gx");
+    frame(&mut r, "a", "abc", true, 1);
+    r.key('n');
+    live(&mut r, "a");
+    frame(&mut r, "b", "abc", true, 3);
+    live(&mut r, "b");
+    r.key('n');
+    assert_eq!(draw(&mut r), "c");
+}
+
+#[test]
+fn dropped_prefix_does_not_block_shortcuts() {
+    let mut r = warm();
+    let sender = r.app.sender.take();
+    r.key('g');
+    r.app.sender = sender;
+    r.key('n');
+    assert_eq!(draw(&mut r), "b");
 }
 
 #[test]
@@ -1124,6 +1217,9 @@ fn shortcuts_require_ack_support_and_remote_navigation() {
         frame(&mut r, id, "ab", true, 0);
         live(&mut r, id);
     }
+    r.type_text("gn");
+    live(&mut r, "a");
+    frame_with_routing(&mut r, "a", "ab", (true, true), 0, None, ("ab", vec![]));
     r.key('n');
     live(&mut r, "a");
     click(&mut r, 6);
