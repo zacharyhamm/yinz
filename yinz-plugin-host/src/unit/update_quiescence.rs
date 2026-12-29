@@ -126,6 +126,7 @@ fn web_agents_native_snapshot_blocks_quiescence_and_paused_calls_never_dispatch(
     let (shutdown, _shutdown_rx) = tokio::sync::mpsc::channel(1);
     let job = crate::web_agent_tasks::dispatch(
         call.clone(),
+        Default::default(),
         false,
         &tasks,
         senders.clone(),
@@ -141,10 +142,16 @@ fn web_agents_native_snapshot_blocks_quiescence_and_paused_calls_never_dispatch(
     };
     assert!(tasks.wait_until(Instant::now()).is_err());
     // The reply sender is the observed barrier: until released the native read is outstanding.
-    assert!(
-        crate::web_agent_tasks::dispatch(call.clone(), true, &tasks, senders, data, shutdown)
-            .is_none()
-    );
+    assert!(crate::web_agent_tasks::dispatch(
+        call.clone(),
+        Default::default(),
+        true,
+        &tasks,
+        senders,
+        data,
+        shutdown
+    )
+    .is_none());
     assert!(screen.is_empty());
     let (paused, _) = plugin
         .recv_timeout(yinz_test_support::default_timeout())

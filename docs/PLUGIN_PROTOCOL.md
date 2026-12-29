@@ -380,6 +380,7 @@ interface CommandArgs {
   HidePaneWithId: Wire<"PaneId">;
   HideSelf: undefined;
   HighlightAndUnhighlightPanes: [Wire<"PaneId">[], Wire<"PaneId">[]];
+  HttpAgentCard: Wire<"WebAgentCard">;
   /** Web interface commands for the configured web plugin; see "Web interface commands". */
   HttpAssets: { directory: string; prefix: string };
   HttpPublish: { body: string; content_type: string; path: string };
@@ -685,6 +686,7 @@ interface CommandReplies {
   HidePaneWithId: null;
   HideSelf: null;
   HighlightAndUnhighlightPanes: null;
+  HttpAgentCard: null;
   HttpAssets: null;
   HttpPublish: null;
   HttpRespond: null;
@@ -1789,11 +1791,13 @@ rate-limited checks back off from 15 minutes to one hour while honoring longer
 
 ## Web interface commands
 
-Six commands serve the mobile web interface. Each requires `RunCommands`.
+The web interface commands require `RunCommands`.
 
 - `HttpSection {id, label, module, directory}` adds a section to the builtin web
   app, or replaces the sender's section with that ID. Any plugin with the web
   capability and `shared true` can send it. The reply is Unit.
+- [`HttpAgentCard`](#agent-card-mappings) adds a label or link to live agent
+  cards in the builtin app. It also requires `ReadApplicationState`. The reply is Unit.
 - `GetHttpSections` returns the registered sections in registration order, each
   with `id`, `label` and the module's URL. It includes the reserved sections of a
   plugin that is reloading or crashed.
@@ -1846,6 +1850,47 @@ most 500 ms later. The app reads the sections again and publishes its pages.
 Sections apply only to the builtin app, `yinz:web`. With a custom app or without
 a web interface, the host checks the fields and the sender, then ignores the
 section. Hosts from before this command refuse it as unknown.
+
+### Agent card mappings
+
+A shared plugin with the web capability sends `HttpAgentCard` after
+`HttpSection` in each load. The section must belong to the same live instance.
+The builtin app accepts four mappings per plugin and eight per session.
+Cards list contributions by plugin ID and then registration order. Repeating
+a mapping ID within a plugin replaces it in place. Another plugin may use
+the same mapping ID. Refusals leave earlier mappings intact. Retirement
+removes mappings immediately, including while a section ID stays reserved.
+Sessions without the builtin app ignore valid registrations.
+
+```json
+{"HttpAgentCard":{
+  "id":"issue", "section":"lab", "key":"swamp.issue", "badge":true,
+  "label":[{"prefix":"#","field":"id"},{"prefix":" · ","field":"status"}],
+  "link":{"page":"issues","field":"id"}
+}}
+```
+
+- `key` names one literal pane annotation under the [native selection
+  rules](#native-agent-views). Each `field` names a direct member of that
+  JSON object. Mapping IDs, field names and page names use 1–32 ASCII
+  letters, digits, underscores or hyphens.
+- `label` concatenates one to four pairs of literal prefix and field value.
+  Each prefix allows 32 UTF-8 bytes. Values must be nonblank strings or
+  unsigned 64-bit integers. Prefixes and strings exclude control characters.
+  The final text allows 128 UTF-8 bytes. `badge` selects badge or plain styling.
+- Set `link` to null for a label. Otherwise the host appends the field value
+  to `page` as a single segment of 1–128 ASCII letters, digits, underscores
+  or hyphens. Yinz builds the section route and renders all labels as text.
+  See the [Rust example](PLUGIN_SDK.md#linking-an-agent-card-to-a-section).
+
+Only the builtin list uses these mappings. The host checks the app's and
+each publisher's read permission, even for a shared key. It selects distinct
+keys once per list and discards raw annotations before replying to the app.
+A row with matches gains `plugin_cards`, an array of objects with `id`,
+`section`, `text`, `badge` and optional `path` such as `issues/3618`. The
+display fields together have a separate 64 KiB limit per response. A missing,
+invalid, denied or oversized contribution is omitted in full. Without
+registrations the list selects no keys and adds no fields.
 
 ### Native agent views
 

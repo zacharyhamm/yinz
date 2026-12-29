@@ -7378,8 +7378,8 @@ async function logoutFlows(open) {
 // LIVE in the sections suite: /api/plugins/<id>/status and the plugin's frozen
 // /static/plugins/<id>/ modules.
 
-const SECTION_LABELS = ['Agents', 'Fixture', 'Broken fixture',
-  ...[3, 4, 5, 6, 7, 8].map((n) => `Fixture section with long name ${n}`)];
+const SECTION_LABELS = ['Agents', 'Fixture', 'Broken fixture', 'Lab',
+  ...[4, 5, 6, 7, 8].map((n) => `Fixture section with long name ${n}`)];
 const ENCODED = encodeURIComponent('café ü');
 const activeIs = (page, selector) => page.evaluate((s) => {
   const active = document.activeElement;
@@ -7402,6 +7402,41 @@ async function focusedOn(page, id, what) {
 function longList(fx) {
   fx.rows = [row(fx, AGENT_ID, 'waiting'),
     ...Array.from({ length: 14 }, (_, i) => row(fx, `live:dev:${20 + i}`, 'busy', { title: `Long list agent ${20 + i}` }))];
+}
+
+async function sectionsAgentCard(open) {
+  const { page, fx } = await open({ viewport: { width: 320, height: 640 } });
+  fx.rows = [row(fx, AGENT_ID, 'busy', { plugin_cards: [
+    { id: 'issue', section: 'lab', text: '#3618 · triaged', badge: true, path: 'issues/3618' },
+    { id: 'note', section: 'lab', text: '<img src="x">' + 'x'.repeat(100), badge: false },
+  ] })];
+  await openList(page);
+  const home = hashOf(page);
+  const main = page.locator('.agent-card > a.agent-open-area');
+  const issue = page.getByRole('link', { name: '#3618 · triaged', exact: true });
+  check(await issue.getAttribute('href') === '#/s/lab/issues/3618', 'wrong card route');
+  check(await issue.evaluate((a) => !a.parentElement.closest('a') && a.getBoundingClientRect().height >= 44),
+    'issue must have its own phone target');
+  check(await exists(page, '.card-busy .state-busy'), 'issue replaced the agent state');
+  check(await exists(page, '.card-sections > a.badge + span'), 'card changed the order of the mapped fields');
+  await noHorizontalOverflow(page, 'phone agent card with a plugin link');
+  await noInjection(page);
+  await main.focus();
+  await page.keyboard.press('Tab');
+  check(await activeIs(page, '.card-sections a'), 'Tab did not reach the issue link');
+  await page.keyboard.press('Enter');
+  await fixtureReady(page, 'issues/3618');
+  await focusedOn(page, 'section-main', 'card opens the section');
+  await page.goBack();
+  await until('Back to agent cards', async () => hashOf(page) === home && await issue.isVisible());
+  await issue.click();
+  await fixtureReady(page, 'issues/3618');
+  await page.goBack();
+  await until('Back from a tapped issue', async () => hashOf(page) === home && await main.isVisible());
+  await main.click();
+  await until('card opens the agent', async () => hashOf(page) === detailHash() && await exists(page, '#timeline .event'));
+  await page.goBack();
+  await until('Back from the agent', async () => hashOf(page) === home && await issue.isVisible());
 }
 
 async function sectionsPhoneNavigation(open) {
@@ -15837,6 +15872,7 @@ async function main() {
     return;
   }
   if (SUITE === 'sections') {
+    await scenario('sections agent card links on phones', sectionsAgentCard);
     await scenario('sections phone navigation, focus, reload and history', sectionsPhoneNavigation);
     await scenario('sections phone direct links, sign-out, 401 and failures', sectionsPhoneLinksAndSignOut);
     await scenario('sections phone link and menu while the plugin is down', sectionsPluginDown);

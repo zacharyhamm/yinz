@@ -22,6 +22,7 @@ fn deliver(senders: &ThreadSenders, call: &AgentViewCall, reply: serde_json::Val
 }
 pub(super) fn dispatch(
     call: AgentViewCall,
+    web: crate::web_host::WebHost,
     paused: bool,
     tasks: &NativeTasks,
     senders: ThreadSenders,
@@ -43,13 +44,7 @@ pub(super) fn dispatch(
         yinz_bus::global_async_runtime::get_tokio_runtime().spawn_blocking(move || {
             let _shutdown = shutdown;
             let _native_task = native_task;
-            let reply = crate::yinz_exports::web_agents::handle(
-                &call.request,
-                call.can_read_pane_metadata,
-                call.client,
-                &senders,
-                &data,
-            );
+            let reply = crate::yinz_exports::web_agents::handle(&call, &web, &senders, &data);
             deliver(&senders, &call, reply);
         }),
     )

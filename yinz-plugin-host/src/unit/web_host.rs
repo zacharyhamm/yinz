@@ -616,3 +616,97 @@ fn web_section_registry_is_active_only_for_the_builtin_app() {
         assert_eq!(route(&host, "lab"), Some((APP, 1)));
     }
 }
+
+fn mapping(section: &str, id: &str) -> yinz_types::data::WebAgentCard {
+    serde_json::from_value(serde_json::json!({
+        "id":id, "key":"swamp.issue", "section":section, "badge":true,
+        "label":[{"prefix":"#","field":"id"}], "link":{"page":"issues","field":"id"}
+    }))
+    .unwrap()
+}
+
+#[test]
+fn web_agent_cards_follow_section_ownership_and_live_grants_even_for_shared_keys() {
+    use yinz_types::data::PermissionType::{ReadApplicationState, RunCommands};
+    let (host, _) = section_host();
+    let cards = || host.agent_cards(APP, Some(1));
+    assert!(cards().is_empty());
+    claim(&host, LAB, 2, "lab").unwrap();
+    claim(&host, RIVAL, 3, "other").unwrap();
+    let grants = Arc::new(Mutex::new(Some([RunCommands, ReadApplicationState].into())));
+    let lab = mapping("lab", "issue");
+    let other = mapping("other", "issue");
+    assert!(host
+        .register_agent_card(RIVAL, 3, lab.clone(), None)
+        .is_err());
+    host.register_agent_card(RIVAL, 3, other.clone(), Some(grants.clone()))
+        .unwrap();
+    host.register_agent_card(LAB, 2, lab.clone(), None).unwrap();
+    let second = mapping("lab", "another");
+    host.register_agent_card(LAB, 2, second.clone(), None)
+        .unwrap();
+    let mut updated = lab.clone();
+    updated.badge = false;
+    host.register_agent_card(LAB, 2, updated.clone(), None)
+        .unwrap();
+    assert_eq!(cards(), [updated.clone(), second.clone(), other.clone()]);
+    assert!(host.agent_cards(APP, Some(7)).is_empty());
+    assert!(host.agent_cards(RIVAL, Some(3)).is_empty());
+    *grants.lock().unwrap() = Some([RunCommands].into());
+    assert_eq!(cards(), [updated, second]);
+    *grants.lock().unwrap() = Some([RunCommands, ReadApplicationState].into());
+    let ticket = host.retire_for_reload(LAB);
+    assert_eq!(cards(), std::slice::from_ref(&other));
+    instance(&host, LAB, 4);
+    assert!(host.register_agent_card(LAB, 4, lab.clone(), None).is_err());
+    claim(&host, LAB, 4, "lab").unwrap();
+    host.finish_section_reload(LAB, ticket);
+    assert_eq!(cards(), std::slice::from_ref(&other));
+    assert!(host.register_agent_card(LAB, 2, lab.clone(), None).is_err());
+    host.register_agent_card(LAB, 4, lab.clone(), None).unwrap();
+    assert_eq!(cards(), [lab, other.clone()]);
+    host.release_sections(LAB);
+    assert_eq!(cards(), [other]);
+    host.retire(3);
+    assert!(cards().is_empty());
+}
+
+#[test]
+fn web_agent_card_limits_and_invalid_replacements_are_atomic() {
+    let (host, _) = section_host();
+    claim(&host, LAB, 2, "lab").unwrap();
+    claim(&host, RIVAL, 3, "other").unwrap();
+    for (plugin, generation, section) in [(LAB, 2, "lab"), (RIVAL, 3, "other")] {
+        for i in 0..4 {
+            let mut card = mapping(section, &i.to_string());
+            card.key = format!("{section}.{i}");
+            host.register_agent_card(plugin, generation, card, None)
+                .unwrap();
+        }
+        assert!(host
+            .register_agent_card(plugin, generation, mapping(section, "extra"), None)
+            .is_err());
+    }
+    let before = host.agent_cards(APP, Some(1));
+    assert_eq!(before.len(), 8);
+    let third = PluginId::new(4);
+    instance(&host, third, 4);
+    claim(&host, third, 4, "third").unwrap();
+    assert!(host
+        .register_agent_card(third, 4, mapping("third", "extra"), None)
+        .is_err());
+    for bad in 0..7 {
+        let mut card = mapping("lab", "0");
+        match bad {
+            0 => card.label.clear(),
+            1 => card.label = vec![card.label[0].clone(); 5],
+            2 => card.label[0].prefix = "\n".into(),
+            3 => card.key = "bad".into(),
+            4 => card.link.as_mut().unwrap().page = "../other".into(),
+            5 => card.id = "x".repeat(33),
+            _ => card.label[0].field.clear(),
+        }
+        assert!(host.register_agent_card(LAB, 2, card, None).is_err());
+    }
+    assert_eq!(host.agent_cards(APP, Some(1)), before);
+}

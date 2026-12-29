@@ -299,6 +299,7 @@ fn host_command_refuses_exactly_these_commands() {
         HttpAssets,
         HttpPublish,
         HttpSection,
+        HttpAgentCard,
         GetHttpSections,
         // Answered by a later event.
         RunCommand,

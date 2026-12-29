@@ -4,9 +4,24 @@ import assert from 'node:assert/strict';
 import { flush, staticUrl } from './fakes.mjs';
 
 const { createSectionContext, createSectionHost, restoreScroll } = await import(staticUrl('section-host.js'));
-const { parseHash } = await import(staticUrl('app-route.js'));
+const { agentCardItems, parseHash } = await import(staticUrl('app-route.js'));
 
 const SECTION = Object.freeze({ id: 'lab', label: 'Lab', module: '/static/plugins/lab/main.js' });
+
+test('agent cards accept plain text and build links only to known sections', () => {
+  const card = { id: 'issue', section: 'lab', text: '#3618 · triaged', badge: true, path: 'issues/3618' };
+  const rival = { ...card, section: 'rival', badge: false, text: '<b>', path: undefined };
+  const sections = [SECTION, { id: 'rival' }];
+  assert.deepEqual(agentCardItems([card, rival, card], sections), [
+    { key: 'lab:issue', text: '#3618 · triaged', badge: true, href: '#/s/lab/issues/3618' },
+    { key: 'rival:issue', text: '<b>', badge: false, href: null },
+  ]);
+  assert.deepEqual(agentCardItems(undefined, sections), []);
+  for (const bad of [{ section: 'gone' }, { path: '../a' }, { path: 'https://x' }, { path: '%2F/x' },
+    { path: null }, { text: 'x'.repeat(129) }, { text: '\n' }, { badge: 'yes' }, { id: '' }]) {
+    assert.deepEqual(agentCardItems([{ ...card, ...bad }], sections), []);
+  }
+});
 
 function fakeEnv() {
   const calls = [];

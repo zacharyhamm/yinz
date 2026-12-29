@@ -419,6 +419,7 @@ pub fn reply_model(command: &CommandType) -> ReplyModel {
         | HttpPublish
         | AgentView
         | HttpSection
+        | HttpAgentCard
         | RunCommand
         | WebRequest
         | CancelWebRequest

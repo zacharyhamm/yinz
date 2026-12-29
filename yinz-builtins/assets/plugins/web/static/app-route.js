@@ -146,6 +146,27 @@ export function sectionHash(id, path = '') {
   return `#/s/${id}/${path}`;
 }
 
+// Only accept the host's display fields. A section contributes no HTML or URL.
+export function agentCardItems(raw, sections) {
+  if (!Array.isArray(raw) || !Array.isArray(sections)) return [];
+  const items = [];
+  const seen = new Set();
+  for (const item of raw.slice(0, 8)) {
+    if (!item || typeof item !== 'object') continue;
+    const { id, section, text, badge, path } = item;
+    if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,32}$/.test(id) ||
+        !validSectionId(section) || !sections.some((s) => s.id === section) ||
+        typeof text !== 'string' || !text.trim() || text.length > 128 || /[\u0000-\u001f\u007f-\u009f]/.test(text) ||
+        typeof badge !== 'boolean') continue;
+    if (path !== undefined && (typeof path !== 'string' || !/^[a-zA-Z0-9_-]{1,32}\/[a-zA-Z0-9_-]{1,128}$/.test(path))) continue;
+    const key = `${section}:${id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    items.push({ key, text, badge, href: path === undefined ? null : sectionHash(section, path) });
+  }
+  return items;
+}
+
 function parseSection(text, sections) {
   const m = /^#\/s\/([^/]*)(?:\/(.*))?$/s.exec(text);
   if (!m) return null;

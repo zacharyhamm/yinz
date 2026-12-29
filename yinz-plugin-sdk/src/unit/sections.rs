@@ -2,19 +2,43 @@
 use yinz_plugin_sdk::{
     json,
     types::data::EventType,
-    web::{Request, Response, Section},
+    web::{AgentCard, AgentCardField, AgentCardLink, Request, Response, Section},
     Capabilities, Error, Event, Host, Json, Plugin, PluginCommand as C,
 };
 
 /// The label and module of a fixture section. The browser checks expect these labels.
 pub fn describe(id: &str) -> (String, &'static str) {
     match id {
+        "lab" => ("Lab".into(), "main.js"),
         "fixture" => ("Fixture".into(), "main.js"),
         "fixture-broken" => ("Broken fixture".into(), "broken.js"),
         _ => match id.strip_prefix("filler-") {
             Some(n) => (format!("Fixture section with long name {n}"), "main.js"),
             None => (id.to_owned(), "main.js"),
         },
+    }
+}
+
+fn issue_card() -> AgentCard {
+    AgentCard {
+        id: "issue".into(),
+        section: "lab".into(),
+        key: "swamp.issue".into(),
+        label: vec![
+            AgentCardField {
+                prefix: "#".into(),
+                field: "id".into(),
+            },
+            AgentCardField {
+                prefix: " · ".into(),
+                field: "status".into(),
+            },
+        ],
+        badge: true,
+        link: Some(AgentCardLink {
+            page: "issues".into(),
+            field: "id".into(),
+        }),
     }
 }
 
@@ -46,6 +70,13 @@ impl Sections {
                     label,
                     module: module.into(),
                     directory: "sections".into(),
+                });
+                let result = result.and_then(|()| {
+                    if id == "lab" {
+                        h.register_web_agent_card(issue_card())
+                    } else {
+                        Ok(())
+                    }
                 });
                 json!({"id": id, "error": outcome(result)})
             })
@@ -146,10 +177,11 @@ mod tests {
         };
         let mut test = Harness::start(Sections::default(), parent()).unwrap();
         test.respond_with(|_| Ok(Json::Null));
-        let configuration = [("sections".into(), "fixture,filler-3".into())].into();
+        let configuration = [("sections".into(), "fixture,filler-3,lab".into())].into();
         test.load(actor.clone(), configuration, false).unwrap();
         let commands = test.commands();
-        assert_eq!(commands.len(), 3);
+        assert_eq!(commands.len(), 5);
+        assert_eq!(commands[4].decoded, Some(C::HttpAgentCard(issue_card())));
         assert_eq!(
             commands[2].decoded,
             Some(C::HttpSection {

@@ -8386,6 +8386,7 @@ fn web_agents_generation_replacement_fences_a_real_outstanding_native_reply() {
     assert_eq!(call.generation, Some(generation));
     let job = crate::web_agent_tasks::dispatch(
         call,
+        test.bridge.web.clone(),
         false,
         &tasks,
         test.bridge.senders.clone(),
@@ -8425,6 +8426,7 @@ fn web_agents_generation_replacement_fences_a_real_outstanding_native_reply() {
     );
     let job = crate::web_agent_tasks::dispatch(
         call,
+        test.bridge.web.clone(),
         false,
         &tasks,
         test.bridge.senders.clone(),

@@ -649,6 +649,10 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
                 env.require_capability("web")?;
                 web::section(env, id, label, module, directory).map_err(guest_error)?;
             },
+            PluginCommand::HttpAgentCard(mapping) => {
+                env.require_capability("web")?;
+                web::agent_card(env, mapping).map_err(guest_error)?;
+            },
             PluginCommand::GetHttpSections => {
                 anyhow::ensure!(web::is_web_plugin(env), web::RESERVED);
                 return granted(&kind, TypedReply::WebSections(web::sections(env)?));

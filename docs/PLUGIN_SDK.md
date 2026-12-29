@@ -598,6 +598,42 @@ and failed reloads keep them until reload or stop.
 Without the builtin app, valid registrations succeed silently. Older
 hosts can refuse the command. Log the error and continue.
 
+### Linking an agent card to a section
+
+To show a link for a pane with metadata
+`{"swamp.issue":{"id":3618,"status":"triaged"}}`, add
+`"ReadApplicationState"` to the manifest's `permissions` line alongside
+`"RunCommands"`. In the example above, call this after successfully
+registering `lab` in `load`.
+
+```rust
+use yinz_plugin_sdk::web::{AgentCard, AgentCardField, AgentCardLink};
+
+if let Err(error) = host.register_web_agent_card(AgentCard {
+    id: "issue".into(),
+    section: "lab".into(),
+    key: "swamp.issue".into(),
+    label: vec![
+        AgentCardField { prefix: "#".into(), field: "id".into() },
+        AgentCardField { prefix: " · ".into(), field: "status".into() },
+    ],
+    badge: true,
+    link: Some(AgentCardLink { page: "issues".into(), field: "id".into() }),
+}) {
+    host.log(&error.to_string());
+}
+```
+
+Yinz shows **#3618 · triaged** separately from the agent's state. Following
+the link opens `#/s/lab/issues/3618`. The section receives `issues/3618` in
+`ctx.route.path`. The card itself still opens the agent. Set `link: None`
+for a label without navigation or `badge: false` for plain text.
+
+Choose only fields that signed-in users may see. The host applies the
+[mapping and size limits](PLUGIN_PROTOCOL.md#agent-card-mappings) to the
+live list. The [external fixture](../yinz-plugin-sdk/src/unit/sections.rs)
+uses this mapping without any per-agent plugin calls.
+
 ### Sections in a custom app
 
 A custom web app (`web { plugin … }`) supplies its own sections, and plugins

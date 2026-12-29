@@ -5934,6 +5934,9 @@
         "HighlightAndUnhighlightPanes": {
           "$ref": "#/definitions/ReplyUnit"
         },
+        "HttpAgentCard": {
+          "$ref": "#/definitions/ReplyUnit"
+        },
         "HttpAssets": {
           "$ref": "#/definitions/ReplyUnit"
         },
@@ -16743,6 +16746,18 @@
         {
           "const": "GetHttpSections",
           "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "HttpAgentCard": {
+              "$ref": "#/definitions/WebAgentCard"
+            }
+          },
+          "required": [
+            "HttpAgentCard"
+          ],
+          "type": "object"
         },
         {
           "additionalProperties": false,
@@ -29741,6 +29756,80 @@
       },
       "required": [
         "request"
+      ],
+      "type": "object"
+    },
+    "WebAgentCard": {
+      "additionalProperties": false,
+      "properties": {
+        "badge": {
+          "type": "boolean"
+        },
+        "id": {
+          "type": "string"
+        },
+        "key": {
+          "type": "string"
+        },
+        "label": {
+          "items": {
+            "$ref": "#/definitions/WebAgentCardField"
+          },
+          "type": "array"
+        },
+        "link": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/WebAgentCardLink"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "section": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "section",
+        "key",
+        "label",
+        "badge",
+        "link"
+      ],
+      "type": "object"
+    },
+    "WebAgentCardField": {
+      "additionalProperties": false,
+      "properties": {
+        "field": {
+          "type": "string"
+        },
+        "prefix": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "prefix",
+        "field"
+      ],
+      "type": "object"
+    },
+    "WebAgentCardLink": {
+      "additionalProperties": false,
+      "properties": {
+        "field": {
+          "type": "string"
+        },
+        "page": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "page",
+        "field"
       ],
       "type": "object"
     },

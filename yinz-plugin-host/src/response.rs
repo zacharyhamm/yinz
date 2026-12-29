@@ -120,6 +120,7 @@ pub(crate) fn denied(
         | RegisterProjectProvider
         | GetProjectProviders
         | HttpSection
+        | HttpAgentCard
         | GetHttpSections
         | SetCommands
         | ReplyToCall

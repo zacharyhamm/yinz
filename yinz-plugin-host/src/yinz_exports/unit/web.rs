@@ -243,6 +243,22 @@ fn web_section_command_needs_a_grant_and_a_shared_plugin_and_reports_why() {
     }
     crate::yinz_exports::run_plugin_command(&mut env, command("lab", "main.js", "web")).unwrap();
     assert_eq!(env.web.owner(&route), Some((env.plugin_id, 7)));
+    let card = PluginCommand::HttpAgentCard(
+        serde_json::from_value(serde_json::json!({
+            "section":"lab","id":"issue","key":"swamp.issue","badge":true,
+            "label":[{"prefix":"#","field":"id"}],"link":null
+        }))
+        .unwrap(),
+    );
+    assert!(refused(&mut env, card.clone()).contains("ReadApplicationState"));
+    *env.permissions.lock().unwrap() = Some(
+        [
+            PermissionType::RunCommands,
+            PermissionType::ReadApplicationState,
+        ]
+        .into(),
+    );
+    crate::yinz_exports::run_plugin_command(&mut env, card).unwrap();
     let error = refused(&mut env, PluginCommand::GetHttpSections);
     assert!(error.contains(RESERVED), "{error}");
 }

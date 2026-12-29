@@ -242,6 +242,8 @@ fn command_boundaries() {
         json!({"ResolveNotification":{"id":7,"decision":"Pass"}}),
         json!({"HttpPublish":{"path":"/","content_type":"text/plain","body":"x"}}),
         json!({"HttpSection":{"id":"lab","label":"Lab","module":"main.js","directory":"web"}}),
+        json!({"HttpAgentCard":{"id":"issue","section":"lab","key":"swamp.issue",
+            "label":[{"prefix":"#","field":"id"}],"badge":true,"link":{"page":"issues","field":"id"}}}),
     ] {
         assert_eq!(encode(decode_command(sample.clone()).unwrap()), sample);
     }
@@ -280,6 +282,7 @@ fn command_boundaries() {
         json!({"SetProjectContext":[[],[]]}),
         json!({"SetTimeout":null}),
         json!({"HttpSection":{"id":"lab","label":"Lab","module":"main.js"}}),
+        json!({"HttpAgentCard":{"id":"issue","section":"lab","key":"swamp.issue","label":"html"}}),
         json!({"GetHttpSections":{}}),
         json!({"SetPaneMetadata":[7,"key",null]}),
         json!({"CommandPalette":{"type":"register","id":"a","registration":"r","static_actions":false,"title":"a"}}),

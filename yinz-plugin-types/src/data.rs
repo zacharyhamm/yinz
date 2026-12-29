@@ -2173,6 +2173,41 @@ pub struct WebSection {
     pub module: String,
 }
 
+/// One publisher's declarative mapping from a pane annotation to an agent card.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebAgentCard {
+    /// Stable within the publishing plugin. Registering it again replaces it in place.
+    pub id: String,
+    /// A live section of this plugin, even for an unlinked label.
+    pub section: String,
+    /// One namespaced pane metadata key.
+    pub key: String,
+    /// Concatenate up to four prefixed fields from the selected object.
+    pub label: Vec<WebAgentCardField>,
+    pub badge: bool,
+    /// Optional route inside the section.
+    pub link: Option<WebAgentCardLink>,
+}
+
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebAgentCardField {
+    pub prefix: String,
+    pub field: String,
+}
+
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebAgentCardLink {
+    /// A fixed path segment followed by the value of a field, e.g. issues/3618.
+    pub page: String,
+    pub field: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum WarpPaneResponse {
     Ok(String),
@@ -3478,6 +3513,8 @@ pub enum PluginCommand {
     /// configured web plugin. The host sends it `CustomMessage` `"web-sections-changed"` when
     /// the answer changes.
     GetHttpSections,
+    /// Register an agent card label for the builtin app after registering its section.
+    HttpAgentCard(WebAgentCard),
     RunCommand(
         Vec<String>,              // command
         BTreeMap<String, String>, // env_variables

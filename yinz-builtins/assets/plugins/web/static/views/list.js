@@ -2,7 +2,7 @@
 import { describeError, freshnessText, waitingAge } from '../api.js';
 import { html, useState, useEffect, useLayoutEffect, useRef, useNow, ServerHtml, RowBadges, UnsentBadge, unsentLabel, paneTitle, stateLabel, QuickKeys, Banner, Loading, doneText, keyLabel, toneOf, cx, FAILED } from './ui.js';
 import { Sheet } from './sheets.js';
-import { cardDetail, controlTarget, detailHash, groupHash, isScopedPeer, validGroupId } from '../app-route.js';
+import { agentCardItems, cardDetail, controlTarget, detailHash, groupHash, isScopedPeer, validGroupId } from '../app-route.js';
 import { LaunchWait } from './manage.js';
 import { ShellMenu } from './shell.js';
 import { WorkbenchBar } from './topbar.js';
@@ -150,6 +150,7 @@ function cardKeys(config) {
 const CARD_SELECTOR = ':scope > .agent-section > .agent-cards > .agent-card';
 const CARD_CONTROLS = {
   main: ':scope > a.agent-open-area',
+  plugin: ':scope > .card-sections > a',
   next: ':scope > .card-waiting-next',
   open: ':scope > .card-actions > a.agent-open',
   key: ':scope > .card-actions > .quick-keys > button.quick-key',
@@ -449,6 +450,7 @@ function useSteadyOrder({ enabled, pageKey, rows, idOf, visiblePeers }) {
 
 function AgentCard({ row, session, href, identity, current, desktop, env, onKeys, onNext, busy, reopenRejected, age, finished, unsent }) {
   const waiting = row.state === 'waiting';
+  const items = agentCardItems(row.plugin_cards, env.config.sections);
   const badgeText = Array.isArray(row.badges) ? row.badges.map((badge) => badge?.text).filter(nonblank) : [];
   const openLabel = [`Open ${paneTitle(row, row.title || row.id)}`, finished ? 'Finished' : stateLabel(row.state),
     ...(nonblank(row.model) ? [`Model ${row.model}`] : []), ...(nonblank(row.effort) ? [`Effort ${row.effort}`] : []),
@@ -463,6 +465,9 @@ function AgentCard({ row, session, href, identity, current, desktop, env, onKeys
   return html`<li class=${cx('agent-card', `card-${row.state || 'unknown'}`, row.wait_needs_a_person && 'card-needs-person')} data-agent-id=${row.id} data-agent-ref=${identity}>
     ${href ? html`<a class="card-main agent-open-area" href=${href} onClick=${onOpen} aria-current=${current ? 'page' : null} aria-label=${openLabel}>${content}</a>`
       : html`<div class="card-main">${content}</div>`}
+    ${items.length ? html`<div class="card-sections">${items.map(({ key, text, href, badge }) => href
+      ? html`<a key=${key} data-key=${key} href=${href} class=${badge ? 'badge' : null}>${text}</a>`
+      : html`<span key=${key} class=${badge ? 'badge' : null}>${text}</span>`)}</div>` : null}
     ${onNext ? html`<button type="button" class="link-button card-waiting-next"
       aria-label="Next waiting agent" onClick=${onNext}>${desktop ? 'Next ›' : 'Next waiting agent'}</button>` : null}
     ${waiting ? html`<div class="card-actions">

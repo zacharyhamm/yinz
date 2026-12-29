@@ -18,7 +18,8 @@ use yinz_bus::{
     screen::ScreenInstruction,
     thread_bus::ThreadSenders,
     web::{
-        MoveDestination, WebAgentRef, WebFocusError, WebLiveAgent, WebManageAction, WebManageResult,
+        AgentViewCall, MoveDestination, WebAgentRef, WebFocusError, WebLiveAgent, WebManageAction,
+        WebManageResult,
     },
 };
 use yinz_runtime::fs_beneath::{open_beneath, open_root};
@@ -31,6 +32,7 @@ use yinz_types::{
         },
         history::{Cursor, Range},
     },
+    data::WebAgentCard,
     internal_ids::ClientId,
 };
 
@@ -536,15 +538,12 @@ impl Operation {
 }
 
 pub(crate) fn handle(
-    input: &str,
-    can_read_pane_metadata: bool,
-    client: ClientId,
+    call: &AgentViewCall,
+    web: &crate::web_host::WebHost,
     senders: &ThreadSenders,
     data: &DataAccess,
 ) -> Value {
-    match Operation::parse(input)
-        .and_then(|op| execute(op, can_read_pane_metadata, client, senders, data))
-    {
+    match Operation::parse(&call.request).and_then(|op| execute(op, call, web, senders, data)) {
         Ok(value) => json!({"ok":value}),
         Err(e) => json!({"error":{"code":e.code,"message":e.message}}),
     }
@@ -637,19 +636,23 @@ const ANNOTATION_VALUE_BYTES: usize = 4096;
 const ANNOTATION_ROW_BYTES: usize = 8192;
 const ANNOTATION_RESPONSE_BYTES: usize = 65536;
 
+pub(crate) fn valid_annotation_key(key: &str) -> bool {
+    key.len() <= 128
+        && key.contains('.')
+        && key.split('.').all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        })
+}
+
 fn validate_annotation_keys(keys: &[String]) -> Result<()> {
     if keys.len() > 8
-        || keys.iter().enumerate().any(|(offset, key)| {
-            key.len() > 128
-                || !key.contains('.')
-                || keys[..offset].contains(key)
-                || !key.split('.').all(|segment| {
-                    !segment.is_empty()
-                        && segment
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-                })
-        })
+        || keys
+            .iter()
+            .enumerate()
+            .any(|(offset, key)| !valid_annotation_key(key) || keys[..offset].contains(key))
     {
         return Err(invalid("invalid pane annotation selectors"));
     }
@@ -693,6 +696,71 @@ fn project_annotations(
     }
     if !selected.is_empty() {
         row["pane_annotations"] = Value::Object(selected);
+    }
+}
+
+fn card_display(card: &WebAgentCard, annotation: &Value) -> Option<Value> {
+    let field = |name: &str| {
+        let value = annotation.get(name)?;
+        if let Some(n) = value.as_u64() {
+            return Some(n.to_string());
+        }
+        let text = value.as_str()?;
+        (text.len() <= 128 && !text.trim().is_empty() && !text.chars().any(char::is_control))
+            .then(|| text.to_owned())
+    };
+    let mut text = String::new();
+    for part in &card.label {
+        text.push_str(&part.prefix);
+        text.push_str(&field(&part.field)?);
+    }
+    if text.len() > 128 {
+        return None;
+    }
+    let mut display =
+        json!({"id":card.id, "section":card.section, "text":text, "badge":card.badge});
+    if let Some(link) = &card.link {
+        let id = field(&link.field)?;
+        if !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+        {
+            return None;
+        }
+        display["path"] = json!(format!("{}/{id}", link.page));
+    }
+    Some(display)
+}
+
+fn map_agent_cards(row: &mut Value, cards: &[WebAgentCard], remaining: &mut usize) {
+    // Remove the entire selection before returning to the builtin, even on invalid input.
+    let Some(annotations) = row
+        .as_object_mut()
+        .and_then(|fields| fields.remove("pane_annotations"))
+    else {
+        return;
+    };
+    let mut displays = Vec::new();
+    for card in cards {
+        let Some(display) = annotations
+            .get(&card.key)
+            .and_then(|a| card_display(card, a))
+        else {
+            continue;
+        };
+        let cost = display.to_string().len()
+            + if displays.is_empty() {
+                r#","plugin_cards":[]"#.len()
+            } else {
+                1
+            };
+        if cost <= *remaining {
+            displays.push(display);
+            *remaining -= cost;
+        }
+    }
+    if !displays.is_empty() {
+        row["plugin_cards"] = Value::Array(displays);
     }
 }
 
@@ -1697,11 +1765,13 @@ impl CheckoutIdentity {
 
 fn execute(
     op: Operation,
-    can_read_pane_metadata: bool,
-    client: ClientId,
+    call: &AgentViewCall,
+    web: &crate::web_host::WebHost,
     senders: &ThreadSenders,
     data: &DataAccess,
 ) -> Result<Value> {
+    let client = call.client;
+    let can_read_pane_metadata = call.can_read_pane_metadata;
     match op {
         Operation::LaunchChoices { project } => {
             let registry = project_data::projects::from_rows(
@@ -1786,7 +1856,21 @@ fn execute(
                     ambiguous.insert(id);
                 }
             }
+            // Explicit selectors belong to custom apps. The builtin asks for none. Resolve
+            // its registrations after the snapshot so a retired publisher cannot contribute.
+            let cards = if can_read_pane_metadata && pane_annotation_keys.is_empty() {
+                web.agent_cards(call.plugin_id, call.generation)
+            } else {
+                Vec::new()
+            };
+            let mut keys = pane_annotation_keys;
+            for card in &cards {
+                if !keys.contains(&card.key) {
+                    keys.push(card.key.clone());
+                }
+            }
             let mut remaining = ANNOTATION_RESPONSE_BYTES;
+            let mut display_remaining = ANNOTATION_RESPONSE_BYTES;
             let agents: Vec<_> = live
                 .iter()
                 .map(|(a, label)| {
@@ -1806,7 +1890,10 @@ fn execute(
                     } else if can_read_pane_metadata
                         && (a.current_session || row.get("detail_id").is_some())
                     {
-                        project_annotations(&mut row, a, &pane_annotation_keys, &mut remaining);
+                        project_annotations(&mut row, a, &keys, &mut remaining);
+                        if !cards.is_empty() {
+                            map_agent_cards(&mut row, &cards, &mut display_remaining);
+                        }
                     }
                     row
                 })

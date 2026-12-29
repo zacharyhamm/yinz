@@ -172,6 +172,10 @@ the server machine. If you use a custom `--data-dir`, pass the same one.
 ## Customize the app
 
 Plugins can [add sections](../PLUGIN_SDK.md#adding-a-section) beside Agents.
+A plugin can also [link a badge on an agent card](../PLUGIN_SDK.md#linking-an-agent-card-to-a-section)
+to its section. For example, **#3618 · triaged** opens the issue. The main
+card opens the agent. Use Tab to reach the link and Back to return to Agents.
+
 Reload the page after a section changes. You can also
 [customize the title or replace the app](../WEB.md#builtin-mobile-app)
 while Yinz handles sign-in and access checks.

@@ -40,6 +40,10 @@
 //! }
 //! ```
 use crate::{json, Error, Host, Json, PluginCommand};
+pub use yinz_types::data::{
+    WebAgentCard as AgentCard, WebAgentCardField as AgentCardField,
+    WebAgentCardLink as AgentCardLink,
+};
 pub use yinz_types::web::{WebAuth as Auth, WebMethod as Method};
 
 /// A section of the builtin web app. The host checks every field; see `HttpSection` in the
@@ -204,6 +208,13 @@ impl Host<'_> {
             module: section.module,
             directory: section.directory,
         })
+    }
+
+    /// Add or replace a mapping after [Self::register_web_section]. Register again on reload.
+    /// The host reads only the named annotation and needs the publisher's ReadApplicationState
+    /// grant. A missing field or invalid path omits the entire label.
+    pub fn register_web_agent_card(&mut self, card: AgentCard) -> Result<(), Error> {
+        self.call_unit(PluginCommand::HttpAgentCard(card))
     }
 
     /// Answer a request delivered to this instance. The host ignores an ID that is unknown,

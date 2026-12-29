@@ -568,6 +568,7 @@ pub fn plugin_thread_main(
             PluginInstruction::Web(yinz_bus::web::WebInstruction::AgentView(call)) => {
                 web_agent_tasks::dispatch(
                     *call,
+                    web_host.clone(),
                     update_pause.is_some(),
                     &native_tasks,
                     bus.senders.clone(),

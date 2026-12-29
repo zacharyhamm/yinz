@@ -131,6 +131,25 @@ pub(super) fn section(
     env.web
         .register_section(env.plugin_id, generation, request, files)
 }
+pub(super) fn agent_card(env: &PluginEnv, mapping: yinz_types::data::WebAgentCard) -> Result<()> {
+    anyhow::ensure!(
+        env.plugin_config.is_shared(),
+        "agent cards require shared true"
+    );
+    anyhow::ensure!(
+        super::permissions::has_permission(
+            env,
+            yinz_types::data::PermissionType::ReadApplicationState
+        ),
+        "agent cards require ReadApplicationState"
+    );
+    env.web.register_agent_card(
+        env.plugin_id,
+        env.generation.context("plugin has no generation")?,
+        mapping,
+        (!env.plugin_config.is_builtin()).then(|| env.permissions.clone()),
+    )
+}
 pub(super) fn sections(env: &PluginEnv) -> Result<Vec<yinz_types::data::WebSection>> {
     env.web.sections(
         env.plugin_id,

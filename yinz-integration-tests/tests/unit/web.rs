@@ -1166,6 +1166,7 @@ fn web_builtin_production_http() {
         agent["html"].as_str().unwrap().contains("agent-row"),
         "{agent}"
     );
+    assert!(agent.get("plugin_cards").is_none());
     assert_eq!(agent["model"], "gpt-5");
     assert_eq!(agent["effort"], "high");
     assert!(agent["html"]
@@ -2568,7 +2569,7 @@ fn run_browser_checks(
         .arg(package.join("run.mjs"))
         .arg(format!("http://{addr}"))
         .current_dir(&root)
-        .env("PLAYWRIGHT_BROWSERS_PATH", &browsers)
+        .env("PLAYWRIGHT_BROWSERS_PATH", root.join(browsers))
         .env_remove("YINZ_WEB_PASSWORD");
     if suite == BrowserSuite::Sections {
         command.arg("--suite=sections");
@@ -2783,8 +2784,11 @@ fn web_sections_fixture_publishes_bootstrap_nested_assets_and_authenticated_rout
 fn stage_section_plugin(dir: &Path, name: &str) -> (PathBuf, String) {
     let root = dir.join(name);
     std::fs::create_dir(&root).unwrap();
-    let root =
-        yinz_test_support::stage_sdk_peer(&root, "web-section", r#"permissions "RunCommands""#);
+    let root = yinz_test_support::stage_sdk_peer(
+        &root,
+        "web-section",
+        r#"permissions "RunCommands" "ReadApplicationState""#,
+    );
     copy_section_modules(&root);
     let url = format!("file:{}", root.join("plugin.kdl").display());
     (root, url)
@@ -2858,6 +2862,64 @@ fn assert_section_answers(addr: SocketAddr, token: &str, id: &str) {
         reply.json(),
         serde_json::json!({"section": id, "label": "Phone"})
     );
+}
+
+#[test]
+fn web_registered_sections_map_live_agent_cards_and_drop_them_on_unload() {
+    use yinz_types::{cli::PluginOperation, data::LayoutInfo};
+    let panes = Panes::install(&[]);
+    let dir = private_data();
+    set(dir.path());
+    let (_, url) = stage_section_plugin(dir.path(), "issues");
+    let layout = r##"layout {
+        pane metadata=r#"{"swamp.issue":{"id":3618,"status":"triaged","audit":"selected-private"},"other.secret":"unselected-private"}"#
+    }"##;
+    let records = Records::new(dir.path().to_owned());
+    let mut session = TestRunner::new(TERMINAL_SIZE)
+        .with_data_dir(dir.path().to_owned())
+        .with_layout(LayoutInfo::Stringified(layout.into()))
+        .with_config(&format!(
+            "web {{ enabled true; port 0; }}\nload_plugins {{\n{url:?} {{ shared true; sections \"lab\"; }}\n}}"
+        ))
+        .start_with_plugin_server(&panes.script());
+    let terminal = panes.shell();
+    let addr = records.serving(session.session_name());
+    wait_sections(addr, &["lab"]);
+    let token = login(addr);
+    assert_section_answers(addr, &token, "lab");
+    report_codex_session_start(&session, terminal.terminal_id());
+    let list = || {
+        let reply = call(addr, "GET", "/api/agents", Some(&token), "");
+        assert_eq!(reply.status, 200, "{reply}");
+        for secret in [
+            "pane_annotations",
+            "swamp.issue",
+            "other.secret",
+            "selected-private",
+        ] {
+            assert!(!reply.text().contains(secret), "leaked {secret}");
+        }
+        reply.json()
+    };
+    wait_http("annotated live agent", || {
+        list()["agents"][0]["ref"]["session_id"] == "web-native"
+    });
+    let row = &list()["agents"][0];
+    assert_eq!(
+        row["plugin_cards"],
+        serde_json::json!([{
+            "id":"issue","section":"lab","badge":true,"text":"#3618 · triaged","path":"issues/3618"
+        }])
+    );
+    assert_ne!(row["state"], "triaged");
+    assert!(!row["html"].as_str().unwrap().contains("triaged"));
+    configured_operation(&session, PluginOperation::Stop, &url);
+    wait_sections(addr, &[]);
+    let after = &list()["agents"][0];
+    assert_eq!(after["ref"], row["ref"]);
+    assert!(after.get("plugin_cards").is_none());
+    session.quit();
+    records.empty();
 }
 
 #[test]
@@ -3121,7 +3183,7 @@ fn web_builtin_browser_phone_flows_plugin_sections() {
     let dir = private_data();
     set(dir.path());
     let (_, url) = stage_section_plugin(dir.path(), "browser");
-    let fillers = "filler-3,filler-4,filler-5,filler-6,filler-7,filler-8";
+    let fillers = "lab,filler-4,filler-5,filler-6,filler-7,filler-8";
     let ids = format!("fixture,fixture-broken,{fillers}");
     let (session, records) = registered_section_session(dir.path(), &panes, &[(&url, &ids)]);
     panes.shell();

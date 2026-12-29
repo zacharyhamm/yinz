@@ -10,6 +10,8 @@ use yinz_types::data::WebSection;
 use yinz_types::internal_ids::PluginId;
 use yinz_types::web::{Site, SiteHandle, StaticFile, WebReply};
 
+mod cards;
+
 pub(crate) type WebPending = HashMap<u64, ReplySlot>;
 pub(crate) fn unavailable() -> WebReply {
     WebReply::Unavailable {
@@ -81,13 +83,8 @@ pub(crate) struct SectionRequest {
 impl SectionRequest {
     /// The rules of the frontend's `normalizeSections`, which drops a section that fails them.
     pub fn new(id: String, label: String, module: String) -> Result<Self> {
-        let mut letters = id.bytes();
         anyhow::ensure!(
-            id.len() <= 32
-                && letters.next().is_some_and(|byte| byte.is_ascii_lowercase())
-                && letters.all(|byte| {
-                    byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'
-                }),
+            valid_section_id(&id),
             "invalid section ID: use 1 to 32 lowercase letters, digits and hyphens, starting \
              with a letter"
         );
@@ -114,6 +111,13 @@ impl SectionRequest {
         Ok(Self { id, label, module })
     }
 }
+fn valid_section_id(id: &str) -> bool {
+    let mut letters = id.bytes();
+    id.len() <= 32
+        && letters.next().is_some_and(|byte| byte.is_ascii_lowercase())
+        && letters.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
 fn section_prefix(id: &str) -> String {
     format!("/static/plugins/{id}/")
 }
@@ -128,6 +132,7 @@ struct State {
     instances: BTreeMap<u64, Instance>,
     /// In registration order, which a reload keeps.
     sections: Vec<Section>,
+    cards: Vec<cards::Registration>,
     /// Counts the changes to the listed sections. A section that only stops running is still listed.
     section_revision: u64,
     /// The app generation that last read the sections, and the revision it was given.
@@ -512,8 +517,11 @@ impl WebHost {
 
     /// Only the builtin app shows registered sections. A custom app supplies its own.
     pub fn sections_active(&self) -> bool {
+        Self::sections_active_in(&self.state())
+    }
+    fn sections_active_in(state: &State) -> bool {
         use yinz_types::input::layout::RunPluginLocation;
-        self.state().configured.as_ref().is_some_and(
+        state.configured.as_ref().is_some_and(
             |run| matches!(&run.location, RunPluginLocation::Yinz(tag) if tag.to_string() == "web"),
         )
     }
@@ -628,6 +636,7 @@ impl WebHost {
         let before = state.sections.len();
         state.sections.retain(|section| !forget(section));
         if state.sections.len() != before {
+            cards::prune(&mut state);
             Self::sections_changed(&mut state);
         }
     }
@@ -678,6 +687,7 @@ impl WebHost {
         Self::refresh_in(&mut state, std::time::Instant::now());
     }
     fn retire_in(state: &mut State, generation: u64) {
+        state.cards.retain(|card| card.generation != generation);
         if let Some(instance) = state.instances.remove(&generation) {
             instance.unavailable.store(true, Ordering::Release);
             for (_, slot) in instance
