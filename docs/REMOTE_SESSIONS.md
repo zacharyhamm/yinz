@@ -327,7 +327,7 @@ environment prepared here.
 cargo x remote-test --build
 cargo x test -- -p yinz-test-support -E 'test(remote_link)' --no-tests fail
 cargo x test -- -p yinz-server --test remote_pane_ssh --run-ignored only -j 1 --no-capture -E 'test(link_profiles_ssh::hotel)' --no-tests fail
-cargo x test -- -p yinz --bin yinz --run-ignored only -j 1 --no-capture -E 'test(native_terminal_remote_ssh::sequential_ssh::quic_navigation)' --no-tests fail
+cargo x test -- -p yinz --bin yinz -j 1 --no-capture --no-tests fail --run-ignored all -E 'test(native_terminal_remote_ssh::sequential_ssh::quic_navigation)'
 ```
 
 The [probe](../src/unit/navigation.rs) opens a 60 × 16 display-free
@@ -353,18 +353,18 @@ the complete logs again, so a duplicate queued in a hidden pane also
 fails the run.
 
 Both clocks start immediately before the navigation key. **Applied**
-is the first observed server frame with the visible cursor at the
-destination prompt. **Draw** is the first matching next-draw text and
-cursor from the native renderer. These checks run in that order on
-each window turn, so the small difference includes observation cost.
-The cursor distinguishes a focus change from a repaint of the same
-two prompts. This measures client observation of server state and
-draw readiness. Server execution time, GPU submission, compositor
-latency and physical presentation are unmeasured.
+is client-observed server confirmation, the first applied frame with
+the visible cursor at the destination prompt. It can precede the input
+acknowledgement. The probe waits for the acknowledgement and echo before
+the next move. **Draw** measures readiness for the next local draw.
+Neither clock measures server execution alone, GPU submission, compositor
+latency or physical presentation.
 
 #### Baseline for #1444
 
 Linux x86-64, clean commit `5c8dcaa4a63bf369103dfbef29ce6ad83713a021`.
+Here draw required matching text and a visible destination cursor,
+even when both prompts were already visible. Baseline p95s are unavailable.
 Each cell gives **draw / applied** in milliseconds, with the median
 of the four observations for each repeated action. The single cold
 sample per profile and these small medians are descriptive only.
@@ -381,13 +381,84 @@ The independent Hotel probe measured 160.46 ms median UDP round trip,
 After the guard dropped, UDP and TCP round trips were below 0.1 ms
 and the guest had no shaping devices or filters left.
 
+#### Navigation previews for #1455
+
+Linux x86-64, clean probe commit `48f103756b16b655c2fa83eafd1361e01051851c`.
+On all three verified QUIC links and the local control, every eligible
+move was ready within 1 ms. The first return to HOME still waited for a
+server frame. On Hotel Wi-Fi that one fallback took 199 ms and on
+synthetic Zeus it took 256 ms.
+
+The same nine moves now sample a draw immediately after the shortcut,
+before the digit, then after the digit and on every window turn. No
+reader turn separates the two keys. A hit requires the destination
+prompt in the copied tab snapshot or a focus outline spanning the
+destination tile's center on that immediate draw. Otherwise the clock
+continues through the first correct draw, including fallback to live
+text and cursor. A freshly captured live frame copied before its ack
+counts as live. Typing can dismiss a correct preview before the server
+responds. A correction means the preview indicated a different destination
+from the confirmed one. The probe rejects wrong destinations and checks
+the recorder histories independently.
+
+Each pair below is **median / p95 in milliseconds**. With three or four
+samples the nearest-rank p95 is the maximum. The 16 ms goal applies to
+eligible draws only and never determines test success. These small samples
+describe one run. The change from #1444 measures earlier visual feedback
+with a different draw criterion. Server confirmation still depends on
+the link.
+
+| Link | Eligible warm draw (3) | Warm applied (same 3) | Visible focus draw (4) | Focus applied (same 4) |
+|---|---:|---:|---:|---:|
+| Local | 0.150 / 0.391 | 15.934 / 16.481 | 0.112 / 0.134 | 13.874 / 14.271 |
+| Clean | 0.508 / 0.514 | 12.984 / 12.992 | 0.406 / 0.411 | 12.831 / 13.456 |
+| Hotel Wi-Fi | 0.495 / 0.524 | 177.964 / 199.030 | 0.413 / 0.441 | 171.336 / 192.298 |
+| Synthetic Zeus | 0.487 / 0.648 | 244.017 / 268.726 | 0.375 / 0.430 | 226.630 / 396.476 |
+
+For comparison with the full #1444 workload, these warm columns include
+**every return**, including misses. Cold columns give single observations.
+
+| Link | All warm draw (4) | All warm applied (4) | Cold draw | Cold applied |
+|---|---:|---:|---:|---:|
+| Local | 0.271 / 16.093 | 15.655 / 16.481 | 12.130 | 11.545 |
+| Clean | 0.511 / 13.782 | 12.919 / 12.992 | 13.240 | 12.642 |
+| Hotel Wi-Fi | 0.510 / 199.237 | 188.226 / 199.030 | 175.045 | 174.292 |
+| Synthetic Zeus | 0.568 / 256.283 | 249.797 / 268.726 | 206.192 | 205.236 |
+
+* **Eligibility** uses conditions before the key. A warm destination
+  must have previously been drawn with confirmed cell measurements at
+  this size. HOME initially lacked those measurements. Focus requires
+  the visible neighbor and confirmed measurements on the split.
+* **Coverage** on each link was 3/4 warm returns, 4/4 focus moves and
+  0/1 cold visit. Across links, 28/36 attempts (78%) previewed, with
+  12/12 eligible warm hits, 16/16 eligible focus hits and zero corrections.
+* **Storage** peaked at 1,228,800 equivalent RGBA bytes per window on
+  every link. The virtual surface runs native row preparation, capture,
+  retention and presentation selection, storing text in place of textures.
+  The estimate sums width × height × 4 per retained tab. Actual GPU
+  allocations and physical presentation were unavailable.
+* **Fixture** checks measured 168.45 ms median Hotel UDP round trip,
+  0.53% loss each way and 10.00 Mbit/s each way.
+
+The separate untimed two-viewer Clean run holds back one reader while
+the other viewer writes to a hidden tab and later closes EAST. The first
+viewer clicks and reverses focus without processing replies, then tries
+to move right against obsolete geometry after the closure. WEST must get
+the rejected move's digit. The test also resizes during a preview, warms
+the tabs again and interrupts the QUIC helper. The replacement attachment
+must start cold. It compares complete logs including end markers and
+checks the viewers' final draws against their own applied frames.
+
 #### What the window can preview
 
 Forwarded graphical windows outline an unambiguous neighboring tile or
 clicked pane on the next local draw. The outline expires after 750 ms.
 The server supplies cursor data only for the focused pane, so the window
-leaves the cursor at its confirmed position until focus changes. Tab
-changes still wait for the server.
+leaves the cursor at its confirmed position until focus changes. A known tab
+destination can show a retained snapshot until new input or server
+reconciliation clears it. Cold or incompatible tabs wait for a live
+frame. A snapshot can predate background output. Resize and reattachment
+invalidate the cache.
 
 * **Mapped shortcuts.** Native `App::pane_press` uses
   `keyboard::key_message` and `send_input`. The server's
