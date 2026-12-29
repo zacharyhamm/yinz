@@ -652,7 +652,13 @@ fn native_switch_lists_a_new_host_only_after_local_confirmation() {
     machines.window().press("enter");
     shows(machines.window(), "READY box-a work");
     heard(machines.window(), "box-a", WORK, "connected");
-    machines.local.clients_until(WORK, 0);
+
+    // Bookmark 1 keeps the local session attached while the new host has focus.
+    machines.local.clients_until(WORK, 1);
+    machines.window().press("1");
+    shows(machines.window(), "READY local work");
+    heard(machines.window(), "local", WORK, "back");
+    machines.a.clients_until(WORK, 0);
 }
 
 #[test]
