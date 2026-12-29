@@ -180,17 +180,7 @@ async fn serve_with(backend: Arc<Fake>, configure: impl FnOnce(&mut WebSettings)
     settings.header_timeout = Duration::from_secs(3);
     configure(&mut settings);
     let server = WebServer::start(settings, backend, &tokio::runtime::Handle::current());
-    let mut status = server.status_receiver();
-    let addr = tokio::time::timeout(Duration::from_secs(15), async {
-        loop {
-            if let WebStatus::Serving { addr } = *status.borrow_and_update() {
-                return addr;
-            }
-            status.changed().await.unwrap();
-        }
-    })
-    .await
-    .expect("web listener serving");
+    let addr = serving_address(&server).await;
     let body = r#"{"password":"twelve words long","label":"Phone"}"#;
     let reply = raw(addr, &format!("POST /api/login HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())).await;
     assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
@@ -205,6 +195,20 @@ async fn serve_with(backend: Arc<Fake>, configure: impl FnOnce(&mut WebSettings)
         addr,
         token,
     }
+}
+
+async fn serving_address(server: &WebServer) -> SocketAddr {
+    let mut status = server.status_receiver();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if let WebStatus::Serving { addr } = *status.borrow_and_update() {
+                return addr;
+            }
+            status.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("web listener serving")
 }
 
 async fn serve(backend: Arc<Fake>) -> Served {
@@ -971,4 +975,138 @@ async fn binary_requires_a_strict_text_hello_and_valid_admission() {
     assert_eq!(close_code(&mut client).await, code::FAILED);
     assert!(backend.reads.lock().is_empty());
     served.server.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn binary_update_rollover_resumes_without_replaying_input() {
+    let (backend, frames) = Fake::new();
+    let served = serve(backend.clone()).await;
+    let mut client = connect_with(served.addr, BINARY).await;
+    hello(&mut client, &served.token, None).await;
+    expect_binary(&mut client, &frame("g:0", b"snapshot", true), Some(true)).await;
+    expect_binary(&mut client, &frame("g:0", b"", false), None).await;
+    client.send(input("x")).await.unwrap();
+    let inputs = backend.inputs.clone();
+    tokio::task::spawn_blocking(move || {
+        inputs.wait_until("write before update", Duration::from_secs(10), |inputs| {
+            (!inputs.is_empty()).then_some(())
+        })
+    })
+    .await
+    .unwrap();
+    backend.quiesced.store(true, Ordering::Release);
+    // The listener closes its generation (1001) or the socket's own
+    // validity check observes the update first (1013).
+    assert!(matches!(
+        close_code(&mut client).await,
+        code::GOING_AWAY | code::TRY_AGAIN
+    ));
+    drop(client);
+    drop(frames);
+    let mut status = served.server.status_receiver();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        status.wait_for(|s| *s == WebStatus::Quiesced),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(backend.gate_requests.lock().unwrap().len(), 1);
+
+    let delta = frame("g:1", b"x", false);
+    *backend.gate.lock().unwrap() = Gate::Frame(delta.clone());
+    *backend.frames.lock().unwrap() = Some(std_mpsc::channel().1);
+    backend.quiesced.store(false, Ordering::Release);
+    let addr = serving_address(&served.server).await;
+    let mut resumed = connect_with(addr, BINARY).await;
+    hello(&mut resumed, &served.token, Some("g:0")).await;
+    expect_binary(&mut resumed, &delta, Some(true)).await;
+    let body: serde_json::Value = serde_json::from_str(
+        backend.gate_requests.lock().unwrap()[1]
+            .body
+            .as_deref()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body["after"], "g:0");
+    expect_binary(&mut resumed, &frame("g:1", b"", false), None).await;
+    assert_eq!(
+        *backend.inputs.lock(),
+        [WebTerminalInput::Bytes(STANDARD.encode("x"))]
+    );
+    served.server.stop();
+}
+
+/// Feed the exact messages from both encoders to Firefox. Timings are
+/// descriptive only. The byte and replay comparisons are assertions.
+#[test]
+#[ignore = "needs Playwright and Firefox; see docs/WEB.md"]
+fn measure_terminal_output() {
+    use std::hint::black_box;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+
+    let mut samples = Vec::new();
+    for size in [1, 1024, 65536, 131072] {
+        let multipart = size > 65536;
+        let mut parts = Vec::new();
+        for (index, data) in vec![b'x'; size].chunks(65536).enumerate() {
+            let mut part = frame("abc:1024", data, multipart && index == 0);
+            part.snapshot_continues = part.snapshot;
+            if index == 1 {
+                part.cursor = "abc:2048".into();
+            }
+            parts.push((part, (multipart && index == 0).then_some(true)));
+        }
+        if multipart {
+            parts.push((frame("abc:2048", b"", false), None));
+        }
+        let mut messages = Vec::new();
+        for (part, grant) in &parts {
+            let Message::Text(text) = Output::Text.encode(part, *grant).unwrap() else {
+                unreachable!()
+            };
+            let Message::Binary(binary) = Output::BinaryV1.encode(part, *grant).unwrap() else {
+                unreachable!()
+            };
+            messages.push(serde_json::json!([text.as_str(), STANDARD.encode(binary)]));
+        }
+        let repeats = if size <= 1024 { 1024 } else { 16 };
+        let mut times = [Vec::new(), Vec::new()];
+        let mut order = [Output::Text, Output::BinaryV1];
+        for round in 0..10 {
+            for output in order {
+                let start = Instant::now();
+                for _ in 0..repeats {
+                    for (part, grant) in &parts {
+                        black_box(output.encode(black_box(part), *grant).unwrap());
+                    }
+                }
+                if round > 0 {
+                    times[usize::from(output == Output::BinaryV1)]
+                        .push(start.elapsed().as_secs_f64() * 1e6 / f64::from(repeats));
+                }
+            }
+            order.reverse();
+        }
+        let encode_us = times.map(|mut batch| {
+            batch.sort_by(f64::total_cmp);
+            batch[batch.len() / 2]
+        });
+        samples.push(serde_json::json!({"size":size, "messages":messages, "encode_us":encode_us}));
+    }
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let assets = tempfile::tempdir().unwrap();
+    yinz_runtime::builtin_generation::install(assets.path()).unwrap();
+    let mut child = Command::new("node")
+        .current_dir(root)
+        .arg("yinz-builtins/src/unit/web/browser/terminal-measure.mjs")
+        .arg(assets.path().join("plugins/builtins/web/static"))
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    serde_json::to_writer(child.stdin.take().unwrap(), &samples).unwrap();
+    assert!(child.wait().unwrap().success());
 }

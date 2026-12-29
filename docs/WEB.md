@@ -161,10 +161,19 @@ lag by up to a minute.
 terminal frames and carries its input. It replaces terminal polling when the active
 web plugin allows it, and the polling routes remain the fallback.
 
+To request raw output, open `GET /api/agent/term/socket?output=binary-v1`
+on **each** connection, including reconnects. Exactly one decoded `output`
+parameter with that value selects binary frames. Missing, unknown or
+repeated values select JSON text with base64 in `terminal.data`. Older
+servers ignore the hint. Accept text even when requesting binary. If
+streaming is unavailable or refused, poll `POST /api/agent/term`.
+
 The browser sends a version 13 upgrade without credentials. It must
 pass the Origin and fetch checks. A bad Origin returns `403` and an
 invalid upgrade returns `426`. Send the first text message within five
-seconds or half the idle timeout, whichever is shorter.
+seconds or half the idle timeout, whichever is shorter. This strict JSON
+hello takes only the token, agent and optional `after`. Keep credentials
+out of the URL.
 
 ```json
 {"token":"yzw1_...","agent":{"id":"...","kind":"codex","session_id":"..."},"after":"3:1024"}
@@ -178,11 +187,42 @@ screen, bypassing the plugin's polling routes. Only grant access that
 those routes would allow. Replacing a default SDK polling route disables
 its corresponding stream permission unless you supply a custom gate.
 
-| JSON message | Behavior |
+Only an explicit boolean `true` on the admission frame authorizes socket
+input for this connection. Otherwise send each write to
+`POST /api/agent/term/input` for authorization. Hello, input and errors
+always use JSON text. The listener rejects extra hello or input fields.
+
+| Message | Behavior |
 | --- | --- |
-| `{"type":"frame","terminal":{...}}` | Same shape as polling. The first frame also reports the input grant. |
+| `{"type":"frame","terminal":{...}}` | Text uses the polling frame. Binary uses the header below. Only the first frame carries the input grant. |
 | `{"type":"input","data":...}` | Send the polling input request's data on a writable stream. |
 | `{"type":"error","source":"read","outcome":"...","message":"..."}` | Read failure before close. A write failure uses `"source":"input"`. |
+
+#### Binary output
+
+Each update, including admission, occupies one binary WebSocket message.
+Read the first four bytes as an unsigned big-endian length, then that many
+bytes of UTF-8 JSON. The header omits `terminal.data`. All remaining
+bytes are verbatim terminal output, possibly empty. The header limit is
+1 KiB and the whole message limit is 4 MiB including the prefix, allowing
+for plugin replies. The listener still limits incoming messages to 64 KiB.
+
+For example, prefix this one-line header with `00 00 00 a8` (168 JSON
+bytes). Append `00 ff 1b 5b` for arbitrary output or nothing for an empty
+update. JSON key order is immaterial.
+
+```json
+{"type":"frame","terminal":{"cols":120,"rows":40,"cursor":"abc:1024","snapshot":false,"snapshot_continues":false,"supports_kitty_keyboard_protocol":false},"input":true}
+```
+
+Feed bytes to xterm in order. A character or escape can span updates.
+Reset and resize on `snapshot`. Preserve the grid through continuation
+parts and wait for the live read after the final part, even if empty,
+before enabling input. Resume with the last **applied** cursor, waiting
+for pending writes to finish. A stale cursor can produce a fresh snapshot.
+See [compatibility checks and measurements](WEB_TERMINAL_RESULTS.md).
+
+#### Limits and reconnects
 
 Every read and write checks the agent. A separate session and update
 check runs every five seconds without renewing the sign-in. A session
@@ -191,10 +231,9 @@ five-minute lifetime. The server pings at half the idle timeout and
 drops stalled peers after six ping periods.
 
 Input is ordered, at most 100 messages per second (burst 200), with
-64 queued. A failed write drops later input. Messages over 64 KiB can
+64 queued. A failed write drops later input. Oversized incoming messages can
 drop the connection without a close frame. Queued input can still reach
-the pane across a normal close. Do not resend it blindly. For a planned
-`1001` rollover, resume from the last cursor.
+the pane across a normal close. Never automatically replay sent input.
 
 | Close code | Meaning | Client action |
 |---|---|---|

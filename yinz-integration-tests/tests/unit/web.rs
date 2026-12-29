@@ -2703,6 +2703,76 @@ fn web_builtin_browser_phone_flows() {
     run_browser_checks(tooling, addr, BrowserSuite::Default, session, records);
 }
 
+/// Exercise the installed TermPanel against the real listener, including a second
+/// session reached through agent-control IPC. No browser socket interception.
+#[test]
+#[ignore = "needs Playwright and Firefox; see docs/WEB.md"]
+fn web_terminal_live_browser() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    let (root, package, browsers) = browser_tooling();
+    let panes = Panes::install(&[]);
+    let dir = private_data();
+    set(dir.path());
+    let records = Records::new(dir.path().to_owned());
+    let mut session = TestRunner::new(TERMINAL_SIZE)
+        .with_data_dir(dir.path().to_owned())
+        .with_config("web { enabled true; port 0; }")
+        .start_with_plugin_server(&panes.script());
+    let local = panes.shell();
+    let mut peer = TestRunner::new(TERMINAL_SIZE)
+        .with_config("disable_session_metadata false")
+        .with_data_dir(dir.path().to_owned())
+        .skip_concurrency_slot()
+        .start();
+    let remote = claim_first_terminal_and_wait_for_prompt(&peer);
+    report_session_start(&peer, remote.terminal_id(), "codex", "peer");
+    report_session_start(&session, local.terminal_id(), "codex", "local");
+    remote.output(b"peer ready\r\n");
+    local.output(b"local ready\r\n");
+    peer.wait_until("peer output", |s| s.contains("peer ready"));
+    session.wait_until("local output", |s| s.contains("local ready"));
+    let addr = records.serving(session.session_name());
+    wait_public(addr, "/login", r#"id="login-form""#);
+    let mut child = Command::new("node")
+        .arg(package.join("terminal-live.mjs"))
+        .arg(format!("http://{addr}"))
+        .current_dir(&root)
+        .env("PLAYWRIGHT_BROWSERS_PATH", root.join(browsers))
+        .env_remove("YINZ_WEB_PASSWORD")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"integration password\n")
+        .unwrap();
+    let mut requests = Vec::new();
+    for request in BufReader::new(child.stdout.take().unwrap()).lines() {
+        let mode = request.unwrap();
+        let bytes = format!("\x1b[32m{}\x1b[0m{mode} end\r\n", "burst ".repeat(200));
+        match mode.as_str() {
+            "local" | "poll" => local.output(bytes.as_bytes()),
+            "peer" => remote.output(bytes.as_bytes()),
+            _ => panic!("unexpected browser request"),
+        }
+        let owner = if mode == "peer" { &peer } else { &session };
+        let marker = format!("{mode} end");
+        owner.wait_until("burst delivered", |s| s.contains(&marker));
+        requests.push(mode);
+    }
+    let status = child.wait().unwrap();
+    peer.quit();
+    session.quit();
+    records.empty();
+    assert!(status.success());
+    assert_eq!(requests, ["local", "peer", "poll"]);
+}
+
 fn stage_site(dir: &Path, mode: &str) -> (PathBuf, String) {
     let grants = if mode == "annotations" {
         r#"permissions "RunCommands" "ReadApplicationState""#

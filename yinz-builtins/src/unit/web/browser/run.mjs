@@ -2051,6 +2051,83 @@ async function terminalStream(open) {
   check(fx.sockets.every(({ ws }) => new URL(ws.url()).search === '?output=binary-v1'), 'wrong terminal output hint');
 }
 
+// Drive identical messages through both branches of TermPanel, including a
+// reconnect in the middle of a UTF-8 character and a replacement after resize.
+async function terminalReplayParity(open) {
+  async function replay(binary) {
+    const { page, fx } = await open();
+    fx.termStream = fx.termStreamHeld = true;
+    await openApp(page, detailHash('run-7', 'screen'));
+    let socket = await nthSocket(fx, 1, 'initial snapshot');
+    const expected = [];
+    function send(cursor, bytes, fields = {}, admission = false) {
+      const data = Buffer.from(bytes);
+      expected.push([...data]);
+      const input = admission ? true : undefined;
+      const dims = { cols: 80, rows: 24, ...fields };
+      if (binary) socket.ws.send(binaryFrame(cursor, data, dims, input));
+      else socket.ws.send(JSON.stringify({ type: 'frame', input, terminal: {
+        snapshot: false, snapshot_continues: false, supports_kitty_keyboard_protocol: false,
+        cursor, ...dims, data: data.toString('base64'),
+      } }));
+    }
+    await page.evaluate(async () => {
+      const { Terminal } = await import('/static/vendor/xterm.mjs');
+      const write = Terminal.prototype.write;
+      window.writes = [];
+      Terminal.prototype.write = function (bytes, done) {
+        window.terminal = this;
+        window.writes.push([...bytes]);
+        return write.call(this, bytes, done);
+      };
+    });
+    const state = () => page.evaluate(() => {
+      const { cols, rows, buffer: { active } } = window.terminal;
+      return { cols, rows, x: active.cursorX, y: active.cursorY,
+        lines: Array.from({ length: active.length }, (_, i) => active.getLine(i).translateToString(true)),
+        color: active.getLine(1).getCell(0).getFgColor(), writes: window.writes };
+    });
+    const refresh = () => page.getByRole('button', { name: 'Refresh', exact: true }).click();
+    await holdTerminalWrite(page);
+    send('part:1', Buffer.concat([Buffer.from('before '), Buffer.from([0xe2])]),
+      { snapshot: true, snapshot_continues: true }, true);
+    await page.waitForFunction(() => !!window.finishTerminalWrite);
+    await refresh();
+    await until('old socket released', () => socket.closed);
+    check(fx.sockets.length === 1, 'resumed before write completion');
+    await finishTerminalWrite(page);
+    socket = await nthSocket(fx, 2, 'resume multipart');
+    check(socket.hello.after === 'part:1', 'wrong partial snapshot cursor');
+    send('capture', [0x82, 0xac], {}, true);
+    await textUntil(page, '.xterm-rows', 'before €', 'split character across reconnect');
+    check(await page.locator('.screen-keys .quick-key').first().isDisabled(), 'early input');
+    send('old:1', '');
+    await termReady(page);
+    const before = await state();
+    await refresh();
+    socket = await nthSocket(fx, 3, 'resume before resize');
+    check(socket.hello.after === 'old:1', 'empty settlement did not advance');
+    // The previous cursor is stale. Replace the grid, then split an SGR
+    // sequence and a multibyte character across successive live updates.
+    const resized = { cols: 90, rows: 30 };
+    send('new:0', 'after\r\n\x1b[3', { ...resized, snapshot: true }, true);
+    send('new:1', [0x32, 0x6d, 0xe2, 0x82], resized);
+    send('new:2', [0xac, 0x1b, 0x5b, 0x30, 0x6d, 0x21], resized);
+    await textUntil(page, '.xterm-rows', '€!', 'replacement and live output');
+    await refresh();
+    socket = await nthSocket(fx, 4, 'final applied cursor');
+    const after = await state();
+    check(socket.hello.after === 'new:2' && after.cols === 90 && after.rows === 30
+      && after.x === 2 && after.y === 1 && after.color === 2
+      && after.lines.filter(Boolean).join('|') === 'after|€!', 'incorrect recovered grid or cursor');
+    check(JSON.stringify(after.writes) === JSON.stringify(expected.filter(b => b.length)), 'lost or repeated bytes');
+    return { before, after, cursor: socket.hello.after };
+  }
+  const text = await replay(false);
+  const binary = await replay(true);
+  check(JSON.stringify(text) === JSON.stringify(binary), 'text and binary replay differ');
+}
+
 async function terminalInteraction(open, width, scheme) {
   const { page, fx } = await open({ viewport: { width, height: 640 }, colorScheme: scheme });
   await openApp(page, detailHash('run-7', 'screen'));
@@ -17119,6 +17196,7 @@ async function main() {
   }
   await scenario('interactive terminal viewport pinning', terminalViewport);
   await scenario('interactive terminal stream', terminalStream);
+  await scenario('terminal replay parity', terminalReplayParity);
   for (const width of [320, 390]) for (const scheme of ['light', 'dark']) {
     await scenario(`interactive terminal ${width}px ${scheme}`, (open) => terminalInteraction(open, width, scheme));
   }
