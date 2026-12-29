@@ -19,27 +19,30 @@ pub fn describe(id: &str) -> (String, &'static str) {
     }
 }
 
-fn issue_card() -> AgentCard {
-    AgentCard {
-        id: "issue".into(),
+fn issue_cards() -> [AgentCard; 3] {
+    let field = |id: &str, prefix: &str| AgentCard {
+        id: id.into(),
         section: "lab".into(),
         key: "swamp.issue".into(),
-        label: vec![
-            AgentCardField {
-                prefix: "#".into(),
-                field: "id".into(),
-            },
-            AgentCardField {
-                prefix: " · ".into(),
-                field: "status".into(),
-            },
-        ],
-        badge: true,
-        link: Some(AgentCardLink {
-            page: "issues".into(),
-            field: "id".into(),
-        }),
-    }
+        label: vec![AgentCardField {
+            prefix: prefix.into(),
+            field: id.into(),
+        }],
+        badge: false,
+        link: None,
+    };
+    let mut issue = field("id", "#");
+    issue.id = "issue".into();
+    issue.label.push(AgentCardField {
+        prefix: " · ".into(),
+        field: "status".into(),
+    });
+    issue.badge = true;
+    issue.link = Some(AgentCardLink {
+        page: "issues".into(),
+        field: "id".into(),
+    });
+    [issue, field("title", ""), field("assignees", "Assignees: ")]
 }
 
 #[derive(Default)]
@@ -73,7 +76,9 @@ impl Sections {
                 });
                 let result = result.and_then(|()| {
                     if id == "lab" {
-                        h.register_web_agent_card(issue_card())
+                        issue_cards()
+                            .into_iter()
+                            .try_for_each(|card| h.register_web_agent_card(card))
                     } else {
                         Ok(())
                     }

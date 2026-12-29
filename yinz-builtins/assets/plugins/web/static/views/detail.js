@@ -14,7 +14,7 @@ import { ToolsReader, dayStart, timelineContext, timelineRows, toolRecords } fro
 import { Component, h } from '../vendor/preact.module.js';
 import { awaitingPrompt, sameTarget, STEERED_TEXT, targetOf, validTarget } from '../submission.js';
 import {
-  CONNECTING_REASON, agentTabKey, centerView, controlTarget, detailHash, detailListRow, isPeerDetail, isScopedPeer, sectionHash,
+  CONNECTING_REASON, agentTabKey, centerView, controlTarget, detailCardGroups, detailHash, detailListRow, isPeerDetail, isScopedPeer, sectionHash,
   splitBlocked, validGroupId,
 } from '../app-route.js';
 import {
@@ -1108,6 +1108,26 @@ function ActionToolbar({ env, live, target, manage, interrupt, escPending, onTar
 
 const MANAGE_TASKS = ['move', 'close', 'dupe', 'fork'];
 
+function PluginCards({ groups, identity }) {
+  // Keyed updates keep the disclosure and link intact. When a field or its
+  // whole publisher disappears, keep keyboard navigation in this view.
+  const focused = document.activeElement;
+  const card = focused?.closest('.plugin-card');
+  useLayoutEffect(() => {
+    if (!card || document.activeElement !== document.body) return;
+    const fallback = card.isConnected ? card.querySelector('summary')
+      : document.getElementById('inspector-tab-info') ?? document.getElementById('tab-details');
+    (focused.isConnected ? focused : fallback)?.focus();
+  });
+  return groups.map(([owner, items]) => html`
+    <details class="inspector-card plugin-card" key=${identity + owner.id} open>
+      <summary class="inspector-heading">${owner.label}</summary>
+      <div class="plugin-fields">${items.map(({ key, text, href, badge }) => href
+        ? html`<a key=${key} href=${href} class=${badge ? 'badge' : null}>${text}</a>`
+        : html`<span key=${key} class=${badge ? 'badge' : null}>${text}</span>`)}</div>
+    </details>`);
+}
+
 function chooseTab(route, live) {
   if (route.tab) return route.tab;
   // Timeline answers a permission, plan or question. Any other wait needs the terminal.
@@ -1384,6 +1404,13 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
   const unavailable = meta.agent_gone || peerRejected || ((store?.confirmed || listRows) && !currentRef);
   const lookup = store ? tail : usesList ? list : null;
   const stale = lookup && ['offline', 'retrying', 'error'].includes(lookup.status);
+  // A paused list retains its last success while the first resumed read runs.
+  const cardsAfter = useRef(0);
+  if (list?.paused) cardsAfter.current = agentsRequestId();
+  const freshCards = actions && lookup?.status === 'ok' && !lookup.paused &&
+    list?.status === 'ok' && list.dataRequestId > cardsAfter.current;
+  const pluginCards = () => html`<${PluginCards} identity=${headerKey}
+    groups=${freshCards ? detailCardGroups(listed, live, store?.run, env.config.sections) : []} />`;
   const scopedRecovery = recoverScoped && (unavailable || (!currentRef && stale));
   // A bound agent that is neither confirmed nor ruled out keeps a Term placeholder.
   const pending = route.bind && !actions && !unavailable;
@@ -2033,6 +2060,7 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
       <h2 class="inspector-heading" id="inspector-run-heading">Run details</h2>
       ${runDetails()}
     </section>
+    ${pluginCards()}
   </div>`;
   // User-initiated opens select the tab and move focus into the inspector.
   function openInspectorTab(id, focus = true) {
@@ -2289,7 +2317,7 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
             allKeysShown=${keysShown} allKeysBlocked=${tabsBlocked} />`
             : stale ? html`<p class="empty" id="term-pending">Could not load this agent.</p>`
               : html`<${Loading} class="loading-area" id="term-pending" label="Looking for the live agent…" />`) : null}
-          ${centerTab === 'details' ? html`<div class="details-panel">${runDetails()}</div>` : null}
+          ${centerTab === 'details' ? html`<div class="details-panel">${runDetails()}${pluginCards()}</div>` : null}
         </div>
       </div>
     </div>

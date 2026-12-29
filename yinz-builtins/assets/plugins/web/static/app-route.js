@@ -10,7 +10,7 @@
 // not fit at 720 px and wider, and Timeline on phones or without a live agent,
 // while the URL keeps tab=split.
 
-import { isScopedPeer, targetOf, validTarget } from './submission.js';
+import { isScopedPeer, sameTarget, targetOf, validTarget } from './submission.js';
 import { validSectionId } from './api.js';
 
 export { isScopedPeer };
@@ -154,18 +154,31 @@ export function agentCardItems(raw, sections) {
   for (const item of raw.slice(0, 8)) {
     if (!item || typeof item !== 'object') continue;
     const { id, section, registration, text, badge, path } = item;
+    const owner = sections.find((s) => s.id === section && s.registration === registration);
     if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,32}$/.test(id) ||
-        !validSectionId(section) || typeof registration !== 'string' || !registration ||
-        !sections.some((s) => s.id === section && s.registration === registration) ||
+        !validSectionId(section) || typeof registration !== 'string' || !registration || !owner ||
         typeof text !== 'string' || !text.trim() || text.length > 128 || /[\u0000-\u001f\u007f-\u009f]/.test(text) ||
         typeof badge !== 'boolean') continue;
     if (path !== undefined && (typeof path !== 'string' || !/^[a-zA-Z0-9_-]{1,32}\/[a-zA-Z0-9_-]{1,128}$/.test(path))) continue;
     const key = `${section}:${id}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    items.push({ key, text, badge, href: path === undefined ? null : sectionHash(section, path) });
+    items.push({ key, owner, text, badge, href: path === undefined ? null : sectionHash(section, path) });
   }
   return items;
+}
+
+// The list and history refresh independently. A pane ID alone can match a
+// replacement conversation, and even the same conversation can change runs.
+export function detailCardGroups(listed, live, run, sections) {
+  if (!live || !listed?.plugin_cards || !sameTarget(controlTarget(listed), controlTarget(live)) ||
+      (listed.run ?? null) !== (run ?? null) || (live.run ?? null) !== (run ?? null)) return [];
+  const groups = new Map();
+  for (const item of agentCardItems(listed.plugin_cards, sections)) {
+    if (!groups.has(item.owner)) groups.set(item.owner, []);
+    groups.get(item.owner).push(item);
+  }
+  return [...groups];
 }
 
 function parseSection(text, sections) {

@@ -271,8 +271,10 @@ function AgentPages({ route, env }) {
   // from a read later than `after`.
   const [triage, setTriage] = useState(null);
   const triaging = triage?.entry === entry;
+  // Phone Details shares the list's mapped fields even when the list isn't mounted.
+  const needsCards = route.bind && route.tab === 'details' && env.config.sections.length > 0;
   const [state, refresh, agentsRequestId] = usePoller({
-    key: 'agents', paused: !showList && !listWait && !detailWait && !triaging && !(route.bind && !route.run),
+    key: 'agents', paused: !showList && !listWait && !detailWait && !triaging && !needsCards && !(route.bind && !route.run),
     intervalMs: listWait === 'fast' || detailWait === 'fast' ? Math.min(1000, env.config.poll.list_ms) : env.config.poll.list_ms,
     env,
     run: async ({ signal }) => {

@@ -2873,7 +2873,7 @@ fn web_registered_sections_map_live_agent_cards_and_drop_them_on_unload() {
     let (_, url) = stage_section_plugin(dir.path(), "issues");
     let (_, rival) = stage_section_plugin(dir.path(), "rival");
     let layout = r##"layout {
-        pane metadata=r#"{"swamp.issue":{"id":3618,"status":"triaged","audit":"selected-private"},"other.secret":"unselected-private"}"#
+        pane metadata=r#"{"swamp.issue":{"id":3618,"status":"triaged","title":"Fix login","assignees":"Jo, Sam","audit":"selected-private"},"other.secret":"unselected-private"}"#
     }"##;
     let records = Records::new(dir.path().to_owned());
     let mut session = TestRunner::new(TERMINAL_SIZE)
@@ -2914,6 +2914,12 @@ fn web_registered_sections_map_live_agent_cards_and_drop_them_on_unload() {
         serde_json::json!([{
             "id":"issue","section":"lab","registration":registration,
             "badge":true,"text":"#3618 · triaged","path":"issues/3618"
+        },{
+            "id":"title","section":"lab","registration":registration,
+            "badge":false,"text":"Fix login"
+        },{
+            "id":"assignees","section":"lab","registration":registration,
+            "badge":false,"text":"Assignees: Jo, Sam"
         }])
     );
     assert_ne!(row["state"], "triaged");

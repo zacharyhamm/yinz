@@ -176,6 +176,13 @@ A plugin can also [link a badge on an agent card](../PLUGIN_SDK.md#linking-an-ag
 to its section. For example, **#3618 · triaged** opens the issue. The main
 card opens the agent. Use Tab to reach the link and Back to return to Agents.
 
+Open **Inspector → Info** or, on a phone, **Details** to see the same
+fields below the run details. Each section has its own card. For example,
+the [external fixture](../../yinz-plugin-sdk/src/unit/sections.rs) shows
+**#3618 · triaged**, **Fix login** and **Assignees: Jo, Sam** under **Lab**.
+Follow the issue link to Lab, or select the Lab heading to collapse the card.
+These fields follow the live agent and disappear in earlier runs.
+
 Reload the page after a section changes. You can also
 [customize the title or replace the app](../WEB.md#builtin-mobile-app)
 while Yinz handles sign-in and access checks.

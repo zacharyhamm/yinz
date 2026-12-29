@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { flush, staticUrl } from './fakes.mjs';
 
 const { createSectionContext, createSectionHost, restoreScroll } = await import(staticUrl('section-host.js'));
-const { agentCardItems, parseHash } = await import(staticUrl('app-route.js'));
+const { agentCardItems, detailCardGroups, parseHash } = await import(staticUrl('app-route.js'));
 
 const SECTION = Object.freeze({ id: 'lab', label: 'Lab', module: '/static/plugins/lab/main.js' });
 
@@ -13,8 +13,8 @@ test('agent cards accept plain text and build links only to known sections', () 
   const rival = { ...card, section: 'rival', registration: 'b'.repeat(32), badge: false, text: '<b>', path: undefined };
   const sections = [{ ...SECTION, registration: card.registration }, { id: 'rival', registration: rival.registration }];
   assert.deepEqual(agentCardItems([card, rival, card], sections), [
-    { key: 'lab:issue', text: '#3618 · triaged', badge: true, href: '#/s/lab/issues/3618' },
-    { key: 'rival:issue', text: '<b>', badge: false, href: null },
+    { key: 'lab:issue', owner: sections[0], text: '#3618 · triaged', badge: true, href: '#/s/lab/issues/3618' },
+    { key: 'rival:issue', owner: sections[1], text: '<b>', badge: false, href: null },
   ]);
   assert.deepEqual(agentCardItems(undefined, sections), []);
   assert.deepEqual(agentCardItems([card], [SECTION]), []);
@@ -22,6 +22,35 @@ test('agent cards accept plain text and build links only to known sections', () 
     { path: null }, { text: 'x'.repeat(129) }, { text: '\n' }, { badge: 'yes' }, { id: '' }]) {
     assert.deepEqual(agentCardItems([{ ...card, ...bad }], sections), []);
   }
+});
+
+test('detail groups use only the displayed live conversation, run and section registrations', () => {
+  const lab = { ...SECTION, registration: 'a'.repeat(32) };
+  const other = { id: 'other', label: 'Lab', registration: 'b'.repeat(32) };
+  const issue = { section: lab.id, registration: lab.registration, id: 'issue', text: '#1', badge: true };
+  const ref = { id: 'live:dev:7', kind: 'codex', session_id: 'conv-1' };
+  const live = { id: ref.id, ref, run: 'run-7' };
+  const listed = { ...live, plugin_cards: [
+    issue, { ...issue, section: other.id, registration: other.registration, text: '#2' },
+    { ...issue, id: 'title', text: 'Fix login' }, { ...issue, id: 'old', registration: other.registration },
+  ] };
+  const groups = (row, agent, run) => detailCardGroups(row, agent, run, [lab, other]);
+  assert.deepEqual(groups(listed, live, live.run).map(([owner, items]) => [owner, items.map(i => i.text)]),
+    [[lab, ['#1', 'Fix login']], [other, ['#2']]]);
+  for (const changed of [{ session_id: 'conv-2' }, { kind: 'claude' }, { id: 'live:dev:8' }, { session_id: '' }]) {
+    assert.deepEqual(groups({ ...listed, ref: { ...ref, ...changed } }, live, live.run), []);
+  }
+  assert.deepEqual(groups(listed, null, live.run), []);
+  assert.deepEqual(groups(null, live, live.run), []);
+  assert.deepEqual(groups(live, live, live.run), []);
+  assert.deepEqual(groups(listed, live, 'archive'), []);
+  assert.deepEqual(groups({ ...listed, run: 'new' }, live, live.run), []);
+  assert.deepEqual(groups(listed, { ...live, run: 'new' }, live.run), []);
+  assert.equal(groups({ ...listed, run: null }, { ...live, run: null }, undefined).length, 2);
+  const detail_id = 'peer-detail:v1:' + 'a'.repeat(64);
+  const peer = { ...listed, current_session: false, detail_id, ref: { ...ref, id: detail_id } };
+  assert.equal(groups(peer, peer, peer.run).length, 2);
+  assert.deepEqual(groups(peer, live, live.run), []);
 });
 
 function fakeEnv() {

@@ -1918,7 +1918,8 @@ Sessions without the builtin app ignore valid registrations.
   or hyphens. Yinz builds the section route and renders all labels as text.
   See the [Rust example](PLUGIN_SDK.md#linking-an-agent-card-to-a-section).
 
-Only the builtin list uses these mappings. The host checks the app's and
+The builtin app uses these mappings on the list and in the live agent's
+Inspector and Details. The host checks the app's and
 each publisher's read permission, even for a shared key. It selects distinct
 keys once per list and discards raw annotations before replying to the app.
 A row with matches gains `plugin_cards`, an array of objects with `id`,

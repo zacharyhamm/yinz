@@ -7451,6 +7451,101 @@ async function sectionsAgentCard(open) {
   await until('Back from the agent', async () => hashOf(page) === home && await issue.isVisible());
 }
 
+async function sectionsAgentDetails(open, desktop) {
+  const viewport = desktop ? { width: 1280, height: 800 } : { width: 320, height: 640 };
+  const { page, fx } = await open({ viewport });
+  await useSlowPolling(page, { list_ms: 600000, tail_ms: 600000 });
+  fx.fail.set('/api/agents', { mode: 'hold', times: 1 });
+  const details = detailHash('run-7', 'details');
+  await openApp(page, details);
+  const panel = desktop ? '#inspector-panel-info' : '.details-panel';
+  await page.locator(`${panel} #details-previous`).waitFor();
+  await page.focus('#details-previous');
+  await until('direct Details requests the list', () => fx.held.length === 1);
+  check(desktop || !await exists(page, '.list-page'), 'phone Details mounted the list');
+  const registrations = await page.evaluate(() => Object.fromEntries(
+    JSON.parse(document.getElementById('yinz-config').textContent).sections.map(s => [s.id, s.registration])));
+  const issue = issueLink(registrations.lab, 3618);
+  const title = { ...issue, id: 'title', text: 'Fix login', badge: false, path: undefined };
+  const assignees = { ...title, id: 'assignees', text: 'Assignees: Jo, Sam' };
+  const other = { ...title, id: issue.id, section: 'fixture', registration: registrations.fixture, text: XSS(9) + 'x'.repeat(80) };
+  const agent = row(fx, AGENT_ID, 'busy', { plugin_cards: [issue, title, assignees, other] });
+  fx.rows = [agent];
+  await fx.held.shift().fulfill({ status: 200, json: agents(fx) });
+  const cards = page.locator(`${panel} .plugin-card`);
+  const lab = cards.filter({ has: page.locator('summary', { hasText: 'Lab' }) });
+  const link = lab.getByRole('link');
+  await link.waitFor();
+  await focusedOn(page, 'details-previous', 'late cards preserve focus on built-in controls');
+  check(await cards.count() === 2 && (await cards.last().textContent()).includes(other.text), 'publishers shared a card');
+  check((await lab.locator('.plugin-fields > *').allTextContents()).join('|') === '#3618 · triaged|Fix login|Assignees: Jo, Sam',
+    'missing or reordered lab fields');
+  check(await cards.evaluateAll(nodes => nodes.every(n => n.scrollWidth <= n.clientWidth)), 'plugin fields overflowed their cards');
+  await noHorizontalOverflow(page, 'plugin details');
+  await noInjection(page);
+
+  await lab.locator('summary').press('Enter');
+  check(!await link.isVisible(), 'Lab did not collapse');
+  agent.plugin_cards = [issue, assignees, other];
+  await fixturePoll(page, fx, '/api/agents');
+  check(await activeIs(page, '.plugin-card summary') && !await link.isVisible(), 'refresh reopened or blurred Lab');
+  await page.keyboard.press('Enter');
+  await page.keyboard.press('Tab');
+  check(await activeIs(page, '.plugin-card a'), 'Tab missed the section link');
+  issue.text = '#3618 · assigned';
+  await fixturePoll(page, fx, '/api/agents');
+  check(await activeIs(page, '.plugin-card a') && await link.textContent() === issue.text &&
+    !(await lab.textContent()).includes(title.text), 'refresh lost focus or retained missing fields');
+  await page.keyboard.press('Enter');
+  await fixtureReady(page, 'issues/3618');
+  await page.goBack();
+  await link.waitFor();
+  check(hashOf(page) === details, 'Back lost the details route');
+
+  if (!desktop) {
+    await page.click('#tab-timeline');
+    await page.locator('#timeline .event').first().waitFor();
+    await holdResponse(page, '/api/agents');
+    await page.click('#tab-details');
+    await waitForHeldResponse(page);
+    check(!await cards.count(), 'returning to Details exposed the paused list');
+    await releaseResponse(page);
+    await link.waitFor();
+  }
+
+  await link.focus();
+  agent.plugin_cards = [assignees, other];
+  await fixturePoll(page, fx, '/api/agents');
+  check(await activeIs(page, '.plugin-card summary'), 'removing the link lost its card’s focus');
+  agent.plugin_cards = [{ ...issue, registration: 'stale' }, other];
+  await fixturePoll(page, fx, '/api/agents');
+  check(await cards.count() === 1 && !await lab.count(), 'stale registration survived or hid another publisher');
+  await focusedOn(page, desktop ? 'inspector-tab-info' : 'tab-details', 'removed card returns focus to the tab');
+  agent.ref = REF7B;
+  agent.plugin_cards = [issue];
+  await fixturePoll(page, fx, '/api/agents');
+  check(!await cards.count(), 'a replacement in the same pane supplied fields for the old agent');
+  fx.live.ref = REF7B;
+  await fixturePoll(page, fx);
+  await link.waitFor();
+  fx.fail.set('/api/agents', { mode: 'abort', times: 1 });
+  await fixturePoll(page, fx, '/api/agents');
+  check(!await cards.count(), 'a failed list left cached fields on screen');
+  await fixturePoll(page, fx, '/api/agents');
+  await link.waitFor();
+  delete agent.plugin_cards;
+  await fixturePoll(page, fx, '/api/agents');
+  check(!await cards.count(), 'unload left an empty plugin card');
+  agent.plugin_cards = [issue];
+  await fixturePoll(page, fx, '/api/agents');
+  await link.waitFor();
+  await page.click('#details-previous');
+  await until('previous run opens', () => hashOf(page).includes('run=run-6'));
+  if (!desktop) await page.click('#tab-details');
+  await page.locator('#details-latest').waitFor();
+  check(!await cards.count(), 'archive inherited the live issue');
+}
+
 async function sectionsCardHistory(open, desktop) {
   const viewport = desktop ? { width: 1280, height: 800 } : { width: 320, height: 640 };
   const { page, fx } = await open({ viewport });
@@ -7523,7 +7618,7 @@ async function sectionsCardHistory(open, desktop) {
     });
   }, replacement);
   await page.reload();
-  await page.getByRole('link', { name: '#495 · triaged' }).click();
+  await page.locator('.card-sections').getByRole('link', { name: '#495 · triaged' }).click();
   await fixtureReady(page, 'issues/495');
 }
 
@@ -15961,6 +16056,8 @@ async function main() {
   }
   if (SUITE === 'sections') {
     await scenario('sections agent card links on phones', sectionsAgentCard);
+    await scenario('sections phone Details fields and focus', (open) => sectionsAgentDetails(open, false));
+    await scenario('sections desktop Info fields and focus', (open) => sectionsAgentDetails(open, true));
     await scenario('sections phone card history and ownership', (open) => sectionsCardHistory(open, false));
     await scenario('sections desktop Waiting card history and ownership', (open) => sectionsCardHistory(open, true));
     await scenario('sections phone navigation, focus, reload and history', sectionsPhoneNavigation);

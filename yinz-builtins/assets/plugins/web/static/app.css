@@ -897,6 +897,14 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
   padding: 8px 10px; background: var(--surface); border: 1px solid var(--border);
 }
 .inspector-heading { margin: 0; font-size: 13px; font-weight: 700; color: var(--muted); }
+.plugin-card { display: block; padding-block: 0; overflow-wrap: anywhere; }
+.plugin-card summary { min-height: 44px; align-content: center; cursor: pointer; }
+.plugin-fields { display: grid; justify-items: start; gap: 6px; padding-bottom: 10px; }
+.plugin-fields > * { min-width: 0; max-width: 100%; }
+.plugin-fields a {
+  display: flex; align-items: center; min-height: 44px; min-width: 44px;
+  color: var(--accent); text-decoration: underline; text-underline-offset: 3px;
+}
 /* Custom agent-header hook output keeps a panel-sized heading. */
 .inspector-agent .header-html h2 { font-size: 18px; }
 /* The full usage list, left-aligned: the information panel's column and its

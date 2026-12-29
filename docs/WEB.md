@@ -232,7 +232,9 @@ and actions. These routes also work after signing in again.
 
 - `#/` lists live agents from the serving session and cached local peers.
 - `#/a/<id>?run=<run>&tab=timeline` opens a run. Other tabs are
-  `term`, `split` and `details`. Older runs are read-only.
+  `term`, `split` and `details`. **Details** opens **Inspector → Info** on
+  wide screens. Both show [plugin fields](features/web.md#customize-the-app)
+  for the current live run, grouped by section. Older runs are read-only.
 - `#/s/<id>` and `#/s/<id>/<path>` open
   [plugin sections](PLUGIN_SDK.md#adding-a-section) from **Menu** or
   the wide-screen command bar. Reload after registering or removing a
