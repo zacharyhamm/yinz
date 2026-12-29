@@ -1561,3 +1561,95 @@ fn agent_mouse_override_uses_current_metadata_and_consumes_the_opening_gesture()
         }
     }
 }
+
+#[test]
+fn published_rows_have_one_exclusive_route_and_expire_with_the_target() {
+    let client = ClientId::new(1);
+    let mut screen = screen_with_menu_configured();
+    let pane = screen.active_pane_id(client).unwrap();
+    let (tx, rx) = channels::unbounded();
+    screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(tx));
+    let (to_screen, instructions) = channels::unbounded();
+    screen.core.bus.senders.to_screen = Some(SenderWithContext::new(to_screen));
+    for pointer in [false, true] {
+        let request = screen.open_context_menu(click_context(pane, (10, 5)), client);
+        // Even a malformed hook response cannot turn a handle into a second action.
+        let mut row = menu_items()[0].clone();
+        row.published = Some("handle".into());
+        row.context.insert("action".into(), "fork_agent".into());
+        screen.set_context_menu_items(request, vec![row], Some(crate::PluginId::new(7)), client);
+        if pointer {
+            let view = viewport(&screen);
+            let layout = screen.menus.context_menu_layout_for(client, view).unwrap();
+            let pos = Position::new(layout.row_of_item(0).unwrap() as i32, (layout.x + 2) as u16);
+            screen.handle_context_menu_mouse_event(
+                &MouseEvent::new_left_release_event(pos),
+                view,
+                client,
+            );
+        } else {
+            for key in [BareKey::Down, BareKey::Enter] {
+                assert!(screen.context_menu_handles_key(&Some(KeyWithModifier::new(key)), client));
+            }
+        }
+        assert!(!screen.menus.context_menu_is_open(client));
+        let choices: Vec<_> = rx
+            .try_iter()
+            .filter_map(|(msg, _)| match msg {
+                PluginInstruction::ActivateContextMenuEntry {
+                    request_id,
+                    client_id,
+                    pane_id,
+                    handle,
+                    live,
+                } => {
+                    assert_eq!((request_id, client_id, pane_id), (request, client, pane));
+                    assert_eq!(handle, "handle");
+                    Some(live)
+                },
+                PluginInstruction::Update(events) => {
+                    assert!(!events
+                        .iter()
+                        .any(|(_, _, e)| matches!(e, Event::ContextMenuItemSelected { .. })));
+                    None
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(choices.len(), 1);
+        assert!(choices[0].upgrade().is_some());
+        assert!(!instructions
+            .try_iter()
+            .any(|(msg, _)| matches!(msg, ScreenInstruction::ActivateContextMenuItem { .. })));
+        if pointer {
+            screen.close_context_menus_for_pane(pane);
+        } else {
+            screen.open_context_menu(click_context(pane, (1, 1)), client);
+            screen.close_context_menu(client);
+        }
+        assert!(choices[0].upgrade().is_none());
+    }
+}
+
+#[test]
+fn queued_menu_choice_expires_when_focus_moves_within_the_tab() {
+    let client = ClientId::new(1);
+    let mut screen = screen_with_menu_configured();
+    let original = screen.active_pane_id(client).unwrap();
+    let target = PaneId::Terminal(crate::TerminalId::new(2));
+    let live = std::sync::Arc::new(());
+    let queued = std::sync::Arc::downgrade(&live);
+    screen.menus.menu_choices.insert(client, (original, live));
+    screen.update_active_pane_ids();
+    assert!(queued.upgrade().is_some());
+    screen
+        .get_active_tab_mut(client)
+        .unwrap()
+        .new_floating_pane(target, None, None, false, true, None, None)
+        .unwrap();
+    screen
+        .focus_pane_with_id(target, false, false, client)
+        .unwrap();
+    screen.update_active_pane_ids();
+    assert!(queued.upgrade().is_none());
+}

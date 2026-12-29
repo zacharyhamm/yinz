@@ -161,6 +161,7 @@ type Permission =
   | "ReadPaneContents" | "RunActionsAsUser" | "WriteToClipboard"
   | "ReadSessionEnvironmentVariables" | "PluginData" | "SharedPluginData"
   | "ReadFiles" | "WriteFiles" | "AuthorPlugins"
+  | "PublishContextMenuEntries"
   | "PublishStatusSegments" | "ViewStatusSegments" | "ActivateStatusSegments";
 
 type PermissionStatus = "Granted" | "Denied";
@@ -184,6 +185,7 @@ interface EventPayloads {
   CommandPaneExited: [Integer, Integer | null, Record<string, string>];
   CommandPaneOpened: [Integer, Record<string, string>];
   CommandPaneReRun: [Integer, Record<string, string>];
+  ContextMenuEntryActivated: string;
   ContextMenuItemSelected: { context: Wire<"ContextMenuContext">; item_context: Record<string, string>; label: string };
   ContextMenuRequested: Wire<"ContextMenuContext">;
   CopyToClipboard: "Command" | "Primary" | "System";
@@ -460,6 +462,7 @@ interface CommandArgs {
   ProjectConfigRead: { directory: string };
   ProjectConfigWrite: { directory: string; expected: string | null; source: string };
   PublishProjectLocations: JsonValue;
+  PutContextMenuEntry: Wire<"ContextMenuEntry">;
   PutStatusSegment: Wire<"StatusSegment">;
   QuitYinz: undefined;
   ReadPluginLog: { lines: Integer; name: string };
@@ -471,6 +474,7 @@ interface CommandArgs {
   RegisterProjectProvider: Wire<"ProjectProvider">;
   ReloadPlugin: Integer;
   ReloadPluginByUrl: string;
+  RemoveContextMenuEntry: string;
   RemovePaneMetadata: [Wire<"PaneId">, string];
   RemoveStatusSegment: string;
   RenameLayout: { new_layout_name: string; old_layout_name: string };
@@ -766,6 +770,7 @@ interface CommandReplies {
   ProjectConfigRead: Wire<"ProjectConfigSnapshot">;
   ProjectConfigWrite: Wire<"ProjectConfigSnapshot">;
   PublishProjectLocations: null;
+  PutContextMenuEntry: null;
   PutStatusSegment: null;
   QuitYinz: null;
   ReadPluginLog: string;
@@ -777,6 +782,7 @@ interface CommandReplies {
   RegisterProjectProvider: Wire<"ProjectProvider">[];
   ReloadPlugin: null;
   ReloadPluginByUrl: null;
+  RemoveContextMenuEntry: null;
   RemovePaneMetadata: boolean;
   RemoveStatusSegment: null;
   RenameLayout: boolean;
@@ -1692,6 +1698,38 @@ built from manifest order. Updates that were already queued still arrive one by 
 after an arrangement, and the hidden members of a stack list have no defined order in
 the manifest. Such a plugin can alternate between two trees forever. The
 [`agent-stack` example](PLUGINS.md#rust-manifest-examples) compares groups.
+
+## Context menu entries
+
+With `PublishContextMenuEntries`, a parent can subscribe to
+`ContextMenuEntryActivated` and publish an action with a local ID.
+
+```json
+{"PutContextMenuEntry":{"id":"share","label":"Share","audience":"Actor","priority":5,"pane_type":"Terminal","has_selection":true}}
+```
+
+`pane_type` accepts `Terminal` or `Plugin`. `has_selection` matches the presence
+of nonempty selected text at right-click. Write `null` for an unrestricted
+condition. The reader also accepts omitted conditions. Both conditions
+must match when set.
+`Actor` serves the publishing attachment. Only shared instances can use
+`All`. IDs and labels must be nonblank single lines without controls, up to
+64 and 128 UTF-8 bytes respectively. Each instance can publish 16 entries,
+up to 128 per session. Put replaces an existing ID. Withdraw it with
+`{"RemoveContextMenuEntry":"share"}`. Both commands return `null`.
+
+Only the bound `yinz:context-menu` hook receives matching rows from the
+host cache. It appends them after builtin and configured actions in descending
+priority order, breaking ties by publisher and local ID. The `published`
+field is an opaque handle reserved for this hook. Custom hooks, disabled
+hooks and the configured timeout fallback receive no published rows.
+
+Choosing a row sends only `{"ContextMenuEntryActivated":"share"}` to its
+subscribed publisher under the choosing attachment. Click details and
+selection text stay private. Commands issued in response still require
+their usual permissions. The host drops stale choices if the menu is
+superseded, the target closes or loses focus, the client detaches, the publisher reloads,
+the entry changes or disappears, or the permission is lost.
 
 ## Status segments
 

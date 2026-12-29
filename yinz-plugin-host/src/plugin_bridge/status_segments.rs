@@ -1,4 +1,4 @@
-//! Status events are private to a particular generation and attachment. They
+//! UI contributions are private to a particular generation and attachment. They
 //! never enter the broadcast, CLI event or pending-load replay paths.
 use super::*;
 use crate::ui_contributions::Action;
@@ -25,10 +25,27 @@ impl PluginBridge {
         }
     }
 
-    pub(crate) fn activate_status_segment(&self, action: Action, shutdown: Sender<()>) {
+    pub(crate) fn activate_menu_entry(
+        &self,
+        client: ClientId,
+        request: yinz_types::internal_ids::ContextMenuRequestId,
+        pane: yinz_types::pane_id::PaneId,
+        handle: &str,
+        live: std::sync::Weak<()>,
+        shutdown: Sender<()>,
+    ) {
+        if let Some(action) = self
+            .ui
+            .choose_menu_entry(client, request, pane, handle, live)
+        {
+            self.activate_ui_action(action, shutdown);
+        }
+    }
+
+    pub(crate) fn activate_ui_action(&self, action: Action, shutdown: Sender<()>) {
         self.plugin_executor.post_if_registered(
             action.owner().plugin_id,
-            "status_segment_activation",
+            "ui_activation",
             true,
             move |senders, map, connected| {
                 let _shutdown = shutdown;
@@ -62,7 +79,10 @@ fn deliver(
         .collect();
     let mut assets = vec![];
     let admission = match action {
-        Some(action) => EventAdmission::StatusActivation(action.revision()),
+        Some(action) => action
+            .menu_request()
+            .map(EventAdmission::MenuActivation)
+            .unwrap_or(EventAdmission::StatusActivation(action.revision())),
         None => EventAdmission::Standard,
     };
     let mut apply = |plugin: &mut RunningPlugin, client, event| {
@@ -77,26 +97,29 @@ fn deliver(
     };
     let result = if let Some(action) = action {
         let client = action.client();
-        if !clients.contains(&client)
-            || !plugin
-                .env()
-                .subscriptions
-                .lock()
-                .unwrap()
-                .contains(&EventType::StatusSegmentActivated)
-        {
+        if !clients.contains(&client) {
             return;
         }
         let mut result = Ok(());
         if let Err(error) = action.dispatch(client, &mut plugin, |plugin, local_id| {
-            result = apply(
-                plugin,
-                client,
-                Event::StatusSegmentActivated(local_id.to_owned()),
-            );
+            let event = match admission {
+                EventAdmission::MenuActivation(_) => {
+                    Event::ContextMenuEntryActivated(local_id.to_owned())
+                },
+                _ => Event::StatusSegmentActivated(local_id.to_owned()),
+            };
+            if plugin
+                .env()
+                .subscriptions
+                .lock()
+                .unwrap()
+                .contains(&EventType::from(&event))
+            {
+                result = apply(plugin, client, event);
+            }
             Ok(())
         }) {
-            log::debug!("discarding stale status segment activation: {error:#}");
+            log::debug!("discarding stale UI activation: {error:#}");
             return;
         }
         result
@@ -131,7 +154,7 @@ fn deliver(
         ),
         Ok(()) if !assets.is_empty() => senders
             .send_to_screen(ScreenInstruction::PluginBytes(assets))
-            .context("render status segment update")
+            .context("render UI contribution update")
             .non_fatal(),
         Ok(()) => {},
     }

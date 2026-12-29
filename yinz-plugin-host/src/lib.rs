@@ -581,6 +581,22 @@ pub fn plugin_thread_main(
                     yinz_exports::palette_agents::labels(request, &senders, &data);
                 });
             },
+            PluginInstruction::ActivateContextMenuEntry {
+                request_id,
+                client_id,
+                pane_id,
+                handle,
+                live,
+            } => {
+                plugin_bridge.activate_menu_entry(
+                    client_id,
+                    request_id,
+                    pane_id,
+                    &handle,
+                    live,
+                    shutdown_send.clone(),
+                );
+            },
             PluginInstruction::StatusSegmentsChanged => {
                 plugin_bridge.refresh_status_segments(&shutdown_send);
             },
@@ -590,7 +606,7 @@ pub fn plugin_thread_main(
                 id,
                 revision,
             } => {
-                plugin_bridge.activate_status_segment(
+                plugin_bridge.activate_ui_action(
                     ui_contributions::Action::new(owner, client, id, revision),
                     shutdown_send.clone(),
                 );

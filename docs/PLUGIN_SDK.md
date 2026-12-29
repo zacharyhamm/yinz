@@ -92,6 +92,31 @@ error leaves the outcome unknown. The command needs the `Reconfigure` permission
 Before offering a chord such as Ctrl+Shift+A, check
 `mode_info.capabilities.kitty_keyboard`. Only `Some(true)` means the client can send it.
 
+### Context menu entries
+
+Grant `permissions "PublishContextMenuEntries"` in the manifest. In
+`load`, subscribe and register a row with the builtin right-click menu.
+
+```rust,ignore
+use yinz_plugin_sdk::{ContextMenuEntry, MenuPaneType, StatusAudience};
+
+host.subscribe_context_menu_activations()?;
+host.put_context_menu_entry(ContextMenuEntry {
+    id: "share".into(),
+    label: "Share".into(),
+    audience: StatusAudience::Actor,
+    priority: 5,
+    pane_type: Some(MenuPaneType::Terminal),
+    has_selection: Some(true),
+})?;
+```
+
+In `update`, match `Event::ContextMenuEntryActivated(id)`. The callback
+runs under the client that chose the row and supplies only the local ID.
+Use `None` for either condition to match all values. Publish the same ID to
+replace the row or call `host.remove_context_menu_entry("share")` to withdraw it.
+See [limits and delivery rules](PLUGIN_PROTOCOL.md#context-menu-entries).
+
 ### Status segments
 
 With the matching checkout and the `PublishStatusSegments` manifest grant,

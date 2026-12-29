@@ -1119,3 +1119,57 @@ fn retired_provider_modal_external_executable() {
         .contains(&"--sample".into()));
     yinz.quit();
 }
+
+#[test]
+fn context_menu_publisher_session_routes_keyboard_and_pointer_to_different_owners() {
+    let roots = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let [first, second] = roots.each_ref().map(|dir| {
+        yinz_test_support::stage_sdk_peer(
+            dir.path(),
+            "menu-publisher",
+            r#"permissions "PublishContextMenuEntries" "WriteToStdin""#,
+        )
+    });
+    let mut session = TestRunner::new(TERMINAL_SIZE)
+        .with_config(&format!(r#"
+mouse_mode true
+load_plugins clear-defaults=true {{
+    "yinz:context-menu"
+    "file:{}" {{ label "Alpha"; priority "1"; }}
+    "file:{}" {{ label "Beta"; priority "5"; }}
+}}
+hooks {{ context_menu "yinz:context-menu"; }}
+context_menu {{
+    "Copy" {{ Copy; }}
+    separator
+    "Configured" {{ WriteChars "unexpected"; }}
+}}
+"#, first.display(), second.display()))
+        .start_with_plugin_server("#!/bin/sh\nprintf 'menu shell$ '\nwhile read -r line; do printf 'received %s\\n' \"$line\"; done\n");
+    session.wait_until("shell ready", |s| s.contains("menu shell$"));
+    wait_for_plugins(&session, "both menu publishers loaded", |plugins| {
+        plugins
+            .iter()
+            .filter(|p| {
+                p.state == PluginState::Running
+                    && p.subscriptions
+                        .iter()
+                        .any(|s| s == "ContextMenuEntryActivated")
+            })
+            .count()
+            == 2
+    });
+    let labels = ["Configured", "Choose Alpha", "Choose Beta"];
+    open_hook_menu(session.main_client(), &labels);
+    session.send_stdin(b"\x1b[B\x1b[B\r");
+    session.wait_until("higher priority action selected by key", |s| {
+        s.contains("received Beta-1")
+    });
+    let menu = open_hook_menu(session.main_client(), &labels);
+    let row = menu.row_of_line("Choose Alpha").unwrap() + 1;
+    session.send_stdin(format!("\x1b[<0;8;{row}M\x1b[<0;8;{row}m").as_bytes());
+    session.wait_until("other publisher selected by pointer", |s| {
+        s.contains("received Alpha-1")
+    });
+    session.quit();
+}

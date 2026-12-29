@@ -182,6 +182,27 @@ pub enum StatusAudience {
     All,
 }
 
+/// A condition on the pane that received the right-click.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MenuPaneType {
+    Terminal,
+    Plugin,
+}
+
+/// One action published to the builtin context menu. Omitted conditions match either case.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContextMenuEntry {
+    pub id: String,
+    pub label: String,
+    pub audience: StatusAudience,
+    pub priority: i16,
+    pub pane_type: Option<MenuPaneType>,
+    pub has_selection: Option<bool>,
+}
+
 /// A publisher-local ID replaces its previous segment atomically.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -425,6 +446,8 @@ pub enum Event {
     StatusSegments(Vec<StatusSegmentView>),
     /// The originating publisher's local ID, under the activating client.
     StatusSegmentActivated(String),
+    /// Only the publisher's local ID. The acting attachment accompanies the callback.
+    ContextMenuEntryActivated(String),
 }
 
 impl EventType {
@@ -550,6 +573,7 @@ pub enum Permission {
     PublishStatusSegments,
     ViewStatusSegments,
     ActivateStatusSegments,
+    PublishContextMenuEntries,
 }
 
 impl PermissionType {
@@ -589,6 +613,9 @@ impl PermissionType {
             PermissionType::WriteFiles => "Write files in its own folders".to_owned(),
             PermissionType::PublishStatusSegments => {
                 "Publish status segments and receive activations".to_owned()
+            },
+            PermissionType::PublishContextMenuEntries => {
+                "Publish context menu entries and receive activations".to_owned()
             },
             PermissionType::ViewStatusSegments => "Read visible status segments".to_owned(),
             PermissionType::ActivateStatusSegments => "Activate visible status segments".to_owned(),
@@ -796,6 +823,10 @@ pub struct ContextMenuItem {
     /// A horizontal rule. `label`, `actions` and the rest are ignored.
     #[serde(default)]
     pub separator: bool,
+    /// Opaque handle for a published row. Only the bound builtin can return it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(required))]
+    pub published: Option<String>,
 }
 
 impl ContextMenuItem {
@@ -4266,6 +4297,8 @@ pub enum PluginCommand {
     },
     /// The revision that InspectConfiguration would return, without the rest of the snapshot.
     GetConfigurationRevision,
+    PutContextMenuEntry(ContextMenuEntry),
+    RemoveContextMenuEntry(String),
     PutStatusSegment(StatusSegment),
     RemoveStatusSegment(String),
     ActivateStatusSegment(String),

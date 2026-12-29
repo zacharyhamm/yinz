@@ -160,6 +160,15 @@ pub enum PluginInstruction {
         context: Box<ContextMenuContext>,
         client_id: ClientId,
     },
+    /// Only Screen can choose a published row. It owns the lifetime of the
+    /// clicked target while the publisher's executor may still be busy.
+    ActivateContextMenuEntry {
+        request_id: yinz_types::internal_ids::ContextMenuRequestId,
+        client_id: ClientId,
+        pane_id: PaneId,
+        handle: String,
+        live: std::sync::Weak<()>,
+    },
     Update(Vec<(Option<PluginId>, Option<ClientId>, Event)>), // Focused plugin / broadcast, client_id, event data
     /// Publish InputReceived for a host layout import, including while its actor is detached.
     LayoutImportInput(ClientId),

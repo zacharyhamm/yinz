@@ -580,6 +580,8 @@ struct ContextMenuController {
     /// `render_to_clients`, where tab-owned state would be invisible, and it has to be torn down
     /// in `remove_client` alongside `notification_mouse_captures`. See `screen::context_menu`.
     context_menus: HashMap<ClientId, ContextMenuState>,
+    // Retain just the target of the last choice until superseded, closed or detached.
+    menu_choices: HashMap<ClientId, (PaneId, std::sync::Arc<()>)>,
     /// The items a right-click menu offers before its hook plugin has had its say.
     ///
     /// Held here, rather than only in the plugin thread, because the screen needs them for two
@@ -1535,6 +1537,7 @@ impl Screen {
         Screen {
             menus: ContextMenuController {
                 context_menus: HashMap::new(),
+                menu_choices: HashMap::new(),
                 context_menu,
                 next_context_menu_request_id: ContextMenuRequestId::new(0),
                 context_menu_on_right_click,
@@ -5392,8 +5395,20 @@ impl Screen {
             .copied()
             .collect();
         for client_id in connected_clients {
-            if let Some(active_pane_id) = self.get_active_pane_id(&client_id) {
-                let active_pane_id: PaneId = active_pane_id;
+            let active = self.get_active_pane_id(&client_id);
+            // A queued publisher could issue focus-relative commands. Revoke its
+            // choice if the client leaves the target, even within the same tab.
+            if self
+                .menus
+                .menu_choices
+                .get(&client_id)
+                .is_some_and(|(pane, live)| {
+                    Some(*pane) != active || std::sync::Arc::weak_count(live) == 0
+                })
+            {
+                self.menus.menu_choices.remove(&client_id);
+            }
+            if let Some(active_pane_id) = active {
                 let history = self.core.pane_history.entry(client_id).or_default();
                 history.retain(|e| e != &active_pane_id);
                 history.push(active_pane_id);

@@ -40,6 +40,7 @@ pub(crate) enum EventAdmission {
     DetachedKeybinds,
     LayoutImport,
     StatusActivation(u64),
+    MenuActivation(yinz_types::internal_ids::ContextMenuRequestId),
 }
 
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -1092,7 +1093,11 @@ impl PluginProcess {
             || (matches!(event, Event::InputReceived) && admission != EventAdmission::LayoutImport)
             || matches!(
                 event,
-                Event::ModeUpdate(_) | Event::StatusSegments(_) | Event::StatusSegmentActivated(_)
+                Event::ModeUpdate(_)
+                    | Event::StatusSegments(_)
+                    | Event::StatusSegmentActivated(_)
+                    | Event::ContextMenuEntryActivated(_)
+                    | Event::ContextMenuRequested(_)
             )
             || (self.env().builtin_sdk && matches!(event, Event::Key(_) | Event::Mouse(_)));
         let mut delivered = false;
@@ -1118,6 +1123,12 @@ impl PluginProcess {
                 if requires_attachment
                     && (env.detached_callback_owner.is_some()
                         || !env.senders.session.owns_attachment(env.client_id))
+                {
+                    return Ok(LifecycleResult::default());
+                }
+                if let Event::ContextMenuEntryActivated(id) = event
+                    && !matches!(admission, EventAdmission::MenuActivation(request)
+                        if env.admit_menu_choice(id, request))
                 {
                     return Ok(LifecycleResult::default());
                 }

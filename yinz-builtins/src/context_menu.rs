@@ -201,10 +201,23 @@ fn menu_requested(context: ContextMenuContext, host: &mut Host<'_>) -> PluginCom
         items.push(item);
         items.push(ContextMenuItem::separator());
     }
-    items.extend(context.items);
+    // Only configured Copy rows depend on the selection. A publisher is free
+    // to use that label (or any builtin action name) for its own entry.
+    let (published, configured): (Vec<_>, Vec<_>) = context
+        .items
+        .into_iter()
+        .partition(|item| item.published.is_some());
+    items.extend(configured);
+    let mut items = configured_items(items, context.selected_text.as_deref());
+    if !published.is_empty() {
+        if !items.is_empty() {
+            items.push(ContextMenuItem::separator());
+        }
+        items.extend(published);
+    }
     PluginCommand::SetContextMenu {
         request_id: context.request_id,
-        items: configured_items(items, context.selected_text.as_deref()),
+        items,
     }
 }
 

@@ -96,6 +96,23 @@ impl Host<'_> {
             _ => None,
         })
     }
+    /// Add or replace a local entry in the builtin right-click menu.
+    pub fn put_context_menu_entry(&mut self, entry: crate::ContextMenuEntry) -> Result<(), Error> {
+        self.call_unit(PluginCommand::PutContextMenuEntry(entry))
+    }
+
+    /// Withdraw an entry and invalidate outstanding choices for it.
+    pub fn remove_context_menu_entry(&mut self, id: &str) -> Result<(), Error> {
+        self.call_unit(PluginCommand::RemoveContextMenuEntry(id.to_owned()))
+    }
+
+    /// Receive local IDs in Event::ContextMenuEntryActivated.
+    pub fn subscribe_context_menu_activations(&mut self) -> Result<(), Error> {
+        self.call_unit(PluginCommand::Subscribe(
+            [crate::types::data::EventType::ContextMenuEntryActivated].into(),
+        ))
+    }
+
     /// Add or replace a segment by publisher-local ID. Replacing an actionable
     /// segment invalidates its previous handle, even when its text is unchanged.
     pub fn put_status_segment(&mut self, segment: crate::StatusSegment) -> Result<(), Error> {

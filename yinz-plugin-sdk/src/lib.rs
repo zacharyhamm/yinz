@@ -313,8 +313,9 @@ pub use yinz_plugin_protocol::{self as protocol, reply_model, v1, ReplyModel, Ty
 pub use yinz_types::{
     self as types,
     data::{
-        CommandType, Event, PermissionType, PipeMessage, PluginCommand, PluginIds, StatusAudience,
-        StatusSegment, StatusSegmentView, StatusStyle, StatusTarget,
+        CommandType, ContextMenuEntry, Event, MenuPaneType, PermissionType, PipeMessage,
+        PluginCommand, PluginIds, StatusAudience, StatusSegment, StatusSegmentView, StatusStyle,
+        StatusTarget,
     },
 };
 

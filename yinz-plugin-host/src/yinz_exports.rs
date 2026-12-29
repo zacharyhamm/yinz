@@ -331,6 +331,14 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
     }
     match permission {
         (PermissionStatus::Granted, _) => match command {
+            PluginCommand::PutContextMenuEntry(entry) => {
+                env.put_menu_entry(entry)
+                    .context("publish context menu entry")?;
+            },
+            PluginCommand::RemoveContextMenuEntry(id) => {
+                env.remove_menu_entry(&id)
+                    .context("remove context menu entry")?;
+            },
             PluginCommand::PutStatusSegment(segment) => {
                 env.put_ui(segment).context("publish status segment")?;
                 env.senders
@@ -1788,6 +1796,8 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
                 set_pane_regex_highlights(env, pane_id, highlights)
             },
             PluginCommand::SetContextMenu { request_id, items } => {
+                env.check_menu_answer(request_id, &items)
+                    .context("answer context menu")?;
                 let _ = env
                     .senders
                     .send_to_screen(ScreenInstruction::SetContextMenu {

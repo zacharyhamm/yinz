@@ -298,6 +298,8 @@ fn host_command_refuses_exactly_these_commands() {
         RegisterProjectProvider,
         PublishProjectLocations,
         CommandPalette,
+        PutContextMenuEntry,
+        RemoveContextMenuEntry,
         PutStatusSegment,
         RemoveStatusSegment,
         SetPaneRegexHighlights,

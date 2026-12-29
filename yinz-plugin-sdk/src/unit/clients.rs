@@ -458,3 +458,35 @@ fn has_late_provider(h: &mut Host<'_>) -> bool {
     };
     providers.iter().any(|p| p.kind == "late-fixture")
 }
+
+#[derive(Default)]
+pub struct MenuPublisher {
+    name: String,
+    count: usize,
+}
+
+impl Plugin for MenuPublisher {
+    fn load(&mut self, config: BTreeMap<String, String>, host: &mut Host<'_>) {
+        self.name = config["label"].clone();
+        host.subscribe_context_menu_activations().unwrap();
+        host.put_context_menu_entry(yinz_plugin_sdk::ContextMenuEntry {
+            id: "fork_agent".into(),
+            label: format!("Choose {}", self.name),
+            audience: yinz_plugin_sdk::StatusAudience::Actor,
+            priority: config["priority"].parse().unwrap(),
+            pane_type: Some(yinz_plugin_sdk::MenuPaneType::Terminal),
+            has_selection: Some(false),
+        })
+        .unwrap();
+    }
+
+    fn update(&mut self, event: Event, host: &mut Host<'_>) -> bool {
+        if let Event::ContextMenuEntryActivated(id) = event {
+            assert_eq!(id, "fork_agent");
+            self.count += 1;
+            host.command(C::WriteChars(format!("{}-{}\n", self.name, self.count)))
+                .unwrap();
+        }
+        false
+    }
+}

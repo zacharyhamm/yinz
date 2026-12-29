@@ -506,3 +506,26 @@ fn status_segment_wire() {
         json!({"StatusSegmentActivated":"jobs"})
     );
 }
+
+#[test]
+fn context_menu_publisher_wire() {
+    let put = json!({"PutContextMenuEntry":{
+        "id":"copy_url","label":"Share","audience":"Actor","priority":2,
+        "pane_type":"Terminal","has_selection":true
+    }});
+    for wire in [put.clone(), json!({"RemoveContextMenuEntry":"copy_url"})] {
+        assert_eq!(encode(decode_command(wire.clone()).unwrap()), wire);
+    }
+    for bad in [
+        replace(&put, "/PutContextMenuEntry/pane_type", json!("Shell")),
+        replace(&put, "/PutContextMenuEntry/has_selection", json!("yes")),
+        insert(&put, "/PutContextMenuEntry/actions", json!(["Quit"])),
+    ] {
+        command(&bad, false);
+        assert!(decode_command(bad).is_err());
+    }
+    assert_eq!(
+        roundtrip(&Event::ContextMenuEntryActivated("copy_url".into())),
+        json!({"ContextMenuEntryActivated":"copy_url"})
+    );
+}

@@ -154,6 +154,8 @@ fn refusal(kind: CommandType) -> Option<&'static str> {
         | CommandType::RegisterProjectProvider
         | CommandType::PublishProjectLocations
         | CommandType::CommandPalette
+        | CommandType::PutContextMenuEntry
+        | CommandType::RemoveContextMenuEntry
         | CommandType::PutStatusSegment
         | CommandType::RemoveStatusSegment
         | CommandType::SetPaneRegexHighlights

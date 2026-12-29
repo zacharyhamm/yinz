@@ -474,12 +474,12 @@ fn check_peer_retirement(detach: bool) {
     let delivered =
         || String::from_utf8_lossy(&writes.lock().unwrap()).contains("StatusSegmentActivated");
     test.bridge
-        .activate_status_segment(action.clone(), shutdown.clone());
+        .activate_ui_action(action.clone(), shutdown.clone());
     test.settle(PLUGIN);
     assert!(delivered());
     writes.lock().unwrap().clear();
     let release = test.hold_executor(PLUGIN);
-    test.bridge.activate_status_segment(action, shutdown);
+    test.bridge.activate_ui_action(action, shutdown);
     session.retire_attachment(SECOND);
     test.bridge.remove_client(SECOND);
     release.send(()).unwrap();
@@ -490,5 +490,74 @@ fn check_peer_retirement(detach: bool) {
         assert!(ui.take_updates(&session)[&FIRST].is_empty());
     }
     assert!(!delivered());
+    test.bridge.unload_plugin(PLUGIN).unwrap();
+}
+
+#[test]
+fn context_menu_snapshot_does_not_wait_for_busy_publisher_and_reload_expires_choice() {
+    use yinz_types::data::{ContextMenuContext, ContextMenuEntry};
+    use yinz_types::input::layout::RunPluginLocation;
+    use yinz_types::pane_id::PaneId;
+    let mut test = TestBridge::new();
+    test.bridge.add_client(FIRST).unwrap();
+    let context = test.peer_context(1, 1, "idle");
+    test.load(context).unwrap();
+    let ui = test.bridge.ui.clone();
+    let pane = PaneId::Plugin(PLUGIN);
+    ui.set_targets(FIRST, [Target::Pane(pane)].into());
+    let mut hook = crate::test_env::test_env();
+    hook.plugin_config.location = RunPluginLocation::Yinz(PluginTag::new("context-menu"));
+    hook.ui = Some(ui.clone());
+    hook.generation = Some(100);
+    hook.plugin_id = PluginId::new(2);
+    let old = instance(&test);
+    let publish = |plugin: &mut RunningPlugin| {
+        plugin
+            .env_mut()
+            .set_permissions([PermissionType::PublishContextMenuEntries].into());
+        plugin
+            .env()
+            .put_menu_entry(ContextMenuEntry {
+                id: "id".into(),
+                label: "Action".into(),
+                priority: 0,
+                audience: Audience::Actor,
+                pane_type: None,
+                has_selection: None,
+            })
+            .unwrap();
+    };
+    publish(&mut old.lock().unwrap());
+    let release = test.hold_executor(PLUGIN);
+    let mut click = ContextMenuContext {
+        pane_id: pane,
+        client_id: FIRST,
+        ..Default::default()
+    };
+    {
+        // Neither the executor nor the guest lock is available during snapshotting.
+        let _busy = old.lock().unwrap();
+        hook.prepare_menu(&mut click).unwrap();
+    }
+    let live = Arc::new(());
+    let choice = ui
+        .choose_menu_entry(
+            FIRST,
+            click.request_id,
+            pane,
+            click.items[0].published.as_ref().unwrap(),
+            Arc::downgrade(&live),
+        )
+        .unwrap();
+    choice
+        .dispatch(FIRST, &mut old.lock().unwrap(), |_, _| Ok(()))
+        .unwrap();
+    test.bridge.reload_plugin_with_id(PLUGIN).unwrap();
+    rejected(&choice, FIRST, &mut old.lock().unwrap());
+    release.send(()).unwrap();
+    test.finish_reload(PLUGIN);
+    let new = instance(&test);
+    publish(&mut new.lock().unwrap());
+    rejected(&choice, FIRST, &mut new.lock().unwrap());
     test.bridge.unload_plugin(PLUGIN).unwrap();
 }

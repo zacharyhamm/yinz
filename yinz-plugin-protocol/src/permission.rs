@@ -8,6 +8,9 @@ use yinz_types::data::{CommandType, PermissionType};
 /// `None`, so a catch-all arm would make every variant added later fail open. Each `None` says why below.
 pub fn command_permission(kind: CommandType) -> Option<PermissionType> {
     Some(match kind {
+        CommandType::PutContextMenuEntry | CommandType::RemoveContextMenuEntry => {
+            PermissionType::PublishContextMenuEntries
+        },
         CommandType::PutStatusSegment | CommandType::RemoveStatusSegment => {
             PermissionType::PublishStatusSegments
         },

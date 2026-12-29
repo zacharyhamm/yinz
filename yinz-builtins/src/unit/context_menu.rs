@@ -646,3 +646,72 @@ fn context_menu_copies_and_opens_the_url_under_the_pointer() {
         menu.verify().unwrap();
     }
 }
+
+#[test]
+fn context_menu_merges_published_rows_after_builtin_and_configured_groups() {
+    let published = ContextMenuItem {
+        published: Some("opaque".into()),
+        ..ContextMenuItem::new("Copy", vec![])
+    };
+    let configured = ContextMenuItem::new("Keep", vec![]).with_id(ContextMenuItemId::new(1));
+    for with_builtin in [false, true] {
+        let mut menu = Harness::start(ContextMenu::default(), parent()).unwrap();
+        let mut context = agent_context();
+        context.items = vec![
+            ContextMenuItem::separator(),
+            ContextMenuItem::new("Copy", vec![]),
+            ContextMenuItem::separator(),
+        ];
+        if with_builtin {
+            context.url = Some("https://example.org".into());
+            context
+                .items
+                .extend([configured.clone(), ContextMenuItem::separator()]);
+        }
+        context.items.push(published.clone());
+        menu.expect(
+            PluginCommand::GetPaneInfo(context.pane_id),
+            TypedReply::PaneInfo(with_builtin.then(agent_pane)),
+        )
+        .unwrap();
+        let mut expected = vec![];
+        if with_builtin {
+            for (label, action) in [
+                ("Duplicate agent", "duplicate_agent"),
+                ("Fork agent", "fork_agent"),
+                ("Copy URL", "copy_url"),
+                ("Open URL", "open_url"),
+            ] {
+                let mut item = ContextMenuItem::new(label, vec![]);
+                item.context.insert("action".into(), action.into());
+                if label.ends_with("URL") {
+                    item.context
+                        .insert("url".into(), context.url.clone().unwrap());
+                }
+                expected.push(item);
+                if matches!(action, "fork_agent" | "open_url") {
+                    expected.push(ContextMenuItem::separator());
+                }
+            }
+            expected.extend([configured.clone(), ContextMenuItem::separator()]);
+        }
+        expected.push(published.clone());
+        menu.expect(
+            PluginCommand::SetContextMenu {
+                request_id: context.request_id,
+                items: expected,
+            },
+            TypedReply::Unit(()),
+        )
+        .unwrap();
+        menu.update(
+            Actor {
+                id: 2,
+                generation: None,
+            },
+            Event::ContextMenuRequested(Box::new(context)),
+        )
+        .unwrap();
+        menu.verify().unwrap();
+    }
+}

@@ -389,6 +389,7 @@ mod native {
             Some("named-command") => return Ok(run(super::peers::NamedCommand::default())?),
             Some("default-key") => return Ok(run(super::peers::DefaultKey)?),
             Some("owner") => return Ok(run(super::peers::Owner::default())?),
+            Some("menu-publisher") => return Ok(run(super::clients::MenuPublisher::default())?),
             Some("key-action") => return Ok(run(super::clients::KeyAction::default())?),
             Some("samplebot" | "late") => return Ok(run(super::clients::ProviderPane::default())?),
             Some("tab-child") => return Ok(run(super::clients::TabChild::default())?),

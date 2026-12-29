@@ -108,6 +108,8 @@ pub(crate) fn denied(
         | SpawnAgent
         | ReadPluginLog => Err(anyhow!("yinz answered with nothing")),
         Subscribe
+        | PutContextMenuEntry
+        | RemoveContextMenuEntry
         | PutStatusSegment
         | RemoveStatusSegment
         | ActivateStatusSegment

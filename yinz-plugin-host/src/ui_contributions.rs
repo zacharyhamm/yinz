@@ -9,6 +9,10 @@ use yinz_bus::command_palette::Owner;
 use yinz_runtime::envs::{StatusTargets, StatusViewport};
 use yinz_runtime::errors::prelude::*;
 use yinz_types::data::StatusSegmentView;
+use yinz_types::internal_ids::ContextMenuRequestId;
+
+mod menu;
+use menu::{MenuEntry, MenuRequest};
 
 const MAX_ID_BYTES: usize = 64;
 const MAX_TEXT_BYTES: usize = 1024;
@@ -22,11 +26,25 @@ pub(crate) use yinz_types::data::{
 
 type Key = (Owner, String);
 
+fn audience_for(owner: &Owner, actor: ClientId, audience: Audience) -> Result<Option<ClientId>> {
+    match audience {
+        Audience::Actor => Ok(Some(actor)),
+        Audience::All => {
+            anyhow::ensure!(
+                owner.client_id.is_none(),
+                "only shared plugins can serve all clients"
+            );
+            Ok(None)
+        },
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Action {
     key: Key,
     client: ClientId,
     revision: u64,
+    menu_request: Option<ContextMenuRequestId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,6 +72,7 @@ struct Entry {
 struct Viewer {
     // One cursor and handle namespace per parent generation on this attachment.
     views: BTreeMap<u64, View>,
+    menu: Option<MenuRequest>,
 }
 
 struct View {
@@ -84,12 +103,21 @@ struct State {
     renderers: BTreeSet<Owner>,
     queued: BTreeSet<u64>,
     entries: BTreeMap<Key, Entry>,
+    menus: BTreeMap<Key, MenuEntry>,
     reserved: BTreeSet<ClientId>,
     viewers: BTreeMap<ClientId, Viewer>,
     revision: u64,
 }
 
 impl State {
+    fn next_revision(&mut self) -> Result<u64> {
+        self.revision = self
+            .revision
+            .checked_add(1)
+            .context("UI action revisions exhausted")?;
+        Ok(self.revision)
+    }
+
     fn watch_targets(&self) {
         self.targets.set_watched(
             self.entries
@@ -162,6 +190,11 @@ impl Registry {
         if client != ClientId::NONE {
             let mut state = self.0.lock().unwrap();
             if state.reserved.remove(&client) {
+                for entry in state.menus.values_mut() {
+                    if entry.staged_by == Some(client) {
+                        entry.staged_by = None;
+                    }
+                }
                 for entry in state.entries.values_mut() {
                     if entry.staged_by == Some(client) {
                         entry.staged_by = None;
@@ -176,6 +209,9 @@ impl Registry {
         let mut state = self.0.lock().unwrap();
         state.reserved.remove(&client);
         state.viewers.remove(&client);
+        state
+            .menus
+            .retain(|_, entry| entry.client != Some(client) && entry.staged_by != Some(client));
         state
             .entries
             .retain(|_, entry| entry.client != Some(client) && entry.staged_by != Some(client));
@@ -199,6 +235,9 @@ impl Registry {
     pub fn retire(&self, generation: u64) -> bool {
         self.unsubscribe(generation);
         let mut state = self.0.lock().unwrap();
+        state
+            .menus
+            .retain(|(owner, _), _| owner.generation != generation);
         let previous = state.entries.len();
         state
             .entries
@@ -362,16 +401,7 @@ impl PluginEnv {
         validate(&item.text, MAX_TEXT_BYTES).context("invalid UI contribution content")?;
         let mut state = self.ui_registry()?.0.lock().unwrap();
         let owner = state.owner(self, self.client_id)?;
-        let client = match item.audience {
-            Audience::Actor => Some(self.client_id),
-            Audience::All => {
-                anyhow::ensure!(
-                    owner.client_id.is_none(),
-                    "only shared plugins can serve all clients"
-                );
-                None
-            },
-        };
+        let client = audience_for(&owner, self.client_id, item.audience)?;
         let staged_by = (!state.viewers.contains_key(&self.client_id)).then_some(self.client_id);
         let tab_incarnation = {
             let targets = state.targets.read();
@@ -409,11 +439,7 @@ impl PluginEnv {
         }
         // Never derive an action from a reusable ID or a revision local to a removed entry.
         let action = if item.actionable {
-            state.revision = state
-                .revision
-                .checked_add(1)
-                .context("UI action revisions exhausted")?;
-            Some(state.revision)
+            Some(state.next_revision()?)
         } else {
             None
         };
@@ -451,7 +477,12 @@ impl Action {
             key: (owner, id),
             client,
             revision,
+            menu_request: None,
         }
+    }
+
+    pub fn menu_request(&self) -> Option<ContextMenuRequestId> {
+        self.menu_request
     }
 
     pub fn client(&self) -> ClientId {
@@ -463,6 +494,9 @@ impl Action {
     }
 
     fn current(&self, state: &State) -> bool {
+        if self.menu_request.is_some() {
+            return self.menu_current(state);
+        }
         state.viewers.contains_key(&self.client)
             && state.entries.get(&self.key).is_some_and(|entry| {
                 entry.action == Some(self.revision)

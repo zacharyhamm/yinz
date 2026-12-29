@@ -4050,6 +4050,7 @@ pub(crate) fn check_event_permission(
         // doing, which is more than `InputReceived`'s bare "something happened" - so it sits
         // with the rest of the session state rather than with the ungated group below.
         | EventType::ModifiersHeld => PermissionType::ReadApplicationState,
+        EventType::ContextMenuEntryActivated => PermissionType::PublishContextMenuEntries,
         EventType::StatusSegments => PermissionType::ViewStatusSegments,
         EventType::StatusSegmentActivated => PermissionType::PublishStatusSegments,
         EventType::PluginDataChanged => PermissionType::PluginData,
@@ -4274,6 +4275,8 @@ pub(crate) fn apply_events_to_plugin(
                 | Event::ModeUpdate(_)
                 | Event::StatusSegments(_)
                 | Event::StatusSegmentActivated(_)
+                | Event::ContextMenuEntryActivated(_)
+                | Event::ContextMenuRequested(_)
         ) && !senders.session.owns_attachment(*client_id)
         {
             continue;
@@ -4315,6 +4318,12 @@ pub(crate) fn apply_events_to_plugin(
                             keybinds.to_keybinds_vec()
                         };
                     });
+                }
+                if let Event::ContextMenuRequested(context) = &mut event
+                    && let Err(error) = running_plugin.env().prepare_menu(context)
+                {
+                    log::debug!("discarding context menu request: {error:#}");
+                    continue;
                 }
                 if let Event::NotificationRequested(notification) = &event {
                     senders

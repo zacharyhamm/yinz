@@ -328,3 +328,219 @@ fn status_segment_views_are_independent_bounded_and_revision_scoped() {
     run_plugin_command(&mut publisher, C::RemoveStatusSegment("secret-id".into())).unwrap();
     assert_eq!(renderer.status_snapshot(replacement), Some(vec![]));
 }
+
+use yinz_types::data::{
+    ContextMenuContext, ContextMenuEntry, EventType, MenuPaneType, PermissionType, PluginTag,
+};
+use yinz_types::input::layout::RunPluginLocation;
+
+fn publisher(ui: &Registry, id: u32) -> PluginEnv {
+    let mut env = shared(ui, id);
+    env.set_permissions([PermissionType::PublishContextMenuEntries].into());
+    env.subscriptions
+        .lock()
+        .unwrap()
+        .insert(EventType::ContextMenuEntryActivated);
+    env
+}
+
+fn menu_entry(label: &str) -> ContextMenuEntry {
+    ContextMenuEntry {
+        id: "0".into(),
+        label: label.into(),
+        priority: 0,
+        audience: Audience::All,
+        pane_type: Some(MenuPaneType::Terminal),
+        has_selection: Some(true),
+    }
+}
+
+fn builtin(ui: &Registry) -> PluginEnv {
+    let mut env = shared(ui, 100);
+    env.plugin_config.location = RunPluginLocation::Yinz(PluginTag::new("context-menu"));
+    env
+}
+
+fn click(id: u64) -> ContextMenuContext {
+    ContextMenuContext {
+        request_id: ContextMenuRequestId::new(id),
+        client_id: FIRST,
+        pane_id: PaneId::Terminal(TerminalId::new(7)),
+        selected_text: Some("private".into()),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn context_menu_bounds_permissions_and_custom_hook_isolation() {
+    use crate::yinz_exports::run_plugin_command;
+    use yinz_types::data::PluginCommand as C;
+    let ui = Registry::default();
+    ui.attach(FIRST);
+    let mut env = shared(&ui, 1);
+    let put = || C::PutContextMenuEntry(menu_entry("Share"));
+    assert!(run_plugin_command(&mut env, put()).is_err());
+    assert!(run_plugin_command(&mut env, C::RemoveContextMenuEntry("0".into())).is_err());
+    let subscribe = || C::Subscribe([EventType::ContextMenuEntryActivated].into());
+    assert!(run_plugin_command(&mut env, subscribe()).is_err());
+    env.set_permissions([PermissionType::PublishContextMenuEntries].into());
+    run_plugin_command(&mut env, subscribe()).unwrap();
+    run_plugin_command(&mut env, put()).unwrap();
+    for invalid in [" ", "line\nbreak", "\u{202e}spoof", &"x".repeat(129)] {
+        assert!(env.put_menu_entry(menu_entry(invalid)).is_err());
+    }
+    let mut custom = shared(&ui, 2);
+    custom.set_permissions([PermissionType::RunActionsAsUser].into());
+    let mut context = click(1);
+    custom.prepare_menu(&mut context).unwrap();
+    assert!(context.items.is_empty());
+    let answer = || C::SetContextMenu {
+        request_id: context.request_id,
+        items: vec![],
+    };
+    run_plugin_command(&mut custom, answer()).unwrap();
+    let mut other = shared(&ui, 3);
+    other.set_permissions([PermissionType::RunActionsAsUser].into());
+    assert!(run_plugin_command(&mut other, answer()).is_err());
+
+    for owner in 1..=8 {
+        let env = publisher(&ui, owner);
+        let put = |n: usize| {
+            env.put_menu_entry(ContextMenuEntry {
+                id: n.to_string(),
+                ..menu_entry("Menu")
+            })
+        };
+        for n in 0..16 {
+            put(n).unwrap();
+        }
+        assert!(put(16).is_err());
+        put(0).unwrap();
+    }
+    assert!(publisher(&ui, 9)
+        .put_menu_entry(menu_entry("Overflow"))
+        .is_err());
+    run_plugin_command(&mut env, C::RemoveContextMenuEntry("0".into())).unwrap();
+    publisher(&ui, 9)
+        .put_menu_entry(menu_entry("Room"))
+        .unwrap();
+}
+
+#[test]
+fn context_menu_conditions_handles_and_once_only_owner_delivery() {
+    let ui = Registry::default();
+    ui.attach(FIRST);
+    ui.attach(SECOND);
+    ui.set_targets(FIRST, [PANE].into());
+    let hook = builtin(&ui);
+    let first = publisher(&ui, 1);
+    let second = publisher(&ui, 2);
+    first.put_menu_entry(menu_entry("First")).unwrap();
+    second
+        .put_menu_entry(ContextMenuEntry {
+            priority: 5,
+            audience: Audience::Actor,
+            ..menu_entry("Second")
+        })
+        .unwrap();
+    let mut empty = click(1);
+    empty.selected_text = None;
+    hook.prepare_menu(&mut empty).unwrap();
+    assert!(empty.items.is_empty());
+    let mut plugin = click(2);
+    plugin.pane_id = PaneId::Plugin(PluginId::new(7));
+    hook.prepare_menu(&mut plugin).unwrap();
+    assert!(plugin.items.is_empty());
+    let mut context = click(3);
+    hook.prepare_menu(&mut context).unwrap();
+    let mut peer = builtin(&ui);
+    peer.client_id = SECOND;
+    let mut peer_context = click(4);
+    peer_context.client_id = SECOND;
+    peer.prepare_menu(&mut peer_context).unwrap();
+    assert_eq!(peer_context.items.len(), 1);
+    assert_eq!(peer_context.items[0].label, "First");
+    assert_ne!(peer_context.items[0].published, context.items[1].published);
+    let rows = &context.items;
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.label.as_str())
+            .collect::<Vec<_>>(),
+        ["Second", "First"]
+    );
+    assert!(rows
+        .iter()
+        .all(|row| row.id.is_none() && row.context.is_empty() && row.actions.is_empty()));
+    assert_ne!(rows[0].published, rows[1].published);
+    let live = Arc::new(());
+    let request = context.request_id;
+    let pane = context.pane_id;
+    let choose = |client, id, target, index: usize| {
+        ui.choose_menu_entry(
+            client,
+            id,
+            target,
+            rows[index].published.as_ref().unwrap(),
+            Arc::downgrade(&live),
+        )
+    };
+    assert!(choose(SECOND, request, pane, 0).is_none());
+    assert!(choose(FIRST, empty.request_id, pane, 0).is_none());
+    assert!(choose(FIRST, request, plugin.pane_id, 0).is_none());
+    let choice = choose(FIRST, request, pane, 0).unwrap();
+    assert_eq!(choice.owner().plugin_id, second.plugin_id);
+    assert!(choose(FIRST, request, pane, 1).is_none());
+    assert!(!first.admit_menu_choice("0", request));
+    assert!(second.admit_menu_choice("0", request));
+    assert!(!second.admit_menu_choice("0", request));
+}
+
+#[test]
+fn context_menu_queued_choices_recheck_current_state() {
+    for change in [
+        "remove",
+        "replace",
+        "retire",
+        "detach",
+        "permission",
+        "target",
+        "supersede",
+        "close",
+    ] {
+        let ui = Registry::default();
+        ui.attach(FIRST);
+        ui.set_targets(FIRST, [PANE].into());
+        let hook = builtin(&ui);
+        let mut env = publisher(&ui, 1);
+        env.put_menu_entry(menu_entry("First")).unwrap();
+        let mut context = click(1);
+        hook.prepare_menu(&mut context).unwrap();
+        let live = Arc::new(());
+        let request = context.request_id;
+        ui.choose_menu_entry(
+            FIRST,
+            request,
+            context.pane_id,
+            context.items[0].published.as_ref().unwrap(),
+            Arc::downgrade(&live),
+        )
+        .unwrap();
+        match change {
+            "remove" => env.remove_menu_entry("0").unwrap(),
+            "replace" => env.put_menu_entry(menu_entry("First")).unwrap(),
+            "retire" => {
+                ui.retire(1);
+            },
+            "detach" => {
+                ui.detach(FIRST);
+                ui.attach(FIRST);
+            },
+            "permission" => env.set_permissions([].into()),
+            "target" => ui.set_targets(FIRST, [Target::Session].into()),
+            "supersede" => hook.prepare_menu(&mut click(2)).unwrap(),
+            "close" => drop(live),
+            _ => unreachable!(),
+        }
+        assert!(!env.admit_menu_choice("0", request), "{change}");
+    }
+}

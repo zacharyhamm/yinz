@@ -80,7 +80,11 @@ fn reattach_actions(
     items
         .into_iter()
         .map(|mut item| {
-            if let Some(source) = item
+            if item.published.is_some() {
+                item.id = None;
+                item.actions.clear();
+                item.context.clear();
+            } else if let Some(source) = item
                 .id
                 .and_then(|id| configured.iter().find(|source| source.id == Some(id)))
             {
@@ -195,6 +199,9 @@ impl Screen {
     /// Close any menu opened over `pane_id` - a menu over a pane that no longer exists would be
     /// offering to act on nothing.
     pub(crate) fn close_context_menus_for_pane(&mut self, pane_id: PaneId) {
+        self.menus
+            .menu_choices
+            .retain(|_, (target, _)| *target != pane_id);
         let stale: Vec<ClientId> = self
             .menus
             .context_menus
@@ -362,11 +369,37 @@ impl Screen {
         if !item.is_selectable() {
             return;
         }
-        let context = menu.context.clone();
         let pane_id = menu.pane_id;
+        if let Some(handle) = item.published {
+            let request_id = menu.request_id;
+            self.close_context_menu(client_id);
+            // This route is exclusive. Never echo click context to the publisher
+            // or interpret the row as a configured or builtin action.
+            if self.active_pane_id(client_id) == Some(pane_id) {
+                let live = std::sync::Arc::new(());
+                let token = std::sync::Arc::downgrade(&live);
+                self.menus.menu_choices.insert(client_id, (pane_id, live));
+                self.report_status_targets().non_fatal();
+                self.core
+                    .bus
+                    .senders
+                    .send_to_plugin(PluginInstruction::ActivateContextMenuEntry {
+                        request_id,
+                        client_id,
+                        pane_id,
+                        handle,
+                        live: token,
+                    })
+                    .context("queue context menu entry")
+                    .non_fatal();
+            }
+            self.render().non_fatal();
+            return;
+        }
+
+        let context = menu.context.clone();
         let plugin_id = menu.plugin_id;
         self.close_context_menu(client_id);
-
         if !item.actions.is_empty() {
             // Not run here. The focus restoration and the actions have to stay on the same side of
             // every instruction already queued behind the click that activated this item, and the
@@ -726,6 +759,7 @@ impl crate::screen::ContextMenuController {
 impl super::ContextMenuController {
     pub(super) fn on_client_removed(&mut self, client_id: ClientId) {
         self.context_menus.remove(&client_id);
+        self.menu_choices.remove(&client_id);
     }
 }
 
@@ -782,6 +816,7 @@ impl super::ContextMenuController {
         mut context: ContextMenuContext,
         client_id: ClientId,
     ) -> ContextMenuRequestId {
+        self.menu_choices.remove(&client_id);
         let request_id = self.next_context_menu_request_id;
         self.next_context_menu_request_id =
             ContextMenuRequestId::new(self.next_context_menu_request_id.get() + 1);

@@ -139,6 +139,10 @@ pub(crate) fn check_command_permission(
     if let PluginCommand::Subscribe(events) = command {
         for (event, permission) in [
             (
+                EventType::ContextMenuEntryActivated,
+                PermissionType::PublishContextMenuEntries,
+            ),
+            (
                 EventType::StatusSegments,
                 PermissionType::ViewStatusSegments,
             ),
