@@ -64,6 +64,8 @@ pub(crate) struct Row {
 
 struct Entry {
     client: Option<ClientId>,
+    // Even a shared row stays private to the registry until its initiating client attaches.
+    staged_by: Option<ClientId>,
     target: Target,
     priority: i16,
     text: Arc<str>,
@@ -79,13 +81,16 @@ struct Viewer {
 
 impl Viewer {
     fn sees(&self, client: ClientId, entry: &Entry) -> bool {
-        entry.client.is_none_or(|only| only == client) && self.targets.contains(&entry.target)
+        entry.staged_by.is_none()
+            && entry.client.is_none_or(|only| only == client)
+            && self.targets.contains(&entry.target)
     }
 }
 
 #[derive(Default)]
 struct State {
     entries: BTreeMap<Key, Entry>,
+    reserved: BTreeSet<ClientId>,
     viewers: BTreeMap<ClientId, Viewer>,
     revision: u64,
 }
@@ -106,7 +111,7 @@ impl State {
         );
         let client_id = (!env.plugin_config.is_shared()).then_some(env.owner_client_id);
         anyhow::ensure!(
-            self.viewers.contains_key(&actor)
+            (self.viewers.contains_key(&actor) || self.reserved.contains(&actor))
                 && env.senders.session.owns_attachment(actor)
                 && client_id.is_none_or(|client| client == actor),
             "UI contribution requires the acting attachment"
@@ -141,9 +146,24 @@ fn validate(value: &str, limit: usize) -> Result<()> {
 pub(crate) struct Registry(Arc<Mutex<State>>);
 
 impl Registry {
+    /// Load can register session contributions before AddClient makes the actor a viewer.
+    pub fn reserve(&self, client: ClientId) {
+        let mut state = self.0.lock().unwrap();
+        if client != ClientId::NONE && !state.viewers.contains_key(&client) {
+            state.reserved.insert(client);
+        }
+    }
+
     pub fn attach(&self, client: ClientId) {
         if client != ClientId::NONE {
             let mut state = self.0.lock().unwrap();
+            if state.reserved.remove(&client) {
+                for entry in state.entries.values_mut() {
+                    if entry.staged_by == Some(client) {
+                        entry.staged_by = None;
+                    }
+                }
+            }
             state.viewers.entry(client).or_insert_with(|| Viewer {
                 targets: [Target::Session].into(),
                 last: vec![],
@@ -153,10 +173,11 @@ impl Registry {
 
     pub fn detach(&self, client: ClientId) {
         let mut state = self.0.lock().unwrap();
+        state.reserved.remove(&client);
         state.viewers.remove(&client);
         state
             .entries
-            .retain(|_, entry| entry.client != Some(client));
+            .retain(|_, entry| entry.client != Some(client) && entry.staged_by != Some(client));
     }
 
     pub fn retire(&self, generation: u64) {
@@ -235,12 +256,15 @@ impl PluginEnv {
                 None
             },
         };
+        let viewer = state.viewers.get(&self.client_id);
         anyhow::ensure!(
-            state.viewers[&self.client_id]
-                .targets
-                .contains(&item.target),
+            match viewer {
+                Some(viewer) => viewer.targets.contains(&item.target),
+                None => item.target == Target::Session,
+            },
             "UI contribution target is not visible to the acting client"
         );
+        let staged_by = viewer.is_none().then_some(self.client_id);
         state.prune();
         let key = (owner, item.id);
         if !state.entries.contains_key(&key) {
@@ -272,6 +296,7 @@ impl PluginEnv {
             key,
             Entry {
                 client,
+                staged_by,
                 target: item.target,
                 priority: item.priority,
                 text: item.text.into(),
@@ -313,7 +338,10 @@ impl Action {
                     && self.owner() == &state.owner(env, client)?,
                 "stale UI action owner or attachment"
             );
-            let viewer = &state.viewers[&client];
+            let viewer = state
+                .viewers
+                .get(&client)
+                .context("UI action requires an attached viewer")?;
             anyhow::ensure!(
                 state
                     .entries

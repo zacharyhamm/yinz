@@ -2006,6 +2006,7 @@ impl PluginBridge {
     /// cancelling it: loads that already share the token, and any later ones, then belong to an
     /// unattached owner, as a CLI connection's do, whenever its `RemoveClient` arrives.
     pub(crate) fn start_detached(&mut self, client_id: ClientId) {
+        self.ui.detach(client_id);
         self.client_cancellations.lock().unwrap().remove(&client_id);
     }
 
@@ -2205,6 +2206,7 @@ impl PluginBridge {
     /// before anything can be loaded for it: the session's first client at startup, and each
     /// later one from `ReserveClient`. Returns the token.
     pub fn reserve_client(&self, client_id: ClientId) -> Arc<AtomicBool> {
+        self.ui.reserve(client_id);
         self.client_cancellations
             .lock()
             .unwrap()

@@ -27,6 +27,17 @@ fn instance(test: &TestBridge) -> Arc<Mutex<RunningPlugin>> {
         .unwrap()
 }
 
+fn load_shared(test: &mut TestBridge, mode: &str) -> Arc<Mutex<RunningPlugin>> {
+    let mut context = test.peer_context(1, 1, mode);
+    context
+        .plugin_config
+        .initial_userspace_configuration
+        .insert("shared", "true");
+    test.bridge.shared_plugin_ids.insert(PLUGIN);
+    test.load(context).unwrap();
+    instance(test)
+}
+
 fn rejected(action: &Action, client: ClientId, plugin: &mut RunningPlugin) {
     assert!(action
         .dispatch(client, plugin, |_, _| panic!("stale UI action delivered"))
@@ -34,18 +45,132 @@ fn rejected(action: &Action, client: ClientId, plugin: &mut RunningPlugin) {
 }
 
 #[test]
+fn startup_parent_can_register_before_add_client_without_publishing() {
+    let mut test = TestBridge::new();
+    let actor = ClientId::for_attachment(1, AttachmentGeneration([1; 16]));
+    let session = test.bridge.senders.session.clone();
+    session.register_attachment(actor);
+    test.bridge.reserve_client(actor);
+    let context = test.attachment_peer(1, actor, "idle");
+    test.load(context).unwrap();
+    let running = instance(&test);
+    let ui = test.bridge.ui.clone();
+    {
+        let plugin = running.lock().unwrap();
+        let env = plugin.env();
+        env.put_ui(button("withdrawn", Audience::Actor)).unwrap();
+        assert!(env.remove_ui("withdrawn").unwrap());
+        env.put_ui(button("startup", Audience::Actor)).unwrap();
+        assert!(env
+            .put_ui(Contribution {
+                target: Target::Tab(TabId::new(1)),
+                ..button("startup", Audience::Actor)
+            })
+            .is_err());
+        assert!(ui.take_updates(&session).is_empty());
+    }
+
+    test.bridge.add_client(actor).unwrap();
+    assert!(Arc::ptr_eq(&running, &instance(&test)));
+    let updates = ui.take_updates(&session);
+    let [row] = updates[&actor].as_slice() else {
+        panic!("only the startup button should remain");
+    };
+    let action = row.action.as_ref().unwrap();
+    assert_eq!(action.owner().client_id, Some(actor));
+    action
+        .dispatch(actor, &mut running.lock().unwrap(), |_, id| {
+            assert_eq!(id, "startup");
+            Ok(())
+        })
+        .unwrap();
+    assert!(ui.take_updates(&session).is_empty());
+    test.bridge.unload_plugin(PLUGIN).unwrap();
+}
+
+#[test]
+fn shared_startup_waits_for_the_reserved_actor_even_with_an_attached_peer() {
+    let mut test = TestBridge::new();
+    test.bridge.reserve_client(FIRST);
+    test.bridge.add_client(SECOND).unwrap();
+    let running = load_shared(&mut test, "idle");
+    let ui = test.bridge.ui.clone();
+    let session = test.bridge.senders.session.clone();
+    {
+        let plugin = running.lock().unwrap();
+        plugin.env().put_ui(button("all", Audience::All)).unwrap();
+        plugin
+            .env()
+            .put_ui(button("private", Audience::Actor))
+            .unwrap();
+        assert!(ui.take_updates(&session).is_empty());
+    }
+    test.bridge.add_client(FIRST).unwrap();
+    let rows = ui.take_updates(&session);
+    assert_eq!(rows[&FIRST].len(), 2);
+    assert_eq!(rows[&SECOND].len(), 1);
+    let action = rows[&SECOND][0].action.as_ref().unwrap();
+    assert_eq!(action.owner().client_id, None);
+    test.bridge.remove_client(SECOND);
+    test.settle(PLUGIN);
+    test.bridge.reserve_client(SECOND);
+    rejected(action, SECOND, &mut running.lock().unwrap());
+    test.bridge.unload_plugin(PLUGIN).unwrap();
+}
+
+#[test]
+fn departure_before_attach_discards_even_shared_startup_contributions() {
+    for detached in [true, false] {
+        let mut test = TestBridge::new();
+        test.bridge.reserve_client(FIRST);
+        let running = load_shared(&mut test, "idle");
+        let put = || {
+            running
+                .lock()
+                .unwrap()
+                .env()
+                .put_ui(button("all", Audience::All))
+        };
+        put().unwrap();
+        if detached {
+            test.bridge.start_detached(FIRST);
+        } else {
+            test.bridge.remove_client(FIRST);
+        }
+        assert!(put().is_err());
+        test.bridge.add_client(SECOND).unwrap();
+        test.settle(PLUGIN);
+        // The surviving shared instance must not even retain a hidden registration.
+        assert!(!running.lock().unwrap().env().remove_ui("all").unwrap());
+        test.bridge.unload_plugin(PLUGIN).unwrap();
+    }
+}
+
+#[test]
+fn failed_startup_cannot_publish_on_attachment() {
+    let mut test = TestBridge::new();
+    test.bridge.reserve_client(FIRST);
+    let running = load_shared(&mut test, "idle");
+    {
+        let mut plugin = running.lock().unwrap();
+        plugin.env().put_ui(button("all", Audience::All)).unwrap();
+        plugin.mark_failed();
+    }
+    test.bridge.add_client(FIRST).unwrap();
+    assert!(test
+        .bridge
+        .ui
+        .take_updates(&test.bridge.senders.session)
+        .is_empty());
+    test.bridge.unload_plugin(PLUGIN).unwrap();
+}
+
+#[test]
 fn shared_actions_follow_the_actor_and_survive_map_rekey_only_for_remaining_viewers() {
     let mut test = TestBridge::new();
     test.bridge.add_client(FIRST).unwrap();
     test.bridge.add_client(SECOND).unwrap();
-    let mut context = test.peer_context(1, 1, "both");
-    context
-        .plugin_config
-        .initial_userspace_configuration
-        .insert("shared", "true");
-    test.bridge.shared_plugin_ids.insert(PLUGIN);
-    test.load(context).unwrap();
-    let running = instance(&test);
+    let running = load_shared(&mut test, "both");
     let ui = test.bridge.ui.clone();
     let session = test.bridge.senders.session.clone();
     let updates = || ui.take_updates(&session);
