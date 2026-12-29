@@ -398,6 +398,67 @@ fn focus_preview_padding_press_then_right_types_in_middle_pane() {
 }
 
 #[test]
+fn focus_preview_defers_vertical_stack_moves_and_types_in_selected_members() {
+    let markers = ["UPPER>", "FIRST>", "MIDDLE>", "LAST>", "LOWER>"];
+    let config = r#"
+        show_startup_tips false
+        stacked_pane_list true
+        keybinds clear-defaults=true {
+            normal {
+                bind "k" { MoveFocus "Up"; }
+                bind "j" { MoveFocus "Down"; }
+            }
+        }
+    "#;
+    with_recorders(
+        RECORD,
+        config,
+        markers,
+        |root| {
+            let [upper, first, middle, last, lower] = recorders(root, markers);
+            let last = last.replacen("pane ", "pane expanded=true focus=true ", 1);
+            format!(
+                r#"layout {{
+                    {upper}
+                    pane stacked=true size="60%" {{ {first}; {middle}; {last}; }}
+                    {lower}
+                }}"#
+            )
+        },
+        |w, records| {
+            w.pump_until("last member", TIMEOUT, |w| {
+                applied(w, markers[3]) && w.shows(markers[0]) && w.shows(markers[4])
+            })
+            .unwrap();
+            w.resize(yinz_types::pane_size::Size { rows: 30, cols: 70 })
+                .unwrap();
+            w.pump_until("measured stack", TIMEOUT, |w| {
+                applied(w, markers[3])
+                    && w.state().size().cols == 70
+                    && w.state().navigation().is_some()
+                    && w.pane_metrics_confirmed()
+            })
+            .unwrap();
+            w.key("k").unwrap();
+            assert!(w.focus_preview().is_none());
+            w.key("1").unwrap();
+            w.pump_until("middle typed", TIMEOUT, |w| {
+                applied(w, markers[2]) && w.shows("MIDDLE>1") && w.pane_metrics_confirmed()
+            })
+            .unwrap();
+            w.key("j").unwrap();
+            assert!(w.focus_preview().is_none());
+            w.key("2").unwrap();
+            w.pump_until("last typed", TIMEOUT, |w| {
+                applied(w, markers[3]) && w.shows("LAST>2")
+            })
+            .unwrap();
+            assert_eq!(records(), ["", "", "1", "2", ""]);
+        },
+    );
+}
+
+#[test]
 fn focus_preview_defers_default_right_then_down_until_server_delivery() {
     let markers = ["NW>", "NE>", "SW>", "SE>"];
     with_recorders(

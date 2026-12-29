@@ -267,6 +267,11 @@ impl App {
         };
         let from = layout.iter().find(|(_, g)| g.token == source)?.0;
         let (to, grid) = if let Input::Shortcut(Some(d)) = input {
+            // A stack list reserves extra title rows. Vertical moves can select
+            // a hidden member before leaving the visible rectangle.
+            if from.top > 1 && matches!(d, Direction::Up | Direction::Down) {
+                return None;
+            }
             // Multiple touching neighbors are ordered by server-only activation history.
             unique(
                 layout

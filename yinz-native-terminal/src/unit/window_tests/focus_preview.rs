@@ -133,6 +133,51 @@ fn directions_use_the_only_touching_selectable_neighbor() {
     }
 }
 
+#[test]
+fn rapid_vertical_moves_defer_at_stack_sources_only() {
+    for (key, start, end) in [('j', 0, 2), ('k', 2, 0)] {
+        for top in [1, 5] {
+            let mut r = split(
+                true,
+                vec![
+                    tile(0, 0, COLS, 3),
+                    PaneRect {
+                        top,
+                        flags: PANE_SELECTABLE | PANE_FRAMED,
+                        ..tile(0, 3, COLS, 8)
+                    },
+                    tile(0, 11, COLS, 3),
+                ],
+            );
+            r.panes[start].flags |= PANE_FOCUSED;
+            let mut b = FrameBuilder::new(COLS, 14, 1);
+            b.set_full_repaint(true);
+            b.push_geometry(&GeometryRecord {
+                panes: r.panes.clone(),
+            });
+            b.push_pane_grids(r.grids.as_ref().unwrap());
+            let mut bytes = b.finish();
+            Navigation {
+                active: "a".into(),
+                order: vec!["a".into()],
+                shortcuts: vec![
+                    ("k".parse().unwrap(), NavigationAction::Focus(Up)),
+                    ("j".parse().unwrap(), NavigationAction::Focus(Down)),
+                ],
+                redirects: Some(vec![]),
+                bars: vec![],
+                held_prefix: false,
+            }
+            .append(&mut bytes);
+            r.app.handle_frame(&bytes, Instant::now).unwrap();
+            r.key(key);
+            assert_eq!(outline(&r), Some((0, 3)));
+            r.key(key);
+            assert_eq!(outline(&r), (top == 1).then_some((0, r.panes[end].y)));
+        }
+    }
+}
+
 fn alt(r: &mut Remote, key: Key) {
     let press = keyboard::Press::new(key, ModifiersState::ALT);
     r.app.key_pressed(&press, false).unwrap();
