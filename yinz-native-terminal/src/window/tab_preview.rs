@@ -183,12 +183,6 @@ impl Tabs {
             .or_else(|| self.recent.last().map(String::as_str))
     }
 
-    // Only a live, unobscured bar can supply hits, even if the pane below
-    // it was scrolling or drawing a cursor trail and could not be captured.
-    pub(super) fn presented(&mut self, state: &TerminalState, live: bool) {
-        self.displayed = if live { state.applied_seq() } else { None };
-    }
-
     pub(super) fn copy_tab(
         &self,
         preview: Option<&str>,
@@ -251,7 +245,37 @@ impl Tabs {
     }
 }
 
+pub(super) enum TabDisplay {
+    Live,
+    Preview,
+    Obscured,
+}
+
+impl TabDisplay {
+    pub(super) fn visible(preview: Option<&str>) -> Self {
+        if preview.is_some() {
+            Self::Preview
+        } else {
+            Self::Live
+        }
+    }
+}
+
 impl App {
+    pub(super) fn present_tab(&mut self, display: TabDisplay) {
+        self.preview_visible = matches!(display, TabDisplay::Preview);
+        // Only a live, unobscured bar can supply navigation hits.
+        self.tabs.displayed = match display {
+            TabDisplay::Live => self.state.applied_seq(),
+            _ => None,
+        };
+    }
+
+    pub(super) fn dismiss_tab_preview(&mut self) {
+        self.tabs.pending = None;
+        self.pacer.schedule();
+    }
+
     pub(super) fn prepare_tab_capture(
         &mut self,
         size: (u32, u32),

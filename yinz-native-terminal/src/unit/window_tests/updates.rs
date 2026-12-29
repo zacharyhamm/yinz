@@ -1099,7 +1099,7 @@ fn native_capture_recordings_keep_previous_frame_vocabulary() {
     }
 }
 
-fn left_button(app: &mut App, state: ElementState) {
+pub(super) fn left_button(app: &mut App, state: ElementState) {
     mouse_button(app, MouseButton::Left, state);
 }
 
@@ -1115,7 +1115,7 @@ fn mouse_button(app: &mut App, button: MouseButton, state: ElementState) {
     .unwrap();
 }
 
-fn point_at(app: &mut App, row: usize, column: usize) {
+pub(super) fn point_at(app: &mut App, row: usize, column: usize) {
     let metrics = app.cache.metrics();
     point_at_pixel(
         app,

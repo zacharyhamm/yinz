@@ -187,7 +187,7 @@ fn draw_with_capture(r: &mut Remote, size: (u32, u32)) -> (String, bool) {
     } else {
         (app.tabs.preview().unwrap().to_owned(), false)
     };
-    app.tabs.presented(&app.state, app.tabs.preview().is_none());
+    app.present_tab(TabDisplay::visible(app.tabs.preview()));
     (id, captured)
 }
 
@@ -930,8 +930,11 @@ fn overlay_draw(r: &mut Remote) -> Option<&str> {
     let paint = app.tab_paint(false, rows.preedit.as_ref(), false);
     assert!(!paint.capture);
     app.tabs.prepare(&app.state, rows.size, paint.capture);
-    let live = paint.bar_visible && app.tabs.preview().is_none();
-    app.tabs.presented(&app.state, live);
+    app.present_tab(if !paint.bar_visible {
+        TabDisplay::Obscured
+    } else {
+        TabDisplay::visible(app.tabs.preview())
+    });
     app.tabs.preview().filter(|_| paint.bar_visible)
 }
 
@@ -984,7 +987,11 @@ fn animated_pane_allows_live_bar_clicks_but_not_obscured_or_preview_hits() {
             .tabs
             .prepare(&app.state, PIXELS.unwrap(), paint.capture)
             .is_none());
-        app.tabs.presented(&app.state, paint.bar_visible);
+        app.present_tab(if paint.bar_visible {
+            TabDisplay::Live
+        } else {
+            TabDisplay::Obscured
+        });
         click(&mut r, 6);
         assert_eq!(r.app.tabs.preview(), visible.then_some("b"));
     }
@@ -1138,4 +1145,80 @@ fn matching_pixels_without_a_covering_ack_do_not_finish_a_shortcut() {
     assert_eq!(draw(&mut r), "b");
     frame(&mut r, "a", "abc", true, 1);
     live(&mut r, "a");
+}
+
+#[test]
+fn preview_requires_a_fresh_live_click_to_open_a_link() {
+    use super::super::updates::{left_button, point_at};
+
+    let mut r = remote();
+    let a = "https://example.org/a";
+    let b = "https://example.org/b";
+    r.app.mouse_mode = true;
+    for (id, uri) in [("b", b), ("a", a)] {
+        let mut builder = r.build();
+        builder.push_links(&crate::testing::painter::link_record(&[(1, uri)]));
+        builder.push_row(0, 0, &cells(&bar(id, "ab"), |_| {}));
+        builder.push_row(1, 0, &cells(uri, |cell| cell.link = 1));
+        let mut bytes = builder.finish();
+        Navigation {
+            active: id.into(),
+            order: vec!["a".into(), "b".into()],
+            shortcuts: vec![(
+                KeyWithModifier::new(BareKey::Right).with_ctrl_modifier(),
+                NavigationAction::NextTab,
+            )],
+            bars: vec![(
+                7,
+                vec![TabHit {
+                    row: 0,
+                    columns: if id == "a" { 6..8 } else { 0..2 },
+                    target: if id == "a" { "b" } else { "a" }.into(),
+                }],
+            )],
+            non_navigation_plugins: vec![],
+        }
+        .append(&mut bytes);
+        r.app.handle_frame(&bytes, Instant::now).unwrap();
+        assert_eq!(draw(&mut r), id);
+        point_at(&mut r.app, 1, 1);
+        assert_eq!(r.app.link_under_pointer().unwrap().uri, uri);
+    }
+    links::launch::forget_opened();
+    r.sent();
+    r.app.modifiers = ModifiersState::CONTROL;
+    let next = keyboard::Press::new(Key::Named(NamedKey::ArrowRight), r.app.modifiers);
+    r.app.key_pressed(&next, false).unwrap();
+    assert_eq!(draw(&mut r), "b");
+    let click = |app: &mut App| {
+        left_button(app, ElementState::Pressed);
+        left_button(app, ElementState::Released);
+    };
+    click(&mut r.app);
+    assert!(r.app.tabs.preview().is_none());
+    // Another press can arrive after dismissal but before the next draw.
+    click(&mut r.app);
+    assert!(links::launch::opened().is_empty());
+    r.app.modifiers = ModifiersState::SHIFT;
+    left_button(&mut r.app, ElementState::Pressed);
+    assert!(!r.app.selection_dragging());
+    left_button(&mut r.app, ElementState::Released);
+    assert_eq!(draw(&mut r), "a");
+    r.app.modifiers = ModifiersState::CONTROL;
+    click(&mut r.app);
+    let opened = links::launch::opened();
+    assert_eq!(opened.len(), 1);
+    assert_eq!(opened[0].1, a);
+    let messages = r.sent();
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(messages[0].contains("Right"));
+
+    // With mouse reporting enabled, an ordinary click still goes to the peer.
+    r.app.key_pressed(&next, false).unwrap();
+    assert_eq!(draw(&mut r), "b");
+    r.app.modifiers = ModifiersState::empty();
+    click(&mut r.app);
+    let messages = r.sent();
+    assert_eq!(messages.len(), 3, "{messages:?}");
+    assert!(messages[1].contains("Press") && messages[2].contains("Release"));
 }

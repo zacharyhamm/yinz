@@ -8,6 +8,7 @@ mod picker;
 mod prediction;
 mod tab_preview;
 pub use picker::run_session_picker;
+use tab_preview::TabDisplay;
 pub(crate) mod restart;
 mod splash;
 pub(crate) mod successor;
@@ -229,6 +230,8 @@ struct App {
     prediction: RefCell<Option<prediction::ConnectionPrediction>>,
     focus_preview: RefCell<Option<focus_preview::Pending>>,
     tabs: tab_preview::Tabs,
+    // The front buffer survives pending input changes and tab cache resets.
+    preview_visible: bool,
     /// The prediction in the last draw.
     drawn_prediction: Option<prediction::Predicted>,
     clipboard: ClipboardHandle,
@@ -370,6 +373,7 @@ struct App {
 
 /// What [`App::paint`] drew and the window still has to present.
 struct Painted {
+    tab_display: TabDisplay,
     size: (u32, u32),
     origin: (i32, i32),
     band: Option<Band>,
@@ -2635,6 +2639,7 @@ impl App {
             prediction: RefCell::new(None),
             focus_preview: RefCell::default(),
             tabs: Default::default(),
+            preview_visible: false,
             drawn_prediction: None,
             pointer: (0.0, 0.0),
             scroll: ScrollAccumulator::default(),
@@ -5552,7 +5557,7 @@ impl App {
         );
         let capture = self.tabs.prepare(&self.state, size, tab.capture).is_some()
             && self.prepare_tab_capture(size, origin, band);
-        let mut live_bar = false;
+        let mut tab_display = TabDisplay::Obscured;
         // The pass borrows the window's state, so the surfaces leave it for the draw.
         let mut surfaces = self.surfaces.take();
         let pane_pass = self.pane_pass(&panes, size, origin, band);
@@ -5591,7 +5596,7 @@ impl App {
                     .tabs
                     .preview()
                     .filter(|id| surfaces.renderer.has_tab(id));
-                live_bar = preview.is_none();
+                tab_display = TabDisplay::visible(preview);
                 self.tabs.copy_tab(
                     preview,
                     snapshot.map(|nav| nav.active.as_str()),
@@ -5601,9 +5606,9 @@ impl App {
             }
         }
         drop(pane_pass);
-        self.tabs.presented(&self.state, live_bar);
         self.surfaces = surfaces;
         Ok(Some(Painted {
+            tab_display,
             size,
             origin,
             band,
@@ -5618,6 +5623,7 @@ impl App {
         self.retire_swipe(Instant::now());
         let side = self.swipe.is_some().then_some(SwipeSide::Incoming);
         let Some(Painted {
+            tab_display,
             size,
             origin,
             band,
@@ -5660,6 +5666,7 @@ impl App {
                 .swap_buffers(&surfaces.context)
                 .context("present native terminal frame")?;
             let presented = Instant::now();
+            self.present_tab(tab_display);
             self.pacer.drawn(presented);
             self.frame_presented(presented, splash, notice.as_ref())?;
             if moving || self.swipe.is_some() {
@@ -5904,19 +5911,22 @@ impl App {
                     MouseButton::Middle => self.buttons.2 = pressed,
                     _ => {},
                 }
-                if button == MouseButton::Left
+                let left_press = button == MouseButton::Left && pressed;
+                let follow_link = left_press
                     && self.modifiers.control_key()
-                    && pressed
-                    && self.settings.open_links_enabled()
-                    && let Some(link) = self.link_under_pointer()
-                {
+                    && self.settings.open_links_enabled();
+                let select = left_press && (self.modifiers.shift_key() || !self.mouse_mode);
+                if self.preview_visible && (follow_link || select) {
+                    // Consume this local gesture, including its release. Only a
+                    // fresh press after presentation may act on the live cells.
+                    self.local_left_press = true;
+                    self.last_mouse = None;
+                    self.dismiss_tab_preview();
+                } else if follow_link && let Some(link) = self.link_under_pointer() {
                     self.local_left_press = true;
                     self.last_mouse = None;
                     open_link(&link.uri);
-                } else if button == MouseButton::Left
-                    && pressed
-                    && (self.modifiers.shift_key() || !self.mouse_mode)
-                {
+                } else if select {
                     self.local_left_press = true;
                     self.last_mouse = None;
                     self.start_selection();
