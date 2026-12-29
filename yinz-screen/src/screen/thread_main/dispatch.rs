@@ -605,6 +605,14 @@ pub(super) fn dispatch(
         ScreenInstruction::TextFromClient(text, client_id, completion) => {
             screen.text_from_client(text, client_id, completion)?;
         },
+        ScreenInstruction::NavigationShortcuts(client, keys) => {
+            if let Some(render) = screen.core.native_render_clients.get_mut(&client)
+                && render.shortcuts != keys
+            {
+                render.shortcuts = keys;
+                screen.request_render_pass();
+            }
+        },
         ScreenInstruction::InputHandled { client_id, count } => {
             screen.input_handled(client_id, count);
         },
@@ -1568,6 +1576,7 @@ pub(super) fn dispatch(
         // Here rather than in `Screen`: the key intercepts are this loop's.,
         ScreenInstruction::PluginUnloaded(plugin_id) => {
             screen.plugin_unloaded(plugin_id, &mut state.keybind_intercepts, &mut state.pending)?;
+            screen.update_navigation_intercepts(&state.keybind_intercepts);
         },
         ScreenInstruction::GiveUpSlot(slot) => {
             screen.give_up_slot(slot, &mut state.pending)?;
@@ -2314,11 +2323,13 @@ pub(super) fn dispatch(
         },
         ScreenInstruction::InterceptKeyPresses(plugin_id, client_id) => {
             state.keybind_intercepts.insert(client_id, plugin_id);
+            screen.update_navigation_intercepts(&state.keybind_intercepts);
         },
         ScreenInstruction::ClearKeyPressesIntercepts(plugin_id, client_id) => {
             state.keybind_intercepts.retain(|client, owner| {
                 *owner != plugin_id || client_id.is_some_and(|target| target != *client)
             });
+            screen.update_navigation_intercepts(&state.keybind_intercepts);
         },
         ScreenInstruction::ListKeyInterceptors { reply } => {
             // A one-shot CLI client that started a plugin can leave an entry behind. It has no

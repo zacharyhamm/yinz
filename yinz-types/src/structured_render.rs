@@ -31,6 +31,9 @@ pub use title_rows::*;
 const PANE_GRIDS: u8 = 14;
 const RECORD_KIND_TITLE_ROWS: u8 = 15;
 const RECORD_KIND_PANE_ASSOCIATIONS: u8 = 13;
+mod navigation;
+pub use navigation::*;
+const RECORD_KIND_NAVIGATION: u8 = 17;
 const RECORD_KIND_INPUT_ACK: u8 = 16;
 const TRANSFER_CHUNK_HEADER_LEN: usize = 24;
 
@@ -1684,6 +1687,7 @@ pub struct FrameView<'a> {
     /// How many of this connection's inputs the server had finished with when it composed the
     /// frame. Never zero.
     pub input_ack: Option<u64>,
+    pub navigation: Option<Navigation>,
     associations: Vec<PaneAssociation>,
 }
 
@@ -1773,6 +1777,7 @@ pub fn decode(buffer: &[u8]) -> Result<FrameView<'_>, DecodeError> {
     let mut pane_grids = None;
     let mut title_rows = None;
     let mut input_ack = None;
+    let mut navigation = None;
     let mut associations = None;
     while at < graphics_end {
         let header_end = at
@@ -1804,6 +1809,11 @@ pub fn decode(buffer: &[u8]) -> Result<FrameView<'_>, DecodeError> {
                 return Err(DecodeError::BadGraphicsRecord);
             }
             title_rows = Some(TitleRows::decode(payload).ok_or(DecodeError::BadGraphicsRecord)?);
+        } else if buffer[at] == RECORD_KIND_NAVIGATION {
+            if version < 4 || navigation.is_some() || buffer[at + 1] != GRAPHICS_MEDIUM_INLINE {
+                return Err(DecodeError::BadGraphicsRecord);
+            }
+            navigation = Some(Navigation::decode(payload));
         } else if buffer[at] == RECORD_KIND_INPUT_ACK {
             if version < 4 || input_ack.is_some() || buffer[at + 1] != GRAPHICS_MEDIUM_INLINE {
                 return Err(DecodeError::BadGraphicsRecord);
@@ -1857,6 +1867,7 @@ pub fn decode(buffer: &[u8]) -> Result<FrameView<'_>, DecodeError> {
         pane_grids,
         title_rows,
         input_ack,
+        navigation: navigation.flatten(),
         associations: associations.unwrap_or_default(),
     };
     let mut clusters: Option<ClusterRecord> = None;

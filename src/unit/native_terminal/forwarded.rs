@@ -1225,7 +1225,8 @@ fn forwarded_window_round_trips_input_host_replies_resize_and_effects() {
                 | caps::COMPACT_TAB_BAR
                 | caps::PANE_TEXT_SCALES
                 | caps::PANE_TITLES
-                | caps::TALL_TABS,
+                | caps::TALL_TABS
+                | caps::NAVIGATION,
         );
         let first = log
             .position(0, |e| matches!(e, Event::Frame { .. }))

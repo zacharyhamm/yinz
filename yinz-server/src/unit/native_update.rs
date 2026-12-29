@@ -123,7 +123,7 @@ impl Peer {
         }
     }
 
-    fn wait_for_render(&mut self, marker: &str) {
+    pub(super) fn wait_for_render(&mut self, marker: &str) {
         let deadline = Instant::now() + WAIT;
         loop {
             match self.reader.recv_server_msg_until(deadline) {

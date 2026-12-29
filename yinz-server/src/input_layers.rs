@@ -121,6 +121,69 @@ impl InputLayers {
 }
 
 impl SessionMetaData {
+    fn navigation_shortcuts(&self, client: ClientId) -> yinz_types::structured_render::Shortcuts {
+        use yinz_types::structured_render::NavigationAction as Nav;
+        let Some((bindings, mode, _)) = self.get_client_keybinds_and_mode(&client) else {
+            return vec![];
+        };
+        if self.locked_escapes.contains_key(&client)
+            || self.key_passthrough_clients.contains_key(&client)
+            || self.command_palette_restore_modes.contains_key(&client)
+        {
+            return vec![];
+        }
+        // Include possible continuations, but use the router's lookup to decide priority,
+        // including held sequences, swallowed keys and explicit empty bindings.
+        let candidates = bindings
+            .0
+            .get(mode)
+            .into_iter()
+            .flat_map(|map| map.keys())
+            .chain(
+                self.input_layers
+                    .0
+                    .get(&client)
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|(_, layer)| &layer.bindings)
+                    .flat_map(|binding| &binding.keys),
+            )
+            .collect::<std::collections::BTreeSet<_>>();
+        candidates
+            .into_iter()
+            .filter_map(|key| {
+                let layer = self.resolve_layer_key(client, bindings, mode, key, &[]);
+                let actions = layer
+                    .actions
+                    .as_ref()
+                    .or_else(|| bindings.get_actions_for_key_in_mode(mode, key))?;
+                let action = match actions.as_slice() {
+                    [Action::GoToNextTab] => Nav::NextTab,
+                    [Action::GoToPreviousTab] => Nav::PreviousTab,
+                    [Action::MoveFocus { direction }] => Nav::Focus(*direction),
+                    _ => return None,
+                };
+                Some((key.clone(), action))
+            })
+            .collect()
+    }
+
+    pub(super) fn publish_navigation(&self, client: ClientId) {
+        if self
+            .keyboards
+            .get(&client)
+            .is_some_and(|keyboard| keyboard.navigation)
+        {
+            self.senders
+                .send_to_screen(crate::screen::ScreenInstruction::NavigationShortcuts(
+                    client,
+                    self.navigation_shortcuts(client),
+                ))
+                .context("publishing viewer navigation shortcuts")
+                .non_fatal();
+        }
+    }
+
     /// What the client's layers make of `key` in its current mode.
     pub(crate) fn resolve_layer_key(
         &self,
@@ -152,6 +215,7 @@ impl SessionMetaData {
         } else {
             self.input_layers.1.insert(client_id, keys);
         }
+        self.publish_navigation(client_id);
     }
 }
 
@@ -204,13 +268,24 @@ fn change_input_layer(
     if client_id.is_none() && layer.is_some() {
         bail!("a key layer needs a client");
     }
-    with_session_mut(session_data, |session| match (client_id, layer) {
-        (Some(client_id), Some(layer)) => session.input_layers.set(client_id, generation, layer),
-        (client_id, _) => session.input_layers.remove(client_id, generation),
+    with_session_mut(session_data, |session| {
+        match (client_id, layer) {
+            (Some(client_id), Some(layer)) => {
+                session.input_layers.set(client_id, generation, layer)
+            },
+            (client_id, _) => session.input_layers.remove(client_id, generation),
+        }
+        if let Some(client) = client_id {
+            session.publish_navigation(client)
+        } else {
+            for &client in session.keyboards.keys() {
+                session.publish_navigation(client);
+            }
+        }
     })?
     .context("the session is not running")
 }
 
 #[cfg(test)]
 #[path = "unit/input_layer_tests.rs"]
-mod tests;
+mod input_layer_tests;

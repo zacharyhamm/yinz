@@ -610,6 +610,7 @@ impl Default for PluginInstanceId {
 
 #[derive(Debug, Clone)]
 pub struct PluginRenderAsset {
+    pub bar_layout: Option<yinz_types::tab_bar::BarLayout>,
     pub client_id: ClientId,
     pub plugin_id: PluginId,
     pub bytes: Vec<u8>,
@@ -625,6 +626,7 @@ impl Default for PluginRenderAsset {
             client_id: ClientId::NONE,
             plugin_id: PluginId::new(0),
             bytes: Vec::new(),
+            bar_layout: None,
             ribbon_arrows: None,
             client_size: None,
         }
@@ -637,6 +639,7 @@ impl PluginRenderAsset {
             client_id,
             plugin_id,
             bytes,
+            bar_layout: None,
             ribbon_arrows: None,
             client_size: None,
         }

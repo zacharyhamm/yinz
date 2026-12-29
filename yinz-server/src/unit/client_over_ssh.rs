@@ -52,7 +52,11 @@ fn over_ssh_of_each_client_is_recorded_before_it_attaches() {
     }
     yinz_runtime::builtin_generation::install(paths.data_dir()).unwrap();
     let config = root.join("config.kdl");
-    fs::write(&config, "load_plugins clear-defaults=true\n").unwrap();
+    fs::write(
+        &config,
+        "load_plugins clear-defaults=true\ndetachable_panes false\nshow_startup_tips false\n",
+    )
+    .unwrap();
     let endpoint = paths.socket_dir().join("main");
     let (tap, view) = channels::bounded(1);
     let server = {
@@ -72,9 +76,16 @@ fn over_ssh_of_each_client_is_recorded_before_it_attaches() {
             data_dir: Some(paths.data_dir().to_owned()),
             cwd: Some(root.clone()),
             terminal_window_size: SIZE,
-            // Whether the plugin runs does not matter. Screen tells its pane about each client.
+            // The bar makes itself unselectable on load. Keep a selectable terminal so
+            // settling the tab cannot end the session while Inventory is in flight.
             layout: Some(LayoutInfo::Stringified(
-                "layout { pane { plugin location=\"yinz:tab-bar\"; }; }".into(),
+                r#"layout {
+                    tab name="ssh-fixture" {
+                        pane size=1 borderless=true { plugin location="yinz:tab-bar"; }
+                        pane command="/bin/cat"
+                    }
+                }"#
+                .into(),
             )),
             over_ssh: Some(true),
             over_quic: Some(true),
@@ -156,6 +167,8 @@ fn over_ssh_of_each_client_is_recorded_before_it_attaches() {
         });
     }
 
+    // Mode updates alone can arrive before the builtin runner starts.
+    attached[0].wait_for_render("ssh-fixture");
     drop((first, attached));
     drop(cleanup);
     server.join().unwrap();

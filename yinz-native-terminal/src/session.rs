@@ -903,6 +903,9 @@ impl Handshake {
                     offer.features |=
                         caps::PANE_GRIDS | caps::COMPACT_TAB_BAR | caps::PANE_TEXT_SCALES | caps::PANE_TITLES | caps::TALL_TABS;
                 }
+                if matches!(endpoint, Endpoint::Forwarded(_)) && offer.features & caps::PANE_GRIDS != 0 {
+                    offer.features |= caps::NAVIGATION;
+                }
                 if input_acks {
                     offer.features |= caps::INPUT_ACKS | caps::ECHO_REPORTS;
                 }

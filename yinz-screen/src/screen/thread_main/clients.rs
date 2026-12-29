@@ -174,6 +174,7 @@ pub(super) fn remove_client(
     screen.core.pending_client_repaints.remove(&client_id);
     screen.remove_client(client_id).non_fatal();
     state.keybind_intercepts.remove(&client_id);
+    screen.core.navigation_intercepts.remove(&client_id);
     if !screen.accepts_plugin_output(client_id) {
         state.pending.remove_client_plugin_output(client_id);
     }

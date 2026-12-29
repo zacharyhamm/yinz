@@ -14538,7 +14538,8 @@ fn pane_grid_only_tagged_graphical_offers_opt_in_and_accept_old_agreements() {
                 | caps::COMPACT_TAB_BAR
                 | caps::PANE_TEXT_SCALES
                 | caps::PANE_TITLES
-                | caps::TALL_TABS;
+                | caps::TALL_TABS
+                | caps::NAVIGATION;
         }
         assert_eq!(offer, whole);
         offer.features &= !caps::PANE_GRIDS;
@@ -14551,6 +14552,7 @@ fn pane_grid_only_tagged_graphical_offers_opt_in_and_accept_old_agreements() {
         let mut state = crate::emulation::terminal::TerminalState::new(1, 1);
         handshake.begin_frames(&mut state).unwrap();
         assert!(!state.negotiated(caps::PANE_GRIDS));
+        assert!(!state.negotiated(caps::NAVIGATION));
     }
 }
 

@@ -2704,3 +2704,35 @@ fn tall_rows_without_a_notch_size_the_bar_and_groups_are_known_at_any_height() {
     tab.update_tab_groups(false).unwrap();
     show_every_height(&mut screen, false);
 }
+
+#[test]
+fn navigation_metadata_uses_group_order_across_equal_label_reorder() {
+    use yinz_types::render_negotiation as caps;
+    let mut screen = grouped_screen();
+    let mut offer = caps::Offer::reader(None);
+    offer.features |= caps::NAVIGATION | caps::PANE_GRIDS;
+    let state = yinz_terminal::output::NativeRenderState::negotiated(
+        offer.select(None).unwrap(),
+        None,
+        None,
+    );
+    let snapshot = |screen: &Screen| screen.navigation_frame(CLIENT, &state).unwrap().snapshot;
+    for tab in screen.core.tabs.values_mut() {
+        tab.set_name("same".into());
+    }
+    let before = snapshot(&screen);
+    assert_eq!(before.order.len(), 2);
+    assert_eq!(before.active, before.order[1]);
+    let a = TabId::new(1);
+    let b = TabId::new(3);
+    let first = screen.core.tabs[&a].position();
+    let last = screen.core.tabs[&b].position();
+    screen.core.tabs.get_mut(&a).unwrap().set_position(last);
+    screen.core.tabs.get_mut(&b).unwrap().set_position(first);
+    let after = snapshot(&screen);
+    assert_eq!(before.active, after.active);
+    assert_eq!(
+        after.order,
+        before.order.into_iter().rev().collect::<Vec<_>>()
+    );
+}

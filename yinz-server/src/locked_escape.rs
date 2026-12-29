@@ -125,6 +125,7 @@ pub(crate) fn prepare_input(
             && pending.completes(key, Instant::now())
         {
             session.locked_escapes.remove(&client_id);
+            session.publish_navigation(client_id);
             return Ok(Some(ClientToServerMsg::Action {
                 action: Action::Write {
                     key_with_modifier: None,
@@ -190,6 +191,7 @@ pub(crate) fn prepare_input(
             }
             let pending = LockedEscape::new(Instant::now(), timeout);
             session.locked_escapes.insert(client_id, pending);
+            session.publish_navigation(client_id);
             pending
         };
         let to_server = to_server.clone();

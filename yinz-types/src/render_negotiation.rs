@@ -44,6 +44,8 @@ pub const ECHO_REPORTS: u32 = 32768;
 pub const POINTER_LEAVE: u32 = 65536;
 /// Independent checksummed Zstandard frames on a known QUIC forward.
 pub const QUIC_ZSTD: u32 = 1 << 17;
+/// A complete viewer navigation snapshot on native pane-grid frames.
+pub const NAVIGATION: u32 = 1 << 18;
 pub const INLINE: u32 = 1;
 pub const SHARED: u32 = 2;
 /// Portable Kitty images split into ACK-paced transfer chunks. Selected only with Kitty,
@@ -67,7 +69,8 @@ const READABLE: u32 = PRODUCED
     | INPUT_ACKS
     | TALL_TABS
     | ECHO_REPORTS
-    | QUIC_ZSTD;
+    | QUIC_ZSTD
+    | NAVIGATION;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaProof {
@@ -181,7 +184,8 @@ impl Offer {
             features &= !ECHO_REPORTS;
         }
         if features & PANE_GRIDS == 0 {
-            features &= !(COMPACT_TAB_BAR | PANE_TEXT_SCALES | PANE_TITLES | TALL_TABS);
+            features &=
+                !(COMPACT_TAB_BAR | PANE_TEXT_SCALES | PANE_TITLES | TALL_TABS | NAVIGATION);
         }
         let mut media = if features & (KITTY | SIXEL) != 0 {
             INLINE

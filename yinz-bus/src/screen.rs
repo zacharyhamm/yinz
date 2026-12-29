@@ -281,6 +281,7 @@ pub enum ScreenInstruction {
         client_id: ClientId,
         completion: Option<NotificationEnd>,
     },
+    NavigationShortcuts(ClientId, yinz_types::structured_render::Shortcuts),
     /// The router has finished with the first `count` inputs of this client's connection, and
     /// everything they sent the screen is ahead of this.
     InputHandled {

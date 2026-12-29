@@ -18,6 +18,7 @@ const COMPACT: (u16, u16) = (4, 8);
 pub(super) struct Window {
     pub(super) viewer: Viewer,
     pub(super) grids: PaneGrids,
+    navigation: Option<yinz_types::structured_render::Navigation>,
     /// The pane titles with cells of their own, as the window completes them.
     titles: Option<TitleRows>,
 }
@@ -26,6 +27,7 @@ impl Window {
     pub(super) fn new(client: ClientId) -> Self {
         Window {
             viewer: Viewer::new(client),
+            navigation: None,
             grids: PaneGrids {
                 metrics: PaneMetrics::default(),
                 panes: vec![],
@@ -41,6 +43,7 @@ impl Window {
             .titles
             .take()
             .filter(|_| !view.header().full_repaint() && !view.header().clear());
+        self.navigation = view.navigation;
         self.titles = match view.title_rows {
             Some(titles) => Some(
                 titles
@@ -2314,4 +2317,57 @@ fn stack_headers_are_titles_of_the_visible_member() {
     // One header for every member, each in a row of its own.
     assert!(stacked.len() >= 3, "{titles:?}");
     assert!(stacked.is_sorted_by(|a, b| a.1 .1 < b.1 .1), "{titles:?}");
+}
+
+#[test]
+fn navigation_metadata_binds_hits_to_rendered_grid_and_rejects_stale_positions() {
+    use yinz_types::tab_bar::{BarLayout, TabHit};
+    let mut scene = builtin_scene("yinz:tab-bar", caps::COMPACT_TAB_BAR | caps::NAVIGATION);
+    new_tab(&mut scene.screen, 2, TabId::new(1));
+    scene.screen.go_to_tab(TabNumber::new(1), NATIVE).unwrap();
+    scene.settle();
+    let size = scene.grid_size(NATIVE).unwrap();
+    let mut asset = scene.frame(NATIVE, 'a', Some(size));
+    let id = |index| {
+        scene.screen.core.tabs[&TabId::new(index)]
+            .agent_tab_incarnation()
+            .to_owned()
+    };
+    let (active, target) = (id(0), id(1));
+    asset.bar_layout = Some(BarLayout {
+        size,
+        active: active.clone(),
+        group_order: Some(vec![active.clone(), target.clone()]),
+        positions: vec![(0, active), (1, target.clone())],
+        hits: vec![TabHit {
+            row: 0,
+            columns: 2..5,
+            target: target.clone(),
+        }],
+    });
+    scene.receive(vec![asset.clone()]);
+    let token = scene.entry(0).1.token;
+    let snapshot = scene.windows[0].navigation.as_ref().unwrap();
+    assert_eq!(snapshot.destination(token, 0, 2), Some(target.as_str()));
+    assert_eq!(snapshot.destination(token, 0, 5), None);
+    assert_eq!(snapshot.destination(token + 1, 0, 2), None);
+    let mut stale = asset.clone();
+    stale.client_size = Some((size.0 - 1, size.1));
+    scene.receive(vec![stale]);
+    assert!(scene.windows[0]
+        .navigation
+        .as_ref()
+        .unwrap()
+        .bars
+        .is_empty());
+    scene.receive(vec![asset.clone()]);
+    assert_eq!(scene.windows[0].navigation.as_ref().unwrap().bars.len(), 1);
+    asset.bar_layout.as_mut().unwrap().positions[1].1 = "retired".into();
+    scene.receive(vec![asset]);
+    assert!(scene.windows[0]
+        .navigation
+        .as_ref()
+        .unwrap()
+        .bars
+        .is_empty());
 }

@@ -116,6 +116,7 @@ pub struct PluginPane {
     own_text: HashSet<ClientId>,
     /// Clients for which a frame that was not empty was drawn; see `awaits_first_frame`.
     seen_by: HashSet<ClientId>,
+    bar_layouts: HashMap<ClientId, yinz_types::tab_bar::BarLayout>,
     cursor_visibility: HashMap<ClientId, Option<(usize, usize)>>,
     prev_pane_name: String,
     frame: HashMap<ClientId, PaneFrame>,
@@ -218,6 +219,7 @@ impl PluginPane {
             grid_sizes: HashMap::new(),
             own_text: HashSet::new(),
             seen_by: HashSet::new(),
+            bar_layouts: HashMap::new(),
             cursor_visibility: HashMap::new(),
             style,
             pane_frame_color_override: None,
@@ -298,6 +300,20 @@ impl PluginPaneControl for PluginPane {
     fn awaits_first_frame(&self, client_id: ClientId) -> bool {
         !self.seen_by.contains(&client_id) && !self.loading_indication.is_error()
     }
+    fn set_bar_layout(&mut self, client: ClientId, layout: Option<yinz_types::tab_bar::BarLayout>) {
+        if let Some(layout) = layout
+            && layout.size == self.client_logical_size(client)
+        {
+            self.bar_layouts.insert(client, layout);
+        } else {
+            self.bar_layouts.remove(&client);
+        }
+    }
+    fn bar_layout(&self, client: ClientId) -> Option<&yinz_types::tab_bar::BarLayout> {
+        self.bar_layouts
+            .get(&client)
+            .filter(|layout| layout.size == self.client_logical_size(client))
+    }
     fn handle_plugin_frame(
         &mut self,
         client_id: ClientId,
@@ -305,6 +321,7 @@ impl PluginPaneControl for PluginPane {
         ribbon_arrows: Option<bool>,
     ) {
         self.set_client_should_render(client_id, true);
+        self.bar_layouts.remove(&client_id);
         self.own_text.remove(&client_id);
         if !bytes.is_empty() {
             self.seen_by.insert(client_id);
@@ -705,6 +722,7 @@ impl Pane for PluginPane {
         if self.grid_sizes.get(&client).copied() == size {
             return false;
         }
+        self.bar_layouts.remove(&client);
         match size {
             Some(size) => self.grid_sizes.insert(client, size),
             None => self.grid_sizes.remove(&client),
@@ -763,6 +781,7 @@ impl Pane for PluginPane {
         self.end_client_loading_indication(client_id);
         self.grids.remove(&client_id);
         self.grid_sizes.remove(&client_id);
+        self.bar_layouts.remove(&client_id);
         self.own_text.remove(&client_id);
         self.seen_by.remove(&client_id);
         self.vte_parsers.remove(&client_id);
@@ -1454,6 +1473,9 @@ impl PluginPane {
     fn resize_grids(&mut self) {
         let content_rows = self.get_content_rows();
         let content_columns = self.get_content_columns();
+        self.bar_layouts.retain(|client, layout| {
+            self.grid_sizes.contains_key(client) || layout.size == (content_columns, content_rows)
+        });
         // A client's own size waits for the next render pass, which derives it again.
         for (client, grid) in &mut self.grids {
             if !self.grid_sizes.contains_key(client) {

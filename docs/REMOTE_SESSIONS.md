@@ -389,17 +389,22 @@ The following paths describe current behavior. No preview is enabled.
   [client router](../yinz-server/src/client_router.rs) resolves the
   current mode, bindings and input layers. [Routing](../yinz-routing/src/lib.rs)
   sends `SwitchTabNext` or a directional focus instruction to the screen.
-  A local key alone cannot prove the remote action. The rendered grid
-  has no ordered list of stable tab identities. After a tab reorder,
-  neither the old position nor a cached title identifies the next tab.
-  Wait for the server, even with a warm cached image.
+  Forwarded graphical windows offer `NAVIGATION` with version 4 pane
+  grids. Each snapshot gives the active tab incarnation, current group
+  order and only single next-tab, previous-tab and directional focus
+  bindings. Use `Navigation::shortcut` on the outgoing key and bytes.
+  Raw LF, multi-action bindings, intercepted input and passthrough require
+  server resolution. A missing snapshot clears the previous one.
 * **Tab-bar clicks.** `App::mouse` sends measured `PaneMouse` when
   pane grids are available, otherwise `Action::MouseEvent`. A bar token
   identifies the bar. The [builtin](../yinz-builtins/src/tab_bar.rs)
   owns the viewer's hit regions, invalidates them on destination changes,
   and translates group positions to global numbers for `SwitchTabTo`.
-  The window cannot tell a tab from a group control by parsing cells.
-  Forward the click and wait for the resulting view.
+  Both bundled bars report only inactive tab hits from the frame they
+  rendered. The screen checks the layout size, active incarnation, group
+  order where applicable and global positions. Use
+  `TerminalState::navigation_click` with the displayed frame sequence
+  and unmodified press. Discard stale measurements and ambiguous hits.
 * **Directional focus.** For a known move between two simple visible
   tiles, geometry gives a candidate for a temporary focus outline.
   [Navigation](../yinz-tab/src/tab/navigation.rs) also checks overlays,
@@ -428,14 +433,23 @@ later. Neither an unrelated repaint nor a subsequent key acknowledgement
 proves a click failed. Without a reliable match, expire the hint and
 follow the live frame. Never infer success from a timeout.
 
+Use `navigation_boundary` after a successful write. Pass the exact input
+count for a key only when counting from the beginning of this attachment.
+Without acknowledgements there is no key boundary. Pass `None` for a
+click. Its first later frame discards the observation without deciding
+whether the plugin acted. If the display stays unchanged, expire the
+observation locally. A later navigation supersedes the previous one.
+Call `supersede_navigation` on other input, resize, or leaving the view.
+Check `navigation_progress` only against the active connection. A handled
+key can have no effect. Always use the latest applied tab and focus, and
+never infer which action caused a change after intervening input.
+
 Keep previews visual only. Send each event once on the original
 connection, preserve the existing pending-paste queue for keys, and
 never redirect or replay follow-up text into a guessed pane. Mouse
 reports use the direct send path. Wire order alone cannot guarantee
 completion of an asynchronous plugin switch before typing. The measured
-delivery guarantee covers the direct mapped actions only. Existing
-metadata supports a conservative visible-pane hint with server fallback.
-No shared protocol change is required for that scope.
+delivery guarantee covers the direct mapped actions only.
 
 ### Continuous typing over QUIC
 

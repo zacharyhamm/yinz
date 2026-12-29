@@ -308,3 +308,77 @@ fn without_the_feature_input_changes_no_frame() {
     assert_eq!(without.len(), 3);
     assert_eq!(frames(true), without);
 }
+
+#[test]
+fn navigation_metadata_updates_without_text_and_respects_interception() {
+    use yinz_types::{render_negotiation as caps, structured_render::NavigationAction};
+    let mut session = Session::unattached();
+    session.offers = caps::NAVIGATION | caps::PANE_GRIDS | INPUT_ACKS;
+    session.negotiate(CLIENT);
+    session.catch_up(CLIENT);
+    session.join_other();
+    let before = session.text(CLIENT);
+    let keys = vec![(
+        KeyWithModifier::new(BareKey::Char('n')),
+        NavigationAction::NextTab,
+    )];
+    session.instruct(ScreenInstruction::NavigationShortcuts(CLIENT, keys.clone()));
+    let sent = session.render().only(CLIENT);
+    assert_eq!(sent.navigation.unwrap().shortcuts, keys);
+    assert_eq!(session.text(CLIENT), before);
+    session.ack(CLIENT, sent.seq);
+    session.instruct(ScreenInstruction::InterceptKeyPresses(
+        crate::PluginId::new(42),
+        CLIENT,
+    ));
+    let sent = session.render().only(CLIENT);
+    assert!(sent.navigation.unwrap().shortcuts.is_empty());
+    session.ack(CLIENT, sent.seq);
+    session.instruct(ScreenInstruction::ClearKeyPressesIntercepts(
+        crate::PluginId::new(42),
+        Some(CLIENT),
+    ));
+    session.handled_and_due(CLIENT, 1);
+    let sent = session.render().only(CLIENT);
+    assert_eq!(sent.input_ack, Some(1));
+    assert_eq!(sent.navigation.unwrap().shortcuts, keys);
+}
+
+#[test]
+fn navigation_metadata_survives_writer_backlog_while_another_tab_repaints() {
+    use yinz_types::{render_negotiation as caps, structured_render::NavigationAction};
+    let mut session = Session::unattached();
+    session.offers = caps::NAVIGATION | caps::PANE_GRIDS | INPUT_ACKS;
+    session.negotiate(CLIENT);
+    session.catch_up(CLIENT);
+    session.join_other();
+    new_tab(&mut session.paced.screen, 2, TabId::new(1));
+    session.catch_up_all(&[CLIENT, OTHER_CLIENT]);
+
+    let keys = vec![(
+        KeyWithModifier::new(BareKey::Char('n')),
+        NavigationAction::NextTab,
+    )];
+    session.instruct(ScreenInstruction::NavigationShortcuts(CLIENT, keys.clone()));
+    let queued = session.render().only(CLIENT);
+    assert_eq!(queued.navigation.unwrap().shortcuts, keys);
+    let before = session.text(CLIENT);
+    session.set_writer(CLIENT, 1);
+    session.instruct(ScreenInstruction::InterceptKeyPresses(
+        crate::PluginId::new(42),
+        CLIENT,
+    ));
+    session.print("other tab");
+    let other = session.render().only(OTHER_CLIENT);
+    assert!(session.text(OTHER_CLIENT).contains("other tab"));
+    session.ack(OTHER_CLIENT, other.seq);
+
+    // The writer drains before the viewer acknowledges the queued shortcut frame.
+    session.writer_drained(CLIENT);
+    let correction = session.render().only(CLIENT);
+    assert!(correction.navigation.unwrap().shortcuts.is_empty());
+    assert_eq!(correction.input_ack, None);
+    assert_eq!(session.text(CLIENT), before);
+    session.ack(CLIENT, correction.seq);
+    session.assert_quiet();
+}

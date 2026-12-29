@@ -409,7 +409,10 @@ impl Bar {
     }
 
     fn named(hostname: &str, configuration: &[(&str, &str)]) -> Self {
-        let bar = Harness::start(CompactBar::default(), parent()).unwrap();
+        Self::start(hostname, configuration, CompactBar::default())
+    }
+    fn start(hostname: &str, configuration: &[(&str, &str)], plugin: CompactBar) -> Self {
+        let bar = Harness::start(plugin, parent()).unwrap();
         let mut bar = Self(bar, hostname.into());
         bar.answer_as(&LOCAL);
         let configuration: BTreeMap<_, _> = configuration
@@ -727,5 +730,33 @@ fn compact_ssh_mark_tooltip_needs_the_pointer_in_the_row_of_the_mark() {
         assert!(tooltip(&bar.draw(&SSH, 120), &plain).is_some());
         assert!(bar.send(&SSH, Event::Mouse(Mouse::Hover(row, 5))));
         assert_eq!(bar.draw(&SSH, 120), plain);
+    }
+}
+
+#[test]
+fn navigation_metadata_matches_each_compact_bar_click() {
+    let mut bar = Bar::start("host", &[("shared", "true")], CompactBar::bundled());
+    let mut tabs = tabs(&NAMES, 1);
+    for tab in &mut tabs {
+        tab.incarnation = Some((tab.position.get() + 1).to_string());
+    }
+    for viewer in [LOCAL, SSH] {
+        bar.send(&viewer, Event::TabUpdate(tabs.clone()));
+        bar.mode(
+            &viewer,
+            &session(InputMode::Normal, false),
+            Some(viewer == SSH),
+        );
+        let mut bytes = bar.draw(&viewer, 120).into_bytes();
+        let layout = yinz_plugin_sdk::types::tab_bar::BarLayout::take(&mut bytes).unwrap();
+        assert!(!layout.hits.is_empty());
+        for column in 0..120 {
+            let target = layout
+                .hits
+                .iter()
+                .find(|h| h.columns.contains(&column))
+                .map(|h| json!(h.target.parse::<usize>().unwrap()));
+            assert_eq!(target, bar.click(&viewer, column));
+        }
     }
 }

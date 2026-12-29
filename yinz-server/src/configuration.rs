@@ -2643,6 +2643,9 @@ impl SessionMetaData {
                 .context("updating screen keybindings after manifest retirement")
                 .non_fatal();
         }
+        for &client in self.keyboards.keys() {
+            self.publish_navigation(client);
+        }
     }
 
     /// Reconfigure every thread for the clients whose configuration changed, each with its

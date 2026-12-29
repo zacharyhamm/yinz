@@ -2030,6 +2030,7 @@ mod native_window {
         len: usize,
         cleared: bool,
         input_ack: Option<u64>,
+        navigation: Option<yinz_types::structured_render::Navigation>,
     }
 
     /// A session whose viewers are rebuilt from the frames they are sent.
@@ -2165,6 +2166,9 @@ mod native_window {
                                 seq: viewer.seq,
                                 len: bytes.len(),
                                 cleared: viewer.cleared,
+                                navigation: yinz_types::structured_render::decode(&bytes)
+                                    .unwrap()
+                                    .navigation,
                                 input_ack: yinz_types::structured_render::decode(&bytes)
                                     .unwrap()
                                     .input_ack,

@@ -126,6 +126,45 @@ fn lay_out(
     cells
 }
 
+/// A builtin bar's left-click target in local cells.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabHit {
+    pub row: usize,
+    pub columns: std::ops::Range<usize>,
+    pub target: String,
+}
+
+/// Private envelope between the two bundled bar runners and their own host.
+/// Positions are session-wide, even for a strip showing only one group.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BarLayout {
+    pub size: (usize, usize),
+    pub active: String,
+    pub positions: Vec<(usize, String)>,
+    /// None for a compact bar that addresses every tab across groups.
+    pub group_order: Option<Vec<String>>,
+    pub hits: Vec<TabHit>,
+}
+
+impl BarLayout {
+    const PREFIX: &str = "\0yinz-bar\0";
+
+    pub fn wrap(&self, output: String) -> String {
+        match serde_json::to_string(self) {
+            Ok(json) if json.len() <= 65536 => format!("{}{json}\0{output}", Self::PREFIX),
+            _ => output,
+        }
+    }
+
+    pub fn take(bytes: &mut Vec<u8>) -> Option<Self> {
+        let rest = bytes.strip_prefix(Self::PREFIX.as_bytes())?;
+        let end = rest.iter().position(|b| *b == 0)?;
+        let layout = serde_json::from_slice(&rest[..end]).ok();
+        bytes.drain(..Self::PREFIX.len() + end + 1);
+        layout
+    }
+}
+
 #[cfg(test)]
 #[path = "unit/tab_bar.rs"]
 mod tests;

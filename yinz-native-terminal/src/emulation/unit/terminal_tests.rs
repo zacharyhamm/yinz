@@ -1477,3 +1477,115 @@ fn pane_grids_of_every_text_size_need_the_feature_that_carries_them() {
     new.apply_frame(&frame(2, every)).unwrap();
     assert_eq!(new.pane_grids.as_ref().unwrap().metrics.scaled, every);
 }
+
+#[test]
+fn navigation_metadata_uses_only_current_hits_and_never_acknowledges_clicks_as_keys() {
+    use yinz_types::{
+        mouse::MouseEvent,
+        position::Position,
+        structured_render::{Navigation, PaneGrid, PaneGrids, PaneMetrics, PaneMouse},
+        tab_bar::TabHit,
+    };
+    let mut offer = caps::Offer::reader(None);
+    offer.features |= caps::NAVIGATION | caps::INPUT_ACKS | caps::PANE_GRIDS;
+    let mut state = TerminalState::new(2, 4);
+    state.negotiate(offer.select(None).unwrap(), None);
+    let frame = |seq, ack: Option<u64>, active: &str| {
+        let mut builder = FrameBuilder::new(4, 2, seq);
+        builder.set_full_repaint(seq == 1);
+        builder.push_geometry(&GeometryRecord {
+            panes: vec![PaneRect {
+                cols: 4,
+                rows: 2,
+                ..Default::default()
+            }],
+        });
+        builder.push_pane_grids(&PaneGrids {
+            metrics: PaneMetrics {
+                epoch: 1,
+                revision: 1,
+                normal: (8, 16),
+                scaled: ScaledCells::compact((4, 8)),
+            },
+            panes: vec![PaneGrid {
+                token: 7,
+                ..Default::default()
+            }],
+        });
+        if let Some(count) = ack {
+            builder.push_input_ack(count);
+        }
+        let mut bytes = builder.finish();
+        if !active.is_empty() {
+            Navigation {
+                active: active.into(),
+                order: vec!["a".into(), "b".into()],
+                shortcuts: vec![],
+                bars: vec![(
+                    7,
+                    vec![TabHit {
+                        row: 0,
+                        columns: 1..3,
+                        target: "b".into(),
+                    }],
+                )],
+            }
+            .append(&mut bytes);
+        }
+        bytes
+    };
+    state.apply_frame(&frame(1, None, "a")).unwrap();
+    let press = PaneMouse {
+        epoch: 1,
+        revision: 1,
+        token: 7,
+        dx: 0,
+        dy: 0,
+        event: MouseEvent::new_left_press_event(Position::new(0, 1)),
+    };
+    assert_eq!(state.navigation_click(1, press), Some("b"));
+    assert_eq!(
+        state.navigation_click(1, PaneMouse { epoch: 2, ..press }),
+        None
+    );
+    assert_eq!(
+        state.navigation_click(
+            1,
+            PaneMouse {
+                event: MouseEvent::new_right_press_event(press.event.position),
+                ..press
+            }
+        ),
+        None
+    );
+    let key = state.navigation_boundary(Some(1)).unwrap();
+
+    use NavigationProgress::*;
+    // A repaint changes nothing, and cannot prove a refusal.
+    state.apply_frame(&frame(2, None, "a")).unwrap();
+    assert_eq!(state.navigation_click(1, press), None);
+    assert_eq!(state.navigation_progress(&key), Waiting);
+    let next_click = state.navigation_boundary(None).unwrap();
+    assert_eq!(state.navigation_progress(&key), Discard);
+    assert_eq!(state.navigation_progress(&next_click), Waiting);
+    state.apply_frame(&frame(3, Some(1), "a")).unwrap();
+    assert_eq!(state.navigation_progress(&next_click), Discard);
+    let later = state.navigation_boundary(Some(2)).unwrap();
+    assert_eq!(state.navigation_progress(&later), Waiting);
+    state.apply_frame(&frame(4, Some(2), "b")).unwrap();
+    assert_eq!(state.navigation_progress(&later), Handled);
+    assert_eq!(state.navigation().unwrap().active, "b");
+    let noop = state.navigation_boundary(Some(3)).unwrap();
+    state.apply_frame(&frame(5, Some(3), "b")).unwrap();
+    assert_eq!(state.navigation_progress(&noop), Handled);
+    assert_eq!(state.navigation().unwrap().active, "b");
+    state.apply_frame(&frame(6, None, "")).unwrap();
+    assert!(state.navigation().is_none());
+    state.apply_frame(&frame(7, None, "a")).unwrap();
+    let retired = state.navigation_boundary(Some(4)).unwrap();
+    state.negotiate(offer.select(None).unwrap(), None);
+    state.apply_frame(&frame(1, Some(4), "a")).unwrap();
+    assert_eq!(state.navigation_progress(&retired), Discard);
+    state.negotiate(caps::Agreement::default(), None);
+    assert!(state.navigation().is_none());
+}

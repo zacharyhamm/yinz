@@ -1426,3 +1426,15 @@ fn a_pane_keeps_its_proof_when_its_text_size_changes() {
     pane.remote.key('z');
     pane.remote.draws(1, "❯\u{a0}z");
 }
+
+#[test]
+fn navigation_metadata_is_requested_only_on_forwarded_graphical_attachments() {
+    let mut app = switch_app(CliArgs::default());
+    let asks = |app: &App, endpoint: &session::Endpoint| {
+        offer_of(app.opening_handshake(endpoint), endpoint).features & caps::NAVIGATION != 0
+    };
+    assert!(asks(&app, &forwarded()));
+    assert!(!asks(&app, &session::Endpoint::Local));
+    app.args.record = Some("frames".into());
+    assert!(!asks(&app, &forwarded()));
+}

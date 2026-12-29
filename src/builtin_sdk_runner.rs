@@ -83,10 +83,10 @@ static RUNNERS: &[(&str, Runner)] = &[
         yinz_plugin_sdk::run(yinz_builtins::status_bar::StatusBar::default())
     }),
     ("compact-bar", || {
-        yinz_plugin_sdk::run(yinz_builtins::compact_bar::CompactBar::default())
+        yinz_plugin_sdk::run(yinz_builtins::compact_bar::CompactBar::bundled())
     }),
     ("tab-bar", || {
-        yinz_plugin_sdk::run(yinz_builtins::tab_bar::TabBar::default())
+        yinz_plugin_sdk::run(yinz_builtins::tab_bar::TabBar::bundled())
     }),
     ("quit-confirmation", || {
         yinz_plugin_sdk::run(yinz_builtins::quit_confirmation::QuitConfirmation::default())

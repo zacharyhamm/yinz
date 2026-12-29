@@ -1019,6 +1019,7 @@ impl View {
 
 #[derive(Default)]
 pub struct CompactBar {
+    report_layout: bool,
     id: PluginId,
     client: ClientId,
     hostname: String,
@@ -1042,6 +1043,13 @@ fn send(host: &mut Host<'_>, command: PluginCommand) {
 }
 
 impl CompactBar {
+    pub fn bundled() -> Self {
+        Self {
+            report_layout: true,
+            ..Self::default()
+        }
+    }
+
     fn shared(&self) -> bool {
         !self.tooltip
             && self.config.contains_key("tooltip")
@@ -1343,8 +1351,23 @@ impl Plugin for CompactBar {
             cols,
             view.connections.contains_key(&viewer),
         );
+        let output = if self.report_layout {
+            let hits = frame.regions.iter().filter_map(|region| {
+                let Target::Tab(position) = region.target else {
+                    return None;
+                };
+                Some((
+                    0,
+                    region.columns.clone(),
+                    view.tabs.iter().find(|tab| tab.position == position)?,
+                ))
+            });
+            crate::tab_bar::with_layout(frame.output, (cols, rows), &view.tabs, None, hits)
+        } else {
+            frame.output
+        };
         view.regions.insert(viewer.clone(), frame.regions);
-        frame.output + &view.tooltip(&viewer, cols).unwrap_or_default()
+        output + &view.tooltip(&viewer, cols).unwrap_or_default()
     }
 
     fn retire_client(&mut self, actor: Actor) {

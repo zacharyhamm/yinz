@@ -245,7 +245,26 @@ impl Transfers {
     }
 }
 
+/// An observation for the latest navigation input, scoped to the live attachment.
+/// Replace it on subsequent input. No input is delayed while waiting.
+pub struct NavigationBoundary {
+    attachment: Arc<()>,
+    frame: u64,
+    counted: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NavigationProgress {
+    Waiting,
+    /// The router has processed the key. Read the current destination from the frame.
+    Handled,
+    /// No causal answer. Discard the observation, including on attachment changes.
+    Discard,
+}
+
 pub struct TerminalState {
+    navigation_attachment: Arc<()>,
+    handled: u64,
     screen: ScreenBuffer,
     filter: ApcFilter,
     graphics: Graphics,
@@ -261,6 +280,7 @@ pub struct TerminalState {
     /// The surfaces the last applied frame ended. Each frame replaces them, so they stay
     /// bounded when nothing takes them.
     ended_pane_surfaces: Vec<PaneSurface>,
+    navigation: Option<structured_render::Navigation>,
     pane_associations: Vec<structured_render::PaneAssociation>,
     geometry_stamp: u64,
     shared_media: bool,
@@ -290,12 +310,15 @@ impl TerminalState {
             signals: Signals::default(),
             assembly: NotificationAssembly::default(),
             geometry: GeometryRecord::default(),
+            navigation_attachment: Arc::new(()),
+            handled: 0,
             negotiation_generation: 0,
             pane_grids: None,
             pane_surfaces: Vec::new(),
             title_rows: None,
             title_surfaces: Vec::new(),
             ended_pane_surfaces: Vec::new(),
+            navigation: None,
             pane_associations: Vec::new(),
             geometry_stamp: 0,
             shared_media: true,
@@ -315,6 +338,9 @@ impl TerminalState {
         self.title_rows = None;
         self.title_surfaces.clear();
         self.ended_pane_surfaces.clear();
+        self.navigation = None;
+        self.navigation_attachment = Arc::new(());
+        self.handled = 0;
         self.pane_associations.clear();
         // A new attachment starts its own transfers; nothing of the last one completes.
         self.transfers = Transfers::default();
@@ -322,6 +348,79 @@ impl TerminalState {
 
     pub fn set_shared_media(&mut self, allowed: bool) {
         self.shared_media = allowed;
+    }
+
+    /// After a successful write, pass the connection's counted input number for a key,
+    /// or None for a click. A click can never reach Handled through a key acknowledgement.
+    pub fn navigation_boundary(&mut self, counted: Option<u64>) -> Option<NavigationBoundary> {
+        self.supersede_navigation();
+        self.navigation.as_ref()?;
+        if let Some(count) = counted
+            && (!self.negotiated(caps::INPUT_ACKS) || count <= self.handled)
+        {
+            return None;
+        }
+        Some(NavigationBoundary {
+            attachment: self.navigation_attachment.clone(),
+            frame: self.applied_seq?,
+            counted,
+        })
+    }
+
+    /// Later input supersedes an outstanding observation even when it has no target.
+    pub fn supersede_navigation(&mut self) {
+        if Arc::strong_count(&self.navigation_attachment) > 1 {
+            self.navigation_attachment = Arc::new(());
+        }
+    }
+
+    pub fn navigation_progress(&self, pending: &NavigationBoundary) -> NavigationProgress {
+        if !Arc::ptr_eq(&pending.attachment, &self.navigation_attachment)
+            || self.navigation.is_none()
+        {
+            return NavigationProgress::Discard;
+        }
+        match pending.counted {
+            Some(count) if self.handled >= count => NavigationProgress::Handled,
+            None if self.applied_seq != Some(pending.frame) => NavigationProgress::Discard,
+            _ => NavigationProgress::Waiting,
+        }
+    }
+
+    /// Only resolve a fresh, unmodified left press against this frame's grid.
+    pub fn navigation_click(&self, seq: u64, mouse: structured_render::PaneMouse) -> Option<&str> {
+        let event = mouse.event;
+        if self.applied_seq != Some(seq)
+            || event != yinz_types::mouse::MouseEvent::new_left_press_event(event.position)
+        {
+            return None;
+        }
+        let grids = self.pane_grids.as_ref()?;
+        let (column, row) = match grids.local(&self.geometry, mouse)? {
+            Some(local) => local,
+            None => {
+                let index = grids
+                    .panes
+                    .iter()
+                    .position(|grid| grid.token == mouse.token && !grid.has_grid())?;
+                let rect = self.geometry.panes.get(index)?;
+                let x = u16::try_from(event.position.column()).ok()?;
+                let y = u16::try_from(event.position.line()).ok()?;
+                if !rect.content_contains(x, y) {
+                    return None;
+                }
+                (
+                    x.checked_sub(rect.content_x())?,
+                    y.checked_sub(rect.content_y())?,
+                )
+            },
+        };
+        self.navigation()?
+            .destination(mouse.token, usize::from(row), usize::from(column))
+    }
+
+    pub fn navigation(&self) -> Option<&structured_render::Navigation> {
+        self.navigation.as_ref()
     }
 
     pub fn geometry(&self) -> &GeometryRecord {
@@ -687,6 +786,15 @@ impl TerminalState {
             self.applied_seq = Some(applied.seq);
         }
 
+        if let Some(count) = view.input_ack {
+            self.handled = self.handled.max(count);
+        }
+        self.navigation = view
+            .navigation
+            .filter(|_| self.negotiated(caps::NAVIGATION) && self.pane_grids.is_some());
+        if self.navigation.is_none() {
+            self.supersede_navigation();
+        }
         let damage = if everything {
             Damage::Everything
         } else {

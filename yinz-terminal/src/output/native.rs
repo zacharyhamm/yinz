@@ -119,8 +119,17 @@ impl FrameMediaBytes {
     }
 }
 
+/// The screen's snapshot, before the serializer assigns this viewer's pane tokens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NavigationFrame {
+    pub snapshot: Navigation,
+    pub bars: Vec<(PaneId, yinz_types::tab_bar::BarLayout)>,
+}
+
 #[derive(Default)]
 pub struct NativeRenderState {
+    pub shortcuts: Shortcuts,
+    pub navigation: Option<NavigationFrame>,
     grid: pane_grid::GridState,
     pub agreement: caps::Agreement,
     pub negotiated: bool,
@@ -1564,6 +1573,12 @@ impl Output {
             });
     }
 
+    /// Whether `serialize_native` will emit a frame for this native client, even if
+    /// its character chunks are empty.
+    pub fn has_native_frame(&self, client: ClientId) -> bool {
+        self.client_character_chunks.contains_key(&client)
+    }
+
     /// Drain just native clients, leaving the ordinary ANSI clients for `serialize`.
     pub fn serialize_native(
         &mut self,
@@ -2098,6 +2113,11 @@ impl Output {
                         .get(client)
                         .map_or(&HashSet::new(), |inputs| &inputs.bars),
                 );
+            }
+            if state.agreement.features & caps::NAVIGATION != 0
+                && let Some(source) = &state.navigation
+            {
+                state.grid.append_navigation(source, &mut frame);
             }
             if state.agreement.features & caps::QUIC_ZSTD != 0 {
                 yinz_runtime::render_compression::encode(&mut frame);

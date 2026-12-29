@@ -740,6 +740,7 @@ struct Visible {
 }
 
 pub struct TabBar {
+    report_layout: bool,
     name_cap: usize,
     hostname: String,
     hide_swap_layout: bool,
@@ -778,6 +779,53 @@ pub(crate) type Viewer = (u32, Option<String>);
 
 pub(crate) fn viewer(actor: &Actor) -> Viewer {
     (actor.id, actor.generation.clone())
+}
+
+pub(crate) fn with_layout<'a>(
+    output: String,
+    size: (usize, usize),
+    tabs: &[TabInfo],
+    group: Option<&[TabInfo]>,
+    hits: impl Iterator<Item = (usize, Range<usize>, &'a TabInfo)>,
+) -> String {
+    use yinz_plugin_sdk::types::tab_bar::{BarLayout, TabHit};
+    let Some(active) = tabs
+        .iter()
+        .find(|t| t.active)
+        .and_then(|t| t.incarnation.clone())
+    else {
+        return output;
+    };
+    let Some(positions) = tabs
+        .iter()
+        .map(|t| Some((t.position.get(), t.incarnation.clone()?)))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return output;
+    };
+    let hits = hits
+        .filter(|(_, _, tab)| !tab.active)
+        .filter_map(|(row, columns, tab)| {
+            Some(TabHit {
+                row,
+                columns,
+                target: tab.incarnation.clone()?,
+            })
+        })
+        .collect();
+    let group_order = group.map(|tabs| {
+        tabs.iter()
+            .filter_map(|tab| tab.incarnation.clone())
+            .collect()
+    });
+    BarLayout {
+        size,
+        active,
+        positions,
+        group_order,
+        hits,
+    }
+    .wrap(output)
 }
 
 impl Default for TabBar {
@@ -871,6 +919,21 @@ impl Plugin for TabBar {
             self.hovered = None;
             frame = self.frame(&viewer, group_row, rows, columns);
         }
+        if self.report_layout {
+            let hits = frame.regions.iter().filter_map(|region| {
+                let Target::Tab(index) = region.target else {
+                    return None;
+                };
+                Some((region.row, region.columns.clone(), self.tabs.get(index)?))
+            });
+            frame.output = with_layout(
+                frame.output,
+                (columns, rows),
+                &self.all_tabs,
+                Some(&self.tabs),
+                hits,
+            );
+        }
         self.regions.insert(viewer, frame.regions);
         frame.output
     }
@@ -888,10 +951,18 @@ impl Plugin for TabBar {
 }
 
 impl TabBar {
+    pub fn bundled() -> Self {
+        Self {
+            report_layout: true,
+            ..Self::default()
+        }
+    }
+
     /// The frozen recordings used a narrower tab name cap.
     #[doc(hidden)]
     pub fn with_name_cap(name_cap: usize) -> Self {
         Self {
+            report_layout: false,
             name_cap: name_cap.max(MIN_NAME_BUDGET),
             hostname: String::new(),
             hide_swap_layout: false,

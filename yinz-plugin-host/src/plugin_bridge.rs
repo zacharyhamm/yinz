@@ -4222,7 +4222,7 @@ fn render_plugin_for_client(
     running_plugin.env_mut().client_id = previous;
     let rendered = rendered.with_context(|| format!("Failed to render plugin {plugin_id}"))?;
     running_plugin.last_render = Some((client_id, (rows, columns)));
-    let (bytes, ribbon_arrows) = match rendered {
+    let (mut bytes, ribbon_arrows) = match rendered {
         Some(bytes) => (bytes, running_plugin.ribbon_arrows()),
         // The pane may no longer have the frame this plugin says is unchanged: it drops or crops
         // frames as sizes change. A kept frame of another size would be dropped as well.
@@ -4232,7 +4232,17 @@ fn render_plugin_for_client(
         },
         None => return Ok(None),
     };
+    let env = running_plugin.env();
+    let bar_layout = if env.builtin_sdk
+        && matches!(&env.plugin_config.location,
+        yinz_types::input::layout::RunPluginLocation::Yinz(tag) if matches!(tag.as_str(), "tab-bar" | "compact-bar"))
+    {
+        yinz_types::tab_bar::BarLayout::take(&mut bytes)
+    } else {
+        None
+    };
     Ok(Some(PluginRenderAsset {
+        bar_layout,
         plugin_id,
         client_id,
         bytes,

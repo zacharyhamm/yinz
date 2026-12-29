@@ -205,6 +205,7 @@ pub(crate) struct SessionMetaData {
 /// What a client's keyboard is known to express.
 #[derive(Debug, Default)]
 struct KeyboardState {
+    navigation: bool,
     /// The client renders natively. It sends exact keys and never queries a terminal.
     native: bool,
     /// The terminal's last answer to the keyboard query.
@@ -241,7 +242,10 @@ impl SessionMetaData {
             Decision::Withdrawn(_) => false,
             Decision::Rejected(_) => return,
         };
-        self.keyboards.entry(client_id).or_default().native = native;
+        let keyboard = self.keyboards.entry(client_id).or_default();
+        keyboard.native = native;
+        keyboard.navigation = matches!(decision, Decision::Selected(agreement) if agreement.features & yinz_types::render_negotiation::NAVIGATION != 0);
+        self.publish_navigation(client_id);
         self.publish_keyboard_capability(client_id);
     }
 
@@ -267,6 +271,7 @@ impl SessionMetaData {
     fn republish_keyboard_capabilities(&mut self) {
         let clients: Vec<_> = self.keyboards.keys().copied().collect();
         for client_id in clients {
+            self.publish_navigation(client_id);
             self.publish_keyboard_capability(client_id);
         }
     }
@@ -290,6 +295,7 @@ impl SessionMetaData {
             .session_configuration
             .get_client_default_input_mode(&client_id);
         self.current_input_modes.insert(client_id, input_mode);
+        self.publish_navigation(client_id);
         self.senders
             .send_to_screen(ScreenInstruction::ChangeMode(
                 input_mode,
@@ -393,6 +399,7 @@ impl SessionMetaData {
                 if input_mode != InputMode::Normal {
                     self.input_layers.end_sequence(client_id);
                 }
+                self.publish_navigation(client_id);
             }
         }
     }
@@ -854,7 +861,7 @@ fn change_key_passthrough(
         return Ok(());
     }
     with_session_mut(session_data, |session| {
-        session.locked_escapes.remove(&client_id);
+        let cancelled_escape = session.locked_escapes.remove(&client_id).is_some();
         let previous_pane = session.key_passthrough_clients.get(&client_id).copied();
 
         if should_route {
@@ -883,6 +890,9 @@ fn change_key_passthrough(
             }
         } else if previous_pane.is_some() {
             session.remove_key_passthrough_client_with_notify(client_id, notify_guest);
+        }
+        if cancelled_escape || previous_pane.is_some() != should_route {
+            session.publish_navigation(client_id);
         }
     })?;
     Ok(())
@@ -4371,7 +4381,9 @@ fn init_session(
     let generation = startup_stage("server.pin_builtin_generation", || {
         yinz_plugin_host::pin_generation(&data_dir)
     })?;
-    let generation = if os_input.uses_test_companion() {
+    // Unit tests can run a real OS backend inside libtest. Only the xtask companion
+    // has the bundled runner entry point in that process.
+    let generation = if cfg!(test) || os_input.uses_test_companion() {
         generation.with_test_companion()
     } else {
         generation

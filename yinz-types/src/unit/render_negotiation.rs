@@ -390,3 +390,27 @@ fn render_negotiation_compression_is_optional_in_both_directions() {
     assert!(quic.accepts(&selected, None));
     assert!(!older.accepts(&selected, None));
 }
+
+#[test]
+fn navigation_metadata_needs_an_explicit_grid_offer_and_a_willing_writer() {
+    let mut offer = Offer::reader(None);
+    offer.features |= PANE_GRIDS;
+    assert_eq!(offer.select(None).unwrap().features & NAVIGATION, 0);
+    offer.features |= NAVIGATION;
+    assert_ne!(offer.select(None).unwrap().features & NAVIGATION, 0);
+    let old = offer
+        .intersect(&[4], READABLE & !NAVIGATION, None, true)
+        .unwrap();
+    assert!(offer.accepts(&old, None));
+    assert_eq!(old.features & NAVIGATION, 0);
+    assert_eq!(
+        offer
+            .intersect(&[3], READABLE, None, true)
+            .unwrap()
+            .features
+            & NAVIGATION,
+        0
+    );
+    offer.features &= !PANE_GRIDS;
+    assert_eq!(offer.select(None).unwrap().features & NAVIGATION, 0);
+}

@@ -11,7 +11,7 @@ use crate::{ClientId, ServerInstruction};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use yinz_bus::os_input_output::RenderReady;
-use yinz_terminal::output::NativeRenderState;
+use yinz_terminal::output::{NativeRenderState, NavigationFrame};
 use yinz_types::pane_size::Viewport;
 
 /// At least this many queued frames makes a client count as behind.
@@ -842,19 +842,25 @@ impl Screen {
                     }
                 }
             } else {
-                // Nothing changed, but an acknowledgement that is due does not wait for a change.
-                let acknowledged: Vec<_> = self
-                    .core
-                    .active_tab_ids
-                    .iter()
-                    .filter(|(client, tab)| {
-                        self.owes_input_ack(**client)
-                            && !self.core.watcher_clients.contains_key(client)
-                            && !withheld.contains(client)
-                            && tabs_that_rendered.contains(tab)
-                    })
-                    .map(|(client, _)| *client)
-                    .collect();
+                // A due acknowledgement or routing change belongs only to that viewer.
+                let acknowledged: Vec<_> =
+                    self.core
+                        .active_tab_ids
+                        .iter()
+                        .filter(|(client, tab)| {
+                            !self.core.watcher_clients.contains_key(client)
+                                && !withheld.contains(client)
+                                && tabs_that_rendered.contains(tab)
+                                && self.core.native_render_clients.get(client).is_some_and(
+                                    |state| {
+                                        state.owes_input_ack()
+                                            || self.navigation_frame(**client, state)
+                                                != state.navigation
+                                    },
+                                )
+                        })
+                        .map(|(client, _)| *client)
+                        .collect();
                 if !acknowledged.is_empty() {
                     output.keep_only_clients(&acknowledged);
                     self.send_native_frames(&mut output, &acknowledged, now)
@@ -1194,6 +1200,100 @@ impl Screen {
         forwarded
     }
 
+    pub(super) fn update_navigation_intercepts(
+        &mut self,
+        intercepts: &HashMap<ClientId, crate::plugins::PluginId>,
+    ) {
+        let clients = intercepts.keys().copied().collect();
+        if self.core.navigation_intercepts != clients {
+            self.core.navigation_intercepts = clients;
+            if self.core.native_render_clients.values().any(|state| {
+                state.agreement.features & yinz_types::render_negotiation::NAVIGATION != 0
+            }) {
+                self.request_render_pass();
+            }
+        }
+    }
+
+    pub(super) fn navigation_frame(
+        &self,
+        client: ClientId,
+        state: &NativeRenderState,
+    ) -> Option<NavigationFrame> {
+        if state.agreement.features & yinz_types::render_negotiation::NAVIGATION == 0
+            || self.core.watcher_clients.contains_key(&client)
+            || self.palette.command_palette_is_open(client)
+            || self.menus.context_menu_is_open(client)
+            || self
+                .permissions
+                .permission_modal_clients()
+                .any(|id| id == client)
+            || self.dialog_holds_focus(client)
+        {
+            return None;
+        }
+        let tab = self.get_active_tab(client).ok()?;
+        let active = tab.agent_tab_incarnation().to_owned();
+        let order = self
+            .navigation_tabs(tab.id())
+            .into_iter()
+            .map(|id| {
+                self.core
+                    .tabs
+                    .get(&id)
+                    .filter(|tab| !tab.is_pending())
+                    .map(|tab| tab.agent_tab_incarnation().to_owned())
+            })
+            .collect::<Option<Vec<_>>>()?;
+        if !order.contains(&active) {
+            return None;
+        }
+        let shortcuts = if self.core.navigation_intercepts.contains(&client) {
+            vec![]
+        } else {
+            state.shortcuts.clone()
+        };
+        let bars =
+            tab.get_tiled_pane_ids()
+                .into_iter()
+                .filter_map(|pane| {
+                    let layout = tab
+                        .get_pane_with_id(pane)?
+                        .plugin_control()?
+                        .bar_layout(client)?;
+                    // A bar dispatches session positions asynchronously. Equal text (or even
+                    // a recycled tab id) cannot establish that those positions are still valid.
+                    if layout.active != active
+                        || layout
+                            .group_order
+                            .as_ref()
+                            .is_some_and(|group| *group != order)
+                        || layout.positions.len() != self.core.tabs.len()
+                        || !self.core.tabs.values().all(|tab| {
+                            layout.positions.get(tab.position().get()).is_some_and(
+                                |(position, id)| {
+                                    *position == tab.position().get()
+                                        && id == tab.agent_tab_incarnation()
+                                },
+                            )
+                        })
+                    {
+                        return None;
+                    }
+                    Some((pane, layout.clone()))
+                })
+                .collect();
+        Some(NavigationFrame {
+            snapshot: yinz_types::structured_render::Navigation {
+                active,
+                order,
+                shortcuts,
+                bars: vec![],
+            },
+            bars,
+        })
+    }
+
     fn set_native_geometry(&self, output: &mut Output, client: ClientId) {
         let Some(render) = self.core.native_render_clients.get(&client) else {
             return;
@@ -1270,7 +1370,10 @@ impl Screen {
             {
                 output.set_kitty_visible_panes(client, tab.kitty_visible_pane_ids());
                 self.set_native_geometry(output, client);
-                changed = self.unforwarded_osc7(client).is_some() || self.owes_input_ack(client);
+                let state = &self.core.native_render_clients[&client];
+                changed = self.navigation_frame(client, state) != state.navigation
+                    || self.unforwarded_osc7(client).is_some()
+                    || self.owes_input_ack(client);
             }
             let size = self.core.client_sizes.get(&client).copied();
             let presentation = self.core.client_presentations.get(&client).map(|(_, p)| *p);
@@ -1301,6 +1404,15 @@ impl Screen {
             })
             .collect();
         for &client in &grids {
+            // Another tab can repaint while this viewer's writer is backed up.
+            // Keep the last sent snapshot until this viewer gets a frame.
+            if output.has_native_frame(client) {
+                let snapshot =
+                    self.navigation_frame(client, &self.core.native_render_clients[&client]);
+                if let Some(state) = self.core.native_render_clients.get_mut(&client) {
+                    state.navigation = snapshot;
+                }
+            }
             let surfaces = self.grid_surfaces(client, now);
             if self
                 .core

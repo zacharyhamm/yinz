@@ -369,6 +369,34 @@ impl NativeRenderState {
     }
 }
 impl GridState {
+    pub(super) fn append_navigation(&self, source: &NavigationFrame, frame: &mut Vec<u8>) {
+        let Some(grids) = &self.binding else { return };
+        let mut snapshot = source.snapshot.clone();
+        for (pane, layout) in &source.bars {
+            let Some(index) = self.visible.iter().position(|(id, _)| id == pane) else {
+                continue;
+            };
+            let Some(grid) = grids.panes.get(index) else {
+                continue;
+            };
+            let Some(rect) = self.geometry.panes.get(index) else {
+                continue;
+            };
+            let size = if grid.size == (0, 0) {
+                if self.panes.contains_key(pane) {
+                    continue;
+                }
+                (rect.content_cols(), rect.content_rows())
+            } else {
+                grid.size
+            };
+            if grid.token != 0 && layout.size == (usize::from(size.0), usize::from(size.1)) {
+                snapshot.bars.push((grid.token, layout.hits.clone()));
+            }
+        }
+        snapshot.append(frame);
+    }
+
     pub(super) fn source(
         &mut self,
         g: &GeometryRecord,

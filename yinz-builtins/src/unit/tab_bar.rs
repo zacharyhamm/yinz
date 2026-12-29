@@ -33,7 +33,10 @@ impl Bar {
     }
 
     fn on(hostname: &str) -> Self {
-        let mut bar = Harness::start(TabBar::default(), parent()).unwrap();
+        Self::with_plugin(hostname, TabBar::default())
+    }
+    fn with_plugin(hostname: &str, plugin: TabBar) -> Self {
+        let mut bar = Harness::start(plugin, parent()).unwrap();
         bar.expect_raw(
             serde_json::json!("GetPluginIds"),
             Ok(
@@ -4457,4 +4460,27 @@ fn tall_host_name_without_a_notch_opens_the_session_list() {
             assert_eq!(marked > 0, over_ssh, "{height} rows");
         }
     }
+}
+
+#[test]
+fn navigation_metadata_reports_only_group_local_left_clicks() {
+    let mut bar = Bar::with_plugin("host", TabBar::bundled());
+    bar.mode(&mode(false));
+    let mut tabs = [
+        grouped(tab(0, "same", false), 0, "other"),
+        grouped(tab(1, "same", true), 1, "here"),
+        grouped(tab(2, "same", false), 1, "here"),
+    ];
+    for (index, tab) in tabs.iter_mut().enumerate() {
+        tab.incarnation = Some(index.to_string());
+    }
+    bar.tabs(&tabs);
+    let mut bytes = bar.raw(2, 120).into_bytes();
+    let layout = yinz_plugin_sdk::types::tab_bar::BarLayout::take(&mut bytes).unwrap();
+    assert_eq!(layout.active, "1");
+    assert_eq!(layout.hits.len(), 1);
+    let hit = &layout.hits[0];
+    assert_eq!(hit.target, "2");
+    assert_eq!((hit.row, hit.columns.clone()), bar.at(Target::Tab(1)));
+    bar.click((hit.row, hit.columns.start), switch(3));
 }

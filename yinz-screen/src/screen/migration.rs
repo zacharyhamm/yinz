@@ -2115,6 +2115,7 @@ fn terminal_report(event: &ScreenInstruction) -> Option<ClientId> {
         | I::HostTerminalFocusChanged(client, _)
         | I::HostTerminalParked(client, _)
         | I::NativeRenderRequest(client, _)
+        | I::NavigationShortcuts(client, _)
         | I::RequestRepaint(client)
         | I::SetStructuredRenderSupport {
             client_id: client, ..

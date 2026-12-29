@@ -152,6 +152,8 @@ pub trait PluginPaneControl {
     fn handle_plugin_bytes(&mut self, client_id: ClientId, bytes: VteBytes) {
         self.handle_plugin_frame(client_id, bytes, None);
     }
+    fn set_bar_layout(&mut self, client: ClientId, layout: Option<yinz_types::tab_bar::BarLayout>);
+    fn bar_layout(&self, client: ClientId) -> Option<&yinz_types::tab_bar::BarLayout>;
     /// Draw a frame the plugin rendered for this client.
     fn handle_plugin_frame(
         &mut self,

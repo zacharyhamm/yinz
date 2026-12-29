@@ -228,6 +228,8 @@ struct Native {
     offers_grids: bool,
     /// Whether it asks for acknowledgements of its input, which today's window does not.
     offers_input_acks: bool,
+    offers_navigation: bool,
+    navigation: Option<yinz_types::structured_render::Navigation>,
     /// The inputs it sent with `input`, and the newest count it was told.
     inputs: u64,
     input_ack: u64,
@@ -247,6 +249,8 @@ impl Native {
         Native {
             offers_grids,
             offers_input_acks: false,
+            offers_navigation: false,
+            navigation: None,
             inputs: 0,
             input_ack: 0,
             peer,
@@ -294,6 +298,9 @@ impl Native {
                     let mut offer = Offer::reader(None);
                     if self.offers_grids {
                         offer.features |= caps::PANE_GRIDS;
+                    }
+                    if self.offers_navigation {
+                        offer.features |= caps::NAVIGATION;
                     }
                     if self.offers_input_acks {
                         offer.features |= caps::INPUT_ACKS;
@@ -344,6 +351,8 @@ impl Native {
             assert!(self.input_ack < count && count <= self.inputs, "{count}");
             self.input_ack = count;
         }
+        assert!(self.offers_navigation || frame.navigation.is_none());
+        self.navigation = frame.navigation;
         assert!(self.offers_grids || frame.pane_grids.is_none());
         let Some(mut grids) = frame.pane_grids else {
             return;
@@ -670,5 +679,71 @@ fn plugin_text_size_of_a_departed_window_leaves_its_watchers_a_whole_pane() {
     });
     // The host may draw the pane once at its normal size before it removes the instance.
     watcher.wait_for_any(&[visible, drawn(normal, client, "none")]);
+    session.finish();
+}
+
+#[test]
+fn navigation_metadata_reaches_the_window_from_the_bundled_tab_bar() {
+    check_bar_navigation("yinz:tab-bar");
+}
+
+#[test]
+fn navigation_metadata_reaches_the_window_from_the_bundled_compact_bar() {
+    check_bar_navigation("yinz:compact-bar");
+}
+
+fn check_bar_navigation(location: &str) {
+    use yinz_types::{
+        keys::{BareKey, KeyWithModifier},
+        structured_render::NavigationAction,
+    };
+    let (session, first) = Session::start(
+        session_dir(),
+        &r#"layout {
+            default_tab_template {
+                pane size=1 borderless=true { plugin location="yinz:tab-bar"; }
+                children
+            }
+            tab name="same" { pane { plugin location="panel"; }; }
+            tab name="same" { pane { plugin location="panel"; }; }
+        }"#
+        .replace("yinz:tab-bar", location),
+        false,
+        r#"show_startup_tips false
+        default_mode "normal"
+        keybinds clear-defaults=true { normal { bind "n" { GoToNextTab; }; }; }"#,
+    );
+    let mut window = Native::attach(&session, true);
+    window.offers_navigation = true;
+    let n = KeyWithModifier::new(BareKey::Char('n'));
+    window.wait("the next tab and its shortcut", |window| {
+        window.pane(0).is_some()
+            && window.navigation.as_ref().is_some_and(|nav| {
+                nav.order.len() == 2
+                    && nav.shortcut(&n, b"n") == Some(NavigationAction::NextTab)
+                    && nav.bars.iter().any(|(_, hits)| !hits.is_empty())
+            })
+    });
+    let nav = window.navigation.as_ref().unwrap();
+    let (token, hits) = nav.bars.iter().find(|(_, hits)| !hits.is_empty()).unwrap();
+    assert_eq!(window.pane(0).unwrap().1.unwrap().token, *token);
+    let hit = hits.first().unwrap();
+    let target = hit.target.clone();
+    assert_ne!(target, nav.active);
+    window.click(
+        0,
+        (
+            hit.columns.start.try_into().unwrap(),
+            hit.row.try_into().unwrap(),
+        ),
+    );
+    window.wait("the clicked incarnation", |window| {
+        window
+            .navigation
+            .as_ref()
+            .is_some_and(|nav| nav.active == target)
+    });
+    session.detach(window);
+    session.detach(first);
     session.finish();
 }

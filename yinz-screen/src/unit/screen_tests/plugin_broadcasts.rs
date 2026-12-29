@@ -190,6 +190,7 @@ fn plugin_cursor_show_move_and_hide_render_without_session_reports() {
             plugin_id: PLUGIN_2,
             client_id,
             bytes: b"workflow".to_vec(),
+            bar_layout: None,
             ribbon_arrows: None,
             client_size: None,
         }]))

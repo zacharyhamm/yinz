@@ -823,6 +823,7 @@ struct ScreenCore {
     sixel_probe_answers: HashMap<ClientId, bool>,
     grid_press_epochs: HashMap<ClientId, HashMap<crate::tab::MouseButton, u64>>,
     grid_surfaces: HashMap<ClientId, mouse::GridSurfaces>,
+    navigation_intercepts: HashSet<ClientId>,
     native_render_clients: HashMap<ClientId, yinz_terminal::output::NativeRenderState>,
     client_presentations: HashMap<ClientId, (TabId, crate::output::Presentation)>,
     /// Clients that may still report a display cutout, and until when that is waited for. See
@@ -1657,6 +1658,7 @@ impl Screen {
                 sixel_probe_answers: HashMap::new(),
                 grid_press_epochs: HashMap::new(),
                 grid_surfaces: HashMap::new(),
+                navigation_intercepts: HashSet::new(),
                 native_render_clients: HashMap::new(),
                 client_presentations: HashMap::new(),
                 cutouts_awaited: HashMap::new(),
@@ -4863,6 +4865,20 @@ impl Screen {
                     plugin_render_asset.client_size,
                 )
                 .context("failed to process plugin bytes")?;
+            // Even a rejected resize can replace the plugin's cached click targets.
+            if let Some(control) = tab
+                .get_pane_with_id_mut(PaneId::Plugin(plugin_id))
+                .and_then(|pane| pane.plugin_control_mut())
+            {
+                control.set_bar_layout(
+                    client_id,
+                    if shown {
+                        plugin_render_asset.bar_layout
+                    } else {
+                        None
+                    },
+                );
+            }
             // An empty frame, such as one for a resize before the plugin knows the tabs, or one for
             // a size the pane no longer has, leaves the pane blank. Frames wait for the next, but
             // only if this client sees the pane: plugins out of sight hear of no tabs or modes and
