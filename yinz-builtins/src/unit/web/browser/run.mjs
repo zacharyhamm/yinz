@@ -7415,7 +7415,7 @@ function issueLink(registration, id) {
 }
 
 async function sectionsTimeline(open, width) {
-  const { page, fx } = await open({ viewport: { width, height: 800 } });
+  const { page, fx } = await open({ viewport: { width, height: 800 }, hasTouch: width === 320 });
   await useSlowPolling(page, { list_ms: 600000, tail_ms: 600000 });
   fx.live.state = 'busy';
   fx.rows = [row(fx, AGENT_ID, 'busy')];
@@ -7424,6 +7424,7 @@ async function sectionsTimeline(open, width) {
   await fixtureReady(page);
   const registration = await labRegistration(page);
   const labels = new Map([[8, 'Older note'], [22, '<b>Reviewed</b>']]);
+  for (let i = 41; i <= 45; i++) labels.set(i, 'Tail note ' + i);
   const timeline = events => ({
     run: 'run-7', links: [issueLink(registration, 3618)],
     notes: [{ id: 'issue', section: 'lab', registration, badge: true, versions: [...labels.values()],
@@ -7435,14 +7436,56 @@ async function sectionsTimeline(open, width) {
   const note = revision => page.locator(`#timeline [data-key="e${revision}"] .timeline-note`);
   const order = () => page.locator('#timeline .timeline-item[data-key]').evaluateAll(nodes => nodes.map(n => n.dataset.key));
   const transcript = () => page.locator('#timeline .event-body').allTextContents();
+  async function backPending() {
+    await link.press('Enter');
+    await fixtureReady(page, 'issues/3618');
+    await holdResponse(page, '/api/history');
+    await page.goBack();
+    await waitForHeldResponse(page);
+    check(!await exists(page, '.timeline-links, .timeline-note'), 'Back exposed unconfirmed plugin data');
+  }
+  async function backNearEnd(where) {
+    await page.locator('#timeline').evaluate(el => { el.scrollTop = el.scrollHeight - el.clientHeight - 180; });
+    await nextFrame(page);
+    const saved = await timelineAnchor(page);
+    await backPending();
+    if (hashOf(page).includes('tab=')) {
+      check((await scrollState(page)).atBottom, 'fixture did not clamp the provisional Timeline');
+    } else {
+      check(!await exists(page, '#timeline .event'), 'default tab already displayed cached messages');
+    }
+    await releaseResponse(page);
+    await until('Back restores the run link', () => isFocused(link));
+    await sameAnchor(page, saved, where);
+  }
   await link.waitFor();
   check((await note(22).textContent()).includes(labels.get(22)) && !await exists(page, '.timeline-note b'),
     'the note must be separate plain text');
   check(!await exists(page, '.event-body .timeline-note'), 'plugin note entered the transcript');
   await noHorizontalOverflow(page, 'Timeline link');
   if (width === 320) check((await link.boundingBox()).height >= 44, 'small Timeline link touch target');
+  await backNearEnd('near-end Back');
+  // Page before confirmation on the phone and after it on desktop. The
+  // reader moves away from the saved position while the history read waits.
+  await backPending();
+  await page.locator('#timeline').evaluate(el => { el.scrollTop = 0; });
+  await nextFrame(page);
+  if (width !== 320) {
+    await releaseResponse(page);
+    await link.waitFor();
+    check((await scrollState(page)).top === 0, 'Back overrode the reader’s scroll');
+  }
   await page.click('#timeline-earlier');
+  if (width === 320) {
+    await page.locator('#timeline [data-key="e8"]').waitFor();
+    check(!await exists(page, '.timeline-links, .timeline-note'), 'paging exposed unconfirmed plugin data');
+    const paged = await timelineAnchor(page);
+    await releaseResponse(page);
+    await sameAnchor(page, paged, 'paging during Back');
+  }
   await note(8).waitFor();
+  check(await link.isVisible() && await page.locator('.timeline-note').count() === labels.size,
+    'paging across Back lost a link or note');
   await focusedOn(page, 'tab-timeline', 'exhausted paging returns to Timeline');
   const before = await transcript();
   check(JSON.stringify(await order()) === JSON.stringify(Array.from({ length: 45 }, (_, i) => (i === 29 ? 't' : 'e') + (i + 1))),
@@ -7460,25 +7503,68 @@ async function sectionsTimeline(open, width) {
   await sameAnchor(page, anchor, 'newer annotated reply');
   check(JSON.stringify((await transcript()).slice(0, -1)) === JSON.stringify(before) &&
     (await order()).at(-1) === 'e46', 'delivery changed earlier messages');
-  await page.keyboard.press('Enter');
-  await fixtureReady(page, 'issues/3618');
-  await holdResponse(page, '/api/history');
-  await page.goBack();
-  await waitForHeldResponse(page);
-  check(!await exists(page, '.timeline-links, .timeline-note') && await exists(page, '#timeline [data-key="e8"]'),
-    'Back must revalidate plugin data before showing it');
+  await backPending();
+  check(await exists(page, '#timeline [data-key="e8"]'), 'Back lost cached history');
   await releaseResponse(page);
   await until('Back restores the run link', () => isFocused(link));
   await note(8).waitFor();
   await sameAnchor(page, anchor, 'Back from Timeline link');
+  if (width === 320) {
+    await page.evaluate(() => { location.hash = location.hash.replace('&tab=timeline', ''); });
+    await until('default tab route', () => !hashOf(page).includes('tab='));
+    await backNearEnd('Back with no explicit tab');
+    await page.setViewportSize({ width: 812, height: 375 });
+    const draft = 'Working draft\n'.repeat(6);
+    await page.fill('#composer-input', draft);
+    await page.focus('#tab-timeline');
+    await nextFrame(page);
+    const { x, y, width: w, height: h } = await link.boundingBox();
+    check(y + h <= (await page.locator('#timeline').boundingBox()).y, 'Timeline overlaps the landscape link');
+    await page.touchscreen.tap(x + w / 2, y + h / 2);
+    await fixtureReady(page, 'issues/3618');
+    await page.goBack();
+    await link.waitFor();
+    check(await page.inputValue('#composer-input') === draft, 'landscape Back lost the draft');
+    await page.fill('#composer-input', '');
+    await page.setViewportSize({ width, height: 800 });
+  } else {
+    await page.click('#tab-split');
+    await page.locator('#panel-split #timeline').waitFor();
+    await backPending();
+    check(await activeIs(page, '.detail-page'), 'pending Split lost focus');
+    await releaseResponse(page);
+    await until('Split returns focus to the run link', () => isFocused(link));
+    await backPending();
+    await page.focus('#tab-timeline');
+    await releaseResponse(page);
+    await link.waitFor();
+    await focusedOn(page, 'tab-timeline', 'Split respects intervening focus');
+    await page.click('#tab-timeline');
+  }
+  await note(8).evaluate(node => node.scrollIntoView({ block: 'center' }));
+  await nextFrame(page);
+  await link.focus();
+  const beforeUnload = await timelineAnchor(page);
   const messages = await transcript();
   fx.timeline = null;
   await fixturePoll(page, fx);
   await focusedOn(page, 'tab-timeline', 'unload falls back to the selected tab');
   check(!await exists(page, '.timeline-links, .timeline-note') &&
     JSON.stringify(await transcript()) === JSON.stringify(messages), 'unload changed the conversation');
-  await sameAnchor(page, anchor, 'Timeline unload');
+  await sameAnchor(page, beforeUnload, 'Timeline unload');
   fx.timeline = timeline;
+  if (width === 1280) {
+    await fixturePoll(page, fx);
+    await page.click('#tab-split');
+    await page.locator('#panel-split #timeline').waitFor();
+    fx.timeline = null;
+    await backPending();
+    await releaseResponse(page);
+    await focusedOn(page, 'tab-split', 'Split without a returning link focuses its selected tab');
+    check(!await link.count(), 'Back revived an unloaded link');
+    await page.click('#tab-timeline');
+    fx.timeline = timeline;
+  }
   fx.retarget = true;
   await fixturePoll(page, fx);
   await textUntil(page, '#timeline', 'Retargeted run message 3', 'same pane replacement');

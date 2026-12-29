@@ -352,9 +352,9 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
   background: var(--bg); color: var(--text);
 }
 .detail-header {
-  /* Two touch rows, header and tab padding, and the bottom border, plus the
-     action toolbar's measured height at 720 px and wider (detail.js). */
-  --header-min: calc(2 * var(--tap) + 7px + var(--top-chrome) + var(--action-bar-height, 0px));
+  /* Summary, tabs, padding and border, plus the measured toolbar and links. */
+  --header-min: calc(2 * var(--tap) + 7px + var(--top-chrome)
+    + var(--action-bar-height, 0px) + var(--timeline-links-height, 0px));
   flex: 0 1 auto; min-height: var(--header-min);
   display: flex; flex-direction: column;
 }

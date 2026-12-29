@@ -319,8 +319,12 @@ function mergeDisplay(store, page, previous, delayed) {
   const data = page.plugin_timeline;
   if (!data) return null;
   const target = controlTarget(page.live);
-  if (!target || target.id !== store.agent || !sameTarget(target, controlTarget(store.meta.live)) ||
-      page.agent_gone || store.meta.agent_gone || page.live.run !== store.run || store.meta.live.run !== store.run ||
+  // A restored earlier page can arrive before the first delivery. Merge its
+  // bounded labels under its own target, but only the delivery sets meta.live
+  // and lets pluginItems expose them. The newer ticket still owns the versions.
+  const live = store.confirmed ? store.meta.live : page.live;
+  if (!target || target.id !== store.agent || !sameTarget(target, controlTarget(live)) ||
+      page.agent_gone || store.meta.agent_gone || page.live.run !== store.run || live.run !== store.run ||
       data.run !== store.run || !Array.isArray(data.notes) || !Array.isArray(data.links)) return null;
   const prior = sameTarget(target, previous?.target) ? previous : null;
   const revisions = new Set(page.events.map(e => e?.revision));
@@ -427,10 +431,11 @@ export class TimelineStore {
     const switched = page.retargeted === true || page.run !== this.run;
     // An older page can never belong to a replacement run.
     if (older && switched) {
-      if (this.display && ticket.serial >= this.displaySerial) {
+      if ((this.display || !this.confirmed) && ticket.serial >= this.displaySerial) {
         // The older read discovered a replacement. Hide this run's links while
         // the bound tail read catches up, without merging the replacement here.
         this.display = null;
+        this.savedDisplay = null;
         this.displaySerial = ticket.serial;
         return { applied: false, reason: 'fenced', displayChanged: true };
       }

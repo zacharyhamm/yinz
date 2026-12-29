@@ -791,7 +791,7 @@ test('each day has one divider, before its first dated item, with a key that old
   assert.deepEqual(timelineRows([], today), []);
 });
 
-test('Timeline renews display separately from cached history, including crossed page reads and Back', () => {
+function displayFixture() {
   const cache = new TimelineCache();
   const route = { run: 'run', agent: 'pane' };
   const live = { id: 'pane', run: 'run', ref: { id: 'pane', kind: 'codex', session_id: 'one' } };
@@ -803,6 +803,64 @@ test('Timeline renews display separately from cached history, including crossed 
       events: revisions.map(revision => ({ revision, text: 'note' + revision, version: 'v' + revision })) }],
   });
   const navigation = { received: { op: 'history', ...route, after_revision: 6 } };
+  return { cache, route, live, sections, display, navigation };
+}
+
+test('paging a restored Timeline keeps verified notes in either response order', () => {
+  const { cache, route, live, sections, display, navigation } = displayFixture();
+  const open = () => cache.open(route, 'UTC');
+  const apply = (store, ticket, fields) => cache.apply(store, 'UTC', ticket, page({ navigation, live, ...fields }));
+  const show = store => store.pluginItems(sections);
+  function restore() {
+    cache.clear();
+    const initial = open();
+    apply(initial, initial.ticket('latest'), { events: [prose(4)], plugin_timeline: display(4),
+      navigation: { ...navigation, earlier: { op: 'history', ...route, before: c(4) } } });
+    const store = open();
+    const poll = store.ticket('received');
+    const older = store.ticket('earlier');
+    return {
+      store,
+      confirm: () => apply(store, poll, { events: [prose(6)], plugin_timeline: display(6) }),
+      prepend: overrides => apply(store, older, { events: [prose(1)], plugin_timeline: display(1), ...overrides }),
+    };
+  }
+
+  // Each response supplies text only for its own page, even on the next visit.
+  for (const earlierFirst of [true, false]) {
+    const { store, confirm, prepend } = restore();
+    if (earlierFirst) {
+      prepend();
+      assert.deepEqual(show(store), { links: [], notes: new Map() });
+      assert.equal(store.actionsEnabled, false);
+      confirm();
+    } else {
+      confirm();
+      prepend();
+    }
+    assert.deepEqual([...show(store).notes.keys()].sort(), [1, 4, 6]);
+    assert.equal(show(store).links[0].href, '#/s/lab/issues/42');
+    assert.equal(store.earlierRequest(), null);
+    const again = open();
+    apply(again, again.ticket('received'), { plugin_timeline: display() });
+    assert.deepEqual([...show(again).notes.keys()].sort(), [1, 4, 6]);
+  }
+
+  // An older poll cannot revive an unloaded mapping or a replaced target.
+  for (const change of [
+    { plugin_timeline: null },
+    { retargeted: true, run: 'new' },
+    { live: { ...live, ref: { ...live.ref, session_id: 'replacement' } } },
+  ]) {
+    const { store, prepend, confirm } = restore();
+    prepend(change);
+    confirm();
+    assert.deepEqual(show(store), { links: [], notes: new Map() });
+  }
+});
+
+test('Timeline renews display separately from cached history, including crossed page reads and Back', () => {
+  const { cache, route, live, sections, display, navigation } = displayFixture();
   let store = cache.open(route, 'UTC');
   const apply = (ticket, fields) => cache.apply(store, 'UTC', ticket, page({ navigation, live, ...fields }));
   const show = () => store.pluginItems(sections);

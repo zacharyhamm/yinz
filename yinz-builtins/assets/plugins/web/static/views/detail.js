@@ -340,7 +340,7 @@ function OutgoingItem({ message }) {
  * and a "New messages" control appears. More than a screen from the end, a quieter
  * "Latest" control returns there.
  */
-function Timeline({ items: events, notes, cardRevision, full = null, live, draft, changeDraft, submit, stale, memory, earlier, loadingEarlier, onEarlier, onTools, onEvent, onRespondInTerminal, loaded, failed = false, waitingForAgent, layoutKey, beforeResize, activeReader = null, readerBlocked = false, answerFocus = null, outgoing = NO_ITEMS }) {
+function Timeline({ items: events, notes, confirmed, cardRevision, full = null, live, draft, changeDraft, submit, stale, memory, earlier, loadingEarlier, onEarlier, onTools, onEvent, onRespondInTerminal, loaded, failed = false, waitingForAgent, layoutKey, beforeResize, activeReader = null, readerBlocked = false, answerFocus = null, outgoing = NO_ITEMS }) {
   const group = live?.pending_question;
   const permission = live?.pending_permission;
   // Today's name changes at midnight. An opened or closed message makes a new list too, so
@@ -354,6 +354,8 @@ function Timeline({ items: events, notes, cardRevision, full = null, live, draft
   const [far, setFar] = useState(false);
   const lastKey = useRef(memory.lastKey);
   const capture = useCallback((el) => {
+    // A scroll away from the provisional position belongs to the reader.
+    if (memory.pending && el.scrollTop !== memory.pending.top) memory.pending = null;
     const below = el.scrollHeight - el.scrollTop - el.clientHeight;
     memory.atBottom = below < 32;
     if (memory.atBottom) setFresh(false);
@@ -381,6 +383,16 @@ function Timeline({ items: events, notes, cardRevision, full = null, live, draft
       }
     }
   }, [memory, cardRevision]);
+  // Cached rows may be shorter or entirely absent until the first live
+  // read. Keep the original anchor separate from those layout captures.
+  useLayoutEffect(() => {
+    if (!memory.pending || !confirmed) return;
+    const { target, position } = memory.pending;
+    memory.pending = null;
+    const match = sameTarget(target, controlTarget(live));
+    memory.atBottom = match ? position.atBottom : true;
+    memory.anchor = match ? position.anchor : null;
+  }, [memory, confirmed, live]);
   const restore = useCallback((el) => {
     // Write only when the position must change: assigning scrollTop during a touch
     // drag or fling can stop momentum scrolling.
@@ -394,6 +406,7 @@ function Timeline({ items: events, notes, cardRevision, full = null, live, draft
       const target = place === null ? null : Math.max(0, Math.min(el.scrollHeight - el.clientHeight, place));
       if (target !== null && Math.abs(el.scrollTop - target) > 1) el.scrollTop = target;
     }
+    if (memory.pending) memory.pending.top = el.scrollTop;
   }, [memory]);
   useLayoutEffect(() => {
     const last = items.length ? items[items.length - 1].key : null;
@@ -851,6 +864,25 @@ function ComposerPlaceholder({ env, row, desktop }) {
   </footer>`;
 }
 
+// Reserve the actual row height, including wrapped controls or a scrollbar.
+// CSP disallows inline styles, so the variable leaves with the row's stylesheet.
+function useHeaderRowHeight(ref, property, present = true) {
+  useLayoutEffect(() => {
+    if (!present || !('adoptedStyleSheets' in document)) return undefined;
+    const node = ref.current;
+    const sheet = new CSSStyleSheet();
+    document.adoptedStyleSheets.push(sheet);
+    const measure = () => sheet.replaceSync(`#detail-header { ${property}: ${node.getBoundingClientRect().height}px; }`);
+    const observer = new ResizeObserver(measure);
+    observer.observe(node, { box: 'border-box' });
+    measure();
+    return () => {
+      observer.disconnect();
+      document.adoptedStyleSheets = document.adoptedStyleSheets.filter((candidate) => candidate !== sheet);
+    };
+  }, [present, property]);
+}
+
 /**
  * Direct agent actions at 720 px and wider: one tab stop with arrow-key
  * movement. The parent keys this component by agent identity, run and history
@@ -885,23 +917,7 @@ function ActionToolbar({ env, live, target, manage, interrupt, escPending, onTar
     };
   }, []);
 
-  // #detail-header's minimum includes this bar, whose row count follows the
-  // width and text size. Inline styles are not allowed (CSP), so the height goes
-  // through a constructed stylesheet that leaves with the toolbar.
-  useLayoutEffect(() => {
-    if (!('adoptedStyleSheets' in document)) return undefined;
-    const node = bar.current;
-    const sheet = new CSSStyleSheet();
-    document.adoptedStyleSheets.push(sheet);
-    const measure = () => sheet.replaceSync(`#detail-header { --action-bar-height: ${node.getBoundingClientRect().height}px; }`);
-    const observer = new ResizeObserver(measure);
-    observer.observe(node, { box: 'border-box' });
-    measure();
-    return () => {
-      observer.disconnect();
-      document.adoptedStyleSheets = document.adoptedStyleSheets.filter((candidate) => candidate !== sheet);
-    };
-  }, []);
+  useHeaderRowHeight(bar, '--action-bar-height');
 
   // Move focus to a control's replacement, and keep exactly one tab stop.
   useLayoutEffect(() => {
@@ -1179,18 +1195,25 @@ function PluginCards({ groups, identity, detail, origin, remember }) {
 
 // On Back, wait for a fresh history response before focusing a run link.
 // If it vanished or changed owners, the selected tab remains the keyboard stop.
-function TimelineLinks({ links, detail, origin, remember, memory, inspectorOpen }) {
+function TimelineLinks({ links, detail, origin, remember, memory, inspectorOpen, pane }) {
   const restore = useRef(origin?.timeline ? origin : null);
   const nav = useRef(null);
+  useHeaderRowHeight(nav, '--timeline-links-height', !!links?.length);
   const focused = document.activeElement;
   const hadFocus = nav.current?.contains(focused);
   useLayoutEffect(() => {
     if (hadFocus && document.activeElement === document.body) focusSelectedTab();
     const saved = restore.current;
     if (!saved) return;
-    if (document.activeElement === document.body) focusSelectedTab();
+    // Pending Split selects a disabled Term tab. Keep focus in the detail
+    // pane until a usable selected tab or the original link is available.
+    if (document.activeElement === document.body || document.activeElement === pane.current) {
+      focusSelectedTab();
+      if (document.activeElement === document.body) pane.current.focus({ preventScroll: true });
+    }
     const cancel = () => { restore.current = null; };
-    if (!document.activeElement.matches('.detail-header [role="tab"][aria-selected="true"]')) return cancel();
+    if (document.activeElement !== pane.current &&
+        !document.activeElement.matches('.detail-header [role="tab"][aria-selected="true"]')) return cancel();
     if (!links) {
       const controller = new AbortController();
       for (const event of ['focusin', 'pointerdown', 'keydown']) {
@@ -1335,7 +1358,9 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
   const earlierController = useRef(null);
   const restoreTimeline = cardOrigin?.timeline && cardOrigin.detail.run === store?.run &&
     cardOrigin.detail.target.id === route.id && store?.loaded;
-  const memory = useRef(restoreTimeline ? { ...cardOrigin.timeline } : {
+  const memory = useRef(restoreTimeline ? {
+    ...cardOrigin.timeline, pending: { target: cardOrigin.detail.target, position: cardOrigin.timeline },
+  } : {
     atBottom: true, anchor: null, lastKey: null, seenThrough: (store?.received?.after_revision ?? 1) - 1,
   }).current;
   const lastRef = useRef(null);
@@ -1402,6 +1427,7 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
           if (applied.applied) {
             row = store.meta.live;
             if (applied.rebuild) {
+              memory.pending = null;
               bump();
               continue; // Read the recreated archive from its initial page now.
             }
@@ -1774,6 +1800,7 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
   function onRetarget(previousRef) {
     reportRetarget(store.run);
     setRetargetNotice(true);
+    memory.pending = null;
     memory.atBottom = true;
     memory.anchor = null;
     if (!scoped && previousRef && validTarget(previousRef)) {
@@ -2386,7 +2413,7 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
           onClick=${t === 'split' ? selectSplit : () => setTab(t)}>${t[0].toUpperCase()}${t.slice(1)}</button>`)}
       </div>
       <${TimelineLinks} links=${waitingForDisplay ? null : display?.links ?? NO_ITEMS}
-        origin=${cardOrigin} remember=${env.rememberCard} inspectorOpen=${!!inspector?.open}
+        origin=${cardOrigin} remember=${env.rememberCard} inspectorOpen=${!!inspector?.open} pane=${pane}
         detail=${{ target: currentRef, run: store?.run, tab: centerTab }} memory=${memory} />
       ${splitReason ? html`<span class="visually-hidden" id="split-unavailable">${splitReason}</span>` : null}
     </header>
@@ -2415,7 +2442,7 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
         <div id=${`panel-${centerTab}`} role="tabpanel" aria-labelledby=${`tab-${centerTab}`}
           class=${cx('panel', centerTab === 'split' && 'panel-split')} ref=${centerPanel}>
           ${timelineShown ? html`<${Timeline} notes=${display?.notes} items=${undecided ? NO_ITEMS : items} stale=${stale} live=${timelineLive} draft=${questionDraft?.key === questionKey ? questionDraft : null} changeDraft=${setQuestionDraft} submit=${submitQuestion} memory=${memory} loaded=${!undecided && (store ? store.loaded || store.confirmed : !pending)} failed=${stale} waitingForAgent=${waitingForAgent} layoutKey=${`${informationOpen}:${columnOpen}:${centerTab === 'split'}`} beforeResize=${beforeResize}
-            cardRevision=${cardRevision} earlier=${!undecided && store && !!store.earlierRequest()} loadingEarlier=${loadingEarlier} onEarlier=${loadEarlier}
+            confirmed=${store?.confirmed && !waitingForDisplay} cardRevision=${cardRevision} earlier=${!undecided && store && !!store.earlierRequest()} loadingEarlier=${loadingEarlier} onEarlier=${loadEarlier}
             onRespondInTerminal=${needsTerminal ? respondInTerminal : null}
             onTools=${(item) => openReader('tools', item)} onEvent=${(item) => openReader('event', item)} full=${tier === 'desktop' ? fullMessages : null}
             activeReader=${inspector ? inspectorReader : null} readerBlocked=${tabsBlocked}
