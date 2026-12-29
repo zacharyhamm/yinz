@@ -1014,3 +1014,221 @@ fn a_preparation_takes_down_an_earlier_notice() {
     assert_released(&mut source);
     source.finish();
 }
+
+fn listing(source: &mut Source, id: &str, host: &str) -> Answer {
+    ask(
+        source,
+        ClientRequest::Switch(SwitchRequest::ListRemote {
+            id: id.into(),
+            host: host.into(),
+        }),
+    )
+}
+
+fn listing_key(source: &mut Source, approve: bool, synthetic: bool, repeat: bool) {
+    use winit::keyboard::KeyCode;
+    let (key, modifiers, code) = if approve {
+        (
+            NamedKey::Enter,
+            ModifiersState::CONTROL | ModifiersState::SHIFT,
+            KeyCode::Enter,
+        )
+    } else {
+        (NamedKey::Escape, ModifiersState::empty(), KeyCode::Escape)
+    };
+    source
+        .app
+        .dispatch_key(
+            PhysicalKey::Code(code),
+            ElementState::Pressed,
+            synthetic,
+            repeat,
+            &keyboard::Press::new(Key::Named(key), modifiers),
+            Instant::now(),
+        )
+        .unwrap();
+}
+
+fn listing_fixture(source: &mut Source) -> yinz_test_support::SyncedFixture {
+    let root = yinz_test_support::SyncedFixture::new().unwrap();
+    yinz_test_support::write_warm_script(
+        &root.path().join("ssh"),
+        r#"
+for arg do
+    if [ "$next" = host ]; then host=$arg; break; fi
+    if [ "$arg" = -- ]; then next=host; fi
+done
+echo "$host" >> "$PATH/starts"
+exec /bin/cat "$PATH/response"
+"#,
+    );
+    source.app.inventory_env = Arc::new(yinz_types::envs::EnvironmentVariables::from_data(
+        [("PATH".into(), root.path().display().to_string())].into(),
+    ));
+    root
+}
+
+fn prompt(source: &mut Source, id: &str, host: &str) {
+    assert!(
+        matches!(listing(source, id, host), Ok(ClientReply::RemoteSessions { id: got, host: alias, entries })
+        if got == id && alias == host && entries.len() == 1 && entries[0].name.is_none()
+        && entries[0].status == "loading…" && entries[0].destination == Destination::Remote(host.into()))
+    );
+    source.assert_notice(&format!("List sessions over SSH and allow switching to them?\n{host}\nCtrl+Shift+Enter allows  •  Esc refuses"));
+    let scene = source.overlay().unwrap();
+    source
+        .app
+        .frame_presented(Instant::now(), false, Some(&scene))
+        .unwrap();
+}
+
+#[test]
+fn only_a_fresh_local_approval_of_the_visible_host_can_start_ssh() {
+    let mut source = Source::local();
+    let root = listing_fixture(&mut source);
+    for host in ["", "-option", "box\nother", " bad", "box;echo"] {
+        assert!(listing(&mut source, "invalid", host).is_err());
+        assert!(source.overlay().is_none());
+    }
+    prompt(&mut source, "cancel", "me@build");
+    cancel(&mut source, "cancel");
+    assert!(source.overlay().is_none());
+    prompt(&mut source, "old", "other");
+    assert!(listing(&mut source, "new", "me@build").is_ok());
+    listing_key(&mut source, true, false, false);
+    let tiny = source.app.switch_overlay((100, 50), (0, 0)).unwrap();
+    source
+        .app
+        .frame_presented(Instant::now(), false, Some(&tiny))
+        .unwrap();
+    listing_key(&mut source, true, false, false);
+    prompt(&mut source, "new", "me@build");
+    listing_key(&mut source, true, true, false);
+    listing_key(&mut source, true, false, true);
+    listing_key(&mut source, false, false, false);
+    assert!(listing(&mut source, "new", "me@build")
+        .unwrap_err()
+        .contains("refused"));
+    prompt(&mut source, "again", "other");
+    cancel_all(&mut source);
+    assert_released(&mut source);
+    source.finish();
+    assert!(!root.path().join("starts").exists());
+}
+
+fn approved_listing(source: &mut Source, id: &str) -> Answer {
+    prompt(source, id, "other");
+    listing_key(source, true, false, false);
+    let end = Instant::now() + default_timeout();
+    loop {
+        let answer = listing(source, id, "other");
+        if !matches!(&answer, Ok(ClientReply::RemoteSessions { entries, .. }) if entries.iter().any(|e| e.name.is_none()))
+        {
+            return answer;
+        }
+        assert!(Instant::now() < end);
+    }
+}
+
+#[test]
+fn retry_lists_only_for_this_window_and_prepares_only_returned_sessions() {
+    const TEST: &str = "window::tests::session_requests::retry_lists_only_for_this_window_and_prepares_only_returned_sessions";
+    if stub_ssh() {
+        return;
+    }
+    let mut source = Source::local();
+    let root = listing_fixture(&mut source);
+    assert!(approved_listing(&mut source, "failure")
+        .unwrap_err()
+        .contains("failed"));
+    assert_released(&mut source);
+    let respond = |sessions: serde_json::Value| {
+        let body = serde_json::json!({"yinz_version":"test",
+            "contract_version":yinz_runtime::consts::CLIENT_SERVER_CONTRACT_VERSION,
+            "bootstrap_version":yinz_runtime::consts::REMOTE_BOOTSTRAP_VERSION,"sessions":sessions});
+        std::fs::write(root.path().join("response"), body.to_string()).unwrap();
+    };
+    respond(serde_json::json!([]));
+    assert_eq!(
+        approved_listing(&mut source, "empty"),
+        Ok(ClientReply::RemoteSessions {
+            id: "empty".into(),
+            host: "other".into(),
+            entries: vec![]
+        })
+    );
+    respond(serde_json::json!([
+        ["next", Duration::ZERO, "Running"],
+        ["hidden", Duration::ZERO, "Denied"]
+    ]));
+    assert!(
+        matches!(approved_listing(&mut source, "retry"), Ok(ClientReply::RemoteSessions { id, host, entries })
+        if id == "retry" && host == "other" && entries.len() == 1
+            && entries[0].name.as_deref() == Some("next") && entries[0].destination == other())
+    );
+    assert_released(&mut source);
+    let mut second = Source::local();
+    second.app.paths = source.app.paths.clone();
+    let second_root = listing_fixture(&mut second);
+    for (window, destination, name) in [
+        (&mut second, other(), "next"),
+        (&mut source, Destination::Remote("elsewhere".into()), "next"),
+    ] {
+        assert!(prepare(window, "switch", target(destination, name))
+            .unwrap_err()
+            .contains("not remembered"));
+    }
+    assert!(prepare(&mut source, "switch", target(other(), "hidden"))
+        .unwrap_err()
+        .contains("not remembered"));
+    assert!(ask(
+        &mut source,
+        ClientRequest::Switch(SwitchRequest::NewRemote {
+            id: "create".into(),
+            host: "other".into(),
+            name: None,
+        })
+    )
+    .unwrap_err()
+    .contains("not remembered"));
+    assert!(!second_root.path().join("starts").exists());
+    second.finish();
+    // Each completed listing waited for its own single SSH command to exit.
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("starts")).unwrap(),
+        "other\nother\nother\n"
+    );
+    cancel(&mut source, "retry");
+    assert!(prepare(&mut source, "after", target(other(), "next"))
+        .unwrap_err()
+        .contains("not remembered"));
+    assert_released(&mut source);
+
+    approved_listing(&mut source, "select").unwrap();
+    let (_held, _staged) = ssh_ready(&mut source, TEST, "switch");
+    assert_eq!(
+        ask(
+            &mut source,
+            ClientRequest::Switch(SwitchRequest::Commit("switch".into()))
+        ),
+        Ok(ClientReply::Complete)
+    );
+    assert_eq!(source.app.endpoint.machine(), other());
+    let cache = source.app.paths.cache_dir().to_owned();
+    assert!(yinz_runtime::remote_hosts::load(&cache).unwrap().is_empty());
+    source
+        .app
+        .frame_presented(Instant::now(), false, None)
+        .unwrap();
+    assert_eq!(
+        source
+            .app
+            .remembering_host
+            .as_ref()
+            .unwrap()
+            .recv_timeout(default_timeout()),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
+    assert_eq!(yinz_runtime::remote_hosts::load(&cache).unwrap(), ["other"]);
+    source.finish();
+}

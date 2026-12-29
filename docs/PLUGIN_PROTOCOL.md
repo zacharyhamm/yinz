@@ -1210,7 +1210,12 @@ to false and is omitted from bare and tagged replies to external v1 plugins.
 The server requires the acting client's independent opt-in at attach time.
 It checks the client, token, scoped request ID, host and each entry's remote
 destination. `RemoteSessions` echoes the plugin's ID and host even for an empty
-list. Stock clients leave this disabled pending native confirmation support.
+list. Interactive native windows show the host locally and require Ctrl+Shift+Enter
+to allow discovery and switching to a returned running session. Esc refuses.
+Poll with the same ID and host while the reply contains a nameless loading entry.
+Use a fresh ID to retry after failure. Cancel the listing when done. Cancellation,
+another listing or an attachment change clears the window's temporary approval.
+The window remembers a host only after displaying a session on it.
 
 The host reserves session management operations for bundled plugins and sends them only
 to clients advertising `supports_session_management`. `NewRemote` prepares

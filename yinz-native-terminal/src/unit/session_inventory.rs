@@ -49,7 +49,7 @@ impl Peer {
         let ClientToServerMsg::AttachClient { cli_assets, .. } = peer.recv() else {
             panic!("missing opening")
         };
-        assert!(cli_assets.supports_session_requests);
+        assert!(cli_assets.supports_session_requests && cli_assets.supports_remote_session_listing);
         peer.send(advertisement(Some(
             yinz_types::render_negotiation::REVISION,
         )));
@@ -176,7 +176,14 @@ fn native_session_inventory_dispatch_correlates_polls_and_controls() {
             id: "listing".into(),
             host: "box".into(),
         });
-        assert!(peer.request(listing).unwrap_err().contains("cannot list"));
+        assert!(
+            matches!(peer.request(listing), Ok(ClientReply::RemoteSessions { id, host, entries })
+            if id == "listing" && host == "box" && entries[0].status == LOADING)
+        );
+        peer.request(ClientRequest::Switch(SwitchRequest::Cancel(
+            "listing".into(),
+        )))
+        .unwrap();
         let inventory = peer.poll("id");
         assert!(!inventory.supports_remote_session_listing);
         assert_eq!(inventory.current_machine, machine);

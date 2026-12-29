@@ -17,6 +17,8 @@
 //! A commit makes the prepared session the one on screen, see [`App::commit_switch`]. Until the
 //! prepared session has confirmed that it is still there, a failure leaves the current one as it
 //! was. The answer goes out on the connection that is then left.
+mod listing;
+
 use super::swipe::EnterFrom;
 use super::{
     bookmarks::{self, Parked},
@@ -218,6 +220,7 @@ pub(super) fn loading(machine: &Destination) -> Outcome {
 struct Admissions {
     sealed: bool,
     current: Option<Arc<AtomicBool>>,
+    listing: Option<Arc<AtomicBool>>,
     queries: usize,
     #[cfg(test)]
     waiting_for_queries: Option<std::sync::mpsc::Sender<()>>,
@@ -351,6 +354,9 @@ impl Shutdown {
         state.sealed = true;
         self.checks_cancelled.store(true, Ordering::Release);
         self.drained.notify_all();
+        if let Some(flag) = state.listing.take() {
+            flag.store(true, Ordering::Release);
+        }
         if let Some(flag) = state.current.take() {
             flag.store(true, Ordering::Release);
         }
@@ -486,6 +492,7 @@ pub(super) struct Requests {
     #[cfg(test)]
     pub(super) hooks: Hooks,
     pub(super) shutdown: Arc<Shutdown>,
+    listing: Option<listing::Listing>,
     current: Option<(String, Slot)>,
     // Discovery publishes one complete reply per machine, then keeps those rows
     // in every subsequent snapshot of the same request.
@@ -500,7 +507,10 @@ pub(super) struct Requests {
 impl Requests {
     #[cfg(all(test, unix, feature = "attachment-test-support"))]
     pub(super) fn is_idle(&self) -> bool {
-        self.current.is_none() && self.pending.is_none() && self.retired.is_none()
+        self.listing.is_none()
+            && self.current.is_none()
+            && self.pending.is_none()
+            && self.retired.is_none()
     }
 
     pub(super) fn detach(&mut self) {
@@ -509,6 +519,7 @@ impl Requests {
     }
 
     pub(super) fn cancel(&mut self) {
+        self.cancel_listing();
         self.cancel_search();
         self.failed = None;
     }
@@ -528,6 +539,13 @@ impl Requests {
             .is_some_and(|(current, _)| current == id)
         {
             self.cancel_search();
+        }
+        if self
+            .listing
+            .as_ref()
+            .is_some_and(|listing| listing.id == id)
+        {
+            self.cancel_listing();
         }
         self.failed.take_if(|(failed, _)| failed == id);
     }
@@ -644,9 +662,17 @@ impl App {
     /// Carry out a session request and answer it on the connection it came over.
     pub(super) fn handle_session_request(&mut self, request: Request) -> Result<()> {
         let Request { token, request } = request;
+        let listing = matches!(
+            request,
+            ClientRequest::Switch(SwitchRequest::ListRemote { .. })
+        );
+        let prompting = self.requests.prompting();
         let Some(outcome) = self.answer_session_request(request, &token)? else {
             return Ok(());
         };
+        if listing || prompting != self.requests.prompting() {
+            self.pacer.schedule();
+        }
         if self.stop_if_cancelled() || token.is_empty() || self.lost.borrow().is_some() {
             return Ok(());
         }
@@ -712,8 +738,16 @@ impl App {
             ClientRequest::Switch(SwitchRequest::Prepare { id, target }) => self
                 .prepare_switch(id, target)
                 .map_err(|error| format!("{error:#}")),
-            ClientRequest::Switch(SwitchRequest::ListRemote { .. }) => {
-                Err("This window cannot list sessions on a named SSH host".into())
+            ClientRequest::Switch(SwitchRequest::ListRemote { id, host }) => {
+                if token.is_empty()
+                    || !session::interactive(&self.args)
+                    || !self.pane_ready()
+                    || self.awaiting_transition()
+                {
+                    Err("This window cannot list remote sessions right now".into())
+                } else {
+                    self.requests.list_remote(id, host)
+                }
             },
             ClientRequest::Switch(SwitchRequest::NewRemote { id, host, name }) => self
                 .prepare_new_remote(id, host, name)
@@ -806,7 +840,9 @@ impl App {
             Destination::CurrentServer => current.clone(),
             Destination::Local => Destination::Local,
             Destination::Remote(host) => {
-                session_discovery::check_remote(&self.paths, &current, &host)?;
+                if !self.requests.listed(&host, &target.name) {
+                    session_discovery::check_remote(&self.paths, &current, &host)?;
+                }
                 Destination::Remote(host)
             },
         };

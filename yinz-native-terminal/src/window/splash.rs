@@ -120,6 +120,8 @@ impl App {
         showing_splash: bool,
         notice: Option<&RowScene>,
     ) -> Result<()> {
+        self.requests
+            .prompt_presented(!showing_splash && notice.is_some() && self.swipe.is_none());
         // A tiny surface can swap with no room to show its recovery controls.
         if !showing_splash && notice.is_none_or(|scene| !scene.rects.is_empty()) {
             self.recovery_frame_presented(now);

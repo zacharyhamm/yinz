@@ -5300,6 +5300,7 @@ impl App {
         self.drawn_recovery.clone_from(&recovery);
         let contact = self.contact_overlay(now);
         self.drawn_contact.clone_from(&contact);
+        self.requests.reset_prompt_frame();
         let notice = if let Some(text) = self.startup_error.as_deref() {
             match &mut self.error_screen {
                 ErrorScreen::RecoveryStopped { scroll, .. } => Notice::Stopped(text, scroll),
@@ -5318,6 +5319,8 @@ impl App {
                 .as_deref()
                 .and_then(|text| text.strip_suffix(bookmarks::DISMISS_HINT));
             Notice::Contact(contact, bookmark)
+        } else if let Some(prompt) = self.requests.ssh_prompt() {
+            prompt
         } else if let Some((text, _)) = &self.bookmark_checks.notice
             && self.can_show_cleanup_notice()
         {
@@ -5945,6 +5948,10 @@ impl App {
             let mut exit = false;
             self.picker_key(&press.logical, || exit = true)?;
             self.exit_requested |= exit;
+            return Ok(());
+        }
+        if self.ssh_prompt_key(press, repeat) {
+            self.overlay_consumed_keys.insert(physical);
             return Ok(());
         }
         // A held key whose press or repeat was discarded stays local across the swap.

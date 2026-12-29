@@ -132,6 +132,7 @@ pub(crate) struct NoticeScroll {
 
 pub(crate) enum Notice<'a> {
     Text(&'a str),
+    Ssh(&'a str, &'a mut bool),
     Recovery(RecoveryNotice),
     Contact(ContactNotice, Option<&'a str>),
     /// A startup failure, which may use every row the window has.
@@ -471,7 +472,7 @@ pub(crate) fn notice_scene(
     let columns = (available(target.0, origin.0, margins.right) / metrics.width.max(1)).min(100);
     let row_limit = if matches!(
         notice,
-        Notice::Startup(_) | Notice::Stopped(..) | Notice::Picker(_)
+        Notice::Ssh(..) | Notice::Startup(_) | Notice::Stopped(..) | Notice::Picker(_)
     ) {
         u32::MAX
     } else {
@@ -485,6 +486,15 @@ pub(crate) fn notice_scene(
     }
     let mut first_row = 0;
     let text = match notice {
+        Notice::Ssh(host, fits) => {
+            let prompt = format!("List sessions over SSH and allow switching to them?\n{host}\nCtrl+Shift+Enter allows  •  Esc refuses");
+            *fits = notice_rows(&prompt, columns).count() <= rows as usize;
+            if *fits {
+                Cow::Owned(prompt)
+            } else {
+                Cow::Borrowed("Esc refuses SSH. Enlarge window to review host.")
+            }
+        },
         Notice::Text(text) | Notice::Startup(text) => Cow::Borrowed(text),
         Notice::Picker(state) => {
             state.set_page_size((rows as usize).saturating_sub(2));

@@ -1490,6 +1490,7 @@ fn only_interactive_openings_advertise_session_requests() {
                     ClientToServerMsg::AttachClient { cli_assets, .. } if !new => cli_assets,
                     other => panic!("{run}, {opening}: unexpected opening {other:?}"),
                 };
+                assert_eq!(assets.supports_remote_session_listing, expected);
                 assert_eq!(
                     assets.supports_session_requests, expected,
                     "{run}, {opening} session, {participation:?}"
@@ -1528,6 +1529,7 @@ fn only_interactive_openings_advertise_session_requests() {
             else {
                 panic!("{run}: expected a forwarded AttachClient");
             };
+            assert_eq!(cli_assets.supports_remote_session_listing, expected);
             assert_eq!(
                 cli_assets.supports_session_requests, expected,
                 "{run}, forwarded from {host:?}, {participation:?}"
