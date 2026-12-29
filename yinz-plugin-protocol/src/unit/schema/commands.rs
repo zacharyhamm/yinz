@@ -242,6 +242,8 @@ fn command_boundaries() {
         json!({"ResolveNotification":{"id":7,"decision":"Pass"}}),
         json!({"HttpPublish":{"path":"/","content_type":"text/plain","body":"x"}}),
         json!({"HttpSection":{"id":"lab","label":"Lab","module":"main.js","directory":"web"}}),
+        json!({"HttpAgentCard":{"id":"issue","section":"lab","key":"swamp.issue","inspector_label":"Lab",
+            "label":[{"prefix":"#","field":"id"}],"badge":true,"link":{"page":"issues","field":"id"}}}),
         json!({"HttpAgentCard":{"id":"issue","section":"lab","key":"swamp.issue",
             "label":[{"prefix":"#","field":"id"}],"badge":true,"link":{"page":"issues","field":"id"}}}),
     ] {

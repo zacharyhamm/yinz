@@ -2922,13 +2922,25 @@ fn web_registered_sections_map_live_agent_cards_and_drop_them_on_unload() {
         reply.json()
     };
     wait_http("annotated live agent", || {
-        list()["agents"][0]["ref"]["session_id"] == "web-native"
+        list()["agents"][0]["plugin_cards"][0]["inspector"].is_object()
     });
     let row = &list()["agents"][0];
+    assert_eq!(row["ref"]["session_id"], "web-native");
     let original = &page_sections(addr, "/").unwrap()[0];
     let registration = original["registration"].as_str().unwrap();
     assert!(!registration.is_empty());
     let mut cards = row["plugin_cards"].clone();
+    let tab = cards[0]
+        .as_object_mut()
+        .unwrap()
+        .remove("inspector")
+        .unwrap();
+    assert_eq!(tab["label"], "Lab");
+    assert_eq!(list()["plugin_sections"][0], *original);
+    let module = format!("/static/plugins/_/{registration}/lab/main.js");
+    let file = call(addr, "GET", &module, None, "");
+    assert_eq!(file.status, 200);
+    assert!(file.text().contains("mountInspector"));
     let card_action = cards[0].as_object_mut().unwrap().remove("action").unwrap();
     assert_eq!(card_action["selection"]["agent"], row["ref"]);
     assert_eq!(
@@ -2974,6 +2986,7 @@ fn web_registered_sections_map_live_agent_cards_and_drop_them_on_unload() {
     let display = &current["plugin_timeline"];
     assert_eq!(display["run"], run.id);
     assert_eq!(display["links"][0], cards[0]);
+    assert_eq!(display["inspectors"], serde_json::json!([tab["version"]]));
     assert_eq!(display["notes"][0]["registration"], registration);
     let mut notes = display["notes"][0]["events"].clone();
     let event_action = notes[0].as_object_mut().unwrap().remove("action").unwrap();
@@ -2988,6 +3001,7 @@ fn web_registered_sections_map_live_agent_cards_and_drop_them_on_unload() {
     let after = &list()["agents"][0];
     assert_eq!(after["ref"], row["ref"]);
     assert!(after.get("plugin_cards").is_none());
+    assert_eq!(list()["plugin_sections"], serde_json::json!([]));
 
     let unloaded = history(&[("run", &run.id), ("agent", id)]);
     assert!(unloaded.get("plugin_timeline").is_none());
@@ -3002,7 +3016,14 @@ fn web_registered_sections_map_live_agent_cards_and_drop_them_on_unload() {
     wait_http("the new owner's agent card", || {
         list()["agents"][0]["plugin_cards"][0]["registration"] == next
     });
+    assert_eq!(call(addr, "GET", &module, None, "").status, 404);
+    let replacement_tab = &list()["agents"][0]["plugin_cards"][0]["inspector"];
+    assert_ne!(tab["publisher"], replacement_tab["publisher"]);
     let replaced = history(&[("run", &run.id), ("agent", id)]);
+    assert_eq!(
+        replaced["plugin_timeline"]["inspectors"][0],
+        replacement_tab["version"]
+    );
     assert_eq!(
         replaced["plugin_timeline"]["links"][0]["registration"],
         next
@@ -4180,6 +4201,16 @@ fn web_section_action_routes_matching_ids_and_drafts_only_the_selected_reply() {
             "",
         )
     };
+    let tab = |section: &str| select(&row["plugin_cards"], section)["inspector"].clone();
+    assert_eq!(tab("lab")["label"], "Lab");
+    assert_eq!(tab("rival")["label"], "Rival");
+    assert_ne!(tab("lab")["publisher"], tab("rival")["publisher"]);
+    for owner in ["lab", "rival"] {
+        assert!(first["plugin_timeline"]["inspectors"]
+            .as_array()
+            .unwrap()
+            .contains(&tab(owner)["version"]));
+    }
     let card = |section: &str| select(&row["plugin_cards"], section)["action"]["selection"].clone();
     let event = |section: &str| {
         select(&first["plugin_timeline"]["notes"], section)["events"][0]["action"]["selection"]
@@ -4230,6 +4261,7 @@ fn web_section_action_routes_matching_ids_and_drafts_only_the_selected_reply() {
     assert_eq!(post("lab", &event("lab")).status, 409);
     assert_eq!(post("rival", &event("rival")).status, 200);
     let fresh = select(&list()["plugin_cards"], "lab");
+    assert_ne!(fresh["inspector"]["version"], tab("lab")["version"]);
     assert_eq!(post("lab", &fresh["action"]["selection"]).status, 200);
     configured_operation(&session, yinz_types::cli::PluginOperation::Reload, &lab);
     wait_http("the reloaded publisher's new mapping", || {
@@ -4239,6 +4271,12 @@ fn web_section_action_routes_matching_ids_and_drafts_only_the_selected_reply() {
             })
         })
     });
+    let reloaded = select(&list()["plugin_cards"], "lab");
+    assert_eq!(reloaded["inspector"]["publisher"], tab("lab")["publisher"]);
+    assert_ne!(
+        reloaded["inspector"]["version"],
+        fresh["inspector"]["version"]
+    );
     assert_eq!(post("lab", &fresh["action"]["selection"]).status, 409);
     session.quit();
     records.empty();

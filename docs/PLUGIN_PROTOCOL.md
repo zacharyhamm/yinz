@@ -1957,6 +1957,7 @@ Sessions without the builtin app ignore valid registrations.
   "id":"issue", "section":"lab", "key":"swamp.issue", "badge":true,
   "label":[{"prefix":"#","field":"id"},{"prefix":" · ","field":"status"}],
   "link":{"page":"issues","field":"id"},
+  "inspector_label":"Lab",
   "action":{"id":"inspect","label":"Check issue"},
   "timeline":{"run_link":true,"event_field":"note",
     "action":{"id":"comment","label":"Draft comment","assistant_reply":true}}
@@ -1983,10 +1984,29 @@ keys once per list and discards raw annotations before replying to the app.
 A row with matches gains `plugin_cards`, an array of objects with `id`,
 `section`, `registration`, `text`, `badge` and optional `path` such as `issues/3618`.
 The app shows a contribution only when both the section ID and registration
-match the page's bootstrap. Reload the page after a section changes.
+match the section directory. The builtin list response renews the bootstrap
+directory in `plugin_sections`, including IDs reserved during reload.
 The display fields together have a separate 64 KiB limit per response. A missing,
 invalid, denied or oversized contribution is omitted in full. Without
-registrations the list selects no keys and adds no fields.
+registrations the list selects no keys and adds no cards.
+
+#### Inspector tabs
+
+The optional `inspector_label` requires a `link` and follows the section
+label rules. The tab uses the publisher and card ID for identity. Register
+again on each load. The [section module](PLUGIN_SDK.md#adding-an-inspector-tab)
+exports `mountInspector(element, ctx)` and receives the linked path. Yinz
+loads it under `/static/plugins/_/<registration>/<id>/` so a replacement
+cannot serve a pending import. The files remain public.
+
+A live card can include `inspector` with `publisher`, `label` and an opaque
+`version`. Without a live run, the annotation must omit `run` or set it to
+null. With a run, the annotation must name it exactly and the current
+history response must confirm the same version in `plugin_timeline.inspectors`.
+The [run checks](#timeline-links-and-notes) apply even when the mapping
+omits `timeline`. Changes to the agent, run, path, mapping or section
+registration invalidate the version. A reserved section alone never
+authorizes a tab.
 
 #### Timeline links and notes
 

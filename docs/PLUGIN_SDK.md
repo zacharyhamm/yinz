@@ -651,8 +651,8 @@ export function mount(element, ctx) {
 The app allows eight sections total. IDs start with a letter and use
 1–32 lowercase letters, digits or hyphens. Labels allow 1–32 characters,
 no controls and no blank labels. The module must be a `.js` file inside
-`directory` with a URL of at most 256 characters. Refresh open browsers
-to see changes.
+`directory` with a URL of at most 256 characters. Agents refreshes the
+section list automatically. Reload an open section page to see changes.
 
 The first plugin to claim an ID can replace its section. A failed
 registration changes nothing. Reload withdraws files and answers pending
@@ -684,6 +684,7 @@ if let Err(error) = host.register_web_agent_card(AgentCard {
     ],
     badge: true,
     link: Some(AgentCardLink { page: "issues".into(), field: "id".into() }),
+    inspector_label: Some("Lab".into()),
     action: Some(CardAction { id: "inspect".into(), label: "Check issue".into() }),
     timeline: Some(AgentTimeline {
         run_link: true,
@@ -700,9 +701,10 @@ if let Err(error) = host.register_web_agent_card(AgentCard {
 Yinz shows **#3618 · triaged** separately from the agent's state. Following
 the link opens `#/s/lab/issues/3618`. The section receives `issues/3618` in
 `ctx.route.path`. The card itself still opens the agent. Set `link: None`
-and `run_link: false` for a label without navigation or `badge: false` for plain text.
+with `inspector_label: None` and `run_link: false` for a label without
+navigation. Use `badge: false` for plain text.
 
-Use `timeline: None` for just the card. To show the link in the Timeline
+Use `timeline: None` to omit Timeline links and notes. To show the link in the Timeline
 toolbar and **Reviewed** beside event 42, include the exact live run ID
 and event revision in the same pane metadata object.
 
@@ -718,6 +720,47 @@ Choose only fields that signed-in users may see. The host applies the
 [mapping and size limits](PLUGIN_PROTOCOL.md#agent-card-mappings) to the
 live list. The [external fixture](../yinz-plugin-sdk/src/unit/sections.rs)
 uses this mapping without any per-agent plugin calls.
+
+### Adding an Inspector tab
+
+Set `inspector_label` on a linked card to show a tab beside **Info**.
+The card ID identifies the tab within your plugin. Keep the ID stable
+across agents and reloads. Use `None` to keep just the existing placements.
+The host checks the live section, permissions and conversation. Include
+the exact `run` in your annotation when the agent has a recorded run.
+For an agent without a run, omit `run` or set it to null.
+
+Export `mountInspector` alongside `mount` in the registered module.
+The example below uses the [fixture's discussion endpoint](../yinz-plugin-sdk/src/unit/sections.rs).
+Your plugin supplies both the pane association and the response.
+
+```js
+export async function mountInspector(element, ctx) {
+  const reply = await ctx.api.get(`/api/plugins/${ctx.section.id}/${ctx.route.path}`);
+  if (ctx.signal.aborted) return;
+  if (!reply.ok) throw new Error("Discussion unavailable");
+  for (const text of [reply.data.description, ...reply.data.comments]) {
+    const paragraph = document.createElement("p");
+    paragraph.textContent = text;
+    element.append(paragraph);
+  }
+  return () => element.replaceChildren();
+}
+```
+
+`ctx.route.path` is the card's path. `ctx.inspector` contains `card` (the
+local mapping ID), `agent` (`id`, `kind`, `session_id`) and `run` (ID or null).
+These are display context. Check authorization independently on any
+plugin endpoint. Render into the supplied element and keep it usable at
+280 px. Leave focus where the user put it.
+
+Yinz mounts the selected view on demand and keeps it across routine polls.
+A changed selection, link or registration gets a new mount. Hiding the view
+aborts `ctx.signal` and requests through `ctx.api`. Check the signal after
+awaiting work. Return a cleanup function or an object with `unmount()`
+to remove listeners, timers and subscriptions. A mount that finishes after
+dismissal gets its cleanup called immediately. See the
+[fixture module](../yinz-integration-tests/tests/fixtures/web-sections/main.js).
 
 ### Handling agent actions
 

@@ -188,6 +188,14 @@ the [external fixture](../../yinz-plugin-sdk/src/unit/sections.rs) shows
 Follow the issue link to Lab, or select the Lab heading to collapse the card.
 These fields follow the live agent and disappear in earlier runs.
 
+At 720 px and wider, a plugin can also [add an Inspector tab](../PLUGIN_SDK.md#adding-an-inspector-tab).
+For example, choose **Lab** to read a linked discussion alongside the
+Timeline or terminal. Use Left and Right to switch tabs, or Home and End
+to jump to the first and last. Switching to another matching agent keeps
+the tab open and loads that agent's view. If the match disappears, the
+Inspector returns to **Info**. Hiding a view stops its requests and runs
+the plugin's cleanup. On phones, use the card in **Details**.
+
 On **Timeline**, a plugin can repeat the link in the toolbar and add a short
 note beside a specific message. The section name identifies the note.
 Use Back to return to your place. Links and notes require a matching live
@@ -204,6 +212,6 @@ assistant reply even if a newer reply has arrived. Edit it and choose
 **Post comment** to send it, or **Cancel** to discard it. If posting fails,
 the error appears beside the draft and you can edit it again.
 
-Reload the page after a section changes. You can also
+Agents refreshes plugin registrations automatically. Reload an open section page after its plugin changes. You can also
 [customize the title or replace the app](../WEB.md#builtin-mobile-app)
 while Yinz handles sign-in and access checks.

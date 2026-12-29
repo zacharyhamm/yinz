@@ -14,7 +14,7 @@ import { ToolsReader, dayStart, timelineContext, timelineRows, toolRecords } fro
 import { Component, h } from '../vendor/preact.module.js';
 import { awaitingPrompt, sameTarget, STEERED_TEXT, targetOf, validTarget } from '../submission.js';
 import {
-  CONNECTING_REASON, agentTabKey, centerView, controlTarget, detailCardGroups, detailHash, detailListRow, isPeerDetail, isScopedPeer, sectionHash,
+  CONNECTING_REASON, agentTabKey, centerView, controlTarget, detailCardGroups, detailHash, detailListRow, inspectorViews, isPeerDetail, isScopedPeer, sectionHash,
   splitBlocked, validGroupId,
 } from '../app-route.js';
 import {
@@ -30,6 +30,7 @@ import { Composer, StaleSubmissions, PromptsPicker, appendPrompt, focusPromptOnA
 import { TermPanel } from './term.js';
 import { KeysPad, KeysSheet, KEYS_IDLE, resetKeys } from './keys.js';
 import { Inspector, InspectorSkip, InspectorToggle } from './inspector.js';
+import { InspectorSection } from './section.js';
 
 const KIND_LABELS = { prompt: 'You', message: 'Agent', result: 'Result', plan: 'Plan', question: 'Question', step: 'Step', summary: 'Summary', tool_call: 'Tool call', tool_result: 'Tool result', tools: 'Tools' };
 const PEER_HANDOFF_MS = 10000;
@@ -1314,10 +1315,9 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
   const [taskRejection, setTaskRejection] = useState(null);
   const sheetRef = useRef(sheet);
   sheetRef.current = sheet;
-  // The inspector's selected tab, and what its Reader and Keys tabs keep across
-  // tab switches and drawer dismissal. The DetailView key (agent and run) and
-  // every narrowing below 720 px reset them.
-  const [inspectorTab, setInspectorTab] = useState('info');
+  // Builtin tabs belong to this detail visit. A plugin selection can follow
+  // the next agent, but only after its own live reads confirm the match.
+  const [inspectorTab, setInspectorTab] = useState(() => inspector?.pluginTab.current ?? 'info');
   const [inspectorReader, setInspectorReader] = useState(null);
   const [keysPad, setKeysPad] = useState(KEYS_IDLE);
   const keysLock = useRef(false);
@@ -1531,12 +1531,13 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
   const unavailable = meta.agent_gone || peerRejected || ((store?.confirmed || listRows) && !currentRef);
   const lookup = store ? tail : usesList ? list : null;
   const stale = lookup && ['offline', 'retrying', 'error'].includes(lookup.status);
+  const cardsPending = route.bind && !peerRejected && (awaitingCardRead(list) || awaitingCardRead(lookup));
+  const cardsFresh = actions && !peerStatus && lookup?.status === 'ok' && list?.status === 'ok';
+  const cardGroups = cardsPending ? null : cardsFresh ? detailCardGroups(listed, live, store?.run, env.config.sections) : [];
   const pluginCards = () => {
-    const pending = route.bind && (awaitingCardRead(list) || awaitingCardRead(lookup));
-    const fresh = actions && !peerStatus && lookup?.status === 'ok' && list?.status === 'ok';
     return html`<${PluginCards} api=${env.api} identity=${headerKey} origin=${cardOrigin?.timeline ? null : cardOrigin} remember=${env.rememberCard}
       detail=${{ target: currentRef, run: store?.run ?? null, tab }}
-      groups=${pending ? null : fresh ? detailCardGroups(listed, live, store?.run, env.config.sections) : []} />`;
+      groups=${cardGroups} />`;
   };
   const scopedRecovery = recoverScoped && (unavailable || (!currentRef && stale));
   // A bound agent that is neither confirmed nor ruled out keeps a Term placeholder.
@@ -2264,11 +2265,23 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
     : connecting ? html`<${Loading} label="Loading past prompts…" />`
     : html`<p class="composer-reason" id="prompts-unavailable">${!actions ? unavailableReason
       : (typeof live?.prompt_unavailable === 'string' && live.prompt_unavailable) || 'Prompting is unavailable for this agent.'}</p>`;
+  const views = inspector ? inspectorViews(cardGroups, currentRef, store?.run, store?.inspectorVersions()) : [];
+  useLayoutEffect(() => {
+    if (!inspector) return;
+    const plugin = inspectorTab.startsWith('plugin-');
+    const missing = plugin && !cardsPending && peerStatus !== 'verifying' && !views.some(view => view.id === inspectorTab);
+    inspector.pluginTab.current = plugin && !missing ? inspectorTab : null;
+    if (missing) setInspectorTab('info');
+  });
   const inspectorTabs = [
     { id: 'info', label: 'Info', render: infoTab },
     { id: 'reader', label: 'Reader', render: readerTab, indicator: !!inspectorReader },
     { id: 'keys', label: 'Keys', render: keysTab },
     { id: 'prompts', label: 'Prompts', render: promptsTab },
+    ...views.map(view => ({
+      id: view.id, label: view.label, key: view.key,
+      render: () => html`<${InspectorSection} key=${view.key} env=${env} view=${view} />`,
+    })),
   ];
   function toggleInspector() {
     if (tasksBusy) return;

@@ -3075,6 +3075,7 @@ fn web_agent_card_mapping_only_emits_complete_bounded_displays() {
     }))
     .unwrap();
     let card = PublishedCard {
+        plugin: yinz_types::internal_ids::PluginId::new(1),
         mapping: card,
         registration: "registration".into(),
         revision: uuid::Uuid::nil(),
@@ -3111,14 +3112,48 @@ fn web_agent_card_mapping_only_emits_complete_bounded_displays() {
 }
 
 #[test]
+fn web_inspector_matches_the_current_run_or_a_verified_agent_without_a_run() {
+    let card = PublishedCard {
+        plugin: yinz_types::internal_ids::PluginId::new(7),
+        mapping: serde_json::from_value(json!({
+            "section":"lab","id":"issue","key":"swamp.issue","badge":true,
+            "label":[{"prefix":"#","field":"id"}],"link":{"page":"issues","field":"id"},
+            "inspector_label":"Lab"
+        }))
+        .unwrap(),
+        registration: "owner".into(),
+        revision: uuid::Uuid::new_v4(),
+    };
+    let project = |verified: bool, run: Option<&str>, annotation: Value| {
+        let mut row = json!({"can_prompt":verified,"ref":{"id":"pane"},"run":run,
+            "pane_annotations":{"swamp.issue":annotation}});
+        let mut remaining = ANNOTATION_RESPONSE_BYTES;
+        map_agent_cards(&mut row, std::slice::from_ref(&card), &mut remaining);
+        row["plugin_cards"][0]["inspector"].clone()
+    };
+    let unbound = json!({"id":42});
+    let bound = json!({"id":42,"run":"run"});
+    let tab = project(true, None, unbound.clone());
+    assert_eq!(tab["publisher"], 7);
+    assert_eq!(tab["label"], "Lab");
+    assert!(project(false, None, unbound.clone()).is_null());
+    assert!(project(true, Some("run"), unbound).is_null());
+    assert!(project(true, None, bound.clone()).is_null());
+    assert!(project(true, Some("old"), bound.clone()).is_null());
+    assert!(project(true, Some("run"), bound).is_object());
+    assert_ne!(tab, project(true, None, json!({"id":43})));
+}
+
+#[test]
 fn web_agents_timeline_matches_only_verified_run_and_single_events() {
     let card: WebAgentCard = serde_json::from_value(json!({
         "section":"lab","id":"issue","key":"swamp.issue","badge":true,
         "label":[{"prefix":"#","field":"id"}],"link":{"page":"issues","field":"id"},
-        "timeline":{"run_link":true,"event_field":"note"}
+        "inspector_label":"Lab", "timeline":{"run_link":true,"event_field":"note"}
     }))
     .unwrap();
     let cards = [PublishedCard {
+        plugin: yinz_types::internal_ids::PluginId::new(1),
         mapping: card,
         registration: "owner".into(),
         revision: uuid::Uuid::nil(),
@@ -3170,6 +3205,8 @@ fn web_agents_timeline_matches_only_verified_run_and_single_events() {
     let display = project(&mut agent, metadata.clone(), &page).unwrap();
     assert_eq!(display["run"], "run");
     assert_eq!(display["links"][0]["path"], "issues/42");
+    let version = inspector_version(&cards[0], &page["live"], &display["links"][0]);
+    assert_eq!(display["inspectors"], json!([version]));
     let group = &display["notes"][0];
     assert_eq!(
         group["events"],

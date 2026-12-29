@@ -278,6 +278,9 @@ impl Host<'_> {
     /// Add or replace a mapping after [Self::register_web_section]. Register again on reload.
     /// The host reads only the named annotation and needs the publisher's ReadApplicationState
     /// grant. A missing field or invalid path omits the entire label.
+    /// Set `inspector_label` and `link` to offer the section's `mountInspector` view
+    /// on matching live agents. Set the annotation's `run` to the current recorded run
+    /// or omit it for an agent without a run. The card ID identifies the tab in this plugin.
     pub fn register_web_agent_card(&mut self, card: AgentCard) -> Result<(), Error> {
         self.call_unit(PluginCommand::HttpAgentCard(card))
     }

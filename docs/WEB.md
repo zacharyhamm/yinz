@@ -235,10 +235,14 @@ and actions. These routes also work after signing in again.
   `term`, `split` and `details`. **Details** opens **Inspector → Info** on
   wide screens. Both show [plugin fields](features/web.md#customize-the-app)
   for the current live run, grouped by section. Older runs are read-only.
+  A linked card can [register an Inspector tab](PLUGIN_SDK.md#adding-an-inspector-tab)
+  with `inspector_label`. The app calls the section's `mountInspector` on
+  selection and aborts its signal and runs cleanup when the view closes.
+  The selected tab follows matching live agents without changing the URL.
 - `#/s/<id>` and `#/s/<id>/<path>` open
   [plugin sections](PLUGIN_SDK.md#adding-a-section) from **Menu** or
-  the wide-screen command bar. Reload after registering or removing a
-  section. Reloading or crashed sections keep their links. Stopped or
+  the wide-screen command bar. Agents refreshes the section directory
+  on list reads. Reloading or crashed sections keep their links. Stopped or
   unknown sections return to Agents.
 
 Peer actions verify session, pane, provider and conversation. Focus also

@@ -34,6 +34,7 @@ fn issue_cards(section: &str) -> [AgentCard; 3] {
         badge: false,
         link: None,
         action: None,
+        inspector_label: None,
         timeline: None,
     };
     let mut issue = field("id", "#");
@@ -43,6 +44,7 @@ fn issue_cards(section: &str) -> [AgentCard; 3] {
         field: "status".into(),
     });
     issue.badge = true;
+    issue.inspector_label = Some(if section == "lab" { "Lab" } else { "Rival" }.into());
     issue.action = Some(CardAction {
         id: "inspect".into(),
         label: "Check issue".into(),
@@ -193,6 +195,10 @@ impl Plugin for Sections {
                     },
                 }
             },
+            ["issues", id] => json!({
+                "description":format!("Discussion of {section} #{id}"),
+                "comments":["Check the affected agent", "Review the result"]
+            }),
             ["comments"] => json!(self.comments),
             ["replace-card"] if request.method == yinz_plugin_sdk::web::Method::Post => {
                 h.register_web_agent_card(issue_cards(section)[0].clone())

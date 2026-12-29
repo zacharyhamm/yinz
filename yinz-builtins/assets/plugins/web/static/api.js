@@ -48,7 +48,7 @@ export function validSectionId(id) {
   return typeof id === 'string' && SECTION_ID.test(id);
 }
 
-function validSectionLabel(label) {
+export function validSectionLabel(label) {
   if (typeof label !== 'string') return false;
   const length = [...label].length;
   return length >= 1 && length <= 32 && !CONTROL.test(label) && label.trim() !== '';
@@ -74,6 +74,14 @@ function normalizeSections(raw) {
     sections.push(Object.freeze(section));
   }
   return Object.freeze(sections);
+}
+
+// Only the authenticated list can renew the registration directory. A card
+// cannot name a module, and a registration cannot point into another section.
+export function refreshedSections(raw, previous) {
+  if (raw === undefined) return previous;
+  const sections = normalizeSections(raw).filter(s => s.registration && s.module.startsWith(`/static/plugins/${s.id}/`));
+  return JSON.stringify(previous) === JSON.stringify(sections) ? previous : Object.freeze(sections);
 }
 
 /** Accept only the public bootstrap whitelist; anything malformed falls back to defaults. */

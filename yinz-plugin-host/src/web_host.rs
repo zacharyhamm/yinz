@@ -92,9 +92,7 @@ impl SectionRequest {
              with a letter"
         );
         anyhow::ensure!(
-            label.chars().count() <= 32
-                && !label.chars().any(char::is_control)
-                && nonblank_label(&label),
+            valid_label(&label),
             "invalid section label: use 1 to 32 characters without control characters"
         );
         let component = |part: &str| {
@@ -116,6 +114,10 @@ impl SectionRequest {
 // JavaScript's trim also removes U+FEFF.
 pub(crate) fn nonblank_label(text: &str) -> bool {
     !text.chars().all(|c| c.is_whitespace() || c == '\u{feff}')
+}
+
+fn valid_label(label: &str) -> bool {
+    nonblank_label(label) && label.chars().count() <= 32 && !label.chars().any(char::is_control)
 }
 
 fn valid_section_id(id: &str) -> bool {
@@ -588,7 +590,11 @@ impl WebHost {
         let mut state = self.state();
         Self::require_selected(&mut state, id, generation)?;
         state.sections_read = Some((generation, state.section_revision));
-        Ok(state
+        Ok(Self::section_directory(&state))
+    }
+
+    fn section_directory(state: &State) -> Vec<WebSection> {
+        state
             .sections
             .iter()
             .map(|section| WebSection {
@@ -597,7 +603,7 @@ impl WebHost {
                 module: section.module.clone(),
                 registration: section.registration.clone(),
             })
-            .collect())
+            .collect()
     }
     /// The app to tell that its sections are stale, at most once for each revision.
     pub fn take_section_notice(&self) -> Option<PluginId> {
@@ -655,9 +661,15 @@ impl WebHost {
         state
             .sections
             .iter()
-            .filter_map(|section| {
-                Self::live_in(state, section)
-                    .map(|live| (section_prefix(&section.id), live.files.clone()))
+            .filter_map(|section| Self::live_in(state, section).map(|live| (section, live)))
+            .flat_map(|(section, live)| {
+                // A delayed Inspector import (and its relative imports) must never
+                // load another registration's files at the same section URL.
+                let scoped = format!("/static/plugins/_/{}/{}/", section.registration, section.id);
+                [
+                    (section_prefix(&section.id), live.files.clone()),
+                    (scoped, live.files.clone()),
+                ]
             })
             .collect()
     }

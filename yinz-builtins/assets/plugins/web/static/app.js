@@ -1,6 +1,6 @@
 // Entry point for `/`: bootstrap config, credentials, session check and routing.
 import {
-  KEYS, readBootstrapConfig, safeStorage, createTokenStore, createApi, describeError,
+  KEYS, readBootstrapConfig, refreshedSections, safeStorage, createTokenStore, createApi, describeError,
   saveReturn, setNotice, takeNotice, logoutNotice, createPoller,
 } from './api.js';
 import { createSubmissions, outcomeNotice, sameTarget } from './submission.js';
@@ -16,6 +16,7 @@ import { useSiriOperation } from './views/siri.js';
 import { TimelineCache } from './timeline.js';
 
 const config = readBootstrapConfig(document);
+const initialSections = config.sections;
 const local = safeStorage(() => window.localStorage);
 const session = safeStorage(() => window.sessionStorage);
 const tokens = createTokenStore({ local, session });
@@ -196,6 +197,8 @@ function AgentPages({ route, env }) {
   const [inspector, setInspector] = useState(() => ({
     band: wide && origin ? band : null, open: origin?.timeline ? origin.inspectorOpen : !!origin, focus: false,
   }));
+  // Only a plugin tab can follow selection across keyed detail visits.
+  const pluginTab = useRef(null);
   const inspectorBand = useRef(band);
   inspectorBand.current = band;
   const ownInspector = inspector.band === band;
@@ -294,6 +297,10 @@ function AgentPages({ route, env }) {
   const waitingForHomeRead = route.homeAfter !== undefined && !(state?.dataRequestId > route.homeAfter);
   const listState = waitingForHomeRead && state ? { ...state, data: undefined } : state;
   const data = listState?.data;
+  const sections = useMemo(() => refreshedSections(data?.plugin_sections, config.sections), [data]);
+  // Route parsing outside AgentPages needs the same directory as the cards.
+  useLayoutEffect(() => { config.sections = sections; }, [sections]);
+  env = { ...env, config: { ...config, sections } };
   const agents = useMemo(() => data ? data.agents.filter((a) => a && typeof a.id === 'string') : [], [data]);
   const [seen, setSeen] = useState(seenAgents);
   const groups = useMemo(() => groupAgents(agents, seen), [agents, seen]);
@@ -532,10 +539,13 @@ function AgentPages({ route, env }) {
   useLayoutEffect(() => {
     if (route.closed && document.activeElement === document.body) document.getElementById('main')?.focus({ preventScroll: true });
   }, [route]);
+  useLayoutEffect(() => {
+    if (!detail || !wide) pluginTab.current = null;
+  }, [!!detail, wide]);
   const inspectorProps = wide ? {
     mode: desktop ? 'column' : 'drawer', open: inspectorOpen || startPanel, focus: ownInspector && inspector.focus,
     setOpen: setDetailInspectorOpen, consumeFocus: consumeInspectorFocus,
-    suspended: startPanel, claim: claimInspector, startClaim, busy: anyBusy,
+    pluginTab, suspended: startPanel, claim: claimInspector, startClaim, busy: anyBusy,
   } : null;
   const startSheet = startForm ? html`<${StartSheet} key=${startForm.id} env=${env}
     groupKey=${startForm.activeGroup ? undefined : desktop ? livePageKey : startForm.groupKey}
@@ -782,10 +792,11 @@ function App({ initialNotice }) {
     if (notice) env.toast(notice.text, notice.failed ? FAILED : undefined);
   }), []);
   const section = route.view === 'section' ? sectionById(route.id) : null;
+  const renewed = section && !initialSections.some(s => s.id === section.id && s.registration === section.registration);
   // Each toast message is a new node, so repeating one shows and announces it again.
   return html`<div class="app">
     ${section
-      ? html`<${SectionPage} env=${env} route=${route} section=${section} tiers=${tiers} />`
+      ? html`<${SectionPage} env=${env} route=${route} section=${section} renewed=${renewed} tiers=${tiers} />`
       : html`<${AgentPages} route=${route} env=${env} />`}
     <div class="toast-stack">
       <div class=${cx('toast', toast && 'toast-visible', toast?.tone === 'error' && 'toast-error')} id="toast" role="status"

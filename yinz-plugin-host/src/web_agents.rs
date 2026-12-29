@@ -741,6 +741,19 @@ fn card_display(card: &WebAgentCard, registration: &str, annotation: &Value) -> 
     Some(display)
 }
 
+// Join the list's card to the verified history page without exposing the private
+// action revision. Changes to unrelated fields (e.g. status) keep the same view.
+fn inspector_version(card: &PublishedCard, row: &Value, display: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(card.revision.as_bytes());
+    hash.update(json!([card.registration, row["ref"], row["run"], display["path"]]).to_string());
+    hash.finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 fn map_agent_cards(row: &mut Value, cards: &[PublishedCard], remaining: &mut usize) {
     // Remove the entire selection before returning to the builtin, even on invalid input.
     let Some(annotations) = row
@@ -767,6 +780,15 @@ fn map_agent_cards(row: &mut Value, cards: &[PublishedCard], remaining: &mut usi
         {
             display["action"] =
                 section_action::offer(published, &row["ref"], Value::Null, &display, &action.label);
+        }
+        if row["can_prompt"] == true
+            && let Some(label) = &card.inspector_label
+            && annotations[&card.key]["run"] == row["run"]
+        {
+            display["inspector"] = json!({
+                "publisher":published.plugin.get(), "label":label,
+                "version":inspector_version(published, row, &display)
+            });
         }
         let cost = display.to_string().len()
             + if displays.is_empty() {
@@ -889,7 +911,8 @@ fn map_timeline(
     }
     let mut keys = Vec::new();
     for PublishedCard { mapping: card, .. } in cards {
-        if card.timeline.is_some() && !keys.contains(&card.key) {
+        if (card.timeline.is_some() || card.inspector_label.is_some()) && !keys.contains(&card.key)
+        {
             keys.push(card.key.clone());
         }
     }
@@ -901,6 +924,7 @@ fn map_timeline(
     project_annotations(&mut selection, live, &keys, &mut remaining);
     let eligible = timeline_revisions(page);
     let mut links = Vec::new();
+    let mut inspectors = Vec::new();
     let mut notes = Vec::new();
     for published in cards {
         let PublishedCard {
@@ -908,15 +932,21 @@ fn map_timeline(
             registration,
             ..
         } = published;
-        let Some(timeline) = &card.timeline else {
-            continue;
-        };
         let annotation = &selection["pane_annotations"][&card.key];
         if annotation["run"] != run {
             continue;
         }
+        let link = card_display(card, registration, annotation);
+        if card.inspector_label.is_some()
+            && let Some(link) = &link
+        {
+            inspectors.push(inspector_version(published, &page["live"], link));
+        }
+        let Some(timeline) = &card.timeline else {
+            continue;
+        };
         if timeline.run_link
-            && let Some(link) = card_display(card, registration, annotation)
+            && let Some(link) = link
         {
             links.push(link);
         }
@@ -956,8 +986,11 @@ fn map_timeline(
             notes.push(group);
         }
     }
-    if !links.is_empty() || !notes.is_empty() {
-        let display = json!({"run":run,"links":links,"notes":notes});
+    if !links.is_empty() || !notes.is_empty() || !inspectors.is_empty() {
+        let mut display = json!({"run":run,"links":links,"notes":notes});
+        if !inspectors.is_empty() {
+            display["inspectors"] = json!(inspectors);
+        }
         if display.to_string().len() + r#","plugin_timeline":"#.len() <= ANNOTATION_RESPONSE_BYTES {
             page["plugin_timeline"] = display;
         }
@@ -2059,10 +2092,10 @@ fn execute(
             }
             // Explicit selectors belong to custom apps. The builtin asks for none. Resolve
             // its registrations after the snapshot so a retired publisher cannot contribute.
-            let cards = if can_read_pane_metadata && pane_annotation_keys.is_empty() {
-                web.agent_cards(call.plugin_id, call.generation)
+            let (cards, sections) = if can_read_pane_metadata && pane_annotation_keys.is_empty() {
+                web.agent_card_snapshot(call.plugin_id, call.generation, true)
             } else {
-                Vec::new()
+                (Vec::new(), None)
             };
             let mut keys = pane_annotation_keys;
             for PublishedCard { mapping: card, .. } in &cards {
@@ -2099,11 +2132,13 @@ fn execute(
                     row
                 })
                 .collect();
-            Ok(
-                json!({"session":senders.session.current(),"now_ms":agent_proto::agents::now_ms(),
+            let mut result = json!({"session":senders.session.current(),"now_ms":agent_proto::agents::now_ms(),
                 "counts":{"waiting":count("waiting"),"busy":count("busy"),"idle":count("idle")},
-                "agents":agents}),
-            )
+                "agents":agents});
+            if let Some(sections) = sections {
+                result["plugin_sections"] = json!(sections);
+            }
+            Ok(result)
         },
         Operation::AssistantReply { agent, run, filter } => {
             let live = target(senders, &agent)?;

@@ -1,5 +1,5 @@
 //! Declarative agent card registrations. A section reservation alone never authorizes a card.
-use super::{PluginId, WebHost};
+use super::{valid_label, PluginId, WebHost};
 use crate::yinz_exports::web_agents::valid_annotation_key;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -23,6 +23,7 @@ pub(super) struct Registration {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PublishedCard {
+    pub plugin: PluginId,
     pub mapping: WebAgentCard,
     pub registration: String,
     pub revision: uuid::Uuid,
@@ -32,6 +33,7 @@ impl Registration {
     fn published(&self, state: &super::State) -> Option<PublishedCard> {
         let section = self.owned_section(state)?;
         self.permitted().then(|| PublishedCard {
+            plugin: self.plugin,
             mapping: self.mapping.clone(),
             registration: section.registration.clone(),
             revision: self.revision,
@@ -65,13 +67,6 @@ fn token(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
 }
 
-fn valid_action(id: &str, label: &str) -> bool {
-    token(id)
-        && super::nonblank_label(label)
-        && label.chars().count() <= 32
-        && !label.chars().any(char::is_control)
-}
-
 pub(super) fn prune(state: &mut super::State) {
     state.cards.retain(|card| {
         state
@@ -100,12 +95,16 @@ impl WebHost {
                 && mapping
                     .action
                     .as_ref()
-                    .is_none_or(|a| valid_action(&a.id, &a.label))
+                    .is_none_or(|a| token(&a.id) && valid_label(&a.label))
+                && mapping
+                    .inspector_label
+                    .as_ref()
+                    .is_none_or(|label| { mapping.link.is_some() && valid_label(label) })
                 && mapping.timeline.as_ref().is_none_or(|timeline| {
                     (!timeline.run_link || mapping.link.is_some())
                         && (timeline.run_link || timeline.event_field.is_some())
                         && timeline.action.as_ref().is_none_or(|a| {
-                            timeline.event_field.is_some() && valid_action(&a.id, &a.label)
+                            timeline.event_field.is_some() && token(&a.id) && valid_label(&a.label)
                         })
                         && timeline.event_field.as_deref().is_none_or(token)
                 })
@@ -152,20 +151,34 @@ impl WebHost {
     /// Called once after the native snapshot, including any wait for labels. Check each
     /// publisher independently even when another publisher selected the same key.
     pub(crate) fn agent_cards(&self, app: PluginId, generation: Option<u64>) -> Vec<PublishedCard> {
+        self.agent_card_snapshot(app, generation, false).0
+    }
+
+    /// Take the section directory and the mappings under the same lock. This read
+    /// must not acknowledge the app's separate page-publication notices.
+    pub(crate) fn agent_card_snapshot(
+        &self,
+        app: PluginId,
+        generation: Option<u64>,
+        include_sections: bool,
+    ) -> (Vec<PublishedCard>, Option<Vec<super::WebSection>>) {
         let state = self.state();
-        if state.cards.is_empty()
-            || !Self::sections_active_in(&state)
+        if !Self::sections_active_in(&state)
             || state.target != Some(app)
             || generation.is_none()
             || Self::selected_in(&state, app) != generation
         {
-            return Vec::new();
+            return (Vec::new(), None);
         }
-        state
+        let cards = state
             .cards
             .iter()
             .filter_map(|card| card.published(&state))
-            .collect()
+            .collect();
+        (
+            cards,
+            include_sections.then(|| Self::section_directory(&state)),
+        )
     }
 
     /// The executor has already resolved the path. Check the publisher and its live

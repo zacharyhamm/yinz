@@ -1,7 +1,8 @@
 // Plugin section lifecycle (DOM-free).
 //
 // A registered section names a same-origin module that exports
-// `mount(element, ctx)`. mount may return a cleanup function or an object with
+// `mount(element, ctx)` and optionally `mountInspector(element, ctx)`.
+// Either may resolve to a cleanup function or an object with
 // optional `unmount()` and `update({ path })`. The host loads the module once
 // per URL, mounts it, passes subpath changes to update (or remounts without
 // one), and turns every import, export or lifecycle failure into an 'error'
@@ -63,7 +64,7 @@ function sendRequest(send, options, signal) {
  * The module's only supported API. `controller` is the host's per-mount state:
  * { active, signal, path, unsubscribe: Set }.
  */
-export function createSectionContext({ env, section, controller }) {
+export function createSectionContext({ env, section, controller, inspector = null }) {
   const live = () => controller.active;
   const api = Object.freeze({
     get(path, options) {
@@ -89,6 +90,9 @@ export function createSectionContext({ env, section, controller }) {
   });
   return Object.freeze({
     api,
+    ...(inspector ? { inspector: Object.freeze({
+      card: inspector.card, agent: Object.freeze({ ...inspector.agent }), run: inspector.run,
+    }) } : {}),
     section: Object.freeze({ id: section.id, label: section.label }),
     get route() {
       return Object.freeze({ path: controller.path });
@@ -155,6 +159,7 @@ function logSectionError(error, section) {
  */
 export function createSectionHost({
   importModule, element, makeContext, onState = () => {}, cache = new Map(), logError = logSectionError,
+  entry = 'mount',
 }) {
   let generation = 0;
   let mounted = null; // { controller, instance }
@@ -168,12 +173,16 @@ export function createSectionHost({
     if (!closed) onState(next);
   }
 
-  function fail(error, { unloaded = false } = {}) {
+  function log(error, section) {
     try {
-      logError(error, current?.section);
+      logError(error, section);
     } catch {
       // Reporting must not turn a contained failure into an uncaught one.
     }
+  }
+
+  function fail(error, { unloaded = false } = {}) {
+    log(error, current?.section);
     report({ status: 'error', error: describe(error), unloaded });
   }
 
@@ -194,7 +203,8 @@ export function createSectionHost({
     const { controller, instance } = previous;
     deactivate(controller);
     try {
-      instance.unmount?.();
+      const cleanup = instance.unmount?.();
+      if (cleanup?.then) Promise.resolve(cleanup).catch(error => log(error, previous.section));
       return true;
     } catch (error) {
       fail(error);
@@ -224,22 +234,31 @@ export function createSectionHost({
       return;
     }
     if (ticket !== generation || closed) return;
-    if (!namespace || typeof namespace.mount !== 'function') {
-      fail(new Error('section module does not export mount(element, ctx)'));
+    if (!namespace || typeof namespace[entry] !== 'function') {
+      fail(new Error(`section module does not export ${entry}(element, ctx)`));
       return;
     }
     const abort = new AbortController();
     const controller = { active: true, abort, signal: abort.signal, path, unsubscribe: new Set() };
-    let instance;
+    // Make even a pending mount abortable. A late cleanup belongs to this
+    // detached element only, and cannot replace a newer view or its status.
+    mounted = { controller, section, instance: {} };
     try {
       const ctx = makeContext(controller, section);
-      instance = normalize(namespace.mount(element, ctx));
+      const result = namespace[entry](element, ctx);
+      const instance = normalize(result?.then ? await result : result);
+      if (!controller.active) {
+        await instance.unmount?.();
+        return;
+      }
+      mounted.instance = instance;
     } catch (error) {
+      if (!controller.active) return;
+      mounted = null;
       deactivate(controller);
       fail(error);
       return;
     }
-    mounted = { controller, instance };
     report({ status: 'ready' });
   }
 

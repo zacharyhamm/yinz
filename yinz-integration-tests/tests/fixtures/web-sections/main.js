@@ -91,3 +91,27 @@ export function mount(element, ctx) {
     },
   };
 }
+
+// The Inspector receives a fresh mount for every verified selection.
+export async function mountInspector(element, ctx) {
+  const { agent, card, run } = ctx.inspector;
+  const doc = element.ownerDocument;
+  const reply = await ctx.api.get(`/api/plugins/${ctx.section.id}/${ctx.route.path}`);
+  if (ctx.signal.aborted) return;
+  if (!reply.ok) throw new Error('fixture discussion failed');
+  const heading = text(doc, 'h2', 'fixture-discussion');
+  heading.textContent = reply.data.description;
+  const identity = text(doc, 'p', 'fixture-agent');
+  identity.textContent = JSON.stringify({ agent, card, run });
+  const comments = text(doc, 'ol', 'fixture-comments');
+  for (const comment of reply.data.comments) {
+    const line = doc.createElement('li');
+    line.textContent = comment;
+    comments.append(line);
+  }
+  element.append(heading, identity, comments, button(doc, 'fixture-full', 'Open section', () => ctx.navigate(ctx.route.path)));
+  return () => {
+    element.replaceChildren();
+    doc.body.dataset.inspectorClosed = String(Number(doc.body.dataset.inspectorClosed || 0) + 1);
+  };
+}

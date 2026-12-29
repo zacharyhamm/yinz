@@ -11,7 +11,7 @@
 // while the URL keeps tab=split.
 
 import { isScopedPeer, sameTarget, targetOf, validTarget } from './submission.js';
-import { validSectionId } from './api.js';
+import { validSectionId, validSectionLabel } from './api.js';
 
 export { isScopedPeer };
 
@@ -164,6 +164,12 @@ export function agentCardItems(raw, sections, agent = null, event = null) {
     if (seen.has(key)) continue;
     seen.add(key);
     const mapped = { key, owner, text, badge, href: path === undefined ? null : sectionHash(section, path) };
+    const tab = item.inspector;
+    if (path && validSectionLabel(tab?.label) && Number.isSafeInteger(tab.publisher) && tab.publisher >= 0 &&
+        typeof tab.version === 'string' && /^[a-f0-9]{64}$/.test(tab.version) &&
+        /^[a-f0-9]{32}$/.test(registration) && owner.module?.startsWith(`/static/plugins/${section}/`)) {
+      mapped.inspector = { id: `plugin-${tab.publisher}-${id}`, card: id, label: tab.label, path, version: tab.version };
+    }
     const { label, selection } = item.action ?? {};
     const target = selection?.event;
     if (typeof label === 'string' && label.trim() && [...label].length <= 32 && !/[\u0000-\u001f\u007f-\u009f]/.test(label) &&
@@ -194,6 +200,22 @@ export function detailCardGroups(listed, live, run, sections) {
     groups.get(item.owner).push(item);
   }
   return [...groups];
+}
+
+// A list match alone cannot confirm a recorded run. The two polls must agree
+// on the exact mapping, section registration, path and conversation.
+export function inspectorViews(groups, agent, run, versions) {
+  const views = [];
+  if (!groups || !validTarget(agent)) return views;
+  for (const [section, items] of groups) {
+    for (const { inspector } of items) {
+      if (!inspector || (run && !versions?.includes(inspector.version))) continue;
+      const { id, card, label, path, version } = inspector;
+      const key = JSON.stringify([id, section.registration, version, agent.id, agent.kind, agent.session_id, run, path]);
+      views.push({ id, key, label, section, path, card, agent, run: run ?? null });
+    }
+  }
+  return views;
 }
 
 function parseSection(text, sections) {

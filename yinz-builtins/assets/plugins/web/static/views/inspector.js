@@ -4,7 +4,7 @@
 // (app.js) so it survives agent switches; this module owns focus and dismissal.
 //
 // Tabs are entries of the `tabs` array ({ id, label, render, indicator }):
-// Info, Reader, Keys and Prompts. DetailView owns the selection, so the
+// Info, Reader, Keys, Prompts and matched plugin sections. DetailView owns the selection, so the
 // Timeline, the action toolbar, Term and the Composer can open a tab.
 //
 // In column mode the inspector can hold one contextual task instead (`task`:
@@ -281,6 +281,15 @@ export function Inspector({ mode, open, focusRequest, consumeFocus, setOpen, tab
       focus.within.current = false;
     }
   }, [shown, focusRequest, !!task]);
+
+  // If a publisher disappears or replaces the focused view, restore the
+  // tab stop without disturbing focus in the center or agent list.
+  useLayoutEffect(() => {
+    if (!open || task || !active) return;
+    const button = document.getElementById(`inspector-tab-${active.id}`);
+    if (focus.within.current && document.activeElement === document.body) button?.focus({ preventScroll: true });
+    button?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }, [open, !!task, active?.id, active?.key]);
 
   // The drawer is non-modal: no focus trap. It closes when the user leaves it by
   // pointer, keyboard focus or typing elsewhere, so it never covers the control

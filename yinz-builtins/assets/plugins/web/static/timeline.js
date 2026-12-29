@@ -345,7 +345,8 @@ function mergeDisplay(store, page, previous, delayed) {
     }
     if (events.length <= 16) notes.push({ ...group, events });
   }
-  return { target, notes, links: delayed ? prior?.links ?? [] : data.links };
+  const inspectors = delayed ? prior?.inspectors : Array.isArray(data.inspectors) ? data.inspectors.slice(0, 8) : [];
+  return { target, notes, inspectors, links: delayed ? prior?.links ?? [] : data.links };
 }
 
 /**
@@ -508,6 +509,11 @@ export class TimelineStore {
     // A missing archive is confirmed, but the next successful reply starts anew.
     this.loaded = !unavailable;
     return { applied: true, retargeted: switched && previousRun !== null, unavailable };
+  }
+
+  inspectorVersions() {
+    return sameTarget(this.display?.target, controlTarget(this.meta.live)) && this.meta.live.run === this.run
+      ? this.display.inspectors : null;
   }
 
   pluginItems(sections) {

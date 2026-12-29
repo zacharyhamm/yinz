@@ -181,7 +181,7 @@ function agents(fx) {
   if (fx.rows) return {
     session: fx.session ?? 'browser-check', now_ms: Date.now(),
     counts: fx.counts ?? Object.fromEntries(['waiting', 'busy', 'idle'].map((s) => [s, fx.rows.filter((r) => r.state === s).length])),
-    agents: fx.rows,
+    agents: fx.rows, plugin_sections: fx.sections,
   };
   return {
     session: 'browser-check', now_ms: Date.now(), counts: { waiting: 1, busy: 1, idle: 1 },
@@ -315,7 +315,7 @@ function history(fx, q) {
   }
   return {
     run, retargeted, agent_gone: !!agent && !live, live,
-    plugin_timeline: fx.timeline?.(events),
+    plugin_timeline: fx.timeline?.(events, run),
     header: headerFields(fx, run),
     events, earlier, next_from: null, previous_run: run === 'run-7' ? 'run-6' : null, origin_run: null, resumable: false,
     activity_ranges: [], navigation, status: '',
@@ -7734,6 +7734,17 @@ async function sectionsActions(open, width) {
   if (phone) await page.tap('#tab-details');
   const panel = phone ? '.details-panel' : '#inspector-panel-info';
   await textUntil(page, panel + ' .plugin-action [role=status]', 'Done', 'shared card result');
+  const lab = page.getByRole('tab', { name: 'Lab', exact: true });
+  if (phone) {
+    check(!await lab.count() && await exists(page, '.details-panel .plugin-card a'), 'phone lost the shortcut or mounted a tab');
+  } else {
+    await lab.press('Enter');
+    await textUntil(page, '#fixture-discussion', 'Discussion of lab #3618', 'live Inspector discussion');
+    await textUntil(page, '#fixture-agent', 'web-native', 'live Inspector conversation');
+    check(await page.locator('#fixture-comments li').count() === 2, 'missing discussion thread');
+    await lab.press('Home');
+    await focusedOn(page, 'inspector-tab-info', 'Home returns to Info');
+  }
   await activate(page.locator(panel + ' .plugin-action button'));
   await textUntil(page, panel + ' .plugin-action [role=status]', 'Done', 'detail action finished');
   if (phone) await page.tap('#tab-timeline');
@@ -8001,6 +8012,111 @@ async function sectionsResumedVisits(open) {
     if (!widen) await link.waitFor();
   }
   check(!await exists(page, '.plugin-card'), 'removed issue returned after delivery');
+}
+
+async function sectionsInspectorTabs(open) {
+  const { page, fx, guard } = await open({ viewport: { width: 1280, height: 800 } });
+  await useSlowPolling(page, { list_ms: 600000, tail_ms: 600000 });
+  fx.live.state = 'busy';
+  const first = row(fx, AGENT_ID, 'busy');
+  const second = row(fx, 'live:dev:8', 'busy');
+  const third = row(fx, 'live:dev:9', 'busy');
+  fx.rows = [first, second, third];
+  await openApp(page, '#/s/lab');
+  await fixtureReady(page);
+  fx.sections = await page.evaluate(() => JSON.parse(document.getElementById('yinz-config').textContent).sections);
+  const section = id => fx.sections.find(s => s.id === id);
+  const card = (id, number, publisher, digit, label) => ({
+    ...issueLink(section(id).registration, number), section: id,
+    inspector: { label, publisher, version: digit.repeat(64) },
+  });
+  const long = 'W'.repeat(32);
+  first.plugin_cards = [card('lab', 3618, 1, 'a', 'Lab'), card('fixture', 17, 2, 'b', long)];
+  second.plugin_cards = [card('lab', 495, 1, 'c', 'Lab')];
+  fx.timeline = (_, run) => ({ run, notes: [], links: [],
+    inspectors: fx.rows.find(row => row.run === run)?.plugin_cards?.map(item => item.inspector.version) ?? [] });
+  await page.click('#fixture-timeline');
+  const lab = page.getByRole('tab', { name: 'Lab', exact: true });
+  const rival = page.getByRole('tab', { name: long });
+  const info = page.locator('#inspector-tab-info');
+  const loaded = number => textUntil(page, '#fixture-discussion', 'lab #' + number, 'selected discussion');
+  const closed = () => page.evaluate(() => Number(document.body.dataset.inspectorClosed || 0));
+  await lab.waitFor();
+  await page.locator('#inspector-resizer').press('Home');
+  await noHorizontalOverflow(page, '280px Inspector');
+  check(await rival.evaluate(el => el.scrollWidth <= el.clientWidth && el.closest('.inspector-tabs').scrollWidth <= el.closest('.inspector-tabs').clientWidth),
+    'long Inspector tab label clipped');
+  check(!await page.evaluate(() => window.__yinzFetches.some(r => r.p.includes('/issues/'))), 'unselected tab loaded');
+  await page.locator('#timeline [data-key="e25"]').evaluate(el => el.scrollIntoView({ block: 'start' }));
+  await nextFrame(page);
+  const saved = await timelineAnchor(page);
+  const hash = hashOf(page);
+  await info.press('End');
+  await textUntil(page, '#fixture-discussion', 'fixture #17', 'End selects the last publisher');
+  await rival.press('ArrowLeft');
+  await loaded(3618);
+  check(await isFocused(lab) && await closed() === 1, 'arrow selection lost focus or leaked the previous view');
+  await page.focus('#fixture-full');
+  first.plugin_cards[0].text = '#3618 · updated';
+  await fixturePoll(page, fx);
+  check(await closed() === 1 && hashOf(page) === hash, 'poll replaced the discussion or navigated');
+  await focusedOn(page, 'fixture-full', 'refresh preserves plugin focus');
+  await sameAnchor(page, saved, 'Inspector refresh');
+  await page.click('#inspector-toggle');
+  check(await closed() === 2, 'hiding the Inspector did not clean up');
+  await holdResponse(page, '/api/plugins/lab/issues/3618');
+  await page.click('#inspector-toggle');
+  await waitForHeldResponse(page);
+  await page.click(cardSelector(second.id) + ' .agent-open-area');
+  await loaded(495);
+  await releaseResponse(page);
+  await textUntil(page, '#fixture-agent', 'run-8', 'new conversation survives a late reply');
+  check(!await rival.count() && await lab.getAttribute('aria-selected') === 'true', 'active match did not follow the agent');
+  await page.click(cardSelector(third.id) + ' .agent-open-area');
+  await textUntil(page, '#details', 'run-9', 'unmatched agent falls back to Info');
+  check(!await lab.count() && await info.getAttribute('aria-selected') === 'true', 'stale Inspector selection');
+
+  await page.click(cardSelector(first.id) + ' .agent-open-area');
+  guard.expect(SECTION_FAILURE);
+  await page.route(ORIGIN + '/api/plugins/lab/issues/3618', route => route.fulfill({ status: 503, json: {} }), { times: 1 });
+  await lab.click();
+  await textUntil(page, '.inspector-section [role=alert]', 'could not be shown', 'failed plugin view');
+  await lab.press('ArrowRight');
+  await textUntil(page, '#fixture-discussion', 'fixture #17', 'other publisher remains usable');
+  await rival.press('ArrowLeft');
+  await loaded(3618);
+  await page.focus('#fixture-full');
+  const prior = section('lab').registration;
+  first.plugin_cards.shift();
+  await fixturePoll(page, fx);
+  await focusedOn(page, 'inspector-tab-info', 'retired view returns focus to Info despite reserved ID');
+  check(!await lab.count() && await rival.count() === 1, 'retirement affected another publisher');
+
+  // Simulate a new directory in this already-open page. The real HTTP tests
+  // check that the retired registration URL no longer serves a module.
+  const renewed = 'd'.repeat(32);
+  section('lab').registration = renewed;
+  const module = registration => ORIGIN + '/static/plugins/_/' + registration + '/lab/main.js';
+  let imported = false;
+  await page.route(module(renewed), async route => {
+    imported = true;
+    const response = await route.fetch({ url: module(prior) });
+    const body = (await response.text()).replace('Mounted ', 'Renewed ');
+    await route.fulfill({ response, body });
+  });
+  first.plugin_cards.unshift(card('lab', 42, 1, 'e', 'Lab'));
+  await fixturePoll(page, fx);
+  await lab.click();
+  await loaded(42);
+  check(imported, 'reload reused the cached module');
+  first.ref = REF7B;
+  await fixturePoll(page, fx, '/api/agents');
+  check(!await lab.count() && !await exists(page, '#fixture-discussion'), 'reused pane retained its old discussion');
+  first.ref = REF7;
+  await fixturePoll(page, fx);
+  await page.locator('.plugin-card a[href="#/s/lab/issues/42"]').click();
+  await fixtureReady(page, 'issues/42');
+  await textUntil(page, '#fixture-mounts', 'Renewed', 'Info opens the replacement module');
 }
 
 async function sectionsInspectorHistory(open, width) {
@@ -16558,6 +16674,7 @@ async function main() {
       await scenario(`sections Timeline at ${width}px`, (open) => sectionsTimeline(open, width));
       await scenario(`sections Timeline after agent exit at ${width}px`, (open) => sectionsTimelineAgentGone(open, width));
     }
+    await scenario('matching Inspector tabs, narrow layouts and cleanup', sectionsInspectorTabs);
     await scenario('sections rejected peer actions', sectionsRejectedPeer);
     await scenario('sections matching publisher labels', sectionsMatchingLabels);
     await scenario('sections agent card links on phones', sectionsAgentCard);

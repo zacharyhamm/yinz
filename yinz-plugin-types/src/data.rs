@@ -2287,6 +2287,9 @@ pub struct WebAgentCard {
     /// Invoke on the displayed live agent and conversation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<WebCardAction>,
+    /// Opt in to an Inspector tab using this card's ID and linked section path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inspector_label: Option<String>,
     /// Also use this mapping on the live run's Timeline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeline: Option<WebAgentTimeline>,

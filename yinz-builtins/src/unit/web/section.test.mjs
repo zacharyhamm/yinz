@@ -531,3 +531,74 @@ test('action selections distinguish identical publisher labels and expire with t
   cards[0].action.selection.token = 'c'.repeat(64);
   assert.notEqual(agentCardItems(cards, sections, agent)[0].action.key, first.key);
 });
+
+test('Inspector selection is publisher scoped and needs both live reads for a recorded run', async () => {
+  const { inspectorViews } = await import(staticUrl('app-route.js'));
+  const { refreshedSections } = await import(staticUrl('api.js'));
+  const lab = { ...SECTION, registration: 'a'.repeat(32) };
+  const other = { id: 'other', label: 'Other', module: '/static/plugins/other/main.js', registration: 'b'.repeat(32) };
+  const sections = refreshedSections([lab, other], []);
+  assert.equal(refreshedSections([lab, other], sections), sections);
+  assert.deepEqual(refreshedSections([{ ...lab, module: other.module }], sections), []);
+  const ref = { id: 'live:dev:7', kind: 'codex', session_id: 'one' };
+  const agent = { ref, id: ref.id, run: 'first' };
+  const issue = { id: 'issue', section: 'lab', registration: lab.registration, text: '#1', badge: true, path: 'issues/1',
+    inspector: { label: 'Lab', publisher: 7, version: 'a'.repeat(64) } };
+  const rival = { ...issue, section: 'other', registration: other.registration,
+    inspector: { label: 'Other', publisher: 8, version: 'b'.repeat(64) } };
+  const versions = [issue.inspector.version, rival.inspector.version];
+  const views = (cards, live = agent, allowed = versions, directory = sections) =>
+    inspectorViews(detailCardGroups({ ...agent, plugin_cards: cards }, live, live.run, directory), live.ref, live.run, allowed);
+  const both = views([issue, rival]);
+  assert.deepEqual(both.map(view => view.label), ['Lab', 'Other']);
+  assert.notEqual(both[0].id, both[1].id);
+  assert.equal(views([{ ...issue, text: '#1 · updated' }])[0].key, both[0].key);
+  assert.deepEqual(views([issue], agent, []), []);
+  assert.deepEqual(views([issue], { ...agent, ref: { ...ref, session_id: 'replacement' } }), []);
+  assert.deepEqual(views([issue], { ...agent, run: 'second' }), []);
+  const replacement = { ...lab, registration: 'c'.repeat(32) };
+  const next = refreshedSections([replacement], sections);
+  assert.deepEqual(views([issue], agent, versions, next), []);
+  const updated = views([{ ...issue, registration: replacement.registration }], agent, versions, next)[0];
+  assert.equal(updated.id, both[0].id);
+  assert.notEqual(updated.key, both[0].key);
+  for (const bad of [{ label: ' ' }, { label: 'x'.repeat(33) }, { publisher: 'lab' }, { version: 'bad' }]) {
+    assert.deepEqual(views([{ ...issue, inspector: { ...issue.inspector, ...bad } }]), []);
+  }
+  agent.run = null;
+  assert.equal(views([issue], agent, [])[0].run, null);
+});
+
+test('a slow Inspector aborts immediately, cleans up late and cannot change another view', async () => {
+  const env = fakeEnv();
+  const states = [];
+  let context, finish, cleaned = 0;
+  const host = createSectionHost({
+    element: {}, entry: 'mountInspector',
+    importModule: async () => ({
+      mountInspector(_element, ctx) {
+        context = ctx;
+        ctx.visibility.subscribe(() => {});
+        return new Promise(resolve => { finish = resolve; });
+      },
+    }),
+    makeContext: controller => createSectionContext({ env, section: SECTION, controller,
+      inspector: { card: 'issue', agent: { id: 'pane', kind: 'codex', session_id: 'one' }, run: 'run' } }),
+    onState: state => states.push(state.status),
+  });
+  const pending = host.open(SECTION, 'issues/1');
+  await flush();
+  assert.equal(context.inspector.agent.session_id, 'one');
+  assert.equal(context.route.path, 'issues/1');
+  assert.ok(Object.isFrozen(context.inspector.agent));
+  host.close();
+  assert.equal(context.signal.aborted, true);
+  assert.equal(env.listeners.size, 0);
+  context.navigate('late');
+  context.toast('late');
+  finish(() => { cleaned += 1; });
+  await pending;
+  assert.equal(cleaned, 1);
+  assert.deepEqual(env.calls, []);
+  assert.deepEqual(states, ['loading']);
+});

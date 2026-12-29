@@ -30144,6 +30144,12 @@
         "id": {
           "type": "string"
         },
+        "inspector_label": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "key": {
           "type": "string"
         },

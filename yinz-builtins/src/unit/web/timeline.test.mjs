@@ -906,3 +906,23 @@ test('Timeline renews display separately from cached history, including crossed 
   apply(store.ticket('received'), { retargeted: true, run: 'new', live: { ...live, run: 'new' }, plugin_timeline: display(1) });
   empty();
 });
+
+test('Inspector matches follow the newest confirmed conversation even when earlier pages arrive late', () => {
+  const { cache, route, live, display, navigation } = displayFixture();
+  const store = cache.open(route, 'UTC');
+  const apply = (ticket, version, row = live) => cache.apply(store, 'UTC', ticket, page({
+    live: row, navigation, plugin_timeline: { ...display(), inspectors: [version] },
+  }));
+  apply(store.ticket('latest'), 'first');
+  const earlier = store.ticket('earlier');
+  apply(store.ticket('received'), 'replacement');
+  apply(earlier, 'first');
+  assert.deepEqual(store.inspectorVersions(), ['replacement']);
+  apply(store.ticket('earlier'), 'stale', { ...live, ref: { ...live.ref, session_id: 'different' } });
+  assert.equal(store.inspectorVersions(), null);
+  apply(store.ticket('received'), 'current');
+  const late = store.ticket('earlier');
+  cache.apply(store, 'UTC', store.ticket('received'), page({ live, navigation }));
+  apply(late, 'current');
+  assert.equal(store.inspectorVersions(), null);
+});

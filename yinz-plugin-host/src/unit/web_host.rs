@@ -637,8 +637,10 @@ fn web_agent_cards_follow_section_ownership_and_live_grants_even_for_shared_keys
     claim(&host, LAB, 2, "lab").unwrap();
     claim(&host, RIVAL, 3, "other").unwrap();
     let grants = Arc::new(Mutex::new(Some([RunCommands, ReadApplicationState].into())));
-    let lab = mapping("lab", "issue");
-    let other = mapping("other", "issue");
+    let mut lab = mapping("lab", "issue");
+    lab.inspector_label = Some("Lab".into());
+    let mut other = mapping("other", "issue");
+    other.inspector_label = Some("Other".into());
     assert!(host
         .register_agent_card(RIVAL, 3, lab.clone(), None)
         .is_err());
@@ -658,7 +660,11 @@ fn web_agent_cards_follow_section_ownership_and_live_grants_even_for_shared_keys
     *grants.lock().unwrap() = Some([RunCommands].into());
     assert_eq!(cards(), [updated, second]);
     *grants.lock().unwrap() = Some([RunCommands, ReadApplicationState].into());
+    let (active, directory) = host.agent_card_snapshot(APP, Some(1), true);
     let ticket = host.retire_for_reload(LAB);
+    let (retired, reserved) = host.agent_card_snapshot(APP, Some(1), true);
+    assert_eq!(directory, reserved);
+    assert_eq!(retired, [active[2].clone()]);
     assert_eq!(cards(), std::slice::from_ref(&other));
     instance(&host, LAB, 4);
     assert!(host.register_agent_card(LAB, 4, lab.clone(), None).is_err());
@@ -698,7 +704,7 @@ fn web_agent_card_limits_and_invalid_replacements_are_atomic() {
     assert!(host
         .register_agent_card(third, 4, mapping("third", "extra"), None)
         .is_err());
-    for bad in 0..10 {
+    for bad in 0..14 {
         let mut card = mapping("lab", "0");
         match bad {
             0 => card.label.clear(),
@@ -708,6 +714,13 @@ fn web_agent_card_limits_and_invalid_replacements_are_atomic() {
             4 => card.link.as_mut().unwrap().page = "../other".into(),
             5 => card.id = "x".repeat(33),
             6 => card.label[0].field.clear(),
+            10 => card.inspector_label = Some(" ".into()),
+            11 => card.inspector_label = Some("bad\nlabel".into()),
+            12 => card.inspector_label = Some("x".repeat(33)),
+            13 => {
+                card.link = None;
+                card.inspector_label = Some("Lab".into());
+            },
             _ => {
                 card.link = None;
                 card.timeline = Some(yinz_types::data::WebAgentTimeline {

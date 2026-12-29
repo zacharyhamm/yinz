@@ -7,10 +7,39 @@ import { ShellMenu } from './shell.js';
 import { WorkbenchBar } from './topbar.js';
 
 // The app's only non-literal import. Its URL always comes from the normalized
-// bootstrap (a frozen same-origin plugin asset path), and CSP script-src 'self'
+// section directory (a frozen same-origin plugin asset path), and CSP script-src 'self'
 // still applies to it.
 const importSection = (url) => import(url);
 const modules = new Map();
+
+// A renewed section can reuse the bootstrap module URL. Pin its files,
+// including relative imports, to the registration from the same list read.
+function registeredSection(section) {
+  const module = section.module.replace('/static/plugins/', `/static/plugins/_/${section.registration}/`);
+  return { ...section, module };
+}
+
+// A fresh keyed element isolates late DOM work after a selection change.
+// Identical polling results keep the same element, focus and scroll position.
+export function InspectorSection({ env, view }) {
+  const mountPoint = useRef(null);
+  const [status, setStatus] = useState('loading');
+  useLayoutEffect(() => {
+    const { section, path } = view;
+    const host = createSectionHost({
+      importModule: importSection, entry: 'mountInspector', element: mountPoint.current,
+      makeContext: controller => createSectionContext({ env, section, controller, inspector: view }),
+      onState: state => setStatus(state.status),
+    });
+    host.open(registeredSection(section), path);
+    return () => host.close();
+  }, [view.key]);
+  return html`<div class="inspector-section">
+    ${status === 'loading' ? html`<${Loading} label=${`Loading ${view.label}…`} />` : null}
+    ${status === 'error' ? html`<${Banner} tone="error">${view.label} could not be shown.<//>` : null}
+    <div key="mount" class="section-mount" hidden=${status === 'error'} ref=${mountPoint}></div>
+  </div>`;
+}
 
 // Controls that a tier change unmounts; focus inside one moves to its
 // counterpart (same id) or to the section's main region.
@@ -41,7 +70,7 @@ function watchContent(element) {
   };
 }
 
-export function SectionPage({ env, route, section, tiers }) {
+export function SectionPage({ env, route, section, renewed, tiers }) {
   const [tier, setTier] = useState(tiers.current);
   const desktop = tier === 'desktop';
   const [menu, setMenu] = useState(false);
@@ -95,12 +124,12 @@ export function SectionPage({ env, route, section, tiers }) {
       onState: setHostState,
     });
     host.current = instance;
-    instance.open(section, routePath.current);
+    instance.open(renewed ? registeredSection(section) : section, routePath.current);
     return () => {
       instance.close();
       if (host.current === instance) host.current = null;
     };
-  }, [section.id, section.module]);
+  }, [section.id, section.module, section.registration]);
 
   useLayoutEffect(() => {
     host.current?.update(route.path);
