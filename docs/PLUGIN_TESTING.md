@@ -100,7 +100,8 @@ cargo x integration-test -- --test plugin_testing -j 16 -E 'test(external_fixtur
 
 See [SDK conformance checks](../yinz-plugin-sdk/DEPENDENCIES.md#native-conformance)
 for the v1 peer and [reference replay](../yinz-plugin-host/src/unit/plugin_tests/fixtures/reference/README.md)
-for historical traces.
+for historical traces. The [JSON v1 delivery baseline](PLUGIN_DELIVERY_BASELINE.md)
+measures real parent and worker callbacks in an opt-in host test.
 
 ### Manifest paths
 
