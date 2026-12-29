@@ -1335,6 +1335,43 @@ fn two_native_clients_of_different_sizes_show_one_image_at_their_own_offsets() {
     assert_eq!(at(large), (30 + 100, 40 + 100));
 }
 
+/// The first frame has already been acknowledged. Repaint the image pane after each
+/// partial upload, requiring progress until the portable viewer receives its residency.
+fn finish_portable_image(scene: &mut Scene) {
+    let mut received = 0;
+    loop {
+        let records = &scene.records[&scene.viewer().client];
+        let mut complete = false;
+        let before = received;
+        for record in records {
+            match record {
+                GraphicsRecord::TransferChunk { offset, data, .. } => {
+                    assert_eq!(*offset as usize, received);
+                    received += data.len();
+                },
+                GraphicsRecord::Residency { medium, .. } => {
+                    assert_eq!(*medium, GraphicsMedium::Transfer);
+                    complete = true;
+                },
+                _ => {},
+            }
+        }
+        assert!(received > before);
+        if complete {
+            assert!(
+                before > 0,
+                "the image exceeds the initial portable allowance"
+            );
+            assert_eq!(received, 256 * 256 * 4);
+            return;
+        }
+        assert!(received < 256 * 256 * 4);
+        assert!(scene.viewer().placements().is_empty());
+        scene.repaint(0);
+        shared_frame(scene);
+    }
+}
+
 #[test]
 fn a_large_image_reaches_a_portable_viewer_in_chunks_and_an_inline_viewer_whole() {
     let mut scene = Scene::new();
@@ -1348,19 +1385,16 @@ fn a_large_image_reaches_a_portable_viewer_in_chunks_and_an_inline_viewer_whole(
     ));
     scene.feed(0, &bytes);
     scene.frame();
-    let medium = |client: u32| {
-        scene.records[&ClientId::new(client)]
-            .iter()
-            .find_map(|record| match record {
-                GraphicsRecord::Residency { medium, .. } => Some(*medium),
-                _ => None,
-            })
-    };
-    assert_eq!(medium(1), Some(GraphicsMedium::Transfer));
-    assert!(scene.records[&ClientId::new(1)]
+    assert!(scene.records[&ClientId::new(2)]
         .iter()
-        .any(|record| matches!(record, GraphicsRecord::TransferChunk { .. })));
-    assert_eq!(medium(2), Some(GraphicsMedium::Inline));
+        .any(|record| matches!(
+            record,
+            GraphicsRecord::Residency {
+                medium: GraphicsMedium::Inline,
+                ..
+            }
+        )));
+    finish_portable_image(&mut scene);
     for viewer in &scene.viewers {
         let placements = viewer.placements();
         assert_eq!(placements.len(), 1, "viewer {}", viewer.client);
@@ -1542,17 +1576,7 @@ fn a_large_image_reaches_a_shared_viewer_as_a_file_and_composes_like_the_portabl
     let sent = shared_frame(&mut scene);
     let first = sent[&shared].clone();
     assert_eq!(first.len(), 1, "one staged file");
-    let portable = &scene.records[&ClientId::new(1)];
-    assert!(portable.iter().any(|record| matches!(
-        record,
-        GraphicsRecord::Residency {
-            medium: GraphicsMedium::Transfer,
-            ..
-        }
-    )));
-    assert!(portable
-        .iter()
-        .any(|record| matches!(record, GraphicsRecord::TransferChunk { .. })));
+    finish_portable_image(&mut scene);
     // Wider and taller than the 20x10 pane: the writer clips its source to the pane's content.
     let clipped = (0, 0, 190, 180);
     let quad = composed_alike(&scene, &[((1, 1), clipped)], rect(0, 0, 20, 10));

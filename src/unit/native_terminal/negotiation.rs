@@ -652,6 +652,7 @@ fn render_negotiation_established_forward_uses_portable_pixels_and_terminal_asse
     let mut upstream = server(&fixture);
     let (mut state, generation) = exchange(&mut client, &mut upstream, false);
     trigger(&fixture, "image-1");
+    let mut pixels = std::collections::HashMap::<u64, Vec<u8>>::new();
     let image_id = loop {
         let packet = read_packet(&mut upstream);
         let message = server_message(&packet);
@@ -659,15 +660,16 @@ fn render_negotiation_established_forward_uses_portable_pixels_and_terminal_asse
         if let Server::RenderFrame { frame } = message {
             let applied = state.apply_frame(&frame).unwrap();
             forward_ack(&mut client, &mut upstream, applied.seq, &generation);
-            let carried = Carried::of(&frame);
+            // The residency names the transfer only after its last chunk arrives.
+            for (transfer, data) in Carried::of(&frame).data {
+                pixels.entry(transfer).or_default().extend(data);
+            }
             if let Some((id, wire_id)) =
                 decode(&frame)
                     .unwrap()
                     .graphics()
                     .into_iter()
                     .find_map(|r| match r {
-                        // A threshold-sized image is chunked for a forwarded viewer: the
-                        // residency names a transfer whose chunks this frame carried.
                         GraphicsRecord::Residency {
                             id,
                             medium,
@@ -682,7 +684,7 @@ fn render_negotiation_established_forward_uses_portable_pixels_and_terminal_asse
                         _ => None,
                     })
             {
-                assert_eq!(carried.data[&wire_id], [1, 72, 13, 255].repeat(256 * 256));
+                assert_eq!(pixels[&wire_id], [1, 72, 13, 255].repeat(256 * 256));
                 break id;
             }
         }
