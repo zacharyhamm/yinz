@@ -116,11 +116,14 @@ postcard/1;dir={direction};id={id};name={name};revision={revision};len=var-u32;t
   packet variant under the same ID. Keep unrelated identities unchanged.
   Version incompatible envelope changes separately.
 - Add a reader and writer sample and independently checked frame per new
-  revision. Update the table and handshake transcript, reviewing the diff
-  against the published identities. Never replace old golden bytes to make
+  revision in registry order. Include every revision in the table and both
+  transcript inventories, selecting only the highest revision per ID. The
+  golden test negotiates each revision separately. Review the diff against
+  the published identities. Never replace old golden bytes to make
   a changed layout pass. Run `cargo x test -p yinz-plugin-protocol -E 'test(postcard)'`.
 - To retire a revision, withdraw it from the advertised inventory while
   retaining its codec, identity, historical transcript and golden test.
   When withdrawing the last revision, reserve the ID permanently in
   `RETIRED_IDS` and retain its historical reader and writer outside active
-  dispatch. A retired number never identifies another message.
+  dispatch. A retired number never identifies another message. Older peers
+  may still advertise it. Omit it if optional and decline if required.

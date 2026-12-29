@@ -8,6 +8,15 @@ fn handshake() -> Handshake {
     Handshake::after_ready(&ready).unwrap()
 }
 
+// Model a peer that supports only this revision of the message under test.
+pub(in crate::postcard) fn negotiate_revision(id: u16, revision: u16) -> Negotiated {
+    let mut peer = Inventory::local();
+    peer.revisions
+        .retain(|r| r.id != id || r.revision == revision);
+    let offer = Control::Offer(peer).frame().unwrap();
+    handshake().respond(&offer).unwrap().1.unwrap()
+}
+
 fn extra(inventory: &mut Inventory, id: u16, revision: u16) {
     let old = inventory.revisions.iter().find(|r| r.id == id).unwrap();
     inventory.revisions.push(Revision {
@@ -20,6 +29,8 @@ fn extra(inventory: &mut Inventory, id: u16, revision: u16) {
 #[test]
 fn unequal_sets_pick_highest_matching_identity_per_message() {
     let mut host = Inventory::local();
+    // Start from the original revisions before simulating independent upgrades.
+    host.revisions.retain(|r| r.revision == 1);
     let mut runner = host.clone();
     for id in [2, 3] {
         extra(&mut host, id, 2);
@@ -46,6 +57,58 @@ fn unequal_sets_pick_highest_matching_identity_per_message() {
 }
 
 #[test]
+fn retired_peer_ids_are_unmatched_in_either_role() {
+    let id = u16::MAX;
+    assert!(crate::postcard::check_ids(&[id]).is_err());
+    let local = Inventory::local();
+    let expected = select(&local, &local).unwrap().unwrap();
+    let mut older = local.clone();
+    older.revisions.push(Revision {
+        id,
+        revision: 1,
+        identity: "a".repeat(64),
+        required: false,
+    });
+
+    let offer = Control::Offer(older.clone()).frame().unwrap();
+    let (_, runner) = handshake().respond(&offer).unwrap();
+    assert_eq!(runner.unwrap().0, expected);
+    let reply = Control::Selection(Selection {
+        runner: older.clone(),
+        selected: expected.clone(),
+    })
+    .frame()
+    .unwrap();
+    assert_eq!(handshake().accept(&reply).unwrap().unwrap().0, expected);
+
+    older.revisions.last_mut().unwrap().required = true;
+    let offer = Control::Offer(older.clone()).frame().unwrap();
+    let (reply, runner) = handshake().respond(&offer).unwrap();
+    assert!(runner.is_none());
+    assert!(matches!(
+        Control::read(&reply).unwrap(),
+        Control::Decline(_)
+    ));
+    let decline = Control::Decline(older).frame().unwrap();
+    assert!(handshake().accept(&decline).unwrap().is_none());
+}
+
+#[test]
+fn zero_id_or_revision_is_invalid_even_for_an_optional_peer_message() {
+    for (id, revision) in [(0, 1), (u16::MAX, 0)] {
+        let mut peer = Inventory::local();
+        peer.revisions.push(Revision {
+            id,
+            revision,
+            identity: "a".repeat(64),
+            required: false,
+        });
+        let offer = Control::Offer(peer).frame().unwrap();
+        assert!(handshake().respond(&offer).is_err());
+    }
+}
+
+#[test]
 fn missing_command_reply_or_completion_and_incompatible_envelope_decline() {
     for id in [2, 3, 4, 0] {
         let mut peer = Inventory::local();
@@ -69,21 +132,15 @@ fn missing_command_reply_or_completion_and_incompatible_envelope_decline() {
 #[test]
 fn unsupported_optional_messages_are_unavailable_in_both_directions() {
     let mut peer = Inventory::local();
-    peer.revisions
-        .iter_mut()
-        .find(|r| r.id == 13)
-        .unwrap()
-        .identity = "0".repeat(64);
+    for r in peer.revisions.iter_mut().filter(|r| r.id == 13) {
+        r.identity = "0".repeat(64);
+    }
     let (_, negotiated) = handshake()
         .respond(&Control::Offer(peer).frame().unwrap())
         .unwrap();
     let negotiated = negotiated.unwrap();
     assert!(!negotiated.entries().any(|e| e.id == 13));
-    let full = handshake()
-        .respond(&handshake().offer().unwrap())
-        .unwrap()
-        .1
-        .unwrap();
+    let full = negotiate_revision(13, 1);
     let packet = crate::postcard::Packet::Render(crate::postcard::Render {
         call: crate::postcard::Call {
             exchange_id: 3,

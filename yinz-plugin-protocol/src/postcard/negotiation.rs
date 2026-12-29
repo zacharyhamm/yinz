@@ -1,4 +1,4 @@
-use super::{payload, Entry, ENVELOPE, REGISTRY, RETIRED_IDS};
+use super::{payload, Entry, ENVELOPE, REGISTRY};
 use crate::{frame::FrameCodec, v1};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{de, Deserialize, Deserializer, Serialize};
@@ -59,10 +59,8 @@ impl Inventory {
         let mut seen = BTreeSet::new();
         let mut required = BTreeMap::new();
         for r in &self.revisions {
-            ensure!(
-                !RETIRED_IDS.contains(&r.id) && r.revision != 0,
-                "reserved message or revision"
-            );
+            // A peer can still advertise a positive ID retired by this build.
+            ensure!(r.id != 0 && r.revision != 0, "reserved message or revision");
             ensure!(
                 seen.insert((r.id, r.revision)),
                 "duplicate Postcard revision"
@@ -254,4 +252,4 @@ fn bounded<'de, T: Deserialize<'de>, D: Deserializer<'de>>(d: D) -> Result<Vec<T
 
 #[cfg(test)]
 #[path = "../unit/postcard/negotiation.rs"]
-mod tests;
+pub(super) mod tests;

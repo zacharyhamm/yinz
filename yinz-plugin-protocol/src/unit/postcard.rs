@@ -1,16 +1,13 @@
+use super::negotiation::tests::negotiate_revision;
 use super::*;
 use crate::v1;
+use std::collections::BTreeMap;
 use Direction::{HostToRunner, RunnerToHost};
 
 fn handshake() -> Handshake {
     let mut ready = v1::Ready::fixture();
     ready.capabilities.push(CAPABILITY.into());
     Handshake::after_ready(&ready).unwrap()
-}
-
-fn negotiated() -> Negotiated {
-    let (reply, _) = handshake().respond(&handshake().offer().unwrap()).unwrap();
-    handshake().accept(&reply).unwrap().unwrap()
 }
 
 #[test]
@@ -29,8 +26,20 @@ fn transcript_and_documented_registry_are_current() {
     let (reply, runner) = handshake().respond(&offer).unwrap();
     let negotiated = host.accept(&reply).unwrap().unwrap();
     assert_eq!(session.next_id().unwrap(), 2);
-    assert_eq!(negotiated.entries().count(), REGISTRY.len());
-    assert_eq!(runner.unwrap().entries().count(), REGISTRY.len());
+    let mut highest = BTreeMap::new();
+    for entry in REGISTRY.iter() {
+        let revision = highest.entry(entry.id).or_insert(0);
+        *revision = entry.revision.max(*revision);
+    }
+    let expected = highest.into_iter().collect::<Vec<_>>();
+    for peer in [negotiated, runner.unwrap()] {
+        let mut selected = peer
+            .entries()
+            .map(|e| (e.id, e.revision))
+            .collect::<Vec<_>>();
+        selected.sort_unstable();
+        assert_eq!(selected, expected);
+    }
     for frame in [offer, reply] {
         assert_eq!(&frame[HEADER_LEN..], lines.next().unwrap().as_bytes());
     }
@@ -190,7 +199,6 @@ fn samples() -> Vec<Packet<'static>> {
 
 #[test]
 fn every_revision_reads_and_writes_its_frozen_frame() {
-    let negotiated = negotiated();
     let frames = include_str!("postcard/frames.hex")
         .lines()
         .collect::<Vec<_>>();
@@ -203,6 +211,7 @@ fn every_revision_reads_and_writes_its_frozen_frame() {
             .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
             .collect::<Vec<_>>();
         assert_eq!(packet.key(), (entry.id, entry.revision));
+        let negotiated = negotiate_revision(entry.id, entry.revision);
         assert_eq!(
             negotiated.encode(entry.direction, &packet).unwrap(),
             bytes,
@@ -229,7 +238,7 @@ fn command(data: Data<'_>) -> Packet<'_> {
 
 #[test]
 fn opaque_literals_and_native_buffers_survive_nested_round_trip() {
-    let n = negotiated();
+    let n = negotiate_revision(2, 1);
     let json = r#"{"$yinz-bytes":"AA==","n":18446744073709551615,"m":-9223372036854775808,"raw":[1.00,{"base64_utf8":"literal"}]}"#;
     let packet = command(Data::Array(vec![
         Child(Data::Json(Json(json))),
@@ -243,7 +252,7 @@ fn opaque_literals_and_native_buffers_survive_nested_round_trip() {
 
 #[test]
 fn reject_bad_frame_envelope_direction_and_trailing_bytes() {
-    let n = negotiated();
+    let n = negotiate_revision(7, 1);
     let bytes = n.encode(HostToRunner, &Packet::Tick(call())).unwrap();
     for (i, b) in [(3, 0), (4, 2), (5, 2), (7, 255), (9, 2), (12, 3)] {
         let mut changed = bytes.clone();
@@ -276,7 +285,7 @@ fn raw_command(data: &[u8]) -> Vec<u8> {
 
 #[test]
 fn bound_counts_lengths_depth_and_json_before_materializing() {
-    let n = negotiated();
+    let n = negotiate_revision(2, 1);
     for bytes in [
         &[9][..],
         &[0, 1, 255],
@@ -310,7 +319,7 @@ fn bound_counts_lengths_depth_and_json_before_materializing() {
 
 #[test]
 fn inclusive_payload_ceiling_excludes_only_the_prefix() {
-    let n = negotiated();
+    let n = negotiate_revision(2, 1);
     // Envelope, ten-byte grant, two absent options, bytes tag and four-byte length.
     let len = v1::MAX_FRAME - ENVELOPE_LEN - 10 - 2 - 1 - 4;
     let data = vec![0; len + 1];

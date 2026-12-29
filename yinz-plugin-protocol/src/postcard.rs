@@ -18,7 +18,12 @@ const ENVELOPE_LEN: usize = 6;
 const BODY: usize = HEADER_LEN + ENVELOPE_LEN;
 
 /// Never assign a reserved number, even in the opposite direction.
-pub const RETIRED_IDS: &[u16] = &[0];
+pub const RETIRED_IDS: &[u16] = &[
+    0,
+    // Simulate a withdrawn message in unit tests without consuming a wire ID.
+    #[cfg(test)]
+    u16::MAX,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
