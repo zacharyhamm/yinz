@@ -26,10 +26,14 @@ done
 "#;
 const MARKERS: [&str; 3] = ["HOME>", "WEST>", "EAST>"];
 
-fn layout(root: &str) -> String {
-    let [home, west, east] = MARKERS.map(|marker| {
+fn recorders<const N: usize>(root: &str, markers: [&str; N]) -> [String; N] {
+    markers.map(|marker| {
         format!(r#"pane command="bash" {{ args "{root}/record" "{marker}" "{root}/{marker}"; }}"#)
-    });
+    })
+}
+
+fn layout(root: &str) -> String {
+    let [home, west, east] = recorders(root, MARKERS);
     format!(
         r#"layout {{
         tab focus=true {{ {home}; }}
@@ -182,13 +186,23 @@ fn with_local_window(
     record: &str,
     run: impl FnOnce(&mut ForwardedWindow, &dyn Fn() -> [String; 3]),
 ) {
+    with_recorders(record, CONFIG, MARKERS, layout, run);
+}
+
+fn with_recorders<const N: usize>(
+    record: &str,
+    config: &str,
+    markers: [&str; N],
+    layout: impl FnOnce(&str) -> String,
+    run: impl FnOnce(&mut ForwardedWindow, &dyn Fn() -> [String; N]),
+) {
     use interprocess::os::unix::uds_local_socket::Stream;
     use std::os::unix::net::UnixStream;
-    let local = Local::new();
+    let local = Local::without_ssh();
     let root = local.root();
     let name = unique("nav");
     let opts = local.configure("quic");
-    std::fs::write(root.join("config/config.kdl"), CONFIG).unwrap();
+    std::fs::write(root.join("config/config.kdl"), config).unwrap();
     std::fs::write(root.join("record"), record).unwrap();
     local.run(
         &[
@@ -225,7 +239,7 @@ fn with_local_window(
     )
     .unwrap();
     run(&mut window, &|| {
-        MARKERS.map(|marker| std::fs::read_to_string(root.join(marker)).unwrap())
+        markers.map(|marker| std::fs::read_to_string(root.join(marker)).unwrap())
     });
 }
 
@@ -283,4 +297,213 @@ fn remote_run(profile: Profile) -> Result<(), &'static str> {
     drop(window);
     tunnel_released(&local, &name);
     Ok(())
+}
+
+#[test]
+fn focus_preview_delivers_immediate_keys_to_the_server_selected_pane() {
+    with_local_window(RECORD, |w, records| {
+        w.pump_until("home", TIMEOUT, |w| applied(w, MARKERS[0]))
+            .unwrap();
+        w.key("n").unwrap();
+        w.pump_until("west", TIMEOUT, |w| {
+            applied(w, MARKERS[1])
+                && w.shows(MARKERS[2])
+                && w.state().navigation().is_some()
+                && w.pane_metrics_confirmed()
+        })
+        .unwrap();
+        let width = w.cell().0 as i32;
+        w.key("l").unwrap();
+        assert!(applied(w, MARKERS[1]));
+        assert!(w
+            .focus_preview()
+            .is_some_and(|(x, cols)| x > 0 && x <= 45 * width && x + cols as i32 > 45 * width));
+        w.key("1").unwrap();
+        w.pump_until("east typed", TIMEOUT, |w| {
+            applied(w, MARKERS[2]) && w.shows("EAST>1") && w.pane_metrics_confirmed()
+        })
+        .unwrap();
+        w.pointer(4, 5).unwrap();
+        w.left_button(true).unwrap();
+        assert!(applied(w, MARKERS[2]));
+        assert_eq!(w.focus_preview().unwrap().0, 0);
+        w.key("2").unwrap();
+        w.pointer(4, 8).unwrap();
+        w.left_button(false).unwrap();
+        w.key("3").unwrap();
+        w.pump_until("west typed", TIMEOUT, |w| {
+            applied(w, MARKERS[1]) && w.shows("WEST>23")
+        })
+        .unwrap();
+        // No intervening frame. The server moves twice while the client
+        // still sees WEST, and each digit belongs to a different pane.
+        w.key("l").unwrap();
+        w.key("4").unwrap();
+        w.key("h").unwrap();
+        assert!(w.focus_preview().is_none());
+        w.key("5").unwrap();
+        w.pump_until("rapid reversal", TIMEOUT, |w| {
+            applied(w, MARKERS[1]) && w.shows("WEST>235") && w.shows("EAST>14")
+        })
+        .unwrap();
+        finish(
+            w,
+            "focus preview",
+            ["", "235", "14"].map(String::from),
+            records,
+        );
+    });
+}
+
+#[test]
+fn focus_preview_padding_press_then_right_types_in_middle_pane() {
+    let markers = ["LEFT>", "MIDDLE>", "RIGHT>"];
+    with_recorders(
+        RECORD,
+        &format!("{CONFIG}pane_frames false\nfocus_follows_mouse false\n"),
+        markers,
+        |root| {
+            let [a, b, c] = recorders(root, markers);
+            format!(r#"layout {{ pane split_direction="vertical" {{ {a}; {b}; {c}; }}; }}"#)
+        },
+        |w, records| {
+            w.pump_until("left", TIMEOUT, |w| {
+                applied(w, markers[0]) && markers.iter().all(|m| w.shows(m))
+            })
+            .unwrap();
+            w.resize(yinz_types::pane_size::Size { rows: 20, cols: 75 })
+                .unwrap();
+            w.key("l").unwrap();
+            w.pump_until("middle", TIMEOUT, |w| {
+                applied(w, markers[1])
+                    && w.state().size().cols == 75
+                    && w.pane_metrics_confirmed()
+                    && w.state().navigation().is_some()
+            })
+            .unwrap();
+            w.rest_in_left_padding(10);
+            w.left_button(true).unwrap();
+            w.left_button(false).unwrap();
+            assert!(w.focus_preview().is_none());
+            w.key("l").unwrap();
+            assert!(w.focus_preview().is_none());
+            w.key("7").unwrap();
+            w.pump_until("middle typed", TIMEOUT, |w| {
+                applied(w, markers[1]) && w.shows("MIDDLE>7")
+            })
+            .unwrap_or_else(|e| panic!("{e} {:?} {:?}", w.applied_rows(), records()));
+            assert_eq!(records(), ["", "7", ""]);
+        },
+    );
+}
+
+#[test]
+fn focus_preview_defers_default_right_then_down_until_server_delivery() {
+    let markers = ["NW>", "NE>", "SW>", "SE>"];
+    with_recorders(
+        RECORD,
+        "show_startup_tips false",
+        markers,
+        |root| {
+            let [nw, ne, sw, se] = recorders(root, markers);
+            format!(
+                r#"layout {{
+                    pane split_direction="vertical" {{
+                        pane split_direction="horizontal" {{ {nw}; {sw}; }}
+                        pane split_direction="horizontal" {{ {ne}; {se}; }}
+                    }}
+                }}"#
+            )
+        },
+        |w, records| {
+            w.pump_until("top left", TIMEOUT, |w| {
+                applied(w, markers[0]) && markers.iter().all(|m| w.shows(m))
+            })
+            .unwrap();
+            // Publish the viewer measurements with a real grid change.
+            w.resize(yinz_types::pane_size::Size { rows: 20, cols: 70 })
+                .unwrap();
+            w.pump_until("measured top left", TIMEOUT, |w| {
+                applied(w, markers[0])
+                    && w.state().size().cols == 70
+                    && w.state().navigation().is_some()
+                    && w.pane_metrics_confirmed()
+            })
+            .unwrap();
+            // Leave both replies queued until the digit has been sent.
+            w.alt_right().unwrap();
+            assert!(w.focus_preview().is_none());
+            w.alt_down().unwrap();
+            assert!(applied(w, markers[0]));
+            assert!(w.focus_preview().is_none());
+            w.key("7").unwrap();
+            w.pump_until("bottom right typed", TIMEOUT, |w| {
+                applied(w, markers[3]) && w.shows("SE>7")
+            })
+            .unwrap_or_else(|e| panic!("{e} {:?} {:?}", w.applied_rows(), records()));
+            assert_eq!(records(), ["", "", "", "7"]);
+        },
+    );
+}
+
+#[test]
+fn focus_preview_defers_pane_cycle_then_right_until_server_delivery() {
+    for (config, first) in [
+        ("show_startup_tips false", "p"),
+        (
+            r#"show_startup_tips false
+keybinds {
+    normal {
+        bind "q" { SwitchFocus; SwitchToMode "Pane"; }
+        bind "l" { MoveFocus "Right"; }
+    }
+}"#,
+            "q",
+        ),
+    ] {
+        with_recorders(
+            RECORD,
+            config,
+            MARKERS,
+            |root| {
+                let [a, b, c] = recorders(root, MARKERS);
+                format!(r#"layout {{ pane split_direction="vertical" {{ {a}; {b}; {c}; }}; }}"#)
+            },
+            |w, records| {
+                w.pump_until("three panes", TIMEOUT, |w| {
+                    applied(w, MARKERS[0]) && MARKERS.iter().all(|m| w.shows(m))
+                })
+                .unwrap();
+                w.resize(yinz_types::pane_size::Size { rows: 20, cols: 75 })
+                    .unwrap();
+                if first == "p" {
+                    w.control('p').unwrap();
+                }
+                let key = first.parse().unwrap();
+                w.pump_until("measured and routed", TIMEOUT, |w| {
+                    applied(w, MARKERS[0])
+                        && w.state().size().cols == 75
+                        && w.pane_metrics_confirmed()
+                        && w.state().navigation().is_some_and(|nav| {
+                            nav.redirects
+                                .as_ref()
+                                .is_some_and(|keys| keys.contains(&key))
+                        })
+                })
+                .unwrap();
+                w.key(first).unwrap();
+                assert!(w.focus_preview().is_none());
+                w.key("l").unwrap();
+                assert!(applied(w, MARKERS[0]));
+                assert!(w.focus_preview().is_none());
+                w.enter().unwrap();
+                w.key("7").unwrap();
+                w.pump_until("rightmost typed", TIMEOUT, |w| {
+                    applied(w, MARKERS[2]) && w.shows("EAST>7")
+                })
+                .unwrap_or_else(|e| panic!("{e} {:?} {:?}", w.applied_rows(), records()));
+                assert_eq!(records(), ["", "", "7"]);
+            },
+        );
+    }
 }

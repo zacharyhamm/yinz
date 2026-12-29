@@ -226,13 +226,8 @@ pub(crate) mod sequential_ssh {
                 shim().exists(),
                 "no ssh shim; run 'cargo x remote-test --build' first"
             );
-            assert!(binary().exists(), "no {}", binary().display());
-            let dir = tempfile::tempdir().unwrap();
-            let root = dir.path().canonicalize().unwrap();
-            for sub in ["bin", "home", "tmp", "sockets", "config"] {
-                std::fs::create_dir(root.join(sub)).unwrap();
-            }
-            std::fs::write(root.join("config/config.kdl"), "").unwrap();
+            let local = Self::without_ssh();
+            let root = local.root();
             // Command-line options precede the shim's -F, and OpenSSH keeps the first value.
             yinz_test_support::write_warm_script(
                 &root.join("bin/ssh"),
@@ -280,6 +275,17 @@ exec {shim} "$@""#,
                     shim = quote(shim().to_str().unwrap()),
                 ),
             );
+            local
+        }
+
+        fn without_ssh() -> Self {
+            assert!(binary().exists(), "no {}", binary().display());
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            for sub in ["bin", "home", "tmp", "sockets", "config"] {
+                std::fs::create_dir(root.join(sub)).unwrap();
+            }
+            std::fs::write(root.join("config/config.kdl"), "").unwrap();
             Self { dir }
         }
 

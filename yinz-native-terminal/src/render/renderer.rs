@@ -79,6 +79,7 @@ pub struct Frame<'a> {
     pub layer: Option<&'a crate::render::scroll_animation::ScrollLayer>,
     pub trail: Option<&'a crate::render::cursor_trail::TrailMesh>,
     pub splash: Option<&'a crate::render::scene::RowScene>,
+    pub focus: Option<&'a crate::render::scene::RowScene>,
     pub notice: Option<&'a crate::render::scene::RowScene>,
 }
 
@@ -434,6 +435,9 @@ impl Renderer {
                 },
             }
             self.draw_bars(frame.panes, viewport);
+            if let Some(focus) = frame.focus {
+                self.draw_overlay(focus, &atlases, viewport, origin);
+            }
             if let Some(splash) = frame.splash {
                 self.draw_overlay(splash, &atlases, viewport, origin);
             }

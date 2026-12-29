@@ -926,6 +926,10 @@ impl App {
         self.pacer.schedule();
     }
 
+    pub(super) fn has_local_selection(&self) -> bool {
+        self.selection.range().is_some() || self.scaled.selection.is_some()
+    }
+
     pub(super) fn selection_dragging(&self) -> bool {
         self.selection.dragging()
             || self

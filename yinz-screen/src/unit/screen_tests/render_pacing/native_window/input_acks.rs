@@ -322,9 +322,22 @@ fn navigation_metadata_updates_without_text_and_respects_interception() {
         KeyWithModifier::new(BareKey::Char('n')),
         NavigationAction::NextTab,
     )];
-    session.instruct(ScreenInstruction::NavigationShortcuts(CLIENT, keys.clone()));
+    session.instruct(ScreenInstruction::NavigationShortcuts(
+        CLIENT,
+        yinz_types::structured_render::Shortcuts {
+            direct: keys.clone(),
+            held_prefix: true,
+            redirects: vec![KeyWithModifier::new(BareKey::Char('p'))],
+        },
+    ));
     let sent = session.render().only(CLIENT);
-    assert_eq!(sent.navigation.unwrap().shortcuts, keys);
+    let nav = sent.navigation.unwrap();
+    assert_eq!(nav.shortcuts, keys);
+    assert!(nav.held_prefix);
+    assert_eq!(
+        nav.redirects,
+        Some(vec![KeyWithModifier::new(BareKey::Char('p'))])
+    );
     assert_eq!(session.text(CLIENT), before);
     session.ack(CLIENT, sent.seq);
     session.instruct(ScreenInstruction::InterceptKeyPresses(
@@ -332,7 +345,10 @@ fn navigation_metadata_updates_without_text_and_respects_interception() {
         CLIENT,
     ));
     let sent = session.render().only(CLIENT);
-    assert!(sent.navigation.unwrap().shortcuts.is_empty());
+    let intercepted = sent.navigation.unwrap();
+    assert!(intercepted.shortcuts.is_empty());
+    assert!(!intercepted.held_prefix);
+    assert_eq!(intercepted.redirects, Some(vec![]));
     session.ack(CLIENT, sent.seq);
     session.instruct(ScreenInstruction::ClearKeyPressesIntercepts(
         crate::PluginId::new(42),
@@ -341,7 +357,13 @@ fn navigation_metadata_updates_without_text_and_respects_interception() {
     session.handled_and_due(CLIENT, 1);
     let sent = session.render().only(CLIENT);
     assert_eq!(sent.input_ack, Some(1));
-    assert_eq!(sent.navigation.unwrap().shortcuts, keys);
+    let nav = sent.navigation.unwrap();
+    assert_eq!(nav.shortcuts, keys);
+    assert!(nav.held_prefix);
+    assert_eq!(
+        nav.redirects,
+        Some(vec![KeyWithModifier::new(BareKey::Char('p'))])
+    );
 }
 
 #[test]
@@ -359,7 +381,14 @@ fn navigation_metadata_survives_writer_backlog_while_another_tab_repaints() {
         KeyWithModifier::new(BareKey::Char('n')),
         NavigationAction::NextTab,
     )];
-    session.instruct(ScreenInstruction::NavigationShortcuts(CLIENT, keys.clone()));
+    session.instruct(ScreenInstruction::NavigationShortcuts(
+        CLIENT,
+        yinz_types::structured_render::Shortcuts {
+            direct: keys.clone(),
+            held_prefix: true,
+            redirects: vec![KeyWithModifier::new(BareKey::Char('p'))],
+        },
+    ));
     let queued = session.render().only(CLIENT);
     assert_eq!(queued.navigation.unwrap().shortcuts, keys);
     let before = session.text(CLIENT);

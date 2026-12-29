@@ -377,6 +377,16 @@ const COMPOSER_START: Anchor = Anchor {
 };
 
 impl Predictor {
+    /// A mapped shortcut can look like printable text. Count only keys, never
+    /// clicks, and require fresh evidence of echo after either kind of move.
+    pub(crate) fn navigation(&mut self, counted: bool) {
+        self.sent += u64::from(counted);
+        self.kept = None;
+        self.end_run();
+        self.distrust_panes();
+        self.stale_before = self.stale.len();
+    }
+
     /// Record a message written to the server. Call this once for each, in order.
     ///
     /// Key, Text and Paste messages are numbered from 1, as the server's handled count

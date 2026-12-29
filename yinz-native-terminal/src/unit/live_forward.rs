@@ -260,6 +260,18 @@ impl ForwardedWindow {
         self.publish()
     }
 
+    /// Has the server applied this viewer's cell measurements?
+    pub fn pane_metrics_confirmed(&self) -> bool {
+        self.app.pane_metrics_confirmed()
+    }
+
+    /// Pixel bounds of the temporary focus outline on the next local draw.
+    pub fn focus_preview(&self) -> Option<(i32, u32)> {
+        let scene = self.app.focus_outline(Instant::now())?;
+        let edge = scene.rects.first()?;
+        Some((edge.x, edge.width))
+    }
+
     pub fn key(&mut self, text: &str) -> Result<()> {
         self.app.key_pressed(
             &keyboard::Press::new(Key::Character(text.into()), ModifiersState::empty()),
@@ -277,6 +289,14 @@ impl ForwardedWindow {
     fn named(&mut self, key: NamedKey, modifiers: ModifiersState) -> Result<()> {
         self.app
             .key_pressed(&keyboard::Press::new(Key::Named(key), modifiers), false)
+    }
+
+    pub fn alt_right(&mut self) -> Result<()> {
+        self.named(NamedKey::ArrowRight, ModifiersState::ALT)
+    }
+
+    pub fn alt_down(&mut self) -> Result<()> {
+        self.named(NamedKey::ArrowDown, ModifiersState::ALT)
     }
 
     pub fn shift_enter(&mut self) -> Result<()> {
@@ -331,6 +351,18 @@ impl ForwardedWindow {
             device_id: DeviceId::dummy(),
             position,
         })
+    }
+
+    /// Model a pointer already resting in the padding, with no pending hover.
+    pub fn rest_in_left_padding(&mut self, row: usize) {
+        self.app.settings.padding_left = Some(6.0);
+        let origin = self.app.content_origin((0, 0));
+        self.app.pointer = (
+            f64::from(origin.0) - 1.0,
+            f64::from(origin.1) + (row as f64 + 0.5) * f64::from(self.app.cache.metrics().height),
+        );
+        assert!(self.app.pointer_past_grid());
+        assert_eq!(self.app.cell(), (row, 0));
     }
 
     pub fn left_button(&mut self, pressed: bool) -> Result<()> {

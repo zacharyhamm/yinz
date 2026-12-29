@@ -1249,7 +1249,7 @@ impl Screen {
             return None;
         }
         let shortcuts = if self.core.navigation_intercepts.contains(&client) {
-            vec![]
+            Default::default()
         } else {
             state.shortcuts.clone()
         };
@@ -1287,7 +1287,9 @@ impl Screen {
             snapshot: yinz_types::structured_render::Navigation {
                 active,
                 order,
-                shortcuts,
+                shortcuts: shortcuts.direct,
+                redirects: Some(shortcuts.redirects),
+                held_prefix: shortcuts.held_prefix,
                 bars: vec![],
             },
             bars,

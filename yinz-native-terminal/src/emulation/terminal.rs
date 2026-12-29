@@ -419,6 +419,10 @@ impl TerminalState {
             .destination(mouse.token, usize::from(row), usize::from(column))
     }
 
+    pub(crate) fn handled_inputs(&self) -> u64 {
+        self.handled
+    }
+
     pub fn navigation(&self) -> Option<&structured_render::Navigation> {
         self.navigation.as_ref()
     }

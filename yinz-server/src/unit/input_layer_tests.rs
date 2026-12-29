@@ -1046,36 +1046,75 @@ fn navigation_metadata_matches_actual_routing_without_a_geometry_change() {
 bind "h" { MoveFocus "Left"; }
 bind "l" { MoveFocus "Right"; }
 bind "x" { GoToNextTab; GoToPreviousTab; }
+bind "q" { SwitchFocus; }
 bind "s" { WriteChars "private"; }"#,
     );
     let client = fixture.first;
     let shortcuts = |viewer| fixture.with(|session| session.navigation_shortcuts(viewer));
+    assert_eq!(shortcuts(client).redirects, [key("q"), key("x")]);
     let normal = vec![
         (key("h"), Nav::Focus(Direction::Left)),
         (key("l"), Nav::Focus(Direction::Right)),
         (key("n"), Nav::NextTab),
     ];
-    assert_eq!(shortcuts(client), normal);
+    assert_eq!(shortcuts(client).direct, normal);
     assert_eq!(fixture.press(client, "n"), [Action::GoToNextTab]);
     fixture.passthrough(client, true);
-    assert!(shortcuts(client).is_empty());
+    assert!(shortcuts(client).direct.is_empty());
     for k in ["n", "h", "l"] {
         assert_eq!(fixture.press(client, k), write(k, k.as_bytes()));
     }
-    assert_eq!(shortcuts(fixture.second), normal);
+    assert_eq!(shortcuts(fixture.second).direct, normal);
     fixture.passthrough(client, false);
-    assert_eq!(shortcuts(client), normal);
+    assert_eq!(shortcuts(client).direct, normal);
     fixture.mode(client, InputMode::Locked);
-    assert!(shortcuts(client).is_empty());
+    assert!(shortcuts(client).direct.is_empty());
     fixture.mode(client, InputMode::Normal);
     fixture.set(
         client,
         OLD,
         sequences(&[(&["g", "n"], vec![Action::GoToPreviousTab])], true),
     );
-    assert_eq!(shortcuts(client), normal);
+    assert_eq!(shortcuts(client).direct, normal);
+    assert_eq!(shortcuts(client).redirects, [key("g"), key("q"), key("x")]);
     fixture.press(client, "g");
-    assert_eq!(shortcuts(client), [(key("n"), Nav::PreviousTab)]);
+    assert_eq!(shortcuts(client).direct, [(key("n"), Nav::PreviousTab)]);
+    assert!(shortcuts(client).redirects.is_empty());
     assert_eq!(fixture.press(client, "n"), [Action::GoToPreviousTab]);
-    assert_eq!(shortcuts(client), normal);
+    assert_eq!(shortcuts(client).direct, normal);
+}
+
+#[test]
+fn held_focus_continuation_is_directional_until_canceled_or_consumed() {
+    use yinz_types::{geometry::Direction, structured_render::NavigationAction as Nav};
+    let fixture = normal_bindings(r#"bind "l" { MoveFocus "Left"; }"#);
+    let client = fixture.first;
+    let right = Action::MoveFocus {
+        direction: Direction::Right,
+    };
+    fixture.set(
+        client,
+        OLD,
+        sequences(&[(&["g", "l"], vec![right.clone()])], false),
+    );
+    let shortcuts = || fixture.with(|session| session.navigation_shortcuts(client));
+    let normal = shortcuts();
+    assert_eq!(normal.direct, [(key("l"), Nav::Focus(Direction::Left))]);
+    assert_eq!(normal.redirects, [key("g")]);
+    assert!(!normal.held_prefix);
+    for (first, action) in [("Alt Right", Action::NoOp), ("l", right)] {
+        assert_eq!(fixture.press(client, "g"), [Action::NoOp]);
+        let held = shortcuts();
+        assert!(held.held_prefix);
+        assert_eq!(held.direct, [(key("l"), Nav::Focus(Direction::Right))]);
+        assert!(held.redirects.is_empty());
+        assert_eq!(fixture.press(client, first), [action]);
+        assert_eq!(shortcuts(), normal);
+        assert_eq!(
+            fixture.press(client, "l"),
+            [Action::MoveFocus {
+                direction: Direction::Left,
+            }]
+        );
+    }
 }

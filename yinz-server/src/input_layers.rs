@@ -120,17 +120,130 @@ impl InputLayers {
     }
 }
 
+// Only expose keys for actions that can change focus, geometry or key routing.
+// In particular, don't export unrelated bindings such as WriteChars or Copy.
+fn redirects_navigation(action: &Action) -> bool {
+    use Action::*;
+    match action {
+        SkipConfirm { action } => redirects_navigation(action),
+        SwitchToMode { .. }
+        | SwitchModeForAllClients { .. }
+        | Confirm
+        | Deny
+        | Reconfigure { .. }
+        | ToggleCommandPalette
+        | FocusNextPane
+        | FocusPreviousPane
+        | FocusLastPane
+        | FocusPaneTabs
+        | PreviousPaneTab
+        | NextPaneTab
+        | SwitchFocus
+        | MoveFocus { .. }
+        | MoveFocusOrTab { .. }
+        | MovePane { .. }
+        | MovePaneBackwards
+        | Resize { .. }
+        | ToggleFocusFullscreen
+        | ToggleFocusNoUiFullscreen
+        | TogglePaneFrames
+        | TogglePaneEmbedOrFloating
+        | ToggleFloatingPanes
+        | ShowFloatingPanes { .. }
+        | HideFloatingPanes { .. }
+        | CloseFocus
+        | CloseFocusByPaneId { .. }
+        | ClosePaneByRef { .. }
+        | CloseTerminalPane { .. }
+        | ClosePluginPane { .. }
+        | StackPanes { .. }
+        | TogglePanePinned
+        | TogglePanePinnedByPaneId { .. }
+        | TogglePaneEmbedOrFloatingByPaneId { .. }
+        | ToggleFloatingPanesByTabId { .. }
+        | MovePaneByPaneId { .. }
+        | MovePaneBackwardsByPaneId { .. }
+        | ResizeByPaneId { .. }
+        | ChangeFloatingPaneCoordinates { .. }
+        | ToggleFocusFullscreenByPaneId { .. }
+        | ToggleFocusNoUiFullscreenByPaneId { .. }
+        | EditScrollbackByPaneId { .. }
+        | NewPane { .. }
+        | NewBlockingPane { .. }
+        | NewFloatingPane { .. }
+        | NewTiledPane { .. }
+        | NewInPlacePane { .. }
+        | NewStackedPane { .. }
+        | EditFile { .. }
+        | EditScrollback { .. }
+        | Run { .. }
+        | NewTab { .. }
+        | CloseTab
+        | CloseTabById { .. }
+        | WarpPane { .. }
+        | WarpTab { .. }
+        | WarpTabFrom { .. }
+        | AdoptPane { .. }
+        | AdoptTab { .. }
+        | StartOrReloadPlugin { .. }
+        | GoToNextTab
+        | GoToPreviousTab
+        | GoToTab { .. }
+        | GoToTabName { .. }
+        | GoToTabById { .. }
+        | ToggleTab
+        | MoveTab { .. }
+        | NewTabGroup
+        | NewNamedTabGroup { .. }
+        | GoToTabGroupName { .. }
+        | CloseCurrentTabGroup
+        | GoToNextTabGroup
+        | GoToPreviousTabGroup
+        | MovePaneToNextTabGroup
+        | MovePaneToPreviousTabGroup
+        | GoToTabInGroup { .. }
+        | SwitchTabGroup { .. }
+        | CloseTabGroup { .. }
+        | SwitchSession { .. }
+        | LaunchOrFocusPlugin { .. }
+        | LaunchPlugin { .. }
+        | OpenSessions
+        | OpenAgents
+        | NewTiledPluginPane { .. }
+        | NewFloatingPluginPane { .. }
+        | NewInPlacePluginPane { .. }
+        | FocusTerminalPaneWithId { .. }
+        | FocusPluginPaneWithId { .. }
+        | FocusPaneByPaneId { .. }
+        | BreakPane
+        | BreakPaneLeft
+        | BreakPaneRight
+        | FocusHostSession
+        | FocusGuestSession
+        | ToggleHostFullscreen
+        | ActivateNotification
+        | ActivateLastNotification
+        | ReturnFromNotification
+        | PreviousSwapLayoutByTabId { .. }
+        | NextSwapLayoutByTabId { .. }
+        | PreviousSwapLayout
+        | NextSwapLayout
+        | OverrideLayout { .. } => true,
+        _ => false,
+    }
+}
+
 impl SessionMetaData {
     fn navigation_shortcuts(&self, client: ClientId) -> yinz_types::structured_render::Shortcuts {
         use yinz_types::structured_render::NavigationAction as Nav;
         let Some((bindings, mode, _)) = self.get_client_keybinds_and_mode(&client) else {
-            return vec![];
+            return Default::default();
         };
         if self.locked_escapes.contains_key(&client)
             || self.key_passthrough_clients.contains_key(&client)
             || self.command_palette_restore_modes.contains_key(&client)
         {
-            return vec![];
+            return Default::default();
         }
         // Include possible continuations, but use the router's lookup to decide priority,
         // including held sequences, swallowed keys and explicit empty bindings.
@@ -149,23 +262,37 @@ impl SessionMetaData {
                     .flat_map(|binding| &binding.keys),
             )
             .collect::<std::collections::BTreeSet<_>>();
-        candidates
-            .into_iter()
-            .filter_map(|key| {
-                let layer = self.resolve_layer_key(client, bindings, mode, key, &[]);
-                let actions = layer
-                    .actions
-                    .as_ref()
-                    .or_else(|| bindings.get_actions_for_key_in_mode(mode, key))?;
-                let action = match actions.as_slice() {
-                    [Action::GoToNextTab] => Nav::NextTab,
-                    [Action::GoToPreviousTab] => Nav::PreviousTab,
-                    [Action::MoveFocus { direction }] => Nav::Focus(*direction),
-                    _ => return None,
-                };
-                Some((key.clone(), action))
-            })
-            .collect()
+        let mut shortcuts = yinz_types::structured_render::Shortcuts {
+            held_prefix: self.input_layers.1.contains_key(&client),
+            ..Default::default()
+        };
+        for key in candidates {
+            let layer = self.resolve_layer_key(client, bindings, mode, key, &[]);
+            let Some(actions) = layer
+                .actions
+                .as_ref()
+                .or_else(|| bindings.get_actions_for_key_in_mode(mode, key))
+            else {
+                continue;
+            };
+            let action = match actions.as_slice() {
+                [Action::GoToNextTab] => Nav::NextTab,
+                [Action::GoToPreviousTab] => Nav::PreviousTab,
+                [Action::MoveFocus { direction }] => Nav::Focus(*direction),
+                _ => {
+                    // A prefix changes how the next key is routed. An empty
+                    // held list just ends the sequence, even for swallowed keys.
+                    if layer.held.is_some_and(|keys| !keys.is_empty())
+                        || actions.iter().any(redirects_navigation)
+                    {
+                        shortcuts.redirects.push(key.clone());
+                    }
+                    continue;
+                },
+            };
+            shortcuts.direct.push((key.clone(), action));
+        }
+        shortcuts
     }
 
     pub(super) fn publish_navigation(&self, client: ClientId) {

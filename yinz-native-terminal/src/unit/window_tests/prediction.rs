@@ -1438,3 +1438,6 @@ fn navigation_metadata_is_requested_only_on_forwarded_graphical_attachments() {
     app.args.record = Some("frames".into());
     assert!(!asks(&app, &forwarded()));
 }
+
+#[path = "focus_preview.rs"]
+mod focus_preview;

@@ -2,6 +2,7 @@ mod bookmarks;
 mod capture;
 mod closing;
 mod compact_panes;
+mod focus_preview;
 mod paste;
 mod picker;
 mod prediction;
@@ -225,6 +226,7 @@ struct App {
     composition: Composition,
     /// Text typed on this connection that the program has not shown yet, see [`prediction`].
     prediction: RefCell<Option<prediction::ConnectionPrediction>>,
+    focus_preview: RefCell<Option<focus_preview::Pending>>,
     /// The prediction in the last draw.
     drawn_prediction: Option<prediction::Predicted>,
     clipboard: ClipboardHandle,
@@ -2041,6 +2043,8 @@ impl OpeningGeometry {
 }
 
 struct ConnectionGeometry {
+    /// Successful counted writes, retained with a live attachment across switches.
+    sent: std::cell::Cell<u64>,
     pane_metrics: Option<yinz_types::structured_render::PaneMetrics>,
     seed: Size,
     first_frame_deadline: Instant,
@@ -2055,6 +2059,7 @@ struct ConnectionGeometry {
 impl ConnectionGeometry {
     fn new(seed: Size, now: Instant) -> Self {
         Self {
+            sent: Default::default(),
             pane_metrics: None,
             seed,
             first_frame_deadline: now + FIRST_FRAME_TIMEOUT,
@@ -2621,6 +2626,7 @@ impl App {
             alt_keys: keyboard::AltKeys::default(),
             composition: Composition::new(),
             prediction: RefCell::new(None),
+            focus_preview: RefCell::default(),
             drawn_prediction: None,
             pointer: (0.0, 0.0),
             scroll: ScrollAccumulator::default(),
@@ -3170,6 +3176,8 @@ impl App {
         let Some(sender) = &self.sender else {
             return Ok(());
         };
+        let counted = message.is_counted_input();
+        let focus = self.focus_input(&message);
         let written = self.input_to_predict(&message);
         if let Err(error) = session::send(&sender.0, message, deadline) {
             if self.connection_geometry.received_frame {
@@ -3181,7 +3189,12 @@ impl App {
                 .or_else(|error| self.write_failed(error));
         }
         // Dropped, held and failed messages are not counted, by the server or here.
-        self.input_written(written);
+        if counted {
+            let sent = &self.connection_geometry.sent;
+            sent.set(sent.get() + 1);
+        }
+        let navigation = focus.is_some_and(|input| self.focus_written(input));
+        self.input_written(written, navigation);
         Ok(())
     }
     fn action(&self, action: Action) -> Result<()> {
@@ -3655,6 +3668,7 @@ impl App {
     }
 
     fn resize_to(&mut self, size: PhysicalSize<u32>) -> Result<()> {
+        self.hide_focus_outline();
         self.read_x11_fullscreen();
         if let (Some(surfaces), Some(width), Some(height)) = (
             &self.surfaces,
@@ -4410,7 +4424,11 @@ impl App {
             return Ok(());
         }
         if let Some(m) = precise {
-            self.send(ClientToServerMsg::PaneMouse(m))?
+            let previewing = self.focus_expiry().is_some();
+            self.send(ClientToServerMsg::PaneMouse(m))?;
+            if previewing || self.focus_expiry().is_some() {
+                self.pacer.schedule();
+            }
         } else {
             self.action(Action::MouseEvent { event })?;
         }
@@ -4729,6 +4747,7 @@ impl App {
         if !had_frame {
             self.start_prediction()?;
         }
+        self.reconcile_focus();
         self.predict_frame(applied.input_ack, received_at);
         // Recording and the ACK can block. Start the sweep when the frame is ready.
         self.sync_pane_metrics()?;
@@ -5245,6 +5264,7 @@ impl App {
         self.retained = RetainedScene::new();
         self.retained
             .set_contrast(self.settings.minimum_contrast_ratio());
+        self.focus_preview.take();
         self.drawn_prediction = None;
         let applied = match first.origin {
             FrameOrigin::First(_, applied) => {
@@ -5483,6 +5503,12 @@ impl App {
         } else {
             None
         };
+        let focus = if splash.is_none() && notice.is_none() {
+            self.focus_outline(Instant::now())
+        } else {
+            self.hide_focus_outline();
+            None
+        };
         let trail_active = self.sample_cursor_trail(Instant::now(), preedit.as_ref());
         let pane_cursor = self.pane_cursor_area();
         // The pass borrows the window's state, so the surfaces leave it for the draw.
@@ -5503,6 +5529,7 @@ impl App {
                     band,
                     margins: &margins,
                     trail: trail_active.then_some(&self.trail_mesh),
+                    focus: focus.as_ref(),
                     notice: notice.as_ref(),
                     splash: splash.as_deref(),
                     layer: scrolling.then_some(&self.scroll_layer),
@@ -5706,6 +5733,11 @@ impl App {
             },
             WindowEvent::RedrawRequested => self.draw()?,
             WindowEvent::Focused(focused) => {
+                // Window focus says nothing about moves still in flight on this attachment.
+                if self.focus_expiry().is_some() {
+                    self.hide_focus_outline();
+                    self.pacer.schedule();
+                }
                 // Focus, tabs or hover may change on the server while the window is unfocused.
                 self.last_mouse = None;
                 self.set_focused(focused)?;
@@ -6417,6 +6449,10 @@ impl App {
         let recovery_stale = self.recovery_overlay(now) != self.drawn_recovery;
         let contact_stale = self.contact_overlay(now) != self.drawn_contact;
         let prediction_overdue = self.mark_overdue_prediction(now);
+        if self.focus_expiry().is_some_and(|at| at <= now) {
+            self.focus_preview.take();
+            self.pacer.schedule();
+        }
         if recovery_stale
             || contact_stale
             || prediction_overdue
@@ -6448,6 +6484,7 @@ impl App {
             future(self.splash.as_ref().and_then(splash::Splash::wake_at)),
             future(self.cache.retry_at()),
             future(self.pane_glyphs_retry_at()),
+            future(self.focus_expiry()),
             future(self.prediction_overdue_at()),
             future(self.opening.as_ref().map(OpeningGeometry::wake_at)),
             future(self.x11_fullscreen_due()),

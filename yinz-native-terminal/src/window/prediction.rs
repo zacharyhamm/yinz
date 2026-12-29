@@ -84,11 +84,15 @@ impl App {
     }
 
     /// Count a message, once it was written.
-    pub(super) fn input_written(&self, written: Option<Written>) {
+    pub(super) fn input_written(&self, written: Option<Written>, navigation: bool) {
         if let Some((message, at)) = written
             && let Some(active) = self.prediction.borrow_mut().as_mut()
         {
-            active.predictor.sent(&message, at);
+            if navigation {
+                active.predictor.navigation(message.is_counted_input());
+            } else {
+                active.predictor.sent(&message, at);
+            }
         }
     }
 

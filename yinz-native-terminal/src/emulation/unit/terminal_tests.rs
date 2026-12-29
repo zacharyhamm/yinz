@@ -1521,6 +1521,8 @@ fn navigation_metadata_uses_only_current_hits_and_never_acknowledges_clicks_as_k
                 active: active.into(),
                 order: vec!["a".into(), "b".into()],
                 shortcuts: vec![],
+                redirects: None,
+                held_prefix: false,
                 bars: vec![(
                     7,
                     vec![TabHit {

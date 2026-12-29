@@ -383,7 +383,11 @@ and the guest had no shaping devices or filters left.
 
 #### What the window can preview
 
-The following paths describe current behavior. No preview is enabled.
+Forwarded graphical windows outline an unambiguous neighboring tile or
+clicked pane on the next local draw. The outline expires after 750 ms.
+The server supplies cursor data only for the focused pane, so the window
+leaves the cursor at its confirmed position until focus changes. Tab
+changes still wait for the server.
 
 * **Mapped shortcuts.** Native `App::pane_press` uses
   `keyboard::key_message` and `send_input`. The server's
@@ -434,7 +438,7 @@ later. Neither an unrelated repaint nor a subsequent key acknowledgement
 proves a click failed. Without a reliable match, expire the hint and
 follow the live frame. Never infer success from a timeout.
 
-Use `navigation_boundary` after a successful write. Pass the exact input
+For tab observations, use `navigation_boundary` after a successful write. Pass the exact input
 count for a key only when counting from the beginning of this attachment.
 Without acknowledgements there is no key boundary. Pass `None` for a
 click. Its first later frame discards the observation without deciding
