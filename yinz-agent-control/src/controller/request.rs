@@ -190,14 +190,15 @@ impl super::AgentController {
                 pane_id,
                 expected_kind,
                 expected_session_id,
-                action: yinz_types::agent::control::WebAgentAction::VerifyFocus,
+                action: action @ (WebAgentAction::VerifyIdentity | WebAgentAction::VerifyFocus),
             } => {
-                let outcome = self.verify_web_peer_focus(
+                let outcome = self.verify_web_peer(
                     host,
                     &expected_instance,
                     pane_id,
                     &expected_kind,
                     &expected_session_id,
+                    action == WebAgentAction::VerifyFocus,
                 );
                 self.agent_reply(host, &client, AgentResponse::new(outcome));
                 return None;
@@ -920,13 +921,14 @@ impl super::AgentController {
         self.agent_reply(host, client, response);
         None
     }
-    pub(in crate::controller) fn verify_web_peer_focus(
+    fn verify_web_peer(
         &self,
         host: &impl AgentHost,
         expected_instance: &str,
         pane_id: PaneId,
         kind: &str,
         conversation: &str,
+        require_focus: bool,
     ) -> AgentOutcome {
         if expected_instance != host.instance_id().to_string()
             || !valid_web_identity(kind)
@@ -946,7 +948,7 @@ impl super::AgentController {
         if pane.process.exited || agent.state == AgentState::Exited {
             return AgentOutcome::TargetExited;
         }
-        if !pane.focus.is_selectable || pane.focus.is_suppressed {
+        if require_focus && (!pane.focus.is_selectable || pane.focus.is_suppressed) {
             return AgentOutcome::Rejected;
         }
         AgentOutcome::Ok

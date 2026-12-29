@@ -19290,18 +19290,19 @@ fn web_agents_peer_instance_guard_refuses_a_restarted_screen_before_read_or_inpu
 
 #[test]
 fn web_agents_peer_focus_verification_checks_live_identity_without_terminal_actions() {
-    use yinz_types::agent::control::WebAgentAction::VerifyFocus;
+    use yinz_types::agent::control::WebAgentAction::{VerifyFocus, VerifyIdentity};
     let (mut screen, messages, writes) = setup("codex");
     report(&mut screen, hook("SessionStart"));
     let current = screen.core.instance_id.to_string();
     let replaced = uuid::Uuid::new_v4().to_string();
-    let request = |instance: &str, kind: &str, conversation: &str| AgentRequest::WebPeerGuarded {
-        expected_instance: instance.into(),
-        pane_id: PANE,
-        expected_kind: kind.into(),
-        expected_session_id: conversation.into(),
-        action: VerifyFocus,
-    };
+    let request =
+        |instance: &str, kind: &str, conversation: &str, action| AgentRequest::WebPeerGuarded {
+            expected_instance: instance.into(),
+            pane_id: PANE,
+            expected_kind: kind.into(),
+            expected_session_id: conversation.into(),
+            action,
+        };
     let active = screen.get_active_pane_id(&CLIENT);
     for (instance, kind, conversation, expected) in [
         (
@@ -19324,15 +19325,18 @@ fn web_agents_peer_focus_verification_checks_live_identity_without_terminal_acti
         ),
         (current.as_str(), "codex", "conversation", AgentOutcome::Ok),
     ] {
-        screen.agent_control(request(instance, kind, conversation), CLIENT);
-        let response = replies(&messages, CLIENT).pop().unwrap();
-        assert_eq!(response.outcome, expected);
-        assert!(response.output.is_none());
-        assert!(finish_paste(&writes).is_empty());
-        assert_eq!(screen.get_active_pane_id(&CLIENT), active);
+        for action in [VerifyFocus, VerifyIdentity] {
+            screen.agent_control(request(instance, kind, conversation, action), CLIENT);
+            let response = replies(&messages, CLIENT).pop().unwrap();
+            assert_eq!(response.outcome, expected);
+            assert!(response.output.is_none());
+            assert!(finish_paste(&writes).is_empty());
+            assert_eq!(screen.get_active_pane_id(&CLIENT), active);
+        }
     }
+    let matching = |action| request(&current, "codex", "conversation", action);
     screen.with_pane(PANE, |pane| pane.set_selectable(false));
-    screen.agent_control(request(&current, "codex", "conversation"), CLIENT);
+    screen.agent_control(matching(VerifyFocus), CLIENT);
     assert_eq!(
         replies(&messages, CLIENT).pop().unwrap().outcome,
         AgentOutcome::Rejected
@@ -19342,23 +19346,35 @@ fn web_agents_peer_focus_verification_checks_live_identity_without_terminal_acti
         .tab_containing_pane_mut(PANE)
         .unwrap()
         .suppress_pane(PANE, None);
-    screen.agent_control(request(&current, "codex", "conversation"), CLIENT);
+    for (action, expected) in [
+        (VerifyFocus, AgentOutcome::Rejected),
+        (VerifyIdentity, AgentOutcome::Ok),
+    ] {
+        screen.agent_control(matching(action.clone()), CLIENT);
+        let response = replies(&messages, CLIENT).pop().unwrap();
+        assert_eq!(response.outcome, expected);
+        assert!(response.output.is_none());
+        assert!(screen.get_pane_info(PANE).unwrap().focus.is_suppressed);
+        screen.agent_control(
+            AgentRequest::WebGuarded {
+                pane_id: PANE,
+                expected_kind: "codex".into(),
+                expected_session_id: "conversation".into(),
+                action,
+            },
+            CLIENT,
+        );
+        assert_eq!(
+            replies(&messages, CLIENT).pop().unwrap().outcome,
+            AgentOutcome::Rejected
+        );
+    }
+    let tab = screen.tab_containing_pane_mut(PANE).unwrap();
+    tab.hold_pane(PANE, Some(0), false, tab.pane_run_command(PANE).unwrap());
+    screen.agent_control(matching(VerifyIdentity), CLIENT);
     assert_eq!(
         replies(&messages, CLIENT).pop().unwrap().outcome,
-        AgentOutcome::Rejected
-    );
-    screen.agent_control(
-        AgentRequest::WebGuarded {
-            pane_id: PANE,
-            expected_kind: "codex".into(),
-            expected_session_id: "conversation".into(),
-            action: VerifyFocus,
-        },
-        CLIENT,
-    );
-    assert_eq!(
-        replies(&messages, CLIENT).pop().unwrap().outcome,
-        AgentOutcome::Rejected
+        AgentOutcome::TargetExited
     );
     assert!(finish_paste(&writes).is_empty());
 }

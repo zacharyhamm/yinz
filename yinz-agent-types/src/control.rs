@@ -210,7 +210,10 @@ pub enum WebAgentAction {
         after: Option<String>,
         wait_ms: u32,
     },
-    /// Read-only check of the owning Screen, accepted only under WebPeerGuarded.
+    /// Check the live agent on the owning Screen, even when its pane is hidden.
+    /// Accepted only under WebPeerGuarded.
+    VerifyIdentity,
+    /// Like VerifyIdentity, but also require a selectable, unsuppressed pane.
     VerifyFocus,
     QuestionOwner {
         run: String,
@@ -365,6 +368,9 @@ impl WebAgentAction {
             },
             Self::QuestionOwner { .. } => {
                 return Err("Question requires an owning screen guard".into())
+            },
+            Self::VerifyIdentity => {
+                return Err("Identity verification requires a peer instance guard".into())
             },
             Self::VerifyFocus => {
                 return Err("Focus verification requires a peer instance guard".into())

@@ -8798,6 +8798,8 @@ fn web_section_action_checks_the_peer_even_when_the_cached_card_still_matches() 
     std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
     let listener = UnixListener::bind(&socket).unwrap();
     let mut cached = live("action-peer", yinz_types::agent::AgentState::Idle, false);
+    cached.suppressed = true;
+    cached.pane.focus.is_suppressed = true;
     cached.pane.metadata.insert(
         "swamp.issue".into(),
         serde_json::json!({"id":42,"status":"open"}),
@@ -8813,6 +8815,8 @@ fn web_section_action_checks_the_peer_even_when_the_cached_card_still_matches() 
     witness.watch(&[Cmd::HttpRespond]);
     for outcome in [
         Some(AgentOutcome::TargetChanged),
+        Some(AgentOutcome::TargetExited),
+        Some(AgentOutcome::Rejected),
         None,
         Some(AgentOutcome::Ok),
     ] {
@@ -8852,7 +8856,7 @@ fn web_section_action_checks_the_peer_even_when_the_cached_card_still_matches() 
                 pane_id: cached.pane.id,
                 expected_kind: "codex".into(),
                 expected_session_id: "conversation".into(),
-                action: WebAgentAction::VerifyFocus,
+                action: WebAgentAction::VerifyIdentity,
             }
         );
         let verified = outcome == Some(AgentOutcome::Ok);

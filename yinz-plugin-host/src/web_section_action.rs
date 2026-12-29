@@ -94,10 +94,11 @@ pub(crate) fn prepare(
             return Err(stale());
         }
         let deadline = Instant::now() + Duration::from_millis(remaining.min(5000) as u64);
-        verify_peer_focus(
+        verify_peer(
             &socket_dir(&env.senders).map_err(|_| stale())?,
             &live,
             &input.agent,
+            WebAgentAction::VerifyIdentity,
             deadline,
         )
         .map_err(|_| stale())?;

@@ -987,10 +987,11 @@ fn target(senders: &ThreadSenders, agent: &WebAgentRef) -> Result<WebLiveAgent> 
         .ok_or_else(|| error("target_changed", "Agent disappeared or changed identity"))
 }
 
-fn verify_peer_focus(
+fn verify_peer(
     sockets: &std::path::Path,
     live: &WebLiveAgent,
     agent: &WebAgentRef,
+    action: WebAgentAction,
     deadline: Instant,
 ) -> Result<()> {
     let unavailable = || {
@@ -1014,7 +1015,7 @@ fn verify_peer_focus(
         pane_id: live.pane.id,
         expected_kind: agent.kind.clone(),
         expected_session_id: agent.session_id.clone(),
-        action: WebAgentAction::VerifyFocus,
+        action,
     };
     let response =
         palette_agents::control_peer(sockets, &live.tab_group_session, request, deadline)
@@ -2162,7 +2163,13 @@ fn execute(
             let live = target(senders, &agent)?;
             let deadline = Instant::now() + Duration::from_secs(5);
             if !live.current_session {
-                verify_peer_focus(&socket_dir(senders)?, &live, &agent, deadline)?;
+                verify_peer(
+                    &socket_dir(senders)?,
+                    &live,
+                    &agent,
+                    WebAgentAction::VerifyFocus,
+                    deadline,
+                )?;
             }
             let (reply, rx) = crossbeam::channel::bounded(1);
             senders

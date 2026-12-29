@@ -6540,6 +6540,7 @@ fn web_peer_guarded_agent_control_roundtrip() {
             submission_id: "peer-retry".into(),
         },
         WebAgentAction::VerifyFocus,
+        WebAgentAction::VerifyIdentity,
     ] {
         test_client_roundtrip!(ClientToServerMsg::AgentControl(
             AgentRequest::WebPeerGuarded {
