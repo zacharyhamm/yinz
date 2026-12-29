@@ -632,8 +632,8 @@ fn nothing_recovers_after_a_commit_to_a_local_session() {
 }
 
 /// The forward still has to carry the commit's answer and the detach. The old session never closes
-/// its end here, so the wait runs to its limit. It starts after the gate opens, and the run does not
-/// end, so a slow machine only makes it longer.
+/// its end here, so the wait runs to its limit. The commit sets the deadline before it schedules
+/// teardown, so time spent behind the gate counts toward the wait.
 #[test]
 fn a_commit_gives_the_session_it_left_time_to_close_before_its_forward_goes() {
     const TEST: &str = "window::tests::session_commit::a_commit_gives_the_session_it_left_time_to_close_before_its_forward_goes";
@@ -644,13 +644,16 @@ fn a_commit_gives_the_session_it_left_time_to_close_before_its_forward_goes() {
         let mut source = to.source(TEST, "old", &Replacements::default());
         let teardown = Teardown::hold(&mut source.app);
         let next = Next::prepare(&mut source, to, TEST);
+        let (send, closed) = mpsc::channel();
+        restart::OBSERVE_CLOSE.set(Some(send));
+        let started = Instant::now();
         let (_old, _next) = moved(&mut source, next);
         assert!(source.forward().unwrap().alive());
 
-        let started = Instant::now();
         teardown.gate.open();
         source.app.teardowns.join();
         let waited = started.elapsed();
+        assert!(!closed.try_recv().unwrap(), "{to:?}: peer closed early");
         assert!(waited >= SWITCH_RELEASE_LIMIT, "{to:?}: {waited:?}");
         let forward = source.forward().unwrap();
         assert!(forward.reaped() && !forward.socket().exists());
