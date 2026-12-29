@@ -813,8 +813,8 @@ pub(crate) const OPENING_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) enum Handshake {
     #[default]
     Opening,
-    /// `input_acks` asks the server to count the input it handled, see
-    /// [`caps::INPUT_ACKS`]. Only a remote window with `predictive_echo` on needs that.
+    /// `input_acks` requests counts and reports for predictive echo.
+    /// Remote navigation also requests counts independently of that setting.
     GraphicalOpening {
         input_acks: bool,
     },
@@ -905,7 +905,7 @@ impl Handshake {
                         caps::PANE_GRIDS | caps::COMPACT_TAB_BAR | caps::PANE_TEXT_SCALES | caps::PANE_TITLES | caps::TALL_TABS;
                 }
                 if matches!(endpoint, Endpoint::Forwarded(_)) && offer.features & caps::PANE_GRIDS != 0 {
-                    offer.features |= caps::NAVIGATION;
+                    offer.features |= caps::NAVIGATION | caps::INPUT_ACKS;
                 }
                 if input_acks {
                     offer.features |= caps::INPUT_ACKS | caps::ECHO_REPORTS;
@@ -934,7 +934,7 @@ impl Handshake {
                             return Err(refused(anyhow!("session {name:?} selected unoffered native capabilities or an invalid media proof")));
                         }
                         // The server answers the offer once for each connection.
-                        if offer.features & !agreement.features & caps::INPUT_ACKS != 0 {
+                        if offer.features & caps::ECHO_REPORTS != 0 && agreement.features & caps::INPUT_ACKS == 0 {
                             log::warn!(
                                 "session {name:?} does not report handled input, so typed text is \
                                  not predicted until the session runs a newer Yinz"

@@ -985,6 +985,15 @@ impl App {
         }
     }
 
+    pub(super) fn has_selection(&self) -> bool {
+        self.selection.range().is_some()
+            || self
+                .scaled
+                .selection
+                .as_ref()
+                .is_some_and(|(_, selection)| selection.range().is_some())
+    }
+
     pub(super) fn clear_selection(&mut self) {
         self.selection.clear();
         self.scaled.selection = None;
@@ -1020,6 +1029,7 @@ impl App {
                 PaneTextSize::Larger if !self.steps_text_sizes() => PaneTextSize::Normal,
                 choice => choice,
             };
+            self.tabs = Default::default();
             self.send(ClientToServerMsg::PaneTextSize(choice))?;
         }
         Ok(changeable)

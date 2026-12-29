@@ -1,6 +1,6 @@
 //! Typed text drawn in a remote window before the server answers, see
-//! [`crate::input::prediction`]. Only a window with `predictive_echo` on asks for the counts this
-//! needs, so any other window never has the state here.
+//! [`crate::input::prediction`]. Tab previews also request input counts. Only windows with
+//! `predictive_echo` enabled start a predictor.
 use super::*;
 use crate::emulation::pane_surface::PaneSurface;
 use crate::input::composer::PaneRow;

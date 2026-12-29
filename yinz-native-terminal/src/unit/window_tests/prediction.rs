@@ -800,7 +800,10 @@ fn predictive_echo_changes_only_a_remote_window() {
         (offer, remote.sent(), remote.app.drawn_rows(), rebuilt)
     };
     let unset = run(None, forwarded());
-    assert_eq!(unset.0.features & caps::INPUT_ACKS, 0);
+    assert_eq!(unset.0.features & caps::ECHO_REPORTS, 0);
+    if unset.0.features & caps::NAVIGATION != 0 {
+        assert_ne!(unset.0.features & caps::INPUT_ACKS, 0);
+    }
     assert_eq!(unset.2[0].trim_end(), "$ a");
     assert!(unset.3.is_empty());
     assert_eq!(run(Some(false), forwarded()), unset);
@@ -1441,3 +1444,5 @@ fn navigation_metadata_is_requested_only_on_forwarded_graphical_attachments() {
 
 #[path = "focus_preview.rs"]
 mod focus_preview;
+#[path = "tab_preview.rs"]
+mod tab_preview;

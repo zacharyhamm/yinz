@@ -2320,6 +2320,87 @@ fn stack_headers_are_titles_of_the_visible_member() {
 }
 
 #[test]
+fn navigation_metadata_classifies_resolved_plugins_before_bar_layout_arrives() {
+    for name in ["status-bar", "strider", "compact-bar", "tab-bar"] {
+        let mut scene = builtin_scene(
+            &format!("yinz:{name}"),
+            caps::COMPACT_TAB_BAR | caps::NAVIGATION,
+        );
+        scene.fill(NATIVE, 'a');
+        scene.settle();
+        let token = scene.entry(0).1.token;
+        assert_ne!(token, 0);
+        let nav = scene.windows[0].navigation.as_ref().unwrap();
+        assert!(nav.bars.is_empty());
+        if matches!(name, "status-bar" | "strider") {
+            assert_eq!(nav.non_navigation_plugins, [token]);
+        } else {
+            assert!(nav.non_navigation_plugins.is_empty());
+        }
+    }
+}
+
+#[test]
+fn navigation_metadata_classifies_only_visible_floating_content() {
+    let mut scene = builtin_scene("yinz:strider", caps::COMPACT_TAB_BAR | caps::NAVIGATION);
+    add_pane_to_tab(&mut scene.screen, TAB, terminal(1), false);
+    let state = scene
+        .screen
+        .core
+        .native_render_clients
+        .get_mut(&NATIVE)
+        .unwrap();
+    state.shortcuts.push((
+        yinz_types::keys::KeyWithModifier::new(yinz_types::keys::BareKey::Char('n')),
+        yinz_types::structured_render::NavigationAction::NextTab,
+    ));
+    float(&mut scene);
+    scene.plugin(NATIVE, "browser");
+    scene.settle();
+    let (rect, grid) = scene.entry(0);
+    assert!(rect.floating() && rect.plugin_ui());
+    assert_ne!(grid.token, 0);
+    let nav = scene.windows[0].navigation.as_ref().unwrap();
+    assert_eq!(nav.non_navigation_plugins, [grid.token]);
+    assert!(nav.bars.is_empty());
+    assert!(nav.shortcuts.is_empty());
+
+    // A terminal can take focus without hiding the browser.
+    add_pane_to_tab(&mut scene.screen, TAB, terminal(2), true);
+    scene
+        .tab()
+        .focus_pane_with_id(terminal(2), false, false, NATIVE)
+        .unwrap();
+    scene.settle();
+    let nav = scene.windows[0].navigation.as_ref().unwrap();
+    assert_eq!(nav.non_navigation_plugins, [grid.token]);
+    assert_eq!(nav.shortcuts.len(), 1);
+
+    scene.tab().hide_floating_panes();
+    scene.settle();
+    let window = &scene.windows[0];
+    assert!(window
+        .grids
+        .panes
+        .iter()
+        .all(|pane| pane.token != grid.token));
+    assert!(window
+        .navigation
+        .as_ref()
+        .unwrap()
+        .non_navigation_plugins
+        .is_empty());
+}
+
+#[test]
+fn navigation_metadata_stays_absent_for_unknown_focused_float() {
+    let mut scene = Scene::offering(caps::NAVIGATION);
+    assert!(scene.windows[0].navigation.is_some());
+    float(&mut scene);
+    assert!(scene.windows[0].navigation.is_none());
+}
+
+#[test]
 fn navigation_metadata_binds_hits_to_rendered_grid_and_rejects_stale_positions() {
     use yinz_types::tab_bar::{BarLayout, TabHit};
     let mut scene = builtin_scene("yinz:tab-bar", caps::COMPACT_TAB_BAR | caps::NAVIGATION);
@@ -2351,6 +2432,39 @@ fn navigation_metadata_binds_hits_to_rendered_grid_and_rejects_stale_positions()
     assert_eq!(snapshot.destination(token, 0, 2), Some(target.as_str()));
     assert_eq!(snapshot.destination(token, 0, 5), None);
     assert_eq!(snapshot.destination(token + 1, 0, 2), None);
+    // With a focused floating browser the bar is still identifiable for
+    // capture, but the window must not predict any input from this frame.
+    let run = yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
+        "yinz:strider",
+        &None,
+        None,
+        None,
+    )
+    .unwrap();
+    scene
+        .tab()
+        .new_floating_pane(
+            PaneId::Plugin(PluginId::new(8)),
+            None,
+            Some(Run::Plugin(run)),
+            false,
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+    scene.tab().show_floating_panes();
+    scene.settle();
+    let snapshot = scene.windows[0].navigation.as_ref().unwrap();
+    assert_eq!(snapshot.non_navigation_plugins.len(), 1);
+    assert_eq!(snapshot.bars, [(token, vec![])]);
+    assert!(snapshot.shortcuts.is_empty());
+    scene.tab().hide_floating_panes();
+    scene.settle();
+    let snapshot = scene.windows[0].navigation.as_ref().unwrap();
+    assert_eq!(snapshot.destination(token, 0, 2), Some(target.as_str()));
+    assert!(snapshot.non_navigation_plugins.is_empty());
+
     let mut stale = asset.clone();
     stale.client_size = Some((size.0 - 1, size.1));
     scene.receive(vec![stale]);
@@ -2364,10 +2478,7 @@ fn navigation_metadata_binds_hits_to_rendered_grid_and_rejects_stale_positions()
     assert_eq!(scene.windows[0].navigation.as_ref().unwrap().bars.len(), 1);
     asset.bar_layout.as_mut().unwrap().positions[1].1 = "retired".into();
     scene.receive(vec![asset]);
-    assert!(scene.windows[0]
-        .navigation
-        .as_ref()
-        .unwrap()
-        .bars
-        .is_empty());
+    let stale = scene.windows[0].navigation.as_ref().unwrap();
+    assert!(stale.non_navigation_plugins.is_empty());
+    assert!(stale.bars.is_empty());
 }

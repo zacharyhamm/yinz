@@ -136,6 +136,7 @@ pub struct Renderer {
     trail: Pass,
     copy: Pass,
     swipe: Option<swipe::SwipeTargets>,
+    tabs: HashMap<String, swipe::Target>,
     layer_vertices: Vec<f32>,
     mask_atlas: AtlasTexture,
     color_atlas: AtlasTexture,
@@ -260,6 +261,7 @@ impl Renderer {
                 trail,
                 copy,
                 swipe: None,
+                tabs: HashMap::new(),
                 layer_vertices: Vec::new(),
                 mask_atlas,
                 color_atlas,
@@ -1046,4 +1048,4 @@ mod tests;
 mod row_buffers;
 
 #[cfg(all(test, target_os = "linux"))]
-mod gpu_tests;
+pub(crate) mod gpu_tests;

@@ -1523,6 +1523,7 @@ fn navigation_metadata_uses_only_current_hits_and_never_acknowledges_clicks_as_k
                 shortcuts: vec![],
                 redirects: None,
                 held_prefix: false,
+                non_navigation_plugins: vec![],
                 bars: vec![(
                     7,
                     vec![TabHit {

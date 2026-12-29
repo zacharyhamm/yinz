@@ -372,6 +372,11 @@ impl GridState {
     pub(super) fn append_navigation(&self, source: &NavigationFrame, frame: &mut Vec<u8>) {
         let Some(grids) = &self.binding else { return };
         let mut snapshot = source.snapshot.clone();
+        for ((pane, _), grid) in self.visible.iter().zip(&grids.panes) {
+            if grid.token != 0 && source.non_navigation_plugins.contains(pane) {
+                snapshot.non_navigation_plugins.push(grid.token);
+            }
+        }
         for (pane, layout) in &source.bars {
             let Some(index) = self.visible.iter().position(|(id, _)| id == pane) else {
                 continue;

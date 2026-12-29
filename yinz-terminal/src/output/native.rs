@@ -123,6 +123,7 @@ impl FrameMediaBytes {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NavigationFrame {
     pub snapshot: Navigation,
+    pub non_navigation_plugins: Vec<PaneId>,
     pub bars: Vec<(PaneId, yinz_types::tab_bar::BarLayout)>,
 }
 

@@ -32,6 +32,9 @@ pub struct Navigation {
     /// A layer sequence owns the next key only, including a mismatch.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub held_prefix: bool,
+    /// Visible plugin tokens known to be neither tab bars nor compact bars.
+    #[serde(default, alias = "status_bars", skip_serializing_if = "Vec::is_empty")]
+    pub non_navigation_plugins: Vec<u64>,
     /// Pane token and left-click destinations in that pane's own cells.
     pub bars: Vec<(u64, Vec<crate::tab_bar::TabHit>)>,
 }

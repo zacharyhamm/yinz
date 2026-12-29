@@ -4963,3 +4963,81 @@ fn title_lines_are_drawn_over_the_titles_background() {
         }
     });
 }
+
+#[test]
+fn tab_preview_preserves_indicator_and_media_without_pinning_the_image() {
+    with_renderer(|renderer| {
+        let size = (2, 1);
+        assert!(renderer.begin_tab("b", size));
+        let b = scene(i32::MIN, [255, 0, 0, 255]);
+        let image = std::rc::Rc::downgrade(&b.images[0].image);
+        let expected = pixels(renderer, &b);
+        drop(b);
+        assert!(image.upgrade().is_none());
+        assert!(renderer.begin_tab("a", size));
+        let mut a = scene(i32::MIN, [0, 0, 255, 255]);
+        a.images[0].revision += 1;
+        a.rects[0].color = [255, 255, 0];
+        let live = pixels(renderer, &a);
+        // The bar pixel covers the deep image. The content pixel exposes it.
+        assert_eq!(expected, [0, 255, 0, 255, 255, 0, 0, 255]);
+        assert_eq!(live, [255, 255, 0, 255, 0, 0, 255, 255]);
+        let mask = [crate::render::scene::Rect {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+            color: [0, 0, 255],
+        }];
+        for (id, indicator, wanted) in [
+            ("b", &mask[..], vec![0, 0, 255, 255, 255, 0, 0, 255]),
+            ("b", &[], expected),
+            ("a", &[], live),
+        ] {
+            renderer.show_tab(id, indicator);
+            let mut shown = vec![0; 8];
+            unsafe {
+                renderer.gl.read_pixels(
+                    0,
+                    0,
+                    2,
+                    1,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelPackData::Slice(Some(&mut shown)),
+                );
+            }
+            assert_eq!(shown, wanted);
+        }
+        renderer.retain_tabs(&["a".into()], size);
+        assert_eq!(renderer.tabs.len(), 1);
+        renderer.retain_tabs(&[], size);
+        assert!(renderer.tabs.is_empty());
+        assert_eq!(unsafe { renderer.gl.get_error() }, glow::NO_ERROR);
+    });
+}
+
+pub(crate) fn check_status_pixels(size: (u32, u32), indicator: &[crate::render::scene::Rect]) {
+    with_renderer(|renderer| {
+        assert!(renderer.begin_tab("c", size));
+        unsafe {
+            renderer.gl.clear_color(1.0, 0.0, 1.0, 1.0);
+            renderer.gl.clear(glow::COLOR_BUFFER_BIT);
+        }
+        renderer.show_tab("c", indicator);
+        let mut row = vec![0; size.0 as usize * 4];
+        unsafe {
+            renderer.gl.read_pixels(
+                0,
+                0,
+                size.0 as i32,
+                1,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(Some(&mut row)),
+            );
+        }
+        let (pixels, _) = row.as_chunks::<4>();
+        assert!(pixels.iter().all(|pixel| *pixel == [255, 0, 255, 255]));
+    });
+}

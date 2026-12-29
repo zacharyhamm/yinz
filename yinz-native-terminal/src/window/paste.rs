@@ -129,7 +129,7 @@ impl App {
                 .hold(self.connection_id, Held::Input(message));
             return Ok(());
         }
-        self.send(message)
+        self.write_tab_input(message)
     }
 
     /// Start a read off the window thread. Input that follows waits for it.
@@ -164,7 +164,7 @@ impl App {
             match held {
                 Held::Input(message) => {
                     self.pacer.schedule();
-                    self.send(message)?;
+                    self.write_tab_input(message)?;
                 },
                 Held::Paste(target) => self.paste_from(target)?,
             }

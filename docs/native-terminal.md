@@ -367,6 +367,17 @@ startup. See [QUIC setup, fallback and recovery](REMOTE_SESSIONS.md#quic-tunnel)
 The window reads `quic_keep_alive_ms` with the transport at launch or
 host selection. Reconnection keeps both. See [interval limits](REMOTE_SESSIONS.md#quic-tunnel).
 
+### Remote tab previews
+
+When you use a next or previous tab shortcut or click a tab, a remote
+window can show its last confirmed contents and tab bar while waiting
+for the server. The window keeps up to three recent views within 96 MiB
+of pixel storage. Resizing or reconnecting clears them.
+
+A shortcut preview ends when the server acknowledges the key. A click
+preview ends on the next frame or after half a second. The live view
+may differ. Selection, copy and input still use the live session.
+
 ### Predictive echo
 
 Set `predictive_echo true` locally and reopen an interactive remote window

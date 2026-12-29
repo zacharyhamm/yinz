@@ -6,6 +6,7 @@ mod focus_preview;
 mod paste;
 mod picker;
 mod prediction;
+mod tab_preview;
 pub use picker::run_session_picker;
 pub(crate) mod restart;
 mod splash;
@@ -227,6 +228,7 @@ struct App {
     /// Text typed on this connection that the program has not shown yet, see [`prediction`].
     prediction: RefCell<Option<prediction::ConnectionPrediction>>,
     focus_preview: RefCell<Option<focus_preview::Pending>>,
+    tabs: tab_preview::Tabs,
     /// The prediction in the last draw.
     drawn_prediction: Option<prediction::Predicted>,
     clipboard: ClipboardHandle,
@@ -385,6 +387,11 @@ struct RefreshedRows {
     panes: Vec<(u64, crate::render::scene::HeldOut)>,
     /// The text drawn at the cursor.
     preedit: Option<Preedit>,
+}
+
+struct TabPaint {
+    bar_visible: bool,
+    capture: bool,
 }
 
 /// The wake a remote run's worker and signal handler post; connection ids never reach it.
@@ -2627,6 +2634,7 @@ impl App {
             composition: Composition::new(),
             prediction: RefCell::new(None),
             focus_preview: RefCell::default(),
+            tabs: Default::default(),
             drawn_prediction: None,
             pointer: (0.0, 0.0),
             scroll: ScrollAccumulator::default(),
@@ -2986,6 +2994,7 @@ impl App {
 
     /// Detach, then release the forward: the session hears the detach before it goes away.
     fn release_attachment(&mut self) {
+        self.tabs = Default::default();
         self.bookmark_checks.invalidate_remote();
         self.requests.detach();
         let end = Instant::now() + restart::DETACH_WRITE_LIMIT;
@@ -3162,8 +3171,12 @@ impl App {
     /// dropped; it is never queued or resent. A failed write on a recoverable attachment is a
     /// loss, not an error, and nothing more is written until the loop acts on it.
     fn send(&self, message: ClientToServerMsg) -> Result<()> {
+        self.write_message(message).map(|_| ())
+    }
+
+    fn write_message(&self, message: ClientToServerMsg) -> Result<bool> {
         if self.lost.borrow().is_some() || self.opening_writes.pending() {
-            return Ok(());
+            return Ok(false);
         }
         let deadline = if self.opening_writes.is_named() {
             Some(session::write_deadline(
@@ -3174,19 +3187,20 @@ impl App {
             self.write_timeout.map(|bound| Instant::now() + bound)
         };
         let Some(sender) = &self.sender else {
-            return Ok(());
+            return Ok(false);
         };
         let counted = message.is_counted_input();
         let focus = self.focus_input(&message);
         let written = self.input_to_predict(&message);
         if let Err(error) = session::send(&sender.0, message, deadline) {
             if self.connection_geometry.received_frame {
-                return self.write_failed(error);
+                return self.write_failed(error).map(|_| false);
             }
             return self
                 .opening_writes
                 .retain(error, self.session_label())
-                .or_else(|error| self.write_failed(error));
+                .or_else(|error| self.write_failed(error))
+                .map(|_| false);
         }
         // Dropped, held and failed messages are not counted, by the server or here.
         if counted {
@@ -3195,7 +3209,7 @@ impl App {
         }
         let navigation = focus.is_some_and(|input| self.focus_written(input));
         self.input_written(written, navigation);
-        Ok(())
+        Ok(true)
     }
     fn action(&self, action: Action) -> Result<()> {
         self.send(ClientToServerMsg::Action {
@@ -3434,6 +3448,7 @@ impl App {
         self.refresh_geometry()
     }
     fn update_fonts(&mut self, zoom: f32, scale: f64) {
+        self.tabs = Default::default();
         let requested = effective_font_options(&self.settings, zoom, scale);
         let replacement = match prepare_fonts(&self.active_fonts, &requested) {
             Ok(replacement) => replacement,
@@ -3669,6 +3684,7 @@ impl App {
 
     fn resize_to(&mut self, size: PhysicalSize<u32>) -> Result<()> {
         self.hide_focus_outline();
+        self.tabs = Default::default();
         self.read_x11_fullscreen();
         if let (Some(surfaces), Some(width), Some(height)) = (
             &self.surfaces,
@@ -4425,7 +4441,7 @@ impl App {
         }
         if let Some(m) = precise {
             let previewing = self.focus_expiry().is_some();
-            self.send(ClientToServerMsg::PaneMouse(m))?;
+            self.write_tab_input(ClientToServerMsg::PaneMouse(m))?;
             if previewing || self.focus_expiry().is_some() {
                 self.pacer.schedule();
             }
@@ -4449,6 +4465,7 @@ impl App {
         Ok(())
     }
     fn reload(&mut self) -> Result<()> {
+        self.tabs = Default::default();
         let reload = match PreparedReload::load(
             &self.paths,
             &self.opts,
@@ -4882,6 +4899,7 @@ impl App {
     }
 
     fn present_frame(&mut self, applied: FrameApplied, now: Instant) {
+        self.reconcile_tabs(now);
         self.retained.mark(&applied.damage);
         if applied.cleared {
             self.cursor_trail.reset();
@@ -5217,6 +5235,7 @@ impl App {
         }
         self.requests.cancel();
         self.connection_id = pending.id;
+        self.tabs = Default::default();
         self.endpoint = pending.endpoint();
         self.inventory_source = session_requests::Source::new(self.endpoint.machine());
         self.write_timeout = pending.write_timeout();
@@ -5305,6 +5324,7 @@ impl App {
         if let Some(applied) = applied {
             self.present_frame(applied, Instant::now());
         } else {
+            self.reconcile_tabs(Instant::now());
             self.pacer.schedule();
         }
         // Only after promotion can a live reader handle a CLI switch as foreground input.
@@ -5468,6 +5488,20 @@ impl App {
         }))
     }
 
+    // Pane overlays and animations stay on the live frame. They prevent saving
+    // it, but leave the bar clickable and can be covered by a warm preview.
+    fn tab_paint(&self, obscured: bool, preedit: Option<&Preedit>, animated: bool) -> TabPaint {
+        TabPaint {
+            bar_visible: !obscured,
+            capture: !obscured
+                && !animated
+                && preedit.is_none()
+                && self.drawn_prediction.is_none()
+                && !self.has_selection()
+                && !self.state.geometry().panes.iter().any(|pane| pane.popup()),
+        }
+    }
+
     /// Draw the session into the window's back buffer, or into one side of a swipe. `None` if there
     /// is nothing to draw on.
     fn paint(&mut self, side: Option<SwipeSide>) -> Result<Option<Painted>> {
@@ -5511,6 +5545,14 @@ impl App {
         };
         let trail_active = self.sample_cursor_trail(Instant::now(), preedit.as_ref());
         let pane_cursor = self.pane_cursor_area();
+        let tab = self.tab_paint(
+            side.is_some() || splash.is_some() || notice.is_some(),
+            preedit.as_ref(),
+            scrolling || trail_active,
+        );
+        let capture = self.tabs.prepare(&self.state, size, tab.capture).is_some()
+            && self.prepare_tab_capture(size, origin, band);
+        let mut live_bar = false;
         // The pass borrows the window's state, so the surfaces leave it for the draw.
         let mut surfaces = self.surfaces.take();
         let pane_pass = self.pane_pass(&panes, size, origin, band);
@@ -5519,7 +5561,14 @@ impl App {
             bar.cut_out_of(&mut margins, origin);
         }
         if let Some(surfaces) = &mut surfaces {
-            surfaces.renderer.draw_into(side);
+            self.tabs.retain(&mut surfaces.renderer, size);
+            let snapshot = self
+                .state
+                .navigation()
+                .filter(|nav| capture && surfaces.renderer.begin_tab(&nav.active, size));
+            if snapshot.is_none() {
+                surfaces.renderer.draw_into(side);
+            }
             surfaces.renderer.draw_retained(
                 &self.retained,
                 self.cache.atlases(),
@@ -5537,8 +5586,22 @@ impl App {
                 },
             );
             surfaces.renderer.draw_into(None);
+            if tab.bar_visible {
+                let preview = self
+                    .tabs
+                    .preview()
+                    .filter(|id| surfaces.renderer.has_tab(id));
+                live_bar = preview.is_none();
+                self.tabs.copy_tab(
+                    preview,
+                    snapshot.map(|nav| nav.active.as_str()),
+                    &self.paints,
+                    |id, indicator| surfaces.renderer.show_tab(id, indicator),
+                );
+            }
         }
         drop(pane_pass);
+        self.tabs.presented(&self.state, live_bar);
         self.surfaces = surfaces;
         Ok(Some(Painted {
             size,
@@ -6251,7 +6314,7 @@ impl App {
     fn send_paste(&mut self, chars: String) -> Result<()> {
         self.clear_selection();
         self.pacer.schedule();
-        self.send(ClientToServerMsg::Paste(chars))
+        self.write_tab_input(ClientToServerMsg::Paste(chars))
     }
     #[cfg(any(test, feature = "attachment-test-support"))]
     fn get_clipboard(&self) -> Option<String> {
@@ -6453,6 +6516,10 @@ impl App {
             self.focus_preview.take();
             self.pacer.schedule();
         }
+        if self.tabs.deadline().is_some_and(|at| at <= now) {
+            self.reconcile_tabs(now);
+            self.pacer.schedule();
+        }
         if recovery_stale
             || contact_stale
             || prediction_overdue
@@ -6486,6 +6553,7 @@ impl App {
             future(self.pane_glyphs_retry_at()),
             future(self.focus_expiry()),
             future(self.prediction_overdue_at()),
+            future(self.tabs.deadline()),
             future(self.opening.as_ref().map(OpeningGeometry::wake_at)),
             future(self.x11_fullscreen_due()),
             first_frame,

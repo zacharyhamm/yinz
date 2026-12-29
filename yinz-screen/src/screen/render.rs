@@ -1,4 +1,5 @@
 use yinz_runtime::errors::prelude::*;
+use yinz_types::input::layout::{Run, RunPluginOrAlias};
 use yinz_types::internal_ids::TabId;
 
 use super::permission_modal::PermissionModalFrame;
@@ -1228,7 +1229,6 @@ impl Screen {
                 .permissions
                 .permission_modal_clients()
                 .any(|id| id == client)
-            || self.dialog_holds_focus(client)
         {
             return None;
         }
@@ -1248,41 +1248,71 @@ impl Screen {
         if !order.contains(&active) {
             return None;
         }
-        let shortcuts = if self.core.navigation_intercepts.contains(&client) {
+        let dialog = self.dialog_holds_focus(client);
+        let shortcuts = if dialog || self.core.navigation_intercepts.contains(&client) {
             Default::default()
         } else {
             state.shortcuts.clone()
         };
-        let bars =
-            tab.get_tiled_pane_ids()
-                .into_iter()
-                .filter_map(|pane| {
-                    let layout = tab
-                        .get_pane_with_id(pane)?
-                        .plugin_control()?
-                        .bar_layout(client)?;
-                    // A bar dispatches session positions asynchronously. Equal text (or even
-                    // a recycled tab id) cannot establish that those positions are still valid.
-                    if layout.active != active
-                        || layout
-                            .group_order
-                            .as_ref()
-                            .is_some_and(|group| *group != order)
-                        || layout.positions.len() != self.core.tabs.len()
-                        || !self.core.tabs.values().all(|tab| {
-                            layout.positions.get(tab.position().get()).is_some_and(
-                                |(position, id)| {
-                                    *position == tab.position().get()
-                                        && id == tab.agent_tab_incarnation()
-                                },
-                            )
-                        })
-                    {
-                        return None;
-                    }
-                    Some((pane, layout.clone()))
-                })
-                .collect();
+        let mut non_navigation_plugins = vec![];
+        let bars = tab
+            .get_tiled_panes()
+            .chain(tab.get_floating_panes())
+            .filter_map(|(&pane, view)| {
+                let plugin = view.plugin_control()?;
+                // Only tab-bar and compact-bar can publish navigation layouts.
+                // A missing layout alone cannot distinguish them from content.
+                if let Some(Run::Plugin(run)) = view.invoked_with()
+                    && !matches!(run, RunPluginOrAlias::Alias(alias) if alias.run_plugin.is_none())
+                    && !view.is_builtin_tab_bar()
+                    && !run.presentation().compact_bar
+                {
+                    non_navigation_plugins.push(pane);
+                    return None;
+                }
+                if tab.pane_id_is_floating(&pane) {
+                    return None;
+                }
+                let layout = plugin.bar_layout(client)?;
+                // A bar dispatches session positions asynchronously. Equal text (or even
+                // a recycled tab id) cannot establish that those positions are still valid.
+                if layout.active != active
+                    || layout
+                        .group_order
+                        .as_ref()
+                        .is_some_and(|group| *group != order)
+                    || layout.positions.len() != self.core.tabs.len()
+                    || !self.core.tabs.values().all(|tab| {
+                        layout
+                            .positions
+                            .get(tab.position().get())
+                            .is_some_and(|(position, id)| {
+                                *position == tab.position().get()
+                                    && id == tab.agent_tab_incarnation()
+                            })
+                    })
+                {
+                    return None;
+                }
+                let mut layout = layout.clone();
+                if dialog {
+                    layout.hits.clear();
+                }
+                Some((pane, layout))
+            })
+            .collect();
+        // A focused floating browser owns input but can still be captured.
+        // Keep only validated bar geometry, with no actionable destinations.
+        if dialog {
+            let focused = tab.get_active_pane_id(client)?;
+            if tab.overlay_holds_focus(client)
+                || !tab.pane_id_is_floating(&focused)
+                || tab.stands_in_for_a_pane(focused).is_some()
+                || !non_navigation_plugins.contains(&focused)
+            {
+                return None;
+            }
+        }
         Some(NavigationFrame {
             snapshot: yinz_types::structured_render::Navigation {
                 active,
@@ -1291,7 +1321,9 @@ impl Screen {
                 redirects: Some(shortcuts.redirects),
                 held_prefix: shortcuts.held_prefix,
                 bars: vec![],
+                non_navigation_plugins: vec![],
             },
+            non_navigation_plugins,
             bars,
         })
     }

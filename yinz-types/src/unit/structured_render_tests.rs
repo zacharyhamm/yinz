@@ -2487,3 +2487,28 @@ mod input_ack {
         }
     }
 }
+
+#[test]
+fn navigation_metadata_plugin_tokens_are_optional_for_older_peers() {
+    #[derive(serde::Deserialize, serde::Serialize)]
+    struct LegacyNavigation {
+        active: String,
+        order: Vec<String>,
+        shortcuts: Vec<(crate::keys::KeyWithModifier, NavigationAction)>,
+        bars: Vec<(u64, Vec<crate::tab_bar::TabHit>)>,
+    }
+
+    let legacy = br#"{"active":"a","order":["a"],"shortcuts":[],"bars":[]}"#;
+    let mut nav = Navigation::decode(legacy).unwrap();
+    assert!(nav.non_navigation_plugins.is_empty());
+    assert_eq!(serde_json::to_vec(&nav).unwrap(), legacy);
+    nav.non_navigation_plugins.push(9);
+    let status_only = br#"{"active":"a","order":["a"],"shortcuts":[],"bars":[],"status_bars":[9]}"#;
+    assert_eq!(Navigation::decode(status_only).unwrap(), nav);
+    nav.redirects = Some(vec![]);
+    nav.held_prefix = true;
+    let bytes = serde_json::to_vec(&nav).unwrap();
+    let old: LegacyNavigation = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(serde_json::to_vec(&old).unwrap(), legacy);
+    assert_eq!(Navigation::decode(&bytes), Some(nav));
+}

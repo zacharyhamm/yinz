@@ -30,7 +30,8 @@ impl SwipeTargets {
     }
 }
 
-struct Target {
+pub(super) struct Target {
+    size: (u32, u32),
     framebuffer: glow::Framebuffer,
     texture: glow::Texture,
 }
@@ -55,6 +56,7 @@ impl Target {
                 anyhow!(error)
             })?;
             let target = Self {
+                size,
                 framebuffer,
                 texture,
             };
@@ -76,7 +78,7 @@ impl Target {
         }
     }
 
-    unsafe fn delete(self, gl: &glow::Context) {
+    unsafe fn delete(&self, gl: &glow::Context) {
         unsafe {
             gl.delete_framebuffer(self.framebuffer);
             gl.delete_texture(self.texture);
@@ -138,7 +140,72 @@ impl Renderer {
     /// Fill the window with both textures, their left edges at these window columns.
     pub fn draw_swipe(&mut self, outgoing: i32, incoming: i32) {
         let Some(swipe) = &self.swipe else { return };
-        let (width, height) = (swipe.size.0 as f32, swipe.size.1 as f32);
+        self.copy_targets(
+            swipe.size,
+            [(&swipe.outgoing, outgoing), (&swipe.incoming, incoming)],
+        );
+    }
+
+    pub(crate) fn retain_tabs(&mut self, recent: &[String], size: (u32, u32)) {
+        self.tabs.retain(|id, target| {
+            if size == target.size && recent.contains(id) {
+                return true;
+            }
+            unsafe {
+                target.delete(&self.gl);
+            }
+            false
+        });
+    }
+
+    /// Render directly into an RGBA8 snapshot, falling back to the window on allocation failure.
+    pub(crate) fn begin_tab(&mut self, id: &str, size: (u32, u32)) -> bool {
+        unsafe {
+            if !self.tabs.contains_key(id) {
+                if size.0.max(size.1) > self.gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE) as u32 {
+                    return false;
+                }
+                let Ok(target) = Target::new(&self.gl, size) else {
+                    return false;
+                };
+                self.tabs.insert(id.to_owned(), target);
+            }
+            self.gl
+                .bind_framebuffer(glow::FRAMEBUFFER, Some(self.tabs[id].framebuffer));
+        }
+        true
+    }
+
+    pub(crate) fn has_tab(&self, id: &str) -> bool {
+        self.tabs.contains_key(id)
+    }
+
+    pub(crate) fn show_tab(&mut self, id: &str, indicator: &[crate::render::scene::Rect]) {
+        let target = &self.tabs[id];
+        self.copy_targets(target.size, [(target, 0)]);
+        if !indicator.is_empty() {
+            self.layer_vertices.clear();
+            super::push_solid_vertices(&mut self.layer_vertices, indicator);
+            unsafe {
+                draw_pass(
+                    &self.gl,
+                    &self.layer_solid,
+                    &self.layer_vertices,
+                    super::SOLID_STRIDE,
+                    (target.size.0 as f32, target.size.1 as f32),
+                    (0.0, 0.0),
+                );
+                self.gl.bind_vertex_array(None);
+            }
+        }
+    }
+
+    fn copy_targets<'a>(
+        &self,
+        size: (u32, u32),
+        targets: impl IntoIterator<Item = (&'a Target, i32)>,
+    ) {
+        let (width, height) = (size.0 as f32, size.1 as f32);
         // A texture's first row is the bottom one of the frame drawn into it.
         let vertices: Vec<f32> = quad_corners(0.0, 0.0, width, height)
             .into_iter()
@@ -147,17 +214,12 @@ impl Renderer {
             .collect();
         unsafe {
             self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-            self.gl
-                .viewport(0, 0, swipe.size.0 as i32, swipe.size.1 as i32);
+            self.gl.viewport(0, 0, size.0 as i32, size.1 as i32);
             // The textures hold finished, premultiplied pixels.
             self.gl.disable(glow::BLEND);
             self.gl.active_texture(glow::TEXTURE0);
-            for (side, left) in [
-                (SwipeSide::Outgoing, outgoing),
-                (SwipeSide::Incoming, incoming),
-            ] {
-                self.gl
-                    .bind_texture(glow::TEXTURE_2D, Some(swipe.side(side).texture));
+            for (target, left) in targets {
+                self.gl.bind_texture(glow::TEXTURE_2D, Some(target.texture));
                 draw_pass(
                     &self.gl,
                     &self.copy,

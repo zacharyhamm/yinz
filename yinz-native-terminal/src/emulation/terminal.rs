@@ -350,6 +350,10 @@ impl TerminalState {
         self.shared_media = allowed;
     }
 
+    pub(crate) fn applied_seq(&self) -> Option<u64> {
+        self.applied_seq
+    }
+
     /// After a successful write, pass the connection's counted input number for a key,
     /// or None for a click. A click can never reach Handled through a key acknowledgement.
     pub fn navigation_boundary(&mut self, counted: Option<u64>) -> Option<NavigationBoundary> {

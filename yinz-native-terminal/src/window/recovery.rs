@@ -1223,6 +1223,7 @@ impl App {
     /// The replacement never saw presses on the lost attachment. Ignore their releases, just
     /// as we ignore releases for buttons pressed before the first repaint.
     pub(super) fn reset_pointer_state(&mut self) {
+        self.tabs = Default::default();
         for (button, held) in [
             (MouseButton::Left, self.buttons.0),
             (MouseButton::Right, self.buttons.1),

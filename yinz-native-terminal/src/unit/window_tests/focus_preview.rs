@@ -87,6 +87,7 @@ fn navigation_frame(
     Navigation {
         active: "a".into(),
         order: vec!["a".into(), "b".into()],
+        non_navigation_plugins: vec![],
         bars: vec![],
         redirects: redirects.map(|keys| keys.iter().map(|key| key.parse().unwrap()).collect()),
         shortcuts,
@@ -165,6 +166,7 @@ fn rapid_vertical_moves_defer_at_stack_sources_only() {
                     ("j".parse().unwrap(), NavigationAction::Focus(Down)),
                 ],
                 redirects: Some(vec![]),
+                non_navigation_plugins: vec![],
                 bars: vec![],
                 held_prefix: false,
             }
