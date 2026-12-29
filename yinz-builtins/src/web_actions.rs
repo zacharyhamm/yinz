@@ -512,6 +512,8 @@ impl Instance {
     }
 
     fn page(&self, payload: &mut Value, annotations: bool) -> Result<()> {
+        // Keep optional display data out of fragment selection and Markdown budgets.
+        let display = object(payload)?.remove("plugin_timeline");
         let live = payload.get("live").context("expected live row")?;
         let header = payload.get("header").context("expected page header")?;
         let header_html = self
@@ -569,6 +571,14 @@ impl Instance {
         }
         for (index, fragment) in fragments.into_iter().enumerate() {
             payload["events"][index]["html"] = fragment.html.into();
+        }
+        if let Some(display) = display
+            && display.to_string().len() + r#","plugin_timeline":"#.len() <= budget as usize
+        {
+            payload["plugin_timeline"] = display;
+            if walk_json(payload, false, 0, &mut JsonBudget::default()).is_err() {
+                object(payload)?.remove("plugin_timeline");
+            }
         }
         Ok(())
     }

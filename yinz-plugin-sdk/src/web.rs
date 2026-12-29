@@ -42,7 +42,7 @@
 use crate::{json, Error, Host, Json, PluginCommand};
 pub use yinz_types::data::{
     WebAgentCard as AgentCard, WebAgentCardField as AgentCardField,
-    WebAgentCardLink as AgentCardLink,
+    WebAgentCardLink as AgentCardLink, WebAgentTimeline as AgentTimeline,
 };
 pub use yinz_types::web::{WebAuth as Auth, WebMethod as Method};
 

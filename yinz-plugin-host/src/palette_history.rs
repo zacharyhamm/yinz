@@ -14,6 +14,7 @@ use std::{
 use yinz_bus::command_palette::{AgentReply, AgentRequest};
 use yinz_bus::command_palette::{
     HistoryAction, HistoryEvent, HistoryHeader, HistoryReply, HistoryRow, PromptRecord,
+    RecordedConversation,
 };
 use yinz_bus::thread_bus::ThreadSenders;
 use yinz_ipc::probe::SessionProbe;
@@ -1137,6 +1138,13 @@ fn conversation_view<B: store::Backend>(
                 h.cwd.as_deref().unwrap_or("Directory unavailable")
             ),
             started: timestamp(Some(h.started_at_ms)),
+            recorded: Some(Box::new(RecordedConversation {
+                run: h.id.clone(),
+                host_id: h.host_id.clone(),
+                session: h.yinz_session_name.clone(),
+                kind: h.kind.clone(),
+                session_id: h.session_id.clone(),
+            })),
             session_id: format!("session {}", h.session_id),
             task: h.title.clone(),
             details: run_details(h, &timestamp),

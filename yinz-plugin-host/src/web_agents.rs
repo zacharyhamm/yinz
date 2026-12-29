@@ -699,18 +699,20 @@ fn project_annotations(
     }
 }
 
+fn display_field(annotation: &Value, name: &str) -> Option<String> {
+    let value = annotation.get(name)?;
+    if let Some(n) = value.as_u64() {
+        return Some(n.to_string());
+    }
+    let text = value.as_str()?;
+    (text.len() <= 128
+        && crate::web_host::nonblank_label(text)
+        && !text.chars().any(char::is_control))
+    .then(|| text.to_owned())
+}
+
 fn card_display(card: &WebAgentCard, registration: &str, annotation: &Value) -> Option<Value> {
-    let field = |name: &str| {
-        let value = annotation.get(name)?;
-        if let Some(n) = value.as_u64() {
-            return Some(n.to_string());
-        }
-        let text = value.as_str()?;
-        (text.len() <= 128
-            && crate::web_host::nonblank_label(text)
-            && !text.chars().any(char::is_control))
-        .then(|| text.to_owned())
-    };
+    let field = |name: &str| display_field(annotation, name);
     let mut text = String::new();
     for part in &card.label {
         text.push_str(&part.prefix);
@@ -765,6 +767,146 @@ fn map_agent_cards(row: &mut Value, cards: &[(WebAgentCard, String)], remaining:
     }
     if !displays.is_empty() {
         row["plugin_cards"] = Value::Array(displays);
+    }
+}
+
+// Delivery may repeat a tail event. Only identical repetitions name one event.
+fn timeline_revisions(page: &Value) -> HashSet<u64> {
+    let mut seen = BTreeMap::new();
+    let mut eligible = HashSet::new();
+    for event in page["events"].as_array().into_iter().flatten() {
+        let Some(rev @ 1..=9_007_199_254_740_991) = event["revision"].as_u64() else {
+            continue;
+        };
+        if let Some(previous) = seen.insert(rev, event) {
+            if previous != event {
+                eligible.remove(&rev);
+            }
+        } else if event["range"].is_null()
+            && !matches!(
+                event["kind"].as_str(),
+                None | Some("tools" | "tool_call" | "tool_result")
+            )
+            && event["revisions"] == json!([rev])
+            && event["request"]["op"] == "event"
+            && event["request"]["run"] == page["run"]
+            && event["request"]["revision"] == rev
+        {
+            eligible.insert(rev);
+        }
+    }
+    for rev in page["suppressed_result_revisions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_u64)
+    {
+        eligible.remove(&rev);
+    }
+    eligible
+}
+
+fn timeline_notes(annotation: &Value, field: &str, eligible: &HashSet<u64>) -> Option<Value> {
+    use sha2::{Digest, Sha256};
+    let events = annotation["events"].as_array()?;
+    if events.len() > 16 {
+        return None;
+    }
+    let mut notes = BTreeMap::new();
+    for event in events {
+        if let Some(rev @ 1..=9_007_199_254_740_991) = event["revision"].as_u64() {
+            notes
+                .entry(rev)
+                .and_modify(|note| *note = None)
+                .or_insert_with(|| display_field(event, field));
+        }
+    }
+    // Only send labels for this page. A tail poll can renew an unchanged label
+    // on an earlier page even when a different label is added or removed.
+    let mut versions = Vec::new();
+    let mut events = Vec::new();
+    for (revision, text) in notes {
+        let Some(text) = text else { continue };
+        let hash = Sha256::digest(json!([revision, text]).to_string().as_bytes());
+        let version: String = hash[..16]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        if eligible.contains(&revision) {
+            events.push(json!({"revision":revision,"text":text,"version":version}));
+        }
+        versions.push(version);
+    }
+    (!versions.is_empty()).then(|| json!({"versions":versions,"events":events}))
+}
+
+fn map_timeline(
+    page: &mut Value,
+    live: &WebLiveAgent,
+    recorded: &palette::RecordedConversation,
+    cards: &[(WebAgentCard, String)],
+) {
+    // A new conversation can inherit the previous run ID until the recorder
+    // rebinds it. Verify against the page's original header, before live overlays.
+    let Some(source) = live.label_source.run.as_ref() else {
+        return;
+    };
+    let run = recorded.run.as_str();
+    if live.run.as_deref() != Some(run)
+        || source.id != run
+        || page["run"] != run
+        || recorded.host_id.is_empty()
+        || recorded.host_id != source.host_id
+        || recorded.session != source.session
+        || page["live"]["can_prompt"] != true
+        || page["live"]["ref"]["kind"] != recorded.kind
+        || page["live"]["ref"]["session_id"] != recorded.session_id
+    {
+        return;
+    }
+    let mut keys = Vec::new();
+    for (card, _) in cards {
+        if card.timeline.is_some() && !keys.contains(&card.key) {
+            keys.push(card.key.clone());
+        }
+    }
+    if keys.is_empty() {
+        return;
+    }
+    let mut selection = json!({});
+    let mut remaining = ANNOTATION_RESPONSE_BYTES;
+    project_annotations(&mut selection, live, &keys, &mut remaining);
+    let eligible = timeline_revisions(page);
+    let mut links = Vec::new();
+    let mut notes = Vec::new();
+    for (card, registration) in cards {
+        let Some(timeline) = &card.timeline else {
+            continue;
+        };
+        let annotation = &selection["pane_annotations"][&card.key];
+        if annotation["run"] != run {
+            continue;
+        }
+        if timeline.run_link
+            && let Some(link) = card_display(card, registration, annotation)
+        {
+            links.push(link);
+        }
+        if let Some(field) = &timeline.event_field
+            && let Some(mut group) = timeline_notes(annotation, field, &eligible)
+        {
+            group["id"] = json!(card.id);
+            group["section"] = json!(card.section);
+            group["registration"] = json!(registration);
+            group["badge"] = json!(card.badge);
+            notes.push(group);
+        }
+    }
+    if !links.is_empty() || !notes.is_empty() {
+        let display = json!({"run":run,"links":links,"notes":notes});
+        if display.to_string().len() + r#","plugin_timeline":"#.len() <= ANNOTATION_RESPONSE_BYTES {
+            page["plugin_timeline"] = display;
+        }
     }
 }
 
@@ -2128,6 +2270,7 @@ fn execute(
             } else {
                 BTreeMap::new()
             };
+            let timeline = query.is_empty() && worker.is_none() && pane_annotation_keys.is_empty();
             let action = if query.is_empty() {
                 HistoryAction::Conversation {
                     id: run.clone(),
@@ -2142,8 +2285,13 @@ fn execute(
                     query: query.clone(),
                 }
             };
+            let mut reply = read(action, tz.as_deref(), client, senders, data)?;
+            let recorded = match &mut reply {
+                HistoryReply::Run { header, .. } => header.recorded.take(),
+                _ => None,
+            };
             let mut page = adapt(
-                read(action, tz.as_deref(), client, senders, data)?,
+                reply,
                 &run,
                 live.as_ref(),
                 live.as_ref().and_then(|a| labels.get(&a.id)),
@@ -2165,14 +2313,14 @@ fn execute(
             }
             if query.is_empty()
                 && let Some(id) = agent
-                && let Some(live) = live
+                && let Some(live) = live.as_ref()
                 && let Some(info) = live.pane.process.agent.as_ref()
                 && matches!(info.kind.as_str(), "codex" | "claude")
                 && let Some(session_id) =
                     info.session_id.as_ref().filter(|id| valid_web_identity(id))
             {
                 match question(
-                    &live,
+                    live,
                     &WebAgentRef {
                         id,
                         kind: info.kind.clone(),
@@ -2208,6 +2356,18 @@ fn execute(
                     },
                     Err(_) => page["live"]["question_unavailable"] = json!(true),
                 }
+            }
+            if timeline
+                && can_read_pane_metadata
+                && let Some(live) = live.as_ref()
+                && let Some(recorded) = recorded
+            {
+                map_timeline(
+                    &mut page,
+                    live,
+                    &recorded,
+                    &web.agent_cards(call.plugin_id, call.generation),
+                );
             }
             Ok(page)
         },

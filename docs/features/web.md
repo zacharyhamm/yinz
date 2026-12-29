@@ -188,6 +188,11 @@ the [external fixture](../../yinz-plugin-sdk/src/unit/sections.rs) shows
 Follow the issue link to Lab, or select the Lab heading to collapse the card.
 These fields follow the live agent and disappear in earlier runs.
 
+On **Timeline**, a plugin can repeat the link in the toolbar and add a short
+note beside a specific message. The section name identifies the note.
+Use Back to return to your place. Links and notes require a matching live
+run and disappear when the plugin unloads. They stay out of stored history.
+
 Reload the page after a section changes. You can also
 [customize the title or replace the app](../WEB.md#builtin-mobile-app)
 while Yinz handles sign-in and access checks.

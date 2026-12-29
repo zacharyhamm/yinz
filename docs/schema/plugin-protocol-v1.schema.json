@@ -29990,6 +29990,16 @@
         },
         "section": {
           "type": "string"
+        },
+        "timeline": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/WebAgentTimeline"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -30031,6 +30041,25 @@
       "required": [
         "page",
         "field"
+      ],
+      "type": "object"
+    },
+    "WebAgentTimeline": {
+      "additionalProperties": false,
+      "properties": {
+        "event_field": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_link": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "run_link",
+        "event_field"
       ],
       "type": "object"
     },

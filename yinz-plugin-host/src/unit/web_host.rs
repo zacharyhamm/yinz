@@ -698,7 +698,7 @@ fn web_agent_card_limits_and_invalid_replacements_are_atomic() {
     assert!(host
         .register_agent_card(third, 4, mapping("third", "extra"), None)
         .is_err());
-    for bad in 0..7 {
+    for bad in 0..10 {
         let mut card = mapping("lab", "0");
         match bad {
             0 => card.label.clear(),
@@ -707,7 +707,14 @@ fn web_agent_card_limits_and_invalid_replacements_are_atomic() {
             3 => card.key = "bad".into(),
             4 => card.link.as_mut().unwrap().page = "../other".into(),
             5 => card.id = "x".repeat(33),
-            _ => card.label[0].field.clear(),
+            6 => card.label[0].field.clear(),
+            _ => {
+                card.link = None;
+                card.timeline = Some(yinz_types::data::WebAgentTimeline {
+                    run_link: bad == 7,
+                    event_field: (bad == 8).then(|| "bad.key".into()),
+                });
+            },
         }
         assert!(host.register_agent_card(LAB, 2, card, None).is_err());
     }

@@ -289,7 +289,7 @@ function readsItem(holder, item) {
  * A message, a group of tool calls, or the divider that names a day. `onFull` (1100 px and
  * wider) opens a shortened message in place; `full` is what useFullMessages has for it.
  */
-function TimelineItem({ item, onTools, onEvent, active = false, blocked = false, full = null, onFull = null }) {
+function TimelineItem({ item, notes, onTools, onEvent, active = false, blocked = false, full = null, onFull = null }) {
   if (item.day) return html`<div class="timeline-day">${item.day}</div>`;
   // The day is on the divider. The full date stays one hover away.
   const time = item.time ? html`<span class="event-time" title=${item.clock === item.time ? null : item.time}>${item.clock}</span>` : null;
@@ -309,6 +309,9 @@ function TimelineItem({ item, onTools, onEvent, active = false, blocked = false,
   return html`<article class=${cx('timeline-item', 'event', `kind-${/^[a-z_]{1,32}$/.test(item.kind || '') ? item.kind : 'other'}`,
     active && 'timeline-item-active')} data-key=${item.key}>
     <div class="event-meta"><span class="event-kind">${kindLabel(item.kind)}</span>${time ? html` ${time}` : null}</div>
+    ${notes?.map(({ key, owner, text, badge }) => html`<aside class=${cx('timeline-note', badge && 'badge')} key=${key}>
+      <strong>${owner.label}</strong> ${text}
+    </aside>`)}
     <${ServerHtml} html=${onFull && full?.open ? full.html : item.html} class="event-body" />
     ${onFull && full?.error ? html`<p class="error-text" role="alert">${full.error}</p>` : null}
     ${item.truncated && onFull ? html`<button type="button" class="link-button event-expand" aria-busy=${full?.loading ? 'true' : null}
@@ -337,13 +340,13 @@ function OutgoingItem({ message }) {
  * and a "New messages" control appears. More than a screen from the end, a quieter
  * "Latest" control returns there.
  */
-function Timeline({ items: events, cardRevision, full = null, live, draft, changeDraft, submit, stale, memory, earlier, loadingEarlier, onEarlier, onTools, onEvent, onRespondInTerminal, loaded, failed = false, waitingForAgent, layoutKey, beforeResize, activeReader = null, readerBlocked = false, answerFocus = null, outgoing = NO_ITEMS }) {
+function Timeline({ items: events, notes, cardRevision, full = null, live, draft, changeDraft, submit, stale, memory, earlier, loadingEarlier, onEarlier, onTools, onEvent, onRespondInTerminal, loaded, failed = false, waitingForAgent, layoutKey, beforeResize, activeReader = null, readerBlocked = false, answerFocus = null, outgoing = NO_ITEMS }) {
   const group = live?.pending_question;
   const permission = live?.pending_permission;
   // Today's name changes at midnight. An opened or closed message makes a new list too, so
   // the reading position is corrected after it as after any other change of the items.
   const today = dayStart(Date.now());
-  const items = useMemo(() => timelineRows(events, today), [events, today, full?.version]);
+  const items = useMemo(() => timelineRows(events, today), [events, today, full?.version, notes]);
   const ref = useRef(null);
   const [fresh, setFresh] = useState(false);
   const [hiddenReply, setHiddenReply] = useState(null);
@@ -498,7 +501,7 @@ function Timeline({ items: events, cardRevision, full = null, live, draft, chang
       ${loaded && !items.length && !group && !permission && !outgoing.length ? html`<p class="empty">No messages in this run yet.</p>` : null}
       ${loaded ? null : failed ? html`<p class="empty">Could not load this conversation.</p>`
         : html`<${Loading} class="loading-area" label="Loading timeline…" />`}
-      ${items.map((item) => form && item === tail && item.kind === 'question' && item.markdown === preview ? null : html`<${TimelineItem} key=${item.key} item=${item} onTools=${onTools} onEvent=${onEvent}
+      ${items.map((item) => form && item === tail && item.kind === 'question' && item.markdown === preview ? null : html`<${TimelineItem} key=${item.key} item=${item} notes=${notes?.get(item.revision)} onTools=${onTools} onEvent=${onEvent}
         active=${readsItem(activeReader, item)} blocked=${readerBlocked} full=${full?.get(item)} onFull=${full && toggleFull} />`)}
       ${outgoing.map((message) => html`<${OutgoingItem} key=${`outgoing-${message.submission_id}`} message=${message} />`)}
       ${form}
@@ -1174,6 +1177,43 @@ function PluginCards({ groups, identity, detail, origin, remember }) {
   });
 }
 
+// On Back, wait for a fresh history response before focusing a run link.
+// If it vanished or changed owners, the selected tab remains the keyboard stop.
+function TimelineLinks({ links, detail, origin, remember, memory, inspectorOpen }) {
+  const restore = useRef(origin?.timeline ? origin : null);
+  const nav = useRef(null);
+  const focused = document.activeElement;
+  const hadFocus = nav.current?.contains(focused);
+  useLayoutEffect(() => {
+    if (hadFocus && document.activeElement === document.body) focusSelectedTab();
+    const saved = restore.current;
+    if (!saved) return;
+    if (document.activeElement === document.body) focusSelectedTab();
+    const cancel = () => { restore.current = null; };
+    if (!document.activeElement.matches('.detail-header [role="tab"][aria-selected="true"]')) return cancel();
+    if (!links) {
+      const controller = new AbortController();
+      for (const event of ['focusin', 'pointerdown', 'keydown']) {
+        document.addEventListener(event, cancel, { signal: controller.signal });
+      }
+      return () => controller.abort();
+    }
+    cancel();
+    if (detail.run !== saved.detail.run || !sameTarget(detail.target, saved.detail.target)) return;
+    const link = [...(nav.current?.querySelectorAll('a') ?? [])].find(a =>
+      a.dataset.key === saved.key && a.getAttribute('href') === saved.href);
+    link?.focus();
+  });
+  if (!links?.length) return null;
+  return html`<nav class="timeline-links" aria-label="Timeline links" ref=${nav}>
+    ${links.map(({ key, href, owner, text, badge }) => html`<a class=${badge ? 'badge' : null}
+      key=${JSON.stringify([detail.run, detail.target, key, href])} data-key=${key}
+      href=${href} title=${owner.label} onClick=${event => {
+        if (plainClick(event)) remember({ detail, key, href, inspectorOpen, timeline: { ...memory } });
+      }}>${text}</a>`)}
+  </nav>`;
+}
+
 function awaitingCardRead(state) {
   return !state || state.paused || state.status === 'idle' ||
     (state.status === 'ok' && state.dataRequestId <= state.pausedRequestId);
@@ -1199,6 +1239,7 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
   const mounted = useRef(true);
   useLayoutEffect(() => () => { mounted.current = false; }, []);
   useLayoutEffect(() => {
+    if (cardOrigin?.timeline) return;
     // Below 720 px the control that opened this page left with the last one.
     if (others?.takeFocus() || (others && route.navigation?.pushed && document.activeElement === document.body)) {
       pane.current.focus({ preventScroll: true });
@@ -1292,7 +1333,11 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
   const [retargetNotice, setRetargetNotice] = useState(false);
   const [loadingEarlier, setLoadingEarlier] = useState(false);
   const earlierController = useRef(null);
-  const memory = useRef({ atBottom: true, anchor: null, lastKey: null, seenThrough: (store?.received?.after_revision ?? 1) - 1 }).current;
+  const restoreTimeline = cardOrigin?.timeline && cardOrigin.detail.run === store?.run &&
+    cardOrigin.detail.target.id === route.id && store?.loaded;
+  const memory = useRef(restoreTimeline ? { ...cardOrigin.timeline } : {
+    atBottom: true, anchor: null, lastKey: null, seenThrough: (store?.received?.after_revision ?? 1) - 1,
+  }).current;
   const lastRef = useRef(null);
   const liveRow = useRef(null);
   const [sending, setSending] = useState(null);
@@ -1460,7 +1505,7 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
   const pluginCards = () => {
     const pending = route.bind && (awaitingCardRead(list) || awaitingCardRead(lookup));
     const fresh = actions && lookup?.status === 'ok' && list?.status === 'ok';
-    return html`<${PluginCards} identity=${headerKey} origin=${cardOrigin} remember=${env.rememberCard}
+    return html`<${PluginCards} identity=${headerKey} origin=${cardOrigin?.timeline ? null : cardOrigin} remember=${env.rememberCard}
       detail=${{ target: currentRef, run: store?.run ?? null, tab }}
       groups=${pending ? null : fresh ? detailCardGroups(listed, live, store?.run, env.config.sections) : []} />`;
   };
@@ -1904,7 +1949,9 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
     }
     if (visit.signal.aborted || controller.signal.aborted || env.api.stale(r)) return;
     if (r.ok) {
-      if (applyHistory(ticket, r.data).applied) bump();
+      const result = applyHistory(ticket, r.data);
+      if (result.applied || result.displayChanged) bump();
+      if (result.displayChanged) refreshTail({ afterInflight: true });
     } else if (r.status !== 401) env.toast(`Could not load earlier messages: ${describeError(r)}`, FAILED);
   }
 
@@ -2285,6 +2332,11 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
     fallbackFocus: () => sheetFallback.current, render: () => manageSheet('panel'),
   } : null;
   const centerTabs = tier === 'desktop' ? ['timeline', 'term', 'split'] : tier === 'split' ? ['timeline', 'term'] : ['timeline', 'term', 'details'];
+  const timelineShown = centerTab === 'timeline' || centerTab === 'split';
+  const waitingForDisplay = route.bind && !!store && awaitingCardRead(tail);
+  const displayReady = timelineShown && !!timelineLive && !waitingForDisplay && tail?.status === 'ok';
+  const display = useMemo(() => displayReady ? store.pluginItems(env.config.sections) : null,
+    [store, version, displayReady, env.config.sections]);
   const termShown = centerTab === 'term' || centerTab === 'split';
   return html`<main class=${cx('page', 'detail-page', termShown && 'detail-term')}
     onClick=${openFile}
@@ -2333,6 +2385,9 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
           aria-describedby=${t === 'split' && splitReason ? 'split-unavailable' : null}
           onClick=${t === 'split' ? selectSplit : () => setTab(t)}>${t[0].toUpperCase()}${t.slice(1)}</button>`)}
       </div>
+      <${TimelineLinks} links=${waitingForDisplay ? null : display?.links ?? NO_ITEMS}
+        origin=${cardOrigin} remember=${env.rememberCard} inspectorOpen=${!!inspector?.open}
+        detail=${{ target: currentRef, run: store?.run, tab: centerTab }} memory=${memory} />
       ${splitReason ? html`<span class="visually-hidden" id="split-unavailable">${splitReason}</span>` : null}
     </header>
     <div class="banners">
@@ -2359,7 +2414,7 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
       <div class=${cx('detail-body', stale && 'is-stale')}>
         <div id=${`panel-${centerTab}`} role="tabpanel" aria-labelledby=${`tab-${centerTab}`}
           class=${cx('panel', centerTab === 'split' && 'panel-split')} ref=${centerPanel}>
-          ${centerTab === 'timeline' || centerTab === 'split' ? html`<${Timeline} items=${undecided ? NO_ITEMS : items} stale=${stale} live=${timelineLive} draft=${questionDraft?.key === questionKey ? questionDraft : null} changeDraft=${setQuestionDraft} submit=${submitQuestion} memory=${memory} loaded=${!undecided && (store ? store.loaded || store.confirmed : !pending)} failed=${stale} waitingForAgent=${waitingForAgent} layoutKey=${`${informationOpen}:${columnOpen}:${centerTab === 'split'}`} beforeResize=${beforeResize}
+          ${timelineShown ? html`<${Timeline} notes=${display?.notes} items=${undecided ? NO_ITEMS : items} stale=${stale} live=${timelineLive} draft=${questionDraft?.key === questionKey ? questionDraft : null} changeDraft=${setQuestionDraft} submit=${submitQuestion} memory=${memory} loaded=${!undecided && (store ? store.loaded || store.confirmed : !pending)} failed=${stale} waitingForAgent=${waitingForAgent} layoutKey=${`${informationOpen}:${columnOpen}:${centerTab === 'split'}`} beforeResize=${beforeResize}
             cardRevision=${cardRevision} earlier=${!undecided && store && !!store.earlierRequest()} loadingEarlier=${loadingEarlier} onEarlier=${loadEarlier}
             onRespondInTerminal=${needsTerminal ? respondInTerminal : null}
             onTools=${(item) => openReader('tools', item)} onEvent=${(item) => openReader('event', item)} full=${tier === 'desktop' ? fullMessages : null}

@@ -3091,3 +3091,107 @@ fn web_agent_card_mapping_only_emits_complete_bounded_displays() {
         assert_eq!(project(issue, &mut remaining), bare);
     }
 }
+
+#[test]
+fn web_agents_timeline_matches_only_verified_run_and_single_events() {
+    let card: WebAgentCard = serde_json::from_value(json!({
+        "section":"lab","id":"issue","key":"swamp.issue","badge":true,
+        "label":[{"prefix":"#","field":"id"}],"link":{"page":"issues","field":"id"},
+        "timeline":{"run_link":true,"event_field":"note"}
+    }))
+    .unwrap();
+    let cards = [(card, "owner".into())];
+    let mut agent = live("local", AgentState::Idle, true);
+    let recorded = palette::RecordedConversation {
+        run: "run".into(),
+        host_id: yinz_types::internal_ids::HostId::new("test-host"),
+        session: "local".into(),
+        kind: "codex".into(),
+        session_id: "conversation".into(),
+    };
+    agent.label_source.run = Some(palette::AgentRunSource {
+        id: recorded.run.clone(),
+        host_id: recorded.host_id.clone(),
+        session: recorded.session.clone(),
+        include_legacy: true,
+    });
+    let event = |revision: u64| {
+        json!({"revision":revision,"revisions":[revision],"kind":"message",
+        "request":{"op":"event","revision":revision,"run":"run"},"markdown":"unchanged"})
+    };
+    let mut page = json!({"run":"run","live":row(&agent,None),
+        "events":[event(1),event(1),{"revision":2,"kind":"tools","range":{}},event(3),
+                  event(4), event(5),event(6),event(7),event(8),event(9)],
+        "suppressed_result_revisions":[4]});
+    page["events"][3]["kind"] = json!("tool_call");
+    page["events"][5]["request"]["run"] = json!("another");
+    page["events"][6]["revisions"] = json!([6, 7]);
+    let mut conflict = event(9);
+    conflict["markdown"] = json!("conflict");
+    page["events"].as_array_mut().unwrap().push(conflict);
+    let metadata = json!({"id":42,"run":"run","private":"secret","events":[
+        {"revision":1,"note":"<plain>"},{"revision":2,"note":"grouped"},
+        {"revision":3,"note":"tool"},{"revision":4,"note":"suppressed"},
+        {"revision":5,"note":"wrong run"},{"revision":6,"note":"multi"},
+        {"revision":7,"note":"duplicate"},{"revision":7,"note":"again"},
+        {"revision":8,"note":"x".repeat(129)},{"revision":9,"note":"ambiguous"},
+        {"revision":10,"note":"off page"},{"revision":"1","note":"string"}
+    ]});
+    let project = |agent: &mut WebLiveAgent, metadata: Value, page: &Value| {
+        agent.pane.metadata.insert("swamp.issue".into(), metadata);
+        let mut result = page.clone();
+        map_timeline(&mut result, agent, &recorded, &cards);
+        let display = result.as_object_mut().unwrap().remove("plugin_timeline");
+        assert_eq!(&result, page);
+        display
+    };
+    let display = project(&mut agent, metadata.clone(), &page).unwrap();
+    assert_eq!(display["run"], "run");
+    assert_eq!(display["links"][0]["path"], "issues/42");
+    let group = &display["notes"][0];
+    assert_eq!(
+        group["events"],
+        json!([{"revision":1,"text":"<plain>","version":group["versions"][0]}])
+    );
+    assert!(!display.to_string().contains("secret"));
+    let mut earlier = page.clone();
+    earlier["events"] = json!([event(10)]);
+    let prior = project(&mut agent, metadata.clone(), &earlier).unwrap();
+    assert_eq!(
+        prior["notes"][0]["versions"],
+        display["notes"][0]["versions"]
+    );
+    let mut changed = metadata.clone();
+    changed["events"][0]["note"] = json!("updated");
+    let next = project(&mut agent, changed, &earlier).unwrap();
+    assert_ne!(prior["notes"][0]["versions"], next["notes"][0]["versions"]);
+    for stale in [
+        json!({"id":42}),
+        json!({"id":42,"run":"old"}),
+        json!({"id":42,"run":"run","extra":"x".repeat(4096)}),
+    ] {
+        assert!(project(&mut agent, stale, &page).is_none());
+    }
+    let mut unverified = agent.clone();
+    unverified.label_source.run.as_mut().unwrap().session = "another".into();
+    assert!(project(&mut unverified, metadata.clone(), &page).is_none());
+    unverified.label_source.run.as_mut().unwrap().session = recorded.session.clone();
+    unverified.label_source.run.as_mut().unwrap().host_id =
+        yinz_types::internal_ids::HostId::new("another");
+    assert!(project(&mut unverified, metadata.clone(), &page).is_none());
+    let mut too_many = metadata.clone();
+    too_many["events"] = json!(vec![json!({"revision":1,"note":"label"}); 17]);
+    let link_only = project(&mut agent, too_many, &page).unwrap();
+    assert_eq!(link_only["links"], display["links"]);
+    assert_eq!(link_only["notes"], json!([]));
+    // The pane still has the old run while the recorder processes a new report.
+    for field in ["kind", "session_id"] {
+        let mut reused = page.clone();
+        reused["live"]["ref"][field] = json!("replacement");
+        assert!(project(&mut agent, metadata.clone(), &reused).is_none());
+    }
+    agent.run = Some("replacement".into());
+    assert!(project(&mut agent, metadata.clone(), &page).is_none());
+    agent.run = None;
+    assert!(project(&mut agent, metadata, &page).is_none());
+}

@@ -73,6 +73,11 @@ impl WebHost {
                 && mapping.label.iter().all(|part| token(&part.field)
                     && part.prefix.len() <= 32
                     && !part.prefix.chars().any(char::is_control))
+                && mapping.timeline.as_ref().is_none_or(|timeline| {
+                    (!timeline.run_link || mapping.link.is_some())
+                        && (timeline.run_link || timeline.event_field.is_some())
+                        && timeline.event_field.as_deref().is_none_or(token)
+                })
                 && mapping
                     .link
                     .as_ref()

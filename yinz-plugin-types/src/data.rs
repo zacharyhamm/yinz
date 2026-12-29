@@ -2253,6 +2253,19 @@ pub struct WebAgentCard {
     pub badge: bool,
     /// Optional route inside the section.
     pub link: Option<WebAgentCardLink>,
+    /// Also use this mapping on the live run's Timeline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeline: Option<WebAgentTimeline>,
+}
+
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebAgentTimeline {
+    /// Repeat the card's section link in the toolbar when the annotation's run matches.
+    pub run_link: bool,
+    /// Read this field from each matching revision in the annotation's events array.
+    pub event_field: Option<String>,
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

@@ -135,3 +135,32 @@ fn callback_failure_propagates_through_history_and_reader() {
         "fixture hook failed"
     );
 }
+
+#[test]
+fn timeline_display_never_displaces_rich_history() {
+    let render = |display: Value| {
+        let mut page = json!({"events":[{"markdown":"body"}]});
+        if !display.is_null() {
+            page["plugin_timeline"] = display;
+        }
+        enrich_history(
+            &page,
+            Html::default(),
+            Html::default(),
+            |event, budget, plain| {
+                assert_eq!(event, &json!({"markdown":"body"}));
+                assert!(!plain && budget.unwrap() > MAX_RESPONSE - 200);
+                Ok(Rendered {
+                    html: Html::from_trusted("x".repeat(MAX_RESPONSE - 200))?,
+                    used_markdown: true,
+                })
+            },
+        )
+        .unwrap()
+    };
+    let bare = render(Value::Null);
+    assert_eq!(render(json!({"text":"y".repeat(300)})), bare);
+    let small = render(json!({"run":"r"}));
+    assert_eq!(small["plugin_timeline"]["run"], "r");
+    assert_eq!(small["events"], bare["events"]);
+}

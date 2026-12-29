@@ -22,6 +22,7 @@
 // which describes a boundary the cache already reaches. Adopting it after
 // history is exhausted would offer "Load earlier" again.
 
+import { agentCardItems, controlTarget } from './app-route.js';
 import { sameTarget } from './submission.js';
 
 // Archived headers carry the directory in "session · cwd". A live row also
@@ -57,6 +58,8 @@ export class TimelineCache {
   // In insertion order, oldest snapshot first. Event payloads are immutable.
   #entries = new Map();
   #eventBytes = new WeakMap();
+  // Optional labels have their own eviction order. Never evict transcript to keep them.
+  #annotated = new Set();
   #bytes = 0;
   #budget;
 
@@ -67,6 +70,7 @@ export class TimelineCache {
   #forget(key) {
     const entry = this.#entries.get(key);
     if (entry) {
+      this.#annotated.delete(entry);
       this.#bytes -= entry.bytes;
       this.#entries.delete(key);
     }
@@ -87,7 +91,17 @@ export class TimelineCache {
     }
     if (bytes > this.#budget) return;
     while (this.#bytes + bytes > this.#budget) this.#forget(this.#entries.keys().next().value);
-    this.#entries.set(key, { run, events, earlier, received, bytes });
+    const entry = { run, events, earlier, received, bytes };
+    if (store.display?.notes.length) {
+      entry.display = store.display;
+      this.#annotated.add(entry);
+      if (this.#annotated.size > 4) {
+        const oldest = this.#annotated.values().next().value;
+        this.#annotated.delete(oldest);
+        delete oldest.display;
+      }
+    }
+    this.#entries.set(key, entry);
     this.#bytes += bytes;
   }
 
@@ -119,6 +133,7 @@ export class TimelineCache {
   }
 
   clear() {
+    this.#annotated.clear();
     this.#entries.clear();
     this.#bytes = 0;
   }
@@ -292,6 +307,43 @@ export function timelineRows(items, today) {
   return rows;
 }
 
+function singleEvent(event, run) {
+  return validEvent(event) && !isGrouped(event) && !isRawTool(event) && event.kind !== 'tools'
+    && Array.isArray(event.revisions) && event.revisions.length === 1 && event.revisions[0] === event.revision
+    && event.request?.op === 'event' && event.request.run === run && event.request.revision === event.revision;
+}
+
+// Each response renews the live mappings, including on pages with no new events.
+// Only keep a cached label if the host still lists its revision/text version.
+function mergeDisplay(store, page, previous, delayed) {
+  const data = page.plugin_timeline;
+  if (!data) return null;
+  const target = controlTarget(page.live);
+  if (!target || target.id !== store.agent || !sameTarget(target, controlTarget(store.meta.live)) ||
+      page.agent_gone || store.meta.agent_gone || page.live.run !== store.run || store.meta.live.run !== store.run ||
+      data.run !== store.run || !Array.isArray(data.notes) || !Array.isArray(data.links)) return null;
+  const prior = sameTarget(target, previous?.target) ? previous : null;
+  const revisions = new Set(page.events.map(e => e?.revision));
+  const incoming = data.notes.slice(0, 8).filter(group => Array.isArray(group?.events) && group.events.length <= 16 &&
+    Array.isArray(group.versions) && group.versions.length <= 16);
+  const current = delayed ? prior?.notes ?? [] : incoming;
+  const notes = [];
+  for (const group of current) {
+    const matches = n => n.section === group.section && n.registration === group.registration && n.id === group.id;
+    const old = prior?.notes.find(matches);
+    const fresh = incoming.find(matches);
+    const valid = note => typeof note?.version === 'string' && note.version && group.versions.includes(note.version) &&
+      singleEvent(store.cache.get('e' + note.revision), store.run);
+    const events = old?.events.filter(note => valid(note) && (delayed || !revisions.has(note.revision))) ?? [];
+    for (const note of fresh?.events ?? []) {
+      if (valid(note) && revisions.has(note.revision) && !events.some(e => e.revision === note.revision) &&
+          fresh.events.filter(n => n?.revision === note.revision).length === 1) events.push(note);
+    }
+    if (events.length <= 16) notes.push({ ...group, events });
+  }
+  return { target, notes, links: delayed ? prior?.links ?? [] : data.links };
+}
+
 /**
  * Per-view navigation state. `agent` is the optional live binding: current-run
  * reads carry it (the native layer keeps it on earlier/continue/latest/received),
@@ -303,6 +355,7 @@ export class TimelineStore {
     this.worker = scope;
     this.query = query;
     this.gen = -1;
+    this.serial = 0;
     this.reset({ run, agent, history });
   }
 
@@ -334,7 +387,7 @@ export class TimelineStore {
   }
 
   ticket(kind) {
-    return { gen: this.gen, kind, run: this.run, after: this.received?.after_revision };
+    return { gen: this.gen, serial: ++this.serial, kind, run: this.run, after: this.received?.after_revision };
   }
 
   /** Fence in-flight reads and reset the timeline, optionally restoring a snapshot. */
@@ -343,6 +396,9 @@ export class TimelineStore {
     this.run = run;
     this.agent = agent || null;
     this.cache = history?.events ?? new Map();
+    this.display = null;
+    this.savedDisplay = history?.display;
+    this.displaySerial = 0;
     this.earlier = history?.earlier ?? null;
     this.received = history?.received ?? null;
     this.navigation = {};
@@ -370,7 +426,16 @@ export class TimelineStore {
     const older = ticket.kind === 'earlier';
     const switched = page.retargeted === true || page.run !== this.run;
     // An older page can never belong to a replacement run.
-    if (older && switched) return { applied: false, reason: 'fenced' };
+    if (older && switched) {
+      if (this.display && ticket.serial >= this.displaySerial) {
+        // The older read discovered a replacement. Hide this run's links while
+        // the bound tail read catches up, without merging the replacement here.
+        this.display = null;
+        this.displaySerial = ticket.serial;
+        return { applied: false, reason: 'fenced', displayChanged: true };
+      }
+      return { applied: false, reason: 'fenced' };
+    }
     const navigation = page.navigation && typeof page.navigation === 'object' ? page.navigation : {};
     const recv = navigation.received;
     const unavailable = page.status === NO_RECORDED_HISTORY && page.events.length === 0 && !recv;
@@ -425,9 +490,36 @@ export class TimelineStore {
         if (this.cache.get(key)?.kind === 'result') this.cache.delete(key);
       }
     }
+    // An earlier read and a poll can cross. A late page cannot restore an
+    // unloaded registration or overwrite a newer link.
+    if (!unavailable && ticket.serial >= this.displaySerial) {
+      this.display = mergeDisplay(this, page, this.display ?? this.savedDisplay, false);
+      this.displaySerial = ticket.serial;
+      this.savedDisplay = null;
+    } else if (!unavailable && this.display) {
+      const merged = mergeDisplay(this, page, this.display, true);
+      if (merged) this.display = merged;
+    }
     // A missing archive is confirmed, but the next successful reply starts anew.
     this.loaded = !unavailable;
     return { applied: true, retargeted: switched && previousRun !== null, unavailable };
+  }
+
+  pluginItems(sections) {
+    const notes = new Map();
+    const display = this.display;
+    if (!display || !sameTarget(display.target, controlTarget(this.meta.live)) || this.meta.live.run !== this.run) {
+      return { links: [], notes };
+    }
+    for (const group of display.notes) {
+      for (const { revision, text } of group.events) {
+        if (!singleEvent(this.cache.get('e' + revision), this.run)) continue;
+        if (!notes.has(revision)) notes.set(revision, []);
+        notes.get(revision).push({ ...group, text, path: undefined });
+      }
+    }
+    for (const [revision, values] of notes) notes.set(revision, agentCardItems(values, sections));
+    return { links: agentCardItems(display.links, sections).filter(item => item.href), notes };
   }
 
   events() {

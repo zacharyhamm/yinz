@@ -647,7 +647,7 @@ To show a link for a pane with metadata
 registering `lab` in `load`.
 
 ```rust
-use yinz_plugin_sdk::web::{AgentCard, AgentCardField, AgentCardLink};
+use yinz_plugin_sdk::web::{AgentCard, AgentCardField, AgentCardLink, AgentTimeline};
 
 if let Err(error) = host.register_web_agent_card(AgentCard {
     id: "issue".into(),
@@ -659,6 +659,7 @@ if let Err(error) = host.register_web_agent_card(AgentCard {
     ],
     badge: true,
     link: Some(AgentCardLink { page: "issues".into(), field: "id".into() }),
+    timeline: Some(AgentTimeline { run_link: true, event_field: Some("note".into()) }),
 }) {
     host.log(&error.to_string());
 }
@@ -667,7 +668,19 @@ if let Err(error) = host.register_web_agent_card(AgentCard {
 Yinz shows **#3618 · triaged** separately from the agent's state. Following
 the link opens `#/s/lab/issues/3618`. The section receives `issues/3618` in
 `ctx.route.path`. The card itself still opens the agent. Set `link: None`
-for a label without navigation or `badge: false` for plain text.
+and `run_link: false` for a label without navigation or `badge: false` for plain text.
+
+Use `timeline: None` for just the card. To show the link in the Timeline
+toolbar and **Reviewed** beside event 42, include the exact live run ID
+and event revision in the same pane metadata object.
+
+```json
+{"swamp.issue":{"id":3618,"status":"triaged","run":"codex:abc",
+  "events":[{"revision":42,"note":"Reviewed"}]}}
+```
+
+The [Timeline rules](PLUGIN_PROTOCOL.md#timeline-links-and-notes) exclude
+unverified runs and grouped tools. Notes have no callback.
 
 Choose only fields that signed-in users may see. The host applies the
 [mapping and size limits](PLUGIN_PROTOCOL.md#agent-card-mappings) to the

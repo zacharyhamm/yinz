@@ -1831,7 +1831,8 @@ The web interface commands require `RunCommands`.
   app, or replaces the sender's section with that ID. Any plugin with the web
   capability and `shared true` can send it. The reply is Unit.
 - [`HttpAgentCard`](#agent-card-mappings) adds a label or link to live agent
-  cards in the builtin app. It also requires `ReadApplicationState`. The reply is Unit.
+  cards and optionally to the Timeline in the builtin app. It also requires
+  `ReadApplicationState`. The reply is Unit.
 - `GetHttpSections` returns the registered sections in registration order, each
   with `id`, `label`, the module's URL and an opaque `registration` value that
   changes each time a section is registered. It includes the reserved sections
@@ -1901,7 +1902,8 @@ Sessions without the builtin app ignore valid registrations.
 {"HttpAgentCard":{
   "id":"issue", "section":"lab", "key":"swamp.issue", "badge":true,
   "label":[{"prefix":"#","field":"id"},{"prefix":" · ","field":"status"}],
-  "link":{"page":"issues","field":"id"}
+  "link":{"page":"issues","field":"id"},
+  "timeline":{"run_link":true,"event_field":"note"}
 }}
 ```
 
@@ -1929,6 +1931,40 @@ match the page's bootstrap. Reload the page after a section changes.
 The display fields together have a separate 64 KiB limit per response. A missing,
 invalid, denied or oversized contribution is omitted in full. Without
 registrations the list selects no keys and adds no fields.
+
+#### Timeline links and notes
+
+Omit `timeline` for the original card placements. Set `run_link` to true to
+repeat the card link in the Timeline toolbar. This requires a valid `link`.
+Set `event_field` to a field name to show plain text next to each matching
+event, or null to skip notes. Enable at least one placement. The example
+above reads this pane metadata.
+
+```json
+{"swamp.issue":{"id":3618,"status":"triaged","run":"codex:abc",
+  "events":[{"revision":42,"note":"Reviewed"}]}}
+```
+
+The live agent must resolve uniquely. Its recording host, Yinz session,
+provider and conversation ID must match the archived run header.
+The metadata's `run` must equal both the live run and the returned history
+run, including after retargeting. A pane number alone never qualifies.
+Stored runs, missing history, searches and worker views omit these fields.
+
+The optional `events` array accepts up to 16 entries per selected object.
+Each `revision` must be a positive JSON integer no greater than
+9,007,199,254,740,991 and identify a single event on this page of the run.
+Duplicate annotation revisions, ambiguous events, suppressed results and
+grouped tools get no note. The selected value follows the card field and
+128-byte text rules. Invalid notes do not invalidate the link.
+
+The builtin receives a separate `plugin_timeline` object with `run`, `links`
+and `notes`. Each note group identifies its mapping and section registration.
+Only matching page revisions carry text. Opaque versions let a refresh
+revalidate unchanged notes on earlier pages without fetching individual
+events. An absent mapping clears its display, including after unload.
+The 64 KiB display limit and the remaining HTTP response budget apply
+after reserving space for history. Plugins cannot change transcript HTML.
 
 ### Native agent views
 

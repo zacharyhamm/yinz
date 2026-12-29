@@ -193,7 +193,9 @@ function AgentPages({ route, env }) {
   const origin = returning.current === returningCard ? returning.current : null;
   // The inspector's open state outlives the keyed DetailView. It belongs to the
   // band it was set in; any other band shows that band's default.
-  const [inspector, setInspector] = useState(() => ({ band: wide && origin ? band : null, open: !!origin, focus: false }));
+  const [inspector, setInspector] = useState(() => ({
+    band: wide && origin ? band : null, open: origin?.timeline ? origin.inspectorOpen : !!origin, focus: false,
+  }));
   const inspectorBand = useRef(band);
   inspectorBand.current = band;
   const ownInspector = inspector.band === band;

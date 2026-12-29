@@ -780,6 +780,9 @@ pub fn enrich_history(
         .as_array()
         .context("history events must be a list")?;
     let mut result = payload.clone();
+    let display = result
+        .as_object_mut()
+        .and_then(|page| page.remove("plugin_timeline"));
     result["header_html"] = Value::String(header.markup);
     result["details_html"] = Value::String(details.markup);
     for event in result["events"]
@@ -815,6 +818,15 @@ pub fn enrich_history(
                     break;
                 }
             }
+        }
+    }
+    if let Some(display) = display {
+        result["plugin_timeline"] = display;
+        if !remaining(&result).is_ok_and(|bytes| bytes >= 0) {
+            result
+                .as_object_mut()
+                .context("expected history page")?
+                .remove("plugin_timeline");
         }
     }
     Ok(result)

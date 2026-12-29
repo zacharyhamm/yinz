@@ -41,3 +41,44 @@ fn builtin_web_modules_pass_node_tests() {
         assert!(status.success(), "{} exited with {status}", file.display());
     }
 }
+
+#[test]
+fn timeline_display_uses_only_the_remaining_http_budget() {
+    use super::{Fragment, Fragments, Rendered, WebActions, MAX_RESPONSE};
+    use serde_json::Value;
+    use yinz_errors::prelude::*;
+
+    struct Renderer;
+    impl Fragments for Renderer {
+        fn decorate_list(&self, rows: Value) -> Result<Value> {
+            Ok(rows)
+        }
+        fn render(&self, fragment: Fragment<'_>) -> Result<Rendered> {
+            let event = matches!(fragment, Fragment::Event(_, _));
+            let html = if let Fragment::Event(_, budget) = fragment {
+                assert!(!budget.force_plain);
+                "x".repeat(budget.remaining - 64)
+            } else {
+                String::new()
+            };
+            Ok(Rendered {
+                html,
+                used_markdown: event,
+            })
+        }
+    }
+
+    let app = WebActions::new(|| unreachable!(), Renderer, || false);
+    let render = |display| {
+        let mut page =
+            json!({"live":null,"header":{"details":""},"events":[{}],"plugin_timeline":display});
+        app.0.page(&mut page, false).unwrap();
+        assert!(page.to_string().len() <= MAX_RESPONSE);
+        page
+    };
+    let small = render(json!({"run":"r"}));
+    assert_eq!(small["plugin_timeline"]["run"], "r");
+    let excess = render(json!({"text":"a".repeat(128)}));
+    assert!(excess.get("plugin_timeline").is_none());
+    assert_eq!(small["events"], excess["events"]);
+}

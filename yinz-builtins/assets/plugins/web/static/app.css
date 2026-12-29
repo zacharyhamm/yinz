@@ -478,6 +478,19 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 .segment-active { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
 
 
+.timeline-links {
+  display: flex; align-items: center; gap: 6px; overflow-x: auto; white-space: nowrap;
+  flex: none; width: 100%; min-width: 0; padding-block: 2px;
+}
+.timeline-links a {
+  display: inline-flex; align-items: center; flex: none; min-height: var(--tap); min-width: var(--tap);
+  padding-inline: 8px; color: var(--accent); font-size: 14px;
+}
+.timeline-links a:focus-visible { outline-offset: -3px; }
+.timeline-note, .timeline-note.badge {
+  display: block; width: fit-content; max-width: 100%; color: var(--muted);
+  font-size: 13px; margin-block: 3px; overflow-wrap: anywhere;
+}
 .timeline-wrap { position: relative; flex: 1; min-height: 0; display: flex; }
 .timeline-scroll {
   position: relative; flex: 1; overflow-y: auto; overscroll-behavior: contain;

@@ -2,7 +2,7 @@
 use yinz_plugin_sdk::{
     json,
     types::data::EventType,
-    web::{AgentCard, AgentCardField, AgentCardLink, Request, Response, Section},
+    web::{AgentCard, AgentCardField, AgentCardLink, AgentTimeline, Request, Response, Section},
     Capabilities, Error, Event, Host, Json, Plugin, PluginCommand as C,
 };
 
@@ -30,6 +30,7 @@ fn issue_cards() -> [AgentCard; 3] {
         }],
         badge: false,
         link: None,
+        timeline: None,
     };
     let mut issue = field("id", "#");
     issue.id = "issue".into();
@@ -38,6 +39,10 @@ fn issue_cards() -> [AgentCard; 3] {
         field: "status".into(),
     });
     issue.badge = true;
+    issue.timeline = Some(AgentTimeline {
+        run_link: true,
+        event_field: Some("note".into()),
+    });
     issue.link = Some(AgentCardLink {
         page: "issues".into(),
         field: "id".into(),

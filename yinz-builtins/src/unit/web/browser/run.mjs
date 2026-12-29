@@ -315,6 +315,7 @@ function history(fx, q) {
   }
   return {
     run, retargeted, agent_gone: !!agent && !live, live,
+    plugin_timeline: fx.timeline?.(events),
     header: headerFields(fx, run),
     events, earlier, next_from: null, previous_run: run === 'run-7' ? 'run-6' : null, origin_run: null, resumable: false,
     activity_ranges: [], navigation, status: '',
@@ -7411,6 +7412,79 @@ async function labRegistration(page) {
 
 function issueLink(registration, id) {
   return { id: 'issue', section: 'lab', registration, text: `#${id} · triaged`, badge: true, path: `issues/${id}` };
+}
+
+async function sectionsTimeline(open, width) {
+  const { page, fx } = await open({ viewport: { width, height: 800 } });
+  await useSlowPolling(page, { list_ms: 600000, tail_ms: 600000 });
+  fx.live.state = 'busy';
+  fx.rows = [row(fx, AGENT_ID, 'busy')];
+  // Desktop opens a preview on the first list read. Prepare its mapping before that read.
+  await openApp(page, '#/s/lab');
+  await fixtureReady(page);
+  const registration = await labRegistration(page);
+  const labels = new Map([[8, 'Older note'], [22, '<b>Reviewed</b>']]);
+  const timeline = events => ({
+    run: 'run-7', links: [issueLink(registration, 3618)],
+    notes: [{ id: 'issue', section: 'lab', registration, badge: true, versions: [...labels.values()],
+      events: events.filter(e => labels.has(e.revision)).map(({ revision }) => ({ revision, text: labels.get(revision), version: labels.get(revision) })) }],
+  });
+  fx.timeline = timeline;
+  await page.click('#fixture-timeline');
+  const link = page.locator('.timeline-links a[href="#/s/lab/issues/3618"]');
+  const note = revision => page.locator(`#timeline [data-key="e${revision}"] .timeline-note`);
+  const order = () => page.locator('#timeline .timeline-item[data-key]').evaluateAll(nodes => nodes.map(n => n.dataset.key));
+  const transcript = () => page.locator('#timeline .event-body').allTextContents();
+  await link.waitFor();
+  check((await note(22).textContent()).includes(labels.get(22)) && !await exists(page, '.timeline-note b'),
+    'the note must be separate plain text');
+  check(!await exists(page, '.event-body .timeline-note'), 'plugin note entered the transcript');
+  await noHorizontalOverflow(page, 'Timeline link');
+  if (width === 320) check((await link.boundingBox()).height >= 44, 'small Timeline link touch target');
+  await page.click('#timeline-earlier');
+  await note(8).waitFor();
+  await focusedOn(page, 'tab-timeline', 'exhausted paging returns to Timeline');
+  const before = await transcript();
+  check(JSON.stringify(await order()) === JSON.stringify(Array.from({ length: 45 }, (_, i) => (i === 29 ? 't' : 'e') + (i + 1))),
+    'paging changed event order');
+  await note(8).evaluate(node => node.scrollIntoView({ block: 'center' }));
+  await nextFrame(page);
+  const anchor = await timelineAnchor(page);
+  await link.focus();
+  labels.set(46, 'Newest note');
+  fx.latest = 46;
+  await fixturePoll(page, fx);
+  await note(46).waitFor();
+  check(await isFocused(link) && await note(8).count() === 1 && await note(22).count() === 1,
+    'delivery lost focus or earlier notes');
+  await sameAnchor(page, anchor, 'newer annotated reply');
+  check(JSON.stringify((await transcript()).slice(0, -1)) === JSON.stringify(before) &&
+    (await order()).at(-1) === 'e46', 'delivery changed earlier messages');
+  await page.keyboard.press('Enter');
+  await fixtureReady(page, 'issues/3618');
+  await holdResponse(page, '/api/history');
+  await page.goBack();
+  await waitForHeldResponse(page);
+  check(!await exists(page, '.timeline-links, .timeline-note') && await exists(page, '#timeline [data-key="e8"]'),
+    'Back must revalidate plugin data before showing it');
+  await releaseResponse(page);
+  await until('Back restores the run link', () => isFocused(link));
+  await note(8).waitFor();
+  await sameAnchor(page, anchor, 'Back from Timeline link');
+  const messages = await transcript();
+  fx.timeline = null;
+  await fixturePoll(page, fx);
+  await focusedOn(page, 'tab-timeline', 'unload falls back to the selected tab');
+  check(!await exists(page, '.timeline-links, .timeline-note') &&
+    JSON.stringify(await transcript()) === JSON.stringify(messages), 'unload changed the conversation');
+  await sameAnchor(page, anchor, 'Timeline unload');
+  fx.timeline = timeline;
+  fx.retarget = true;
+  await fixturePoll(page, fx);
+  await textUntil(page, '#timeline', 'Retargeted run message 3', 'same pane replacement');
+  check(!await exists(page, '.timeline-links, .timeline-note') && (await order()).join() === 'e1,e2,e3',
+    'pane reuse inherited the old run display');
+  check(!fx.count('/api/event'), 'Timeline decorations requested individual events');
 }
 
 async function sectionsAgentCard(open) {
@@ -16168,6 +16242,9 @@ async function main() {
     return;
   }
   if (SUITE === 'sections') {
+    for (const width of [320, 1280]) {
+      await scenario(`sections Timeline at ${width}px`, (open) => sectionsTimeline(open, width));
+    }
     await scenario('sections agent card links on phones', sectionsAgentCard);
     await scenario('sections phone Details fields and focus', (open) => sectionsAgentDetails(open, false));
     await scenario('sections desktop Info fields and focus', (open) => sectionsAgentDetails(open, true));

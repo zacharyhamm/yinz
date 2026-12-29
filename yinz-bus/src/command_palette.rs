@@ -416,8 +416,19 @@ pub struct HistoryRow {
     pub action: HistoryAction,
 }
 
+/// Identity from the archive read, independent of any live header overlay.
+#[derive(Clone, Debug)]
+pub struct RecordedConversation {
+    pub run: String,
+    pub host_id: yinz_types::internal_ids::HostId,
+    pub session: yinz_types::internal_ids::SessionName,
+    pub kind: String,
+    pub session_id: String,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct HistoryHeader {
+    pub recorded: Option<Box<RecordedConversation>>,
     /// The active refresh cursor stops before the live tail.
     pub pinned: bool,
     /// Whether the returned rows are run search hits.

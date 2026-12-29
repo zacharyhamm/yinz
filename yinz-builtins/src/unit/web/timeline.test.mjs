@@ -790,3 +790,61 @@ test('each day has one divider, before its first dated item, with a key that old
   assert.deepEqual(tomorrow.filter((row) => row.day).map((row) => row.day), ['Mon, Dec 21', 'Tue, Dec 22', 'Yesterday']);
   assert.deepEqual(timelineRows([], today), []);
 });
+
+test('Timeline renews display separately from cached history, including crossed page reads and Back', () => {
+  const cache = new TimelineCache();
+  const route = { run: 'run', agent: 'pane' };
+  const live = { id: 'pane', run: 'run', ref: { id: 'pane', kind: 'codex', session_id: 'one' } };
+  const sections = [{ id: 'lab', registration: 'live' }];
+  const owner = { id: 'issue', section: 'lab', registration: 'live', badge: true };
+  const display = (...revisions) => ({
+    run: 'run', links: [{ ...owner, path: 'issues/42', text: '#42' }],
+    notes: [{ ...owner, versions: ['v1', 'v2', 'v3', 'v4', 'v6'],
+      events: revisions.map(revision => ({ revision, text: 'note' + revision, version: 'v' + revision })) }],
+  });
+  const navigation = { received: { op: 'history', ...route, after_revision: 6 } };
+  let store = cache.open(route, 'UTC');
+  const apply = (ticket, fields) => cache.apply(store, 'UTC', ticket, page({ navigation, live, ...fields }));
+  const show = () => store.pluginItems(sections);
+  const revisions = () => [...show().notes.keys()].sort();
+  const empty = () => assert.deepEqual(show(), { links: [], notes: new Map() });
+  apply(store.ticket('latest'), { events: [prose(4), prose(5)], plugin_timeline: display(1, 4) });
+  assert.equal(show().links[0].href, '#/s/lab/issues/42');
+  assert.deepEqual(revisions(), [4]);
+  const earlier = store.ticket('earlier');
+  apply(store.ticket('received'), { events: [prose(6)], plugin_timeline: display(6) });
+  apply(earlier, { events: [prose(1), group(2, {}, 2), raw(3)], plugin_timeline: display(1, 2, 3) });
+  assert.deepEqual(revisions(), [1, 4, 6]);
+  assert.deepEqual(store.events(), [prose(1), group(2, {}, 2), raw(3), prose(4), prose(5), prose(6)]);
+  store = cache.open(route, 'UTC');
+  empty();
+  apply(store.ticket('received'), { plugin_timeline: display() });
+  assert.deepEqual(revisions(), [1, 4, 6]);
+  assert.equal(store.pluginItems([{ id: 'lab', registration: 'new' }]).links.length, 0);
+  const changed = display(6);
+  changed.notes[0].versions = ['v6'];
+  apply(store.ticket('received'), { events: [prose(6)], plugin_timeline: changed });
+  assert.deepEqual(revisions(), [6]);
+  apply(store.ticket('received'), { suppressed_result_revisions: [6], events: [prose(6, null, 'result')], plugin_timeline: changed });
+  assert.deepEqual(revisions(), []);
+  const late = store.ticket('earlier');
+  apply(store.ticket('received'), {});
+  apply(late, { events: [prose(1)], plugin_timeline: display(1) });
+  empty();
+  for (const fields of [
+    { live: null }, { agent_gone: true }, { live: { ...live, run: null } },
+    { live: { ...live, ref: { ...live.ref, id: 'other' } } },
+    { plugin_timeline: { ...display(1), run: 'another' } },
+  ]) {
+    apply(store.ticket('received'), { events: [prose(1)], plugin_timeline: display(1), ...fields });
+    empty();
+  }
+  apply(store.ticket('received'), { events: [prose(1)], plugin_timeline: display(1) });
+  assert.deepEqual(revisions(), [1]);
+  const replacement = apply(store.ticket('earlier'), { retargeted: true, run: 'new', events: [prose(99)] });
+  assert.equal(replacement.displayChanged, true);
+  assert.equal(store.cache.has('e99'), false);
+  empty();
+  apply(store.ticket('received'), { retargeted: true, run: 'new', live: { ...live, run: 'new' }, plugin_timeline: display(1) });
+  empty();
+});

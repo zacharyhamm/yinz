@@ -2873,7 +2873,7 @@ fn web_registered_sections_map_live_agent_cards_and_drop_them_on_unload() {
     let (_, url) = stage_section_plugin(dir.path(), "issues");
     let (_, rival) = stage_section_plugin(dir.path(), "rival");
     let layout = r##"layout {
-        pane metadata=r#"{"swamp.issue":{"id":3618,"status":"triaged","title":"Fix login","assignees":"Jo, Sam","audit":"selected-private"},"other.secret":"unselected-private"}"#
+        pane metadata=r#"{"swamp.issue":{"id":3618,"status":"triaged","run":"codex:web-native","events":[{"revision":1,"note":"Reviewed <ok>"},{"revision":2,"note":"off-page"}],"title":"Fix login","assignees":"Jo, Sam","audit":"selected-private"},"other.secret":"unselected-private"}"#
     }"##;
     let records = Records::new(dir.path().to_owned());
     let mut session = TestRunner::new(TERMINAL_SIZE)
@@ -2888,6 +2888,11 @@ fn web_registered_sections_map_live_agent_cards_and_drop_them_on_unload() {
     wait_sections(addr, &["lab"]);
     let token = login(addr);
     assert_section_answers(addr, &token, "lab");
+    let run = seed_retained_run(
+        dir.path(),
+        session.session_name(),
+        terminal.terminal_id().get(),
+    );
     report_codex_session_start(&session, terminal.terminal_id());
     let list = || {
         let reply = call(addr, "GET", "/api/agents", Some(&token), "");
@@ -2924,11 +2929,49 @@ fn web_registered_sections_map_live_agent_cards_and_drop_them_on_unload() {
     );
     assert_ne!(row["state"], "triaged");
     assert!(!row["html"].as_str().unwrap().contains("triaged"));
+    let history = |fields: &[(&str, &str)]| {
+        let reply = call(
+            addr,
+            "GET",
+            &query("/api/history", fields),
+            Some(&token),
+            "",
+        );
+        assert_eq!(reply.status, 200, "{reply}");
+        for secret in [
+            "pane_annotations",
+            "swamp.issue",
+            "selected-private",
+            "off-page",
+        ] {
+            assert!(!reply.text().contains(secret), "leaked {secret}");
+        }
+        reply.json()
+    };
+    let id = row["id"].as_str().unwrap();
+    let stored = history(&[("run", &run.id)]);
+    assert!(stored.get("plugin_timeline").is_none());
+    let current = history(&[("run", "old-run"), ("agent", id)]);
+    assert_eq!(current["retargeted"], true);
+    assert_eq!(current["events"], stored["events"]);
+    let display = &current["plugin_timeline"];
+    assert_eq!(display["run"], run.id);
+    assert_eq!(display["links"][0], row["plugin_cards"][0]);
+    assert_eq!(display["notes"][0]["registration"], registration);
+    assert_eq!(
+        display["notes"][0]["events"],
+        serde_json::json!([{"revision":1,"text":"Reviewed <ok>","version":display["notes"][0]["versions"][0]}])
+    );
+    assert!(!current["events"].to_string().contains("Reviewed"));
     configured_operation(&session, PluginOperation::Stop, &url);
     wait_sections(addr, &[]);
     let after = &list()["agents"][0];
     assert_eq!(after["ref"], row["ref"]);
     assert!(after.get("plugin_cards").is_none());
+
+    let unloaded = history(&[("run", &run.id), ("agent", id)]);
+    assert!(unloaded.get("plugin_timeline").is_none());
+    assert_eq!(unloaded["events"], stored["events"]);
 
     start_section_plugin(&session, &rival, "lab");
     wait_sections(addr, &["lab"]);
@@ -2939,6 +2982,21 @@ fn web_registered_sections_map_live_agent_cards_and_drop_them_on_unload() {
     wait_http("the new owner's agent card", || {
         list()["agents"][0]["plugin_cards"][0]["registration"] == next
     });
+    let replaced = history(&[("run", &run.id), ("agent", id)]);
+    assert_eq!(
+        replaced["plugin_timeline"]["links"][0]["registration"],
+        next
+    );
+    report_session_start(&session, terminal.terminal_id(), "codex", "replacement");
+    wait_http("the same pane has a new conversation", || {
+        list()["agents"][0]["ref"]["session_id"] == "replacement"
+    });
+    let reused = history(&[("run", &run.id), ("agent", id)]);
+    // The report takes effect before the recorder necessarily rebinds the run.
+    // Neither the inherited run nor the eventual replacement can use this mapping.
+    assert_eq!(reused["live"]["ref"]["session_id"], "replacement");
+    assert!(reused.get("plugin_timeline").is_none());
+    assert_eq!(history(&[("run", &run.id)])["events"], stored["events"]);
     session.quit();
     records.empty();
 }
