@@ -52,7 +52,7 @@ pub enum Profile {
 
 impl Profile {
     /// The request line for the holder: one-way delay in milliseconds, loss in
-    /// percent, rate in kbit/s the queue in packets and optional jitter in milliseconds.
+    /// percent, rate in kbit/s, queue in packets and optional jitter in ms.
     ///
     /// The queue holds the packets in flight as well as those waiting for the
     /// rate limit, so it must stay well above the first or it adds loss.

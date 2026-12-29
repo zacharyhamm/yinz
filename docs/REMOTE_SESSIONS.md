@@ -277,7 +277,13 @@ remote container's network interface.
 | `Clean` | unshaped | none | unshaped |
 | `Rtt150` | 150 ms | 1% | 512 kbit/s |
 | `Rtt500` | 500 ms | 5% | 128 kbit/s |
+| `Zeus` | 200 ms nominal | 2% | 5 Mbit/s |
 | `Cut` | none | 100% | none |
+
+`Zeus` is synthetic. Only ping was measured on Zeus. In each direction
+the fixture applies 100 ms delay with 30 ms jitter, 2% random loss and
+a 5 Mbit/s limit. Jitter can reorder packets. The loss probe tracks
+individual echoes and the rate probe uses arrival times.
 
 Rates include the Ethernet header. `Cut` drops packets silently and leaves
 connections open. Disabling the Toxiproxy entry, as `with_link_down` does, closes
@@ -319,7 +325,7 @@ cargo x test -- -p yinz --bin yinz --no-tests fail --run-ignored only --no-captu
 ```
 
 Each window sends 36 letters at 50 ms intervals to an echoing prompt on
-Rtt150. Keys 1–12 measure startup on a new slow connection or transition
+`Rtt150` or `Zeus`. Keys 1–12 measure startup on a new slow connection or transition
 after a link change. Keys 13–36 measure steady typing. Before the switch,
 both settings send eight extra letters on Clean, waiting for each echo.
 With prediction enabled the predictor must have eight quick samples
@@ -335,31 +341,45 @@ grouped by the predictor state at keypress. The probe checks QUIC, exact
 remote input and matching final screens. Latency and preview rates are
 observations only.
 
-One Linux Docker run at `cc0482ae8cade61485501f20d4b645194c09a09d`
+One Linux Docker run at `ae3503713482dc976fae0d88694de2c5db042d26`
 gave the following median / nearest-rank p95 delays in milliseconds.
 Loss is random and each row covers a small sample.
 
 | Start | Prediction | Phase | First draw | Confirmed | Previewed | Longest miss | Miss reason |
 |---|---|---|---:|---:|---:|---:|---|
-| Rtt150 | on | startup | 162.15 / 437.69 | 306.66 / 437.69 | 11/12 | 1 | unproven |
-| Rtt150 | on | steady | 0.16 / 0.41 | 156.03 / 158.96 | 24/24 | 0 | — |
-| Rtt150 | off | startup | 322.95 / 453.66 | 322.95 / 453.66 | 0/12 | 12 | inactive |
-| Rtt150 | off | steady | 155.78 / 291.74 | 155.78 / 291.74 | 0/24 | 24 | inactive |
-| Clean | on | transition | 235.57 / 328.34 | 235.57 / 328.34 | 3/12 | 9 | fast-link |
-| Clean | on | steady | 0.17 / 73.38 | 156.49 / 237.44 | 24/24 | 0 | — |
-| Clean | off | transition | 155.78 / 157.09 | 155.78 / 157.09 | 0/12 | 12 | inactive |
-| Clean | off | steady | 155.76 / 253.77 | 155.76 / 253.77 | 0/24 | 24 | inactive |
+| Rtt150 | on | startup | 0.13 / 153.83 | 153.91 / 304.41 | 11/12 | 1 | unproven |
+| Rtt150 | on | steady | 0.12 / 0.16 | 153.85 / 254.35 | 24/24 | 0 | — |
+| Rtt150 | off | startup | 182.39 / 325.59 | 182.39 / 325.59 | 0/12 | 12 | inactive |
+| Rtt150 | off | steady | 153.64 / 153.99 | 153.64 / 153.99 | 0/24 | 24 | inactive |
+| Clean → Rtt150 | on | transition | 153.83 / 154.27 | 153.84 / 154.27 | 5/12 | 7 | fast-link |
+| Clean → Rtt150 | on | steady | 0.12 / 0.16 | 154.16 / 285.48 | 24/24 | 0 | — |
+| Clean → Rtt150 | off | transition | 177.25 / 321.58 | 177.25 / 321.58 | 0/12 | 12 | inactive |
+| Clean → Rtt150 | off | steady | 154.10 / 284.51 | 154.10 / 284.51 | 0/24 | 24 | inactive |
+| Zeus | on | startup | 0.16 / 205.25 | 214.89 / 413.62 | 11/12 | 1 | unproven |
+| Zeus | on | steady | 0.12 / 0.16 | 325.80 / 623.97 | 24/24 | 0 | — |
+| Zeus | off | startup | 243.67 / 761.74 | 243.67 / 761.74 | 0/12 | 12 | inactive |
+| Zeus | off | steady | 313.26 / 561.68 | 313.26 / 561.68 | 0/24 | 24 | inactive |
+| Clean → Zeus | on | transition | 218.79 / 449.72 | 319.69 / 449.72 | 4/12 | 8 | fast-link |
+| Clean → Zeus | on | steady | 0.14 / 0.21 | 237.19 / 388.02 | 24/24 | 0 | — |
+| Clean → Zeus | off | transition | 221.42 / 370.29 | 221.42 / 370.29 | 0/12 | 12 | inactive |
+| Clean → Zeus | off | steady | 371.90 / 646.83 | 371.90 / 646.83 | 0/24 | 24 | inactive |
 
 On startup the predictor waits for proof of echo. Several queued keys can
-then appear together before their own confirmations. After the switch,
-the speed estimator still classified the link as fast for nine consecutive
-misses. Its rolling window retains quick samples until enough slow echoes
-arrive. This explains a transient delay. The simple prompt did not reproduce
-persistent lag with prediction enabled. For sustained lag in #1413, try a
-Codex or Claude composer over a link with realistic jitter and stalls.
-This display-free probe measures what the window would draw. Confirmation
-remained slow here. If both measures are prompt during reported lag,
-measure presentation in a real window.
+then appear together before their own confirmations. After switching from
+Clean, the speed estimator still classified the link as fast for seven
+consecutive misses on Rtt150 and eight on Zeus. Its rolling window retains
+quick samples until enough slow echoes arrive.
+
+With prediction enabled, all 24 steady keys in each run appeared before
+confirmation. Even on Zeus, steady first draw stayed below 1 ms at p95
+while confirmation reached 624 ms at p95. Without prediction, median
+steady first draw on Zeus exceeded 300 ms in both scenarios.
+
+This simple prompt reproduced transient delay with prediction enabled.
+The sustained lag reported in #1413 remained unobserved. Try a Codex or
+Claude composer on Zeus to check workload effects. This display-free
+probe measures what the window would draw. If both measures are prompt
+during reported lag, measure presentation in a real window.
 
 ### Sleep and wake
 
