@@ -91,7 +91,7 @@ impl Snapshot {
     }
 }
 
-fn read(dir: &Path) -> Result<Snapshot> {
+pub(super) fn read(dir: &Path) -> Result<Snapshot> {
     let mut file = match fs::File::open(dir.join(FILE)) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {

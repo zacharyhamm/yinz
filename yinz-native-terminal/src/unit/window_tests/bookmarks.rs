@@ -262,6 +262,72 @@ fn nine_remote_bookmarks_keep_original_shortcuts_until_an_offline_clear() {
 }
 
 #[test]
+fn full_legacy_list_follows_a_hidden_rename_before_clearing_a_slot() {
+    if stub_ssh() {
+        return;
+    }
+    let thread = std::thread::current();
+    let mut source = Source::on_host(
+        thread.name().unwrap(),
+        Mode::Relay,
+        &Replacements::default(),
+    );
+    let remote_id = source.app.connection_id;
+    let mut saved = nine_remote_bookmarks();
+    saved[0] = Bookmark {
+        destination: Destination::Remote("host".into()),
+        ..remote(1, "old")
+    };
+    seed(&source, &saved);
+    source
+        .peer
+        .send(ServerToClientMsg::RenamedSession { name: "new".into() });
+    source.pump("remote rename", |app| app.session_label() == "new");
+    saved[0].name = "new".into();
+    let file = source.app.paths.data_dir().join("session-bookmarks.json");
+    let persisted = || serde_json::from_slice::<Vec<Bookmark>>(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(persisted(), saved);
+    assert_eq!(manager(&mut source, false).bookmarks, saved[1..]);
+
+    let clear = keyboard::Press::new(
+        Key::Character("4".into()),
+        ModifiersState::CONTROL | ModifiersState::SHIFT | ModifiersState::ALT,
+    );
+    source.app.key_pressed(&clear, false).unwrap();
+    saved.remove(3);
+    for bookmark in &mut saved[..3] {
+        bookmark.slot += 1;
+    }
+    assert_eq!(persisted(), saved);
+    let remote = move_to_next(&mut source);
+    assert_eq!(source.app.session_label(), "next");
+    bookmark_key(&mut source, "2");
+    assert_eq!(source.app.connection_id, remote_id);
+    assert_eq!(source.app.session_label(), "new");
+    source.follow(remote);
+    source.finish();
+}
+
+#[test]
+fn full_legacy_list_does_not_queue_a_rename_to_a_hidden_target() {
+    let mut source = Source::local();
+    let saved = nine_remote_bookmarks();
+    seed(&source, &saved);
+    // The locked writer cannot reject the collision until retry. The window
+    // must keep shortcut 2 pointing at its original name in the meantime.
+    let lock = hold_lock(&source);
+    let machine = &saved[0].destination;
+    source
+        .app
+        .bookmark_renames
+        .follow(&source.app.paths, machine, "remote-2", "remote-1");
+    assert!(source.app.bookmarked(machine, "remote-2"));
+    assert!(!source.app.bookmarked(machine, "remote-1"));
+    drop(lock);
+    source.finish();
+}
+
+#[test]
 fn full_legacy_list_checks_the_palette_target_before_shifting_into_its_slot() {
     let mut old = nine_remote_bookmarks();
     old[6] = local(7, "other");

@@ -1,6 +1,6 @@
 //! A rename arrives only once. While another writer has the file locked, the
 //! attachment already has its new name but its shortcut still has the old one.
-use super::{load, recovery, store, Bookmark, Destination};
+use super::{recovery, store, Bookmark, Destination};
 use std::time::{Duration, Instant};
 use yinz_runtime::RuntimePaths;
 
@@ -62,22 +62,25 @@ impl Renames {
         if old == new || recovery::retired_name(new) || recovery::retired_name(old) {
             return;
         }
-        let Ok(list) = load(paths.data_dir())
+        // A full legacy list hides remote 1 from shortcuts, but it still owns
+        // its session name until there is room to shift it.
+        let Ok(snapshot) = store::read(paths.data_dir())
             .inspect_err(|error| log::warn!("read session bookmarks for rename: {error:#}"))
         else {
             return;
         };
-        self.pending.retain(|r| list.iter().any(|b| r.matches(b)));
+        self.pending
+            .retain(|r| snapshot.bookmarks().any(|b| r.matches(b)));
         // Follow a chain even when no intermediate name made it to disk.
-        let Some(original) = list
-            .iter()
+        let Some(original) = snapshot
+            .bookmarks()
             .find(|b| b.destination == *machine && self.name(b) == old)
         else {
             return;
         };
         self.pending.retain(|r| !r.matches(original));
-        if list
-            .iter()
+        if snapshot
+            .bookmarks()
             .any(|b| b.destination == *machine && b.name == new)
         {
             return;
