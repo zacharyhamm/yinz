@@ -449,11 +449,14 @@ includes waits for confirmation.
 The #1414 Clean → Rtt150 rerun at `5e07de463` also missed seven keys
 before reaching 24/24 steady previews. With eight samples in hand, #1415
 lets five consecutive echo delays over 60 and at most 250 ms override
-older quick samples. A longer stall breaks the streak. In deterministic
-replay with three echoes together then singles, the first preview moved
-from nine presses (450 ms) to seven (350 ms). The overlapping-input
-replay above gave no reason to change reconciliation or relax prompt
-privacy.
+older quick samples. A longer stall breaks the streak.
+
+The deterministic Clean → Rtt150 replay tests the same predictor at
+50 ms per key with two echo schedules. When the first three echoes arrive
+together and the rest arrive individually, the first preview appears
+after nine presses (450 ms). When every echo arrives individually, it
+appears after seven presses (350 ms). The overlapping-input replay above
+gave no reason to change reconciliation or relax prompt privacy.
 
 #### Applied echo under load
 
