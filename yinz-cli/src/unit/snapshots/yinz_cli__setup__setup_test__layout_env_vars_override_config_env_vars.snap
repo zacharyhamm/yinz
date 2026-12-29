@@ -9192,6 +9192,7 @@ Config {
                 context: {},
                 disabled: false,
                 separator: false,
+                published: None,
             },
             ContextMenuItem {
                 id: Some(
@@ -9205,6 +9206,7 @@ Config {
                 context: {},
                 disabled: false,
                 separator: true,
+                published: None,
             },
             ContextMenuItem {
                 id: Some(
@@ -9226,6 +9228,7 @@ Config {
                 context: {},
                 disabled: false,
                 separator: false,
+                published: None,
             },
             ContextMenuItem {
                 id: Some(
@@ -9247,6 +9250,7 @@ Config {
                 context: {},
                 disabled: false,
                 separator: false,
+                published: None,
             },
             ContextMenuItem {
                 id: Some(
@@ -9262,6 +9266,7 @@ Config {
                 context: {},
                 disabled: false,
                 separator: false,
+                published: None,
             },
             ContextMenuItem {
                 id: Some(
@@ -9275,6 +9280,7 @@ Config {
                 context: {},
                 disabled: false,
                 separator: true,
+                published: None,
             },
             ContextMenuItem {
                 id: Some(
@@ -9290,6 +9296,7 @@ Config {
                 context: {},
                 disabled: false,
                 separator: false,
+                published: None,
             },
             ContextMenuItem {
                 id: Some(
@@ -9305,6 +9312,7 @@ Config {
                 context: {},
                 disabled: false,
                 separator: false,
+                published: None,
             },
         ],
     },
