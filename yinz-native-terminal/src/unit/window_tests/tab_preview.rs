@@ -1133,6 +1133,57 @@ fn only_displayed_hits_preview_and_clicks_expire_without_confirmation() {
 }
 
 #[test]
+fn resizing_floating_terminal_text_dismisses_a_tab_preview_without_a_reply() {
+    use super::super::updates::wheel;
+
+    for by_wheel in [false, true] {
+        let mut r = remote();
+        frame(&mut r, "b", "ab", true, 0);
+        live(&mut r, "b");
+
+        r.panes[1].flags |= PANE_UNDER_FLOATING;
+        r.panes.push(PaneRect {
+            y: 2,
+            cols: 8,
+            rows: 1,
+            flags: PANE_FLOATING | PANE_FOCUSED | PANE_SELECTABLE,
+            ..Default::default()
+        });
+        r.grids.as_mut().unwrap().panes.push(PaneGrid {
+            token: 9,
+            changeable: true,
+            ..Default::default()
+        });
+        frame(&mut r, "a", "ab", true, 0);
+        live(&mut r, "a");
+        click(&mut r, 6);
+        assert_eq!(draw(&mut r), "b");
+        assert!(r.app.preview_visible);
+        assert!(r.app.tabs.deadline().is_some());
+        r.sent();
+        r.app.pacer.drawn(Instant::now());
+
+        if by_wheel {
+            r.app.modifiers = ModifiersState::CONTROL;
+            wheel(&mut r.app, MouseScrollDelta::LineDelta(0.0, 1.0));
+        } else {
+            let modifiers = ModifiersState::CONTROL | ModifiersState::ALT | ModifiersState::SHIFT;
+            let press = keyboard::Press::new(Key::Character("+".into()), modifiers);
+            r.app.key_pressed(&press, false).unwrap();
+        }
+        assert_eq!(r.sent(), ["PaneTextSize(Larger)"]);
+        assert_eq!(r.app.connection_geometry.sent.get(), 0);
+        assert_eq!(r.app.tabs.preview(), None);
+        assert_eq!(r.app.tabs.deadline(), None);
+        r.redraws();
+        // Local clicks must still be guarded until the live frame reaches the window.
+        assert!(r.app.preview_visible);
+        r.app.present_tab(TabDisplay::visible(r.app.tabs.preview()));
+        assert!(!r.app.preview_visible);
+    }
+}
+
+#[test]
 fn immediate_typing_stays_on_the_original_connection_once() {
     for mouse in [false, true] {
         let mut r = warm();

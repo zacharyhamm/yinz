@@ -1033,6 +1033,10 @@ impl App {
                 choice => choice,
             };
             self.tabs = Default::default();
+            if self.preview_visible {
+                // Clearing the tabs also cancels the click deadline. A resize may get no reply.
+                self.pacer.schedule();
+            }
             self.send(ClientToServerMsg::PaneTextSize(choice))?;
         }
         Ok(changeable)

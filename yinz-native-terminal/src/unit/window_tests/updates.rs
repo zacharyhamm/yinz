@@ -1119,7 +1119,7 @@ fn mouse_button(app: &mut App, button: MouseButton, state: ElementState) {
     .unwrap();
 }
 
-fn wheel(app: &mut App, delta: MouseScrollDelta) {
+pub(super) fn wheel(app: &mut App, delta: MouseScrollDelta) {
     app.event(
         WindowEvent::MouseWheel {
             device_id: winit::event::DeviceId::dummy(),
