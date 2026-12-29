@@ -10,6 +10,87 @@ pub struct TabGroupInfo {
     pub name: String,
 }
 
+/// What stands between the names of a tab that several projects share.
+const NAME_SEPARATOR: &str = " + ";
+
+/// A tab's whole title, in the parts that a bar needs to shorten it.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TabTitle {
+    /// What leads the name, with a blank after it: a bell, the ID of a lone pane.
+    pub before: String,
+    /// The name, or those of all the projects that share the tab.
+    pub names: Vec<String>,
+    /// What follows the name, with a blank before it: a number, how a lone pane ended.
+    pub after: String,
+    /// What follows a shortened name instead. It can have a number that `after` does not, for tabs
+    /// that look alike without what is left out.
+    pub after_short: String,
+}
+
+impl TabTitle {
+    /// A title that is a name and nothing else.
+    pub fn of(name: String) -> Self {
+        Self {
+            names: vec![name],
+            ..Self::default()
+        }
+    }
+
+    /// The names in a label that joins those of several projects.
+    pub fn split_names(label: &str) -> Vec<String> {
+        label.split(NAME_SEPARATOR).map(str::to_owned).collect()
+    }
+
+    /// The label that [`Self::split_names`] takes apart.
+    pub fn join_names<T: AsRef<str>>(names: &[T]) -> String {
+        let names: Vec<_> = names.iter().map(AsRef::as_ref).collect();
+        names.join(NAME_SEPARATOR)
+    }
+
+    /// Everything on one line.
+    pub fn whole(&self) -> String {
+        let names = Self::join_names(&self.names);
+        format!("{}{names}{}", self.before, self.after)
+    }
+
+    /// The names in at most this many columns. Those left out at the end are counted: `a + b +2`.
+    /// The first is shortened if it does not fit, and with `cut_last` so is the last one shown.
+    ///
+    /// `ellipsize` returns a text as it is if it fits in a number of columns, or else a start of it
+    /// and an ellipsis.
+    pub fn names_within(
+        &self,
+        columns: usize,
+        cut_last: bool,
+        ellipsize: impl Fn(&str, usize) -> String,
+    ) -> String {
+        let mut best = String::new();
+        for shown in 1..=self.names.len() {
+            let names = Self::join_names(&self.names[..shown]);
+            let count = match self.names.len() - shown {
+                0 => String::new(),
+                hidden => format!(" +{hidden}"),
+            };
+            let text = ellipsize(&names, columns.saturating_sub(count.len()));
+            // A cut name must show at least two of its characters.
+            let start = names.len() - self.names[shown - 1].len();
+            let readable = || {
+                let kept = text.trim_end_matches('…').get(start..);
+                kept.is_some_and(|kept| kept.chars().count() > 1)
+            };
+            if shown == 1 || text == names || (cut_last && readable()) {
+                best = text + &count;
+            }
+            // One more name can still fit in the columns of the count.
+            if ellipsize(&names, columns) != names {
+                break;
+            }
+        }
+        best
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TabTarget {
     Tab(usize),

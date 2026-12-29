@@ -28854,6 +28854,33 @@
             }
           ]
         },
+        "title": {
+          "additionalProperties": false,
+          "properties": {
+            "after": {
+              "type": "string"
+            },
+            "after_short": {
+              "type": "string"
+            },
+            "before": {
+              "type": "string"
+            },
+            "names": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "before",
+            "names",
+            "after",
+            "after_short"
+          ],
+          "type": "object"
+        },
         "viewport_columns": {
           "allOf": [
             {

@@ -4,6 +4,7 @@ use yinz_tile_utils::ellipsize;
 use yinz_types::internal_ids::SessionName;
 use yinz_types::internal_ids::TabId;
 use yinz_types::pane_id::PaneId;
+use yinz_types::tab_bar::TabTitle;
 
 use super::{Screen, ScreenInstruction};
 use crate::background_jobs::BackgroundJob;
@@ -11,6 +12,7 @@ use crate::plugins::{PluginInstruction, CLI_EVENTS_ONLY_TARGET};
 use crate::tab::Tab;
 use crate::ClientId;
 use std::collections::{BTreeMap, HashMap};
+use std::hash::Hash;
 use std::time::Duration;
 use {
     yinz_types::data::Event, yinz_types::data::EventType, yinz_types::data::LayoutInfo,
@@ -19,6 +21,49 @@ use {
     yinz_types::data::PaneListEntry, yinz_types::data::PaneManifest, yinz_types::data::SessionInfo,
     yinz_types::data::TabInfo,
 };
+
+/// The longest name in a tab's whole title. No bar has room for more, but a program can set any title.
+const MAX_TITLE_NAME_WIDTH: usize = 1024;
+
+/// What a tab shows a plugin.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct TabLabel {
+    /// Cut to the width that every bar has room for.
+    pub(super) name: String,
+    pub(super) title: TabTitle,
+}
+
+fn names_within(names: &[String], columns: usize) -> String {
+    let title = TabTitle {
+        names: names.to_vec(),
+        ..TabTitle::default()
+    };
+    title.names_within(columns, false, ellipsize)
+}
+
+/// What tells apart tabs that show the same project: " #1" and so on, in this order.
+///
+/// A project only one tab is on reads better without a " #1" that implies a " #2"
+/// somewhere. Two or more, and every one of them is numbered — a bare name beside a
+/// numbered one would look like the original and its copies.
+fn ordinals<T: Eq + Hash>(projects: &[Option<T>]) -> Vec<String> {
+    let mut counts: HashMap<&T, usize> = HashMap::new();
+    for project in projects.iter().flatten() {
+        *counts.entry(project).or_default() += 1;
+    }
+    let mut seen: HashMap<&T, usize> = HashMap::new();
+    projects
+        .iter()
+        .map(|project| match project {
+            Some(project) if counts[project] > 1 => {
+                let ordinal = seen.entry(project).or_default();
+                *ordinal += 1;
+                format!(" #{ordinal}")
+            },
+            _ => String::new(),
+        })
+        .collect()
+}
 
 pub(super) struct LayoutWatcher(pub(super) tokio::task::JoinHandle<()>);
 
@@ -72,7 +117,7 @@ impl Screen {
         self.report_status_targets()?;
         let mut plugin_updates = vec![];
         let mut tab_infos_for_screen_state = BTreeMap::new();
-        let plugin_tab_names = self.plugin_tab_names();
+        let tab_labels = self.tab_labels();
         for tab in self.core.tabs.values() {
             let all_focused_clients: Vec<ClientId> = self
                 .core
@@ -90,7 +135,8 @@ impl Screen {
             let tab_info_for_screen = TabInfo {
                 group: self.tab_group_info(tab.id()),
                 position: tab.position(),
-                name: plugin_tab_names[&tab.id()].clone(),
+                name: tab_labels[&tab.id()].name.clone(),
+                title: None,
                 active: self.core.active_tab_ids.values().any(|i| i == &tab.id()),
                 focus_history_rank: None,
                 panes_to_hide: tab.panes_to_hide_count(),
@@ -150,10 +196,8 @@ impl Screen {
                 let tab_info_for_plugins = TabInfo {
                     group: self.tab_group_info(tab.id()),
                     position: tab.position(),
-                    name: plugin_tab_names
-                        .get(&tab.id())
-                        .cloned()
-                        .unwrap_or_else(|| tab.name().to_owned()),
+                    name: tab_labels[&tab.id()].name.clone(),
+                    title: Some(tab_labels[&tab.id()].title.clone()),
                     active: *active_tab_index == tab.id(),
                     focus_history_rank: focus_ranks.get(&tab.id()).copied(),
                     panes_to_hide: tab.panes_to_hide_count(),
@@ -396,68 +440,84 @@ impl Screen {
     ///
     /// The decorations are charged to [`Tab::tab_name_budget`] and the winning name is cut
     /// to what is left, so the finished string fits the cap the bars apply anyway
-    /// (`MAX_TAB_NAME_WIDTH`) and they have nothing to take off the end - which is where
+    /// ([`Tab::MAX_TAB_NAME_WIDTH`]) and they have nothing to take off the end - which is where
     /// the exit marker lives, and the part a reader could not put back.
+    ///
+    /// A bar with room for more than that shortens the whole title itself
+    /// ([`Self::tab_labels`]).
     pub(super) fn plugin_tab_names(&self) -> HashMap<TabId, String> {
+        let labels = self.tab_labels().into_iter();
+        labels.map(|(id, label)| (id, label.name)).collect()
+    }
+
+    /// What each tab shows a plugin: its name, and the whole title that is cut from.
+    pub(super) fn tab_labels(&self) -> HashMap<TabId, TabLabel> {
         // Positions, because the `#1`/`#2` a collision earns are read off the tab
         // bar left to right. Ids would number by age instead, which is invisible.
         let mut by_position: Vec<&Tab> = self.core.tabs.values().collect();
         by_position.sort_by_key(|tab| tab.position());
 
-        let mut project_counts: HashMap<&str, usize> = HashMap::new();
-        for tab in &by_position {
-            if let Some(project) = self.tab_project_name(tab) {
-                *project_counts.entry(project).or_default() += 1;
-            }
-        }
+        let projects: Vec<_> = by_position
+            .iter()
+            .map(|tab| self.tab_project_name(tab).map(TabTitle::split_names))
+            .collect();
+        let shortened: Vec<_> = projects
+            .iter()
+            .map(|names| Some(names_within(names.as_ref()?, Tab::MAX_TAB_NAME_WIDTH)))
+            .collect();
+        // Projects that differ only in what the name has no room for need a number
+        // there and in a shortened title, but none in the whole one. A title that needs
+        // one has the name's, because dialogs and lists show the name of a tab that a bar
+        // shows the title of.
+        let numbers = ordinals(&shortened)
+            .into_iter()
+            .zip(ordinals(&projects))
+            .map(|(name, title)| match title.is_empty() {
+                true => (name, title),
+                false => (name.clone(), name),
+            });
 
-        let mut seen: HashMap<&str, usize> = HashMap::new();
-        let mut names = HashMap::new();
-        for tab in by_position {
-            // The "#1" is a decoration too, not part of the name: charged to the
-            // budget rather than truncated away, or two tabs on a long shared
-            // project would both end in an ellipsis and neither would say which
-            // is which.
-            let (base, suffix) = match self.tab_project_name(tab) {
-                // A project only one tab is on reads better without a "#1" that
-                // implies a "#2" somewhere. Two or more, and every one of them is
-                // numbered — a bare name beside a numbered one would look like the
-                // original and its copies.
-                Some(project) if project_counts.get(project).copied().unwrap_or(0) > 1 => {
-                    let ordinal = seen.entry(project).or_default();
-                    *ordinal += 1;
-                    (project.to_owned(), format!(" #{}", ordinal))
-                },
-                Some(project) => (project.to_owned(), String::new()),
-                None => (
-                    tab.lent_pane_title()
-                        .unwrap_or_else(|| tab.name().to_owned()),
-                    String::new(),
-                ),
+        let mut labels = HashMap::new();
+        for ((tab, project), (name_number, title_number)) in
+            by_position.into_iter().zip(&projects).zip(numbers)
+        {
+            let names = match project {
+                Some(names) => names.clone(),
+                None => vec![tab
+                    .lent_pane_title()
+                    .unwrap_or_else(|| tab.name().to_owned())],
             };
             // The decorations go on whichever of the three won, and the name is cut
             // to what they leave. They say the pane has stopped and which pane it
             // is — as worth saying about a tab wearing a project's name as about one
             // wearing the title that pane lent it, and neither reconstructable from
-            // what a bar would leave if it did the cutting itself.
+            // what a bar would leave if it did the cutting itself. The "#1" is one
+            // of them, not part of the name: or two tabs on a long shared project
+            // would both end in an ellipsis and neither would say which is which.
             let attention = if tab.has_waiting_agent() { "🔔 " } else { "" };
+            let before = format!("{attention}{}", tab.lone_pane_id_marker());
+            let exit = tab.exit_marker();
             let budget = tab
                 .tab_name_budget()
-                .saturating_sub(suffix.width())
+                .saturating_sub(name_number.width())
                 .saturating_sub(attention.width());
-            names.insert(
-                tab.id(),
-                format!(
-                    "{}{}{}{}{}",
-                    attention,
-                    tab.lone_pane_id_marker(),
-                    ellipsize(&base, budget),
-                    suffix,
-                    tab.exit_marker()
-                ),
-            );
+            let name = names_within(&names, budget);
+            let names = names
+                .iter()
+                .map(|name| ellipsize(name, MAX_TITLE_NAME_WIDTH))
+                .collect();
+            let label = TabLabel {
+                name: format!("{before}{name}{name_number}{exit}"),
+                title: TabTitle {
+                    before,
+                    names,
+                    after: format!("{title_number}{exit}"),
+                    after_short: format!("{name_number}{exit}"),
+                },
+            };
+            labels.insert(tab.id(), label);
         }
-        names
+        labels
     }
 
     /// The project name a tab shows, before any `#1`/`#2` is worked out.
@@ -471,9 +531,9 @@ impl Screen {
     }
 
     pub(super) fn update_plugin_tab_names(&mut self) -> bool {
-        let current = self.plugin_tab_names();
-        if current != self.core.last_plugin_tab_names {
-            self.core.last_plugin_tab_names = current;
+        let current = self.tab_labels();
+        if current != self.core.last_tab_labels {
+            self.core.last_tab_labels = current;
             true
         } else {
             false

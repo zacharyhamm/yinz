@@ -1100,6 +1100,7 @@ fn plugin_schema_event_omissions() {
     let empty = roundtrip(&Event::TabUpdate(vec![TabInfo::default()]));
     let full = roundtrip(&Event::TabUpdate(vec![TabInfo {
         group: Some(tab_group()),
+        title: Some(yinz_types::tab_bar::TabTitle::of("work".into())),
         focus_history_rank: Some(0),
         other_focused_client_slots: vec![ColorSlot::new(1), None, ColorSlot::new(10)],
         other_focused_clients: vec![fixtures::CLIENT],
@@ -1112,6 +1113,7 @@ fn plugin_schema_event_omissions() {
         "/TabUpdate/0",
         &[
             ("group", Value::Null),
+            ("title", Value::Null),
             ("focus_history_rank", Value::Null),
             ("other_focused_client_slots", json!([])),
             ("incarnation", Value::Null),

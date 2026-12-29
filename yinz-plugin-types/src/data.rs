@@ -1381,6 +1381,11 @@ pub struct TabInfo {
     pub position: TabPosition,
     /// The name of the tab as it appears in the UI (if there's enough room for it)
     pub name: String,
+    /// The whole title that `name` is cut from, for a bar with room for more of it. Only present in
+    /// TabUpdate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(required))]
+    pub title: Option<crate::tab_bar::TabTitle>,
     /// Whether this tab is focused
     pub active: bool,
     /// Zero-based position in this client's tab focus history, oldest first. Only present in
@@ -3835,7 +3840,8 @@ pub enum PluginCommand {
     ///
     /// Advisory rather than a rename: the server shows these to fill in tabs the
     /// user has not named, and never writes them to the tab. Sent as the whole
-    /// map, so a tab left out of it has no project.
+    /// map, so a tab left out of it has no project. Names joined by ` + ` are
+    /// several projects: bars count the ones they have no room for.
     SetTabProjects(
         #[cfg_attr(feature = "schema", schemars(transform = crate::schema::position_keys))]
         BTreeMap<TabId, String>,

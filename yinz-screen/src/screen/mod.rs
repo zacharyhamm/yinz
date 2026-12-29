@@ -774,10 +774,10 @@ struct ScreenCore {
     /// nearly all of them.
     process_serials: HashMap<TerminalId, u64>,
     terminal_hosts: HashMap<TerminalId, String>,
-    /// The name each tab last showed a plugin, so a change to one that no other
+    /// The name and title each tab last showed a plugin, so a change to one that no other
     /// event reports — a lone pane retitling itself, a project arriving, a
     /// collision forming or clearing — still redraws the tab bar.
-    last_plugin_tab_names: HashMap<TabId, String>,
+    last_tab_labels: HashMap<TabId, plugin_state::TabLabel>,
     /// The project each tab is working on, as the last `SetTabProjects` had it.
     ///
     /// Only a plugin knows what a project is, so this is told to us rather than
@@ -1677,7 +1677,7 @@ impl Screen {
                 terminal_foreground_cmds: HashMap::new(),
                 process_serials: HashMap::new(),
                 terminal_hosts: HashMap::new(),
-                last_plugin_tab_names: HashMap::new(),
+                last_tab_labels: HashMap::new(),
                 tab_projects: HashMap::new(),
                 projects: Default::default(),
                 project_sources: BTreeMap::new(),
@@ -5312,6 +5312,7 @@ impl Screen {
                 group: self.tab_group_info(tab.id()),
                 position: tab.position(),
                 name: tab_names[&tab.id()].clone(),
+                title: None,
                 active: self.core.active_tab_ids.values().any(|i| i == &tab.id()),
                 focus_history_rank: None,
                 panes_to_hide: tab.panes_to_hide_count(),

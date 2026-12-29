@@ -216,7 +216,9 @@ fit 120×40 unless you override it with `--cols` and `--rows`.
 
 `notch_mode true` places fullscreen tabs around a known camera notch.
 Rows may move closer together and clip accents. `tall_tabs true` gives
-other fullscreen displays a similar full-width bar.
+other fullscreen displays a similar full-width bar. Both wrap tab titles
+over the rows and shorten only what does not fit. `+2` counts projects
+that are left out.
 
 On Asahi Linux, `appledrm.show_notch=1` exposes the notch area.
 Set `notch_width` on unrecognized models. Both `notch_width` and

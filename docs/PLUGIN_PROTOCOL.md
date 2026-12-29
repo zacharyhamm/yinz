@@ -951,8 +951,14 @@ interface ProgramStatusRecord {
 }
 
 interface TabGroupInfo {id: number; name: string;}
+interface TabTitle {before: string; names: string[]; after: string; after_short: string;}
 interface TabInfo {
   group?: TabGroupInfo;
+  // The whole title that `name` is cut from, for a bar with room for more than 40 columns:
+  // `before`, the names joined by " + ", and `after`. A tab that several projects share has
+  // several names. End a title that you shorten in `after_short`, which numbers tabs that
+  // look alike without what is left out. Absent outside TabUpdate and from older hosts.
+  title?: TabTitle;
   // Zero-based focus order for this client in TabUpdate, oldest first. Absent for the
   // active tab, tabs outside the history, session metadata and older hosts.
   focus_history_rank?: Integer;

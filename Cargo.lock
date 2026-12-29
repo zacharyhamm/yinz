@@ -88,7 +88,6 @@ dependencies = [
  "yinz-agent-runtime",
  "yinz-tile",
  "yinz-tile-markdown",
- "yinz-tile-utils",
  "yinz-types",
 ]
 

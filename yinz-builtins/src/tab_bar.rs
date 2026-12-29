@@ -13,7 +13,7 @@ use yinz_plugin_sdk::{
         graphemes::{clusters, strip_control_characters},
         input::actions::Action,
         internal_ids::{TabId, TabNumber, TabPosition},
-        tab_bar::TabGroupInfo,
+        tab_bar::{TabGroupInfo, TabTitle},
         ui_components::mark_button,
         units::FractionalSeconds,
     },
@@ -252,7 +252,10 @@ enum Shown {
 }
 
 enum TabWidth {
+    /// The most columns for each line of the title.
     NameBudget(usize),
+    /// The same for the name that a plain row shows.
+    PlainName(usize),
     Button(usize),
 }
 
@@ -551,6 +554,8 @@ struct Strip<'a> {
     slack: usize,
     /// Draws a tile, given its index and the columns for each line of its name.
     tile: &'a dyn Fn(usize, usize) -> Tile,
+    /// The same with the name that a plain row shows.
+    plain: &'a dyn Fn(usize, usize) -> Tile,
     /// Draws a flat tile with this many columns, given its index.
     button: &'a dyn Fn(usize, usize) -> Tile,
     /// The index of the tile that a tab at this position belongs to.
@@ -569,10 +574,27 @@ impl Strip<'_> {
         tiles
     }
 
-    /// The narrowest budget that still shows a whole name without splitting words for it, or the
-    /// most there is without one.
+    /// The narrowest budget that still shows a whole title without splitting words for it. A long one
+    /// gets no more columns than the name that is cut from it, so that it does not hide other tabs.
     fn least_budget(&self, index: usize, most: usize) -> usize {
-        let widest = (self.tile)(index, most);
+        let budget = self.whole_budget(self.tile, index, most);
+        let plain = (self.plain)(index, self.whole_budget(self.plain, index, most)).width;
+        if (self.tile)(index, budget).width <= plain {
+            return budget;
+        }
+        // The body has a blank on both sides.
+        plain.saturating_sub(2).clamp(MIN_NAME_BUDGET, budget)
+    }
+
+    /// The narrowest budget with which this draws a whole name without splitting words for it, or the
+    /// most there is without one.
+    fn whole_budget(
+        &self,
+        tile: &dyn Fn(usize, usize) -> Tile,
+        index: usize,
+        most: usize,
+    ) -> usize {
+        let widest = tile(index, most);
         if widest.name != Shown::OneLine {
             // A name that wraps is already as narrow as it gets.
             return most;
@@ -581,7 +603,7 @@ impl Strip<'_> {
         let name = widest.width.saturating_sub(self.height + 1);
         (name.div_ceil(self.height).clamp(MIN_NAME_BUDGET, most)..most)
             .find(|budget| {
-                let shown = (self.tile)(index, *budget).name;
+                let shown = tile(index, *budget).name;
                 matches!(shown, Shown::OneLine | Shown::Wrapped)
             })
             .unwrap_or(most)
@@ -1632,6 +1654,7 @@ impl TabBar {
             name_cap: GROUP_NAME_CAP,
             slack: 2 * self.edge_width(flat) + 3,
             tile: &|index, budget| self.group_tile(index, &self.groups[index], budget, flat),
+            plain: &|index, budget| self.group_tile(index, &self.groups[index], budget, flat),
             button: &|index, cols| {
                 self.group_tile(index, &self.groups[index], cols.saturating_sub(2), true)
             },
@@ -1670,6 +1693,9 @@ impl TabBar {
             slack: 4 * self.edge_width(flat) + 5,
             tile: &|tab, budget| {
                 self.tab_tile(tab, TabWidth::NameBudget(budget), height, flat, index > 0)
+            },
+            plain: &|tab, budget| {
+                self.tab_tile(tab, TabWidth::PlainName(budget), height, flat, index > 0)
             },
             button: &|tab, cols| self.tab_tile(tab, TabWidth::Button(cols), height, true, false),
             // Positions outside the current group have no match.
@@ -2679,21 +2705,31 @@ impl TabBar {
         } else {
             ""
         };
-        let name = if tab.active && self.mode.mode == InputMode::RenameTab && tab.name.is_empty() {
-            "Enter name...".into()
+        let title = if tab.active && self.mode.mode == InputMode::RenameTab && tab.name.is_empty() {
+            TabTitle::of("Enter name...".into())
         } else {
-            strip_control_characters(&tab.name)
+            // The name is cut for a plain row. Beside a cutout there can be room for more, but
+            // tabs of different widths have it only over several rows.
+            let roomy = match width {
+                TabWidth::NameBudget(_) => flat && height > 1,
+                TabWidth::PlainName(_) => false,
+                TabWidth::Button(_) => true,
+            };
+            match tab.title.as_ref().filter(|_| roomy) {
+                Some(title) => clean(title),
+                None => TabTitle::of(strip_control_characters(&tab.name).into_owned()),
+            }
         };
         let flags = format!("{state}{bell}");
         let mut clients = (!tab.other_focused_clients.is_empty()).then(|| client_slots(tab));
         let (lines, shown) = match width {
-            TabWidth::NameBudget(budget) => {
+            TabWidth::NameBudget(budget) | TabWidth::PlainName(budget) => {
                 let shortest = if tab.active { SHORTEST_NAME } else { 0 };
-                wrap(&name, &flags, budget, height, shortest)
+                wrap(&title, &flags, budget, height, shortest)
             },
             TabWidth::Button(cols) => {
                 let mut budget = cols - 2;
-                let shortest = room(&name).min(SHORTEST_NAME);
+                let shortest = room(&title.whole()).min(SHORTEST_NAME);
                 let compact = match (tab.is_sync_panes_active, bell) {
                     (true, "") => " SYNC",
                     (true, _) => " S[!]",
@@ -2706,14 +2742,14 @@ impl TabBar {
                 }
                 // Keep enough of the title to identify the tab even beside long flags.
                 if shortest + flags.len() <= budget {
-                    wrap(&name, &flags, budget, height, shortest)
+                    wrap(&title, &flags, budget, height, shortest)
                 } else if height > 1 {
-                    let (mut lines, shown) = wrap(&name, "", budget, height - 1, shortest);
+                    let (mut lines, shown) = wrap(&title, "", budget, height - 1, shortest);
                     let state = ellipsize(state.trim_start(), budget - bell.len());
                     lines.push(state + bell);
                     (lines, shown)
                 } else {
-                    wrap(&name, compact, budget, height, shortest)
+                    wrap(&title, compact, budget, height, shortest)
                 }
             },
         };
@@ -3085,20 +3121,50 @@ enum Break {
     Anywhere,
 }
 
-/// A name and its flags in at most this many lines, and how much of the name they show. A name too
+/// A title as the bar can show it.
+fn clean(title: &TabTitle) -> TabTitle {
+    let clean = |text: &str| strip_control_characters(text).into_owned();
+    TabTitle {
+        before: clean(&title.before),
+        names: title.names.iter().map(|name| clean(name)).collect(),
+        // Some end in a blank, which would take a column from the name.
+        after: clean(title.after.trim_end()),
+        after_short: clean(title.after_short.trim_end()),
+    }
+}
+
+/// A title in at most this many columns. What stands around the name stays whole while that leaves
+/// enough of the name to read.
+fn shorten(title: &TabTitle, columns: usize) -> String {
+    let whole = title.whole();
+    if room(&whole) <= columns {
+        return whole;
+    }
+    let around = room(&title.before) + room(&title.after_short);
+    match columns.checked_sub(around) {
+        Some(left) if left >= MIN_NAME_BUDGET => {
+            let names = title.names_within(left, true, ellipsize);
+            format!("{}{names}{}", title.before, title.after_short)
+        },
+        _ => ellipsize(&whole, columns),
+    }
+}
+
+/// A title and its flags in at most this many lines, and how much of the title they show. A title too
 /// long for one line takes the narrowest lines that hold all of it, between words if it can. The
-/// flags stay together at the end. When nothing holds the whole name, it is shortened to the
-/// budget, but not below `shortest` on its last line.
+/// flags stay together at the end. When nothing holds the whole title, the lines show as much of it as
+/// they can. Beside flags that are too wide for that, the last one keeps `shortest` columns of it.
 fn wrap(
-    name: &str,
+    title: &TabTitle,
     flags: &str,
     budget: usize,
     height: usize,
     shortest: usize,
 ) -> (Vec<String>, Shown) {
+    let name = title.whole();
     let beside_flags = budget.saturating_sub(room(flags)).max(shortest);
-    if height <= 1 || room(name) <= beside_flags {
-        let short = ellipsize(name, beside_flags);
+    if height <= 1 || room(&name) <= beside_flags {
+        let short = shorten(title, beside_flags);
         let shown = if short == name {
             Shown::OneLine
         } else {
@@ -3107,32 +3173,9 @@ fn wrap(
         return (vec![short + flags], shown);
     }
     // No line can be narrower than an even share. Each break can drop a blank.
-    let least = room(name).saturating_sub(height - 1).div_ceil(height);
+    let least = room(&name).saturating_sub(height - 1).div_ceil(height);
     let whole = |breaks| {
-        (least.max(1)..=budget).find_map(|columns| {
-            let mut lines = vec![];
-            let mut rest = name.trim();
-            while room(rest) > columns {
-                // The last line is still to come.
-                if lines.len() + 2 > height {
-                    return None;
-                }
-                let (line, after) = break_line(rest, columns, breaks)?;
-                lines.push(line.to_owned());
-                rest = after;
-            }
-            lines.push(rest.to_owned());
-            if let Some(last) = lines.last_mut()
-                && room(last) + room(flags) <= columns
-            {
-                last.push_str(flags);
-            } else if lines.len() < height && room(flags) <= columns {
-                lines.push(flags.trim_start().to_owned());
-            } else {
-                return None;
-            }
-            Some(lines)
-        })
+        (least.max(1)..=budget).find_map(|columns| lines(&name, flags, columns, height, breaks))
     };
     if let Some(lines) = whole(Break::Words).or_else(|| whole(Break::LongWords)) {
         return (lines, Shown::Wrapped);
@@ -3140,6 +3183,21 @@ fn wrap(
     if let Some(lines) = whole(Break::Anywhere) {
         return (lines, Shown::Split);
     }
+    if room(flags) <= budget {
+        let most = (budget * height + height - 1).saturating_sub(room(flags));
+        let short = (1..=most).rev().find_map(|columns| {
+            let short = shorten(title, columns);
+            let fill = |breaks| lines(&short, flags, budget, height, breaks);
+            // Breaks between words never hold more than these.
+            let anywhere = fill(Break::Anywhere)?;
+            let words = fill(Break::Words).or_else(|| fill(Break::LongWords));
+            Some(words.unwrap_or(anywhere))
+        });
+        if let Some(lines) = short {
+            return (lines, Shown::Short);
+        }
+    }
+    // The flags alone are too wide.
     let mut lines = vec![];
     let mut rest = name.trim();
     while lines.len() + 1 < height
@@ -3150,6 +3208,39 @@ fn wrap(
     }
     lines.push(ellipsize(rest, beside_flags) + flags);
     (lines, Shown::Short)
+}
+
+/// The lines, of at most this many columns, that hold all of a text with these breaks and the flags
+/// after it.
+fn lines(
+    text: &str,
+    flags: &str,
+    columns: usize,
+    height: usize,
+    breaks: Break,
+) -> Option<Vec<String>> {
+    let mut lines = vec![];
+    let mut rest = text.trim();
+    while room(rest) > columns {
+        // The last line is still to come.
+        if lines.len() + 2 > height {
+            return None;
+        }
+        let (line, after) = break_line(rest, columns, breaks)?;
+        lines.push(line.to_owned());
+        rest = after;
+    }
+    lines.push(rest.to_owned());
+    if let Some(last) = lines.last_mut()
+        && room(last) + room(flags) <= columns
+    {
+        last.push_str(flags);
+    } else if lines.len() < height && room(flags) <= columns {
+        lines.push(flags.trim_start().to_owned());
+    } else {
+        return None;
+    }
+    Some(lines)
 }
 
 /// Splits off a first line of at most this many columns. Returns nothing without a place to split,

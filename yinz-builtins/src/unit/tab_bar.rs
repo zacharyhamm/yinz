@@ -3836,7 +3836,13 @@ fn wrapped_names_break_between_words_and_keep_their_flags() {
     for (name, flags, budget, height, lines, shown) in cases {
         let lines: Vec<_> = lines.iter().map(|line| String::from(*line)).collect();
         assert_eq!(
-            wrap(name, flags, budget, height, SHORTEST_NAME),
+            wrap(
+                &TabTitle::of(name.into()),
+                flags,
+                budget,
+                height,
+                SHORTEST_NAME
+            ),
             (lines, shown),
             "{name}{flags}"
         );
@@ -3852,7 +3858,8 @@ fn wrapped_names_break_between_words_and_keep_their_flags() {
         for (budget, height) in
             (1..24).flat_map(|budget| (1..5).map(move |height| (budget, height)))
         {
-            let (lines, shown) = wrap(name, "", budget, height, SHORTEST_NAME);
+            let title = TabTitle::of(name.into());
+            let (lines, shown) = wrap(&title, "", budget, height, SHORTEST_NAME);
             assert!(lines.len() <= height);
             for line in &lines {
                 assert!(
@@ -3865,6 +3872,168 @@ fn wrapped_names_break_between_words_and_keep_their_flags() {
             }
         }
     }
+}
+
+/// A title that is too long leaves no columns blank but those of a wide character or a break.
+#[test]
+fn shortened_titles_fill_every_line() {
+    let long = "yinz:tall-tabs-text fixes the titles of tabs in a bar with several rows".repeat(4);
+    for flags in ["", " [!]", " (FULLSCREEN) [!]"] {
+        for (budget, height) in (18..60).flat_map(|budget| (2..5).map(move |rows| (budget, rows))) {
+            let title = TabTitle::of(long.clone());
+            let (lines, shown) = wrap(&title, flags, budget, height, SHORTEST_NAME);
+            let used: usize = lines.iter().map(|line| room(line)).sum();
+            assert_eq!((lines.len(), shown), (height, Shown::Short));
+            assert!(lines.iter().all(|line| room(line) <= budget), "{lines:?}");
+            assert!(used + height > budget * height, "{budget}: {lines:?}");
+            assert!(lines.concat().ends_with(&format!("…{flags}")), "{lines:?}");
+        }
+    }
+}
+
+#[test]
+fn shortened_titles_keep_what_stands_around_the_name() {
+    let title = TabTitle {
+        before: "[5] ".into(),
+        names: ["yinz:main", "tall-tabs-text", "notch"]
+            .map(Into::into)
+            .into(),
+        after: " #1 [ EXITED ]".into(),
+        after_short: " #1 [ EXITED ]".into(),
+    };
+    let whole = "[5] yinz:main + tall-tabs-text + notch #1 [ EXITED ]";
+    for (columns, expected) in [
+        (52, whole),
+        (51, "[5] yinz:main + tall-tabs-text + not… #1 [ EXITED ]"),
+        (49, "[5] yinz:main + tall-tabs-text +1 #1 [ EXITED ]"),
+        (40, "[5] yinz:main + tall-t… +1 #1 [ EXITED ]"),
+        (30, "[5] yinz:main +2 #1 [ EXITED ]"),
+        (20, "[5] yinz:main + tal…"),
+    ] {
+        assert_eq!(shorten(&title, columns), expected, "{columns}");
+    }
+}
+
+/// Titles that differ only at the end look alike once a bar shortens them, so they show the numbers
+/// that their names have.
+#[test]
+fn shortened_titles_that_look_alike_are_numbered() {
+    let mut tabs: Vec<_> = (0..5).map(|index| tab(index, "zsh", index == 2)).collect();
+    for (index, last) in ["topic-one", "topic-two"].into_iter().enumerate() {
+        let number = format!(" #{}", index + 1);
+        tabs[index].name = format!("yinz:agent-session-archive-browser +2{number}");
+        tabs[index].title = Some(TabTitle {
+            names: ["yinz:agent-session-archive-browser", "main", last]
+                .map(Into::into)
+                .into(),
+            after_short: number,
+            ..TabTitle::default()
+        });
+    }
+    let mut bar = Bar::new();
+    bar.tabs(&tabs);
+    for (info, columns, ends) in [
+        (tall(2), 140, ["#1", "#2"]),
+        (tall_cutout(80, 100, 2), 170, ["#1", "#2"]),
+        // Whole titles do without.
+        (tall(2), 200, ["one", "two"]),
+    ] {
+        bar.mode(&info);
+        let rows = bar.render(2, columns);
+        for (index, end) in ends.into_iter().enumerate() {
+            let shown = title(&bar, &rows, index).concat();
+            assert!(shown.ends_with(end), "{columns}: {rows:?}");
+        }
+    }
+}
+
+/// The host cuts a tab's name for the bars with a single row, and counts the projects that it leaves
+/// out. Beside a notch and in tall tabs, the whole title shows if it fits.
+#[test]
+fn cutout_tabs_show_the_whole_title_that_the_name_is_cut_from() {
+    let mut shared = tab(0, "yinz:agent-session-archive-browser +2", true);
+    shared.title = Some(TabTitle {
+        names: [
+            "yinz:agent-session-archive-browser",
+            "main",
+            "tall-tabs-text",
+        ]
+        .map(Into::into)
+        .into(),
+        ..TabTitle::default()
+    });
+    // A break drops the blank there.
+    let squeeze = |text: &str| text.replace(' ', "");
+    let whole = squeeze(&shared.title.as_ref().unwrap().whole());
+    let tabs = [shared.clone(), tab(1, "zsh", false)];
+    let mut bar = Bar::new();
+    bar.tabs(&tabs);
+    for info in [tall_cutout(60, 76, 2), tall(2), tall(1)] {
+        bar.mode(&info);
+        let rows = bar.render(info.top_cutout.unwrap().rows, 170);
+        let shown = title(&bar, &rows, 0);
+        assert_eq!(squeeze(&shown.concat()), whole, "{rows:?}");
+    }
+    // With less room, only what does not fit is left out.
+    bar.mode(&tall(2));
+    let rows = bar.render(2, 80);
+    let shown = title(&bar, &rows, 0).concat();
+    assert!(
+        shown.contains("browser") && shown.contains("main"),
+        "{rows:?}"
+    );
+    // A plain row keeps to the name.
+    bar.mode(&mode(false));
+    let row = bar.render(1, 170).remove(0);
+    assert!(row.contains(&shared.name) && !row.contains("main"), "{row}");
+}
+
+/// Beside a cutout that leaves no room for fixed ends, long titles hide no tabs that the names cut
+/// from them would show. They only take the columns that are left.
+#[test]
+fn cutout_tabs_with_long_titles_hide_no_other_tabs() {
+    let names = [
+        "yinz:agent-session-archive-browser",
+        "main",
+        "tall-tabs-text",
+    ]
+    .map(Into::into);
+    let title = TabTitle {
+        names: names.into(),
+        ..TabTitle::default()
+    };
+    let shown = |bar: &Bar| {
+        let tabs = (0..5).filter(|tab| {
+            let target = Target::Tab(*tab);
+            bar.regions().iter().any(|region| region.target == target)
+        });
+        tabs.count()
+    };
+    for (height, columns) in (1..=3).flat_map(|rows| [94, 139, 184].map(|cols| (rows, cols))) {
+        let [names, titles] = [None, Some(title.clone())].map(|title| {
+            let tabs: Vec<_> = (0..5)
+                .map(|index| TabInfo {
+                    title: title.clone(),
+                    ..tab(index, "yinz:agent-session-archive-browser +2", index == 0)
+                })
+                .collect();
+            let mut bar = Bar::new();
+            bar.tabs(&tabs);
+            bar.mode(&tall_cutout(15, 40, height));
+            bar.render(height, columns);
+            shown(&bar)
+        });
+        assert_eq!(titles, names, "{height} rows of {columns} columns");
+    }
+    let mut lone = tab(0, "yinz:agent-session-archive-browser +2", true);
+    lone.title = Some(title.clone());
+    let mut bar = Bar::new();
+    bar.tabs(&[lone]);
+    bar.mode(&tall_cutout(15, 40, 2));
+    let rows = bar.render(2, 94);
+    let squeeze = |text: &str| text.replace(' ', "");
+    let lines = self::title(&bar, &rows, 0).concat();
+    assert_eq!(squeeze(&lines), squeeze(&title.whole()), "{rows:?}");
 }
 
 /// Its whole label opens the list in one row, also when it is shortened. The names beside it and the

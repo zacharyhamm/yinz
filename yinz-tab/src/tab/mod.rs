@@ -1138,13 +1138,15 @@ impl Tab {
     /// The bars charge their own "(FULLSCREEN)" and "[!]" markers to that same budget, so a tab
     /// wearing one of those *and* an exit marker can still lose the tail of the latter. That is a
     /// corner it is not worth threading the bars' markers back through the server for.
-    const MAX_TAB_NAME_WIDTH: usize = 40;
+    ///
+    /// A bar beside a cutout or of tall tabs has more room, and cuts the whole title itself.
+    pub const MAX_TAB_NAME_WIDTH: usize = 40;
 
     /// How many columns are left for the name itself, once this tab's decorations are charged.
     ///
     /// The decorations are what a reader cannot reconstruct - `[5] ` says which pane
     /// `--pane-id` reaches, `[ EXIT CODE: 2 ]` how it ended - so they are taken off the top and
-    /// the name is cut to what remains. See [`Screen::plugin_tab_names`], which does the cutting
+    /// the name is cut to what remains. See [`Screen::tab_labels`], which does the cutting
     /// for all three names in one place.
     pub fn tab_name_budget(&self) -> usize {
         Self::MAX_TAB_NAME_WIDTH
@@ -1270,7 +1272,7 @@ impl Tab {
         if !pane.can_lend_title() {
             return None;
         }
-        // Whole, however long it runs. The cut happens once in `Screen::plugin_tab_names`,
+        // Whole, however long it runs. The cut happens once in `Screen::tab_labels`,
         // against `tab_name_budget`, where this title and the other two names meet the same
         // decorations - doing it here as well would charge the markers twice to the one name
         // that already runs long enough to feel it.

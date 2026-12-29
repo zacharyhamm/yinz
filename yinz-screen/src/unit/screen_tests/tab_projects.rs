@@ -1,6 +1,7 @@
 use super::*;
 use unicode_width::UnicodeWidthStr;
-use yinz_types::internal_ids::TabId;
+use yinz_types::internal_ids::{PluginId, TabId};
+use yinz_types::tab_bar::TabTitle;
 
 /// The project a plugin says each tab is on, as `SetTabProjects` carries it.
 fn set_projects(screen: &mut Screen, projects: &[(usize, &str)]) {
@@ -1132,4 +1133,121 @@ fn session_snapshots_refresh_display_names_without_changing_layout_names() {
             vec![Some("editor"), Some("shell")]
         );
     }
+}
+
+/// The titles in the TabUpdate that a bar receives, by position.
+fn sent_titles(screen: &mut Screen) -> Vec<TabTitle> {
+    let (plugin, client) = (PluginId::new(99), ClientId::new(1));
+    screen
+        .core
+        .background_plugin_subscriptions
+        .insert((plugin, client), HashSet::from([EventType::TabUpdate]));
+    let (sender, receiver) = channels::unbounded();
+    screen
+        .core
+        .bus
+        .senders
+        .replace_to_plugin(SenderWithContext::new(sender));
+    let session = screen.generate_and_report_tab_state().unwrap();
+    assert!(session.iter().all(|tab| tab.title.is_none()));
+    let (PluginInstruction::Update(updates), _) = receiver.try_recv().unwrap() else {
+        panic!("expected tab updates");
+    };
+    let tabs = updates.into_iter().find_map(|(_, _, event)| match event {
+        Event::TabUpdate(tabs) => Some(tabs),
+        _ => None,
+    });
+    let titles = tabs.unwrap().into_iter().map(|tab| tab.title.unwrap());
+    titles.collect()
+}
+
+#[test]
+fn bars_receive_the_whole_title_that_a_name_is_cut_from() {
+    let mut screen = create_new_screen(Size { cols: 80, rows: 20 }, true, true);
+    for id in 0..4 {
+        new_tab(&mut screen, id as u32 + 1, TabId::new(id));
+    }
+    let shared = "yinz:agent-session-archive-browser + main";
+    let numbered = "p".repeat(60);
+    let typed = "a name + another that the user typed for this tab";
+    set_projects(
+        &mut screen,
+        &[
+            (0, &format!("{shared} + topic")),
+            (1, &format!("{shared} + other")),
+            (2, &numbered),
+            (3, &numbered),
+        ],
+    );
+    let tab = screen.get_tab_by_id_mut(TabId::new(3)).unwrap();
+    tab.rename_by_user(typed.to_owned());
+    let cut = "yinz:agent-session-archive-browser +2";
+    // The names are alike without what they leave out, but the titles are not.
+    assert_eq!(name_of(&screen, TabId::new(0)), format!("{cut} #1"));
+    assert_eq!(name_of(&screen, TabId::new(1)), format!("{cut} #2"));
+
+    let titles = sent_titles(&mut screen);
+    assert_eq!(titles[0].whole(), format!("{shared} + topic"));
+    assert_eq!(titles[0].names.len(), 3);
+    // A bar can shorten them until they are alike too.
+    assert_eq!(titles[0].after_short, " #1");
+    assert_eq!(titles[1].after_short, " #2");
+    assert_eq!(titles[1].whole(), format!("{shared} + other"));
+    assert_eq!(titles[2].whole(), numbered);
+    // Only the names of projects can be left out one by one.
+    assert_eq!(titles[3], TabTitle::of(typed.to_owned()));
+
+    set_projects(&mut screen, &[(0, &numbered), (1, &numbered)]);
+    let tab = screen.get_tab_by_id_mut(TabId::new(0)).unwrap();
+    tab.set_pane_frames(PaneFrameStyle::Titles);
+    tab.hold_pane(
+        PaneId::Terminal(TerminalId::new(1)),
+        Some(2),
+        false,
+        RunCommand::default(),
+    );
+    let title = sent_titles(&mut screen).remove(0);
+    assert_eq!(title.before, "[1] ");
+    assert_eq!(title.names, [numbered]);
+    assert_eq!(title.after, " #1 [ EXIT CODE: 2 ] ");
+    assert_eq!(title.after_short, title.after);
+}
+
+/// A dialog shows the name of a tab whose title a bar shows, so both must have the same number.
+#[test]
+fn a_title_has_the_number_of_its_name() {
+    let mut screen = create_new_screen(Size { cols: 80, rows: 20 }, true, true);
+    for id in 0..3 {
+        new_tab(&mut screen, id as u32 + 1, TabId::new(id));
+    }
+    let shared = "yinz:agent-session-archive-browser + main";
+    let [topic, other] = ["topic", "other"].map(|last| format!("{shared} + {last}"));
+    set_projects(&mut screen, &[(0, &topic), (1, &other), (2, &other)]);
+    let titles: Vec<_> = sent_titles(&mut screen)
+        .iter()
+        .map(TabTitle::whole)
+        .collect();
+    assert_eq!(
+        titles,
+        [topic, format!("{other} #2"), format!("{other} #3")]
+    );
+    for (id, number) in [(0, "#1"), (1, "#2"), (2, "#3")] {
+        assert!(name_of(&screen, TabId::new(id)).ends_with(number));
+    }
+}
+
+/// A bar must be drawn again when only a part changes that the name has no room for.
+#[test]
+fn a_change_at_the_end_of_a_long_title_is_a_change() {
+    let mut screen = create_new_screen(Size { cols: 80, rows: 20 }, true, true);
+    new_tab(&mut screen, 1, TabId::new(0));
+    let shared = "yinz:agent-session-archive-browser";
+    let mut names = vec![];
+    for last in ["main", "topic"] {
+        set_projects(&mut screen, &[(0, &format!("{shared} + {last}"))]);
+        assert!(screen.update_plugin_tab_names());
+        assert!(!screen.update_plugin_tab_names());
+        names.push(name_of(&screen, TabId::new(0)));
+    }
+    assert_eq!(names[0], names[1]);
 }

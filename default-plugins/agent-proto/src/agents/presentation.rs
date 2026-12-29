@@ -7,9 +7,9 @@ use super::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use unicode_width::UnicodeWidthStr;
 use yinz_tile::prelude::TabId;
 use yinz_types::agent::{AgentState, LiveAgentOrder};
+use yinz_types::tab_bar::TabTitle;
 
 /// Resolve display reports locally; notification feeds remain provider-only.
 fn presentation_feeds(panes: &[AgentPane], hooks: &HookFeeds) -> HookFeeds {
@@ -401,41 +401,19 @@ pub fn tab_project_labels<'a>(
         .collect()
 }
 
-/// Format sorted, unique project/branch pairs within the tab bar's 40 columns.
-/// Repeated project prefixes are omitted; entries that do not fit are counted.
+/// Name every one of these sorted, unique project/branch pairs, without repeating a project that
+/// the entry before it has. The bars shorten the label to the room they have.
 pub fn tab_project_label(projects: &[(String, Option<String>)]) -> Option<String> {
-    let mut named = String::new();
-    let mut best = None;
-    for (index, (project, branch)) in projects.iter().enumerate() {
-        if index > 0 {
-            named.push_str(" + ");
-        }
-        match branch {
-            Some(branch) if index > 0 && projects[index - 1].0 == *project => {
-                named.push_str(branch);
-            },
-            Some(branch) => named.push_str(&format!("{project}:{branch}")),
-            None => named.push_str(project),
-        }
-        let remaining = projects.len() - index - 1;
-        let suffix = if remaining == 0 {
-            String::new()
-        } else {
-            format!(" +{remaining}")
-        };
-        if named.width() + suffix.width() <= 40 {
-            best = Some(format!("{named}{suffix}"));
-        } else if index == 0 {
-            best = Some(format!(
-                "{}{suffix}",
-                yinz_tile_utils::ellipsize(&named, 40 - suffix.width())
-            ));
-        }
-        if named.width() > 40 {
-            break;
-        }
-    }
-    best
+    let names: Vec<_> = projects
+        .iter()
+        .enumerate()
+        .map(|(index, (project, branch))| match branch {
+            Some(branch) if index > 0 && projects[index - 1].0 == *project => branch.clone(),
+            Some(branch) => format!("{project}:{branch}"),
+            None => project.clone(),
+        })
+        .collect();
+    (!names.is_empty()).then(|| TabTitle::join_names(&names))
 }
 
 /// The `@`-mention bodies in a message: the maximal leading run of kind characters

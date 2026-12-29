@@ -4254,8 +4254,9 @@ fn branch_labels_are_sorted_and_deduplicated() {
     assert_eq!(tab_project_labels(panes.iter().rev(), &owners), labels);
 }
 
+/// The bars count the names that they have no room for, so they need every one of them.
 #[test]
-fn branch_summary_fits_complete_entries_and_reserves_the_count() {
+fn labels_name_every_project_however_long_they_get() {
     let cases = [
         (vec![("project", Some("a"))], "project:a".to_owned()),
         (
@@ -4271,42 +4272,12 @@ fn branch_summary_fits_complete_entries_and_reserves_the_count() {
             "project:a + other:b".into(),
         ),
         (
-            vec![
-                ("1234567890123456789012345678901234567", None),
-                ("ab", None),
-            ],
-            "1234567890123456789012345678901234567 +1".into(),
+            vec![("日本語", Some("á")), ("日本語", Some("界"))],
+            "日本語:á + 界".into(),
         ),
         (
-            vec![("123456789012345678901234567890123456", None), ("a", None)],
-            "123456789012345678901234567890123456 + a".into(),
-        ),
-        (
-            vec![("1234567890123456789012345678901234567890", None)],
-            "1234567890123456789012345678901234567890".into(),
-        ),
-        (
-            vec![("12345678901234567890123456789012345678901", None)],
-            "123456789012345678901234567890123456789…".into(),
-        ),
-        (
-            vec![
-                ("12345678901234567890123456789012345678901", None),
-                ("b", None),
-                ("c", None),
-            ],
-            "123456789012345678901234567890123456… +2".into(),
-        ),
-        (
-            vec![("日本語", Some("á")), ("日本語", Some("界"))],
-            "日本語:á + 界".into(),
-        ),
-        (
-            vec![
-                ("日本語日本語日本語日本語日本語日本語日本語", None),
-                ("z", None),
-            ],
-            format!("{}… +1", "日本語".repeat(6)),
+            vec![("a-project-with-a-long-name", Some("and-a-long-branch")); 2],
+            "a-project-with-a-long-name:and-a-long-branch + and-a-long-branch".into(),
         ),
     ];
     for (entries, expected) in cases {
@@ -4314,15 +4285,8 @@ fn branch_summary_fits_complete_entries_and_reserves_the_count() {
             .into_iter()
             .map(|(p, b)| (p.to_owned(), b.map(str::to_owned)))
             .collect::<Vec<_>>();
-        let label = tab_project_label(&entries).unwrap();
-        assert_eq!(label, expected);
-        assert!(label.width() <= 40);
+        assert_eq!(tab_project_label(&entries).unwrap(), expected);
     }
-    let entries = vec![("x".repeat(50), None); 12];
-    assert_eq!(
-        tab_project_label(&entries).unwrap(),
-        format!("{}… +11", "x".repeat(35))
-    );
 }
 
 #[test]
