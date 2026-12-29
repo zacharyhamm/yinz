@@ -1746,6 +1746,77 @@ fn echo_after(window: &mut Window, line: &mut String, latency: u64) -> Option<Pr
     prediction
 }
 
+/// Clean to Rtt150. Deliver an echo before a simultaneous keypress, so a preview
+/// on that frame counts only keys already sent and still awaiting confirmation.
+fn first_preview(first_batch: usize) -> (Duration, usize, usize) {
+    let mut window = Window::at(80, "$ ");
+    let mut line = String::from("$ ");
+    let echo = |window: &mut Window, line: &str, handled| {
+        window.paint_now(Some(handled), |painter| {
+            painter.text(0, 0, line);
+            painter.cursor(0, line.len(), CursorShape::Block);
+        });
+    };
+    for letter in "abcdefgh".chars() {
+        window.press(letter);
+        line.push(letter);
+        window.wait(10);
+        let sent = window.sent;
+        echo(&mut window, &line, sent);
+    }
+    assert_eq!(window.predictor.typing_status(), (8, Some("fast-link")));
+
+    let warmup = line.len();
+    let start = window.now;
+    let keys = "ijklmnopqrstuv";
+    for (sent, letter) in keys.chars().enumerate() {
+        // At 50 ms per key, the third tick confirms the first letter.
+        let confirmed = sent.saturating_sub(2);
+        if confirmed >= first_batch {
+            echo(
+                &mut window,
+                &line[..warmup + confirmed],
+                8 + confirmed as u64,
+            );
+            if window.drawn().is_some() {
+                window.draws(0, &keys[confirmed..sent]);
+                return (window.now - start, sent, confirmed);
+            }
+        }
+        window.press(letter);
+        assert_eq!(window.predictor.typing_status().1, Some("fast-link"));
+        line.push(letter);
+        window.wait(50);
+    }
+    panic!("no preview after sustained slowdown");
+}
+
+#[test]
+fn sustained_slowdown_resumes_previews() {
+    assert_eq!(first_preview(1), (Duration::from_millis(350), 7, 5));
+    assert_eq!(first_preview(3), (Duration::from_millis(450), 9, 7));
+}
+
+#[test]
+fn previews_stop_again_when_the_link_recovers() {
+    let mut latencies = vec![10; RECENT];
+    latencies.extend([150; 5]);
+    latencies.extend([10; RECENT]);
+    let drawn = drawn_after(&latencies);
+    let mut expected = vec![false; latencies.len()];
+    expected[RECENT + 4..RECENT + 8].fill(true);
+    assert_eq!(drawn, expected);
+}
+
+#[test]
+fn isolated_and_repeated_stalls_break_the_slowdown_streak() {
+    let mut latencies = vec![10; RECENT];
+    latencies.extend([150, 10, 10]);
+    latencies.extend([150, 150, 150, 150, 10, 10].repeat(4));
+    latencies.extend([10, 10, 150, 150, 700, 150, 150, 150]);
+    assert_eq!(drawn_after(&latencies), vec![false; latencies.len()]);
+}
+
 #[test]
 fn predictions_follow_the_measured_latency() {
     let mut window = Window::at(200, "$ ");

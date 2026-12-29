@@ -1614,7 +1614,19 @@ impl Speed {
             self.recent.pop_front();
         }
         self.recent.push_back(sample);
-        self.show = self.is_slow(self.show, SHOW_ABOVE, HIDE_AT, new_link) || (self.show && drawn);
+        // After a link change, older quick echoes can mask a sustained slowdown.
+        // Require a consecutive majority so the next sample cannot immediately hide
+        // previews again. A likely program stall breaks the streak.
+        let sustained = !new_link
+            && self
+                .recent
+                .iter()
+                .rev()
+                .take(RECENT / 2 + 1)
+                .all(|&delay| delay > SHOW_ABOVE && delay <= LIKELY_STALL_ABOVE);
+        self.show = sustained
+            || self.is_slow(self.show, SHOW_ABOVE, HIDE_AT, new_link)
+            || (self.show && drawn);
         self.underline = self.is_slow(self.underline, UNDERLINE_ABOVE, PLAIN_AT, new_link);
     }
 
