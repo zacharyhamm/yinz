@@ -193,6 +193,17 @@ note beside a specific message. The section name identifies the note.
 Use Back to return to your place. Links and notes require a matching live
 run and disappear when the plugin unloads. They stay out of stored history.
 
+For plugin actions, open **⋯** on the agent card, **Inspector → Info** or
+phone **Details**. On **Timeline**, look beside the selected event for a
+button with the plugin's name. Tap it or use Tab and Enter. **Working…**
+means the request is pending. If the agent or plugin changed, refresh and
+select the action again.
+
+For example, **Draft comment** in the external fixture opens the selected
+assistant reply even if a newer reply has arrived. Edit it and choose
+**Post comment** to send it, or **Cancel** to discard it. If posting fails,
+the error appears beside the draft and you can edit it again.
+
 Reload the page after a section changes. You can also
 [customize the title or replace the app](../WEB.md#builtin-mobile-app)
 while Yinz handles sign-in and access checks.

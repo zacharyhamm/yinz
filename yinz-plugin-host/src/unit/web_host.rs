@@ -630,7 +630,7 @@ fn web_agent_cards_follow_section_ownership_and_live_grants_even_for_shared_keys
     let cards = || {
         host.agent_cards(APP, Some(1))
             .into_iter()
-            .map(|(mapping, _)| mapping)
+            .map(|card| card.mapping)
             .collect::<Vec<_>>()
     };
     assert!(cards().is_empty());
@@ -711,6 +711,7 @@ fn web_agent_card_limits_and_invalid_replacements_are_atomic() {
             _ => {
                 card.link = None;
                 card.timeline = Some(yinz_types::data::WebAgentTimeline {
+                    action: None,
                     run_link: bad == 7,
                     event_field: (bad == 8).then(|| "bad.key".into()),
                 });
@@ -719,4 +720,43 @@ fn web_agent_card_limits_and_invalid_replacements_are_atomic() {
         assert!(host.register_agent_card(LAB, 2, card, None).is_err());
     }
     assert_eq!(host.agent_cards(APP, Some(1)), before);
+}
+
+#[test]
+fn web_section_action_requires_current_mapping_owner_and_both_live_grants() {
+    use yinz_types::data::PermissionType::{ReadApplicationState, RunCommands};
+    let (host, _) = section_host();
+    claim(&host, LAB, 2, "lab").unwrap();
+    let mut card = mapping("lab", "issue");
+    card.action = Some(yinz_types::data::WebCardAction {
+        id: "inspect".into(),
+        label: "Check issue".into(),
+    });
+    let grants = Arc::new(Mutex::new(Some([RunCommands, ReadApplicationState].into())));
+    let register = |card| host.register_agent_card(LAB, 2, card, Some(grants.clone()));
+    let current = || host.action_card(LAB, 2, "lab", "issue");
+    register(card.clone()).unwrap();
+    let initial = current().unwrap();
+    assert!(host.action_card(RIVAL, 3, "lab", "issue").is_none());
+    assert!(host.action_card(LAB, 2, "other", "issue").is_none());
+    for (id, label) in [("bad/id", "Action"), ("x", " "), ("x", "bad\nlabel")] {
+        let mut invalid = card.clone();
+        invalid.action = Some(yinz_types::data::WebCardAction {
+            id: id.into(),
+            label: label.into(),
+        });
+        assert!(register(invalid).is_err());
+        assert_eq!(current().as_ref(), Some(&initial));
+    }
+    register(card).unwrap();
+    let replacement = current().unwrap();
+    assert_eq!(replacement.registration, initial.registration);
+    assert_ne!(replacement.revision, initial.revision);
+    for grant in [RunCommands, ReadApplicationState] {
+        *grants.lock().unwrap() = Some([grant].into());
+        assert!(current().is_none());
+    }
+    *grants.lock().unwrap() = Some([RunCommands, ReadApplicationState].into());
+    host.retire_for_reload(LAB);
+    assert!(current().is_none());
 }

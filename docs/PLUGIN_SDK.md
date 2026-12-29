@@ -672,7 +672,7 @@ To show a link for a pane with metadata
 registering `lab` in `load`.
 
 ```rust
-use yinz_plugin_sdk::web::{AgentCard, AgentCardField, AgentCardLink, AgentTimeline};
+use yinz_plugin_sdk::web::{AgentCard, AgentCardField, AgentCardLink, AgentTimeline, CardAction, EventAction};
 
 if let Err(error) = host.register_web_agent_card(AgentCard {
     id: "issue".into(),
@@ -684,7 +684,14 @@ if let Err(error) = host.register_web_agent_card(AgentCard {
     ],
     badge: true,
     link: Some(AgentCardLink { page: "issues".into(), field: "id".into() }),
-    timeline: Some(AgentTimeline { run_link: true, event_field: Some("note".into()) }),
+    action: Some(CardAction { id: "inspect".into(), label: "Check issue".into() }),
+    timeline: Some(AgentTimeline {
+        run_link: true,
+        event_field: Some("note".into()),
+        action: Some(EventAction {
+            id: "comment".into(), label: "Draft comment".into(), assistant_reply: true,
+        }),
+    }),
 }) {
     host.log(&error.to_string());
 }
@@ -705,12 +712,46 @@ and event revision in the same pane metadata object.
 ```
 
 The [Timeline rules](PLUGIN_PROTOCOL.md#timeline-links-and-notes) exclude
-unverified runs and grouped tools. Notes have no callback.
+unverified runs and grouped tools. Set either `action` to `None` for display only.
 
 Choose only fields that signed-in users may see. The host applies the
 [mapping and size limits](PLUGIN_PROTOCOL.md#agent-card-mappings) to the
 live list. The [external fixture](../yinz-plugin-sdk/src/unit/sections.rs)
 uses this mapping without any per-agent plugin calls.
+
+### Handling agent actions
+
+In `Plugin::web`, parse the request with `web::Request::parse`. Check
+`request.agent_action` before handling ordinary section routes. The host
+supplies the card and action IDs, agent ID, provider kind and conversation
+(`session_id`). Use `request.section()` for the section and the usual
+`auth` and `client` for the caller. A card action has no `event`.
+
+For example, handle the first click on **Draft comment** like this inside
+a handler returning `Result<(), Error>`.
+
+```rust
+if let Some(action) = &request.agent_action {
+    if action.card == "issue" && action.id == "comment" && action.comment.is_none() {
+        if let Some(reply) = action.event.as_ref().and_then(|event| event.reply.as_deref()) {
+            return host.respond_web(request.id, Response::comment_draft(reply));
+        }
+    }
+}
+```
+
+An event action receives the selected run, revision and event kind.
+`assistant_reply: true` restricts it to assistant messages and results.
+Only the initial invocation includes that exact retained reply. With
+`false`, other eligible events can offer the action and no text is supplied.
+
+**Post comment** sends a second invocation with the edited `action.comment`.
+Check your own permissions and destination, then save only on this explicit
+submission. Answer with a JSON success or an HTTP error with
+`{"error":{"message":"…"}}`. The app renders the message as text and keeps
+the draft on failure. Cancel sends nothing. See the
+[fixture handler](../yinz-plugin-sdk/src/unit/sections.rs) and
+[wire contract](PLUGIN_PROTOCOL.md#agent-actions).
 
 ### Sections in a custom app
 

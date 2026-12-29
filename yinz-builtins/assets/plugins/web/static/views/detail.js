@@ -19,7 +19,7 @@ import {
 } from '../app-route.js';
 import {
   html, useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback, usePoller, useNow, usePressed,
-  ServerHtml, StateBadge, UsageColumn, Banner, Loading, paneTitle, doneText, durationLabel, toneOf, plainClick, cx, FAILED,
+  PluginActions, ServerHtml, StateBadge, UsageColumn, Banner, Loading, paneTitle, doneText, durationLabel, toneOf, plainClick, cx, FAILED,
 } from './ui.js';
 import {
   StartSheet, LaunchWait, MoveSheet, CloseSheet, launchChoices, savedLaunch, submitAgentLaunch, useChoices, useSubmitLock,
@@ -289,7 +289,7 @@ function readsItem(holder, item) {
  * A message, a group of tool calls, or the divider that names a day. `onFull` (1100 px and
  * wider) opens a shortened message in place; `full` is what useFullMessages has for it.
  */
-function TimelineItem({ item, notes, onTools, onEvent, active = false, blocked = false, full = null, onFull = null }) {
+function TimelineItem({ api, item, notes, onTools, onEvent, active = false, blocked = false, full = null, onFull = null }) {
   if (item.day) return html`<div class="timeline-day">${item.day}</div>`;
   // The day is on the divider. The full date stays one hover away.
   const time = item.time ? html`<span class="event-time" title=${item.clock === item.time ? null : item.time}>${item.clock}</span>` : null;
@@ -312,6 +312,7 @@ function TimelineItem({ item, notes, onTools, onEvent, active = false, blocked =
     ${notes?.map(({ key, owner, text, badge }) => html`<aside class=${cx('timeline-note', badge && 'badge')} key=${key}>
       <strong>${owner.label}</strong> ${text}
     </aside>`)}
+    ${notes?.length ? html`<${PluginActions} api=${api} items=${notes} />` : null}
     <${ServerHtml} html=${onFull && full?.open ? full.html : item.html} class="event-body" />
     ${onFull && full?.error ? html`<p class="error-text" role="alert">${full.error}</p>` : null}
     ${item.truncated && onFull ? html`<button type="button" class="link-button event-expand" aria-busy=${full?.loading ? 'true' : null}
@@ -340,7 +341,7 @@ function OutgoingItem({ message }) {
  * and a "New messages" control appears. More than a screen from the end, a quieter
  * "Latest" control returns there.
  */
-function Timeline({ items: events, notes, confirmed, agentGone, cardRevision, full = null, live, draft, changeDraft, submit, stale, memory, earlier, loadingEarlier, onEarlier, onTools, onEvent, onRespondInTerminal, loaded, failed = false, waitingForAgent, layoutKey, beforeResize, activeReader = null, readerBlocked = false, answerFocus = null, outgoing = NO_ITEMS }) {
+function Timeline({ api, items: events, notes, confirmed, agentGone, cardRevision, full = null, live, draft, changeDraft, submit, stale, memory, earlier, loadingEarlier, onEarlier, onTools, onEvent, onRespondInTerminal, loaded, failed = false, waitingForAgent, layoutKey, beforeResize, activeReader = null, readerBlocked = false, answerFocus = null, outgoing = NO_ITEMS }) {
   const group = live?.pending_question;
   const permission = live?.pending_permission;
   // Today's name changes at midnight. An opened or closed message makes a new list too, so
@@ -515,7 +516,7 @@ function Timeline({ items: events, notes, confirmed, agentGone, cardRevision, fu
       ${loaded && !items.length && !group && !permission && !outgoing.length ? html`<p class="empty">No messages in this run yet.</p>` : null}
       ${loaded ? null : failed ? html`<p class="empty">Could not load this conversation.</p>`
         : html`<${Loading} class="loading-area" label="Loading timeline…" />`}
-      ${items.map((item) => form && item === tail && item.kind === 'question' && item.markdown === preview ? null : html`<${TimelineItem} key=${item.key} item=${item} notes=${notes?.get(item.revision)} onTools=${onTools} onEvent=${onEvent}
+      ${items.map((item) => form && item === tail && item.kind === 'question' && item.markdown === preview ? null : html`<${TimelineItem} api=${api} key=${item.key} item=${item} notes=${notes?.get(item.revision)} onTools=${onTools} onEvent=${onEvent}
         active=${readsItem(activeReader, item)} blocked=${readerBlocked} full=${full?.get(item)} onFull=${full && toggleFull} />`)}
       ${outgoing.map((message) => html`<${OutgoingItem} key=${`outgoing-${message.submission_id}`} message=${message} />`)}
       ${form}
@@ -1130,7 +1131,7 @@ const MANAGE_TASKS = ['move', 'close', 'dupe', 'fork'];
 
 // A pending read after a pause is different from a confirmed removal. Keep
 // only disclosure and focus keys while waiting, never the old fields.
-function PluginCards({ groups, identity, detail, origin, remember }) {
+function PluginCards({ api, groups, identity, detail, origin, remember }) {
   const nodes = useRef(new Map());
   const closed = useRef(new Set());
   const restore = useRef(origin);
@@ -1190,6 +1191,7 @@ function PluginCards({ groups, identity, detail, origin, remember }) {
               if (plainClick(event)) remember({ detail, publisher, key, href });
             }}>${text}</a>`
         : html`<span key=${key} class=${badge ? 'badge' : null}>${text}</span>`)}</div>
+      <${PluginActions} api=${api} items=${items} />
     </details>`;
   });
 }
@@ -1532,7 +1534,7 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
   const pluginCards = () => {
     const pending = route.bind && (awaitingCardRead(list) || awaitingCardRead(lookup));
     const fresh = actions && lookup?.status === 'ok' && list?.status === 'ok';
-    return html`<${PluginCards} identity=${headerKey} origin=${cardOrigin?.timeline ? null : cardOrigin} remember=${env.rememberCard}
+    return html`<${PluginCards} api=${env.api} identity=${headerKey} origin=${cardOrigin?.timeline ? null : cardOrigin} remember=${env.rememberCard}
       detail=${{ target: currentRef, run: store?.run ?? null, tab }}
       groups=${pending ? null : fresh ? detailCardGroups(listed, live, store?.run, env.config.sections) : []} />`;
   };
@@ -2442,7 +2444,7 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
       <div class=${cx('detail-body', stale && 'is-stale')}>
         <div id=${`panel-${centerTab}`} role="tabpanel" aria-labelledby=${`tab-${centerTab}`}
           class=${cx('panel', centerTab === 'split' && 'panel-split')} ref=${centerPanel}>
-          ${timelineShown ? html`<${Timeline} notes=${display?.notes} items=${undecided ? NO_ITEMS : items} stale=${stale} live=${timelineLive} draft=${questionDraft?.key === questionKey ? questionDraft : null} changeDraft=${setQuestionDraft} submit=${submitQuestion} memory=${memory} loaded=${!undecided && (store ? store.loaded || store.confirmed : !pending)} failed=${stale} waitingForAgent=${waitingForAgent} layoutKey=${`${informationOpen}:${columnOpen}:${centerTab === 'split'}`} beforeResize=${beforeResize}
+          ${timelineShown ? html`<${Timeline} api=${env.api} notes=${display?.notes} items=${undecided ? NO_ITEMS : items} stale=${stale} live=${timelineLive} draft=${questionDraft?.key === questionKey ? questionDraft : null} changeDraft=${setQuestionDraft} submit=${submitQuestion} memory=${memory} loaded=${!undecided && (store ? store.loaded || store.confirmed : !pending)} failed=${stale} waitingForAgent=${waitingForAgent} layoutKey=${`${informationOpen}:${columnOpen}:${centerTab === 'split'}`} beforeResize=${beforeResize}
             confirmed=${store?.confirmed && !waitingForDisplay} agentGone=${store?.loaded && meta.agent_gone}
             cardRevision=${cardRevision} earlier=${!undecided && store && !!store.earlierRequest()} loadingEarlier=${loadingEarlier} onEarlier=${loadEarlier}
             onRespondInTerminal=${needsTerminal ? respondInTerminal : null}

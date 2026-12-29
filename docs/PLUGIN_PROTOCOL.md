@@ -1941,7 +1941,9 @@ Sessions without the builtin app ignore valid registrations.
   "id":"issue", "section":"lab", "key":"swamp.issue", "badge":true,
   "label":[{"prefix":"#","field":"id"},{"prefix":" · ","field":"status"}],
   "link":{"page":"issues","field":"id"},
-  "timeline":{"run_link":true,"event_field":"note"}
+  "action":{"id":"inspect","label":"Check issue"},
+  "timeline":{"run_link":true,"event_field":"note",
+    "action":{"id":"comment","label":"Draft comment","assistant_reply":true}}
 }}
 ```
 
@@ -2003,6 +2005,41 @@ revalidate unchanged notes on earlier pages without fetching individual
 events. An absent mapping clears its display, including after unload.
 The 64 KiB display limit and the remaining HTTP response budget apply
 after reserving space for history. Plugins cannot change transcript HTML.
+
+#### Agent actions
+
+A mapping may add one `action` to its card and one to `timeline` with
+`event_field`. Omit either for display only. Action IDs follow the mapping
+ID rules. Labels allow 1–32 characters without controls and must contain
+nonblank text. A Timeline action requires `assistant_reply`. Set it to
+`true` to limit the action to assistant messages and results and request
+the selected reply. Otherwise the action receives only event identity.
+
+Each eligible card or event note gains `action: {label, selection}`. The
+builtin app posts the selection as JSON to the reserved authenticated route
+`/api/plugins/<section>/yinz-agent-action`. The host checks the live
+publisher, `RunCommands`, `ReadApplicationState`, section registration,
+mapping revision and live agent reference again. Replacing a mapping
+invalidates previous selections even within the same section. For events,
+the annotated run and revision must still identify an eligible event in
+the main conversation. A stale or denied selection fails before delivery.
+
+The publisher receives the normal web request with `body: null` and an
+additional host-supplied `agent_action` field. For example, the initial
+comment request can contain this value.
+
+```json
+{"card":"issue","id":"comment","agent":{"id":"live:dev:7","kind":"codex","session_id":"abc"},
+ "event":{"run":"codex:abc","revision":42,"kind":"message","reply":"Selected reply"},
+ "comment":null}
+```
+
+Card invocations have `event: null`. The host reads an assistant reply only
+after authorization and only at the selected revision. It never substitutes
+the latest text. Respond with JSON `{"comment_draft":"Editable text"}` to
+open a draft. Only explicit submission adds `comment` to the selection.
+The host validates it again and omits `reply` on submission. Use a successful
+JSON response to acknowledge completion. Keep text in bodies, out of URLs.
 
 ### Native agent views
 

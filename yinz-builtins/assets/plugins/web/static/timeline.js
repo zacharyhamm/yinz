@@ -517,13 +517,16 @@ export class TimelineStore {
       return { links: [], notes };
     }
     for (const group of display.notes) {
-      for (const { revision, text } of group.events) {
+      for (const { revision, text, action } of group.events) {
         if (!singleEvent(this.cache.get('e' + revision), this.run)) continue;
         if (!notes.has(revision)) notes.set(revision, []);
-        notes.get(revision).push({ ...group, text, path: undefined });
+        notes.get(revision).push({ ...group, text, action, path: undefined });
       }
     }
-    for (const [revision, values] of notes) notes.set(revision, agentCardItems(values, sections));
+    for (const [revision, values] of notes) {
+      const event = { run: this.run, revision, kind: this.cache.get('e' + revision).kind };
+      notes.set(revision, agentCardItems(values, sections, display.target, event));
+    }
     return { links: agentCardItems(display.links, sections).filter(item => item.href), notes };
   }
 

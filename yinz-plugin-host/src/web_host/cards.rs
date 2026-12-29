@@ -16,11 +16,28 @@ pub(super) struct Registration {
     plugin: PluginId,
     pub(super) generation: u64,
     mapping: WebAgentCard,
+    revision: uuid::Uuid,
     // Builtins have all permissions. For other plugins retain the live grants, not a copy.
     grants: Option<Grants>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PublishedCard {
+    pub mapping: WebAgentCard,
+    pub registration: String,
+    pub revision: uuid::Uuid,
+}
+
 impl Registration {
+    fn published(&self, state: &super::State) -> Option<PublishedCard> {
+        let section = self.owned_section(state)?;
+        self.permitted().then(|| PublishedCard {
+            mapping: self.mapping.clone(),
+            registration: section.registration.clone(),
+            revision: self.revision,
+        })
+    }
+
     fn owned_section<'a>(&self, state: &'a super::State) -> Option<&'a super::Section> {
         state.sections.iter().find(|s| {
             s.plugin == self.plugin
@@ -48,6 +65,13 @@ fn token(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
 }
 
+fn valid_action(id: &str, label: &str) -> bool {
+    token(id)
+        && super::nonblank_label(label)
+        && label.chars().count() <= 32
+        && !label.chars().any(char::is_control)
+}
+
 pub(super) fn prune(state: &mut super::State) {
     state.cards.retain(|card| {
         state
@@ -73,9 +97,16 @@ impl WebHost {
                 && mapping.label.iter().all(|part| token(&part.field)
                     && part.prefix.len() <= 32
                     && !part.prefix.chars().any(char::is_control))
+                && mapping
+                    .action
+                    .as_ref()
+                    .is_none_or(|a| valid_action(&a.id, &a.label))
                 && mapping.timeline.as_ref().is_none_or(|timeline| {
                     (!timeline.run_link || mapping.link.is_some())
                         && (timeline.run_link || timeline.event_field.is_some())
+                        && timeline.action.as_ref().is_none_or(|a| {
+                            timeline.event_field.is_some() && valid_action(&a.id, &a.label)
+                        })
                         && timeline.event_field.as_deref().is_none_or(token)
                 })
                 && mapping
@@ -92,6 +123,7 @@ impl WebHost {
             plugin,
             generation,
             mapping,
+            revision: uuid::Uuid::new_v4(),
             grants,
         };
         anyhow::ensure!(
@@ -119,11 +151,7 @@ impl WebHost {
 
     /// Called once after the native snapshot, including any wait for labels. Check each
     /// publisher independently even when another publisher selected the same key.
-    pub(crate) fn agent_cards(
-        &self,
-        app: PluginId,
-        generation: Option<u64>,
-    ) -> Vec<(WebAgentCard, String)> {
+    pub(crate) fn agent_cards(&self, app: PluginId, generation: Option<u64>) -> Vec<PublishedCard> {
         let state = self.state();
         if state.cards.is_empty()
             || !Self::sections_active_in(&state)
@@ -136,11 +164,32 @@ impl WebHost {
         state
             .cards
             .iter()
-            .filter_map(|card| {
-                let section = card.owned_section(&state)?;
-                card.permitted()
-                    .then(|| (card.mapping.clone(), section.registration.clone()))
-            })
+            .filter_map(|card| card.published(&state))
             .collect()
+    }
+
+    /// The executor has already resolved the path. Check the publisher and its live
+    /// grants again before reading any selected data and before guest delivery.
+    pub(crate) fn action_card(
+        &self,
+        plugin: PluginId,
+        generation: u64,
+        section: &str,
+        id: &str,
+    ) -> Option<PublishedCard> {
+        let state = self.state();
+        if !Self::sections_active_in(&state) {
+            return None;
+        }
+        state
+            .cards
+            .iter()
+            .find(|c| {
+                c.plugin == plugin
+                    && c.generation == generation
+                    && c.mapping.section == section
+                    && c.mapping.id == id
+            })?
+            .published(&state)
     }
 }

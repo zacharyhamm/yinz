@@ -1,6 +1,6 @@
 // Agents pages: one session-scoped tab group at a time.
 import { describeError, freshnessText, waitingAge } from '../api.js';
-import { html, useState, useEffect, useLayoutEffect, useRef, useNow, ServerHtml, RowBadges, UnsentBadge, unsentLabel, paneTitle, stateLabel, QuickKeys, Banner, Loading, doneText, keyLabel, toneOf, plainClick, cx, FAILED } from './ui.js';
+import { html, PluginActions, useState, useEffect, useLayoutEffect, useRef, useNow, ServerHtml, RowBadges, UnsentBadge, unsentLabel, paneTitle, stateLabel, QuickKeys, Banner, Loading, doneText, keyLabel, toneOf, plainClick, cx, FAILED } from './ui.js';
 import { Sheet } from './sheets.js';
 import { agentCardItems, cardDetail, controlTarget, detailHash, groupHash, isScopedPeer, validGroupId } from '../app-route.js';
 import { LaunchWait } from './manage.js';
@@ -447,7 +447,7 @@ function useSteadyOrder({ enabled, pageKey, rows, idOf, visiblePeers }) {
 
 function AgentCard({ row, session, href, identity, current, desktop, env, onKeys, onNext, busy, reopenRejected, age, finished, unsent }) {
   const waiting = row.state === 'waiting';
-  const items = agentCardItems(row.plugin_cards, env.config.sections);
+  const items = agentCardItems(row.plugin_cards, env.config.sections, controlTarget(row, session));
   const badgeText = Array.isArray(row.badges) ? row.badges.map((badge) => badge?.text).filter(nonblank) : [];
   const openLabel = [`Open ${paneTitle(row, row.title || row.id)}`, finished ? 'Finished' : stateLabel(row.state),
     ...(nonblank(row.model) ? [`Model ${row.model}`] : []), ...(nonblank(row.effort) ? [`Effort ${row.effort}`] : []),
@@ -467,7 +467,12 @@ function AgentCard({ row, session, href, identity, current, desktop, env, onKeys
           onClick=${(event) => {
             if (plainClick(event)) env.rememberCard({ identity, key, href });
           }}>${text}</a>`
-      : html`<span key=${key} class=${badge ? 'badge' : null}>${text}</span>`)}</div>` : null}
+      : html`<span key=${key} class=${badge ? 'badge' : null}>${text}</span>`)}
+      ${items.some(item => item.action) ? html`<details class="card-overflow">
+        <summary aria-label="More plugin actions" class="icon-button">⋯</summary>
+        <${PluginActions} api=${env.api} items=${items} />
+      </details>` : null}
+    </div>` : null}
     ${onNext ? html`<button type="button" class="link-button card-waiting-next"
       aria-label="Next waiting agent" onClick=${onNext}>${desktop ? 'Next ›' : 'Next waiting agent'}</button>` : null}
     ${waiting ? html`<div class="card-actions">

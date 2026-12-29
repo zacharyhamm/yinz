@@ -165,3 +165,23 @@ fn a_malformed_request_names_the_field_without_its_value() {
     assert!(printed.contains("body_len"), "{printed}");
     assert!(!printed.contains("phone"), "{printed}");
 }
+
+#[test]
+fn section_action_is_host_metadata_and_never_parsed_from_the_body() {
+    let mut raw = guest();
+    let action = json!({"id":"comment","card":"issue","agent":{"id":"t1","kind":"codex","session_id":"c1"},
+        "event":{"run":"r1","revision":3,"kind":"message","reply":"private selected reply"}});
+    raw["body"] = json!(action.to_string());
+    assert!(Request::parse(&raw).unwrap().agent_action.is_none());
+    raw["agent_action"] = action;
+    raw["body"] = Json::Null;
+    let request = Request::parse(&raw).unwrap();
+    assert!(!format!("{request:?}").contains("private"));
+    let selected = request.agent_action.unwrap();
+    assert_eq!(selected.session_id, "c1");
+    let event = selected.event.unwrap();
+    assert_eq!(event.revision, 3);
+    assert_eq!(event.reply.as_deref(), Some("private selected reply"));
+    raw["agent_action"]["event"]["revision"] = Json::Null;
+    assert!(Request::parse(&raw).is_err());
+}

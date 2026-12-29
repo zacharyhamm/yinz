@@ -7608,6 +7608,67 @@ async function sectionsTimeline(open, width) {
   check(!fx.count('/api/event'), 'Timeline decorations requested individual events');
 }
 
+// Exercise the real list, history, authenticated dispatcher and SDK fixture together.
+async function sectionsActions(open, width) {
+  const phone = width === 320;
+  const { page } = await open({ viewport: { width, height: 800 }, hasTouch: phone, liveHistory: true });
+  await page.route(ORIGIN + '/api/agents', route => route.continue());
+  await useSlowPolling(page, { list_ms: 600000, tail_ms: 600000 });
+  const path = '/api/plugins/lab/yinz-agent-action';
+  const requests = [];
+  page.on('request', req => {
+    if (new URL(req.url()).pathname === path) requests.push(req);
+  });
+  const activate = locator => phone ? locator.tap() : locator.press('Enter');
+  await openList(page);
+  const more = page.locator('.card-overflow summary');
+  await activate(more);
+  const checkIssue = page.locator('.card-overflow button');
+  if (!phone) {
+    await page.keyboard.press('Tab');
+    check(await isFocused(checkIssue), 'Tab must reach the first action');
+  }
+  await holdResponse(page, path);
+  await activate(checkIssue);
+  await waitForHeldResponse(page);
+  await textUntil(page, '.card-overflow [role=status]', 'Working', 'pending action');
+  check(await checkIssue.getAttribute('aria-disabled') === 'true', 'pending action must be disabled');
+  // A locator tap waits for aria-disabled to clear. Send an actual second
+  // touch while the first response is still held.
+  if (phone) {
+    const { x, y, width, height } = await checkIssue.boundingBox();
+    await page.touchscreen.tap(x + width / 2, y + height / 2);
+  } else await checkIssue.press('Enter');
+  await releaseResponse(page);
+  await textUntil(page, '.card-overflow [role=status]', 'Done', 'action finished');
+  check(requests.length === 1 && requests[0].postDataJSON().event === null, 'card action submitted twice');
+  await activate(more);
+  await activate(page.locator('.agent-card .agent-open-area'));
+  if (phone) await page.tap('#tab-details');
+  const panel = phone ? '.details-panel' : '#inspector-panel-info';
+  await activate(page.locator(panel + ' .plugin-action button'));
+  await textUntil(page, panel + ' .plugin-action [role=status]', 'Done', 'detail action finished');
+  if (phone) await page.tap('#tab-timeline');
+  const selected = '#timeline [data-key="e1"] .plugin-action';
+  const draft = page.locator(selected + ' button').first();
+  await textUntil(page, '#timeline [data-key="e2"]', 'A newer assistant reply', 'newer reply visible');
+  await activate(draft);
+  const input = page.locator(selected + ' textarea');
+  check(await input.inputValue() === 'Native web retained conversation', 'draft used the wrong reply');
+  check(requests.length === 3 && requests[2].postDataJSON().event.revision === 1, 'draft posted or selected another event');
+  await input.fill('My edited comment');
+  await noHorizontalOverflow(page, 'comment draft');
+  const submit = page.getByRole('button', { name: 'Post comment' });
+  await page.route(ORIGIN + path, route => route.fulfill({ status: 503, json: { error: { message: 'Fixture unavailable' } } }), { times: 1 });
+  await activate(submit);
+  await textUntil(page, selected + ' [role=alert]', 'Fixture unavailable', 'action failure');
+  check(await input.inputValue() === 'My edited comment', 'failure lost the edited draft');
+  await activate(submit);
+  await textUntil(page, selected + ' [role=status]', 'Comment posted', 'explicit submission');
+  check(requests.length === 5 && requests[4].postDataJSON().comment === 'My edited comment' &&
+    requests.every(req => req.method() === 'POST' && req.url() === ORIGIN + path), 'wrong comment or reply in action URL');
+}
+
 async function sectionsAgentCard(open) {
   const { page, fx } = await open({ viewport: { width: 320, height: 640 } });
   fx.rows = [row(fx, AGENT_ID, 'busy')];
@@ -16364,6 +16425,7 @@ async function main() {
   }
   if (SUITE === 'sections') {
     for (const width of [320, 1280]) {
+      await scenario(`live section actions at ${width}px`, (open) => sectionsActions(open, width));
       await scenario(`sections Timeline at ${width}px`, (open) => sectionsTimeline(open, width));
       await scenario(`sections Timeline after agent exit at ${width}px`, (open) => sectionsTimelineAgentGone(open, width));
     }

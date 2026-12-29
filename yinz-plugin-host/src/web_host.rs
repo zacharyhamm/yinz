@@ -11,6 +11,7 @@ use yinz_types::internal_ids::PluginId;
 use yinz_types::web::{Site, SiteHandle, StaticFile, WebReply};
 
 mod cards;
+pub(crate) use cards::PublishedCard;
 
 pub(crate) type WebPending = HashMap<u64, ReplySlot>;
 pub(crate) fn unavailable() -> WebReply {

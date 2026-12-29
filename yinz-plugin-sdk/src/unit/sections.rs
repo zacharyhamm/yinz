@@ -2,7 +2,10 @@
 use yinz_plugin_sdk::{
     json,
     types::data::EventType,
-    web::{AgentCard, AgentCardField, AgentCardLink, AgentTimeline, Request, Response, Section},
+    web::{
+        AgentCard, AgentCardField, AgentCardLink, AgentTimeline, CardAction, EventAction, Request,
+        Response, Section,
+    },
     Capabilities, Error, Event, Host, Json, Plugin, PluginCommand as C,
 };
 
@@ -19,10 +22,10 @@ pub fn describe(id: &str) -> (String, &'static str) {
     }
 }
 
-fn issue_cards() -> [AgentCard; 3] {
+fn issue_cards(section: &str) -> [AgentCard; 3] {
     let field = |id: &str, prefix: &str| AgentCard {
         id: id.into(),
-        section: "lab".into(),
+        section: section.into(),
         key: "swamp.issue".into(),
         label: vec![AgentCardField {
             prefix: prefix.into(),
@@ -30,6 +33,7 @@ fn issue_cards() -> [AgentCard; 3] {
         }],
         badge: false,
         link: None,
+        action: None,
         timeline: None,
     };
     let mut issue = field("id", "#");
@@ -39,7 +43,16 @@ fn issue_cards() -> [AgentCard; 3] {
         field: "status".into(),
     });
     issue.badge = true;
+    issue.action = Some(CardAction {
+        id: "inspect".into(),
+        label: "Check issue".into(),
+    });
     issue.timeline = Some(AgentTimeline {
+        action: Some(EventAction {
+            id: "comment".into(),
+            label: "Draft comment".into(),
+            assistant_reply: true,
+        }),
         run_link: true,
         event_field: Some("note".into()),
     });
@@ -58,6 +71,7 @@ pub struct Sections {
     pub without: bool,
     ids: Vec<String>,
     registrations: Vec<Json>,
+    comments: Vec<Json>,
 }
 
 fn outcome<T>(result: Result<T, Error>) -> Json {
@@ -80,8 +94,8 @@ impl Sections {
                     directory: "sections".into(),
                 });
                 let result = result.and_then(|()| {
-                    if id == "lab" {
-                        issue_cards()
+                    if matches!(id.as_str(), "lab" | "rival") {
+                        issue_cards(id)
                             .into_iter()
                             .try_for_each(|card| h.register_web_agent_card(card))
                     } else {
@@ -152,6 +166,39 @@ impl Plugin for Sections {
         let request = Request::parse(&request).unwrap();
         let (section, rest) = request.section().expect("a section route");
         let body = match rest.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+            ["yinz-agent-action"] => {
+                let action = request.agent_action.as_ref().expect("host action");
+                let receipt = json!({"section":section,"agent":action.agent,"conversation":action.session_id,
+                    "card":action.card,"action":action.id,"client":request.client,"session":request.auth.session});
+                match (&*action.id, &action.event, &action.comment) {
+                    ("inspect", None, None) => receipt,
+                    ("comment", Some(event), None) => {
+                        let response = Response::comment_draft(event.reply.as_deref().unwrap());
+                        return h.respond_web(request.id, response).unwrap();
+                    },
+                    ("comment", Some(event), Some(comment)) => {
+                        assert!(event.reply.is_none());
+                        self.comments.push(
+                            json!({"run":event.run,"revision":event.revision,"comment":comment}),
+                        );
+                        receipt
+                    },
+                    _ => {
+                        return h
+                            .respond_web(
+                                request.id,
+                                Response::json(400, &json!({"error":{"code":"invalid"}})),
+                            )
+                            .unwrap()
+                    },
+                }
+            },
+            ["comments"] => json!(self.comments),
+            ["replace-card"] if request.method == yinz_plugin_sdk::web::Method::Post => {
+                h.register_web_agent_card(issue_cards(section)[0].clone())
+                    .unwrap();
+                json!({"replaced":true})
+            },
             ["status"] => json!({"section": section, "label": request.auth.label}),
             ["registrations"] => json!(self.registrations),
             ["refusals"] => refusals(h),
@@ -190,7 +237,7 @@ mod tests {
         let configuration = [("sections".into(), "fixture,filler-3,lab".into())].into();
         test.load(actor.clone(), configuration, false).unwrap();
         let commands = test.commands();
-        let cards = issue_cards();
+        let cards = issue_cards("lab");
         assert_eq!(commands.len(), 4 + cards.len());
         for (command, card) in commands[4..].iter().zip(cards) {
             assert_eq!(command.decoded, Some(C::HttpAgentCard(card)));

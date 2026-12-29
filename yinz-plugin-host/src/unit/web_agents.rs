@@ -1644,6 +1644,20 @@ fn web_agents_refresh_reports_legacy_completion_repaired_since_last_visit() {
     save(&entry);
     let catch_up = history_navigation_page(first["navigation"]["received"].clone(), None, &data);
     let fresh = history_navigation_page(request, None, &data);
+    let source = palette::AgentRunSource {
+        id: "replacement".into(),
+        host_id: yinz_types::internal_ids::HostId::new("test-host"),
+        session: "stored".into(),
+        include_legacy: false,
+    };
+    let agent = WebAgentRef {
+        id: "local".into(),
+        kind: "codex".into(),
+        session_id: "conversation".into(),
+    };
+    assert!(history::action_event(&data, &source, &agent, 5)
+        .unwrap()
+        .is_none());
     assert_eq!(fresh["suppressed_result_revisions"], json!([5]));
     assert_eq!(catch_up["suppressed_result_revisions"], json!([5]));
     assert!(fresh["events"]
@@ -3060,7 +3074,11 @@ fn web_agent_card_mapping_only_emits_complete_bounded_displays() {
         "link":{"page":"issues","field":"id"}
     }))
     .unwrap();
-    let card = (card, "registration".to_owned());
+    let card = PublishedCard {
+        mapping: card,
+        registration: "registration".into(),
+        revision: uuid::Uuid::nil(),
+    };
     let project = |issue: Value, remaining: &mut usize| {
         let mut row = json!({"state":"busy","pane_annotations":{"swamp.issue":issue,"other.private":"private"}});
         map_agent_cards(&mut row, std::slice::from_ref(&card), remaining);
@@ -3100,7 +3118,11 @@ fn web_agents_timeline_matches_only_verified_run_and_single_events() {
         "timeline":{"run_link":true,"event_field":"note"}
     }))
     .unwrap();
-    let cards = [(card, "owner".into())];
+    let cards = [PublishedCard {
+        mapping: card,
+        registration: "owner".into(),
+        revision: uuid::Uuid::nil(),
+    }];
     let mut agent = live("local", AgentState::Idle, true);
     let recorded = palette::RecordedConversation {
         run: "run".into(),
@@ -3194,4 +3216,43 @@ fn web_agents_timeline_matches_only_verified_run_and_single_events() {
     assert!(project(&mut agent, metadata.clone(), &page).is_none());
     agent.run = None;
     assert!(project(&mut agent, metadata, &page).is_none());
+}
+
+#[test]
+fn web_section_action_only_reads_an_exact_owned_visible_main_event() {
+    let (_dir, data) = history_navigation_data();
+    let mut source = palette::AgentRunSource {
+        id: "run".into(),
+        include_legacy: true,
+        host_id: yinz_types::internal_ids::HostId::new("test-host"),
+        session: "stored".into(),
+    };
+    let mut agent = WebAgentRef {
+        id: "local".into(),
+        kind: "codex".into(),
+        session_id: "conversation".into(),
+    };
+    let read = |source: &palette::AgentRunSource, agent: &WebAgentRef, revision| {
+        history::action_event(&data, source, agent, revision).unwrap()
+    };
+    assert_eq!(read(&source, &agent, 101).unwrap().text, "needle run 101");
+    for invalid in [0, 99, 181, 220, u64::MAX] {
+        assert!(read(&source, &agent, invalid).is_none());
+    }
+    agent.session_id = "new".into();
+    assert!(read(&source, &agent, 101).is_none());
+    agent.session_id = "conversation".into();
+    source.session = "other".into();
+    assert!(read(&source, &agent, 101).is_none());
+    source.session = "stored".into();
+    source.host_id = yinz_types::internal_ids::HostId::new("other");
+    assert!(read(&source, &agent, 101).is_none());
+}
+
+pub(crate) fn card_selection(agent: &WebLiveAgent, cards: &[PublishedCard]) -> Value {
+    let mut display = row(agent, None);
+    let mut remaining = ANNOTATION_RESPONSE_BYTES;
+    project_annotations(&mut display, agent, &["swamp.issue".into()], &mut remaining);
+    map_agent_cards(&mut display, cards, &mut remaining);
+    display["plugin_cards"][0]["action"]["selection"].clone()
 }

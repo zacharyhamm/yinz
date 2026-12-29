@@ -147,7 +147,7 @@ export function sectionHash(id, path = '') {
 }
 
 // Only accept the host's display fields. A section contributes no HTML or URL.
-export function agentCardItems(raw, sections) {
+export function agentCardItems(raw, sections, agent = null, event = null) {
   if (!Array.isArray(raw) || !Array.isArray(sections)) return [];
   const items = [];
   const seen = new Set();
@@ -163,7 +163,17 @@ export function agentCardItems(raw, sections) {
     const key = `${section}:${id}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    items.push({ key, owner, text, badge, href: path === undefined ? null : sectionHash(section, path) });
+    const mapped = { key, owner, text, badge, href: path === undefined ? null : sectionHash(section, path) };
+    const { label, selection } = item.action ?? {};
+    const target = selection?.event;
+    if (typeof label === 'string' && label.trim() && [...label].length <= 32 && !/[\u0000-\u001f\u007f-\u009f]/.test(label) &&
+        selection?.card === id && typeof selection.token === 'string' && /^[a-f0-9]{64}$/.test(selection.token) &&
+        sameTarget(agent, selection.agent) && (event ? target?.run === event.run && target.revision === event.revision &&
+          target.kind === event.kind : target === null)) {
+      // Echo only the verified selection. No publisher-supplied endpoint or submission fields.
+      mapped.action = { label, selection: { card: id, agent: targetOf(agent), event, token: selection.token } };
+    }
+    items.push(mapped);
   }
   return items;
 }
@@ -174,7 +184,7 @@ export function detailCardGroups(listed, live, run, sections) {
   if (!live || !listed?.plugin_cards || !sameTarget(controlTarget(listed), controlTarget(live)) ||
       (listed.run ?? null) !== (run ?? null) || (live.run ?? null) !== (run ?? null)) return [];
   const groups = new Map();
-  for (const item of agentCardItems(listed.plugin_cards, sections)) {
+  for (const item of agentCardItems(listed.plugin_cards, sections, controlTarget(live))) {
     if (!groups.has(item.owner)) groups.set(item.owner, []);
     groups.get(item.owner).push(item);
   }

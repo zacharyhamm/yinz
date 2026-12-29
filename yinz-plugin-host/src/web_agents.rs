@@ -1,7 +1,10 @@
 //! Native, bounded adapter over the terminal palette's live data and archive readers.
 //! This runs on the counted, pause-aware AgentView worker owned by the plugin thread.
 use super::{agent_control, palette_agents};
+use crate::web_host::PublishedCard;
 use palette_agents::history;
+#[path = "web_section_action.rs"]
+pub(crate) mod section_action;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -738,7 +741,7 @@ fn card_display(card: &WebAgentCard, registration: &str, annotation: &Value) -> 
     Some(display)
 }
 
-fn map_agent_cards(row: &mut Value, cards: &[(WebAgentCard, String)], remaining: &mut usize) {
+fn map_agent_cards(row: &mut Value, cards: &[PublishedCard], remaining: &mut usize) {
     // Remove the entire selection before returning to the builtin, even on invalid input.
     let Some(annotations) = row
         .as_object_mut()
@@ -747,13 +750,24 @@ fn map_agent_cards(row: &mut Value, cards: &[(WebAgentCard, String)], remaining:
         return;
     };
     let mut displays = Vec::new();
-    for (card, registration) in cards {
-        let Some(display) = annotations
+    for published in cards {
+        let PublishedCard {
+            mapping: card,
+            registration,
+            ..
+        } = published;
+        let Some(mut display) = annotations
             .get(&card.key)
             .and_then(|a| card_display(card, registration, a))
         else {
             continue;
         };
+        if row["can_prompt"] == true
+            && let Some(action) = &card.action
+        {
+            display["action"] =
+                section_action::offer(published, &row["ref"], Value::Null, &display, &action.label);
+        }
         let cost = display.to_string().len()
             + if displays.is_empty() {
                 r#","plugin_cards":[]"#.len()
@@ -806,7 +820,12 @@ fn timeline_revisions(page: &Value) -> HashSet<u64> {
     eligible
 }
 
-fn timeline_notes(annotation: &Value, field: &str, eligible: &HashSet<u64>) -> Option<Value> {
+fn timeline_notes(
+    annotation: &Value,
+    field: &str,
+    eligible: &HashSet<u64>,
+    revision_key: uuid::Uuid,
+) -> Option<Value> {
     use sha2::{Digest, Sha256};
     let events = annotation["events"].as_array()?;
     if events.len() > 16 {
@@ -827,7 +846,11 @@ fn timeline_notes(annotation: &Value, field: &str, eligible: &HashSet<u64>) -> O
     let mut events = Vec::new();
     for (revision, text) in notes {
         let Some(text) = text else { continue };
-        let hash = Sha256::digest(json!([revision, text]).to_string().as_bytes());
+        let hash = Sha256::digest(
+            json!([revision, text, revision_key.simple().to_string()])
+                .to_string()
+                .as_bytes(),
+        );
         let version: String = hash[..16]
             .iter()
             .map(|byte| format!("{byte:02x}"))
@@ -844,7 +867,7 @@ fn map_timeline(
     page: &mut Value,
     live: &WebLiveAgent,
     recorded: &palette::RecordedConversation,
-    cards: &[(WebAgentCard, String)],
+    cards: &[PublishedCard],
 ) {
     // A new conversation can inherit the previous run ID until the recorder
     // rebinds it. Verify against the page's original header, before live overlays.
@@ -865,7 +888,7 @@ fn map_timeline(
         return;
     }
     let mut keys = Vec::new();
-    for (card, _) in cards {
+    for PublishedCard { mapping: card, .. } in cards {
         if card.timeline.is_some() && !keys.contains(&card.key) {
             keys.push(card.key.clone());
         }
@@ -879,7 +902,12 @@ fn map_timeline(
     let eligible = timeline_revisions(page);
     let mut links = Vec::new();
     let mut notes = Vec::new();
-    for (card, registration) in cards {
+    for published in cards {
+        let PublishedCard {
+            mapping: card,
+            registration,
+            ..
+        } = published;
         let Some(timeline) = &card.timeline else {
             continue;
         };
@@ -893,8 +921,34 @@ fn map_timeline(
             links.push(link);
         }
         if let Some(field) = &timeline.event_field
-            && let Some(mut group) = timeline_notes(annotation, field, &eligible)
+            && let Some(mut group) =
+                timeline_notes(annotation, field, &eligible, published.revision)
         {
+            if let Some(action) = &timeline.action {
+                for note in group["events"].as_array_mut().into_iter().flatten() {
+                    let Some(event) = page["events"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .find(|e| e["revision"] == note["revision"])
+                    else {
+                        continue;
+                    };
+                    if !action.assistant_reply
+                        || matches!(event["kind"].as_str(), Some("message" | "result"))
+                    {
+                        let target =
+                            json!({"run":run,"revision":note["revision"],"kind":event["kind"]});
+                        note["action"] = section_action::offer(
+                            published,
+                            &page["live"]["ref"],
+                            target,
+                            note,
+                            &action.label,
+                        );
+                    }
+                }
+            }
             group["id"] = json!(card.id);
             group["section"] = json!(card.section);
             group["registration"] = json!(registration);
@@ -2010,7 +2064,7 @@ fn execute(
                 Vec::new()
             };
             let mut keys = pane_annotation_keys;
-            for (card, _) in &cards {
+            for PublishedCard { mapping: card, .. } in &cards {
                 if !keys.contains(&card.key) {
                     keys.push(card.key.clone());
                 }

@@ -398,6 +398,80 @@ fn owned_entries(
     ))
 }
 
+/// Validate the header before reading text. Use the retained row for full text,
+/// but require it to still be a visible, single main-conversation event.
+pub(crate) fn action_event(
+    data: &DataAccess,
+    source: &yinz_bus::command_palette::AgentRunSource,
+    agent: &yinz_bus::web::WebAgentRef,
+    revision: u64,
+) -> Result<Option<agent_proto::agents::RunEntry>, String> {
+    use agent_proto::{agents::rows, conversation};
+    let backend = Reader(data);
+    let Some(header) = history::run_header(&backend, &source.id)? else {
+        return Ok(None);
+    };
+    if source.host_id.is_empty()
+        || header.id != source.id
+        || header.host_id != source.host_id
+        || header.yinz_session_name != source.session
+        || header.kind != agent.kind
+        || header.session_id != agent.session_id
+        || !(1..=9_007_199_254_740_991).contains(&revision)
+    {
+        return Ok(None);
+    }
+    let fetched = store::Backend::fetch(
+        &backend,
+        &FetchRequest::entity(rows::ENTRY_ENTITY)
+            .filter(Pred::eq("run_id", source.id.as_str()))
+            .filter(Pred::eq("host_id", &source.host_id))
+            .filter(conversation::visible_entry())
+            .filter(Pred::eq("revision", revision as i64))
+            .limit(1),
+    )?;
+    if fetched.truncated {
+        return Ok(None);
+    }
+    let Some(entry) = rows::entries_from_rows(&fetched)
+        .remove(&source.id)
+        .and_then(|mut entries| entries.pop())
+    else {
+        return Ok(None);
+    };
+    use agent_proto::agents::RunEntryKind;
+    if entry.worker().is_some()
+        || matches!(
+            entry.kind,
+            RunEntryKind::ToolCall | RunEntryKind::ToolResult
+        )
+    {
+        return Ok(None);
+    }
+    if entry.kind != RunEntryKind::Result {
+        return Ok(Some(entry));
+    }
+    // A later delivery can repair a redundant result with a message. The
+    // chronological page ending at this row cannot see that later delivery.
+    if conversation::page(&backend, &source.id, None, None, Some(revision))?
+        .suppressed_result_revisions
+        .contains(&revision)
+    {
+        return Ok(None);
+    }
+    let before = conversation::Cursor {
+        created_at_ms: entry.created_at_ms,
+        revision: revision + 1,
+    };
+    let page = conversation::page(&backend, &source.id, None, Some(before), None)?;
+    Ok((!page.suppressed_result_revisions.contains(&revision)
+        && page
+            .entries
+            .iter()
+            .any(|e| e.revision == revision && e.kind == entry.kind))
+    .then_some(entry))
+}
+
 fn read_assistant_reply(
     data: &DataAccess,
     entries: FetchRequest,

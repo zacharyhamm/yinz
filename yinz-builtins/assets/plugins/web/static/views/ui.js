@@ -4,7 +4,7 @@
 import { h, render } from '../vendor/preact.module.js';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from '../vendor/hooks.module.js';
 import htm from '../vendor/htm.module.js';
-import { createPoller, freshnessText } from '../api.js';
+import { createPoller, describeError, freshnessText } from '../api.js';
 
 export const html = htm.bind(h);
 export { h, render, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState };
@@ -278,4 +278,65 @@ export function durationLabel(ms) {
   if (ms < 59950) return `${(ms / 1000).toFixed(1)} s`;
   const seconds = Math.round(ms / 1000);
   return `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, '0')}s`;
+}
+
+// Key all transient state (including edited text) to this publisher and selection.
+export function PluginActions({ api, items }) {
+  return items.filter(item => item.action).map(({ key, owner, action }) =>
+    html`<${PluginAction} key=${key + ':' + action.selection.token} api=${api} owner=${owner} action=${action} />`);
+}
+
+function PluginAction({ api, owner, action }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [status, setStatus] = useState('');
+  const [draft, setDraft] = useState(null);
+  const pending = useRef(null);
+  const opener = useRef(null);
+  const editor = useRef(null);
+  useLayoutEffect(() => () => pending.current?.abort(), []);
+  useLayoutEffect(() => {
+    if (draft !== null && document.activeElement === opener.current) editor.current?.focus();
+  }, [draft !== null]);
+  async function invoke(comment) {
+    if (pending.current) return;
+    const controller = new AbortController();
+    pending.current = controller;
+    setBusy(true);
+    setError('');
+    setStatus('');
+    try {
+      const body = comment === undefined ? action.selection : { ...action.selection, comment };
+      const result = await api.post(`/api/plugins/${owner.id}/yinz-agent-action`, body, { signal: controller.signal });
+      if (controller.signal.aborted || api.stale(result)) return;
+      if (!result.ok) return setError(describeError(result));
+      if (comment === undefined && typeof result.data?.comment_draft === 'string') {
+        setDraft(result.data.comment_draft);
+      } else {
+        setDraft(null);
+        setStatus(comment === undefined ? 'Done' : 'Comment posted');
+        if (comment !== undefined) opener.current?.focus();
+      }
+    } catch {
+      if (!controller.signal.aborted) setError('Could not complete the action.');
+    } finally {
+      pending.current = null;
+      setBusy(false);
+    }
+  }
+  return html`<div class="plugin-action">
+    <button type="button" class="button" ref=${opener} aria-disabled=${busy || draft !== null}
+      onClick=${() => { if (draft === null) invoke(); }}>${owner.label} · ${action.label}</button>
+    <span role="status">${busy ? 'Working…' : status}</span>
+    ${error ? html`<p role="alert" class="error-text">${error}</p>` : null}
+    ${draft !== null ? html`<div class="plugin-draft">
+      <label>Comment for ${owner.label}
+        <textarea rows="5" ref=${editor} value=${draft} readOnly=${busy}
+          onInput=${event => setDraft(event.currentTarget.value)}></textarea>
+      </label>
+      <button class="button" type="button" disabled=${busy || !draft.trim()} onClick=${() => invoke(draft)}>Post comment</button>
+      <button class="button" type="button" disabled=${busy}
+        onClick=${() => { setDraft(null); setError(''); opener.current?.focus(); }}>Cancel</button>
+    </div>` : null}
+  </div>`;
 }

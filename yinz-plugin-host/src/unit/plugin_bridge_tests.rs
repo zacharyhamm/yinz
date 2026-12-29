@@ -8102,6 +8102,7 @@ fn web_transport_request(
             deadline_ms: i64::MAX,
         }),
         slot.clone(),
+        ClientId::new(1),
         shutdown,
     );
     (slot, receiver)
@@ -8582,10 +8583,18 @@ impl SectionBridge {
 
     /// Stage a section peer in its own directory and load it as a shared background plugin.
     fn load(&mut self, name: &str, sections: &str) -> (PluginId, PathBuf) {
+        self.load_with_permissions(name, sections, r#"permissions "RunCommands""#)
+    }
+
+    fn load_with_permissions(
+        &mut self,
+        name: &str,
+        sections: &str,
+        permissions: &str,
+    ) -> (PluginId, PathBuf) {
         let root = self.test._dirs[0].path().join(name);
         std::fs::create_dir(&root).unwrap();
-        let dir =
-            yinz_test_support::stage_sdk_peer(&root, "web-section", r#"permissions "RunCommands""#);
+        let dir = yinz_test_support::stage_sdk_peer(&root, "web-section", permissions);
         std::fs::create_dir(dir.join("sections")).unwrap();
         std::fs::write(dir.join("sections/main.js"), "export function mount() {}").unwrap();
         let mut run = RunPlugin {
@@ -8631,15 +8640,28 @@ impl SectionBridge {
         id: u64,
         path: &str,
     ) -> tokio::sync::oneshot::Receiver<yinz_types::web::WebReply> {
+        self.send(id, path, None)
+    }
+
+    fn send(
+        &mut self,
+        id: u64,
+        path: &str,
+        body: Option<String>,
+    ) -> tokio::sync::oneshot::Receiver<yinz_types::web::WebReply> {
         let (slot, receiver) = yinz_bus::web::ReplySlot::new();
         let request = yinz_types::web::WebRequest {
             id,
-            method: yinz_types::web::WebMethod::Get,
+            method: if body.is_some() {
+                yinz_types::web::WebMethod::Post
+            } else {
+                yinz_types::web::WebMethod::Get
+            },
             path: path.into(),
             segments: path[1..].split('/').map(str::to_owned).collect(),
             query: vec![],
             headers: vec![],
-            body: None,
+            body,
             auth: yinz_types::web::WebAuth {
                 session: "public".into(),
                 label: "fixture".into(),
@@ -8685,6 +8707,75 @@ fn section_body(reply: yinz_types::web::WebReply) -> serde_json::Value {
         panic!("expected a response, got {reply:?}")
     };
     serde_json::from_str(&reply.body).unwrap()
+}
+
+#[test]
+fn web_section_action_preserves_the_initiating_client_and_rechecks_grants_after_snapshot() {
+    use crate::yinz_exports::web_agents::tests::{card_selection, live};
+    let mut host = SectionBridge::new();
+    let (lab, _) = host.load_with_permissions(
+        "issues",
+        "lab",
+        r#"permissions "RunCommands" "ReadApplicationState""#,
+    );
+    let instance = host
+        .test
+        .bridge
+        .plugin_map
+        .lock()
+        .unwrap()
+        .get_running_plugin(lab, None)
+        .unwrap();
+    let permissions = instance.lock().unwrap().env().permissions.clone();
+    let mut agent = live("local", yinz_types::agent::AgentState::Idle, true);
+    agent.pane.metadata.insert(
+        "swamp.issue".into(),
+        serde_json::json!({"id":42,"status":"open"}),
+    );
+    let cards = host
+        .test
+        .bridge
+        .web
+        .agent_cards(SECTION_APP, Some(SECTION_APP_GENERATION));
+    let body = card_selection(&agent, &cards);
+    assert!(body.is_object());
+    let actor = ClientId::new(2);
+    host.test.connect(&[host.client, actor]);
+    host.client = actor;
+    let witness = host.test.witness();
+    witness.watch(&[Cmd::HttpRespond]);
+    for revoke in [false, true] {
+        let mut response = host.send(
+            1,
+            "/api/plugins/lab/yinz-agent-action",
+            Some(body.to_string()),
+        );
+        loop {
+            let (instruction, _) = host
+                .test
+                .receiver::<ScreenInstruction>()
+                .recv_timeout(rv::default_timeout())
+                .unwrap();
+            if let ScreenInstruction::WebLiveAgents { reply } = instruction {
+                if revoke {
+                    *permissions.lock().unwrap() = Some([PermissionType::RunCommands].into());
+                }
+                reply.send(vec![agent.clone()]).unwrap();
+                break;
+            }
+        }
+        host.test.wait_for_executor(lab);
+        let delivered = section_body(response.try_recv().unwrap());
+        if revoke {
+            assert_eq!(delivered["error"]["code"], "action_unavailable");
+        } else {
+            assert_eq!(delivered["client"], actor.get());
+        }
+    }
+    // Only the first call made it to the guest, which responded under client 2.
+    let calls = witness.snapshot();
+    assert_eq!(calls.checked.len(), 1);
+    assert_eq!(calls.checked[0].origin.site().actor, actor);
 }
 
 #[test]

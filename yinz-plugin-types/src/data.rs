@@ -2284,6 +2284,9 @@ pub struct WebAgentCard {
     pub badge: bool,
     /// Optional route inside the section.
     pub link: Option<WebAgentCardLink>,
+    /// Invoke on the displayed live agent and conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<WebCardAction>,
     /// Also use this mapping on the live run's Timeline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeline: Option<WebAgentTimeline>,
@@ -2297,6 +2300,27 @@ pub struct WebAgentTimeline {
     pub run_link: bool,
     /// Read this field from each matching revision in the annotation's events array.
     pub event_field: Option<String>,
+    /// Invoke on a single event with a matching note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<WebEventAction>,
+}
+
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebCardAction {
+    pub id: String,
+    pub label: String,
+}
+
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebEventAction {
+    pub id: String,
+    pub label: String,
+    /// Restrict to assistant messages and results and receive the selected reply.
+    pub assistant_reply: bool,
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

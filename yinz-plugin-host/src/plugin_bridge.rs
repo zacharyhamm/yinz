@@ -2246,9 +2246,23 @@ impl PluginBridge {
         generation: u64,
         request: Box<yinz_types::web::WebRequest>,
         reply: yinz_bus::web::ReplySlot,
+        initiating_client: ClientId,
         shutdown: Sender<()>,
     ) {
+        use crate::yinz_exports::web_agents::section_action;
         use yinz_types::web::WebReply;
+        let section = section_action::route(&request)
+            .filter(|_| self.web.sections_active())
+            .map(str::to_owned);
+        // Capture the web actor at enqueue time. A detached client must never
+        // hand a pending action to the next attached client or the map owner.
+        let actor = section.as_ref().and_then(|_| {
+            let clients = self.connected_clients.lock().unwrap();
+            clients
+                .contains(&initiating_client)
+                .then_some(initiating_client)
+                .or_else(|| clients.first().copied())
+        });
         let rejected = reply.clone();
         let queued = crate::web_host::QueuedReply::new(reply.clone());
         let accepted = self.plugin_executor.execute_for_plugin_tagged(
@@ -2276,11 +2290,35 @@ impl PluginBridge {
                     reply.send(crate::web_host::unavailable());
                     return;
                 }
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis();
-                if reply.is_closed() || now >= request.deadline_ms.max(0) as u128 {
+                let expired = || {
+                    reply.is_closed()
+                        || std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis()
+                            >= request.deadline_ms.max(0) as u128
+                };
+                if expired() {
+                    queued.delivered();
+                    return;
+                }
+                let action = if let Some(section) = section {
+                    match section_action::prepare(plugin.env(), &request, &section) {
+                        Ok(value) => Some(value),
+                        Err(error) => {
+                            reply.send(error);
+                            return;
+                        },
+                    }
+                } else {
+                    None
+                };
+                let clients = connected.lock().unwrap().clone();
+                if action.is_some() && actor.is_some_and(|client| !clients.contains(&client)) {
+                    reply.send(crate::web_host::unavailable());
+                    return;
+                }
+                if expired() {
                     queued.delivered();
                     return;
                 }
@@ -2295,20 +2333,27 @@ impl PluginBridge {
                     return;
                 }
                 queued.delivered();
-                let clients = connected.lock().unwrap().clone();
-                let client = if plugin.env().plugin_config.is_shared() {
+                let client = if action.is_some() {
+                    actor
+                } else if plugin.env().plugin_config.is_shared() {
                     clients.first().copied()
                 } else {
                     clients.contains(&owner).then_some(owner)
                 };
-                let message = crate::web_requests::guest_request(
+                let mut message = crate::web_requests::guest_request(
                     &request,
                     client,
                     &plugin.env().server_session,
                 );
+                if let Some(action) = action {
+                    message["agent_action"] = action;
+                    message["body"] = serde_json::Value::Null;
+                }
                 let previous = plugin.env().client_id;
                 if let Some(client) = client {
                     plugin.env_mut().client_id = client;
+                } else if message.get("agent_action").is_some() {
+                    plugin.env_mut().client_id = initiating_client;
                 }
                 let result = plugin.plugin_web(message);
                 plugin.env_mut().client_id = previous;

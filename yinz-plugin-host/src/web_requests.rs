@@ -107,14 +107,14 @@ impl WebRequests {
         bridge: &mut PluginBridge,
         request: Box<WebRequest>,
         reply: ReplySlot,
-        _client: ClientId,
+        client: ClientId,
         shutdown: tokio::sync::mpsc::Sender<()>,
     ) {
         // Sections belong to the app, so their requests also wait for it to be ready.
         if self.host.status().is_some_and(|s| s.ready())
             && let Some((id, generation)) = self.host.owner(&request.segments)
         {
-            bridge.plugin_web(id, generation, request, reply, shutdown);
+            bridge.plugin_web(id, generation, request, reply, client, shutdown);
         } else {
             reply.send(crate::web_host::unavailable());
         }

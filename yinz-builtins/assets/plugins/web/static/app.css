@@ -1543,3 +1543,12 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
   .question-choice:has(input:checked) { border-color: Highlight; }
   .toast-error, .file-line-cited { outline: 1px solid Highlight; }
 }
+
+/* Above the card's extended link hit area. Keep the target usable on narrow phones. */
+.card-overflow { position: relative; max-width: 100%; margin-inline-start: auto; }
+.card-overflow[open] { flex-basis: 100%; }
+.card-overflow > summary { display: grid; place-items: center; min-height: 44px; min-width: 44px; margin-inline-start: auto; }
+.plugin-action { min-width: 0; overflow-wrap: anywhere; margin-block: 4px; }
+.plugin-action .button { min-height: 44px; max-width: 100%; white-space: normal; }
+.plugin-action [role=status] { margin-inline-start: 6px; color: var(--muted); }
+.plugin-draft textarea { display: block; width: 100%; margin-block: 4px; }

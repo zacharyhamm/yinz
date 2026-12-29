@@ -496,3 +496,20 @@ test('restoreScroll ends at once when reachable, and on input, timeout or cancel
   stop();
   assert.equal(unwatched, 4);
 });
+
+test('action selections must match the displayed agent and exact event and never carry a submission', () => {
+  const owner = { ...SECTION, registration: 'a'.repeat(32) };
+  const agent = { id: 'live:dev:7', kind: 'codex', session_id: 'conv-1' };
+  const event = { run: 'r', revision: 2, kind: 'message' };
+  const selection = { token: 'b'.repeat(64), agent, card: 'issue', event };
+  const item = { id: 'issue', section: owner.id, registration: owner.registration, text: 'Note', badge: false };
+  const action = (change, target = event) => agentCardItems([{ ...item,
+    action: { label: 'Comment', selection: { ...selection, ...change } } }], [owner], agent, target)[0].action;
+  assert.deepEqual(action({ comment: 'injected' }).selection, selection);
+  assert.equal(action({}, null), undefined);
+  assert.equal(action({ event: null }, null).selection.event, null);
+  for (const change of [{ token: '' }, { card: 'other' }, { agent: { ...agent, session_id: 'different' } },
+    { event: null }, { event: { ...event, revision: 3 } }, { event: { ...event, run: 'other' } }]) {
+    assert.equal(action(change), undefined);
+  }
+});

@@ -2800,12 +2800,36 @@ fn registered_section_session(
     panes: &Panes,
     plugins: &[(&str, &str)],
 ) -> (yinz_integration_tests::TestSession, Records) {
+    section_session(dir, panes, plugins, None)
+}
+
+fn action_session(
+    dir: &Path,
+    panes: &Panes,
+    plugins: &[(&str, &str)],
+) -> (yinz_integration_tests::TestSession, Records) {
+    let layout = r##"layout {
+        pane metadata=r#"{"swamp.issue":{"id":3618,"status":"triaged","run":"codex:web-native","events":[{"revision":1,"note":"Reviewed <ok>"},{"revision":2,"note":"off-page"}],"title":"Fix login","assignees":"Jo, Sam","audit":"selected-private"},"other.secret":"unselected-private"}"#
+    }"##;
+    section_session(dir, panes, plugins, Some(layout))
+}
+
+fn section_session(
+    dir: &Path,
+    panes: &Panes,
+    plugins: &[(&str, &str)],
+    layout: Option<&str>,
+) -> (yinz_integration_tests::TestSession, Records) {
+    let mut runner = TestRunner::new(TERMINAL_SIZE);
+    if let Some(layout) = layout {
+        runner = runner.with_layout(yinz_types::data::LayoutInfo::Stringified(layout.into()));
+    }
     let plugins: String = plugins
         .iter()
         .map(|(url, sections)| format!("{url:?} {{ shared true; sections {sections:?}; }}\n"))
         .collect();
     let records = Records::new(dir.to_owned());
-    let session = TestRunner::new(TERMINAL_SIZE)
+    let session = runner
         .with_data_dir(dir.to_owned())
         .with_config(&format!(
             "web {{ enabled true; port 0; }}\nload_plugins {{\n{plugins}}}"
@@ -2866,23 +2890,13 @@ fn assert_section_answers(addr: SocketAddr, token: &str, id: &str) {
 
 #[test]
 fn web_registered_sections_map_live_agent_cards_and_drop_them_on_unload() {
-    use yinz_types::{cli::PluginOperation, data::LayoutInfo};
+    use yinz_types::cli::PluginOperation;
     let panes = Panes::install(&[]);
     let dir = private_data();
     set(dir.path());
     let (_, url) = stage_section_plugin(dir.path(), "issues");
     let (_, rival) = stage_section_plugin(dir.path(), "rival");
-    let layout = r##"layout {
-        pane metadata=r#"{"swamp.issue":{"id":3618,"status":"triaged","run":"codex:web-native","events":[{"revision":1,"note":"Reviewed <ok>"},{"revision":2,"note":"off-page"}],"title":"Fix login","assignees":"Jo, Sam","audit":"selected-private"},"other.secret":"unselected-private"}"#
-    }"##;
-    let records = Records::new(dir.path().to_owned());
-    let mut session = TestRunner::new(TERMINAL_SIZE)
-        .with_data_dir(dir.path().to_owned())
-        .with_layout(LayoutInfo::Stringified(layout.into()))
-        .with_config(&format!(
-            "web {{ enabled true; port 0; }}\nload_plugins {{\n{url:?} {{ shared true; sections \"lab\"; }}\n}}"
-        ))
-        .start_with_plugin_server(&panes.script());
+    let (mut session, records) = action_session(dir.path(), &panes, &[(&url, "lab")]);
     let terminal = panes.shell();
     let addr = records.serving(session.session_name());
     wait_sections(addr, &["lab"]);
@@ -2914,8 +2928,11 @@ fn web_registered_sections_map_live_agent_cards_and_drop_them_on_unload() {
     let original = &page_sections(addr, "/").unwrap()[0];
     let registration = original["registration"].as_str().unwrap();
     assert!(!registration.is_empty());
+    let mut cards = row["plugin_cards"].clone();
+    let card_action = cards[0].as_object_mut().unwrap().remove("action").unwrap();
+    assert_eq!(card_action["selection"]["agent"], row["ref"]);
     assert_eq!(
-        row["plugin_cards"],
+        cards,
         serde_json::json!([{
             "id":"issue","section":"lab","registration":registration,
             "badge":true,"text":"#3618 · triaged","path":"issues/3618"
@@ -2956,10 +2973,13 @@ fn web_registered_sections_map_live_agent_cards_and_drop_them_on_unload() {
     assert_eq!(current["events"], stored["events"]);
     let display = &current["plugin_timeline"];
     assert_eq!(display["run"], run.id);
-    assert_eq!(display["links"][0], row["plugin_cards"][0]);
+    assert_eq!(display["links"][0], cards[0]);
     assert_eq!(display["notes"][0]["registration"], registration);
+    let mut notes = display["notes"][0]["events"].clone();
+    let event_action = notes[0].as_object_mut().unwrap().remove("action").unwrap();
+    assert_eq!(event_action["selection"]["event"]["revision"], 1);
     assert_eq!(
-        display["notes"][0]["events"],
+        notes,
         serde_json::json!([{"revision":1,"text":"Reviewed <ok>","version":display["notes"][0]["versions"][0]}])
     );
     assert!(!current["events"].to_string().contains("Reviewed"));
@@ -2987,6 +3007,20 @@ fn web_registered_sections_map_live_agent_cards_and_drop_them_on_unload() {
         replaced["plugin_timeline"]["links"][0]["registration"],
         next
     );
+    let post = |action: &serde_json::Value| {
+        call(
+            addr,
+            "POST",
+            "/api/plugins/lab/yinz-agent-action",
+            Some(&token),
+            &action["selection"].to_string(),
+        )
+    };
+    assert_eq!(post(&card_action).status, 409);
+    assert_eq!(post(&event_action).status, 409);
+    let replacement_card = &list()["agents"][0]["plugin_cards"][0]["action"];
+    let replacement_event = &replaced["plugin_timeline"]["notes"][0]["events"][0]["action"];
+    assert_eq!(post(replacement_card).status, 200);
     report_session_start(&session, terminal.terminal_id(), "codex", "replacement");
     wait_http("the same pane has a new conversation", || {
         list()["agents"][0]["ref"]["session_id"] == "replacement"
@@ -2994,6 +3028,8 @@ fn web_registered_sections_map_live_agent_cards_and_drop_them_on_unload() {
     let reused = history(&[("run", &run.id), ("agent", id)]);
     // The report takes effect before the recorder necessarily rebinds the run.
     // Neither the inherited run nor the eventual replacement can use this mapping.
+    assert_eq!(post(replacement_card).status, 409);
+    assert_eq!(post(replacement_event).status, 409);
     assert_eq!(reused["live"]["ref"]["session_id"], "replacement");
     assert!(reused.get("plugin_timeline").is_none());
     assert_eq!(history(&[("run", &run.id)])["events"], stored["events"]);
@@ -3266,8 +3302,15 @@ fn web_builtin_browser_phone_flows_plugin_sections() {
     let (_, url) = stage_section_plugin(dir.path(), "browser");
     let fillers = "lab,filler-4,filler-5,filler-6,filler-7,filler-8";
     let ids = format!("fixture,fixture-broken,{fillers}");
-    let (session, records) = registered_section_session(dir.path(), &panes, &[(&url, &ids)]);
-    panes.shell();
+    let (session, records) = action_session(dir.path(), &panes, &[(&url, &ids)]);
+    let terminal = panes.shell();
+    let run = seed_retained_run(
+        dir.path(),
+        session.session_name(),
+        terminal.terminal_id().get(),
+    );
+    append_reply(dir.path(), &run);
+    report_codex_session_start(&session, terminal.terminal_id());
     let addr = records.serving(session.session_name());
     let mut expected: Vec<_> = ids.split(',').collect();
     expected.sort();
@@ -4052,4 +4095,151 @@ fn legacy_scheme_web_url_refusal() {
     assert!(!listeners.exists() || std::fs::read_dir(listeners).unwrap().next().is_none());
     session.quit();
     assert_eq!(std::fs::read(script).unwrap(), source);
+}
+
+fn append_reply(dir: &Path, run: &agent_proto::agents::AgentRun) {
+    use agent_proto::{agents::rows, store};
+    let mut newer = run.entries[0].clone();
+    newer.revision = 2;
+    newer.created_at_ms = Some(175);
+    newer.text = "A newer assistant reply".into();
+    yinz_storage::data_access::DataAccess::sqlite(dir)
+        .plugin_data()
+        .apply(
+            store::SHARED,
+            &[rows::entry_mutation(&run.id, &run.host_id, &newer)],
+        )
+        .unwrap();
+}
+
+#[test]
+fn web_section_action_routes_matching_ids_and_drafts_only_the_selected_reply() {
+    use serde_json::{json, Value};
+    let panes = Panes::install(&[]);
+    let dir = private_data();
+    set(dir.path());
+    let (_, lab) = stage_section_plugin(dir.path(), "issues");
+    let (_, rival) = stage_section_plugin(dir.path(), "rival");
+    let (mut session, records) =
+        action_session(dir.path(), &panes, &[(&lab, "lab"), (&rival, "rival")]);
+    let terminal = panes.shell();
+    let addr = records.serving(session.session_name());
+    wait_sections(addr, &["lab", "rival"]);
+    let token = login(addr);
+    let run = seed_retained_run(
+        dir.path(),
+        session.session_name(),
+        terminal.terminal_id().get(),
+    );
+    report_codex_session_start(&session, terminal.terminal_id());
+    let list = || call_ok(addr, "GET", "/api/agents", &token, "")["agents"][0].clone();
+    wait_http("both publishers on the live conversation", || {
+        list()["plugin_cards"]
+            .as_array()
+            .is_some_and(|cards| cards.len() == 6 && cards[0]["action"].is_object())
+    });
+    let row = list();
+    let history = || {
+        call_ok(
+            addr,
+            "GET",
+            &query(
+                "/api/history",
+                &[("run", &run.id), ("agent", row["id"].as_str().unwrap())],
+            ),
+            &token,
+            "",
+        )
+    };
+    let first = history();
+    let select = |groups: &Value, section: &str| {
+        groups
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["section"] == section && g["id"] == "issue")
+            .unwrap()
+            .clone()
+    };
+    let endpoint = |section: &str| format!("/api/plugins/{section}/yinz-agent-action");
+    let post = |section: &str, body: &Value| {
+        call(
+            addr,
+            "POST",
+            &endpoint(section),
+            Some(&token),
+            &body.to_string(),
+        )
+    };
+    let comments = |section: &str| {
+        call_ok(
+            addr,
+            "GET",
+            &format!("/api/plugins/{section}/comments"),
+            &token,
+            "",
+        )
+    };
+    let card = |section: &str| select(&row["plugin_cards"], section)["action"]["selection"].clone();
+    let event = |section: &str| {
+        select(&first["plugin_timeline"]["notes"], section)["events"][0]["action"]["selection"]
+            .clone()
+    };
+    assert_eq!(
+        call(
+            addr,
+            "POST",
+            &endpoint("lab"),
+            None,
+            &event("lab").to_string()
+        )
+        .status,
+        401
+    );
+    append_reply(dir.path(), &run);
+    assert!(history()["events"]
+        .to_string()
+        .contains("A newer assistant reply"));
+    for (owner, other) in [("lab", "rival"), ("rival", "lab")] {
+        let reply = post(owner, &card(owner));
+        assert_eq!(reply.status, 200, "{reply}");
+        let delivered = reply.json();
+        assert_eq!(delivered["section"], owner);
+        assert_eq!(delivered["conversation"], "web-native");
+        assert_eq!(delivered["action"], "inspect");
+        assert!(delivered["client"].is_number());
+        assert_eq!(post(other, &card(owner)).status, 409);
+        let mut selected = event(owner);
+        assert_eq!(post(other, &selected).status, 409);
+        let draft = post(owner, &selected);
+        assert_eq!(draft.status, 200, "{draft}");
+        assert_eq!(draft.json()["comment_draft"], run.entries[0].text);
+        assert_eq!(comments(owner), json!([]));
+        selected["event"]["revision"] = json!(2);
+        assert_eq!(post(owner, &selected).status, 409);
+        selected["event"]["revision"] = json!(1);
+        selected["comment"] = json!(format!("Edited for {owner}"));
+        assert_eq!(post(owner, &selected).status, 200);
+        assert_eq!(
+            comments(owner),
+            json!([{"run":run.id,"revision":1,"comment":selected["comment"]}])
+        );
+    }
+    call_ok(addr, "POST", "/api/plugins/lab/replace-card", &token, "{}");
+    assert_eq!(post("lab", &card("lab")).status, 409);
+    assert_eq!(post("lab", &event("lab")).status, 409);
+    assert_eq!(post("rival", &event("rival")).status, 200);
+    let fresh = select(&list()["plugin_cards"], "lab");
+    assert_eq!(post("lab", &fresh["action"]["selection"]).status, 200);
+    configured_operation(&session, yinz_types::cli::PluginOperation::Reload, &lab);
+    wait_http("the reloaded publisher's new mapping", || {
+        list()["plugin_cards"].as_array().is_some_and(|cards| {
+            cards.iter().any(|card| {
+                card["section"] == "lab" && card["registration"] != fresh["registration"]
+            })
+        })
+    });
+    assert_eq!(post("lab", &fresh["action"]["selection"]).status, 409);
+    session.quit();
+    records.empty();
 }

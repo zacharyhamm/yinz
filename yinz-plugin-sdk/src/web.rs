@@ -43,6 +43,7 @@ use crate::{json, Error, Host, Json, PluginCommand};
 pub use yinz_types::data::{
     WebAgentCard as AgentCard, WebAgentCardField as AgentCardField,
     WebAgentCardLink as AgentCardLink, WebAgentTimeline as AgentTimeline,
+    WebCardAction as CardAction, WebEventAction as EventAction,
 };
 pub use yinz_types::web::{WebAuth as Auth, WebMethod as Method};
 
@@ -60,6 +61,61 @@ pub struct Section {
     pub directory: String,
 }
 
+/// A host-validated invocation. Only the host supplies this field, never the HTTP body.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AgentAction {
+    pub card: String,
+    pub id: String,
+    pub agent: String,
+    pub kind: String,
+    pub session_id: String,
+    pub event: Option<SelectedEvent>,
+    /// Present only on explicit submission of a comment draft.
+    pub comment: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct SelectedEvent {
+    pub run: String,
+    pub revision: u64,
+    pub kind: String,
+    /// The exact retained reply for an assistant-only action.
+    pub reply: Option<String>,
+}
+
+impl AgentAction {
+    fn parse(value: &Json) -> Option<Self> {
+        let text = |v: &Json| v.as_str().map(str::to_owned);
+        let optional = |v: &Json| {
+            if v.is_null() {
+                Some(None)
+            } else {
+                text(v).map(Some)
+            }
+        };
+        let agent = &value["agent"];
+        let event = &value["event"];
+        Some(Self {
+            card: text(&value["card"])?,
+            id: text(&value["id"])?,
+            agent: text(&agent["id"])?,
+            kind: text(&agent["kind"])?,
+            session_id: text(&agent["session_id"])?,
+            event: if event.is_null() {
+                None
+            } else {
+                Some(SelectedEvent {
+                    run: text(&event["run"])?,
+                    revision: event["revision"].as_u64()?,
+                    kind: text(&event["kind"])?,
+                    reply: optional(&event["reply"])?,
+                })
+            },
+            comment: optional(&value["comment"])?,
+        })
+    }
+}
+
 /// One authenticated request, as the host delivers it to [Plugin::web](crate::Plugin::web).
 #[derive(Clone, PartialEq, Eq)]
 pub struct Request {
@@ -74,6 +130,7 @@ pub struct Request {
     /// The forwarded headers, with lowercase names.
     pub headers: Vec<(String, String)>,
     pub body: Option<String>,
+    pub agent_action: Option<AgentAction>,
     /// The browser session's public ID and label.
     pub auth: Auth,
     /// The attached client that the plugin acts for, or `None` in a detached session.
@@ -144,6 +201,10 @@ impl Request {
                         .collect()
                 }),
             )?,
+            agent_action: match &request["agent_action"] {
+                Json::Null => None,
+                action => Some(field("agent_action", AgentAction::parse(action))?),
+            },
             body: match &request["body"] {
                 Json::Null => None,
                 body => Some(field("body", body.as_str().map(str::to_owned))?),
@@ -185,6 +246,10 @@ pub struct Response {
     pub body: String,
 }
 impl Response {
+    /// Open an editable draft. The app sends a second invocation only on Post comment.
+    pub fn comment_draft(text: &str) -> Self {
+        Self::json(200, &json!({"comment_draft":text}))
+    }
     pub fn json(status: u16, body: &Json) -> Self {
         Self {
             status,

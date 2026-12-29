@@ -30068,6 +30068,16 @@
     "WebAgentCard": {
       "additionalProperties": false,
       "properties": {
+        "action": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/WebCardAction"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "badge": {
           "type": "boolean"
         },
@@ -30152,6 +30162,16 @@
     "WebAgentTimeline": {
       "additionalProperties": false,
       "properties": {
+        "action": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/WebEventAction"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "event_field": {
           "type": [
             "string",
@@ -30165,6 +30185,42 @@
       "required": [
         "run_link",
         "event_field"
+      ],
+      "type": "object"
+    },
+    "WebCardAction": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "label"
+      ],
+      "type": "object"
+    },
+    "WebEventAction": {
+      "additionalProperties": false,
+      "properties": {
+        "assistant_reply": {
+          "type": "boolean"
+        },
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "label",
+        "assistant_reply"
       ],
       "type": "object"
     },
