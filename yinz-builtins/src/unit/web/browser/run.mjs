@@ -8072,21 +8072,45 @@ async function sectionsInspectorTabs(open) {
   await releaseResponse(page);
   await textUntil(page, '#fixture-agent', 'run-8', 'new conversation survives a late reply');
   check(!await rival.count() && await lab.getAttribute('aria-selected') === 'true', 'active match did not follow the agent');
+  await holdResponse(page, '/api/history');
+  await page.click(cardSelector(first.id) + ' .agent-open-area');
+  await waitForHeldResponse(page);
+  await page.locator('#inspector-skip').press('Enter');
+  check(await isFocused(info), 'Info did not hold focus while matching');
+  await releaseResponse(page);
+  await loaded(3618);
+  check(await isFocused(lab), 'focus did not follow the verified tab');
+  await page.keyboard.press('ArrowRight');
+  await textUntil(page, '#fixture-discussion', 'fixture #17', 'arrow moves from the verified tab');
+  await rival.press('ArrowLeft');
+  await loaded(3618);
   await page.click(cardSelector(third.id) + ' .agent-open-area');
   await textUntil(page, '#details', 'run-9', 'unmatched agent falls back to Info');
   check(!await lab.count() && await info.getAttribute('aria-selected') === 'true', 'stale Inspector selection');
 
   await page.click(cardSelector(first.id) + ' .agent-open-area');
   guard.expect(SECTION_FAILURE);
-  await page.route(ORIGIN + '/api/plugins/lab/issues/3618', route => route.fulfill({ status: 503, json: {} }), { times: 1 });
-  await lab.click();
-  await textUntil(page, '.inspector-section [role=alert]', 'could not be shown', 'failed plugin view');
-  await lab.press('ArrowRight');
-  await textUntil(page, '#fixture-discussion', 'fixture #17', 'other publisher remains usable');
-  await rival.press('ArrowLeft');
-  await loaded(3618);
-  await page.focus('#fixture-full');
+  const discussion = ORIGIN + '/api/plugins/lab/issues/3618';
   const prior = section('lab').registration;
+  // Reopen the cached module before a directory poll can report replacement.
+  await lab.click();
+  await loaded(3618);
+  for (const status of [503, 401]) {
+    await info.click();
+    await page.route(discussion, async route => {
+      const expected = await route.request().headerValue('x-yinz-section-registration');
+      await route.fulfill(expected === prior ? { status, json: {} }
+        : { json: { description: 'Replacement discussion', comments: [] } });
+    }, { times: 1 });
+    await lab.click();
+    await textUntil(page, '.inspector-section [role=alert]', 'could not be shown', 'failed plugin view ' + status);
+    check(!await exists(page, '#fixture-discussion'), 'failed view displayed replacement data');
+    await lab.press('ArrowRight');
+    await textUntil(page, '#fixture-discussion', 'fixture #17', 'other publisher remains usable');
+    await rival.press('ArrowLeft');
+    await loaded(3618);
+  }
+  await page.focus('#fixture-full');
   first.plugin_cards.shift();
   await fixturePoll(page, fx);
   await focusedOn(page, 'inspector-tab-info', 'retired view returns focus to Info despite reserved ID');
@@ -8104,6 +8128,12 @@ async function sectionsInspectorTabs(open) {
     const body = (await response.text()).replace('Mounted ', 'Renewed ');
     await route.fulfill({ response, body });
   });
+  // The live test server still has the original registration.
+  await page.route(ORIGIN + '/api/plugins/lab/issues/42', async route => {
+    const expected = await route.request().headerValue('x-yinz-section-registration');
+    await route.fulfill(expected === renewed ? { json: { description: 'Discussion of lab #42', comments: [] } }
+      : { status: 503, json: {} });
+  });
   first.plugin_cards.unshift(card('lab', 42, 1, 'e', 'Lab'));
   await fixturePoll(page, fx);
   await lab.click();
@@ -8117,6 +8147,82 @@ async function sectionsInspectorTabs(open) {
   await page.locator('.plugin-card a[href="#/s/lab/issues/42"]').click();
   await fixtureReady(page, 'issues/42');
   await textUntil(page, '#fixture-mounts', 'Renewed', 'Info opens the replacement module');
+}
+
+async function sectionsInspectorPeers(open) {
+  const { page, fx, guard } = await open({ viewport: { width: 1280, height: 800 } });
+  await useSlowPolling(page, { list_ms: 600000, tail_ms: 600000 });
+  await openApp(page, '#/s/lab');
+  await fixtureReady(page);
+  const registration = await labRegistration(page);
+  const peer = (digit, issue) => row(fx, 'live:peer:' + issue, 'busy', {
+    session: 'peer', current_session: false, detail_id: peerSelector(digit), run: null,
+    ref: { kind: 'codex', session_id: 'conv-' + digit },
+    plugin_cards: [{ ...issueLink(registration, issue), inspector: { label: 'Lab', publisher: 1, version: digit.repeat(64) } }],
+  });
+  const first = peer('a', 1);
+  const second = peer('b', 2);
+  fx.rows = [first, second];
+  await page.click('#fixture-agents');
+  const lab = page.getByRole('tab', { name: 'Lab', exact: true });
+  const info = page.locator('#inspector-tab-info');
+  const switchTo = async agent => {
+    await holdResponse(page, '/api/agents');
+    await page.click(cardSelector(agent.id) + ' .agent-open-area');
+    await waitForHeldResponse(page);
+    check(!await lab.count() && !await exists(page, '#fixture-discussion'), 'unverified peer retained a discussion');
+    await page.locator('#inspector-skip').press('Enter');
+    check(await isFocused(info), 'missing temporary Info tab');
+  };
+  await page.click(cardSelector(first.id) + ' .agent-open-area');
+  await lab.click();
+  await textUntil(page, '#fixture-agent', 'conv-a', 'first peer');
+  await switchTo(second);
+  await page.focus('#inspector-toggle');
+  await releaseResponse(page);
+  await textUntil(page, '#fixture-agent', 'conv-b', 'second peer');
+  await textUntil(page, '#fixture-discussion', 'lab #2', 'verified peer discussion');
+  await focusedOn(page, 'inspector-toggle', 'verification respects a move outside the strip');
+  await switchTo(first);
+  await info.press('ArrowRight');
+  await releaseResponse(page);
+  await lab.waitFor();
+  const reader = page.locator('#inspector-tab-reader');
+  check(await isFocused(reader) && await reader.getAttribute('aria-selected') === 'true', 'verification overrode Reader');
+  await lab.click();
+  await textUntil(page, '#fixture-agent', 'conv-a', 'reselected discussion');
+  delete second.plugin_cards;
+  await switchTo(second);
+  await releaseResponse(page);
+  await page.locator('#composer-input').waitFor();
+  check(!await lab.count() && await info.getAttribute('aria-selected') === 'true', 'verified miss did not select Info');
+  second.plugin_cards = peer('b', 2).plugin_cards;
+  await fixturePoll(page, fx, '/api/agents');
+  await lab.waitFor();
+  check(await info.getAttribute('aria-selected') === 'true', 'a later match undid fallback');
+  guard.expect(SECTION_FAILURE);
+  await revokeLive(page);
+  await lab.click();
+  await waitLogin(page);
+}
+
+async function sectionsLateCleanup(open) {
+  const { page } = await open();
+  await page.route(ORIGIN + '/static/plugins/lab/main.js', route => route.fulfill({
+    contentType: 'text/javascript',
+    body: `export async function mount(element, ctx) {
+      element.textContent = ctx.route.path;
+      if (ctx.route.path === 'issues/1') await new Promise(resolve => { window.finishFirst = resolve; });
+      return () => { element.replaceChildren(); document.body.dataset.cleaned = 'yes'; };
+    }`,
+  }));
+  await openApp(page, '#/s/lab/issues/1');
+  await textUntil(page, '#section-mount', 'issues/1', 'first mount pending');
+  await page.evaluate(() => { location.hash = '#/s/lab/issues/2'; });
+  await textUntil(page, '#section-mount', 'issues/2', 'second mount ready');
+  await page.evaluate(() => window.finishFirst());
+  await until('first mount cleaned up', () => exists(page, 'body[data-cleaned="yes"]'));
+  check(await textOf(page, '#section-mount') === 'issues/2', 'late cleanup erased the second page');
 }
 
 async function sectionsInspectorHistory(open, width) {
@@ -16675,6 +16781,8 @@ async function main() {
       await scenario(`sections Timeline after agent exit at ${width}px`, (open) => sectionsTimelineAgentGone(open, width));
     }
     await scenario('matching Inspector tabs, narrow layouts and cleanup', sectionsInspectorTabs);
+    await scenario('runless Inspector peers and native expiry', sectionsInspectorPeers);
+    await scenario('late section cleanup after navigation', sectionsLateCleanup);
     await scenario('sections rejected peer actions', sectionsRejectedPeer);
     await scenario('sections matching publisher labels', sectionsMatchingLabels);
     await scenario('sections agent card links on phones', sectionsAgentCard);

@@ -94,12 +94,13 @@ fn admission_caps_sweeps_duplicates_and_rejects_retired_generations() {
     let mut receivers = Vec::new();
     for id in 0..64 {
         let (slot, receiver) = ReplySlot::new();
-        host.admit(PluginId::new(1), 1, &[], id, slot).unwrap();
+        host.admit(PluginId::new(1), 1, &[], None, id, slot)
+            .unwrap();
         receivers.push(receiver);
     }
     let (overflow, _) = ReplySlot::new();
     assert!(matches!(
-        host.admit(PluginId::new(1), 1, &[], 65, overflow),
+        host.admit(PluginId::new(1), 1, &[], None, 65, overflow),
         Err(WebReply::Unavailable {
             retry_after_s: 2,
             ..
@@ -107,16 +108,20 @@ fn admission_caps_sweeps_duplicates_and_rejects_retired_generations() {
     ));
     drop(receivers.remove(0));
     let (duplicate, receiver) = ReplySlot::new();
-    assert!(host.admit(PluginId::new(1), 1, &[], 1, duplicate).is_err());
+    assert!(host
+        .admit(PluginId::new(1), 1, &[], None, 1, duplicate)
+        .is_err());
     drop(receiver);
     let (replacement, receiver) = ReplySlot::new();
-    host.admit(PluginId::new(1), 1, &[], 65, replacement)
+    host.admit(PluginId::new(1), 1, &[], None, 65, replacement)
         .unwrap();
     assert_eq!(pending.lock().unwrap().len(), 64);
     host.retire(1);
     assert!(receiver.blocking_recv().is_ok());
     let (stale, _) = ReplySlot::new();
-    assert!(host.admit(PluginId::new(1), 1, &[], 0, stale).is_err());
+    assert!(host
+        .admit(PluginId::new(1), 1, &[], None, 0, stale)
+        .is_err());
 }
 
 #[test]
@@ -449,7 +454,7 @@ fn web_section_routes_reach_only_their_plugin() {
     }
     let admit = |plugin, generation, path: [&str; 3]| {
         let (slot, _receiver) = ReplySlot::new();
-        host.admit(plugin, generation, &path.map(str::to_owned), 1, slot)
+        host.admit(plugin, generation, &path.map(str::to_owned), None, 1, slot)
             .is_ok()
     };
     let (section, standard) = (["api", "plugins", "lab"], ["api", "agent", "history"]);
@@ -461,6 +466,30 @@ fn web_section_routes_reach_only_their_plugin() {
     // The section plugin still cannot publish, or read the sections.
     assert!(host.publish_page(LAB, 2, "/x".into(), page()).is_err());
     assert!(host.sections(LAB, 2).is_err());
+}
+
+#[test]
+fn web_section_inspector_admission_requires_the_same_registration() {
+    let (host, _) = section_host();
+    let segments = ["api", "plugins", "lab", "issues", "1"].map(str::to_owned);
+    let admit = |plugin, generation, registration| {
+        let (slot, _receiver) = ReplySlot::new();
+        host.admit(plugin, generation, &segments, registration, 1, slot)
+            .is_ok()
+    };
+    claim(&host, LAB, 2, "lab").unwrap();
+    let original = host.sections(APP, 1).unwrap();
+    let expected = Some(original[0].registration.as_str());
+    assert!(admit(LAB, 2, expected));
+    // Even the same running instance can publish a different section at this path.
+    claim(&host, LAB, 2, "lab").unwrap();
+    assert!(!admit(LAB, 2, expected));
+    host.release_sections(LAB);
+    assert!(!admit(APP, 1, expected));
+    assert!(admit(APP, 1, None));
+    claim(&host, RIVAL, 3, "lab").unwrap();
+    assert!(!admit(RIVAL, 3, expected));
+    assert!(admit(RIVAL, 3, None));
 }
 
 #[test]

@@ -27,7 +27,7 @@ export function InspectorSection({ env, view }) {
   useLayoutEffect(() => {
     const { section, path } = view;
     const host = createSectionHost({
-      importModule: importSection, entry: 'mountInspector', element: mountPoint.current,
+      importModule: importSection, entry: 'mountInspector', makeElement: () => mountPoint.current,
       makeContext: controller => createSectionContext({ env, section, controller, inspector: view }),
       onState: state => setStatus(state.status),
     });
@@ -118,7 +118,13 @@ export function SectionPage({ env, route, section, renewed, tiers }) {
   useLayoutEffect(() => {
     const instance = createSectionHost({
       importModule: importSection,
-      element: mountPoint.current,
+      // A pending mount can return a cleanup after a subpath change. Keep
+      // the scroll observer on the container and give each mount its own DOM.
+      makeElement() {
+        const element = document.createElement('div');
+        mountPoint.current.replaceChildren(element);
+        return element;
+      },
       cache: modules,
       makeContext: (controller) => createSectionContext({ env: envRef.current, section, controller }),
       onState: setHostState,

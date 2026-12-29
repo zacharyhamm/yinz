@@ -404,7 +404,7 @@ function sameOriginPath(path) {
 
 /**
  * Create the API client. `onUnauthenticated` runs once per auth generation when an
- * authenticated request returns 401; the token is cleared first. Results never
+ * authenticated request returns a native 401; the token is cleared first. Results never
  * throw: `{ok:true,status,data}` or `{ok:false,kind,status,code,message,retryAfterMs}`.
  */
 export function createApi({
@@ -431,6 +431,9 @@ export function createApi({
   async function request(method, path, options = {}) {
     if (!sameOriginPath(path)) throw new Error('same-origin relative path required');
     const { body, signal, auth = true, handleUnauthenticated = true } = options;
+    // Resolve dot segments as fetch does, then compare the decoded section ID.
+    const section = options.inspectorSection;
+    const pathname = section && decodeURIComponent(new URL(path, origin).pathname);
     const timeoutMs = options.timeoutMs ?? (method === 'GET' || method === 'HEAD' ? config.timeouts.get_ms : config.timeouts.post_ms);
     const gen = authGeneration;
     const token = auth ? tokens.get() : null;
@@ -451,6 +454,9 @@ export function createApi({
     };
     const failure = (kind, extra = {}) => ({ ok: false, kind, status: 0, code: null, message: null, retryAfterMs: null, authGen: gen, ...extra });
     const headers = { Accept: 'application/json' };
+    if (section && (pathname === `/api/plugins/${section.id}` || pathname.startsWith(`/api/plugins/${section.id}/`))) {
+      headers['X-Yinz-Section-Registration'] = section.registration;
+    }
     if (token) headers.Authorization = `Bearer ${token}`;
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     let response;
@@ -497,7 +503,10 @@ export function createApi({
       retryAfterMs: parseRetryAfter(response.headers && response.headers.get ? response.headers.get('Retry-After') : null, now()),
       authGen: gen,
     };
-    if (status === 401 && auth && handleUnauthenticated) unauthenticated(gen, result.code);
+    // Only native authentication can issue a Bearer challenge. A plugin's own
+    // 401 must leave the user signed in and the rest of the Inspector usable.
+    if (status === 401 && auth && handleUnauthenticated &&
+        (!section || response.headers.get('WWW-Authenticate') === 'Bearer')) unauthenticated(gen, result.code);
     return result;
   }
 

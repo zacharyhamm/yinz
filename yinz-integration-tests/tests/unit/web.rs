@@ -2941,6 +2941,17 @@ fn web_registered_sections_map_live_agent_cards_and_drop_them_on_unload() {
     let file = call(addr, "GET", &module, None, "");
     assert_eq!(file.status, 200);
     assert!(file.text().contains("mountInspector"));
+    let discussion = |expected: &str| {
+        api_headers(
+            addr,
+            "GET",
+            "/api/plugins/lab/issues/3618",
+            Some(&token),
+            "",
+            &format!("X-Yinz-Section-Registration: {expected}\r\n"),
+        )
+    };
+    assert!(discussion(registration).starts_with("HTTP/1.1 200"));
     let card_action = cards[0].as_object_mut().unwrap().remove("action").unwrap();
     assert_eq!(card_action["selection"]["agent"], row["ref"]);
     assert_eq!(
@@ -3017,6 +3028,10 @@ fn web_registered_sections_map_live_agent_cards_and_drop_them_on_unload() {
         list()["agents"][0]["plugin_cards"][0]["registration"] == next
     });
     assert_eq!(call(addr, "GET", &module, None, "").status, 404);
+    // A browser can reuse the evaluated module without another asset fetch.
+    assert!(discussion(registration).starts_with("HTTP/1.1 503"));
+    assert!(discussion(next).starts_with("HTTP/1.1 200"));
+    assert_section_answers(addr, &token, "lab");
     let replacement_tab = &list()["agents"][0]["plugin_cards"][0]["inspector"];
     assert_ne!(tab["publisher"], replacement_tab["publisher"]);
     let replaced = history(&[("run", &run.id), ("agent", id)]);

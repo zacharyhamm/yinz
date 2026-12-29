@@ -88,20 +88,20 @@ function harness(modules, env = fakeEnv()) {
   const logged = [];
   const imports = [];
   const cache = new Map();
-  const element = { id: 'mount' };
+  let element;
   const make = () => createSectionHost({
     importModule: (url) => {
       imports.push(url);
       const module = modules[url];
       return module instanceof Error ? Promise.reject(module) : Promise.resolve(module);
     },
-    element,
+    makeElement: () => (element = { id: 'mount' }),
     cache,
     makeContext: (controller) => createSectionContext({ env, section: SECTION, controller }),
     onState: (state) => states.push(state),
     logError: (error, section) => logged.push([section?.id, error]),
   });
-  return { env, states, logged, imports, element, make };
+  return { env, states, logged, imports, get element() { return element; }, make };
 }
 
 function recordingModule({ update = true, failOn } = {}) {
@@ -170,6 +170,31 @@ test('without update, a subpath change remounts; a cleanup function is accepted'
   assert.deepEqual(log, [['mount', ''], ['cleanup', ''], ['mount', 'a/b']]);
   host.close();
   assert.deepEqual(log.at(-1), ['cleanup', 'a/b']);
+});
+
+test('late cleanup after a subpath remount cannot clear the new page', async () => {
+  let finish;
+  const module = {
+    mount(element, ctx) {
+      element.text = ctx.route.path;
+      if (ctx.route.path === 'issues/1') return new Promise(resolve => {
+        finish = () => resolve(() => { element.text = ''; });
+      });
+    },
+  };
+  const page = harness({ [SECTION.module]: module });
+  const host = page.make();
+  const first = host.open(SECTION, 'issues/1');
+  await flush();
+  const previous = page.element;
+  await host.update('issues/2');
+  assert.equal(page.element.text, 'issues/2');
+  finish();
+  await first;
+  assert.equal(previous.text, '');
+  assert.equal(page.element.text, 'issues/2');
+  assert.equal(host.state.status, 'ready');
+  host.close();
 });
 
 test('a stale ctx cannot navigate, toast or keep visibility listeners', async () => {
@@ -361,7 +386,7 @@ test('a failed mount retries on navigation and late imports after close are igno
   let release;
   const slow = createSectionHost({
     importModule: () => new Promise((resolve) => { release = resolve; }),
-    element: {},
+    makeElement: () => ({}),
     makeContext: () => ({}),
     onState: (state) => states.push(state),
   });
@@ -384,7 +409,7 @@ test('the default error report goes to console.error with the section id and ori
     const states = [];
     const host = createSectionHost({
       importModule: () => Promise.resolve({ mount() { throw failure; } }),
-      element: {},
+      makeElement: () => ({}),
       makeContext: () => ({}),
       onState: (state) => states.push(state),
     });
@@ -401,7 +426,7 @@ test('the default error report goes to console.error with the section id and ori
   const states = [];
   const host = createSectionHost({
     importModule: () => Promise.resolve({ mount() { throw failure; } }),
-    element: {},
+    makeElement: () => ({}),
     makeContext: () => ({}),
     onState: (state) => states.push(state),
     logError: () => { throw new Error('reporter'); },
@@ -574,7 +599,7 @@ test('a slow Inspector aborts immediately, cleans up late and cannot change anot
   const states = [];
   let context, finish, cleaned = 0;
   const host = createSectionHost({
-    element: {}, entry: 'mountInspector',
+    makeElement: () => ({}), entry: 'mountInspector',
     importModule: async () => ({
       mountInspector(_element, ctx) {
         context = ctx;

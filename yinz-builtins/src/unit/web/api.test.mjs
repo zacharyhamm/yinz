@@ -205,6 +205,7 @@ function setup({ token = 'yzw1_token', remember = false, fail = null } = {}) {
   const events = [];
   const client = createApi({
     fetch: fetch.fetch,
+    origin: 'https://phone.example',
     tokens,
     now: clock.now,
     setTimeout: clock.setTimeout,
@@ -298,6 +299,29 @@ test('token storage failures never claim remember succeeded', () => {
   assert.match(d.warning, /blocking site storage/);
   assert.equal(denied.get(), 'yzw1_x');
   assert.deepEqual(denied.clear(), { ok: false });
+});
+
+test('Inspector requests pin their own section and only a native 401 signs out', async () => {
+  const { createSectionContext } = await import(staticUrl('section-host.js'));
+  const { fetch, client, tokens, events } = setup();
+  const section = { id: 'lab', registration: 'a'.repeat(32) };
+  const { api } = createSectionContext({
+    env: { api: client, config: {} }, section, controller: new AbortController(), inspector: { card: 'issue' },
+  });
+  const path = '/api/plugins/lab/issues/1';
+  fetch.push(response(401, {}), response(200, {}), response(200, {}), response(200, {}),
+    response(401, {}, { 'WWW-Authenticate': 'Bearer' }));
+  assert.equal((await api.get(path, { inspectorSection: null })).status, 401);
+  assert.equal(tokens.get(), 'yzw1_token');
+  assert.deepEqual(events, []);
+  assert.ok((await api.post('/api/plugins/%6cab?update', {})).ok);
+  await api.get('/api/plugins/laboratory/issues/1');
+  await api.get('/api/agents');
+  assert.deepEqual(fetch.calls.map(call => call.init.headers['X-Yinz-Section-Registration']),
+    [section.registration, section.registration, undefined, undefined]);
+  assert.equal((await api.get(path)).status, 401);
+  assert.equal(tokens.get(), null);
+  assert.equal(events.length, 1);
 });
 
 test('401 clears the bearer, saves the route and fires once per auth generation', async () => {

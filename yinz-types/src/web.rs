@@ -137,6 +137,9 @@ pub struct WebAuth {
     pub label: String,
 }
 
+/// Optional host-only precondition on requests from a cached Inspector module.
+pub const SECTION_REGISTRATION_HEADER: &str = "x-yinz-section-registration";
+
 /// One authenticated request, normalized and bounded by `yinz-web` before it is forwarded.
 #[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct WebRequest {
@@ -147,7 +150,7 @@ pub struct WebRequest {
     pub segments: Vec<String>,
     /// Decoded query pairs, in request order.
     pub query: Vec<(String, String)>,
-    /// Lowercase allowlist: accept, accept-language, content-type, if-none-match, user-agent.
+    /// Lowercase guest allowlist plus the host-only [`SECTION_REGISTRATION_HEADER`].
     pub headers: Vec<(String, String)>,
     /// UTF-8 body of a POST, at most [`MAX_REQUEST_BODY`] bytes.
     pub body: Option<String>,

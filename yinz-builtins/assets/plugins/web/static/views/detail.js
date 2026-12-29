@@ -1531,7 +1531,9 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
   const unavailable = meta.agent_gone || peerRejected || ((store?.confirmed || listRows) && !currentRef);
   const lookup = store ? tail : usesList ? list : null;
   const stale = lookup && ['offline', 'retrying', 'error'].includes(lookup.status);
-  const cardsPending = route.bind && !peerRejected && (awaitingCardRead(list) || awaitingCardRead(lookup));
+  // A successful list from before this visit cannot settle a runless peer's match.
+  const awaitingPeer = usesList && recoverScoped && list?.settledRequestId <= verifyAfter;
+  const cardsPending = route.bind && !peerRejected && (awaitingPeer || awaitingCardRead(list) || awaitingCardRead(lookup));
   const cardsFresh = actions && !peerStatus && lookup?.status === 'ok' && list?.status === 'ok';
   const cardGroups = cardsPending ? null : cardsFresh ? detailCardGroups(listed, live, store?.run, env.config.sections) : [];
   const pluginCards = () => {

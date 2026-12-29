@@ -12,6 +12,10 @@ fn guest_hash_last_query_value_and_header_secrecy() {
             ("accept".into(), "application/json".into()),
             ("authorization".into(), "secret".into()),
             ("cookie".into(), "secret".into()),
+            (
+                yinz_types::web::SECTION_REGISTRATION_HEADER.into(),
+                "secret".into(),
+            ),
         ],
         body: None,
         auth: yinz_types::web::WebAuth {

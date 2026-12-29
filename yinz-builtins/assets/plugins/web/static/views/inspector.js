@@ -287,7 +287,12 @@ export function Inspector({ mode, open, focusRequest, consumeFocus, setOpen, tab
   useLayoutEffect(() => {
     if (!open || task || !active) return;
     const button = document.getElementById(`inspector-tab-${active.id}`);
-    if (focus.within.current && document.activeElement === document.body) button?.focus({ preventScroll: true });
+    // Info can temporarily hold focus while the selected plugin is being verified.
+    const focused = document.activeElement;
+    if ((focus.within.current && focused === document.body) ||
+        (active.key && focused === document.getElementById('inspector-tab-info'))) {
+      button?.focus({ preventScroll: true });
+    }
     button?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }, [open, !!task, active?.id, active?.key]);
 

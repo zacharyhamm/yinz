@@ -802,7 +802,7 @@ fn terminal_stream_reselects_input_and_fences_canceled_deliveries() {
         request.deadline_ms = fx.clock.get().epoch_ms + 90_000;
         let (slot, receiver) = ReplySlot::new();
         env.web
-            .admit(env.plugin_id, 1, &[], id, slot.clone())
+            .admit(env.plugin_id, 1, &[], None, id, slot.clone())
             .unwrap();
         fx.owns_input.set(true);
         fx.subscribe_timer();

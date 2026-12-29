@@ -441,7 +441,7 @@ async fn handle(
         } else {
             state.settings.get_timeout
         };
-        let headers = parts
+        let mut headers: Vec<_> = parts
             .headers
             .iter()
             .filter(|(k, _)| {
@@ -452,6 +452,13 @@ async fn handle(
             })
             .filter_map(|(k, v)| v.to_str().ok().map(|v| (k.to_string(), v.to_owned())))
             .collect();
+        // Keep the Inspector precondition for admission only. guest_request filters it out.
+        let registration = yinz_types::web::SECTION_REGISTRATION_HEADER;
+        match policy::single(&parts.headers, registration) {
+            Ok(Some(value)) => headers.push((registration.to_owned(), value.to_owned())),
+            Ok(None) => {},
+            Err(status) => return (error(status, "invalid_section_registration"), false),
+        }
         let request = WebRequest {
             id: state
                 .request_id

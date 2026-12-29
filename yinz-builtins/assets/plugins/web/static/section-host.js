@@ -48,32 +48,31 @@ function requestOptions(options, signal) {
   return { options: result, release };
 }
 
-function sendRequest(send, options, signal) {
-  const request = requestOptions(options, signal);
-  let pending;
-  try {
-    pending = send(request.options);
-  } catch (error) {
-    request.release();
-    throw error;
-  }
-  return Promise.resolve(pending).finally(request.release);
-}
-
 /**
  * The module's only supported API. `controller` is the host's per-mount state:
  * { active, signal, path, unsubscribe: Set }.
  */
 export function createSectionContext({ env, section, controller, inspector = null }) {
   const live = () => controller.active;
+  function send(path, options, invoke) {
+    const url = apiPath(path);
+    const request = requestOptions(options, controller.signal);
+    if (inspector) request.options.inspectorSection = section;
+    let pending;
+    try {
+      pending = invoke(url, request.options);
+    } catch (error) {
+      request.release();
+      throw error;
+    }
+    return Promise.resolve(pending).finally(request.release);
+  }
   const api = Object.freeze({
     get(path, options) {
-      const url = apiPath(path);
-      return sendRequest((request) => env.api.get(url, request), options, controller.signal);
+      return send(path, options, (url, request) => env.api.get(url, request));
     },
     post(path, body, options) {
-      const url = apiPath(path);
-      return sendRequest((request) => env.api.post(url, body, request), options, controller.signal);
+      return send(path, options, (url, request) => env.api.post(url, body, request));
     },
   });
   const visibility = Object.freeze({
@@ -149,8 +148,9 @@ function logSectionError(error, section) {
 }
 
 /**
- * createSectionHost({ importModule, element, makeContext, onState, cache, logError })
+ * createSectionHost({ importModule, makeElement, makeContext, onState, cache, logError })
  * - importModule(url) returns a promise of the module namespace.
+ * - makeElement() supplies an isolated element for each mount.
  * - makeContext(controller) builds ctx (createSectionContext in the app).
  * - onState({ status: 'loading'|'ready'|'error', error?, unloaded? }) reports changes.
  *   `unloaded` marks a module that could not be imported, as while its plugin is down.
@@ -158,7 +158,7 @@ function logSectionError(error, section) {
  * - logError(error, section) reports the original failure (logSectionError by default).
  */
 export function createSectionHost({
-  importModule, element, makeContext, onState = () => {}, cache = new Map(), logError = logSectionError,
+  importModule, makeElement, makeContext, onState = () => {}, cache = new Map(), logError = logSectionError,
   entry = 'mount',
 }) {
   let generation = 0;
@@ -245,7 +245,7 @@ export function createSectionHost({
     mounted = { controller, section, instance: {} };
     try {
       const ctx = makeContext(controller, section);
-      const result = namespace[entry](element, ctx);
+      const result = namespace[entry](makeElement(), ctx);
       const instance = normalize(result?.then ? await result : result);
       if (!controller.active) {
         await instance.unmount?.();

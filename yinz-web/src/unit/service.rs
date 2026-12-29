@@ -104,6 +104,27 @@ fn pages_escape_untrusted_text() {
 }
 
 #[tokio::test]
+async fn only_native_401_can_challenge_inspector_authentication() {
+    assert_eq!(unauthenticated().headers()["www-authenticate"], "Bearer");
+    for forged in [false, true] {
+        let mut reply = WebResponse {
+            status: 401,
+            headers: vec![],
+            body: String::new(),
+        };
+        if forged {
+            reply
+                .headers
+                .push(("www-authenticate".into(), "Bearer".into()));
+        }
+        let plugin = Reply(Some(WebReply::Response(reply)), false);
+        let response = dispatch(&plugin, request(), Duration::from_secs(1)).await;
+        assert_eq!(response.status(), if forged { 502 } else { 401 });
+        assert!(!response.headers().contains_key("www-authenticate"));
+    }
+}
+
+#[tokio::test]
 async fn allowed_plugin_headers_survive_with_native_api_cache_policy() {
     let reply = WebReply::Response(WebResponse {
         status: 302,

@@ -2326,6 +2326,10 @@ impl PluginBridge {
                     id,
                     generation,
                     &request.segments,
+                    request.headers.iter().find_map(|(name, value)| {
+                        (name == yinz_types::web::SECTION_REGISTRATION_HEADER)
+                            .then_some(value.as_str())
+                    }),
                     request.id,
                     reply.clone(),
                 ) {

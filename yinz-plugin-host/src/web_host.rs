@@ -369,15 +369,26 @@ impl WebHost {
     /// below `/api/plugins/<id>`, otherwise the app. `None` while that instance is unavailable,
     /// so a reserved section's requests never reach the app or another plugin.
     pub fn owner(&self, segments: &[String]) -> Option<(PluginId, u64)> {
-        Self::owner_in(&self.state(), segments)
+        Self::owner_in(&self.state(), segments, None)
     }
-    fn owner_in(state: &State, segments: &[String]) -> Option<(PluginId, u64)> {
+    fn owner_in(
+        state: &State,
+        segments: &[String],
+        registration: Option<&str>,
+    ) -> Option<(PluginId, u64)> {
         if let [api, plugins, id, ..] = segments
             && api == "api"
             && plugins == "plugins"
             && let Some(section) = state.sections.iter().find(|section| section.id == *id)
         {
+            if registration.is_some_and(|expected| expected != section.registration) {
+                return None;
+            }
             return Self::live_in(state, section).map(|live| (section.plugin, live.generation));
+        }
+        // A retired Inspector request must never fall through to the app.
+        if registration.is_some() {
+            return None;
         }
         let target = state.target?;
         Self::selected_in(state, target).map(|generation| (target, generation))
@@ -400,11 +411,12 @@ impl WebHost {
         id: PluginId,
         generation: u64,
         segments: &[String],
+        registration: Option<&str>,
         request_id: u64,
         slot: ReplySlot,
     ) -> std::result::Result<(), WebReply> {
         let state = self.state();
-        if Self::owner_in(&state, segments) != Some((id, generation)) {
+        if Self::owner_in(&state, segments, registration) != Some((id, generation)) {
             return Err(unavailable());
         }
         let instance = state.instances.get(&generation).ok_or_else(unavailable)?;
