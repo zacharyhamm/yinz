@@ -923,14 +923,13 @@ fn rebuilt<T, U: Serialize>(
 /// byte count. One character is up to four bytes, so the two are not interchangeable on any
 /// text that is not ASCII.
 fn truncate_within(text: &str, chars: usize, bytes: usize) -> String {
-    let end = text
-        .char_indices()
-        .take(chars)
-        .map(|(start, ch)| start + ch.len_utf8())
-        .take_while(|end| *end <= bytes)
-        .last()
-        .unwrap_or(0);
-    text[..end].to_owned()
+    let prefix = &text[..text.floor_char_boundary(bytes)];
+    // Each character costs at least one byte. Avoid scanning large replies
+    // for every candidate in the broadcast size search.
+    if prefix.len() <= chars {
+        return prefix.to_owned();
+    }
+    prefix.chars().take(chars).collect()
 }
 
 /// The `tool_input` keys whose text is prose somebody reads at length, rather than an argument

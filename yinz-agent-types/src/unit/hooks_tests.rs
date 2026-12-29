@@ -1149,6 +1149,22 @@ fn a_typed_events_prose_is_bounded_like_its_raw_json() {
     assert_eq!(typed.prompt, None);
 }
 
+#[test]
+fn truncate_within_keeps_the_longest_prefix_under_both_limits() {
+    let text = "aé雪🙂";
+    let prefixes = ["", "a", "aé", "aé雪", text];
+    for chars in 0..=prefixes.len() {
+        for bytes in 0..=text.len() + 1 {
+            let expected = prefixes
+                .into_iter()
+                .take(chars + 1)
+                .rfind(|prefix| prefix.len() <= bytes)
+                .unwrap();
+            assert_eq!(truncate_within(text, chars, bytes), expected);
+        }
+    }
+}
+
 /// An event that already fits travels exactly as it arrived.
 #[test]
 fn a_broadcast_within_the_cap_is_untouched() {
