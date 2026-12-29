@@ -694,7 +694,7 @@ fn reader_lines(sections: &[Section], width: usize) -> ReaderLines {
 }
 
 /// The spans have to tile the rows exactly, or a cursor lands on a section that does not
-/// own the row under it — the same invariant `HistoryLines::events` holds.
+/// own the row under it.
 #[test]
 fn a_readers_spans_tile_its_rows() {
     let mut folds = sections(&notification());

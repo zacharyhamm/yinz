@@ -492,7 +492,6 @@ pub(crate) fn archived(id: &str, host: &str, session: &str, started_at_ms: i64) 
         summarized_revision: 0,
         summary: None,
         entries: vec![],
-        omitted_entries: 0,
     }
 }
 
@@ -769,6 +768,31 @@ fn archive_around_revision_keeps_the_anchor_on_short_pages() {
         assert_eq!(page.next_revision, Some(6));
         assert!(page.earlier);
     }
+}
+
+#[test]
+fn search_detail_keeps_a_match_cut_from_its_context_by_the_byte_limit() {
+    let db = database();
+    let mut run = archived("large", "local", "main", 0);
+    run.entries = vec![
+        prompt(
+            1,
+            &"x".repeat(yinz_plugin_sdk::types::plugin_data::MAX_FETCH_BYTES),
+        ),
+        prompt(2, "needle"),
+        prompt(3, "more"),
+    ];
+    db.apply(rows::run_mutations(&run, REV_ABSENT)).unwrap();
+    let mut script = Script::new();
+    detail(&mut script, &db, "large", Some(1), 3, Some(1), Some(1));
+    detail(&mut script, &db, "large", Some(2), 3, Some(2), Some(3));
+    let page = script
+        .run("local", |s| s.run("large", Timeline::Around(2), Some(3)))
+        .unwrap()
+        .page;
+    assert_eq!(page.entries, run.entries[1..]);
+    assert!(page.earlier);
+    assert_eq!(page.next_revision, None);
 }
 
 #[test]

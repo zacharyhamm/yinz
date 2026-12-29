@@ -442,7 +442,6 @@ fn ctrl_r_recalls_a_past_prompt_from_the_archive_into_the_draft() {
         revision: 3,
         summarized_revision: 0,
         summary: None,
-        omitted_entries: 0,
         entries: vec![
             prompt(1, "Deploy it\nreport back"),
             prompt(
@@ -1808,7 +1807,6 @@ fn palette_history_fixture() -> (
         revision: 1,
         summarized_revision: 0,
         summary: None,
-        omitted_entries: 0,
         entries: vec![RunEntry {
             worker_id: None,
             conversation_turn_id: None,

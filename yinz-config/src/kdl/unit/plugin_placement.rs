@@ -123,14 +123,8 @@ fn plugin_configuration_keys_named_global_edge_and_size_round_trip() {
     assert_eq!(keybinds, reparsed);
 }
 
-/// `awaits_placement` reaches the configuration map beside `overlay`, and nothing else does.
-///
-/// The map is plugin identity, and this key has to be in it for the same reason `overlay` is:
-/// agent's two halves are opened both by these keybindings and by each other
-/// (`agent_proto::launch::overlay_configuration`), and a launch whose configuration differs by one
-/// key addresses a different instance - which shows up as a duplicate pane rather than an error.
-/// The pair asserted below is exactly what that function writes; `floating` and
-/// `move_to_focused_tab` are launch properties rather than configuration and stay out of it.
+/// Plugin identity includes both overlay settings. Launch properties such as
+/// `floating` and `move_to_focused_tab` stay out of the configuration map.
 #[test]
 fn awaits_placement_reaches_the_configuration_beside_overlay() {
     let binding = |block: &str| {
@@ -185,7 +179,6 @@ fn awaits_placement_reaches_the_configuration_beside_overlay() {
         ]
         .into_iter()
         .collect::<std::collections::BTreeMap<_, _>>(),
-        "character for character what `overlay_configuration` writes, and nothing besides"
     );
 
     // and it survives a dump-and-reload, or `yinz setup --dump-config` would hand the user a

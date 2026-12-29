@@ -176,12 +176,8 @@ fn plain_prose(message: &str) -> String {
     out
 }
 
-/// What the model said about an idle agent's pane.
-/// What the model said about an idle agent's pane.
-///
-/// Held in memory by `agent-service` and shipped in its snapshot. `awaiting` is the strip's
-/// `!` marker for as long as `hash` is still the pane's screen, `text` is the inset agent draws
-/// over its transcript, and `title` is what the daemon renames the pane to.
+/// The agent service publishes this summary in its snapshot. An awaiting flag
+/// applies only while the pane still shows the screen identified by the hash.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Summary {
     pub text: String,
@@ -222,15 +218,8 @@ pub fn summary_says_same(a: &Summary, b: &Summary) -> bool {
 /// Stamp `summary` with the time it was made, keeping `previous`'s stamp where the two say
 /// the same thing.
 ///
-/// The daemon re-summarises a settled pane on its own schedule and often gets the same answer
-/// back. Stamping that unconditionally would make the panel show an age counting from the last
-/// poll while the stored row - which [`rows::summary_diff_mutations`] leaves alone, because
-/// nothing it holds changed - keeps counting from the first, so the same summary would read as
-/// minutes old until a restart and hours old after one. The age belongs to what the summary
-/// says, not to the poll that repeated it.
-///
-/// Call it after any fixup to `awaiting`: it is part of what a summary says, so a stamp taken
-/// before the fixup compares the wrong summary.
+/// Repeating the same answer leaves the stored row untouched. Preserve its
+/// original timestamp in memory so the age stays consistent across restarts.
 pub fn stamp_summary(summary: &mut Summary, previous: Option<&Summary>, now_ms: i64) {
     summary.created_at_ms = previous
         .filter(|previous| summary_says_same(previous, summary))
@@ -287,8 +276,6 @@ pub fn prompt_title(prompt: &str) -> Option<String> {
 /// `kind` is optional because a pane's classification can fail; the pane id alone still says
 /// which pane this is, so the segment is dropped rather than the whole toast.
 pub fn summary_toast(pane_id: u32, kind: Option<&str>, summary: &Summary) -> String {
-    // "waiting" is the same claim the strip's `!` marker makes, spelled out: a toast has the
-    // room for a word and no legend beside it to explain a punctuation mark.
     let state = match summary.awaiting {
         true => "waiting",
         false => "idle",

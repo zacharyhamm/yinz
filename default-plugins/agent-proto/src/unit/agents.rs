@@ -1,18 +1,16 @@
-use super::history::{
-    cap_rows, labelled_blocks, run_header, wrap_width, RunFacts, CAPPED_MARKER, ENTRY_HEAD_BLOCKS,
-    ENTRY_HEAD_BYTES, HEADER_LABEL_WIDTH, LABEL_STYLE,
-};
-use super::presentation::{awaiting_confirmation, compact_kind, PREVIEW_CHARS, PREVIEW_LINES};
+use super::history::{CAPPED_MARKER, ENTRY_HEAD_BYTES};
+use super::presentation::{awaiting_confirmation, PREVIEW_CHARS, PREVIEW_LINES};
 use super::summaries::{SUMMARY_MIN_CHARS, SUMMARY_TEXT_CHARS, SUMMARY_TITLE_CHARS};
 use super::*;
 use crate::hook_fixtures::{flat_hook, with_fields};
 use crate::location::Location;
-use crate::markdown::{MdLine, MdStyle};
+use crate::markdown::MdLine;
+use crate::service_api::AgentCounts;
+use crate::wire::PollReply;
 use serde_json::{json, Value};
 use std::borrow::Cow;
-use std::sync::Arc;
 use unicode_width::UnicodeWidthStr;
-use yinz_tile::prelude::{HostId, TabId};
+use yinz_tile::prelude::{wall_clock, HostId, TabId};
 use yinz_types::agent::AgentHook;
 use yinz_types::internal_ids::DataRevision;
 use yinz_types::plugin_data::REV_ABSENT;
@@ -109,42 +107,6 @@ fn owners(pairs: &[(u32, &str)]) -> BTreeMap<u32, String> {
 
 fn branches(pairs: &[(u32, &str)]) -> BTreeMap<u32, String> {
     manual(pairs)
-}
-
-fn project(name: &str) -> StripRow {
-    StripRow::Project(name.to_owned())
-}
-
-fn branch(name: &str) -> StripRow {
-    StripRow::Branch(format!("  {name}"))
-}
-
-/// The host a compact line names after its provider code, as `strip_rows` carries it.
-fn host_of(text: &str) -> Option<String> {
-    let (_, host) = text.split_whitespace().nth(1)?.split_once('@')?;
-    Some(host.to_owned())
-}
-
-/// Full provider identity stays separate from compact list text.
-fn agent(pane_id: u32, kind: &str, text: &str) -> StripRow {
-    StripRow::Agent {
-        pane_id,
-        kind: kind.into(),
-        text: text.into(),
-        waiting: false,
-        host: host_of(text),
-    }
-}
-
-/// An agent row the model said is blocked on a confirmation.
-fn waiting(pane_id: u32, kind: &str, text: &str) -> StripRow {
-    StripRow::Agent {
-        pane_id,
-        kind: kind.into(),
-        text: text.into(),
-        waiting: true,
-        host: host_of(text),
-    }
 }
 
 /// A session where nothing reports for itself.
@@ -374,10 +336,7 @@ fn a_shell_prompt_outranks_the_title_the_last_program_left() {
     );
 }
 
-/// samplebot is detected like every other kind, which is what puts a pane a person
-/// started by hand into the agents strip. From its command first - a path or a
-/// bare binary, flags and all - then from its title when nothing has said what it runs,
-/// and the latch survives a shell-out the way any other agent's does.
+/// Detect manually launched samplebot by command or title and keep it through a shell-out.
 #[test]
 fn an_samplebot_pane_is_detected_from_its_command_and_its_title() {
     yinz_types::agent::provider::register(
@@ -778,7 +737,6 @@ fn a_toast_names_the_pane_above_what_it_said() {
     assert_eq!(toast, "agent idle · 3 · claude\nRan the tests.");
 }
 
-/// The same claim the strip's `!` makes, in a word.
 #[test]
 fn a_toast_for_an_agent_blocked_on_the_user_says_so() {
     let toast = summary_toast(7, Some("codex"), &toast_summary("Shall I push?", true));
@@ -1010,7 +968,7 @@ fn run_history_keeps_only_meaningful_hook_events() {
 ///
 /// The regression the split was made for: a prompt used to stop at 600 characters and a
 /// question at 80, both silently, because the whole timeline was one blob that grew with
-/// every event. It is rows now, and the panel wraps and scrolls.
+/// every event. Each entry now has its own row.
 #[test]
 fn a_retained_entry_keeps_the_whole_of_what_the_event_said() {
     let long = "word ".repeat(4000);
@@ -1077,90 +1035,6 @@ fn every_kind_survives_its_label() {
     assert_eq!(RunEntryKind::from_label("something-newer"), None);
 }
 
-/// The whole timeline comes back, oldest first, and the caller windows it. The
-/// windowing itself now lives in the agents pane, which is the only thing that knows
-/// how many rows the history half has.
-#[test]
-fn a_run_history_is_the_whole_timeline_oldest_first() {
-    let mut run = AgentRun {
-        id: "claude:session-1".to_owned(),
-        pane_id: 7,
-        yinz_session_name: "yinz".to_owned().into(),
-        host_id: HostId::new(HOST),
-        origin_run_id: None,
-        previous_run_id: None,
-        start_cwd: None,
-        session_id: "session-1".to_owned(),
-        kind: "claude".to_owned(),
-        cwd: None,
-        host: None,
-        settings: Default::default(),
-        bubblewrap: None,
-        started_at_ms: 10,
-        ended_at_ms: None,
-        outcome: RunOutcome::Active,
-        revision: 6,
-        summarized_revision: 0,
-        summary: None,
-        entries: ["oldest", "second", "third", "fourth", "fifth", "newest"]
-            .into_iter()
-            .enumerate()
-            .map(|(index, text)| RunEntry {
-                worker_id: None,
-                conversation_turn_id: None,
-                tool: None,
-                revision: index as u64 + 1,
-                event_id: None,
-                kind: RunEntryKind::Question,
-                text: text.to_owned(),
-                created_at_ms: None,
-            })
-            .collect(),
-        omitted_entries: 0,
-    };
-
-    let history = run_history(&run, 40, 100, 0);
-    assert_eq!(history.label, "claude:session-1");
-    assert_eq!(history.entries.len(), 6);
-    assert!(history.entries[0].text.contains("oldest"));
-    assert!(history.entries[5].text.contains("newest"));
-
-    run.entries.truncate(1);
-    let short = run_history(&run, 40, 100, 0);
-    assert_eq!(short.entries.len(), 1);
-    assert!(short.entries[0].text.contains("oldest"));
-
-    // Too narrow to wrap into anything but a column of single words: better nothing,
-    // and the half says so instead.
-    assert!(run_history(&run, HISTORY_MIN_COLS + 1, 100, 0).is_empty());
-}
-
-/// The two rows above the timeline, which are what the divider's eight characters of
-/// session id cannot be: the whole id, and the day and minute the run began.
-#[test]
-fn the_header_states_the_start_and_the_whole_session_id() {
-    let mut run = a_pane_run();
-    run.session_id = "9f3c1a7e-4b21-4d8e-9c02-1a2b3c4d5e6f".to_owned();
-    run.id = format!("claude:{}", run.session_id);
-    // 2026-09-04 18:32:07 UTC, read an hour east of it.
-    run.started_at_ms = 1_788_546_727_000;
-
-    let header = run_history(&run, 60, run.started_at_ms, 3600).header;
-    let rows: Vec<&str> = header.iter().map(|line| line.text.as_str()).collect();
-    assert_eq!(
-        rows,
-        vec![
-            "2026-09-04 19:32:07 +01:00",
-            "session 9f3c1a7e-4b21-4d8e-9c02-1a2b3c4d5e6f",
-        ]
-    );
-    let local =
-        ParsedRun::new(&run).lines(60, run.started_at_ms, 0, Some("Sep 4, 2026, 1:32 PM CDT"));
-    assert_eq!(local.header[0].text, "Sep 4, 2026, 1:32 PM CDT");
-    // The divider still says the short form: the header is what the whole id is for.
-    assert_eq!(run_history(&run, 60, 0, 0).label, "claude:9f3c1a7e");
-}
-
 /// The fallback id names the machine, and has to.
 ///
 /// A pane id means nothing outside the server that handed it out, so two servers sharing a
@@ -1191,128 +1065,6 @@ fn two_machines_minting_a_fallback_run_at_once_do_not_collide() {
     assert_eq!(
         run_id("claude", 5, "", 1_764_618_000_000, &HostId::new("")),
         "claude:pane:5:1764618000000",
-    );
-}
-
-/// A run the agent gave no session id is keyed by pane, start time and machine (`run_id`),
-/// and calling that a session would be a claim it cannot make.
-#[test]
-fn a_run_with_no_session_id_of_its_own_is_headed_by_its_run_id() {
-    let mut run = a_pane_run();
-    run.session_id = String::new();
-    run.id = run_id("claude", 3, "", 10, &HostId::new("host-a"));
-
-    let header = run_history(&run, 60, 100, 0).header;
-    assert_eq!(header[1].text, "run     claude:pane:3:10:host-a");
-}
-
-/// Cut ids are useless ids, so a half too narrow for one wraps it instead - under the
-/// value column, so the field still reads as one thing.
-#[test]
-fn a_session_id_wider_than_the_half_wraps_rather_than_being_cut() {
-    let mut run = a_pane_run();
-    run.session_id = "9f3c1a7e-4b21-4d8e-9c02-1a2b3c4d5e6f".to_owned();
-
-    // Wide enough for the timestamp on one row (26 columns of value), too narrow for a
-    // 36-character uuid: the two fields are wrapped independently.
-    let header = run_history(&run, 40, 100, 0).header;
-    assert_eq!(header.len(), 3, "{header:?}");
-    let id: String = header[1..]
-        .iter()
-        .map(|line| &line.text[HEADER_LABEL_WIDTH..])
-        .collect();
-    assert_eq!(id, run.session_id);
-    for row in &header[2..] {
-        assert!(
-            row.text.starts_with(&" ".repeat(HEADER_LABEL_WIDTH)),
-            "a continuation row sits under the value column: {:?}",
-            row.text
-        );
-    }
-}
-
-/// Nothing pins a header over an idle agent's summary: there is no run, so neither of the
-/// two facts is in hand.
-#[test]
-fn a_summary_with_no_run_behind_it_has_no_header() {
-    let summary = Summary {
-        text: "did a thing".to_owned(),
-        title: String::new(),
-        awaiting: false,
-        hash: 0,
-        created_at_ms: Some(50),
-    };
-    assert!(summary_history(3, "claude", &summary, false, 40, 100)
-        .header
-        .is_empty());
-}
-
-/// A summary somebody asked for is drawn wherever it was made, on a run that is still
-/// going and on one that has ended. The timeline keeps it beside the original messages.
-#[test]
-fn a_summary_somebody_asked_for_is_drawn_on_the_timeline_whatever_the_run_is_doing() {
-    let mut run = AgentRun {
-        id: "claude:session-1".to_owned(),
-        pane_id: 7,
-        yinz_session_name: "yinz".to_owned().into(),
-        host_id: HostId::new(HOST),
-        origin_run_id: None,
-        previous_run_id: None,
-        start_cwd: None,
-        session_id: "session-1".to_owned(),
-        kind: "claude".to_owned(),
-        cwd: None,
-        host: None,
-        settings: Default::default(),
-        bubblewrap: None,
-        started_at_ms: 10,
-        ended_at_ms: None,
-        outcome: RunOutcome::Active,
-        revision: 1,
-        summarized_revision: 1,
-        summary: Some(Summary {
-            text: "Rewrote the retry backoff.".to_owned(),
-            title: String::new(),
-            awaiting: false,
-            hash: 0,
-            created_at_ms: None,
-        }),
-        entries: vec![RunEntry {
-            worker_id: None,
-            conversation_turn_id: None,
-            tool: None,
-            revision: 1,
-            event_id: None,
-            kind: RunEntryKind::Summary,
-            text: "Rewrote the retry backoff.".to_owned(),
-            created_at_ms: None,
-        }],
-        omitted_entries: 0,
-    };
-
-    let live = run_history(&run, 60, 100, 0);
-    assert!(
-        live.entries
-            .iter()
-            .any(|line| line.text.contains("summary: Rewrote the retry backoff.")),
-        "filed on the timeline"
-    );
-    assert_eq!(
-        live.entries
-            .iter()
-            .filter(|line| line.text.contains("Rewrote the retry backoff."))
-            .count(),
-        1,
-        "once: the rolling summary says the same thing, and is dropped rather than              repeated under the entry"
-    );
-
-    run.outcome = RunOutcome::Completed;
-    assert!(
-        run_history(&run, 60, 100, 0)
-            .entries
-            .iter()
-            .any(|line| line.text.contains("summary:")),
-        "and it survives the run ending, unlike a result the summary absorbed"
     );
 }
 
@@ -1366,7 +1118,6 @@ fn filing_a_summary_skips_one_that_repeats_the_newest() {
         summarized_revision: 0,
         summary: None,
         entries: Vec::new(),
-        omitted_entries: 0,
     };
 
     assert!(push_summary_entry(
@@ -1400,81 +1151,6 @@ fn filing_a_summary_skips_one_that_repeats_the_newest() {
     assert!(
         !push_summary_entry(&mut run, "   ", 100),
         "and nothing at all is never filed"
-    );
-}
-
-#[test]
-fn active_and_archived_runs_keep_results_visible_after_summarization() {
-    let mut run = AgentRun {
-        id: "claude:session-1".to_owned(),
-        pane_id: 7,
-        yinz_session_name: "yinz".to_owned().into(),
-        host_id: HostId::new(HOST),
-        origin_run_id: None,
-        previous_run_id: None,
-        start_cwd: None,
-        session_id: "session-1".to_owned(),
-        kind: "claude".to_owned(),
-        cwd: None,
-        host: None,
-        settings: Default::default(),
-        bubblewrap: None,
-        started_at_ms: 10,
-        ended_at_ms: None,
-        outcome: RunOutcome::Active,
-        revision: 1,
-        summarized_revision: 0,
-        summary: None,
-        entries: vec![RunEntry {
-            worker_id: None,
-            conversation_turn_id: None,
-            tool: None,
-            revision: 1,
-            event_id: None,
-            kind: RunEntryKind::Result,
-            text: "Implemented and tested.".to_owned(),
-            created_at_ms: None,
-        }],
-        omitted_entries: 0,
-    };
-
-    assert!(
-        !run_history(&run, 60, 100, 0).entries.is_empty(),
-        "a completed response stays visible during the run"
-    );
-
-    run.outcome = RunOutcome::Completed;
-    let archived = run_history(&run, 60, 100, 0);
-    assert_eq!(archived.label, "claude:session-1");
-    assert!(archived
-        .entries
-        .iter()
-        .any(|line| line.text.contains("result: Implemented and tested.")));
-
-    run.summarized_revision = run.revision;
-    run.summary = Some(Summary {
-        text: "The implementation is complete.".to_owned(),
-        title: String::new(),
-        awaiting: false,
-        hash: 0,
-        created_at_ms: None,
-    });
-    let summarized = run_history(&run, 60, 100, 0);
-    assert!(summarized
-        .entries
-        .iter()
-        .any(|line| line.text.contains("result:")));
-    assert!(
-        summarized
-            .entries
-            .iter()
-            // Past the age gutter, which is blank on an entry with no recorded time.
-            .any(|line| line
-                .text
-                .trim_start()
-                .starts_with("summary: The implementation")),
-        "{:?}",
-        summarized.entries
     );
 }
 
@@ -1532,7 +1208,6 @@ fn an_agent_run_round_trips_through_the_shared_store() {
             text: "implement history".to_owned(),
             created_at_ms: None,
         }],
-        omitted_entries: 0,
     };
     local.apply(rows::run_mutations(&run, REV_ABSENT)).unwrap();
     let mut foreign = run.clone();
@@ -1775,139 +1450,6 @@ fn a_run_stored_before_the_split_keeps_the_entries_in_its_payload() {
     assert_eq!(restored, vec![run], "and they were not taken away");
 }
 
-/// What the panel is sent is bounded by bytes, not only by rows.
-///
-/// An entry keeps the whole of what the agent said, so five hundred of them is not a size:
-/// only [`rows::RUN_DETAIL_BYTES`] makes the payload the panel is handed a bounded one.
-#[test]
-fn a_run_detail_is_cut_to_its_byte_budget_from_the_newest_end() {
-    use crate::store::{self, Backend};
-
-    let local = store::Local::shared("agent-service");
-    local.define_all(&store::shared_defs()).unwrap();
-    // Ten entries of a tenth of the budget each, so half of them fit and the oldest half
-    // is what goes.
-    let each = rows::RUN_DETAIL_BYTES / 10;
-    let texts: Vec<String> = (0..10).map(|n| format!("{n}").repeat(each)).collect();
-    let run = a_run_with_entries(
-        "claude:session-1",
-        "yinz",
-        7,
-        &texts.iter().map(String::as_str).collect::<Vec<_>>(),
-    );
-    local.apply(rows::run_mutations(&run, REV_ABSENT)).unwrap();
-
-    let mut detail = AgentRun {
-        entries: Vec::new(),
-        ..run.clone()
-    };
-    rows::hydrate_newest_entries(&local, &mut detail);
-    let spent: usize = detail.entries.iter().map(|entry| entry.text.len()).sum();
-    assert!(
-        spent <= rows::RUN_DETAIL_BYTES,
-        "the payload is within the budget, got {spent}"
-    );
-    assert_eq!(
-        detail.entries,
-        run.entries[run.entries.len() - detail.entries.len()..],
-        "and what it kept is the newest end, in order"
-    );
-    assert!(!detail.entries.is_empty());
-    assert_eq!(
-        detail.omitted_entries,
-        run.entries.len() - detail.entries.len(),
-        "and it counts what it left out"
-    );
-
-    // One entry over the budget on its own is still sent: an empty history is worse than
-    // a large one.
-    let huge = "x".repeat(rows::RUN_DETAIL_BYTES * 2);
-    let big = a_run_with_entries("claude:session-2", "yinz", 8, &[huge.as_str()]);
-    local.apply(rows::run_mutations(&big, REV_ABSENT)).unwrap();
-    let mut detail = AgentRun {
-        entries: Vec::new(),
-        ..big.clone()
-    };
-    rows::hydrate_newest_entries(&local, &mut detail);
-    assert_eq!(detail.entries, big.entries);
-    assert_eq!(detail.omitted_entries, 0);
-}
-
-/// A run longer than the panel is handed says so at the top of its timeline, rather than
-/// letting the oldest event it was sent pass for the start of the run.
-#[test]
-fn a_run_cut_to_its_newest_entries_opens_with_a_notice() {
-    use crate::store::{self, Backend};
-
-    let local = store::Local::shared("agent-service");
-    local.define_all(&store::shared_defs()).unwrap();
-    let texts: Vec<String> = (0..rows::RUN_DETAIL_ENTRIES + 5)
-        .map(|n| format!("entry {n}"))
-        .collect();
-    let run = a_run_with_entries(
-        "claude:session-1",
-        "yinz",
-        7,
-        &texts.iter().map(String::as_str).collect::<Vec<_>>(),
-    );
-    local.apply(rows::run_mutations(&run, REV_ABSENT)).unwrap();
-    let mut detail = AgentRun {
-        entries: Vec::new(),
-        ..run.clone()
-    };
-    rows::hydrate_newest_entries(&local, &mut detail);
-    assert_eq!(detail.entries.len(), rows::RUN_DETAIL_ENTRIES as usize);
-    assert!(detail.omitted_entries > 0, "the row limit cut it");
-    // The count rides to the panel with the run, and is left off a run that has nothing
-    // to say about it.
-    let sent: AgentRun = serde_json::from_str(&serde_json::to_string(&detail).unwrap()).unwrap();
-    assert_eq!(sent.omitted_entries, detail.omitted_entries);
-    assert!(!serde_json::to_string(&run)
-        .unwrap()
-        .contains("omitted_entries"));
-
-    let history = run_history(&detail, 60, 100, 0);
-    assert_eq!(
-        history.entries[0].text.trim(),
-        "older events not loaded · / searches them"
-    );
-    assert!(history.entries[0]
-        .styles
-        .iter()
-        .all(|style| style.dim || *style == MdStyle::default()));
-    // It belongs to no event: the first one starts after it, and the rest still tile.
-    let mut at = 1;
-    for event in &history.events {
-        assert_eq!(event.start, at, "{:?}", history.events);
-        at = event.end();
-    }
-    assert_eq!(at, history.entries.len());
-
-    // A half too narrow for all of it keeps the part that says what happened, and one too
-    // narrow for that says it shorter - a whole phrase at every width, never one cut off
-    // mid-word, and still the one row.
-    for width in HISTORY_MIN_COLS + 2..=60 {
-        let history = run_history(&detail, width, 100, 0);
-        let notice = &history.entries[0].text;
-        assert!(
-            [
-                "older not loaded",
-                "older events not loaded",
-                "older events not loaded · / searches them",
-            ]
-            .contains(&notice.trim()),
-            "{width}: {notice:?}"
-        );
-        assert!(notice.width() <= width - 2, "{width}: {notice:?}");
-        assert_eq!(history.events[0].start, 1, "{width}");
-    }
-
-    // A run that was sent whole has no notice.
-    let whole = run_history(&run, 60, 100, 0);
-    assert!(!whole.entries[0].text.contains("not loaded"));
-    assert_eq!(whole.events[0].start, 0);
-}
-
 /// A timeline longer than one fetch page still comes back whole.
 #[test]
 fn a_long_timeline_is_paged_back_in_full() {
@@ -1971,35 +1513,6 @@ fn lineage_round_trips_in_payload_and_header_and_defaults_to_absent() {
     }
 }
 
-#[test]
-fn header_wraps_the_session_id_without_showing_lineage() {
-    let mut run = a_pane_run();
-    run.session_id = "cccccccc-cccc-cccc-cccc-cccccccccccc".into();
-    run.origin_run_id = Some("claude:aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".into());
-    run.previous_run_id = Some("claude:bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb".into());
-    for width in [20, 32, 60] {
-        let header = run_header(&RunFacts::of(&run), width, 0, None);
-        assert!(header.iter().all(|row| row.text.chars().count() <= width));
-        let session: String = header
-            .iter()
-            .skip_while(|row| !row.text.starts_with("session"))
-            .enumerate()
-            .map(|(i, row)| {
-                if i == 0 {
-                    row.text["session".len()..].trim()
-                } else {
-                    row.text.trim()
-                }
-            })
-            .collect();
-        assert_eq!(session, run.session_id);
-        assert!(!header.iter().any(|row| row.text.contains("origin")
-            || row.text.contains("previous")
-            || row.text.contains("aaaaaaaa")
-            || row.text.contains("bbbbbbbb")));
-    }
-}
-
 fn a_run_with_entries(id: &str, session: &str, pane_id: u32, entries: &[&str]) -> AgentRun {
     AgentRun {
         id: id.to_owned(),
@@ -2035,7 +1548,6 @@ fn a_run_with_entries(id: &str, session: &str, pane_id: u32, entries: &[&str]) -
                 created_at_ms: None,
             })
             .collect(),
-        omitted_entries: 0,
     }
 }
 
@@ -2723,235 +2235,95 @@ fn a_waiting_toast_names_the_pane_and_what_it_is_asking() {
     );
 }
 
-#[test]
-fn compact_provider_names() {
-    for (kind, expected) in [
-        ("codex", "CDX"),
-        ("claude", "CLA"),
-        ("samplebot", "SAM"),
-        ("gemini", "GEM"),
-        ("cursor", "CUR"),
-        ("qwen", "QWN"),
-        ("aider", "AID"),
-        ("cline", "CLI"),
-        ("pi", "PIA"),
-        ("muse", "MUS"),
-        ("reviewer", "REV"),
-        ("xy", "XY "),
-        ("é", "É  "),
-        ("", "   "),
-    ] {
-        assert_eq!(compact_kind(kind), expected);
-    }
+fn snapshot(panes: Vec<AgentPane>) -> PollReply {
+    serde_json::from_value(json!({"panes": panes, "activity": {}})).unwrap()
 }
 
 #[test]
-fn compact_rows_only_change_with_identity_or_state() {
-    let mut pane = pane(12, "first title", Some("codex"));
-    pane.host = Some("box".into());
-    let mut hooks = feeds(&[(12, HookPhase::Busy)]);
-    let render = |pane: &AgentPane, hooks: &HookFeeds, activity: &Activity| {
-        strip_rows(
-            std::slice::from_ref(pane),
-            &manual(&[]),
-            activity,
-            &owners(&[]),
-            &branches(&[]),
-            &Summaries::new(),
-            hooks,
-        )[2]
-        .clone()
-    };
-    let before = render(&pane, &hooks, &Activity::new());
-    assert_eq!(before, agent(12, "codex◆", "12 CDX@box ●"));
-    pane.title = "a new title".into();
-    pane.tab = Some((TabId::new(9), "another tab".into()));
-    hooks.get_mut(&12).unwrap().detail = Some("Bash cargo test".into());
-    assert_eq!(render(&pane, &hooks, &Activity::new()), before);
-    for (status, activity, phase, expected) in [
-        (AgentStatus::Running, None, None, '?'),
-        (AgentStatus::Running, Some((1, 0)), None, '●'),
-        (AgentStatus::Running, Some((1, 1)), None, '○'),
-        (
-            AgentStatus::Running,
-            Some((1, 99)),
-            Some(HookPhase::Idle),
-            '○',
-        ),
-        (AgentStatus::Running, None, Some(HookPhase::Waiting), '!'),
-        (AgentStatus::Held, None, Some(HookPhase::Waiting), '■'),
-        (AgentStatus::Exited, None, Some(HookPhase::Busy), '×'),
-    ] {
-        pane.status = status;
-        let hooks = phase.map(|phase| feeds(&[(12, phase)])).unwrap_or_default();
-        let activity = activity
-            .map(|value| Activity::from([(12, value)]))
-            .unwrap_or_default();
-        let StripRow::Agent { text, .. } = render(&pane, &hooks, &activity) else {
-            panic!("agent row")
-        };
-        assert_eq!(text, format!("12 CDX@box {expected}"));
-    }
+fn counts_include_visible_agents_and_respect_pane_lifecycle() {
+    let mut held = pane(4, "claude", Some("claude"));
+    held.status = AgentStatus::Held;
+    let mut exited = pane(5, "claude", Some("claude"));
+    exited.status = AgentStatus::Exited;
+    let mut view = snapshot(vec![
+        pane(1, "codex", Some("codex")),
+        pane(2, "claude", Some("claude")),
+        latched(3, "codex", "git"),
+        held,
+        exited,
+        pane(6, "shell", Some("zsh")),
+        pane(7, "shell", Some("zsh")),
+    ]);
+    view.manual_kinds = manual(&[(6, "custom")]);
+    view.suppressed_panes.push(pane(8, "codex", Some("codex")));
+    view.hooks = feeds(&[(4, HookPhase::Waiting), (5, HookPhase::Waiting)]);
+    view.activity = Activity::from([(1, (1, 0)), (2, (1, 1)), (3, (2, 1))]);
+    view.summaries = summaries(&[(1, true), (2, true), (3, true)]);
+    assert_eq!(
+        AgentCounts::from_snapshot(&view),
+        AgentCounts {
+            total: 6,
+            busy: 1,
+            waiting: 1,
+            idle: 1,
+            held: 1,
+            exited: 1,
+            unknown: 1,
+        }
+    );
+    view.panes = None;
+    assert_eq!(AgentCounts::from_snapshot(&view), AgentCounts::default());
 }
 
 #[test]
-fn strip_rows_use_shared_pane_state_over_stale_hooks_and_screen_samples() {
-    let mut pane = pane(12, "codex", Some("codex"));
-    for source in [
-        AgentSource::Spawned,
-        AgentSource::Registered,
-        AgentSource::Reported,
+fn counts_prefer_pane_state_then_hook_phase_over_screen_samples() {
+    for (state, phase, polls) in [
+        (AgentState::Busy, HookPhase::Idle, 10),
+        (AgentState::Idle, HookPhase::Busy, 0),
+        (AgentState::Waiting, HookPhase::Busy, 0),
+        (AgentState::Busy, HookPhase::Waiting, 10),
+        (AgentState::Exited, HookPhase::Waiting, 0),
     ] {
-        for (state, phase, polls, symbol) in [
-            (AgentState::Busy, HookPhase::Idle, 10, '●'),
-            (AgentState::Idle, HookPhase::Busy, 0, '○'),
-            (AgentState::Waiting, HookPhase::Busy, 0, '!'),
-            (AgentState::Busy, HookPhase::Waiting, 10, '●'),
+        let mut pane = pane(12, "codex", Some("codex"));
+        let mut view = snapshot(vec![pane.clone()]);
+        view.hooks = feeds(&[(12, phase)]);
+        view.activity.insert(12, (1, polls));
+        view.summaries = summaries(&[(12, true)]);
+        let counts = AgentCounts::from_snapshot(&view);
+        assert_eq!(counts.busy, u64::from(phase == HookPhase::Busy));
+        assert_eq!(counts.idle, u64::from(phase == HookPhase::Idle));
+        assert_eq!(counts.waiting, u64::from(phase == HookPhase::Waiting));
+
+        for source in [
+            AgentSource::Spawned,
+            AgentSource::Registered,
+            AgentSource::Reported,
         ] {
             let mut record = registered_agent("codex", None);
             record.source = source;
             record.state = state;
             pane.agent = Some(record);
-            let rows = strip_rows(
-                &[pane.clone()],
-                &BTreeMap::new(),
-                &Activity::from([(12, (1, polls))]),
-                &BTreeMap::new(),
-                &BTreeMap::new(),
-                &Summaries::new(),
-                &feeds(&[(12, phase)]),
-            );
-            let row = rows
-                .iter()
-                .find_map(|row| match row {
-                    StripRow::Agent { text, waiting, .. } => Some((text, waiting)),
-                    _ => None,
-                })
-                .unwrap();
-            assert!(row.0.ends_with(symbol), "{source:?} {state:?}: {row:?}");
-            assert_eq!(*row.1, state == AgentState::Waiting);
+            view.panes = Some(vec![pane.clone()]);
+            let counts = AgentCounts::from_snapshot(&view);
+            assert_eq!(counts.total, 1);
+            assert_eq!(counts.busy, u64::from(state == AgentState::Busy));
+            assert_eq!(counts.idle, u64::from(state == AgentState::Idle));
+            assert_eq!(counts.waiting, u64::from(state == AgentState::Waiting));
+            assert_eq!(counts.exited, u64::from(state == AgentState::Exited));
         }
     }
 }
 
 #[test]
-fn strip_rows_flag_only_the_agents_waiting_on_an_answer() {
-    let panes = vec![
-        pane(3, "codex", Some("codex")),
-        pane(4, "claude", Some("claude")),
-        pane(5, "aider", Some("aider")),
-    ];
-    let rows = strip_rows(
-        &panes,
-        &manual(&[]),
-        // All three idle, so nothing but the answers decides who is flagged.
-        &Activity::from([(3, (1, 2)), (4, (1, 2)), (5, (1, 2))]),
-        &owners(&[]),
-        &branches(&[]),
-        // Pane 4 is blocked; pane 3 has a summary but is merely finished; pane 5 has
-        // never gone idle and so has no summary at all.
-        &summaries(&[(3, false), (4, true)]),
-        &no_hooks(),
-    );
-
-    assert_eq!(
-        rows,
-        vec![
-            project("no project"),
-            branch("no branch"),
-            // `waiting` rather than the `idle` its screen is: the row says one thing.
-            waiting(4, "claude", "4 CLA !"),
-            agent(3, "codex", "3 CDX ○"),
-            agent(5, "aider", "5 AID ○"),
-        ],
-    );
-}
-
-#[test]
-fn hook_markers_stay_in_details_but_not_compact_rows() {
-    let mut remote = pane(5, "claude", Some("claude"));
-    remote.host = Some("box".to_owned());
-    let panes = vec![
-        pane(3, "codex", Some("codex")),
-        pane(4, "claude", Some("claude")),
-        remote,
-    ];
-    let rows = strip_rows(
-        &panes,
-        &manual(&[]),
-        &Activity::from([(3, (1, 2)), (4, (1, 2)), (5, (1, 2))]),
-        &owners(&[]),
-        &branches(&[]),
-        &summaries(&[]),
-        // The two claudes report; the codex beside them cannot.
-        &feeds(&[(4, HookPhase::Idle), (5, HookPhase::Busy)]),
-    );
-
-    assert_eq!(
-        rows,
-        vec![
-            project("no project"),
-            branch("no branch"),
-            agent(5, "claude◆", "5 CLA@box ●"),
-            agent(3, "codex", "3 CDX ○"),
-            agent(4, "claude◆", "4 CLA ○"),
-        ],
-    );
-
-    // Details retain the full name and reported-state marker.
-    assert_eq!(
-        rows.iter()
-            .filter_map(|row| match row {
-                StripRow::Agent { pane_id, kind, .. } => Some((*pane_id, kind.as_str())),
-                _ => None,
-            })
-            .collect::<Vec<_>>(),
-        vec![(5, "claude◆"), (3, "codex"), (4, "claude◆")],
-    );
-}
-
-/// The marker cannot be confused for the one the agents pane looks for. That pane
-/// colours the `!` in a box header by *searching* the line for the character, so a
-/// marker sharing it would light up the wrong column — see `render_summary` there.
-#[test]
-fn the_hook_marker_is_not_the_waiting_marker() {
-    assert!(!HOOK_MARKER.contains('!'));
+fn kind_cell_includes_the_provider_marker_and_host() {
     assert_eq!(kind_cell("claude", None, false), "claude");
     assert_eq!(kind_cell("claude", None, true), "claude◆");
     assert_eq!(kind_cell("claude", Some("box"), true), "claude◆@box");
     assert_eq!(kind_cell("claude", Some("box"), false), "claude@box");
 }
 
-/// A pane that has settled on a screen the stored summary was never made for — the
-/// hash it was made for belongs to whatever the pane showed before. Showing the marker
-/// here would tell the user (and the model) the summary describes the current screen
-/// when it does not.
 #[test]
-fn strip_rows_does_not_flag_a_pane_whose_summary_predates_its_current_screen() {
-    let panes = vec![pane(4, "claude", Some("claude"))];
-    let rows = strip_rows(
-        &panes,
-        &manual(&[]),
-        // Idle on hash 2; the summary below was made for hash 1.
-        &Activity::from([(4, (2, 3))]),
-        &owners(&[]),
-        &branches(&[]),
-        &summaries(&[(4, true)]),
-        &no_hooks(),
-    );
-
-    assert_eq!(
-        rows,
-        vec![
-            project("no project"),
-            branch("no branch"),
-            agent(4, "claude", "4 CLA ○")
-        ],
-    );
-}
-
-#[test]
-fn list_json_tells_the_model_what_the_strip_draws() {
+fn list_json_reports_waiting_only_for_agents_with_evidence() {
     let json = list_json(
         &[
             pane(3, "codex", Some("codex")),
@@ -2973,8 +2345,6 @@ fn list_json_tells_the_model_what_the_strip_draws() {
     assert!(value[1].get("awaiting_confirmation").is_none());
 }
 
-/// `awaiting_confirmation` must not disagree with `waiting_marker` — a summary made for
-/// a screen the pane has since moved past does not describe the pane's current state.
 #[test]
 fn list_json_does_not_claim_a_stale_summary_is_awaiting_confirmation() {
     let json = list_json(
@@ -3494,46 +2864,6 @@ fn a_tool_hint_is_short_and_holds_no_control_characters() {
     );
 }
 
-/// The `!` marker, and the two rules behind it. A summary describes one screen and
-/// outlives it, so it is believed only while the pane still shows that screen. A
-/// feed has no screen behind it - it is the state - so it is believed outright.
-#[test]
-fn the_waiting_marker_believes_a_feed_outright_and_a_summary_only_while_it_is_fresh() {
-    let panes = vec![pane(3, "claude", Some("claude"))];
-    let owners = owners(&[]);
-    let branches = branches(&[]);
-
-    // Waiting, with a screen that is still moving and no summary anywhere.
-    let rows = strip_rows(
-        &panes,
-        &manual(&[]),
-        &Activity::from([(3, (9, 0))]),
-        &owners,
-        &branches,
-        &Summaries::new(),
-        &feeds(&[(3, HookPhase::Waiting)]),
-    );
-    assert!(
-        matches!(&rows[2], StripRow::Agent { text, .. } if text.ends_with(" !")),
-        "{rows:?}"
-    );
-
-    // The same pane working: no marker, whatever a stale summary once said.
-    let rows = strip_rows(
-        &panes,
-        &manual(&[]),
-        &Activity::from([(3, (1, 4))]),
-        &owners,
-        &branches,
-        &summaries(&[(3, true)]),
-        &feeds(&[(3, HookPhase::Busy)]),
-    );
-    assert!(
-        matches!(&rows[2], StripRow::Agent { text, .. } if !text.ends_with(" !")),
-        "a feed outranks the summary beside it: {rows:?}"
-    );
-}
-
 /// A pane can be blocked on the user before anything has been written about it,
 /// which the summary path could never say - it only ever answered where a summary
 /// existed, and gated that on the screen not having moved since.
@@ -3604,16 +2934,6 @@ fn a_non_running_pane_does_not_wait_on_a_stale_feed() {
     held.status = AgentStatus::Held;
     let panes = [held];
     let hooks = feeds(&[(3, HookPhase::Waiting)]);
-    let rows = strip_rows(
-        &panes,
-        &manual(&[]),
-        &Activity::new(),
-        &owners(&[]),
-        &branches(&[]),
-        &Summaries::new(),
-        &hooks,
-    );
-    assert!(matches!(&rows[2], StripRow::Agent { text, .. } if !text.ends_with(" !")));
 
     let json = list_json(
         &panes,
@@ -3680,35 +3000,6 @@ fn mention_candidates_are_each_kind_once_then_every_pane_id() {
     assert_eq!(
         mention_candidates(&panes, &manual(&[(5, "reviewer")])),
         vec!["codex", "reviewer", "3", "4", "5"],
-    );
-}
-
-#[test]
-fn strip_rows_omit_tab_titles() {
-    let tabbed = AgentPane {
-        tab: Some((TabId::new(9), "work".to_owned())),
-        ..pane(3, "codex", Some("codex"))
-    };
-    let rows = strip_rows(
-        &[tabbed, pane(5, "aider", Some("aider"))],
-        &manual(&[]),
-        &Activity::new(),
-        &owners(&[]),
-        &branches(&[]),
-        &Summaries::new(),
-        &no_hooks(),
-    );
-    // Nothing to group by, and the headers say so rather than going missing:
-    // a row with no header above it would read as belonging to the one above
-    // that.
-    assert_eq!(
-        rows,
-        vec![
-            project("no project"),
-            branch("no branch"),
-            agent(3, "codex", "3 CDX ?"),
-            agent(5, "aider", "5 AID ?"),
-        ],
     );
 }
 
@@ -3795,321 +3086,6 @@ fn list_json_carries_the_folder_the_project_and_the_branch() {
     assert_eq!(
         serde_json::from_str::<Value>(&json).unwrap(),
         serde_json::json!([{"branch":"topic","cwd":"/work/agent/src","kind":"codex","pane_id":3,"preview":"","project":"agent","source":"auto","status":"running","tab":"tab 9","tab_id":9,"title":"codex"}]),
-    );
-}
-
-#[test]
-fn strip_rows_group_by_activity_before_project_and_follow_status_changes() {
-    let panes: Vec<_> = (1..=6).map(|id| pane(id, "codex", Some("codex"))).collect();
-    let owners = owners(&[(1, "alpha"), (2, "alpha"), (3, "zeta"), (4, "zeta")]);
-    let branches = branches(&[(1, "main"), (2, "main"), (3, "topic"), (4, "topic")]);
-    let activity = Activity::from([
-        (1, (1, 2)),
-        (2, (1, 0)),
-        (3, (1, 2)),
-        (4, (1, 2)),
-        (5, (1, 0)),
-    ]);
-    let mut hooks = feeds(&[(3, HookPhase::Waiting), (4, HookPhase::Busy)]);
-    let rows_for = |hooks: &HookFeeds| {
-        strip_rows(
-            &panes,
-            &manual(&[]),
-            &activity,
-            &owners,
-            &branches,
-            &Summaries::new(),
-            hooks,
-        )
-    };
-    assert_eq!(
-        rows_for(&hooks),
-        vec![
-            project("zeta"),
-            branch("topic"),
-            waiting(3, "codex◆", "3 CDX !"),
-            project("alpha"),
-            branch("main"),
-            agent(2, "codex", "2 CDX ●"),
-            project("zeta"),
-            branch("topic"),
-            agent(4, "codex◆", "4 CDX ●"),
-            project("no project"),
-            branch("no branch"),
-            agent(5, "codex", "5 CDX ●"),
-            project("alpha"),
-            branch("main"),
-            agent(1, "codex", "1 CDX ○"),
-            project("no project"),
-            branch("no branch"),
-            agent(6, "codex", "6 CDX ?"),
-        ]
-    );
-    hooks = feeds(&[(3, HookPhase::Idle), (4, HookPhase::Waiting)]);
-    let ids: Vec<_> = rows_for(&hooks)
-        .into_iter()
-        .filter_map(|row| match row {
-            StripRow::Agent { pane_id, .. } => Some(pane_id),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(ids, vec![4, 2, 5, 1, 3, 6]);
-}
-
-#[test]
-fn strip_rows_sort_by_last_hook_within_activity_groups_before_project() {
-    let mut panes: Vec<_> = (1..=7).map(|id| pane(id, "codex", Some("codex"))).collect();
-    for (pane, timestamp) in panes.iter_mut().zip([
-        Some(10),
-        Some(100),
-        Some(200),
-        Some(30),
-        Some(20),
-        Some(0),
-        None,
-    ]) {
-        pane.last_hook_at_ms = timestamp;
-    }
-    let hooks = feeds(&[
-        (1, HookPhase::Waiting),
-        (2, HookPhase::Busy),
-        (3, HookPhase::Idle),
-        (4, HookPhase::Waiting),
-        (5, HookPhase::Waiting),
-        (6, HookPhase::Waiting),
-        (7, HookPhase::Waiting),
-    ]);
-    let ids = |panes: &[AgentPane]| {
-        strip_rows(
-            panes,
-            &manual(&[]),
-            &Activity::new(),
-            &owners(&[(1, "alpha"), (4, "zeta")]),
-            &BTreeMap::new(),
-            &Summaries::new(),
-            &hooks,
-        )
-        .into_iter()
-        .filter_map(|row| match row {
-            StripRow::Agent { pane_id, .. } => Some(pane_id),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-    };
-    assert_eq!(ids(&panes), vec![4, 5, 1, 6, 7, 2, 3]);
-    // Another hook moves the agent even when its phase has not changed.
-    panes[0].last_hook_at_ms = Some(40);
-    assert_eq!(ids(&panes), vec![1, 4, 5, 6, 7, 2, 3]);
-}
-
-#[test]
-fn strip_rows_break_equal_hook_timestamps_by_project_branch_and_pane() {
-    let mut panes: Vec<_> = (1..=6)
-        .rev()
-        .map(|id| pane(id, "codex", Some("codex")))
-        .collect();
-    for pane in &mut panes {
-        pane.last_hook_at_ms = Some(100);
-    }
-    assert_eq!(
-        strip_rows(
-            &panes,
-            &manual(&[]),
-            &Activity::new(),
-            &owners(&[
-                (1, "zeta"),
-                (2, "alpha"),
-                (3, "alpha"),
-                (4, "alpha"),
-                (6, "alpha")
-            ]),
-            &branches(&[(1, "main"), (2, "zeta"), (3, "alpha"), (4, "alpha")]),
-            &Summaries::new(),
-            &no_hooks(),
-        ),
-        vec![
-            project("alpha"),
-            branch("alpha"),
-            agent(3, "codex", "3 CDX ?"),
-            agent(4, "codex", "4 CDX ?"),
-            branch("zeta"),
-            agent(2, "codex", "2 CDX ?"),
-            branch("no branch"),
-            agent(6, "codex", "6 CDX ?"),
-            project("zeta"),
-            branch("main"),
-            agent(1, "codex", "1 CDX ?"),
-            project("no project"),
-            branch("no branch"),
-            agent(5, "codex", "5 CDX ?"),
-        ]
-    );
-}
-
-#[test]
-fn strip_rows_group_agents_under_their_project() {
-    let panes = vec![
-        in_folder(3, "codex", "/work/pocus", TabId::new(1)),
-        in_folder(4, "aider", "/elsewhere", TabId::new(1)),
-        in_folder(5, "codex", "/work/agent", TabId::new(2)),
-    ];
-    let rows = strip_rows(
-        &panes,
-        &manual(&[]),
-        &Activity::new(),
-        &owners(&[(3, "pocus"), (5, "agent")]),
-        &branches(&[(3, "main"), (5, "main")]),
-        &Summaries::new(),
-        &no_hooks(),
-    );
-
-    // Projects in name order with the unowned agent last, and no row
-    // repeating what the headers above it already say.
-    assert_eq!(
-        rows,
-        vec![
-            project("agent"),
-            branch("main"),
-            agent(5, "codex", "5 CDX ?"),
-            project("pocus"),
-            branch("main"),
-            agent(3, "codex", "3 CDX ?"),
-            project("no project"),
-            branch("no branch"),
-            agent(4, "aider", "4 AID ?"),
-        ],
-    );
-}
-
-/// The case the branch header exists for: one project, two worktrees. The
-/// project is named once and the agents of each checkout sit together.
-#[test]
-fn strip_rows_group_the_worktrees_of_one_project_by_branch() {
-    let panes = vec![
-        in_folder(3, "codex", "/work/agent", TabId::new(1)),
-        in_folder(4, "claude", "/work/trees/topic", TabId::new(2)),
-        in_folder(5, "aider", "/work/agent", TabId::new(1)),
-    ];
-    let rows = strip_rows(
-        &panes,
-        &manual(&[]),
-        &Activity::new(),
-        &owners(&[(3, "agent"), (4, "agent"), (5, "agent")]),
-        &branches(&[(3, "main"), (4, "topic"), (5, "main")]),
-        &Summaries::new(),
-        &no_hooks(),
-    );
-
-    assert_eq!(
-        rows,
-        vec![
-            project("agent"),
-            branch("main"),
-            agent(3, "codex", "3 CDX ?"),
-            agent(5, "aider", "5 AID ?"),
-            branch("topic"),
-            agent(4, "claude", "4 CLA ?"),
-        ],
-    );
-}
-
-/// An agent on another machine has to say so on its own line. Which machine
-/// you are about to send input to is not decoration — two agents in the same
-/// folder on different hosts are doing different work.
-#[test]
-fn strip_rows_name_the_host_of_a_remote_agent() {
-    let mut remote = pane(3, "", Some("claude"));
-    remote.host = Some("build-box".to_owned());
-    let local = pane(4, "", Some("claude"));
-
-    let rows = strip_rows(
-        &[remote, local],
-        &manual(&[]),
-        &Activity::new(),
-        &owners(&[]),
-        &branches(&[]),
-        &summaries(&[]),
-        &no_hooks(),
-    );
-
-    assert_eq!(
-        rows,
-        vec![
-            project("no project"),
-            branch("no branch"),
-            agent(3, "claude", "3 CLA@build-box ?"),
-            agent(4, "claude", "4 CLA ?"),
-        ],
-    );
-}
-
-/// A checkout nobody named still has a branch, and an agent in one is still
-/// worth telling apart from an agent in the next.
-#[test]
-fn strip_rows_group_by_branch_without_a_project() {
-    let panes = vec![
-        in_folder(3, "codex", "/work/one", TabId::new(1)),
-        in_folder(4, "codex", "/work/two", TabId::new(2)),
-    ];
-    let rows = strip_rows(
-        &panes,
-        &manual(&[]),
-        &Activity::new(),
-        &owners(&[]),
-        &branches(&[(3, "main"), (4, "topic")]),
-        &Summaries::new(),
-        &no_hooks(),
-    );
-
-    assert_eq!(
-        rows,
-        vec![
-            project("no project"),
-            branch("main"),
-            agent(3, "codex", "3 CDX ?"),
-            branch("topic"),
-            agent(4, "codex", "4 CDX ?"),
-        ],
-    );
-}
-
-/// An agent whose folder has not been asked about yet has no branch to
-/// group under, and waits under the header that says so rather than joining
-/// whichever branch happens to be nearby. The shape matters: this is what
-/// the picker draws for the round trip between a pane appearing in a
-/// worktree and Git answering about it, and it must not read as a claim.
-#[test]
-fn an_agent_whose_branch_is_not_known_yet_waits_under_its_own_header() {
-    let panes = vec![
-        in_folder(3, "codex", "/work/agent", TabId::new(1)),
-        in_folder(
-            4,
-            "claude",
-            "/work/agent/.claude/worktrees/topic",
-            TabId::new(2),
-        ),
-    ];
-    let rows = strip_rows(
-        &panes,
-        &manual(&[]),
-        &Activity::new(),
-        &owners(&[(3, "agent"), (4, "agent")]),
-        // Pane 4's folder is in the project, but no probe has answered for
-        // it yet.
-        &branches(&[(3, "main")]),
-        &Summaries::new(),
-        &no_hooks(),
-    );
-
-    assert_eq!(
-        rows,
-        vec![
-            project("agent"),
-            branch("main"),
-            agent(3, "codex", "3 CDX ?"),
-            branch("no branch"),
-            agent(4, "claude", "4 CLA ?"),
-        ],
     );
 }
 
@@ -4310,892 +3286,68 @@ fn a_tab_that_two_projects_disagree_over_stays_unassigned() {
     assert!(tab_projects(&panes, &manual(&[]), &owners).is_empty());
 }
 
-// -- the idle summary in the history half --------------------------------
-
 /// History rows as they read, for the assertions that are about the words rather than
 /// about how they are painted.
 fn texts(lines: &[MdLine]) -> Vec<&str> {
     lines.iter().map(|line| line.text.as_str()).collect()
 }
 
-fn a_summary(text: &str, awaiting: bool) -> Summary {
-    Summary {
-        text: text.to_owned(),
-        title: "running the tests".to_owned(),
-        awaiting,
-        hash: 1,
-        created_at_ms: None,
+fn preview_lines(kind: &str, text: &str, width: usize) -> Vec<MdLine> {
+    EntryPresentation::new(kind, text, false).lines(kind, width, &age_gutter(10, Some(10)))
+}
+
+#[test]
+fn entry_previews_cap_long_partial_and_truncated_text() {
+    for kind in ["message", "tool_call", "tool_result", "result"] {
+        for (text, truncated) in [
+            (
+                "first\n\nsecond\n\nthird\n\nfourth\n\nfifth".to_owned(),
+                false,
+            ),
+            ("界".repeat(ENTRY_HEAD_BYTES), false),
+            ("a short excerpt".to_owned(), true),
+        ] {
+            let rows = EntryPresentation::new(kind, &text, truncated).lines(kind, 40, "now ");
+            assert!(rows.len() <= MAX_ENTRY_ROWS);
+            assert_eq!(rows.last().unwrap().text, format!("    {CAPPED_MARKER}"));
+        }
     }
+    let rows = preview_lines("tool_call", "one\ntwo\nthree\nfour", 40);
+    assert_eq!(rows.len(), MAX_ENTRY_ROWS);
+    assert_eq!(rows.last().unwrap().text, "    four");
 }
 
-/// The model's words, wrapped to the half and nothing else: no frame, no ceiling. The
-/// box this replaced cut at six rows because it had six rows to give; the half scrolls.
 #[test]
-fn an_idle_summary_is_the_model_s_words_wrapped_to_the_half() {
-    let history = summary_history(
-        7,
-        "claude",
-        &a_summary("Ran the tests, all green.", false),
-        false,
-        30,
-        0,
-    );
-    assert_eq!(history.label, "7 · claude");
-    assert_eq!(texts(&history.entries), ["Ran the tests, all green."]);
-
-    let long = "word ".repeat(200);
-    let long = summary_history(7, "claude", &a_summary(&long, false), false, 30, 0);
-    assert!(
-        long.entries.len() > 6,
-        "every line of it, for the half to window, past the box's old ceiling of {}",
-        long.entries.len()
-    );
-    // Uncapped, unlike a run's events: there is one of these and nothing beside it
-    // competing for the room. It is still one event, so a cursor can open it in full.
-    assert!(long.entries.len() > MAX_ENTRY_ROWS);
-    assert_eq!(long.events.len(), 1);
-    assert_eq!(long.events[0].start, 0);
-    assert_eq!(long.events[0].len, long.entries.len());
-    assert_eq!(long.events[0].kind, "summary");
-}
-
-/// One event gets four rows of the timeline and no more, the last of them saying how much
-/// was left out. Before the cap a single talkative result filled the half and pushed
-/// everything either side of it out of view, which is the opposite of what a timeline is
-/// for.
-#[test]
-fn a_long_event_is_capped_at_four_rows_that_name_what_is_missing() {
-    let mut run = a_pane_run();
-    run.entries = vec![RunEntry {
-        worker_id: None,
-        conversation_turn_id: None,
-        tool: None,
-        revision: 1,
-        event_id: None,
-        kind: RunEntryKind::Prompt,
-        // Ten lines of it at this width, against the four the cap allows.
-        text: "word ".repeat(50),
-        created_at_ms: None,
-    }];
-
-    let history = run_history(&run, 30, 100, 0);
-    assert_eq!(history.entries.len(), MAX_ENTRY_ROWS);
-    // Three rows kept, and the marker speaks for everything from the fourth on.
-    assert_eq!(
-        history.entries.last().expect("four rows").text.trim(),
-        CAPPED_MARKER
-    );
-
-    // The event keeps the whole of what it said, which is what makes the cap honest: the
-    // pane opens this rather than the three rows it drew.
-    assert_eq!(history.events.len(), 1);
-    assert_eq!(&*history.events[0].text, run.entries[0].text);
-    assert_eq!(history.events[0].kind, "prompt");
-    assert_eq!(history.events[0].len, MAX_ENTRY_ROWS);
-}
-
-/// A run shaped like a real one: every kind the timeline draws, a harness prompt that is
-/// drawn as its digest, an entry too long for the cap, entries with and without stamps, and
-/// a rolling summary.
-fn a_mixed_run() -> AgentRun {
-    let mut run = a_pane_run();
-    let entry = |revision: u64, kind: RunEntryKind, text: String, created_at_ms| RunEntry {
-        worker_id: None,
-        conversation_turn_id: None,
-        tool: None,
-        revision,
-        event_id: None,
-        kind,
-        text,
-        created_at_ms,
-    };
-    run.entries = vec![
-        entry(
-            1,
-            RunEntryKind::Prompt,
-            "fix the **flaky** test".to_owned(),
-            Some(0),
-        ),
-        entry(2, RunEntryKind::Prompt, task_notification(3), Some(60_000)),
-        entry(
-            3,
-            RunEntryKind::Plan,
-            "- one\n- two\n\n# Then\n\ndone".to_owned(),
-            None,
-        ),
-        entry(
-            4,
-            RunEntryKind::Message,
-            "word ".repeat(80),
-            Some(3_600_000),
-        ),
-        entry(
-            5,
-            RunEntryKind::Summary,
-            "Fixed it.".to_owned(),
-            Some(7_200_000),
-        ),
-    ];
-    run.summary = Some(a_summary("Fixed it, and ran the suite.", false));
-    run
-}
-
-/// Keeping the parse is only allowed to change what the half costs, never what it draws:
-/// one `ParsedRun` walked through several widths draws exactly what a fresh `run_history`
-/// draws at each of them, and a later minute re-reads every age.
-#[test]
-fn a_kept_parse_draws_what_a_fresh_one_draws_at_every_width() {
-    let run = a_mixed_run();
-    let mut parsed = ParsedRun::new(&run);
-    for (width, now) in [(80, 100), (30, 100), (57, 90_000_000), (80, 100)] {
-        assert_eq!(
-            parsed.lines(width, now, 0, None),
-            run_history(&run, width, now, 0),
-            "width {width} at {now}"
-        );
-    }
-    // Resizing and the clock re-wrap and re-stamp; they never parse.
-    assert_eq!(parsed.parses, 6);
-}
-
-/// A run that grew by an entry costs the parse of that entry, and draws what the whole
-/// run parsed afresh draws.
-#[test]
-fn a_grown_run_parses_only_what_is_new() {
-    let mut run = a_mixed_run();
-    let mut parsed = ParsedRun::new(&run);
-    let _ = parsed.lines(60, 100, 0, None);
-    let before = parsed.parses;
-
-    run.entries.push(RunEntry {
-        worker_id: None,
-        conversation_turn_id: None,
-        tool: None,
-        revision: 6,
-        event_id: None,
-        kind: RunEntryKind::Question,
-        text: "Shall I push?".to_owned(),
-        created_at_ms: Some(8_000_000),
-    });
-    parsed.update(&run);
-    assert_eq!(
-        parsed.lines(60, 100, 0, None),
-        run_history(&run, 60, 100, 0)
-    );
-    assert_eq!(parsed.parses - before, 1, "only the question");
-}
-
-/// A revision that comes back a different length is parsed again rather than drawn as what
-/// it used to say - and so is a rolling summary that changed. Only the length is read of a
-/// recorded entry (see `ParsedEvent::is`), so the rewrite here is deliberately not the
-/// length it was.
-#[test]
-fn an_entry_that_changed_is_parsed_again() {
-    let mut run = a_mixed_run();
-    let mut parsed = ParsedRun::new(&run);
-    let _ = parsed.lines(60, 100, 0, None);
-    let before = parsed.parses;
-
-    run.entries[0].text = "fix the *other* test".to_owned();
-    assert_ne!(
-        run.entries[0].text.len(),
-        a_mixed_run().entries[0].text.len()
-    );
-    run.summary = Some(a_summary("Something else entirely.", true));
-    parsed.update(&run);
-    assert_eq!(
-        parsed.lines(60, 100, 0, None),
-        run_history(&run, 60, 100, 0)
-    );
-    assert_eq!(parsed.parses - before, 2);
-
-    // And one the run dropped is dropped here too.
-    run.entries.remove(1);
-    parsed.update(&run);
-    assert_eq!(
-        parsed.lines(60, 100, 0, None),
-        run_history(&run, 60, 100, 0)
-    );
-}
-
-/// The rolling summary is rewritten in place, so it is recognised by what it says and not
-/// by its length: one that came back the same size saying something else is parsed again.
-#[test]
-fn a_summary_rewritten_to_the_same_length_is_parsed_again() {
-    let mut run = a_mixed_run();
-    let mut parsed = ParsedRun::new(&run);
-    let _ = parsed.lines(60, 100, 0, None);
-    let before = parsed.parses;
-
-    let old = run.summary.as_ref().expect("a summary").text.clone();
-    let new = "Broke it, and ran the suite.";
-    assert_eq!(old.len(), new.len());
-    run.summary = Some(a_summary(new, false));
-    parsed.update(&run);
-    assert_eq!(
-        parsed.lines(60, 100, 0, None),
-        run_history(&run, 60, 100, 0)
-    );
-    assert_eq!(parsed.parses - before, 1, "only the summary");
-}
-
-/// Entries are recognised by revision, and revisions are only unique within a run, so a
-/// parse handed another run starts over: its revision 1 is not this one's, however alike
-/// the two look from outside.
-#[test]
-fn another_run_is_parsed_afresh_however_alike_its_revisions_are() {
-    let run = a_mixed_run();
-    let mut parsed = ParsedRun::new(&run);
-    let _ = parsed.lines(60, 100, 0, None);
-
-    let mut other = run.clone();
-    other.id = "claude:session-2".to_owned();
-    other.entries[0].text = "fix the **stale** test".to_owned();
-    assert_eq!(other.entries[0].text.len(), run.entries[0].text.len());
-    parsed.update(&other);
-    assert_eq!(
-        parsed.lines(60, 100, 0, None),
-        run_history(&other, 60, 100, 0)
-    );
-    assert!(parsed
-        .lines(60, 100, 0, None)
-        .entries
-        .iter()
-        .any(|line| line.text.contains("stale")));
-}
-
-/// A stamp is read by the gutter and nothing else, so an entry whose stamp was corrected
-/// keeps its parse - and is still drawn with the age the new stamp gives it.
-#[test]
-fn a_restamped_entry_is_not_parsed_again() {
-    let mut run = a_mixed_run();
-    let mut parsed = ParsedRun::new(&run);
-    let _ = parsed.lines(60, 90_000_000, 0, None);
-    let before = parsed.parses;
-
-    // A new age, a stamp where there was none - which widens the gutter the rows were
-    // wrapped beside - and the same for the rolling summary.
-    run.entries[0].created_at_ms = Some(89_000_000);
-    run.entries[2].created_at_ms = Some(60_000);
-    run.summary.as_mut().expect("a summary").created_at_ms = Some(80_000_000);
-    parsed.update(&run);
-    assert_eq!(
-        parsed.lines(60, 90_000_000, 0, None),
-        run_history(&run, 60, 90_000_000, 0)
-    );
-    assert_eq!(parsed.parses, before);
-}
-
-/// A minute on, the timeline restamped in place is the one drawn afresh at that minute -
-/// and one of another shape than the parse would draw is refused and left as it was.
-#[test]
-fn a_restamped_timeline_is_the_one_drawn_at_the_new_minute() {
-    let run = a_mixed_run();
-    let mut parsed = ParsedRun::new(&run);
-    let mut lines = parsed.lines(60, 100, 0, None);
-    for now in [90_000_000, 90_060_000, 200_000_000, 200_000_000] {
-        assert!(parsed.restamp(&mut lines, now), "at {now}");
-        assert_eq!(lines, run_history(&run, 60, now, 0), "at {now}");
-    }
-
-    let mut other = HistoryLines::default();
-    assert!(!parsed.restamp(&mut other, 5));
-    assert_eq!(other, HistoryLines::default());
-}
-
-/// The timeline's parse is handed to a reader only where it is the whole of the event's
-/// text - and only for that very event, not another holding the same words.
-#[test]
-fn only_an_event_parsed_whole_shares_its_parse() {
-    let run = a_mixed_run();
-    let mut parsed = ParsedRun::new(&run);
-    let lines = parsed.lines(60, 100, 0, None);
-    let options = crate::markdown::Options::compact();
-
-    let blocks = parsed
-        .whole_blocks(&lines.events[0].text)
-        .expect("a short prompt is parsed whole");
-    assert_eq!(
-        crate::markdown::wrap(&blocks, 40, options),
-        crate::markdown::render(&run.entries[0].text, 40, options)
-    );
-    assert!(
-        parsed.whole_blocks(&lines.events[1].text).is_none(),
-        "a prompt drawn as its digest"
-    );
-    assert!(
-        parsed
-            .whole_blocks(&Arc::from(&*lines.events[0].text))
-            .is_none(),
-        "the same words, somewhere else"
-    );
-
-    let mut long = a_pane_run();
-    long.entries = vec![RunEntry {
-        worker_id: None,
-        conversation_turn_id: None,
-        tool: None,
-        revision: 1,
-        event_id: None,
-        kind: RunEntryKind::Message,
-        text: "word ".repeat(ENTRY_HEAD_BYTES),
-        created_at_ms: None,
-    }];
-    let mut parsed = ParsedRun::new(&long);
-    let lines = parsed.lines(60, 100, 0, None);
-    assert!(
-        parsed.whole_blocks(&lines.events[0].text).is_none(),
-        "an event parsed only in part"
-    );
-}
-
-/// An entry that is one enormous block - a paragraph, a code fence, a table - is parsed
-/// and wrapped only as far as the timeline draws it, and is still capped and still opens
-/// whole. The cap used to stop only between blocks, so an entry like these was wrapped in
-/// full on every resize step and then cut to four rows.
-#[test]
-fn one_enormous_block_is_parsed_only_as_far_as_its_head() {
-    let table = std::iter::once("| id | what |\n|---|---|".to_owned())
-        .chain((0..4_000).map(|n| format!("| {n} | {} |", "cell ".repeat(4))))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let fence = format!(
-        "```\n{}\n```",
-        (0..5_000)
-            .map(|n| format!("let line_{n} = {n};"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    );
-    for (shape, text) in [
-        ("paragraph", "word ".repeat(20_000)),
-        ("fence", fence),
-        ("table", table),
+fn entry_previews_wrap_at_the_current_width_and_refresh_the_age() {
+    for (kind, text) in [
+        ("summary", "- **first**\n- second"),
+        ("result", "# Heading\n\n> some quoted words"),
+        ("prompt", "**hello** 界\n\n- first\n- second"),
+        ("message", "a message that goes on for quite some time"),
+        ("tool_result", "literal **text**\n- a second line"),
     ] {
-        assert!(text.len() >= 100_000, "{shape} is {} bytes", text.len());
-        let mut run = a_pane_run();
-        run.entries = vec![RunEntry {
-            worker_id: None,
-            conversation_turn_id: None,
-            tool: None,
-            revision: 1,
-            event_id: None,
-            kind: RunEntryKind::Message,
-            text: text.clone(),
-            created_at_ms: None,
-        }];
-
-        let parsed = ParsedRun::new(&run);
-        assert!(
-            parsed.parsed_chars() <= ENTRY_HEAD_BYTES,
-            "{shape} kept {} characters",
-            parsed.parsed_chars()
-        );
-
-        let history = run_history(&run, 60, 100, 0);
-        assert_eq!(history.entries.len(), MAX_ENTRY_ROWS, "{shape}");
-        assert_eq!(
-            history.entries.last().expect("four rows").text.trim(),
-            CAPPED_MARKER,
-            "{shape}"
-        );
-        assert_eq!(&*history.events[0].text, text, "{shape} opens whole");
-    }
-}
-
-/// An event parsed only in part says there is more even when its head fits: what was
-/// parsed is not all it said. Whole, the same rows are left alone.
-#[test]
-fn a_partly_parsed_event_is_capped_however_short_its_head() {
-    let rows = vec![MdLine::plain("one"), MdLine::plain("two")];
-    let whole = cap_rows(rows.clone(), 2, true);
-    assert_eq!(whole, rows);
-
-    let part = cap_rows(rows, 2, false);
-    assert_eq!(part.len(), 3);
-    assert_eq!(part[..2], whole[..]);
-    assert_eq!(part[2].text.trim(), CAPPED_MARKER);
-}
-
-/// A head is only ever a saving: on text short enough to be parsed whole, the timeline is
-/// the one the whole parse draws, at every width.
-#[test]
-fn a_parsed_head_draws_what_the_whole_parse_draws() {
-    let run = a_mixed_run();
-    for width in [20, 30, 57, 80] {
-        let Some(inner) = wrap_width(width) else {
-            continue;
-        };
-        for entry in &run.entries {
-            let whole = crate::markdown::parse(&entry.text);
-            let (head, complete) =
-                crate::markdown::parse_head(&entry.text, ENTRY_HEAD_BLOCKS, ENTRY_HEAD_BYTES);
-            let draw = |blocks: &[crate::markdown::MdBlock], complete| {
-                cap_rows(
-                    labelled_blocks(blocks, "message", 3, inner, LABEL_STYLE).0,
-                    3,
-                    complete,
-                )
-            };
-            assert_eq!(
-                draw(&head, complete),
-                draw(&whole, true),
-                "{:?} at {width}",
-                entry.text
-            );
+        let mut entry = EntryPresentation::new(kind, text, false);
+        for width in [60, 22, 30, 60] {
+            let lines = entry.lines(kind, width, "now ");
+            assert_eq!(lines, preview_lines(kind, text, width));
+            assert!(lines.iter().all(|row| row.text.width() <= width));
+            assert_eq!(lines[0].styles[0].color, Some(1));
+            assert!(!lines[0].styles[0].dim);
+            let aged = entry.lines(kind, width, " 2m ");
+            assert!(aged[0].text.starts_with(" 2m "));
+            assert_eq!(&lines[1..], &aged[1..]);
         }
     }
 }
 
-/// An event that fits is left alone: the marker costs a row, so spending one to say "one
-/// more line" would show less than saying nothing.
-#[test]
-fn an_event_that_fits_the_cap_grows_no_marker() {
-    let mut run = a_pane_run();
-    run.entries = vec![RunEntry {
-        worker_id: None,
-        conversation_turn_id: None,
-        tool: None,
-        revision: 1,
-        event_id: None,
-        kind: RunEntryKind::Prompt,
-        // Four list items fill the cap without a label row.
-        text: "- one\n- two\n- three\n- four".to_owned(),
-        created_at_ms: None,
-    }];
-    let history = run_history(&run, 40, 100, 0);
-    assert_eq!(history.entries.len(), MAX_ENTRY_ROWS);
-    assert!(
-        !history.entries.last().unwrap().text.contains('…'),
-        "{:?}",
-        texts(&history.entries)
-    );
-}
-
-/// The spans tile the rows: every row of the half belongs to exactly one event, so a
-/// cursor on an event and a window over the lines can be read against each other.
-#[test]
-fn the_event_spans_tile_the_rows_they_were_drawn_from() {
-    let mut run = a_pane_run();
-    run.summary = Some(a_summary("Ran the tests, all green.", false));
-    run.entries = vec![
-        RunEntry {
-            worker_id: None,
-            conversation_turn_id: None,
-            tool: None,
-            revision: 1,
-            event_id: None,
-            kind: RunEntryKind::Prompt,
-            text: "word ".repeat(50),
-            created_at_ms: Some(40),
-        },
-        RunEntry {
-            worker_id: None,
-            conversation_turn_id: None,
-            tool: None,
-            revision: 2,
-            event_id: None,
-            kind: RunEntryKind::Question,
-            text: "Ship it?".to_owned(),
-            created_at_ms: None,
-        },
-    ];
-
-    let history = run_history(&run, 40, 100, 0);
-    assert_eq!(
-        history.events.len(),
-        3,
-        "two entries and the rolling summary"
-    );
-    let mut at = 0;
-    for event in &history.events {
-        assert_eq!(event.start, at, "no gap and no overlap");
-        assert!(event.len > 0 && event.len <= MAX_ENTRY_ROWS);
-        at = event.end();
-    }
-    assert_eq!(at, history.entries.len(), "and nothing left over");
-
-    // The stamp travels with the event, so a reader's divider can go on ticking.
-    assert_eq!(history.events[0].created_at_ms, Some(40));
-    assert_eq!(&*history.events[1].text, "Ship it?");
-    assert_eq!(history.events[2].kind, "summary");
-    assert_eq!(&*history.events[2].text, "Ran the tests, all green.");
-}
-
-/// Everything in the half is markdown by the time it gets here - a prompt is what the user
-/// typed, a result is a model's last message - so it is drawn as markdown rather than as
-/// the asterisks and hashes it is spelled with.
-#[test]
-fn a_run_s_history_is_rendered_as_markdown() {
-    let mut run = a_pane_run();
-    run.summary = Some(a_summary("Ran the **tests**, all green.", false));
-    run.entries = vec![RunEntry {
-        worker_id: None,
-        conversation_turn_id: None,
-        tool: None,
-        revision: 1,
-        event_id: None,
-        kind: RunEntryKind::Prompt,
-        text: "Do it:\n\n- one\n- two".to_owned(),
-        created_at_ms: None,
-    }];
-
-    let history = run_history(&run, 40, 100, 0);
-    assert_eq!(
-        texts(&history.entries),
-        [
-            "                                Do it:",
-            "                                • one",
-            "                                • two",
-            "    summary: Ran the tests, all green.",
-        ],
-        "the list is a list, the label rides on the prose above it, and the summary is the              newest row rather than a block above them - no asterisks in any of it"
-    );
-
-    // and the emphasis landed on the word rather than on the whole line
-    let summary = history.entries.last().unwrap();
-    let emphasised: String = summary
-        .text
-        .chars()
-        .zip(&summary.styles)
-        .filter(|(_, style)| style.bold)
-        .map(|(ch, _)| ch)
-        .collect();
-    assert_eq!(
-        emphasised, "summary: tests",
-        "the model's emphasis, and the label that marks the row as a summary"
-    );
-    assert!(
-        summary.styles[AGE_WIDTH..AGE_WIDTH + 8]
-            .iter()
-            .all(|style| !style.dim),
-        "the summary's label is the one piece of furniture that is not dimmed"
-    );
-}
-
-/// Outgoing lists keep their markers and align together without a label row.
-#[test]
-fn outgoing_lists_keep_their_markers() {
-    let mut run = a_pane_run();
-    run.summary = None;
-    run.entries = vec![
-        RunEntry {
-            worker_id: None,
-            conversation_turn_id: None,
-            tool: None,
-            revision: 1,
-            event_id: None,
-            kind: RunEntryKind::Prompt,
-            text: "1. one\n2. two".to_owned(),
-            created_at_ms: None,
-        },
-        RunEntry {
-            worker_id: None,
-            conversation_turn_id: None,
-            tool: None,
-            revision: 2,
-            event_id: None,
-            kind: RunEntryKind::Prompt,
-            text: "- one\n- two".to_owned(),
-            created_at_ms: None,
-        },
-    ];
-
-    assert_eq!(
-        texts(&run_history(&run, 40, 100, 0).entries),
-        [
-            "                                1. one", // the numbering kept, and its column with it
-            "                                2. two",
-            "                                 • one",
-            "                                 • two",
-        ],
-    );
-}
-
-/// A summary opening with a marker gives the label a row of its own, the same as any other
-/// entry: `summary: - ran the tests` is not a bullet, and gluing the label onto the marker
-/// would take the column its continuation rows are indented to.
 #[test]
 fn a_summary_that_opens_with_a_marker_gives_the_label_a_row() {
-    let mut run = a_pane_run();
-    run.summary = Some(a_summary("- ran the tests", false));
-    let history = run_history(&run, 40, 100, 0);
+    let rows = preview_lines("summary", "- first\n- second", 40);
     assert_eq!(
-        texts(&history.entries),
-        ["    summary:", "    • ran the tests"]
+        texts(&rows),
+        ["now summary:", "    • first", "    • second"]
     );
-
-    run.summary = Some(a_summary("ran the tests", false));
-    let history = run_history(&run, 40, 100, 0);
-    assert_eq!(texts(&history.entries), ["    summary: ran the tests"]);
-}
-
-/// The rolling summary is the newest row of the timeline rather than a block above it, and
-/// it scrolls away with everything else - which is the whole point of unpinning it.
-#[test]
-fn the_rolling_summary_is_the_newest_row_of_the_timeline() {
-    let mut run = a_pane_run();
-    run.summary = Some(a_summary("Ran the tests.", false));
-    run.entries = vec![
-        RunEntry {
-            worker_id: None,
-            conversation_turn_id: None,
-            tool: None,
-            revision: 1,
-            event_id: None,
-            kind: RunEntryKind::Prompt,
-            text: "run the tests".to_owned(),
-            created_at_ms: None,
-        },
-        RunEntry {
-            worker_id: None,
-            conversation_turn_id: None,
-            tool: None,
-            revision: 2,
-            event_id: None,
-            kind: RunEntryKind::Question,
-            text: "which ones?".to_owned(),
-            created_at_ms: None,
-        },
-    ];
-    assert_eq!(
-        texts(&run_history(&run, 40, 100, 0).entries),
-        [
-            "                         run the tests",
-            "    question: which ones?",
-            "    summary: Ran the tests.",
-        ],
-    );
-}
-
-/// A summary somebody asked for is both the newest entry and the rolling one, and saying it
-/// twice under itself reads as a bug rather than as a history.
-#[test]
-fn a_rolling_summary_that_repeats_the_newest_filed_one_is_drawn_once() {
-    let mut run = a_pane_run();
-    run.summary = Some(a_summary("  Ran the tests.  ", false));
-    run.entries = vec![RunEntry {
-        worker_id: None,
-        conversation_turn_id: None,
-        tool: None,
-        revision: 1,
-        event_id: None,
-        kind: RunEntryKind::Summary,
-        // What `push_summary_entry` files: the trimmed text of the same summary.
-        text: "Ran the tests.".to_owned(),
-        created_at_ms: None,
-    }];
-    assert_eq!(
-        texts(&run_history(&run, 60, 100, 0).entries),
-        ["    summary: Ran the tests."],
-    );
-
-    // A summary that has moved on since is a second row, where it was made.
-    run.summary = Some(a_summary("Ran the tests and shipped it.", false));
-    assert_eq!(
-        texts(&run_history(&run, 60, 100, 0).entries),
-        [
-            "    summary: Ran the tests.",
-            "    summary: Ran the tests and shipped it."
-        ],
-    );
-}
-
-/// The half has eight rows on a normal pane, so a paragraph break costs an eighth of what
-/// there is to read. The conversation, with the whole pane, keeps its air.
-#[test]
-fn the_half_draws_the_blocks_hard_against_each_other() {
-    let mut run = a_pane_run();
-    run.summary = None;
-    run.entries = vec![RunEntry {
-        worker_id: None,
-        conversation_turn_id: None,
-        tool: None,
-        revision: 1,
-        event_id: None,
-        kind: RunEntryKind::Prompt,
-        text: "first\n\nsecond".to_owned(),
-        created_at_ms: None,
-    }];
-    assert_eq!(
-        texts(&run_history(&run, 40, 100, 0).entries),
-        [
-            "                                first",
-            "                                second"
-        ]
-    );
-}
-
-/// A result that opens with a bullet or a heading is still one: splicing `result: ` into
-/// the source would have made it neither, so the label takes a line of its own instead.
-#[test]
-fn a_label_never_swallows_the_block_it_names() {
-    let mut run = a_pane_run();
-    run.summary = None;
-    run.outcome = RunOutcome::Completed;
-    run.summarized_revision = 0;
-    run.entries = vec![RunEntry {
-        worker_id: None,
-        conversation_turn_id: None,
-        tool: None,
-        revision: 1,
-        event_id: None,
-        kind: RunEntryKind::Result,
-        text: "- one\n- two".to_owned(),
-        created_at_ms: None,
-    }];
-    assert_eq!(
-        texts(&run_history(&run, 40, 100, 0).entries),
-        ["    result:", "    • one", "    • two"]
-    );
-}
-
-/// The label shares the first row with the prose, and the host truncates a line rather
-/// than wrapping it - so wrapping to the whole half and *then* putting the label on would
-/// cut the tail off the first row of every entry in the pane.
-#[test]
-fn no_history_row_is_wider_than_the_half() {
-    let mut run = a_pane_run();
-    run.outcome = RunOutcome::Completed;
-    run.summarized_revision = 0;
-    run.summary = Some(a_summary(
-        "Moved the renderer into agent-proto so both panes draw one dialect.",
-        false,
-    ));
-    run.entries = vec![RunEntry {
-        worker_id: None,
-        conversation_turn_id: None,
-        tool: None,
-        revision: 1,
-        event_id: None,
-        kind: RunEntryKind::Result,
-        text: "Every word of this sentence is short enough to fit but the whole of it is not"
-            .to_owned(),
-        created_at_ms: None,
-    }];
-
-    for width in [HISTORY_MIN_COLS + 2, 30, 46, 80] {
-        let history = run_history(&run, width, 100, 0);
-        let inner = width - 2;
-        for line in &history.entries {
-            assert!(line.text.width() <= inner, "{width}: {:?}", line.text);
-        }
-    }
-}
-
-/// One `AgentRun` to vary, the way the pane receives them.
-/// The age is the first thing on the row, in a column of its own, and an entry with no
-/// recorded time keeps that column clear rather than closing it up - so every label in
-/// the half starts at the same place and the times can be read straight down.
-#[test]
-fn an_entry_wears_its_age_in_the_left_hand_column() {
-    let mut run = a_pane_run();
-    run.summary = None;
-    let minute = 60_000;
-    run.entries = vec![
-        RunEntry {
-            worker_id: None,
-            conversation_turn_id: None,
-            tool: None,
-            revision: 1,
-            event_id: None,
-            kind: RunEntryKind::Prompt,
-            text: "run the tests".to_owned(),
-            created_at_ms: Some(100 * minute),
-        },
-        RunEntry {
-            worker_id: None,
-            conversation_turn_id: None,
-            tool: None,
-            revision: 2,
-            event_id: None,
-            kind: RunEntryKind::Question,
-            text: "which ones?".to_owned(),
-            created_at_ms: Some(105 * minute),
-        },
-        RunEntry {
-            worker_id: None,
-            conversation_turn_id: None,
-            tool: None,
-            revision: 3,
-            event_id: None,
-            kind: RunEntryKind::Plan,
-            text: "all of them".to_owned(),
-            // Recorded before there was a time to record.
-            created_at_ms: None,
-        },
-    ];
-
-    let history = run_history(&run, 60, 106 * minute, 0);
-    assert_eq!(
-        texts(&history.entries),
-        [
-            " 6m                                          run the tests",
-            " 1m question: which ones?",
-            "    plan: all of them",
-        ],
-    );
-    assert!(
-        history.entries.iter().skip(1).all(|line| line
-            .text
-            .char_indices()
-            .nth(AGE_WIDTH)
-            .is_some_and(|(_, ch)| ch.is_alphabetic())),
-        "every label starts in the same column, whether its entry has a time or not"
-    );
-}
-
-/// The age is painted to be read as a column rather than as more label: undimmed and in
-/// the navigation colour, independent of the outgoing prompt color.
-#[test]
-fn the_age_is_the_undimmed_part_of_the_furniture() {
-    let mut run = a_pane_run();
-    run.summary = None;
-    run.entries = vec![RunEntry {
-        worker_id: None,
-        conversation_turn_id: None,
-        tool: None,
-        revision: 1,
-        event_id: None,
-        kind: RunEntryKind::Prompt,
-        text: "run the tests".to_owned(),
-        created_at_ms: Some(0),
-    }];
-
-    let history = run_history(&run, 60, 5 * 60_000, 0);
-    let row = &history.entries[0];
-    assert!(
-        row.styles[..AGE_WIDTH]
-            .iter()
-            .all(|style| !style.dim && style.color == Some(1)),
-        "the age"
-    );
-    assert!(
-        row.styles[row.styles.len() - "run the tests".len()..]
-            .iter()
-            .all(|style| !style.dim && style.color == Some(0)),
-        "the outgoing prompt uses its theme color"
-    );
-}
-
-/// A rolling summary is a row of the timeline like any other, so it says how old it is
-/// too - and says nothing where the daemon that made it predates the stamp.
-#[test]
-fn a_rolling_summary_wears_its_age_as_well() {
-    let mut run = a_pane_run();
-    run.summary = Some(Summary {
-        created_at_ms: Some(0),
-        ..a_summary("Ran the tests.", false)
-    });
-    assert_eq!(
-        texts(&run_history(&run, 60, 3 * 3_600_000, 0).entries),
-        [" 3h summary: Ran the tests."],
-    );
-
-    run.summary = Some(a_summary("Ran the tests.", false));
-    assert_eq!(
-        texts(&run_history(&run, 60, 3 * 3_600_000, 0).entries),
-        ["    summary: Ran the tests."],
-    );
+    assert!(rows[0].styles[AGE_WIDTH].bold);
 }
 
 /// The buckets, at the edges. Truncated rather than rounded: a row cares that an entry is
@@ -5302,34 +3454,7 @@ fn a_pane_run() -> AgentRun {
         summarized_revision: 0,
         summary: None,
         entries: Vec::new(),
-        omitted_entries: 0,
     }
-}
-
-/// The claim the strip's `!` makes, on the divider the user is already reading - and made
-/// from the row's flag, so the two cannot disagree.
-#[test]
-fn a_blocked_agent_is_marked_on_the_divider() {
-    let waiting = summary_history(7, "claude", &a_summary("Shall I?", true), true, 30, 0);
-    assert_eq!(waiting.label, "7 · claude !");
-    // An agent that merely finished is not.
-    let done = summary_history(7, "claude", &a_summary("Shall I?", false), false, 30, 0);
-    assert!(!done.label.contains('!'), "{}", done.label);
-    // Nor is one whose stored summary still says it was waiting, once the row stopped
-    // saying so: the user answered, and the screen the summary was about is gone.
-    let answered = summary_history(7, "claude", &a_summary("Shall I?", true), false, 30, 0);
-    assert!(!answered.label.contains('!'), "{}", answered.label);
-}
-
-/// Better nothing than a column of single words - the half draws a placeholder instead.
-#[test]
-fn there_is_no_history_where_there_is_no_room_for_one() {
-    let one = a_summary("Ran the tests.", false);
-    assert!(summary_history(7, "claude", &one, false, HISTORY_MIN_COLS + 1, 0).is_empty());
-    assert!(
-        !summary_history(7, "claude", &one, false, HISTORY_MIN_COLS + 2, 0).is_empty(),
-        "just enough"
-    );
 }
 
 /// A row can say something about the run an ancestor id points at without holding that run:
@@ -5358,12 +3483,8 @@ fn a_run_id_names_the_kind_that_minted_it() {
     }
 }
 
-/// The divider names *which* run it is drawing, and a real id does not fit one: a hook
-/// agent's is a uuid and an agent with no session id of its own is named by a raw epoch.
-/// Both shapes are cut back to the part a person reads, so the divider is not truncated
-/// into a meaningless prefix by `fit_label`.
 #[test]
-fn a_run_divider_names_a_run_a_person_can_read() {
+fn short_run_ids_keep_the_kind_and_recognizable_session_or_pane() {
     assert_eq!(
         short_run_id("claude:9f3c1a7e-4b21-4d0a-8c55-7e2f6b1d90aa"),
         "claude:9f3c1a7e",
@@ -5380,40 +3501,6 @@ fn a_run_divider_names_a_run_a_person_can_read() {
     assert_eq!(short_run_id("claude:session-1"), "claude:session-1");
     // Neither shape: not ours to shorten.
     assert_eq!(short_run_id("whatever"), "whatever");
-
-    let mut run = a_pane_run();
-    run.id = "claude:9f3c1a7e-4b21-4d0a-8c55-7e2f6b1d90aa".to_owned();
-    let label = run_history(&run, 40, 100, 0).label;
-    assert_eq!(label, "claude:9f3c1a7e");
-    assert_eq!(
-        fit_label(label.clone(), 40),
-        label,
-        "and a divider the width of the pane keeps all of it"
-    );
-}
-
-/// The `!` outranks the age on a divider too narrow for both: how old the answer is can
-/// wait, that the agent is blocked on you cannot.
-#[test]
-fn a_narrow_summary_divider_loses_the_age_before_the_marker() {
-    let minute = 60_000;
-    let mut summary = a_summary("Shall I?", true);
-    summary.created_at_ms = Some(100 * minute);
-    let label = summary_history(
-        7,
-        "claude",
-        &summary,
-        true,
-        HISTORY_MIN_COLS + 2,
-        105 * minute,
-    )
-    .label;
-    assert_eq!(label, "7 · claude ! · 5m", "uncut where it is built");
-    // A divider with less room than that - the scroll readout shares the row - loses the
-    // age and keeps the marker, where before it kept the age and lost the marker.
-    let cut = fit_label(label, 19);
-    assert!(cut.contains('!'), "{cut}");
-    assert!(!cut.contains("5m"), "{cut}");
 }
 
 /// [`age_gutter`] right-aligns into a fixed column and pads without truncating, so an
@@ -5435,167 +3522,6 @@ fn an_age_never_outgrows_the_column_it_is_drawn_in() {
     assert_eq!(short_age(99 * day, 0), "99d");
     assert_eq!(short_age(3_650 * day, 0), "99d");
 }
-
-/// A kind is up to 32 characters and this pane is half a panel wide, so the label can
-/// be asked for more room than the divider has. It is cut rather than allowed to push
-/// the rule off the row - but only by whoever draws the divider, which is the one place
-/// that knows what else is on that row.
-#[test]
-fn a_label_too_wide_for_its_divider_is_cut_rather_than_burst() {
-    let kind = "a-very-long-agent-kind-indeed-xx";
-    let label = summary_history(7, kind, &a_summary("Done.", true), true, 26, 0).label;
-    assert_eq!(label, format!("7 · {kind} !"), "uncut where it is built");
-
-    let cut = fit_label(label, 26);
-    assert_eq!(cut.width(), 22, "{cut}");
-    assert!(kind.starts_with(&cut["7 · ".len()..]));
-
-    // And a divider with no room for a label at all keeps the rule.
-    assert!(fit_label("claude · active".to_owned(), 3).is_empty());
-}
-
-/// A hint line loses whole keys from its end, never half of one, and says when it did.
-#[test]
-fn a_hint_line_drops_whole_segments_from_the_end() {
-    let segments = ["Enter focus", "/ search", "w waiting (0)", "s summary"];
-    let whole = segments.join(" · ");
-    assert_eq!(
-        fit_hints(&segments, whole.width()),
-        whole,
-        "no marker when all fit"
-    );
-    assert_eq!(fit_hints(&segments, 200), whole);
-    // Room for two keys but not for the marker as well: the keys win.
-    assert_eq!(fit_hints(&segments, 24), "Enter focus · / search");
-    // Room for both: the marker says there is more.
-    assert_eq!(fit_hints(&segments, 31), "Enter focus · / search · ? keys");
-    // Only a first segment too wide for the row alone is ever cut.
-    assert_eq!(fit_hints(&segments, 5), "Enter");
-    assert_eq!(fit_hints(&segments, 0), "");
-    assert_eq!(fit_hints(&[], 10), "");
-    // An empty segment is a key a caller had nothing to say about, not a doubled rule.
-    assert_eq!(fit_hints(&["a", "", "b"], 10), "a · b");
-
-    for width in 0..=whole.width() + 1 {
-        let hint = fit_hints(&segments, width);
-        assert!(hint.width() <= width, "{width}: {hint:?}");
-        if width < segments[0].width() {
-            assert!(segments[0].starts_with(&hint), "{width}: {hint:?}");
-            continue;
-        }
-        let (shown, marked) = match hint.strip_suffix(" · ? keys") {
-            Some(shown) => (shown, true),
-            None => (hint.as_str(), false),
-        };
-        let parts: Vec<&str> = shown.split(" · ").collect();
-        assert_eq!(
-            parts,
-            segments[..parts.len()],
-            "{width}: whole, from the front"
-        );
-        let dropped = parts.len() < segments.len();
-        let room = shown.width() + " · ? keys".width() <= width;
-        assert_eq!(marked, dropped && room, "{width}: {hint:?}");
-    }
-}
-
-/// A line that asks for it gives up its trailing keys to say `? keys`, down to the ones it
-/// keeps - and a line that must not have the marker never gets it.
-#[test]
-fn a_marked_hint_line_gives_way_to_the_marker() {
-    let segments = [
-        "Enter focus",
-        "s summary",
-        "p previous",
-        "w waiting (0)",
-        "/ search",
-        "Tab history",
-    ];
-    let whole = segments.join(" · ");
-    // Room for two keys but not the marker after them: the second gives way to it, where
-    // `fit_hints` would keep it.
-    assert_eq!(fit_hints_marked(&segments, 24, 1), "Enter focus · ? keys");
-    assert_eq!(fit_hints(&segments, 24), "Enter focus · s summary");
-    // Room for the marker after both, which `fit_hints` already draws.
-    assert_eq!(
-        fit_hints_marked(&segments, 34, 1),
-        "Enter focus · s summary · ? keys"
-    );
-    // Two kept: there is no giving way below them, so the line is what `fit_hints` draws.
-    assert_eq!(
-        fit_hints_marked(&segments, 24, 2),
-        "Enter focus · s summary"
-    );
-    // No room for the marker after even the first key, and a first key cut to fit.
-    assert_eq!(fit_hints_marked(&segments, 15, 1), "Enter focus");
-    assert_eq!(fit_hints_marked(&segments, 5, 1), "Enter");
-    // Everything fits: nothing to point at.
-    assert_eq!(fit_hints_marked(&segments, whole.width(), 1), whole);
-    assert_eq!(fit_hints_marked(&segments, 200, 3), whole);
-
-    let join = |n: usize| segments[..n].join(" · ");
-    for keep in 1..=3 {
-        for width in 1..=whole.width() {
-            let hint = fit_hints_marked(&segments, width, keep);
-            assert!(hint.width() <= width, "{keep} {width}: {hint:?}");
-            if width < segments[0].width() {
-                assert_eq!(hint, fit_hints(&segments, width), "{keep} {width}");
-                continue;
-            }
-            let (shown, marked) = match hint.strip_suffix(" · ? keys") {
-                Some(shown) => (shown, true),
-                None => (hint.as_str(), false),
-            };
-            let parts: Vec<&str> = shown.split(" · ").collect();
-            assert_eq!(
-                parts,
-                segments[..parts.len()],
-                "{keep} {width}: whole, from the front"
-            );
-            // What `fit_segments` keeps, and so what `fit_hints` would draw.
-            let kept = (1..=segments.len())
-                .rev()
-                .find(|&n| join(n).width() <= width)
-                .unwrap();
-            let dropped = kept < segments.len();
-            // Never below `keep` for the marker's sake - but where fewer than `keep` fit at
-            // all, the line is `fit_hints`'s, marker and all.
-            let floor = keep.min(kept);
-            let room = join(floor).width() + " · ? keys".width() <= width;
-            assert_eq!(marked, dropped && room, "{keep} {width}: {hint:?}");
-            // And it gives up no more than the marker needs.
-            let most = if marked {
-                (floor..=kept)
-                    .rev()
-                    .find(|&n| join(n).width() + " · ? keys".width() <= width)
-                    .unwrap()
-            } else {
-                kept
-            };
-            assert_eq!(parts.len(), most, "{keep} {width}: {hint:?}");
-        }
-    }
-
-    // A status can hold the separator itself, and is still one segment: never split to
-    // make room for the marker.
-    let status = ["2 of 5 · waiting", "Enter", "Tab history"];
-    assert_eq!(fit_hints_marked(&status, 24, 1), "2 of 5 · waiting · Enter");
-    assert_eq!(
-        fit_hints_marked(&status, 25, 1),
-        "2 of 5 · waiting · ? keys"
-    );
-
-    // The unmarked line is the keys that fit and nothing else, however much was dropped.
-    assert_eq!(fit_keys(&segments, 34), "Enter focus · s summary");
-    assert_eq!(fit_keys(&segments, whole.width()), whole);
-    for width in 0..=whole.width() + 1 {
-        let keys = fit_keys(&segments, width);
-        assert!(keys.width() <= width, "{width}: {keys:?}");
-        assert!(!keys.ends_with("? keys"), "{width}: {keys:?}");
-        assert!(whole.starts_with(&keys), "{width}: {keys:?}");
-    }
-}
-// -- prompts that a harness wrote ----------------------------------------
 
 /// A notification of the shape Claude Code actually submits, with `result` as long as the
 /// caller asks for.
@@ -5638,8 +3564,7 @@ fn run_of_prompts(prompts: &[&str]) -> AgentRun {
 /// arrived in.
 #[test]
 fn a_task_notification_on_the_timeline_reads_as_what_it_is() {
-    let history = run_history(&run_of_prompts(&[&task_notification(3)]), 52, 10, 0);
-    let rows = texts(&history.entries).join("\n");
+    let rows = texts(&preview_lines("prompt", &task_notification(3), 50)).join("\n");
 
     assert!(!rows.contains("prompt:"), "{rows}");
     assert!(rows.contains('✓'), "{rows}");
@@ -5652,35 +3577,8 @@ fn a_task_notification_on_the_timeline_reads_as_what_it_is() {
     assert!(!rows.contains("notify more than once"), "{rows}");
 }
 
-/// The load-bearing one. `MAX_ENTRY_ROWS` is four, and the row that says what `Enter` would
-/// show is the one worth protecting: `DIGEST_SUMMARY_COLS` is sized so `cap_rows` never
-/// eats it at a width a half-pane actually has.
 #[test]
 fn the_digest_fits_the_rows_a_timeline_entry_gets() {
-    for width in [HISTORY_MIN_COLS + 2, 30, 46, 52, 80] {
-        let history = run_history(&run_of_prompts(&[&task_notification(400)]), width, 10, 0);
-        assert_eq!(history.events.len(), 1, "at {width}");
-        assert!(
-            history.events[0].len <= MAX_ENTRY_ROWS,
-            "{} rows at {width}",
-            history.events[0].len
-        );
-        assert_eq!(history.entries.len(), history.events[0].len, "at {width}");
-        if width >= 46 {
-            let rows = texts(&history.entries).join("\n");
-            assert!(
-                rows.contains('▸'),
-                "the affordances row was cut at {width}: {rows}"
-            );
-        }
-    }
-}
-
-/// The same guarantee in a script that spends two columns to the character. Cut by
-/// character rather than by column, this summary is twice as wide as the budget says: it
-/// takes a third row, and `cap_rows` eats the affordances row to fit.
-#[test]
-fn a_digest_of_wide_characters_fits_the_same_rows() {
     let wide = format!(
         "<task-notification>\n\
          <task-id>a10fe836c6a9fa4ca</task-id>\n\
@@ -5691,59 +3589,23 @@ fn a_digest_of_wide_characters_fits_the_same_rows() {
         "代理审查了这个补丁 ".repeat(6),
         "a line of the review\n".repeat(400),
     );
-    for width in [HISTORY_MIN_COLS + 2, 30, 46, 52, 80] {
-        let history = run_history(&run_of_prompts(&[&wide]), width, 10, 0);
-        assert_eq!(history.events.len(), 1, "at {width}");
-        assert!(
-            history.events[0].len <= MAX_ENTRY_ROWS,
-            "{} rows at {width}",
-            history.events[0].len
-        );
-        if width >= 46 {
-            let rows = texts(&history.entries).join("\n");
-            assert!(
-                rows.contains('▸'),
-                "the affordances row was cut at {width}: {rows}"
-            );
+    for prompt in [task_notification(400), wide] {
+        for width in [20, 28, 44, 50, 78] {
+            let rows = preview_lines("prompt", &prompt, width);
+            assert!(rows.len() <= MAX_ENTRY_ROWS, "{width}");
+            if width >= 44 {
+                assert!(texts(&rows).join("\n").contains('▸'), "{width}: {rows:?}");
+            }
         }
     }
 }
 
-/// The invariant this design is most likely to break by accident, and the one that keeps it
-/// a rendering change rather than a record change: the digest is drawn, the prompt is kept.
-#[test]
-fn the_history_event_behind_a_digest_still_carries_the_raw_prompt() {
-    let raw = task_notification(3);
-    let history = run_history(&run_of_prompts(&[&raw]), 52, 10, 0);
-    assert_eq!(&*history.events[0].text, raw);
-    assert_eq!(history.events[0].kind, "prompt");
-}
-
-/// Every row belongs to one event and no row to two — still true once an event's rows come
-/// from somewhere other than its own text.
-#[test]
-fn an_events_spans_still_tile_the_entries() {
-    let run = run_of_prompts(&[&task_notification(3), "plain prose", &task_notification(1)]);
-    let history = run_history(&run, 52, 10, 0);
-    let mut at = 0;
-    for event in &history.events {
-        assert_eq!(event.start, at, "{:?}", history.events);
-        at = event.end();
-    }
-    assert_eq!(at, history.entries.len());
-}
-
-/// The regression guard that matters most: nothing a person typed goes anywhere near the
-/// scanner's output.
 #[test]
 fn a_plain_prompt_keeps_its_prose_and_markdown() {
     let prose = "fix the flaky reconnect test\n\n- check the timeout\n- check the retry";
-    let run = run_of_prompts(&[prose]);
-    let history = run_history(&run, 52, 10, 0);
-    assert_eq!(&*history.events[0].text, prose);
-
+    let entries = preview_lines("prompt", prose, 50);
     assert_eq!(
-        texts(&history.entries),
+        texts(&entries),
         [
             "now                   fix the flaky reconnect test",
             "                      • check the timeout",
@@ -5955,48 +3817,6 @@ fn a_run_recorded_before_ids_existed_is_still_compared_by_one() {
 }
 
 #[test]
-fn the_worktree_cell_names_the_checkout_a_run_worked_in() {
-    let run = |cwd: Option<&str>, host: Option<&str>| AgentRunHeader {
-        id: "claude:session-1".to_owned(),
-        pane_id: 7,
-        yinz_session_name: "main".into(),
-        host_id: HostId::new(HOST),
-        session_id: "session-1".to_owned(),
-        origin_run_id: None,
-        previous_run_id: None,
-        start_cwd: None,
-        kind: "claude".to_owned(),
-        cwd: cwd.map(str::to_owned),
-        host: host.map(str::to_owned),
-        settings: Default::default(),
-        bubblewrap: None,
-        started_at_ms: 10,
-        ended_at_ms: None,
-        outcome: RunOutcome::Active,
-        revision: 1,
-        summary: None,
-        title: "hook history".to_owned(),
-    };
-    assert_eq!(worktree_cell(&run(Some("/work/agent"), None,)), "agent");
-    assert_eq!(
-        worktree_cell(&run(Some("/work/agent/.claude/worktrees/topic"), None,)),
-        "topic",
-        "two worktrees of one project are told apart by the leaf, which is why it is the leaf",
-    );
-    assert_eq!(
-        worktree_cell(&run(Some("/work/agent"), Some("build-box"),)),
-        "build-box:agent",
-        "another machine's agent is not this one",
-    );
-    assert_eq!(worktree_cell(&run(None, None,)), "");
-    assert_eq!(
-        worktree_cell(&run(Some(""), Some("build-box"),)),
-        "",
-        "a run that reported no folder names none, rather than a bare `build-box:`",
-    );
-}
-
-#[test]
 fn panes_keep_their_checkout_location() {
     let ssh = AgentPane {
         host: Some("build-box".to_owned()),
@@ -6025,18 +3845,9 @@ fn panes_keep_their_checkout_location() {
 #[test]
 fn history_messages_use_opposite_alignment_and_theme_colors() {
     for width in [22, 40, 80] {
-        let mut run = run_of_prompts(&["**hello** 界"]);
-        run.entries.push(RunEntry {
-            worker_id: None,
-            conversation_turn_id: None,
-            kind: RunEntryKind::Message,
-            revision: 2,
-            ..run.entries[0].clone()
-        });
-        let history = run_history(&run, width, 10, 0);
-        let outgoing = &history.entries[0];
-        let incoming = &history.entries[1];
-        assert_eq!(outgoing.text.width(), width - 2);
+        let outgoing = &preview_lines("prompt", "**hello** 界", width)[0];
+        let incoming = &preview_lines("message", "**hello** 界", width)[0];
+        assert_eq!(outgoing.text.width(), width);
         assert_eq!(&incoming.text[AGE_WIDTH..], "hello 界");
         for (row, color) in [(outgoing, 0), (incoming, 2)] {
             let body = &row.styles[row.styles.len() - "hello 界".chars().count()..];

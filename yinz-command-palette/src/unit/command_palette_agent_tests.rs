@@ -534,7 +534,7 @@ fn pinned_details_and_quota_leave_room_for_chat_at_small_sizes() {
 }
 
 #[test]
-fn tools_and_prompt_envelopes_use_panel_presentation() {
+fn tool_counts_hide_payloads_and_prompt_envelopes_expand_in_the_reader() {
     let mut view = view(0);
     let mut tools = events(1).remove(0);
     tools.kind = "tools".into();
@@ -549,7 +549,6 @@ fn tools_and_prompt_envelopes_use_panel_presentation() {
         .any(|l| l.text.contains("secret tool output")));
     view.select_revision(1);
     assert_eq!(view.selected, 0);
-    // The same envelope parser and folding renderer used by the Agents panel.
     let text = "<task-notification>\n<task-id>task-1</task-id>\n<summary>done</summary>\n<result>first\nsecond\nthird</result>\n</task-notification>";
     view.reader("prompt".into(), text.into(), String::new());
     layout(&mut view, 80, 25);
@@ -1773,90 +1772,66 @@ fn horizontal_buttons_have_separate_hits_and_focus_styles() {
 }
 
 #[test]
-fn palette_messages_match_panel_text_spacing_and_styles() {
-    use agent_proto::agents::{AgentRun, ParsedRun, RunEntry, RunEntryKind};
+fn palette_messages_preserve_alignment_styles_and_literal_tool_text() {
     let now = agent_proto::agents::now_ms();
-    let entries: Vec<_> = [
-        RunEntryKind::Prompt,
-        RunEntryKind::Message,
-        RunEntryKind::ToolCall,
-        RunEntryKind::ToolResult,
-        RunEntryKind::Summary,
-    ]
-    .into_iter()
-    .enumerate()
-    .map(|(i, kind)| RunEntry {
-        worker_id: None,
-        conversation_turn_id: None,
-        kind,
-        revision: i as u64 + 1,
-        created_at_ms: Some(now - 120_000),
-        text: "**hello** 界\n\n- first\n- second".into(),
-        event_id: None,
-        tool: None,
-    })
-    .collect();
-    let mut run = AgentRun {
-        id: "codex:test".into(),
-        pane_id: 1,
-        kind: "codex".into(),
-        started_at_ms: 0,
-        yinz_session_name: Default::default(),
-        host_id: Default::default(),
-        session_id: "test".into(),
-        origin_run_id: None,
-        previous_run_id: None,
-        start_cwd: None,
-        cwd: None,
-        host: None,
-        settings: Default::default(),
-        bubblewrap: None,
-        ended_at_ms: None,
-        outcome: Default::default(),
-        revision: 5,
-        summarized_revision: 0,
-        summary: None,
-        entries: vec![],
-        omitted_entries: 0,
-    };
-    run.entries = entries.clone();
+    let entries: Vec<_> = ["prompt", "message", "tool_call", "tool_result", "summary"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, kind)| HistoryEvent {
+            range: None,
+            revision: i as u64 + 1,
+            tool_calls: 0,
+            kind: kind.into(),
+            created_at_ms: Some(now - 120_000),
+            markdown: "**hello** 界\n\n- first\n- second".into(),
+            time: String::new(),
+            truncated: false,
+        })
+        .collect();
+    let mut view = view(0);
+    view.update(header(), entries, vec![], String::new());
+    view.focus = Focus::Search;
     for width in [30, 60, 90] {
-        let expected = ParsedRun::new(&run).lines(width + 1, now, 0, None);
-        let mut view = view(0);
-        view.update(
-            header(),
-            entries
-                .iter()
-                .map(|entry| HistoryEvent {
-                    range: None,
-                    revision: entry.revision,
-                    tool_calls: 0,
-                    kind: entry.kind.label().into(),
-                    created_at_ms: entry.created_at_ms,
-                    markdown: entry.text.clone(),
-                    time: String::new(),
-                    truncated: false,
-                })
-                .collect(),
-            vec![],
-            String::new(),
-        );
-        view.focus = Focus::Search;
-        // Layout's content width is width, with one column for the panel selection marker.
         let shown = layout(&mut view, width + 2, 80);
-        let actual: Vec<_> = shown
-            .lines
-            .iter()
-            .zip(&shown.hits)
-            .filter(|(_, hit)| matches!(hit, Some(Hit::Event(_))))
-            .map(|(line, _)| line.clone())
-            .collect();
-        let expected: Vec<_> = expected
-            .entries
-            .into_iter()
-            .map(|line| line.prepend(" ", MdStyle::default()))
-            .collect();
-        assert_eq!(actual, expected, "width {width}");
+        let preview = |index| {
+            shown
+                .lines
+                .iter()
+                .zip(&shown.hits)
+                .filter_map(|(line, hit)| {
+                    matches!(hit, Some(Hit::Event(i)) if *i == index).then_some(line)
+                })
+                .collect::<Vec<_>>()
+        };
+        for index in [0, 1, 4] {
+            let rows = preview(index);
+            let first = rows[0];
+            assert!(first.text.starts_with("  2m "), "{:?}", first.text);
+            assert!(first.text.ends_with("hello 界"));
+            assert!(rows[1].text.ends_with("• first"));
+            assert!(rows[2].text.ends_with("• second"));
+            let start = first.text.find("hello").unwrap();
+            assert!(first.styles[start..start + 5]
+                .iter()
+                .all(|style| style.bold));
+        }
+        let prompt = preview(0)[0];
+        assert_eq!(prompt.text.width(), width);
+        assert_eq!(prompt.styles.last().unwrap().color, Some(0));
+        let message = preview(1)[0];
+        assert_eq!(message.text, "  2m hello 界");
+        assert_eq!(message.styles.last().unwrap().color, Some(2));
+        let summary = preview(4)[0];
+        assert_eq!(summary.text, "  2m summary: hello 界");
+        assert!(summary.styles[5].bold);
+
+        for (index, label) in [(2, "tool_call"), (3, "tool_result")] {
+            let rows = preview(index);
+            assert_eq!(rows[0].text, format!("  2m {label}: **hello** 界"));
+            assert!(rows[0].styles[5].dim);
+            assert_eq!(rows[2].text, "     - first");
+            assert_eq!(rows[3].text, "     - second");
+        }
     }
 }
 

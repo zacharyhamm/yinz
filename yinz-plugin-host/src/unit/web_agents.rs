@@ -159,7 +159,6 @@ fn run_file_preview_requires_a_checkout_directory_for_bubblewrap() {
             revision: 1,
             summarized_revision: 0,
             summary: None,
-            omitted_entries: 0,
             entries: vec![],
         };
         data.plugin_data()
@@ -1495,7 +1494,6 @@ fn history_navigation_data() -> (tempfile::TempDir, DataAccess) {
             revision: *revisions.end(),
             summarized_revision: 0,
             summary: None,
-            omitted_entries: 0,
             entries: revisions
                 .map(|revision| RunEntry {
                     worker_id: (id == "run" && revision > 180).then(|| "old-worker".into()),
@@ -2315,7 +2313,6 @@ fn web_agents_archive_adapter_pages_ties_nulls_workers_search_tools_and_live_del
         revision: 84,
         summarized_revision: 0,
         summary: None,
-        omitted_entries: 0,
         entries,
     };
     data.plugin_data()

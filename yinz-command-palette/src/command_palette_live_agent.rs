@@ -1,4 +1,4 @@
-//! Literal, display-only presentation of a live agent, matching the agents panel.
+//! Literal, display-only presentation of a live agent.
 use super::{append, md, take_columns, terminal_width, MdLine, MdStyle};
 use yinz_types::{agent::AgentState, data::PaneInfo};
 

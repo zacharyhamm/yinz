@@ -114,7 +114,6 @@ pub(super) fn run(id: &str, kind: &str, session: &str, started_at_ms: i64) -> Ag
         summarized_revision: 0,
         summary: None,
         entries: Vec::new(),
-        omitted_entries: 0,
     }
 }
 
@@ -192,14 +191,10 @@ fn search_keeps_matching_runs_across_payload_byte_boundaries() {
             .build()])
             .unwrap();
     }
-    for found in [
-        search_runs(&backend, "needle").unwrap(),
-        search(&backend, &Filter::default(), None, "needle", false, 10).unwrap(),
-    ] {
-        assert_eq!(found.hits.len(), 2);
-        assert_eq!(found.runs.len(), 2);
-        assert!(!found.truncated);
-    }
+    let found = search(&backend, &Filter::default(), None, "needle", false, 10).unwrap();
+    assert_eq!(found.hits.len(), 2);
+    assert_eq!(found.runs.len(), 2);
+    assert!(!found.truncated);
 }
 
 #[test]
@@ -444,9 +439,6 @@ fn retained_tool_payloads_are_searchable_and_hits_stay_distinct() {
     assert!(e.tool.is_some());
     r.entries = vec![e];
     write(&backend, &r);
-    let found = search_runs_filtered(&backend, "captured-payload-needle", |_| true).unwrap();
-    assert_eq!(found.hits.len(), 1);
-    assert!(found.hits[0].snippet.contains("captured-payload-needle"));
     let found = search(
         &backend,
         &Default::default(),
@@ -457,15 +449,23 @@ fn retained_tool_payloads_are_searchable_and_hits_stay_distinct() {
     )
     .unwrap();
     assert_eq!(found.hits.len(), 1);
+    assert!(found.hits[0].snippet.contains("captured-payload-needle"));
     r.entries[0].text = "captured-payload-needle".into();
     backend
         .apply(rows::run_mutations(&r, DataRevision::new(1)))
         .unwrap();
     assert_eq!(
-        search_runs(&backend, "captured-payload-needle")
-            .unwrap()
-            .hits
-            .len(),
+        search(
+            &backend,
+            &Filter::default(),
+            None,
+            "captured-payload-needle",
+            false,
+            50
+        )
+        .unwrap()
+        .hits
+        .len(),
         1
     );
 }
@@ -497,15 +497,12 @@ fn literal_tool_search_decodes_payloads_and_preserves_scope() {
         "payload_omitted",
     ] {
         let expected = usize::from(payload.to_lowercase().contains(query));
-        let mut results = vec![search_runs(&backend, query).unwrap()];
         for (filter, id) in [
             (Filter::default(), None),
             (scoped.clone(), None),
             (Filter::default(), Some(r.id.as_str())),
         ] {
-            results.push(search(&backend, &filter, id, query, false, 50).unwrap());
-        }
-        for found in results {
+            let found = search(&backend, &filter, id, query, false, 50).unwrap();
             assert_eq!(found.hits.len(), expected, "{query}");
             assert!(!found.truncated);
             if expected > 0 {
@@ -526,12 +523,6 @@ fn literal_tool_search_decodes_payloads_and_preserves_scope() {
         .unwrap()
         .hits
         .is_empty());
-        assert!(
-            search_runs_filtered(&backend, query, |header| header.kind == "claude")
-                .unwrap()
-                .hits
-                .is_empty()
-        );
     }
     r.entries[0].text = payload.into();
     backend
@@ -542,7 +533,6 @@ fn literal_tool_search_decodes_payloads_and_preserves_scope() {
         assert_eq!(found.hits.len(), 1);
         assert!(!found.truncated);
     }
-    assert_eq!(search_runs(&backend, "Hello").unwrap().hits.len(), 1);
 }
 
 #[test]
@@ -575,11 +565,8 @@ fn tool_search_pages_nonmatches_and_reports_scan_ceiling() {
         .text = r#"found "Needle" at C:\Work\File"#.into();
     write(&backend, &r);
     for query in [r#""needle""#, r#"c:\work\file"#] {
-        let mut results = vec![search_runs(&backend, query).unwrap()];
         for id in [None, Some(r.id.as_str())] {
-            results.push(search(&backend, &Filter::default(), id, query, false, 50).unwrap());
-        }
-        for found in results {
+            let found = search(&backend, &Filter::default(), id, query, false, 50).unwrap();
             assert_eq!(found.hits.len(), 1);
             assert_eq!(found.hits[0].revision, 1);
             assert!(!found.truncated);
@@ -600,124 +587,18 @@ fn tool_search_pages_nonmatches_and_reports_scan_ceiling() {
     backend
         .apply(rows::run_mutations(&r, DataRevision::new(1)))
         .unwrap();
-    let mut results = vec![search_runs(&backend, r#"c:\work\file"#).unwrap()];
     for id in [None, Some(r.id.as_str())] {
-        results.push(
-            search(
-                &backend,
-                &Filter::default(),
-                id,
-                r#"c:\work\file"#,
-                false,
-                50,
-            )
-            .unwrap(),
-        );
-    }
-    for found in results {
+        let found = search(
+            &backend,
+            &Filter::default(),
+            id,
+            r#"c:\work\file"#,
+            false,
+            50,
+        )
+        .unwrap();
         assert!(found.hits.is_empty());
         assert!(found.truncated);
-    }
-}
-
-#[test]
-fn distinct_run_filters_apply_before_limits_and_report_scan_ceiling() {
-    let backend = backend();
-    for n in 0..65 {
-        let mut r = run(
-            &format!("run-{n}"),
-            if n == 64 { "codex" } else { "claude" },
-            "main",
-            n,
-        );
-        r.entries = vec![entry(1, RunEntryKind::Message, "needle", n)];
-        write(&backend, &r);
-    }
-    let found = search_runs_filtered(&backend, "needle", |r| r.kind == "codex").unwrap();
-    assert_eq!(found.hits.len(), 1);
-    assert_eq!(found.hits[0].run_id, "run-64");
-    assert!(!found.truncated);
-    let mut r = run("verbose", "claude", "main", 999);
-    r.entries = (1..=4100)
-        .map(|n| entry(n, RunEntryKind::Message, "ceiling", n as i64))
-        .collect();
-    write(&backend, &r);
-    let found = search_runs_filtered(&backend, "ceiling", |_| false).unwrap();
-    assert!(found.hits.is_empty());
-    assert!(found.truncated);
-}
-
-#[test]
-fn distinct_runs_page_past_a_talkative_run_and_measure_overflow() {
-    let backend = backend();
-    let mut talkative = run("talkative", "claude", "main", 1);
-    talkative.entries = (1..=600)
-        .map(|rev| entry(rev, RunEntryKind::Message, "needle", rev as i64))
-        .collect();
-    write(&backend, &talkative);
-    // Orphaned entry rows are matches, but cannot take a slot from a valid run.
-    backend
-        .apply(vec![old_entry_put(
-            "missing",
-            &entry(1, RunEntryKind::Message, "needle", 1),
-        )])
-        .unwrap();
-    for n in 1..=50 {
-        let mut other = run(&format!("other-{n}"), "claude", "main", n);
-        other.entries = vec![entry(1, RunEntryKind::Message, "needle", n)];
-        write(&backend, &other);
-        if n == 49 || n == 50 {
-            let found = search_runs(&backend, "needle").unwrap();
-            assert_eq!(found.hits.len(), 50);
-            assert_eq!(found.truncated, n == 50);
-            assert_eq!(found.runs.len(), 50);
-            assert_eq!(
-                found
-                    .hits
-                    .iter()
-                    .map(|hit| &hit.run_id)
-                    .collect::<BTreeSet<_>>()
-                    .len(),
-                50
-            );
-        }
-    }
-    let page = entry_page(
-        &backend,
-        "talkative",
-        Some(anchored_from(10)),
-        MAX_PAGE_ENTRIES,
-    )
-    .unwrap();
-    assert_eq!(page.entries.first().unwrap().revision, 8);
-    assert!(page.entries.iter().any(|entry| entry.revision == 10));
-    assert_eq!(page.total, 600);
-}
-
-#[test]
-fn distinct_run_search_uses_substrings_only_when_fts_starts_empty() {
-    let backend = backend();
-    for (id, text) in [
-        ("exact", "needle"),
-        ("substring", "needlesuffix"),
-        ("punctuation", "---"),
-    ] {
-        let mut recorded = run(id, "claude", "main", 1);
-        recorded.entries = (1..=100)
-            .map(|rev| entry(rev, RunEntryKind::Message, text, rev as i64))
-            .collect();
-        write(&backend, &recorded);
-    }
-    for (query, expected) in [
-        ("needle", "exact"),
-        ("suffix", "substring"),
-        ("---", "punctuation"),
-    ] {
-        let found = search_runs(&backend, query).unwrap();
-        assert_eq!(found.hits.len(), 1);
-        assert_eq!(found.hits[0].run_id, expected);
-        assert!(found.hits[0].snippet.contains(query));
-        assert!(!found.truncated);
     }
 }
 
@@ -738,15 +619,8 @@ fn assistant_messages_are_searchable_and_pageable_after_archival_and_summary() {
     assert_eq!(found.hits[1].kind, RunEntryKind::Message);
     let page = entry_page(&backend, &recorded.id, Some(1), 1).unwrap();
     assert_eq!(page.entries[0], recorded.entries[0]);
-    let history = crate::agents::run_history(&recorded, 80, 100, 0);
-    assert!(history
-        .entries
-        .iter()
-        .any(|row| row.text.contains("commentary about the lexer")));
-    assert!(history
-        .entries
-        .iter()
-        .any(|row| row.text.contains("result: lexer")));
+    let page = entry_page(&backend, &recorded.id, Some(2), 1).unwrap();
+    assert_eq!(page.entries[0], recorded.entries[1]);
 }
 
 #[test]
@@ -1370,85 +1244,6 @@ fn a_project_root_does_not_claim_a_sibling_that_shares_its_name() {
 }
 
 // -- paging one run -------------------------------------------------
-
-#[test]
-fn search_detail_preserves_the_full_match_and_surrounding_context() {
-    for length in [ENTRY_TEXT_CHARS * 2, PAGE_TEXT_BUDGET * 2] {
-        let backend = backend();
-        let mut recorded = run("claude:match", "claude", "main", 1);
-        let text = format!("{} needle near the end", "x".repeat(length));
-        recorded.entries = (1..=6)
-            .map(|rev| entry(rev, RunEntryKind::Message, "context", rev as i64))
-            .collect();
-        recorded.entries[3].text = text.clone();
-        write(&backend, &recorded);
-
-        let found = search_runs(&backend, "needle").unwrap();
-        let hit = &found.hits[0];
-        assert_eq!(hit.revision, 4);
-        assert!(hit.snippet.contains("needle"));
-        let mut expected = entry_page(
-            &backend,
-            &recorded.id,
-            Some(anchored_from(hit.revision)),
-            MAX_PAGE_ENTRIES,
-        )
-        .unwrap();
-        assert!(!expected.entries[2].text.contains("needle"));
-        expected.entries[2] = recorded.entries[3].clone();
-        expected.truncated_revisions.retain(|r| *r != hit.revision);
-
-        let detail = search_detail(&backend, &hit.run_id, hit.revision).unwrap();
-        assert_eq!(detail.entries[2].text, text);
-        assert_eq!(detail.entries, recorded.entries[1..]);
-        assert_eq!(detail, expected);
-    }
-}
-
-#[test]
-fn search_detail_keeps_a_match_cut_from_its_context_by_the_byte_limit() {
-    let backend = backend();
-    let mut recorded = run("claude:large", "claude", "main", 1);
-    recorded.entries = vec![
-        entry(1, RunEntryKind::Message, &"x".repeat(MAX_FETCH_BYTES), 1),
-        entry(2, RunEntryKind::Message, "needle", 2),
-        entry(3, RunEntryKind::Message, "more", 3),
-    ];
-    write(&backend, &recorded);
-    let detail = search_detail(&backend, &recorded.id, 2).unwrap();
-    assert_eq!(detail.entries, recorded.entries[1..2]);
-    assert!(detail.earlier);
-    assert_eq!(detail.next_revision, Some(3));
-}
-
-#[test]
-fn search_detail_does_not_substitute_a_later_revision_for_a_missing_match() {
-    let backend = backend();
-    let mut recorded = run("claude:gap", "claude", "main", 1);
-    recorded.entries = vec![
-        entry(1, RunEntryKind::Prompt, "context", 1),
-        entry(
-            3,
-            RunEntryKind::Message,
-            &"x".repeat(ENTRY_TEXT_CHARS * 2),
-            3,
-        ),
-    ];
-    write(&backend, &recorded);
-    for revision in [2, 4] {
-        let expected = entry_page(
-            &backend,
-            &recorded.id,
-            Some(anchored_from(revision)),
-            MAX_PAGE_ENTRIES,
-        )
-        .unwrap();
-        assert_eq!(
-            search_detail(&backend, &recorded.id, revision).unwrap(),
-            expected
-        );
-    }
-}
 
 #[test]
 fn an_absent_start_reads_the_newest_page() {

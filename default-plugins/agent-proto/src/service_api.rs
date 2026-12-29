@@ -5,13 +5,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use yinz_types::{
+    agent::AgentState,
     data::{MessageToPlugin, PipeMessage, PipeSource, SessionInfo},
     internal_ids::PluginId,
     json_bridge::{check_input, MAX_INPUT_BYTES},
 };
 
 use crate::{
-    agents::StripRow,
+    agents::{self, AgentStatus},
     wire::{
         PollReply, AGENT_COUNTS, AGENT_COUNTS_SUBSCRIBE, AGENT_HELLO, AGENT_SNAPSHOT,
         AGENT_SUBSCRIBE,
@@ -295,31 +296,6 @@ impl Subscribers {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Status {
-    Working,
-    NeedsInput,
-    Idle,
-    Held,
-    Exited,
-    Unknown,
-}
-
-pub fn row_status(row: &StripRow) -> Option<Status> {
-    let StripRow::Agent { text, waiting, .. } = row else {
-        return None;
-    };
-    Some(match text.chars().next_back() {
-        Some('■') => Status::Held,
-        Some('×') => Status::Exited,
-        _ if *waiting => Status::NeedsInput,
-        Some('●') => Status::Working,
-        Some('!') => Status::NeedsInput,
-        Some('○') => Status::Idle,
-        _ => Status::Unknown,
-    })
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentCounts {
     pub total: u64,
@@ -332,18 +308,35 @@ pub struct AgentCounts {
 }
 
 impl AgentCounts {
-    pub fn from_rows(rows: &[StripRow]) -> Self {
+    pub fn from_snapshot(snapshot: &PollReply) -> Self {
         let mut counts = Self::default();
-        for status in rows.iter().filter_map(row_status) {
+        for pane in snapshot.panes.as_deref().unwrap_or_default() {
+            if agents::classify(pane, &snapshot.manual_kinds).is_none() {
+                continue;
+            }
             counts.total += 1;
-            *match status {
-                Status::Working => &mut counts.busy,
-                Status::NeedsInput => &mut counts.waiting,
-                Status::Idle => &mut counts.idle,
-                Status::Held => &mut counts.held,
-                Status::Exited => &mut counts.exited,
-                Status::Unknown => &mut counts.unknown,
-            } += 1;
+            match pane.status {
+                AgentStatus::Held => counts.held += 1,
+                AgentStatus::Exited => counts.exited += 1,
+                AgentStatus::Running => {
+                    // The pane includes any display override or published inference.
+                    let state = pane.agent.as_ref().map(|agent| agent.state).or_else(|| {
+                        agents::running_state(
+                            &snapshot.summaries,
+                            &snapshot.activity,
+                            &snapshot.hooks,
+                            pane.pane_id,
+                        )
+                    });
+                    match state {
+                        Some(AgentState::Busy) => counts.busy += 1,
+                        Some(AgentState::Waiting) => counts.waiting += 1,
+                        Some(AgentState::Idle) => counts.idle += 1,
+                        Some(AgentState::Exited) => counts.exited += 1,
+                        None => counts.unknown += 1,
+                    }
+                },
+            }
         }
         counts
     }

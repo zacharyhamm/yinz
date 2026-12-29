@@ -1751,7 +1751,7 @@ pub(super) fn chunks(
                         .and_then(|i| line.and_then(|l| l.styles.get(i)))
                         .copied()
                         .unwrap_or_default();
-                    // The agents panel normalizes Markdown dim to ordinary, unbold text.
+                    // Keep event text legible against the selection background.
                     if matches!(agent.hits.get(index), Some(Some(Hit::Event(_)))) {
                         md.dim = false;
                     }

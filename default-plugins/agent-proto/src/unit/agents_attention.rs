@@ -1,6 +1,5 @@
 use super::presentation::awaiting_confirmation;
 use super::*;
-use serde_json::json;
 
 #[test]
 fn attention_uses_current_evidence_and_never_marks_an_exited_pane() {
@@ -46,13 +45,4 @@ fn attention_uses_current_evidence_and_never_marks_an_exited_pane() {
             7,
         ));
     }
-}
-
-#[test]
-fn older_strips_without_waiting_metadata_do_not_guess_from_the_title() {
-    let row: StripRow = serde_json::from_value(json!({
-        "Agent": {"pane_id": 7, "kind": "codex", "text": "! waiting in a title"}
-    }))
-    .unwrap();
-    assert!(matches!(row, StripRow::Agent { waiting: false, .. }));
 }

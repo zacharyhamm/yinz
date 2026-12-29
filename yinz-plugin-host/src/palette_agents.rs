@@ -84,7 +84,7 @@ fn resolve_labels(
                 source.host.as_deref(),
                 source.cwd.as_deref(),
             )?;
-            // Match the agents panel's ProjectForCwd and exact checkout branch lookup.
+            // Project membership may be inherited. A branch requires an exact checkout.
             let project =
                 project_data::projects::project_for_cwd(repositories, registry, &location)
                     .map(|project| project.name.clone())

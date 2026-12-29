@@ -1,4 +1,4 @@
-use crate::{agents::StripRow, service_api::*, wire::*};
+use crate::{service_api::*, wire::*};
 use serde_json::{json, Value};
 use yinz_types::{
     data::{MessageToPlugin, PipeMessage, PipeSource, PluginInfo, SessionInfo},
@@ -270,42 +270,6 @@ fn store_checks_sender_after_parsing_and_commits_only_decoded_sequences() {
         .accept_snapshot(&valid(1, REPLACEMENT), cached)
         .is_some());
     assert!(!store.accept_store_hello(&deliver(hello(), PipeSource::Keybind), cached));
-}
-
-#[test]
-fn counts_classify_the_final_scalar_and_ignore_non_agent_rows() {
-    let row = |text: &str, waiting| StripRow::Agent {
-        pane_id: 1,
-        text: text.into(),
-        kind: "codex".into(),
-        waiting,
-        host: None,
-    };
-    let rows = [
-        StripRow::Project("project".into()),
-        StripRow::Branch("main".into()),
-        StripRow::MoreRuns,
-        row("codex ●", false),
-        row("codex ●", true),
-        row("codex !", false),
-        row("codex ○", false),
-        row("codex ■", true),
-        row("codex ×", true),
-        row("codex ○ ", false),
-        row("", false),
-    ];
-    assert_eq!(
-        AgentCounts::from_rows(&rows),
-        AgentCounts {
-            total: 8,
-            busy: 1,
-            waiting: 2,
-            idle: 1,
-            held: 1,
-            exited: 1,
-            unknown: 2
-        }
-    );
 }
 
 #[test]

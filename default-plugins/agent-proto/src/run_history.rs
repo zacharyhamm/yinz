@@ -1,19 +1,5 @@
-//! Reading back what agents have done: the `agent_run` and `agent_run_entry` rows, queried.
-//!
-//! The rows themselves, and every write to them, belong to [`crate::agents`] — this module
-//! never writes. It exists because the panel and the model want opposite things from the same
-//! history. The panel has a run in hand and wants its newest entries, which is
-//! `agents::rows::hydrate_newest_entries` and nothing more. The model has a *question* —
-//! "has an agent looked at this before", "what did the one in that pane conclude" — and
-//! answering it means searching a machine's whole history and then reading around a hit.
-//!
-//! Store-wide is the default rather than a widening, and that is the store's doing: it is not
-//! per session, so a run recorded in a session that has since been closed is as legible as one
-//! still going. SQLite includes all sessions using the data directory. Narrowing by
-//! session or host identity is optional.
-//!
-//! Reading is a different job from recording, and `agents.rs` is already the largest file in
-//! the crate.
+//! Read and search agent runs and entries. Writes live in the agents module.
+//! Queries span all sessions using the data directory unless scoped to a session or host.
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -26,7 +12,7 @@ use crate::projects;
 use crate::store::{self, Backend};
 use yinz_tile::prelude::{DataRows, DataValue, FetchRequest, Pred, SortDir};
 
-/// Stable archive header shape shared by panel and CLI readers.
+/// Stable archive header shape shared by archive readers.
 pub fn header_reply(
     header: &AgentRunHeader,
     projects: &BTreeMap<String, crate::projects::Project>,
@@ -310,10 +296,6 @@ pub struct RunPage {
 }
 
 /// One page of runs, newest first, active and archived together.
-///
-/// Both, unlike the panel's archive pager, because the model's question is about the work and
-/// not about the pane: "what has been done on this" is answered as badly by hiding the run
-/// still doing it as by hiding the four before it.
 pub fn list_runs(
     backend: &impl Backend,
     filter: &Filter,
@@ -341,7 +323,7 @@ pub fn list_runs_request(filter: &Filter, limit: usize, offset: usize) -> FetchR
     let want = list_runs_window(filter, limit);
     let mut request = FetchRequest::entity(rows::RUN_ENTITY)
         // A run written before `header` existed has none to list, and its payload is the only
-        // other copy — the same filter the panel's archive pager applies.
+        // other copy.
         .filter(Pred::not_null("header"))
         .sort_by("started_at_ms", SortDir::Desc)
         // A tiebreak, so two runs that began in the same millisecond page deterministically
@@ -529,9 +511,7 @@ pub fn entry_reply(entry: &RunEntry, now_ms: i64) -> serde_json::Value {
 
 /// A page of `run_id`'s entries.
 ///
-/// `from` is where to start. `None` means **the newest page**, which is what a bare read of a
-/// long-lived run should answer: the end is where the work got to, and the panel's own
-/// `hydrate_newest_entries` makes the same choice for the same reason.
+/// Without a starting revision, return the newest page.
 ///
 /// `limit` bounds the count; [`PAGE_TEXT_BUDGET`] bounds the weight, and a page stops at
 /// whichever it reaches first. A page of one is the way to read a single enormous entry whole:
@@ -620,39 +600,6 @@ pub fn entry_page(
         next_revision,
         earlier,
     })
-}
-
-/// Search detail with the complete matching entry and the usual surrounding context.
-/// The selected entry may exceed the page's normal text budget.
-pub fn search_detail(
-    backend: &impl Backend,
-    run_id: &str,
-    revision: u64,
-) -> Result<EntryPage, String> {
-    let mut page = entry_page(
-        backend,
-        run_id,
-        Some(anchored_from(revision)),
-        MAX_PAGE_ENTRIES,
-    )?;
-    let mut full = entry_page(backend, run_id, Some(revision), 1)?;
-    if let Some(entry) = full
-        .entries
-        .first_mut()
-        .filter(|entry| entry.revision == revision)
-    {
-        let Some(selected) = page
-            .entries
-            .iter_mut()
-            .find(|entry| entry.revision == revision)
-        else {
-            // The lead-in filled the fetch or preview budget before the match.
-            return Ok(full);
-        };
-        std::mem::swap(selected, entry);
-        page.truncated_revisions.retain(|r| *r != revision);
-    }
-    Ok(page)
 }
 
 /// Where a page anchored on `revision` starts: far enough back to carry the lead-in.
@@ -982,94 +929,6 @@ pub fn regex_snippet(text: &str, at: usize) -> String {
         window,
         if end < text.len() { "…" } else { "" }
     )
-}
-
-/// Search the panel's distinct runs, retaining one representative entry per valid run.
-pub fn search_runs(backend: &impl Backend, query: &str) -> Result<Found, String> {
-    search_runs_filtered(backend, query, |_| true)
-}
-
-/// Distinct runs filtered before the result limit; scanning is explicitly bounded.
-pub fn search_runs_filtered(
-    backend: &impl Backend,
-    query: &str,
-    keeps: impl Fn(&AgentRunHeader) -> bool,
-) -> Result<Found, String> {
-    const PAGE: u32 = 100;
-    let query = query.trim();
-    let mut found = Found::default();
-    if query.is_empty() {
-        return Ok(found);
-    }
-    let text =
-        FetchRequest::entity(rows::ENTRY_ENTITY).filter(crate::conversation::visible_entry());
-    let mut request = text.clone().search(query).limit(PAGE);
-    let mut page = backend.fetch(&request)?;
-    // Choose once: an exhausted FTS page must not start a second, substring search.
-    if page.is_empty() {
-        request = text
-            .filter(Pred::contains("text", query))
-            .sort_by("created_at_ms", SortDir::Desc)
-            .sort_by("uid", SortDir::Asc)
-            .limit(PAGE);
-        page = backend.fetch(&request)?;
-    }
-    let mut offset = 0;
-    let mut scanned = 0;
-    let mut tools = false;
-    let mut seen = BTreeSet::new();
-    loop {
-        scanned += page.len();
-        let hits = hits_from_rows(&page, query, tools);
-        let ids = hits
-            .iter()
-            .filter(|hit| !seen.contains(&hit.run_id))
-            .map(|hit| hit.run_id.clone())
-            .collect();
-        let headers = headers_by_id(backend, &ids)?;
-        for hit in hits {
-            if !seen.insert(hit.run_id.clone()) {
-                continue;
-            }
-            let Some(header) = headers.get(&hit.run_id) else {
-                continue;
-            };
-            if !keeps(header) {
-                continue;
-            }
-            if found.hits.len() == MAX_RUNS {
-                found.truncated = true;
-                return Ok(found);
-            }
-            found.runs.insert(hit.run_id.clone(), header.clone());
-            found.hits.push(hit);
-        }
-        let exhausted = page.is_empty() || !page.truncated;
-        if exhausted && tools {
-            return Ok(found);
-        }
-        if scanned >= MAX_SCOPE_SCAN {
-            found.truncated = true;
-            return Ok(found);
-        }
-        if exhausted {
-            tools = true;
-            offset = 0;
-            request = FetchRequest::entity(rows::ENTRY_ENTITY)
-                .filter(Pred::not_null("tool"))
-                .sort_by("created_at_ms", SortDir::Desc)
-                .sort_by("uid", SortDir::Asc)
-                .limit(PAGE);
-        } else {
-            offset += page.len() as u32;
-        }
-        page = backend.fetch(
-            &request
-                .clone()
-                .offset(offset)
-                .limit(PAGE.min((MAX_SCOPE_SCAN - scanned) as u32)),
-        )?;
-    }
 }
 
 /// One distinct prompt a person sent, however many times they sent it.

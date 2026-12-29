@@ -989,17 +989,8 @@ impl State {
     }
 
     fn refresh_counts(&mut self) {
-        self.counts.counts = provider::with_snapshot(&self.providers, || {
-            AgentCounts::from_rows(&agents::strip_rows(
-                self.view.panes.as_deref().unwrap_or_default(),
-                &self.view.manual_kinds,
-                &self.view.activity,
-                &BTreeMap::new(),
-                &BTreeMap::new(),
-                &self.view.summaries,
-                &self.view.hooks,
-            ))
-        });
+        self.counts.counts =
+            provider::with_snapshot(&self.providers, || AgentCounts::from_snapshot(&self.view));
     }
 
     // Location publication failed. Answer only the requester from the last published view.

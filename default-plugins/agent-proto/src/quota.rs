@@ -1,31 +1,8 @@
 //! Bounded, font-free rounded numerals for the agents quota footer.
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 use yinz_types::{colors::eightbit_to_rgb, data::PaletteColor, style::TerminalTheme};
 
-pub fn render(
-    value: u64,
-    color: PaletteColor,
-    terminal: Option<TerminalTheme>,
-    width: u32,
-    height: u32,
-) -> Result<Vec<u8>> {
-    let pixels = render_rgba(value, color, terminal, width, height)?;
-    let mut png = Vec::new();
-    {
-        let mut encoder = png::Encoder::new(&mut png, width, height);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder
-            .write_header()
-            .context("encoding quota PNG header")?;
-        writer
-            .write_image_data(&pixels)
-            .context("encoding quota PNG pixels")?;
-    }
-    Ok(png)
-}
-
-/// The bounded RGBA raster underlying the panel PNG and native overlay image.
+/// The bounded RGBA raster for the quota overlay.
 pub fn render_rgba(
     value: u64,
     color: PaletteColor,
@@ -262,7 +239,7 @@ pub struct Display {
 impl Display {
     pub fn new(usage: &yinz_types::agent::control::ProviderUsage, now: u64) -> Self {
         use yinz_types::agent::control::ProviderUsageStatus;
-        // Allow the server's five-minute Claude cache plus the panel's next refresh tick.
+        // Allow the server's five-minute Claude cache plus the next refresh tick.
         let stale_after_ms = if usage.provider == "claude" {
             360_000
         } else {

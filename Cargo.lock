@@ -78,7 +78,6 @@ name = "agent-proto"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "png",
  "project-data",
  "regex",
  "serde",

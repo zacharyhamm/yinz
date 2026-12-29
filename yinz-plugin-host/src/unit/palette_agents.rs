@@ -14,7 +14,7 @@ use yinz_types::internal_ids::{ClientId, HostId, TabId};
 use yinz_types::plugin_data::REV_ABSENT;
 
 #[test]
-fn live_agent_labels_use_panel_project_and_checkout_metadata() {
+fn live_agent_labels_use_the_exact_checkout_branch() {
     use project_data::{
         location::Location,
         projects::{self, Repository, WorktreeStatus},
@@ -51,6 +51,7 @@ fn live_agent_labels_use_panel_project_and_checkout_metadata() {
             ("peer-session", Some(local.clone())),
             ("remote", Some(remote.clone())),
             ("unknown", Some(Location::local("/unknown"))),
+            ("nested", Some(Location::local("/work/linked/subdir"))),
             ("no-cwd", None),
         ]
         .into_iter()
@@ -81,6 +82,8 @@ fn live_agent_labels_use_panel_project_and_checkout_metadata() {
         }
     );
     assert_eq!(labels["unknown"], AgentLabels::default());
+    // A checkout inside another directory can have a different branch.
+    assert!(labels["nested"].branch.is_empty());
     assert!(!labels.contains_key("no-cwd"));
 
     registry.get_mut("project").unwrap().name = "renamed".into();
@@ -1834,7 +1837,6 @@ fn recorded_run(root: &Path) -> agent_proto::agents::AgentRun {
         revision: 1,
         summarized_revision: 0,
         summary: None,
-        omitted_entries: 0,
         entries: vec![agent_proto::agents::RunEntry {
             worker_id: None,
             conversation_turn_id: None,
@@ -3450,7 +3452,7 @@ fn palette_history_run_search_orders_events_and_keeps_time_and_hit_navigation() 
 }
 
 #[test]
-fn palette_history_keeps_panel_tool_entries_and_opens_full_retained_tools() {
+fn palette_history_keeps_tool_entries_and_opens_full_retained_tools() {
     use agent_proto::agents::{RunEntry, RunEntryKind};
     use yinz_bus::command_palette::{HistoryAction, HistoryReply};
     use yinz_types::agent::tool_capture::{Payload, ToolCapture};

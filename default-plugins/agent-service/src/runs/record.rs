@@ -357,7 +357,6 @@ impl Runs {
             summarized_revision: 0,
             summary: None,
             entries: Vec::new(),
-            omitted_entries: 0,
         };
         let mut held = Held::new(run);
         held.is_unread = found == Found::Unread;

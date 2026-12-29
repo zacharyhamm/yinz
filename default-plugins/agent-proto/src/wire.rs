@@ -146,90 +146,13 @@ pub use crate::agent::AgentEvent;
 /// event means. Its serde is the flat hook JSON's.
 pub use crate::agent::AgentHook;
 
-/// What [`AGENT_SUMMARIZE`] names: one row of the agent list, as the panel has it.
-///
-/// Exactly one of the two is set, because a row carries one or the other and the panel
-/// sends what its row has. Which of them it is decides the whole shape of the work: a live
-/// agent has a pane to read and a run the daemon is already holding, an archived one has
-/// neither and has to be loaded from the store. The panel knows nothing about that
-/// difference and should not — it names the row and lets the daemon choose the path.
+/// Request a summary of a live pane or an archived run. Supply exactly one identifier.
 #[derive(Serialize, Deserialize)]
 pub struct SummarizeRequest {
     #[serde(default)]
     pub pane_id: Option<u32>,
     #[serde(default)]
     pub run_id: Option<String>,
-}
-
-/// What [`AGENT_RESUME`] names: one archived run, by the id the panel's row carries.
-///
-/// One field where [`SummarizeRequest`] has two, because only an archived run can be
-/// resumed. A live agent already has its pane, and handing its session id to a second
-/// process would put two agents on one conversation.
-#[derive(Serialize, Deserialize)]
-pub struct ResumeRequest {
-    pub run_id: String,
-}
-
-/// What became of an [`AGENT_RESUME`], as [`AGENT_RESUME_RESULT`] carries it.
-///
-/// `detail` is empty on success and is the reason otherwise — the strings
-/// `launch::resume_command` hands back, which say what is missing rather than that
-/// something is. The run id rides along so the panel can tell an answer about the row
-/// under the cursor from one about the row it has since walked off.
-#[derive(Serialize, Deserialize)]
-pub struct ResumeResult {
-    pub run_id: String,
-    #[serde(default)]
-    pub detail: String,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct PredecessorsRequest {
-    pub request_id: String,
-    pub pane_id: u32,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct PredecessorsResult {
-    pub request_id: String,
-    pub pane_id: u32,
-    pub anchor: Option<crate::agents::AgentRunHeader>,
-    pub runs: Vec<crate::agents::AgentRunHeader>,
-    pub diagnostic: String,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct SearchRequest {
-    pub request_id: String,
-    #[serde(default)]
-    pub query: String,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct SearchRun {
-    pub run_id: String,
-    pub kind: String,
-    pub title: String,
-    pub revision: u64,
-    pub snippet: String,
-    pub started_at_ms: i64,
-    /// The checkout the run worked in, as the archive table's column draws it. See
-    /// [`crate::agents::StripRow::Run`]: a search hit is drawn in the same columns as the
-    /// archive rows it replaces, so it has to carry the same cells.
-    #[serde(default)]
-    pub worktree: String,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct SearchResult {
-    pub request_id: String,
-    #[serde(default)]
-    pub runs: Vec<SearchRun>,
-    #[serde(default)]
-    pub truncated: bool,
-    #[serde(default)]
-    pub error: String,
 }
 
 /// A change to the store. `args` stays loosely typed so the CLI can drive the
@@ -357,10 +280,7 @@ pub struct CompletionUsage {
     pub total_tokens: u64,
 }
 
-/// What became of a [`CompletionRequest`].
-///
-/// One shape for every outcome with `error` empty on success, the stance [`ResumeResult::detail`] takes. An enum would read better in Rust and worse in
-/// the JSON object this becomes, and a caller has to branch on failure either way.
+/// Completion result with an empty error on success.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CompletionReply {
     pub request_id: String,

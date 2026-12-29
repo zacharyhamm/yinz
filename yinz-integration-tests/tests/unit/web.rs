@@ -547,7 +547,6 @@ fn seed_run(
         revision: 1,
         summarized_revision: 0,
         summary: None,
-        omitted_entries: 0,
         entries: vec![RunEntry {
             worker_id: None,
             conversation_turn_id: None,

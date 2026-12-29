@@ -1,22 +1,16 @@
 use super::*;
-use std::io::Cursor;
 
 #[test]
-fn quota_png_dimensions_color_antialiasing_and_digits() {
+fn quota_rgba_dimensions_color_antialiasing_and_digits() {
     let terminal = TerminalTheme {
         ansi: [(17, 43, 91); 16],
         foreground: (255, 255, 255),
         background: (0, 0, 0),
     };
     for value in (0..=9).chain([68, 100, 102, 999]) {
-        let png = render(value, PaletteColor::EightBit(2), Some(terminal), 144, 36).unwrap();
-        let mut reader = png::Decoder::new(Cursor::new(png)).read_info().unwrap();
-        let mut buffer = vec![0; reader.output_buffer_size()];
-        let info = reader.next_frame(&mut buffer).unwrap();
-        assert_eq!(
-            (info.width, info.height, info.color_type),
-            (144, 36, png::ColorType::Rgba)
-        );
+        let buffer =
+            render_rgba(value, PaletteColor::EightBit(2), Some(terminal), 144, 36).unwrap();
+        assert_eq!(buffer.len(), 144 * 36 * 4);
         assert!(buffer
             .as_chunks::<4>()
             .0
@@ -36,11 +30,8 @@ fn quota_png_dimensions_color_antialiasing_and_digits() {
         (PaletteColor::EightBit(196), [255, 0, 0]),
     ] {
         for (width, height) in [(108, 24), (18, 2), (1, 1)] {
-            let png = render(102, color, None, width, height).unwrap();
-            let mut reader = png::Decoder::new(Cursor::new(png)).read_info().unwrap();
-            let mut buffer = vec![0; reader.output_buffer_size()];
-            let info = reader.next_frame(&mut buffer).unwrap();
-            assert_eq!((info.width, info.height), (width, height));
+            let buffer = render_rgba(102, color, None, width, height).unwrap();
+            assert_eq!(buffer.len(), (width * height * 4) as usize);
             assert!(buffer.as_chunks::<4>().0.iter().all(|p| p[..3] == rgb));
         }
     }
@@ -50,10 +41,7 @@ fn quota_png_dimensions_color_antialiasing_and_digits() {
 fn compact_digits_are_distinct_continuous_strokes() {
     let mut glyphs = Vec::new();
     for digit in 0..=9 {
-        let png = render(digit, PaletteColor::Rgb((255, 255, 255)), None, 144, 36).unwrap();
-        let mut reader = png::Decoder::new(Cursor::new(png)).read_info().unwrap();
-        let mut buffer = vec![0; reader.output_buffer_size()];
-        reader.next_frame(&mut buffer).unwrap();
+        let buffer = render_rgba(digit, PaletteColor::Rgb((255, 255, 255)), None, 144, 36).unwrap();
         // The numeral sits in these columns, before the smaller percent sign.
         let mut ink = std::collections::BTreeSet::new();
         for y in 0..36 {
@@ -82,7 +70,7 @@ fn compact_digits_are_distinct_continuous_strokes() {
 }
 
 #[test]
-fn quota_png_rejects_unbounded_requests_before_allocation() {
+fn quota_rgba_rejects_unbounded_requests_before_allocation() {
     for (value, width, height) in [
         (68, 0, 60),
         (68, 1025, 60),
@@ -91,19 +79,13 @@ fn quota_png_rejects_unbounded_requests_before_allocation() {
         (u64::MAX, 160, 60),
         (68, u32::MAX, u32::MAX),
     ] {
-        assert!(render(value, PaletteColor::EightBit(2), None, width, height).is_err());
+        assert!(render_rgba(value, PaletteColor::EightBit(2), None, width, height).is_err());
     }
 }
 
 #[test]
-fn quota_native_raster_matches_panel_png_for_remaining_boundaries() {
+fn quota_display_marks_remaining_boundaries() {
     for value in [0, 10, 25, 100] {
-        let color = PaletteColor::Rgb((23, 47, 91));
-        let png = render(value, color, None, 180, 40).unwrap();
-        let mut reader = png::Decoder::new(Cursor::new(png)).read_info().unwrap();
-        let mut buffer = vec![0; reader.output_buffer_size()];
-        reader.next_frame(&mut buffer).unwrap();
-        assert_eq!(buffer, render_rgba(value, color, None, 180, 40).unwrap());
         let usage = yinz_types::agent::control::ProviderUsage {
             provider: "codex".into(),
             status: yinz_types::agent::control::ProviderUsageStatus::Ok,

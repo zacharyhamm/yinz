@@ -13,8 +13,7 @@ use super::{
 use crate::store::Backend;
 use std::collections::{BTreeMap, BTreeSet};
 use yinz_tile::prelude::{
-    DataRevision, DataRows, DataValue, FetchRequest, Mutation, Pred, PutBuilder, SortDir,
-    MAX_FETCH_ROWS,
+    DataRevision, DataRows, DataValue, FetchRequest, Mutation, Pred, PutBuilder, MAX_FETCH_ROWS,
 };
 
 use crate::store::owned_by;
@@ -23,29 +22,6 @@ pub use crate::store::{owned_rows_request, Owner};
 pub const SUMMARY_ENTITY: &str = "agent_summary";
 pub const RUN_ENTITY: &str = "agent_run";
 pub const ENTRY_ENTITY: &str = "agent_run_entry";
-
-/// How much of a run's timeline is handed to the panel at once.
-///
-/// The one bound left on a run's size, and it is at the delivery seam rather than at the
-/// record: an entry costs a row, but the panel is sent its run as a single JSON string
-/// copied into the interpreter, and that is the only place the length of a long-lived run is
-/// paid for. The newest end is the one that is kept, because that is the end the history
-/// half is anchored to and scrolls back from.
-///
-/// `ponytail:` page older entries into the panel when it scrolls past the oldest of these.
-/// Nothing does that yet, and a run of five hundred prompts, plans and questions is a very
-/// long day's work.
-pub const RUN_DETAIL_ENTRIES: u32 = 500;
-
-/// The other half of that bound, and the half that actually holds.
-///
-/// A row count bounds nothing on its own now that an entry keeps the whole of what the
-/// agent said: five hundred plans is megabytes, and the only ceiling left under it is the
-/// store's own `MAX_FETCH_BYTES`. What the panel is sent has to fit in its memory as one
-/// JSON string, so the entries are taken from the newest end until this much text has been
-/// gathered. Generous next to any real run — a day of prompts and plans is tens of
-/// kilobytes — and small next to the two megabytes a fetch may hand back.
-pub const RUN_DETAIL_BYTES: usize = 256 * 1024;
 
 /// This server's open runs, for the restore at load.
 ///
@@ -138,16 +114,6 @@ pub fn entries_request(run_ids: impl IntoIterator<Item = String>) -> FetchReques
     FetchRequest::entity(ENTRY_ENTITY)
         .filter(Pred::is_in("run_id", run_ids))
         .limit(MAX_FETCH_ROWS)
-}
-
-/// The newest [`RUN_DETAIL_ENTRIES`] entries of one run, for the panel.
-///
-/// Sorted, which rules out a cursor — but one bounded fetch has nothing to page.
-pub fn newest_entries_request(run_id: &str) -> FetchRequest {
-    FetchRequest::entity(ENTRY_ENTITY)
-        .filter(Pred::eq("run_id", run_id))
-        .sort_by("revision", SortDir::Desc)
-        .limit(RUN_DETAIL_ENTRIES)
 }
 
 fn optional_text_at(rows: &DataRows, row: &[DataValue], column: &str) -> Option<String> {
@@ -243,40 +209,6 @@ pub fn hydrate_entries(backend: &impl Backend, runs: &mut [AgentRun]) -> BTreeSe
         }
     }
     hydrated
-}
-
-/// Fill in one run's timeline with its newest entries, for the panel. See
-/// [`RUN_DETAIL_ENTRIES`] and [`RUN_DETAIL_BYTES`].
-///
-/// The budget is spent from the newest end, which is the end the history half is anchored
-/// to, and the newest entry is kept whatever it costs: a run whose last plan is on its own
-/// over the budget should show that plan, not an empty history.
-///
-/// What is left out is counted in [`AgentRun::omitted_entries`], so the half can say its
-/// oldest row is not where the run began.
-pub fn hydrate_newest_entries(backend: &impl Backend, run: &mut AgentRun) {
-    run.omitted_entries = 0;
-    let Ok(rows) = backend.fetch(&newest_entries_request(&run.id)) else {
-        return;
-    };
-    let Some(mut entries) = entries_from_rows(&rows).remove(&run.id) else {
-        return;
-    };
-    let mut spent = 0usize;
-    let mut kept = 0;
-    for entry in entries.iter().rev() {
-        if kept > 0 && spent.saturating_add(entry.text.len()) > RUN_DETAIL_BYTES {
-            break;
-        }
-        spent = spent.saturating_add(entry.text.len());
-        kept += 1;
-    }
-    let dropped = entries.len() - kept;
-    entries.drain(..dropped);
-    // A truncated fetch stopped at the row limit with older rows still behind it. It does
-    // not say how many, so they count as one: enough for "there is more".
-    run.omitted_entries = dropped + usize::from(rows.truncated);
-    run.entries = entries;
 }
 
 fn pane_id_at(rows: &DataRows, row: &[DataValue]) -> Option<u32> {
@@ -462,10 +394,6 @@ fn run_values(run: &AgentRun) -> Vec<(&'static str, DataValue)> {
 /// The run as its `payload` column holds it: everything except the timeline, which lives
 /// in [`ENTRY_ENTITY`] rows.
 ///
-/// Written from a cleared copy rather than by making `entries` a skipped serde field,
-/// because the same struct is serialized again to reach the panel — where the timeline is
-/// the whole point of sending it.
-///
 /// Field by field, and deliberately not `..run.clone()`: functional-update syntax builds
 /// the whole value before overriding, so that spelling deep-clones every entry only to
 /// drop it — on every hook, for a run that has been going all day. A literal without `..`
@@ -492,8 +420,6 @@ fn stored_payload(run: &AgentRun) -> String {
         summarized_revision: run.summarized_revision,
         summary: run.summary.clone(),
         entries: Vec::new(),
-        // A record is every entry the run has; only a copy sent to the panel leaves any out.
-        omitted_entries: 0,
     };
     serde_json::to_string(&stored).expect("AgentRun serializes")
 }

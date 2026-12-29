@@ -26,17 +26,12 @@ pub use summaries::{
     worth_summarizing, Summaries, Summary, SUMMARY_CHARS, SUMMARY_LINES,
 };
 mod history;
-pub use history::{
-    age_gutter, cut_to_width, entry_blocks, fit_hints, fit_hints_marked, fit_keys, fit_label,
-    now_ms, run_history, run_payload_fingerprint, short_age, summary_history, wall_clock,
-    EntryPresentation, HistoryEvent, HistoryLines, ParsedRun, AGE_WIDTH, HISTORY_MIN_COLS,
-    MAX_ENTRY_ROWS, NO_HISTORY,
-};
+pub use history::{age_gutter, now_ms, short_age, EntryPresentation, AGE_WIDTH, MAX_ENTRY_ROWS};
 mod presentation;
+pub(crate) use presentation::running_state;
 pub use presentation::{
-    kind_cell, list_json, mention_candidates, mention_context, preview, strip_rows,
-    tab_project_label, tab_project_labels, tab_projects, tail, worktree_cell, Strip, StripRow,
-    HOOK_MARKER,
+    kind_cell, list_json, mention_candidates, mention_context, preview, tab_project_label,
+    tab_project_labels, tab_projects, tail, HOOK_MARKER,
 };
 
 use serde::{Deserialize, Serialize};
@@ -198,7 +193,7 @@ pub enum HookPhase {
     /// The agent is working.
     Busy,
     /// The agent has stopped and is blocked on the user — a permission prompt, a
-    /// question, a form. This is the claim the strip's `!` marker makes.
+    /// question, a form.
     Waiting,
     /// The agent finished its turn and is at its prompt.
     Idle,

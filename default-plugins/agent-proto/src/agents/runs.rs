@@ -197,19 +197,6 @@ pub struct AgentRun {
     pub summary: Option<Summary>,
     #[serde(default)]
     pub entries: Vec<RunEntry>,
-    /// How many of the run's oldest entries `entries` leaves out, at least.
-    ///
-    /// Set by [`rows::hydrate_newest_entries`], which hands the panel only the newest end of a
-    /// long run: without it the oldest event the history half holds reads as the start of the
-    /// run. A lower bound, because the fetch stops at [`rows::RUN_DETAIL_ENTRIES`] and only
-    /// says there was more, which counts as one. Zero on every stored run - a record is every
-    /// entry it has - so it is only written when it says something.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub omitted_entries: usize,
-}
-
-fn is_zero(count: &usize) -> bool {
-    *count == 0
 }
 
 impl AgentRun {
@@ -340,14 +327,8 @@ pub fn run_id(
     }
 }
 
-/// A run id in the width a divider can afford: [`run_id`] read backwards, with the half no
-/// person reads dropped.
-///
-/// Both shapes `run_id` builds are longer than an agents pane is wide - a session id is a
-/// uuid, and the fallback ends in a raw epoch and the machine's own uuid - and `fit_label` cuts
-/// from the tail, so the whole id is no id at all on a narrow half. A uuid is recognised by its
-/// first few characters and nothing else, and the timestamp and the machine in the fallback say
-/// only that the run began here, which the row it labels already says.
+/// A compact run id for the archive picker. Keep the pane number for fallback ids
+/// and the first few characters of long session ids.
 ///
 /// The `splitn(4, ':')` reaches both fallback shapes without knowing there are two: whatever
 /// follows the epoch lands in the fourth part along with it, and the fourth part is discarded.

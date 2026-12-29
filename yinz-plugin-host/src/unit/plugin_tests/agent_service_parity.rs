@@ -311,18 +311,6 @@ fn agent_service_api_round_trips_with_sdk() {
         .unwrap();
     let mut reply = reply;
     reply.activity.insert(10, (1, 10));
-    let rows = agents::strip_rows(
-        reply.panes.as_deref().unwrap(),
-        &reply.manual_kinds,
-        &reply.activity,
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-        &reply.summaries,
-        &reply.hooks,
-    );
-    assert!(rows
-        .iter()
-        .any(|row| matches!(row, agents::StripRow::Project(_))));
     let expected = AgentCounts {
         total: 6,
         busy: 1,
@@ -332,7 +320,7 @@ fn agent_service_api_round_trips_with_sdk() {
         exited: 1,
         unknown: 1,
     };
-    assert_eq!(AgentCounts::from_rows(&rows), expected);
+    assert_eq!(AgentCounts::from_snapshot(&reply), expected);
 
     let mut bar = status_bar::start(
         std::rc::Rc::new(std::cell::Cell::new(super::bar_parity::NOW)),

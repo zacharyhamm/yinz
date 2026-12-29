@@ -146,7 +146,7 @@ impl RunPluginOrAlias {
     ///
     /// **The key is part of plugin identity**, as `overlay` is - a plugin is (location,
     /// configuration) - so a keybinding that writes it and a plugin-side launch that does not
-    /// address two different instances. See `agent_proto::launch::overlay_configuration`.
+    /// address two different instances.
     pub fn awaits_placement(&self) -> bool {
         self.configuration_value_is_true("awaits_placement")
             || self.get_run_plugin().is_some_and(|plugin| {

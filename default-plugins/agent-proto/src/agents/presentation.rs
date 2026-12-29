@@ -1,14 +1,13 @@
-//! Agent strip, tab labels, mentions and list responses.
+//! Agent status, tab labels, mentions and list responses.
 
 use super::{
-    activity_hash, checkout_location, classify, status_cell, Activity, AgentPane, AgentRunHeader,
-    AgentStatus, HookFeeds, HookPhase, Summaries, POLL_SECONDS,
+    classify, status_cell, Activity, AgentPane, AgentStatus, HookFeeds, HookPhase, Summaries,
+    POLL_SECONDS,
 };
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use yinz_tile::prelude::TabId;
-use yinz_types::agent::{AgentState, LiveAgentOrder};
+use yinz_types::agent::AgentState;
 use yinz_types::tab_bar::TabTitle;
 
 /// Resolve display reports locally; notification feeds remain provider-only.
@@ -27,43 +26,34 @@ pub(super) const PREVIEW_LINES: usize = 20;
 /// The hard ceiling on one preview, whatever those lines hold.
 pub(super) const PREVIEW_CHARS: usize = 500;
 
-/// The checkout an archived run worked in, as the archive table draws it: the folder's leaf
-/// name, prefixed `host:` where the folder is on another machine.
-///
-/// A leaf rather than a path because it is a column in a list that is often half a pane wide,
-/// and the leaf is the half that distinguishes two worktrees of one project. The whole path is
-/// still a keystroke away - the history half's header spells it in full.
-///
-/// The host is kept because two machines can each have a `agent`, and a row that says which is
-/// the difference between "I have seen this before" and "somebody else has".
-pub fn worktree_cell(run: &AgentRunHeader) -> String {
-    // Empty is absent, the same reading `AgentPane::checkout_location` gives a blank cwd: a
-    // hook that reported no folder must not become a cell that names one, and a blank host
-    // would prefix the leaf with a bare `:`.
-    fn some(value: Option<&str>) -> Option<&str> {
-        value.filter(|value| !value.is_empty())
+/// Fall back to screen activity only when the agent hasn't reported a phase.
+/// A summary can flag a wait only while the same screen is still idle.
+pub(crate) fn running_state(
+    summaries: &Summaries,
+    activity: &Activity,
+    hooks: &HookFeeds,
+    pane_id: u32,
+) -> Option<AgentState> {
+    if let Some(feed) = hooks.get(&pane_id) {
+        return Some(match feed.phase {
+            HookPhase::Busy => AgentState::Busy,
+            HookPhase::Waiting => AgentState::Waiting,
+            HookPhase::Idle => AgentState::Idle,
+        });
     }
-    let Some(location) = checkout_location(some(run.host.as_deref()), some(run.cwd.as_deref()))
-    else {
-        return String::new();
-    };
-    // A path with no final component is a root, which is its own best name.
-    let leaf = std::path::Path::new(&location.path)
-        .file_name()
-        .and_then(|leaf| leaf.to_str())
-        .unwrap_or(location.path.as_str());
-    match &location.host {
-        Some(host) => format!("{host}:{leaf}"),
-        None => leaf.to_owned(),
-    }
+    let &(hash, polls) = activity.get(&pane_id)?;
+    Some(if polls == 0 {
+        AgentState::Busy
+    } else if summaries
+        .get(&pane_id)
+        .is_some_and(|s| s.awaiting && s.hash == hash)
+    {
+        AgentState::Waiting
+    } else {
+        AgentState::Idle
+    })
 }
 
-/// Whether the running agent is waiting for an answer, shared by the strip and model tools.
-///
-/// Gated on the pane being idle as well as on the answer, because a summary outlives the
-/// moment it describes: it is deliberately kept while the agent works again — that is what
-/// lets an agent returning to the same screen be free rather than another request — and an
-/// agent that is working is not waiting on anybody, whatever it was waiting on before.
 pub(super) fn awaiting_confirmation(
     summaries: &Summaries,
     activity: &Activity,
@@ -71,22 +61,8 @@ pub(super) fn awaiting_confirmation(
     status: AgentStatus,
     pane_id: u32,
 ) -> bool {
-    if status != AgentStatus::Running {
-        return false;
-    }
-    // An agent that says it is blocked on the user is blocked on the user. No
-    // freshness check against `activity` here, unlike the summary path below: that
-    // check exists because a summary describes one screen and outlives it, while a
-    // feed has no screen behind it at all - it is the current state or it is nothing.
-    if let Some(feed) = hooks.get(&pane_id) {
-        return feed.phase == HookPhase::Waiting;
-    }
-    let idle = activity.get(&pane_id).is_some_and(|(_, polls)| *polls > 0);
-    let current = activity_hash(activity, pane_id);
-    let fresh = summaries
-        .get(&pane_id)
-        .is_some_and(|s| s.awaiting && Some(s.hash) == current);
-    idle && fresh
+    status == AgentStatus::Running
+        && running_state(summaries, activity, hooks, pane_id) == Some(AgentState::Waiting)
 }
 
 /// Marks reported state in agent details and notifications.
@@ -104,232 +80,6 @@ pub fn kind_cell(kind: &str, host: Option<&str>, hooked: bool) -> String {
         cell.push_str(host);
     }
     cell
-}
-
-pub(super) fn compact_kind(kind: &str) -> String {
-    match kind {
-        "codex" => "CDX".into(),
-        "claude" => "CLA".into(),
-        "gemini" => "GEM".into(),
-        "cursor" => "CUR".into(),
-        "qwen" => "QWN".into(),
-        "aider" => "AID".into(),
-        "cline" => "CLI".into(),
-        "pi" => "PIA".into(),
-        "muse" => "MUS".into(),
-        _ => format!(
-            "{:<3}",
-            kind.chars().take(3).collect::<String>().to_uppercase()
-        ),
-    }
-}
-
-/// What a header stands in for when there is nothing to name.
-const NO_PROJECT: &str = "no project";
-const NO_BRANCH: &str = "no branch";
-/// How far a branch header sits in under the project header above it.
-const BRANCH_INDENT: &str = "  ";
-
-/// One line of the agent strip: an agent, or a header grouping the agents below.
-///
-/// A header is drawn and never selected, which is what lets the picker keep its
-/// pane ids parallel to its lines while still showing structure.
-///
-/// Serialized: agent computes these rows (it holds the snapshot, the project
-/// registry and the branch probes) and pipes them to the agents pane,
-/// which only draws them - see `wire::AGENT_STRIP`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum StripRow {
-    /// The project the agents below belong to.
-    Project(String),
-    /// The branch they are checked out on, under the project header above it.
-    Branch(String),
-    /// One agent: the pane it names, the line as drawn, and what kind of agent it is.
-    ///
-    /// `text` abbreviates the provider and appends the host. `kind` retains the full
-    /// provider name and reported-state marker for the details header.
-    Agent {
-        pane_id: u32,
-        text: String,
-        #[serde(default)]
-        kind: String,
-        /// Current evidence that this agent is waiting for an answer. Never inferred from
-        /// its title or from a completed turn; shared with the marker and `agent_list`.
-        #[serde(default)]
-        waiting: bool,
-        /// The remote host the agent runs on, also appended to `text`. A field of its own so
-        /// the panel can lay the row out without parsing the compact line.
-        #[serde(default)]
-        host: Option<String>,
-    },
-    /// A completed hook session with no live pane to focus.
-    ///
-    /// Unlike an `Agent`, whose line is composed here, an archived run arrives as *cells*: the
-    /// archive is drawn as a table, and only the pane knows how many columns it has to divide
-    /// between them. Agent still decides what each cell says - it holds the run headers, the
-    /// checkout of each and the paging - and the pane decides what fits.
-    Run {
-        run_id: String,
-        #[serde(default)]
-        kind: String,
-        /// The prompt cell: the run's title, or `"{snippet} - {title}"` in search mode - the
-        /// matching text first, so a cell too narrow for both still says why the row matched.
-        #[serde(default)]
-        title: String,
-        /// The checkout the run worked in, as a leaf name, empty where there is none to name.
-        #[serde(default)]
-        worktree: String,
-        /// When the run started, for the age column. Absent for a row that cannot say.
-        #[serde(default)]
-        started_at_ms: Option<i64>,
-        /// This run continues an earlier one across a context clear, which the prompt cell
-        /// marks with an arrow.
-        ///
-        /// A flag rather than a marker baked into the title: the kind has a column of its own
-        /// now, so the old rule that elided a same-kind continuation's kind - the arrow already
-        /// said it descended from the chain, and the daemon only links runs of a matching kind -
-        /// has nothing left to elide.
-        #[serde(default)]
-        continuation: bool,
-    },
-    /// The archive is unlimited, so only an explicit sentinel asks agent for another page.
-    MoreRuns,
-}
-
-/// The agent strip as the agents pane should draw it: the rows, and the
-/// terminal pane the user is looking at.
-///
-/// The focus rides along with the rows rather than on its own message because
-/// the panel needs both to answer either question: which row the cursor belongs
-/// on takes the rows to say which pane ids are agents at all. It is the *raw*
-/// focused pane — a shell or an editor, not only an agent — so the panel can
-/// tell "you are on this agent" from "you were on this agent"; see
-/// `wire::AGENT_STRIP`.
-///
-/// The summaries ride along too, for the box the agents pane draws under its list. Only the
-/// ones naming a pane in `rows` are sent: a summary outlives the pane it is about, and the
-/// list has no row to put an orphan under.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Strip {
-    pub rows: Vec<StripRow>,
-    pub focused: Option<u32>,
-    #[serde(default)]
-    pub summaries: Summaries,
-}
-
-/// The agent strip: every agent as a line, under a project header and a branch
-/// header.
-///
-/// One formatter for the agent picker and anything else that shows an agent as
-/// a line, so they can never disagree. Only identity and state belong in the list.
-///
-/// `owners` gives the project of a pane and `branches` its checkout's branch.
-/// Neither is repeated on the agent's own line: the headers carry them, so an
-/// agent row stays short enough to read in a narrow sidebar. Agents of no known
-/// project have a header that says so.
-/// Needs-input agents precede working agents, then idle agents and other states.
-/// Within each activity group, the most recently received hook comes first, with
-/// project, branch, and pane id breaking ties. Agents without hooks follow those with hooks.
-pub fn strip_rows(
-    panes: &[AgentPane],
-    manual: &BTreeMap<u32, String>,
-    activity: &Activity,
-    owners: &BTreeMap<u32, String>,
-    branches: &BTreeMap<u32, String>,
-    summaries: &Summaries,
-    hooks: &HookFeeds,
-) -> Vec<StripRow> {
-    let display_feeds = presentation_feeds(panes, hooks);
-    let hooks = &display_feeds;
-    let mut agents: Vec<_> = panes
-        .iter()
-        .filter_map(|pane| {
-            let (kind, _) = classify(pane, manual)?;
-            let hooked = hooks.contains_key(&pane.pane_id);
-            let cell = kind_cell(&compact_kind(&kind), pane.host.as_deref(), false);
-            // A pane record is shared with native Agent info and the palette. Inferred
-            // activity is published back to that record before it is counted here.
-            let state = pane.agent.as_ref().map(|agent| agent.state);
-            let waiting = pane.status == AgentStatus::Running
-                && state.map_or_else(
-                    || awaiting_confirmation(summaries, activity, hooks, pane.status, pane.pane_id),
-                    |state| state == AgentState::Waiting,
-                );
-            let symbol = match pane.status {
-                AgentStatus::Held => '■',
-                AgentStatus::Exited => '×',
-                AgentStatus::Running if waiting => '!',
-                AgentStatus::Running if state == Some(AgentState::Exited) => '×',
-                AgentStatus::Running => match state
-                    .and_then(HookPhase::from_state)
-                    .or_else(|| hooks.get(&pane.pane_id).map(|feed| feed.phase))
-                {
-                    Some(HookPhase::Busy) => '●',
-                    Some(HookPhase::Idle) => '○',
-                    Some(HookPhase::Waiting) => '!',
-                    None => match activity.get(&pane.pane_id) {
-                        Some((_, 0)) => '●',
-                        Some(_) => '○',
-                        None => '?',
-                    },
-                },
-            };
-            // Rank the same resolved state that supplies the visible marker, including
-            // hook precedence and summary-based requests for input.
-            let state = match symbol {
-                '!' => Some(AgentState::Waiting),
-                '●' => Some(AgentState::Busy),
-                '○' => Some(AgentState::Idle),
-                _ => None,
-            };
-            let row = format!("{} {cell} {symbol}", pane.pane_id);
-            Some((
-                LiveAgentOrder::new(
-                    state,
-                    pane.last_hook_at_ms,
-                    owners.get(&pane.pane_id).map(String::as_str),
-                    branches.get(&pane.pane_id).map(String::as_str),
-                    yinz_types::pane_id::PaneId::from_legacy(pane.pane_id, false),
-                    "",
-                ),
-                owners.get(&pane.pane_id).map(String::as_str),
-                branches.get(&pane.pane_id).map(String::as_str),
-                StripRow::Agent {
-                    pane_id: pane.pane_id,
-                    text: row,
-                    // The row already names the host; the history header only needs the kind.
-                    kind: kind_cell(&kind, None, hooked),
-                    waiting,
-                    host: pane.host.clone(),
-                },
-            ))
-        })
-        .collect();
-    agents.sort_by(|left, right| left.0.cmp(&right.0));
-
-    // `None` is "no header written yet", which is not the same as a header for
-    // an agent with no project — that one is written, and says so.
-    let mut project: Option<Option<&str>> = None;
-    let mut branch: Option<Option<&str>> = None;
-    let mut rows = Vec::with_capacity(agents.len());
-    for (_, owner, checkout, row) in agents {
-        if project != Some(owner) {
-            rows.push(StripRow::Project(owner.unwrap_or(NO_PROJECT).to_owned()));
-            project = Some(owner);
-            // A branch header belongs to the project above it, so the next
-            // agent needs one even when it is on the branch just written.
-            branch = None;
-        }
-        if branch != Some(checkout) {
-            rows.push(StripRow::Branch(format!(
-                "{BRANCH_INDENT}{}",
-                checkout.unwrap_or(NO_BRANCH)
-            )));
-            branch = Some(checkout);
-        }
-        rows.push(row);
-    }
-    rows
 }
 
 /// The project each tab agrees on.
@@ -597,21 +347,13 @@ pub fn list_json(
             if let Some(branch) = branches.get(&pane.pane_id) {
                 item["branch"] = json!(branch);
             }
-            // What the daemon last made of this agent's pane, so the model sees the same
-            // thing the strip draws. Absent until an agent has gone idle at least once.
-            if let Some(summary) = summaries.get(&pane.pane_id) {
+            let summary = summaries.get(&pane.pane_id);
+            if let Some(summary) = summary {
                 item["summary"] = json!(summary.text);
             }
-            // Answered exactly as the strip's marker is, so the model and the list
-            // cannot disagree about who is blocked. See `awaiting_confirmation`: an agent
-            // reporting for itself is believed outright, and only a pane without a
-            // feed is read off a summary — where the answer is gated on that summary
-            // still describing the screen the pane is showing.
-            //
-            // The feed answers whether or not a summary exists, which the summary path
-            // cannot: a pane can be blocked on the user before anything has been
-            // written about it, and the model asking for the list needs to know that.
-            if let Some(feed) = hooks.get(&pane.pane_id) {
+            // Omit the flag until we have evidence about the pane.
+            let feed = hooks.get(&pane.pane_id);
+            if feed.is_some() || summary.is_some() {
                 item["awaiting_confirmation"] = json!(awaiting_confirmation(
                     summaries,
                     activity,
@@ -619,30 +361,16 @@ pub fn list_json(
                     pane.status,
                     pane.pane_id
                 ));
-                // The fact the strip spells `◆`. A reader of this list wants to know
-                // that the two fields below are reported rather than inferred; it has
-                // no use for the glyph that says so in a column.
+            }
+            if let Some(feed) = feed {
                 item["hooks"] = json!(true);
                 if let Some(waiting_on) = &feed.waiting_on {
                     item["waiting_on"] = json!(waiting_on);
                 }
-                // The label the strip draws, spelled out for a reader that has one
-                // agent's row rather than the whole column: `idle_seconds` above is
-                // the screen's clock, and an agent that reports for itself is not
-                // described by it. Absent for a pane without a feed, whose readers
-                // go on deriving the label from the seconds as they always have.
                 item["state"] = json!(status_cell(
                     pane.status,
                     activity.get(&pane.pane_id),
                     Some(feed)
-                ));
-            } else if summaries.contains_key(&pane.pane_id) {
-                item["awaiting_confirmation"] = json!(awaiting_confirmation(
-                    summaries,
-                    activity,
-                    hooks,
-                    pane.status,
-                    pane.pane_id
                 ));
             }
             Some(item)
