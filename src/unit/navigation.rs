@@ -47,9 +47,10 @@ fn at_prompt(rows: &[String], cursor: Option<(usize, usize)>, marker: &str) -> b
         return false;
     };
     let prefix: String = rows[row].chars().take(col).collect();
-    prefix
-        .trim_end_matches(|c: char| c.is_ascii_digit())
-        .ends_with(marker)
+    prefix.ends_with(marker)
+        || prefix
+            .trim_end_matches(|c: char| c.is_ascii_digit())
+            .ends_with(marker)
 }
 
 fn applied(w: &ForwardedWindow, marker: &str) -> bool {
@@ -61,10 +62,39 @@ fn applied(w: &ForwardedWindow, marker: &str) -> bool {
     )
 }
 
+// The split is vertical and fills the grid. Check the outline against
+// the destination interior, independently of the still-live cursor.
+fn observe(w: &mut ForwardedWindow, kind: &str, target: usize) -> bool {
+    measure_draw(w, kind, target, &mut 0)
+}
+
+fn measure_draw(w: &mut ForwardedWindow, kind: &str, target: usize, peak: &mut u64) -> bool {
+    let (tab, bytes) = w.navigation_draw();
+    *peak = (*peak).max(bytes);
+    if let Some(rows) = tab {
+        assert_eq!(kind, "warm", "unexpected tab preview");
+        assert!(
+            rows.iter().any(|row| row.contains(MARKERS[target])),
+            "{rows:?}"
+        );
+        return true;
+    }
+    if let Some((x, width)) = w.focus_preview() {
+        assert_eq!(kind, "focus");
+        let middle = (if target == 1 { 15 } else { 45 }) * w.cell().0 as i32;
+        assert!(x <= middle && middle < x + width as i32);
+        return true;
+    }
+    false
+}
+
 fn measure(window: &mut ForwardedWindow, label: &str, records: impl Fn() -> [String; 3]) {
     window
         .pump_until("initial home focus", TIMEOUT, |w| applied(w, MARKERS[0]))
         .unwrap();
+    let mut peak = 0;
+    let mut measured = [window.pane_metrics_confirmed(), false];
+    assert!(!measure_draw(window, "initial", 0, &mut peak));
     let mut expected = MARKERS.map(|_| String::new());
     for (i, (kind, key, target)) in [
         ("cold", "n", 1),
@@ -85,6 +115,11 @@ fn measure(window: &mut ForwardedWindow, label: &str, records: impl Fn() -> [Str
         if kind == "focus" {
             assert!(window.shows(marker), "focus target must already be visible");
         }
+        let eligible = match kind {
+            "warm" => measured[usize::from(target != 0)],
+            "focus" => window.pane_metrics_confirmed(),
+            _ => false,
+        };
         let sentinel = i.to_string();
         expected[target].push_str(&sentinel);
         let echo = format!("{marker}{}", expected[target]);
@@ -92,18 +127,28 @@ fn measure(window: &mut ForwardedWindow, label: &str, records: impl Fn() -> [Str
         let mut confirmation = None;
         let start = Instant::now();
         window.key(key).unwrap();
+        // Observe a possible draw before the very next input supersedes
+        // the shortcut. No inbound messages are applied between the keys.
+        let hit = measure_draw(window, kind, target, &mut peak);
+        if hit {
+            draw = Some(start.elapsed());
+        }
         window.key(&sentinel).unwrap();
         window
-            .pump_until(&echo, TIMEOUT, |w| {
+            .pump_draws(&echo, TIMEOUT, |w| {
                 if applied(w, marker) {
                     confirmation.get_or_insert_with(|| start.elapsed());
                 }
-                if at_prompt(&w.drawn_rows(), w.drawn_cursor(), marker) {
+                let preview = measure_draw(w, kind, target, &mut peak);
+                if preview || at_prompt(&w.drawn_rows(), w.drawn_cursor(), marker) {
                     draw.get_or_insert_with(|| start.elapsed());
                 }
                 draw.is_some()
                     && confirmation.is_some()
                     && applied(w, marker)
+                    && !preview
+                    && w.inputs_acknowledged()
+                    && (target == 0 || w.pane_metrics_confirmed())
                     && w.shows(&echo)
                     && (target == 0 || (w.shows(MARKERS[1]) && w.shows(MARKERS[2])))
             })
@@ -115,9 +160,10 @@ fn measure(window: &mut ForwardedWindow, label: &str, records: impl Fn() -> [Str
                     records()
                 )
             });
+        measured[usize::from(target != 0)] = window.pane_metrics_confirmed();
         assert_eq!(records(), expected, "{label} after move {i}");
         println!(
-            "navigation {label} {kind} {marker} draw={:.3}ms applied={:.3}ms",
+            "navigation {label} {kind} {marker} eligible={eligible} hit={hit} peak={peak} draw={:.3}ms applied={:.3}ms",
             draw.unwrap().as_secs_f64() * 1000.,
             confirmation.unwrap().as_secs_f64() * 1000.
         );
@@ -265,18 +311,7 @@ fn remote_profiles() {
 // As in continuous_run, only an invalid transport before the first move
 // can request a fresh setup. Never discard a measured run.
 fn remote_run(profile: Profile) -> Result<(), &'static str> {
-    let far = Far::new();
-    let name = unique("nav");
-    far.own(&name);
-    far.upload("record", RECORD);
-    let config = far.upload("navigation.kdl", CONFIG);
-    super::far(
-        &format!(
-            "yinz --config {config} --layout-string {} attach --create-background {name}",
-            quote(&layout(&far.root))
-        ),
-        None,
-    );
+    let (far, name) = remote_recorders(CONFIG);
     let _relay = EndRelays(&name);
     let local = Local::new();
     let mut link = LinkProfile::apply(&repo(), Profile::Clean).unwrap();
@@ -287,16 +322,33 @@ fn remote_run(profile: Profile) -> Result<(), &'static str> {
     assert_eq!(window.recovery_attempts(), 0);
     verify_transport(&local, "quic")?;
     link.set(profile).unwrap();
-    measure(&mut window, &format!("{profile:?}"), || {
-        MARKERS
-            .map(|marker| far_direct(&format!("cat {}", quote(&format!("{}/{marker}", far.root)))))
-    });
+    measure(&mut window, &format!("{profile:?}"), || histories(&far));
     verify_transport(&local, "quic").unwrap();
     assert_eq!(window.recovery_attempts(), 0);
     link.set(Profile::Clean).unwrap();
     drop(window);
     tunnel_released(&local, &name);
     Ok(())
+}
+
+fn remote_recorders(config: &str) -> (Far, String) {
+    let far = Far::new();
+    let name = unique("nav");
+    far.own(&name);
+    far.upload("record", RECORD);
+    let config = far.upload("navigation.kdl", config);
+    super::far(
+        &format!(
+            "yinz --config {config} --layout-string {} attach --create-background {name}",
+            quote(&layout(&far.root))
+        ),
+        None,
+    );
+    (far, name)
+}
+
+fn histories(far: &Far) -> [String; 3] {
+    MARKERS.map(|marker| far_direct(&format!("cat {}", quote(&format!("{}/{marker}", far.root)))))
 }
 
 #[test]
@@ -572,4 +624,149 @@ keybinds {
             },
         );
     }
+}
+
+// All waits in the disruption run inspect the presentation on entry and
+// after each reader wake. Allow an outline only while its tile still exists.
+fn settle(w: &mut ForwardedWindow, echo: &str, target: usize, outline: bool) {
+    w.pump_draws(echo, TIMEOUT, |w| {
+        let preview = observe(w, if outline { "focus" } else { "live" }, target);
+        if preview {
+            assert!(w.shows(MARKERS[target]));
+        }
+        !preview
+            && w.inputs_acknowledged()
+            && w.shows(echo)
+            && at_prompt(&w.drawn_rows(), w.drawn_cursor(), echo)
+            && applied(w, echo)
+    })
+    .unwrap_or_else(|e| panic!("{e}: {:?}", w.applied_rows()));
+}
+
+#[test]
+#[ignore = "requires the Docker SSH fixture"]
+fn two_viewers() {
+    let _lease = fixture();
+    let _link = LinkProfile::apply(&repo(), Profile::Clean).unwrap();
+    let config = CONFIG.replace("normal {", "normal { bind \"x\" { CloseFocus; };");
+    let (far, name) = remote_recorders(&config);
+    let _relay = EndRelays(&name);
+    let local = Local::new();
+    let peer = Local::new();
+    let mut a = recovering_window(&local, &name, "quic");
+    settle(&mut a, "HOME>", 0, false);
+    let mut b = recovering_window(&peer, &name, "quic");
+    settle(&mut b, "HOME>", 0, false);
+    for w in [&mut a, &mut b] {
+        w.key("n").unwrap();
+        w.pump_draws("cold split", TIMEOUT, |w| {
+            assert!(!observe(w, "cold", 1));
+            applied(w, "WEST>")
+                && w.shows("EAST>")
+                && w.pane_metrics_confirmed()
+                && w.inputs_acknowledged()
+        })
+        .unwrap();
+    }
+    verify_transport(&local, "quic").unwrap();
+    verify_transport(&peer, "quic").unwrap();
+
+    // The click, typing and reversal all leave before A reads another frame.
+    a.pointer(4, 45).unwrap();
+    a.left_button(true).unwrap();
+    assert!(observe(&mut a, "focus", 2));
+    a.left_button(false).unwrap();
+    observe(&mut a, "focus", 2);
+    a.key("1").unwrap();
+    a.key("h").unwrap();
+    observe(&mut a, "focus", 1);
+    a.key("2").unwrap();
+    settle(&mut a, "WEST>2", 1, true);
+    a.key("n").unwrap();
+    observe(&mut a, "warm", 0);
+    a.key("0").unwrap();
+    settle(&mut a, "HOME>0", 0, false);
+
+    // B changes the hidden tab. A may see its old snapshot until the
+    // server responds, but must then show the new bytes.
+    b.key("l").unwrap();
+    observe(&mut b, "focus", 2);
+    b.key("3").unwrap();
+    settle(&mut b, "EAST>13", 2, true);
+    a.key("n").unwrap();
+    assert!(observe(&mut a, "warm", 1));
+    a.key("4").unwrap();
+    settle(&mut a, "WEST>24", 1, false);
+    assert!(a.shows("EAST>13"));
+
+    // Drain EAST and prove its removal on B while holding back A's
+    // reader. A's right move now has no neighbor on the server.
+    b.key("c").unwrap();
+    settle(&mut b, "EAST>13END-c", 2, false);
+    b.key("x").unwrap();
+    settle(&mut b, "WEST>24", 1, false);
+    assert!(!b.shows("EAST>"));
+    assert!(a.shows("EAST>13"));
+    a.key("l").unwrap();
+    assert!(observe(&mut a, "focus", 2));
+    a.key("5").unwrap();
+    settle(&mut a, "WEST>245", 2, true);
+    assert!(!a.shows("EAST>"));
+    assert_eq!(histories(&far), ["0", "245", "13c"]);
+
+    a.key("n").unwrap();
+    assert!(observe(&mut a, "warm", 0));
+    a.resize(yinz_types::pane_size::Size { rows: 14, cols: 56 })
+        .unwrap();
+    a.pump_draws("resized home", TIMEOUT, |w| {
+        assert!(!observe(w, "resize", 0));
+        applied(w, "HOME>") && w.state().size().cols == 56 && w.inputs_acknowledged()
+    })
+    .unwrap();
+    a.key("n").unwrap();
+    assert!(!observe(&mut a, "cold", 1));
+    settle(&mut a, "WEST>245", 1, false);
+
+    // Reconnect the same App with both tabs visited at the new size.
+    // The first navigation on the replacement must be cold even though
+    // the session, tab incarnations and surface size are unchanged.
+    // Prove a warm return before the cut. Let the server finish it
+    // before disconnecting so no input delivery depends on the cut.
+    a.key("n").unwrap();
+    assert!(observe(&mut a, "warm", 0));
+    a.key("7").unwrap();
+    settle(&mut a, "HOME>07", 0, false);
+    let first = a.forward_socket().unwrap();
+    let helper = helpers(&local);
+    assert_eq!(helper.len(), 1);
+    kill(Pid::from_raw(helper[0].as_u32() as i32), Signal::SIGKILL).unwrap();
+    a.pump_draws("replacement", TIMEOUT, |w| {
+        assert!(!observe(w, "recovery", 0));
+        !w.recovering()
+            && w.forward_socket().is_some_and(|path| path != first)
+            && (applied(w, "HOME>") || applied(w, "WEST>"))
+    })
+    .unwrap();
+    let home = applied(&a, "HOME>");
+    a.key("n").unwrap();
+    assert!(!observe(&mut a, "cold", 0));
+    if !home {
+        settle(&mut a, "HOME>07", 0, false);
+        a.key("n").unwrap();
+        observe(&mut a, "warm", 1);
+    }
+    a.key("6").unwrap();
+    settle(&mut a, "WEST>2456", 1, false);
+    a.key("b").unwrap();
+    settle(&mut a, "WEST>2456END-b", 1, false);
+    settle(&mut b, "WEST>2456END-b", 1, false);
+    a.key("n").unwrap();
+    observe(&mut a, "warm", 0);
+    a.key("a").unwrap();
+    settle(&mut a, "HOME>07END-a", 0, false);
+    assert_ne!(
+        a.state().navigation().unwrap().active,
+        b.state().navigation().unwrap().active
+    );
+    assert_eq!(histories(&far), ["07a", "2456b", "13c"]);
 }

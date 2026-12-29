@@ -17,6 +17,9 @@ pub struct ForwardedWindow {
     /// The inner surface size, in physical pixels, that measurement reports.
     surface: PhysicalSize<u32>,
     exited: bool,
+    // Text stands in for RGBA textures on the virtual surface.
+    textures: HashMap<String, Vec<String>>,
+    texture_size: (u32, u32),
     /// A remote run's state and preparation worker, finished as `run_remote` finishes them.
     remote: Option<(
         Arc<crate::remote::Attachment>,
@@ -80,6 +83,8 @@ impl ForwardedWindow {
             wakes,
             surface,
             exited: false,
+            textures: HashMap::new(),
+            texture_size: (0, 0),
             remote: None,
         })
     }
@@ -118,6 +123,8 @@ impl ForwardedWindow {
             wakes,
             surface,
             exited: false,
+            textures: HashMap::new(),
+            texture_size: (0, 0),
             remote: Some((attachment, Some(worker))),
         };
         let limit = Instant::now() + timeout;
@@ -159,7 +166,17 @@ impl ForwardedWindow {
         &mut self,
         what: &str,
         timeout: Duration,
-        done: impl FnMut(&Self) -> bool,
+        mut done: impl FnMut(&Self) -> bool,
+    ) -> Result<()> {
+        self.pump_draws(what, timeout, |window| done(window))
+    }
+
+    /// Like pump_until, allowing a virtual presentation before each observation.
+    pub fn pump_draws(
+        &mut self,
+        what: &str,
+        timeout: Duration,
+        done: impl FnMut(&mut Self) -> bool,
     ) -> Result<()> {
         anyhow::ensure!(
             self.pump(what, Instant::now() + timeout, done)?,
@@ -181,7 +198,7 @@ impl ForwardedWindow {
         &mut self,
         what: &str,
         limit: Instant,
-        mut done: impl FnMut(&Self) -> bool,
+        mut done: impl FnMut(&mut Self) -> bool,
     ) -> Result<bool> {
         loop {
             if done(self) {
@@ -268,6 +285,58 @@ impl ForwardedWindow {
     /// Has this attachment acknowledged every counted input written so far?
     pub fn inputs_acknowledged(&self) -> bool {
         self.app.state.handled_inputs() == self.app.connection_geometry.sent.get()
+    }
+
+    /// Run the native capture and presentation decisions for an unobscured,
+    /// stationary window. Return the copied preview rows (None for a live
+    /// draw) and the equivalent RGBA storage of all retained textures.
+    pub fn navigation_draw(&mut self) -> (Option<Vec<String>>, u64) {
+        let size = (self.surface.width, self.surface.height);
+        let app = &mut self.app;
+        let rows = app.refresh_rows(Some(size)).unwrap().unwrap();
+        let origin = app.content_origin(size);
+        let band = app
+            .padding_layout()
+            .band_origin(origin, app.cache.metrics());
+        let paint = app.tab_paint(
+            false,
+            rows.preedit.as_ref(),
+            app.focus_outline(Instant::now()).is_some(),
+        );
+        let capture = app.tabs.prepare(&app.state, size, paint.capture).is_some()
+            && app.prepare_tab_capture(size, origin, band);
+        if self.texture_size != size {
+            self.textures.clear();
+            self.texture_size = size;
+        }
+        self.textures
+            .retain(|id, _| app.tabs.retained_ids().contains(id));
+        let live = app
+            .state
+            .navigation()
+            .filter(|_| capture)
+            .map(|nav| nav.active.as_str());
+        if let Some(id) = live {
+            self.textures.insert(id.to_owned(), app.drawn_rows());
+        }
+        let preview = app
+            .tabs
+            .preview()
+            .filter(|id| self.textures.contains_key(*id));
+        let mut copied = None;
+        app.tabs.copy_tab(preview, live, &app.paints, |id, _| {
+            // The first frame of a cold destination can arrive before
+            // its covering ack. Copying the just-captured live texture
+            // in that case is not a hit on previously retained pixels.
+            if Some(id) != live {
+                copied = Some(self.textures[id].clone());
+            }
+        });
+        app.present_tab(TabDisplay::visible(preview));
+        (
+            copied,
+            self.textures.len() as u64 * u64::from(size.0) * u64::from(size.1) * 4,
+        )
     }
 
     /// Pixel bounds of the temporary focus outline on the next local draw.

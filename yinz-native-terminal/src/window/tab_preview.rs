@@ -240,6 +240,11 @@ impl Tabs {
             .then_some(target.as_str())
     }
 
+    #[cfg(feature = "attachment-test-support")]
+    pub(super) fn retained_ids(&self) -> &[String] {
+        &self.recent
+    }
+
     pub(super) fn retain(&self, renderer: &mut Renderer, size: (u32, u32)) {
         renderer.retain_tabs(&self.recent, size);
     }
