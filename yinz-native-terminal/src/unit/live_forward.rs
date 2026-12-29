@@ -265,6 +265,11 @@ impl ForwardedWindow {
         self.app.pane_metrics_confirmed()
     }
 
+    /// Has this attachment acknowledged every counted input written so far?
+    pub fn inputs_acknowledged(&self) -> bool {
+        self.app.state.handled_inputs() == self.app.connection_geometry.sent.get()
+    }
+
     /// Pixel bounds of the temporary focus outline on the next local draw.
     pub fn focus_preview(&self) -> Option<(i32, u32)> {
         let scene = self.app.focus_outline(Instant::now())?;

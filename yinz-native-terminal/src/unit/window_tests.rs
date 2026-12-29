@@ -14539,10 +14539,11 @@ fn pane_grid_only_tagged_graphical_offers_opt_in_and_accept_old_agreements() {
                 | caps::PANE_TEXT_SCALES
                 | caps::PANE_TITLES
                 | caps::TALL_TABS
-                | caps::NAVIGATION;
+                | caps::NAVIGATION
+                | caps::INPUT_ACKS;
         }
         assert_eq!(offer, whole);
-        offer.features &= !caps::PANE_GRIDS;
+        offer.features &= !(caps::PANE_GRIDS | caps::INPUT_ACKS);
         server
             .send_server_msg(ServerToClientMsg::NativeRenderResult(
                 caps::Decision::Selected(offer.select(None).unwrap()),
@@ -14553,6 +14554,7 @@ fn pane_grid_only_tagged_graphical_offers_opt_in_and_accept_old_agreements() {
         handshake.begin_frames(&mut state).unwrap();
         assert!(!state.negotiated(caps::PANE_GRIDS));
         assert!(!state.negotiated(caps::NAVIGATION));
+        assert!(!state.negotiated(caps::INPUT_ACKS));
     }
 }
 

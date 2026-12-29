@@ -592,15 +592,17 @@ fn triple(acks: bool) -> Remote {
 #[test]
 fn click_after_shortcut_needs_a_confirmed_grid() {
     for acks in [false, true] {
-        for confirmed in [true, false] {
+        // The new focus can render before the shortcut acknowledgement.
+        for handled in [None, Some(0), Some(1)] {
+            let confirmed = handled.is_some_and(|count| !acks || count == 1);
             let mut r = triple(acks);
             point(&mut r);
             r.app.pointer.0 += 8.0 * f64::from(r.app.cache.metrics().width);
             r.sent();
             r.key('l');
             assert_eq!(outline(&r), Some((8, 0)));
-            if confirmed {
-                frame(&mut r, 1, 1);
+            if let Some(count) = handled {
+                frame(&mut r, 1, count);
             }
             let epoch = r.grids.as_ref().unwrap().metrics.epoch;
             r.app.buttons.0 = true;
@@ -618,7 +620,7 @@ fn click_after_shortcut_needs_a_confirmed_grid() {
                 assert!(message.contains("token: 3,"));
                 assert!(message.contains(kind));
             }
-            if !confirmed {
+            if handled.is_none() {
                 // B was rendered before the press, so the server dropped the old-grid hit.
                 frame(&mut r, 1, 1);
                 assert_eq!(outline(&r), None);

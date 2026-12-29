@@ -319,8 +319,13 @@ fn focus_preview_delivers_immediate_keys_to_the_server_selected_pane() {
             .focus_preview()
             .is_some_and(|(x, cols)| x > 0 && x <= 45 * width && x + cols as i32 > 45 * width));
         w.key("1").unwrap();
-        w.pump_until("east typed", TIMEOUT, |w| {
-            applied(w, MARKERS[2]) && w.shows("EAST>1") && w.pane_metrics_confirmed()
+        // The echo can precede the acknowledgement of the focus shortcut.
+        // Until it arrives, a hover and click cannot safely assume EAST as the source.
+        w.pump_until("east typed and acknowledged", TIMEOUT, |w| {
+            applied(w, MARKERS[2])
+                && w.shows("EAST>1")
+                && w.pane_metrics_confirmed()
+                && w.inputs_acknowledged()
         })
         .unwrap();
         w.pointer(4, 5).unwrap();
