@@ -40,11 +40,18 @@ pub fn get_socket_dir() -> Result<String> {
     Ok(var(SOCKET_DIR_ENV_KEY)?)
 }
 
+/// Each client sees one active tab. Its numeric ID can be reused after close.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatusViewport {
+    pub targets: BTreeSet<StatusTarget>,
+    pub tab_incarnation: String,
+}
+
 /// Screen publishes the current targets directly so a queued callback can check
 /// visibility even when the plugin thread has yet to process the change notification.
 #[derive(Clone, Debug, Default)]
 pub struct StatusTargets {
-    visible: Arc<RwLock<BTreeMap<ClientId, BTreeSet<StatusTarget>>>>,
+    visible: Arc<RwLock<BTreeMap<ClientId, StatusViewport>>>,
     watched: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -59,7 +66,7 @@ impl StatusTargets {
         self.watched.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    pub fn replace(&self, targets: BTreeMap<ClientId, BTreeSet<StatusTarget>>) -> bool {
+    pub fn replace(&self, targets: BTreeMap<ClientId, StatusViewport>) -> bool {
         let mut current = self
             .visible
             .write()
@@ -71,9 +78,7 @@ impl StatusTargets {
         true
     }
 
-    pub fn read(
-        &self,
-    ) -> std::sync::RwLockReadGuard<'_, BTreeMap<ClientId, BTreeSet<StatusTarget>>> {
+    pub fn read(&self) -> std::sync::RwLockReadGuard<'_, BTreeMap<ClientId, StatusViewport>> {
         self.visible
             .read()
             .unwrap_or_else(|error| error.into_inner())

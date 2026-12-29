@@ -2091,7 +2091,17 @@ fn status_segment_targets_follow_the_active_tab_without_state_subscribers() {
         ]
         .into()
     };
-    assert_eq!(targets.read()[&client], expected(1, 2));
+    let original = targets.read()[&client].clone();
+    assert_eq!(original.targets, expected(1, 2));
     screen.switch_tab_prev(None, true, client).unwrap();
-    assert_eq!(targets.read()[&client], expected(0, 1));
+    assert_eq!(targets.read()[&client].targets, expected(0, 1));
+    screen.switch_tab_next(None, true, client).unwrap();
+    assert_eq!(targets.read()[&client], original);
+    screen.close_tab(client, &mut None).unwrap();
+    let reused = screen.get_new_tab_id();
+    assert_eq!(reused, TabId::new(1));
+    new_tab(&mut screen, 3, reused);
+    let replacement = targets.read()[&client].clone();
+    assert_eq!(replacement.targets, expected(1, 3));
+    assert_ne!(replacement.tab_incarnation, original.tab_incarnation);
 }

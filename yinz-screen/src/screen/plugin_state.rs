@@ -50,7 +50,11 @@ impl Screen {
                             .map(StatusTarget::Pane),
                     )
                     .collect();
-                Some((client, visible))
+                let viewport = yinz_runtime::envs::StatusViewport {
+                    targets: visible,
+                    tab_incarnation: tab.agent_tab_incarnation().to_owned(),
+                };
+                Some((client, viewport))
             })
             .collect();
         let senders = &self.core.bus.senders;

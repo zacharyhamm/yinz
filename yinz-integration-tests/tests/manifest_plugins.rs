@@ -2276,7 +2276,7 @@ fn status_segment_session() {
 #[test]
 fn status_segment_manifest_grants_and_empty_snapshot() {
     use yinz_integration_tests::test_env::stage_example;
-    for view in [false, true] {
+    for (view, publish) in [(false, false), (true, false), (true, true)] {
         let directory = tempfile::tempdir().unwrap();
         let renderer = stage_example(directory.path(), "status-renderer");
         let permissions = if view {
@@ -2289,8 +2289,17 @@ fn status_segment_manifest_grants_and_empty_snapshot() {
             format!("runner \"exec\"\ncommand \"./status-renderer\"\npane\n{permissions}\n"),
         )
         .unwrap();
+        let config = if publish {
+            let publisher = stage_example(directory.path(), "status-publisher");
+            format!(
+                "load_plugins clear-defaults=true {{\n\"file:{}\" {{ shared true; }}\n}}",
+                publisher.display()
+            )
+        } else {
+            "load_plugins clear-defaults=true {}".into()
+        };
         let mut session = TestRunner::new(TERMINAL_SIZE)
-            .with_config("load_plugins clear-defaults=true {}")
+            .with_config(&config)
             .with_layout(LayoutInfo::Stringified(format!(
                 r#"layout {{ pane focus=true {{ plugin location="file:{}"; }}; }}"#,
                 renderer.display()
@@ -2300,11 +2309,17 @@ fn status_segment_manifest_grants_and_empty_snapshot() {
             grid.contains("Press s to subscribe")
         });
         session.send_stdin(b"s");
-        if view {
-            session.wait_until("initial empty snapshot", |grid| grid.contains("View 1 []"));
+        if publish {
+            session.wait_until("real button visible", |grid| {
+                grid.contains("a activates #1 (Clicks)")
+            });
             session.send_stdin(b"a");
             session.wait_until("activation requires a separate grant", |grid| {
                 grid.contains("Refused") && grid.contains("ActivateStatusSegments")
+            });
+        } else if view {
+            session.wait_until("initial empty snapshot", |grid| {
+                grid.contains("View 1 []") && grid.contains("No button available")
             });
         } else {
             session.wait_until("view requires a grant", |grid| {

@@ -213,6 +213,16 @@ fn host_command_refuses_with_distinct_reasons_and_runs_nothing() {
             "does not run SetInputLayer: it would take over the user's input",
         ),
         (
+            from_cli(
+                r#"{"PutStatusSegment":{"id":"button","audience":"All","target":"Session","priority":0,"text":"Run","style":"Plain","actionable":true}}"#,
+            ),
+            "does not run PutStatusSegment: it manages something that the sending plugin owns",
+        ),
+        (
+            from_cli(r#"{"RemoveStatusSegment":"button"}"#),
+            "does not run RemoveStatusSegment: it manages something that the sending plugin owns",
+        ),
+        (
             from_cli(r#"{"RunAction":["ToggleFloatingPanes",{}]}"#),
             "does not run RunAction: its result arrives in a later event. Use `yinz action`",
         ),
@@ -288,6 +298,8 @@ fn host_command_refuses_exactly_these_commands() {
         RegisterProjectProvider,
         PublishProjectLocations,
         CommandPalette,
+        PutStatusSegment,
+        RemoveStatusSegment,
         SetPaneRegexHighlights,
         ClearPaneHighlights,
         SetQuitNotice,

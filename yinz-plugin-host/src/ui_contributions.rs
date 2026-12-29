@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use yinz_bus::command_palette::Owner;
-use yinz_runtime::envs::StatusTargets;
+use yinz_runtime::envs::{StatusTargets, StatusViewport};
 use yinz_runtime::errors::prelude::*;
 use yinz_types::data::StatusSegmentView;
 
@@ -42,6 +42,7 @@ struct Entry {
     // Even a shared row stays private to the registry until its initiating client attaches.
     staged_by: Option<ClientId>,
     target: Target,
+    tab_incarnation: Option<String>,
     priority: i16,
     text: Arc<str>,
     style: Style,
@@ -60,18 +61,20 @@ struct View {
     handles: BTreeMap<u64, String>,
 }
 
-fn sees(targets: Option<&BTreeSet<Target>>, target: Target) -> bool {
-    targets.map_or(target == Target::Session, |visible| {
-        visible.contains(&target)
-    })
+fn sees(viewport: Option<&StatusViewport>, target: Target) -> bool {
+    viewport.map_or(target == Target::Session, |v| v.targets.contains(&target))
 }
 
 impl Entry {
-    fn visible(&self, client: ClientId, targets: Option<&BTreeSet<Target>>) -> bool {
+    fn visible(&self, client: ClientId, viewport: Option<&StatusViewport>) -> bool {
         !self.unavailable.load(Ordering::Acquire)
             && self.staged_by.is_none()
             && self.client.is_none_or(|only| only == client)
-            && sees(targets, self.target)
+            && sees(viewport, self.target)
+            && self
+                .tab_incarnation
+                .as_ref()
+                .is_none_or(|original| viewport.is_some_and(|v| &v.tab_incarnation == original))
     }
 }
 
@@ -96,9 +99,11 @@ impl State {
     }
 
     // Map retirement marks an instance unavailable before its executor can dispose it.
-    fn prune(&mut self) {
+    fn prune(&mut self) -> bool {
+        let before = self.entries.len();
         self.entries
             .retain(|_, entry| !entry.unavailable.load(Ordering::Acquire));
+        before != self.entries.len()
     }
 
     // Check availability and attachment while holding the registry lock, including for
@@ -339,6 +344,19 @@ impl PluginEnv {
             .context("queue status segment activation")
     }
 
+    // The executor has selected the publisher and installed the acting client.
+    // Recheck after any guest retirement calls, without holding the lock across Update.
+    pub(crate) fn admits_status_activation(&self, id: &str, revision: u64) -> bool {
+        let Some(ui) = &self.ui else {
+            return false;
+        };
+        let state = ui.0.lock().unwrap();
+        let Ok(owner) = state.owner(self, self.client_id) else {
+            return false;
+        };
+        Action::new(owner, self.client_id, id.to_owned(), revision).current(&state)
+    }
+
     pub fn put_ui(&self, item: Contribution) -> Result<()> {
         validate(&item.id, MAX_ID_BYTES).context("invalid UI contribution ID")?;
         validate(&item.text, MAX_TEXT_BYTES).context("invalid UI contribution content")?;
@@ -354,16 +372,25 @@ impl PluginEnv {
                 None
             },
         };
-        let viewer = state.viewers.get(&self.client_id);
-        anyhow::ensure!(
-            match viewer {
-                Some(_) => sees(state.targets.read().get(&self.client_id), item.target),
-                None => item.target == Target::Session,
-            },
-            "UI contribution target is not visible to the acting client"
-        );
-        let staged_by = viewer.is_none().then_some(self.client_id);
-        state.prune();
+        let staged_by = (!state.viewers.contains_key(&self.client_id)).then_some(self.client_id);
+        let tab_incarnation = {
+            let targets = state.targets.read();
+            let viewport = targets.get(&self.client_id).filter(|_| staged_by.is_none());
+            anyhow::ensure!(
+                sees(viewport, item.target),
+                "UI contribution target is not visible to the acting client"
+            );
+            viewport
+                .filter(|_| matches!(item.target, Target::Tab(_)))
+                .map(|v| v.tab_incarnation.clone())
+        };
+        if state.prune() {
+            // Cleanup can no longer see these rows. Wake viewers even if this put fails.
+            state.watch_targets();
+            self.senders
+                .send_to_plugin(PluginInstruction::StatusSegmentsChanged)
+                .context("withdraw pruned status segments")?;
+        }
         let key = (owner, item.id);
         if !state.entries.contains_key(&key) {
             anyhow::ensure!(
@@ -396,6 +423,7 @@ impl PluginEnv {
                 client,
                 staged_by,
                 target: item.target,
+                tab_incarnation,
                 priority: item.priority,
                 text: item.text.into(),
                 style: item.style,
@@ -428,6 +456,10 @@ impl Action {
 
     pub fn client(&self) -> ClientId {
         self.client
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     fn current(&self, state: &State) -> bool {

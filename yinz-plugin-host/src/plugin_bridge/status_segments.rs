@@ -61,12 +61,16 @@ fn deliver(
         .filter(|client| owner.client_id.is_none_or(|only| only == *client))
         .collect();
     let mut assets = vec![];
+    let admission = match action {
+        Some(action) => EventAdmission::StatusActivation(action.revision()),
+        None => EventAdmission::Standard,
+    };
     let mut apply = |plugin: &mut RunningPlugin, client, event| {
         apply_events_to_plugin(
             id,
             &clients,
             plugin,
-            &[(client, event, EventAdmission::Standard)],
+            &[(client, event, admission)],
             &mut assets,
             senders.clone(),
         )

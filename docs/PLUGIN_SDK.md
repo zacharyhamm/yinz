@@ -128,7 +128,9 @@ and use the latest snapshot even when only a handle changed.
 See the [publisher](../example-plugins/rust-plugin-examples/src/bin/status-publisher.rs)
 and [renderer](../example-plugins/rust-plugin-examples/src/bin/status-renderer.rs)
 for complete examples. Run the publisher with `shared true` and open the
-renderer as a pane. Press `s` to subscribe and `a` to activate the first button.
+renderer as a pane. Press `s` to subscribe. Press `a` to activate the
+indicated button. After a replacement or withdrawal, press `p` to retry
+the previous handle and see how the host responds. Use unmodified keys.
 
 ### Rust command palette
 

@@ -39,6 +39,7 @@ pub(crate) enum EventAdmission {
     Standard,
     DetachedKeybinds,
     LayoutImport,
+    StatusActivation(u64),
 }
 
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -1089,7 +1090,10 @@ impl PluginProcess {
         let detached_keybinds = admission == EventAdmission::DetachedKeybinds;
         let requires_attachment = (initial_keybinds && !detached_keybinds)
             || (matches!(event, Event::InputReceived) && admission != EventAdmission::LayoutImport)
-            || matches!(event, Event::ModeUpdate(_))
+            || matches!(
+                event,
+                Event::ModeUpdate(_) | Event::StatusSegments(_) | Event::StatusSegmentActivated(_)
+            )
             || (self.env().builtin_sdk && matches!(event, Event::Key(_) | Event::Mouse(_)));
         let mut delivered = false;
         let mut unsent = None;
@@ -1114,6 +1118,12 @@ impl PluginProcess {
                 if requires_attachment
                     && (env.detached_callback_owner.is_some()
                         || !env.senders.session.owns_attachment(env.client_id))
+                {
+                    return Ok(LifecycleResult::default());
+                }
+                if let Event::StatusSegmentActivated(id) = event
+                    && !matches!(admission, EventAdmission::StatusActivation(revision)
+                        if env.admits_status_activation(id, revision))
                 {
                     return Ok(LifecycleResult::default());
                 }

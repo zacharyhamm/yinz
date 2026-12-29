@@ -15,8 +15,11 @@ struct Renderer {
 }
 
 impl Renderer {
-    fn first(&self) -> Option<&str> {
-        self.rows.iter().find_map(|row| row.handle.as_deref())
+    fn first(&self) -> Option<(usize, &str)> {
+        self.rows
+            .iter()
+            .enumerate()
+            .find_map(|(index, row)| row.handle.as_deref().map(|handle| (index, handle)))
     }
 }
 
@@ -37,22 +40,30 @@ impl Plugin for Renderer {
     fn update(&mut self, event: Event, host: &mut Host<'_>) -> bool {
         match event {
             Event::StatusSegments(rows) => {
-                let old = self.first().map(str::to_owned);
+                let old = self.first().map(|(_, handle)| handle.to_owned());
                 self.rows = rows;
-                if old.as_deref() != self.first() {
-                    self.previous = old;
+                if let Some(old) = old
+                    && self.first().is_none_or(|(_, handle)| handle != old)
+                {
+                    self.previous = Some(old);
                 }
                 self.snapshots += 1;
-                self.message = "a activates, p retries previous".into();
+                self.message.clear();
             },
-            Event::Key(key) => {
+            Event::Key(key) if key.key_modifiers.is_empty() => {
                 let result = match key.bare_key {
                     BareKey::Char('s') => host.subscribe_status_segments(),
                     BareKey::Char('a') => {
-                        host.activate_status_segment(self.first().unwrap_or_default())
+                        let Some((_, handle)) = self.first() else {
+                            return false;
+                        };
+                        host.activate_status_segment(handle)
                     },
                     BareKey::Char('p') => {
-                        host.activate_status_segment(self.previous.as_deref().unwrap_or_default())
+                        let Some(handle) = self.previous.as_deref() else {
+                            return false;
+                        };
+                        host.activate_status_segment(handle)
                     },
                     _ => return false,
                 };
@@ -73,10 +84,33 @@ impl Plugin for Renderer {
             .map(|row| row.text.as_str())
             .collect::<Vec<_>>()
             .join(" | ");
-        format!("View {} [{}]\r\n{}", self.snapshots, text, self.message)
+        let mut frame = format!("View {} [{}]", self.snapshots, text);
+        if self.snapshots > 0 {
+            if let Some((index, _)) = self.first() {
+                frame.push_str(&format!(
+                    "\r\na activates #{} ({})",
+                    index + 1,
+                    self.rows[index].text
+                ));
+            } else {
+                frame.push_str("\r\nNo button available");
+            }
+            if self.previous.is_some() {
+                frame.push_str(", p retries previous");
+            }
+        }
+        if !self.message.is_empty() {
+            frame.push_str("\r\n");
+            frame.push_str(&self.message);
+        }
+        frame
     }
 }
 
 fn main() -> Result<(), Error> {
     yinz_plugin_sdk::run(Renderer::default())
 }
+
+#[cfg(test)]
+#[path = "../unit/status-renderer.rs"]
+mod tests;

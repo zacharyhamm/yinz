@@ -160,7 +160,8 @@ type Permission =
   | "MessageAndLaunchOtherPlugins" | "Reconfigure" | "FullHdAccess" | "InterceptInput"
   | "ReadPaneContents" | "RunActionsAsUser" | "WriteToClipboard"
   | "ReadSessionEnvironmentVariables" | "PluginData" | "SharedPluginData"
-  | "ReadFiles" | "WriteFiles" | "AuthorPlugins";
+  | "ReadFiles" | "WriteFiles" | "AuthorPlugins"
+  | "PublishStatusSegments" | "ViewStatusSegments" | "ActivateStatusSegments";
 
 type PermissionStatus = "Granted" | "Denied";
 

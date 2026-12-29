@@ -273,6 +273,18 @@ fn verify(document: &Value, guide: &str) -> anyhow::Result<()> {
 }
 
 pub(super) fn inventory() {
+    let permissions = GUIDE
+        .split_once("type Permission =")
+        .unwrap()
+        .1
+        .split_once(';')
+        .unwrap()
+        .0
+        .split('|')
+        .skip(1)
+        .map(|value| serde_json::from_str::<String>(value.trim()).unwrap())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(permissions, tags("PermissionType"));
     let fresh = schema::document().unwrap();
     let generated = schema::docs::tables(&fresh).unwrap();
     for region in &generated {

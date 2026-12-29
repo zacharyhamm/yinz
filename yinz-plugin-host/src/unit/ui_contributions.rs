@@ -5,10 +5,20 @@ use yinz_types::internal_ids::{AttachmentGeneration, TabId};
 
 impl Registry {
     pub(crate) fn set_targets(&self, client: ClientId, targets: BTreeSet<Target>) {
+        self.set_viewport(client, targets, "original");
+    }
+
+    pub(crate) fn set_viewport(&self, client: ClientId, targets: BTreeSet<Target>, tab: &str) {
         let state = self.0.lock().unwrap();
         if state.viewers.contains_key(&client) {
             let mut current = state.targets.read().clone();
-            current.insert(client, targets);
+            current.insert(
+                client,
+                StatusViewport {
+                    targets,
+                    tab_incarnation: tab.into(),
+                },
+            );
             state.targets.replace(current);
         }
     }
