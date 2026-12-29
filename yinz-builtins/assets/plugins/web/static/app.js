@@ -3,7 +3,7 @@ import {
   KEYS, readBootstrapConfig, safeStorage, createTokenStore, createApi, describeError,
   saveReturn, setNotice, takeNotice, logoutNotice, createPoller,
 } from './api.js';
-import { createSubmissions, outcomeNotice } from './submission.js';
+import { createSubmissions, outcomeNotice, sameTarget } from './submission.js';
 import { cardDetail, controlTarget, detailCardRow, detailHash, peerRow, parseHash, entryState, groupHash, resumeHash, validSectionPath, viewHash } from './app-route.js';
 import { html, render, useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback, useNow, usePoller, usePressed, Loading, paneTitle, cx, FAILED } from './views/ui.js';
 import { finishKey, groupAgents, isFinished, trackFinished, visibleListCardControl, visibleListPosition, waitingAfter, ListView } from './views/list.js';
@@ -186,9 +186,14 @@ function AgentPages({ route, env }) {
     return () => roomyLayout.removeEventListener('change', change);
   }, []);
   const band = desktop && roomy ? 'roomy' : tier;
+  // A section unmounts AgentPages. Hand its origin to the first detail only,
+  // after the list has selected a preview for a group entry.
+  const returningCard = route.navigation?.from === 'section' ? route.navigation.position?.card : null;
+  const returning = useRef(returningCard?.detail ? returningCard : null);
+  const origin = returning.current === returningCard ? returning.current : null;
   // The inspector's open state outlives the keyed DetailView. It belongs to the
   // band it was set in; any other band shows that band's default.
-  const [inspector, setInspector] = useState(() => ({ band: null, open: false, focus: false }));
+  const [inspector, setInspector] = useState(() => ({ band: wide && origin ? band : null, open: !!origin, focus: false }));
   const inspectorBand = useRef(band);
   inspectorBand.current = band;
   const ownInspector = inspector.band === band;
@@ -275,6 +280,7 @@ function AgentPages({ route, env }) {
   const needsCards = route.bind && route.tab === 'details' && env.config.sections.length > 0;
   const [state, refresh, agentsRequestId] = usePoller({
     key: 'agents', paused: !showList && !listWait && !detailWait && !triaging && !needsCards && !(route.bind && !route.run),
+    freshOnResume: env.config.sections.length > 0,
     intervalMs: listWait === 'fast' || detailWait === 'fast' ? Math.min(1000, env.config.poll.list_ms) : env.config.poll.list_ms,
     env,
     run: async ({ signal }) => {
@@ -377,13 +383,19 @@ function AgentPages({ route, env }) {
     const candidates = selected.rows.map((row) => ({ row, route: cardDetail(row, session, env.agentTabs) })).filter((item) => item.route);
     const kept = previous && candidates.find(({ route }) => route.id === previous.id && route.bind === previous.bind
       && (route.bind || route.run === previous.run));
-    const card = kept ?? candidates[0];
+    const restored = origin && candidates.find(({ row }) =>
+      (row.run ?? null) === origin.detail.run && sameTarget(controlTarget(row, session), origin.detail.target));
+    const card = restored ?? kept ?? candidates[0];
     if (card) {
       currentRow = card.row;
-      detail = kept ? { ...card.route, tab: previous.tab } : card.route;
+      detail = restored ? { ...card.route, tab: origin.detail.tab }
+        : kept ? { ...card.route, tab: previous.tab } : card.route;
     }
   }
   preview.current = !explicit && detail ? { group: selected.key, route: detail } : null;
+  useLayoutEffect(() => {
+    if (detail || data || !origin) returning.current = null;
+  });
 
   // A scoped selector identifies the same peer in list and history responses.
   const [peerStatus, setPeerStatus] = useState(() => new Map());
@@ -550,7 +562,7 @@ function AgentPages({ route, env }) {
       launch=${launchWait} endLaunch=${() => setLauncher((value) => value?.launch === launchWait ? null : value)}
       start=${start} startActive=${startPanel} finished=${desktop ? (row) => isFinished(seen, row) : undefined} />`}
     ${detail && html`<${DetailView} key=${visit.key} env=${env} route=${detail} implicit=${!explicit} listed=${currentRow}
-      showBack=${!wide} wide=${wide} sectionReturn=${explicit ? route.sectionReturn : null}
+      showBack=${!wide} wide=${wide} sectionReturn=${explicit ? route.sectionReturn : null} cardOrigin=${origin}
       groupKey=${wide ? selected?.key : detailGroupKey}
       setWaitingForLaunch=${setDetailWait} reportRetarget=${visit.retarget}
       storedSource=${storedSource} peerStatus=${status} rejectPeer=${rejectPeer} verifiedPeer=${verifiedPeer} list=${state}
@@ -643,10 +655,12 @@ function App({ initialNotice }) {
       const previousEntry = lastEntry;
       const pushed = markEntry();
       shortenFailure();
-      const position = capturedScroll ?? (pushed ? visiblePosition() : null);
+      // Phone Details has no list scrollport. Its link still belongs to
+      // this entry only for the section it opened.
+      const card = listScroll.get(previousEntry)?.card;
+      const position = capturedScroll ?? (pushed ? visiblePosition() : null) ?? (card?.detail ? {} : null);
       if (position) {
         // A Forward traversal can revisit the same issue after focus moved in the list.
-        const card = listScroll.get(previousEntry)?.card;
         if (card?.href === hash) position.card = card;
         listScroll.set(previousEntry, position);
       }

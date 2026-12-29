@@ -7489,6 +7489,20 @@ async function sectionsAgentDetails(open, desktop) {
   agent.plugin_cards = [issue, assignees, other];
   await fixturePoll(page, fx, '/api/agents');
   check(await activeIs(page, '.plugin-card summary') && !await link.isVisible(), 'refresh reopened or blurred Lab');
+  const resume = async (path, moveFocus = false) => {
+    await idle(page);
+    await setDocumentHidden(page, true);
+    await until('hidden cards withheld', async () => !await cards.count());
+    await holdResponse(page, path);
+    await setDocumentHidden(page, false);
+    await waitForHeldResponse(page);
+    check(!await cards.count(), 'resume exposed unconfirmed fields');
+    if (moveFocus) await page.focus('#details-previous');
+    await releaseResponse(page);
+    await lab.waitFor();
+  };
+  await resume('/api/agents');
+  check(await isFocused(lab.locator('summary')) && !await link.isVisible(), 'resume reopened or blurred Lab');
   await page.keyboard.press('Enter');
   await page.keyboard.press('Tab');
   check(await activeIs(page, '.plugin-card a'), 'Tab missed the section link');
@@ -7496,11 +7510,16 @@ async function sectionsAgentDetails(open, desktop) {
   await fixturePoll(page, fx, '/api/agents');
   check(await activeIs(page, '.plugin-card a') && await link.textContent() === issue.text &&
     !(await lab.textContent()).includes(title.text), 'refresh lost focus or retained missing fields');
+  await resume('/api/history');
+  check(await isFocused(link), 'resume lost the issue link');
+  await resume('/api/agents', true);
+  await focusedOn(page, 'details-previous', 'resume respects a new focus choice');
+  await link.focus();
   await page.keyboard.press('Enter');
   await fixtureReady(page, 'issues/3618');
   await page.goBack();
   await link.waitFor();
-  check(hashOf(page) === details, 'Back lost the details route');
+  check(hashOf(page) === details && await isFocused(link), 'Back lost the details route or link focus');
 
   if (!desktop) {
     await page.click('#tab-timeline');
@@ -7513,6 +7532,10 @@ async function sectionsAgentDetails(open, desktop) {
     await link.waitFor();
   }
 
+  await link.focus();
+  agent.plugin_cards = [issueLink(registrations.lab, 495), assignees, other];
+  await resume('/api/agents');
+  check(await isFocused(lab.locator('summary')), 'resume focused a different issue in the same field');
   await link.focus();
   agent.plugin_cards = [assignees, other];
   await fixturePoll(page, fx, '/api/agents');
@@ -7544,6 +7567,96 @@ async function sectionsAgentDetails(open, desktop) {
   if (!desktop) await page.click('#tab-details');
   await page.locator('#details-latest').waitFor();
   check(!await cards.count(), 'archive inherited the live issue');
+}
+
+async function sectionsResumedVisits(open) {
+  const { page, fx } = await open({ viewport: { width: 320, height: 640 } });
+  await useSlowPolling(page, { list_ms: 600000, tail_ms: 600000 });
+  const second = row(fx, 'live:dev:8', 'busy');
+  fx.rows = [row(fx, AGENT_ID, 'busy'), second];
+  const details = detailHash('run-7', 'details');
+  await openApp(page, details);
+  const registration = await labRegistration(page);
+  fx.rows[0].plugin_cards = [issueLink(registration, 3618)];
+  second.plugin_cards = [issueLink(registration, 495)];
+  await fixturePoll(page, fx, '/api/agents');
+  const link = page.locator('.plugin-card a');
+  await link.waitFor();
+  // A request already in flight when hidden cannot confirm the resumed page.
+  await holdResponse(page, '/api/agents');
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await waitForHeldResponse(page);
+  await setDocumentHidden(page, true);
+  await until('old issue hidden', async () => !await link.count());
+  fx.fail.set('/api/agents', { mode: 'hold', times: 1 });
+  await setDocumentHidden(page, false);
+  await releaseResponse(page);
+  await until('fresh read after the outstanding list reply', () => fx.held.length === 1);
+  check(!await link.count(), 'a pre-pause response restored the link');
+  await fx.held.shift().fulfill({ status: 200, json: agents(fx) });
+  await link.waitFor();
+  for (const widen of [false, true]) {
+    await page.click('#tab-timeline');
+    await page.locator('#timeline .event').first().waitFor();
+    await holdResponse(page, '/api/agents');
+    if (widen) {
+      delete second.plugin_cards;
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await waitForHeldResponse(page);
+      await page.click(`${cardSelector(second.id)} .agent-open-area`);
+      await textUntil(page, '#details', 'run-8', 'new inspector while list is held');
+    } else {
+      await page.evaluate(hash => { location.hash = hash; }, detailHash('', 'details'));
+      await waitForHeldResponse(page);
+      await until('Details fills in the run', () => hashOf(page) === details);
+      await page.locator('#details-previous').waitFor();
+    }
+    check(!await exists(page, '.plugin-card'), 'remounted detail accepted a pre-pause issue');
+    await releaseResponse(page);
+    if (!widen) await link.waitFor();
+  }
+  check(!await exists(page, '.plugin-card'), 'removed issue returned after delivery');
+}
+
+async function sectionsInspectorHistory(open, width) {
+  const { page, fx } = await open({ viewport: { width, height: 800 } });
+  await useSlowPolling(page, { list_ms: 600000, tail_ms: 600000 });
+  const preview = width === 1280;
+  const second = row(fx, 'live:dev:8', 'busy');
+  fx.rows = [row(fx, AGENT_ID, 'busy'), second];
+  const home = preview ? groupRoute('browser-check', 0) : detailHash();
+  await openApp(page, home);
+  const registration = await labRegistration(page);
+  fx.rows[0].plugin_cards = [issueLink(registration, 3618)];
+  second.plugin_cards = [issueLink(registration, 495)];
+  await fixturePoll(page, fx, '/api/agents');
+  if (!preview) await page.click('#inspector-toggle');
+  const link = page.locator('.plugin-card a[href="#/s/lab/issues/3618"]');
+  await link.press('Enter');
+  await fixtureReady(page, 'issues/3618');
+  second.last_prompt_at_ms = 100;
+  await page.goBack();
+  await textUntil(page, '#details', 'run-7', 'Back reopens the original inspector');
+  await link.waitFor();
+  check(hashOf(page) === home && await isFocused(link) &&
+    await exists(page, `${cardSelector(AGENT_ID)} .agent-open-area[aria-current="page"]`), 'Back lost the inspector origin');
+  await page.keyboard.press('Enter');
+  await fixtureReady(page, 'issues/3618');
+  if (preview) {
+    fx.rows = [second];
+    await page.goBack();
+    await textUntil(page, '#details', 'run-8', 'missing preview falls back to the available agent');
+    await page.locator('.plugin-card a').waitFor();
+    check(!await activeIs(page, '.plugin-card a'), 'Back focused the replacement issue');
+  } else {
+    await holdResponse(page, '/api/agents');
+    await page.goBack();
+    await waitForHeldResponse(page);
+    await page.focus('#details-previous');
+    await releaseResponse(page);
+    await link.waitFor();
+    await focusedOn(page, 'details-previous', 'Back respects focus moved during a slow read');
+  }
 }
 
 async function sectionsCardHistory(open, desktop) {
@@ -16058,6 +16171,10 @@ async function main() {
     await scenario('sections agent card links on phones', sectionsAgentCard);
     await scenario('sections phone Details fields and focus', (open) => sectionsAgentDetails(open, false));
     await scenario('sections desktop Info fields and focus', (open) => sectionsAgentDetails(open, true));
+    await scenario('sections resumed list across detail visits', sectionsResumedVisits);
+    for (const width of [850, 1150, 1280]) {
+      await scenario(`sections inspector history at ${width}px`, (open) => sectionsInspectorHistory(open, width));
+    }
     await scenario('sections phone card history and ownership', (open) => sectionsCardHistory(open, false));
     await scenario('sections desktop Waiting card history and ownership', (open) => sectionsCardHistory(open, true));
     await scenario('sections phone navigation, focus, reload and history', sectionsPhoneNavigation);

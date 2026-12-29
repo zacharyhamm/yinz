@@ -19,7 +19,7 @@ import {
 } from '../app-route.js';
 import {
   html, useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback, usePoller, useNow, usePressed,
-  ServerHtml, StateBadge, UsageColumn, Banner, Loading, paneTitle, doneText, durationLabel, toneOf, cx, FAILED,
+  ServerHtml, StateBadge, UsageColumn, Banner, Loading, paneTitle, doneText, durationLabel, toneOf, plainClick, cx, FAILED,
 } from './ui.js';
 import {
   StartSheet, LaunchWait, MoveSheet, CloseSheet, launchChoices, savedLaunch, submitAgentLaunch, useChoices, useSubmitLock,
@@ -1108,24 +1108,75 @@ function ActionToolbar({ env, live, target, manage, interrupt, escPending, onTar
 
 const MANAGE_TASKS = ['move', 'close', 'dupe', 'fork'];
 
-function PluginCards({ groups, identity }) {
-  // Keyed updates keep the disclosure and link intact. When a field or its
-  // whole publisher disappears, keep keyboard navigation in this view.
+// A pending read after a pause is different from a confirmed removal. Keep
+// only disclosure and focus keys while waiting, never the old fields.
+function PluginCards({ groups, identity, detail, origin, remember }) {
+  const nodes = useRef(new Map());
+  const closed = useRef(new Set());
+  const restore = useRef(origin);
   const focused = document.activeElement;
   const card = focused?.closest('.plugin-card');
+  if (!groups && nodes.current.size) {
+    for (const [publisher, node] of nodes.current) {
+      if (!node.open) closed.current.add(publisher);
+      if (node === card) restore.current = { publisher, key: focused.dataset.key, href: focused.getAttribute('href') };
+    }
+  }
   useLayoutEffect(() => {
+    const tab = document.getElementById('inspector-tab-info') ?? document.getElementById('tab-details');
+    if (groups) {
+      for (const publisher of closed.current) {
+        const node = nodes.current.get(publisher);
+        if (node) node.open = false;
+      }
+      closed.current.clear();
+    }
+    const saved = restore.current;
+    if (saved) {
+      if (document.activeElement === document.body) tab?.focus({ preventScroll: true });
+      // Once the user moves on, even returning to the tab is their choice.
+      const cancel = () => { restore.current = null; };
+      if (document.activeElement !== tab) return cancel();
+      if (!groups) {
+        const controller = new AbortController();
+        for (const event of ['focusin', 'pointerdown', 'keydown']) {
+          document.addEventListener(event, cancel, { signal: controller.signal });
+        }
+        return () => controller.abort();
+      }
+      restore.current = null;
+      const node = nodes.current.get(saved.publisher);
+      const link = [...(node?.querySelectorAll('a') ?? [])].find(a =>
+        a.dataset.key === saved.key && a.getAttribute('href') === saved.href);
+      (link ?? node?.querySelector('summary'))?.focus();
+      return;
+    }
+    // Ordinary keyed updates preserve focus unless a field or publisher left.
     if (!card || document.activeElement !== document.body) return;
-    const fallback = card.isConnected ? card.querySelector('summary')
-      : document.getElementById('inspector-tab-info') ?? document.getElementById('tab-details');
+    const fallback = card.isConnected ? card.querySelector('summary') : tab;
     (focused.isConnected ? focused : fallback)?.focus();
   });
-  return groups.map(([owner, items]) => html`
-    <details class="inspector-card plugin-card" key=${identity + owner.id} open>
+  return groups?.map(([owner, items]) => {
+    const publisher = JSON.stringify([identity, owner.id, owner.registration]);
+    return html`<details class="inspector-card plugin-card" key=${publisher} open
+      ref=${node => {
+        if (node) nodes.current.set(publisher, node);
+        else nodes.current.delete(publisher);
+      }}>
       <summary class="inspector-heading">${owner.label}</summary>
       <div class="plugin-fields">${items.map(({ key, text, href, badge }) => href
-        ? html`<a key=${key} href=${href} class=${badge ? 'badge' : null}>${text}</a>`
+        ? html`<a key=${key} data-key=${key} href=${href} class=${badge ? 'badge' : null}
+            onClick=${event => {
+              if (plainClick(event)) remember({ detail, publisher, key, href });
+            }}>${text}</a>`
         : html`<span key=${key} class=${badge ? 'badge' : null}>${text}</span>`)}</div>
-    </details>`);
+    </details>`;
+  });
+}
+
+function awaitingCardRead(state) {
+  return !state || state.paused || state.status === 'idle' ||
+    (state.status === 'ok' && state.dataRequestId <= state.pausedRequestId);
 }
 
 function chooseTab(route, live) {
@@ -1134,7 +1185,7 @@ function chooseTab(route, live) {
   return live && live.state === 'waiting' && !pendingPrompt(live) ? 'term' : 'timeline';
 }
 
-export function DetailView({ env, route, implicit, listed, showBack, wide = false, sectionReturn, groupKey, reportRetarget, storedSource, peerStatus, rejectPeer, verifiedPeer, list, refreshAgents, agentsRequestId, setWaitingForLaunch, inspector = null, reportBusy, onEditStart, waiting = 0, listJump = null, others = null }) {
+export function DetailView({ env, route, implicit, listed, showBack, wide = false, sectionReturn, cardOrigin, groupKey, reportRetarget, storedSource, peerStatus, rejectPeer, verifiedPeer, list, refreshAgents, agentsRequestId, setWaitingForLaunch, inspector = null, reportBusy, onEditStart, waiting = 0, listJump = null, others = null }) {
   const peerRejected = peerStatus === 'rejected';
   const pane = useRef(null);
   const overflowButton = useRef(null);
@@ -1153,7 +1204,8 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
       pane.current.focus({ preventScroll: true });
       return;
     }
-    // On wide screens the restored list owns focus after a visit from a card link.
+    // A returning card owns focus in the list, inspector or phone Details.
+    if (cardOrigin && !wide && route.tab === 'details') return;
     if (wide && route.navigation?.from === 'section' && route.navigation.position?.card) return;
     // A Timeline opened from a section replaced the control that opened it.
     const fromSection = !implicit && route.navigation?.from === 'section' && !focusedNavigations.has(route.navigation);
@@ -1287,6 +1339,7 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
   const [tail, refreshTail] = usePoller({
     key: identity,
     enabled: !!store,
+    freshOnResume: route.bind && env.config.sections.length > 0,
     intervalMs: env.config.poll.tail_ms,
     env,
     run: async ({ signal }) => {
@@ -1404,13 +1457,13 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
   const unavailable = meta.agent_gone || peerRejected || ((store?.confirmed || listRows) && !currentRef);
   const lookup = store ? tail : usesList ? list : null;
   const stale = lookup && ['offline', 'retrying', 'error'].includes(lookup.status);
-  // A paused list retains its last success while the first resumed read runs.
-  const cardsAfter = useRef(0);
-  if (list?.paused) cardsAfter.current = agentsRequestId();
-  const freshCards = actions && lookup?.status === 'ok' && !lookup.paused &&
-    list?.status === 'ok' && list.dataRequestId > cardsAfter.current;
-  const pluginCards = () => html`<${PluginCards} identity=${headerKey}
-    groups=${freshCards ? detailCardGroups(listed, live, store?.run, env.config.sections) : []} />`;
+  const pluginCards = () => {
+    const pending = route.bind && (awaitingCardRead(list) || awaitingCardRead(lookup));
+    const fresh = actions && lookup?.status === 'ok' && list?.status === 'ok';
+    return html`<${PluginCards} identity=${headerKey} origin=${cardOrigin} remember=${env.rememberCard}
+      detail=${{ target: currentRef, run: store?.run ?? null, tab }}
+      groups=${pending ? null : fresh ? detailCardGroups(listed, live, store?.run, env.config.sections) : []} />`;
+  };
   const scopedRecovery = recoverScoped && (unavailable || (!currentRef && stale));
   // A bound agent that is neither confirmed nor ruled out keeps a Term placeholder.
   const pending = route.bind && !actions && !unavailable;

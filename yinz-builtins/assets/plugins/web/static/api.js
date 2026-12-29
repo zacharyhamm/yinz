@@ -631,6 +631,7 @@ export function createPoller({
     retryAfterAt: null,
     paused: false,
     // Consumers can fence a visit or mutation against reads already in flight.
+    pausedRequestId: 0,
     settledRequestId: 0,
     dataRequestId: 0,
   };
@@ -641,14 +642,16 @@ export function createPoller({
     timer = null;
   }
 
+  function pause() {
+    state.paused = true;
+    state.pausedRequestId = requestId;
+    state.nextAt = null;
+  }
+
   function schedule(delay) {
     clear();
     if (stopped) return;
-    if (isHidden()) {
-      state.paused = true;
-      state.nextAt = null;
-      return;
-    }
+    if (isHidden()) return pause();
     state.paused = false;
     state.nextAt = now() + delay;
     timer = setTimer(() => {
@@ -749,8 +752,7 @@ export function createPoller({
       if (stopped || !started) return;
       if (isHidden()) {
         clear();
-        state.paused = true;
-        state.nextAt = null;
+        pause();
         emit();
         return;
       }

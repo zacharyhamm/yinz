@@ -535,6 +535,30 @@ test('hidden documents pause polling; foreground refreshes immediately', async (
   p.stop();
 });
 
+test('the pause boundary survives a late success and the first resumed read', async () => {
+  const { fetch, client, clock } = setup();
+  const { p, setHidden } = poller(client, clock, fetch);
+  const old = fetch.hold();
+  const first = p.start();
+  await flush();
+  setHidden(true);
+  p.visibilityChanged();
+  const boundary = p.requestId;
+  old.resolve(response(200, { agents: [1] }));
+  await first;
+  const fresh = fetch.hold();
+  setHidden(false);
+  p.visibilityChanged();
+  await flush();
+  assert.equal(p.state.paused, false);
+  assert.equal(p.state.pausedRequestId, boundary);
+  assert.equal(p.state.dataRequestId, boundary);
+  fresh.resolve(response(200, { agents: [] }));
+  await flush();
+  assert.ok(p.state.dataRequestId > p.state.pausedRequestId);
+  p.stop();
+});
+
 test('backoff 2 s doubling to a 30 s bound, Retry-After honored, no storms', async () => {
   const { fetch, client, clock } = setup();
   const { p } = poller(client, clock, fetch);

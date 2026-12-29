@@ -20,6 +20,11 @@ export function cx(...parts) {
   return parts.filter(Boolean).join(' ');
 }
 
+// Modified clicks keep the link's own behavior, such as opening a new tab.
+export function plainClick(event) {
+  return event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey;
+}
+
 /** Re-render periodically for ages and countdowns. */
 export function useNow(intervalMs = 1000) {
   const [now, setNow] = useState(Date.now());
@@ -35,7 +40,7 @@ export function useNow(intervalMs = 1000) {
  * One poller per resource identity (`key`). Changing the key or unmounting stops
  * the old poller (aborting its request and fencing late completions).
  */
-export function usePoller({ key, run, intervalMs, enabled = true, paused = false, env }) {
+export function usePoller({ key, run, intervalMs, enabled = true, paused = false, freshOnResume = false, env }) {
   const [state, setState] = useState(null);
   const pausedRef = useRef(paused);
   pausedRef.current = paused;
@@ -45,10 +50,10 @@ export function usePoller({ key, run, intervalMs, enabled = true, paused = false
   const refreshOnResume = useRef(null);
   function syncVisibility(poller) {
     const visible = !pausedRef.current && !env.visibility.isHidden();
-    if (visible && refreshOnResume.current === poller) {
+    if (visible && (refreshOnResume.current === poller || (freshOnResume && poller.state.paused))) {
       refreshOnResume.current = null;
       // visibilityChanged starts a read or restores its retry timer when idle.
-      // An outstanding read predates the mutation and needs a successor.
+      // An outstanding read predates the mutation or pause and needs a successor.
       if (poller.state.loading) poller.refresh({ afterInflight: true });
     }
     if (poller.requestId) poller.visibilityChanged();

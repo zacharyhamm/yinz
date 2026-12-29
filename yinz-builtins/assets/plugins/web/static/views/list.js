@@ -1,6 +1,6 @@
 // Agents pages: one session-scoped tab group at a time.
 import { describeError, freshnessText, waitingAge } from '../api.js';
-import { html, useState, useEffect, useLayoutEffect, useRef, useNow, ServerHtml, RowBadges, UnsentBadge, unsentLabel, paneTitle, stateLabel, QuickKeys, Banner, Loading, doneText, keyLabel, toneOf, cx, FAILED } from './ui.js';
+import { html, useState, useEffect, useLayoutEffect, useRef, useNow, ServerHtml, RowBadges, UnsentBadge, unsentLabel, paneTitle, stateLabel, QuickKeys, Banner, Loading, doneText, keyLabel, toneOf, plainClick, cx, FAILED } from './ui.js';
 import { Sheet } from './sheets.js';
 import { agentCardItems, cardDetail, controlTarget, detailHash, groupHash, isScopedPeer, validGroupId } from '../app-route.js';
 import { LaunchWait } from './manage.js';
@@ -253,11 +253,6 @@ function hiddenGroupLinkOffset(link, body) {
   return 0;
 }
 
-// Modified clicks keep the link's own behavior, such as opening a new tab.
-function plainClick(event) {
-  return event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey;
-}
-
 /**
  * Where Next goes: the first of `agents` ({ row }) after row `from` in the displayed
  * `order`, wrapping to the first. `from` may have stopped waiting.
@@ -497,7 +492,7 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
   const [confirmAll, setConfirmAll] = useState(false);
   // In memory only, and only on desktop. Global counts and Next waiting ignore it.
   const returningCard = navigation?.from === 'section' ? navigation.position?.card : null;
-  const [cardFilter, setCardFilter] = useState(returningCard ? navigation.position.filter : 'all');
+  const [cardFilter, setCardFilter] = useState(returningCard ? navigation.position.filter ?? 'all' : 'all');
   const [panelPinned, setPanelPinned] = useState(false);
   const filter = desktop ? cardFilter : 'all';
   const pickerFocus = useRef(null);
@@ -710,6 +705,11 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
       listScrollPort().scrollTo({ top: historyTop ?? 0, behavior: 'instant' });
     }
     if (returningCard) {
+      // The inspector owns the return when its link opened the section.
+      if (returningCard.detail) {
+        if ((!wide || !currentRow) && document.activeElement === document.body) main.current.focus({ preventScroll: true });
+        return;
+      }
       const link = historyTop !== undefined && matchingCardControl(main.current, { ...returningCard, kind: 'plugin' });
       if (link && link.getAttribute('href') === returningCard.href) focusAndReveal(link, chrome());
       else main.current.focus({ preventScroll: true });
