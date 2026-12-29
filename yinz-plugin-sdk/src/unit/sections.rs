@@ -185,8 +185,11 @@ mod tests {
         let configuration = [("sections".into(), "fixture,filler-3,lab".into())].into();
         test.load(actor.clone(), configuration, false).unwrap();
         let commands = test.commands();
-        assert_eq!(commands.len(), 5);
-        assert_eq!(commands[4].decoded, Some(C::HttpAgentCard(issue_card())));
+        let cards = issue_cards();
+        assert_eq!(commands.len(), 4 + cards.len());
+        for (command, card) in commands[4..].iter().zip(cards) {
+            assert_eq!(command.decoded, Some(C::HttpAgentCard(card)));
+        }
         assert_eq!(
             commands[2].decoded,
             Some(C::HttpSection {
