@@ -987,6 +987,8 @@ struct PendingTransfer {
     due: bool,
     /// Placements whose image this transfer withholds until it completes.
     waiting: BTreeSet<(PaneId, u64)>,
+    /// Last placement geometry, used only while this transfer has a single waiter.
+    snapshot: Option<(PaneId, KittyImageChunk)>,
 }
 
 /// The image a transfer carries, as the host state will record it once complete.
@@ -1000,6 +1002,7 @@ pub struct TransferImage {
 
 /// What `advance_transfer` emitted for an image this frame.
 struct Completed {
+    raster_revision: u64,
     wire_id: u64,
     width: u32,
     height: u32,
@@ -1287,6 +1290,7 @@ impl NativeRenderState {
             lease,
             due: false,
             waiting: BTreeSet::new(),
+            snapshot: None,
         });
         Staging::Transfer
     }
@@ -1296,9 +1300,10 @@ impl NativeRenderState {
     }
 
     /// Record a placement that waits for the transfer of `key`.
-    fn wait_for_transfer(&mut self, key: &HostImageKey, placement: (PaneId, u64)) {
+    fn wait_for_transfer(&mut self, key: &HostImageKey, pane: PaneId, chunk: KittyImageChunk) {
         if let Some(transfer) = self.transfers.iter_mut().find(|t| &t.key == key) {
-            transfer.waiting.insert(placement);
+            transfer.waiting.insert((pane, chunk.placement_uid));
+            transfer.snapshot = Some((pane, chunk));
         }
     }
 
@@ -1394,6 +1399,7 @@ impl NativeRenderState {
         let transfer = self.transfers.remove(index);
         self.media.push((self.seq, Retained::Lease(transfer.lease)));
         Some(Completed {
+            raster_revision: transfer.raster_revision,
             wire_id,
             width: transfer.width,
             height: transfer.height,
@@ -2455,9 +2461,46 @@ fn flatten_kitty_frame(
                 .extract_if(|_, record| record.image_key == image_key),
         );
     }
-    // A transfer of a replaced raster or a vanished variant can never complete.
+    // A slow portable viewer may need many frames even for a formerly inline image.
+    // Finish its already budgeted pixels while the same placement is redrawn in place.
+    // Keep the original image ID so the next render retires it and stages the latest.
+    let portable = state.root.is_none();
     state.abandon_where(false, out, |transfer| {
-        !raster_is_current(kitty_image_store, &transfer.key, transfer.raster_revision)
+        if raster_is_current(kitty_image_store, &transfer.key, transfer.raster_revision) {
+            return false;
+        }
+        if !portable
+            || transfer.sent == 0
+            || transfer.rgba.len() >= SHARED_MEDIA_MIN_BYTES
+            || transfer.waiting.len() != 1
+            || kitty_image_store.get(transfer.key.0).is_some()
+        {
+            return true;
+        }
+        let Some((pane, snapshot)) = transfer.snapshot else {
+            return true;
+        };
+        if !transfer.waiting.contains(&(pane, snapshot.placement_uid))
+            || visible_panes.is_some_and(|visible| !visible.contains(&pane))
+        {
+            return true;
+        }
+        let Some(chunks) = chunks_by_pane.get_mut(&pane) else {
+            return true;
+        };
+        let mut matching = chunks
+            .iter_mut()
+            .filter(|chunk| chunk.placement_uid == snapshot.placement_uid);
+        let Some(chunk) = matching.next() else {
+            return true;
+        };
+        let mut replacement = *chunk;
+        replacement.internal_image_id = snapshot.internal_image_id;
+        if matching.next().is_some() || replacement != snapshot {
+            return true;
+        }
+        *chunk = snapshot;
+        false
     });
     if let Some(visible_panes) = visible_panes {
         outgoing.extend(
@@ -2542,7 +2585,7 @@ fn flatten_kitty_frame(
                                 state.deferred_panes.insert(pane_id);
                             },
                             Withheld::Waiting => {
-                                state.wait_for_transfer(&image_key, (pane_id, key.placement_uid))
+                                state.wait_for_transfer(&image_key, pane_id, chunk)
                             },
                             Withheld::Dropped => {},
                         }
@@ -2602,21 +2645,29 @@ fn flatten_kitty_frame(
                             carried = Some((medium, data, width, height, rgba.len() as u32));
                         }
                     }
+                    let mut revision = kitty_image_store.raster_revision(chunk.internal_image_id);
                     let (medium, data, width, height, byte_len) = match carried {
                         Some(carried) => carried,
                         None => match state.advance_transfer(&image_key, out) {
                             // The residency names the transfer right after its last chunk.
-                            Some(done) => (
-                                GraphicsMedium::Transfer,
-                                done.wire_id.to_le_bytes().to_vec(),
-                                done.width,
-                                done.height,
-                                done.total,
-                            ),
+                            Some(done) => {
+                                if revision.is_none() {
+                                    // Retry the coalesced update when this lease is released.
+                                    state.deferred_panes.insert(pane_id);
+                                }
+                                revision = Some(done.raster_revision);
+                                (
+                                    GraphicsMedium::Transfer,
+                                    done.wire_id.to_le_bytes().to_vec(),
+                                    done.width,
+                                    done.height,
+                                    done.total,
+                                )
+                            },
                             None => {
                                 // Like a deferral, without a warning: the ACK that opens the
                                 // chunk window renders this pane again.
-                                state.wait_for_transfer(&image_key, (pane_id, key.placement_uid));
+                                state.wait_for_transfer(&image_key, pane_id, chunk);
                                 let reason = Withheld::Waiting;
                                 withheld.insert(image_key, reason);
                                 withhold_placement(host_state, &key, &chunk, reason, &mut outgoing);
@@ -2639,8 +2690,7 @@ fn flatten_kitty_frame(
                         image_key,
                         HostImageRecord {
                             host_image_id,
-                            raster_revision: kitty_image_store
-                                .raster_revision(chunk.internal_image_id)
+                            raster_revision: revision
                                 .context("transmitted kitty image is missing")?,
                         },
                     );

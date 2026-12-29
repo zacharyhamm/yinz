@@ -1058,25 +1058,29 @@ mod budget {
 
     #[test]
     fn render_negotiation_portable_replacement_mid_transfer_cancels_and_releases_on_ack() {
-        let budget = MediaBudget::viewer();
-        let (mut scene, viewer) = portable_scene(budget.clone(), ALLOWANCE);
-        let first = scene.store(256, 1);
-        let frame = scene.render_one(viewer, pane(1), &[(first, 1, 256)]);
-        let [started] = frame.first_chunks()[..] else {
-            panic!("expected one started transfer: {frame:?}")
-        };
-        scene.ack_last(viewer);
-        let second = scene.replace(first, 256, 2);
-        let frame = scene.render_one(viewer, pane(1), &[(second, 1, 256)]);
-        assert_eq!(frame.cancels, [started]);
-        let [replacement] = frame.first_chunks()[..] else {
-            panic!("expected the replacement to start: {frame:?}")
-        };
-        assert!(replacement > started);
-        // The cancelled lease waits for this frame's ACK; the replacement keeps its own.
-        assert_eq!(budget.usage().entries, 2);
-        scene.ack_last(viewer);
-        assert_eq!(budget.usage().entries, 1);
+        // A large raster, resized placement or new placement at the same position
+        // must still cancel the partial upload.
+        for (side, next_side, uid) in [(256, 256, 1), (224, 200, 1), (224, 224, 101)] {
+            let budget = MediaBudget::viewer();
+            let (mut scene, viewer) = portable_scene(budget.clone(), ALLOWANCE);
+            let first = scene.store(side, 1);
+            let frame = scene.render_one(viewer, pane(1), &[(first, 1, side)]);
+            let [started] = frame.first_chunks()[..] else {
+                panic!("expected one started transfer: {frame:?}")
+            };
+            scene.ack_last(viewer);
+            let second = scene.replace(first, next_side, 2);
+            let frame = scene.render_one(viewer, pane(1), &[(second, uid, next_side)]);
+            assert_eq!(frame.cancels, [started]);
+            let [replacement] = frame.first_chunks()[..] else {
+                panic!("expected the replacement to start: {frame:?}")
+            };
+            assert!(replacement > started);
+            // The cancelled lease waits for this frame's ACK; the replacement keeps its own.
+            assert_eq!(budget.usage().entries, 2);
+            scene.ack_last(viewer);
+            assert_eq!(budget.usage().entries, 1);
+        }
     }
 
     #[test]
@@ -2076,6 +2080,12 @@ mod budget {
                     acks[3..].iter().all(|ack| *ack <= LIMIT),
                     "{how:?}: {acks:?}"
                 );
+                if how == Redraw::Replace {
+                    assert!(!linked.visible().is_empty(), "no picture during redraws");
+                }
+                linked.settle();
+                assert_eq!(linked.visible(), [VERSIONS]);
+                assert_no_leftovers(&linked);
                 let mut linked = Linked::new(MODERATE);
                 redraw(&mut linked, &[(1, 512, 1)], VERSIONS, how);
                 let acks = &linked.media_acks;

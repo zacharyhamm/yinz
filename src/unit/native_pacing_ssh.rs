@@ -15,6 +15,7 @@ pub(super) mod sequential_ssh {
     use std::os::unix::net::UnixStream;
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
+    use std::sync::{Arc, Mutex};
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
     use yinz_client::remote_sessions::{
@@ -148,12 +149,61 @@ pub(super) mod sequential_ssh {
         }
     }
 
-    fn send(stream: &mut UnixStream, tag: Option<&[u8]>, message: Client) -> std::io::Result<()> {
+    fn send(input: &Mutex<UnixStream>, tag: Option<&[u8]>, message: Client) -> std::io::Result<()> {
         let mut envelope = wire::ClientToServerMsg::try_from(message).unwrap();
         envelope.attachment_generation = tag.map(<[u8]>::to_vec);
         let bytes = envelope.encode_to_vec();
+        // The frame reader can ACK an unrelated repaint while the driver sends a key.
+        let mut stream = input.lock().unwrap();
         stream.write_all(&(bytes.len() as u32).to_le_bytes())?;
         stream.write_all(&bytes)
+    }
+
+    #[test]
+    fn viewer_packets_preserve_concurrent_input_and_acks() {
+        let (input, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(TIMEOUT)).unwrap();
+        input.set_write_timeout(Some(TIMEOUT)).unwrap();
+        let input = Mutex::new(input);
+        const COUNT: u64 = 256;
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for seq in 1..=COUNT {
+                    send(&input, Some(b"tag"), Client::RenderFrameAck { seq }).unwrap();
+                }
+            });
+            scope.spawn(|| {
+                for key in 1..=COUNT {
+                    send(&input, Some(b"tag"), Client::Text(key.to_string())).unwrap();
+                }
+            });
+            let (mut keys, mut acks) = (0, 0);
+            for _ in 0..2 * COUNT {
+                let mut prefix = [0; 4];
+                peer.read_exact(&mut prefix).unwrap();
+                let len = u32::from_le_bytes(prefix) as usize;
+                assert!(len < 1024);
+                let mut bytes = vec![0; len];
+                peer.read_exact(&mut bytes).unwrap();
+                let packet = wire::ClientToServerMsg::decode(bytes.as_slice()).unwrap();
+                assert_eq!(
+                    packet.attachment_generation.as_deref(),
+                    Some(b"tag".as_slice())
+                );
+                match Client::try_from(packet).unwrap() {
+                    Client::RenderFrameAck { seq } => {
+                        acks += 1;
+                        assert_eq!(seq, acks);
+                    },
+                    Client::Text(text) => {
+                        keys += 1;
+                        assert_eq!(text, keys.to_string());
+                    },
+                    _ => panic!("unexpected viewer packet"),
+                }
+            }
+            assert_eq!((keys, acks), (COUNT, COUNT));
+        });
     }
 
     fn read(stream: &mut UnixStream) -> std::io::Result<wire::ServerToClientMsg> {
@@ -181,7 +231,7 @@ pub(super) mod sequential_ssh {
     /// The sole native window of a session: offers what a reader offers, and acknowledges each
     /// frame once it is applied.
     struct Viewer {
-        input: UnixStream,
+        input: Arc<Mutex<UnixStream>>,
         tag: Vec<u8>,
         shown: Watched<Shown>,
         reader: Option<JoinHandle<()>>,
@@ -194,6 +244,7 @@ pub(super) mod sequential_ssh {
             let mut stream = UnixStream::connect(socket).unwrap();
             stream.set_read_timeout(Some(TIMEOUT)).unwrap();
             stream.set_write_timeout(Some(TIMEOUT)).unwrap();
+            let input = Arc::new(Mutex::new(stream.try_clone().unwrap()));
             let attach = Client::AttachClient {
                 cli_assets: CliAssets {
                     terminal_window_size: size,
@@ -204,7 +255,7 @@ pub(super) mod sequential_ssh {
                 tab_number_to_focus: None,
                 pane_to_focus: None,
             };
-            send(&mut stream, None, attach).unwrap();
+            send(&input, None, attach).unwrap();
             let tag = loop {
                 if let Some(wire::server_to_client_msg::Message::Connected(connected)) =
                     read(&mut stream).unwrap().message
@@ -218,7 +269,7 @@ pub(super) mod sequential_ssh {
                 offer.features |= caps::QUIC_ZSTD;
             }
             let offer = Client::NativeRenderRequest(caps::Request::Offer(offer));
-            send(&mut stream, Some(&tag), offer).unwrap();
+            send(&input, Some(&tag), offer).unwrap();
             // Programs can show images only in a session that knows its cell size.
             let pixels = Client::TerminalPixelDimensions {
                 pixel_dimensions: PixelDimensions {
@@ -229,7 +280,7 @@ pub(super) mod sequential_ssh {
                     ..Default::default()
                 },
             };
-            send(&mut stream, Some(&tag), pixels).unwrap();
+            send(&input, Some(&tag), pixels).unwrap();
             let shown = Watched::new(Shown {
                 rows: vec![],
                 chunk_bytes: 0,
@@ -238,15 +289,15 @@ pub(super) mod sequential_ssh {
                 ended: None,
             });
             let reader = {
-                let mut stream = stream.try_clone().unwrap();
+                let input = input.clone();
                 let (tag, shown) = (tag.clone(), shown.clone());
                 std::thread::spawn(move || {
-                    let ended = follow(&mut stream, &tag, size, &shown, quic);
+                    let ended = follow(&mut stream, &input, &tag, size, &shown, quic);
                     shown.lock().ended = Some(ended);
                 })
             };
             Self {
-                input: stream,
+                input,
                 tag,
                 shown,
                 reader: Some(reader),
@@ -254,7 +305,7 @@ pub(super) mod sequential_ssh {
         }
 
         fn send(&mut self, message: Client) {
-            send(&mut self.input, Some(&self.tag), message).unwrap();
+            send(&self.input, Some(&self.tag), message).unwrap();
         }
 
         /// When the frame that made `rows` satisfy `done` was applied.
@@ -281,7 +332,7 @@ pub(super) mod sequential_ssh {
 
     impl Drop for Viewer {
         fn drop(&mut self) {
-            let _ = self.input.shutdown(Shutdown::Both);
+            let _ = self.input.lock().unwrap().shutdown(Shutdown::Both);
             if self.reader.take().unwrap().join().is_err() {
                 eprintln!("the viewer's reader panicked");
             }
@@ -291,6 +342,7 @@ pub(super) mod sequential_ssh {
     /// Apply and acknowledge frames until the connection ends, and return why it did.
     fn follow(
         stream: &mut UnixStream,
+        input: &Mutex<UnixStream>,
         tag: &[u8],
         size: Size,
         shown: &Watched<Shown>,
@@ -321,7 +373,7 @@ pub(super) mod sequential_ssh {
                         Err(error) => return format!("apply: {error:?}"),
                     };
                     let at = Instant::now();
-                    if let Err(error) = send(stream, Some(tag), Client::RenderFrameAck { seq }) {
+                    if let Err(error) = send(input, Some(tag), Client::RenderFrameAck { seq }) {
                         return format!("acknowledge: {error}");
                     }
                     let chunk_bytes: usize = decode(&frame)
