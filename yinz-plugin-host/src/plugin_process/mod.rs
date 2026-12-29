@@ -201,6 +201,8 @@ pub(crate) fn withheld_actions(env: &PluginEnv) -> Vec<ActionKind> {
 }
 
 fn encode_for(withheld: &[ActionKind], event: &Event) -> Result<Value> {
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    let _codec = crate::delivery::probe::time(crate::delivery::Phase::Codec);
     crate::event::event_to_json(&yinz_plugin_protocol::withhold_actions(event, withheld))
 }
 

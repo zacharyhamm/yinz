@@ -333,6 +333,10 @@ impl Workers {
             .filter(|worker| worker.live())
             .find(|worker| worker.generation == generation)
         {
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+            if matches!(message, Message::Event(..)) {
+                crate::delivery::enqueue();
+            }
             // A failed or cancelled worker may already have closed its inbox.
             let _ = worker.sender.send(message);
         }

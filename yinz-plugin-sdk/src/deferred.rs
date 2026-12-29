@@ -1234,6 +1234,11 @@ impl Host<'_> {
             Json::Object(fields) => fields.keys().next().cloned().unwrap_or_default(),
             _ => String::new(),
         };
+        #[cfg(all(
+            feature = "test-support",
+            any(target_os = "linux", target_os = "macos")
+        ))]
+        let _decode = crate::delivery_probe::time(crate::delivery_probe::Phase::Codec);
         match protocol::decode_event_lenient(event) {
             Ok(event) => Some(event),
             Err(error) => {

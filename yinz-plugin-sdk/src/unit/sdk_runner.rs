@@ -1,6 +1,8 @@
 //! Executable for manifest host and opt-in protocol conformance tests.
 mod clients;
 mod commands;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod delivery;
 mod external;
 mod finder;
 mod network;
@@ -321,6 +323,7 @@ mod native {
     }
     pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         match env::args().nth(1).as_deref() {
+            Some("delivery") => return Ok(run(super::delivery::Recorder::default())?),
             Some("batch") => return Ok(run(super::observers::Batch::default())?),
             Some("reentry") => return Ok(run(super::observers::Reentry::default())?),
             Some("permission-observer") => {

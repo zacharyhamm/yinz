@@ -14,6 +14,9 @@ use std::{
 use yinz_bus::plugins::CommandCaller;
 use yinz_test_support::Watched;
 
+#[path = "delivery_baseline.rs"]
+mod delivery_baseline;
+
 fn fixture(mode: &str, pane: &str) -> (tempfile::TempDir, PathBuf) {
     let dir = tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();

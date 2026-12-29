@@ -71,6 +71,8 @@ pub(crate) fn run(
                 jobs.push_back((client, name, payload, reservation));
             },
             Message::Event(client, event, reply) => {
+                #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+                crate::delivery::enter();
                 if reply.is_some_and(|reply| reply.claim().is_none()) {
                     continue;
                 }

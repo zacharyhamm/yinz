@@ -16,9 +16,19 @@ fn receive(io: &mut impl Transport) -> Result<Option<HostMessage>, Error> {
     match io.read(&mut first).map_err(Error::wire)? {
         0 => Ok(None),
         _ => {
+            #[cfg(all(
+                feature = "test-support",
+                any(target_os = "linux", target_os = "macos")
+            ))]
+            let _decode = crate::delivery_probe::receive();
             let message = CODEC
                 .read_json(&mut first.as_slice().chain(&mut *io))
                 .map_err(Error::wire)?;
+            #[cfg(all(
+                feature = "test-support",
+                any(target_os = "linux", target_os = "macos")
+            ))]
+            drop(_decode);
             io.boundary().map_err(Error::wire)?;
             Ok(Some(message))
         },

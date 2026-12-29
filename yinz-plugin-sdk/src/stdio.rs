@@ -106,6 +106,8 @@ impl Pipes {
 }
 impl Read for Pipes {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        #[cfg(feature = "test-support")]
+        let _read = crate::delivery_probe::time(crate::delivery_probe::Phase::Read);
         self.input.read(b)
     }
 }

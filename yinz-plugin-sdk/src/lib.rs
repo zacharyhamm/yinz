@@ -405,3 +405,11 @@ mod sections;
 #[cfg(test)]
 #[path = "unit/site.rs"]
 mod site;
+
+#[cfg(all(
+    feature = "test-support",
+    any(target_os = "linux", target_os = "macos")
+))]
+#[doc(hidden)]
+#[path = "unit/delivery_probe.rs"]
+pub mod delivery_probe;

@@ -963,11 +963,15 @@ impl PluginBridge {
         if let Some(cached) = self.cached_events_for_pending_plugins.get_mut(&plugin_id) {
             cached.extend(messages);
         } else {
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+            crate::delivery::enqueue();
             self.plugin_executor.post_if_registered(
                 plugin_id,
                 batch_label,
                 batch_has_input,
                 move |senders, plugin_map, connected_clients| {
+                    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+                    crate::delivery::enter();
                     let _shutdown = shutdown_sender;
                     let instances = {
                         let mut map = plugin_map.lock().unwrap();
@@ -1204,11 +1208,15 @@ impl PluginBridge {
             let (batch_label, batch_has_input) =
                 summarize_batch_for_stats(events.iter().map(|(_, event, _)| event));
             // Execute directly on pinned thread (no async I/O needed for event processing)
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+            crate::delivery::enqueue();
             plugin_executor.post_if_registered(*plugin_id, batch_label, batch_has_input, {
                 let plugin_id = *plugin_id;
                 let running_plugin = running_plugin.clone();
                 let _s = shutdown_sender.clone();
                 move |senders, _plugin_map, _connected_clients| {
+                    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+                    crate::delivery::enter();
                     let _s = _s; // guard to allow the task to complete before cleanup/shutdown
                     let mut running_plugin = running_plugin.lock().unwrap();
                     let mut plugin_render_assets = vec![];

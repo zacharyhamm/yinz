@@ -7,6 +7,9 @@ mod provider_usage;
 pub use agent_provider::inspect_agent_provider;
 mod background_worker;
 mod builtin_sdk;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[path = "unit/delivery.rs"]
+mod delivery;
 mod event;
 mod host_bridge;
 mod live_destination;

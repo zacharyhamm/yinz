@@ -430,9 +430,13 @@ impl WorkerRuntime {
         mut charges: Charges,
     ) -> Result<Outcome<Output, EvalError>> {
         state.call(&call)?;
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+        let _codec = crate::delivery::probe::time(crate::delivery::Phase::Codec);
         let frame = v1::CODEC
             .encode_json(&v1::HostMessage::Call(call))
             .map_err(NotSent)?;
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+        drop(_codec);
         #[cfg(test)]
         if let Some(observer) = &self.observer {
             observer(Observation::Encoded);
@@ -513,6 +517,8 @@ impl WorkerRuntime {
     }
     fn send_frame(&mut self, frame: &[u8], deadline: Instant) -> Result<()> {
         let (x, mut io) = self.split();
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+        let _send = crate::delivery::send(frame.len());
         x.send(&mut io, frame, deadline)
     }
 }
