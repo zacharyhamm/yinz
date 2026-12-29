@@ -5043,6 +5043,36 @@ pub(crate) fn check_status_pixels(size: (u32, u32), indicator: &[crate::render::
 }
 
 #[test]
+fn background_upload_failure_drops_the_texture_and_allows_retry() {
+    with_renderer(|renderer| {
+        let image = crate::render::image_io::Image {
+            width: 2,
+            height: 2,
+            pixels: vec![255; 16],
+        };
+        renderer.set_background(Some(&image)).unwrap();
+        // With an empty unpack buffer bound, no offset can supply the required pixels.
+        let buffer = unsafe { renderer.gl.create_buffer().unwrap() };
+        unsafe {
+            renderer
+                .gl
+                .bind_buffer(glow::PIXEL_UNPACK_BUFFER, Some(buffer))
+        };
+        let error = renderer.set_background(Some(&image)).unwrap_err();
+        assert!(error.to_string().contains("GL error"), "{error}");
+        assert!(renderer.background.is_none());
+        unsafe {
+            renderer.gl.delete_buffer(buffer);
+            // An unrelated earlier error must not poison the retry.
+            renderer.gl.enable(glow::TEXTURE_2D);
+        }
+        renderer.set_background(Some(&image)).unwrap();
+        assert!(renderer.background.is_some());
+        assert_eq!(unsafe { renderer.gl.get_error() }, glow::NO_ERROR);
+    });
+}
+
+#[test]
 fn background_image_fills_in_for_the_desktop_in_both_opacity_modes() {
     use crate::emulation::color::Paints;
     use crate::render::image_io::Image;

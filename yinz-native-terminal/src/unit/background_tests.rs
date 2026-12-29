@@ -67,23 +67,53 @@ fn only_full_and_home_paths_name_an_image() {
 }
 
 #[test]
-fn an_image_is_decoded_again_only_after_its_file_changed() {
+fn replacement_with_same_length_and_timestamp_updates_jpeg_orientation() {
     let dir = tempfile::TempDir::new().unwrap();
-    let path = dir.path().join("a.png");
-    write(&path, &picture([1, 2, 3, 255])).unwrap();
-    let (source, image) = load(path.clone(), None).unwrap().expect("a new image");
-    assert_eq!(image, picture([1, 2, 3, 255]));
-    assert!(load(path.clone(), Some(&source)).unwrap().is_none());
-
-    let larger = Image {
-        width: 1,
-        height: 90,
-        pixels: (0..90 * 4).map(|byte| byte as u8).collect(),
+    let path = dir.path().join("photo.jpg");
+    let jpeg = include_bytes!("../render/unit/fixtures/quadrants.jpg");
+    let write_photo = |path: &Path, orientation: u8| {
+        // APP1 with one little-endian EXIF orientation entry.
+        let mut bytes = jpeg[..2].to_vec();
+        bytes.extend(b"\xff\xe1\x00\x22Exif\0\0II\x2a\0\x08\0\0\0\x01\0");
+        bytes.extend([0x12, 1, 3, 0, 1, 0, 0, 0, orientation, 0, 0, 0, 0, 0, 0, 0]);
+        bytes.extend(&jpeg[2..]);
+        std::fs::write(path, bytes).unwrap();
     };
-    write(&path, &larger).unwrap();
-    let (changed, image) = load(path, Some(&source)).unwrap().expect("a changed image");
-    assert_ne!(changed, source);
-    assert_eq!(image, larger);
+    write_photo(&path, 1);
+    let original = path.metadata().unwrap();
+    let first = load(&path).unwrap();
+    assert_eq!((first.width, first.height), (48, 32));
+
+    let (mut app, wakes) = app(TerminalConfig {
+        background_image: Some(path.to_str().unwrap().to_owned()),
+        opacity: Some(0.5),
+        ..Default::default()
+    });
+    load_and_finish(&mut app, &wakes);
+    let replacement = dir.path().join("corrected.jpg");
+    write_photo(&replacement, 6);
+    std::fs::File::options()
+        .write(true)
+        .open(&replacement)
+        .unwrap()
+        .set_modified(original.modified().unwrap())
+        .unwrap();
+    std::fs::rename(replacement, &path).unwrap();
+    let current = path.metadata().unwrap();
+    assert_eq!(current.len(), original.len());
+    assert_eq!(current.modified().unwrap(), original.modified().unwrap());
+    app.reload_background();
+    app.load_background();
+    let rotated = app
+        .background
+        .loading
+        .take()
+        .unwrap()
+        .recv_timeout(yinz_test_support::default_timeout())
+        .unwrap()
+        .unwrap();
+    assert_eq!((rotated.width, rotated.height), (32, 48));
+    assert_eq!(rotated.pixel(0, 0), first.pixel(0, 31));
 }
 
 #[test]
@@ -96,7 +126,7 @@ fn unusable_files_are_reported() {
         (dir.path().to_owned(), "not a regular file"),
         (text, "neither a PNG nor a JPEG"),
     ] {
-        let error = format!("{:#}", load(path, None).unwrap_err());
+        let error = format!("{:#}", load(&path).unwrap_err());
         assert!(error.contains(reason), "{error}");
     }
 }
@@ -154,7 +184,7 @@ fn a_window_loads_replaces_and_drops_its_image() {
         opacity: Some(0.5),
         ..Default::default()
     });
-    let loaded = |app: &App| Some(app.background.loaded.as_ref()?.path.clone());
+    let loaded = |app: &App| app.background.loaded.as_ref().map(PathBuf::from);
 
     // No window needs it yet.
     app.follow_background();
@@ -164,22 +194,27 @@ fn a_window_loads_replaces_and_drops_its_image() {
     assert_eq!(loaded(&app), Some(dir.path().join("a.png")));
     assert!(app.background.checked);
 
-    // The old image stays until the new one is there.
+    // A same-path refresh keeps the texture, but switching paths while
+    // windowed must not show the old one on re-entry.
+    app.reload_background();
+    assert_eq!(loaded(&app), Some(dir.path().join("a.png")));
     app.settings.background_image = Some(path("b.png"));
     app.reload_background();
     assert!(!app.background.checked);
-    assert_eq!(loaded(&app), Some(dir.path().join("a.png")));
+    assert_eq!(loaded(&app), None);
     load_and_finish(&mut app, &wakes);
     assert_eq!(loaded(&app), Some(dir.path().join("b.png")));
 
-    // An unchanged file is kept, and one that is gone is not.
+    app.reload_background();
     load_and_finish(&mut app, &wakes);
     assert_eq!(loaded(&app), Some(dir.path().join("b.png")));
     app.settings.background_image = Some(path("missing.png"));
+    app.reload_background();
     load_and_finish(&mut app, &wakes);
     assert_eq!(loaded(&app), None);
 
     app.settings.background_image = Some(path("a.png"));
+    app.reload_background();
     load_and_finish(&mut app, &wakes);
     app.settings.opacity = None;
     app.reload_background();
@@ -187,19 +222,61 @@ fn a_window_loads_replaces_and_drops_its_image() {
 }
 
 #[test]
-fn a_result_for_settings_that_changed_meanwhile_is_ignored() {
+fn superseded_windowed_reads_discard_success_and_failure_before_reentry() {
+    for outcome in [Ok(picture([0; 4])), Err(anyhow!("failed reading A"))] {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("b.png");
+        write(&path, &picture([1, 2, 3, 255])).unwrap();
+        let (mut app, wakes) = app(TerminalConfig {
+            background_image: Some("/a.png".into()),
+            opacity: Some(0.5),
+            ..Default::default()
+        });
+        // Hold A at its delivery channel until the window has switched to B.
+        let (send, read) = mpsc::channel();
+        app.background.loading = Some(read);
+        app.background.checked = true;
+        app.settings.background_image = Some(path.to_str().unwrap().to_owned());
+        app.reload_background();
+        app.pacer.drawn(Instant::now());
+        send.send(outcome).unwrap();
+        app.dispatch_user_event(BACKGROUND_WAKE, || panic!("an image ended the window"));
+        // Both accepting an image and handling a failure would schedule a redraw.
+        assert_eq!(app.pacer.decide(Instant::now()), Decision::Idle);
+        app.follow_background();
+        assert!(app.background.loaded.is_none());
+        assert!(app.background.loading.is_none());
+        assert!(!app.background.checked);
+        load_and_finish(&mut app, &wakes);
+        assert_eq!(app.background.loaded, app.settings.background_image);
+    }
+}
+
+#[test]
+fn repeated_reloads_share_one_reader_slot_until_the_stale_read_finishes() {
     let dir = tempfile::TempDir::new().unwrap();
-    let path = dir.path().join("a.png");
+    let path = dir.path().join("latest.png");
     write(&path, &picture([1, 2, 3, 255])).unwrap();
-    let (mut app, _wakes) = app(TerminalConfig {
-        background_image: Some(path.to_str().unwrap().to_owned()),
+    let (mut app, wakes) = app(TerminalConfig {
+        background_image: Some("/a.png".into()),
         opacity: Some(0.5),
         ..Default::default()
     });
-    app.load_background();
-    app.settings.background_image = None;
-    app.reload_background();
-    // Its wake can already be under way.
-    app.dispatch_user_event(BACKGROUND_WAKE, || panic!("an image ended the window"));
+    let (send, read) = mpsc::channel();
+    app.background.loading = Some(read);
+    app.background.checked = true;
+    for next in [Some("/a.png"), None, Some("/b.png"), path.to_str()] {
+        app.settings.background_image = next.map(str::to_owned);
+        app.reload_background();
+        if app.has_background_image() {
+            app.load_background();
+        }
+        assert!(!app.background.checked);
+        assert!(app.background.loading.is_some());
+    }
+    send.send(Ok(picture([0; 4]))).unwrap();
+    app.finish_background();
     assert!(app.background.loaded.is_none());
+    load_and_finish(&mut app, &wakes);
+    assert_eq!(app.background.loaded, app.settings.background_image);
 }

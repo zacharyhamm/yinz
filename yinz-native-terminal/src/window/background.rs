@@ -5,7 +5,7 @@
 //! surfaces.
 //!
 //! A worker reads the file when the window first needs it, and after a reload of the
-//! configuration if the file changed. Until it is done the window looks as it does without one.
+//! configuration. A replacement can have the same size and timestamps as the old file.
 
 use super::*;
 use crate::render::image_io::{self, Image};
@@ -16,24 +16,14 @@ pub(super) const BACKGROUND_WAKE: u64 = u64::MAX - 4;
 /// The longest side of an image in pixels. One this large takes 256 MiB.
 const MOST_PIXELS: u32 = 8192;
 
-/// The file an image was read from, as it was then.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Source {
-    path: PathBuf,
-    modified: Option<SystemTime>,
-    length: u64,
-}
-
-/// What a worker found: `None` if the file is still the known one.
-type Outcome = Result<Option<(Source, Image)>>;
-
 #[derive(Default)]
 pub(super) struct Background {
-    /// Whether the file was looked at since the settings were last read.
+    /// Set when a reader starts. A reload clears this even if that reader is still
+    /// running, so its result is stale and the next fullscreen turn needs a fresh read.
     checked: bool,
-    loading: Option<Receiver<Outcome>>,
+    loading: Option<Receiver<Result<Image>>>,
     /// The file whose image the renderer has.
-    loaded: Option<Source>,
+    loaded: Option<String>,
     shown: bool,
 }
 
@@ -60,24 +50,14 @@ fn resolve(configured: &str, home: Option<&Path>) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn load(path: PathBuf, known: Option<&Source>) -> Outcome {
+fn load(path: &Path) -> Result<Image> {
     // Before opening it, which would wait for the other end of a named pipe.
-    let metadata = std::fs::metadata(&path).context("find the file")?;
+    let metadata = std::fs::metadata(path).context("find the file")?;
     if !metadata.is_file() {
         return Err(anyhow!("it is not a regular file"));
     }
-    let source = Source {
-        path,
-        modified: metadata.modified().ok(),
-        length: metadata.len(),
-    };
-    if known == Some(&source) {
-        return Ok(None);
-    }
-    let file = std::fs::File::open(&source.path).context("open the file")?;
-    let image = image_io::decode_picture(std::io::BufReader::new(file), MOST_PIXELS)
-        .context("decode the image")?;
-    Ok(Some((source, image)))
+    let file = std::fs::File::open(path).context("open the file")?;
+    image_io::decode_picture(std::io::BufReader::new(file), MOST_PIXELS).context("decode the image")
 }
 
 impl App {
@@ -102,7 +82,7 @@ impl App {
     /// Load the image once the window needs it, and redraw when it comes into view or leaves it.
     pub(super) fn follow_background(&mut self) {
         let needed = self.needs_background();
-        if needed && !self.background.checked {
+        if needed {
             self.load_background();
         }
         if self.background.shown != (needed && self.background.loaded.is_some()) {
@@ -111,19 +91,20 @@ impl App {
     }
 
     fn load_background(&mut self) {
+        if self.background.checked || self.background.loading.is_some() {
+            return;
+        }
         self.background.checked = true;
         let Some(configured) = self.settings.background_image() else {
             return;
         };
         let path = resolve(configured, self.paths.home_dir());
-        let known = self.background.loaded.clone();
         let wake = self.wake_reader.clone();
         let (result, loading) = mpsc::channel();
         let worker = std::thread::Builder::new()
             .name("native-background-image".into())
             .spawn(move || {
-                let outcome = path.and_then(|path| load(path, known.as_ref()));
-                // A later load or a changed setting can have dropped the receiver.
+                let outcome = path.and_then(|path| load(&path));
                 if result.send(outcome).is_ok() {
                     wake(BACKGROUND_WAKE);
                 }
@@ -141,17 +122,19 @@ impl App {
             return;
         };
         self.background.loading = None;
-        let kept = outcome.and_then(|loaded| {
-            let Some((source, image)) = loaded else {
-                return Ok(());
-            };
+        // Keep the reader slot occupied until delivery, even across clears. The
+        // normal end-of-turn follow will start only the latest request if needed.
+        if !self.background.checked {
+            return;
+        }
+        let kept = outcome.and_then(|image| {
             if let Some(surfaces) = &mut self.surfaces {
                 surfaces
                     .renderer
                     .set_background(Some(&image))
                     .context("hand the image to the GPU")?;
             }
-            self.background.loaded = Some(source);
+            self.background.loaded = self.settings.background_image().map(str::to_owned);
             Ok(())
         });
         if let Err(error) = kept {
@@ -169,7 +152,6 @@ impl App {
     }
 
     fn drop_background(&mut self) {
-        self.background.loading = None;
         self.background.loaded = None;
         if let Some(surfaces) = &mut self.surfaces {
             surfaces
@@ -184,7 +166,9 @@ impl App {
     /// looked at.
     pub(super) fn reload_background(&mut self) {
         self.background.checked = false;
-        if !self.has_background_image() {
+        if !self.has_background_image()
+            || self.background.loaded.as_deref() != self.settings.background_image()
+        {
             self.drop_background();
         }
     }

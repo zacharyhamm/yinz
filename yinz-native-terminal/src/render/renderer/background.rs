@@ -37,6 +37,8 @@ impl Renderer {
                     "the image is larger than a texture of {limit} pixels"
                 ));
             }
+            // GL error flags persist across calls. Isolate this upload from earlier draws.
+            while self.gl.get_error() != glow::NO_ERROR {}
             let texture = self.gl.create_texture().map_err(|e| anyhow!(e))?;
             self.gl.bind_texture(glow::TEXTURE_2D, Some(texture));
             for (parameter, value) in [
@@ -59,7 +61,17 @@ impl Renderer {
                 glow::UNSIGNED_BYTE,
                 glow::PixelUnpackData::Slice(Some(&image.pixels)),
             );
-            self.gl.generate_mipmap(glow::TEXTURE_2D);
+            let mut error = self.gl.get_error();
+            if error == glow::NO_ERROR {
+                self.gl.generate_mipmap(glow::TEXTURE_2D);
+                error = self.gl.get_error();
+            }
+            if error != glow::NO_ERROR {
+                self.gl.delete_texture(texture);
+                return Err(anyhow!(
+                    "background texture upload failed (GL error {error:#x})"
+                ));
+            }
             self.background = Some(Background {
                 texture,
                 size: (image.width, image.height),
