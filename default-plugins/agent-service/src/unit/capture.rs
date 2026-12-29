@@ -763,3 +763,84 @@ fn codex_live_items_transcript_and_stop_reconcile_in_either_order() {
         assert_eq!(run.texts(), ["checking", "checking", "done", "done"]);
     }
 }
+
+#[test]
+fn codex_asymmetric_feeds_pair_each_occurrence_once_across_windows() {
+    for transcript_first in [false, true] {
+        let mut run = Recorder::new();
+        run.run.kind = "codex".into();
+        let deliver = |run: &mut Recorder, live: bool, index: usize| {
+            let text = ["Checking", "Retrying", "Checking"][index];
+            let fields = if live {
+                json!({"archive_only":true, "source":"codex-item", "turn_id":"t",
+                    "message_id":format!("item-{index}"), "index":0, "final":true, "delta":text})
+            } else {
+                json!({"archive_only":true, "assistant_messages":[
+                    {"source_id":format!("s:offset:{index}"), "turn_id":"t", "text":text}
+                ]})
+            };
+            run.event("MessageDisplay", fields)
+        };
+        for i in 0..2 {
+            assert!(deliver(&mut run, !transcript_first, i));
+        }
+        for i in 0..3 {
+            assert_eq!(deliver(&mut run, transcript_first, i), i == 2);
+            assert!(!deliver(&mut run, transcript_first, i));
+        }
+        assert!(!run.event(
+            "Stop",
+            json!({"turn_id":"t","last_assistant_message":"Checking"})
+        ));
+        for i in 0..3 {
+            assert!(!deliver(&mut run, false, i));
+            assert!(!deliver(&mut run, true, i));
+        }
+        assert_eq!(run.texts(), ["Checking", "Retrying", "Checking"]);
+    }
+}
+
+#[test]
+fn codex_clipped_stop_never_shadows_the_full_stream_in_either_order() {
+    let text = "a".repeat(300 * 1024);
+    let raw = json!({"session_id":"s","turn_id":"t","hook_event_name":"Stop",
+        "last_assistant_message":text})
+    .to_string();
+    let original = AgentHook::from_json(&raw).unwrap();
+    let (bounded, _) = original.broadcast(raw);
+    assert_ne!(
+        bounded.last_assistant_message(),
+        original.last_assistant_message()
+    );
+    let mut stop = serde_json::to_value(&bounded).unwrap();
+    // The Codex reporter marks this change before forwarding.
+    stop["message_incomplete"] = json!(true);
+    for first in [true, false] {
+        let mut run = Recorder::new();
+        run.run.kind = "codex".into();
+        if first {
+            assert!(!run.event("Stop", stop.clone()));
+        }
+        for (i, delta) in [&text[..200 * 1024], &text[200 * 1024..]]
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(
+                run.event(
+                    "MessageDisplay",
+                    json!({
+                        "archive_only":true, "source":"codex-item", "turn_id":"t",
+                        "message_id":"answer", "index":i, "final":i==1, "delta":delta
+                    })
+                ),
+                i == 1
+            );
+        }
+        assert!(!run.event("Stop", stop.clone()));
+        assert_eq!(run.texts(), [text.as_str()]);
+        assert!(run.event(
+            "Stop",
+            json!({"turn_id":"next","last_assistant_message":"a"})
+        ));
+    }
+}

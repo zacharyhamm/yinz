@@ -20,6 +20,7 @@ impl Runs {
         self.held.retain(|id, held| {
             held.pending.is_some() || bound.contains(id) || self.capture.is_open(id)
         });
+        self.capture.retain_pairs(|id| self.held.contains_key(id));
         combined(errors)
     }
 

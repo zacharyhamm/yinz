@@ -52,6 +52,7 @@ struct Registration {
     // A transport replacement does not end the UI's selected work or an interrupted report.
     conversations: RefCell<Conversations>,
     reports: RefCell<VecDeque<Value>>,
+    archive: RefCell<VecDeque<Value>>,
 }
 
 impl Registration {
@@ -70,6 +71,7 @@ impl Registration {
             backend_socket: sandboxed().then(|| PathBuf::from(PRIVATE_BACKEND)),
             conversations: RefCell::default(),
             reports: RefCell::default(),
+            archive: RefCell::default(),
         })
     }
 
@@ -103,12 +105,24 @@ impl Registration {
         let Some(yinz) = &self.reporter else {
             return Ok(());
         };
-        // Finish reporting before the UI sees the selection or any later request is forwarded.
         forward(yinz, &self.registry.env, hook.to_string().as_bytes())
             .await
             .context("report Codex lifecycle to its pane")
     }
 
+    // Only one archive child at a time. Keep the front until it finishes so
+    // replacing the transport can retry the same batch under its original id.
+    async fn flush_archive(&self) {
+        loop {
+            let Some(hook) = self.archive.borrow().front().cloned() else {
+                break;
+            };
+            self.report(hook).await.non_fatal();
+            self.archive.borrow_mut().pop_front();
+        }
+    }
+
+    // Finish lifecycle reporting before the UI sees a selection or can submit work.
     async fn flush_reports(&self, program: &Path) {
         loop {
             let Some(hook) = self.reports.borrow().front().cloned() else {
@@ -1076,8 +1090,12 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin>(
     .context("establish Codex daemon WebSocket connection")?;
     registration.reconnect(program).await?;
     let mut questions = questions::Questions::default();
+    let mut archive = Box::pin(registration.flush_archive());
     loop {
         tokio::select! {
+            () = &mut archive, if !registration.archive.borrow().is_empty() => {
+                archive = Box::pin(registration.flush_archive());
+            },
             (reply, mut client) = questions.next() => {
                 backend.send(Message::text(reply.to_string())).await.context("answer Codex question")?;
                 let _ = client.write_all(b"true").await;
@@ -1122,8 +1140,17 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin>(
                         let value: Value = serde_json::from_str(&text).context("parse Codex daemon reply")?;
                         let hooks = registration.conversations.borrow_mut().response(&value, registration)?;
                         questions.observe(&value, registration);
-                        registration.reports.borrow_mut().extend(hooks);
-                        registration.flush_reports(program).await;
+                        if hooks.first().is_some_and(|hook| hook["archive_only"] == true) {
+                            // Bound queued payloads to 64 broadcast frames. Admit a whole
+                            // item or leave it to transcript replay under backpressure.
+                            let mut queue = registration.archive.borrow_mut();
+                            if queue.len() + hooks.len() <= 64 {
+                                queue.extend(hooks);
+                            }
+                        } else if !hooks.is_empty() {
+                            registration.reports.borrow_mut().extend(hooks);
+                            registration.flush_reports(program).await;
+                        }
                         ui.send(Message::Text(text)).await.context("forward Codex daemon reply")?;
                     },
                     Message::Close(frame) => {
@@ -1616,7 +1643,7 @@ pub fn report(yinz: &Path, agent: &AgentEnvironment) -> Result<()> {
             }
             Some(dir.join(format!("{:016x}.json", key.finish())))
         });
-        let mut previous = position.as_ref().and_then(|path| {
+        let previous = position.as_ref().and_then(|path| {
             use std::os::unix::fs::OpenOptionsExt;
             let file = std::fs::OpenOptions::new()
                 .read(true)
@@ -1633,32 +1660,66 @@ pub fn report(yinz: &Path, agent: &AgentEnvironment) -> Result<()> {
             .lock()
             .map_err(|_| anyhow!("Codex trace poisoned"))?
             .started;
-        loop {
-            let (mut reports, cursor) = yinz_agent_runtime::hooks::codex_reports(&raw, previous)
-                .context("prepare Codex conversation reports")?;
-            let native = reports.pop().context("missing native Codex report")?;
-            for report in reports {
-                runtime.block_on(forward(yinz, &env, report.as_bytes()))?;
-            }
-            // Leave time for the native report under the one-second watchdog.
-            // The next hook resumes an unusually large backlog at this window.
-            let resume = cursor.as_ref().is_some_and(|cursor| cursor.more)
-                && started.elapsed() < yinz_agent_runtime::report::REPORT_DEADLINE / 2;
-            if !resume {
-                runtime.block_on(forward(yinz, &env, native.as_bytes()))?;
-            }
-            if let (Some(path), Some(cursor)) = (&position, &cursor) {
-                registry::write_json(path, cursor)
-                    .context("save Codex transcript position")
-                    .non_fatal();
-            }
-            if !resume {
-                break;
-            }
-            previous = cursor;
-        }
-        Ok(())
+        runtime.block_on(forward_reports(
+            yinz,
+            &env,
+            &raw,
+            previous,
+            position.as_deref(),
+            started + yinz_agent_runtime::report::REPORT_DEADLINE / 2,
+        ))
     })
+}
+
+async fn forward_reports(
+    yinz: &Path,
+    env: &HashMap<String, String>,
+    raw: &str,
+    mut previous: Option<yinz_agent_runtime::hooks::TranscriptCursor>,
+    position: Option<&Path>,
+    archive_deadline: std::time::Instant,
+) -> Result<()> {
+    loop {
+        let (mut reports, cursor) =
+            yinz_agent_runtime::hooks::codex_reports_until(raw, previous, Some(archive_deadline))
+                .context("prepare Codex conversation reports")?;
+        let native = reports.pop().context("missing native Codex report")?;
+        // One deadline for the entire backlog, including stdin and child exit.
+        // Dropping forward kills a stalled child. Replay an unfinished window
+        // from its previous checkpoint using the same source and batch ids.
+        for report in reports {
+            if std::time::Instant::now() >= archive_deadline {
+                return forward(yinz, env, native.as_bytes()).await;
+            }
+            let result = tokio::time::timeout_at(
+                archive_deadline.into(),
+                forward(yinz, env, report.as_bytes()),
+            )
+            .await
+            .context("Codex archive deadline")
+            .and_then(|result| result);
+            if let Err(error) = result {
+                Err::<(), _>(error)
+                    .context("defer Codex transcript replay")
+                    .non_fatal();
+                return forward(yinz, env, native.as_bytes()).await;
+            }
+        }
+        let resume = cursor.as_ref().is_some_and(|cursor| cursor.more)
+            && std::time::Instant::now() < archive_deadline;
+        if !resume {
+            forward(yinz, env, native.as_bytes()).await?;
+        }
+        if let (Some(path), Some(cursor)) = (position, &cursor) {
+            registry::write_json(path, cursor)
+                .context("save Codex transcript position")
+                .non_fatal();
+        }
+        if !resume {
+            return Ok(());
+        }
+        previous = cursor;
+    }
 }
 
 /// Deliver one raw Codex hook to the pane that `env` identifies.

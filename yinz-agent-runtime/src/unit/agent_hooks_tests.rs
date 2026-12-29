@@ -1306,3 +1306,118 @@ fn codex_completed_item_continues_beyond_one_archive_stream() {
     assert_eq!(ids, ["item", "item:part:1"]);
     assert_eq!(actual, text);
 }
+
+#[test]
+fn codex_incremental_interrupted_turn_backfills_before_discardable_tool_hook() {
+    let line = assistant(None, "commentary", "before Esc");
+    let (mut file, mut hook) = fixture(&format!("{META}{AUTO}{}", line.trim_end()));
+    hook["hook_event_name"] = json!("Interrupt");
+    let (reports, cursor) = codex_reports(&hook.to_string(), None).unwrap();
+    assert_eq!(reports.len(), 1);
+    assert!(AgentHook::from_json(&reports[0])
+        .unwrap()
+        .assistant_messages()
+        .is_empty());
+
+    writeln!(file).unwrap();
+    hook["hook_event_name"] = json!("PostToolUse");
+    let (reports, cursor) = codex_reports(&hook.to_string(), cursor).unwrap();
+    let [archive, late] = reports.as_slice() else {
+        panic!("expected separate backfill")
+    };
+    let archived = AgentHook::from_json(archive).unwrap();
+    assert!(archived.archive_only());
+    assert_eq!(archived.state_for("codex"), None);
+    assert_eq!(archived.assistant_messages().len(), 1);
+    assert_eq!(archived.assistant_messages()[0].turn_id, "turn");
+    assert_eq!(archived.assistant_messages()[0].text, "before Esc");
+    let late = AgentHook::from_json(late).unwrap();
+    assert_eq!(late.hook_event_name(), "PostToolUse");
+    assert!(late.assistant_messages().is_empty());
+
+    hook["turn_id"] = json!("next");
+    hook["hook_event_name"] = json!("UserPromptSubmit");
+    let (reports, _) = codex_reports(&hook.to_string(), cursor).unwrap();
+    assert_eq!(reports.len(), 1);
+    assert!(AgentHook::from_json(&reports[0])
+        .unwrap()
+        .assistant_messages()
+        .is_empty());
+}
+
+#[test]
+fn codex_incremental_marks_clipped_stops_with_or_without_backfill() {
+    let (mut file, mut hook) = fixture(&format!("{META}{AUTO}"));
+    let text = "a".repeat(300 * 1024);
+    hook["hook_event_name"] = json!("Stop");
+    hook["last_assistant_message"] = json!(text);
+    let mut cursor = None;
+    for state in ["empty", "partial", "complete", "replay", "unavailable"] {
+        match state {
+            "partial" => write!(
+                file,
+                "{}",
+                assistant(None, "final_answer", &text).trim_end()
+            )
+            .unwrap(),
+            "complete" => writeln!(file).unwrap(),
+            "unavailable" => hook["transcript_path"] = Value::Null,
+            _ => {},
+        }
+        let (mut reports, next) = codex_reports(&hook.to_string(), cursor).unwrap();
+        cursor = next;
+        let raw = reports.pop().unwrap();
+        assert!(raw.len() <= HOOK_BROADCAST_MAX_BYTES);
+        let stop = AgentHook::from_json(&raw).unwrap();
+        assert!(stop.message_incomplete(), "{state}");
+        assert_eq!(stop.state_for("codex"), Some(AgentState::Idle));
+        assert!(stop.last_assistant_message().unwrap().len() < text.len());
+        assert_eq!(!reports.is_empty(), state == "complete");
+    }
+}
+
+#[test]
+fn codex_incremental_skips_oversized_tool_lines_in_resumable_windows() {
+    let (mut file, mut hook) = fixture(&format!("{META}{AUTO}"));
+    hook["hook_event_name"] = json!("Stop");
+    file.write_all(&vec![b'x'; 2 * TAIL_BYTES as usize])
+        .unwrap();
+    // Even a valid record at the next window boundary is part of the tool line.
+    write!(
+        file,
+        "{}{}",
+        assistant(None, "commentary", "tool"),
+        assistant(None, "final_answer", "visible")
+    )
+    .unwrap();
+    let (reports, cursor) = codex_reports(&hook.to_string(), None).unwrap();
+    assert!(cursor.as_ref().unwrap().more);
+    assert_eq!(reports.len(), 1);
+    let cursor = serde_json::from_str(&serde_json::to_string(&cursor).unwrap()).unwrap();
+    let (reports, _) = codex_reports(&hook.to_string(), cursor).unwrap();
+    let event = AgentHook::from_json(&reports[0]).unwrap();
+    assert_eq!(event.assistant_messages().len(), 1);
+    assert_eq!(event.assistant_messages()[0].text, "visible");
+}
+
+#[test]
+fn codex_incremental_expired_budget_preserves_permission_and_retry_position() {
+    let (_file, hook) = fixture(&format!(
+        "{META}{AUTO}{}",
+        assistant(None, "commentary", "pending")
+    ));
+    let raw = hook.to_string();
+    let (reports, cursor) =
+        codex_reports_until(&raw, None, Some(std::time::Instant::now())).unwrap();
+    assert_eq!(reports.len(), 1);
+    let native = AgentHook::from_json(&reports[0]).unwrap();
+    assert_eq!(native.hook_event_name(), "PermissionRequest");
+    assert!(native.assistant_messages().is_empty());
+    assert!(native.transcript_path().is_none());
+    let (reports, _) = codex_reports(&raw, cursor).unwrap();
+    assert_eq!(reports.len(), 2);
+    let archive = AgentHook::from_json(&reports[0]).unwrap();
+    assert_eq!(archive.assistant_messages()[0].text, "pending");
+    let native = AgentHook::from_json(&reports[1]).unwrap();
+    assert_eq!(native.approvals_reviewer(), Some("auto_review"));
+}

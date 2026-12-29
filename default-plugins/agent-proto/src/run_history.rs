@@ -1001,13 +1001,13 @@ pub fn search_runs_filtered(
     if query.is_empty() {
         return Ok(found);
     }
-    let mut request = FetchRequest::entity(rows::ENTRY_ENTITY)
-        .search(query)
-        .limit(PAGE);
+    let text =
+        FetchRequest::entity(rows::ENTRY_ENTITY).filter(crate::conversation::visible_entry());
+    let mut request = text.clone().search(query).limit(PAGE);
     let mut page = backend.fetch(&request)?;
     // Choose once: an exhausted FTS page must not start a second, substring search.
     if page.is_empty() {
-        request = FetchRequest::entity(rows::ENTRY_ENTITY)
+        request = text
             .filter(Pred::contains("text", query))
             .sort_by("created_at_ms", SortDir::Desc)
             .sort_by("uid", SortDir::Asc)

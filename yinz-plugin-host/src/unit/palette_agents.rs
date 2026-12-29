@@ -4834,3 +4834,60 @@ fn palette_history_limits_fragment_fallback_without_limiting_indexed_history() {
     let scoped = search_palette_history(temp.path(), &data, Some(directory), "ldfragment");
     assert_eq!(scoped[0].id, record.id);
 }
+
+#[test]
+fn palette_history_search_opens_only_visible_omission_quotes() {
+    use yinz_bus::command_palette::{HistoryAction, HistoryReply, ResumeScope};
+    let (temp, data) = repository();
+    let text = "[earlier assistant content omitted from bounded hook payload]";
+    let mut recorded = recorded_run(temp.path());
+    recorded.entries[0].text = text.into();
+    recorded.entries[0].event_id = Some(r#"omitted:["archived","turn"]"#.into());
+    data.plugin_data()
+        .apply(
+            project_data::store::SHARED,
+            &agent_proto::agents::rows::run_mutations(&recorded, REV_ABSENT),
+        )
+        .unwrap();
+    let search = |scope, query: &str| search_palette_history(temp.path(), &data, scope, query);
+    let directory = ResumeScope::Directory(temp.path().to_str().unwrap().into());
+    assert!(search(Some(ResumeScope::All), "omitted").is_empty());
+    assert!(search(Some(directory.clone()), "mitt").is_empty());
+    for query in ["omitted", "mitt"] {
+        assert!(search(None, query).is_empty());
+    }
+    let mut quoted = recorded.entries[0].clone();
+    quoted.event_id = None;
+    quoted.revision = 2;
+    data.plugin_data()
+        .apply(
+            project_data::store::SHARED,
+            &[agent_proto::agents::rows::entry_mutation(
+                &recorded.id,
+                &recorded.host_id,
+                &quoted,
+            )],
+        )
+        .unwrap();
+    for (scope, query) in [(ResumeScope::All, "omitted"), (directory, "mitt")] {
+        let rows = search(Some(scope), query);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, recorded.id);
+    }
+    for query in ["omitted", "mitt"] {
+        let rows = search(None, query);
+        assert_eq!(rows.len(), 1);
+        assert!(matches!(
+            &rows[0].action,
+            HistoryAction::Hit { revision: 2, .. }
+        ));
+        let action = AgentAction::History(rows[0].action.clone());
+        let (reply, commands) = run(&request(temp.path(), action), &data);
+        assert!(commands.is_empty());
+        let AgentReply::History(HistoryReply::Run { events, .. }) = reply.unwrap() else {
+            panic!("expected matching conversation")
+        };
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].markdown, text);
+    }
+}

@@ -4,6 +4,7 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::io::{BufRead, BufReader};
+use std::time::Instant;
 use yinz_types::agent::{AgentSettings, CapturedMessage, MESSAGE_STREAM_BYTES};
 
 fn verified_transcript(hook: &Value) -> Option<(File, std::fs::Metadata)> {
@@ -37,7 +38,7 @@ fn verified_transcript(hook: &Value) -> Option<(File, std::fs::Metadata)> {
     Some((file, metadata))
 }
 
-fn reviewer(hook: &Value, file: &mut File, len: u64) -> Option<String> {
+fn reviewer(hook: &Value, file: &mut File, len: u64, deadline: Option<Instant>) -> Option<String> {
     // Reviewer evidence has a separate, fail-closed read budget.
     let start = len.saturating_sub(TAIL_BYTES);
     file.seek(SeekFrom::Start(start)).ok()?;
@@ -48,12 +49,24 @@ fn reviewer(hook: &Value, file: &mut File, len: u64) -> Option<String> {
     }
     if start > 0 {
         let first_end = tail.iter().position(|byte| *byte == b'\n')? + 1;
-        return transcript_reviewer(hook, start + first_end as u64, &tail[first_end..], file);
+        return transcript_reviewer(
+            hook,
+            start + first_end as u64,
+            &tail[first_end..],
+            file,
+            deadline,
+        );
     }
-    transcript_reviewer(hook, start, &tail, file)
+    transcript_reviewer(hook, start, &tail, file, deadline)
 }
 
-fn transcript_reviewer(hook: &Value, start: u64, tail: &[u8], file: &mut File) -> Option<String> {
+fn transcript_reviewer(
+    hook: &Value,
+    start: u64,
+    tail: &[u8],
+    file: &mut File,
+    deadline: Option<Instant>,
+) -> Option<String> {
     let turn = hook["turn_id"].as_str().filter(|id| !id.is_empty())?;
     if tail.last() != Some(&b'\n') {
         return None;
@@ -63,6 +76,9 @@ fn transcript_reviewer(hook: &Value, start: u64, tail: &[u8], file: &mut File) -
     let mut records = std::borrow::Cow::Borrowed(tail);
     loop {
         for line in records.split_inclusive(|byte| *byte == b'\n').rev() {
+            if expired(deadline) {
+                return None;
+            }
             let record: Value = serde_json::from_slice(line).ok()?;
             if record["type"] == "turn_context"
                 && record["payload"]["turn_id"].as_str() == Some(turn)
@@ -111,6 +127,9 @@ pub struct TranscriptCursor {
     #[cfg(unix)]
     file: (u64, u64),
     offset: u64,
+    // Resume skipping a record already known to exceed the per-line cap.
+    #[serde(default)]
+    skipping: bool,
     turn: Option<String>,
     settings: AgentSettings,
     /// More complete records may be available in this snapshot.
@@ -122,7 +141,7 @@ pub(super) enum Replay {
     /// A direct, single-report caller can only carry a recent snapshot.
     Latest,
     /// The installed router drains successive windows and checkpoints each.
-    From(Option<TranscriptCursor>),
+    From(Option<TranscriptCursor>, Option<Instant>),
 }
 
 pub(super) fn read(
@@ -132,9 +151,15 @@ pub(super) fn read(
 ) -> Option<(Vec<CapturedMessage>, AgentSettings, TranscriptCursor)> {
     let (mut file, metadata) = verified_transcript(raw)?;
     let len = metadata.len();
+    let incremental = matches!(replay, Replay::From(..));
+    let window = 2 * TAIL_BYTES;
+    let (previous, deadline) = match replay {
+        Replay::From(previous, deadline) => (previous, deadline),
+        Replay::Latest => (None, None),
+    };
     if hook.hook_event_name() == "PermissionRequest"
         && hook.approvals_reviewer().is_none()
-        && let Some(reviewer) = reviewer(raw, &mut file, len)
+        && let Some(reviewer) = reviewer(raw, &mut file, len, deadline)
     {
         raw["approvals_reviewer"] = reviewer.into();
     }
@@ -144,20 +169,16 @@ pub(super) fn read(
         use std::os::unix::fs::MetadataExt;
         (metadata.dev(), metadata.ino())
     };
-    let incremental = matches!(replay, Replay::From(_));
-    let window = 2 * TAIL_BYTES;
-    let cursor = match replay {
-        Replay::From(previous) => previous,
-        Replay::Latest => None,
-    }
-    .filter(|c| {
-        #[cfg(unix)]
-        if c.file != identity {
-            return false;
-        }
-        c.session == session && c.offset <= len
-    })
-    .unwrap_or_default();
+    let cursor = previous
+        .filter(|c| {
+            #[cfg(unix)]
+            if c.file != identity {
+                return false;
+            }
+            c.session == session && c.offset <= len
+        })
+        .unwrap_or_default();
+    let mut skipping = cursor.skipping;
     let mut turn = cursor.turn;
     let mut context = cursor.settings;
     let mut settings = if turn.is_some() && turn.as_deref() == hook.turn_id() {
@@ -185,7 +206,8 @@ pub(super) fn read(
         if incremental
             && (offset - start >= window
                 || prose_bytes >= 2 * HOOK_BROADCAST_MAX_BYTES
-                || messages.len() >= 512)
+                || messages.len() >= 512
+                || expired(deadline))
         {
             more = true;
             break;
@@ -196,17 +218,20 @@ pub(super) fn read(
             .take(TAIL_BYTES)
             .read_until(b'\n', &mut line)
             .ok()?;
-        if line.last() != Some(&b'\n') {
-            if offset + bytes as u64 >= len {
+        if bytes == 0 {
+            // The file shrank during this read. Revalidate on the next hook.
+            return None;
+        }
+        let terminated = line.last() == Some(&b'\n');
+        if skipping || !terminated {
+            if !skipping && (bytes as u64) < TAIL_BYTES {
+                // Retry an ordinary partial line from its start on the next hook.
                 break;
             }
-            let skipped = reader.skip_until(b'\n').ok()?;
-            let end = offset + (bytes + skipped) as u64;
-            if end == len {
-                // An unterminated record must be retried on the next hook.
-                break;
-            }
-            offset = end;
+            // A tool output can span many windows. Never seek unboundedly
+            // for a newline or parse a continuation as a new record.
+            skipping = !terminated;
+            offset += bytes as u64;
             continue;
         }
         offset += bytes as u64;
@@ -286,6 +311,7 @@ pub(super) fn read(
             #[cfg(unix)]
             file: identity,
             offset,
+            skipping,
             turn,
             settings: context,
             more,
@@ -299,9 +325,24 @@ pub fn codex_reports(
     json: &str,
     previous: Option<TranscriptCursor>,
 ) -> serde_json::Result<(Vec<String>, Option<TranscriptCursor>)> {
+    codex_reports_until(json, previous, None)
+}
+
+fn expired(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|end| Instant::now() >= end)
+}
+
+/// Stop preparing backfill when the installed hook needs to deliver its native report.
+pub fn codex_reports_until(
+    json: &str,
+    previous: Option<TranscriptCursor>,
+    deadline: Option<Instant>,
+) -> serde_json::Result<(Vec<String>, Option<TranscriptCursor>)> {
     let mut raw: Value = serde_json::from_str(json)?;
     let hook = AgentHook::from_json(json)?;
-    let Some((messages, settings, cursor)) = read(&hook, &mut raw, Replay::From(previous)) else {
+    let Some((messages, settings, cursor)) =
+        read(&hook, &mut raw, Replay::From(previous, deadline))
+    else {
         return Ok((vec![prune_for_forward("codex", json.to_owned())?], None));
     };
     // The forwarding child must not replay the transcript again on top of this batch.
@@ -313,7 +354,7 @@ pub fn codex_reports(
         raw["effort"] = effort.into();
     }
     // Account for the tool preview and JSON escaping before deciding what fits.
-    let (bounded, native) = parse_hook_event("codex", serde_json::to_string(&raw)?)?;
+    let (_, native) = parse_hook_event("codex", serde_json::to_string(&raw)?)?;
     if messages.is_empty() {
         return Ok((vec![native], Some(cursor)));
     }
@@ -326,6 +367,9 @@ pub fn codex_reports(
     let mut batch = Vec::new();
     let mut size = overhead;
     for message in messages {
+        if expired(deadline) {
+            return Ok((vec![native], None));
+        }
         let bytes = serde_json::to_vec(&message)?.len() + 1;
         if !batch.is_empty() && size + bytes > HOOK_BROADCAST_MAX_BYTES {
             archive["assistant_messages"] = serde_json::to_value(&batch)?;
@@ -335,14 +379,18 @@ pub fn codex_reports(
         }
         if overhead + bytes > HOOK_BROADCAST_MAX_BYTES {
             let id = &message.source_id[session.len() + 1..];
-            let batches = display_batches(
+            let Ok(batches) = display_batches(
                 session,
                 &message.turn_id,
                 id,
                 &message.text,
                 false,
                 message.created_at_ms,
-            )?;
+                deadline,
+            ) else {
+                // An unencodable archive identity must not swallow the native hook.
+                return Ok((vec![native], None));
+            };
             reports.extend(batches.iter().map(Value::to_string));
         } else {
             size += bytes;
@@ -351,8 +399,10 @@ pub fn codex_reports(
     }
     if !batch.is_empty() {
         raw["assistant_messages"] = serde_json::to_value(&batch)?;
-        // A worker hook carrying the parent's transcript must not claim it.
-        if cursor.more
+        // Only a root Stop can carry the last batch. In particular a late
+        // tool hook can be acknowledged and then ignored after Interrupt.
+        if hook.hook_event_name() != "Stop"
+            || cursor.more
             || hook.is_worker()
             || serde_json::to_vec(&raw)?.len() > HOOK_BROADCAST_MAX_BYTES
         {
@@ -360,13 +410,6 @@ pub fn codex_reports(
             raw.as_object_mut().unwrap().remove("assistant_messages");
             reports.push(serde_json::to_string(&archive)?);
         }
-    }
-    // Keep the native Stop for lifecycle readers, but identify a clipped
-    // copy when its full text was already sent through the archive stream.
-    if hook.hook_event_name() == "Stop"
-        && hook.last_assistant_message() != bounded.last_assistant_message()
-    {
-        raw["message_incomplete"] = true.into();
     }
     reports.push(prune_for_forward("codex", serde_json::to_string(&raw)?)?);
     Ok((reports, Some(cursor)))
@@ -400,7 +443,7 @@ pub fn codex_item_reports(
     ) else {
         return Ok(Vec::new());
     };
-    display_batches(session, turn, id, text, true, None)
+    display_batches(session, turn, id, text, true, None, None)
 }
 
 /// A single long reply uses the existing ordered stream protocol. Keep the
@@ -412,6 +455,7 @@ fn display_batches(
     text: &str,
     live: bool,
     created_at_ms: Option<i64>,
+    deadline: Option<Instant>,
 ) -> serde_json::Result<Vec<Value>> {
     // Longer messages need distinct streams: otherwise the first overflow
     // closes the entire source and later batches are ignored as replays.
@@ -441,6 +485,11 @@ fn display_batches(
         let capacity = HOOK_BROADCAST_MAX_BYTES.saturating_sub(overhead);
         let start = reports.len();
         while !rest.is_empty() {
+            if expired(deadline) {
+                return Err(<serde_json::Error as serde::ser::Error>::custom(
+                    "archive time budget exhausted",
+                ));
+            }
             // Measure the escaped string, leaving room for the widest index.
             let mut end = rest.floor_char_boundary(capacity);
             while serde_json::to_vec(&rest[..end])?.len() > capacity + 2 {

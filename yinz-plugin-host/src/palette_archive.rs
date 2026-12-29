@@ -27,6 +27,10 @@ enum Preview {
     Tool(String),
 }
 
+fn visible_entries() -> FetchRequest {
+    FetchRequest::entity(rows::ENTRY_ENTITY).filter(agent_proto::conversation::visible_entry())
+}
+
 /// Search the indexed text, including the tool text written by agent-service.
 fn entry_hits(
     request: &AgentRequest,
@@ -42,7 +46,7 @@ fn entry_hits(
         .map(|word| format!("\"{}\"", word.replace('"', "\"\"")))
         .collect::<Vec<_>>()
         .join(" ");
-    let entries = FetchRequest::entity(rows::ENTRY_ENTITY);
+    let entries = visible_entries();
     if !words.is_empty() && text_hits(request, backend, entries.clone().search(words), &mut hits)? {
         return Ok((hits, true));
     }
@@ -50,8 +54,7 @@ fn entry_hits(
     // Bound the *input* to unindexed compatibility searches. LIMIT alone
     // would still walk the entire archive on every unsuccessful keystroke.
     let boundary = backend.fetch(
-        &entries
-            .clone()
+        &FetchRequest::entity(rows::ENTRY_ENTITY)
             .select(["id"])
             .sort_by("id", SortDir::Desc)
             .offset(MAX_HITS as u32)
@@ -246,7 +249,7 @@ fn run_hit(
     id: &str,
     text: &str,
 ) -> Result<(Option<Hit>, bool), String> {
-    let entries = FetchRequest::entity(rows::ENTRY_ENTITY).filter(Pred::eq("run_id", id));
+    let entries = visible_entries().filter(Pred::eq("run_id", id));
     let mut query = entries
         .clone()
         .sort_by("revision", SortDir::Desc)

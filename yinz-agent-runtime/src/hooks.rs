@@ -12,7 +12,9 @@ mod claude_notifications;
 
 #[path = "codex_transcript.rs"]
 mod codex_transcript;
-pub use codex_transcript::{codex_item_reports, codex_reports, TranscriptCursor};
+pub use codex_transcript::{
+    codex_item_reports, codex_reports, codex_reports_until, TranscriptCursor,
+};
 
 const METADATA_BYTES: u64 = 64 * 1024;
 const TAIL_BYTES: u64 = 4 * 1024 * 1024;
@@ -70,8 +72,18 @@ pub fn parse_hook_event(kind: &str, json: String) -> serde_json::Result<(AgentHo
         json = serde_json::to_string(&raw)?;
     }
     if kind == "codex" {
-        let (event, json) = event.broadcast(json);
-        return Ok((event.into_owned(), json));
+        let (bounded, json) = event.broadcast(json);
+        // A Stop may arrive without a readable transcript or after its cursor
+        // caught up. Mark a clipped copy wherever Codex is first bounded.
+        if event.hook_event_name() == "Stop"
+            && event.last_assistant_message() != bounded.last_assistant_message()
+        {
+            let mut bounded = bounded.into_owned();
+            bounded.message_mut().message_incomplete = Some(true);
+            let (bounded, json) = bounded.broadcast(serde_json::to_string(&bounded)?);
+            return Ok((bounded.into_owned(), json));
+        }
+        return Ok((bounded.into_owned(), json));
     }
     Ok((event, json))
 }
