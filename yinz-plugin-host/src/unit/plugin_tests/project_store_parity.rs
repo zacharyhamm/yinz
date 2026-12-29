@@ -67,6 +67,8 @@ const RUN_PROJECT: &str = "project labels scoped to the recording host";
 const RUN_CHECK: &str = "explicit run check";
 /// Without that run, no entries are read.
 const ABSENT_RUN: &str = "entry reads of an absent run";
+/// Full-text searches and their substring fallback exclude legacy omission notices.
+const SEARCH_VISIBILITY: &str = "archive text search visibility";
 /// Listed panes gained the agent that their provider reports, apart from what they display.
 const PROVIDER_AGENT: &str = "live pane provider agent";
 /// The recordings answered the former panel plugin. Plugins now read shared data themselves.
@@ -542,6 +544,18 @@ impl Pair {
             }
         }
         let mut command: PluginCommand = serde_json::from_value(command).unwrap();
+        if let PluginCommand::DataFetch { request } = &mut command
+            && request.entity == agents::rows::ENTRY_ENTITY
+            && (request.search.is_some()
+                || matches!(&request.filter, Some(Pred::Contains(column, _)) if column == "text"))
+        {
+            let visible = Pred::is_null("event_id").or(!Pred::prefix("event_id", "omitted:"));
+            request.filter = Some(match request.filter.take() {
+                Some(recorded) => visible.and(recorded),
+                None => visible,
+            });
+            self.differ(SEARCH_VISIBILITY);
+        }
         if let PluginCommand::DataApply { mutations, .. } = &mut command {
             self.current_writes(mutations);
         }
@@ -1049,6 +1063,7 @@ fn project_store_rust_plugin_matches_recorded_archive_pages_scopes_and_search() 
         (RUN_CHECK, 1),
         (RUN_COLUMNS, 15),
         (RUN_PROJECT, 2),
+        (SEARCH_VISIBILITY, 6),
     ]);
 }
 

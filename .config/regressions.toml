@@ -2914,7 +2914,10 @@ git-da23b0913 = ["a_burst_of_frames_arrives_as_one_event_after_the_coalescing_wi
 git-9c0dc49f1 = ["hit_test_returns_none_off_option_rows_and_in_fallback"]
 git-9287e8c08 = ["kill_sends_sighup_to_process"]
 git-d572d65ac = ["display_message_bursts_only_broadcast_events_and_preserve_pruned_batch_metadata"]
-git-d078bc99e = ["codex_message_tail_and_payload_limits_are_marked_and_keep_newest_in_order"]
+git-d078bc99e = [
+    "codex_long_turns_keep_their_boundary_and_forward_complete_ordered_batches",
+    "codex_incremental_reports_retry_partial_lines_and_split_one_long_reply",
+]
 git-8cadc74f9 = ["host_keys_act_on_host_until_focus_enters_the_guest_then_route_to_guest"]
 git-a9fc14489 = ["break_panes_to_tab_with_id_plugin_command"]
 git-ce00e3438 = ["layout_themes_override_config_themes"]
