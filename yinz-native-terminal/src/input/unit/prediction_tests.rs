@@ -1769,7 +1769,8 @@ fn first_preview(first_batch: usize) -> (Duration, usize, usize) {
     let warmup = line.len();
     let start = window.now;
     let keys = "ijklmnopqrstuv";
-    for (sent, letter) in keys.chars().enumerate() {
+    assert!(keys.is_ascii(), "each key must occupy one byte");
+    for (sent, letter) in keys.char_indices() {
         // At 50 ms per key, the third tick confirms the first letter.
         let confirmed = sent.saturating_sub(2);
         if confirmed >= first_batch {
