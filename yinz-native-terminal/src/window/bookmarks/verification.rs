@@ -256,6 +256,11 @@ impl App {
         let mut targets = Vec::new();
         let mut groups = HashMap::<Destination, Vec<String>>::new();
         for bookmark in list {
+            // The local shortcut can start its session, so it never needs a
+            // deletion check.
+            if bookmark.slot == 1 {
+                continue;
+            }
             if self.bookmark_connection(&bookmark) != Connection::Detached {
                 self.bookmark_checks.missing.remove(&bookmark.slot);
                 continue;

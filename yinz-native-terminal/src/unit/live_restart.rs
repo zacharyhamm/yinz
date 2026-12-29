@@ -461,24 +461,28 @@ fn observe_and_type(app: &mut App, shown: &mut Option<String>) -> Result<()> {
         }
     }
     for input in hooks::take_input() {
-        let (named, modifiers) = match input {
+        let (logical, modifiers) = match input {
             hooks::Input::Text(text) => {
                 app.type_text(text).context("type fixture text")?;
                 continue;
             },
-            hooks::Input::Key(named) => (named, ModifiersState::empty()),
+            hooks::Input::Key(named) => (Key::Named(named), ModifiersState::empty()),
             hooks::Input::CtrlShiftEnter => (
-                NamedKey::Enter,
+                Key::Named(NamedKey::Enter),
+                ModifiersState::CONTROL | ModifiersState::SHIFT,
+            ),
+            hooks::Input::Bookmark(slot) => (
+                Key::Character(slot.to_string().into()),
                 ModifiersState::CONTROL | ModifiersState::SHIFT,
             ),
         };
         // Dispatch above pane input so the local SSH prompt gets first refusal.
-        let physical = match named {
-            NamedKey::Enter => PhysicalKey::Code(winit::keyboard::KeyCode::Enter),
-            NamedKey::Escape => PhysicalKey::Code(winit::keyboard::KeyCode::Escape),
+        let physical = match logical {
+            Key::Named(NamedKey::Enter) => PhysicalKey::Code(winit::keyboard::KeyCode::Enter),
+            Key::Named(NamedKey::Escape) => PhysicalKey::Code(winit::keyboard::KeyCode::Escape),
             _ => PhysicalKey::Unidentified(winit::keyboard::NativeKeyCode::Unidentified),
         };
-        let press = keyboard::Press::new(Key::Named(named), modifiers);
+        let press = keyboard::Press::new(logical, modifiers);
         for state in [ElementState::Pressed, ElementState::Released] {
             app.dispatch_key(physical, state, false, false, &press, Instant::now())
                 .context("dispatch a fixture key")?;

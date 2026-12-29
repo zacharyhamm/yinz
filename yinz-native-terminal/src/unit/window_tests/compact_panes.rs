@@ -926,6 +926,10 @@ fn compact_pane_chord_chooses_a_size_or_zooms() {
     let command = ModifiersState::SUPER | ModifiersState::ALT;
     let mut fixture = Fixture::new();
     let zoom = fixture.app.zoom;
+    let reset = |modifiers| keyboard::Press {
+        unmodified: Some(Key::Character("0".into())),
+        ..press(")", modifiers)
+    };
     // Compact, then Reset before any frame answers: both are sent, in order.
     for (key, modifiers, choice) in [
         ("_", control, PaneTextSize::Compact),
@@ -935,10 +939,12 @@ fn compact_pane_chord_chooses_a_size_or_zooms() {
         ("+", control, PaneTextSize::Normal),
         ("=", command, PaneTextSize::Normal),
     ] {
-        fixture
-            .app
-            .key_pressed(&press(key, modifiers), false)
-            .unwrap();
+        let chord = if key == ")" {
+            reset(modifiers)
+        } else {
+            press(key, modifiers)
+        };
+        fixture.app.key_pressed(&chord, false).unwrap();
         assert_eq!(
             fixture.peer.receive(),
             ClientToServerMsg::PaneTextSize(choice)
@@ -963,6 +969,9 @@ fn compact_pane_chord_chooses_a_size_or_zooms() {
         .key_pressed(&press("_", shortcut), false)
         .unwrap();
     assert!(fixture.app.zoom < zoom);
+
+    fixture.app.key_pressed(&reset(shortcut), false).unwrap();
+    assert_eq!(fixture.app.zoom, 1.0);
 
     // A focused pane without a choice, a focused popup, and a session without pane grids.
     let unsupported: [fn(&mut Fixture); 3] = [
@@ -998,10 +1007,7 @@ fn compact_pane_chord_chooses_a_size_or_zooms() {
             .key_pressed(&press("_", control), false)
             .unwrap();
         assert!(fixture.app.zoom < zoom);
-        fixture
-            .app
-            .key_pressed(&press(")", control), false)
-            .unwrap();
+        fixture.app.key_pressed(&reset(control), false).unwrap();
         assert_eq!(fixture.app.zoom, 1.0);
         let sent = sent(&mut fixture);
         assert!(

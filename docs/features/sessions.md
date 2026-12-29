@@ -32,9 +32,13 @@ session on a [remembered SSH host](remote.md#find-create-and-switch-sessions).
 
 ### Bookmark a session in a native window
 
-Toggle a bookmark with `Ctrl+Shift+B`. Jump to a running session with
-`Ctrl+Shift+1` through `Ctrl+Shift+9`. Use **Switch session…** for saved
-sessions and **Manage session bookmarks…** to assign, renumber or clear shortcuts.
+Press `Ctrl+Shift+1` to return to the local session, even from SSH.
+The window starts the session if needed. Bookmark 1 is reserved.
+
+Toggle a bookmark for another session with `Ctrl+Shift+B`. Jump to a
+running session with `Ctrl+Shift+2` through `Ctrl+Shift+9`.
+Use **Switch session…** for saved sessions and **Manage session bookmarks…**
+to assign, renumber or clear these shortcuts.
 
 Windows sharing a data directory share bookmarks. Visited sessions stay
 connected until you close the window or remove the bookmark. If the visible

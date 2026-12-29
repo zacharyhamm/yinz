@@ -50,6 +50,9 @@ impl Peer {
             panic!("missing opening")
         };
         assert!(cli_assets.supports_session_requests && cli_assets.supports_remote_session_listing);
+        assert!(
+            cli_assets.supports_session_requests && cli_assets.supports_reserved_local_bookmark
+        );
         peer.send(advertisement(Some(
             yinz_types::render_negotiation::REVISION,
         )));
@@ -186,6 +189,7 @@ fn native_session_inventory_dispatch_correlates_polls_and_controls() {
         .unwrap();
         let inventory = peer.poll("id");
         assert!(!inventory.supports_remote_session_listing);
+        assert!(!inventory.supports_reserved_local_bookmark);
         assert_eq!(inventory.current_machine, machine);
         let deadline = Instant::now() + yinz_test_support::default_timeout();
         loop {
@@ -845,6 +849,7 @@ fn native_session_inventory_reply_policy_exact_payload_boundary() {
         bookmarks: Vec::new(),
         current_server_only: false,
         supports_remote_session_listing: false,
+        supports_reserved_local_bookmark: false,
         entries: vec![row("here"), row("")],
     };
     let base = serde_json::to_vec(&template).unwrap().len();

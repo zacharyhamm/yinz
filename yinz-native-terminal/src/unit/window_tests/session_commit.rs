@@ -51,7 +51,7 @@ impl Move {
     /// `old`.
     fn source(self, test: &str, name: &str, old: &Replacements) -> Source {
         let mut source = if self == Self::LocalToSsh {
-            let mut source = Source::local();
+            let mut source = Source::unbookmarked_local();
             source.app.last_measured_geometry = Some(MEASURED);
             source
         } else {
@@ -499,6 +499,11 @@ fn a_commit_to_a_session_that_ended_fails_and_the_current_one_stays() {
             assert_eq!(source.app.connection_id, connection);
             assert_eq!(source.app.session_label(), "old");
             assert_eq!(source.app.recovery.is_some(), to == Move::SshToLocal);
+            if to == Move::SshToLocal {
+                assert!(bookmarks::load(source.app.paths.data_dir())
+                    .unwrap()
+                    .is_empty());
+            }
             source.app.teardowns.join();
             if let Some(forward) = &next.forward {
                 assert!(forward.reaped() && !forward.socket().exists());
@@ -551,7 +556,7 @@ fn a_commit_needs_a_ready_preparation_of_its_own() {
     assert_eq!(commit(&mut source, "a"), Ok(ClientReply::Complete));
     assert!(matches!(
         source.peer.recv(),
-        ClientToServerMsg::ClientExited
+        ClientToServerMsg::HostTerminalParked
     ));
     source.follow(staged);
     assert_eq!(source.app.session_label(), "next");
@@ -1166,14 +1171,14 @@ fn bookmarks_keep_local_and_ssh_readers_live_for_shortcuts_and_the_palette() {
     assert_eq!(first_cell(&source.app), 'D');
     source.assert_live();
 
-    bookmark_key(&mut source, "1");
+    bookmark_key(&mut source, "2");
     assert_eq!(source.app.connection_id, remote_id);
-    // The number of the session that is left is the higher one, so the other comes from the left.
+    // The number of the session that is left is the lower one, so the other comes from the right.
     let swipe = source
         .app
         .swipe
         .expect("a shortcut slides a connected session in");
-    assert_eq!(swipe.entry, swipe::EnterFrom::Left);
+    assert_eq!(swipe.entry, swipe::EnterFrom::Right);
     assert_eq!(swipe.duration, Duration::from_millis(200));
     assert_eq!(first_cell(&source.app), 'k');
     assert!(matches!(
@@ -1210,7 +1215,7 @@ fn bookmarks_keep_local_and_ssh_readers_live_for_shortcuts_and_the_palette() {
     assert_eq!(source.app.connection_id, next.id);
     assert!(source.app.swipe.is_none(), "the palette does not swipe");
     source.app.settings.bookmark_swipe = Some(false);
-    bookmark_key(&mut source, "1");
+    bookmark_key(&mut source, "2");
     assert_eq!(source.app.connection_id, remote_id);
     assert!(
         source.app.swipe.is_none(),
@@ -1229,14 +1234,7 @@ fn bookmarks_keep_local_and_ssh_readers_live_for_shortcuts_and_the_palette() {
 fn bookmark_slots_persist_reuse_holes_and_preserve_bad_data() {
     let mut source = Source::local();
     let dir = source.app.paths.data_dir().to_owned();
-    bookmark_key(&mut source, "3");
-    assert!(source
-        .app
-        .switch_notice
-        .as_deref()
-        .unwrap()
-        .contains("first free"));
-    bookmark_key(&mut source, "b");
+    assert_eq!(bookmarks::load(&dir).unwrap()[0].slot, 1);
     bookmark_key(&mut source, "3");
     let hint = source.app.switch_notice.as_deref().unwrap();
     assert!(hint.contains("already bookmark 1") && !hint.contains("Ctrl+Shift+B"));
@@ -1249,7 +1247,12 @@ fn bookmark_slots_persist_reuse_holes_and_preserve_bad_data() {
     assert_eq!(list.bookmarks[0].destination, Destination::Local);
     assert_eq!(bookmarks::load(&dir).unwrap()[0].name, "source");
     bookmark_key(&mut source, "b");
-    assert!(bookmarks::load(&dir).unwrap().is_empty());
+    assert!(source
+        .app
+        .switch_notice
+        .as_deref()
+        .unwrap()
+        .contains("reserved"));
     bookmark_key(&mut source, "b");
     assert_eq!(bookmarks::load(&dir).unwrap()[0].slot, 1);
     let file = dir.join("session-bookmarks.json");
@@ -1273,7 +1276,7 @@ fn bookmark_slots_persist_reuse_holes_and_preserve_bad_data() {
         .switch_notice
         .as_deref()
         .unwrap()
-        .contains("All nine"));
+        .contains("All eight"));
     assert_eq!(std::fs::read(&file).unwrap(), full);
     let clear = keyboard::Press::new(
         Key::Character("5".into()),
@@ -1300,6 +1303,18 @@ fn bookmark_slots_persist_reuse_holes_and_preserve_bad_data() {
         .contains("decode"));
     source.assert_live();
     source.finish();
+}
+
+fn with_editable_bookmark() -> Source {
+    let mut source = Source::unbookmarked_local();
+    bookmark_key(&mut source, "b");
+    source
+}
+
+fn parked_editable() -> (Source, RemotePeer) {
+    let mut source = with_editable_bookmark();
+    let old = move_to_next(&mut source);
+    (source, old)
 }
 
 fn parked_local() -> (Source, RemotePeer) {
@@ -1340,13 +1355,13 @@ fn poll_picker(source: &mut Source) -> yinz_types::session_destination::Inventor
 
 #[test]
 fn palette_removal_releases_a_parked_session_and_protects_a_reused_slot() {
-    let (mut source, mut old) = parked_local();
+    let (mut source, mut old) = parked_editable();
     let list = ClientRequest::Switch(SwitchRequest::ListBookmarks);
     let Ok(ClientReply::Inventory(inventory)) = ask(&mut source, list.clone()) else {
         panic!("expected bookmark inventory");
     };
     let remove = ClientRequest::Switch(SwitchRequest::RemoveBookmark(
-        inventory.bookmarks[0].clone(),
+        inventory.bookmarks[1].clone(),
     ));
     assert_eq!(ask(&mut source, remove.clone()), Ok(ClientReply::Complete));
     assert!(source.app.parked.is_empty());
@@ -1356,15 +1371,15 @@ fn palette_removal_releases_a_parked_session_and_protects_a_reused_slot() {
     let Ok(ClientReply::Inventory(current)) = ask(&mut source, list) else {
         panic!("expected bookmark inventory");
     };
-    assert_eq!(current.bookmarks[0].slot, inventory.bookmarks[0].slot);
-    assert_eq!(current.bookmarks[0].name, "next");
+    assert_eq!(current.bookmarks[1].slot, inventory.bookmarks[1].slot);
+    assert_eq!(current.bookmarks[1].name, "next");
     source.assert_live();
     source.finish();
 }
 
 #[test]
 fn a_shared_bookmark_edit_refreshes_the_open_picker_and_releases_the_old_client() {
-    let (mut source, mut old) = parked_local();
+    let (mut source, mut old) = parked_editable();
     let mut writer = Source::local();
     writer.app.paths = source.app.paths.clone();
     let (release, wait) = mpsc::channel();
@@ -1376,16 +1391,16 @@ fn a_shared_bookmark_edit_refreshes_the_open_picker_and_releases_the_old_client(
             .unwrap();
         Ok(vec![])
     }));
-    assert_eq!(poll_picker(&mut source).bookmarks[0].name, "source");
+    assert_eq!(poll_picker(&mut source).bookmarks[1].name, "source");
     bookmark_key(&mut writer, "b");
-    assert!(poll_picker(&mut source).bookmarks.is_empty());
+    assert!(poll_picker(&mut source).bookmarks.len() == 1);
     assert!(source.app.parked.is_empty());
     assert_eq!(old.recv(), ClientToServerMsg::ClientExited);
     writer.app.args.session_name = Some("next".into());
     bookmark_key(&mut writer, "b");
     let slots = poll_picker(&mut source).bookmarks;
-    assert_eq!(slots[0].slot, 1);
-    assert_eq!(slots[0].name, "next");
+    assert_eq!(slots[1].slot, 2);
+    assert_eq!(slots[1].name, "next");
     release.send(()).unwrap();
     while source.wakes.recv_timeout(default_timeout()).unwrap() != INVENTORY_WAKE {}
     assert_eq!(poll_picker(&mut source).bookmarks, slots);
@@ -1396,7 +1411,7 @@ fn a_shared_bookmark_edit_refreshes_the_open_picker_and_releases_the_old_client(
 
 #[test]
 fn cancelling_a_return_does_not_keep_a_bookmark_cleared_by_another_window() {
-    let (mut source, mut old) = parked_local();
+    let (mut source, mut old) = parked_editable();
     let mut writer = Source::local();
     writer.app.paths = source.app.paths.clone();
     prepare_return(&mut source);
@@ -1412,11 +1427,10 @@ fn cancelling_a_return_does_not_keep_a_bookmark_cleared_by_another_window() {
 #[test]
 fn a_parked_picker_releases_its_bookmark_cleared_by_another_window() {
     use yinz_types::session_destination::Request;
-    let mut source = Source::local();
+    let mut source = with_editable_bookmark();
     let mut writer = Source::local();
     writer.app.paths = source.app.paths.clone();
-    bookmark_key(&mut source, "b");
-    assert_eq!(poll_picker(&mut source).bookmarks[0].name, "source");
+    assert_eq!(poll_picker(&mut source).bookmarks[1].name, "source");
     let id = source.app.connection_id;
     let mut old = move_to_next(&mut source);
     let mut poll = |source: &mut Source| {
@@ -1431,7 +1445,7 @@ fn a_parked_picker_releases_its_bookmark_cleared_by_another_window() {
         };
         assert_eq!(reply.token, "poll");
         assert!(
-            matches!(reply.result, Ok(ClientReply::Inventory(list)) if list.bookmarks.is_empty())
+            matches!(reply.result, Ok(ClientReply::Inventory(list)) if list.bookmarks.iter().all(|b| b.slot == 1))
         );
     };
 
@@ -1561,7 +1575,7 @@ fn quic_contact_shows_bookmark_refusals_and_failed_retries() {
 
     let (read, release) = super::deferred_paste::gated(Some("draft"));
     source.app.start_paste(read);
-    bookmark_key(&mut source, "2");
+    bookmark_key(&mut source, "1");
     assert!(source.app.pending_switch.is_none());
     assert_warning(
         &mut source,
@@ -1574,7 +1588,7 @@ fn quic_contact_shows_bookmark_refusals_and_failed_retries() {
     source.assert_received(yinz_types::data::BareKey::Esc);
     assert!(source.app.pending_switch.is_none());
 
-    bookmark_key(&mut source, "2");
+    bookmark_key(&mut source, "1");
     let (mut peer, _) = session.open(&mut source);
     negotiate_local(&mut source, &mut peer);
     peer.send(ServerToClientMsg::Exit {
@@ -1676,9 +1690,16 @@ fn a_closed_background_bookmark_reopens_without_disrupting_the_visible_session()
     source.follow(new);
     shifted.modifiers |= ModifiersState::ALT;
     source.app.key_pressed(&shifted, false).unwrap();
-    assert!(bookmarks::load(source.app.paths.data_dir())
+    assert_eq!(
+        bookmarks::load(source.app.paths.data_dir()).unwrap()[0].slot,
+        1
+    );
+    assert!(source
+        .app
+        .switch_notice
+        .as_deref()
         .unwrap()
-        .is_empty());
+        .contains("reserved"));
     source.assert_live();
     source.finish();
 }
@@ -2303,7 +2324,7 @@ fn a_parked_tunnel_tracks_contact_and_sleep_until_return() {
             assert!(again >= now);
             assert_eq!(source.app.contact_overlay(again).unwrap().seconds, Some(3));
         } else {
-            bookmark_key(&mut source, "1");
+            bookmark_key(&mut source, "2");
             assert_eq!(out_of_contact_since(&source.app), Some(since));
             assert_eq!(
                 source
@@ -2365,7 +2386,7 @@ fn suspend_invalidates_parked_ssh_bookmarks_but_preserves_quic() {
             assert!(source.forward().unwrap().reaped());
             let fresh = super::remote_switch::Held::over(TEST, |forward| {
                 route::answer_with(forward);
-                bookmark_key(&mut source, "1");
+                bookmark_key(&mut source, "2");
                 source.app.pending_switch.as_ref().unwrap().id
             });
             assert_ne!(fresh.id, remote_id);
@@ -2409,7 +2430,7 @@ fn a_live_bookmark_restores_its_own_settings_on_the_same_host() {
         source.app.remote_target().unwrap().unwrap().env,
         launch_settings().env
     );
-    bookmark_key(&mut source, "1");
+    bookmark_key(&mut source, "2");
     assert_eq!(source.app.session_label(), "old");
     let recorded = source.app.remote_target().unwrap().unwrap();
     assert_eq!(recorded.env, launch_settings().env);
@@ -2517,7 +2538,7 @@ fn bookmark_source_keeps_composition_until_retry() {
         } else {
             assert_eq!(remote.recv(), ClientToServerMsg::HostTerminalParked);
             assert_eq!(source.app.parked[0].pending.id, id);
-            bookmark_key(&mut source, "1");
+            bookmark_key(&mut source, "2");
             assert_eq!(source.app.connection_id, id);
             assert_eq!(
                 remote.recv(),
@@ -2533,8 +2554,7 @@ fn bookmark_source_keeps_composition_until_retry() {
 fn server_switch_checks_a_composing_bookmark_even_with_a_button_down() {
     use winit::event::Ime;
     for tab_position in [None, Some(yinz_types::internal_ids::TabNumber::new(1))] {
-        let mut source = Source::local();
-        bookmark_key(&mut source, "b");
+        let mut source = with_editable_bookmark();
         let local = LocalSession::start(&source, "next");
         for bookmarked in [true, false] {
             source.peer.send(ServerToClientMsg::SwitchSession {
@@ -3847,7 +3867,7 @@ pub(super) fn signal_switch(case: BlockedSwitch) {
             let name = source.app.args.session_name.replace("third".into());
             bookmark_key(&mut source, "b");
             source.app.args.session_name = name;
-            bookmark_key(&mut source, "2");
+            bookmark_key(&mut source, "1");
         }
         let (mut peer, assets) = session.open(&mut source);
         assert!(assets.supports_session_requests);
@@ -4386,7 +4406,7 @@ fn hidden_messages_during_focus_do_not_become_foreground_actions() {
 #[test]
 fn paste_keeps_palette_and_server_switch_input_on_the_original_session() {
     for case in ["plain", "live", "opening", "ready", "cleared"] {
-        let (mut source, mut old) = parked_local();
+        let (mut source, mut old) = parked_editable();
         let original = source.app.connection_id;
         let live = source.app.parked[0].pending.id;
         let fresh = matches!(case, "opening" | "ready" | "cleared");
@@ -4417,7 +4437,7 @@ fn paste_keeps_palette_and_server_switch_input_on_the_original_session() {
             let mut writer = Source::local();
             writer.app.paths = source.app.paths.clone();
             bookmark_key(&mut writer, "b");
-            assert!(source.app.load_bookmarks().unwrap().is_empty());
+            assert!(source.app.load_bookmarks().unwrap().len() == 1);
             writer
         });
         if case == "live" {
@@ -4464,7 +4484,7 @@ fn paste_keeps_palette_and_server_switch_input_on_the_original_session() {
             writer.finish();
         }
         if let Some(session) = session {
-            bookmark_key(&mut source, "1");
+            bookmark_key(&mut source, "2");
             finish_opening(&mut source, &session);
             assert_ne!(source.app.connection_id, live);
         } else {

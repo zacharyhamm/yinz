@@ -41,6 +41,7 @@ fn inventory_deduplicates_only_the_current_machine_and_keeps_saved_sessions_on_i
                 bookmarks: Vec::new(),
                 current_server_only: false,
                 supports_remote_session_listing: false,
+                supports_reserved_local_bookmark: false,
             },
         );
         assert_eq!(
@@ -100,6 +101,7 @@ fn switch_forwards_tagged_inventory() {
                             }],
                             current_server_only: false,
                             supports_remote_session_listing: true,
+                            supports_reserved_local_bookmark: true,
                         })),
                     )
                 }),
@@ -123,6 +125,7 @@ fn switch_forwards_tagged_inventory() {
             });
             if env.builtin_sdk {
                 expected["Inventory"]["supports_remote_session_listing"] = json!(true);
+                expected["Inventory"]["supports_reserved_local_bookmark"] = json!(true);
                 expected["Inventory"]["bookmarks"] =
                     json!([{"destination":"Local","name":"work","slot":1}]);
             }
@@ -203,6 +206,7 @@ fn get_session_inventory_returns_bare_merged_and_fallback() {
                 }],
                 current_server_only: false,
                 supports_remote_session_listing: true,
+                supports_reserved_local_bookmark: true,
             };
             answer_session_requests(
                 requests,
@@ -244,6 +248,7 @@ fn get_session_inventory_returns_bare_merged_and_fallback() {
         panic!("expected inventory")
     };
     assert_eq!(builtin["supports_remote_session_listing"], json!(true));
+    assert_eq!(builtin["supports_reserved_local_bookmark"], json!(true));
     assert_eq!(builtin["entries"][1]["destination"], json!("CurrentServer"));
     assert_eq!(
         merged.unwrap(),
@@ -321,6 +326,7 @@ fn requests_use_the_acting_client_and_unique_reply_tokens() {
                     bookmarks: Vec::new(),
                     current_server_only: false,
                     supports_remote_session_listing: false,
+                    supports_reserved_local_bookmark: false,
                 })))
                 .unwrap();
         }
@@ -340,6 +346,7 @@ fn requests_use_the_acting_client_and_unique_reply_tokens() {
                 bookmarks: Vec::new(),
                 current_server_only: false,
                 supports_remote_session_listing: false,
+                supports_reserved_local_bookmark: false,
             })
         );
     }
@@ -555,6 +562,7 @@ fn unsupported_client_falls_back_to_current_server_sessions() {
             bookmarks: Vec::new(),
             current_server_only: true,
             supports_remote_session_listing: false,
+            supports_reserved_local_bookmark: false,
         }
     );
     // There is nothing to cancel on a client that cannot prepare a switch.

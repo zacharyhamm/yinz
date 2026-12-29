@@ -123,6 +123,8 @@ pub(crate) mod hooks {
         /// A press of this key without modifiers.
         Key(winit::keyboard::NamedKey),
         CtrlShiftEnter,
+        /// Ctrl+Shift plus a bookmark digit.
+        Bookmark(u8),
     }
 
     /// Defer every later successor's Consume request until [`open_consume_gate`].

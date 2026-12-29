@@ -549,6 +549,7 @@ impl App {
         assets.supports_session_management = session::interactive(&self.args);
         assets.supports_bookmark_manager = session::interactive(&self.args);
         assets.supports_remote_session_listing = session::interactive(&self.args);
+        assets.supports_reserved_local_bookmark = session::interactive(&self.args);
         // A fixture may interrupt a remote successor's forward here (#260).
         #[cfg(feature = "attachment-test-support")]
         super::successor::hooks::hold(super::successor::hooks::HoldPoint::BeforePromotion);

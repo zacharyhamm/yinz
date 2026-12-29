@@ -211,7 +211,9 @@ fn native_resume_window_applies_the_baseline_then_promotes_and_consumes() {
         assert_eq!(cli_assets.terminal_window_size, Size { cols: 30, rows: 10 });
         assert_eq!(cli_assets.over_ssh, Some(false), "a local reopening");
         assert!(
-            !cli_assets.supports_session_requests && !cli_assets.supports_remote_session_listing,
+            !cli_assets.supports_session_requests
+                && !cli_assets.supports_remote_session_listing
+                && !cli_assets.supports_reserved_local_bookmark,
             "the provisional attachment is not interactive"
         );
         provisional.send(ServerToClientMsg::NativeUpdateGrant(grant.clone()));
@@ -273,6 +275,9 @@ fn native_resume_window_applies_the_baseline_then_promotes_and_consumes() {
         assert_eq!(cli_assets.native_update, None);
         assert_eq!(cli_assets.over_ssh, Some(false));
         assert!(cli_assets.supports_session_requests && cli_assets.supports_remote_session_listing);
+        assert!(
+            cli_assets.supports_session_requests && cli_assets.supports_reserved_local_bookmark
+        );
         assert_eq!(
             cli_assets.native_promotion,
             Some(yinz_types::update_client::NativePromotion::acknowledging(

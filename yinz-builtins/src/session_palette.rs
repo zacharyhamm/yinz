@@ -1034,6 +1034,9 @@ fn inventory_rows(
                 });
             };
             let slot = shortcut(entry);
+            if assigning && inventory.supports_reserved_local_bookmark && slot == Some(1) {
+                return None;
+            }
             let mut description = match slot {
                 Some(slot) if entry.saved && assigning => format!("{SAVED} · Bookmark {slot}"),
                 Some(slot) if entry.saved => {

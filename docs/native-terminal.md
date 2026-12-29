@@ -246,12 +246,27 @@ machine. Set `middle_click_paste false` inside `terminal` to disable it.
 Windows sharing a data directory store [numbered shortcuts](features/sessions.md#bookmark-a-session-in-a-native-window)
 in `session-bookmarks.json`. A shortcut identifies a session by name and
 local machine or SSH alias. It follows a rename unless the new name
-already has a bookmark. Press Ctrl+Shift+Alt with a number to clear it,
-even offline.
+already has a bookmark.
 
-Automatic removal requires two checks at least five seconds apart
-confirming the session is neither running nor saved. Local checks also
-require matching socket and session-info directories. **Could not verify**
+**Ctrl+Shift+1** always opens a session on the window’s own machine.
+An existing local bookmark 1 keeps its name. Otherwise the window uses
+its current local session. If you press the shortcut from SSH before
+visiting a local session, the window chooses the first responding session
+in `yinz list-sessions` order, or starts `local` if none is running.
+Once assigned, the shortcut restores or creates that session by name
+if it stops running.
+
+If bookmark 1 was remote, it moves to 2. Each occupied shortcut in the
+way moves one place, stopping at the first gap. If the chosen local
+session already has a shortcut, its old number is available for the shift.
+If all nine bookmarks are remote, the window reports the problem and leaves
+the file unchanged. Press Ctrl+Shift+Alt with a digit from 2 through 9
+to clear an editable bookmark, even offline.
+
+Bookmark 1 stays reserved. Automatic removal of other bookmarks requires
+two checks at least five seconds apart confirming the session is neither
+running nor saved. Local checks also require matching socket and
+session-info directories. **Could not verify**
 keeps the shortcut.
 
 A visited bookmark holds a background attachment, including the remote

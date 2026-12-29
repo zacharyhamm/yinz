@@ -190,6 +190,12 @@ impl Machines {
     }
 
     fn configured(bindings: &str) -> Self {
+        let machines = Self::without_local_session(bindings);
+        machines.local.start(WORK);
+        machines
+    }
+
+    fn without_local_session(bindings: &str) -> Self {
         let (a, b) = (Machine::new("box-a", ""), Machine::new("box-b", ""));
         let [host_a, host_b] = [&a, &b].map(|host| StubHost::new(&host.command(), "127.0.0.1"));
         let bin = host_a.root().join("bin");
@@ -214,9 +220,7 @@ impl Machines {
         for host in ["box-a", "box-b"] {
             yinz_runtime::remote_hosts::remember(&local.cache(), host).unwrap();
         }
-        for machine in [&local, &b] {
-            machine.start(WORK);
-        }
+        b.start(WORK);
         Self {
             window: None,
             local,
@@ -324,6 +328,51 @@ fn heard(window: &mut Proc, name: &str, session: &str, line: &str) {
     shows(window, &format!("{name} {session} heard {line}"));
 }
 
+#[test]
+fn native_bookmark_one_opens_the_clients_local_session_from_ssh() {
+    use yinz_types::session_destination::{Bookmark, Destination};
+    for (name, running, bookmarked) in [
+        (WORK, true, false),
+        ("local", false, false),
+        ("home", false, true),
+    ] {
+        let mut machines = Machines::without_local_session("");
+        let local = &machines.local;
+        let file = local.fixture.data.join("session-bookmarks.json");
+        let expected = [Bookmark {
+            slot: 1,
+            name: name.into(),
+            destination: Destination::Local,
+        }];
+        if bookmarked {
+            fs::write(&file, serde_json::to_vec(&expected).unwrap()).unwrap();
+        }
+        if running {
+            local.start(name);
+        } else {
+            let layout = local.fixture.root.path().join("local.kdl");
+            fs::write(&layout, local.layout(name, "")).unwrap();
+            for config in ["config.kdl", "home/.config/yinz/config.kdl"] {
+                let file = local.fixture.root.path().join(config);
+                let mut settings = fs::read_to_string(&file).unwrap();
+                settings.push_str(&format!("default_layout {layout:?}\n"));
+                fs::write(file, settings).unwrap();
+            }
+        }
+        machines.open(Some("box-b"));
+        if !running {
+            assert!(!machines.local.socket(name).exists());
+        }
+        machines.window().press("1");
+        shows(machines.window(), &format!("READY local {name}"));
+        heard(machines.window(), "local", name, "home");
+        assert_eq!(machines.local.clients(name).len(), 1);
+        machines.b.clients_until(WORK, 0);
+        let saved: Vec<Bookmark> = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+        assert_eq!(saved, expected);
+    }
+}
+
 /// The list has the sessions of this machine and of both remembered hosts, which share one name.
 /// The window moves from this machine to a host, to the other host and back, and what is typed
 /// reaches only the session on screen.
@@ -337,7 +386,7 @@ fn native_switch_lists_other_machines_and_moves_between_them() {
     choose(machines.window(), &[ON_A, ON_B, ON_LOCAL]);
     shows(machines.window(), "READY box-a work");
     heard(machines.window(), "box-a", WORK, "second");
-    machines.local.clients_until(WORK, 0);
+    machines.local.clients_until(WORK, 1);
     assert_eq!(machines.a.clients(WORK).len(), 1);
 
     machines.list(&machines.a);
@@ -388,18 +437,30 @@ fn native_bookmark_manager_checks_remote_saved_and_deleted_names_and_assigns_wit
     window.screen_until("remote saved session and confirmed deletion", |screen| {
         screen.contains("box-a / kept") && screen.contains("Saved") && screen.contains("3 · Empty")
     });
+    window.type_field("3 · Empty");
     window.press("enter");
     window.screen_until("an empty slot", |screen| screen.contains("Assign session…"));
     window.press("enter");
-    choose(window, &[ON_B, ON_LOCAL]);
+    choose(window, &[ON_B]);
     window.screen_until("the refreshed manager", |screen| {
-        screen.contains("1 · box-b / work")
+        screen.contains("3 · box-b / work")
             && screen.contains("Running")
             && screen.contains("box-a / kept")
     });
     let mut list: Vec<Bookmark> = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
     list.sort_by_key(|b| b.slot);
-    assert_eq!(list, [remote(1, "box-b", WORK), remote(2, "box-a", KEPT)]);
+    assert_eq!(
+        list,
+        [
+            Bookmark {
+                slot: 1,
+                destination: Destination::Local,
+                name: WORK.into()
+            },
+            remote(2, "box-a", KEPT),
+            remote(3, "box-b", WORK),
+        ]
+    );
     assert_eq!(machines.local.clients(WORK).len(), 1);
     assert!(machines.b.clients(WORK).is_empty());
 }
@@ -426,7 +487,7 @@ fn native_switch_creates_a_session_on_an_empty_remote_machine() {
             && !screen.contains("New session on box-a")
             && !screen.contains("READY local work")
     });
-    machines.local.clients_until(WORK, 0);
+    machines.local.clients_until(WORK, 1);
     assert_eq!(machines.a.clients(WORK).len(), 1);
     assert!(machines.b.clients(WORK).is_empty());
     machines.list(&machines.a);
@@ -451,7 +512,7 @@ fn native_switch_restores_a_saved_session_from_a_local_window() {
 
     machines.list(&machines.local);
     restore(machines.window(), "Local / kept", "local");
-    machines.local.clients_until(WORK, 0);
+    machines.local.clients_until(WORK, 1);
     assert_eq!(machines.local.clients(KEPT).len(), 1);
     assert_eq!(machines.local.typed(KEPT), ["restored"]);
 }

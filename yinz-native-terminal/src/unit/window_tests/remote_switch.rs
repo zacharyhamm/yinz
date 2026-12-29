@@ -79,12 +79,35 @@ fn drawn_char(seq: u64) -> char {
 
 impl Source {
     pub(super) fn local() -> Self {
+        Self::local_with_bookmarks(&[])
+    }
+
+    /// Use when the test needs the local source to detach instead of parking.
+    pub(super) fn unbookmarked_local() -> Self {
+        Self::local_with_bookmarks(&[yinz_types::session_destination::Bookmark {
+            slot: 1,
+            destination: yinz_types::session_destination::Destination::Local,
+            name: "home".into(),
+        }])
+    }
+
+    pub(super) fn local_with_bookmarks(
+        bookmarks: &[yinz_types::session_destination::Bookmark],
+    ) -> Self {
         let (root, paths) = own_paths();
         let mut app = switch_app(CliArgs::default());
         let (wake, wakes) = mpsc::channel();
         app.wake_reader = Arc::new(move |id| wake.send(id).is_ok());
         app.paths = paths;
         app.hooks = Some(route::HOOKS);
+        if !bookmarks.is_empty() {
+            std::fs::create_dir_all(app.paths.data_dir()).unwrap();
+            std::fs::write(
+                app.paths.data_dir().join("session-bookmarks.json"),
+                serde_json::to_vec(bookmarks).unwrap(),
+            )
+            .unwrap();
+        }
         let peer = attach_local(&mut app, &wakes);
         Self {
             app,
@@ -838,7 +861,7 @@ fn an_adopted_switch_brings_its_own_forward_and_leaves_the_old_host() {
         let mut source = if remote {
             Source::remote(TEST, Mode::Relay, &replacements)
         } else {
-            Source::local()
+            Source::unbookmarked_local()
         };
         source.app.show_errors = true;
         source.app.last_measured_geometry = Some(Geometry {

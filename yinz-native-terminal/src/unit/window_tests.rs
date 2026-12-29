@@ -12031,12 +12031,12 @@ fn quic_contact_notice_shows_bookmark_results_and_keeps_escape_for_the_pane() {
         (
             "b",
             chord,
-            "Saved bookmark 1 · Ctrl+Shift+1 returns to work",
+            "Saved bookmark 2 · Ctrl+Shift+2 returns to work",
             true,
         ),
-        ("b", chord, "Removed bookmark 1 for host / work", false),
+        ("b", chord, "Removed bookmark 2 for host / work", false),
         (
-            "1",
+            "2",
             chord | ModifiersState::ALT,
             "That bookmark is empty",
             false,
@@ -12047,7 +12047,7 @@ fn quic_contact_notice_shows_bookmark_results_and_keeps_escape_for_the_pane() {
         let warning = window.app.drawn_contact.as_ref().unwrap().text(100, 12);
         assert_eq!(scene, Some(window.notice(&format!("{warning}\n{result}"))));
         let list = bookmarks::load(window.app.paths.data_dir()).unwrap();
-        assert_eq!(list.first().map(|b| b.slot), saved.then_some(1));
+        assert_eq!(list.first().map(|b| b.slot), saved.then_some(2));
     }
     window.press(Key::Named(NamedKey::Escape), ModifiersState::empty(), false);
     assert!(

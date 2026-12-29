@@ -175,6 +175,7 @@ impl<'a> StartupContext<'a> {
             supports_session_management: true,
             supports_bookmark_manager: false,
             supports_remote_session_listing: false,
+            supports_reserved_local_bookmark: false,
             supports_open_url: true,
             supports_in_place_update: true,
             supports_source_update: true,

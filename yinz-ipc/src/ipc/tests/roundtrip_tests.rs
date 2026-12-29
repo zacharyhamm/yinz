@@ -482,6 +482,7 @@ fn test_client_messages() {
             }],
             current_server_only: false,
             supports_remote_session_listing: false,
+            supports_reserved_local_bookmark: false,
         })),
     ] {
         test_client_roundtrip!(ClientToServerMsg::SessionReply(Reply {
@@ -1024,6 +1025,7 @@ fn test_client_messages() {
             supports_session_management: true,
             supports_bookmark_manager: true,
             supports_remote_session_listing: true,
+            supports_reserved_local_bookmark: true,
             supports_open_url: true,
             supports_in_place_update: true,
             supports_source_update: true,
@@ -1069,6 +1071,7 @@ fn test_client_messages() {
             supports_session_management: true,
             supports_bookmark_manager: true,
             supports_remote_session_listing: true,
+            supports_reserved_local_bookmark: true,
             supports_open_url: true,
             supports_in_place_update: true,
             supports_source_update: true,
@@ -1188,6 +1191,7 @@ fn test_client_messages() {
             supports_session_management: true,
             supports_bookmark_manager: true,
             supports_remote_session_listing: true,
+            supports_reserved_local_bookmark: true,
             supports_open_url: true,
             supports_in_place_update: true,
             supports_source_update: true,
@@ -6856,6 +6860,7 @@ fn client_capabilities_keep_their_independent_wire_tags() {
     check(&[0xf8, 1, 1], |a| a.supports_open_url = true); // 31
     check(&[0xa0, 2, 1], |a| a.supports_session_management = true); // 36
     check(&[0xb8, 2, 1], |a| a.supports_remote_session_listing = true); // 39
+    check(&[0xc0, 2, 1], |a| a.supports_reserved_local_bookmark = true); // 40
 }
 
 #[test]
@@ -6897,6 +6902,7 @@ fn attach_without_session_request_capability_decodes_as_unsupported() {
     assert!(!older.supports_session_requests);
     assert!(!older.supports_session_management);
     assert!(!older.supports_bookmark_manager);
+    assert!(!older.supports_reserved_local_bookmark);
     assert!(!older.supports_open_url);
     assert!(!older.supports_source_update);
     assert!(older.native_update.is_none() && older.native_resume.is_none());
@@ -6938,6 +6944,7 @@ fn attach_without_session_request_capability_decodes_as_unsupported() {
     assert!(!json.supports_session_management);
     assert!(!json.supports_bookmark_manager);
     assert!(!json.supports_remote_session_listing);
+    assert!(!json.supports_reserved_local_bookmark);
     assert!(!json.supports_open_url);
     assert!(!json.supports_in_place_update);
     assert!(!json.supports_source_update);

@@ -1036,6 +1036,8 @@ message CliAssets {
   bool supports_bookmark_manager = 38;
   // ListRemote requires independent opt-in, even on clients with session management.
   bool supports_remote_session_listing = 39;
+  // Bookmark 1 is reserved for a local session on this client.
+  bool supports_reserved_local_bookmark = 40;
 }
 
 message LayoutInfo {

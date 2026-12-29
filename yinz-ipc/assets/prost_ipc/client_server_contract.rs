@@ -1690,6 +1690,9 @@ pub struct CliAssets {
     /// ListRemote requires independent opt-in, even on clients with session management.
     #[prost(bool, tag="39")]
     pub supports_remote_session_listing: bool,
+    /// Bookmark 1 is reserved for a local session on this client.
+    #[prost(bool, tag="40")]
+    pub supports_reserved_local_bookmark: bool,
 }
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]

@@ -1655,9 +1655,12 @@ impl SessionState {
                     return Err("Remote session listing does not match the request".into());
                 },
                 (None, ClientReply::Inventory(inventory)) => {
-                    // Only the attach handshake can enable discovery.
+                    // The acting client’s handshake is authoritative for inventory capabilities.
                     inventory.supports_remote_session_listing =
                         self.supports_remote_session_listing(&client);
+                    inventory.supports_reserved_local_bookmark = self.update_client_assets
+                        .get(&client)
+                        .is_some_and(|assets| assets.supports_reserved_local_bookmark);
                 },
                 _ => {},
             }

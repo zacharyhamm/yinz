@@ -41,28 +41,228 @@ fn list(source: &Source) -> Vec<Bookmark> {
 }
 
 #[test]
+fn cancelling_during_local_discovery_leaves_legacy_bookmarks_untouched() {
+    if stub_ssh() {
+        return;
+    }
+    let thread = std::thread::current();
+    let mut source = Source::on_host(
+        thread.name().unwrap(),
+        Mode::Relay,
+        &Replacements::default(),
+    );
+    seed(&source, &[remote(1, "one"), local(2, "work")]);
+    let file = source.app.paths.data_dir().join("session-bookmarks.json");
+    let original = fs::read(&file).unwrap();
+    fs::create_dir_all(source.app.paths.socket_dir()).unwrap();
+    let listener =
+        std::os::unix::net::UnixListener::bind(source.app.paths.socket_dir().join("work")).unwrap();
+    bookmark_key(&mut source, "1");
+    let mut probe = RemotePeer::new(listener.accept().unwrap().0);
+    assert_eq!(probe.recv(), ClientToServerMsg::ConnStatus);
+    source.escape();
+    probe.send(advertisement(None));
+    // The cancelled reader finishes opening, then releases the unused attachment.
+    let mut peer = RemotePeer::new(listener.accept().unwrap().0);
+    assert!(matches!(
+        peer.recv(),
+        ClientToServerMsg::AttachClient { .. }
+    ));
+    while peer.recv() != ClientToServerMsg::ClientExited {}
+    source.assert_unswitched();
+    assert_eq!(fs::read(file).unwrap(), original);
+    source.finish();
+}
+
+#[test]
+fn a_failed_first_local_attachment_preserves_the_editable_bookmark() {
+    if stub_ssh() {
+        return;
+    }
+    let thread = std::thread::current();
+    let mut source = Source::on_host(
+        thread.name().unwrap(),
+        Mode::Relay,
+        &Replacements::default(),
+    );
+    let local_session = LocalSession::start(&source, "work");
+    let old = [local(2, "work"), remote(3, "other")];
+    seed(&source, &old);
+    bookmark_key(&mut source, "1");
+    let (mut peer, _) = local_session.open(&mut source);
+    negotiate_local(&mut source, &mut peer);
+    assert_eq!(list(&source), old);
+    peer.send(ServerToClientMsg::Exit {
+        exit_reason: ExitReason::Error("rejected".into()),
+    });
+    source.pump("failed first attachment", |app| {
+        app.pending_switch.is_none()
+    });
+    source.assert_unswitched();
+    assert_eq!(list(&source), old);
+    source.finish();
+}
+
+#[test]
+fn a_competing_window_can_reserve_one_while_discovery_attaches() {
+    if stub_ssh() {
+        return;
+    }
+    let thread = std::thread::current();
+    let mut source = Source::on_host(
+        thread.name().unwrap(),
+        Mode::Relay,
+        &Replacements::default(),
+    );
+    let local_session = LocalSession::start(&source, "work");
+    seed(&source, &[local(2, "work")]);
+    bookmark_key(&mut source, "1");
+    let (mut peer, _) = local_session.open(&mut source);
+    negotiate_local(&mut source, &mut peer);
+    let mut other = Source::local();
+    other.app.paths = source.app.paths.clone();
+    other.app.initialize_local_bookmark();
+    peer.send(destination_frame());
+    source.pump("the selected local session", |app| {
+        app.session_label() == "work"
+    });
+    assert_eq!(list(&source), [local(1, "source"), local(2, "work")]);
+    source.follow(peer);
+    other.finish();
+    source.finish();
+}
+
+#[test]
+fn startup_reserves_one_and_preserves_an_existing_local_choice() {
+    let mut source = local_source();
+    let home = local(1, "source");
+    assert_eq!(list(&source), std::slice::from_ref(&home));
+    bookmark_key(&mut source, "1");
+    assert!(source.app.pending_switch.is_none());
+    let other = local(2, "other");
+    assign(&mut source, other.clone(), None);
+    for edit in [
+        SwitchRequest::RemoveBookmark(home.clone()),
+        SwitchRequest::AssignBookmark {
+            bookmark: local(2, "source"),
+            expected: Some(other.clone()),
+        },
+        SwitchRequest::AssignBookmark {
+            bookmark: local(1, "new"),
+            expected: Some(home.clone()),
+        },
+        SwitchRequest::MoveBookmark {
+            bookmark: home.clone(),
+            slot: 3,
+            expected: None,
+        },
+        SwitchRequest::MoveBookmark {
+            bookmark: other.clone(),
+            slot: 1,
+            expected: Some(home.clone()),
+        },
+    ] {
+        assert!(request(&mut source, edit).unwrap_err().contains("reserved"));
+    }
+    let mut second = Source::local();
+    second.app.paths = source.app.paths.clone();
+    second.app.args.session_name = Some("other".into());
+    second.app.initialize_local_bookmark();
+    second.app.bookmark_tick(Instant::now());
+    finish_checks(&mut second);
+    tick(&mut second);
+    assert_eq!(list(&second), [home, other]);
+    assert!(second.app.bookmark_checks.notice.is_none());
+    second.finish();
+    source.finish();
+}
+
+#[test]
+fn legacy_slots_shift_once_through_the_first_gap_and_reuse_the_current_local_session() {
+    let source = Source::local_with_bookmarks(&[
+        remote(2, "two"),
+        remote(1, "one"),
+        local(7, "source"),
+        remote(4, "four"),
+    ]);
+    let expected = [
+        local(1, "source"),
+        remote(2, "one"),
+        remote(3, "two"),
+        remote(4, "four"),
+    ];
+    assert_eq!(list(&source), expected);
+    let file = source.app.paths.data_dir().join("session-bookmarks.json");
+    let migrated = fs::read(&file).unwrap();
+    let mut second = Source::local();
+    second.app.paths = source.app.paths.clone();
+    second.app.initialize_local_bookmark();
+    second.app.bookmark_tick(Instant::now());
+    assert_eq!(list(&second), expected);
+    assert_eq!(fs::read(file).unwrap(), migrated);
+    assert!(request(&mut second, SwitchRequest::RemoveBookmark(remote(2, "two"))).is_err());
+    second.finish();
+    source.finish();
+}
+
+#[test]
+fn full_legacy_list_reuses_the_selected_local_slot_before_shifting() {
+    let mut old: Vec<_> = (1..=9)
+        .map(|slot| remote(slot, &format!("remote-{slot}")))
+        .collect();
+    old[3] = local(4, "source");
+    let source = Source::local_with_bookmarks(&old);
+    old[3].slot = 1;
+    for bookmark in &mut old[..3] {
+        bookmark.slot += 1;
+    }
+    old.sort_by_key(|b| b.slot);
+    assert_eq!(list(&source), old);
+    source.finish();
+}
+
+#[test]
+fn nine_remote_bookmarks_report_migration_failure_without_writing() {
+    let old: Vec<_> = (1..=9)
+        .map(|slot| remote(slot, &format!("remote-{slot}")))
+        .collect();
+    let original = serde_json::to_vec(&old).unwrap();
+    let source = Source::local_with_bookmarks(&old);
+    let file = source.app.paths.data_dir().join("session-bookmarks.json");
+    assert!(source
+        .app
+        .switch_notice
+        .as_ref()
+        .unwrap()
+        .contains("Cannot reserve bookmark 1"));
+    assert!(bookmarks::load(source.app.paths.data_dir()).is_err());
+    assert_eq!(fs::read(file).unwrap(), original);
+    source.finish();
+}
+
+#[test]
 fn full_list_swaps_atomically_and_stale_windows_cannot_overwrite_either_end() {
     let mut first = Source::local();
     let mut second = Source::local();
     second.app.paths = first.app.paths.clone();
-    let one = local(1, "source");
-    assign(&mut first, one.clone(), None);
-    let stale = manager(&mut second, false).bookmarks.remove(0);
+    let two = local(2, "original");
+    assign(&mut first, two.clone(), None);
+    let stale = manager(&mut second, false).bookmarks.remove(1);
     let move_to = |slot, expected| SwitchRequest::MoveBookmark {
         bookmark: stale.clone(),
         slot,
         expected,
     };
-    let replaced = local(1, "replacement");
-    assign(&mut first, replaced.clone(), Some(one.clone()));
+    let replaced = local(2, "replacement");
+    assign(&mut first, replaced.clone(), Some(two.clone()));
     assert!(request(&mut second, move_to(5, None))
         .unwrap_err()
         .contains("changed"));
     assert!(request(
         &mut second,
         SwitchRequest::AssignBookmark {
-            bookmark: local(1, "mine"),
-            expected: Some(one.clone())
+            bookmark: local(2, "mine"),
+            expected: Some(two.clone())
         }
     )
     .is_err());
@@ -77,9 +277,9 @@ fn full_list_swaps_atomically_and_stale_windows_cannot_overwrite_either_end() {
         ),
         Ok(ClientReply::Complete)
     );
-    assert_eq!(list(&first), [local(5, "replacement")]);
-    assign(&mut first, one.clone(), None);
-    for slot in (2..=9).filter(|slot| *slot != 5) {
+    assert_eq!(list(&first), [local(1, "source"), local(5, "replacement")]);
+    assign(&mut first, two.clone(), None);
+    for slot in (3..=9).filter(|slot| *slot != 5) {
         assign(&mut first, local(slot, &format!("session-{slot}")), None);
     }
     let mut all = list(&first);
@@ -89,8 +289,8 @@ fn full_list_swaps_atomically_and_stale_windows_cannot_overwrite_either_end() {
     assert!(request(
         &mut second,
         SwitchRequest::AssignBookmark {
-            bookmark: local(2, "source"),
-            expected: Some(all[1].clone())
+            bookmark: local(3, "original"),
+            expected: Some(all[2].clone())
         }
     )
     .is_err());
@@ -99,8 +299,8 @@ fn full_list_swaps_atomically_and_stale_windows_cannot_overwrite_either_end() {
         request(&mut first, move_to(9, Some(all[8].clone()))),
         Ok(ClientReply::Complete)
     );
-    all.swap(0, 8);
-    all[0].slot = 1;
+    all.swap(1, 8);
+    all[1].slot = 2;
     all[8].slot = 9;
     let mut reopened = Source::local();
     reopened.app.paths = first.app.paths.clone();
@@ -110,7 +310,7 @@ fn full_list_swaps_atomically_and_stale_windows_cannot_overwrite_either_end() {
         inventory
             .bookmarks
             .iter()
-            .find(|b| b.name == "source")
+            .find(|b| b.name == "original")
             .unwrap()
             .slot,
         9
@@ -122,9 +322,9 @@ fn full_list_swaps_atomically_and_stale_windows_cannot_overwrite_either_end() {
 
 #[test]
 fn moving_and_renaming_a_parked_bookmark_keeps_its_reader_until_replacement() {
-    let (mut source, mut old) = parked_local();
+    let (mut source, mut old) = parked_editable();
     let id = source.app.parked[0].pending.id;
-    let stored = list(&source).remove(0);
+    let stored = list(&source).remove(1);
     assert_eq!(
         request(
             &mut source,
@@ -142,7 +342,7 @@ fn moving_and_renaming_a_parked_bookmark_keeps_its_reader_until_replacement() {
     });
     source.pump("parked rename", |app| app.parked_match("renamed"));
     let renamed = local(6, "renamed");
-    assert_eq!(list(&source), std::slice::from_ref(&renamed));
+    assert_eq!(list(&source), [local(1, "home"), renamed.clone()]);
     let next = local(6, "next");
     assign(&mut source, next, Some(renamed));
     assert!(source.app.parked.is_empty());
@@ -151,13 +351,16 @@ fn moving_and_renaming_a_parked_bookmark_keeps_its_reader_until_replacement() {
         .peer
         .send(ServerToClientMsg::RenamedSession { name: "new".into() });
     source.pump("active rename", |app| app.session_label() == "new");
-    assert_eq!(list(&source), [local(6, "new")]);
+    assert_eq!(list(&source), [local(1, "home"), local(6, "new")]);
     assign(&mut source, local(7, "taken"), None);
     source.peer.send(ServerToClientMsg::RenamedSession {
         name: "taken".into(),
     });
     source.pump("ambiguous rename", |app| app.session_label() == "taken");
-    assert_eq!(list(&source), [local(6, "new"), local(7, "taken")]);
+    assert_eq!(
+        list(&source),
+        [local(1, "home"), local(6, "new"), local(7, "taken")]
+    );
     source.finish();
 }
 
@@ -173,6 +376,7 @@ fn hold_lock(source: &Source) -> fs::File {
 #[test]
 fn active_and_parked_renames_survive_a_busy_lock_and_an_unrelated_edit() {
     let mut source = local_source();
+    seed(&source, &[local(1, "home")]);
     bookmark_key(&mut source, "b");
     let mut old = move_to_next(&mut source);
     bookmark_key(&mut source, "b");
@@ -193,15 +397,18 @@ fn active_and_parked_renames_survive_a_busy_lock_and_an_unrelated_edit() {
     manager(&mut source, true);
     finish_checks(&mut source);
     tick(&mut source);
-    assert_eq!(list(&source), [local(1, "source"), local(2, "next")]);
+    assert_eq!(
+        list(&source),
+        [local(1, "home"), local(2, "source"), local(3, "next")]
+    );
     assert!(source.app.parked_match("background"));
     drop(lock);
-    assign(&mut source, local(3, "extra"), None);
+    assign(&mut source, local(4, "extra"), None);
     assert_eq!(
         request(
             &mut source,
             SwitchRequest::MoveBookmark {
-                bookmark: local(1, "source"),
+                bookmark: local(2, "source"),
                 slot: 5,
                 expected: None,
             }
@@ -213,8 +420,9 @@ fn active_and_parked_renames_survive_a_busy_lock_and_an_unrelated_edit() {
     assert_eq!(
         list(&source),
         [
-            local(2, "visible"),
-            local(3, "extra"),
+            local(1, "home"),
+            local(3, "visible"),
+            local(4, "extra"),
             local(5, "background")
         ]
     );
@@ -224,29 +432,27 @@ fn active_and_parked_renames_survive_a_busy_lock_and_an_unrelated_edit() {
 
 #[test]
 fn toggling_before_a_rename_retry_removes_the_original_slot() {
-    let mut source = local_source();
-    bookmark_key(&mut source, "b");
+    let mut source = with_editable_bookmark();
     let lock = hold_lock(&source);
     source
         .peer
         .send(ServerToClientMsg::RenamedSession { name: "new".into() });
     source.pump("active rename", |app| app.session_label() == "new");
     let entries = manager(&mut source, true).entries;
-    assert_eq!(entries[0].status, "Current");
+    assert_eq!(entries[1].status, "Current");
     drop(lock);
     bookmark_key(&mut source, "b");
-    assert!(list(&source).is_empty());
+    assert_eq!(list(&source), [local(1, "home")]);
     tick(&mut source);
-    assert!(list(&source).is_empty());
+    assert_eq!(list(&source), [local(1, "home")]);
     source.finish();
 }
 
 #[test]
 fn rename_retry_respects_replacements_and_a_newly_occupied_destination() {
-    let mut source = local_source();
+    let mut source = with_editable_bookmark();
     let mut other = Source::local();
     other.app.paths = source.app.paths.clone();
-    bookmark_key(&mut source, "b");
     let mut old = move_to_next(&mut source);
     bookmark_key(&mut source, "b");
     let lock = hold_lock(&source);
@@ -260,12 +466,17 @@ fn rename_retry_respects_replacements_and_a_newly_occupied_destination() {
         app.parked_match("renamed") && app.session_label() == "taken"
     });
     drop(lock);
-    assign(&mut other, local(1, "other"), Some(local(1, "source")));
-    assign(&mut other, local(3, "taken"), None);
+    assign(&mut other, local(2, "other"), Some(local(2, "source")));
+    assign(&mut other, local(4, "taken"), None);
     tick(&mut source);
     assert_eq!(
         list(&source),
-        [local(1, "other"), local(2, "next"), local(3, "taken")]
+        [
+            local(1, "home"),
+            local(2, "other"),
+            local(3, "next"),
+            local(4, "taken")
+        ]
     );
     assert!(source.app.parked.is_empty());
     assert_eq!(old.recv(), ClientToServerMsg::ClientExited);
@@ -355,7 +566,7 @@ fn tick(source: &mut Source) {
 fn disconnect_rechecks_the_departed_session_and_shows_its_error_before_cleanup() {
     let mut source = local_source();
     let next = LocalSession::start(&source, "next");
-    assign(&mut source, local(1, "source"), None);
+    bookmark_key(&mut source, "1");
     assign(&mut source, local(2, "next"), None);
     manager(&mut source, true);
     finish_checks(&mut source);
@@ -393,7 +604,7 @@ fn visible_manager_rechecks_a_parked_session_after_exit() {
     for saved in [true, false] {
         let mut source = local_source();
         let next = LocalSession::start(&source, "next");
-        assign(&mut source, local(1, "source"), None);
+        bookmark_key(&mut source, "1");
         assign(&mut source, local(2, "next"), None);
         manager(&mut source, true);
         finish_checks(&mut source);
@@ -443,8 +654,9 @@ fn visible_manager_rechecks_a_parked_session_after_exit() {
 fn parked_exit_rechecks_a_bookmark_assigned_or_renamed_after_the_scan() {
     for rename in [false, true] {
         let mut source = local_source();
+        seed(&source, &[local(1, "home")]);
         let next = LocalSession::start(&source, "next");
-        assign(&mut source, local(2, "next"), None);
+        assign(&mut source, local(3, "next"), None);
         if rename {
             bookmark_key(&mut source, "b");
         }
@@ -468,9 +680,12 @@ fn parked_exit_rechecks_a_bookmark_assigned_or_renamed_after_the_scan() {
         // Polling the manager here would itself notice the edit and request a check.
         assert!(source.app.bookmark_wake().unwrap() <= Instant::now());
         tick(&mut source);
-        assert_eq!(list(&source), [local(1, name), local(2, "next")]);
+        assert_eq!(
+            list(&source),
+            [local(1, "home"), local(2, name), local(3, "next")]
+        );
         tick(&mut source);
-        assert_eq!(list(&source), [local(2, "next")]);
+        assert_eq!(list(&source), [local(1, "home"), local(3, "next")]);
         source.finish();
     }
 }
@@ -478,6 +693,7 @@ fn parked_exit_rechecks_a_bookmark_assigned_or_renamed_after_the_scan() {
 #[test]
 fn parked_exit_during_a_rename_retry_checks_the_new_name_once_saved() {
     let mut source = local_source();
+    seed(&source, &[local(1, "home")]);
     bookmark_key(&mut source, "b");
     manager(&mut source, true);
     let mut parked = move_to_next(&mut source);
@@ -490,14 +706,14 @@ fn parked_exit_during_a_rename_retry_checks_the_new_name_once_saved() {
     });
     source.pump("parked reader exit", |app| app.parked.is_empty());
     tick(&mut source);
-    assert_eq!(list(&source), [local(1, "source")]);
-    assert_eq!(manager(&mut source, false).entries[0].status, "Checking…");
+    assert_eq!(list(&source), [local(1, "home"), local(2, "source")]);
+    assert_eq!(manager(&mut source, false).entries[1].status, "Checking…");
     drop(lock);
     tick(&mut source);
-    assert_eq!(list(&source), [local(1, "renamed")]);
+    assert_eq!(list(&source), [local(1, "home"), local(2, "renamed")]);
     assert!(source.app.bookmark_wake().unwrap() < Instant::now() + Duration::from_secs(10));
     tick(&mut source);
-    assert!(list(&source).is_empty());
+    assert_eq!(list(&source), [local(1, "home")]);
     source.finish();
 }
 
@@ -507,7 +723,7 @@ fn only_the_assigning_socket_and_session_info_roots_can_confirm_local_deletion()
     let mut other = local_source();
     let paths = owner.app.paths.clone();
     let other_paths = other.app.paths.clone();
-    assign(&mut owner, local(1, "gone"), None);
+    assign(&mut owner, local(3, "gone"), None);
     // Change each root independently while sharing the shortcut file.
     for foreign in [
         (*other_paths)
@@ -523,7 +739,7 @@ fn only_the_assigning_socket_and_session_info_roots_can_confirm_local_deletion()
         finish_checks(&mut other);
         assert!(other.app.bookmark_wake().unwrap() > Instant::now() + Duration::from_secs(800));
         tick(&mut other);
-        assert_eq!(list(&other), [local(1, "gone")]);
+        assert_eq!(list(&other), [local(1, "source"), local(3, "gone")]);
     }
 
     // A move from another namespace preserves the original authority.
@@ -531,7 +747,7 @@ fn only_the_assigning_socket_and_session_info_roots_can_confirm_local_deletion()
         request(
             &mut other,
             SwitchRequest::MoveBookmark {
-                bookmark: local(1, "gone"),
+                bookmark: local(3, "gone"),
                 slot: 2,
                 expected: None,
             }
@@ -543,9 +759,9 @@ fn only_the_assigning_socket_and_session_info_roots_can_confirm_local_deletion()
     owner.app.paths = Arc::new((*paths).clone().with_session_info_dir(alias));
     manager(&mut owner, true);
     finish_checks(&mut owner);
-    assert_eq!(list(&owner), [local(2, "gone")]);
+    assert_eq!(list(&owner), [local(1, "source"), local(2, "gone")]);
     tick(&mut owner);
-    assert!(list(&owner).is_empty());
+    assert_eq!(list(&owner), [local(1, "source")]);
     owner.finish();
     other.finish();
 }
@@ -588,10 +804,13 @@ fn confirmation_after_an_edit_checks_new_live_sessions_and_restarts_absence_evid
     assign(&mut other, local(3, "new"), None);
     tick(&mut source);
     let inventory = manager(&mut source, false);
-    assert_eq!(inventory.bookmarks, [local(2, "gone"), local(3, "new")]);
-    assert_eq!(inventory.entries[1].status, "Running");
+    assert_eq!(
+        inventory.bookmarks,
+        [local(1, "source"), local(2, "gone"), local(3, "new")]
+    );
+    assert_eq!(inventory.entries[2].status, "Running");
     tick(&mut source);
-    assert_eq!(list(&source), [local(3, "new")]);
+    assert_eq!(list(&source), [local(1, "source"), local(3, "new")]);
     source.finish();
     other.finish();
 }
@@ -612,7 +831,7 @@ fn repeated_picker_polls_do_not_override_a_failed_jump_check() {
     });
     poll_picker(&mut source);
     finish_checks(&mut source);
-    assert_eq!(manager(&mut source, false).entries[0].status, "Running");
+    assert_eq!(manager(&mut source, false).entries[1].status, "Running");
     let socket = source.app.paths.socket_dir().join("short");
     fs::rename(&socket, socket.with_file_name("departed")).unwrap();
     bookmark_key(&mut source, "2");
@@ -623,16 +842,16 @@ fn repeated_picker_polls_do_not_override_a_failed_jump_check() {
         .entries
         .iter()
         .any(|entry| entry.name.as_deref() == Some("short")));
-    assert_eq!(manager(&mut source, false).entries[0].status, "Offline");
+    assert_eq!(manager(&mut source, false).entries[1].status, "Offline");
     tick(&mut source);
-    assert!(list(&source).is_empty());
+    assert_eq!(list(&source), [local(1, "source")]);
     source.finish();
 }
 
 #[test]
 fn a_failed_jump_checks_for_deletion_and_a_new_attachment_resets_the_confirmation() {
     let mut source = local_source();
-    assign(&mut source, local(1, "source"), None);
+    bookmark_key(&mut source, "1");
     assign(&mut source, local(2, "next"), None);
     bookmark_key(&mut source, "2");
     source.pump("failed bookmark jump", |app| app.switch_notice.is_some());
@@ -650,11 +869,14 @@ fn a_failed_jump_checks_for_deletion_and_a_new_attachment_resets_the_confirmatio
 fn opening_the_switcher_starts_checks_and_a_removal_notice_is_visible_after_a_failure() {
     let mut source = local_source();
     assign(&mut source, local(8, "gone"), None);
-    assert_eq!(poll_picker(&mut source).bookmarks, [local(8, "gone")]);
+    assert_eq!(
+        poll_picker(&mut source).bookmarks,
+        [local(1, "source"), local(8, "gone")]
+    );
     finish_checks(&mut source);
     source.app.switch_notice = Some("Still on the source".into());
     tick(&mut source);
-    assert!(list(&source).is_empty());
+    assert_eq!(list(&source), [local(1, "source")]);
     source.assert_notice("Removed deleted session bookmarks: 8 · Local / gone");
     source
         .app
@@ -667,17 +889,16 @@ fn opening_the_switcher_starts_checks_and_a_removal_notice_is_visible_after_a_fa
 fn escape_dismisses_the_visible_cleanup_or_newer_shortcut_result() {
     for toggle in [false, true] {
         let mut source = local_source();
-        assign(&mut source, local(1, "gone"), None);
+        assign(&mut source, local(2, "gone"), None);
         manager(&mut source, true);
         finish_checks(&mut source);
         source.app.switch_notice = Some("Earlier failure".into());
         tick(&mut source);
-        source.assert_notice("Removed deleted session bookmarks: 1 · Local / gone");
+        source.assert_notice("Removed deleted session bookmarks: 2 · Local / gone");
         if toggle {
             bookmark_key(&mut source, "b");
             assert_eq!(list(&source), [local(1, "source")]);
-            source
-                .assert_notice("Saved bookmark 1 · Ctrl+Shift+1 returns to source · Esc dismisses");
+            source.assert_notice("Bookmark 1 is reserved for the local session. · Esc dismisses");
         } else {
             source.escape();
             source.assert_notice("Earlier failure");
@@ -708,7 +929,8 @@ fn startup_and_focused_checks_require_two_absences_and_preserve_saved_and_uncert
         .zip(1..)
         .map(|(name, slot)| local(slot, name))
         .collect::<Vec<_>>();
-    for bookmark in &all {
+    bookmark_key(&mut source, "1");
+    for bookmark in &all[1..] {
         assign(&mut source, bookmark.clone(), None);
     }
     let now = Instant::now();
@@ -836,8 +1058,8 @@ fn a_discoverable_session_with_an_unsupported_name_check_is_unverified() {
     manager(&mut source, true);
     finish_checks(&mut source);
     let inventory = manager(&mut source, false);
-    assert_eq!(inventory.entries[0].status, "Could not verify");
-    assert_eq!(inventory.bookmarks, [remote(2, "work")]);
+    assert_eq!(inventory.entries[1].status, "Could not verify");
+    assert_eq!(inventory.bookmarks, [local(1, "source"), remote(2, "work")]);
     assert!(fs::read_to_string(dir.path().join("calls"))
         .unwrap()
         .contains("--check-names"));
@@ -849,7 +1071,7 @@ fn picker_discovers_a_reachable_host_while_bookmark_checks_are_blocked() {
     let mut source = Source::local();
     let dir = stub_checks(&mut source);
     nix::unistd::mkfifo(&dir.path().join("blocked"), nix::sys::stat::Mode::S_IRWXU).unwrap();
-    for (slot, host) in (1..).zip(["box", "c", "d", "e"]) {
+    for (slot, host) in (2..).zip(["box", "c", "d", "e"]) {
         yinz_runtime::remote_hosts::remember(source.app.paths.cache_dir(), host).unwrap();
         assign(
             &mut source,
@@ -904,7 +1126,7 @@ fn verification_uses_retained_ssh_settings_for_the_attached_host_only() {
     .unwrap();
     let same_host = Bookmark {
         destination: Destination::Remote("host".into()),
-        ..remote(1, "work")
+        ..remote(3, "work")
     };
     seed(&source, &[same_host.clone(), remote(2, "work")]);
     manager(&mut source, true);
@@ -938,7 +1160,7 @@ fn cancelling_an_opening_bookmark_keeps_the_verification_result() {
         let mut source = Source::local();
         let dir = stub_checks(&mut source);
         let response = dir.path().join("response");
-        seed(&source, &[remote(1, "work")]);
+        seed(&source, &[remote(3, "work")]);
         fs::write(&response, checks(&[("work", "Absent")])).unwrap();
         manager(&mut source, true);
         finish_checks(&mut source);
@@ -956,7 +1178,7 @@ fn cancelling_an_opening_bookmark_keeps_the_verification_result() {
             yinz_client::session_discovery::MAX_CONCURRENT_HOSTS,
             |source| {
                 source.app.bookmark_tick(confirm);
-                bookmark_key(source, "1");
+                bookmark_key(source, "3");
             },
         );
         finish_checks(&mut source);
@@ -965,7 +1187,7 @@ fn cancelling_an_opening_bookmark_keeps_the_verification_result() {
         drop(release);
         source.assert_unswitched();
         assert_eq!(manager(&mut source, false).entries[0].status, status);
-        assert_eq!(list(&source), [remote(1, "work")]);
+        assert_eq!(list(&source), [remote(3, "work")]);
         assert!(source.app.bookmark_wake().unwrap() > confirm + Duration::from_secs(800));
         source.finish();
     }
@@ -1002,13 +1224,15 @@ fn queued_verification_cannot_use_a_departed_current_or_parked_host() {
                     manager(source, true);
                 }
                 assert_eq!(commit(source, "a"), Ok(ClientReply::Complete));
+                // The first local attachment must bind even with a queued SSH check.
+                assert!(list(source).contains(&local(1, "work")));
                 next.assert_confirmed(MEASURED);
                 let mut old = source.follow(next.peer);
                 if parked {
                     assert_eq!(old.recv(), ClientToServerMsg::HostTerminalParked);
                     manager(source, true);
                     assert_eq!(
-                        request(source, SwitchRequest::RemoveBookmark(host(1, "old"))),
+                        request(source, SwitchRequest::RemoveBookmark(host(3, "old"))),
                         Ok(ClientReply::Complete)
                     );
                     assert!(source.app.parked.is_empty());
@@ -1018,7 +1242,7 @@ fn queued_verification_cannot_use_a_departed_current_or_parked_host() {
         );
         finish_checks(&mut source);
         assert!(!dir.path().join("calls").exists());
-        assert_eq!(list(&source), [host(2, "work")]);
+        assert_eq!(list(&source), [local(1, "work"), host(2, "work")]);
         source.finish();
     }
 }
@@ -1035,7 +1259,7 @@ fn disconnect_skipping_a_dead_remote_reader_revokes_queued_verification() {
         &mut source,
         Bookmark {
             destination: Destination::Remote("host".into()),
-            ..remote(2, "another")
+            ..remote(3, "another")
         },
         None,
     );
@@ -1081,7 +1305,7 @@ fn one_ssh_check_per_remembered_host_preserves_saved_and_forgotten_targets() {
     };
     seed(
         &source,
-        &[remote(1, "gone"), saved.clone(), forgotten.clone()],
+        &[remote(3, "gone"), saved.clone(), forgotten.clone()],
     );
     fs::write(&file, checks(&[("gone", "Absent"), ("saved", "Saved")])).unwrap();
     manager(&mut source, true);
@@ -1102,7 +1326,7 @@ fn one_ssh_check_per_remembered_host_preserves_saved_and_forgotten_targets() {
         .as_ref()
         .unwrap()
         .0
-        .contains("1 · box / gone"));
+        .contains("3 · box / gone"));
     let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
     assert_eq!(calls.lines().count(), 2);
     assert!(calls

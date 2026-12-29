@@ -1035,7 +1035,7 @@ interface ProjectConfig {default_branch: string | null; sections: Record<string,
 type SessionDestination = "CurrentServer" | "Local" | {Remote: string};
 interface SessionInventoryEntry {destination: SessionDestination; name: string | null; status: string; current: boolean; saved: boolean;}
 interface SessionBookmark {destination: SessionDestination; name: string; slot: number;}
-interface SessionInventory {current_machine: SessionDestination; entries: SessionInventoryEntry[]; bookmarks?: SessionBookmark[]; current_server_only: boolean; supports_remote_session_listing?: boolean;}
+interface SessionInventory {current_machine: SessionDestination; entries: SessionInventoryEntry[]; bookmarks?: SessionBookmark[]; current_server_only: boolean; supports_remote_session_listing?: boolean; supports_reserved_local_bookmark?: boolean;}
 interface SessionSwitchTarget {destination: SessionDestination; name: string; saved: boolean;}
 type SessionSwitchRequest = {Prepare: {id: string; target: SessionSwitchTarget}} | {Status: string} | {Commit: string} | {Cancel: string}
   // Bundled plugins only
@@ -1225,6 +1225,13 @@ cancel requests. A null name lets the host choose. In a native window,
 bookmarks, including those for offline machines. `RemoveBookmark` returns
 `"Complete"` only when the slot still holds the specified machine and name
 and the window has saved the change.
+
+When the acting client advertises `supports_reserved_local_bookmark` at
+attachment, the server sets that flag in inventory replies. Bundled plugins
+can edit slots 2 through 9. Slot 1 opens the client’s local session and
+cannot be reassigned, moved, swapped or removed. Older clients default to
+false and allow edits to all nine slots. The host omits the flag from bare
+and tagged replies to external v1 plugins.
 
 The following requests also require `supports_bookmark_manager` on the acting
 native window. `ManageBookmarks` returns all occupied slots and a matching

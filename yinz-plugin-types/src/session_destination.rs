@@ -75,6 +75,9 @@ pub struct Inventory {
     /// Set by the server from the acting client's attach capabilities.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub supports_remote_session_listing: bool,
+    /// The acting client reserves bookmark 1 for a local session.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_reserved_local_bookmark: bool,
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

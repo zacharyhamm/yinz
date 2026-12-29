@@ -294,6 +294,7 @@ impl Discovery {
             bookmarks: Vec::new(),
             current_server_only: false,
             supports_remote_session_listing: false,
+            supports_reserved_local_bookmark: false,
             entries,
         }
     }

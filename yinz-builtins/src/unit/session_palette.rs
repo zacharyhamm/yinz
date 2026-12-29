@@ -42,6 +42,7 @@ fn inventory(entries: Vec<Entry>) -> Inventory {
         bookmarks: Vec::new(),
         current_server_only: false,
         supports_remote_session_listing: false,
+        supports_reserved_local_bookmark: false,
     }
 }
 
@@ -404,6 +405,7 @@ fn a_search_for_a_name_does_not_match_the_counts_and_ages_of_other_rows() {
             }],
             current_server_only,
             supports_remote_session_listing: false,
+            supports_reserved_local_bookmark: false,
             entries: names
                 .map(|name| Entry {
                     current: !is_saved && name == "work",
@@ -1605,6 +1607,7 @@ fn both_kinds(old_client: bool) -> [(SessionListSnapshot, Inventory, Intent); 2]
     let running = Inventory {
         current_server_only: old_client,
         supports_remote_session_listing: false,
+        supports_reserved_local_bookmark: false,
         ..inventory(vec![entry.clone()])
     };
     let saved = Inventory {
@@ -2155,4 +2158,26 @@ fn bookmarks_sort_by_shortcut_and_match_the_actual_machine() {
         picker.resolve(&found[0], observation(&snapshot, Some(&list))),
         Ok(candidate(Destination::Local, "same", false))
     );
+}
+
+#[test]
+fn the_local_reservation_is_selectable_only_in_the_regular_switcher() {
+    let mut list = inventory(vec![
+        entry(Destination::Local, Some("same"), "Running"),
+        entry(Destination::CurrentServer, Some("same"), "Running"),
+    ]);
+    list.bookmarks.push(Bookmark {
+        destination: Destination::Local,
+        name: "same".into(),
+        slot: 1,
+    });
+    let snapshot = SessionListSnapshot::default();
+    assert_eq!(inventory_rows(&list, &snapshot, true).len(), 2);
+    list.supports_reserved_local_bookmark = true;
+    let switcher = inventory_rows(&list, &snapshot, false);
+    assert_eq!(switcher.len(), 2);
+    assert!(switcher[0].description.contains("Ctrl+Shift+1"));
+    let assignments = inventory_rows(&list, &snapshot, true);
+    assert_eq!(assignments.len(), 1);
+    assert_eq!(assignments[0].label, "attached-host / same");
 }

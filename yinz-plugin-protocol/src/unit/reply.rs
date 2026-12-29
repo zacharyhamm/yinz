@@ -1552,6 +1552,7 @@ pub(super) fn inventory(
             bookmarks: Vec::new(),
             current_server_only,
             supports_remote_session_listing: false,
+            supports_reserved_local_bookmark: false,
         },
     )
 }
@@ -1609,12 +1610,14 @@ fn bookmark_arrays_in_bare_and_tagged_inventory_replies() {
         TypedReply::SessionSwitch(ClientReply::Inventory(native.clone())),
     );
 
+    native.supports_reserved_local_bookmark = true;
+    wire["supports_reserved_local_bookmark"] = json!(true);
     native.bookmarks.push(Bookmark {
-        destination: Destination::Remote("builder".into()),
+        destination: Destination::Local,
         name: "work".into(),
         slot: 1,
     });
-    wire["bookmarks"] = json!([{"destination":{"Remote":"builder"},"name":"work","slot":1}]);
+    wire["bookmarks"] = json!([{"destination":"Local","name":"work","slot":1}]);
     typed(
         GetSessionInventory,
         wire.clone(),

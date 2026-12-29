@@ -489,6 +489,7 @@ fn remote_listing_requires_the_acting_clients_opt_in_and_matches_the_entire_repl
                 supports_session_management: !enabled,
                 supports_bookmark_manager: !enabled,
                 supports_remote_session_listing: enabled,
+                supports_reserved_local_bookmark: !enabled,
                 ..Default::default()
             },
         );
@@ -569,11 +570,13 @@ fn remote_listing_requires_the_acting_clients_opt_in_and_matches_the_entire_repl
                 bookmarks: vec![],
                 current_server_only: false,
                 supports_remote_session_listing: !enabled,
+                supports_reserved_local_bookmark: enabled,
             }),
         );
         let ClientReply::Inventory(inventory) = rx.try_recv().unwrap().unwrap() else {
             panic!("expected inventory")
         };
         assert_eq!(inventory.supports_remote_session_listing, enabled);
+        assert_eq!(inventory.supports_reserved_local_bookmark, !enabled);
     }
 }

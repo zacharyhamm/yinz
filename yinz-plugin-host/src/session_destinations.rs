@@ -80,6 +80,7 @@ fn request(env: &mut PluginEnv, request: ClientRequest) -> Result<ClientReply> {
     {
         inventory.bookmarks.clear();
         inventory.supports_remote_session_listing = false;
+        inventory.supports_reserved_local_bookmark = false;
     }
     Ok(reply)
 }
@@ -119,6 +120,7 @@ fn client_inventory(env: &mut PluginEnv, id: String) -> Result<Inventory> {
             bookmarks: Vec::new(),
             current_server_only: true,
             supports_remote_session_listing: false,
+            supports_reserved_local_bookmark: false,
         }),
         Err(error) => Err(error),
     }

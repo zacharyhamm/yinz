@@ -4734,6 +4734,9 @@ impl App {
         self.sync_pane_metrics()?;
         self.present_frame(applied, now());
         self.indexed_startup = None;
+        if !had_frame {
+            self.initialize_local_bookmark();
+        }
         Ok(())
     }
 
@@ -5299,6 +5302,7 @@ impl App {
         if pending.attention {
             self.request_attention();
         }
+        self.initialize_local_bookmark();
         Ok(())
     }
 

@@ -223,7 +223,7 @@ fn switches_from_local_to_remote_and_back() {
     choose(&mut switching.window, &[ON_REMOTE, ON_LOCAL]);
     shows(&switching.window, "READY-REMOTE");
     switching.heard("REMOTE", "second");
-    switching.clients(false, 0);
+    switching.clients(false, 1);
     switching.clients(true, 1);
 
     switching.list(true);

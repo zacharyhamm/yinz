@@ -7,7 +7,6 @@ use yinz_types::session_destination::{Bookmark, ClientRequest, Destination, Repl
 
 const FILE: &str = "session-bookmarks.json";
 pub(super) const DISMISS_HINT: &str = " · Esc dismisses";
-const SLOTS: std::ops::RangeInclusive<u8> = 1..=9;
 pub(super) const RESTART_PENDING: &str =
     "This window is finishing a restart. Try switching again in a moment.";
 const INPUT_PENDING: &str =
@@ -285,6 +284,69 @@ impl App {
         true
     }
 
+    pub(super) fn initialize_local_bookmark(&mut self) {
+        if let Err(error) = self.bind_current_local() {
+            log::warn!("initialize local bookmark: {error:#}");
+            self.switch_notice
+                .get_or_insert_with(|| format!("{error:#}{DISMISS_HINT}"));
+            self.pacer.schedule();
+        }
+    }
+
+    // Bind only a known local attachment. A window that starts on SSH can wait
+    // until the shortcut is pressed before discovering or starting local sessions.
+    fn bind_current_local(&self) -> Result<()> {
+        if session::interactive(&self.args)
+            && !self.switch_cancelled()
+            && matches!(self.endpoint, session::Endpoint::Local)
+            && let Some(name) = self.args.session_name.as_deref()
+        {
+            store::bind_local(&self.paths, name)?;
+        }
+        Ok(())
+    }
+
+    fn open_first_local(&mut self) -> Result<()> {
+        if self.refuse_bookmark("local session") {
+            return Ok(());
+        }
+        self.capture_pending = None;
+        let id = self.next_connection_id;
+        self.next_connection_id += 1;
+        let mut pending = PendingSwitch::stage_local(
+            self,
+            id,
+            "local session".into(),
+            |paths, args, opts, size, deadline, participation| {
+                let sessions =
+                    yinz_session::sessions::get_responding_sessions_in_index_order(paths)
+                        .map_err(std::io::Error::from)
+                        .context("list local sessions for bookmark 1")?;
+                let preferred = sessions.first().map_or("local", |(name, _)| name.as_str());
+                // Discovery may outlive the switch. Only the window may persist a choice.
+                let reserved = store::local_name(paths.data_dir())?;
+                let name = reserved.as_deref().unwrap_or(preferred);
+                let target = SessionConnection {
+                    name: Some(name.into()),
+                    ..Default::default()
+                };
+                session::connect_listed(
+                    paths,
+                    args,
+                    opts,
+                    size,
+                    Some(&target),
+                    Some(deadline),
+                    participation,
+                    &sessions,
+                )
+            },
+        )?;
+        pending.bookmark = true;
+        self.pending_switch = Some(pending);
+        Ok(())
+    }
+
     pub(super) fn load_bookmarks(&mut self) -> Result<Vec<Bookmark>> {
         let list = load(self.paths.data_dir())?;
         self.retain_bookmarks(&list);
@@ -359,58 +421,12 @@ impl App {
         }
         // A shortcut's result supersedes an earlier automatic cleanup notice.
         self.bookmark_checks.notice = None;
-        let machine = self.endpoint.machine();
-        let result = if let Some(slot) = slot
-            && !clear
-        {
-            self.load_bookmarks()
-                .and_then(|list| {
-                    let from = list
-                        .iter()
-                        .find(|b| {
-                            b.destination == machine
-                                && self.bookmark_renames.name(b) == self.session_label()
-                        })
-                        .map(|b| b.slot);
-                    list.iter()
-                        .find(|b| b.slot == slot)
-                        .map(|b| {
-                            (
-                                Bookmark {
-                                    name: self.bookmark_renames.name(b).to_owned(),
-                                    ..b.clone()
-                                },
-                                from,
-                            )
-                        })
-                        .with_context(|| {
-                            let hint = match from {
-                                Some(slot) => format!("This session is already bookmark {slot}."),
-                                None => "Ctrl+Shift+B assigns the first free number.".into(),
-                            };
-                            format!("Bookmark {slot} is empty. {hint}")
-                        })
-                })
-                .map(Some)
-        } else {
-            let change = match slot {
-                Some(slot) => Edit::Clear(slot),
-                None => Edit::Toggle(
-                    machine.clone(),
-                    self.session_label(),
-                    &self.bookmark_renames,
-                ),
-            };
-            edit(&self.paths, change).map(|(list, notice)| {
-                self.retain_bookmarks(&list);
-                self.switch_notice = Some(format!("{notice}{DISMISS_HINT}"));
-                None
-            })
-        };
-        match result {
+        match self.bookmark_action(slot, clear) {
             Ok(Some((bookmark, from))) => {
                 self.dismiss_switch_notice();
-                if bookmark.destination != machine || bookmark.name != self.session_label() {
+                if bookmark.destination != self.endpoint.machine()
+                    || bookmark.name != self.session_label()
+                {
                     self.switch_bookmark(bookmark, from)?;
                 }
             },
@@ -419,6 +435,49 @@ impl App {
         }
         self.pacer.schedule();
         Ok(true)
+    }
+
+    fn bookmark_action(
+        &mut self,
+        slot: Option<u8>,
+        clear: bool,
+    ) -> Result<Option<(Bookmark, Option<u8>)>> {
+        let machine = self.endpoint.machine();
+        if !clear && matches!(slot, Some(1) | None) {
+            self.bind_current_local()?;
+        }
+        let Some(slot) = slot.filter(|_| !clear) else {
+            let change = match slot {
+                Some(slot) => Edit::Clear(slot),
+                None => Edit::Toggle(machine, self.session_label(), &self.bookmark_renames),
+            };
+            let (list, notice) = edit(&self.paths, change)?;
+            self.retain_bookmarks(&list);
+            self.switch_notice = Some(format!("{notice}{DISMISS_HINT}"));
+            return Ok(None);
+        };
+
+        if slot == 1 && store::local_name(self.paths.data_dir())?.is_none() {
+            self.dismiss_switch_notice();
+            self.open_first_local()?;
+            return Ok(None);
+        }
+        let list = self.load_bookmarks()?;
+        let from = list
+            .iter()
+            .find(|b| {
+                b.destination == machine && self.bookmark_renames.name(b) == self.session_label()
+            })
+            .map(|b| b.slot);
+        let Some(mut bookmark) = list.into_iter().find(|b| b.slot == slot) else {
+            let hint = match from {
+                Some(slot) => format!("This session is already bookmark {slot}."),
+                None => "Ctrl+Shift+B assigns the first free number.".into(),
+            };
+            bail!("Bookmark {slot} is empty. {hint}");
+        };
+        bookmark.name = self.bookmark_renames.name(&bookmark).to_owned();
+        Ok(Some((bookmark, from)))
     }
 
     pub(super) fn park_source(

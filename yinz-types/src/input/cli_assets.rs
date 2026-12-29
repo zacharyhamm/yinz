@@ -36,6 +36,9 @@ pub struct CliAssets {
     /// The client can confirm and list sessions on one named SSH host.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub supports_remote_session_listing: bool,
+    /// The acting client reserves bookmark 1 for a local session.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_reserved_local_bookmark: bool,
     /// The client handles `ServerToClientMsg::OpenUrl`. An older native window would end its
     /// attachment on that message.
     #[serde(default)]

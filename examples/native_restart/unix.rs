@@ -440,6 +440,10 @@ fn read_input() {
                             serde_json::json!({ "event": "pressed", "key": "ctrl-shift-enter" }),
                         );
                     },
+                    Some(("key", key)) if matches!(key.as_bytes(), [b'1'..=b'9']) => {
+                        fx::queue_input(Input::Bookmark(key.as_bytes()[0] - b'0'));
+                        report(serde_json::json!({ "event": "pressed", "key": key }));
+                    },
                     Some(("key", key @ ("enter" | "escape"))) => {
                         let named = match key {
                             "enter" => fx::NamedKey::Enter,

@@ -51,7 +51,8 @@ rejects local session options such as layout and data directory overrides,
 - A named `SwitchSession` or `yinz action switch-session` stays on the
   current host and may create or restore the target. Omit layout and
   directory overrides. A native window can resume a connected bookmark
-  immediately. Numbered shortcuts require a running session.
+  immediately. Ctrl+Shift+1 can start the local session on the client.
+  Other numbered shortcuts require a running session.
 
 Local builds with the same client/server contract version share a socket
 directory. Cross-machine switching requires a client with session request

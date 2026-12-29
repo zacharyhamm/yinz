@@ -71,11 +71,12 @@ impl RemoteWindow {
         window.source = Proc::spawn("source", command, log);
         switch(&window.sessions, &mut window.source);
         window.native = window.remote_native(|client| client.resumed.is_none());
-        // The local session and the connections of the palette's list leave after the switch.
-        observe("the window to have only its new session", || {
+        // The palette's discovery connections leave. The local bookmark stays
+        // parked until the window restarts on the remote session.
+        observe("one remote forward and the parked local bookmark", || {
             let local = window.sessions.peer(false).0.inventory(&window.operation);
             let forwards = Self::forwards_of(window.source.pid()).len();
-            (local.clients.is_empty() && forwards == 1).then_some(())
+            (local.clients.len() == 1 && forwards == 1).then_some(())
         });
         window
     }

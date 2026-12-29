@@ -164,7 +164,9 @@ fn promote_with(
     );
     let over_ssh = cli_assets.over_ssh;
     assert!(
-        !cli_assets.supports_session_requests && !cli_assets.supports_remote_session_listing,
+        !cli_assets.supports_session_requests
+            && !cli_assets.supports_remote_session_listing
+            && !cli_assets.supports_reserved_local_bookmark,
         "the provisional attachment is not interactive"
     );
     provisional.send(ServerToClientMsg::NativeUpdateGrant(bound.grant.clone()));
@@ -210,6 +212,7 @@ fn promote_with(
         "both openings describe the same connection"
     );
     assert!(cli_assets.supports_session_requests && cli_assets.supports_remote_session_listing);
+    assert!(cli_assets.supports_session_requests && cli_assets.supports_reserved_local_bookmark);
     ordinary.send(connected());
     let offer = ordinary.pump_until(app, "the render offer", |message| match message {
         ClientToServerMsg::NativeRenderRequest(caps::Request::Offer(offer)) => Some(offer),

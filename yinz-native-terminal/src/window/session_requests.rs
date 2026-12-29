@@ -137,6 +137,7 @@ impl ParkedManager {
             bookmarks,
             current_server_only: false,
             supports_remote_session_listing: false,
+            supports_reserved_local_bookmark: false,
         })
     }
 }
@@ -189,6 +190,7 @@ pub(super) fn loading(machine: &Destination) -> Outcome {
         bookmarks: Vec::new(),
         current_server_only: false,
         supports_remote_session_listing: false,
+        supports_reserved_local_bookmark: false,
         entries: vec![Entry {
             destination: Destination::Local,
             name: None,
@@ -771,6 +773,7 @@ impl App {
                         bookmarks,
                         current_server_only: false,
                         supports_remote_session_listing: false,
+                        supports_reserved_local_bookmark: false,
                     };
                     checked_inventory(inventory)
                 }),
@@ -894,7 +897,7 @@ impl App {
         &mut self,
         machine: Destination,
         name: String,
-        saved: bool,
+        allow_start: bool,
     ) -> Result<PendingSwitch> {
         let connection = self.next_connection_id;
         self.next_connection_id += 1;
@@ -903,11 +906,11 @@ impl App {
             ..Default::default()
         };
         match machine {
-            Destination::Remote(host) if saved => {
+            Destination::Remote(host) if allow_start => {
                 PendingSwitch::stage_on_host(self, connection, host, session)
             },
             Destination::Remote(host) => PendingSwitch::stage_remote(self, connection, host, name),
-            _ if saved => PendingSwitch::stage(self, connection, session, name),
+            _ if allow_start => PendingSwitch::stage(self, connection, session, name),
             _ => PendingSwitch::stage_running(self, connection, session),
         }
     }
@@ -929,7 +932,7 @@ impl App {
         }
         // The keypress selects a validated local slot. Only server-supplied
         // destinations and automatic probes need a remembered or connected host.
-        match self.open_destination(destination, name.clone(), false) {
+        match self.open_destination(destination, name.clone(), slot == 1) {
             Ok(mut pending) => {
                 pending.bookmark = true;
                 self.pending_switch = Some(pending);

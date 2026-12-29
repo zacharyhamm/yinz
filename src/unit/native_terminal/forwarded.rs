@@ -586,6 +586,7 @@ fn assert_forwarded_opening(opening: &Client, size: Size, window: bool) {
         supports_session_management: window,
         supports_bookmark_manager: window,
         supports_remote_session_listing: window,
+        supports_reserved_local_bookmark: window,
         ..Default::default()
     };
     assert_eq!(*cli_assets, expected);

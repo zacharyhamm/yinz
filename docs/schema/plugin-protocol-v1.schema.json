@@ -10909,6 +10909,9 @@
         },
         "supports_remote_session_listing": {
           "type": "boolean"
+        },
+        "supports_reserved_local_bookmark": {
+          "type": "boolean"
         }
       },
       "required": [

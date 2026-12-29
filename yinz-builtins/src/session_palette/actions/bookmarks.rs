@@ -77,10 +77,15 @@ impl Labels {
     }
 }
 
+fn editable_slots(reserved: bool) -> std::ops::RangeInclusive<u8> {
+    (if reserved { 2 } else { 1 })..=9
+}
+
 fn slots(pickers: &Model, inventory: &Inventory) -> Vec<Entry> {
     let list = Rc::new(inventory.bookmarks.clone());
     let labels = Labels::new(&list);
-    (1..=9)
+    let reserved = inventory.supports_reserved_local_bookmark;
+    editable_slots(reserved)
         .map(|slot| {
             let expected = list.iter().find(|b| b.slot == slot).cloned();
             let label = labels.label(slot, expected.as_ref());
@@ -104,7 +109,7 @@ fn slots(pickers: &Model, inventory: &Inventory) -> Vec<Entry> {
                     slot,
                     expected: expected.clone(),
                 };
-                Ok(menu(&pickers, assignment, &list))
+                Ok(menu(&pickers, assignment, &list, reserved))
             });
             choice.description = display(status, DESCRIPTION_CHARS);
             Entry { search, choice }
@@ -112,7 +117,7 @@ fn slots(pickers: &Model, inventory: &Inventory) -> Vec<Entry> {
         .collect()
 }
 
-fn menu(pickers: &Model, assignment: Assignment, list: &[Bookmark]) -> Outcome {
+fn menu(pickers: &Model, assignment: Assignment, list: &[Bookmark], reserved: bool) -> Outcome {
     let pickers = pickers.clone();
     let label = if assignment.expected.is_some() {
         "Change session…"
@@ -138,7 +143,7 @@ fn menu(pickers: &Model, assignment: Assignment, list: &[Bookmark]) -> Outcome {
             let from = bookmark.clone();
             let list = list.to_vec();
             actions.push(action("move", "Move to…", move |_, _| {
-                Ok(move_to(&list, &from, to))
+                Ok(move_to(&list, &from, to, reserved))
             }));
             let title = display(&full_label(&bookmark), LABEL_CHARS);
             actions.push(action("remove", "Remove…", move |_, _| {
@@ -155,9 +160,9 @@ fn menu(pickers: &Model, assignment: Assignment, list: &[Bookmark]) -> Outcome {
     }))
 }
 
-fn move_to(list: &[Bookmark], from: &Bookmark, to: u64) -> Outcome {
+fn move_to(list: &[Bookmark], from: &Bookmark, to: u64, reserved: bool) -> Outcome {
     let labels = Labels::new(list);
-    let actions = (1..=9)
+    let actions = editable_slots(reserved)
         .filter(|slot| *slot != from.slot)
         .map(|slot| {
             let expected = list.iter().find(|b| b.slot == slot).cloned();
@@ -203,7 +208,10 @@ pub(super) fn assign(host: &mut Host<'_>, assignment: &Assignment, bookmark: Boo
 }
 
 pub(super) fn removable(host: &mut Host<'_>) -> Result<Vec<Entry>, Error> {
-    let mut list = read(host, SwitchRequest::ListBookmarks)?.bookmarks;
+    let inventory = read(host, SwitchRequest::ListBookmarks)?;
+    let editable = editable_slots(inventory.supports_reserved_local_bookmark);
+    let mut list = inventory.bookmarks;
+    list.retain(|b| editable.contains(&b.slot));
     list.sort_by_key(|b| b.slot);
     let labels = Labels::new(&list);
     Ok(list
