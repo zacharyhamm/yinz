@@ -16,7 +16,7 @@ use yinz_plugin_sdk::{
     Error, Host, PluginCommand, TypedReply,
 };
 
-const POLL_INTERVAL: Duration = Duration::from_millis(100);
+pub(super) const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// One preparation. Until it is committed, every way out cancels it: an error here, and a
 /// dismissal, release or disconnection through the request's hook.

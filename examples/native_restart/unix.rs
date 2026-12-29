@@ -434,6 +434,12 @@ fn read_input() {
                         fx::queue_input(Input::Text(format!("{text}{suffix}")));
                         report(serde_json::json!({ "event": "typed", "text": text }));
                     },
+                    Some(("key", "ctrl-shift-enter")) => {
+                        fx::queue_input(Input::CtrlShiftEnter);
+                        report(
+                            serde_json::json!({ "event": "pressed", "key": "ctrl-shift-enter" }),
+                        );
+                    },
                     Some(("key", key @ ("enter" | "escape"))) => {
                         let named = match key {
                             "enter" => fx::NamedKey::Enter,

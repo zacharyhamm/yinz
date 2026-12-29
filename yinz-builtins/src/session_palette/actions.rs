@@ -2,6 +2,7 @@
 //! and look them up again when they run.
 
 mod bookmarks;
+mod remote;
 
 use super::{
     page_turns, single_line, subsequence, switch, Action, Choice as Row, Intent, Invocation, Kind,
@@ -344,6 +345,7 @@ fn activate(
         |model, invocation, observation| model.resolve(invocation, selection, observation),
     )?;
     match intent {
+        Intent::Connect => remote::prompt(pickers.clone(), selection.clone()),
         Intent::AssignBookmark(bookmark) => {
             let assignment = selection
                 .picker

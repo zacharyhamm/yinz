@@ -185,6 +185,7 @@ impl Observation<'_> {
 
 #[derive(Debug, PartialEq)]
 pub enum Intent {
+    Connect,
     AlreadyAttached,
     AssignBookmark(Bookmark),
     FocusTab(TabId),
@@ -609,6 +610,13 @@ impl Pickers {
         let active = self.finish(invocation)?;
         active.waiting = None;
         match &selection.target {
+            Target::Connect => {
+                let inventory = observation.inventory()?;
+                if !inventory.supports_remote_session_listing || inventory.current_server_only {
+                    return Err(STALE_PICKER.into());
+                }
+                Ok(Intent::Connect)
+            },
             Target::Named {
                 target,
                 machine,
@@ -803,6 +811,7 @@ pub(crate) fn subsequence(query: &str, text: &str) -> bool {
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 enum RowKey {
+    Connect,
     /// A running session and a saved one are different rows.
     Session(Destination, String, bool),
     Host(Destination),
@@ -815,6 +824,7 @@ enum RowKey {
 
 #[derive(Clone, Debug)]
 enum Target {
+    Connect,
     NewRemote(String),
     Named {
         target: SwitchTarget,
@@ -996,6 +1006,8 @@ fn inventory_rows(
         )
     });
 
+    let connect =
+        !assigning && inventory.supports_remote_session_listing && !inventory.current_server_only;
     entries
         .into_iter()
         .filter_map(|entry| {
@@ -1076,6 +1088,15 @@ fn inventory_rows(
                 },
             })
         })
+        .chain(connect.then(|| Row {
+            key: RowKey::Connect,
+            label: "Connect to host…".into(),
+            description: "List sessions on an SSH host".into(),
+            tab_number: None,
+            search: None,
+            pane_status: None,
+            target: Target::Connect,
+        }))
         .collect()
 }
 

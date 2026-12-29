@@ -527,3 +527,86 @@ fn native_switch_cancelled_or_failed_keeps_the_current_session() {
     );
     assert_eq!(machines.a.typed(WORK), ["after-the-switch"]);
 }
+
+fn submit_host(window: &mut Proc, host: &str) {
+    choose(window, &["Connect to host…", ON_LOCAL, ON_B]);
+    window.screen_until("the host form", |screen| {
+        screen.contains("SSH host:") && screen.contains("List sessions")
+    });
+    window.type_field(host);
+    window.press("enter");
+    window.press("enter");
+}
+
+#[test]
+fn native_switch_lists_a_new_host_only_after_local_confirmation() {
+    let mut machines = Machines::start();
+    let cache = machines.local.cache();
+    fs::write(cache.join("remote-hosts.json"), r#"["box-b"]"#).unwrap();
+    let failure = machines.host_a.root().join("other");
+    fs::write(&failure, "echo 'Host unreachable' >&2\nexit 255\n").unwrap();
+    machines.open(None);
+    machines.list(&machines.local);
+    submit_host(machines.window(), "box-a");
+    let prompt = |window: &Proc| {
+        window.screen_until("the local prompt", |screen| {
+            screen.contains("SSH confirmation for box-a")
+        })
+    };
+    prompt(machines.window());
+    assert!(machines.host_a.calls().is_empty());
+    machines.window().press("escape");
+    machines.window().screen_until("refusal", |screen| {
+        screen.contains("SSH connection refused")
+    });
+    assert!(machines.host_a.calls().is_empty());
+
+    machines.window().press("enter");
+    prompt(machines.window());
+    assert!(machines.host_a.calls().is_empty());
+    machines.window().press("ctrl-shift-enter");
+    machines
+        .window()
+        .screen_until("a failed listing", |screen| {
+            screen.contains("Host unreachable")
+        });
+    assert!(!machines.host_a.calls().is_empty());
+    fs::remove_file(failure).unwrap();
+    machines.window().press("enter");
+    prompt(machines.window());
+    machines.window().press("ctrl-shift-enter");
+    machines
+        .window()
+        .screen_until("only the requested host", |screen| {
+            screen.contains(ON_A) && !screen.contains(ON_B) && !screen.contains(ON_LOCAL)
+        });
+    assert_eq!(yinz_runtime::remote_hosts::load(&cache).unwrap(), ["box-b"]);
+    machines.window().type_field(ON_A);
+    machines
+        .window()
+        .screen_until("the filtered remote session", |screen| {
+            screen.matches(ON_A).count() > 1 && screen.contains("Enter Choose")
+        });
+    machines.window().press("enter");
+    shows(machines.window(), "READY box-a work");
+    heard(machines.window(), "box-a", WORK, "connected");
+    machines.local.clients_until(WORK, 0);
+}
+
+#[test]
+fn native_switch_can_back_out_after_an_invalid_host() {
+    let mut machines = Machines::start();
+    machines.open(None);
+    machines.list(&machines.local);
+    submit_host(machines.window(), "-invalid");
+    machines.window().screen_until("invalid host", |screen| {
+        screen.contains("refusing remote host")
+    });
+    machines.window().press("escape");
+    machines
+        .window()
+        .screen_until("the filtered switcher", |screen| {
+            screen.contains("Connect to host…") && screen.contains("Switch session")
+        });
+    assert_eq!(machines.local.clients(WORK).len(), 1);
+}

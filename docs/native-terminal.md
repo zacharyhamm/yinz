@@ -30,6 +30,17 @@ pass overrides, use
 `yinz list-sessions` order. `--reverse` only changes the display order.
 Omit the name, `--session`, `--create` and `--remote` with an index.
 
+## Switch to a session on another host
+
+In the command palette, open **Switch session** and choose **Connect to host…**.
+Enter an SSH host name or alias and select **List sessions**. Check the host
+shown by the native window. Press **Ctrl+Shift+Enter** there to allow SSH or
+**Esc** to refuse. You can edit the host and try again.
+
+Choose a running session and press **Enter** to switch. The window remembers
+the host after it presents a live frame from that session. Listing sessions
+alone leaves the remembered hosts unchanged.
+
 ## Startup errors
 
 Invalid arguments exit with status 2. Other startup errors exit with

@@ -2455,3 +2455,153 @@ fn bookmark_manager_swaps_offline_targets_and_confirms_removal_before_returning(
     t.change(SwitchRequest::RemoveBookmark(moved), ClientReply::Complete);
     t.run(&confirm, "", &[], back_to_bookmarks("Bookmark removed"));
 }
+
+fn connect_form(t: &mut Test) -> Reply {
+    let switcher = t.open("switch-session", "Switch session");
+    let mut inventory = places(&SessionListSnapshot::default());
+    t.inventory = Some(inventory.clone());
+    t.poll(1);
+    t.find(&switcher, "", vec![]);
+    inventory.supports_remote_session_listing = true;
+    t.inventory = Some(inventory);
+    t.poll(1);
+    let rows = t.find(
+        &switcher,
+        "",
+        vec![item(
+            "row:1",
+            "Connect to host…",
+            "List sessions on an SSH host",
+        )],
+    );
+    t.poll(1);
+    t.run(
+        &rows,
+        "row:1",
+        &[],
+        view(View::Form {
+            title: "Connect to host".into(),
+            description: "Confirm the host in your native window before SSH starts.".into(),
+            fields: vec![Field::Text {
+                id: "host".into(),
+                label: "SSH host".into(),
+                initial_value: String::new(),
+            }],
+            submit_label: "List sessions".into(),
+            handle: String::new(),
+            actions: vec![],
+            confirmation: false,
+        }),
+    )
+}
+
+fn list_remote(serial: u32) -> SwitchRequest {
+    SwitchRequest::ListRemote {
+        id: inventory_id(serial),
+        host: "box".into(),
+    }
+}
+
+#[test]
+fn named_listing_polls_the_same_host_and_stops_on_cancellation() {
+    let mut t = Test::start();
+    let form = connect_form(&mut t);
+    let loading = ClientReply::RemoteSessions {
+        id: inventory_id(2),
+        host: "box".into(),
+        entries: vec![Place {
+            destination: Destination::Remote("box".into()),
+            name: None,
+            status: super::super::LOADING.into(),
+            current: false,
+            saved: false,
+        }],
+    };
+    t.change(list_remote(2), loading.clone());
+    t.unit(C::Subscribe([EventType::Timer].into()));
+    t.unit(C::SetTimeout(FractionalSeconds::new(0.1)));
+    t.send(handle(&form, ""), &[("host", "box")]);
+    t.change(list_remote(2), loading);
+    t.unit(C::SetTimeout(FractionalSeconds::new(0.1)));
+    t.wake();
+    let scope = t.scope();
+    t.cancels(2);
+    t.unsubscribe_timer();
+    t.message(Message::Cancel { scope });
+    t.wake();
+}
+
+#[test]
+fn named_listing_rejects_stale_or_foreign_results_and_retries_empty_hosts() {
+    let mut t = Test::start();
+    let form = connect_form(&mut t);
+    let values = &[("host", "box")];
+    for (serial, id, host, destination) in [
+        (2, 1, "box", "box"),
+        (3, 3, "other", "box"),
+        (4, 4, "box", "other"),
+    ] {
+        t.change(
+            list_remote(serial),
+            ClientReply::RemoteSessions {
+                id: inventory_id(id),
+                host: host.into(),
+                entries: vec![Place {
+                    destination: Destination::Remote(destination.into()),
+                    name: Some("work".into()),
+                    status: "Running".into(),
+                    current: false,
+                    saved: false,
+                }],
+            },
+        );
+        t.cancels(serial);
+        t.fails(&form, "", values, "Remote session listing changed. Retry.");
+    }
+    t.change(
+        list_remote(5),
+        ClientReply::RemoteSessions {
+            id: inventory_id(5),
+            host: "box".into(),
+            entries: vec![],
+        },
+    );
+    t.cancels(5);
+    t.fails(
+        &form,
+        "",
+        values,
+        "No live sessions on this host. Edit or retry.",
+    );
+}
+
+#[test]
+fn backing_out_of_remote_results_releases_the_confirmed_listing() {
+    let mut t = Test::start();
+    let form = connect_form(&mut t);
+    t.change(
+        list_remote(2),
+        ClientReply::RemoteSessions {
+            id: inventory_id(2),
+            host: "box".into(),
+            entries: vec![Place {
+                destination: Destination::Remote("box".into()),
+                name: Some("work".into()),
+                status: "Running".into(),
+                current: false,
+                saved: false,
+            }],
+        },
+    );
+    let results = t.run(
+        &form,
+        "",
+        &[("host", "box")],
+        listing("Remote sessions", ""),
+    );
+    let rows = t.find(&results, "", vec![item("remote:0", "box / work", "")]);
+    t.cancels(2);
+    t.message(Message::Release {
+        handles: vec![handle(&rows, "remote:0"), handle(&results, "")],
+    });
+}

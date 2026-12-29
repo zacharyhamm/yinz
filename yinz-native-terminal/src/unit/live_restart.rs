@@ -446,20 +446,42 @@ fn visible_text(app: &App) -> String {
 fn observe_and_type(app: &mut App, shown: &mut Option<String>) -> Result<()> {
     use super::successor::hooks;
     if hooks::observed() {
-        let text = visible_text(app);
+        // The surface-free observer shows the entire host, without clipping.
+        let text = if let Some(Notice::Ssh(host, fits)) = app.requests.ssh_prompt() {
+            *fits = true;
+            let text = format!("SSH confirmation for {}", host.escape_default());
+            app.requests.prompt_presented(true);
+            text
+        } else {
+            visible_text(app)
+        };
         if shown.as_deref() != Some(text.as_str()) {
             hooks::observe(hooks::Observed::Screen { text: text.clone() });
             *shown = Some(text);
         }
     }
     for input in hooks::take_input() {
-        match input {
-            hooks::Input::Text(text) => app.type_text(text).context("type fixture text")?,
-            hooks::Input::Key(key) => {
-                let press = keyboard::Press::new(Key::Named(key), ModifiersState::empty());
-                app.key_pressed(&press, false)
-                    .context("press a fixture key")?;
+        let (named, modifiers) = match input {
+            hooks::Input::Text(text) => {
+                app.type_text(text).context("type fixture text")?;
+                continue;
             },
+            hooks::Input::Key(named) => (named, ModifiersState::empty()),
+            hooks::Input::CtrlShiftEnter => (
+                NamedKey::Enter,
+                ModifiersState::CONTROL | ModifiersState::SHIFT,
+            ),
+        };
+        // Dispatch above pane input so the local SSH prompt gets first refusal.
+        let physical = match named {
+            NamedKey::Enter => PhysicalKey::Code(winit::keyboard::KeyCode::Enter),
+            NamedKey::Escape => PhysicalKey::Code(winit::keyboard::KeyCode::Escape),
+            _ => PhysicalKey::Unidentified(winit::keyboard::NativeKeyCode::Unidentified),
+        };
+        let press = keyboard::Press::new(Key::Named(named), modifiers);
+        for state in [ElementState::Pressed, ElementState::Released] {
+            app.dispatch_key(physical, state, false, false, &press, Instant::now())
+                .context("dispatch a fixture key")?;
         }
     }
     Ok(())

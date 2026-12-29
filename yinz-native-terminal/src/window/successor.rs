@@ -122,6 +122,7 @@ pub(crate) mod hooks {
         Text(String),
         /// A press of this key without modifiers.
         Key(winit::keyboard::NamedKey),
+        CtrlShiftEnter,
     }
 
     /// Defer every later successor's Consume request until [`open_consume_gate`].
