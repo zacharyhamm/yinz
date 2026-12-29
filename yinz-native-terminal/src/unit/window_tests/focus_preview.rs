@@ -951,14 +951,20 @@ fn suppressed_presses_defer_right_until_the_hit_is_confirmed() {
 }
 
 #[test]
-fn same_pane_wheel_allows_right_unless_it_can_resize() {
+fn same_pane_wheel_and_ctrl_wheel_allow_directional_previews() {
     for acks in [false, true] {
-        for (x, y, resize) in [(1.0, 0.0, false), (0.0, 1.0, false), (0.0, 1.0, true)] {
+        for (x, y, ctrl, changeable) in [
+            (1.0, 0.0, false, false),
+            (0.0, 1.0, false, false),
+            (0.0, 1.0, true, false),
+            (0.0, 1.0, true, true),
+        ] {
             let mut r = triple(acks);
+            r.grids.as_mut().unwrap().panes[1].changeable = changeable;
             frame(&mut r, 1, 0);
             point(&mut r);
             r.sent();
-            if resize {
+            if ctrl {
                 r.app.modifiers = ModifiersState::CONTROL;
             }
             r.app
@@ -974,22 +980,25 @@ fn same_pane_wheel_allows_right_unless_it_can_resize() {
             r.app.modifiers = ModifiersState::empty();
             assert_eq!(outline(&r), None);
             r.key('l');
-            assert_eq!(outline(&r), (!resize).then_some((16, 0)));
+            assert_eq!(outline(&r), Some((16, 0)));
             let sent = r.sent();
-            assert_eq!(sent.len(), 2, "{sent:?}");
-            assert!(sent[0].contains("token: 2,"));
-            assert!(sent[0].contains(if x > 0.0 {
-                "wheel_right: true"
+            let (key, wheel) = sent.split_last().unwrap();
+            assert!(key.contains("raw_bytes: [108]"));
+            if ctrl && !changeable {
+                assert!(wheel.is_empty());
+            } else if ctrl {
+                assert_eq!(wheel, ["PaneTextSize(Larger)"]);
             } else {
-                "wheel_up: true"
-            }));
-            assert!(sent[1].contains("raw_bytes: [108]"));
+                assert_eq!(wheel.len(), 1, "{sent:?}");
+                assert!(wheel[0].contains("token: 2,"));
+                assert!(wheel[0].contains(if x > 0.0 {
+                    "wheel_right: true"
+                } else {
+                    "wheel_up: true"
+                }));
+            }
 
             frame(&mut r, 2, 1);
-            if resize && !acks {
-                let expiry = r.app.focus_expiry().unwrap();
-                r.app.schedule_due_redraws(expiry);
-            }
             r.key('h');
             assert_eq!(outline(&r), Some((8, 0)));
         }

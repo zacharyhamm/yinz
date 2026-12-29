@@ -616,6 +616,9 @@ fn admit_after_settlement(app: &mut App, peer: &mut Peer, token: &str) -> Outcom
 #[test]
 fn native_update_route_switch_reclaims_only_the_departed_owners_capacity() {
     let (_helper, mut app, mut source) = Helper::new();
+    // A bookmarked source stays connected and keeps its update slots.
+    let (_root, paths) = own_paths();
+    app.paths = paths;
     for i in 0..63 {
         assert_eq!(
             admit_after_settlement(&mut app, &mut source, &format!("source-{i}")),
@@ -654,6 +657,7 @@ fn native_update_route_switch_reclaims_only_the_departed_owners_capacity() {
 
     let mut dest = fill_last_slot(&mut app);
     dest.promote(&mut app);
+    assert!(app.parked.is_empty());
     // Admission precedes delivery of the destination result. Only releasing
     // the departed source can make room, and the destination must still replay.
     dest.start(&mut app, "after-promotion", status());
