@@ -540,11 +540,15 @@ fn handled_input_is_acknowledged_in_a_pane_the_palette_and_a_menu() {
 #[test]
 fn handled_input_counts_stay_with_the_window_that_typed() {
     let (session, mut plain, _tty) = start("");
-    let mut left = Native::attach_acknowledged(&session);
-    let mut right = Native::attach_acknowledged(&session);
-    for window in [&mut left, &mut right] {
+    // Only wait drives a window's render handshake. Finish measuring each window
+    // before another attachment can change the layout epoch of its report.
+    let attach = || {
+        let mut window = Native::attach_acknowledged(&session);
         window.wait("the focused shell", |window| window.focuses(SHELL));
-    }
+        window
+    };
+    let mut left = attach();
+    let mut right = attach();
     // More from one than from the other, so that a count that went astray is too large or late.
     for typed in "draw".chars() {
         left.input_char(typed);
