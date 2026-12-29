@@ -1,10 +1,11 @@
 //! How long new text takes to appear on a slow link, through Yinz's own remote bootstrap and
-//! forward: a prompt after a Ctrl-C that interrupts a flood, and typed text while an image loads.
+//! forward. Measure applied echoes and Ctrl-C during a flood and a portable image transfer.
 //! Run with:
 //! cargo x remote-test --build
 //! cargo x remote-test --test -- --exact tests::native_pacing_ssh::sequential_ssh::ctrl_c_during_a_flood_shows_the_prompt_within_two_seconds
 //! cargo x remote-test --test -- --exact tests::native_pacing_ssh::sequential_ssh::typed_text_appears_while_an_image_loads
 //!
+//! The matching QUIC cases live under `native_terminal_remote_ssh::sequential_ssh::quic_continuous_typing`.
 //! The `sequential_ssh` module name routes the tests to the root binary's remote suite.
 
 pub(super) mod sequential_ssh {
@@ -12,16 +13,18 @@ pub(super) mod sequential_ssh {
     use std::io::{Read, Write};
     use std::net::Shutdown;
     use std::os::unix::net::UnixStream;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use std::process::{Command, Stdio};
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
+    use yinz_client::remote_sessions::{
+        prepare_remote, PreparedRemote, QuicTunnel, RemoteTarget, CONNECT_BUDGET,
+    };
     use yinz_ipc::{
         client_server_contract::client_server_contract as wire,
         ipc::{ClientToServerMsg as Client, PixelDimensions, ServerToClientMsg as Server},
     };
     use yinz_native_terminal::emulation::terminal::TerminalState;
-    use yinz_process::ssh::HostForward;
     use yinz_test_support::{
         remote_fixture::{Identity, Lease},
         remote_link::{LinkProfile, Profile},
@@ -185,13 +188,17 @@ pub(super) mod sequential_ssh {
     }
 
     impl Viewer {
-        fn attach(socket: &Path, size: Size) -> Self {
+        fn attach(remote: &PreparedRemote, size: Size) -> Self {
+            let socket = remote.socket();
+            let quic = remote.over_quic();
             let mut stream = UnixStream::connect(socket).unwrap();
             stream.set_read_timeout(Some(TIMEOUT)).unwrap();
             stream.set_write_timeout(Some(TIMEOUT)).unwrap();
             let attach = Client::AttachClient {
                 cli_assets: CliAssets {
                     terminal_window_size: size,
+                    over_ssh: Some(true),
+                    over_quic: Some(quic),
                     ..Default::default()
                 },
                 tab_number_to_focus: None,
@@ -206,8 +213,11 @@ pub(super) mod sequential_ssh {
                     break connected.attachment_generation.unwrap();
                 }
             };
-            let offer =
-                Client::NativeRenderRequest(caps::Request::Offer(caps::Offer::reader(None)));
+            let mut offer = caps::Offer::reader(None);
+            if quic {
+                offer.features |= caps::QUIC_ZSTD;
+            }
+            let offer = Client::NativeRenderRequest(caps::Request::Offer(offer));
             send(&mut stream, Some(&tag), offer).unwrap();
             // Programs can show images only in a session that knows its cell size.
             let pixels = Client::TerminalPixelDimensions {
@@ -231,7 +241,7 @@ pub(super) mod sequential_ssh {
                 let mut stream = stream.try_clone().unwrap();
                 let (tag, shown) = (tag.clone(), shown.clone());
                 std::thread::spawn(move || {
-                    let ended = follow(&mut stream, &tag, size, &shown);
+                    let ended = follow(&mut stream, &tag, size, &shown, quic);
                     shown.lock().ended = Some(ended);
                 })
             };
@@ -279,7 +289,13 @@ pub(super) mod sequential_ssh {
     }
 
     /// Apply and acknowledge frames until the connection ends, and return why it did.
-    fn follow(stream: &mut UnixStream, tag: &[u8], size: Size, shown: &Watched<Shown>) -> String {
+    fn follow(
+        stream: &mut UnixStream,
+        tag: &[u8],
+        size: Size,
+        shown: &Watched<Shown>,
+        quic: bool,
+    ) -> String {
         let mut state = TerminalState::new(size.rows, size.cols);
         loop {
             let packet = match read(stream) {
@@ -288,11 +304,18 @@ pub(super) mod sequential_ssh {
             };
             match Server::try_from(packet).unwrap() {
                 Server::NativeRenderResult(caps::Decision::Selected(agreement)) => {
+                    if (agreement.features & caps::QUIC_ZSTD != 0) != quic {
+                        return format!("unexpected render compression for quic={quic}");
+                    }
                     state.negotiate(agreement, None);
                 },
                 Server::NativeRenderResult(decision) => return format!("{decision:?}"),
                 Server::Exit { exit_reason } => return format!("{exit_reason:?}"),
                 Server::RenderFrame { frame } => {
+                    let frame = match yinz_runtime::render_compression::decode(frame, quic) {
+                        Ok(frame) => frame,
+                        Err(error) => return format!("decompress: {error:#}"),
+                    };
                     let seq = match state.apply_frame(&frame) {
                         Ok(applied) => applied.seq,
                         Err(error) => return format!("apply: {error:?}"),
@@ -338,13 +361,20 @@ pub(super) mod sequential_ssh {
         });
         // Not a wait for a condition: it decides where between two repaints the press lands.
         std::thread::sleep(phase);
+        interrupt(viewer, number + 1)
+    }
+
+    fn interrupt(viewer: &mut Viewer, number: usize) -> Duration {
         let pressed = Instant::now();
         viewer.send(Client::Key {
             key: KeyWithModifier::new(BareKey::Char('c')).with_ctrl_modifier(),
             raw_bytes: vec![3],
             is_kitty_keyboard_protocol: false,
         });
-        viewer.wait_for_prompt(number + 1) - pressed
+        let prompt = format!("READY-{number}>");
+        viewer.wait(&prompt, |rows| {
+            rows.iter().any(|row| row.trim_end() == prompt)
+        }) - pressed
     }
 
     /// Takes the fixture, which has to be built from this commit, and returns the environment
@@ -370,18 +400,106 @@ pub(super) mod sequential_ssh {
     }
 
     /// Forwards the session through Yinz's own remote bootstrap.
-    fn forward(session: &FarSession, env: &EnvironmentVariables) -> HostForward {
-        yinz_client::remote_sessions::connect(
+    fn forward(session: &FarSession, env: &EnvironmentVariables, quic: bool) -> PreparedRemote {
+        let helper = repo().join("target/debug/yinz");
+        let remote = prepare_remote(
             yinz_runtime::RuntimePaths::from_process()
                 .unwrap()
                 .socket_dir(),
             HOST,
-            &session.name,
-            false,
-            &std::sync::atomic::AtomicBool::new(false),
+            RemoteTarget::Attach(session.name.clone()),
+            quic.then_some(QuicTunnel {
+                helper: &helper,
+                keep_alive: Default::default(),
+            }),
             env,
+            Instant::now() + CONNECT_BUDGET,
+            &std::sync::atomic::AtomicBool::new(false),
         )
-        .unwrap()
+        .unwrap();
+        assert_eq!(
+            remote.over_quic(),
+            quic,
+            "unexpected transport: {}",
+            remote.diagnostics()
+        );
+        remote
+    }
+
+    fn report(label: &str, samples: &mut [Duration]) {
+        samples.sort_unstable();
+        let n = samples.len();
+        let median = (samples[(n - 1) / 2] + samples[n / 2]) / 2;
+        let p95 = samples[(95 * n).div_ceil(100) - 1];
+        println!("{label} median={median:?} p95={p95:?} n={n}");
+    }
+
+    #[test]
+    #[ignore = "requires the Docker SSH fixture"]
+    fn typed_text_during_a_flood() {
+        flood(false);
+    }
+
+    // A changing region at 30 Hz, with a separate line for the application's exact
+    // input history. Keep ISIG so Ctrl-C returns control to the numbered shell.
+    pub(crate) fn flood(quic: bool) {
+        let (_lease, env) = fixture();
+        let session = FarSession::start();
+        let script = r#"import os, random, select, sys, termios, tty
+rng = random.Random(1420)
+old = termios.tcgetattr(0)
+typed = ''
+try:
+    tty.setcbreak(0)
+    while True:
+        rows = [''.join(rng.choices('abcdefghijklmnopqrstuvwxyz', k=80)) for _ in range(24)]
+        sys.stdout.write('\033[H' + '\r\n'.join(rows) + '\r\nECHO=' + typed + '.\033[K')
+        sys.stdout.flush()
+        if select.select([0], [], [], 1/30)[0]:
+            typed += os.read(0, 1).decode()
+except KeyboardInterrupt:
+    pass
+finally:
+    termios.tcsetattr(0, termios.TCSANOW, old)
+    print("\r\n\033[K", end="", flush=True)
+"#;
+        let output = far(&format!(
+            "printf %s {} > {}/load.py",
+            quote(script),
+            session.root
+        ));
+        assert!(output.status.success(), "{output:?}");
+        let forward = forward(&session, &env, quic);
+        let mut viewer = Viewer::attach(&forward, SIZES[0]);
+        viewer.wait_for_prompt(1);
+        let _link = LinkProfile::apply(&repo(), Profile::Rtt150).unwrap();
+        let mut echoes = vec![];
+        let mut prompts = vec![];
+        for number in 1..=5 {
+            viewer.send(Client::Text(format!("python3 {}/load.py\r", session.root)));
+            viewer.wait("the flood", |rows| {
+                rows.get(24).is_some_and(|row| row.starts_with("ECHO=."))
+            });
+            let mut typed = String::new();
+            for ch in "abcdefgh".chars() {
+                typed.push(ch);
+                let expected = format!("ECHO={typed}.");
+                let pressed = Instant::now();
+                viewer.send(Client::Key {
+                    key: KeyWithModifier::new(BareKey::Char(ch)),
+                    raw_bytes: vec![ch as u8],
+                    is_kitty_keyboard_protocol: false,
+                });
+                echoes.push(
+                    viewer.wait(&expected, |rows| {
+                        rows.get(24).is_some_and(|row| row.starts_with(&expected))
+                    }) - pressed,
+                );
+            }
+            prompts.push(interrupt(&mut viewer, number + 1));
+        }
+        report("flood key to applied echo", &mut echoes);
+        report("flood Ctrl-C to prompt", &mut prompts);
     }
 
     #[test]
@@ -391,8 +509,8 @@ pub(super) mod sequential_ssh {
         let mut medians = vec![];
         for size in SIZES {
             let session = FarSession::start();
-            let forward = forward(&session, &env);
-            let mut viewer = Viewer::attach(forward.socket(), size);
+            let forward = forward(&session, &env, false);
+            let mut viewer = Viewer::attach(&forward, size);
             viewer.wait_for_prompt(1);
             // Declared last, so the link is clean again before anything else is taken down.
             let _link = LinkProfile::apply(&repo(), Profile::Rtt150).unwrap();
@@ -418,6 +536,10 @@ pub(super) mod sequential_ssh {
     #[test]
     #[ignore = "requires the Docker SSH fixture"]
     fn typed_text_appears_while_an_image_loads() {
+        image_transfer(false);
+    }
+
+    pub(crate) fn image_transfer(quic: bool) {
         const BYTES: usize = 1024 * 512 * 4;
         const TYPED: &str = "abcdefghijkl";
         let (_lease, env) = fixture();
@@ -435,8 +557,8 @@ pub(super) mod sequential_ssh {
         );
         let output = far(&format!("python3 -c {}", quote(&script)));
         assert!(output.status.success(), "{output:?}");
-        let forward = forward(&session, &env);
-        let mut viewer = Viewer::attach(forward.socket(), SIZES[0]);
+        let forward = forward(&session, &env, quic);
+        let mut viewer = Viewer::attach(&forward, SIZES[0]);
         viewer.wait_for_prompt(1);
         // Declared last, so the link is clean again before anything else is taken down.
         let mut link = LinkProfile::apply(&repo(), Profile::Rtt150).unwrap();
@@ -469,8 +591,10 @@ pub(super) mod sequential_ssh {
         }
         let received = viewer.shown.lock().chunk_bytes;
         println!("key to echo: {echoes:?}, with {received} of {BYTES} image bytes received");
-        echoes.sort();
-        println!("median {:?}", echoes[echoes.len() / 2]);
+        report("image key to applied echo", &mut echoes);
+        // Cancelling an unsubmitted line restores the same prompt, now empty.
+        let prompt = interrupt(&mut viewer, 2);
+        println!("image Ctrl-C to prompt {prompt:?}");
         link.set(Profile::Clean).unwrap();
         let received = viewer.wait_shown("the complete image", |shown| {
             (shown.images == 1).then_some(shown.chunk_bytes)

@@ -1851,7 +1851,7 @@ impl PortableViewer {
 
 /// The images of `portable_viewer_mid_transfer`. The first is just larger than a new viewer's
 /// media allowance. What is left of it, and the second, take two frames at the smallest one.
-const FIRST: u32 = 257;
+const FIRST: u32 = 129;
 const FIRST_BYTES: usize = (FIRST * FIRST * 4) as usize;
 const SECOND: u32 = 80;
 const SECOND_BYTES: usize = (SECOND * SECOND * 4) as usize;
@@ -1985,8 +1985,8 @@ fn render_negotiation_transfer_resumes_with_the_repaint_after_the_window_reopens
 /// version it received still shrinks its allowance.
 #[test]
 fn render_negotiation_redraws_beside_a_healthy_viewer_shrink_a_slow_ones_chunks() {
-    // 196 KiB, which fits a new viewer's allowance.
-    const SIDE: u32 = 224;
+    // 49 KiB, which fits a new viewer's allowance.
+    const SIDE: u32 = 112;
     const BYTES: usize = (SIDE * SIDE * 4) as usize;
     let mut viewer = PortableViewer::new();
     let draw = |viewer: &mut PortableViewer, version: u8| {

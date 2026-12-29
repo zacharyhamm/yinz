@@ -107,7 +107,11 @@ impl FrameMediaBytes {
             PORTABLE_FRAME_MEDIA_MIN_BYTES,
             PORTABLE_FRAME_MEDIA_MAX_BYTES,
         );
-        self.0 = if elapsed > MEDIA_TARGET {
+        self.0 = if elapsed > MEDIA_TARGET && proven < PORTABLE_FRAME_MEDIA_START_BYTES {
+            // On a slow transfer the chunk itself can occupy most of the round trip.
+            // Leave room for an echo behind it. A quick ACK can grow the budget again.
+            acknowledged_in(WINDOW_TARGET, outstanding, elapsed).max(PORTABLE_FRAME_MEDIA_MIN_BYTES)
+        } else if elapsed > MEDIA_TARGET {
             proven
         } else {
             proven.max(self.0)

@@ -41,7 +41,7 @@ pub const PORTABLE_FRAME_MEDIA_BYTES: usize = 8 * 1024 * 1024;
 /// An adaptive allowance never falls below this, however slow the link is.
 pub const PORTABLE_FRAME_MEDIA_MIN_BYTES: usize = 16 * 1024;
 /// The adaptive allowance of a viewer that has not acknowledged any media yet.
-pub const PORTABLE_FRAME_MEDIA_START_BYTES: usize = 256 * 1024;
+pub const PORTABLE_FRAME_MEDIA_START_BYTES: usize = 64 * 1024;
 /// An adaptive allowance never exceeds this, however fast the link is. Two images of 1 MiB
 /// redrawn together still fit in one frame; with less room, the second would stay blank for as
 /// long as the redraws outpace the ACKs. It also bounds how long an image that does not

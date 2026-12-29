@@ -2014,6 +2014,18 @@ exec sleep 100000
 
     #[test]
     #[ignore = "requires the Docker SSH fixture"]
+    fn quic_continuous_typing_during_a_flood() {
+        crate::tests::native_pacing_ssh::sequential_ssh::flood(true);
+    }
+
+    #[test]
+    #[ignore = "requires the Docker SSH fixture"]
+    fn quic_continuous_typing_during_image_transfer() {
+        crate::tests::native_pacing_ssh::sequential_ssh::image_transfer(true);
+    }
+
+    #[test]
+    #[ignore = "requires the Docker SSH fixture"]
     fn quic_continuous_typing() {
         continuous_typing(Profile::Rtt150);
     }

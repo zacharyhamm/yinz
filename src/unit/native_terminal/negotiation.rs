@@ -2922,8 +2922,7 @@ impl PortableViewer {
     }
 
     /// Frames up to the first that carries chunk bytes. That one is left outstanding; those
-    /// before it are acknowledged. The first chunk of an attachment also fills the frame window
-    /// by itself. How large a later one is depends on how long earlier ACKs took.
+    /// before it are acknowledged. The chunk window can close before the frame window.
     fn frames_until_chunk(&mut self) -> Vec<Carried> {
         let mut frames = Vec::new();
         loop {
@@ -3015,25 +3014,21 @@ fn native_media_portable_withheld_acks_defer_replacement_within_budget() {
     let ansi = AnsiViewer::attach(&fixture);
     let (mut viewer, first) = PortableViewer::attach(&fixture);
     viewer.ack(first.seq);
-    // The first 16 MiB replacement starts; its rest waits for an ACK withheld below, and the
-    // frame with its first chunk fills the frame window.
+    // The first 16 MiB replacement starts. Its rest waits for an ACK withheld below.
     trigger(&fixture, "replace-1");
     let frames = viewer.frames_until_chunk();
     assert_eq!(frames.last().unwrap().chunks, FIRST_CHUNK);
     wait_text(&mut text, "REPLACED-001");
+    let mut cancels = Vec::new();
     for n in 2..=5 {
         replace(&fixture, &mut text, n);
-        let past = viewer.roundtrip();
-        assert!(
-            past.is_empty(),
-            "replacement {n} was sent without an ACK: {past:?}"
-        );
+        cancels.extend(cancels_without_media(&viewer.roundtrip()));
     }
     assert!(!fixture.log_text().contains("native viewer media budget"));
     // The releasing ACK resumes with the latest replacement under a fresh id. Only the started
     // transfer is cancelled; the replacements in between leave no record.
     let frames = viewer.complete();
-    let cancels: Vec<_> = frames.iter().flat_map(|f| f.cancels.clone()).collect();
+    cancels.extend(frames.iter().flat_map(|f| f.cancels.clone()));
     assert_eq!(cancels, [1]);
     let started: Vec<_> = frames.iter().flat_map(Carried::first_chunks).collect();
     assert_eq!(started, [2]);
@@ -3182,7 +3177,7 @@ fn native_media_portable_waiting_transfers_apply_in_order() {
     viewer.ack(first.seq);
     trigger(&fixture, "image-1");
     let frames = viewer.frames_until_chunk();
-    assert_eq!(frames.last().unwrap().transfers, [1]);
+    assert_eq!(frames.last().unwrap().chunks, FIRST_CHUNK);
     wait_text(&mut text, "SENT-001");
     // The chunk frame stays unacknowledged while the pane shows two more images, each larger
     // than a frame's allowance.
@@ -3190,12 +3185,12 @@ fn native_media_portable_waiting_transfers_apply_in_order() {
         trigger(&fixture, &format!("image-{n}"));
         wait_text(&mut text, &format!("SENT-{n:03}"));
         let past = viewer.roundtrip();
-        assert!(past.is_empty(), "sent past a full window: {past:?}");
+        assert!(cancels_without_media(&past).is_empty());
     }
     // The third image can start in the frame that completes the second.
     let mut started = Vec::new();
     let mut completed = Vec::new();
-    while completed.len() < 2 {
+    while completed.len() < 3 {
         for frame in viewer.complete() {
             started.extend(frame.first_chunks());
             completed.extend(frame.transfers);
@@ -3204,7 +3199,7 @@ fn native_media_portable_waiting_transfers_apply_in_order() {
     // Each first chunk took the next id when it reached the wire, and the client
     // accepted every frame.
     assert_eq!(started, [2, 3]);
-    assert_eq!(completed, [2, 3]);
+    assert_eq!(completed, [1, 2, 3]);
     assert_eq!(viewer.image_shades(), [1, 2, 3]);
     assert!(shows(&viewer.state, "SENT-003"));
     ansi.finish();

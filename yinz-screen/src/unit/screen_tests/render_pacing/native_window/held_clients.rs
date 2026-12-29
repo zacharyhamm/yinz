@@ -1178,7 +1178,7 @@ fn an_ack_that_raises_the_byte_limit_recovers_a_held_client_once() {
 /// the smallest chunk after slow ACKs and by the largest after fast ones.
 #[test]
 fn an_image_larger_than_a_frame_completes_across_skipped_frames() {
-    large_image_across_skipped_frames(Duration::from_secs(10), 280, PORTABLE_FRAME_MEDIA_MIN_BYTES);
+    large_image_across_skipped_frames(Duration::from_secs(10), 180, PORTABLE_FRAME_MEDIA_MIN_BYTES);
     large_image_across_skipped_frames(
         Duration::from_millis(1),
         1152,

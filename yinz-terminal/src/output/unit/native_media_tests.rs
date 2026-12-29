@@ -1536,13 +1536,13 @@ mod budget {
         #[test]
         fn native_media_allowance_follows_how_long_media_acks_take() {
             let mut viewer = Viewer::portable();
-            assert_eq!(viewer.allowance(), 256 * KIB);
+            assert_eq!(viewer.allowance(), 64 * KIB);
             assert_eq!(viewer.allowance(), PORTABLE_FRAME_MEDIA_START_BYTES);
             // Large enough for every frame below to use its whole allowance.
             let image = viewer.scene.store(2048, 1);
             let shown = [(image, 1, 2048)];
             let first = viewer.show(&shown);
-            assert_eq!(first.media, 256 * KIB);
+            assert_eq!(first.media, 64 * KIB);
             // An ACK in a fifth of the target proves five times what was outstanding.
             viewer.ack_after(ms(100), first.seq);
             assert_eq!(viewer.allowance(), 5 * first.bytes);
@@ -1628,19 +1628,19 @@ mod budget {
             let frame = viewer.show(&[(small, 1, 64)]);
             assert_eq!(frame.inline, 1);
             viewer.ack_after(ms(400), frame.seq);
-            assert_eq!(viewer.allowance(), 256 * KIB);
+            assert_eq!(viewer.allowance(), 64 * KIB);
             // Text proves nothing, neither late nor at once.
             for elapsed in [VERY_LATE, Duration::ZERO] {
                 let frame = viewer.text();
                 viewer.ack_after(elapsed, frame.seq);
-                assert_eq!(viewer.allowance(), 256 * KIB, "{elapsed:?}");
+                assert_eq!(viewer.allowance(), 64 * KIB, "{elapsed:?}");
             }
             // Stale and future ACKs cover no frame, and a duplicate covers it no longer.
             let image = viewer.scene.store(1024, 2);
             let frame = viewer.show(&[(image, 2, 1024)]);
             for seq in [frame.seq - 1, frame.seq + 1] {
                 viewer.ack_after(ms(200), seq);
-                assert_eq!(viewer.allowance(), 256 * KIB, "{seq}");
+                assert_eq!(viewer.allowance(), 64 * KIB, "{seq}");
             }
             viewer.ack_after(Duration::ZERO, frame.seq);
             let proven = frame.bytes * 500 / 400;
@@ -1691,7 +1691,7 @@ mod budget {
             let (image, bytes) = patterned(&viewer, 1024);
             let shrinking = load(&mut viewer, (image, 1, 1024), ms(1000));
             let carried = sizes(&shrinking);
-            assert!(carried[1] < carried[0] && carried[2] < carried[1]);
+            assert_eq!(&carried[..2], &[64 * KIB, 16 * KIB]);
             assert!(carried[10..carried.len() - 1]
                 .iter()
                 .all(|carried| *carried == 16 * KIB));
@@ -2047,16 +2047,31 @@ mod budget {
         }
 
         #[test]
+        fn native_media_allowance_limits_the_wait_behind_a_slow_image() {
+            let mut linked = Linked::new(SLOW);
+            let image = linked.viewer.scene.store(512, 1);
+            linked.panes = vec![(pane(1), vec![(image, 1, 512)])];
+            linked.render();
+            linked.settle();
+            // At 512 kbit/s and 150 ms RTT the original first chunk blocked for
+            // over four seconds. The next should leave room for interactive text.
+            assert!(linked.media_acks[0] < ms(1250));
+            assert!(linked.media_acks[1] < ms(450));
+            assert_eq!(linked.visible(), [1]);
+            assert_no_leftovers(&linked);
+        }
+
+        #[test]
         fn native_media_allowance_keeps_acks_quick_while_an_image_is_redrawn() {
             const VERSIONS: u8 = 100;
             const LIMIT: Duration = Duration::from_millis(550);
             for how in HOW {
-                // 196 KiB, which one frame carries at first.
+                // 196 KiB, larger than the initial probe.
                 let mut linked = Linked::new(SLOW);
                 redraw(&mut linked, &[(1, 224, 1)], VERSIONS, how);
                 let acks = &linked.media_acks;
                 assert!(acks.len() >= 3 + 10, "{how:?}: {acks:?}");
-                assert!(acks[0] > Duration::from_secs(3), "{how:?}: {acks:?}");
+                assert!(acks[0] < Duration::from_millis(1250), "{how:?}: {acks:?}");
                 assert!(
                     acks[3..].iter().all(|ack| *ack <= LIMIT),
                     "{how:?}: {acks:?}"
