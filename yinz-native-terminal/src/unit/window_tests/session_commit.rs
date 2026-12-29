@@ -3867,7 +3867,8 @@ pub(super) fn signal_switch(case: BlockedSwitch) {
             let name = source.app.args.session_name.replace("third".into());
             bookmark_key(&mut source, "b");
             source.app.args.session_name = name;
-            bookmark_key(&mut source, "1");
+            // Local "work" reserves 1 and the parked SSH session occupies 2.
+            bookmark_key(&mut source, "3");
         }
         let (mut peer, assets) = session.open(&mut source);
         assert!(assets.supports_session_requests);
