@@ -404,6 +404,112 @@ and the predictor requires an unambiguous match. The replay exercises
 visible cursors and a single line, so it cannot rule out gaps during
 live composer redraws or wrapping.
 
+#### Matched comparison after adaptation and media pacing (#1413)
+
+After a sudden slowdown, previews resumed two keys earlier on Rtt150
+and three earlier on synthetic Zeus than in the #1419 run above. Steady
+coverage was already complete. A new Zeus connection still spent up to
+414 ms waiting for evidence that the prompt echoes input.
+
+These Linux Docker measurements used the same 36-key probe and a fresh
+`cargo x remote-test --build` at clean commit
+`a530719d2d185f8e07b755e75a5f4c17e31b3580`. Run the shared fixture
+serially. Times are median / nearest-rank p95 in ms. Appearance measures
+the next draw's contents and confirmation measures the applied remote
+frame. Neither measures when pixels reach the display.
+
+| QUIC link | Prediction | Phase | Appearance | Confirmation | Previews | Longest miss | Miss reason |
+| --- | --- | --- | ---: | ---: | ---: | ---: | --- |
+| Rtt150 | on | startup | 0.14 / 154.18 | 153.88 / 154.53 | 11/12 | 1 | unproven |
+| Rtt150 | on | steady | 0.12 / 0.16 | 153.91 / 154.53 | 24/24 | 0 | — |
+| Rtt150 | off | startup | 154.25 / 321.83 | 154.25 / 321.83 | 0/12 | 12 | inactive |
+| Rtt150 | off | steady | 154.88 / 284.12 | 154.88 / 284.12 | 0/24 | 24 | inactive |
+| Clean → Rtt150 | on | transition | 78.35 / 153.76 | 153.73 / 321.42 | 7/12 | 5 | fast-link |
+| Clean → Rtt150 | on | steady | 0.10 / 0.14 | 153.54 / 233.96 | 24/24 | 0 | — |
+| Clean → Rtt150 | off | transition | 164.58 / 324.36 | 164.58 / 324.36 | 0/12 | 12 | inactive |
+| Clean → Rtt150 | off | steady | 154.28 / 265.12 | 154.28 / 265.12 | 0/24 | 24 | inactive |
+| Zeus | on | startup | 138.67 / 413.82 | 259.84 / 413.82 | 7/12 | 5 | unproven |
+| Zeus | on | steady | 0.12 / 0.14 | 271.70 / 490.28 | 24/24 | 0 | — |
+| Zeus | off | startup | 218.50 / 262.23 | 218.50 / 262.23 | 0/12 | 12 | inactive |
+| Zeus | off | steady | 343.39 / 552.28 | 343.39 / 552.28 | 0/24 | 24 | inactive |
+| Clean → Zeus | on | transition | 160.79 / 235.69 | 219.53 / 260.76 | 7/12 | 5 | fast-link |
+| Clean → Zeus | on | steady | 0.12 / 0.16 | 238.56 / 422.36 | 24/24 | 0 | — |
+| Clean → Zeus | off | transition | 233.36 / 260.98 | 233.36 / 260.98 | 0/12 | 12 | inactive |
+| Clean → Zeus | off | steady | 251.98 / 354.13 | 251.98 / 354.13 | 0/24 | 24 | inactive |
+
+Both enabled Zeus steady samples met all four exploratory goals.
+Coverage exceeded 95% and was complete, so appearance p95 also measures
+preview p95 (under 32 ms). Confirmed medians were under 300 ms and p95s
+under 600 ms. The direct start previously missed both confirmation goals.
+After Clean, confirmation p95 rose from 388 to 422 ms. Random loss and
+24 keys per sample limit comparisons. At startup, unproven misses rose
+from one to five on Zeus. With partial coverage the appearance column
+includes waits for confirmation.
+
+The #1414 Clean → Rtt150 rerun at `5e07de463` also missed seven keys
+before reaching 24/24 steady previews. With eight samples in hand, #1415
+lets five consecutive echo delays over 60 and at most 250 ms override
+older quick samples. A longer stall breaks the streak. In deterministic
+replay with three echoes together then singles, the first preview moved
+from nine presses (450 ms) to seven (350 ms). The overlapping-input
+replay above gave no reason to change reconciliation or relax prompt
+privacy.
+
+#### Applied echo under load
+
+The independent [compression benchmark](render-profiling.md#independent-native-frame-compression)
+(#1417) found that Zstandard level 1 saved 32.72% on typing at 2.58 µs
+combined codec cost per frame. That saves an estimated 0.60 ms at
+512 kbit/s. A repaint saved 98.55% at 24.84 µs, about 929 ms on that
+link. Noise grew and level 3 saved only 32 extra bytes across 33 keys.
+#1418 therefore negotiates level 1 on QUIC, trying frames from 117 bytes
+and requiring 16 bytes net savings. SSH stays raw.
+
+Even with compression, #1420 measured a 262,471-byte initial image
+frame against a 32,768-byte QUIC window. Its ACK took 4,502 ms. The
+sender checks the budget before building a frame, so shrinking the
+general four-frame window would still allow that first overshoot.
+Portable media now starts at 64 KiB and uses a 200 ms allowance when a
+late ACK shows that even 500 ms of traffic would carry less than 64 KiB.
+
+Each cell below follows **before pacing → initial pacing → post-repair**.
+The first two runs from #1420 predate the repeated-redraw and test writer
+repairs. The last used the commit above. All used Docker Rtt150 with
+negotiated compressed QUIC without fallback or a separate SSH run.
+Times are applied-frame median / p95 in ms for 40 keys and five Ctrl-C
+interrupts per 24-row flood, or 12 keys and **one** interrupt per 2 MiB
+image. Single times measure one event.
+
+| Transport and load | Key to echo | Ctrl-C to prompt | Command to first chunk and prompt |
+| --- | --- | --- | --- |
+| QUIC flood | 168/314 → 168/312 → 170/336 | 200/205 → 221/332 → 178/192 | — |
+| SSH flood | 220/347 → 228/379 → 226/451 | 221/336 → 245/394 → 205/301 | — |
+| QUIC image | 506/689 → 497/558 → 484/658 | 518 → 443 → 486 | 5277 → 1231 → 1235 |
+| SSH image | 546/1097 → 498/537 → 498/540 | 555 → 410 → 523 | 4446 → 1223 → 1222 |
+
+Both flood interrupt p95s met the separate 1 s goal, even before pacing.
+Five samples make p95 the maximum. Flood echo tails varied and image
+echoes still took roughly half a second. The clearest gain was reaching
+the first chunk and prompt several seconds sooner on both transports.
+
+#### Correctness and limits
+
+The typing probes verified exact remote input and final screen agreement.
+Hidden prompts stayed private over QUIC and SSH. Focused tests also
+checked that fast links draw nothing early, reconnect clears pending
+previews and simulated sleep requires fresh contact. Physical sleep
+remains a manual check. Forwarded SSH recovered across repeated cuts.
+After a 75 s cut and address change, QUIC showed the current screen and
+all input 2.64 s after restoration. Beyond the ten-minute relay limit,
+the recovery test requires a new tunnel to the same session, a current
+screen and exact input before and after the outage. Input stranded on
+the expired stream must stay discarded.
+
+The original Zeus report measured ping alone. The synthetic profile
+can reproduce a burst waiting for proof or slowdown detection. It cannot
+identify the original transport, live application redraws or presentation
+delay on that Tailscale path.
+
 ### Sleep and wake
 
 Check sleep and network changes on a real client. Compare SSH recovery
