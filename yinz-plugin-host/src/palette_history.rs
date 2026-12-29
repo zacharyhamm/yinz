@@ -25,6 +25,9 @@ use yinz_storage::data_access::DataAccess;
 use yinz_tile::prelude::*;
 use yinz_types::agent::{AgentInfo, AgentSpawnSpec, AgentState};
 
+#[path = "palette_archive.rs"]
+mod archive;
+
 struct Reader<'a>(&'a DataAccess);
 impl store::Backend for Reader<'_> {
     fn fetch(&self, request: &FetchRequest) -> Result<DataRows, String> {
@@ -63,6 +66,7 @@ struct Sessions<'a> {
     /// `None` leaves every session's state unknown.
     context: Option<&'a yinz_runtime::RuntimeContext>,
     stopped: RefCell<BTreeMap<SessionName, bool>>,
+    directories: RefCell<BTreeMap<String, bool>>,
     /// `None` inside when it could not be found out.
     remaining: OnceCell<Option<Remaining>>,
 }
@@ -151,6 +155,7 @@ impl<'a> Sessions<'a> {
         Self {
             context: senders.context().ok().map(|context| &**context),
             stopped: RefCell::default(),
+            directories: RefCell::default(),
             remaining: OnceCell::new(),
         }
     }
@@ -199,6 +204,35 @@ impl<'a> Sessions<'a> {
         let unknown = HostId::default();
         let host = self.context.map_or(&unknown, |context| &context.host_id);
         agent_proto::launch::may_be_live(run, host, |_| self.is_abandoned(run))
+    }
+
+    // Listing a candidate and activating it use the same checks. Activation
+    // always reads the header and checks the provider and directory again.
+    fn resume_plan<'h>(
+        &self,
+        h: &'h AgentRunHeader,
+    ) -> Result<(&'h str, &'h str, yinz_types::command::CommandToRun), String> {
+        let context = self.context.ok_or("Runtime context unavailable")?;
+        let cwd =
+            agent_proto::launch::resume_directory(h, &context.host_id, |_| self.is_abandoned(h))?;
+        if h.host.is_none()
+            && !*self
+                .directories
+                .borrow_mut()
+                .entry(cwd.to_owned())
+                .or_insert_with(|| Path::new(cwd).is_dir())
+        {
+            return Err("Recorded directory no longer exists".into());
+        }
+        let kind = yinz_agent_runtime::restart::recorded_kind(&h.kind)?;
+        let command = yinz_agent_runtime::launch::resume_command(
+            kind,
+            &h.session_id,
+            Some(cwd),
+            h.host.as_deref(),
+            h.bubblewrap.as_deref(),
+        )?;
+        Ok((kind, cwd, command))
     }
 
     /// The outcome to show. An active run whose session has stopped has no agent.
@@ -609,103 +643,12 @@ pub(super) fn execute(
         | HistoryAction::Workers { .. }
         | HistoryAction::Tools { .. } => unreachable!("handled above"),
         HistoryAction::Search(query) => {
-            let description = |h: &AgentRunHeader, text: &str| {
-                let mut provider = h.kind.clone();
-                if !h.settings.is_empty() {
-                    provider.push_str(" · ");
-                    provider.push_str(&h.settings.summary());
-                }
-                format!(
-                    "{provider} · {} · {} · {text}",
-                    h.yinz_session_name,
-                    sessions.outcome(h)
-                )
-            };
-            let keeps = |h: &AgentRunHeader| {
-                let mut metadata: BTreeMap<String, String> = BTreeMap::from([
-                    ("provider".into(), h.kind.clone()),
-                    ("session".into(), h.yinz_session_name.to_string()),
-                    ("host".into(), h.host_id.to_string()),
-                    ("run".into(), h.id.clone()),
-                ]);
-                if let Some(location) =
-                    agent_proto::agents::checkout_location(h.host.as_deref(), h.cwd.as_deref())
-                    && let Some(p) = project_data::projects::for_cwd(&projects, &location)
-                {
-                    metadata.insert("project".into(), p.name.clone());
-                }
-                query.filters.iter().all(|(k, v)| {
-                    if k == "since" {
-                        v.parse::<i64>().is_ok_and(|since| h.started_at_ms >= since)
-                    } else if k == "host"
-                        && h.host_id.is_empty()
-                        && query.filters.contains_key("session")
-                    {
-                        true
-                    } else {
-                        metadata
-                            .get(k)
-                            .is_some_and(|actual| actual.eq_ignore_ascii_case(v))
-                    }
-                }) && !sessions.may_be_live(h)
-            };
-            let mut rows = Vec::new();
-            let partial;
-            if query.text.is_empty() {
-                let mut offset = 0;
-                loop {
-                    // Text filters use `keeps` in both paths: database equality is case-sensitive.
-                    // It also drops live runs: the store does not know which sessions stopped.
-                    let page = history::list_runs(
-                        &backend,
-                        &history::Filter {
-                            since_ms: query.filters.get("since").and_then(|v| v.parse().ok()),
-                            ..Default::default()
-                        },
-                        50,
-                        offset,
-                    )?;
-                    offset += page.scanned;
-                    for h in page.headers.iter().filter(|h| keeps(h)) {
-                        rows.push(row(
-                            h.id.clone(),
-                            &h.title,
-                            description(h, h.cwd.as_deref().unwrap_or("Directory unavailable")),
-                            run_action(&h.id, None),
-                        ));
-                    }
-                    if rows.len() > 50 || !page.more || offset >= 4000 || page.scanned == 0 {
-                        partial = page.more || rows.len() > 50;
-                        rows.truncate(50);
-                        break;
-                    }
-                }
-            } else {
-                let found = history::search_runs_filtered(&backend, &query.text, keeps)?;
-                partial = found.truncated;
-                for hit in found.hits {
-                    if let Some(h) = found.runs.get(&hit.run_id) {
-                        rows.push(row(
-                            h.id.clone(),
-                            &h.title,
-                            description(h, &hit.snippet),
-                            HistoryAction::Hit {
-                                id: h.id.clone(),
-                                revision: hit.revision,
-                            },
-                        ));
-                    }
-                }
-            }
-            HistoryReply::Rows {
-                rows,
-                status: if partial {
-                    "Partial results: 50-run or 4,000-row scan limit; narrow filters"
-                } else {
-                    "Ended runs · all stored hosts and sessions"
-                }
-                .into(),
-            }
+            archive::search(request, &backend, &sessions, &projects, query, None)?
+        },
+        HistoryAction::ResumeSearch { query, scope } => {
+            yinz_agent_runtime::provider::with_current_snapshot(|| {
+                archive::search(request, &backend, &sessions, &projects, query, Some(scope))
+            })?
         },
         HistoryAction::Run { id, from, query } => {
             let Some(h) = history::run_header(&backend, id)? else {
@@ -832,22 +775,9 @@ pub(super) fn execute(
         HistoryAction::Resume { id } => {
             let h = history::run_header(&backend, id)?.ok_or("Run no longer retained")?;
             let context = senders.context().map_err(|error| format!("{error:#}"))?;
-            let cwd = agent_proto::launch::resume_directory(&h, &context.host_id, |_| {
-                sessions.is_abandoned(&h)
-            })?;
             return yinz_agent_runtime::provider::with_current_snapshot(|| {
-                let kind = yinz_agent_runtime::restart::recorded_kind(&h.kind)?;
-                let mut command = yinz_agent_runtime::launch::resume_command(
-                    kind,
-                    &h.session_id,
-                    Some(cwd),
-                    h.host.as_deref(),
-                    h.bubblewrap.as_deref(),
-                )?;
+                let (kind, cwd, mut command) = sessions.resume_plan(&h)?;
                 if !command.target.is_remote() {
-                    if !Path::new(cwd).is_dir() {
-                        return Err("Recorded directory no longer exists".into());
-                    }
                     yinz_agent_runtime::pi::prepare_command(
                         &mut command,
                         &context.paths.agent_environment(),

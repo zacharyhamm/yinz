@@ -186,6 +186,17 @@ pub(super) fn build_order(
     rank: Option<&str>,
 ) -> Result<String, DataError> {
     let table = schema.table();
+    // The join equates these ids. Ordering by the content table id, or adding
+    // a redundant tie-breaker, forces SQLite to sort every hit before LIMIT.
+    if rank.is_some()
+        && let [(column, direction)] = request.sort.as_slice()
+        && column == "id"
+    {
+        return Ok(order_term(
+            &qualify(&schema.fts_table(), "rowid"),
+            *direction,
+        ));
+    }
     let mut terms: Vec<String> = Vec::new();
     if request.sort.is_empty() {
         if let Some(rank) = rank {

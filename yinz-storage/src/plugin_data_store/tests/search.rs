@@ -92,3 +92,47 @@ fn search_handles_punctuation_quotes_and_nuls() {
         assert_eq!(store.count(NS, &request).unwrap(), 1, "{query:?}");
     }
 }
+
+#[test]
+fn id_sorted_search_streams_the_full_text_index_before_limiting() {
+    use crate::plugin_data_store::query::build_fetch_sql;
+    use crate::plugin_data_store::schema::EntitySchema;
+    use crate::plugin_data_store::sqlite::dialect::SQLITE;
+    let (store, dir) = defined();
+    put(&store, "one", "shared", 1);
+    put(&store, "two", "other", 2);
+    put(&store, "three", "shared", 3);
+    let conn = rusqlite::Connection::open(dir.path().join("plugin-data.db")).unwrap();
+    let schema = EntitySchema {
+        row_id: conn
+            .query_row(
+                "SELECT id FROM store_entities WHERE entity='agent'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap(),
+        def: agent_def(),
+        owner_plugin: OWNER.into(),
+    };
+    for (direction, project) in [(SortDir::Desc, "three"), (SortDir::Asc, "one")] {
+        let query = FetchRequest::entity("agent")
+            .search("shared")
+            .sort_by("id", direction)
+            .limit(1);
+        let rows = store.fetch(NS, &query).unwrap();
+        assert_eq!(texts(&rows, "project"), vec![project]);
+        assert!(rows.truncated);
+        let fetch = build_fetch_sql(&SQLITE, &schema, &query, Some("shared")).unwrap();
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", fetch.sql))
+            .unwrap()
+            .query_map(("shared", 2, 0), |row| row.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            !plan.iter().any(|line| line.contains("TEMP B-TREE")),
+            "{plan:?}"
+        );
+    }
+}

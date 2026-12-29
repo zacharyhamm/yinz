@@ -1773,13 +1773,11 @@ fn command_palette_creates_a_project_and_launches_a_chosen_agent_in_it() {
     yinz.quit();
 }
 
-#[test]
-fn command_palette_agent_history_event_back_focus_and_archive_resume() {
+fn seed_palette_history() -> String {
     use agent_proto::{
         agents::{AgentRun, RunEntry, RunEntryKind, RunOutcome},
         store,
     };
-    use yinz_types::data::PaneId;
     let root = yinz_integration_tests::test_env::init();
     let data = yinz_storage::data_access::DataAccess::sqlite(&root.join("data"));
     for definition in store::shared_defs() {
@@ -1825,6 +1823,47 @@ fn command_palette_agent_history_event_back_focus_and_archive_resume() {
             &agent_proto::agents::rows::run_mutations(&run, REV_ABSENT),
         )
         .unwrap();
+    run.id
+}
+
+#[test]
+fn command_palette_resumes_a_past_agent_by_worktree_and_text() {
+    seed_palette_history();
+    let mut yinz = TestRunner::new(TERMINAL_SIZE)
+        .with_config("load_plugins clear-defaults=true {}\npane_animations false")
+        .with_layout(LayoutInfo::Stringified("layout { pane; }".into()))
+        .start();
+    let shell = yinz.expect_pty_spawn();
+    shell.output(PROMPT);
+    yinz.wait_until("shell ready", |s| s.contains("$"));
+    palette_query(&yinz, "Resume agent by worktree");
+    yinz.wait_until("recorded worktree", |s| {
+        s.contains("Choose a worktree") && s.contains("/cwd")
+    });
+    yinz.send_stdin(&keys::ENTER);
+    yinz.wait_until("runs in worktree", |s| s.contains("› palette-history"));
+    yinz.send_stdin(b"paragraph provider:codex");
+    yinz.wait_until("matching archived message", |s| {
+        s.contains("> paragraph provider:codex")
+            && s.contains("› palette-history")
+            && !s.contains("Loading")
+    });
+    yinz.send_stdin(&keys::ENTER);
+    let resumed = yinz.expect_pty_spawn();
+    let command = resumed.run_command();
+    assert!(command.args.iter().any(|arg| arg == "palette-history"));
+    assert!(command.cwd.unwrap().ends_with("cwd"));
+    resumed.output(b"WORKTREE RESUMED\r\n");
+    yinz.wait_until("resumed pane focused", |s| {
+        s.contains("WORKTREE RESUMED") && palette_closed(s)
+    });
+    yinz.quit();
+}
+
+#[test]
+fn command_palette_agent_history_event_back_focus_and_archive_resume() {
+    use yinz_types::data::PaneId;
+    let run_id = seed_palette_history();
     let mut yinz = TestRunner::new(TERMINAL_SIZE)
         .with_config("load_plugins clear-defaults=true {}\npane_animations false")
         .with_layout(LayoutInfo::Stringified("layout { pane; }".into()))
@@ -1841,7 +1880,7 @@ fn command_palette_agent_history_event_back_focus_and_archive_resume() {
             cwd: None,
             hook_json: false,
             clear: false,
-            run_id: Some(run.id.clone())
+            run_id: Some(run_id)
         }),
         0
     );

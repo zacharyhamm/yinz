@@ -13086,3 +13086,85 @@ fn open_sessions_reports_a_client_it_cannot_open_for() {
     );
     assert!(!screen.palette.command_palette_is_open(CLIENT));
 }
+
+#[test]
+fn resume_past_agent_pickers_keep_the_worktree_and_launch_the_selected_run() {
+    use yinz_bus::command_palette::{
+        AgentAction, AgentReply, AgentRequest, HistoryAction, HistoryReply, HistoryRow,
+        Instruction, ResumeScope,
+    };
+    for (command, scope) in [
+        ("Resume past agent", ResumeScope::All),
+        ("Resume agent by worktree", ResumeScope::Worktrees),
+    ] {
+        let mut screen = screen();
+        let (tx, requests) = channels::unbounded();
+        screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(tx));
+        let next = || loop {
+            let (instruction, _) = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+            if let PluginInstruction::PaletteAgent(request) = instruction
+                && matches!(request.action, AgentAction::History(_))
+            {
+                break *request;
+            }
+        };
+        let reply = |request: &AgentRequest, action| Instruction::AgentReply {
+            client: CLIENT,
+            opening: request.opening,
+            step: request.step,
+            reply: Ok(AgentReply::History(HistoryReply::Rows {
+                rows: vec![HistoryRow {
+                    id: "choice".into(),
+                    label: "Choice".into(),
+                    description: String::new(),
+                    action,
+                }],
+                status: String::new(),
+            })),
+        };
+        palette_search(&mut screen, command);
+        palette_key(&mut screen, BareKey::Enter);
+        let initial = next();
+        assert!(
+            matches!(&initial.action, AgentAction::History(HistoryAction::ResumeSearch { scope: actual, .. }) if actual == &scope)
+        );
+        let expected = if scope == ResumeScope::Worktrees {
+            screen.command_palette_handles_input(&None, b"my tree", false, CLIENT);
+            let current = next();
+            assert!(
+                matches!(&current.action, AgentAction::History(HistoryAction::ResumeSearch { scope: ResumeScope::Worktrees, query }) if query.text == "my tree")
+            );
+            let chosen = ResumeScope::Directory("/src/my tree".into());
+            screen.plugin_palette_instruction(reply(
+                &current,
+                HistoryAction::ResumeSearch {
+                    scope: chosen.clone(),
+                    query: Default::default(),
+                },
+            ));
+            palette_key(&mut screen, BareKey::Enter);
+            let opened = next();
+            assert!(
+                matches!(&opened.action, AgentAction::History(HistoryAction::ResumeSearch { scope, query }) if scope == &chosen && query.text.is_empty())
+            );
+            chosen
+        } else {
+            scope
+        };
+        screen.command_palette_handles_input(&None, b"fix provider:codex", false, CLIENT);
+        let current = next();
+        assert!(
+            matches!(&current.action, AgentAction::History(HistoryAction::ResumeSearch {scope,query}) if scope == &expected && query.text == "fix" && query.filters["provider"] == "codex")
+        );
+        screen.plugin_palette_instruction(reply(
+            &current,
+            HistoryAction::Resume {
+                id: "selected".into(),
+            },
+        ));
+        palette_key(&mut screen, BareKey::Enter);
+        assert!(
+            matches!(next().action, AgentAction::History(HistoryAction::Resume {id}) if id == "selected")
+        );
+    }
+}

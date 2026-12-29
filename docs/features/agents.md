@@ -168,8 +168,29 @@ after a timeout or disconnect.
 
 ## Return to past work
 
-Choose **Archived agents…** in the palette to search past runs, inspect
-tool output or **Resume** in the original directory when available.
+In the command palette, choose **Resume past agent…**. Type words from
+a prompt, reply or recorded tool activity, or part of a title, summary,
+directory, model, project, session or run ID. Press **Enter** on a result
+to resume that conversation in a new focused pane.
+
+- To narrow the search, try `worktree:checkout provider:codex rollback`
+  or `worktree:"release notes" title:publish`. **Filters…** lists all fields.
+  The worktree filter matches the starting directory, last recorded directory
+  or Bubblewrap checkout.
+- **Resume agent by worktree…** lets you pick the original directory first,
+  then search within it. Yinz uses the recorded starting directory when
+  available and falls back to the last recorded directory. The same path
+  on an SSH host is a separate choice.
+
+The palette shows up to 50 results, newest stored first. Global search
+uses indexed words from up to 4,000 matching entries. Picking a directory
+searches for text fragments within up to 50 eligible runs there, even if
+newer matches elsewhere filled the global search. Both searches check up
+to 20,000 candidate run records. **Partial results** means a limit was
+reached. Add filters or more specific words to narrow the search.
+
+Choose **Archived agents…** to inspect the timeline and tool output before
+resuming, or to read runs that can no longer be launched here.
 Use **Workers** for child conversations. A run can stay out of the archive
 while a session or [surviving pane](sessions.md#reclaim-a-surviving-process)
 could still be using it.

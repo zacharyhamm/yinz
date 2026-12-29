@@ -11,7 +11,7 @@ use std::sync::{
 };
 use yinz_bus::command_palette::{
     AgentAction, AgentChoice, AgentLabelSource, AgentLabels, AgentLabelsRequest, AgentProject,
-    AgentReply, AgentRequest, AgentSpawn, Instruction, PromptRecord, SavedProject,
+    AgentReply, AgentRequest, AgentSpawn, HistoryAction, Instruction, PromptRecord, SavedProject,
 };
 use yinz_bus::os_input_output::TerminalSource;
 use yinz_bus::plugins::PluginInstruction;
@@ -318,9 +318,7 @@ const LAUNCH_AGENT: &str = "Launch agent";
 /// What messages call an agent action.
 fn agent_action_label(action: &AgentAction) -> &'static str {
     match action {
-        AgentAction::History(yinz_bus::command_palette::HistoryAction::Resume { .. }) => {
-            "Resume agent"
-        },
+        AgentAction::History(HistoryAction::Resume { .. }) => "Resume agent",
         AgentAction::Duplicate { .. } => "Duplicate agent",
         AgentAction::Fork => "Fork agent",
         AgentAction::Prompt { .. } => "Send prompt",
@@ -576,7 +574,7 @@ impl Screen {
             | AgentAction::LaunchOnHost(_)
             | AgentAction::Duplicate { .. }
             | AgentAction::ProjectFolder { .. }
-            | AgentAction::History(yinz_bus::command_palette::HistoryAction::Resume { .. })
+            | AgentAction::History(HistoryAction::Resume { .. })
             | AgentAction::Checkout { path: Some(_), .. } => Some(Submission::Launch),
             AgentAction::Checkout { .. } | AgentAction::NewProject(_) if !values.is_empty() => {
                 Some(Submission::Launch)
@@ -586,7 +584,7 @@ impl Screen {
         state.agents.step += 1;
         let active = Arc::new(AtomicBool::new(true));
         state.agents.pending = Some((state.widget.view(), active.clone(), action.clone()));
-        state.widget.set_busy(!matches!(action, AgentAction::History(ref a) if !matches!(a, yinz_bus::command_palette::HistoryAction::Resume { .. })));
+        state.widget.set_busy(!matches!(action, AgentAction::History(ref a) if !matches!(a, HistoryAction::Resume { .. })));
         // Background history polls must leave submission errors visible.
         if state.widget.busy() {
             state.widget.clear_error();
@@ -609,11 +607,24 @@ impl Screen {
             values,
             active,
         };
-        if matches!(&request.action, AgentAction::History(action) if !matches!(action, yinz_bus::command_palette::HistoryAction::Resume { .. }))
+        if let AgentAction::History(action) = &request.action
+            && !matches!(action, HistoryAction::Resume { .. })
         {
+            // Show the initial list immediately. Debounce only the typing that follows.
+            let delay_ms = match action {
+                HistoryAction::ResumeSearch { query, .. } | HistoryAction::Search(query)
+                    if query.text.is_empty() && query.filters.is_empty() =>
+                {
+                    0
+                },
+                HistoryAction::ResumeSearch { .. } | HistoryAction::Search(_) => 75,
+                _ => 150,
+            };
             let senders = self.core.bus.senders.clone();
             crate::global_async_runtime::get_tokio_runtime().spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                if delay_ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                }
                 if !request.active.load(Ordering::Acquire) {
                     return;
                 }
@@ -747,12 +758,10 @@ impl Screen {
             Err(error) => {
                 state.agents.submitted = None;
                 // The archive is read in the background, not by an action the user chose.
-                if history_action.as_ref().is_none_or(|action| {
-                    matches!(
-                        action,
-                        yinz_bus::command_palette::HistoryAction::Resume { .. }
-                    )
-                }) {
+                if history_action
+                    .as_ref()
+                    .is_none_or(|action| matches!(action, HistoryAction::Resume { .. }))
+                {
                     state.show_failure(label, &error);
                 } else {
                     state.widget.agent_history_failed();
@@ -765,8 +774,7 @@ impl Screen {
                     || history_action.is_some_and(|action| {
                         !matches!(
                             action,
-                            yinz_bus::command_palette::HistoryAction::Resume { .. }
-                                | yinz_bus::command_palette::HistoryAction::Event { .. }
+                            HistoryAction::Resume { .. } | HistoryAction::Event { .. }
                         )
                     })
                 {

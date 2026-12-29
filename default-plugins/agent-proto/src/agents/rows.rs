@@ -606,7 +606,12 @@ pub(crate) fn header_at(rows: &DataRows, row: &[DataValue]) -> Option<AgentRunHe
     let Some(DataValue::Text(value)) = rows.get(row, "header") else {
         return None;
     };
-    let mut header: AgentRunHeader = decode_run(value)?;
+    // A palette search may decode thousands of these. Build a JSON tree only
+    // for the ambiguous case where a legacy row could be missing its outcome.
+    let mut header: AgentRunHeader = serde_json::from_str(value).ok()?;
+    if header.outcome == super::RunOutcome::Active && header.ended_at_ms.is_some() {
+        header = decode_run(value)?;
+    }
     // Older stored headers omit ownership; the row columns are authoritative when fetched.
     if let Some(DataValue::Text(session)) = rows.get(row, "yinz_session_name") {
         header.yinz_session_name = session.clone().into();

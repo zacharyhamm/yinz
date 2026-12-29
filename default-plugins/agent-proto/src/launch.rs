@@ -51,12 +51,16 @@ pub fn resume_directory<'a>(
     if !run.host_id.is_empty() && &run.host_id != host_id {
         return Err("Run belongs to an unmapped foreign host; resume on its owning host".into());
     }
+    recorded_directory(run).ok_or_else(|| "Run has no recorded directory".into())
+}
+
+/// Providers keep a conversation in its original folder even after a directory change.
+pub fn recorded_directory(run: &crate::agents::AgentRunHeader) -> Option<&str> {
     [&run.start_cwd, &run.cwd]
         .into_iter()
         .flatten()
         .map(String::as_str)
         .find(|cwd| !cwd.trim().is_empty())
-        .ok_or_else(|| "Run has no recorded directory".into())
 }
 
 pub const AGENTS_ALIAS: &str = "agents";

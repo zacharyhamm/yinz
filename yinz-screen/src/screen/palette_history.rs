@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use yinz_bus::command_palette::{
     query::{AgentQuery, ARCHIVE_FIELDS, LIVE_FIELDS},
     AgentAction, HistoryAction, HistoryHeader, HistoryReply, HistoryRow, Instruction, PromptPeer,
+    ResumeScope,
 };
 use yinz_runtime::errors::prelude::*;
 use yinz_types::{
@@ -520,6 +521,18 @@ fn history_button(id: impl Into<String>, label: impl Into<String>) -> Entry {
     }
 }
 
+fn list_title(action: &HistoryAction) -> String {
+    match action {
+        HistoryAction::Workers { .. } => "Workers".into(),
+        HistoryAction::ResumeSearch { scope, .. } => match scope {
+            ResumeScope::All => "Resume past agent".into(),
+            ResumeScope::Worktrees => "Choose a worktree".into(),
+            ResumeScope::Directory(key) => format!("Resume in {}", escape_literal(key)),
+        },
+        _ => "Archived agents".into(),
+    }
+}
+
 fn worker_for(action: &HistoryAction) -> Option<&str> {
     match action {
         HistoryAction::Conversation { worker, .. } => worker.as_deref(),
@@ -860,10 +873,8 @@ impl Screen {
                     }
                 })
         });
-        let title = if matches!(action, HistoryAction::Workers { .. }) {
-            "Workers"
-        } else if matches!(action, HistoryAction::Tools { .. }) {
-            "Tool activity"
+        let title = if matches!(action, HistoryAction::Tools { .. }) {
+            "Tool activity".into()
         } else if matches!(
             action,
             HistoryAction::Conversation {
@@ -871,18 +882,18 @@ impl Screen {
                 ..
             }
         ) {
-            "Worker history"
+            "Worker history".into()
         } else if live.is_some()
             || matches!(
                 action,
                 HistoryAction::Run { .. } | HistoryAction::Hit { .. }
             )
         {
-            "Agent info"
+            "Agent info".into()
         } else {
-            "Archived agents"
+            list_title(&action)
         };
-        state.widget.push_view(view, title.into());
+        state.widget.push_view(view, title.clone());
         let mut entries = Vec::new();
         if live.is_some() {
             entries.push(history_button("history-focus", "Focus"));
@@ -904,10 +915,12 @@ impl Screen {
             state.widget.open_loading_agent_reader();
         } else if matches!(
             action,
-            HistoryAction::Search(_) | HistoryAction::Workers { .. }
+            HistoryAction::Search(_)
+                | HistoryAction::ResumeSearch { .. }
+                | HistoryAction::Workers { .. }
         ) {
             state.widget.set_sections(vec![PluginSection {
-                title: title.into(),
+                title,
                 entries,
                 semantic: true,
                 status: Some("Loading…".into()),
@@ -1213,28 +1226,44 @@ impl Screen {
                     aliases: vec![],
                     kind: EntryKind::Plugin,
                 };
-                if matches!(browser.action, HistoryAction::Search(_)) {
-                    entries.push(entry(
+                let filters = || {
+                    entry(
                         "history-filters".into(),
                         "Filters…".into(),
-                        "provider project session host run since".into(),
-                    ));
+                        ARCHIVE_FIELDS.join(" "),
+                    )
+                };
+                if matches!(browser.action, HistoryAction::Search(_)) {
+                    entries.push(filters());
                 }
                 for r in rows {
                     let id = format!("history:{}:{}", state.widget.view(), r.id);
                     browser.rows.insert(id.clone(), r.action);
                     entries.push(entry(id, r.label, r.description));
                 }
+                // In the resume picker Enter acts on the first matching run.
+                if matches!(
+                    browser.action,
+                    HistoryAction::ResumeSearch {
+                        scope: ResumeScope::All | ResumeScope::Directory(_),
+                        ..
+                    }
+                ) {
+                    entries.push(filters());
+                }
                 entries.push(entry(
                     "history-refresh".into(),
                     "Refresh".into(),
                     String::new(),
                 ));
-                if status.contains("Partial") {
-                    state.widget.set_error(status.clone());
+                // A large archive normally has more results. Show the limit
+                // above the list without clearing an Enter waiting for results.
+                let mut title = list_title(&browser.action);
+                if status.starts_with("Partial results") {
+                    title.push_str(" · Partial results");
                 }
                 state.widget.set_sections(vec![PluginSection {
-                    title: "Archived agents".into(),
+                    title,
                     entries,
                     semantic: true,
                     status: Some(status),
@@ -1400,7 +1429,13 @@ impl Screen {
             };
         }
         match &mut browser.action {
-            HistoryAction::Search(query) => {
+            HistoryAction::ResumeSearch {
+                scope: ResumeScope::Worktrees,
+                query,
+            } => {
+                query.text = state.widget.query().into();
+            },
+            HistoryAction::Search(query) | HistoryAction::ResumeSearch { query, .. } => {
                 match AgentQuery::parse(state.widget.query(), ARCHIVE_FIELDS) {
                     Ok(parsed) => *query = parsed,
                     Err(error) => {
@@ -1794,7 +1829,7 @@ impl Screen {
             },
             _ => {
                 let live = browser.live.clone().filter(|live| match &action {
-                    HistoryAction::Search(_) => false,
+                    HistoryAction::Search(_) | HistoryAction::ResumeSearch { .. } => false,
                     HistoryAction::Run { id, .. }
                     | HistoryAction::Conversation { id, .. }
                     | HistoryAction::Workers { id }

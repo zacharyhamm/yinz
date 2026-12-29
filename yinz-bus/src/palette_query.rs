@@ -18,7 +18,20 @@ pub const LIVE_FIELDS: &[&str] = &[
     "detail",
     "waiting",
 ];
-pub const ARCHIVE_FIELDS: &[&str] = &["provider", "project", "session", "host", "run", "since"];
+pub const ARCHIVE_FIELDS: &[&str] = &[
+    "worktree",
+    "provider",
+    "project",
+    "session",
+    "host",
+    "run",
+    "since",
+    "directory",
+    "title",
+    "agent-session",
+    "target",
+    "outcome",
+];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AgentQuery {

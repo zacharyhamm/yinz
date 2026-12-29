@@ -332,6 +332,14 @@ pub struct SavedProject {
 #[path = "palette_query.rs"]
 pub mod query;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResumeScope {
+    All,
+    Worktrees,
+    /// Exact location key, including the remote host when present.
+    Directory(String),
+}
+
 #[derive(Clone, Debug)]
 pub enum HistoryAction {
     Tools {
@@ -354,6 +362,10 @@ pub enum HistoryAction {
         revision: u64,
     },
     Search(query::AgentQuery),
+    ResumeSearch {
+        scope: ResumeScope,
+        query: query::AgentQuery,
+    },
     Run {
         id: String,
         from: Option<u64>,

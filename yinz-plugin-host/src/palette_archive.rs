@@ -1,0 +1,455 @@
+//! Search recorded runs without reading whole conversations on each keystroke.
+use super::super::still_wanted;
+use super::{row, run_action, Reader, Sessions};
+use agent_proto::{
+    agents::{rows, AgentRunHeader},
+    launch::recorded_directory,
+    run_history::{self as history, MAX_RUNS},
+    store::Backend,
+};
+use project_data::{location::Location, projects};
+use std::collections::{BTreeMap, BTreeSet};
+use yinz_bus::command_palette::{
+    query::AgentQuery, AgentRequest, HistoryAction, HistoryReply, HistoryRow, ResumeScope,
+};
+use yinz_tile::prelude::*;
+
+const MAX_HEADERS: usize = 20_000;
+const MAX_HITS: usize = 4_000;
+
+#[derive(Clone, Copy)]
+struct Hit {
+    id: i64,
+    revision: u64,
+}
+
+/// Search the indexed text, including the tool text written by agent-service.
+/// Only read row identities here. A single tool result can fill a fetch by itself.
+fn entry_hits(
+    request: &AgentRequest,
+    backend: &Reader<'_>,
+    text: &str,
+) -> Result<(BTreeMap<String, Hit>, bool), String> {
+    let mut hits = BTreeMap::new();
+    // Literal words, including pasted paths and punctuation, never FTS operators.
+    let words = text
+        .split_whitespace()
+        .filter(|word| word.chars().any(char::is_alphanumeric))
+        .map(|word| format!("\"{}\"", word.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if words.is_empty() {
+        return Ok((hits, false));
+    }
+    let query = FetchRequest::entity(rows::ENTRY_ENTITY)
+        .search(words)
+        .select(["id", "run_id", "revision"])
+        .sort_by("id", SortDir::Desc)
+        .limit(MAX_FETCH_ROWS);
+    let mut offset = 0;
+    loop {
+        still_wanted(request)?;
+        let page = backend.fetch(&query.clone().offset(offset as u32))?;
+        for row in &page.rows {
+            if let [DataValue::Int(id), DataValue::Text(run), DataValue::Int(rev)] = row.as_slice()
+            {
+                hits.entry(run.clone()).or_insert(Hit {
+                    id: *id,
+                    revision: *rev as u64,
+                });
+            }
+        }
+        offset += page.len();
+        if !page.truncated || page.is_empty() || offset >= MAX_HITS {
+            return Ok((hits, page.truncated));
+        }
+    }
+}
+
+// Discard obvious misses in SQLite before decoding JSON. Keep the final typed
+// checks below: the stored JSON also contains keys, escaped text and legacy
+// ownership. SQLite LIKE only folds ASCII.
+fn header_candidates(
+    scope: Option<&ResumeScope>,
+    query: &AgentQuery,
+    projects: &projects::Registry,
+    hits: &BTreeMap<String, Hit>,
+) -> FetchRequest {
+    let mut headers = FetchRequest::entity(rows::RUN_ENTITY)
+        .filter(Pred::not_null("header"))
+        .select(["id", "header", "host_id", "yinz_session_name"])
+        .sort_by("id", SortDir::Desc);
+    if let Some(ResumeScope::Directory(key)) = scope {
+        let path = Location::parse(key).path;
+        if let Some(name) = std::path::Path::new(&path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            && !name.contains(['"', '\\'])
+            && !name.contains(char::is_control)
+        {
+            headers = headers.filter(Pred::contains("header", name));
+        }
+    }
+    let in_json = |s: &str| {
+        !s.is_empty()
+            && s.is_ascii()
+            && !s.contains(['"', '\\', '@', ':'])
+            && !s.contains(char::is_control)
+    };
+    for key in ["worktree", "directory"] {
+        if let Some(path) = query.filters.get(key)
+            && in_json(path)
+        {
+            headers = headers.filter(Pred::contains("header", path));
+        }
+    }
+    let needle = query.text.trim().to_lowercase();
+    if !matches!(scope, Some(ResumeScope::Directory(_)))
+        && in_json(&needle)
+        && !["local", "session stopped"]
+            .iter()
+            .any(|field| field.contains(&needle))
+        && !projects
+            .values()
+            .any(|project| project.name.to_lowercase().contains(&needle))
+    {
+        let mut pred = Pred::contains("header", &needle)
+            .or(Pred::contains("host_id", &needle))
+            .or(Pred::contains("yinz_session_name", &needle));
+        if !hits.is_empty() {
+            pred = pred.or(Pred::is_in("uid", hits.keys().cloned()));
+        }
+        headers = headers.filter(pred);
+    }
+    headers
+}
+
+/// An older checkout can be absent from even thousands of global matches.
+/// Within one selected directory we can search each run's revision index
+/// directly, including literal fragments inside words.
+fn run_hit(backend: &Reader<'_>, id: &str, text: &str) -> Result<Option<Hit>, String> {
+    let mut query = FetchRequest::entity(rows::ENTRY_ENTITY)
+        .filter(Pred::eq("run_id", id))
+        .sort_by("revision", SortDir::Desc)
+        .select(["id", "revision"])
+        .limit(1);
+    for word in text.split_whitespace() {
+        query = query.filter(Pred::contains("text", word));
+    }
+    let page = backend.fetch(&query)?;
+    Ok(match page.rows.first().map(Vec::as_slice) {
+        Some([DataValue::Int(id), DataValue::Int(revision)]) => Some(Hit {
+            id: *id,
+            revision: *revision as u64,
+        }),
+        _ => None,
+    })
+}
+
+fn filters_match(
+    query: &AgentQuery,
+    h: &AgentRunHeader,
+    project: &str,
+    directory: &str,
+    outcome: &str,
+) -> bool {
+    query.filters.iter().all(|(key, value)| {
+        let contains = |s: &str| s.to_lowercase().contains(&value.to_lowercase());
+        match key.as_str() {
+            "since" => value
+                .parse::<i64>()
+                .is_ok_and(|since| h.started_at_ms >= since),
+            "host" if h.host_id.is_empty() && query.filters.contains_key("session") => true,
+            "host" => h.host_id.as_str().eq_ignore_ascii_case(value),
+            "session" => h.yinz_session_name.as_str().eq_ignore_ascii_case(value),
+            "provider" => h.kind.eq_ignore_ascii_case(value),
+            "project" => project.eq_ignore_ascii_case(value),
+            "run" => h.id.eq_ignore_ascii_case(value),
+            "agent-session" => h.session_id.eq_ignore_ascii_case(value),
+            "target" => h
+                .host
+                .as_deref()
+                .unwrap_or("local")
+                .eq_ignore_ascii_case(value),
+            "outcome" => outcome.eq_ignore_ascii_case(value),
+            "title" => contains(&h.title),
+            "worktree" | "directory" => {
+                contains(directory)
+                    || h.cwd.as_deref().is_some_and(contains)
+                    || h.bubblewrap.as_deref().is_some_and(contains)
+            },
+            _ => false,
+        }
+    })
+}
+
+fn record_matches(
+    h: &AgentRunHeader,
+    needle: &str,
+    project: &str,
+    directory: &str,
+    outcome: &str,
+) -> bool {
+    let summary = h.summary.as_ref();
+    [
+        h.title.as_str(),
+        &h.id,
+        &h.session_id,
+        &h.kind,
+        h.host_id.as_str(),
+        h.yinz_session_name.as_str(),
+        project,
+        directory,
+        outcome,
+        h.cwd.as_deref().unwrap_or_default(),
+        h.bubblewrap.as_deref().unwrap_or_default(),
+        h.host.as_deref().unwrap_or("local"),
+        h.settings.model.as_deref().unwrap_or_default(),
+        h.settings.effort.as_deref().unwrap_or_default(),
+        h.previous_run_id.as_deref().unwrap_or_default(),
+        h.origin_run_id.as_deref().unwrap_or_default(),
+        summary.map_or("", |s| &s.title),
+        summary.map_or("", |s| &s.text),
+    ]
+    .iter()
+    .any(|field| field.to_lowercase().contains(needle))
+}
+
+pub(super) fn search(
+    request: &AgentRequest,
+    backend: &Reader<'_>,
+    sessions: &Sessions<'_>,
+    projects: &projects::Registry,
+    query: &AgentQuery,
+    scope: Option<&ResumeScope>,
+) -> Result<HistoryReply, String> {
+    let worktrees = matches!(scope, Some(ResumeScope::Worktrees));
+    let needle = query.text.trim().to_lowercase();
+    let scoped = matches!(scope, Some(ResumeScope::Directory(_)));
+    let (hits, mut partial) = if worktrees || scoped || needle.is_empty() {
+        (BTreeMap::new(), false)
+    } else {
+        entry_hits(request, backend, &query.text)?
+    };
+    let mut rows = Vec::new();
+    let mut previews = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    let now = agent_proto::agents::now_ms();
+    // Walk the primary key newest first. Avoid sorting and re-reading the entire
+    // archive for every page of headers, including on pre-upgrade databases.
+    let headers = header_candidates(scope, query, projects, &hits);
+    let mut next = headers.clone().limit(100);
+    let mut scanned = 0;
+    let mut searched_runs = 0;
+    'pages: loop {
+        still_wanted(request)?;
+        let page = backend.fetch(&next)?;
+        scanned += page.len();
+        for h in rows::run_headers_from_rows(&page) {
+            let location = recorded_directory(&h).map(|cwd| Location::new(h.host.as_deref(), cwd));
+            let directory = location.as_ref().map(Location::key).unwrap_or_default();
+            if matches!(scope, Some(ResumeScope::Directory(key)) if *key != directory) {
+                continue;
+            }
+            if worktrees && seen.contains(&directory) {
+                continue;
+            }
+            let directory_match = worktrees && directory.to_lowercase().contains(&needle);
+            let project = if query.filters.contains_key("project")
+                || (!needle.is_empty() && !directory_match && !hits.contains_key(&h.id))
+            {
+                location
+                    .as_ref()
+                    .and_then(|loc| projects::for_cwd(projects, loc))
+                    .map_or("", |p| p.name.as_str())
+            } else {
+                ""
+            };
+            if worktrees && !directory_match && !project.to_lowercase().contains(&needle) {
+                continue;
+            }
+            let outcome = sessions.outcome(&h);
+            if !filters_match(query, &h, project, &directory, &outcome) {
+                continue;
+            }
+            let mut hit = hits.get(&h.id).copied();
+            let needs_entry = !worktrees
+                && !needle.is_empty()
+                && hit.is_none()
+                && !record_matches(&h, &needle, project, &directory, &outcome);
+            if needs_entry && !scoped {
+                continue;
+            }
+            if scope.is_some() {
+                if sessions.resume_plan(&h).is_err() {
+                    continue;
+                }
+            } else if sessions.may_be_live(&h) {
+                continue;
+            }
+            if needs_entry {
+                if searched_runs >= MAX_RUNS {
+                    // Still consider older metadata matches, even after the entry budget.
+                    partial = true;
+                    continue;
+                }
+                still_wanted(request)?;
+                searched_runs += 1;
+                let Some(found) = run_hit(backend, &h.id, &query.text)? else {
+                    continue;
+                };
+                hit = Some(found);
+            }
+            if rows.len() == MAX_RUNS {
+                partial = true;
+                break 'pages;
+            }
+            if worktrees {
+                seen.insert(directory.clone());
+                rows.push(row(
+                    directory.clone(),
+                    directory.clone(),
+                    h.title,
+                    HistoryAction::ResumeSearch {
+                        scope: ResumeScope::Directory(directory),
+                        query: Default::default(),
+                    },
+                ));
+                continue;
+            }
+            if let Some(hit) = hit {
+                previews.insert(hit.id, rows.len());
+            }
+            rows.push(run_row(
+                h,
+                scope.is_some(),
+                hit,
+                &directory,
+                &outcome,
+                now,
+                &query.text,
+            ));
+        }
+        if !page.truncated {
+            break;
+        }
+        if scanned >= MAX_HEADERS {
+            partial = true;
+            break;
+        }
+        let Some(DataValue::Int(last)) = page.rows.last().and_then(|row| row.first()) else {
+            return Err("Missing archive cursor".into());
+        };
+        next = headers
+            .clone()
+            .filter(Pred::lt("id", *last))
+            .limit(MAX_FETCH_ROWS.min((MAX_HEADERS - scanned) as u32));
+    }
+    add_previews(request, backend, &mut rows, previews, &query.text)?;
+    let status = match scope {
+        Some(_) if rows.is_empty() => "No matching resumable agents",
+        Some(ResumeScope::Worktrees) => "Recorded directories · Enter chooses a worktree",
+        Some(ResumeScope::Directory(_)) => "Search this directory · Enter resumes in a new pane",
+        Some(ResumeScope::All) => "Search history or use worktree:… · Enter resumes in a new pane",
+        None => "Ended runs · all stored hosts and sessions",
+    };
+    Ok(HistoryReply::Rows {
+        rows,
+        status: if partial {
+            format!("Partial results · {status}")
+        } else {
+            status.into()
+        },
+    })
+}
+
+fn run_row(
+    h: AgentRunHeader,
+    resume: bool,
+    hit: Option<Hit>,
+    directory: &str,
+    outcome: &str,
+    now: i64,
+    text: &str,
+) -> HistoryRow {
+    let age = agent_proto::agents::short_age(now, h.ended_at_ms.unwrap_or(h.started_at_ms));
+    let mut description = h.kind.clone();
+    if !h.settings.is_empty() {
+        description.push_str(" · ");
+        description.push_str(&h.settings.summary());
+    }
+    description.push_str(&format!(" · {} · {outcome}", h.yinz_session_name));
+    let (label, action) = if resume {
+        let name = if h.title.is_empty() || h.title == "agent run" {
+            &h.session_id
+        } else {
+            &h.title
+        };
+        let folder = directory.rsplit('/').next().unwrap_or(directory);
+        let target = h
+            .host
+            .as_ref()
+            .map_or_else(|| folder.to_owned(), |host| format!("@{host}:{folder}"));
+        (
+            format!("{name} · {target} · {age}"),
+            HistoryAction::Resume { id: h.id.clone() },
+        )
+    } else {
+        description.push_str(&format!(" · {age}"));
+        let action = match hit {
+            Some(hit) => HistoryAction::Hit {
+                id: h.id.clone(),
+                revision: hit.revision,
+            },
+            None => run_action(&h.id, None),
+        };
+        (h.title, action)
+    };
+    if !directory.is_empty() {
+        description.push_str(&format!(" · {directory}"));
+    }
+    if hit.is_none()
+        && let Some(summary) = &h.summary
+    {
+        description.push_str(&format!(" · {}", history::snippet(&summary.text, text)));
+    }
+    row(h.id, label, description, action)
+}
+
+fn add_previews(
+    request: &AgentRequest,
+    backend: &Reader<'_>,
+    rows: &mut [HistoryRow],
+    previews: BTreeMap<i64, usize>,
+    text: &str,
+) -> Result<(), String> {
+    if previews.is_empty() {
+        return Ok(());
+    }
+    let mut query = FetchRequest::entity(rows::ENTRY_ENTITY)
+        .filter(Pred::is_in("id", previews.keys().copied()))
+        .select(["id", "text"])
+        .limit(MAX_RUNS as u32);
+    loop {
+        still_wanted(request)?;
+        let page = backend.fetch(&query)?;
+        for row in page.rows {
+            if let [DataValue::Int(id), DataValue::Text(value)] = row.as_slice()
+                && let Some(index) = previews.get(id)
+            {
+                let row = &mut rows[*index];
+                let snippet = history::snippet(value, text);
+                if matches!(row.action, HistoryAction::Resume { .. }) {
+                    row.description = format!("{snippet} · {}", row.description);
+                } else {
+                    row.description.push_str(&format!(" · {snippet}"));
+                }
+            }
+        }
+        let Some(cursor) = page.next_cursor else {
+            break;
+        };
+        query = query.after_id(cursor);
+    }
+    Ok(())
+}

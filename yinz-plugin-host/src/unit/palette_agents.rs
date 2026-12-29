@@ -4390,3 +4390,182 @@ fn retired_provider_history_remains_readable_after_reopen() {
     assert!(reply.unwrap_err().contains("Provider is unavailable"));
     assert!(commands.is_empty());
 }
+
+#[test]
+fn resume_picker_searches_records_and_history_and_rechecks_the_directory() {
+    use agent_proto::agents::{rows, Summary};
+    use yinz_bus::command_palette::{
+        query::{AgentQuery, ARCHIVE_FIELDS},
+        HistoryAction, HistoryReply, ResumeScope,
+    };
+    let (temp, data) = repository();
+    let original = temp.path().join("Feature Tree");
+    fs::create_dir(&original).unwrap();
+    let mut recorded = recorded_run(temp.path());
+    recorded.start_cwd = Some(original.to_str().unwrap().into());
+    recorded.settings = yinz_types::agent::AgentSettings::new(Some("gpt-5"), Some("high"));
+    recorded.summary = Some(Summary {
+        title: "Fix checkout".into(),
+        text: "Update the ledger".into(),
+        awaiting: false,
+        hash: 0,
+        created_at_ms: None,
+    });
+    recorded.entries[0].text = "ledger payment rejected".into();
+    let mut other = recorded.clone();
+    other.id = "codex:other".into();
+    other.session_id = "other".into();
+    other.start_cwd = None;
+    for record in [&recorded, &other] {
+        data.plugin_data()
+            .apply(
+                project_data::store::SHARED,
+                &rows::run_mutations(record, REV_ABSENT),
+            )
+            .unwrap();
+    }
+    let execute = |action| run(&request(temp.path(), AgentAction::History(action)), &data);
+    let search = |scope, text| {
+        let query = AgentQuery::parse(text, ARCHIVE_FIELDS).unwrap();
+        let (reply, commands) = execute(HistoryAction::ResumeSearch { scope, query });
+        let AgentReply::History(HistoryReply::Rows { rows, .. }) = reply.unwrap() else {
+            panic!()
+        };
+        assert!(commands.is_empty());
+        rows
+    };
+    for text in [
+        r#"worktree:"feature tree" PAYMENT"#,
+        "worktree:feature ledger",
+        "directory:feature checkout",
+        "worktree:feature gpt-5",
+        "worktree:feature project",
+        "worktree:feature old-session",
+        "worktree:feature codex:archived",
+        "worktree:feature previous",
+        "worktree:feature update",
+        "worktree:feature outcome:completed title:checkout",
+        "worktree:feature agent-session:archived target:local",
+        "feature",
+    ] {
+        let rows = search(ResumeScope::All, text);
+        assert_eq!(rows.len(), 1, "{text}");
+        assert!(rows[0].description.contains("Feature Tree"));
+        assert!(matches!(&rows[0].action, HistoryAction::Resume {id} if id == &recorded.id));
+    }
+    assert!(search(ResumeScope::All, "worktree:absent payment").is_empty());
+    let directories = search(ResumeScope::Worktrees, "feature");
+    assert_eq!(directories.len(), 1);
+    let HistoryAction::ResumeSearch { scope, .. } = &directories[0].action else {
+        panic!()
+    };
+    let matches = search(scope.clone(), "payment");
+    assert_eq!(matches.len(), 1);
+    assert!(matches[0].description.contains("ledger payment rejected"));
+    let (reply, commands) = execute(matches[0].action.clone());
+    assert!(matches!(reply.unwrap(), AgentReply::Launched(_)));
+    assert_eq!(commands[0].cwd.as_deref(), Some(original.as_path()));
+    assert!(commands[0].args.iter().any(|arg| arg == "archived"));
+    fs::remove_dir(original).unwrap();
+    let (reply, commands) = execute(matches[0].action.clone());
+    assert!(reply.unwrap_err().contains("no longer exists"));
+    assert!(commands.is_empty());
+    assert!(search(scope.clone(), "").is_empty());
+}
+
+#[test]
+fn resume_worktrees_group_only_launchable_runs_and_separate_remote_paths() {
+    use agent_proto::agents::{rows, RunOutcome};
+    use yinz_bus::command_palette::{HistoryAction, HistoryReply, ResumeScope};
+    let (temp, data) = repository();
+    for id in [
+        "first", "second", "remote", "live", "foreign", "missing", "retired",
+    ] {
+        let mut h = recorded_run(temp.path());
+        h.id = format!("codex:{id}");
+        h.session_id = id.into();
+        match id {
+            "live" => h.outcome = RunOutcome::Active,
+            "foreign" => h.host_id = HostId::new("elsewhere"),
+            "missing" => h.session_id.clear(),
+            "retired" => h.kind = "opencode".into(),
+            "remote" => h.host = Some("builder".into()),
+            _ => {},
+        }
+        data.plugin_data()
+            .apply(
+                project_data::store::SHARED,
+                &rows::run_mutations(&h, REV_ABSENT),
+            )
+            .unwrap();
+    }
+    let search = |action| {
+        let (reply, commands) = run(&request(temp.path(), AgentAction::History(action)), &data);
+        assert!(commands.is_empty());
+        let AgentReply::History(HistoryReply::Rows { rows, .. }) = reply.unwrap() else {
+            panic!()
+        };
+        rows
+    };
+    let worktrees = search(HistoryAction::ResumeSearch {
+        scope: ResumeScope::Worktrees,
+        query: Default::default(),
+    });
+    assert_eq!(worktrees.len(), 2);
+    for tree in worktrees {
+        let rows = search(tree.action);
+        let mut ids: Vec<_> = rows.iter().map(|r| r.id.as_str()).collect();
+        ids.sort_unstable();
+        if tree.label.starts_with("@builder:") {
+            assert_eq!(ids, ["codex:remote"]);
+        } else {
+            assert_eq!(ids, ["codex:first", "codex:second"]);
+        }
+    }
+}
+
+#[test]
+fn resume_picker_finds_older_runs_beyond_the_first_page_and_limits_matches() {
+    use agent_proto::agents::rows;
+    use yinz_bus::command_palette::{
+        query::{AgentQuery, ARCHIVE_FIELDS},
+        HistoryAction, HistoryReply, ResumeScope,
+    };
+    let (temp, data) = repository();
+    let mut record = recorded_run(temp.path());
+    record.entries[0].text = "sharedword".into();
+    let mut writes = Vec::new();
+    for i in 0..110 {
+        record.id = format!("codex:{i}");
+        record.session_id = i.to_string();
+        record.yinz_session_name = if i == 0 {
+            "older".into()
+        } else {
+            "later".into()
+        };
+        writes.extend(rows::run_mutations(&record, REV_ABSENT));
+    }
+    data.plugin_data()
+        .apply(project_data::store::SHARED, &writes)
+        .unwrap();
+    let search = |text| {
+        let action = HistoryAction::ResumeSearch {
+            scope: ResumeScope::All,
+            query: AgentQuery::parse(text, ARCHIVE_FIELDS).unwrap(),
+        };
+        let (reply, commands) = run(&request(temp.path(), AgentAction::History(action)), &data);
+        assert!(commands.is_empty());
+        let AgentReply::History(HistoryReply::Rows { rows, status }) = reply.unwrap() else {
+            panic!()
+        };
+        (rows, status)
+    };
+    let (rows, status) = search("sharedword");
+    assert_eq!(rows.len(), agent_proto::run_history::MAX_RUNS);
+    assert_eq!(rows[0].id, "codex:109");
+    assert!(status.contains("Partial"));
+    let (rows, status) = search("sharedword session:older");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, "codex:0");
+    assert!(!status.contains("Partial"));
+}

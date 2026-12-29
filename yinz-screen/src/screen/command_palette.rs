@@ -11,6 +11,7 @@ pub(super) mod themes;
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
+use yinz_bus::command_palette::{HistoryAction, ResumeScope};
 use yinz_bus::screen::ScreenInstruction;
 use yinz_bus::ServerInstruction;
 use yinz_runtime::errors::prelude::*;
@@ -829,7 +830,7 @@ impl Screen {
 enum Builtin {
     Theme(String),
     Inspect(history::LiveAgent),
-    Archive,
+    Archive(Option<ResumeScope>),
     AgentFilters,
     Agent(yinz_bus::command_palette::AgentAction),
     Action(Action),
@@ -937,7 +938,23 @@ impl Screen {
             "archived-agents",
             "Archived agents…",
             &["history resume"],
-            Builtin::Archive,
+            Builtin::Archive(None),
+        );
+        command(
+            "resume-past-agent",
+            "Resume past agent…",
+            &[
+                "resume agent",
+                "search agent history",
+                "continue conversation",
+            ],
+            Builtin::Archive(Some(ResumeScope::All)),
+        );
+        command(
+            "resume-agent-by-worktree",
+            "Resume agent by worktree…",
+            &["resume past agent by directory", "checkout folder"],
+            Builtin::Archive(Some(ResumeScope::Worktrees)),
         );
         command(
             "agent-filters",
@@ -1740,8 +1757,12 @@ impl Screen {
                 self.open_palette_history(client, Some(agent), None);
                 return;
             },
-            Builtin::Archive => {
-                self.open_palette_history(client, None, None);
+            Builtin::Archive(scope) => {
+                let action = scope.map(|scope| HistoryAction::ResumeSearch {
+                    scope,
+                    query: Default::default(),
+                });
+                self.open_palette_history(client, None, action);
                 return;
             },
             Builtin::AgentFilters => {
