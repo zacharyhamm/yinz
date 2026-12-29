@@ -393,6 +393,14 @@ impl ForwardedWindow {
         self.app.drawn_rows()
     }
 
+    /// Cursor drawn on the main grid, including any preedit displacement.
+    pub fn drawn_cursor(&self) -> Option<(usize, usize)> {
+        self.app.with_next_draw(|draw| {
+            let (cursor, visible) = draw.cursor_trail_state();
+            visible.then_some((cursor.row, cursor.col))
+        })
+    }
+
     /// The text of the grid's rows in the last frame.
     pub fn applied_rows(&self) -> Vec<String> {
         (0..self.app.state.size().rows)

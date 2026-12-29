@@ -277,9 +277,11 @@ remote container's network interface.
 | `Clean` | unshaped | none | unshaped |
 | `Rtt150` | 150 ms | 1% | 512 kbit/s |
 | `Rtt500` | 500 ms | 5% | 128 kbit/s |
+| `Hotel` | 160 ms nominal | 0.5% | 10 Mbit/s |
 | `Zeus` | 200 ms nominal | 2% | 5 Mbit/s |
 | `Cut` | none | 100% | none |
 
+`Hotel` models hotel Wi-Fi with 80 ms delay and 20 ms jitter each way.
 `Zeus` is synthetic. Only ping was measured on Zeus. In each direction
 the fixture applies 100 ms delay with 30 ms jitter, 2% random loss and
 a 5 Mbit/s limit. Jitter can reorder packets. The loss probe tracks
@@ -313,6 +315,127 @@ second relay simulates a change in client address.
 If `tc` fails, check the container engine's kernel for `netem`, `tbf`,
 `prio`, `ingress`, `matchall` and `mirred`. Only the remote container
 uses `NET_ADMIN` for its own network namespace.
+
+### Native navigation over QUIC
+
+Run from a clean commit on Linux. Reserve the shared Docker fixture for
+this sequence. The local control also uses the worktree binary and test
+environment prepared here.
+
+```sh
+cargo x remote-test --build
+cargo x test -- -p yinz-test-support -E 'test(remote_link)' --no-tests fail
+cargo x test -- -p yinz-server --test remote_pane_ssh --run-ignored only -j 1 --no-capture -E 'test(link_profiles_ssh::hotel)' --no-tests fail
+cargo x test -- -p yinz --bin yinz --run-ignored only -j 1 --no-capture -E 'test(native_terminal_remote_ssh::sequential_ssh::quic_navigation)' --no-tests fail
+```
+
+The [probe](../src/unit/navigation.rs) opens a 60 × 16 display-free
+native window. The local control connects directly to a debug server
+over a Unix socket. Each remote run attaches on Clean to a fresh Debian
+release server, verifies one QUIC helper and no SSH forward, then applies
+the profile before the first move. It checks transport again at the end
+and rejects recovery. As in the typing probe, a missing QUIC helper
+before measurement allows up to three fresh setups in total. No measured
+run is retried. Connection setup is outside the timing interval.
+
+The window starts on HOME. Cold means the first visit to the other tab
+in this attachment, with WEST and EAST tiled side by side. Warm means
+returning to either previously seen tab. Each focus move starts with
+both prompts visible. The test sends a mapped key (`n`, `l` or `h`) and
+immediately sends a different digit for each move, without pumping the
+window between them. Before continuing it waits for the destination
+echo and compares all three raw input logs with the full expected
+histories. After timing ends, the probe types a distinct end marker in
+each pane through the same input path. Each recorder logs its marker
+before echoing it. The probe waits for all three echoes before comparing
+the complete logs again, so a duplicate queued in a hidden pane also
+fails the run.
+
+Both clocks start immediately before the navigation key. **Applied**
+is the first observed server frame with the visible cursor at the
+destination prompt. **Draw** is the first matching next-draw text and
+cursor from the native renderer. These checks run in that order on
+each window turn, so the small difference includes observation cost.
+The cursor distinguishes a focus change from a repaint of the same
+two prompts. This measures client observation of server state and
+draw readiness. Server execution time, GPU submission, compositor
+latency and physical presentation are unmeasured.
+
+#### Baseline for #1444
+
+Linux x86-64, clean commit `5c8dcaa4a63bf369103dfbef29ce6ad83713a021`.
+Each cell gives **draw / applied** in milliseconds, with the median
+of the four observations for each repeated action. The single cold
+sample per profile and these small medians are descriptive only.
+
+| Link | Cold (1) | Warm (4) | Visible focus (4) |
+|---|---:|---:|---:|
+| Local | 16.44 / 16.39 | 15.76 / 15.71 | 15.70 / 15.64 |
+| Clean | 13.28 / 13.24 | 13.21 / 13.17 | 12.74 / 12.70 |
+| Hotel Wi-Fi | 172.19 / 172.12 | 176.44 / 176.40 | 182.72 / 182.69 |
+| Synthetic Zeus | 174.87 / 174.84 | 225.62 / 225.56 | 237.70 / 237.67 |
+
+The independent Hotel probe measured 160.46 ms median UDP round trip,
+0.49% loss up and 0.43% down, and 10.00 Mbit/s in both directions.
+After the guard dropped, UDP and TCP round trips were below 0.1 ms
+and the guest had no shaping devices or filters left.
+
+#### What the window can preview
+
+The following paths describe current behavior. No preview is enabled.
+
+* **Mapped shortcuts.** Native `App::pane_press` uses
+  `keyboard::key_message` and `send_input`. The server's
+  [client router](../yinz-server/src/client_router.rs) resolves the
+  current mode, bindings and input layers. [Routing](../yinz-routing/src/lib.rs)
+  sends `SwitchTabNext` or a directional focus instruction to the screen.
+  A local key alone cannot prove the remote action. The rendered grid
+  has no ordered list of stable tab identities. After a tab reorder,
+  neither the old position nor a cached title identifies the next tab.
+  Wait for the server, even with a warm cached image.
+* **Tab-bar clicks.** `App::mouse` sends measured `PaneMouse` when
+  pane grids are available, otherwise `Action::MouseEvent`. A bar token
+  identifies the bar. The [builtin](../yinz-builtins/src/tab_bar.rs)
+  owns the viewer's hit regions, invalidates them on destination changes,
+  and translates group positions to global numbers for `SwitchTabTo`.
+  The window cannot tell a tab from a group control by parsing cells.
+  Forward the click and wait for the resulting view.
+* **Directional focus.** For a known move between two simple visible
+  tiles, geometry gives a candidate for a temporary focus outline.
+  [Navigation](../yinz-tab/src/tab/navigation.rs) also checks overlays,
+  floating panes, selectability and fullscreen state. Ambiguous neighbors,
+  unknown bindings and moves that can cross tabs need server resolution.
+* **Pane clicks.** A precise hit gives the visible pane token and grid
+  epoch. [Grid state](../yinz-terminal/src/output/native/pane_grid.rs)
+  retains tokens by pane while present across reorder and drops absent
+  panes. Re-find a token in the new geometry, never by its old index.
+  Discard a preview on changed layout, missing token, popup, resize or
+  reattachment. A token cannot identify a hidden tab. The
+  [mouse handler](../yinz-tab/src/tab/mouse_handler.rs) decides focus,
+  selection and click-through. Limit any hint to an unambiguous tile
+  interior and leave routing to the server.
+
+For a visible target, match its token with the corresponding
+`PaneRect::focused()` in applied geometry. A later frame sequence alone
+proves nothing. With negotiated `INPUT_ACKS`, count sent inputs per
+connection as [IPC](../yinz-ipc/src/ipc.rs) does. An acknowledgement
+covering a mapped key plus matching focus confirms the observed result
+for a direct synchronous move. An older acknowledgement leaves it
+pending. A covering acknowledgement with different focus should clear
+the hint and show server state. It cannot distinguish refusal from a
+superseding move. Mouse actions are uncounted and a plugin can act
+later. Neither an unrelated repaint nor a subsequent key acknowledgement
+proves a click failed. Without a reliable match, expire the hint and
+follow the live frame. Never infer success from a timeout.
+
+Keep previews visual only. Send each event once on the original
+connection, preserve the existing pending-paste queue for keys, and
+never redirect or replay follow-up text into a guessed pane. Mouse
+reports use the direct send path. Wire order alone cannot guarantee
+completion of an asynchronous plugin switch before typing. The measured
+delivery guarantee covers the direct mapped actions only. Existing
+metadata supports a conservative visible-pane hint with server fallback.
+No shared protocol change is required for that scope.
 
 ### Continuous typing over QUIC
 

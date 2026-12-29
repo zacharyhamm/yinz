@@ -65,6 +65,7 @@ fn remote_link_switches_in_place_and_restores_on_drop() {
     assert_eq!(stub.log(), ["shape 250 5 128 64"]);
     link.set(Profile::Cut).unwrap();
     link.set(Profile::Clean).unwrap();
+    link.set(Profile::Hotel).unwrap();
     link.set(Profile::Zeus).unwrap();
     link.set(Profile::Rtt150).unwrap();
     drop(link);
@@ -74,6 +75,7 @@ fn remote_link_switches_in_place_and_restores_on_drop() {
             "shape 250 5 128 64",
             "shape 0 100 512 100",
             "clean",
+            "shape 80 0.5 10000 256 20",
             "shape 100 2 5000 256 30",
             "shape 75 1 512 100",
             "restored"

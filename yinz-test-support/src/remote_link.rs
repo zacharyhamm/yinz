@@ -45,6 +45,8 @@ pub enum Profile {
     Rtt500,
     /// Synthetic 100 ± 30 ms each way, 2% loss, 5 Mbit/s.
     Zeus,
+    /// Hotel Wi-Fi: 80 ± 20 ms each way, 0.5% loss, 10 Mbit/s.
+    Hotel,
     /// Every packet is lost and nothing is told so. Unlike disabling the
     /// Toxiproxy entry, connections stay open.
     Cut,
@@ -62,6 +64,7 @@ impl Profile {
             Profile::Rtt150 => "shape 75 1 512 100",
             Profile::Rtt500 => "shape 250 5 128 64",
             Profile::Zeus => "shape 100 2 5000 256 30",
+            Profile::Hotel => "shape 80 0.5 10000 256 20",
             Profile::Cut => "shape 0 100 512 100",
         }
     }

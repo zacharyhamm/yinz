@@ -14,7 +14,10 @@
 #[path = "continuous_typing_metrics.rs"]
 mod continuous_typing_metrics;
 
+#[path = "."]
 pub(crate) mod sequential_ssh {
+    #[path = "navigation.rs"]
+    mod quic_navigation;
     use super::continuous_typing_metrics::Trace;
     use nix::sys::signal::{kill, Signal};
     use nix::unistd::Pid;

@@ -239,11 +239,15 @@ impl App {
     /// The grid's text as the next draw shows it. A pane with its own text size is not in it.
     #[cfg(any(test, feature = "attachment-test-support"))]
     pub(super) fn drawn_rows(&self) -> Vec<String> {
+        self.with_next_draw(|draw| draw.text_rows())
+    }
+
+    #[cfg(any(test, feature = "attachment-test-support"))]
+    pub(super) fn with_next_draw<T>(&self, read: impl FnOnce(RowContext<'_>) -> T) -> T {
         let preedit = self
             .shown_preedit()
             .filter(|_| self.cursor_surface().is_none());
-        self.drawn_context(&self.state, preedit.as_ref())
-            .text_rows()
+        read(self.drawn_context(&self.state, preedit.as_ref()))
     }
 
     #[cfg(any(test, feature = "attachment-test-support"))]

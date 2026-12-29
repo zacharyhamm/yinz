@@ -90,6 +90,18 @@ const ZEUS: Expected = Expected {
     tcp_kbit: (0.0, 5250.0),
 };
 
+const HOTEL: Expected = Expected {
+    rtt_ms: (118.0, 205.0),
+    datagrams: 8000,
+    in_flight: 128,
+    loss_percent: (0.1, 0.95),
+    offered_kbit: 20_000,
+    offered_for: Duration::from_secs(5),
+    udp_kbit: (8500.0, 11500.0),
+    tcp_bytes: 256 << 10,
+    tcp_kbit: (0.0, 10500.0),
+};
+
 fn assert_within(what: &str, value: f64, (low, high): (f64, f64)) {
     println!("{what}: {value:.2} (expected {low} to {high})");
     assert!(
@@ -504,6 +516,25 @@ fn rtt150_has_its_delay_loss_and_rate_both_ways() {
 #[ignore = "requires the Docker SSH fixture"]
 fn rtt500_has_its_delay_loss_and_rate_both_ways() {
     measure(Profile::Rtt500, &RTT500);
+}
+
+#[test]
+#[ignore = "requires the Docker SSH fixture"]
+fn hotel_has_its_delay_loss_and_rate_both_ways() {
+    measure(Profile::Hotel, &HOTEL);
+}
+
+#[test]
+#[ignore = "requires the Docker SSH fixture"]
+fn hotel_adds_jitter_and_restores_on_drop() {
+    let _probe = Probe::start();
+    let link = LinkProfile::apply(&repo_root(), Profile::Hotel).unwrap();
+    let mut samples = udp_samples(40);
+    samples.sort_unstable_by(f64::total_cmp);
+    assert_within("median UDP RTT", samples[20], (142.0, 178.0));
+    assert_within("UDP RTT spread", samples[36] - samples[3], (16.0, 100.0));
+    drop(link);
+    assert_link_is_clean();
 }
 
 #[test]
