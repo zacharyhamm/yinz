@@ -1160,6 +1160,7 @@ fn preview_requires_a_fresh_live_click_to_open_a_link() {
         builder.push_links(&crate::testing::painter::link_record(&[(1, uri)]));
         builder.push_row(0, 0, &cells(&bar(id, "ab"), |_| {}));
         builder.push_row(1, 0, &cells(uri, |cell| cell.link = 1));
+        builder.push_row(2, 0, &cells("plain text", |_| {}));
         let mut bytes = builder.finish();
         Navigation {
             active: id.into(),
@@ -1221,4 +1222,23 @@ fn preview_requires_a_fresh_live_click_to_open_a_link() {
     let messages = r.sent();
     assert_eq!(messages.len(), 3, "{messages:?}");
     assert!(messages[1].contains("Press") && messages[2].contains("Release"));
+
+    // Keep Ctrl held after switching with the pointer over plain text in both tabs.
+    assert_eq!(draw(&mut r), "a");
+    point_at(&mut r.app, 2, 1);
+    assert!(r.app.link_under_pointer().is_none());
+    r.sent();
+    r.app.modifiers = ModifiersState::CONTROL;
+    r.app.key_pressed(&next, false).unwrap();
+    assert_eq!(draw(&mut r), "b");
+    click(&mut r.app);
+    let messages = r.sent();
+    assert_eq!(messages.len(), 3, "{messages:?}");
+    assert!(messages[0].contains("Right"));
+    for (message, kind) in messages[1..].iter().zip(["Press", "Release"]) {
+        assert!(
+            message.contains(kind) && message.contains("ctrl: true"),
+            "{message}"
+        );
+    }
 }

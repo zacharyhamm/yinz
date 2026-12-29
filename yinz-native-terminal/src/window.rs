@@ -5912,24 +5912,26 @@ impl App {
                     _ => {},
                 }
                 let left_press = button == MouseButton::Left && pressed;
-                let follow_link = left_press
+                let link = if left_press
                     && self.modifiers.control_key()
-                    && self.settings.open_links_enabled();
+                    && self.settings.open_links_enabled()
+                {
+                    self.link_under_pointer()
+                } else {
+                    None
+                };
                 let select = left_press && (self.modifiers.shift_key() || !self.mouse_mode);
-                if self.preview_visible && (follow_link || select) {
-                    // Consume this local gesture, including its release. Only a
-                    // fresh press after presentation may act on the live cells.
+                if link.is_some() || select {
                     self.local_left_press = true;
                     self.last_mouse = None;
-                    self.dismiss_tab_preview();
-                } else if follow_link && let Some(link) = self.link_under_pointer() {
-                    self.local_left_press = true;
-                    self.last_mouse = None;
-                    open_link(&link.uri);
-                } else if select {
-                    self.local_left_press = true;
-                    self.last_mouse = None;
-                    self.start_selection();
+                    if self.preview_visible {
+                        // Only a fresh press after presentation may act on live cells.
+                        self.dismiss_tab_preview();
+                    } else if let Some(link) = link {
+                        open_link(&link.uri);
+                    } else {
+                        self.start_selection();
+                    }
                 } else if !pressed && was_local {
                     self.last_mouse = None;
                     if self.selection_dragging() {
