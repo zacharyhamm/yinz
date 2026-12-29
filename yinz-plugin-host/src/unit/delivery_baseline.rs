@@ -268,9 +268,30 @@ fn measure(
         callbacks * 1_000_000_000 / elapsed, percentile(50), percentile(95));
 }
 
+fn set_delivery_deadline(start: Instant) {
+    // Match the unit override in .config/nextest.toml. All four bridges share
+    // this deadline, while individual executor and worker waits stay capped.
+    rv::set_nextest_deadline(start + Duration::from_secs(300));
+}
+
+#[test]
+fn delivery_bursts_keep_their_wait_after_the_default_cutoff() {
+    // Simulate a minute of earlier cases without delaying the test.
+    let start = Instant::now() - Duration::from_secs(60);
+    set_delivery_deadline(start);
+    for _ in 0..2 {
+        let owner = rv::Owner::new();
+        assert_eq!(owner.deadline, start + Duration::from_secs(297));
+        let wait = yinz_test_support::DEFAULT_WAIT;
+        assert_eq!(rv::remaining(wait), wait);
+        owner.finish();
+    }
+}
+
 #[test]
 #[ignore = "opt-in process-wide delivery measurements, run alone under nextest"]
 fn plugin_delivery_baseline() {
+    set_delivery_deadline(Instant::now());
     println!("delivery,fixture,route,recipients,callbacks,wire_B,host_allocs,host_B,host_peak_B,sdk_allocs,sdk_B,sdk_peak_B,encode_ns,decode_ns,send_ns,read_ns,queue_ns,callbacks_s,p50_ns,p95_ns");
     for recipients in [1, 2] {
         for separate in [false, true] {

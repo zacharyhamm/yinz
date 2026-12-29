@@ -730,6 +730,16 @@ pub(crate) fn reap(audit: Audit) {
 thread_local! {
     static TEST_END: std::cell::OnceCell<Instant> = const { std::cell::OnceCell::new() };
 }
+const REPORT_RESERVE: Duration = Duration::from_secs(3);
+
+/// Set a test-specific nextest limit once, before constructing the first owner.
+pub(crate) fn set_nextest_deadline(kill_at: Instant) {
+    TEST_END.with(|end| {
+        end.set(kill_at - REPORT_RESERVE)
+            .expect("test deadline already initialized");
+    });
+}
+
 pub(crate) fn remaining(limit: Duration) -> Duration {
     TEST_END.with(|end| {
         // Shared wait helpers are also used by legacy fixtures without an owner.
@@ -762,8 +772,9 @@ pub(crate) struct Owner {
 }
 impl Owner {
     pub fn new() -> Self {
-        let deadline =
-            TEST_END.with(|end| *end.get_or_init(|| Instant::now() + Duration::from_secs(57)));
+        let deadline = TEST_END.with(|end| {
+            *end.get_or_init(|| Instant::now() + Duration::from_secs(60) - REPORT_RESERVE)
+        });
         let (tx, messages) = unbounded();
         let (signal, wake) = bounded(1);
         let life = Life {
@@ -1164,7 +1175,7 @@ mod tests {
         // Start at the setup cutoff without sleeping or shortening teardown.
         let now = Instant::now();
         let end = now + Duration::from_secs(12);
-        TEST_END.with(|cell| cell.set(end).unwrap());
+        set_nextest_deadline(end + Duration::from_secs(3));
         for _ in 0..2 {
             let mut owner = Owner::new();
             assert_eq!(owner.deadline, end);
