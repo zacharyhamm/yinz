@@ -28,7 +28,39 @@ const maxInputBytes = 16 * 1024;
 const minWriteGapMs = 40;
 
 // The native terminal stream and its close codes (docs/WEB.md#terminal-socket).
-const streamPath = '/api/agent/term/socket';
+const streamPath = '/api/agent/term/socket?output=binary-v1';
+const maxMessageBytes = 4 * 1024 * 1024;
+const maxHeaderBytes = 1024;
+const headerDecoder = new TextDecoder('utf-8', { fatal: true });
+const cursorEncoder = new TextEncoder();
+// Match the native terminal's maximum size on each axis.
+const validDimension = (n) => Number.isInteger(n) && n > 0 && n <= 4096;
+
+/** Decode only the header. xterm handles output split across messages, including inside UTF-8. */
+export function decodeBinaryFrame(buffer, admission) {
+  if (!(buffer instanceof ArrayBuffer) || buffer.byteLength < 4 || buffer.byteLength > maxMessageBytes) {
+    throw new Error('Invalid terminal message length');
+  }
+  const length = new DataView(buffer).getUint32(0, false);
+  if (!length || length > maxHeaderBytes || 4 + length > buffer.byteLength) {
+    throw new Error('Invalid terminal header length');
+  }
+  const message = JSON.parse(headerDecoder.decode(new Uint8Array(buffer, 4, length)));
+  const frame = message?.terminal;
+  if (message?.type !== 'frame' || !frame || typeof frame !== 'object' || Array.isArray(frame)
+      || 'data' in frame || 'input' in frame
+      || !validDimension(frame.cols) || !validDimension(frame.rows)
+      || typeof frame.cursor !== 'string' || !frame.cursor || /[\uD800-\uDFFF]/u.test(frame.cursor)
+      || cursorEncoder.encode(frame.cursor).length > 64
+      || typeof frame.snapshot !== 'boolean' || typeof frame.snapshot_continues !== 'boolean'
+      || typeof frame.supports_kitty_keyboard_protocol !== 'boolean'
+      || ('input' in message && (!admission || typeof message.input !== 'boolean'))) {
+    throw new Error('Invalid terminal frame');
+  }
+  frame.data = new Uint8Array(buffer, 4 + length);
+  return message;
+}
+
 const pollCodes = new Set([4400, 4403, 4429]);
 const retryCodes = new Set([1001, 1013]);
 const maxRetryMs = 30000;
@@ -445,8 +477,9 @@ export function TermPanel({ env, target, onTargetGone, desktop = false, wide = d
         term.reset();
         term.resize(frame.cols, frame.rows);
       }
-      if (frame.data) {
-        const bytes = Uint8Array.from(atob(frame.data), (c) => c.charCodeAt(0));
+      if (frame.data?.length) {
+        const bytes = typeof frame.data === 'string'
+          ? Uint8Array.from(atob(frame.data), (c) => c.charCodeAt(0)) : frame.data;
         const written = new Promise((done) => term.write(bytes, done));
         active.writing = written;
         await written;
@@ -522,12 +555,13 @@ export function TermPanel({ env, target, onTargetGone, desktop = false, wide = d
         poll();
         return;
       }
+      const { ws } = opened;
+      ws.binaryType = 'arraybuffer';
       stream = opened;
       // Whether nothing has arrived since this stream last took typed keys. A dead
       // connection takes them as a live one does, and can stay open for minutes.
       opened.unanswered = false;
       active.streamInput = false;
-      const { ws } = opened;
       // Set when a step throws: later frames must not advance the cursor past it.
       let broken = false;
       const current = () => !broken && stream === opened && session.current === active;
@@ -543,17 +577,25 @@ export function TermPanel({ env, target, onTargetGone, desktop = false, wide = d
       const enqueue = (step) => {
         chain = chain.then(step).catch(() => {
           broken = true;
-          if (stream === opened) ws.close();
+          if (stream === opened) {
+            // Stop input immediately, even if the close handshake takes time.
+            dropUnsent({ cut: true });
+            ws.close();
+          }
         });
       };
-      ws.addEventListener('message', (event) => {
-        let message = null;
-        try {
-          message = JSON.parse(event.data);
-        } catch { /* Ignored; the server closes a stream it cannot continue. */ }
+      ws.addEventListener('message', ({ data }) => {
         opened.unanswered = false;
         enqueue(async () => {
           if (!current()) return;
+          let message;
+          if (typeof data === 'string') {
+            try {
+              message = JSON.parse(data);
+            } catch { return; } // Legacy peers close a stream they cannot continue.
+          } else {
+            message = decodeBinaryFrame(data, firstFrameAt === null);
+          }
           if (message?.type === 'frame' && message.terminal) {
             answered = true;
             streamed = true;

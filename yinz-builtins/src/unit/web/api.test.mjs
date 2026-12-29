@@ -863,6 +863,86 @@ test('view modules import without a DOM; DOM entry points parse as ES modules', 
   }
 });
 
+const { decodeBinaryFrame } = await import(staticUrl('views/term.js'));
+const exampleHeader = '{"type":"frame","terminal":{"cols":120,"rows":40,"cursor":"abc:1024","snapshot":false,"snapshot_continues":false,"supports_kitty_keyboard_protocol":false},"input":true}';
+
+function binaryMessage(header, output = []) {
+  const json = Buffer.from(header);
+  const bytes = new Uint8Array(4 + json.length + output.length);
+  new DataView(bytes.buffer).setUint32(0, json.length);
+  bytes.set(json, 4);
+  bytes.set(output, 4 + json.length);
+  return bytes.buffer;
+}
+
+test('binary-v1 shared example keeps arbitrary output and empty settlement as byte views', () => {
+  for (const output of [[0, 0xff, 0x1b, 0x5b], []]) {
+    const buffer = new Uint8Array([0, 0, 0, 0xa8, ...Buffer.from(exampleHeader), ...output]).buffer;
+    const { terminal: { data, ...terminal }, ...envelope } = decodeBinaryFrame(buffer, true);
+    assert.deepEqual({ ...envelope, terminal }, JSON.parse(exampleHeader));
+    assert.ok(data instanceof Uint8Array);
+    assert.equal(data.buffer, buffer);
+    assert.equal(data.byteOffset, 172);
+    assert.deepEqual([...data], output);
+  }
+});
+
+test('binary terminal limits cover the prefix, UTF-8 header and entire message', () => {
+  const buffer = binaryMessage(exampleHeader);
+  for (let size = 0; size < buffer.byteLength; size++) {
+    assert.throws(() => decodeBinaryFrame(buffer.slice(0, size), true), /length/);
+  }
+  for (const length of [0, 0xffffffff]) {
+    const invalid = buffer.slice();
+    new DataView(invalid).setUint32(0, length);
+    assert.throws(() => decodeBinaryFrame(invalid, true), /length/);
+  }
+  const max = 4 * 1024 * 1024;
+  const full = binaryMessage(exampleHeader.padEnd(1024), new Uint8Array(max - 1028));
+  assert.equal(decodeBinaryFrame(full, true).terminal.data.length, max - 1028);
+  assert.throws(() => decodeBinaryFrame(binaryMessage(exampleHeader.padEnd(1025)), true), /length/);
+  assert.throws(() => decodeBinaryFrame(binaryMessage(exampleHeader, new Uint8Array(max + 1 - buffer.byteLength)), true), /length/);
+  const invalid = Buffer.from(exampleHeader);
+  invalid[invalid.indexOf('abc')] = 0xff; // replacement decoding would accept this cursor
+  assert.throws(() => decodeBinaryFrame(binaryMessage(invalid), true), TypeError);
+  assert.throws(() => decodeBinaryFrame(binaryMessage('{'), true), SyntaxError);
+});
+
+test('binary frames require valid geometry, cursor, flags and admission-only input', () => {
+  const { terminal } = JSON.parse(exampleHeader);
+  const decode = (message, admission = true) => decodeBinaryFrame(binaryMessage(JSON.stringify(message)), admission);
+  const frame = (changes) => ({ type: 'frame', terminal: { ...terminal, ...changes } });
+  for (const message of [null, {}, { type: 'error', terminal }, { type: 'frame', terminal: null },
+    { type: 'frame', terminal: [] }, ...[0, -1, 1.5, 4097, '120', null, undefined].flatMap((n) => [frame({ cols: n }), frame({ rows: n })]),
+    ...['', 1, null, undefined, 'é'.repeat(33), '\ud800'].map((cursor) => frame({ cursor })),
+    frame({ data: '' }), frame({ input: true }), frame({ snapshot: 1 }), frame({ snapshot_continues: 'false' }),
+    frame({ supports_kitty_keyboard_protocol: undefined }), { ...frame(), input: 'true' }, { ...frame(), input: null }]) {
+    assert.throws(() => decode(message), /Invalid terminal frame/, JSON.stringify(message));
+  }
+  for (const input of [true, false]) {
+    assert.equal(decode({ ...frame(), input }).input, input);
+    assert.throws(() => decode({ ...frame(), input }, false), /Invalid terminal frame/);
+  }
+  assert.equal(decode(frame({ cols: 4096, rows: 1, cursor: 'é'.repeat(32) })).input, undefined);
+});
+
+test('xterm parses split UTF-8 and escape sequences across binary updates', async () => {
+  const { Terminal } = await import(staticUrl('vendor/xterm.mjs'));
+  const term = new Terminal({ allowProposedApi: true });
+  const { type, terminal } = JSON.parse(exampleHeader);
+  try {
+    for (const output of [[0xe7], [0x95, 0x8c, 0x1b, 0x5b], [0x33, 0x31, 0x6d, 0x41]]) {
+      const frame = decodeBinaryFrame(binaryMessage(JSON.stringify({ type, terminal }), output), false);
+      await new Promise((done) => term.write(frame.terminal.data, done));
+    }
+    const line = term.buffer.active.getLine(0);
+    assert.equal(line.translateToString(true), '界A');
+    assert.equal(line.getCell(2).getFgColor(), 1);
+  } finally {
+    term.dispose();
+  }
+});
+
 test('terminal typing is sent or lost a burst at a time', async () => {
   const { createTypingGate } = await import(staticUrl('views/term.js'));
   const clock = new FakeClock();

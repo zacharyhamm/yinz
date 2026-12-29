@@ -1907,15 +1907,57 @@ async function terminalViewport(open) {
     `terminal controls overlap or extend below the viewport: ${JSON.stringify(geometry)}`);
 }
 
+function binaryFrame(cursor, data, fields = {}, input) {
+  const terminal = { cols: 120, rows: 32, snapshot: false, snapshot_continues: false,
+    supports_kitty_keyboard_protocol: false, cursor, ...fields };
+  const header = Buffer.from(JSON.stringify({ type: 'frame', terminal, input }));
+  const prefix = Buffer.alloc(4);
+  prefix.writeUInt32BE(header.length);
+  return Buffer.concat([prefix, header, Buffer.from(data)]);
+}
+
+// Withhold xterm's completion callback for one write, independently of how
+// quickly the browser parses or paints it.
+async function holdTerminalWrite(page) {
+  await page.evaluate(async () => {
+    const { Terminal } = await import('/static/vendor/xterm.mjs');
+    const write = Terminal.prototype.write;
+    Terminal.prototype.write = function (bytes, done) {
+      Terminal.prototype.write = write;
+      write.call(this, bytes, () => { window.finishTerminalWrite = done; });
+    };
+  });
+}
+
+async function finishTerminalWrite(page) {
+  await page.evaluate(() => {
+    window.finishTerminalWrite();
+    delete window.finishTerminalWrite;
+  });
+}
+
 async function terminalStream(open) {
   const { page, fx } = await open();
   fx.termStream = true;
+  fx.termRows = 32;
+  fx.termStreamHeld = true;
   await openApp(page, detailHash('run-7', 'screen'));
-  await textUntil(page, '.xterm-rows', '2. No', 'stream opens a populated terminal');
-  const quickKey = page.locator('.screen-keys .quick-key').first();
-  await until('stream releases input after its settling read', () => quickKey.isEnabled());
-  const [first] = fx.sockets;
+  const first = await nthSocket(fx, 1, 'initial terminal stream');
   check(JSON.stringify(first.hello.agent) === JSON.stringify(REF7) && !('after' in first.hello), 'wrong stream target or cursor');
+  const quickKey = page.locator('.screen-keys .quick-key').first();
+  // Keep the populated snapshot. The legacy delta restores the cursor to the
+  // origin and writes on row two, above the line we check across rollover.
+  const snapshot = screenOutput(1).replaceAll('\n', '\r\n') + '\r\nFirst part';
+  first.ws.send(binaryFrame('part:1', snapshot, { snapshot: true, snapshot_continues: true }, true));
+  await textUntil(page, '.xterm-rows', 'First part', 'first binary snapshot part');
+  check(await quickKey.isDisabled(), 'partial snapshot released input');
+  first.ws.send(binaryFrame('capture', ' and last part'));
+  await textUntil(page, '.xterm-rows', 'First part and last part', 'snapshot without a second reset');
+  check(await quickKey.isDisabled(), 'capture cursor released input before catch-up');
+  first.ws.send(binaryFrame('1-40', ''));
+  await until('stream releases input after its settling read', () => quickKey.isEnabled());
+  check(await page.locator('.xterm-rows > div').count() === 32, 'binary snapshot did not resize the terminal');
+  fx.termStreamHeld = false;
   const stream = (socket) => Buffer.concat(socket.inputs.filter((data) => typeof data === 'string').map((data) => Buffer.from(data, 'base64'))).toString();
   await page.locator('.xterm-screen').click();
   await page.keyboard.type('abc');
@@ -1924,8 +1966,9 @@ async function terminalStream(open) {
     && JSON.stringify(first.inputs.at(-1)) === JSON.stringify({ bare_key: { Char: 'c' }, key_modifiers: ['Ctrl'] }));
   await page.click('.screen-keys [data-key="enter"]');
   await until('quick keys keep their route', () => fx.count('/api/agent/keys') === 1);
-  first.ws.send(JSON.stringify({ type: 'frame', terminal: { cols: 120, rows: 24, snapshot: false, cursor: '1-41',
-    data: Buffer.from('\r\nStreamed line').toString('base64') } }));
+  first.ws.send(binaryFrame('1-40a', '\r\nStreamed '));
+  first.ws.send(JSON.stringify({ type: 'frame', terminal: { cols: 120, rows: fx.termRows, snapshot: false, cursor: '1-41',
+    data: Buffer.from('line').toString('base64') } }));
   await textUntil(page, '.xterm-rows', 'Streamed line', 'pushed output rendered');
 
   // The connection's lifetime ends: resume from the cursor without a reset.
@@ -1937,6 +1980,9 @@ async function terminalStream(open) {
   await until('input resumes', () => quickKey.isEnabled());
 
   // A failed write stops input until Reconnect; output resumes on its own.
+  await page.locator('.xterm-helper-textarea').focus();
+  await page.keyboard.type('x');
+  await until('write before the input error', () => stream(fx.sockets[1]) === 'x');
   fx.sockets[1].ws.send(JSON.stringify({ type: 'error', source: 'input', outcome: 'rejected', message: 'pane gone quiet' }));
   await fx.sockets[1].ws.close({ code: 4500, reason: 'terminal unavailable' });
   await textUntil(page, '.screen-feedback', 'Input stopped', 'failed write reported');
@@ -1948,13 +1994,17 @@ async function terminalStream(open) {
   await page.locator('.xterm-helper-textarea').focus();
   await page.keyboard.type('z');
   await until('fresh input on the new stream', () => stream(fx.sockets[3]) === 'z');
+  check(fx.sockets[2].inputs.length === 0, 'uncertain input replayed on automatic retry');
   check(fx.count('/api/agent/term') === 0 && fx.count('/api/agent/term/input') === 0, 'the stream fell back to polling');
 
   // A plugin that keeps its own input route admits output only. Output still streams,
   // and typing goes through that route, which decides each write.
   fx.termStreamInput = false;
+  fx.termStreamHeld = true;
   await page.getByRole('button', { name: 'Refresh' }).click();
-  await until('output-only stream', () => fx.sockets.length === 5);
+  const readOnly = await nthSocket(fx, 5, 'output-only stream');
+  readOnly.ws.send(binaryFrame('1-89', '\r\nRead only', {}, false));
+  await textUntil(page, '.xterm-rows', 'Read only', 'binary output without an input grant');
   await until('input after an output-only stream opens', () => quickKey.isEnabled());
   await page.locator('.xterm-helper-textarea').focus();
   await page.keyboard.type('q');
@@ -1962,33 +2012,43 @@ async function terminalStream(open) {
     .some((body) => body.data === Buffer.from('q').toString('base64')));
   check(fx.sockets[4].inputs.length === 0 && fx.count('/api/agent/term') === 0, 'an output-only stream sent input or polled');
 
-  // Refresh while a frame is still being written. Its cursor is recorded when it lands,
-  // so the next stream opens after it. Resuming from the cursor before it would write
-  // the frame twice. xterm parses a write in a later task, so a click made two
-  // microtasks after the frame's message, past the app's own listener, lands inside it.
-  await page.evaluate(() => {
-    const add = EventTarget.prototype.addEventListener;
-    let clicked = false;
-    EventTarget.prototype.addEventListener = function addWithRefresh(type, listener, options) {
-      add.call(this, type, listener, options);
-      if (type !== 'message' || !(this instanceof WebSocket)) return;
-      add.call(this, 'message', (event) => {
-        if (clicked || typeof event.data !== 'string' || !event.data.includes('"1-90"')) return;
-        clicked = true;
-        Promise.resolve().then(() => queueMicrotask(() => document.querySelector('.screen-status .link-button').click()));
-      });
-    };
-  });
+  // Refresh detaches the stream, but the in-flight write still belongs to this view.
+  await holdTerminalWrite(page);
+  readOnly.ws.send(binaryFrame('1-90', '\r\nInterrupted line'));
+  await page.waitForFunction(() => !!window.finishTerminalWrite);
   await page.getByRole('button', { name: 'Refresh' }).click();
-  await until('stream to refresh during a write', () => fx.sockets.length === 6);
-  // xterm parses the first write after typing at once. Spend that on another frame.
-  fx.sockets[5].ws.send(JSON.stringify({ type: 'frame', terminal: { cols: 120, rows: 24, snapshot: false, cursor: '1-89',
-    data: Buffer.from('\r\nSettled line').toString('base64') } }));
-  await textUntil(page, '.xterm-rows', 'Settled line', 'output before the interrupted write');
-  fx.sockets[5].ws.send(JSON.stringify({ type: 'frame', terminal: { cols: 120, rows: 24, snapshot: false, cursor: '1-90',
-    data: Buffer.from('\r\nInterrupted line').toString('base64') } }));
-  await until('stream reopened during a write', () => fx.sockets.length === 7);
-  check(fx.sockets[6].hello.after === '1-90', 'a stream opened during a write resumed from the cursor before its frame');
+  await until('Refresh detached the writing stream', () => readOnly.closed);
+  check(fx.sockets.length === 5, 'stream resumed before xterm finished');
+  await finishTerminalWrite(page);
+  const resumed = await nthSocket(fx, 6, 'stream after the interrupted write');
+  check(resumed.hello.after === '1-90', 'interrupted write lost its cursor');
+
+  // Queue an invalid grant and a later frame behind a valid write. Neither
+  // may reset the terminal, grant input, display output or advance the cursor.
+  await holdTerminalWrite(page);
+  resumed.ws.send(binaryFrame('1-91', '\r\nGood line'));
+  await page.waitForFunction(() => !!window.finishTerminalWrite);
+  resumed.ws.send(binaryFrame('bad', 'Bad line', { snapshot: true }, true));
+  resumed.ws.send(binaryFrame('later', 'Later line'));
+  await finishTerminalWrite(page);
+  await until('malformed stream closed by the client', () => resumed.closed);
+  await resumed.ws.close({ code: 1000 });
+  const recovered = await nthSocket(fx, 7, 'retry after malformed output');
+  check(recovered.hello.after === '1-91', 'bad or subsequent frame advanced the cursor');
+  recovered.ws.send(binaryFrame('1-92', '\r\nRecovered'));
+  await textUntil(page, '.xterm-rows', 'Recovered', 'output after malformed stream');
+  const rendered = await textOf(page, '.xterm-rows');
+  check(rendered.split('Interrupted line').length === 2 && rendered.includes('Good line')
+    && !/Bad line|Later line/.test(rendered), 'lost, duplicated or invalid terminal output');
+  await termReady(page);
+  await page.locator('.xterm-helper-textarea').focus();
+  // The cut can be within maxFlightMs of 'z'. Escape is admitted even while
+  // the typing gate is still protecting against the tail of that burst.
+  await page.keyboard.press('Escape');
+  await until('missing input grant uses HTTP', () => fx.bodies('/api/agent/term/input')
+    .some((body) => body.data?.bare_key === 'Esc'));
+  check(recovered.inputs.length === 0 && fx.count('/api/agent/term') === 0, 'recovery sent socket input or polled');
+  check(fx.sockets.every(({ ws }) => new URL(ws.url()).search === '?output=binary-v1'), 'wrong terminal output hint');
 }
 
 async function terminalInteraction(open, width, scheme) {
