@@ -181,8 +181,8 @@ Hello and Ready always use JSON. For a JSON-only runner, omit
 `yinz-postcard/1` as in the [walkthrough](#runner-walkthrough). Expect
 JSON Initialize next. No binary dependency or environment setting is needed.
 
-If Ready advertises that exact capability, a current host normally sends
-a JSON PostcardOffer. Advertise `yinz-postcard-messages/1` as well to
+If Ready advertises only that binary capability, a current host normally
+sends a JSON PostcardOffer. Advertise `yinz-postcard-messages/1` as well to
 receive [PostcardMessages](PLUGIN_POSTCARD.md#independent-message-selection)
 from current hosts. Each pipe selects independent revisions for individual
 events, commands, results and errors. Keep accepting the original bounded
@@ -193,7 +193,7 @@ Reply to an offer with PostcardSelection or a valid
 PostcardDecline on grant 1. After selection, use the negotiated binary
 layout from Initialize through cleanup. A decline keeps the stream on
 JSON. Invalid negotiation ends the process. Never retry a call on another
-codec. See the [handshake transcript](PLUGIN_POSTCARD.md#original-handshake-and-grants)
+codec. See the [original handshake transcript](PLUGIN_POSTCARD.md#handshake-and-grants)
 and [message registry](PLUGIN_POSTCARD.md#envelope-1).
 
 Each parent and worker chooses independently. Check `phase=worker_ready`
@@ -383,6 +383,7 @@ fails startup and identifies the plugin, runner and capability.
 | `describe` | Confirm the effective pane declaration |
 | `describe-names` | Confirm the manifest worker list |
 | `yinz-postcard/1` | Accept an optional binary offer after Ready |
+| `yinz-postcard-messages/1` | With `yinz-postcard/1`, also accept individual message negotiation |
 
 ## Runners
 

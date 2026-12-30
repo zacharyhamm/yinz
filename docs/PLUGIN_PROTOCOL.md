@@ -34,7 +34,8 @@ JSON v1 remains the common protocol. The host prefers Postcard after a
 that advertise `pipe` and their workers on JSON v1 to preserve the
 `ReplyToCall` size limit. The Hello, Ready,
 offer and selection or decline are JSON. The optional negotiation records
-have their own [control format and transcript](PLUGIN_POSTCARD.md#handshake-and-grants).
+have separate transcripts for [individual messages](PLUGIN_POSTCARD.md#independent-message-selection)
+and the [original offer](PLUGIN_POSTCARD.md#handshake-and-grants).
 Apply the public JSON Schema to ordinary JSON v1 messages only.
 
 After selection, keep the four-byte big-endian payload length. Follow it
@@ -52,10 +53,12 @@ and revision per message. Never infer a layout from a release number.
 Keep JSON readers compatible with the previous shape. A missing field
 and an explicitly empty value may differ. For binary records, freeze
 field order, tags, defaults and all nested layouts. Add new revisions
-to each affected outer message and test both projections. For example,
-Update and Event revision 3 read the old pane name as a title with no
-display title. Revision 4 adds a presence byte to each pane. Reject a
-downgrade that would lose a present display title. Test the following
+to each affected message and test both projections. For example, individual
+PaneUpdate IDs 105 and 305 each select revision 1 or 2 independently
+of Timer. With the original offer, Update and Event revision 3 read the
+old pane name as a title with no display title. Revision 4 adds a
+presence byte to each pane. Reject a downgrade that would lose a
+present display title. Test the following
 frame too, so a bad boundary cannot consume the next grant. See the
 [pane fixtures](PLUGIN_POSTCARD.md#typed-events) and
 [support window](PLUGIN_POSTCARD.md#support-window).

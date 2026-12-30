@@ -1,8 +1,8 @@
 # Plugin delivery comparison
 
-Yinz now prefers Postcard when both peers agree. In three matched rounds
-it reduced wire bytes, allocation counts and codec CPU on both sides
-against both JSON paths in all 40 cases, comparing case medians.
+With individual message negotiation, the default Postcard path sent
+55% fewer event bytes than either JSON path. Across three matched rounds
+it used less encode and decode CPU in all 40 cases by case median.
 Larger structured events benefited most. Small inputs used more memory.
 The [compatibility checks](PLUGIN_POSTCARD.md#compatibility-checks) also
 passed, including the released host and SDK in both directions, reload
@@ -10,7 +10,7 @@ back to JSON and the independent Python binary peers.
 
 ## Results for #1470
 
-The [360 measured rows](plugin-delivery-comparison.csv) use the
+The [360 measured rows](plugin-delivery-messages.csv) use the
 [#1471 workloads and units](PLUGIN_DELIVERY_BASELINE.md#reading-the-csv).
 Each column below is the median of three runs of 4,992 verified callbacks.
 Sum the 40 rows within a run for totals, take the maximum for each peak,
@@ -23,47 +23,57 @@ The CSV gives the actual per-case percentiles.
 | Metric | Original JSON | Current forced JSON | Postcard |
 |---|---:|---:|---:|
 | Call wire bytes | 44,959,771 | 44,959,771 | 20,088,069 |
-| Host allocations | 2,850,633 | 2,850,639 | 524,719 |
-| Host allocated bytes | 828,153,427 | 828,153,646 | 315,187,427 |
-| Host peak live growth, bytes | 1,768,747 | 1,768,747 | 1,141,069 |
-| SDK allocations | 2,396,041 | 2,396,040 | 181,633 |
-| SDK allocated bytes | 661,787,242 | 661,787,203 | 157,562,386 |
-| SDK peak dispatch growth, bytes | 395,243 | 395,243 | 97,880 |
-| Host encode CPU, ms | 2,311 | 2,331 | 597 |
-| SDK decode CPU, ms | 1,531 | 1,593 | 511 |
-| Host send wall time, ms | 41.4 | 41.2 | 40.5 |
-| SDK pipe read wall time, ms | 15.0 | 15.0 | 13.9 |
-| Executor and inbox wait, ms | 15,311 | 15,546 | 5,539 |
-| Estimated callbacks/s | 1,669 | 1,627 | 4,337 |
-| Typical case p50, ms | 3.36 | 3.24 | 1.93 |
-| Typical case p95, ms | 6.09 | 6.05 | 3.52 |
+| Host allocations | 2,850,646 | 2,850,639 | 539,695 |
+| Host allocated bytes | 828,154,125 | 828,060,584 | 317,109,115 |
+| Host peak live growth, bytes | 1,768,747 | 1,768,753 | 1,141,533 |
+| SDK allocations | 2,395,952 | 2,396,077 | 186,626 |
+| SDK allocated bytes | 661,786,059 | 661,787,684 | 158,480,927 |
+| SDK peak dispatch growth, bytes | 395,243 | 395,243 | 98,064 |
+| Host encode CPU, ms | 2,289 | 2,380 | 608 |
+| SDK decode CPU, ms | 1,507 | 1,617 | 487 |
+| Host send wall time, ms | 40.2 | 41.6 | 40.7 |
+| SDK pipe read wall time, ms | 14.7 | 15.3 | 13.8 |
+| Executor and inbox wait, ms | 15,049 | 15,821 | 5,553 |
+| Estimated callbacks/s | 1,693 | 1,616 | 4,292 |
+| Typical case p50, ms | 3.22 | 3.35 | 1.90 |
+| Typical case p95, ms | 6.13 | 6.10 | 3.60 |
 
 Across the 40 matched cases, the median change from forced JSON was
-+48% throughput, −34% p50 and −35% p95. Relative to original JSON it was
-+60%, −39% and −39% respectively. These are medians of per-case ratios.
-For one parent, the p95 for 32 panes fell from 22.37 ms with forced JSON
-to 3.45 ms. For 16 KiB pane output it fell from 6.27 to 3.59 ms.
++57% throughput, −41% p50 and −37% p95. Relative to original JSON it was
++52%, −37% and −35% respectively. These are medians of per-case ratios.
+For one parent, the p95 for 32 panes fell from 21.60 ms with forced JSON
+to 3.64 ms. For 16 KiB pane output it fell from 5.61 to 3.95 ms.
 
 ### Regressions and limits
 
-- In all four input cases, SDK peak heap growth rose from 197 to 1,115
-  bytes, and total SDK bytes rose about 3.6× despite fewer allocations.
-  Host allocated bytes rose 6–9%. With two workers the throughput gain
-  was only 1.2% over forced JSON. In round three it fell to 16,704 from
-  18,134 callbacks/s. Treat small timing differences as inconclusive.
-- With 26 bindings the host allocated 9–10% more bytes and used up to
-  12% more peak heap. With separate bindings, both peers saved memory.
-  Pipe times varied in both directions, up to +24% for host send and
-  +28% for SDK read. Waits overlap each other and CPU across callbacks.
-- Current JSON retained the exact original wire sizes. Its overall rate
-  fell 2.5% and decode CPU rose 4%. One worker with 26 bindings regressed
-  16% in throughput and 23% in p95, while two parents with 16 KiB pane
-  output improved 23% and 20%. Three runs cannot isolate the cause.
+- For all four input cases, SDK peak heap growth rose from 197 to 1,145
+  bytes and SDK allocated bytes rose to about 4.2× the JSON totals.
+  Host allocated bytes rose 10–17%. With two parents, throughput fell
+  2.1% against forced JSON and p95 rose 2.4%. Against original JSON,
+  one parent lost 4.2% throughput and p95 rose 7%. The SDK allocation
+  count tied original JSON for one worker.
+- With 26 bindings, the host allocated 9–10% more bytes than forced JSON
+  and used up to 13% more peak heap. With separate bindings, both peers
+  saved memory. Host send and SDK read times varied in both directions,
+  rising by 48% and 49% for one worker with 26 bindings. Waits overlap
+  each other and CPU across callbacks.
+- Forced JSON retained the original wire sizes. Its overall rate fell
+  4.5% and decode CPU rose 7.3%. For 64-byte pane output, throughput
+  fell 18% with two parents and p95 rose 30% with one. Three runs cannot
+  isolate causes or resolve small timing differences.
+- The [earlier #1502 runs](plugin-delivery-comparison.csv) used the
+  original 22-ID offer. The event byte total stayed the same. Median
+  host allocations rose from 524,719 to 539,695 and SDK allocations
+  from 181,633 to 186,626. These runs were made separately, so timing
+  differences between the two binary profiles are inconclusive.
+- Startup costs grow with the registry. The frozen offer and selection
+  payloads grew from 5,207 and 5,380 bytes to 128,613 and 138,045 bytes
+  per pipe. Each parent and worker negotiates once per generation.
 - These are instrumented, unoptimized Linux builds. The probes count
   requested Rust heap bytes and exclude resident baseline memory, stacks
   and allocator overhead. Rates include drains and replies. Wire size and
-  codec CPU cover outgoing event delivery only. Startup, inventory exchange,
-  real event production and optimized or macOS performance remain unmeasured.
+  codec CPU cover outgoing event delivery only. Startup latency, event production
+  and optimized or macOS performance remain unmeasured.
 
 ## Reproduce
 
@@ -75,12 +85,13 @@ unoptimized test and dev profiles with debug info and the counting
 allocator in both processes. Keep the machine otherwise idle.
 
 The original host and runner at `44381029f8c827f1def843efdb84761b84187791`
-speak only JSON v1. The current pair used `e6422333336690a4c24d7b2e4b588a22b6353062`
-with the [per-generation assertions](../yinz-plugin-host/src/unit/delivery_baseline.rs)
-added before changing the default. The same commands exercise both paths
-after rollout. The old opt-in is inert on current builds. Each tree builds
-its own binaries in its own real `target/`. Run these Bash commands from
-the root, using a fresh archive directory.
+speak only JSON v1. For the current pair use
+`af2f0bf80a085d705e61ea514dad08ef1101b238` with the
+[per-generation assertions](../yinz-plugin-host/src/unit/delivery_baseline.rs).
+The measured sources differed from that commit only by a policy comment.
+Each tree builds its own binaries in its own real `target/`. Cache both
+trees' dependencies before measuring offline. Run these Bash commands
+from the root, using a fresh archive directory.
 
 ```bash
 set -euo pipefail
@@ -88,14 +99,12 @@ mkdir -p target
 original=$(mktemp -d "$PWD/target/json-44381029f.XXXXXX")
 git archive 44381029f8c827f1def843efdb84761b84187791 | tar -x -C "$original"
 measure_delivery() (
-    variant=$1 round=$2 force=1
+    variant=$1 round=$2
+    unset YINZ_TEST_PLUGIN_POSTCARD YINZ_PLUGIN_FORCE_JSON
     log="$PWD/target/delivery-$variant-$round.log"
-    case "$variant" in
-        original) cd "$original" ;;
-        json) ;;
-        postcard) force=0 ;;
-    esac
-    env YINZ_TEST_PLUGIN_POSTCARD=1 YINZ_PLUGIN_FORCE_JSON="$force" \
+    if [[ $variant == original ]]; then cd "$original"; fi
+    if [[ $variant != postcard ]]; then export YINZ_PLUGIN_FORCE_JSON=1; fi
+    env CARGO_NET_OFFLINE=true \
         cargo x test -- -p yinz-plugin-host --lib --run-ignored only \
         -E 'test(plugin_delivery_baseline)' --no-tests fail --no-capture >"$log" 2>&1
     test "$(grep -c '^delivery,' "$log")" = 41
@@ -109,11 +118,12 @@ for variant in postcard original json; do measure_delivery "$variant" 3; done
 Discard warm-ups. For each current run check the twelve `delivery peer`
 lines (six parents and six workers across all setups). Forced JSON must
 show `json/1` and no revisions. Postcard must show `yinz-postcard/1` and
-the [selection](../yinz-plugin-protocol/src/unit/postcard/transcript.jsonl)
-for all 22 IDs, including Update and Event 6, HostCall and HostReply 4
-and Finished 2. The test checks both generations before timing and verifies
-the typed events, actor, counts, route and silence on the other route
-before emitting each row. Reject a failed run even if it printed rows.
+the [selection](../yinz-plugin-protocol/src/unit/postcard/messages.jsonl)
+for all 1,066 IDs, including PaneUpdate 105 and 305 at revision 2 and
+Timer 109 and 309 at revision 1. The test checks both generations before
+timing and verifies the typed events, actor, counts, route and silence on
+the other route before emitting each row. Reject a failed run even if
+it printed rows.
 
 Take the lines starting with `delivery,`, remove that prefix, keep one
 header and prepend `variant,round` from the filename. Match rows by
