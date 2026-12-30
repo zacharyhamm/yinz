@@ -480,13 +480,19 @@ fn postcard_and_json_authorize_sdk_callbacks_and_never_repeat_an_effect() -> Res
                 force_json,
                 move |scope, permission, command| {
                     assert_eq!(scope, Some(actor()));
-                    let result = dispatch_scoped(&mut env, scope, permission, || {
-                        let command = command.decode()?;
-                        if matches!(command, PluginCommand::Subscribe(_)) {
-                            count.fetch_add(1, Ordering::Relaxed);
-                        }
-                        Ok(command)
-                    });
+                    let result = dispatch_scoped(
+                        &mut env,
+                        scope,
+                        permission,
+                        Some(command.action_completion()),
+                        || {
+                            let command = command.decode()?;
+                            if matches!(command, PluginCommand::Subscribe(_)) {
+                                count.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Ok(command)
+                        },
+                    );
                     assert_eq!(env.client_id, owner);
                     result
                 },
@@ -725,25 +731,53 @@ fn drain_replies(force_json: bool) -> Result<()> {
 
 #[test]
 fn postcard_and_json_sdk_guarded_conflicts_keep_the_same_guest_bindings() -> Result<()> {
+    use strum::IntoEnumIterator;
+    use yinz_types::input::layout::TiledPaneLayout;
     use yinz_types::{
         data::{ExpectedBindings, InputMode, ModeInfo, RebindOutcome},
         input::actions::Action,
     };
+
+    // The SDK edits Ctrl x while echoing this unrelated layout in its
+    // expectation. Each split adds both an object and an array to JSON.
+    let mut layout = TiledPaneLayout::default();
+    for _ in 0..14 {
+        layout = TiledPaneLayout {
+            children: vec![layout, TiledPaneLayout::default()],
+            ..Default::default()
+        };
+    }
+    let mut tab = Action::iter()
+        .find(|a| matches!(a, Action::NewTab { .. }))
+        .unwrap();
+    let Action::NewTab {
+        tiled_layout,
+        layout_source,
+        ..
+    } = &mut tab
+    else {
+        unreachable!()
+    };
+    *layout_source = Some("nested.kdl".into());
+    *tiled_layout = Some(layout);
     let mode = ModeInfo {
         mode: InputMode::Locked,
         session_name: Some("work".into()),
         keybinds: vec![(
             InputMode::Locked,
-            vec![(
-                "Alt y".parse().unwrap(),
-                vec![
-                    Action::Copy,
-                    Action::SkipConfirm {
-                        action: Box::new(Action::OpenSessions),
-                    },
-                    Action::Quit,
-                ],
-            )],
+            vec![
+                (
+                    "Alt y".parse().unwrap(),
+                    vec![
+                        Action::Copy,
+                        Action::SkipConfirm {
+                            action: Box::new(Action::OpenSessions),
+                        },
+                        Action::Quit,
+                    ],
+                ),
+                ("Alt z".parse().unwrap(), vec![tab]),
+            ],
         )],
         ..Default::default()
     };
@@ -819,6 +853,160 @@ fn postcard_and_json_sdk_guarded_conflicts_keep_the_same_guest_bindings() -> Res
                 GetLayoutDir
             ]
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn postcard_action_completion_checks_populated_commands_and_resolved_tabs_before_routing(
+) -> Result<()> {
+    use strum::IntoEnumIterator;
+    use yinz_bus::screen::ScreenInstruction;
+    use yinz_plugin_protocol::{
+        frame::HEADER_LEN,
+        postcard::{Codec, Handshake, Request, Response, MAX_ITEMS, MAX_JSON},
+    };
+    use yinz_runtime::channels::{unbounded, SenderWithContext};
+    use yinz_types::{
+        data::{CommandOrPlugin, LayoutInfo, PermissionType},
+        input::actions::Action,
+    };
+
+    let mut env = crate::test_env::test_env();
+    *env.permissions.lock().unwrap() = Some(
+        [
+            PermissionType::ChangeApplicationState,
+            PermissionType::RunActionsAsUser,
+        ]
+        .into(),
+    );
+    let (to_screen, screen) = unbounded();
+    let (to_plugin, plugin) = unbounded();
+    let (to_pty, pty) = unbounded();
+    env.senders.to_screen = Some(SenderWithContext::new(to_screen));
+    env.senders.to_plugin = Some(SenderWithContext::new(to_plugin));
+    env.senders.to_pty = Some(SenderWithContext::new(to_pty));
+
+    let mut ready = v::Ready::fixture();
+    ready.capabilities.push(CAPABILITY.into());
+    let session = v::Session::negotiate(&v::Hello::default(), ready)?;
+    let handshake = Handshake::after_ready(session.ready()).unwrap();
+    let mut offer: Value = v::CODEC.read_json(&mut handshake.offer()?.as_slice())?;
+    let layout = |context| {
+        PluginCommand::OverrideLayout(
+            LayoutInfo::Stringified("layout { pane; }".into()),
+            false,
+            false,
+            true,
+            context,
+        )
+    };
+    let pairs = |n| {
+        (0..n)
+            .map(|i| (i.to_string(), String::new()))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let value = |n| BTreeMap::from([("key".into(), "x".repeat(n))]);
+    let mut tab = Action::iter()
+        .find(|a| matches!(a, Action::NewTab { .. }))
+        .unwrap();
+    let Action::NewTab { initial_panes, .. } = &mut tab else {
+        unreachable!()
+    };
+    *initial_panes = Some(vec![CommandOrPlugin::Command(Default::default()); 4]);
+
+    for revision in [5, 4] {
+        offer["PostcardOffer"]["revisions"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|r| r["id"] != 6 || r["revision"].as_u64().unwrap() <= revision);
+        let codec = Codec::Postcard(
+            handshake
+                .respond(&v::CODEC.encode_json(&offer)?)?
+                .1
+                .unwrap(),
+        );
+        let mut dispatch = |command: PluginCommand, raw: bool| -> Result<Granted> {
+            let call = v::HostCall {
+                exchange_id: 3,
+                actor: Some(None),
+                permission_id: None,
+                command: if raw {
+                    Request::Raw(yinz_plugin_protocol::encode_command(command)?)
+                } else {
+                    Request::from(command)
+                },
+            };
+            let (_, frame) = codec.prepare_callback(&session, call, v::MAX_FRAME)?;
+            let Response::HostCall(call) = codec.decode_response(&frame[HEADER_LEN..])? else {
+                panic!()
+            };
+            let pending = codec.pending(&session, call.command);
+            dispatch_scoped(
+                &mut env,
+                None,
+                None,
+                Some(pending.action_completion()),
+                || pending.decode(),
+            )
+        };
+        // The contexts alone fit, but the resolved tab, initial commands
+        // and populated origin fields put the completion over budget.
+        let mut commands = if revision == 5 {
+            vec![
+                layout(pairs(MAX_ITEMS)),
+                PluginCommand::RunAction(tab.clone(), pairs(MAX_ITEMS / 5)),
+            ]
+        } else {
+            vec![
+                layout(value(MAX_JSON - 128)),
+                PluginCommand::RunAction(tab.clone(), value(MAX_JSON / 5 - 32)),
+            ]
+        };
+        if revision == 4 {
+            commands.push(PluginCommand::RunAction(
+                Action::Run {
+                    command: Default::default(),
+                    near_current_pane: false,
+                    no_focus: false,
+                },
+                value(MAX_JSON / 2 - 32),
+            ));
+        }
+        for command in commands {
+            for raw in [false, true] {
+                let err = dispatch(command.clone(), raw)
+                    .err()
+                    .expect("completion must be refused");
+                assert!(
+                    err.is::<crate::response::GuestError>()
+                        && err.to_string().contains("ActionComplete"),
+                    "{err:#}"
+                );
+                assert!(screen.is_empty() && pty.is_empty() && plugin.is_empty());
+            }
+        }
+        let context = value(32);
+        dispatch(layout(context.clone()), false)?;
+        let (instruction, _) = screen.recv_timeout(Duration::from_secs(30))?;
+        assert!(matches!(instruction, ScreenInstruction::OverrideLayout(..)));
+        drop(instruction);
+        // Only this action owns these channels. Releasing the screen
+        // completion allows its worker to send ActionComplete.
+        loop {
+            let (instruction, _) = plugin.recv_timeout(Duration::from_secs(30))?;
+            let PluginInstruction::Update(events) = instruction else {
+                panic!()
+            };
+            if let [(_, _, Event::ActionComplete(Action::OverrideLayout { tabs, .. }, _, seen))] =
+                events.as_slice()
+            {
+                assert_eq!(tabs.len(), 1);
+                assert_eq!(seen, &context);
+                break;
+            }
+            assert!(matches!(events.as_slice(), [(_, _, Event::InputReceived)]));
+        }
     }
     Ok(())
 }

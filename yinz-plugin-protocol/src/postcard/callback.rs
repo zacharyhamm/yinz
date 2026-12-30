@@ -6,7 +6,9 @@ use crate::{reply_model, v1 as v, ReplyModel, TypedReply};
 use anyhow::bail;
 use serde::{de, Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
-use yinz_types::data::{CommandType, Event, PluginCommand};
+use std::collections::BTreeMap;
+use yinz_types::data::{CommandOrPlugin, CommandType, Event, PaneId, PluginCommand};
+use yinz_types::input::actions::{Action, ActionKind};
 use Direction::{HostToRunner, RunnerToHost};
 
 fn direct(kind: CommandType) -> bool {
@@ -197,6 +199,9 @@ pub(super) fn raw_kind(command: &v::Json) -> Option<CommandType> {
 
 // Bound recursion before a domain deserializer sees a raw SDK tree.
 pub(super) fn check_raw_depth(value: &v::Json) -> Result<()> {
+    // Each tiled child and SkipConfirm uses two JSON containers. Allow
+    // additional command, binding and leaf fields around the recursive part.
+    const MAX_RAW_DEPTH: usize = 2 * MAX_DEPTH + 24;
     fn check(v: &v::Json, depth: usize, wrappers: usize) -> Result<()> {
         let wrapper = v.as_object().is_some_and(|fields| {
             fields.len() == 1
@@ -206,7 +211,7 @@ pub(super) fn check_raw_depth(value: &v::Json) -> Result<()> {
         });
         let wrappers = wrappers + usize::from(wrapper);
         ensure!(wrappers <= MAX_ACTION_WRAPPERS, "action nesting limit");
-        ensure!(depth <= MAX_DEPTH, "raw command nesting limit");
+        ensure!(depth <= MAX_RAW_DEPTH, "raw command nesting limit");
         match v {
             v::Json::Array(items) => items.iter().try_for_each(|v| check(v, depth + 1, wrappers)),
             v::Json::Object(fields) => fields
@@ -221,6 +226,34 @@ pub(super) fn check_raw_depth(value: &v::Json) -> Result<()> {
 pub(super) fn raw_config(value: v::Json) -> Result<PluginCommand> {
     check_raw_depth(&value)?;
     crate::decode_command(value)
+}
+
+// JSON containers do not correspond to domain levels. Check the same
+// recursive structures as ActionV1 without imposing binary item limits on JSON.
+fn check_command_actions(command: &PluginCommand) -> Result<()> {
+    let check = |actions: &[Action]| actions.iter().try_for_each(|a| check_action(a).map(|_| ()));
+    use PluginCommand::*;
+    match command {
+        RunAction(action, _) => check_action(action).map(|_| ()),
+        RebindKeys { keys_to_rebind, .. } | RebindKeysGuarded { keys_to_rebind, .. } => {
+            for (_, _, actions) in keys_to_rebind {
+                check(actions)?;
+            }
+            if let RebindKeysGuarded { expected, .. } = command {
+                for (_, bindings) in &expected.keybinds {
+                    for (_, actions) in bindings {
+                        check(actions)?;
+                    }
+                }
+            }
+            Ok(())
+        },
+        SetContextMenu { items, .. } => items.iter().try_for_each(|item| check(&item.actions)),
+        SetInputLayer { layer: Some(layer) } => {
+            layer.bindings.iter().try_for_each(|b| check(&b.actions))
+        },
+        _ => Ok(()),
+    }
 }
 
 impl Model {
@@ -337,7 +370,14 @@ pub struct PendingCommand<'a> {
     body: CommandBody<'a>,
 }
 
-impl PendingCommand<'_> {
+impl<'a> PendingCommand<'a> {
+    pub fn action_completion(&self) -> ActionCompletion<'a> {
+        ActionCompletion {
+            codec: self.codec,
+            worker: self.session.is_worker(),
+        }
+    }
+
     pub fn decode(self) -> Result<PluginCommand> {
         let command = self.body.decode()?;
         self.codec.admit(self.session, &command)?;
@@ -352,6 +392,88 @@ impl PendingCommand<'_> {
             Body::V3(RequestV3::Configuration(_)) => "",
         }
     }
+}
+
+/// The callback's own delivery path. Only the host knows the resolved
+/// layout, originating plugin and SDK visibility at the point of routing.
+pub struct ActionCompletion<'a> {
+    codec: &'a Codec,
+    worker: bool,
+}
+
+impl ActionCompletion<'_> {
+    pub fn check(
+        self,
+        action: &Action,
+        context: &BTreeMap<String, String>,
+        withheld: &[ActionKind],
+    ) -> Result<()> {
+        check_action(action)?;
+        let action = if crate::action_is_withheld(action, withheld) {
+            Action::NoOp
+        } else {
+            action.clone()
+        };
+        let pane = PaneId::Terminal(yinz_types::internal_ids::TerminalId::new(u32::MAX));
+        let event = Box::new(Event::ActionComplete(action, Some(pane), context.clone()));
+        // Stage the real guest projection with room for any eventual pane,
+        // grant and acting attachment. No bytes are sent during admission.
+        let operation = if self.worker {
+            v::Operation::WorkerEvent { event }
+        } else {
+            v::Operation::ParentUpdate { event }
+        };
+        self.codec
+            .encode_host(&v::HostMessage::Call(v::Call {
+                exchange_id: u64::MAX,
+                generation: u64::MAX,
+                actor: Some(v::Actor {
+                    id: u32::MAX,
+                    generation: Some("ffffffff-ffff-ffff-ffff-ffffffffffff".into()),
+                }),
+                entry: v::Entry::Restore,
+                group: v::Group::Continue,
+                operation,
+            }))
+            .context("ActionComplete exceeds negotiated delivery limits")?;
+        Ok(())
+    }
+}
+
+// Bound amplification before populate_originating_plugin copies the map.
+// Only NewTab can copy it an unbounded number of times. Count commands,
+// excluding plugin panes, and the outer completion context.
+fn check_context_copies(
+    action: &Action,
+    context: &BTreeMap<String, String>,
+    max_bytes: usize,
+    max_items: usize,
+) -> Result<()> {
+    let origins = match action {
+        Action::NewTab { initial_panes, .. } => initial_panes
+            .iter()
+            .flatten()
+            .filter(|p| matches!(p, CommandOrPlugin::Command(_)))
+            .count(),
+        Action::Run { .. } | Action::EditFile { .. } => 1,
+        Action::NewBlockingPane { command, .. }
+        | Action::NewFloatingPane { command, .. }
+        | Action::NewTiledPane { command, .. }
+        | Action::NewInPlacePane { command, .. }
+        | Action::NewStackedPane { command, .. } => usize::from(command.is_some()),
+        _ => 0,
+    };
+    let copies = origins + 1;
+    // Every pair requires at least two length prefixes or JSON delimiters.
+    let bytes = context
+        .iter()
+        .map(|(k, v)| k.len() + v.len() + 2)
+        .sum::<usize>();
+    ensure!(
+        context.len() <= max_items / copies && bytes <= max_bytes / copies,
+        "repeated context exceeds ActionComplete delivery limits"
+    );
+    Ok(())
 }
 
 pub enum Response<'a> {
@@ -404,39 +526,36 @@ impl Codec {
         self.check_pair()?;
         use PluginCommand::*;
         let worker = session.is_worker();
+        check_command_actions(command)?;
         if matches!(command, Subscribe(_) | Unsubscribe(_)) {
             ensure!(!worker, "workers cannot Subscribe or Unsubscribe");
         }
+        let event_id = if worker { 20 } else { 6 };
+        if let RunAction(action, context) = command {
+            let (bytes, items) = match self {
+                Self::Json => (v::MAX_FRAME, usize::MAX),
+                Self::Postcard(n) if n.has(event_id, 5) => (v::MAX_FRAME, MAX_ITEMS),
+                Self::Postcard(_) => (MAX_JSON, MAX_ITEMS),
+            };
+            check_context_copies(action, context, bytes, items)?;
+        }
         if let Self::Postcard(n) = self {
-            // Typed completions carry the admitted command's context as string
-            // pairs. The failure adds no pairs and uses native bytes for its text.
             let typed = n.typed_events(worker);
-            let event_id = if worker { 20 } else { 6 };
             if matches!(command, RunAction(..) | OverrideLayout(..)) {
                 ensure!(
                     typed || n.has(event_id, 1) || n.has(event_id, 2),
                     "missing action completion"
                 );
                 if !n.has(event_id, 5)
-                    && let RunAction(action, context) = command
+                    && let RunAction(action, _) = command
                 {
-                    // Legacy events expand bytes into JSON arrays. Check the
-                    // worst pane ID before allowing the action to run.
-                    check_action(action)?;
-                    let mut action = action.clone();
+                    // Reject large byte arrays before building the legacy
+                    // JSON tree. The host checks the final event after resolution.
                     ensure!(
-                        crate::command::action_bytes(&mut action)
+                        crate::command::action_bytes(&mut action.clone())
                             .is_none_or(|bytes| bytes.len() <= MAX_ITEMS),
                         "action exceeds legacy completion budget"
                     );
-                    let pane = yinz_types::data::PaneId::Terminal(
-                        yinz_types::internal_ids::TerminalId::new(u32::MAX),
-                    );
-                    let completion = Event::ActionComplete(action, Some(pane), context.clone());
-                    let text = lifecycle::opaque(&crate::encode_event(&completion)?)?;
-                    Budget::default()
-                        .json(&text, 0)
-                        .context("action exceeds legacy completion budget")?;
                 }
             }
             if !typed && let Some(failure) = completion_failure(command) {

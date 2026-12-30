@@ -202,7 +202,7 @@ use sessions::{
 use std::sync::atomic;
 use yinz_bus::global_async_runtime::get_tokio_runtime;
 use yinz_bus::screen::ScreenInstruction;
-use yinz_plugin_protocol::{LaunchReply, TypedReply};
+use yinz_plugin_protocol::{postcard::ActionCompletion, LaunchReply, TypedReply};
 use yinz_runtime::errors::prelude::*;
 use yinz_types::data::{CommandType, Event, PermissionStatus, PluginCommand};
 use yinz_types::internal_ids::TabNumber;
@@ -312,26 +312,34 @@ fn call_command(env: &PluginEnv, id: String, name: String, payload: Option<Strin
 /// This is the complete host capability surface. The runtime decodes a typed command,
 /// then this dispatcher checks permissions before invoking its handler.
 pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result<DecodedResponse> {
-    run_plugin_command_with(env, command, response::granted, |env, kind, permission| {
-        log::error!(
-            "Plugin '{}' permission '{}' denied - Command '{:?}' denied",
-            env.name(),
-            permission
-                .map(|p| p.to_string())
-                .unwrap_or("UNKNOWN".to_owned()),
-            kind
-        );
-        response::denied(kind, permission)
-    })
+    run_plugin_command_with(
+        env,
+        command,
+        None,
+        response::granted,
+        |env, kind, permission| {
+            log::error!(
+                "Plugin '{}' permission '{}' denied - Command '{:?}' denied",
+                env.name(),
+                permission
+                    .map(|p| p.to_string())
+                    .unwrap_or("UNKNOWN".to_owned()),
+                kind
+            );
+            response::denied(kind, permission)
+        },
+    )
 }
 
 pub(crate) fn run_guest_command(
     env: &mut PluginEnv,
     command: PluginCommand,
+    completion: Option<ActionCompletion<'_>>,
 ) -> Result<yinz_plugin_protocol::postcard::Granted> {
     run_plugin_command_with(
         env,
         command,
+        completion,
         response::guest_success,
         |env, kind, permission| {
             let permission = permission.context("permission denied")?;
@@ -354,6 +362,7 @@ pub(crate) fn run_guest_command(
 fn run_plugin_command_with<R>(
     env: &mut PluginEnv,
     command: PluginCommand,
+    completion: Option<ActionCompletion<'_>>,
     granted: fn(&CommandType, TypedReply) -> Result<R>,
     denied: fn(&PluginEnv, CommandType, Option<yinz_types::data::PermissionType>) -> Result<R>,
 ) -> Result<R> {
@@ -1052,6 +1061,7 @@ fn run_plugin_command_with<R>(
                 retain_existing_plugin_panes,
                 apply_only_to_active_tab,
                 context,
+                completion,
             )?,
             PluginCommand::SaveLayout {
                 layout_name,
@@ -1742,7 +1752,9 @@ fn run_plugin_command_with<R>(
                 existing_pane_id,
                 suppress_replaced_pane,
             )?,
-            PluginCommand::RunAction(action, context) => run_action(env, action, context),
+            PluginCommand::RunAction(action, context) => {
+                run_action(env, action, context, completion)?
+            },
             PluginCommand::GetSessionEnvironmentVariables => {
                 return finish(get_session_environment_variables(env));
             },

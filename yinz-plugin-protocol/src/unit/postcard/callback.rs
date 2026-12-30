@@ -555,6 +555,119 @@ fn mixed_revisions_require_a_deliverable_action_completion_even_for_raw_calls() 
     Ok(())
 }
 
+fn callback_request(command: &PluginCommand, raw: bool) -> Result<v::HostCall<Request>> {
+    let mut call = request(command.clone());
+    if raw {
+        call.command = Request::Raw(crate::encode_command(command.clone())?);
+    }
+    Ok(call)
+}
+
+#[test]
+fn repeated_action_context_is_bounded_before_origin_population() -> Result<()> {
+    use strum::IntoEnumIterator;
+    use yinz_types::{
+        data::OriginatingPlugin,
+        internal_ids::{ClientId, PluginId},
+    };
+    let run = Action::Run {
+        command: Default::default(),
+        near_current_pane: false,
+        no_focus: false,
+    };
+    let mut tab = Action::iter()
+        .find(|a| matches!(a, Action::NewTab { .. }))
+        .unwrap();
+    let Action::NewTab { initial_panes, .. } = &mut tab else {
+        unreachable!()
+    };
+    *initial_panes = Some(vec![CommandOrPlugin::Command(Default::default()); 4]);
+    let pairs = |n| {
+        (0..n)
+            .map(|i| (i.to_string(), String::new()))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let value = |n| BTreeMap::from([("key".into(), "x".repeat(n))]);
+    for (worker, revision) in [(false, 4), (true, 5)] {
+        let session = session(worker);
+        // Negotiate the other role at the opposite revision.
+        let codec = peer(|id, rev| match id {
+            6 => rev == 4,
+            20 => rev == 5,
+            _ => true,
+        });
+        let Codec::Postcard(n) = &codec else {
+            unreachable!()
+        };
+        let cases = if revision == 4 {
+            [
+                (&run, value(2_200_000), value(MAX_JSON / 2 - 512)),
+                (&tab, value(850_000), value(MAX_JSON / 5 - 512)),
+            ]
+        } else {
+            [
+                (&run, pairs(33_000), pairs(MAX_ITEMS / 2)),
+                (&tab, pairs(13_200), pairs((MAX_ITEMS - 4) / 5)),
+            ]
+        };
+        for (action, large, fits) in cases {
+            let rejected = PluginCommand::RunAction(action.clone(), large);
+            // Bypass preparation to verify the host independently refuses it.
+            let frame = n.config_call(3, None, None, &rejected)?;
+            let Response::HostCall(call) = codec.decode_response(&frame[HEADER_LEN..])? else {
+                panic!()
+            };
+            assert!(codec.pending(&session, call.command).decode().is_err());
+            let accepted = PluginCommand::RunAction(action.clone(), fits);
+            for raw in [false, true] {
+                let call = callback_request(&rejected, raw)?;
+                assert!(codec
+                    .prepare_callback(&session, call, v::MAX_FRAME)
+                    .is_err());
+                let (_, frame) = codec.prepare_callback(
+                    &session,
+                    callback_request(&accepted, raw)?,
+                    v::MAX_FRAME,
+                )?;
+                let Response::HostCall(call) = codec.decode_response(&frame[HEADER_LEN..])? else {
+                    panic!()
+                };
+                let pending = codec.pending(&session, call.command);
+                let completion = pending.action_completion();
+                let PluginCommand::RunAction(mut action, context) = pending.decode()? else {
+                    panic!()
+                };
+                action.populate_originating_plugin(OriginatingPlugin::new(
+                    PluginId::new(1),
+                    ClientId::new(2),
+                    context.clone(),
+                ));
+                completion.check(&action, &context, &[])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn legacy_action_completion_reserves_the_largest_pane_id() -> Result<()> {
+    let codec = peer(|id, rev| id != 6 || rev == 4);
+    let context = |n| BTreeMap::from([("key".into(), "x".repeat(n))]);
+    let pane = PaneId::Terminal(yinz_types::internal_ids::TerminalId::new(u32::MAX));
+    let event = Event::ActionComplete(Action::Copy, Some(pane), context(0));
+    let room = MAX_JSON - serde_json::to_vec(&crate::encode_event(&event)?)?.len();
+    let check = |n| {
+        ActionCompletion {
+            codec: &codec,
+            worker: false,
+        }
+        .check(&Action::Copy, &context(n), &[])
+    };
+    check(room)?;
+    assert!(check(room + 1).is_err());
+    Ok(())
+}
+
 #[test]
 fn recursive_tiled_layouts_and_configuration_children_are_bounded() -> Result<()> {
     use strum::IntoEnumIterator;
@@ -582,18 +695,29 @@ fn recursive_tiled_layouts_and_configuration_children_are_bounded() -> Result<()
         PluginCommand::RunAction(action, Default::default())
     };
     let command = run(layout.clone());
-    let (_, frame) = codec.prepare_callback(&session, request(command.clone()), v::MAX_FRAME)?;
-    let Response::HostCall(call) = codec.decode_response(&frame[HEADER_LEN..])? else {
-        panic!()
-    };
-    assert_eq!(codec.pending(&session, call.command).decode()?, command);
     let too_deep = run(TiledPaneLayout {
         children: vec![layout],
         ..Default::default()
     });
-    assert!(codec
-        .prepare_callback(&session, request(too_deep), v::MAX_FRAME)
-        .is_err());
+    for peer in [&codec, &Codec::Json] {
+        for raw in [false, true] {
+            let receive = |command| -> Result<PluginCommand> {
+                let call = callback_request(command, raw)?;
+                let (_, frame) = peer.prepare_callback(&session, call, v::MAX_FRAME)?;
+                let Response::HostCall(call) = peer.decode_response(&frame[HEADER_LEN..])? else {
+                    panic!()
+                };
+                peer.pending(&session, call.command).decode()
+            };
+            assert_eq!(receive(&command)?, command);
+            assert!(receive(&too_deep).is_err());
+        }
+    }
+    let mut excessive = Value::Null;
+    for _ in 0..128 {
+        excessive = Value::Array(vec![excessive]);
+    }
+    assert!(check_raw_depth(&excessive).is_err());
 
     let node = |children| Node {
         name: "n".into(),

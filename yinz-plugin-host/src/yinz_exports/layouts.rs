@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use yinz_config::config::ConfigError;
-use yinz_plugin_protocol::TypedReply;
+use yinz_plugin_protocol::{postcard::ActionCompletion, TypedReply};
 use yinz_routing::{route_action, ActionCaller};
 use yinz_runtime::errors::prelude::*;
 use yinz_types::data::{
@@ -733,6 +733,7 @@ pub(super) fn override_layout(
     retain_existing_plugin_panes: bool,
     apply_only_to_active_tab: bool,
     context: BTreeMap<String, String>,
+    completion: Option<ActionCompletion<'_>>,
 ) -> Result<()> {
     let layout = layout_from_plugin_info(env, layout_info)?;
 
@@ -773,6 +774,5 @@ pub(super) fn override_layout(
         apply_only_to_active_tab,
         unresolved_layout: None,
     };
-    run_action(env, action, context);
-    Ok(())
+    run_action(env, action, context, completion)
 }

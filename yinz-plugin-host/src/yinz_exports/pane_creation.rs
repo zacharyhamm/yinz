@@ -3,7 +3,7 @@
 use super::agent_launch::{prepare_git_checkout, wait_for_agent_placement};
 use super::pane_control::notify;
 use crate::plugin_map::PluginEnv;
-use yinz_plugin_protocol::{LaunchReply, TypedReply};
+use yinz_plugin_protocol::{postcard::ActionCompletion, LaunchReply, TypedReply};
 pub(super) fn terminal_id(pane: PaneId) -> Result<yinz_types::internal_ids::TerminalId> {
     match pane {
         PaneId::Terminal(id) => Ok(id),
@@ -365,10 +365,23 @@ pub(super) fn open_file(
     terminal_reply(pane_id)
 }
 
-pub(super) fn run_action(env: &PluginEnv, mut action: Action, context: BTreeMap<String, String>) {
+pub(super) fn run_action(
+    env: &PluginEnv,
+    mut action: Action,
+    context: BTreeMap<String, String>,
+    completion: Option<ActionCompletion<'_>>,
+) -> Result<()> {
     let ordered_input = matches!(&action, Action::Write { key_with_modifier: Some(_), bytes, .. } if bytes.is_empty());
-    // Clone the necessary data to move into the thread
     action.populate_originating_plugin(env.originating_plugin(context.clone()));
+    if let Some(completion) = completion {
+        completion
+            .check(
+                &action,
+                &context,
+                &crate::plugin_process::withheld_actions(env),
+            )
+            .map_err(crate::response::guest_error)?;
+    }
     let action_clone = action.clone();
     let generation = env.generation;
     let client_id = env.client_id;
@@ -423,6 +436,7 @@ pub(super) fn run_action(env: &PluginEnv, mut action: Action, context: BTreeMap<
     } else {
         thread::spawn(run);
     }
+    Ok(())
 }
 
 pub(super) fn open_file_floating(

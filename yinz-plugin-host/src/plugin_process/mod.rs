@@ -33,7 +33,7 @@ use crate::response::DecodedResponse;
 use crate::yinz_exports::run_plugin_command;
 use crate::PluginInstruction;
 use yinz_plugin_protocol::{
-    postcard::{Granted, PendingCommand},
+    postcard::{ActionCompletion, Granted, PendingCommand},
     TypedReply,
 };
 
@@ -689,7 +689,13 @@ impl PluginProcess {
             let env = host
                 .as_mut()
                 .context("host commands are unavailable during module initialization")?;
-            dispatch_scoped(env, actor, permission_id, || command.decode())
+            dispatch_scoped(
+                env,
+                actor,
+                permission_id,
+                Some(command.action_completion()),
+                || command.decode(),
+            )
         };
         let report = move |bytes: &[u8]| {
             let text = String::from_utf8_lossy(bytes);
@@ -1576,7 +1582,7 @@ pub(crate) fn dispatch(
     permission_id: Option<String>,
     command: Value,
 ) -> Result<Value> {
-    dispatch_scoped(env, actor, permission_id, || {
+    dispatch_scoped(env, actor, permission_id, None, || {
         yinz_plugin_protocol::decode_command(command)
     })?
     .raw()
@@ -1586,10 +1592,11 @@ fn dispatch_scoped(
     env: &mut PluginEnv,
     actor: Option<Actor>,
     permission_id: Option<String>,
+    completion: Option<ActionCompletion<'_>>,
     command: impl FnOnce() -> Result<PluginCommand>,
 ) -> Result<Granted> {
     let Some(actor) = actor else {
-        return dispatch_command(env, command, permission_id);
+        return dispatch_command(env, command, permission_id, completion);
     };
     let client = match actor.generation {
         Some(generation) => {
@@ -1616,7 +1623,7 @@ fn dispatch_scoped(
         },
     };
     let previous = std::mem::replace(&mut env.client_id, client);
-    let result = dispatch_command(env, command, permission_id);
+    let result = dispatch_command(env, command, permission_id, completion);
     env.client_id = previous;
     result
 }
@@ -1637,6 +1644,7 @@ fn dispatch_command(
     env: &mut PluginEnv,
     decode: impl FnOnce() -> Result<PluginCommand>,
     permission_id: Option<String>,
+    completion: Option<ActionCompletion<'_>>,
 ) -> Result<Granted> {
     if env.cancel.load(Ordering::Acquire) {
         env.cancel_tripped.store(true, Ordering::Release);
@@ -1683,7 +1691,7 @@ fn dispatch_command(
     let started = Instant::now();
     #[cfg(test)]
     let _command = crate::reply_verifier::command(env, command_type);
-    let result = crate::yinz_exports::run_guest_command(env, command);
+    let result = crate::yinz_exports::run_guest_command(env, command, completion);
     warn_slow_host_command(env, command_type, started.elapsed());
     result.map_err(|error| {
         if error.is::<crate::response::GuestError>() {
