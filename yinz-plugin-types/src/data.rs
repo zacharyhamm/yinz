@@ -227,6 +227,13 @@ pub struct StatusSegmentView {
     pub handle: Option<String>,
 }
 
+// Shared by the stream producers and negotiated event admission. A web
+// read is appended before the flush threshold is tested, even on cancellation.
+pub const COMMAND_OUTPUT_CHUNK_BYTES: usize = 8192;
+pub const WEB_STREAM_READ_BYTES: usize = 8192;
+pub const WEB_STREAM_FLUSH_BYTES: usize = 2 * WEB_STREAM_READ_BYTES;
+pub const MAX_WEB_STREAM_CHUNK_BYTES: usize = WEB_STREAM_FLUSH_BYTES - 1 + WEB_STREAM_READ_BYTES;
+
 /// Events delivered to plugins through their `update` callback.
 // Keeping ModeInfo inline preserves the public Rust signature of Event::ModeUpdate.
 #[allow(clippy::large_enum_variant)]

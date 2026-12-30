@@ -8,8 +8,13 @@ use anyhow::bail;
 use serde::{de, Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 use std::collections::BTreeMap;
-use yinz_types::data::{CommandOrPlugin, CommandType, Event, PaneId, PluginCommand};
+use yinz_types::data::{
+    CommandOrPlugin, CommandType, Event, PaneId, PluginCommand, AGENT_PANE_CONTEXT,
+    COMMAND_OUTPUT_CHUNK_BYTES, MAX_WEB_STREAM_CHUNK_BYTES,
+};
 use yinz_types::input::actions::{Action, ActionKind};
+use yinz_types::pick::{PickCommand, PickResult};
+use yinz_types::plugin_data::DataWatchHandle;
 use Direction::{HostToRunner, RunnerToHost};
 
 fn direct(kind: CommandType) -> bool {
@@ -564,7 +569,31 @@ impl ActionCompletion<'_> {
             action.clone()
         };
         let pane = PaneId::Terminal(yinz_types::internal_ids::TerminalId::new(u32::MAX));
-        let event = Box::new(Event::ActionComplete(action, Some(pane), context.clone()));
+        self.check_event(Event::ActionComplete(action, Some(pane), context.clone()))
+            .context("ActionComplete exceeds negotiated delivery limits")
+    }
+
+    pub fn check_watch(&self, handle: &DataWatchHandle) -> Result<()> {
+        if matches!(self.codec, Codec::Json) {
+            return Ok(());
+        }
+        let reply = Granted::new(
+            CommandType::DataWatch,
+            TypedReply::DataWatch(handle.clone()),
+        )?;
+        self.codec
+            .encode_success(u64::MAX, u64::MAX, reply)
+            .context("initial DataWatch reply exceeds negotiated limits")?;
+        self.check_event(Event::PluginDataChanged {
+            watch_id: handle.watch_id,
+            truncated: handle.rows.truncated,
+            rows: handle.rows.clone(),
+        })
+        .context("initial PluginDataChanged exceeds negotiated limits")
+    }
+
+    fn check_event(&self, event: Event) -> Result<()> {
+        let event = Box::new(event);
         // Stage the real guest projection with room for any eventual pane,
         // grant and acting attachment. No bytes are sent during admission.
         let operation = if self.worker {
@@ -584,7 +613,7 @@ impl ActionCompletion<'_> {
                 group: v::Group::Continue,
                 operation,
             }))
-            .context("ActionComplete exceeds negotiated delivery limits")?;
+            .context("stage negotiated event")?;
         Ok(())
     }
 }
@@ -708,25 +737,12 @@ impl Codec {
                     );
                 }
             }
-            check_completion_id(command, typed)?;
-            if typed {
-                check_native_completion(command)?;
-            } else if let Some(failure) = completion_failure(command) {
-                let failure = failure.context("project Postcard completion")?;
-                let body = if n.separates_event_tag(worker) {
-                    failure
-                        .as_object()
-                        .and_then(|map| map.values().next())
-                        .context("expected a tagged completion")?
-                } else {
-                    &failure
-                };
-                let text = lifecycle::opaque(body)
-                    .context("request context exceeds Postcard completion budget")?;
-                Budget::default()
-                    .json(&text, 0)
-                    .context("check completion limits")?;
+            ActionCompletion {
+                codec: self,
+                worker,
             }
+            .check_service(command)
+            .context("request exceeds Postcard completion budget")?;
             let available = |id| n.has(id, 1) || n.has(id, 2);
             match command {
                 RequestPluginPermissions(_) => ensure!(n.has(9, 1), "missing PermissionResult"),
@@ -1105,70 +1121,117 @@ pub fn native_failure_event(
     }
 }
 
-// A typed request can be paired with an older JSON event. Agent replies
-// additionally quote the ID inside the CustomMessage payload. Leave room
-// for the envelope and a terminal failure, as for command contexts below.
-fn check_completion_id(command: &PluginCommand, typed: bool) -> Result<()> {
-    use yinz_types::pick::PickCommand;
-    let (id, nested) = match command {
-        PluginCommand::WebRequest(_, _, _, _, _, Some(id), _)
-        | PluginCommand::Pick(PickCommand::Start { request_id: id, .. }) => (id, false),
-        PluginCommand::AgentControl { id, .. } | PluginCommand::AgentView { id, .. } => (id, true),
-        _ => return Ok(()),
-    };
-    let limit = if typed { v::MAX_FRAME } else { MAX_JSON } - 256;
-    ensure!(id.len() <= limit, "completion ID exceeds event budget");
-    // Even a doubly escaped control character fits in eight bytes.
-    if id.len() <= limit / 8 || (typed && !nested) {
-        return Ok(());
+// Reserve a full ordinary path even if every character needs JSON escaping.
+// A finder can return a longer path or an arbitrary error. The host substitutes
+// a correlated failure if that result cannot be staged.
+const PICK_PATH_BYTES: usize = 4096;
+
+impl ActionCompletion<'_> {
+    // Avoid constructing sample events for small requests. Even six-byte JSON
+    // escapes, the largest base64 chunk, fixed tags and actor fit in this bound.
+    // Near either limit use the actual role's encoder, including aggregate items.
+    fn needs_projection(&self, bytes: usize, items: usize) -> Result<bool> {
+        let Codec::Postcard(n) = self.codec else {
+            return Ok(false);
+        };
+        let typed = n.typed_events(self.worker);
+        let limit = if typed { v::MAX_FRAME } else { MAX_JSON };
+        ensure!(bytes <= limit && items <= MAX_ITEMS, "event too large");
+        let chunk = MAX_WEB_STREAM_CHUNK_BYTES.max(COMMAND_OUTPUT_CHUNK_BYTES);
+        let reserve = 256 + (2 * chunk).max(6 * PICK_PATH_BYTES);
+        let expansion = if typed { 1 } else { 6 };
+        // Two five-byte lengths per map entry also cover JSON delimiters.
+        Ok(
+            (!typed && items >= MAX_ITEMS / 2)
+                || bytes + items * 10 > (limit - reserve) / expansion,
+        )
     }
-    let codec = FrameCodec::new(limit);
-    let quoted = codec.encode_json(id).context("quote completion ID")?;
-    if nested && !typed {
-        let payload = std::str::from_utf8(&quoted[HEADER_LEN..]).context("read quoted ID")?;
-        codec.encode_json(payload).context("quote agent event ID")?;
+
+    fn check_service(&self, command: &PluginCommand) -> Result<()> {
+        use PluginCommand::*;
+        match command {
+            SpawnAgent { spec, context, .. } => {
+                // Provider aliases are resolved only by the host. Check the
+                // proposed marker here and the actual marker before launch.
+                let mut origin = context.clone();
+                origin.insert(
+                    AGENT_PANE_CONTEXT.into(),
+                    spec.kind.clone().unwrap_or_else(|| "true".into()),
+                );
+                self.check_agent_exit(&origin)?;
+            },
+            RestartAgentPane { context, .. } => self.check_agent_exit(context)?,
+            RunCommand(_, _, _, context, ..) | WebRequest(_, _, _, _, context, ..) => {
+                if self.needs_projection(context_bytes(context), context.len())? {
+                    self.check_event(native_failure_event(
+                        matches!(command, WebRequest(..)),
+                        context.clone(),
+                    ))?;
+                    if matches!(command, RunCommand(.., Some(true))) {
+                        self.check_event(Event::RunCommandOutput {
+                            data: vec![255; COMMAND_OUTPUT_CHUNK_BYTES],
+                            stderr: false,
+                            context: context.clone(),
+                        })?;
+                    }
+                }
+                if let WebRequest(_, _, _, _, _, Some(id), _) = command
+                    && self.needs_projection(id.len(), 0)?
+                {
+                    self.check_event(Event::WebRequestStreamChunk {
+                        stream_id: id.clone(),
+                        chunk: vec![255; MAX_WEB_STREAM_CHUNK_BYTES],
+                        done: false,
+                        error: None,
+                    })?;
+                }
+            },
+            Pick(PickCommand::Start { request_id, .. })
+                if self.needs_projection(request_id.len(), 0)? =>
+            {
+                self.check_event(Event::PickResult(PickResult {
+                    request_id: request_id.clone(),
+                    result: Ok(Some(format!("/{}", "\u{1}".repeat(PICK_PATH_BYTES - 1)))),
+                }))?;
+            },
+            AgentControl { id, .. } | AgentView { id, .. } => {
+                // Agent replies quote the ID inside the CustomMessage payload.
+                let Codec::Postcard(n) = self.codec else {
+                    return Ok(());
+                };
+                let typed = n.typed_events(self.worker);
+                let limit = if typed { v::MAX_FRAME } else { MAX_JSON } - 256;
+                ensure!(id.len() <= limit, "completion ID exceeds event budget");
+                if id.len() > limit / 8 {
+                    let codec = FrameCodec::new(limit);
+                    let quoted = codec.encode_json(id).context("quote completion ID")?;
+                    if !typed {
+                        let payload =
+                            std::str::from_utf8(&quoted[HEADER_LEN..]).context("read quoted ID")?;
+                        codec.encode_json(payload).context("quote agent event ID")?;
+                    }
+                }
+            },
+            _ => {},
+        }
+        Ok(())
     }
-    Ok(())
+
+    pub fn check_agent_exit(&self, context: &BTreeMap<String, String>) -> Result<()> {
+        if self.needs_projection(context_bytes(context), context.len())? {
+            self.check_event(Event::CommandPaneExited(
+                yinz_types::internal_ids::TerminalId::new(u32::MAX),
+                Some(i32::MIN),
+                context.clone(),
+            ))
+            .context("CommandPaneExited exceeds negotiated delivery limits")?;
+        }
+        Ok(())
+    }
 }
 
-// The typed failure has no additional variable-length sequences. Reserve
-// space for the reason, two grants, the largest actor and all event tags.
-// Each pair contributes at most two five-byte lengths in addition to text.
-fn check_native_completion(command: &PluginCommand) -> Result<()> {
-    let context = match command {
-        PluginCommand::RunCommand(_, _, _, context, ..)
-        | PluginCommand::WebRequest(_, _, _, _, context, ..) => context,
-        _ => return Ok(()),
-    };
-    let size = context
-        .iter()
-        .map(|(k, v)| k.len() + v.len() + 10)
-        .sum::<usize>();
-    ensure!(
-        size <= v::MAX_FRAME - 256,
-        "request context exceeds Postcard completion budget"
-    );
-    Ok(())
-}
-
-fn completion_failure(command: &PluginCommand) -> Option<Result<v::Json>> {
-    let (web, context) = match command {
-        PluginCommand::RunCommand(_, _, _, context, ..) => (false, context),
-        PluginCommand::WebRequest(_, _, _, _, context, ..) => (true, context),
-        _ => return None,
-    };
-    // Even six-byte JSON escapes and the fixed wrapper fit for small maps.
-    // Check both the cumulative item and byte limits for larger contexts.
-    if context.len() < MAX_ITEMS / 2
-        && context
-            .iter()
-            .map(|(k, v)| k.len() + v.len() + 6)
-            .sum::<usize>()
-            < (MAX_JSON - 256) / 6
-    {
-        return None;
-    }
-    Some(failure_event(web, context.clone()))
+fn context_bytes(context: &BTreeMap<String, String>) -> usize {
+    context.iter().map(|(k, v)| k.len() + v.len()).sum()
 }
 
 impl Negotiated {

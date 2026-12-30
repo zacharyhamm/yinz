@@ -871,6 +871,7 @@ fn run_plugin_command_with<R>(
                     name,
                     context,
                     start_suppressed,
+                    completion,
                 ))
             },
             PluginCommand::SetQuitNotice { notice, guard } => set_quit_notice(env, notice, guard),
@@ -1347,7 +1348,7 @@ fn run_plugin_command_with<R>(
                 return finish(data_count(env, request)).map_err(guest_error)
             },
             PluginCommand::DataWatch { request, mode } => {
-                return finish(data_watch(env, request, mode)).map_err(guest_error)
+                return finish(data_watch(env, request, mode, completion)).map_err(guest_error)
             },
             PluginCommand::DataCatalog { namespace } => {
                 return finish(data_catalog(env, namespace)).map_err(guest_error)

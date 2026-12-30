@@ -3,6 +3,7 @@ use yinz_types::units::ElapsedSeconds;
 
 use yinz_ipc::ipc::MAX_IPC_FRAME_LEN;
 use yinz_runtime::errors::prelude::*;
+use yinz_types::data::{COMMAND_OUTPUT_CHUNK_BYTES, WEB_STREAM_FLUSH_BYTES, WEB_STREAM_READ_BYTES};
 use yinz_types::diagnostics::ContextType;
 use yinz_types::input::layout::RunPlugin;
 use yinz_types::input::options::{SerializationInterval, DEFAULT_SERIALIZATION_INTERVAL};
@@ -64,7 +65,7 @@ where
         .unwrap_or(MAX_COMMAND_OUTPUT_BYTES)
         .min(MAX_COMMAND_OUTPUT_BYTES);
     let mut output = vec![];
-    let mut buffer = [0; 8192];
+    let mut buffer = [0; COMMAND_OUTPUT_CHUNK_BYTES];
     let mut truncated = false;
     loop {
         let read = tokio::io::AsyncReadExt::read(&mut stream, &mut buffer).await?;
@@ -173,7 +174,6 @@ static WEB_REQUEST_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// the idle timeout above is a transfer-rate guard and does not cover connection setup, so a
 /// blackholed host needs its own bound
 static WEB_REQUEST_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const WEB_REQUEST_STREAM_CHUNK_SIZE: usize = 8192;
 const MAX_WEB_REQUEST_REDIRECTS: usize = 10;
 /// Borrows the IPC frame length as a size that is already agreed to be "big enough", but the
 /// events carrying these bodies are never IPC-framed: `Event::WebRequestResult` reaches the
@@ -190,9 +190,6 @@ const MAX_BUFFERED_WEB_RESPONSE_BYTES: usize = MAX_IPC_FRAME_LEN;
 /// nothing a reader can see - the frames still arrive in order, and this is well inside the 100ms
 /// a plugin repaints at - while cutting that traffic by roughly a third.
 static WEB_REQUEST_STREAM_COALESCE_WINDOW: Duration = Duration::from_millis(20);
-/// The most that may accumulate inside one window, so a fast producer is bounded by size as well
-/// as by time. Two reads' worth: enough to be worth joining, small enough to stay responsive.
-const WEB_REQUEST_STREAM_COALESCE_MAX: usize = WEB_REQUEST_STREAM_CHUNK_SIZE * 2;
 static HELP_TEXT_DEBOUNCE_DURATION: u64 = 5000;
 static COMMAND_OUTPUT_FLASH_DURATION_MS: u64 = 400;
 
@@ -1305,7 +1302,7 @@ where
     // queue the user's keystrokes have to cross. Concatenating is safe because the framing is
     // reassembled on the far side (agent feeds these to an `SseParser`, which already handles a
     // frame split across reads); all this changes is how many events carry the same bytes.
-    let mut buf = [0u8; WEB_REQUEST_STREAM_CHUNK_SIZE];
+    let mut buf = [0u8; WEB_STREAM_READ_BYTES];
     // Every exit from the loop below owes the pending bytes to the plugin before the terminator
     // goes out. They live in the shared state so cancellation can keep that promise too.
     macro_rules! flush {
@@ -1367,7 +1364,7 @@ where
                 };
                 // A window bounds latency, not memory - a fast producer must not be allowed to
                 // grow this without limit between deadlines.
-                if pending_len >= WEB_REQUEST_STREAM_COALESCE_MAX {
+                if pending_len >= WEB_STREAM_FLUSH_BYTES {
                     flush!();
                     deadline = None;
                 } else if deadline.is_none() {

@@ -514,3 +514,108 @@ fn service_binary_budget_is_per_command_field_and_git_buffer_but_shared_across_r
     assert!(format!("{err:#}").contains("aggregate blob limit"));
     Ok(())
 }
+
+#[test]
+fn deferred_results_fit_the_callers_update_or_event_before_dispatch() -> Result<()> {
+    let large = "x".repeat(MAX_JSON - 512);
+    let exit = "x".repeat(MAX_JSON);
+    let web = |id: &str| json!({"WebRequest":["url","Get",{},[],{},id,null]});
+    for (worker, input) in [
+        (false, web(&large)),
+        // A single read fits here, but a read just crossing the flush
+        // threshold can produce almost three reads of pending data.
+        (true, web(&"x".repeat(MAX_JSON - 30_000))),
+        (
+            false,
+            json!({"RunCommand":[["cmd"],{},"/",{"x":large},0,true]}),
+        ),
+        (
+            true,
+            json!({"Pick":{"Start":{"request_id":large,"options":{"kind":"file"}}}}),
+        ),
+        (
+            false,
+            json!({"RestartAgentPane":{"pane_id":{"Terminal":7},"prompt":"go","session":"resume","context":{"x":exit}}}),
+        ),
+        (
+            true,
+            json!({"SpawnAgent":{"spec":{"kind":"agent"},"context":{"x":exit}}}),
+        ),
+    ] {
+        let codec = peer(|id, rev| id != if worker { 20 } else { 6 } || rev == 2);
+        let command = crate::decode_command(input)?;
+        let limited = session(worker);
+        let native = session(!worker);
+        for raw in [false, true] {
+            let call = || callback_request(&command, raw);
+            assert!(codec
+                .prepare_callback(&limited, call()?, v::MAX_FRAME)
+                .is_err());
+            // Send a valid revision 4 frame from the opposite role to bypass
+            // SDK admission. The host must independently reject it.
+            let (_, frame) = codec.prepare_callback(&native, call()?, v::MAX_FRAME)?;
+            let Response::HostCall(call) = codec.decode_response(&frame[HEADER_LEN..])? else {
+                panic!()
+            };
+            assert!(codec.pending(&limited, call.command).decode().is_err());
+        }
+    }
+    // A non-streaming command only needs room for the terminal failure.
+    let codec = peer(|id, rev| id != 6 || rev == 2);
+    let parent = session(false);
+    for input in [
+        json!({"RunCommand":[["cmd"],{},"/",{"x":large},0,false]}),
+        web(&"x".repeat(MAX_JSON - 33_000)),
+    ] {
+        let command = crate::decode_command(input)?;
+        let (_, frame) = codec.prepare_callback(&parent, request(command.clone()), v::MAX_FRAME)?;
+        let Response::HostCall(call) = codec.decode_response(&frame[HEADER_LEN..])? else {
+            panic!()
+        };
+        assert_eq!(codec.pending(&parent, call.command).decode()?, command);
+    }
+    Ok(())
+}
+
+#[test]
+fn spawn_exit_reserves_the_agent_marker_unless_it_is_replaced() -> Result<()> {
+    use yinz_types::data::{AgentSpawnSpec, AGENT_PANE_CONTEXT};
+    let codec = peer(|_, _| true);
+    let Codec::Postcard(n) = &codec else { panic!() };
+    let parent = session(false);
+    let mut command = PluginCommand::SpawnAgent {
+        spec: AgentSpawnSpec {
+            kind: Some("agent".into()),
+            ..Default::default()
+        },
+        source_directory: None,
+        cwd: None,
+        name: None,
+        start_suppressed: false,
+        context: (0..MAX_ITEMS)
+            .map(|i| (i.to_string(), String::new()))
+            .collect(),
+    };
+    for raw in [false, true] {
+        assert!(codec
+            .prepare_callback(&parent, callback_request(&command, raw)?, v::MAX_FRAME)
+            .is_err());
+    }
+    let frame = n.typed_call(3, None, None, &command)?;
+    let Response::HostCall(call) = codec.decode_response(&frame[HEADER_LEN..])? else {
+        panic!()
+    };
+    assert!(codec.pending(&parent, call.command).decode().is_err());
+
+    let PluginCommand::SpawnAgent { context, .. } = &mut command else {
+        panic!()
+    };
+    context.remove("0");
+    context.insert(AGENT_PANE_CONTEXT.into(), "old".into());
+    let (_, frame) = codec.prepare_callback(&parent, request(command), v::MAX_FRAME)?;
+    let Response::HostCall(call) = codec.decode_response(&frame[HEADER_LEN..])? else {
+        panic!()
+    };
+    codec.pending(&parent, call.command).decode()?;
+    Ok(())
+}

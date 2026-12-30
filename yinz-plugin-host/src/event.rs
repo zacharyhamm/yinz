@@ -37,6 +37,16 @@ pub(crate) fn postcard_failure(operation: &mut v1::Operation) -> Result<bool> {
                 Event::WebRequestResult(_, _, _, context) => {
                     postcard::native_failure_event(true, std::mem::take(context))
                 },
+                Event::PickResult(pick) => {
+                    pick.result = Err(RESULT_TOO_LARGE.into());
+                    return Ok(true);
+                },
+                Event::WebRequestStreamChunk {
+                    done: true, error, ..
+                } => {
+                    *error = Some(RESULT_TOO_LARGE.into());
+                    return Ok(true);
+                },
                 Event::CustomMessage(name, body) if name == "command-result" => {
                     let Some(error) = named_failure(body) else {
                         return Ok(false);
@@ -57,7 +67,33 @@ pub(crate) fn postcard_failure(operation: &mut v1::Operation) -> Result<bool> {
     Ok(true)
 }
 
+const RESULT_TOO_LARGE: &str = "result exceeds Postcard limits";
+
 fn legacy_failure(event: &Value) -> Result<Option<Value>> {
+    if let Some(id) = event
+        .pointer("/PickResult/request_id")
+        .and_then(Value::as_str)
+    {
+        return Ok(Some(json!({"PickResult": {
+            "request_id": id, "result": {"Err": RESULT_TOO_LARGE}
+        }})));
+    }
+    if event
+        .pointer("/WebRequestStreamChunk/done")
+        .and_then(Value::as_bool)
+        == Some(true)
+        && let Some(id) = event
+            .pointer("/WebRequestStreamChunk/stream_id")
+            .and_then(Value::as_str)
+    {
+        return event_to_json(&Event::WebRequestStreamChunk {
+            stream_id: id.into(),
+            chunk: vec![],
+            done: true,
+            error: Some(RESULT_TOO_LARGE.into()),
+        })
+        .map(Some);
+    }
     if let Some(context) = event.pointer("/RunCommandResult/3") {
         return postcard::failure_event(
             false,

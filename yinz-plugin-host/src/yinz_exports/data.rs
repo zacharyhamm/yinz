@@ -3,7 +3,7 @@
 use crate::plugin_map::PluginEnv;
 use std::collections::BTreeSet;
 use yinz_bus::screen::ScreenInstruction;
-use yinz_plugin_protocol::TypedReply;
+use yinz_plugin_protocol::{postcard::ActionCompletion, TypedReply};
 use yinz_runtime::errors::prelude::*;
 use yinz_storage::plugin_data_store;
 use yinz_types::data::{
@@ -174,37 +174,39 @@ pub(super) fn data_watch(
     env: &mut PluginEnv,
     request: FetchRequest,
     mode: WatchMode,
+    completion: Option<ActionCompletion<'_>>,
 ) -> Result<TypedReply> {
-    match resolve_fetch_namespace(env, &request).and_then(|namespace| {
-        let mut generations = env.watch_generations.lock().unwrap();
-        let handle = env.data_access.plugin_data().register_watch(
-            &namespace,
-            env.plugin_id,
-            env.client_id,
-            request.clone(),
-            mode,
-        )?;
-        if let Some(generation) = env.generation {
-            generations.insert(handle.watch_id, generation);
-        }
-        Ok(handle)
-    }) {
-        Ok(handle) => {
-            // Event delivery is gated on the plugin's subscriptions, so a plugin that watched but
-            // forgot to subscribe would silently never hear anything. Subscribing it here makes
-            // `data_watch` mean what it says.
-            env.subscriptions
-                .lock()
-                .unwrap()
-                .insert(EventType::PluginDataChanged);
-            #[cfg(test)]
-            if let Some(observe) = super::WATCH_REGISTERED.take() {
-                observe(env, handle.watch_id);
-            }
-            Ok(TypedReply::DataWatch(handle))
-        },
-        Err(e) => Err(anyhow!("{e}")),
+    let namespace = resolve_fetch_namespace(env, &request).map_err(|e| anyhow!("{e}"))?;
+    let store = env.data_access.plugin_data();
+    let mut generations = env.watch_generations.lock().unwrap();
+    let handle = store
+        .register_watch(&namespace, env.plugin_id, env.client_id, request, mode)
+        .map_err(|e| anyhow!("{e}"))?;
+    // Refresh and polling take this same lock. Neither can see a watch
+    // whose handle or initial change cannot be delivered to its caller.
+    if let Some(completion) = completion
+        && let Err(error) = completion.check_watch(&handle)
+    {
+        store
+            .unregister_watch(env.plugin_id, handle.watch_id)
+            .context("remove rejected data watch")?;
+        return Err(error.context(
+            "DataWatch failed. Select fewer columns, lower the row limit or use Ids mode",
+        ));
     }
+    if let Some(generation) = env.generation {
+        generations.insert(handle.watch_id, generation);
+    }
+    env.subscriptions
+        .lock()
+        .unwrap()
+        .insert(EventType::PluginDataChanged);
+    drop(generations);
+    #[cfg(test)]
+    if let Some(observe) = super::WATCH_REGISTERED.take() {
+        observe(env, handle.watch_id);
+    }
+    Ok(TypedReply::DataWatch(handle))
 }
 
 pub(super) fn data_unwatch(env: &mut PluginEnv, watch_id: DataWatchId) -> Result<TypedReply> {

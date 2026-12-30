@@ -15,7 +15,7 @@ use yinz_bus::pty::{ClientTabIndexOrPaneId, PtyInstruction};
 use yinz_bus::route::NotificationEnd;
 use yinz_bus::screen::ScreenInstruction;
 use yinz_bus::thread_bus::ThreadSenders;
-use yinz_plugin_protocol::{LaunchReply, TypedReply};
+use yinz_plugin_protocol::{postcard::ActionCompletion, LaunchReply, TypedReply};
 use yinz_runtime::errors::prelude::*;
 use yinz_storage::data_access::DataAccess;
 use yinz_types::agent::control::{AgentOutcome, AgentResponse};
@@ -38,6 +38,7 @@ pub(super) fn spawn_agent(
     name: Option<String>,
     mut context: BTreeMap<String, String>,
     start_suppressed: bool,
+    completion: Option<ActionCompletion<'_>>,
 ) -> Result<TypedReply> {
     let result: SpawnAgentResponse = {
         let host_paths = env.plugin_config.is_builtin()
@@ -75,6 +76,11 @@ pub(super) fn spawn_agent(
             .or_else(|| yinz_agent_runtime::launch::kind_for_spec(&spec))
             .unwrap_or_else(|| "true".into());
         context.insert(AGENT_PANE_CONTEXT.to_owned(), kind);
+        if let Some(completion) = completion {
+            completion
+                .check_agent_exit(&context)
+                .map_err(crate::response::guest_error)?;
+        }
         let origin = env.originating_plugin(context);
         let request = yinz_types::agent::launch::LaunchRequest {
             placement: if start_suppressed {

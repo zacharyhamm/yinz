@@ -790,6 +790,9 @@ async fn streamed_results_and_finish_keep_the_originating_generation() {
 #[tokio::test]
 async fn cancelled_stream_tags_synthetic_result_pending_bytes_and_terminator() {
     const RUNTIME_GENERATION: u64 = 101;
+    // Cancellation can take the state lock just after a full read crosses
+    // the threshold and before the reader reacquires it to flush.
+    let pending = vec![255; yinz_types::data::MAX_WEB_STREAM_CHUNK_BYTES];
     for response_sent in [false, true] {
         let (senders, plugin_rx, _) = test_senders();
         let mut active_streams = HashMap::from([(
@@ -801,7 +804,7 @@ async fn cancelled_stream_tags_synthetic_result_pending_bytes_and_terminator() {
                 state: Arc::new(Mutex::new(WebRequestStreamState {
                     response_sent,
                     pending: if response_sent {
-                        b"pending".to_vec()
+                        pending.clone()
                     } else {
                         vec![]
                     },
@@ -822,7 +825,7 @@ async fn cancelled_stream_tags_synthetic_result_pending_bytes_and_terminator() {
         if response_sent {
             assert!(matches!(&events[0], Event::WebRequestStreamChunk {
                     chunk, done: false, ..
-                } if chunk == b"pending"));
+                } if chunk == &pending));
         } else {
             assert!(matches!(&events[0], Event::WebRequestResult(400, ..)));
         }

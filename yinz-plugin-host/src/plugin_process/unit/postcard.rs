@@ -5,7 +5,7 @@ use client::{
 };
 use serde_json::json;
 use std::{ffi::OsString, sync::atomic::AtomicUsize};
-use yinz_plugin_protocol::postcard::{CAPABILITY, FORCE_JSON, TEST_POSTCARD};
+use yinz_plugin_protocol::postcard::{self, CAPABILITY, FORCE_JSON, TEST_POSTCARD};
 
 fn actor() -> Actor {
     Actor {
@@ -1104,6 +1104,249 @@ fn postcard_and_json_sdk_services_dispatch_once_and_deliver_the_registered_watch
         result.result?;
         assert!(result.logs.contains("service callbacks complete"));
         assert!(updates.is_empty());
+    }
+    Ok(())
+}
+
+fn service_codec(update: u64) -> Result<(postcard::Codec, v::Session)> {
+    let mut ready = v::Ready::fixture();
+    ready.capabilities.push(CAPABILITY.into());
+    let session = v::Session::negotiate(&v::Hello::default(), ready)?;
+    let handshake = postcard::Handshake::after_ready(session.ready()).unwrap();
+    let mut offer: Value = v::CODEC.read_json(&mut handshake.offer()?.as_slice())?;
+    offer["PostcardOffer"]["revisions"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|r| r["id"] != 6 || r["revision"] == update);
+    let (_, selection) = handshake.respond(&v::CODEC.encode_json(&offer)?)?;
+    Ok((postcard::Codec::Postcard(selection.unwrap()), session))
+}
+
+fn service_call(
+    session: &v::Session,
+    env: &mut PluginEnv,
+    codec: &postcard::Codec,
+    command: PluginCommand,
+    raw: bool,
+) -> Result<Value> {
+    use yinz_plugin_protocol::{
+        frame::HEADER_LEN,
+        postcard::{Request, Response},
+    };
+    let call = v::HostCall {
+        exchange_id: 3,
+        actor: Some(None),
+        permission_id: None,
+        command: if raw {
+            Request::Raw(yinz_plugin_protocol::encode_command(command)?)
+        } else {
+            command.into()
+        },
+    };
+    let (expected, frame) = codec.prepare_callback(session, call, v::MAX_FRAME)?;
+    let Response::HostCall(call) = codec.decode_response(&frame[HEADER_LEN..])? else {
+        panic!()
+    };
+    let pending = codec.pending(session, call.command);
+    let reply = dispatch_scoped(env, None, None, Some(pending.action_completion()), || {
+        pending.decode()
+    })?;
+    let frame = codec.encode_success(3, 4, reply)?;
+    codec
+        .decode_answer(&frame[HEADER_LEN..], &expected.command)?
+        .reply
+        .unwrap()
+        .raw()
+}
+
+#[test]
+fn postcard_checks_the_resolved_agent_marker_before_launch() -> Result<()> {
+    use yinz_types::data::PermissionType;
+    let mut env = crate::test_env::test_env();
+    env.set_permissions([PermissionType::RunCommands].into());
+    let (codec, session) = service_codec(2)?;
+    // The provisional "true" marker fits exactly. Resolving the program to
+    // "codex" adds a byte after decoding and before any launch preparation.
+    let body = json!([u32::MAX, i32::MIN, {"agent_pane":"true","x":""}]);
+    let value = "x".repeat(postcard::MAX_JSON - serde_json::to_vec(&body)?.len());
+    let command = yinz_plugin_protocol::decode_command(json!({"SpawnAgent":{
+        "spec":{"command":"codex"}, "context":{"x":value}
+    }}))?;
+    let error = service_call(&session, &mut env, &codec, command, false).unwrap_err();
+    assert!(error.to_string().contains("CommandPaneExited"), "{error:#}");
+    assert!(service_call(
+        &session,
+        &mut env,
+        &codec,
+        PluginCommand::GetYinzVersion,
+        false
+    )?
+    .is_string());
+    Ok(())
+}
+
+#[test]
+fn postcard_watch_checks_reply_and_change_before_publishing_and_allows_retry() -> Result<()> {
+    use yinz_storage::{data_access::DataAccess, plugin_data_store::private_namespace};
+    use yinz_types::data::{
+        AttrDef, DataValue, DataWatchHandle, EntityDef, EventType, FetchRequest, Mutation,
+        PermissionType, Pred, WatchMode,
+    };
+
+    let root = tempfile::tempdir().context("watch fixture")?;
+    let mut env = crate::test_env::test_env();
+    env.data_access = Arc::new(DataAccess::sqlite(root.path()));
+    env.set_permissions([PermissionType::PluginData].into());
+    let generation = next_generation()?;
+    env.generation = Some(generation);
+    let store = env.data_access.plugin_data().clone();
+    let namespace = private_namespace(env.data_owner.as_str());
+    let names = |n| (0..n).map(|i| format!("col{i}"));
+    let def = EntityDef::new("records", 1).attrs(names(65).map(AttrDef::int));
+    store.define_entity(&namespace, env.data_owner.as_str(), &def, false)?;
+    let insert = (0..1000)
+        .map(|i| {
+            Mutation::put("records")
+                .uid(i.to_string())
+                .set("col0", DataValue::Null)
+                .expect_absent()
+                .build()
+        })
+        .collect::<Vec<_>>();
+    store.apply(&namespace, &insert)?;
+    let (legacy, session) = service_codec(5)?;
+    let (latest, _) = service_codec(6)?;
+    let watch = |columns| PluginCommand::DataWatch {
+        request: FetchRequest::entity("records")
+            .select(names(columns))
+            .limit(1000),
+        mode: WatchMode::Rows,
+    };
+    // A successful initial fetch of 65,000 nulls exceeds the native item
+    // budget only when column names and row vectors are counted too.
+    let error = service_call(&session, &mut env, &latest, watch(65), false).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("initial DataWatch reply"),
+        "{error:#}"
+    );
+    assert!(env.watch_generations.lock().unwrap().is_empty());
+    assert!(!env
+        .subscriptions
+        .lock()
+        .unwrap()
+        .contains(&EventType::PluginDataChanged));
+    let mut update = Mutation::update("records", Pred::gt("id", 0));
+    for column in names(40) {
+        update = update.set(column, 1);
+    }
+    store.apply(&namespace, &[update.build()])?;
+    let refresh = || store.refresh_watches(&namespace, &["records".into()].into());
+    assert!(refresh()?.is_empty());
+
+    // 40,000 tagged integers fit revision 6 but overflow the JSON item
+    // budget on revision 5. A rejection must leave the other handle live.
+    let first: DataWatchHandle =
+        serde_json::from_value(service_call(&session, &mut env, &latest, watch(40), false)?)?;
+    assert_eq!(first.rows.rows.len(), 1000);
+    for raw in [true, false] {
+        let error = service_call(&session, &mut env, &legacy, watch(40), raw).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("initial PluginDataChanged"),
+            "{error:#}"
+        );
+        assert!(error.to_string().contains("fewer columns"));
+        assert_eq!(
+            *env.watch_generations.lock().unwrap(),
+            [(first.watch_id, generation)].into()
+        );
+        assert!(env
+            .subscriptions
+            .lock()
+            .unwrap()
+            .contains(&EventType::PluginDataChanged));
+    }
+    let retry: DataWatchHandle =
+        serde_json::from_value(service_call(&session, &mut env, &legacy, watch(1), true)?)?;
+    let change = |value| {
+        store.apply(
+            &namespace,
+            &[Mutation::update("records", Pred::eq("uid", "0"))
+                .set("col0", value)
+                .build()],
+        )
+    };
+    change(2)?;
+    let mut ids = refresh()?
+        .into_iter()
+        .map(|c| c.watch_id)
+        .collect::<Vec<_>>();
+    ids.sort();
+    assert_eq!(ids, [first.watch_id, retry.watch_id]);
+    for watch_id in ids {
+        assert_eq!(
+            service_call(
+                &session,
+                &mut env,
+                &legacy,
+                PluginCommand::DataUnwatch { watch_id },
+                false
+            )?,
+            true
+        );
+    }
+    change(3)?;
+    assert!(refresh()?.is_empty());
+    assert!(env.watch_generations.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[test]
+fn postcard_unbounded_picker_and_stream_errors_keep_their_ids() -> Result<()> {
+    use yinz_types::pick::PickResult;
+    let (codec, _) = service_codec(2)?;
+    for typed in [false, true] {
+        for event in [
+            Event::PickResult(PickResult {
+                request_id: "pick".into(),
+                result: Ok(Some(format!("/{}", "x".repeat(postcard::MAX_JSON)))),
+            }),
+            Event::WebRequestStreamChunk {
+                stream_id: "stream".into(),
+                chunk: vec![],
+                done: true,
+                error: Some("x".repeat(postcard::MAX_JSON)),
+            },
+        ] {
+            let mut message = v::HostMessage::Call(v::Call {
+                exchange_id: 3,
+                generation: 7,
+                actor: Some(actor()),
+                entry: v::Entry::Enter,
+                group: v::Group::Continue,
+                operation: encode_for(&[], &event, typed, false)?,
+            });
+            assert!(codec.encode_host(&message).is_err());
+            let v::HostMessage::Call(call) = &mut message else {
+                panic!()
+            };
+            assert!(crate::event::postcard_failure(&mut call.operation)?);
+            let frame = codec.encode_host(&message)?;
+            let v::HostMessage::Call(call) = codec.decode_host(&frame[4..])? else {
+                panic!()
+            };
+            let Op::Update(update) = call.operation else {
+                panic!()
+            };
+            let failure = yinz_plugin_protocol::decode_event(update.event)?;
+            match event {
+                Event::PickResult(_) => assert!(
+                    matches!(failure, Event::PickResult(PickResult {request_id, result: Err(e)}) if request_id == "pick" && e.contains("Postcard limits"))
+                ),
+                _ => assert!(
+                    matches!(failure, Event::WebRequestStreamChunk { stream_id, done: true, error: Some(e), chunk } if stream_id == "stream" && chunk.is_empty() && e.contains("Postcard limits"))
+                ),
+            }
+        }
     }
     Ok(())
 }
