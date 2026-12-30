@@ -92,14 +92,21 @@ then push an annotated `v<version>` tag. GitHub Actions builds and publishes
 archives, checksums and release notes. Prerelease tags publish prereleases.
 Reruns finish drafts and leave published releases intact.
 
-If GitHub's runners are down, cancel the tag's Actions run and release from
-Linux x86_64 with an Apple silicon Mac reachable over SSH (`cube` by default):
+To release without GitHub's runners, run CI locally and push `main`. Then run
+this on Linux x86_64 with an Apple silicon Mac reachable over SSH (`cube` by default):
 
 ```sh
-swamp workflow run yinz-release --input tag=v1.2.3 --input macHost=cube
+swamp workflow run yinz-release --input channel=alpha   # or stable
 ```
 
+It infers the next version from `Cargo.toml`. After v0.1.7, `alpha` releases
+v0.1.8-alpha.0 and `stable` releases v0.1.8. To start another series, commit an
+untagged version such as 0.2.0 first. Once every archive passes its checks,
+the workflow pushes a `Prepare v<version>` commit to `main` with its tag,
+cancels the Actions run that the tag starts, and publishes. Failed builds push nothing.
+
 This needs Swamp, Podman and an authenticated `gh`. The Mac needs `rustup`,
-Python 3.12+, `protoc` and CMake. Add `--input publish=false` to only build and
-check the archives, which stay in `~/.cache/yinz-release`. After a failure,
-`swamp workflow resume yinz-release --run <id>` retries the failed steps.
+Python 3.12+, `protoc` and CMake. Use `--input macHost=HOST` for another Mac.
+Add `--input publish=false` to only build and check the archives, which stay in
+`~/.cache/yinz-release`. After a failure, `swamp workflow resume yinz-release --run <id>`
+retries the failed steps. If `main` moved during the build, start a new run.

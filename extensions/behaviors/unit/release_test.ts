@@ -4,6 +4,9 @@ import {
   checkArchives,
   checksums,
   type Context,
+  nextVersion,
+  parseRefs,
+  setVersion,
   tagCommit,
   TARGETS,
   workspacePackage,
@@ -26,17 +29,13 @@ async function rejects(action: () => unknown, message: string) {
   throw new Error(`Expected a failure mentioning: ${message}`);
 }
 
-// Stands in for gh and git ls-remote, with GitHub's state in one JSON file.
-const FAKE = `#!/usr/bin/env python3
+// Stands in for gh, with GitHub's state in one JSON file. Git is real.
+const FAKE_GH = `#!/usr/bin/env python3
 import hashlib, json, os, pathlib, sys
 state_path = pathlib.Path(os.environ["RELEASE_TEST_STATE"])
 state = json.loads(state_path.read_text())
 args = sys.argv[1:]
 command = " ".join(args[:2])
-if pathlib.Path(sys.argv[0]).name == "git":
-    assert args[0] == "ls-remote", args
-    print(state["commit"] + "\\t" + args[2] + "^{}")
-    sys.exit()
 assert args[args.index("--repo") + 1] == "zacharyhamm/yinz", args
 release = state["release"]
 if command == "run list":
@@ -47,7 +46,11 @@ elif command == "release view":
     print(json.dumps(release))
 else:
     state["calls"].append(args[1])
-    if command == "release create":
+    if command == "run cancel":
+        for run in state["runs"]:
+            if str(run["databaseId"]) == args[2]:
+                run["status"] = "completed"
+    elif command == "release create":
         assert "--draft" in args and "--verify-tag" in args, args
         state["release"] = {"isDraft": True, "isPrerelease": "--prerelease" in args,
                             "url": "https://example.test/release", "assets": []}
@@ -57,6 +60,8 @@ else:
             if state["corrupt"]:
                 digest = "0" * 64
             release["assets"].append({"name": pathlib.Path(path).name, "digest": "sha256:" + digest})
+        # The tag push's own run can register after publishing begins.
+        state["runs"] += state["lateRuns"]
     elif command == "release edit":
         assert "--draft=false" in args, args
         release["isDraft"] = False
@@ -66,8 +71,8 @@ else:
 `;
 
 type State = {
-  commit: string;
   runs: { databaseId: number; status: string }[];
+  lateRuns: { databaseId: number; status: string }[];
   release: null | {
     isDraft: boolean;
     isPrerelease: boolean;
@@ -78,94 +83,186 @@ type State = {
   calls: string[];
 };
 
-/** Assemble real files, then publish them to the fake GitHub. */
-async function publish(options: {
-  tag?: string;
-  state?: Partial<State>;
-  tamper?: boolean;
-  error?: string;
-}) {
-  const root = await Deno.makeTempDir();
-  const path = Deno.env.get("PATH")!;
-  try {
-    for (const program of ["gh", "git"]) {
-      await Deno.writeTextFile(join(root, program), FAKE, { mode: 0o755 });
+const MANIFEST = `[package]
+version.workspace = true
+[workspace.package]
+version = "0.1.7"
+rust-version = "1.100.1"
+[workspace.dependencies]
+yinz-core = { path = "yinz-core", version = "0.1.7" }
+other = { version = "0.1.7" }
+`;
+const LOCK = `version = 4
+
+[[package]]
+name = "other"
+version = "0.1.7"
+source = "registry+https://example.test"
+
+[[package]]
+name = "yinz-core"
+version = "0.1.7"
+`;
+
+/** A checkout at 0.1.7 with its origin, a fake GitHub and the release methods. */
+class Fixture {
+  readonly outputs: Record<string, Record<string, unknown>> = {};
+  readonly warnings: string[] = [];
+  readonly #saved = new Map<string, string | undefined>();
+  private constructor(readonly root: string) {}
+
+  static async create(state: Partial<State> = {}) {
+    const f = new Fixture(await Deno.makeTempDir());
+    const bin = join(f.root, "bin");
+    await Deno.mkdir(bin);
+    await Deno.writeTextFile(join(bin, "gh"), FAKE_GH, { mode: 0o755 });
+    const env = {
+      PATH: `${bin}:${Deno.env.get("PATH")}`,
+      RELEASE_TEST_STATE: join(f.root, "state.json"),
+      XDG_CACHE_HOME: join(f.root, "cache"),
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_AUTHOR_NAME: "Test",
+      GIT_AUTHOR_EMAIL: "test@example.test",
+      GIT_COMMITTER_NAME: "Test",
+      GIT_COMMITTER_EMAIL: "test@example.test",
+    };
+    for (const [name, value] of Object.entries(env)) {
+      f.#saved.set(name, Deno.env.get(name));
+      Deno.env.set(name, value);
     }
-    const statePath = join(root, "state.json");
-    await Deno.writeTextFile(
-      statePath,
-      JSON.stringify({
-        commit: COMMIT,
-        runs: [{ databaseId: 1, status: "completed" }],
-        release: null,
-        corrupt: false,
-        calls: [],
-        ...options.state,
-      }),
+    await f.setState({
+      runs: [],
+      lateRuns: [],
+      release: null,
+      corrupt: false,
+      calls: [],
+      ...state,
+    });
+    await f.git("init", "--quiet", "--bare", f.origin);
+    await f.git("init", "--quiet", "--initial-branch=main", f.repo);
+    await Deno.writeTextFile(join(f.repo, "Cargo.toml"), MANIFEST);
+    await Deno.writeTextFile(join(f.repo, "Cargo.lock"), LOCK);
+    await Deno.writeTextFile(join(f.repo, "notes"), "notes\n");
+    await f.commit("Prepare v0.1.7");
+    await f.git("-C", f.repo, "tag", "-a", "v0.1.7", "-m", "Yinz v0.1.7");
+    await f.git("-C", f.repo, "remote", "add", "origin", f.origin);
+    await f.git("-C", f.repo, "push", "--quiet", "origin", "main", "v0.1.7");
+    return f;
+  }
+
+  async [Symbol.asyncDispose]() {
+    for (const [name, value] of this.#saved) {
+      if (value === undefined) Deno.env.delete(name);
+      else Deno.env.set(name, value);
+    }
+    await Deno.remove(this.root, { recursive: true });
+  }
+
+  get repo() {
+    return join(this.root, "repo");
+  }
+  get origin() {
+    return join(this.root, "origin.git");
+  }
+
+  async git(...args: string[]) {
+    const r = await new Deno.Command("git", { args }).output();
+    const decode = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
+    if (!r.success) throw new Error(decode(r.stderr));
+    return decode(r.stdout).trimEnd();
+  }
+  async commit(message: string) {
+    await this.git("-C", this.repo, "add", "--all");
+    await this.git("-C", this.repo, "commit", "--quiet", "-m", message);
+  }
+  async commitVersion(version: string) {
+    const manifest = MANIFEST.replaceAll("0.1.7", version);
+    await Deno.writeTextFile(join(this.repo, "Cargo.toml"), manifest);
+    await this.commit(`Start ${version}`);
+  }
+  resolve(repo: string, revision: string) {
+    return this.git("-C", repo, "rev-parse", "--verify", revision);
+  }
+  /** Every ref on origin and in the checkout, to show that nothing moved. */
+  async refs() {
+    return await this.git("-C", this.repo, "for-each-ref") +
+      await this.git("-C", this.origin, "for-each-ref");
+  }
+
+  async state(): Promise<State> {
+    return JSON.parse(
+      await Deno.readTextFile(join(this.root, "state.json")),
     );
-    Deno.env.set("PATH", `${root}:${path}`);
-    Deno.env.set("RELEASE_TEST_STATE", statePath);
-    const written: Record<string, Record<string, unknown>> = {};
-    const context: Context = {
-      repoDir: root,
+  }
+  setState(state: State) {
+    return Deno.writeTextFile(
+      join(this.root, "state.json"),
+      JSON.stringify(state),
+    );
+  }
+
+  get context(): Context {
+    return {
+      repoDir: this.repo,
       signal: new AbortController().signal,
-      logger: { info: () => {} },
+      logger: {
+        info: () => {},
+        warning: (message) => void this.warnings.push(message),
+      },
       writeResource: (_spec, name, value) => {
-        written[name] = value;
+        this.outputs[name] = value;
         return Promise.resolve({ name });
       },
       createFileWriter: () => {
-        throw new Error("Publishing writes no log");
+        throw new Error("Only builds write logs");
       },
     };
-    const tag = options.tag ?? "v1.2.3";
-    const source = {
-      tag,
-      commit: COMMIT,
-      rust: "1.2.3",
-      prerelease: false,
-      workDir: root,
-    };
-    const dist = join(root, "dist");
-    await Deno.mkdir(dist);
+  }
+
+  pin(channel: "alpha" | "stable", publish = true) {
+    return behavior.methods.pin.execute({ channel, publish }, this.context);
+  }
+  /** Stand in for the builds, then check the archives together. */
+  async assemble() {
+    const source = this.outputs.source;
     const archives = await Promise.all(TARGETS.map(async (target) => {
       const name = `yinz-${target}.tar.gz`;
       const bytes = new TextEncoder().encode(target);
-      await Deno.writeFile(join(dist, name), bytes);
+      await Deno.writeFile(join(this.dist, name), bytes);
       const digest = await crypto.subtle.digest("SHA-256", bytes);
       return {
         name,
         target,
-        commit: COMMIT,
-        rust: "1.2.3",
+        commit: source.commit,
+        rust: source.rust,
         builtOn: "test",
         size: bytes.length,
         sha256: new Uint8Array(digest).toHex(),
       };
     }));
-    await behavior.methods.assemble.execute({ source, archives }, context);
-    // The installed sha256sum must accept the file, as users' will.
-    const check = await new Deno.Command("sha256sum", {
-      args: ["--check", "--strict", "SHA256SUMS"],
-      cwd: dist,
-    }).output();
-    equal(check.success, true);
-    if (options.tamper) {
-      await Deno.writeTextFile(join(dist, archives[0].name), "changed");
-    }
-    const run = () =>
-      behavior.methods.publish.execute(
-        behavior.methods.publish.arguments.parse({ bundle: written.bundle }),
-        context,
-      );
-    if (options.error) await rejects(run, options.error);
-    else await run();
-    const state: State = JSON.parse(await Deno.readTextFile(statePath));
-    return { state, release: written.release };
-  } finally {
-    Deno.env.set("PATH", path);
-    Deno.env.delete("RELEASE_TEST_STATE");
-    await Deno.remove(root, { recursive: true });
+    const { assemble } = behavior.methods;
+    await assemble.execute(
+      assemble.arguments.parse({ source: this.outputs.source, archives }),
+      this.context,
+    );
+  }
+  get dist() {
+    return join(this.outputs.source.workDir as string, "dist");
+  }
+  tag() {
+    const { tag } = behavior.methods;
+    return tag.execute(
+      tag.arguments.parse({ source: this.outputs.source }),
+      this.context,
+    );
+  }
+  publish() {
+    const { publish } = behavior.methods;
+    return publish.execute(
+      publish.arguments.parse({ bundle: this.outputs.bundle }),
+      this.context,
+    );
   }
 }
 
@@ -176,12 +273,41 @@ const draft = {
   assets: [],
 };
 
-Deno.test("a tag resolves to its commit rather than its tag object", async () => {
-  const annotated =
-    `${OTHER}\trefs/tags/v1.2.3\n${COMMIT}\trefs/tags/v1.2.3^{}\n`;
+Deno.test("a tag resolves to its commit rather than its tag object", () => {
+  const annotated = parseRefs(
+    `${OTHER}\trefs/tags/v1.2.3\n${COMMIT}\trefs/tags/v1.2.3^{}\n`,
+  );
   equal(tagCommit(annotated, "v1.2.3"), COMMIT);
-  equal(tagCommit(`${OTHER}\trefs/tags/v1.2.3\n`, "v1.2.3"), OTHER);
-  await rejects(() => tagCommit("", "v1.2.3"), "Push the tag");
+  equal(tagCommit(parseRefs(`${OTHER}\trefs/tags/v1.2.3\n`), "v1.2.3"), OTHER);
+  equal(tagCommit(parseRefs(""), "v1.2.3"), undefined);
+});
+
+Deno.test("the next version follows the channel", async () => {
+  for (
+    const [current, tagged, alpha, stable] of [
+      ["0.1.7", true, "0.1.8-alpha.0", "0.1.8"],
+      ["0.1.8-alpha.9", true, "0.1.8-alpha.10", "0.1.8"],
+      // Set by hand and not released yet.
+      ["0.2.0", false, "0.2.0-alpha.0", "0.2.0"],
+      ["0.2.0-alpha.0", false, "0.2.0-alpha.0", "0.2.0"],
+    ] as const
+  ) {
+    equal(nextVersion(current, "alpha", tagged), alpha);
+    equal(nextVersion(current, "stable", tagged), stable);
+  }
+  await rejects(
+    () => nextVersion("0.1.0-beta.1", "alpha", true),
+    "Can't infer",
+  );
+});
+
+Deno.test("a version bump changes only the workspace's packages", () => {
+  const manifest = setVersion("Cargo.toml", MANIFEST, "0.1.7", "0.1.8");
+  equal(workspacePackage(manifest).version, "0.1.8");
+  equal(manifest.match(/0\.1\.8/g)!.length, 2);
+  equal(manifest.includes('other = { version = "0.1.7" }'), true);
+  const lock = setVersion("a/Cargo.lock", LOCK, "0.1.7", "0.1.8");
+  equal(lock, LOCK.replace(/0\.1\.7"\n$/, '0.1.8"\n'));
 });
 
 Deno.test("the release version comes from the workspace package", async () => {
@@ -233,74 +359,219 @@ Deno.test("archives must cover every target from one commit and compiler", async
 });
 
 Deno.test("tags and hosts can't carry shell syntax or options", () => {
-  const { pin, build } = behavior.methods;
-  for (const tag of ["v1.2.3", "v1.2.3-alpha.4"]) {
-    equal(pin.arguments.safeParse({ tag, publish: true }).success, true);
-  }
-  for (const tag of ["1.2.3", "v1.2", "v1.2.3;id", "v1.2.3-$(id)", "--help"]) {
-    equal(pin.arguments.safeParse({ tag, publish: true }).success, false);
-  }
   const source = {
     tag: "v1.2.3",
     commit: COMMIT,
+    base: COMMIT,
     rust: "1.2.3",
     prerelease: false,
     workDir: "/work",
   };
   const target = "aarch64-apple-darwin";
-  for (
-    const [place, valid] of [
-      [{ host: "cube" }, true],
-      [{ host: "me@cube.local" }, true],
-      [{ host: "-oProxyCommand=id" }, false],
-      [{ host: "cube id" }, false],
-      [{}, false],
-      [{ host: "cube", image: "image" }, false],
-    ] as const
-  ) {
-    const parsed = build.arguments.safeParse({ target, source, ...place });
-    equal(parsed.success, valid);
+  const valid = (change: Record<string, unknown>, tag = "v1.2.3") =>
+    behavior.methods.build.arguments.safeParse({
+      target,
+      source: { ...source, tag },
+      ...change,
+    }).success;
+  for (const host of ["cube", "me@cube.local"]) equal(valid({ host }), true);
+  for (const host of ["-oProxyCommand=id", "cube id", "cube;id"]) {
+    equal(valid({ host }), false);
   }
+  equal(valid({}), false);
+  equal(valid({ host: "cube", image: "image" }), false);
+  equal(valid({ host: "cube" }, "v1.2.3-alpha.4"), true);
+  for (const tag of ["1.2.3", "v1.2", "v1.2.3;id", "v1.2.3-$(id)", "--help"]) {
+    equal(valid({ host: "cube" }, tag), false);
+  }
+});
+
+Deno.test("preparing a release moves no branch, tag or file", async () => {
+  await using f = await Fixture.create();
+  const before = await f.refs();
+  await f.pin("alpha");
+  const { tag, commit, base, prerelease } = f.outputs.source;
+  equal([tag, prerelease], ["v0.1.8-alpha.0", true]);
+  equal(await f.refs(), before);
+  equal(await f.git("-C", f.repo, "status", "--porcelain"), "");
+  equal(await f.resolve(f.repo, `${commit}^`), base);
+  equal(
+    await f.git("-C", f.repo, "log", "-1", "--format=%B", `${commit}`),
+    "Prepare v0.1.8-alpha.0",
+  );
+  equal(
+    await f.git("-C", f.repo, "diff", "--name-only", `${base}`, `${commit}`),
+    "Cargo.lock\nCargo.toml",
+  );
+  const { stdout } = await new Deno.Command("tar", {
+    args: ["-xOf", join(f.dist, "../source.tar"), "Cargo.toml"],
+  }).output();
+  const manifest = new TextDecoder().decode(stdout);
+  equal(workspacePackage(manifest).version, "0.1.8-alpha.0");
+});
+
+Deno.test("a version set by hand is released without another commit", async () => {
+  await using f = await Fixture.create();
+  await f.commitVersion("0.2.0");
+  await f.git("-C", f.repo, "push", "--quiet", "origin", "main");
+  await f.pin("stable");
+  equal(f.outputs.source.tag, "v0.2.0");
+  equal(f.outputs.source.commit, f.outputs.source.base);
+});
+
+Deno.test("only a dry run accepts unpushed commits", async () => {
+  await using f = await Fixture.create();
+  await Deno.writeTextFile(join(f.repo, "notes"), "unpushed\n");
+  await f.commit("Unpushed");
+  await rejects(() => f.pin("stable"), "Push or pull first");
+  await f.pin("stable", false);
+  equal(f.outputs.source.tag, "v0.1.8");
+});
+
+Deno.test("an inferred version that already has a tag is refused", async () => {
+  await using f = await Fixture.create();
+  await f.git("-C", f.repo, "tag", "v0.1.8");
+  await rejects(() => f.pin("stable"), "exists locally");
+  await f.git("-C", f.repo, "push", "--quiet", "origin", "v0.1.8");
+  await rejects(() => f.pin("stable"), "already on origin");
+});
+
+Deno.test("tagging pushes the commit with an annotated tag and updates main", async () => {
+  await using f = await Fixture.create();
+  await f.pin("stable");
+  await f.tag();
+  const { commit } = f.outputs.source;
+  // A retry after a lost acknowledgement changes nothing.
+  const after = await f.refs();
+  await f.tag();
+  equal(await f.refs(), after);
+  for (const repo of [f.origin, f.repo]) {
+    equal(await f.resolve(repo, "refs/heads/main"), commit);
+    equal(await f.resolve(repo, "refs/tags/v0.1.8^{commit}"), commit);
+    equal(
+      await f.git("-C", repo, "cat-file", "-t", "refs/tags/v0.1.8"),
+      "tag",
+    );
+  }
+  equal(await f.git("-C", f.repo, "status", "--porcelain"), "");
+  equal(f.warnings, []);
+  // The next release continues from the one just tagged.
+  await f.pin("alpha");
+  equal(f.outputs.source.tag, "v0.1.9-alpha.0");
+});
+
+Deno.test("tagging pushes nothing after main moves or during a merge", async () => {
+  await using f = await Fixture.create();
+  await f.pin("stable");
+  const locks = join(f.repo, ".git/yinz-lifecycle");
+  await Deno.mkdir(locks);
+  {
+    using lock = await Deno.open(join(locks, "merge.lock"), {
+      create: true,
+      write: true,
+    });
+    await lock.lock(true);
+    const before = await f.refs();
+    await rejects(() => f.tag(), "A local merge is running");
+    equal(await f.refs(), before);
+  }
+  await Deno.writeTextFile(join(f.repo, "notes"), "moved\n");
+  await f.commit("Move main");
+  const moved = await f.refs();
+  await rejects(() => f.tag(), "Local main moved");
+  equal(await f.refs(), moved);
+  await f.git("-C", f.repo, "push", "--quiet", "origin", "main");
+  const pushed = await f.refs();
+  await rejects(() => f.tag(), "Origin's main moved");
+  equal(await f.refs(), pushed);
+});
+
+Deno.test("edited manifests delay local main but not the release", async () => {
+  await using f = await Fixture.create();
+  await f.pin("stable");
+  const edited = MANIFEST + "# Work in progress\n";
+  await Deno.writeTextFile(join(f.repo, "Cargo.toml"), edited);
+  await f.tag();
+  equal(await f.resolve(f.origin, "main"), f.outputs.source.commit);
+  equal(await f.resolve(f.repo, "main"), f.outputs.source.base);
+  equal(await Deno.readTextFile(join(f.repo, "Cargo.toml")), edited);
+  equal(f.warnings.length, 1);
+});
+
+/** Run every step up to publishing. */
+async function tagged(
+  channel: "alpha" | "stable" = "stable",
+  state: Partial<State> = {},
+) {
+  const f = await Fixture.create(state);
+  await f.pin(channel);
+  await f.assemble();
+  await f.tag();
+  return f;
+}
+
+Deno.test("the checksum file satisfies sha256sum", async () => {
+  await using f = await Fixture.create();
+  await f.pin("stable");
+  await f.assemble();
+  const { success } = await new Deno.Command("sha256sum", {
+    args: ["--check", "--strict", "SHA256SUMS"],
+    cwd: f.dist,
+  }).output();
+  equal(success, true);
 });
 
 Deno.test("publishing uploads to a draft before making it public", async () => {
-  const { state, release } = await publish({});
-  equal(state.calls, ["create", "upload", "edit"]);
-  equal(state.release!.isDraft, false);
-  equal(state.release!.assets.length, 4);
-  equal(release.prerelease, false);
-  equal(release.url, "https://example.test/release");
+  await using f = await tagged();
+  await f.publish();
+  const { calls, release } = await f.state();
+  equal(calls, ["create", "upload", "edit"]);
+  equal([release!.isDraft, release!.isPrerelease], [false, false]);
+  equal(release!.assets.length, 4);
+  equal(f.outputs.release.url, "https://example.test/release");
 });
 
-Deno.test("a prerelease tag publishes a prerelease", async () => {
-  const { release } = await publish({ tag: "v1.2.3-alpha.1" });
-  equal(release.prerelease, true);
+Deno.test("an alpha publishes a prerelease", async () => {
+  await using f = await tagged("alpha");
+  await f.publish();
+  equal(f.outputs.release.tag, "v0.1.8-alpha.0");
+  equal(f.outputs.release.prerelease, true);
 });
 
 Deno.test("publishing finishes an existing draft", async () => {
-  const { state } = await publish({ state: { release: draft } });
-  equal(state.calls, ["upload", "edit"]);
+  await using f = await tagged("stable", { release: draft });
+  await f.publish();
+  equal((await f.state()).calls, ["upload", "edit"]);
 });
 
-Deno.test("publishing refuses before changing GitHub", async () => {
-  for (
-    const options of [
-      {
-        state: { release: { ...draft, isDraft: false } },
-        error: "already published",
-      },
-      {
-        state: { runs: [{ databaseId: 7, status: "queued" }] },
-        error: "gh run cancel 7",
-      },
-      { state: { commit: OTHER }, error: "Build it again" },
-      { tamper: true, error: "changed after it was built" },
-    ]
-  ) {
-    const { state, release } = await publish(options);
-    equal(state.calls, []);
-    equal(release, undefined);
+Deno.test("publishing cancels the Actions runs its tag started", async () => {
+  await using f = await tagged("stable", {
+    runs: [{ databaseId: 7, status: "queued" }],
+    lateRuns: [{ databaseId: 8, status: "in_progress" }],
+  });
+  await f.publish();
+  const { calls, runs } = await f.state();
+  equal(calls, ["cancel", "create", "upload", "edit", "cancel"]);
+  equal(runs.map((r) => r.status), ["completed", "completed"]);
+});
+
+Deno.test("publishing refuses changed files, tags and releases", async () => {
+  {
+    await using f = await tagged();
+    await f.setState({
+      ...await f.state(),
+      release: { ...draft, isDraft: false },
+    });
+    await rejects(() => f.publish(), "already published");
+    equal((await f.state()).calls, []);
   }
+  await using f = await tagged();
+  const main = await f.resolve(f.origin, "main^");
+  await f.git("-C", f.origin, "tag", "--force", "v0.1.8", main);
+  await rejects(() => f.publish(), "on origin names");
+  await Deno.writeTextFile(join(f.dist, `yinz-${TARGETS[0]}.tar.gz`), "new");
+  await rejects(() => f.publish(), "changed after it was built");
+  equal((await f.state()).calls, []);
 });
 
 Deno.test("a draft with wrong or leftover assets stays private", async () => {
@@ -311,8 +582,10 @@ Deno.test("a draft with wrong or leftover assets stays private", async () => {
       { release: { ...draft, assets: [stale] } },
     ]
   ) {
-    const result = await publish({ state, error: "assets don't match" });
-    equal(result.state.release!.isDraft, true);
-    equal(result.state.calls.includes("edit"), false);
+    await using f = await tagged("stable", state);
+    await rejects(() => f.publish(), "assets don't match");
+    const { calls, release } = await f.state();
+    equal(release!.isDraft, true);
+    equal(calls.includes("edit"), false);
   }
 });

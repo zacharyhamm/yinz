@@ -1,4 +1,4 @@
-/** Build, check and publish a tagged Yinz release without GitHub's runners. @module */
+/** Version, build, tag and publish a Yinz release without GitHub's runners. @module */
 import { basename, join } from "node:path";
 import { z } from "npm:zod@4.6.7";
 
@@ -23,6 +23,7 @@ const Sha256 = z.string().regex(/^[0-9a-f]{64}$/);
 const Source = z.object({
   tag: Tag,
   commit: Commit,
+  base: Commit.describe("main's commit before any version bump"),
   rust: Rust,
   prerelease: z.boolean(),
   workDir: z.string(),
@@ -45,6 +46,7 @@ const Bundle = z.object({
   directory: z.string(),
   files: z.array(File),
 });
+const Tagged = z.object({ tag: Tag, commit: Commit });
 const Release = z.object({
   tag: Tag,
   commit: Commit,
@@ -55,9 +57,10 @@ const Release = z.object({
 type File = z.infer<typeof File>;
 type Archive = z.infer<typeof Archive>;
 
+const Channel = z.enum(["alpha", "stable"]);
 const PinArgs = z.object({
-  tag: Tag,
-  publish: z.boolean().describe("Refuse a tag that can't be published"),
+  channel: Channel,
+  publish: z.boolean().describe("Require origin's main to match local main"),
 }).strict();
 const ImageArgs = z.object({ rust: Rust }).strict();
 const BuildArgs = z.object({
@@ -70,6 +73,7 @@ const BuildArgs = z.object({
 });
 const AssembleArgs = z.object({ source: Source, archives: z.array(Archive) })
   .strict();
+const TagArgs = z.object({ source: Source }).strict();
 const PublishArgs = z.object({ bundle: Bundle }).strict();
 
 type Handle = { name: string };
@@ -78,6 +82,7 @@ export interface Context {
   signal: AbortSignal;
   logger: {
     info: (message: string, values: Record<string, unknown>) => void;
+    warning: (message: string, values: Record<string, unknown>) => void;
   };
   writeResource: (
     spec: string,
@@ -92,17 +97,19 @@ export interface Context {
 /** Run a command. With `log`, store its combined output as that file. */
 async function run(c: Context, argv: string[], options: {
   cwd?: string;
+  env?: Record<string, string>;
   input?: string | ReadableStream<Uint8Array>;
   log?: string;
 } = {}) {
   c.signal.throwIfAborted();
-  const { cwd, input, log } = options;
+  const { cwd, env, input, log } = options;
   const [program, ...args] = log
     ? ["bash", "-c", 'exec "$@" 2>&1', "bash", ...argv]
     : argv;
   const child = new Deno.Command(program, {
     args,
     cwd,
+    env,
     stdin: input === undefined ? "null" : "piped",
     stdout: "piped",
     stderr: "piped",
@@ -141,19 +148,62 @@ async function describe(path: string): Promise<File> {
   };
 }
 
-/** The commit a pushed tag names, from `git ls-remote` output. */
-export function tagCommit(refs: string, tag: string): string {
-  const found = new Map(
-    refs.split("\n").filter(Boolean).map((line) => {
-      const [commit, ref] = line.split("\t");
-      return [ref, commit];
+type Refs = Map<string, string>;
+/** Refs by name, from `git ls-remote` output. */
+export function parseRefs(output: string): Refs {
+  return new Map(
+    output.split("\n").filter(Boolean).map((line) => {
+      const [object, ref] = line.split("\t");
+      return [ref, object];
     }),
   );
-  // An annotated tag's own ref names the tag object; ^{} names its commit.
-  const commit = found.get(`refs/tags/${tag}^{}`) ??
-    found.get(`refs/tags/${tag}`);
-  if (!commit) throw new Error(`Push the tag ${tag} to origin first`);
-  return commit;
+}
+
+/** The commit a tag names. An annotated tag's own ref is the tag object. */
+export function tagCommit(refs: Refs, tag: string) {
+  return refs.get(`refs/tags/${tag}^{}`) ?? refs.get(`refs/tags/${tag}`);
+}
+
+/**
+ * The version to release after `current`, the one in main's manifest. A version
+ * that isn't `tagged` yet was set by hand, for example to start 0.2.0.
+ */
+export function nextVersion(
+  current: string,
+  channel: z.infer<typeof Channel>,
+  tagged: boolean,
+): string {
+  const parts = current.match(/^(\d+\.\d+)\.(\d+)(?:-alpha\.(\d+))?$/);
+  if (!parts) throw new Error(`Can't infer the version after ${current}`);
+  const [, minor, patch, alpha] = parts;
+  const released = tagged && alpha === undefined;
+  const target = `${minor}.${Number(patch) + (released ? 1 : 0)}`;
+  if (channel === "stable") return target;
+  const number = alpha === undefined ? 0 : Number(alpha) + (tagged ? 1 : 0);
+  return `${target}-alpha.${number}`;
+}
+
+/** Move the workspace's own packages to another version, as `path` records it. */
+export function setVersion(
+  path: string,
+  text: string,
+  from: string,
+  to: string,
+): string {
+  const [old, now] = [`version = "${from}"`, `version = "${to}"`];
+  if (basename(path) === "Cargo.lock") {
+    // Only workspace packages have no source. Leave a dependency's equal version.
+    return text.split(/^(?=\[\[package\]\]$)/m).map((entry) =>
+      entry.includes("\nsource = ") ? entry : entry.replace(old, now)
+    ).join("");
+  }
+  return text.split(/^(?=\[)/m).map((section) =>
+    section.startsWith("[workspace.package]")
+      ? section.replace(old, now)
+      : section.split("\n").map((line) =>
+        line.includes("path = ") ? line.replace(old, now) : line
+      ).join("\n")
+  ).join("");
 }
 
 /** The release version and compiler recorded in the workspace manifest. */
@@ -236,59 +286,119 @@ async function viewRelease(c: Context, tag: string) {
   }
 }
 
-/** Return the draft, if any. Refuse a published tag or a competing Actions run. */
-async function requireUnpublished(c: Context, tag: string) {
+/** Pushing the tag starts release.yml too. Two releases must not race. */
+async function cancelActions(c: Context, tag: string) {
   const { stdout } = await run(c, [
     ...["gh", "run", "list", "--repo", REPO, "--workflow", "release.yml"],
     ...["--branch", tag, "--json", "databaseId,status"],
   ]);
   const runs = z.array(z.object({ databaseId: z.number(), status: z.string() }))
     .parse(JSON.parse(stdout));
-  const active = runs.find((r) => r.status !== "completed");
-  if (active) {
-    throw new Error(
-      `GitHub Actions is also releasing ${tag} (${active.status}). Cancel it first: gh run cancel ${active.databaseId} --repo ${REPO}`,
-    );
+  for (const { databaseId, status } of runs) {
+    if (status === "completed") continue;
+    await run(c, [
+      ...["gh", "run", "cancel", String(databaseId), "--repo", REPO],
+    ]);
+    c.logger.info("Cancelled GitHub Actions run {id} for {tag}", {
+      id: databaseId,
+      tag,
+    });
   }
-  const release = await viewRelease(c, tag);
-  if (release && !release.isDraft) {
-    throw new Error(`${tag} is already published: ${release.url}`);
-  }
-  return release;
 }
 
-async function remoteCommit(c: Context, tag: string) {
-  const ref = `refs/tags/${tag}`;
-  const { stdout } = await run(c, [
-    ...["git", "ls-remote", "origin", ref, `${ref}^{}`],
-  ], { cwd: c.repoDir });
-  return tagCommit(stdout, tag);
+/** Run git in the control checkout and return its trimmed output. */
+async function git(
+  c: Context,
+  args: string[],
+  options: { env?: Record<string, string>; input?: string } = {},
+) {
+  const { stdout } = await run(c, ["git", ...args], {
+    cwd: c.repoDir,
+    ...options,
+  });
+  return stdout.trimEnd();
+}
+
+async function remoteRefs(c: Context): Promise<Refs> {
+  return parseRefs(
+    await git(c, ["ls-remote", "origin", "refs/heads/main", "refs/tags/v*"]),
+  );
+}
+
+function localMain(c: Context) {
+  return git(c, ["rev-parse", "--verify", "refs/heads/main^{commit}"]);
+}
+
+/** Commit a version bump on top of `base` without touching any checkout or ref. */
+async function prepare(
+  c: Context,
+  base: string,
+  from: string,
+  to: string,
+  workDir: string,
+) {
+  const paths = (await git(c, ["ls-tree", "-r", "--name-only", base]))
+    .split("\n").filter((path) =>
+      ["Cargo.toml", "Cargo.lock"].includes(basename(path))
+    );
+  const entries = await Promise.all(paths.map(async (path) => {
+    const { stdout: text } = await run(c, ["git", "show", `${base}:${path}`], {
+      cwd: c.repoDir,
+    });
+    const input = setVersion(path, text, from, to);
+    if (input === text) return "";
+    const blob = await git(c, ["hash-object", "-w", "--stdin"], { input });
+    return `100644 ${blob}\t${path}\n`;
+  }));
+  const env = { GIT_INDEX_FILE: join(workDir, "index") };
+  await git(c, ["read-tree", base], { env });
+  await git(c, ["update-index", "--index-info"], {
+    env,
+    input: entries.join(""),
+  });
+  const tree = await git(c, ["write-tree"], { env });
+  return await git(c, ["commit-tree", tree, "-p", base], {
+    input: `Prepare v${to}\n`,
+  });
 }
 
 async function pin(args: z.infer<typeof PinArgs>, c: Context) {
-  const { tag } = args;
-  if (args.publish) await requireUnpublished(c, tag);
-  const commit = await remoteCommit(c, tag);
-  const git = (...args: string[]) =>
-    run(c, ["git", ...args], { cwd: c.repoDir });
-  await git("fetch", "--quiet", "--no-tags", "origin", `refs/tags/${tag}`);
-  const manifest = await git("show", `${commit}:Cargo.toml`);
-  const { version, rust } = workspacePackage(manifest.stdout);
-  if (tag !== `v${version}`) {
-    throw new Error(`${tag} names a commit whose version is ${version}`);
+  const base = await localMain(c);
+  const refs = await remoteRefs(c);
+  const pushed = refs.get("refs/heads/main");
+  if (args.publish && pushed !== base) {
+    throw new Error(
+      `Local main (${base}) and origin's main (${pushed}) differ. Push or pull first`,
+    );
+  }
+  const manifest = await git(c, ["show", `${base}:Cargo.toml`]);
+  const { version: current, rust } = workspacePackage(manifest);
+  const tagged = tagCommit(refs, `v${current}`) !== undefined;
+  const version = nextVersion(current, args.channel, tagged);
+  const tag = `v${version}`;
+  if (tagCommit(refs, tag)) {
+    throw new Error(`${tag} is already on origin, but main is at ${current}`);
+  }
+  if (await git(c, ["tag", "--list", tag])) {
+    throw new Error(`${tag} exists locally but not on origin. Delete it first`);
   }
   const cache = Deno.env.get("XDG_CACHE_HOME") ||
     join(Deno.env.get("HOME")!, ".cache");
-  const workDir = join(cache, "yinz-release", `${tag}-${commit.slice(0, 12)}`);
+  const workDir = join(cache, "yinz-release", `${tag}-${base.slice(0, 12)}`);
   await Deno.mkdir(join(workDir, "dist"), { recursive: true });
-  await git("archive", "--output", join(workDir, "source.tar"), commit);
+  const commit = version === current
+    ? base
+    : await prepare(c, base, current, version, workDir);
+  await git(c, ["archive", "--output", join(workDir, "source.tar"), commit]);
+  c.logger.info("Preparing {tag} from main at {base}", { tag, base });
   return {
     dataHandles: [
       await c.writeResource("source", "source", {
         tag,
         commit,
+        base,
         rust,
-        prerelease: tag.includes("-"),
+        prerelease: args.channel === "alpha",
         workDir,
       }),
     ],
@@ -413,20 +523,91 @@ async function assemble(args: z.infer<typeof AssembleArgs>, c: Context) {
   };
 }
 
+/** Push the built commit and its tag together, then update local main. */
+async function pushTag({ source }: z.infer<typeof TagArgs>, c: Context) {
+  const { tag, commit, base } = source;
+  const common = await git(c, [
+    ...["rev-parse", "--path-format=absolute", "--git-common-dir"],
+  ]);
+  const locks = join(common, "yinz-lifecycle");
+  await Deno.mkdir(locks, { recursive: true });
+  // The issue lifecycle holds this while it rebases onto and advances main.
+  using lock = await Deno.open(join(locks, "merge.lock"), {
+    create: true,
+    write: true,
+  });
+  if (!await lock.tryLock(true)) {
+    throw new Error("A local merge is running. Resume when it finishes");
+  }
+  const refs = await remoteRefs(c);
+  const existing = tagCommit(refs, tag);
+  if (existing && existing !== commit) {
+    throw new Error(`${tag} on origin names ${existing}, not ${commit}`);
+  }
+  if (!existing) {
+    for (
+      const [name, head] of [
+        ["Origin's main", refs.get("refs/heads/main")],
+        ["Local main", await localMain(c)],
+      ]
+    ) {
+      if (head !== base) {
+        throw new Error(
+          `${name} moved from ${base} to ${head} during the build. Start a new run`,
+        );
+      }
+    }
+    // Without a local ref, a rejected push leaves nothing to clean up.
+    const tagger = await git(c, ["var", "GIT_COMMITTER_IDENT"]);
+    const object = await git(c, ["mktag"], {
+      input:
+        `object ${commit}\ntype commit\ntag ${tag}\ntagger ${tagger}\n\nYinz ${tag}\n`,
+    });
+    await git(c, [
+      ...["push", "--quiet", "--atomic", "origin"],
+      ...[`${commit}:refs/heads/main`, `${object}:refs/tags/${tag}`],
+    ]);
+  }
+  const ref = `refs/tags/${tag}`;
+  await git(c, ["fetch", "--quiet", "--no-tags", "origin", `${ref}:${ref}`]);
+  const checkout = await git(c, [
+    ...["for-each-ref", "--format=%(worktreepath)", "refs/heads/main"],
+  ]);
+  try {
+    await git(
+      c,
+      checkout
+        ? ["-C", checkout, "merge", "--quiet", "--ff-only", commit]
+        : ["update-ref", "refs/heads/main", commit, base],
+    );
+  } catch (error) {
+    // The push already happened, so an edited manifest here can't stop the release.
+    c.logger.warning(
+      "Local main is behind origin. Run git merge --ff-only {tag}: {error}",
+      { tag, error: String(error) },
+    );
+  }
+  return {
+    dataHandles: [await c.writeResource("tagged", "tagged", { tag, commit })],
+  };
+}
+
 async function publish({ bundle }: z.infer<typeof PublishArgs>, c: Context) {
   const { tag, commit, directory, files } = bundle;
   await requireUnchanged(directory, files);
-  const draft = await requireUnpublished(c, tag);
-  const current = await remoteCommit(c, tag);
+  await cancelActions(c, tag);
+  const existing = await viewRelease(c, tag);
+  if (existing && !existing.isDraft) {
+    throw new Error(`${tag} is already published: ${existing.url}`);
+  }
+  const current = tagCommit(await remoteRefs(c), tag);
   if (current !== commit) {
-    throw new Error(
-      `${tag} moved from ${commit} to ${current}. Build it again`,
-    );
+    throw new Error(`${tag} on origin names ${current}, not ${commit}`);
   }
   const release = (...args: string[]) =>
     run(c, ["gh", "release", ...args, "--repo", REPO]);
   const prerelease = tag.includes("-");
-  if (!draft) {
+  if (!existing) {
     await release(
       ...["create", tag, "--verify-tag", "--draft", "--generate-notes"],
       ...(prerelease ? ["--prerelease"] : []),
@@ -445,6 +626,16 @@ async function publish({ bundle }: z.infer<typeof PublishArgs>, c: Context) {
     throw new Error(`GitHub still lists ${tag} as a draft`);
   }
   c.logger.info("Published {url}", { url: published.url });
+  try {
+    // The run can appear after the first check. It would fail once it found the
+    // published release, so a failed cancellation only wastes runner time.
+    await cancelActions(c, tag);
+  } catch (error) {
+    c.logger.warning("Couldn't cancel the Actions run for {tag}: {error}", {
+      tag,
+      error: String(error),
+    });
+  }
   return {
     dataHandles: [
       await c.writeResource("release", "release", {
@@ -466,7 +657,7 @@ export const behavior = {
   globalArguments: z.object({}).strict(),
   resources: {
     source: {
-      description: "Pinned tag, commit and compiler, and the work directory",
+      description: "Inferred tag, commit to build, compiler and work directory",
       schema: Source,
       ...kept,
     },
@@ -483,6 +674,11 @@ export const behavior = {
     bundle: {
       description: "Checked archives and SHA256SUMS, ready to publish",
       schema: Bundle,
+      ...kept,
+    },
+    tagged: {
+      description: "Tag and commit pushed to origin",
+      schema: Tagged,
       ...kept,
     },
     release: {
@@ -504,7 +700,7 @@ export const behavior = {
     pin: {
       kind: "action",
       description:
-        "Check a pushed tag against its version and any existing release, then save its source",
+        "Infer the next version from main, commit its bump off-branch and save the source",
       arguments: PinArgs,
       execute: pin,
     },
@@ -527,6 +723,12 @@ export const behavior = {
         "Check that every target came from the pinned source and write SHA256SUMS",
       arguments: AssembleArgs,
       execute: assemble,
+    },
+    tag: {
+      kind: "action",
+      description: "Push the built commit to main with its annotated tag",
+      arguments: TagArgs,
+      execute: pushTag,
     },
     publish: {
       kind: "action",

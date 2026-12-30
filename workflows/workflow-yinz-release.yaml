@@ -1,15 +1,16 @@
 id: d06f4b12-72e8-4466-a1f0-b8a5b95f3a8e
 name: yinz-release
-description: Build a pushed version tag here and on a Mac, then publish the GitHub release without GitHub's runners.
+description: Version main, build it here and on a Mac, then tag it and publish the GitHub release without GitHub's runners.
 tags: {}
 inputs:
   type: object
-  required: [tag]
+  required: [channel]
   additionalProperties: false
   properties:
-    tag:
+    channel:
       type: string
-      description: Pushed version tag, such as v0.1.8.
+      enum: [alpha, stable]
+      description: Release the next alpha or the next stable version.
     macHost:
       type: string
       default: cube
@@ -17,20 +18,20 @@ inputs:
     publish:
       type: boolean
       default: true
-      description: Set false to stop after building and checking the archives.
+      description: Set false to stop after checking the archives, before anything is pushed.
 jobs:
   - name: source
-    description: Pin what gets released
+    description: Decide what gets released
     steps:
       - name: pin
-        description: Check the tag and save its commit's source
+        description: Infer the next version from main, commit its bump off-branch and save the source
         task:
           type: behavior
           behaviorType: "@yinz/release"
           behaviorName: yinz-release
           methodName: pin
           inputs:
-            tag: ${{ inputs.tag }}
+            channel: ${{ inputs.channel }}
             publish: ${{ inputs.publish }}
         dependsOn: []
         weight: 0
@@ -114,7 +115,7 @@ jobs:
           type: succeeded
     weight: 0
   - name: release
-    description: Check the archives together and publish them
+    description: Check the archives together, then tag and publish them
     steps:
       - name: assemble
         description: Check that all archives share the pinned source and write SHA256SUMS
@@ -132,6 +133,22 @@ jobs:
         dependsOn: []
         weight: 0
         allowFailure: false
+      - name: tag
+        description: Push the version commit to main with its tag, unless publish is false
+        guard: ${{ !inputs.publish }}
+        task:
+          type: behavior
+          behaviorType: "@yinz/release"
+          behaviorName: yinz-release
+          methodName: tag
+          inputs:
+            source: ${{ steps.pin.outputs }}
+        dependsOn:
+          - step: assemble
+            condition:
+              type: succeeded
+        weight: 0
+        allowFailure: false
       - name: publish
         description: Upload to a draft, compare checksums and publish, unless publish is false
         guard: ${{ !inputs.publish }}
@@ -143,7 +160,7 @@ jobs:
           inputs:
             bundle: ${{ steps.assemble.outputs }}
         dependsOn:
-          - step: assemble
+          - step: tag
             condition:
               type: succeeded
         weight: 0
