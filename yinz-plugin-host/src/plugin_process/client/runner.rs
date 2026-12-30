@@ -252,6 +252,9 @@ impl Client {
     pub fn codec(&self) -> &'static str {
         self.0.codec()
     }
+    pub(in crate::plugin_process) fn wire_codec(&self) -> &postcard::Codec {
+        &self.0.codec
+    }
     pub fn typed_events(&self, worker: bool) -> bool {
         matches!(&self.0.codec,postcard::Codec::Postcard(selection) if selection.typed_events(worker))
     }

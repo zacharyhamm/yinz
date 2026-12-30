@@ -120,7 +120,19 @@ Before sending or dispatching, check the selected request, success,
 error and [completion paths](../yinz-plugin-protocol/src/postcard/callback/individual.rs).
 Compute the list from the actual command and the initiating role. For
 example, a streaming RunCommand requires both output and result on that
-role's pipe. Check a deferred request before sending its subscription.
+role's pipe. ListClients requires the list on the requesting pipe.
+RunCommandInPane requires rerun and exit notifications. RunAction also
+requires open and exit notifications when it gives a command or editor
+the caller's origin.
+
+PostMessageToPlugin and InterceptKeyPresses target the parent. For a
+worker call the host checks the parent generation's selection before
+dispatch. The worker omits these parent events from its completion list.
+Permission requests complete through private PermissionResult (9).
+Public permission broadcasts are optional. Before acquiring a temporary
+subscription, the SDK checks both the deferred request and the eventual
+Unsubscribe, including their success and error paths.
+
 A success carries ReplyHeader with grant, successor and original command
 ID, then SuccessBody with the designated family and result tags. An error
 carries the same header followed by a diagnostic string. Bind either to

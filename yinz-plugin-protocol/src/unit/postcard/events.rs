@@ -285,7 +285,10 @@ fn postcard_inventory_events_for_both_roles() -> Result<()> {
         Event::FileSystemUpdate(vec![]),
         Event::FileSystemDelete(vec![]),
         Event::PermissionRequestResult(PermissionStatus::Denied),
-        Event::SessionUpdate(vec![], vec![]),
+        Event::SessionUpdate(
+            vec![],
+            vec![("saved".into(), std::time::Duration::new(129, 987_654_321))],
+        ),
         crate::event_tests::direct_event(0, vec![255]),
         crate::event_tests::direct_event(2, vec![255]),
         crate::event_tests::direct_event(3, vec![255]),

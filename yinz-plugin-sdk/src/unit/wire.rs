@@ -764,3 +764,171 @@ fn postcard_individual_palette_missing_return_paths_never_subscribes() {
         );
     }
 }
+
+#[test]
+fn postcard_temporary_timer_requires_release_before_subscribing() {
+    struct Timer {
+        explicit: bool,
+    }
+    impl Plugin for Timer {
+        const CAPABILITIES: Capabilities = Capabilities {
+            render: true,
+            ..Capabilities::NONE
+        };
+        fn load(&mut self, _: Values, h: &mut Host<'_>) {
+            if self.explicit {
+                h.command(PluginCommand::Subscribe(
+                    [crate::types::data::EventType::Timer].into(),
+                ))
+                .unwrap();
+            }
+            let result = h.sleep(std::time::Duration::ZERO, |_| Ok(()));
+            if self.explicit {
+                result.unwrap();
+            } else {
+                assert!(matches!(result, Err(Error::Local(_))));
+            }
+        }
+        fn render(&mut self, _: usize, _: usize, _: &mut Host<'_>) -> String {
+            "now".into()
+        }
+    }
+    for missing in [1008, 2008, 3008] {
+        for explicit in [false, true] {
+            let mut d = loading(Timer { explicit }, Pipe::messages(Some(missing)), json!({}));
+            if explicit {
+                d.wire
+                    .io
+                    .success(3, CommandType::Subscribe, TypedReply::Unit(()));
+                d.wire
+                    .io
+                    .success(4, CommandType::SetTimeout, TypedReply::Unit(()));
+            }
+            assert!(d.step().unwrap());
+            let end = if explicit { 5 } else { 3 };
+            assert_eq!(d.wire.io.sent.len(), end);
+            assert!(
+                matches!(d.wire.io.sent.last(), Some(RunnerMessage::Finished(f)) if f.loaded && f.value.is_ok())
+            );
+            for (id, op) in [
+                (
+                    end + 1,
+                    Operation::Update(Event {
+                        event: json!({"Timer":0.0}),
+                    }),
+                ),
+                (end + 2, Operation::Tick),
+                (
+                    end + 3,
+                    Operation::Render(Render {
+                        rows: 3,
+                        columns: 4,
+                    }),
+                ),
+            ] {
+                let pipe = &mut d.wire.io;
+                pipe.input = pipe
+                    .codec
+                    .encode_host(&HostMessage::Call(call(id as u64, op)))
+                    .unwrap()
+                    .into();
+                assert!(d.step().unwrap());
+                assert!(
+                    matches!(d.wire.io.sent.last(), Some(RunnerMessage::Finished(f)) if f.value.is_ok())
+                );
+            }
+            assert!(
+                matches!(d.wire.io.sent.last(), Some(RunnerMessage::Finished(f)) if f.value == Ok(Value::Frame("now".into())))
+            );
+        }
+    }
+}
+
+#[test]
+fn postcard_worker_uses_only_its_own_callback_paths() {
+    for (missing, job, kind) in [
+        (314, "job", CommandType::PostMessageToPlugin),
+        (114, "job", CommandType::PostMessageToPlugin),
+        (319, "permission", CommandType::RequestPluginPermissions),
+        (1008, "timer", CommandType::SetTimeout),
+    ] {
+        let mut pipe = Pipe::messages(Some(missing));
+        let mut init = parent();
+        init.role = Role::Worker(Worker {
+            name: "jobs".into(),
+        });
+        pipe.after_flush[1] = pipe
+            .codec
+            .encode_host(&HostMessage::Initialize(init))
+            .unwrap();
+        let mut d = Driver::start(crate::worker_tests::Parent::default(), pipe).unwrap();
+        let pipe = &mut d.wire.io;
+        pipe.input = pipe
+            .codec
+            .encode_host(&HostMessage::Call(call(
+                3,
+                Operation::Message(Message {
+                    name: job.into(),
+                    payload: "ok".into(),
+                }),
+            )))
+            .unwrap()
+            .into();
+        pipe.success(3, kind, TypedReply::Unit(()));
+        assert!(d.step().unwrap());
+        assert!(
+            matches!(&d.wire.io.sent[2..],
+                [RunnerMessage::HostCall(c), RunnerMessage::Finished(f)]
+                if c.exchange_id == 3 && f.value.is_ok() && f.busy == Some(job != "job")
+            ),
+            "missing {missing}"
+        );
+    }
+}
+
+#[test]
+fn postcard_private_permission_resumes_without_public_event() {
+    struct Wait;
+    impl Plugin for Wait {
+        fn load(&mut self, _: Values, h: &mut Host<'_>) {
+            h.wait_for_permissions(
+                vec![crate::PermissionType::ReadApplicationState],
+                |h, result| {
+                    assert_eq!(result, Ok(PermissionStatus::Granted));
+                    h.command(PluginCommand::CliPipeOutput(
+                        "permission".into(),
+                        "resumed".into(),
+                    ))?;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        }
+    }
+    let mut d = loading(Wait, Pipe::messages(Some(119)), json!({}));
+    d.wire.io.success(
+        3,
+        CommandType::RequestPluginPermissions,
+        TypedReply::Unit(()),
+    );
+    assert!(d.step().unwrap());
+    let pipe = &mut d.wire.io;
+    let RunnerMessage::HostCall(request) = &pipe.sent[2] else {
+        panic!("expected permission request")
+    };
+    let op = Operation::PermissionResult(Permission {
+        id: request.permission_id.clone().unwrap(),
+        outcome: Ok(PermissionStatus::Granted),
+    });
+    pipe.input = pipe
+        .codec
+        .encode_host(&HostMessage::Call(call(5, op)))
+        .unwrap()
+        .into();
+    pipe.success(5, CommandType::CliPipeOutput, TypedReply::Unit(()));
+    assert!(d.step().unwrap());
+    assert!(
+        matches!(&d.wire.io.sent[4..], [RunnerMessage::HostCall(c), RunnerMessage::Finished(f)]
+        if c.command == json!({"CliPipeOutput":["permission","resumed"]}) && f.value.is_ok())
+    );
+}

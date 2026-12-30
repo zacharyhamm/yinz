@@ -92,6 +92,10 @@ impl Project<'_, units::FractionalSeconds> for u64 {
         Ok(units::FractionalSeconds::new(seconds))
     }
 }
+// Both the live session creation time and the saved session age use this pair.
+pub(in crate::postcard) const DURATION_ADAPTER: &str =
+    "duration:(seconds,subsec-nanoseconds<1000000000)";
+
 impl Project<'_, Duration> for (u64, u32) {
     fn project(v: &Duration) -> Result<Self> {
         Ok((v.as_secs(), v.subsec_nanos()))

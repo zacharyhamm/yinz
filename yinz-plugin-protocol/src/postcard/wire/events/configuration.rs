@@ -125,6 +125,11 @@ commands! {
     }
 }
 
+// Keep the historical tuple descriptor. Individual successes additionally
+// identify the meaning and order of its two otherwise identical fields.
+pub(in crate::postcard) const RANGE_ADAPTER: &str =
+    "catalog.range:[lower:finite-f64-bits,upper:finite-f64-bits]";
+
 impl Project<'_, [f64; 2]> for (u64, u64) {
     fn project(v: &[f64; 2]) -> Result<Self> {
         ensure!(v.iter().all(|n| n.is_finite()), "nonfinite setting range");

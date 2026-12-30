@@ -411,6 +411,11 @@ fn postcard_inventory_independent_selection_rejects_forgery_and_nested_drift() -
         (105, 2, "metadata:len+opaque-json-utf8", "metadata:base64"),
         (109, 1, "finite-f64-bits", "seconds"),
         (2012, 1, "height:var-u64", "height:var-u32"),
+        // Only the interpretation changes. Keep the primitive tuple intact.
+        (2000, 1, "lower:finite-f64-bits", "upper:finite-f64-bits"),
+        (2001, 1, "upper:finite-f64-bits", "lower:finite-f64-bits"),
+        (120, 1, "subsec-nanoseconds", "subsec-microseconds"),
+        (2247, 1, "subsec-nanoseconds", "subsec-microseconds"),
     ] {
         let entry = MESSAGES
             .iter()
@@ -430,6 +435,10 @@ fn postcard_inventory_independent_selection_rejects_forgery_and_nested_drift() -
     assert!(runner.has(105, 1) && runner.has(305, 2) && runner.has(309, 1));
     assert!(runner.revision(109).is_none() && runner.revision(2012).is_none());
     assert!(runner.has(1012, 1) && runner.has(3012, 1));
+    for id in [2000, 2001, 120, 2247] {
+        assert!(runner.revision(id).is_none(), "{id}");
+    }
+    assert!(runner.has(320, 1) && runner.has(1000, 1) && runner.has(3001, 1));
     // Reverse host and runner. Selection must be symmetric.
     let choice = |selected| {
         Control::Selection(Selection {

@@ -660,16 +660,9 @@ impl ActionCompletion<'_> {
     }
 }
 
-// Bound amplification before populate_originating_plugin copies the map.
-// Only NewTab can copy it an unbounded number of times. Count commands,
-// excluding plugin panes, and the outer completion context.
-fn check_context_copies(
-    action: &Action,
-    context: &BTreeMap<String, String>,
-    max_bytes: usize,
-    max_items: usize,
-) -> Result<()> {
-    let origins = match action {
+// Mirror Action::populate_originating_plugin for both delivery and size checks.
+fn pane_origins(action: &Action) -> usize {
+    match action {
         Action::NewTab { initial_panes, .. } => initial_panes
             .iter()
             .flatten()
@@ -682,8 +675,19 @@ fn check_context_copies(
         | Action::NewInPlacePane { command, .. }
         | Action::NewStackedPane { command, .. } => usize::from(command.is_some()),
         _ => 0,
-    };
-    let copies = origins + 1;
+    }
+}
+
+// Bound amplification before populate_originating_plugin copies the map.
+// Only NewTab can copy it an unbounded number of times. Count commands,
+// excluding plugin panes, and the outer completion context.
+fn check_context_copies(
+    action: &Action,
+    context: &BTreeMap<String, String>,
+    max_bytes: usize,
+    max_items: usize,
+) -> Result<()> {
+    let copies = pane_origins(action) + 1;
     // Every pair requires at least two length prefixes or JSON delimiters.
     let bytes = context
         .iter()

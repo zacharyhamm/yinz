@@ -503,6 +503,16 @@ impl Host<'_> {
         if i.failed {
             return Err(Error::local("subscription unconfirmed"));
         }
+        if wanted {
+            // Check the release paths before acquiring a temporary interest.
+            // The actual release gets its own grant when the last wait ends.
+            self.wire.prepare(
+                actor,
+                Command::Unsubscribe([event].into()).into(),
+                None,
+                false,
+            )?;
+        }
         let result = self.send(
             actor,
             if wanted {
