@@ -53,7 +53,10 @@ impl Codec {
     pub fn encode_runner(&self, message: &Runner, limit: usize) -> Result<Vec<u8>> {
         let codec = FrameCodec::new(limit);
         match self {
-            Self::Json => codec.encode_json(message).context("encode runner JSON"),
+            Self::Json => {
+                check_runner_target(message)?;
+                codec.encode_json(message).context("encode runner JSON")
+            },
             Self::Postcard(n) => {
                 let frame = n.runner(message)?;
                 codec
@@ -66,7 +69,11 @@ impl Codec {
 
     pub fn decode_runner(&self, payload: &[u8]) -> Result<Runner> {
         match self {
-            Self::Json => serde_json::from_slice(payload).context("decode runner JSON"),
+            Self::Json => {
+                let message = serde_json::from_slice(payload).context("decode runner JSON")?;
+                check_runner_target(&message)?;
+                Ok(message)
+            },
             Self::Postcard(n) => {
                 let packet = n.decode_payload(RunnerToHost, payload)?;
                 let typed = matches!(packet, Packet::ControlCall(_));
@@ -75,6 +82,9 @@ impl Codec {
                     && raw_kind(&c.command).is_some_and(Control::covers)
                 {
                     ensure!(typed == n.controls()?, "wrong control request encoding");
+                    if !typed {
+                        check_runner_target(&message)?;
+                    }
                 }
                 Ok(message)
             },
@@ -91,6 +101,15 @@ impl Codec {
     ) -> Result<()> {
         session.finish_terminal(f, limits, matches!(self, Self::Json))
     }
+}
+
+fn check_runner_target(message: &Runner) -> Result<()> {
+    if let Runner::HostCall(call) = message
+        && let Some(kind) = raw_kind(&call.command)
+    {
+        raw_target(kind, &call.command)?;
+    }
+    Ok(())
 }
 
 pub(super) fn opaque(value: &impl serde::Serialize) -> Result<String> {
@@ -731,6 +750,7 @@ impl Negotiated {
                         &raw_control(kind, c.command.clone())?,
                     );
                 }
+                check_runner_target(message)?;
                 return self.callback(
                     c.exchange_id,
                     c.actor.as_ref(),

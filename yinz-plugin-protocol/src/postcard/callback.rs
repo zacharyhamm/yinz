@@ -269,23 +269,40 @@ fn check_command_actions(command: &PluginCommand) -> Result<()> {
     }
 }
 
-// Serde normally ignores unknown record fields. A newer raw caller may
-// supply an owner or a confirmation that this version cannot represent.
-// Check the supplied session fields, allowing v1 defaults to be filled in.
 pub(super) fn raw_control(kind: CommandType, value: v::Json) -> Result<PluginCommand> {
-    use CommandType::*;
-    if !matches!(
-        kind,
-        SwitchSession
-            | SwitchSessionDestination
-            | WarpPaneToSession
-            | WarpPaneFromSession
-            | WarpTabToSession
-            | WarpTabFromSession
-            | AdoptOrphanedPane
-    ) {
-        return crate::decode_command(value);
+    match raw_target(kind, &value)? {
+        Some(command) => Ok(command),
+        None => crate::decode_command(value),
     }
+}
+
+// Check these targets even when sending the original JSON to an older peer.
+// Leave other raw calls opaque, including unknown commands for scripted peers.
+pub(super) fn raw_target(kind: CommandType, value: &v::Json) -> Result<Option<PluginCommand>> {
+    use CommandType::*;
+    let check_fields = match kind {
+        SwitchSession
+        | SwitchSessionDestination
+        | WarpPaneToSession
+        | WarpPaneFromSession
+        | WarpTabToSession
+        | WarpTabFromSession
+        | AdoptOrphanedPane => true,
+        GoToTab
+        | RenameTab
+        | RenameSession
+        | DeleteDeadSession
+        | DeleteDeadSessionAndReply
+        | GetSessionRun
+        | GetSavedGeneration
+        | KillSessions
+        | KillSessionsAndReply
+        | KillConfirmedSessions
+        | DeleteConfirmedSession => false,
+        _ => return Ok(None),
+    };
+    // Serde ignores unknown record fields. Reject loss of an owner or a
+    // confirmation while allowing omitted v1 defaults to be filled in.
     fn preserved(input: &v::Json, output: &v::Json) -> bool {
         match (input, output) {
             (v::Json::Object(a), v::Json::Object(b)) => a.iter().all(|(key, v)| {
@@ -295,13 +312,16 @@ pub(super) fn raw_control(kind: CommandType, value: v::Json) -> Result<PluginCom
             _ => input == output,
         }
     }
-    let command = PluginCommand::deserialize(&value).context("read session control")?;
-    let projected = serde_json::to_value(&command).context("check session fields")?;
-    ensure!(
-        preserved(&value, &projected),
-        "lossy session control conversion"
-    );
-    Ok(command)
+    let command = PluginCommand::deserialize(value).context("read control target")?;
+    validate_target(&command)?;
+    if check_fields {
+        let projected = serde_json::to_value(&command).context("check session fields")?;
+        ensure!(
+            preserved(value, &projected),
+            "lossy session control conversion"
+        );
+    }
+    Ok(Some(command))
 }
 
 impl Model {
@@ -418,7 +438,7 @@ impl CommandBody<'_> {
             ) {
                 raw_config(value)
             } else {
-                crate::decode_command(value)
+                raw_control(kind, value)
             }
         }
     }
@@ -723,6 +743,7 @@ impl Codec {
         let model = match call.command {
             Request::Typed(command) => {
                 self.admit(session, &command)?;
+                validate_target(&command)?;
                 let kind = CommandType::from(command.as_ref());
                 let model = Model::for_kind(kind)?;
                 call.command = if direct(kind) {
@@ -733,7 +754,12 @@ impl Codec {
                 };
                 model
             },
-            Request::Raw(ref command) => Model::raw(command)?,
+            Request::Raw(ref command) => {
+                if let Some(kind) = kind {
+                    raw_target(kind, command)?;
+                }
+                Model::raw(command)?
+            },
         };
         let frame = match self {
             Self::Json => codec

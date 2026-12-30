@@ -43,6 +43,22 @@ fn request_id(id: &str) -> Result<()> {
     Ok(())
 }
 
+// Match yinz_runtime::session_socket::validate_session_name without a runtime
+// dependency. Only the owning server knows its remaining socket path budget.
+fn session_name(name: &str) -> Result<()> {
+    ensure!(
+        !name.trim().is_empty()
+            && !matches!(
+                name,
+                "." | ".." | ".session-locks" | ".session-creation-locks"
+            )
+            && !name.contains(['/', '\0'])
+            && !(name.starts_with("pty-broker-v") && name.ends_with(".sock")),
+        "invalid session name"
+    );
+    Ok(())
+}
+
 fn switch(request: &session::SwitchRequest) -> Result<()> {
     use session::{Destination, SwitchRequest::*};
     let machine = |destination: &Destination| -> Result<()> {
@@ -54,7 +70,6 @@ fn switch(request: &session::SwitchRequest) -> Result<()> {
     match request {
         Prepare { id, target } => {
             request_id(id)?;
-            ensure!(!target.name.is_empty(), "missing switch target");
             ensure!(
                 !target.saved || target.destination == Destination::CurrentServer,
                 "saved session on another server"
@@ -83,10 +98,8 @@ fn switch(request: &session::SwitchRequest) -> Result<()> {
 
 pub(super) fn validate(command: &PluginCommand) -> Result<()> {
     use PluginCommand::*;
+    validate_target(command)?;
     match command {
-        GoToTab(position) => {
-            ids::TabNumber::try_from(*position).map_err(anyhow::Error::msg)?;
-        },
         ArrangePanes(tree) => tree.check_shape().map_err(anyhow::Error::msg)?,
         PaneTabs(tabs::PaneTabsCommand::Mount {
             layout, existing, ..
@@ -158,10 +171,31 @@ pub(super) fn validate(command: &PluginCommand) -> Result<()> {
         | OpenCommandPaneInPlaceOfPlugin(cmd, ..)
         | OpenCommandPaneInNewTab(cmd, _)
         | OpenCommandPaneInPlaceOfPaneId(_, cmd, ..) => launch(cmd)?,
+        GetSessionInventory(id) => request_id(id)?,
+        SwitchSessionDestination(request) => switch(request)?,
+        AdoptOrphanedPane { host_id, .. } => ensure!(!host_id.is_empty(), "missing orphan host"),
+        DisconnectConfirmedClients(ids) => {
+            ensure!(ids.iter().all(|id| id.get() != 0), "invalid client")
+        },
+        _ => {},
+    }
+    Ok(())
+}
+
+pub(in crate::postcard) fn validate_target(command: &PluginCommand) -> Result<()> {
+    use session::SwitchRequest;
+    use PluginCommand::*;
+    match command {
+        GoToTab(position) | RenameTab(position, _) => {
+            ids::TabNumber::try_from(*position).map_err(anyhow::Error::msg)?;
+        },
         SwitchSession(connection) => {
+            if let Some(name) = &connection.name {
+                session_name(name.as_str())?;
+            }
             if let Some(token) = &connection.tab_incarnation {
                 ensure!(
-                    connection.name.as_ref().is_some_and(|s| !s.is_empty()) && !token.is_empty(),
+                    connection.name.is_some() && !token.is_empty(),
                     "missing confirmed session or tab incarnation"
                 );
             }
@@ -169,24 +203,33 @@ pub(super) fn validate(command: &PluginCommand) -> Result<()> {
                 ids::TabNumber::try_from(position).map_err(anyhow::Error::msg)?;
             }
         },
-        GetSessionInventory(id) => request_id(id)?,
-        SwitchSessionDestination(request) => switch(request)?,
-        KillConfirmedSessions(targets) => {
-            for (name, run) in targets {
-                ensure!(
-                    !name.is_empty() && !run.is_empty(),
-                    "missing session or run"
-                );
+        SwitchSessionDestination(SwitchRequest::Prepare { target, .. }) => {
+            session_name(&target.name)?
+        },
+        SwitchSessionDestination(SwitchRequest::NewRemote {
+            name: Some(name), ..
+        }) => session_name(name)?,
+        KillSessions(names) | KillSessionsAndReply(names) => {
+            for name in names {
+                session_name(name.as_str())?;
             }
         },
-        DeleteConfirmedSession(name, generation) => ensure!(
-            !name.is_empty() && !generation.is_empty(),
-            "missing session or generation"
-        ),
-        DisconnectConfirmedClients(ids) => {
-            ensure!(ids.iter().all(|id| id.get() != 0), "invalid client")
+        KillConfirmedSessions(targets) => {
+            for (name, run) in targets {
+                session_name(name.as_str())?;
+                ensure!(!run.is_empty(), "missing session run");
+            }
         },
-        WarpPaneToSession {
+        DeleteConfirmedSession(name, generation) => {
+            session_name(name.as_str())?;
+            ensure!(!generation.is_empty(), "missing session generation");
+        },
+        RenameSession(name)
+        | DeleteDeadSession(name)
+        | DeleteDeadSessionAndReply(name)
+        | GetSessionRun(name)
+        | GetSavedGeneration(name)
+        | WarpPaneToSession {
             to_session: name, ..
         }
         | WarpPaneFromSession {
@@ -197,10 +240,7 @@ pub(super) fn validate(command: &PluginCommand) -> Result<()> {
         }
         | WarpTabFromSession {
             from_session: name, ..
-        } => {
-            ensure!(!name.is_empty(), "missing transfer session");
-        },
-        AdoptOrphanedPane { host_id, .. } => ensure!(!host_id.is_empty(), "missing orphan host"),
+        } => session_name(name.as_str())?,
         _ => {},
     }
     Ok(())

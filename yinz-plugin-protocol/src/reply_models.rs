@@ -28,6 +28,17 @@ use yinz_types::{
 
 use crate::{reply::Projection, reply_shape::WireShape, LaunchReply};
 
+mod metadata;
+
+impl ReplyModel {
+    pub(crate) fn decode(self, command: &CommandType, mut value: Value) -> Result<TypedReply> {
+        let metadata = metadata::take(self, &mut value)?;
+        let mut reply = self.decode_fields(command, value)?;
+        metadata.restore(&mut reply)?;
+        Ok(reply)
+    }
+}
+
 /// The focused tab and pane reported by a granted `GetFocusedPaneInfo`.
 #[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,7 +167,7 @@ macro_rules! reply_models {
                 }
             }
 
-            pub(crate) fn decode(self, command: &CommandType, value: Value) -> Result<TypedReply> {
+            fn decode_fields(self, command: &CommandType, value: Value) -> Result<TypedReply> {
                 Ok(match self {
                     $(Self::$model => {
                         let shape = WireShape::of(&value);

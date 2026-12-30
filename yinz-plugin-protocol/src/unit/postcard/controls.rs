@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use strum::IntoEnumIterator;
 use yinz_types::{
     data::{PaneContents, PaneTree, SessionInfo, SessionListSnapshot},
-    internal_ids::{AttachmentGeneration, ClientId},
+    internal_ids::{AttachmentGeneration, ClientId, TabPosition},
 };
 
 fn received(codec: &Codec, session: &v::Session, frame: &[u8]) -> Result<PluginCommand> {
@@ -12,6 +12,33 @@ fn received(codec: &Codec, session: &v::Session, frame: &[u8]) -> Result<PluginC
         bail!("expected a callback")
     };
     codec.pending(session, call.command).decode()
+}
+
+fn control_codecs() -> [Codec; 5] {
+    [
+        Codec::Json,
+        peer(|id, rev| id < 21 && rev == 1),
+        peer(|id, rev| id < 21 && rev <= 2),
+        peer(|id, _| id < 21),
+        peer(|_, _| true),
+    ]
+}
+
+fn raw_call(value: Value) -> v::HostCall<Request> {
+    v::HostCall {
+        command: Request::Raw(value),
+        ..request(PluginCommand::Detach)
+    }
+}
+
+// Bypass SDK preparation to exercise the host's own admission check.
+fn unchecked_json(codec: &Codec, value: &Value) -> Result<Vec<u8>> {
+    match codec {
+        Codec::Json => CODEC
+            .encode_json(&Outgoing::HostCall(raw_call(value.clone())))
+            .context("encode test callback"),
+        Codec::Postcard(n) => n.callback(3, None, None, &Model::Legacy(()), &value.to_string()),
+    }
 }
 
 #[test]
@@ -113,6 +140,92 @@ fn no_json_or_marker_budget_for_large_writes_and_scrollback() -> Result<()> {
         receive(&codec, ExpectedReply::Control(kind))?,
         receive(&Codec::Json, ExpectedReply::Previous(Model::Legacy(())))?
     );
+    Ok(())
+}
+
+#[test]
+fn literal_metadata_survives_write_report_and_removal() -> Result<()> {
+    let session = session(false);
+    let setter = v::literal::parse(
+        include_str!("controls.jsonl")
+            .lines()
+            .find(|line| line.starts_with(r#"{"SetPaneMetadata""#))
+            .unwrap(),
+    )?;
+    for codec in control_codecs() {
+        let mut pane = crate::reply_tests::pane().1;
+        let mut tabs = crate::reply_tests::pane_tabs().1;
+        let set = crate::decode_command(setter.clone())?;
+        let PluginCommand::SetPaneMetadata(id, key, value) = &set else {
+            panic!()
+        };
+        pane.id = *id;
+        assert_eq!(value, &setter["SetPaneMetadata"][2]);
+        for call in [raw_call(setter.clone()), request(set.clone())] {
+            let (_, frame) = codec.prepare_callback(&session, call, v::MAX_FRAME)?;
+            assert_eq!(received(&codec, &session, &frame)?, set);
+        }
+        for present in [true, false] {
+            if present {
+                pane.metadata.insert(key.clone(), value.clone());
+                tabs.tabs[0]
+                    .descriptor
+                    .metadata
+                    .insert(key.clone(), value.clone());
+            } else {
+                let remove = PluginCommand::RemovePaneMetadata(*id, key.clone());
+                let (_, frame) =
+                    codec.prepare_callback(&session, request(remove.clone()), v::MAX_FRAME)?;
+                assert_eq!(received(&codec, &session, &frame)?, remove);
+                pane.metadata.remove(key);
+                tabs.tabs[0].descriptor.metadata.remove(key);
+            }
+            pane.pane_tabs = Some(tabs.clone());
+            let mut sessions = crate::reply_tests::sessions().1;
+            sessions.live_sessions[1]
+                .panes
+                .panes
+                .get_mut(&TabPosition::new(3))
+                .unwrap()
+                .push(pane.clone());
+            for (kind, report) in [
+                (
+                    CommandType::GetPaneInfo,
+                    TypedReply::PaneInfo(Some(pane.clone())),
+                ),
+                (
+                    CommandType::PaneTabs,
+                    TypedReply::PaneTabs(Some(tabs.clone())),
+                ),
+                (
+                    CommandType::GetSessionList,
+                    TypedReply::SessionList(sessions),
+                ),
+            ] {
+                let expected = if matches!(&codec, Codec::Postcard(n) if n.controls()?) {
+                    ExpectedReply::Control(kind)
+                } else {
+                    ExpectedReply::Previous(Model::Legacy(()))
+                };
+                let wire = control_json(&report)?;
+                let frame = codec.encode_success(3, 4, Granted::new(kind, report)?)?;
+                let read = || -> Result<_> {
+                    Ok(codec
+                        .decode_answer(&frame[HEADER_LEN..], &expected)?
+                        .reply
+                        .unwrap())
+                };
+                assert_eq!(read()?.raw()?, wire);
+                let typed = read()?
+                    .typed(kind)
+                    .with_context(|| format!("read {kind} on {}", codec.name()))?;
+                assert_eq!(control_json(&typed)?, wire);
+                let mut invalid = wire;
+                invalid["unexpected"] = json!(true);
+                assert!(crate::decode_typed_reply(&kind, invalid).is_err());
+            }
+        }
+    }
     Ok(())
 }
 
@@ -264,19 +377,113 @@ fn recursive_arrangements_are_bounded_before_projection() {
 }
 
 #[test]
-fn raw_session_requests_cannot_discard_new_ownership_fields() {
-    let codec = peer(|_, _| true);
+fn raw_session_requests_cannot_discard_new_ownership_fields() -> Result<()> {
+    let session = session(false);
     for value in [
         json!({"SwitchSession":{"name":"work","host_id":"other"}}),
         json!({"WarpPaneToSession":{"pane_id":{"Terminal":3},"to_session":"work","placement":"Floating","run":"confirmed"}}),
         json!({"SwitchSessionDestination":{"Prepare":{"id":"id","target":{"destination":"Local","name":"work","saved":false,"generation":"old"}}}}),
     ] {
-        let mut call = request(PluginCommand::Detach);
-        call.command = Request::Raw(value);
-        assert!(codec
-            .prepare_callback(&session(false), call, v::MAX_FRAME)
-            .is_err());
+        for codec in control_codecs() {
+            let call = v::RunnerMessage::HostCall(v::HostCall {
+                exchange_id: 3,
+                actor: None,
+                permission_id: None,
+                command: value.clone(),
+            });
+            assert!(
+                codec
+                    .prepare_callback(&session, raw_call(value.clone()), v::MAX_FRAME)
+                    .is_err(),
+                "{value}"
+            );
+            assert!(codec.encode_runner(&call, v::MAX_FRAME).is_err(), "{value}");
+            let frame = unchecked_json(&codec, &value)?;
+            assert!(
+                codec.decode_runner(&frame[HEADER_LEN..]).is_err(),
+                "{value}"
+            );
+            assert!(received(&codec, &session, &frame).is_err(), "{value}");
+        }
     }
+    Ok(())
+}
+
+#[test]
+fn malformed_session_names_and_overflowing_tab_positions_fail_on_both_peers() -> Result<()> {
+    let session = session(false);
+    for value in [
+        json!({"WarpTabToSession":{"tab_id":10,"to_session":"./work"}}),
+        json!({"WarpTabFromSession":{"tab_id":10,"from_session":"bad/name"}}),
+        json!({"WarpPaneFromSession":{"pane_id":{"Plugin":3},"from_session":"  ","placement":"Floating"}}),
+        json!({"WarpPaneToSession":{"pane_id":{"Terminal":3},"to_session":"..","placement":"Floating"}}),
+        json!({"KillConfirmedSessions":[["work","run"],[" ","run"]]}),
+        json!({"DeleteConfirmedSession":["bad/name","saved"]}),
+        json!({"SwitchSession":{"name":""}}),
+        json!({"SwitchSession":{"name":"bad\0name","tab_incarnation":"live"}}),
+        json!({"SwitchSessionDestination":{"Prepare":{"id":"id","target":{"destination":"Local","name":".","saved":false}}}}),
+        json!({"SwitchSessionDestination":{"NewRemote":{"id":"id","host":"builder","name":"bad/name"}}}),
+        json!({"KillSessions":[".session-locks"]}),
+        json!({"RenameSession":".session-creation-locks"}),
+        json!({"GetSessionRun":"pty-broker-v1.sock"}),
+        json!({"RenameTab":[u32::MAX,"name"]}),
+        json!({"GoToTab":u32::MAX}),
+    ] {
+        let command = crate::decode_command(value.clone())?;
+        for codec in control_codecs() {
+            for call in [raw_call(value.clone()), request(command.clone())] {
+                assert!(
+                    codec
+                        .prepare_callback(&session, call, v::MAX_FRAME)
+                        .is_err(),
+                    "{value}"
+                );
+            }
+            let frame = if let Codec::Postcard(n) = &codec
+                && n.controls()?
+            {
+                n.encode(
+                    RunnerToHost,
+                    &Packet::ControlCall(ControlCall {
+                        exchange_id: 3,
+                        actor: None,
+                        permission_id: None,
+                        model: ControlModel::expected(CommandType::from(&command))?,
+                        command: Box::new(Control::project(&command)?),
+                    }),
+                )?
+            } else {
+                unchecked_json(&codec, &value)?
+            };
+            assert!(received(&codec, &session, &frame).is_err(), "{value}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn session_defaults_confirmations_and_tab_boundaries_survive_negotiation() -> Result<()> {
+    let session = session(false);
+    for value in [
+        json!({"SwitchSession":{}}),
+        json!({"SwitchSession":{"name":null,"tab_incarnation":null}}),
+        json!({"SwitchSession":{"name":"my work","tab_position":0,"pane_id":[7,true],"tab_incarnation":"live"}}),
+        json!({"SwitchSessionDestination":{"NewRemote":{"id":"id","host":"builder"}}}),
+        json!({"WarpTabToSession":{"tab_id":10,"to_session":"pty-broker-v1"}}),
+        json!({"RenameTab":[0,"first"]}),
+        json!({"RenameTab":[u32::MAX - 1,"last"]}),
+        json!({"RenameTabWithId":[u32::MAX,"stable"]}),
+    ] {
+        let command = crate::decode_command(value.clone())?;
+        for codec in control_codecs() {
+            let (_, frame) =
+                codec.prepare_callback(&session, raw_call(value.clone()), v::MAX_FRAME)?;
+            let message = codec.decode_runner(&frame[HEADER_LEN..])?;
+            assert_eq!(codec.encode_runner(&message, v::MAX_FRAME)?, frame);
+            assert_eq!(received(&codec, &session, &frame)?, command, "{value}");
+        }
+    }
+    Ok(())
 }
 
 #[test]

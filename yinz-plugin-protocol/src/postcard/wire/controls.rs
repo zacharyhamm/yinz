@@ -282,3 +282,4 @@ impl<'a> Control<'a> {
 
 mod validation;
 use validation::validate;
+pub(in crate::postcard) use validation::validate_target;

@@ -415,5 +415,5 @@ mod events;
 pub(super) use events::Project;
 pub use events::*;
 pub mod controls;
-pub(super) use controls::control_json;
+pub(super) use controls::{control_json, validate_target};
 pub use controls::{Control, ControlCall, ControlModel, ControlSuccess, ControlValue};
