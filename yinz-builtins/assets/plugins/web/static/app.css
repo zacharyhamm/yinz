@@ -717,10 +717,10 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 .sheet .tool-record { background: var(--bg); }
 .tool-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 1ch; }
 .tool-name { color: var(--text-strong); overflow-wrap: anywhere; }
-.tool-status { font-size: 0.875em; color: var(--muted); }
+.tool-status, .tool-record .hint { font-size: 0.875em; color: var(--muted); }
 .tool-status[data-tone="danger"] { color: var(--danger); font-weight: 700; }
 .tool-status[data-tone="warn"] { color: var(--waiting); }
-.tool-head .event-time { margin-inline-start: auto; }
+.tool-head .event-time { margin-inline-start: auto; font-size: 0.75em; }
 .tool-argument { max-height: 24em; overflow: auto; color: var(--text-strong); white-space: pre-wrap; overflow-wrap: anywhere; }
 .tool-record pre { margin: 0; padding: 8px; font-size: inherit; max-height: 24em; overflow: auto; background: var(--surface-2); }
 .tool-record .tool-error { border-inline-start: 3px solid var(--danger); }

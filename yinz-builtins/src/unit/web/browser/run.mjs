@@ -10704,6 +10704,26 @@ async function readerFonts(open) {
   check(await bigger.isDisabled() && await isFocused(bigger), 'maximum size lost focus or allowed growing');
   await noClippedControls(page, 'Reader font controls on a phone');
   check(fx.count('/api/event') === 1, 'changing the Reader font refetched the message');
+
+  fx.toolEvents = [toolEvent(1, { name: 'Bash', status: 'completed', duration_ms: 2400, output: payload('ok', { truncated: true }) })];
+  await page.keyboard.press('Escape');
+  await page.locator('#sheet-reader').waitFor({ state: 'hidden' });
+  await page.setViewportSize({ width: 1100, height: 800 });
+  await wideTimeline(page, 'back to the desktop timeline');
+  await page.click('.tools-group');
+  await inspectorReaderReady(page, 'Shortened preview.', 'shortened tool record in the column');
+  check((await textOf(page, '.tool-record .event-time')).includes('2.4 s'), 'missing tool duration');
+  const checkToolSizes = async (px) => {
+    check((await font('.tool-record pre'))[1] === `${px}px`, 'tool output lost the Reader size');
+    check((await font('.tool-record .event-time'))[1] === `${px * 0.75}px`, 'tool timing did not scale');
+    check((await font('.tool-record .hint'))[1] === `${px * 0.875}px`, 'shortened preview notice did not scale');
+  };
+  await checkToolSizes(28);
+  await page.setViewportSize({ width: 320, height: 700 });
+  await sheetReady(page, 'sheet-reader', 'tool font controls on a phone');
+  for (let px = 26; px >= 14; px -= 2) await smaller.press('Enter');
+  await checkToolSizes(14);
+  check(fx.count('/api/tools') === 1, 'changing the Reader font refetched the tool record');
 }
 
 async function workbenchReaderDrawer(open) {
