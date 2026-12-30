@@ -88,7 +88,7 @@ impl Port {
         ensure!(text.len() <= limit, "oversized port");
         Ok(text)
     }
-    fn text(&self) -> anyhow::Result<&str> {
+    pub(crate) fn text(&self) -> anyhow::Result<&str> {
         match self {
             Self::Text(s) => Ok(s),
             _ => anyhow::bail!("expected text port"),
@@ -219,6 +219,26 @@ impl Finished {
             size <= limits.frame && flags == expected,
             "noncanonical named terminal"
         );
+        self.validate_phases()
+    }
+
+    pub(super) fn validate_binary_ports(&self, limits: PortLimits) -> anyhow::Result<()> {
+        let eval = &self
+            .worker_init
+            .as_ref()
+            .context("missing worker_init")?
+            .eval;
+        ensure!(
+            eval.output.text()?.len() <= limits.display
+                && eval.diagnostics.text()?.len() <= limits.log,
+            "oversized eval capture"
+        );
+        self.output.text()?;
+        self.diagnostics.text()?;
+        self.validate_phases()
+    }
+
+    fn validate_phases(&self) -> anyhow::Result<()> {
         let phase = self.worker_init.as_ref().context("missing phase")?.phase;
         ensure!(
             self.edit.is_none() && !self.loaded && !self.render_requested && self.busy.is_some(),

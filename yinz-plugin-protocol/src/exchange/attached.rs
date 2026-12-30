@@ -212,6 +212,7 @@ impl AttachedExchange {
     ) -> Result<(), AttachedError> {
         self.guarded = true;
         let mut op = Operation {
+            receive_limit: None,
             session: self,
             hooks,
             deadline,
@@ -257,6 +258,7 @@ impl AttachedExchange {
             .checked_size(payload.len())
             .map_err(AttachedError::Frame)?;
         Operation {
+            receive_limit: None,
             session: self,
             deadline,
             hooks,
@@ -269,7 +271,18 @@ impl AttachedExchange {
         deadline: Instant,
         hooks: &mut impl OrderedHooks,
     ) -> Result<Vec<u8>, AttachedError> {
+        self.receive_limited(deadline, hooks, None)
+    }
+
+    /// Apply an additional per-turn ceiling before reserving body storage.
+    pub fn receive_limited(
+        &mut self,
+        deadline: Instant,
+        hooks: &mut impl OrderedHooks,
+        receive_limit: Option<FrameCodec>,
+    ) -> Result<Vec<u8>, AttachedError> {
         let mut op = Operation {
+            receive_limit,
             session: self,
             deadline,
             hooks,
@@ -335,6 +348,7 @@ impl AttachedExchange {
 }
 
 struct Operation<'a, H> {
+    receive_limit: Option<FrameCodec>,
     session: &'a mut AttachedExchange,
     hooks: &'a mut H,
     deadline: Instant,
@@ -466,6 +480,11 @@ impl<H: OrderedHooks> Operation<'_, H> {
                     .codec
                     .decode_header(x.cursor.header)
                     .map_err(AttachedError::Frame)?;
+                if let Some(limit) = self.receive_limit {
+                    limit
+                        .checked_size(size.payload_len())
+                        .map_err(AttachedError::Frame)?;
+                }
                 #[cfg(feature = "test-support")]
                 self.hooks
                     .observe(Transfer::Header(size))

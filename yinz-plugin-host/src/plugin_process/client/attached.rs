@@ -74,8 +74,13 @@ impl Transport {
         self.finish(io, result)
     }
 
-    pub(super) fn receive(&mut self, io: &mut Session<'_>, deadline: Instant) -> Result<Vec<u8>> {
-        let result = self.0.receive(deadline, io);
+    pub(super) fn receive(
+        &mut self,
+        io: &mut Session<'_>,
+        deadline: Instant,
+        codec: v1::FrameCodec,
+    ) -> Result<Vec<u8>> {
+        let result = self.0.receive_limited(deadline, io, Some(codec));
         self.finish(io, result)
     }
 

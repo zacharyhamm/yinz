@@ -3016,6 +3016,42 @@ build "./build""#,
     }
 
     #[test]
+    fn manifest_cli_handshake_postcard() {
+        let dir = fixture();
+        let root = dir.path();
+        let peer = std::env::var("YINZ_TEST_SDK_RUNNER").unwrap();
+        fs::write(
+            root.join("config.kdl"),
+            format!(
+                "plugin_runners {{ custom \"{peer}\" \"manifest-sdk\"; }}\nplugins {{ chosen location=\"file:{}/plugins/demo\" {{ hide \"yes\"; }}; }}",
+                root.canonicalize().unwrap().display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("plugins/demo/plugin.kdl"),
+            "runner \"custom\"\nentrypoint \"entry\"\nworkers \"echo\"",
+        )
+        .unwrap();
+        for (opt_in, force, expected) in [
+            ("0", "0", "json/1"),
+            ("1", "0", "yinz-postcard/1"),
+            ("1", "1", "json/1"),
+        ] {
+            let report = success(
+                cli(root, &["check", "chosen", "--handshake", "--json"])
+                    .env("YINZ_TEST_PLUGIN_POSTCARD", opt_in)
+                    .env("YINZ_PLUGIN_FORCE_JSON", force)
+                    .output()
+                    .unwrap(),
+            );
+            let text = report["outline"][0]["text"].as_str().unwrap();
+            assert!(text.contains(&format!("codec {expected}")), "{text}");
+            assert!(!text.contains("hide"), "{text}");
+        }
+    }
+
+    #[test]
     fn manifest_cli_handshake() {
         let dir = fixture();
         let root = dir.path();

@@ -4,14 +4,18 @@ use crate::{
     Error, Plugin,
 };
 use std::io::{self, Read, Write};
+use yinz_plugin_protocol::postcard::{Codec, Handshake, Startup, CAPABILITY};
 
 pub(crate) trait Transport: Read + Write {
     type Output: Display;
+    fn postcard(&self) -> bool {
+        false
+    }
     fn capture(&self, limit: usize) -> io::Result<Self::Output>;
     fn boundary(&mut self) -> io::Result<()>;
 }
 
-fn receive(io: &mut impl Transport) -> Result<Option<HostMessage>, Error> {
+fn receive(io: &mut impl Transport, codec: &Codec) -> Result<Option<HostMessage>, Error> {
     let mut first = [0];
     match io.read(&mut first).map_err(Error::wire)? {
         0 => Ok(None),
@@ -21,9 +25,10 @@ fn receive(io: &mut impl Transport) -> Result<Option<HostMessage>, Error> {
                 any(target_os = "linux", target_os = "macos")
             ))]
             let _decode = crate::delivery_probe::receive();
-            let message = CODEC
-                .read_json(&mut first.as_slice().chain(&mut *io))
+            let payload = CODEC
+                .read_payload(&mut first.as_slice().chain(&mut *io))
                 .map_err(Error::wire)?;
+            let message = codec.decode_host(&payload).map_err(Error::wire)?;
             #[cfg(all(
                 feature = "test-support",
                 any(target_os = "linux", target_os = "macos")
@@ -44,6 +49,7 @@ fn send(io: &mut impl Transport, frame: &[u8]) -> Result<(), Error> {
 pub(crate) struct Wire<T> {
     pub io: T,
     pub session: Session,
+    codec: Codec,
     pub limits: PortLimits,
     pub ceiling: u64,
     failure: Option<Error>,
@@ -55,13 +61,16 @@ fn successor(current: u64, ceiling: u64) -> Option<u64> {
 
 impl<T: Transport> Wire<T> {
     pub fn open<P: Plugin>(mut io: T, workers: bool) -> Result<(Self, Initialize), Error> {
-        let Some(HostMessage::Hello(hello)) = receive(&mut io)? else {
+        let Some(HostMessage::Hello(hello)) = receive(&mut io, &Codec::Json)? else {
             return Err(Error::wire("expected Hello"));
         };
         hello.validate().map_err(Error::wire)?;
         let mut capabilities = P::CAPABILITIES.names();
         if workers {
             capabilities.extend(["workers", "describe", "describe-names"].map(String::from));
+        }
+        if io.postcard() {
+            capabilities.push(CAPABILITY.into());
         }
         let ready = Ready {
             exchange_id: 1,
@@ -79,13 +88,25 @@ impl<T: Transport> Wire<T> {
                 .encode_json(&RunnerMessage::Ready(ready))
                 .map_err(Error::wire)?,
         )?;
-        let Some(HostMessage::Initialize(init)) = receive(&mut io)? else {
-            return Err(Error::wire("expected Initialize"));
+        let start = Startup::read(&mut io, Handshake::after_ready(session.ready()))
+            .map_err(|_| Error::wire("invalid startup frame"))?;
+        io.boundary().map_err(Error::wire)?;
+        let (codec, init) = match start {
+            Startup::Initialize(init) => (Codec::Json, init),
+            Startup::Response(frame, selection) => {
+                send(&mut io, &frame)?;
+                let codec = selection.into();
+                let Some(HostMessage::Initialize(init)) = receive(&mut io, &codec)? else {
+                    return Err(Error::wire("expected Initialize"));
+                };
+                (codec, init)
+            },
         };
         session.initialize(&init).map_err(Error::wire)?;
         let wire = Self {
             io,
             session,
+            codec,
             limits: PORTS,
             ceiling: u64::MAX,
             failure: None,
@@ -105,7 +126,7 @@ impl<T: Transport> Wire<T> {
     }
     pub fn next(&mut self) -> Result<Option<Call>, Error> {
         self.begin_exchange()?;
-        let call = match receive(&mut self.io)? {
+        let call = match receive(&mut self.io, &self.codec)? {
             None => {
                 self.failure = None;
                 return Ok(None);
@@ -117,7 +138,7 @@ impl<T: Transport> Wire<T> {
             return Err(Error::wire("invalid call grant"));
         }
         match call.operation {
-            Operation::Describe(_) => self
+            Operation::Describe(_) | Operation::DescribeMap { .. } => self
                 .session
                 .ready()
                 .require("describe")
@@ -137,15 +158,16 @@ impl<T: Transport> Wire<T> {
     /// staging failures can be replaced. Never retry a write or a flush.
     pub fn finish(&mut self, finished: Finished) -> Result<bool, Error> {
         self.begin_exchange()?;
-        let codec = FrameCodec::new(self.limits.frame);
         let mut f = finished;
         let mut shortened = false;
         loop {
             let mut staged = self.session.clone();
-            staged.finish(&mut f).map_err(Error::wire)?;
+            self.codec
+                .finish(&mut staged, &mut f, self.limits)
+                .map_err(Error::wire)?;
             let success = f.value.is_ok();
             let message = RunnerMessage::Finished(f);
-            let error = match codec.encode_json(&message) {
+            let error = match self.codec.encode_runner(&message, self.limits.frame) {
                 Ok(frame) => {
                     send(&mut self.io, &frame)?;
                     self.session = staged;
@@ -237,8 +259,9 @@ impl<T: Transport> Callback for Wire<T> {
             command,
             permission_id,
         });
-        let frame = FrameCodec::new(self.limits.frame)
-            .encode_json(&message)
+        let frame = self
+            .codec
+            .encode_runner(&message, self.limits.frame)
             .map_err(Error::local)?;
         let RunnerMessage::HostCall(call) = message else {
             return Err(Error::local("expected HostCall"));
@@ -258,7 +281,7 @@ impl<T: Transport> Callback for Wire<T> {
         self.begin_exchange()?;
         let mut exchange = || -> Result<HostReply, Error> {
             send(&mut self.io, &frame)?;
-            let Some(HostMessage::HostReply(reply)) = receive(&mut self.io)? else {
+            let Some(HostMessage::HostReply(reply)) = receive(&mut self.io, &self.codec)? else {
                 return Err(Error::wire("expected HostReply"));
             };
             if reply.next_id != next {

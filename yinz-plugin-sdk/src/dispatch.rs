@@ -158,7 +158,16 @@ impl<P: Plugin, T: Transport> Driver<P, T> {
     ) -> Result<(), String> {
         use Operation::*;
         use Phase::*;
-        let op = call.operation;
+        let op = match call.operation {
+            Load(load) => ConfiguredLoad {
+                configuration: configuration(load.configuration)?,
+                initial_render: load.initial_render,
+            },
+            Describe(config) => DescribeMap {
+                configuration: configuration(config.configuration)?,
+            },
+            op => op,
+        };
         f.loaded = state.loaded;
         match (&state.phase, &op) {
             (Quarantined, _) => return Err("plugin quarantined".into()),
@@ -178,19 +187,17 @@ impl<P: Plugin, T: Transport> Driver<P, T> {
                 state.phase = Cancelled;
             },
             (Active, UnloadStatus | Cancel) => return Err("premature cleanup operation".into()),
-            (Active, Load(_)) if state.loaded => return Err("duplicate load".into()),
+            (Active, ConfiguredLoad { .. }) if state.loaded => return Err("duplicate load".into()),
             (Active, _) | (Unloading(_), Update(_)) => {},
             _ => return Err("invalid operation during cleanup".into()),
         }
         match op {
-            Describe(config) => {
-                f.value = Ok(Value::Pane(
-                    P::pane(&configuration(config.configuration)?).into(),
-                ));
+            DescribeMap { configuration } => {
+                f.value = Ok(Value::Pane(P::pane(&configuration).into()));
                 return Ok(());
             },
             DescribeNames => {
-                f.value = Ok(Value::Names(crate::json!(self.names)));
+                f.value = Ok(Value::WorkerNames(self.names.clone()));
                 return Ok(());
             },
             _ => {},
@@ -208,7 +215,7 @@ impl<P: Plugin, T: Transport> Driver<P, T> {
             self.tasks.cancel_permission(&permission.id, &actor);
             return Ok(());
         }
-        let loading = matches!(op, Load(_));
+        let loading = matches!(op, ConfiguredLoad { .. });
         let mut cached = None;
         self.tasks.begin();
         let mut host = Host {
@@ -227,8 +234,11 @@ impl<P: Plugin, T: Transport> Driver<P, T> {
             return Ok(());
         }
         match op {
-            Load(load) => {
-                if load.initial_render && !P::CAPABILITIES.render {
+            ConfiguredLoad {
+                configuration,
+                initial_render,
+            } => {
+                if initial_render && !P::CAPABILITIES.render {
                     return Err(format!(
                         "plugin {} ({}): runner {} lacks render capability",
                         self.init.plugin.id,
@@ -236,10 +246,9 @@ impl<P: Plugin, T: Transport> Driver<P, T> {
                         env!("CARGO_PKG_NAME")
                     ));
                 }
-                self.plugin
-                    .load(configuration(load.configuration)?, &mut host);
+                self.plugin.load(configuration, &mut host);
                 state.loaded = true;
-                f.render_requested = load.initial_render;
+                f.render_requested = initial_render;
             },
             Update(event) => {
                 let Some(event) = host.known_event(event.event) else {
@@ -251,6 +260,7 @@ impl<P: Plugin, T: Transport> Driver<P, T> {
                 host.tasks.event(Some(&actor), &event);
                 host.redraw |= self.plugin.update(event, &mut host);
             },
+            PipeMessage { message } => host.redraw |= self.plugin.pipe(message, &mut host),
             Pipe(delivery) => {
                 let bytes = CODEC
                     .encode_json(&delivery.message)

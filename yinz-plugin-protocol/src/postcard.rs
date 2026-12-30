@@ -1,5 +1,7 @@
 //! Optional Postcard transport after a v1 Ready. No process or session state
 //! lives here. Validate grants, capabilities and operation semantics separately.
+mod lifecycle;
+pub use lifecycle::*;
 mod negotiation;
 mod wire;
 
@@ -109,9 +111,9 @@ registry! {
     1 HostToRunner true Initialize { 1 => Initialize(Initialize) }
     2 RunnerToHost true HostCall { 1 => HostCall(HostCall) }
     3 HostToRunner true HostReply { 1 => HostReply(HostReply) }
-    4 RunnerToHost true Finished { 1 => Finished(Finished) }
-    5 HostToRunner true Load { 1 => Load(Load) }
-    6 HostToRunner true Update { 1 => Update(Delivery) }
+    4 RunnerToHost true Finished { 1 => Finished(Finished), 2 => FinishedV2(Terminal) }
+    5 HostToRunner true Load { 1 => Load(Load), 2 => LoadV2(ConfiguredLoad) }
+    6 HostToRunner true Update { 1 => Update(Delivery), 2 => UpdateV2(EventDelivery) }
     7 HostToRunner true Tick { 1 => Tick(Call) }
     8 HostToRunner true RetireClient { 1 => RetireClient(RetireClient) }
     9 HostToRunner true PermissionResult { 1 => PermissionResult(PermissionResult) }
@@ -119,13 +121,13 @@ registry! {
     11 HostToRunner true UnloadStatus { 1 => UnloadStatus(Call) }
     12 HostToRunner true Cancel { 1 => Cancel(Call) }
     13 HostToRunner false Render { 1 => Render(Render) }
-    14 HostToRunner false Pipe { 1 => Pipe(Delivery) }
-    15 HostToRunner false Palette { 1 => Palette(Delivery) }
-    16 HostToRunner false Web { 1 => Web(Delivery) }
-    17 HostToRunner false Describe { 1 => Describe(Delivery) }
+    14 HostToRunner false Pipe { 1 => Pipe(Delivery), 2 => PipeV2(Pipe) }
+    15 HostToRunner false Palette { 1 => Palette(Delivery), 2 => PaletteV2(Palette) }
+    16 HostToRunner false Web { 1 => Web(Delivery), 2 => WebV2(Web) }
+    17 HostToRunner false Describe { 1 => Describe(Delivery), 2 => DescribeV2(Describe) }
     18 HostToRunner false DescribeNames { 1 => DescribeNames(Call) }
     19 HostToRunner false Message { 1 => Message(Message) }
-    20 HostToRunner false Event { 1 => Event(Delivery) }
+    20 HostToRunner false Event { 1 => Event(Delivery), 2 => EventV2(EventDelivery) }
 }
 
 fn encode_body<'a>(entry: &Entry, body: &impl Wire<'a>) -> Result<Vec<u8>> {
@@ -178,7 +180,14 @@ impl Negotiated {
 
     /// Accept exactly one frame from the expected sender.
     pub fn decode<'a>(&self, direction: Direction, frame: &'a [u8]) -> Result<Packet<'a>> {
-        let (header, bytes) = payload(CODEC, frame)?
+        self.decode_payload(direction, payload(CODEC, frame)?)
+    }
+
+    fn decode_payload<'a>(&self, direction: Direction, bytes: &'a [u8]) -> Result<Packet<'a>> {
+        CODEC
+            .checked_size(bytes.len())
+            .context("check Postcard payload")?;
+        let (header, bytes) = bytes
             .split_first_chunk::<ENVELOPE_LEN>()
             .context("short envelope")?;
         let &[version, sender, a, b, c, d] = header;

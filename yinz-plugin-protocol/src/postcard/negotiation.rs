@@ -150,6 +150,9 @@ fn select(host: &Inventory, runner: &Inventory) -> Result<Option<Vec<(u16, u16)>
 pub struct Negotiated(Vec<(u16, u16)>);
 
 impl Negotiated {
+    pub(super) fn has(&self, id: u16, revision: u16) -> bool {
+        self.0.binary_search(&(id, revision)).is_ok()
+    }
     pub fn entries(&self) -> impl Iterator<Item = &'static Entry> + '_ {
         REGISTRY
             .iter()
@@ -195,11 +198,20 @@ impl Handshake {
 
     /// Host side. Only an evidenced incompatibility permits fallback to v1.
     pub fn accept(self, frame: &[u8]) -> Result<Option<Negotiated>> {
-        let (runner, choice) = match Control::read(frame)? {
-            Control::Selection(Selection { runner, selected }) => (runner, Some(selected)),
-            Control::Decline(runner) => (runner, None),
-            Control::Offer(_) => bail!("unexpected Postcard offer"),
-        };
+        self.accept_payload(payload(CONTROL, frame)?)
+    }
+
+    /// For an ordered transport that has already consumed the frame prefix.
+    pub fn accept_payload(self, bytes: &[u8]) -> Result<Option<Negotiated>> {
+        CONTROL
+            .checked_size(bytes.len())
+            .context("selection length")?;
+        let (runner, choice) =
+            match serde_json::from_slice(bytes).context("read Postcard selection")? {
+                Control::Selection(Selection { runner, selected }) => (runner, Some(selected)),
+                Control::Decline(runner) => (runner, None),
+                Control::Offer(_) => bail!("unexpected Postcard offer"),
+            };
         let expected = select(&Inventory::local(), &runner)?;
         ensure!(choice == expected, "invalid Postcard selection or decline");
         Ok(expected.map(Negotiated))
@@ -248,6 +260,83 @@ fn bounded<'de, T: Deserialize<'de>, D: Deserializer<'de>>(d: D) -> Result<Vec<T
         }
     }
     d.deserialize_seq(List(std::marker::PhantomData))
+}
+
+/// At grant 1 the runner may receive a control or a full-size legacy
+/// Initialize. Keep the response staged until the caller flushes it.
+pub enum Startup {
+    Initialize(v1::Initialize),
+    Response(Vec<u8>, Option<Negotiated>),
+}
+
+impl Startup {
+    /// Only the offered capability authorizes the control exchange.
+    pub fn read(input: &mut impl std::io::Read, handshake: Option<Handshake>) -> Result<Self> {
+        use std::io::Read;
+        let mut header = [0; 4];
+        input
+            .read_exact(&mut header)
+            .context("read startup header")?;
+        let size = v1::CODEC.decode_header(header).context("startup size")?;
+        if size.payload_len() <= MAX_CONTROL {
+            let mut frame = header.to_vec();
+            frame.resize(size.frame_len(), 0);
+            input
+                .read_exact(&mut frame[4..])
+                .context("read startup body")?;
+            if let Ok(v1::HostMessage::Initialize(init)) = serde_json::from_slice(&frame[4..]) {
+                return Ok(Startup::Initialize(init));
+            }
+            let handshake = handshake.context("unexpected control without capability")?;
+            let (frame, selection) = handshake
+                .respond(&frame)
+                .context("validate Postcard offer")?;
+            return Ok(Startup::Response(frame, selection));
+        }
+
+        // Authenticate the outer tag before reserving a large body. A JSON
+        // encoder can escape each of the ten ASCII letters as six bytes.
+        let mut body = std::io::BufReader::new(input.take(size.payload_len() as u64));
+        let mut byte = [0];
+        for expected in *b"{\"" {
+            loop {
+                body.read_exact(&mut byte).context("read startup tag")?;
+                if !matches!(byte[0], b' ' | b'\n' | b'\r' | b'\t') {
+                    ensure!(byte[0] == expected, "invalid startup object");
+                    break;
+                }
+            }
+        }
+        let mut tag = [b'"'; 62];
+        let mut len = 1;
+        while len < tag.len() {
+            body.read_exact(&mut tag[len..=len])
+                .context("read startup key")?;
+            len += 1;
+            if tag[len - 1] == b'"' {
+                break;
+            }
+        }
+        ensure!(
+            serde_json::from_slice::<String>(&tag[..len]).is_ok_and(|s| s == "Initialize"),
+            "oversized startup control"
+        );
+        let mut bytes = b"{\"Initialize\"".to_vec();
+        let remaining = body.get_ref().limit() as usize + body.buffer().len();
+        bytes
+            .try_reserve_exact(remaining)
+            .context("reserve Initialize")?;
+        let start = bytes.len();
+        bytes.resize(start + remaining, 0);
+        body.read_exact(&mut bytes[start..])
+            .context("read Initialize")?;
+        let v1::HostMessage::Initialize(init) =
+            serde_json::from_slice(&bytes).context("decode Initialize")?
+        else {
+            bail!("expected Initialize")
+        };
+        Ok(Startup::Initialize(init))
+    }
 }
 
 #[cfg(test)]

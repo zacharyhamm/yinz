@@ -8,6 +8,11 @@ use crate::{
 };
 use std::collections::VecDeque;
 
+enum SelectionFailure {
+    ShortWrite,
+    Flush,
+}
+
 #[derive(Default)]
 struct Pipe {
     input: VecDeque<u8>,
@@ -18,6 +23,7 @@ struct Pipe {
     flush_error: bool,
     attempts: usize,
     until_surplus: Option<usize>,
+    fail_selection: Option<SelectionFailure>,
 }
 impl Pipe {
     fn handshake() -> Self {
@@ -71,6 +77,11 @@ impl Write for Pipe {
         self.sent
             .push(CODEC.read_json(&mut self.pending.as_slice()).unwrap());
         self.pending.clear();
+        match self.fail_selection {
+            Some(SelectionFailure::ShortWrite) => self.partial = true,
+            Some(SelectionFailure::Flush) => self.flush_error = true,
+            None => {},
+        }
         self.input
             .extend(self.after_flush.pop_front().unwrap_or_default());
         Ok(())
@@ -332,12 +343,50 @@ fn sdk_unsent_and_partial_write() {
 impl Transport for &mut Pipe {
     type Output = Buffer;
 
+    fn postcard(&self) -> bool {
+        self.fail_selection.is_some()
+    }
+
     fn capture(&self, n: usize) -> io::Result<Buffer> {
         Pipe::capture(self, n)
     }
 
     fn boundary(&mut self) -> io::Result<()> {
         Pipe::boundary(self)
+    }
+}
+
+#[test]
+fn postcard_incomplete_selection_never_reads_initialize_or_retries() {
+    let host = Handshake::after_ready(&Ready {
+        exchange_id: 1,
+        version: VERSION,
+        runner: Identity {
+            name: "peer".into(),
+            version: "1".into(),
+        },
+        capabilities: vec![CAPABILITY.into()],
+    })
+    .unwrap();
+    let offer = host.offer().unwrap();
+    let (selection, _) = host.respond(&offer).unwrap();
+    for fault in [SelectionFailure::ShortWrite, SelectionFailure::Flush] {
+        let mut pipe = Pipe::handshake();
+        pipe.after_flush.push_front(offer.clone());
+        pipe.fail_selection = Some(fault);
+        assert!(Wire::open::<Probe>(&mut pipe, false).is_err());
+        assert!(
+            matches!(&pipe.sent[..], [RunnerMessage::Ready(r)] if r.capabilities.iter().any(|cap|cap == CAPABILITY))
+        );
+        assert_eq!(pipe.after_flush.len(), 1);
+        assert!(pipe.input.is_empty());
+        if pipe.partial {
+            assert_eq!(pipe.pending, selection[..1]);
+            assert_eq!(pipe.attempts, 3);
+        } else {
+            assert_eq!(pipe.pending, selection);
+            assert_eq!(pipe.attempts, 2);
+        }
     }
 }
 

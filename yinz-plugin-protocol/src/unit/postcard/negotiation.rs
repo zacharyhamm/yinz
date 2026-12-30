@@ -218,3 +218,15 @@ fn positional_records_cannot_trigger_a_decline() {
         assert!(handshake().accept(&frame).is_err());
     }
 }
+
+#[test]
+fn oversized_offer_never_reads_past_the_control_budget() {
+    for tag in [r#"{"PostcardOffer""#, r#" {  "\u0050ostcardOffer""#] {
+        let mut input = (v1::MAX_FRAME as u32).to_be_bytes().to_vec();
+        input.extend(tag.as_bytes());
+        input.resize(MAX_CONTROL + 1024, b' ');
+        let mut input = input.as_slice();
+        assert!(Startup::read(&mut input, Some(handshake())).is_err());
+        assert!(input.len() >= 1024);
+    }
+}

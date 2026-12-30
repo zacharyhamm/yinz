@@ -43,7 +43,7 @@ enum ResultKind {
 }
 #[derive(Debug)]
 enum Output {
-    Value(Value),
+    Value(v1::Value),
     Lifecycle(LifecycleResult),
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,7 +104,7 @@ impl std::error::Error for RunnerExit {}
 /// A call that does not fit in a frame. No byte of it was sent, so the runner is still usable.
 /// A bare [`FrameError`] can also come from a reply, after the runner has seen its call.
 #[derive(Debug)]
-pub struct NotSent(FrameError);
+pub struct NotSent(anyhow::Error);
 impl std::fmt::Display for NotSent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("stage runner call")
@@ -112,13 +112,13 @@ impl std::fmt::Display for NotSent {
 }
 impl std::error::Error for NotSent {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.0)
+        Some(self.0.as_ref())
     }
 }
 pub mod runner;
 mod wire;
 pub use wire::Initialization;
-use yinz_plugin_protocol::v1;
+use yinz_plugin_protocol::{postcard, v1};
 type Cancellation = [Arc<std::sync::atomic::AtomicBool>; 2];
 type Host = Box<dyn FnMut(Option<Actor>, Option<String>, Value) -> Result<Value> + Send>;
 #[derive(Debug)]
@@ -168,6 +168,7 @@ pub struct WorkerRuntime {
     #[cfg(test)]
     trace: Option<Trace>,
     wire: Option<v1::Session>,
+    codec: postcard::Codec,
     startup_cancel: Option<Cancellation>,
     startup_deadline: Option<Instant>,
     binding: Option<Outcome<LifecycleResult>>,
@@ -321,6 +322,7 @@ impl WorkerRuntime {
     fn launch_exact(
         command: Command,
         tag: &str,
+        offer_postcard: bool,
         cancel: Cancellation,
         host: impl FnMut(Option<Actor>, Option<String>, Value) -> Result<Value> + Send + 'static,
         sink: impl FnMut(&[u8]) -> std::io::Result<()> + Send + 'static,
@@ -352,6 +354,7 @@ impl WorkerRuntime {
             #[cfg(test)]
             trace: None,
             wire: None,
+            codec: postcard::Codec::Json,
             binding: None,
             startup_cancel: None,
             startup_deadline: None,
@@ -369,14 +372,16 @@ impl WorkerRuntime {
         let deadline = started + DEADLINE;
         #[cfg(test)]
         let probe = runner::startup_probe(&mut runtime, started, deadline);
-        if let Err(error) = runtime.negotiate(deadline) {
+        if let Err(error) = runtime.negotiate(deadline, offer_postcard) {
             runtime.process.terminate();
             runtime.diagnostics.retire(runtime.transport.stderr(), true);
             #[cfg(test)]
             if let Some(probe) = probe {
                 probe(&runtime);
             }
-            let phase = if error.is::<RunnerExit>() {
+            let phase = if runtime.ready().is_some() {
+                "failed during Postcard negotiation"
+            } else if error.is::<RunnerExit>() {
                 "exited before Ready"
             } else {
                 "failed before Ready"
@@ -389,6 +394,9 @@ impl WorkerRuntime {
         runtime.startup_deadline = Some(deadline);
         runtime.startup_cancel = None;
         Ok(runtime)
+    }
+    pub fn codec(&self) -> &'static str {
+        self.codec.name()
     }
     pub fn interruption_handle(&self) -> InterruptHandle {
         InterruptHandle(self.process.clone())
@@ -432,8 +440,9 @@ impl WorkerRuntime {
         state.call(&call)?;
         #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
         let _codec = crate::delivery::probe::time(crate::delivery::Phase::Codec);
-        let frame = v1::CODEC
-            .encode_json(&v1::HostMessage::Call(call))
+        let frame = self
+            .codec
+            .encode_host(&v1::HostMessage::Call(call))
             .map_err(NotSent)?;
         #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
         drop(_codec);

@@ -357,3 +357,32 @@ record!(Finished {
     output: &'a str, diagnostics: &'a str, busy: Option<bool>, worker_init: Option<WorkerInit<'a>>,
     error_detail: Option<ErrorDetail<'a>>, edit: Option<Edit<'a>>,
 });
+
+// Revision 2. String maps have unique keys. Event bodies and guest projections
+// stay separate from lifecycle metadata so they can evolve independently.
+record!(Pair { key: &'a str, value: &'a str });
+impl SequenceItem for Pair<'_> {
+    const MIN_SIZE: usize = 2;
+}
+record!(ConfiguredLoad { call: Call<'a>, configuration: Vec<Pair<'a>>, initial_render: bool });
+record!(Describe { call: Call<'a>, configuration: Vec<Pair<'a>> });
+variants!(EventBody<'a> { Unit(&'a str), Tagged(Tagged<'a>), Opaque(Json<'a>) });
+record!(Tagged { name: &'a str, body: Data<'a> });
+record!(EventDelivery { call: Call<'a>, event: EventBody<'a> });
+variants!(Source<'a> { Cli(&'a str), Plugin(u32), Keybind(()) });
+variants!(Pane { Terminal(u32), Plugin(u32) });
+record!(Pipe {
+    call: Call<'a>, source: Source<'a>, name: &'a str, payload: Option<&'a str>,
+    args: Vec<Pair<'a>>, private: bool, pane: Option<Pane>, reply: Option<&'a str>,
+});
+record!(Palette { call: Call<'a>, message: Json<'a> });
+record!(Web { call: Call<'a>, request: Json<'a> });
+
+variants!(Outcome<'a> {
+    Unit(()), Frame(&'a str), Unchanged(()), Status(bool), Pane(bool), Names(Vec<&'a str>), Error(&'a str),
+});
+record!(Terminal {
+    exchange_id: u64, value: Outcome<'a>, render_requested: bool, loaded: bool,
+    output: &'a str, diagnostics: &'a str, busy: Option<bool>, worker_init: Option<WorkerInit<'a>>,
+    error_detail: Option<ErrorDetail<'a>>, edit: Option<Edit<'a>>,
+});

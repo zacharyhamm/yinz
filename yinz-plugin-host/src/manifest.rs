@@ -138,9 +138,7 @@ pub(crate) fn describe_pane(
         return Ok(declared);
     }
     process.with_runtime(false, |callback| {
-        let outcome = callback.worker.describe(
-            serde_json::to_value(configuration).context("encoding plugin configuration")?,
-        )?;
+        let outcome = callback.worker.describe(configuration.clone())?;
         callback.collect(outcome)
     })
 }

@@ -14,9 +14,9 @@ impl WorkerRuntime {
     }
     fn read_public(&mut self, deadline: Instant) -> Result<Vec<u8>> {
         let (x, mut io) = self.split();
-        x.receive(&mut io, deadline)
+        x.receive(&mut io, deadline, v::CODEC)
     }
-    pub(super) fn negotiate(&mut self, deadline: Instant) -> Result<()> {
+    pub(super) fn negotiate(&mut self, deadline: Instant, offer_postcard: bool) -> Result<()> {
         let hello = v::Hello::default();
         let mut bytes = vec![];
         let result = (|| {
@@ -31,7 +31,21 @@ impl WorkerRuntime {
             };
             let state = v::Session::negotiate(&hello, ready)?;
             self.boundary(deadline)?;
+            let handshake = postcard::Handshake::after_ready(state.ready());
             self.wire = Some(state);
+            if offer_postcard && let Some(handshake) = handshake {
+                let offer = handshake.offer().context("stage Postcard offer")?;
+                self.send_frame(&offer, deadline)?;
+                let (x, mut io) = self.split();
+                let payload =
+                    x.receive(&mut io, deadline, v::FrameCodec::new(postcard::MAX_CONTROL))?;
+                let choice = handshake
+                    .accept_payload(&payload)
+                    .map_err(|_| anyhow!("invalid Postcard selection or decline"))?;
+                self.boundary(deadline)?;
+                self.codec = choice.into();
+            }
+            log::debug!("plugin protocol v1 codec={}", self.codec.name());
             Ok(())
         })();
         result.with_context(|| hello.diagnostic(&bytes))
@@ -47,7 +61,11 @@ impl WorkerRuntime {
     ) -> Result<Outcome<(), EvalError>> {
         state.initialize(&init)?;
         let message = v::HostMessage::Initialize(init);
-        let frame = v::CODEC.encode_json(&message).context("stage Initialize")?;
+        let frame = self
+            .codec
+            .encode_host(&message)
+            .context("stage Initialize")
+            .inspect_err(|_| self.poison())?;
         let outcome = self.public_exchange(
             state,
             frame,
@@ -88,7 +106,10 @@ impl WorkerRuntime {
         self.send_frame(&frame, deadline)?;
         loop {
             let payload = self.read_public(deadline)?;
-            let response = serde_json::from_slice(&payload).context("decode runner response")?;
+            let response = self
+                .codec
+                .decode_runner(&payload)
+                .context("decode runner response")?;
             drop(payload);
             match response {
                 v::RunnerMessage::Ready(_) => bail!("unexpected Ready"),
@@ -112,16 +133,34 @@ impl WorkerRuntime {
                     } else {
                         Err("host commands are unavailable during module initialization".into())
                     };
-                    let mut r = v::HostReply {
-                        exchange_id: c.exchange_id,
-                        next_id: state.next_id()?,
-                        reply,
+                    let next_id = state.next_id()?;
+                    let response = |reply| {
+                        v::HostMessage::HostReply(v::HostReply {
+                            exchange_id: c.exchange_id,
+                            next_id,
+                            reply,
+                        })
                     };
-                    if v::measure(&r)? > v::PORTS.frame - 14 {
-                        r.reply=Err("host reply exceeds worker transport limit: serialize runner frame: runner frame exceeds 96 MiB".into());
-                    }
+                    let mut message = response(reply);
+                    // Only a local staging failure permits substitution. The
+                    // command already ran and must never be dispatched again.
+                    let frame = match self.codec.encode_host(&message) {
+                        Ok(frame) => frame,
+                        Err(_) => {
+                            let reason = match self.codec {
+                                postcard::Codec::Json => "host reply exceeds worker transport limit: serialize runner frame: runner frame exceeds 96 MiB",
+                                postcard::Codec::Postcard(_) => "host reply exceeds Postcard transport limits",
+                            };
+                            message = response(Err(reason.into()));
+                            self.codec
+                                .encode_host(&message)
+                                .context("stage reply error")?
+                        },
+                    };
+                    let v::HostMessage::HostReply(r) = message else {
+                        unreachable!()
+                    };
                     state.reply(&r)?;
-                    let frame = v::CODEC.encode_json(&v::HostMessage::HostReply(r))?;
                     if !allowed {
                         let (x, mut io) = self.split();
                         let _ = x.send_forbidden_reply(&mut io, &frame, deadline);
@@ -131,7 +170,7 @@ impl WorkerRuntime {
                     self.send_frame(&frame, deadline)?;
                 },
                 v::RunnerMessage::Finished(mut f) => {
-                    state.finish_with(&mut f, v::PORTS)?;
+                    self.codec.finish(&mut state, &mut f, v::PORTS)?;
                     let mut binding = None;
                     if let Some(record) = f.worker_init.take() {
                         if record.phase == v::Phase::Bind {

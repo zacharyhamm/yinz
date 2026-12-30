@@ -14,8 +14,7 @@ use std::time::{Duration, Instant};
 use yinz_plugin_protocol::v1::{self as v, Operation as Op};
 
 use client::runner::{
-    check_output, Actor, Client, Entry, EvalError, Group, Initialization, LifecycleResult,
-    LogBuffer, Outcome,
+    Actor, Client, Entry, EvalError, Group, Initialization, LifecycleResult, LogBuffer, Outcome,
 };
 use client::{InterruptHandle, NotSent};
 use serde_json::Value;
@@ -386,7 +385,7 @@ impl<'a> Callback<'a> {
     fn finish<T>(self, tag: &str, result: Result<T>) -> Result<T> {
         #[cfg(test)]
         self.probe.record(Report::Finish(result.is_ok()));
-        let eligible = check_output(&self.output);
+        let eligible = self.worker.check_output(&self.output);
         if eligible.is_ok() {
             publish(tag, &self.output);
         }
@@ -441,11 +440,15 @@ impl<'a> Callback<'a> {
         })
     }
 
-    fn load(&mut self, config: Value, initial: bool) -> Result<LifecycleResult> {
-        let outcome = self.acting(Op::Load(v::Load {
-            configuration: config,
+    fn load(
+        &mut self,
+        config: &BTreeMap<String, String>,
+        initial: bool,
+    ) -> Result<LifecycleResult> {
+        let outcome = self.acting(Op::ConfiguredLoad {
+            configuration: config.clone(),
             initial_render: initial,
-        }))?;
+        })?;
         self.collect(outcome)
     }
 
@@ -534,8 +537,10 @@ impl<'a> Callback<'a> {
         Ok((result, unsent))
     }
 
-    fn pipe(&mut self, message: Value) -> Result<LifecycleResult> {
-        let outcome = self.acting(Op::Pipe(v::Delivery { message }))?;
+    fn pipe(&mut self, message: &PipeMessage) -> Result<LifecycleResult> {
+        let outcome = self.acting(Op::PipeMessage {
+            message: message.clone(),
+        })?;
         self.collect(outcome)
     }
 
@@ -1021,8 +1026,6 @@ impl PluginProcess {
     ) -> Result<()> {
         #[cfg(test)]
         let _callback = crate::reply_verifier::callback("Load");
-        let configuration =
-            serde_json::to_value(configuration).context("encoding plugin configuration")?;
         let started = Instant::now();
         let mut called = false;
         let loaded = self.with_lifecycle(|runtime| {
@@ -1245,7 +1248,6 @@ impl PluginProcess {
         #[cfg(test)]
         let _callback = crate::reply_verifier::callback("Pipe");
         self.env().require_capability("pipe")?;
-        let message = serde_json::to_value(message).context("encoding plugin pipe message")?;
         self.call_for_redraw(|runtime| runtime.pipe(message))
     }
 
@@ -1714,3 +1716,7 @@ mod tests;
 #[cfg(test)]
 #[path = "unit/peer.rs"]
 pub(crate) mod peer;
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[path = "unit/postcard.rs"]
+mod postcard;

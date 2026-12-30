@@ -112,7 +112,7 @@ pub fn stop() -> Metrics {
         allocations: ALLOCS.load(Relaxed),
         bytes: BYTES.load(Relaxed),
         peak: PEAK.load(Relaxed) as u64,
-        // read_json includes the native reads timed inside Pipes::read.
+        // Frame decoding includes the native reads timed inside Pipes::read.
         codec_ns: CODEC.load(Relaxed) - READ_CPU.load(Relaxed),
         pipe_ns: PIPE.load(Relaxed),
     }

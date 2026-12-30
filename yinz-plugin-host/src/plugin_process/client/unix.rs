@@ -315,10 +315,11 @@ impl Transport {
         &mut self,
         io: &mut Session<'_, Process>,
         deadline: Instant,
+        codec: v1::FrameCodec,
     ) -> Result<Vec<u8>> {
         loop {
             if let Some(&header) = self.received.first_chunk::<HEADER_LEN>() {
-                let size = match v1::CODEC.decode_header(header) {
+                let size = match codec.decode_header(header) {
                     Ok(size) => size,
                     Err(error) => {
                         io.process.terminate();

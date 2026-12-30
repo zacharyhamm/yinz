@@ -220,7 +220,7 @@ impl Session {
         );
         let cap = match op {
             Render(_) => Some("render"),
-            Pipe(_) => Some("pipe"),
+            Pipe(_) | PipeMessage { .. } => Some("pipe"),
             Palette(_) => Some("palette"),
             Web(_) => Some("web"),
             Message(_) | Event(_) => Some("workers"),
@@ -231,7 +231,7 @@ impl Session {
         }
         let acting = !matches!(
             op,
-            Describe(_) | DescribeNames | RetireClient(_) | UnloadStatus
+            Describe(_) | DescribeMap { .. } | DescribeNames | RetireClient(_) | UnloadStatus
         );
         ensure!(acting == call.actor.is_some(), "invalid operation actor");
         if let Some(a) = &call.actor {
@@ -265,7 +265,7 @@ impl Session {
         let expected = match op {
             Render(_) => Expected::Frame,
             UnloadStatus => Expected::Status,
-            Describe(_) => Expected::Pane,
+            Describe(_) | DescribeMap { .. } => Expected::Pane,
             DescribeNames => Expected::Names,
             _ => Expected::Unit,
         };
@@ -312,10 +312,22 @@ impl Session {
         self.finish_with(f, PORTS)
     }
     pub fn finish_with(&mut self, f: &mut Finished, limits: PortLimits) -> Result<()> {
+        self.finish_terminal(f, limits, true)
+    }
+    pub(crate) fn finish_terminal(
+        &mut self,
+        f: &mut Finished,
+        limits: PortLimits,
+        json_ports: bool,
+    ) -> Result<()> {
         let p = self.pending(f.exchange_id)?;
         ensure!(self.worker == f.busy.is_some(), "wrong busy presence");
         if self.worker && p.expected == Expected::Init {
-            f.validate_named(limits)?;
+            if json_ports {
+                f.validate_named(limits)?;
+            } else {
+                f.validate_binary_ports(limits)?;
+            }
         } else {
             ensure!(
                 f.worker_init.is_none()
@@ -339,7 +351,7 @@ impl Session {
                     Value::Frame(_) | Value::Unchanged => Expected::Frame,
                     Value::Status(_) => Expected::Status,
                     Value::Pane(_) => Expected::Pane,
-                    Value::Names(_) => Expected::Names,
+                    Value::Names(_) | Value::WorkerNames(_) => Expected::Names,
                 };
                 ensure!(p.expected == kind, "unexpected runner result");
             },

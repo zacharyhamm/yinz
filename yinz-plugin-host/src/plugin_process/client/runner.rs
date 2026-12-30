@@ -164,17 +164,26 @@ impl Client {
             .chain(launch.args.iter().map(|a| a.as_os_str()))
             .collect();
         let tag = format!("runner {:?} command {argv:?}", launch.label);
+        // Only the host environment can opt in. A runner overlay cannot
+        // override the server's force-JSON policy.
+        let enabled = |key: &str| {
+            launch
+                .inherited
+                .get(OsStr::new(key))
+                .is_some_and(|v| v == "1")
+        };
+        let offer_postcard = enabled(postcard::TEST_POSTCARD) && !enabled(postcard::FORCE_JSON);
         let command = launch
             .prepare()
             .with_context(|| format!("{tag} invalid command, stderr=<unavailable>"))?;
-        WorkerRuntime::launch_exact(command, &tag, cancel, host, sink).map(Self)
+        WorkerRuntime::launch_exact(command, &tag, offer_postcard, cancel, host, sink).map(Self)
     }
     /// Consume a fresh ordinary client without granting access to lifecycle calls.
     pub fn probe(
         mut self,
         identity: Initialization,
         payload: Payload,
-        configuration: Value,
+        configuration: BTreeMap<String, String>,
         cancel: Cancellation,
     ) -> Result<bool> {
         let deadline = self
@@ -196,6 +205,9 @@ impl Client {
             .context("Describe")?
             .result
             .context("Describe")
+    }
+    pub fn codec(&self) -> &'static str {
+        self.0.codec()
     }
     pub fn ready(&self) -> Option<&v::Ready> {
         self.0.ready()
@@ -228,6 +240,15 @@ impl WorkerRuntime {
 /// One capture and actor delivery scope, closed on every return by the inner guard.
 pub struct Group<'a>(super::Group<'a>);
 impl<'a> Group<'a> {
+    pub(crate) fn check_output(&self, text: &str) -> Result<()> {
+        match self.0.codec {
+            postcard::Codec::Json => check_output(text),
+            postcard::Codec::Postcard(_) => {
+                ensure!(text.len() <= v::PORTS.display, "oversized runner display");
+                Ok(())
+            },
+        }
+    }
     pub fn bind_worker(&mut self) -> Result<Outcome<LifecycleResult>> {
         self.0.binding.take().context("missing Initialize binding")
     }
@@ -288,7 +309,7 @@ impl<'a> Group<'a> {
     }
 
     /// Optional, actorless manifest discovery. Never grant callback authority.
-    pub fn describe(&mut self, configuration: Value) -> Result<Outcome<bool>> {
+    pub fn describe(&mut self, configuration: BTreeMap<String, String>) -> Result<Outcome<bool>> {
         let deadline = self.0.now() + DEADLINE;
 
         self.0
@@ -298,12 +319,16 @@ impl<'a> Group<'a> {
         self.describe_until(configuration, deadline)
     }
 
-    fn describe_until(&mut self, configuration: Value, deadline: Instant) -> Result<Outcome<bool>> {
-        let operation = v::Operation::Describe(v::Configuration { configuration });
+    fn describe_until(
+        &mut self,
+        configuration: BTreeMap<String, String>,
+        deadline: Instant,
+    ) -> Result<Outcome<bool>> {
+        let operation = v::Operation::DescribeMap { configuration };
         Ok(self
             .ordinary_call(None, operation, deadline, ResultKind::Value)?
             .map_result(|r| match r? {
-                Output::Value(Value::Bool(value)) => Ok(value),
+                Output::Value(v::Value::Pane(Value::Bool(value))) => Ok(value),
                 _ => bail!("expected boolean pane declaration"),
             }))
     }
@@ -371,18 +396,29 @@ impl<'a> Group<'a> {
     }
 }
 
-fn decode_names(value: Value) -> Result<Vec<String>> {
-    let names = value.as_array().context("expected worker names array")?;
+fn decode_names(value: v::Value) -> Result<Vec<String>> {
+    let names = match value {
+        v::Value::WorkerNames(names) => names,
+        v::Value::Names(value) => {
+            let names = value.as_array().context("expected worker names array")?;
+            ensure!(names.len() <= 16, "more than 16 worker names");
+            ensure!(
+                names.iter().all(Value::is_string),
+                "expected worker name string"
+            );
+            serde_json::from_value(value).context("decoding worker names")?
+        },
+        _ => bail!("expected worker names"),
+    };
     ensure!(names.len() <= 16, "more than 16 worker names");
-    for (i, item) in names.iter().enumerate() {
-        let name = item.as_str().context("expected worker name string")?;
+    for (i, name) in names.iter().enumerate() {
         ensure!(
             (1..=128).contains(&name.len()),
             "worker name must be 1–128 UTF-8 bytes"
         );
-        ensure!(!names[..i].contains(item), "duplicate worker name");
+        ensure!(!names[..i].contains(name), "duplicate worker name");
     }
-    serde_json::from_value(value).context("decoding worker names")
+    Ok(names)
 }
 
 impl Charges {
@@ -411,8 +447,9 @@ impl Charges {
                 if kind == ResultKind::Value {
                     // Session matches the variant to the pending discovery operation.
                     match value {
-                        v::Value::Pane(value @ Value::Bool(_)) => Ok(Output::Value(value)),
-                        v::Value::Names(value) => Ok(Output::Value(value)),
+                        v::Value::Pane(Value::Bool(_))
+                        | v::Value::Names(_)
+                        | v::Value::WorkerNames(_) => Ok(Output::Value(value)),
                         _ => bail!("expected boolean pane declaration"),
                     }
                 } else {

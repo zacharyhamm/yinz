@@ -1,7 +1,16 @@
 # Postcard runner contract
 
-This is the shared codec for a future transport upgrade. Process integration
-belongs to #1473. Existing [v1 runners](PLUGIN_RUNNERS.md) need no changes.
+[JSON v1](PLUGIN_RUNNERS.md) is the default. For a test, set
+`YINZ_TEST_PLUGIN_POSTCARD=1` in the environment that starts the Yinz server
+or the handshake probe. The Rust SDK runner must also inherit this setting.
+`YINZ_PLUGIN_FORCE_JSON=1` overrides opt-in on either side. A runner's
+environment overlay cannot opt the host in or override its force-JSON setting.
+
+Run `yinz plugins check <name> --handshake` to see the selected codec
+(`json/1` or `yinz-postcard/1`) alongside the Ready capabilities. The probe
+runs Initialize and Describe under the original startup deadline. Host debug
+logs include the codec name without frame contents. Each new parent and
+worker negotiates independently, including after reload.
 
 ## Handshake and grants
 
@@ -36,6 +45,8 @@ frame, wrong grant, false decline or different selection terminates the
 exchange. A valid decline continues with JSON. Switch only after the complete
 selection is written and validated. Ready capabilities and permissions still
 apply independently. Never send an omitted ID or silently mix encodings.
+Keep this choice through cleanup. Retire the stream after interrupted writes,
+failed exchanges and invalid grants. An ambiguous command must never be replayed.
 
 Negotiation consumes no new grant. For example, host Initialize(2), runner
 Finished(2), host Load(3), runner HostCall(3), host HostReply(3, next_id 4),
@@ -57,8 +68,11 @@ include the prefix, one hexadecimal frame per row.
 | 2 | HostCall | RunnerToHost | 1 | yes |
 | 3 | HostReply | HostToRunner | 1 | yes |
 | 4 | Finished | RunnerToHost | 1 | yes |
+| 4 | Finished | RunnerToHost | 2 | yes |
 | 5 | Load | HostToRunner | 1 | yes |
+| 5 | Load | HostToRunner | 2 | yes |
 | 6 | Update | HostToRunner | 1 | yes |
+| 6 | Update | HostToRunner | 2 | yes |
 | 7 | Tick | HostToRunner | 1 | yes |
 | 8 | RetireClient | HostToRunner | 1 | yes |
 | 9 | PermissionResult | HostToRunner | 1 | yes |
@@ -67,12 +81,17 @@ include the prefix, one hexadecimal frame per row.
 | 12 | Cancel | HostToRunner | 1 | yes |
 | 13 | Render | HostToRunner | 1 | no |
 | 14 | Pipe | HostToRunner | 1 | no |
+| 14 | Pipe | HostToRunner | 2 | no |
 | 15 | Palette | HostToRunner | 1 | no |
+| 15 | Palette | HostToRunner | 2 | no |
 | 16 | Web | HostToRunner | 1 | no |
+| 16 | Web | HostToRunner | 2 | no |
 | 17 | Describe | HostToRunner | 1 | no |
+| 17 | Describe | HostToRunner | 2 | no |
 | 18 | DescribeNames | HostToRunner | 1 | no |
 | 19 | Message | HostToRunner | 1 | no |
 | 20 | Event | HostToRunner | 1 | no |
+| 20 | Event | HostToRunner | 2 | no |
 
 ## Payloads and evolution
 
@@ -92,6 +111,19 @@ Never infer bytes from JSON contents. JSON is a length-prefixed UTF-8 slice
 validated without numeric conversion or marker expansion. Object fields
 carry UTF-8 names and preserve order. Validate the application value against
 the operation or original command separately.
+
+Revision 2 of Load and Describe carries configuration as unique string
+pairs. Pipe uses the same rule for arguments. Update and Event separate a
+unit name or a tagged event name from its body and allow an opaque event.
+The current application codecs use JSON leaves for event bodies, commands
+and replies. Palette and Web carry the guest message and request as JSON.
+Finished revision 2 uses a boolean pane declaration and a list of worker
+names. A zero-length Frame clears the display. Unchanged retains it.
+
+Both binary Finished revisions use UTF-8 directly for captures. Charge the
+actual envelope and body size against the frame limit. Apply the v1 display
+and log budgets independently to evaluation and binding. JSON escaping and
+the v1 named-port base64 selection rules apply only to JSON frames.
 
 Per frame, allow 4 MiB of opaque JSON, 32 nested containers, 65536 total
 sequence elements and JSON container entries (empty JSON containers count

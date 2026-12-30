@@ -448,6 +448,24 @@ pub enum Operation {
     DescribeNames,
     Message(Message),
     Event(Event),
+    // Native forms of the same operations. JSON readers keep the existing
+    // representations above, including the timing of guest payload validation.
+    #[serde(rename = "Load")]
+    #[cfg_attr(any(test, feature = "schema"), schemars(skip))]
+    ConfiguredLoad {
+        configuration: std::collections::BTreeMap<String, String>,
+        initial_render: bool,
+    },
+    #[serde(rename = "Describe")]
+    #[cfg_attr(any(test, feature = "schema"), schemars(skip))]
+    DescribeMap {
+        configuration: std::collections::BTreeMap<String, String>,
+    },
+    #[serde(rename = "Pipe")]
+    #[cfg_attr(any(test, feature = "schema"), schemars(skip))]
+    PipeMessage {
+        message: yinz_types::data::PipeMessage,
+    },
 }
 /// A frame can be empty. Unchanged keeps the prior recipient asset.
 #[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
@@ -459,6 +477,9 @@ pub enum Value {
     Status(Status),
     Pane(Json),
     Names(Json),
+    #[serde(rename = "Names")]
+    #[cfg_attr(any(test, feature = "schema"), schemars(skip))]
+    WorkerNames(Vec<String>),
 }
 #[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize)]

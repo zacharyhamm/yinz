@@ -177,6 +177,10 @@ Unknown kinds, invalid selection and late or absent Ready fail startup.
 The diagnostic gives the offered and selected versions, using unknown
 for unreadable fields.
 
+The [Postcard test mode](PLUGIN_POSTCARD.md) can negotiate a binary codec
+after Ready. Hello and Ready always use JSON. Existing runners that omit
+`yinz-postcard/1` continue directly to JSON Initialize.
+
 ## Initialize
 
 `Initialize` follows `Ready` and binds the process to exactly one role. The host

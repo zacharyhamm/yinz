@@ -156,12 +156,36 @@ fn samples() -> Vec<Packet<'static>> {
             error_detail: None,
             edit: None,
         }),
+        Packet::FinishedV2(Terminal {
+            exchange_id: 4,
+            value: Outcome::Names(vec!["abc"]),
+            render_requested: false,
+            loaded: false,
+            output: "",
+            diagnostics: "",
+            busy: None,
+            worker_init: None,
+            error_detail: None,
+            edit: None,
+        }),
         Packet::Load(Load {
             call: call(),
             configuration: Json("{}"),
             initial_render: true,
         }),
+        Packet::LoadV2(ConfiguredLoad {
+            call: call(),
+            configuration: vec![Pair {
+                key: "a",
+                value: "b",
+            }],
+            initial_render: true,
+        }),
         Packet::Update(delivery()),
+        Packet::UpdateV2(EventDelivery {
+            call: call(),
+            event: EventBody::Unit("Tick"),
+        }),
         Packet::Tick(call()),
         Packet::RetireClient(RetireClient {
             call: call(),
@@ -184,9 +208,31 @@ fn samples() -> Vec<Packet<'static>> {
             columns: 132,
         }),
         Packet::Pipe(delivery()),
+        Packet::PipeV2(Pipe {
+            call: call(),
+            source: Source::Plugin(3),
+            name: "x",
+            payload: Some("y"),
+            args: vec![],
+            private: true,
+            pane: Some(Pane::Terminal(5)),
+            reply: None,
+        }),
         Packet::Palette(delivery()),
+        Packet::PaletteV2(Palette {
+            call: call(),
+            message: Json("{}"),
+        }),
         Packet::Web(delivery()),
+        Packet::WebV2(Web {
+            call: call(),
+            request: Json("{}"),
+        }),
         Packet::Describe(delivery()),
+        Packet::DescribeV2(Describe {
+            call: call(),
+            configuration: vec![],
+        }),
         Packet::DescribeNames(call()),
         Packet::Message(Message {
             call: call(),
@@ -194,6 +240,13 @@ fn samples() -> Vec<Packet<'static>> {
             payload: "y",
         }),
         Packet::Event(delivery()),
+        Packet::EventV2(EventDelivery {
+            call: call(),
+            event: EventBody::Tagged(Tagged {
+                name: "X",
+                body: Data::Json(Json("1")),
+            }),
+        }),
     ]
 }
 
@@ -342,4 +395,102 @@ fn count_must_fit_before_reserving_sequence_storage() {
         let error = Data::read(&mut input, 0).unwrap_err();
         assert_eq!(error.to_string(), "truncated Postcard sequence");
     }
+}
+
+#[test]
+fn lifecycle_preserves_v1_fields_and_uses_only_selected_revisions() {
+    let hosts: Vec<v1::HostMessage> = serde_json::from_str(include_str!("v1/host.json")).unwrap();
+    let runners: Vec<v1::RunnerMessage> =
+        serde_json::from_str(include_str!("v1/runner.json")).unwrap();
+    for revision in [1, 2] {
+        let codec = Codec::Postcard(negotiate_revision(4, revision));
+        for message in &runners[1..20] {
+            let frame = codec.encode_runner(message, v1::MAX_FRAME).unwrap();
+            let decoded = codec.decode_runner(&frame[HEADER_LEN..]).unwrap();
+            assert_eq!(
+                CODEC.encode_json(&decoded).unwrap(),
+                CODEC.encode_json(message).unwrap()
+            );
+        }
+        for message in &hosts[1..] {
+            let mut message = message.clone();
+            if let v1::HostMessage::Call(c) = &mut message
+                && let v1::Operation::Pipe(delivery) = &mut c.operation
+            {
+                delivery.message = v1::json!({
+                    "source":{"Plugin":1}, "name":"n", "payload":"p", "args":{"k":"v"},
+                    "is_private":true, "pane_id":{"Terminal":9}, "call":"ticket"
+                });
+            }
+            let current = codec.encode_host(&message).unwrap();
+            let id = u16::from_be_bytes([current[6], current[7]]);
+            let peer = Codec::Postcard(negotiate_revision(
+                id,
+                revision.min(u16::from_be_bytes([current[8], current[9]])),
+            ));
+            let frame = peer.encode_host(&message).unwrap();
+            let decoded = peer.decode_host(&frame[HEADER_LEN..]).unwrap();
+            // Native fields and their JSON projections use identical public shapes.
+            let projected: v1::HostMessage = CODEC
+                .read_json(&mut CODEC.encode_json(&decoded).unwrap().as_slice())
+                .unwrap();
+            assert_eq!(projected, message);
+            if frame != current {
+                assert!(peer.decode_host(&current[HEADER_LEN..]).is_err());
+            }
+        }
+    }
+}
+
+#[test]
+fn binary_worker_ports_charge_each_phase_without_json_selection() {
+    let hosts: Vec<v1::HostMessage> = serde_json::from_str(include_str!("v1/host.json")).unwrap();
+    let v1::HostMessage::Initialize(init) = &hosts[2] else {
+        panic!()
+    };
+    let mut session = v1::Session::negotiate(&v1::Hello::default(), v1::Ready::fixture()).unwrap();
+    session.initialize(init).unwrap();
+    let codec = Codec::Postcard(negotiate_revision(4, 2));
+    let mut f = v1::Finished::success(2, v1::Value::Unit);
+    f.busy = Some(false);
+    f.output = "\0".repeat(40).into();
+    f.diagnostics = "\0".repeat(20).into();
+    f.worker_init = Some(v1::WorkerInit {
+        phase: v1::Phase::Bind,
+        eval: v1::Capture {
+            output: f.output.clone(),
+            diagnostics: f.diagnostics.clone(),
+        },
+    });
+    let message = v1::RunnerMessage::Finished(f.clone());
+    let frame = codec.encode_runner(&message, v1::MAX_FRAME).unwrap();
+    let limit = frame.len() - HEADER_LEN;
+    let limits = v1::PortLimits {
+        frame: limit,
+        display: 40,
+        log: 20,
+    };
+    assert!(codec.encode_runner(&message, limit - 1).is_err());
+    assert_eq!(codec.encode_runner(&message, limit).unwrap(), frame);
+    assert!(session.clone().finish_with(&mut f.clone(), limits).is_err());
+    for port in 0..4 {
+        let mut invalid = f.clone();
+        let eval = &mut invalid.worker_init.as_mut().unwrap().eval;
+        let p = match port {
+            0 => &mut eval.output,
+            1 => &mut eval.diagnostics,
+            2 => &mut invalid.output,
+            _ => &mut invalid.diagnostics,
+        };
+        *p = "x".repeat(if port % 2 == 0 { 41 } else { 21 }).into();
+        assert!(codec.finish(&mut session, &mut invalid, limits).is_err());
+    }
+    let v1::RunnerMessage::Finished(mut received) =
+        codec.decode_runner(&frame[HEADER_LEN..]).unwrap()
+    else {
+        panic!()
+    };
+    codec.finish(&mut session, &mut received, limits).unwrap();
+    assert_eq!(received, f);
+    assert!(codec.finish(&mut session, &mut received, limits).is_err());
 }

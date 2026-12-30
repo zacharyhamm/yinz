@@ -114,6 +114,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "absent" => return Ok(()),
         _ => {},
     }
+    if mode.starts_with("postcard-") {
+        return postcard_peer(&mode, ready, &mut input, &mut output);
+    }
     CODEC.write_json(&mut output, &RunnerMessage::Ready(ready))?;
     let HostMessage::Initialize(init) = CODEC.read_json(&mut input)? else {
         panic!("expected Initialize")
@@ -1349,5 +1352,102 @@ fn manifest(
             }
         }
     }
+    Ok(())
+}
+
+// Deliberately violate individual turns without using Session on the peer side.
+fn postcard_peer(
+    mode: &str,
+    mut ready: Ready,
+    input: &mut impl Read,
+    output: &mut impl Write,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use yinz_plugin_protocol::postcard::{Codec, Handshake, CAPABILITY, MAX_CONTROL};
+    ready.capabilities.push(
+        if mode == "postcard-near" {
+            "yinz-postcard/10"
+        } else {
+            CAPABILITY
+        }
+        .into(),
+    );
+    let handshake = Handshake::after_ready(&ready);
+    CODEC.write_json(output, &RunnerMessage::Ready(ready))?;
+    let codec = if matches!(
+        mode,
+        "postcard-near" | "postcard-force" | "postcard-default"
+    ) {
+        Codec::Json
+    } else {
+        let control = FrameCodec::new(MAX_CONTROL);
+        let offer: Json = control.read_json(input)?;
+        let mut inventory = offer["PostcardOffer"].clone();
+        assert_eq!(inventory["exchange_id"], 1);
+        match mode {
+            "postcard-decline" => {
+                inventory["envelope"] = json!(2);
+                control.write_json(output, &json!({"PostcardDecline":inventory}))?;
+                Codec::Json
+            },
+            "postcard-invalid" | "postcard-oversize" | "postcard-timeout" => {
+                if mode == "postcard-invalid" {
+                    control.write_json(output,&json!({"PostcardSelection":{"runner":inventory,"selected":[],"secret-payload":true}}))?;
+                } else if mode == "postcard-oversize" {
+                    output.write_all(&(MAX_CONTROL as u32 + 1).to_be_bytes())?;
+                    output.flush()?;
+                }
+                assert_eq!(input.read(&mut [0])?, 0);
+                return Ok(());
+            },
+            _ => {
+                let (selection, n) = handshake.unwrap().respond(&control.encode_json(&offer)?)?;
+                output.write_all(&selection)?;
+                output.flush()?;
+                Codec::Postcard(n.unwrap())
+            },
+        }
+    };
+    let read = |input: &mut dyn Read| codec.decode_host(&CODEC.read_payload(&mut &mut *input)?);
+    let mut send = |msg| -> Result<(), Box<dyn std::error::Error>> {
+        output.write_all(&codec.encode_runner(&msg, MAX_FRAME)?)?;
+        output.flush()?;
+        Ok(())
+    };
+    let HostMessage::Initialize(init) = read(input)? else {
+        panic!("expected Initialize")
+    };
+    assert_eq!(init.exchange_id, 2);
+    if mode == "postcard-forbidden" {
+        send(RunnerMessage::HostCall(HostCall {
+            exchange_id: 2,
+            actor: None,
+            permission_id: None,
+            command: json!("GetPluginIds"),
+        }))?;
+        let HostMessage::HostReply(reply) = read(input)? else {
+            panic!("expected denial")
+        };
+        assert_eq!((reply.exchange_id, reply.next_id), (2, 3));
+        assert!(reply.reply.is_err());
+    } else {
+        send(RunnerMessage::Finished(Finished::success(2, Value::Unit)))?;
+        if mode == "postcard-duplicate" {
+            let HostMessage::Call(c) = read(input)? else {
+                panic!("expected call")
+            };
+            assert_eq!(c.exchange_id, 3);
+            send(RunnerMessage::Finished(Finished::success(2, Value::Unit)))?;
+        } else if mode == "postcard-render" {
+            for (id, value) in [(3, Value::Frame(String::new())), (4, Value::Unchanged)] {
+                let HostMessage::Call(c) = read(input)? else {
+                    panic!("expected render")
+                };
+                assert_eq!(c.exchange_id, id);
+                assert!(matches!(c.operation, Operation::Render(_)));
+                send(RunnerMessage::Finished(Finished::success(id, value)))?;
+            }
+        }
+    }
+    assert_eq!(input.read(&mut [0])?, 0);
     Ok(())
 }

@@ -210,8 +210,12 @@ pub fn probe_manifest(
         .first_mut()
         .context("missing runner declaration")?;
     line.text.push_str(&format!(
-        " (protocol v{}, runner {:?}, version {:?}, capabilities {:?})",
-        ready.version, ready.runner.name, ready.runner.version, ready.capabilities
+        " (protocol v{}, runner {:?}, version {:?}, capabilities {:?}, codec {})",
+        ready.version,
+        ready.runner.name,
+        ready.runner.version,
+        ready.capabilities,
+        client.codec()
     ));
     let expected = launch.manifest.pane.applies(configuration);
     for (required, capability) in [
@@ -224,12 +228,7 @@ pub fn probe_manifest(
                 .push(format!("manifest requires missing {capability} capability"));
         }
     }
-    let pane = client.probe(
-        identity,
-        payload,
-        serde_json::to_value(configuration)?,
-        cancellation,
-    )?;
+    let pane = client.probe(identity, payload, configuration.clone(), cancellation)?;
     anyhow::ensure!(
         pane == expected,
         "Describe pane {pane} disagrees with manifest pane {expected}"

@@ -66,6 +66,28 @@ fn status() -> Value {
 }
 
 #[test]
+fn postcard_ready_accepts_an_old_hosts_large_json_initialize() -> Result<()> {
+    use yinz_plugin_protocol::postcard::{CAPABILITY, FORCE_JSON, MAX_CONTROL, TEST_POSTCARD};
+    let mut cmd = command("normal");
+    cmd.env(TEST_POSTCARD, "1").env_remove(FORCE_JSON);
+    let mut peer = Peer::spawn(cmd);
+    peer.send(HostMessage::Hello(Hello::default()))?;
+    let RunnerMessage::Ready(ready) = peer.receive()? else {
+        bail!("expected Ready")
+    };
+    assert!(ready.capabilities.iter().any(|cap| cap == CAPABILITY));
+    let mut init = initialize(false);
+    init.runner = Json::String("x".repeat(MAX_CONTROL));
+    peer.send(HostMessage::Initialize(init))?;
+    assert_eq!(
+        peer.receive()?,
+        RunnerMessage::Finished(Finished::success(2, Value::Unit))
+    );
+    peer.retire();
+    Ok(())
+}
+
+#[test]
 fn sdk_v1_lifecycle_one_host_call() -> Result<()> {
     let mut p = start("normal")?;
     assert_eq!(p.call(load())?, success(3, Value::Unit, true));
