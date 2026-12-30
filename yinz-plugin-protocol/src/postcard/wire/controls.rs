@@ -264,7 +264,7 @@ impl<'a> Control<'a> {
     pub(in crate::postcard) fn from_command(command: &'a PluginCommand) -> Result<Self> {
         crate::validate_command_native_metadata(command)?;
         let wire = Self::project(command)?;
-        validate(command)?;
+        validate_target(command)?;
         Ok(wire)
     }
 
@@ -275,11 +275,10 @@ impl<'a> Control<'a> {
             model == ControlModel::expected(kind)?,
             "mismatched control reply model for {kind}"
         );
-        validate(&command)?;
+        validate_target(&command)?;
         Ok(command)
     }
 }
 
 mod validation;
-use validation::validate;
 pub(in crate::postcard) use validation::validate_target;

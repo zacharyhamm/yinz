@@ -269,38 +269,31 @@ fn check_command_actions(command: &PluginCommand) -> Result<()> {
     }
 }
 
-pub(super) fn raw_control(kind: CommandType, value: v::Json) -> Result<PluginCommand> {
-    match raw_target(kind, &value)? {
-        Some(command) => Ok(command),
-        None => crate::decode_command(value),
+// Check known controls without changing the JSON sent to older or scripted peers.
+pub(super) fn raw_target(kind: CommandType, value: &v::Json) -> Result<()> {
+    use CommandType::*;
+    // These payloads have no structural target checks. Leave compact bytes
+    // and literal metadata opaque until the host decodes the actual command.
+    if !Control::covers(kind) || matches!(kind, Write | WriteToPaneId | SetPaneMetadata) {
+        return Ok(());
     }
+    validate_target(&raw_control(kind, value.clone())?)
 }
 
-// Check these targets even when sending the original JSON to an older peer.
-// Leave other raw calls opaque, including unknown commands for scripted peers.
-pub(super) fn raw_target(kind: CommandType, value: &v::Json) -> Result<Option<PluginCommand>> {
+pub(super) fn raw_control(kind: CommandType, value: v::Json) -> Result<PluginCommand> {
     use CommandType::*;
-    let check_fields = match kind {
+    if !matches!(
+        kind,
         SwitchSession
-        | SwitchSessionDestination
-        | WarpPaneToSession
-        | WarpPaneFromSession
-        | WarpTabToSession
-        | WarpTabFromSession
-        | AdoptOrphanedPane => true,
-        GoToTab
-        | RenameTab
-        | RenameSession
-        | DeleteDeadSession
-        | DeleteDeadSessionAndReply
-        | GetSessionRun
-        | GetSavedGeneration
-        | KillSessions
-        | KillSessionsAndReply
-        | KillConfirmedSessions
-        | DeleteConfirmedSession => false,
-        _ => return Ok(None),
-    };
+            | SwitchSessionDestination
+            | WarpPaneToSession
+            | WarpPaneFromSession
+            | WarpTabToSession
+            | WarpTabFromSession
+            | AdoptOrphanedPane
+    ) {
+        return crate::decode_command(value);
+    }
     // Serde ignores unknown record fields. Reject loss of an owner or a
     // confirmation while allowing omitted v1 defaults to be filled in.
     fn preserved(input: &v::Json, output: &v::Json) -> bool {
@@ -312,16 +305,13 @@ pub(super) fn raw_target(kind: CommandType, value: &v::Json) -> Result<Option<Pl
             _ => input == output,
         }
     }
-    let command = PluginCommand::deserialize(value).context("read control target")?;
-    validate_target(&command)?;
-    if check_fields {
-        let projected = serde_json::to_value(&command).context("check session fields")?;
-        ensure!(
-            preserved(value, &projected),
-            "lossy session control conversion"
-        );
-    }
-    Ok(Some(command))
+    let command = PluginCommand::deserialize(&value).context("read control target")?;
+    let projected = serde_json::to_value(&command).context("check session fields")?;
+    ensure!(
+        preserved(&value, &projected),
+        "lossy session control conversion"
+    );
+    Ok(command)
 }
 
 impl Model {
@@ -438,7 +428,9 @@ impl CommandBody<'_> {
             ) {
                 raw_config(value)
             } else {
-                raw_control(kind, value)
+                let command = raw_control(kind, value)?;
+                validate_target(&command)?;
+                Ok(command)
             }
         }
     }

@@ -96,9 +96,9 @@ fn switch(request: &session::SwitchRequest) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn validate(command: &PluginCommand) -> Result<()> {
+pub(in crate::postcard) fn validate_target(command: &PluginCommand) -> Result<()> {
     use PluginCommand::*;
-    validate_target(command)?;
+    session_and_tab_targets(command)?;
     match command {
         ArrangePanes(tree) => tree.check_shape().map_err(anyhow::Error::msg)?,
         PaneTabs(tabs::PaneTabsCommand::Mount {
@@ -182,7 +182,7 @@ pub(super) fn validate(command: &PluginCommand) -> Result<()> {
     Ok(())
 }
 
-pub(in crate::postcard) fn validate_target(command: &PluginCommand) -> Result<()> {
+fn session_and_tab_targets(command: &PluginCommand) -> Result<()> {
     use session::SwitchRequest;
     use PluginCommand::*;
     match command {

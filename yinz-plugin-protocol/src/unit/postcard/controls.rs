@@ -71,10 +71,11 @@ fn all_control_pairs_match_v1_without_dispatching_effects() -> Result<()> {
         let decoded = binary.pending(&session, call.command).decode()?;
         assert_eq!(decoded, command, "{kind}");
 
-        let mut raw = request(command.clone());
-        raw.command = Request::Raw(value);
-        let (_, raw_frame) = binary.prepare_callback(&session, raw, v::MAX_FRAME)?;
-        assert_eq!(received(&binary, &session, &raw_frame)?, decoded);
+        for codec in [&binary, &Codec::Json] {
+            let (_, raw_frame) =
+                codec.prepare_callback(&session, raw_call(value.clone()), v::MAX_FRAME)?;
+            assert_eq!(received(codec, &session, &raw_frame)?, decoded);
+        }
 
         let (json_sent, json_frame) =
             Codec::Json.prepare_callback(&session, request(command), v::MAX_FRAME)?;
@@ -341,44 +342,31 @@ fn configuration_and_control_unit_successes_are_not_interchangeable() -> Result<
 }
 
 #[test]
+fn orphan_adoption_requires_a_supervisor_on_both_peers() -> Result<()> {
+    assert_invalid_target(json!({"AdoptOrphanedPane":{"host_id":"","placement":"Floating"}}))
+}
+
+#[test]
 fn invalid_targets_and_lossy_confirmations_never_reach_dispatch() -> Result<()> {
-    let session = session(false);
-    let codec = peer(|_, _| true);
-    let Codec::Postcard(n) = &codec else { panic!() };
     for value in [
         json!({"DeleteConfirmedSession":["session",""]}),
         json!({"KillConfirmedSessions":[["session",""]]}),
         json!({"RunCommandInPane":{"pane_id":{"Plugin":7},"command":{"path":"x"},"context":{}}}),
+        json!({"GetPanePid":{"pane_id":{"Plugin":7}}}),
+        json!({"ReplaceMultipaneChild":{"id":230,"slot":2,"child":{"Existing":{"Terminal":7}}}}),
         json!({"OpenCommandPane":[{"target":{"Ssh":{"host":" "}}},{}]}),
         json!({"OpenCommandPane":[{"target":{"Bubblewrap":{"root":"relative"}}},{}]}),
         json!({"ArrangePanes":{"Stack":[{"Terminal":7},{"Terminal":7}]}}),
         json!({"SwitchSession":{"tab_incarnation":"other"}}),
-        json!({"AdoptOrphanedPane":{"host_id":"","placement":"Floating"}}),
+        json!({"GetSessionInventory":""}),
         json!({"SwitchSessionDestination":{"Prepare":{"id":"id","target":{"destination":"Local","name":"work","saved":true}}}}),
     ] {
-        let cmd = crate::decode_command(value.clone())?;
-        assert!(
-            codec
-                .prepare_callback(&session, request(cmd.clone()), v::MAX_FRAME)
-                .is_err(),
-            "{value}"
-        );
-        let model = ControlModel::expected(CommandType::from(&cmd))?;
-        let forged = Packet::ControlCall(ControlCall {
-            exchange_id: 3,
-            actor: None,
-            permission_id: None,
-            model,
-            command: Box::new(Control::project(&cmd)?),
-        });
-        assert!(
-            received(&codec, &session, &n.encode(RunnerToHost, &forged)?).is_err(),
-            "{value}"
-        );
+        assert_invalid_target(value)?;
     }
+    let session = session(false);
     let attached = ClientId::for_attachment(7, AttachmentGeneration([9; 16]));
     let cmd = PluginCommand::DisconnectConfirmedClients(vec![attached]);
-    for peer in [codec, Codec::Json, peer(|id, _| id < 21)] {
+    for peer in control_codecs() {
         assert!(peer
             .prepare_callback(&session, request(cmd.clone()), v::MAX_FRAME)
             .is_err());
@@ -432,9 +420,55 @@ fn raw_session_requests_cannot_discard_new_ownership_fields() -> Result<()> {
     Ok(())
 }
 
+fn assert_invalid_target(value: Value) -> Result<()> {
+    let session = session(false);
+    let command = crate::decode_command(value.clone())?;
+    let runner = v::RunnerMessage::HostCall(v::HostCall {
+        exchange_id: 3,
+        actor: None,
+        permission_id: None,
+        command: value.clone(),
+    });
+    for codec in control_codecs() {
+        for call in [raw_call(value.clone()), request(command.clone())] {
+            assert!(
+                codec
+                    .prepare_callback(&session, call, v::MAX_FRAME)
+                    .is_err(),
+                "{value}"
+            );
+        }
+        assert!(
+            codec.encode_runner(&runner, v::MAX_FRAME).is_err(),
+            "{value}"
+        );
+        let frame = if let Codec::Postcard(n) = &codec
+            && n.controls()?
+        {
+            n.encode(
+                RunnerToHost,
+                &Packet::ControlCall(ControlCall {
+                    exchange_id: 3,
+                    actor: None,
+                    permission_id: None,
+                    model: ControlModel::expected(CommandType::from(&command))?,
+                    command: Box::new(Control::project(&command)?),
+                }),
+            )?
+        } else {
+            unchecked_json(&codec, &value)?
+        };
+        assert!(
+            codec.decode_runner(&frame[HEADER_LEN..]).is_err(),
+            "{value}"
+        );
+        assert!(received(&codec, &session, &frame).is_err(), "{value}");
+    }
+    Ok(())
+}
+
 #[test]
 fn malformed_session_names_and_overflowing_tab_positions_fail_on_both_peers() -> Result<()> {
-    let session = session(false);
     for value in [
         json!({"WarpTabToSession":{"tab_id":10,"to_session":"./work"}}),
         json!({"WarpTabFromSession":{"tab_id":10,"from_session":"bad/name"}}),
@@ -452,34 +486,7 @@ fn malformed_session_names_and_overflowing_tab_positions_fail_on_both_peers() ->
         json!({"RenameTab":[u32::MAX,"name"]}),
         json!({"GoToTab":u32::MAX}),
     ] {
-        let command = crate::decode_command(value.clone())?;
-        for codec in control_codecs() {
-            for call in [raw_call(value.clone()), request(command.clone())] {
-                assert!(
-                    codec
-                        .prepare_callback(&session, call, v::MAX_FRAME)
-                        .is_err(),
-                    "{value}"
-                );
-            }
-            let frame = if let Codec::Postcard(n) = &codec
-                && n.controls()?
-            {
-                n.encode(
-                    RunnerToHost,
-                    &Packet::ControlCall(ControlCall {
-                        exchange_id: 3,
-                        actor: None,
-                        permission_id: None,
-                        model: ControlModel::expected(CommandType::from(&command))?,
-                        command: Box::new(Control::project(&command)?),
-                    }),
-                )?
-            } else {
-                unchecked_json(&codec, &value)?
-            };
-            assert!(received(&codec, &session, &frame).is_err(), "{value}");
-        }
+        assert_invalid_target(value)?;
     }
     Ok(())
 }
@@ -488,6 +495,8 @@ fn malformed_session_names_and_overflowing_tab_positions_fail_on_both_peers() ->
 fn session_defaults_confirmations_and_tab_boundaries_survive_negotiation() -> Result<()> {
     let session = session(false);
     for value in [
+        json!({"AdoptOrphanedPane":{"host_id":"supervisor-1","placement":"Floating"}}),
+        json!({"RunCommandInPane":{"pane_id":{"Terminal":7},"command":{"path":"x"},"context":{}}}),
         json!({"SwitchSession":{}}),
         json!({"SwitchSession":{"name":null,"tab_incarnation":null}}),
         json!({"SwitchSession":{"name":"my work","tab_position":0,"pane_id":[7,true],"tab_incarnation":"live"}}),
@@ -499,12 +508,28 @@ fn session_defaults_confirmations_and_tab_boundaries_survive_negotiation() -> Re
     ] {
         let command = crate::decode_command(value.clone())?;
         for codec in control_codecs() {
-            let (_, frame) =
-                codec.prepare_callback(&session, raw_call(value.clone()), v::MAX_FRAME)?;
-            let message = codec.decode_runner(&frame[HEADER_LEN..])?;
-            assert_eq!(codec.encode_runner(&message, v::MAX_FRAME)?, frame);
-            assert_eq!(received(&codec, &session, &frame)?, command, "{value}");
+            for call in [raw_call(value.clone()), request(command.clone())] {
+                let (_, frame) = codec.prepare_callback(&session, call, v::MAX_FRAME)?;
+                let message = codec.decode_runner(&frame[HEADER_LEN..])?;
+                assert_eq!(codec.encode_runner(&message, v::MAX_FRAME)?, frame);
+                assert_eq!(received(&codec, &session, &frame)?, command, "{value}");
+            }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn unknown_raw_calls_remain_opaque_for_scripted_peers() -> Result<()> {
+    let session = session(false);
+    let value = json!({"FutureCommand":{"pane_id":{"Plugin":7}}});
+    for codec in control_codecs() {
+        let (_, frame) = codec.prepare_callback(&session, raw_call(value.clone()), v::MAX_FRAME)?;
+        let v::RunnerMessage::HostCall(call) = codec.decode_runner(&frame[HEADER_LEN..])? else {
+            panic!()
+        };
+        assert_eq!(call.command, value);
+        assert!(received(&codec, &session, &frame).is_err());
     }
     Ok(())
 }
