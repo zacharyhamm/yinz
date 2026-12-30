@@ -150,11 +150,21 @@ impl TestRun {
     /// Snapshot once, before launching any tests. All nextest processes borrow this
     /// immutable generation, and the inherited run lease keeps it alive for them.
     /// Never link a mutable Cargo artifact into the run.
-    pub fn retain_worker(&self, binary: &Path) -> anyhow::Result<PathBuf> {
+    pub fn retain_worker(&self, binary: &Path, strip: bool) -> anyhow::Result<PathBuf> {
         let directory = self.path().join("worker");
         std::fs::create_dir(&directory).context("create shared test worker directory")?;
         let worker = directory.join("yinz");
-        std::fs::copy(binary, &worker).context("retain shared test worker generation")?;
+        if strip {
+            let status = std::process::Command::new("strip")
+                .args(["--strip-all", "-o"])
+                .arg(&worker)
+                .arg(binary)
+                .status()
+                .context("strip shared test worker with binutils")?;
+            anyhow::ensure!(status.success(), "strip shared test worker: {status}");
+        } else {
+            std::fs::copy(binary, &worker).context("retain shared test worker generation")?;
+        }
         println!(">> Shared test worker generation: {}", worker.display());
         self.witness(&worker)?;
         Ok(worker)

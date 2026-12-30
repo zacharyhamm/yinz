@@ -56,7 +56,7 @@ fn retain_release<'a>(
     target: &Path,
 ) -> anyhow::Result<xshell::PushEnv<'a>> {
     let binary = target.join("release/yinz");
-    let worker = run.retain_worker(&binary).with_context(|| {
+    let worker = run.retain_worker(&binary, false).with_context(|| {
         format!(
             "retain {} for compatibility tests (run cargo x build --release first)",
             binary.display()

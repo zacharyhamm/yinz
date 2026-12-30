@@ -11,7 +11,9 @@ const LIMIT: usize = 67_108_864;
 const SMALL: &[u8] = &[0, 128, 255];
 
 fn pattern(size: usize) -> Vec<u8> {
-    (0..size).map(|index| SMALL[index % SMALL.len()]).collect()
+    let mut bytes = SMALL.repeat(size.div_ceil(SMALL.len()));
+    bytes.truncate(size);
+    bytes
 }
 
 fn marker(bytes: &[u8]) -> Value {
@@ -20,7 +22,9 @@ fn marker(bytes: &[u8]) -> Value {
 
 fn array(bytes: &[u8]) -> Value {
     let mut values = Vec::with_capacity(bytes.len());
-    values.extend(bytes.iter().copied().map(Value::from));
+    for &byte in bytes {
+        values.push(Value::from(byte));
+    }
     Value::Array(values)
 }
 

@@ -55,7 +55,9 @@ fn removes_artifacts_after_passing_failing_and_killed_children() {
     for mode in ["passed", "failed", "killed"] {
         let run = TestRun::new().unwrap();
         let path = run.path().to_path_buf();
-        let worker = run.retain_worker(Path::new("/usr/bin/true")).unwrap();
+        let worker = run
+            .retain_worker(Path::new("/usr/bin/true"), false)
+            .unwrap();
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "test_run::tests::test_child", "--nocapture"])
             .env(TEST_CACHE_ROOT_ENV, &path)
@@ -98,7 +100,7 @@ fn worker_snapshot_survives_source_writes_and_replacement_until_runner_exit() {
     let binary = source.path().join("yinz");
     std::fs::copy("/usr/bin/true", &binary).unwrap();
     let run = TestRun::new().unwrap();
-    let worker = run.retain_worker(&binary).unwrap();
+    let worker = run.retain_worker(&binary, false).unwrap();
     // A hardlink to a Cargo artifact would change along with an in-place write.
     std::fs::write(&binary, b"overwritten build artifact").unwrap();
     assert!(Command::new(&worker).status().unwrap().success());
@@ -116,17 +118,20 @@ fn v1_retained_worker_is_a_private_copy() {
     use std::os::unix::fs::MetadataExt;
     let run = TestRun::new().unwrap();
     let binary = std::env::current_exe().unwrap();
-    let main = run.retain_worker(&binary).unwrap();
-    let copy = main.symlink_metadata().unwrap();
+    let worker = run
+        .retain_worker(&binary, cfg!(target_os = "linux"))
+        .unwrap();
+    let output = Command::new(&worker).arg("--list").output().unwrap();
+    assert!(output.status.success());
+    let copy = worker.symlink_metadata().unwrap();
     let source = binary.metadata().unwrap();
     assert!(copy.is_file());
-    assert!(std::fs::read_to_string(main.with_extension("receipt"))
-        .unwrap()
-        .starts_with(&format!("{} {} ", copy.dev(), copy.ino())));
+    let receipt = std::fs::read_to_string(worker.with_extension("receipt")).unwrap();
+    assert!(receipt.starts_with(&format!("{} {} ", copy.dev(), copy.ino())));
     // The build and the temporary directory can be on different devices.
     assert_ne!((copy.dev(), copy.ino()), (source.dev(), source.ino()));
     drop(run);
-    assert!(!main.exists());
+    assert!(!worker.exists());
 }
 
 #[test]

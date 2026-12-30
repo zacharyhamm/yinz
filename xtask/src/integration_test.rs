@@ -27,7 +27,7 @@ pub fn integration_test(
     cmd!(sh, "{cargo} build --bin yinz")
         .run()
         .context(err_context)?;
-    let worker = run.retain_worker(&crate::project_root().join("target/debug/yinz"))?;
+    let worker = run.retain_worker(&crate::project_root().join("target/debug/yinz"), false)?;
     let _peer = sh.push_env("YINZ_TEST_V1_RUNNER", run.retain_v1_runner(sh)?);
     let _sdk = sh.push_env("YINZ_TEST_SDK_RUNNER", run.retain_sdk_runner(sh)?);
     let _examples = sh.push_env("YINZ_TEST_EXAMPLES", run.retain_examples(sh)?);

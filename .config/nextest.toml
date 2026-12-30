@@ -95,6 +95,12 @@ priority = 90
 filter = 'package(=yinz-plugin-host) & test(=plugin_bridge::plugin_bridge_tests::loader_tests::manifest_runner::delivery_baseline::plugin_delivery_baseline)'
 slow-timeout = { period = "60s", terminate-after = 5 }
 
+# On a 64-thread host over 50 configuration saves overlapped the large protocol tests.
+# Each can use 250 MiB. Eight at a time finish while the protocol tests are still running.
+[[profile.unit.overrides]]
+filter = 'package(=yinz-server) & test(/^configuration::session_reconfigure_tests::rebind_saves::/)'
+test-group = "rebind-saves"
+
 # These subprocesses exercise the production one-second hook deadline.
 # Competing tests can exhaust it during reporting or delay parent wall-clock observations.
 [[profile.unit.overrides]]
@@ -168,22 +174,15 @@ priority = 100
 filter = 'test(=live_update::tests::client_update_real::full_update_coordinator_preserves_two_clients_focus_input_and_terminal_processes) + test(=live_update::tests::client_update_real::cold::cold_update_recovers_released_source_after_process_death) + test(=native_update_tests::native_update_provisional_destination_ipc)'
 slow-timeout = { period = "60s", terminate-after = 5 }
 
-# The native coordinator fixtures (#257) each stage several copies of the debug executable
-# in their storage trees; cap them to bound peak disk use. A failed exec is noticed only at
-# the worker's readiness deadline, so allow reaping after it.
-[[profile.unit.overrides]]
-filter = 'binary(yinz) & test(/^live_update::tests::client_update_real::native::/)'
-test-group = 'native-coordinator'
-slow-timeout = { period = "60s", terminate-after = 5 }
-
-# The real-process native restart cases (#428) stage the server installation plus a shim
-# installation and its release, and the expired-attempt case waits out the server's 30-second
-# attempt lifetime after a 10-second readiness timeout. The native switch cases (#1130) run three
-# servers and the same shim. They share the native coordinator's disk budget, so they share its
-# group.
+# Native restarts (#428) stage a separate shim installation and release. Switches (#1130)
+# run three servers with the same shim. Limit them to two at once to bound disk use.
+# Start them early because the group takes several minutes even with both workers busy.
+# Allow reaping after a failed exec hits the readiness deadline. The expired-attempt test
+# waits out the server's 30-second attempt lifetime after a 10-second readiness timeout.
 [[profile.unit.overrides]]
 filter = 'binary(yinz) & test(/^live_update::tests::client_update_real::(native_restart|native_switch|restart_desktop)::/)'
 test-group = 'native-coordinator'
+priority = 50
 slow-timeout = { period = "60s", terminate-after = 5 }
 
 # The builtin exchange fixtures start several sessions and verify their teardown.
@@ -191,8 +190,9 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 filter = 'binary(yinz) & test(/^live_update::tests::client_update_real::builtin_generation::/)'
 slow-timeout = { period = "60s", terminate-after = 5 }
 
-# Every other real update fixture installs, releases and stages up to three copies of the
-# debug executable (about 460 MB each), plus second installations in some cases. They live
+# The native coordinator cases (#257) use the same installation as other update fixtures.
+# These fixtures install, release and stage up to three copies of the debug executable
+# (hundreds of MB each), plus second installations in some cases. They live
 # in each fixture's storage tree under this worktree's target/, not the shared /tmp tmpfs
 # (see src/unit/real_fixture.rs). This cap bounds their peak disk use on filesystems that
 # cannot share extents between copies. It must follow the native-coordinator override:
@@ -274,6 +274,7 @@ priority = 50
 
 [test-groups]
 protocol-large = { max-threads = 3 }
+rebind-saves = { max-threads = 8 }
 native-coordinator = { max-threads = 2 }
 # Each fixture writes and syncs up to 1.5 GB. With eight at once on a busy disk, other writes
 # on the filesystem stalled for four seconds and session probes timed out.

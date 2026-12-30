@@ -37,7 +37,9 @@ pub fn test(
     cmd!(sh, "{cargo} build --bin yinz")
         .run()
         .context(err_context)?;
-    let worker = run.retain_worker(&crate::project_root().join("target/debug/yinz"))?;
+    // Update tests repeatedly copy and hash this image. Keep symbols for focused runs.
+    let strip = cfg!(target_os = "linux") && flags.args.is_empty();
+    let worker = run.retain_worker(&crate::project_root().join("target/debug/yinz"), strip)?;
     let _builtin_sdk = if std::env::var_os("YINZ_TEST_BUILD_BUILTIN_SDK_FIXTURE").as_deref()
         == Some(std::ffi::OsStr::new("1"))
     {

@@ -1,4 +1,5 @@
-use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+use std::{env, fs, process::Command};
+use yinz_test_support::write_warm_script;
 
 #[test]
 fn gate_runs_integration_and_aggregates_failures() {
@@ -15,12 +16,20 @@ fn gate_runs_integration_and_aggregates_failures() {
     )
     .unwrap();
     let binary = root.path().join("target/debug/yinz");
-    fs::write(
-        &binary,
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$GATE_LOG\"\n",
+    write_warm_script(&binary, r#"printf '%s\n' "$*" >> "$GATE_LOG""#);
+    // The fake yinz logs plugin commands, so it is a script that binutils cannot strip.
+    write_warm_script(
+        &root.path().join("strip"),
+        r#"
+[ "$1" = --strip-all ] && [ "$2" = -o ] && cp "$4" "$3" || exit 1
+echo 'worker stripped' >> "$GATE_LOG"
+"#,
+    );
+    let path = env::join_paths(
+        std::iter::once(root.path().to_path_buf())
+            .chain(env::split_paths(&env::var_os("PATH").unwrap())),
     )
     .unwrap();
-    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
     fs::create_dir_all(root.path().join(".config")).unwrap();
     fs::write(
         root.path().join(".config/regressions.toml"),
@@ -71,7 +80,7 @@ fn gate_runs_integration_and_aggregates_failures() {
     let metadata = root.path().join("metadata.json");
     fs::write(&metadata, members.to_string()).unwrap();
     let cargo = root.path().join("cargo-stub");
-    yinz_test_support::write_warm_script(
+    write_warm_script(
         &cargo,
         r#"
 printf '%s|%s\n' "$NEXTEST_TEST_THREADS" "$*" >> "$GATE_LOG"
@@ -146,6 +155,7 @@ exit 0
         fs::write(&log, "").unwrap();
         let output = Command::new(env!("CARGO_BIN_EXE_xtask"))
             .args(["ci", "check"])
+            .env("PATH", &path)
             .env("CARGO", &cargo)
             .env("CARGO_MANIFEST_DIR", root.path().join("xtask"))
             .env("NEXTEST_TEST_THREADS", "3")
@@ -177,6 +187,11 @@ exit 0
             "{stdout}\n{stderr}"
         );
         let calls = fs::read_to_string(log).unwrap();
+        assert_eq!(
+            calls.matches("worker stripped").count(),
+            usize::from(cfg!(target_os = "linux")),
+            "{calls}"
+        );
         let mut remaining = calls.as_str();
         for marker in [
             "build --locked --offline -p yinz-plugin-sdk --bin sdk_runner --features test-support,ui",
