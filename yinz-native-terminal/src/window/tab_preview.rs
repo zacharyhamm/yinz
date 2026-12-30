@@ -113,6 +113,12 @@ pub(super) struct Tabs {
 }
 
 impl Tabs {
+    pub(super) fn clear_snapshots(&mut self) {
+        self.recent.clear();
+        self.snapshots.clear();
+        self.pending = None;
+    }
+
     pub(super) fn deadline(&self) -> Option<Instant> {
         self.pending.as_ref()?.click_expiry
     }
@@ -154,9 +160,7 @@ impl Tabs {
         self.displayed = None;
         if self.size != Some(size) {
             self.size = Some(size);
-            self.recent.clear();
-            self.snapshots.clear();
-            self.pending = None;
+            self.clear_snapshots();
         }
         if !clean || self.layout.is_none() {
             return None;

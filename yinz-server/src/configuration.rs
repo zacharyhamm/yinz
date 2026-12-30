@@ -2828,7 +2828,9 @@ fn reconfigure_target(
         let (candidate, changed) = result;
         let candidate = candidate.context("missing runtime configuration")?;
         if let Some(writer) = write {
-            let defer = saved_terminal.defer_save(&current.terminal);
+            // A failed write cannot change the image read by the window.
+            let defer = saved_terminal.defer_save(&current.terminal)
+                || current.terminal.background_image() != candidate.terminal.background_image();
             // The independent session theme can reject an alias valid only for this client.
             let source = session
                 .session_configuration

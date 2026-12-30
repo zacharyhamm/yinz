@@ -5103,7 +5103,7 @@ fn background_image_fills_in_for_the_desktop_in_both_opacity_modes() {
         };
         let target = (768, 384);
         let mut retained = RetainedScene::new();
-        let mut draw = |renderer: &mut Renderer, opacity, mode, background| {
+        let mut draw_at = |renderer: &mut Renderer, opacity, mode, background, target| {
             retained.set_transparency(Transparency { opacity, mode });
             retained.refresh(
                 SceneInputs {
@@ -5151,6 +5151,9 @@ fn background_image_fills_in_for_the_desktop_in_both_opacity_modes() {
         let (upper, lower) = ((700, 60), (700, 330));
         let cell = (metrics.width / 2, metrics.height / 2);
 
+        let mut draw = |renderer: &mut Renderer, opacity, mode, background| {
+            draw_at(renderer, opacity, mode, background, target)
+        };
         let plain = draw(renderer, 0.25, background, false);
         // Without an image yet, a frame that asks for one is an ordinary frame.
         assert_eq!(draw(renderer, 0.25, background, true), plain);
@@ -5172,5 +5175,24 @@ fn background_image_fills_in_for_the_desktop_in_both_opacity_modes() {
 
         renderer.set_background(None).unwrap();
         assert_eq!(draw(renderer, 0.25, background, true), plain);
+
+        // The center samples opaque red and transparent green equally.
+        use crate::render::image_io::{decode_picture, encode};
+        let png = encode(&Image {
+            width: 2,
+            height: 2,
+            pixels: [255, 0, 0, 255, 0, 255, 0, 0].repeat(2),
+        })
+        .unwrap();
+        let edge = decode_picture(std::io::Cursor::new(png), 2).unwrap();
+        renderer.set_background(Some(&edge)).unwrap();
+        for mode in [background, everything] {
+            let drawn = draw_at(renderer, 0.0, mode, true, (383, 383));
+            // Readback uses the full 384-row framebuffer, with y measured from the top.
+            let center = px(&drawn, 191, 192);
+            for (channel, expected) in center.into_iter().zip([128, 0, 0, 128]) {
+                assert!(channel.abs_diff(expected) <= 1, "{mode:?}: {center:?}");
+            }
+        }
     });
 }

@@ -76,7 +76,15 @@ impl App {
 
     /// Decide whether the frame about to be drawn shows the image.
     pub(super) fn place_background(&mut self) {
-        self.background.shown = self.background.loaded.is_some() && self.needs_background();
+        self.set_background_visibility(self.background.loaded.is_some() && self.needs_background());
+    }
+
+    pub(super) fn set_background_visibility(&mut self, shown: bool) {
+        if self.background.shown != shown {
+            // Tab textures include the background. Fullscreen can change without a resize.
+            self.tabs.clear_snapshots();
+            self.background.shown = shown;
+        }
     }
 
     /// Load the image once the window needs it, and redraw when it comes into view or leaves it.

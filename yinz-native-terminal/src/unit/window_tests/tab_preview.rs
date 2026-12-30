@@ -209,6 +209,22 @@ fn draw_with_capture(r: &mut Remote, size: (u32, u32)) -> (String, bool) {
     (id, captured)
 }
 
+#[test]
+fn same_size_fullscreen_exit_discards_warm_tab_pixels() {
+    for still_fullscreen in [false, true] {
+        let mut r = remote();
+        r.app.set_background_visibility(true);
+        for id in ["a", "b"] {
+            frame(&mut r, id, "ab", true, 0);
+            live(&mut r, id);
+        }
+        r.app.set_background_visibility(still_fullscreen);
+        live(&mut r, "b");
+        r.key('p');
+        assert_eq!(draw(&mut r), if still_fullscreen { "a" } else { "b" });
+    }
+}
+
 fn warm() -> Remote {
     let mut r = remote();
     for id in ["c", "b", "a"] {

@@ -51,14 +51,14 @@ fn png_of(color: png::ColorType, depth: png::BitDepth, data: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn a_picture_of_every_png_color_type_becomes_rgba() {
+fn a_picture_of_every_png_color_type_becomes_premultiplied_rgba() {
     use png::{BitDepth, ColorType};
     for (color, depth, data, pixels) in [
         (
             ColorType::Rgba,
             BitDepth::Eight,
-            &[1, 2, 3, 4, 5, 6, 7, 8][..],
-            [1, 2, 3, 4, 5, 6, 7, 8],
+            &[255, 128, 1, 128, 5, 6, 7, 0][..],
+            [128, 64, 1, 128, 0, 0, 0, 0],
         ),
         (
             ColorType::Rgb,
@@ -76,7 +76,7 @@ fn a_picture_of_every_png_color_type_becomes_rgba() {
             ColorType::GrayscaleAlpha,
             BitDepth::Eight,
             &[9, 8, 7, 6],
-            [9, 9, 9, 8, 7, 7, 7, 6],
+            [0, 0, 0, 8, 0, 0, 0, 6],
         ),
         (
             ColorType::Grayscale,
@@ -88,7 +88,7 @@ fn a_picture_of_every_png_color_type_becomes_rgba() {
             ColorType::Indexed,
             BitDepth::Eight,
             &[1, 0],
-            [4, 5, 6, 7, 1, 2, 3, 255],
+            [0, 0, 0, 7, 1, 2, 3, 255],
         ),
     ] {
         let picture = decode_picture(Cursor::new(png_of(color, depth, data)), 2).unwrap();

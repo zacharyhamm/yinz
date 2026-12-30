@@ -105,7 +105,7 @@ impl Renderer {
             );
             draw_pass(
                 &self.gl,
-                &self.layer_image,
+                &self.copy,
                 &vertices,
                 GLYPH_STRIDE,
                 viewport,

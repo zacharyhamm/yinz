@@ -10929,6 +10929,44 @@ mod padding_reconfigure {
     }
 
     #[test]
+    fn failed_background_image_save_refuses_unsaved_retry_until_saved() {
+        for (current, path) in [("", "/a.png"), (r#"background_image "/a.png";"#, "")] {
+            let fixture = with_current(&[CLIENT], current);
+            let before = fixture.snapshot();
+            let drop_ins = fixture.dir.path().join("config.d");
+            std::fs::write(&drop_ins, "blocked").unwrap();
+            let fragment = format!("terminal {{ background_image \"{path}\"; }}");
+            let failed = fixture.all(&fragment, true);
+            assert_eq!(failed.exit_status, Some(1));
+            let error = failed.error_message.unwrap();
+            assert!(error.contains("Session settings unchanged"), "{error}");
+            fixture.assert_only_write_failure(&drop_ins.join("yinz-managed.kdl"), &error);
+            assert_eq!(fixture.snapshot(), before);
+
+            let retry = format!("{fragment}\nmouse_mode false");
+            let refused_retry = fixture.all(&retry, false);
+            assert_eq!(refused_retry.exit_status, Some(1));
+            assert_eq!(
+                refused(refused_retry.error_message.as_deref().unwrap()),
+                ["background_image"]
+            );
+            std::fs::remove_file(drop_ins).unwrap();
+            fixture.assert_no_propagation();
+            assert_eq!(fixture.snapshot(), before);
+
+            assert_eq!(fixture.all(&fragment, true).exit_status, None);
+            let saved = Config::load_saved(
+                None,
+                Some(fixture.dir.path()),
+                &yinz_runtime::ConfigSearch::empty(),
+            )
+            .unwrap();
+            assert_eq!(saved.terminal.background_image.as_deref(), Some(path));
+            assert_eq!(fixture.all(&retry, false).exit_status, None);
+        }
+    }
+
+    #[test]
     fn unsaved_padding_changes_refuse_whole_fragment_at_both_entry_points() {
         for clients in [vec![CLIENT], vec![]] {
             for (current, settings, names) in [

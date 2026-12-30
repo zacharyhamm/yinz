@@ -57,7 +57,7 @@ pub fn decode(encoded: &[u8]) -> Result<Image> {
 }
 
 /// Decode a PNG or JPEG file, which its first bytes tell apart, unless a side is longer than
-/// `most` pixels.
+/// `most` pixels. Background textures use premultiplied RGBA.
 pub fn decode_picture(mut encoded: impl BufRead + Seek, most: u32) -> Result<Image> {
     let start = encoded.fill_buf().context("failed to read the file")?;
     if start.starts_with(b"\x89PNG") {
@@ -93,7 +93,7 @@ fn decode_png(encoded: impl BufRead, most: u32) -> Result<Image> {
     let rgba = |channels: usize, of: fn(&[u8]) -> [u8; 4]| {
         decoded.chunks_exact(channels).flat_map(of).collect()
     };
-    let pixels = match info.color_type {
+    let mut pixels = match info.color_type {
         png::ColorType::Rgba => decoded,
         png::ColorType::Rgb => rgba(3, |rgb| [rgb[0], rgb[1], rgb[2], 255]),
         png::ColorType::GrayscaleAlpha => rgba(2, |gray| [gray[0], gray[0], gray[0], gray[1]]),
@@ -102,6 +102,13 @@ fn decode_png(encoded: impl BufRead, most: u32) -> Result<Image> {
             return Err(anyhow!("the PNG palette was not expanded"));
         },
     };
+    // Filter and generate mipmaps without mixing in colors hidden by transparency.
+    for pixel in pixels.chunks_exact_mut(4) {
+        let alpha = u16::from(pixel[3]);
+        for channel in &mut pixel[..3] {
+            *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
+        }
+    }
     Ok(Image {
         width: info.width,
         height: info.height,
