@@ -4498,9 +4498,12 @@ plugins {{ {ALIAS} location="yinz:%74est-fixture" {{ test-control {control:?}; }
     feature = "builtin-sdk-fixture",
     any(target_os = "linux", target_os = "macos")
 ))]
-fn sdk_host_session(permission_race: bool) -> Session {
+fn sdk_host_session(permission_race: bool, binary: bool) -> Session {
     Session::start_with_command(
-        |dir, _| {
+        |dir, command| {
+            command
+                .env("YINZ_TEST_PLUGIN_POSTCARD", "1")
+                .env("YINZ_PLUGIN_FORCE_JSON", if binary { "0" } else { "1" });
             let gate = dir.canonicalize().unwrap().join("sdk-permission-gate");
             std::fs::write(&gate, "").unwrap();
             let config = r#"
@@ -4575,7 +4578,7 @@ fn builtin_sdk_rejects_mismatched_describe() {
             "disagrees with runner Describe",
         ),
     ] {
-        let session = sdk_host_session(false);
+        let session = sdk_host_session(false, false);
         let launch = session.run(&["action", "launch-or-focus-plugin", plugin], None);
         if expected == "running" {
             output_text(launch);
@@ -4609,7 +4612,24 @@ fn builtin_sdk_rejects_mismatched_describe() {
 ))]
 #[test]
 fn builtin_sdk_shared_host_semantics() {
-    let mut session = sdk_host_session(true);
+    check_shared_sdk(false);
+}
+
+#[cfg(all(
+    feature = "builtin-sdk-fixture",
+    any(target_os = "linux", target_os = "macos")
+))]
+#[test]
+fn builtin_sdk_shared_host_semantics_postcard() {
+    check_shared_sdk(true);
+}
+
+#[cfg(all(
+    feature = "builtin-sdk-fixture",
+    any(target_os = "linux", target_os = "macos")
+))]
+fn check_shared_sdk(binary: bool) {
+    let mut session = sdk_host_session(true, binary);
     session.load_plugin("sdk-pane");
     let loaded = wait_sdk_log(&session, "sdk-pane", "running", "permission client=");
     let state = &loaded["plugins"][0];
@@ -4755,6 +4775,12 @@ fn builtin_sdk_shared_host_semantics() {
         panic!("expected two SDK loads: {output}");
     };
     assert_ne!(original_generation, replacement_generation);
+    let codec = if binary { "yinz-postcard/1" } else { "json/1" };
+    for generation in [original_generation, replacement_generation] {
+        let marker =
+            format!("generation={generation} phase=worker_ready role=parent codec={codec} ");
+        assert!(output.contains(&marker), "missing {marker} in {output}");
+    }
     session.rendered(&pane, &format!("SDK_FRAME client={survivor}"));
     session.plugin_cli(&["plugins", "stop", &pane]);
 

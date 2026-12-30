@@ -7,7 +7,7 @@ use yinz_types::{
 
 // Independent v1 examples in frozen tag order. Compare the SDK's typed
 // result and its raw view, including the compact representation of blobs.
-fn pairs() -> Vec<(Value, Value)> {
+pub(super) fn pairs() -> Vec<(Value, Value)> {
     let provider = AgentProvider {
         kind: "agent".into(),
         executable: "/bin/a".into(),

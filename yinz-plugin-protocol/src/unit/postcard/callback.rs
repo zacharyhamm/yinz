@@ -745,3 +745,101 @@ fn recursive_tiled_layouts_and_configuration_children_are_bounded() -> Result<()
 mod controls;
 #[path = "callback/services.rs"]
 mod services;
+
+#[test]
+fn postcard_inventory_command_families_and_granted_results() -> Result<()> {
+    use crate::schema_tests::replies::sample;
+    use std::collections::HashSet;
+    use strum::IntoEnumIterator;
+
+    let session = session(false);
+    let binary = peer(|_, _| true);
+    let mut seen = HashSet::new();
+    let mut check = |command: PluginCommand, family: fn(CommandType) -> bool| -> Result<()> {
+        let kind = CommandType::from(&command);
+        assert!(seen.insert(kind), "duplicate {kind}");
+        assert!(family(kind), "wrong family for {kind}");
+        let matches = [
+            direct(kind),
+            ConfigCommand::supports(kind),
+            Control::covers(kind),
+            ServiceCommand::supports(kind),
+        ];
+        assert_eq!(matches.iter().filter(|&&b| b).count(), 1, "{kind}");
+        let wrong = if reply_model(&kind) == ReplyModel::Unit {
+            TypedReply::Boolean(true)
+        } else {
+            TypedReply::Unit(())
+        };
+        assert!(Granted::new(kind, wrong).is_err(), "{kind}");
+        let expected = crate::encode_host_reply(&kind, sample(kind))?;
+        for codec in [&Codec::Json, &binary] {
+            for raw in [false, true] {
+                let (sent, bytes) = codec
+                    .prepare_callback(&session, callback_request(&command, raw)?, v::MAX_FRAME)
+                    .with_context(|| kind.to_string())?;
+                if matches!(codec, Codec::Postcard(_)) {
+                    assert!(
+                        !matches!(sent.command, ExpectedReply::Previous(Model::Legacy(()))),
+                        "{kind}"
+                    );
+                }
+                let Response::HostCall(call) = codec.decode_response(&bytes[HEADER_LEN..])? else {
+                    panic!("{kind}")
+                };
+                assert_eq!(
+                    codec.pending(&session, call.command).decode()?,
+                    command,
+                    "{kind}"
+                );
+                let frame = codec.encode_success(3, 4, Granted::new(kind, sample(kind))?)?;
+                let reply = codec.decode_answer(&frame[HEADER_LEN..], &sent.command)?;
+                assert_eq!((reply.exchange_id, reply.next_id), (3, 4));
+                let success = reply.reply.unwrap();
+                if raw {
+                    assert_eq!(success.raw()?, expected, "{kind}");
+                } else {
+                    assert_eq!(success.typed(kind)?, sample(kind), "{kind}");
+                }
+                let denied = codec.encode_denial(3, 4, "denied".into())?;
+                let reply = codec.decode_answer(&denied[HEADER_LEN..], &sent.command)?;
+                assert_eq!((reply.exchange_id, reply.next_id), (3, 4));
+                assert_eq!(reply.reply.err().as_deref(), Some("denied"), "{kind}");
+            }
+        }
+        Ok(())
+    };
+    for line in include_str!("direct.jsonl").lines() {
+        check(
+            crate::decode_command(v::literal::parse(line)?).with_context(|| line)?,
+            direct,
+        )
+        .with_context(|| line)?;
+    }
+    for line in include_str!("controls.jsonl").lines() {
+        check(
+            crate::decode_command(v::literal::parse(line)?)?,
+            Control::covers,
+        )
+        .with_context(|| line)?;
+    }
+    for (command, _) in configuration_pairs() {
+        check(command, ConfigCommand::supports)?;
+    }
+    for (input, _) in services::pairs() {
+        // Only Request returns a PickRequest. The other subcommands are
+        // acknowledged with null in the dedicated service fixtures.
+        if input.get("Pick").is_some_and(|pick| pick != "Request") {
+            continue;
+        }
+        check(
+            crate::decode_command(input.clone())?,
+            ServiceCommand::supports,
+        )
+        .with_context(|| input.to_string())?;
+    }
+    for kind in CommandType::iter() {
+        assert!(seen.contains(&kind), "missing Postcard command {kind}");
+    }
+    Ok(())
+}

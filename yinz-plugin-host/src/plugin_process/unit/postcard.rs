@@ -414,6 +414,76 @@ fn postcard_forbidden_or_duplicate_grant_stays_retired() -> Result<()> {
 }
 
 #[test]
+fn postcard_mixed_release_stale_actor_and_spent_callback_grant() -> Result<()> {
+    for mode in [
+        "postcard-stale",
+        "postcard-stale-force",
+        "postcard-stale-decline",
+    ] {
+        for worker in [false, true] {
+            let mut env = crate::test_env::test_env();
+            let owner = env.client_id;
+            env.generation = Some(if worker { 33 } else { 22 });
+            env.issued_actors.insert(crate::ClientId::for_attachment(
+                7,
+                yinz_types::render_negotiation::AttachmentGeneration(
+                    *uuid::Uuid::parse_str(actor().generation.as_deref().unwrap())?.as_bytes(),
+                ),
+            ));
+            let subscriptions = env.subscriptions.clone();
+            let admitted = Arc::new(AtomicUsize::new(0));
+            let count = admitted.clone();
+            let mut client = start_peer(
+                mode,
+                false,
+                mode == "postcard-stale-force",
+                move |scope, permission, command| {
+                    let result = dispatch_scoped(
+                        &mut env,
+                        scope,
+                        permission,
+                        Some(command.action_completion()),
+                        || {
+                            count.fetch_add(1, Ordering::Relaxed);
+                            command.decode()
+                        },
+                    );
+                    assert_eq!(env.client_id, owner);
+                    result
+                },
+            )?;
+            let binary = mode == "postcard-stale";
+            assert_eq!(client.codec(), if binary { CAPABILITY } else { "json/1" });
+            let revisions = client.test_runtime().selected_revisions();
+            assert_eq!(
+                revisions.contains(&(2, 4)) && revisions.contains(&(3, 4)),
+                binary
+            );
+            initialize(&mut client, worker)?;
+            let error = turn(&mut client, Op::Tick).unwrap_err();
+            assert!(format!("{error:#}").contains("grant"), "{mode}: {error:#}");
+            assert!(client.test_runtime().reaped_status()().is_some());
+            assert!(turn(&mut client, Op::Tick).is_err());
+            // The peer sends a stale actor, one valid request, then the same
+            // grant again, synchronously. Only the middle request may decode.
+            assert_eq!(admitted.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                subscriptions
+                    .lock()
+                    .unwrap()
+                    .contains(&EventType::InputReceived),
+                !worker
+            );
+            println!(
+                "{mode} worker={worker} codec={} revisions={revisions:?} admitted=1 retired",
+                client.codec()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn postcard_interrupted_write_never_replays_the_grant() -> Result<()> {
     for force_json in [false, true] {
         for worker in [false, true] {

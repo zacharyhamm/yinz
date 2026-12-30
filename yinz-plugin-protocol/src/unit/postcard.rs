@@ -1,7 +1,7 @@
 use super::negotiation::tests::negotiate_revision;
 use super::*;
 use crate::v1;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use Direction::{HostToRunner, RunnerToHost};
 
 fn handshake() -> Handshake {
@@ -11,7 +11,7 @@ fn handshake() -> Handshake {
 }
 
 #[test]
-fn transcript_and_documented_registry_are_current() {
+fn postcard_inventory_transcript_and_documented_registry_are_current() {
     let mut lines = include_str!("postcard/transcript.jsonl").lines();
     let v1::HostMessage::Hello(hello) = serde_json::from_str(lines.next().unwrap()).unwrap() else {
         panic!()
@@ -358,19 +358,50 @@ fn samples() -> Vec<Packet<'static>> {
 }
 
 #[test]
-fn every_revision_reads_and_writes_its_frozen_frame() {
+fn postcard_inventory_every_revision_reads_and_writes_its_frozen_frame() {
+    fn hex_digest(bytes: &[u8]) -> String {
+        use std::fmt::Write;
+        let mut hex = String::new();
+        for byte in bytes {
+            write!(&mut hex, "{byte:02x}").unwrap();
+        }
+        hex
+    }
     let frames = include_str!("postcard/frames.hex")
         .lines()
         .collect::<Vec<_>>();
     assert_eq!(frames.len(), REGISTRY.len());
     let samples = samples();
     assert_eq!(samples.len(), frames.len());
+    // Freeze the published (identity, length-prefixed frame) pairs even if
+    // somebody regenerates the transcript and frames from a changed codec.
+    // Append future revisions without changing this historical set.
+    let historical = [
+        1, 4, 4, 2, 2, 6, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 1, 1, 6, 1, 1,
+    ];
+    let mut archive = BTreeMap::new();
     for (entry, (hex, packet)) in REGISTRY.iter().zip(frames.into_iter().zip(samples)) {
         let bytes = (0..hex.len())
             .step_by(2)
             .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
             .collect::<Vec<_>>();
         assert_eq!(packet.key(), (entry.id, entry.revision));
+        let direction = match entry.direction {
+            HostToRunner => 1,
+            RunnerToHost => 2,
+        };
+        let contract = format!(
+            "postcard/1;dir={direction};id={};name={};revision={};\
+             len=var-u32;tag=var-u32;items=65536;depth=32;allocation=8388608;{}",
+            entry.id, entry.name, entry.revision, entry.layout,
+        );
+        assert_eq!(entry.identity, hex_digest(&Sha256::digest(contract)));
+        if historical
+            .get(usize::from(entry.id) - 1)
+            .is_some_and(|&max| entry.revision <= max)
+        {
+            archive.insert(packet.key(), (entry.identity.as_bytes(), bytes.clone()));
+        }
         let negotiated = negotiate_revision(entry.id, entry.revision);
         assert_eq!(
             negotiated.encode(entry.direction, &packet).unwrap(),
@@ -385,6 +416,18 @@ fn every_revision_reads_and_writes_its_frozen_frame() {
             assert!(negotiated.decode(entry.direction, &truncated).is_err());
         }
     }
+    let mut hash = Sha256::new();
+    for (id, &last) in (1u16..).zip(&historical) {
+        for revision in 1..=last {
+            let (identity, frame) = &archive[&(id, revision)];
+            hash.update(identity);
+            hash.update(frame);
+        }
+    }
+    assert_eq!(
+        hex_digest(&hash.finalize()),
+        "ffb87bccb354a291383605121a6082d2b834d1313d5791f9eef88803a75c073b"
+    );
 }
 
 fn command(data: Data<'_>) -> Packet<'_> {
@@ -504,8 +547,39 @@ fn count_must_fit_before_reserving_sequence_storage() {
     }
 }
 
+// Compare actual decoded fixtures with the live public enums, independently
+// of both Postcard dispatch and the checked-in v1 schema.
+fn variants<T: schemars::JsonSchema>() -> BTreeSet<String> {
+    let schema = serde_json::to_value(schemars::schema_for!(T)).unwrap();
+    let mut names = BTreeSet::new();
+    for item in schema["oneOf"].as_array().unwrap() {
+        if let Some(fields) = item["properties"].as_object() {
+            names.extend(fields.keys().cloned());
+        } else if let Some(name) = item["const"].as_str() {
+            names.insert(name.into());
+        } else {
+            names.extend(
+                item["enum"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_str().unwrap().to_owned()),
+            );
+        }
+    }
+    names
+}
+
+fn tag(value: &impl serde::Serialize) -> String {
+    let value = serde_json::to_value(value).unwrap();
+    value
+        .as_str()
+        .unwrap_or_else(|| value.as_object().unwrap().keys().next().unwrap())
+        .to_owned()
+}
+
 #[test]
-fn lifecycle_preserves_v1_fields_and_uses_only_selected_revisions() {
+fn postcard_inventory_lifecycle_preserves_v1_fields_and_uses_only_selected_revisions() {
     let encode = |codec: &Codec, message: &v1::HostMessage| {
         if let v1::HostMessage::HostReply(reply) = message
             && let Ok(ids) = &reply.reply
@@ -525,9 +599,22 @@ fn lifecycle_preserves_v1_fields_and_uses_only_selected_revisions() {
         serde_json::from_str(include_str!("v1/runner.json")).unwrap();
     for revision in [1, 2] {
         let codec = Codec::Postcard(negotiate_revision(4, revision));
+        let mut operations = BTreeSet::new();
+        let mut values = BTreeSet::new();
+        let mut errors = BTreeSet::new();
+        // Fixtures 20 and 21 use JSON-only base64 worker ports.
         for message in &runners[1..20] {
             let frame = codec.encode_runner(message, v1::MAX_FRAME).unwrap();
             let decoded = codec.decode_runner(&frame[HEADER_LEN..]).unwrap();
+            if let v1::RunnerMessage::Finished(done) = &decoded {
+                if let Ok(value) = &done.value {
+                    values.insert(tag(value));
+                }
+                if let Some(error) = &done.error_detail {
+                    assert!(done.value.is_err());
+                    errors.insert(tag(error));
+                }
+            }
             assert_eq!(
                 CODEC.encode_json(&decoded).unwrap(),
                 CODEC.encode_json(message).unwrap()
@@ -556,10 +643,19 @@ fn lifecycle_preserves_v1_fields_and_uses_only_selected_revisions() {
                 .read_json(&mut CODEC.encode_json(&decoded).unwrap().as_slice())
                 .unwrap();
             assert_eq!(projected, message);
+            if let v1::HostMessage::Call(call) = &projected {
+                let op = tag(&call.operation);
+                let entry = REGISTRY.iter().find(|e| e.id == id).unwrap();
+                assert_eq!(entry.name, op);
+                operations.insert(op);
+            }
             if frame != current {
                 assert!(peer.decode_host(&current[HEADER_LEN..]).is_err());
             }
         }
+        assert_eq!(operations, variants::<v1::Operation>());
+        assert_eq!(values, variants::<v1::Value>());
+        assert_eq!(errors, variants::<v1::ErrorDetail>());
     }
 }
 

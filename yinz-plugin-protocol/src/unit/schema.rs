@@ -1586,7 +1586,7 @@ fn plugin_schema_hooks_and_providers() {
 }
 
 #[test]
-fn plugin_schema_command_inventory_and_docs() {
+fn postcard_inventory_plugin_schema_command_inventory_and_docs() {
     inventory::inventory();
 }
 

@@ -1119,3 +1119,6 @@ fn sdk_deferred_cleanup() -> Result<()> {
     p.finish();
     Ok(())
 }
+
+#[path = "binary_peers.rs"]
+mod binary_peers;

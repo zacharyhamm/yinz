@@ -16,6 +16,33 @@ use yinz_test_support::Watched;
 
 #[path = "delivery_baseline.rs"]
 mod delivery_baseline;
+#[path = "mixed_release.rs"]
+mod mixed_release;
+
+const SDK_REVISIONS: [(u16, u16); 22] = [
+    (1, 1),
+    (2, 4),
+    (3, 4),
+    (4, 2),
+    (5, 2),
+    (6, 6),
+    (7, 1),
+    (8, 1),
+    (9, 1),
+    (10, 1),
+    (11, 1),
+    (12, 1),
+    (13, 1),
+    (14, 2),
+    (15, 2),
+    (16, 2),
+    (17, 2),
+    (18, 1),
+    (19, 1),
+    (20, 6),
+    (21, 1),
+    (22, 1),
+];
 
 fn fixture(mode: &str, pane: &str) -> (tempfile::TempDir, PathBuf) {
     let dir = tempdir().unwrap();
@@ -698,31 +725,70 @@ fn postcard_missing_pane_or_child_messages_prevent_load() {
 }
 
 #[test]
-fn postcard_live_codec_log_on_reload() {
+fn postcard_mixed_release_live_codec_log_on_reload() {
     check_live_codec_log(false);
 }
 
 #[test]
-fn postcard_live_codec_log_when_json_forced() {
+fn postcard_mixed_release_live_codec_log_when_json_forced() {
     check_live_codec_log(true);
 }
 
 fn check_live_codec_log(force_json: bool) {
     if reexec_with_postcard(force_json) {
+        let selected = if force_json {
+            "json/1"
+        } else {
+            "yinz-postcard/1"
+        };
+        println!("parent + echo worker json/1 → {selected} → json/1, replies echo/next/echo, retired claims rejected");
         return;
     }
     capture_history();
     let (_dir, root) = fixture("workers", "workers \"echo\"");
+    let path = root.join("plugin.kdl");
+    let original = fs::read(&path).unwrap();
+    let selections = Arc::new(Mutex::new(HashMap::new()));
+    let observed = selections.clone();
+    let _guard = source::observe(&path, move |generation, phase| {
+        if let source::Phase::Ready(runtime) = phase {
+            observed
+                .lock()
+                .unwrap()
+                .insert(generation, runtime.selected_revisions());
+        }
+    });
     let mut test = TestBridge::new();
     let id = start(&mut test, run(&root));
     let generations = |test: &TestBridge| {
         let workers = registry(test);
         (workers.parent_generation, workers.worker_state("echo").0)
     };
+    let worker_reply = |test: &TestBridge, job: &str, expected: &str| {
+        let workers = registry(test);
+        let instructions = test.receiver::<PluginInstruction>();
+        post(&workers, "echo", job);
+        workers.barrier(workers.worker_state("echo").0);
+        let end = Instant::now() + rv::default_timeout();
+        loop {
+            if let PluginInstruction::PluginReply(pid, client, g, event, claim) = instructions
+                .recv_timeout(end.saturating_duration_since(Instant::now()))
+                .unwrap()
+                .0
+            {
+                assert_eq!(
+                    (pid, client, g),
+                    (id, ClientId::new(1), workers.parent_generation)
+                );
+                assert_eq!(event, Event::CustomMessage(expected.into(), "body".into()));
+                break claim;
+            }
+        }
+    };
     let before = generations(&test);
+    let legacy_reply = worker_reply(&test, "reply", "echo");
     let sdk = std::env::var_os("YINZ_TEST_SDK_RUNNER").unwrap();
     yinz_test_support::link_executable(Path::new(&sdk), &root.join("sdk"));
-    let path = root.join("plugin.kdl");
     fs::write(
         &path,
         r#"runner "exec"
@@ -737,14 +803,34 @@ permissions "ReadApplicationState"
     let after = generations(&test);
     assert_ne!(before.0, after.0);
     assert_ne!(before.1, after.1);
+    assert!(legacy_reply.claim().is_none());
+    let sdk_reply = worker_reply(&test, "next", "next");
+    // Roll back the manifest while a reply to the SDK parent is outstanding.
+    fs::write(&path, original).unwrap();
+    test.bridge.reload_plugin_with_id(id).unwrap();
+    test.finish_reload(id);
+    let restored = generations(&test);
+    assert_ne!(restored.0, before.0);
+    assert_ne!(restored.1, before.1);
+    assert_ne!(restored.0, after.0);
+    assert_ne!(restored.1, after.1);
+    assert!(sdk_reply.claim().is_none());
+    assert!(worker_reply(&test, "reply", "echo").claim().is_some());
     let log = history(&path);
     let selected = if force_json {
         "json/1"
     } else {
         "yinz-postcard/1"
     };
-    for ((parent, child), codec) in [(before, "json/1"), (after, selected)] {
+    for ((parent, child), codec) in [(before, "json/1"), (after, selected), (restored, "json/1")] {
         for (role, generation) in [("parent", parent), ("worker", child)] {
+            let selections = selections.lock().unwrap();
+            let revisions = &selections[&generation];
+            if codec == "json/1" {
+                assert!(revisions.is_empty());
+            } else {
+                assert_eq!(revisions, &SDK_REVISIONS);
+            }
             let record =
                 format!("generation={generation} phase=worker_ready role={role} codec={codec} ");
             assert!(log.contains(&record), "missing {record} in {log}");
@@ -5880,14 +5966,33 @@ fn worker_completion(force_json: bool, oversized: bool) {
 
 #[test]
 fn manifest_worker_sdk_round_trip() {
+    if yinz_test_support::reexec_test_with(|cmd| {
+        cmd.env_remove(yinz_plugin_protocol::postcard::TEST_POSTCARD)
+            .env_remove(yinz_plugin_protocol::postcard::FORCE_JSON);
+    }) {
+        return;
+    }
+    check_sdk_round_trip(
+        Path::new(&std::env::var_os("YINZ_TEST_SDK_RUNNER").unwrap()),
+        false,
+    );
+}
+
+#[test]
+fn postcard_mixed_release_manifest_worker_sdk_round_trip() {
+    if !reexec_with_postcard(false) {
+        check_sdk_round_trip(
+            Path::new(&std::env::var_os("YINZ_TEST_SDK_RUNNER").unwrap()),
+            true,
+        );
+    }
+}
+
+fn check_sdk_round_trip(runner: &Path, binary: bool) {
     let logs = description::capture();
     let dir = tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
-    fs::copy(
-        std::env::var_os("YINZ_TEST_SDK_RUNNER").unwrap(),
-        root.join("peer"),
-    )
-    .unwrap();
+    fs::copy(runner, root.join("peer")).unwrap();
     write(
         &root,
         "sdk",
@@ -5897,6 +6002,18 @@ fn manifest_worker_sdk_round_trip() {
     let observed = processes.clone();
     let _guard = source::observe(&root.join("plugin.kdl"), move |g, phase| {
         if let source::Phase::Ready(runtime) = phase {
+            assert_eq!(
+                runtime.codec(),
+                if binary {
+                    yinz_plugin_protocol::postcard::CAPABILITY
+                } else {
+                    "json/1"
+                }
+            );
+            assert_eq!(
+                runtime.selected_revisions(),
+                if binary { &SDK_REVISIONS[..] } else { &[] }
+            );
             // The status probe holds a weak reference. Keep the process handle through join.
             observed
                 .lock()

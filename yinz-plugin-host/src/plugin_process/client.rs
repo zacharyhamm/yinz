@@ -399,6 +399,13 @@ impl WorkerRuntime {
         runtime.startup_cancel = None;
         Ok(runtime)
     }
+    #[cfg(test)]
+    pub(crate) fn selected_revisions(&self) -> Vec<(u16, u16)> {
+        match &self.codec {
+            postcard::Codec::Json => vec![],
+            postcard::Codec::Postcard(n) => n.entries().map(|e| (e.id, e.revision)).collect(),
+        }
+    }
     pub fn codec(&self) -> &'static str {
         self.codec.name()
     }

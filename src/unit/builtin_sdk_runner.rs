@@ -129,8 +129,8 @@ fn builtin_sdk_runner_supervised_lifecycle() -> Result<()> {
     let dir = tempfile::tempdir().context("create isolated runner root")?;
     let root = dir.path().canonicalize().context("resolve runner root")?;
     assert!(Path::new(BIN).is_absolute());
-    let mut left = launch(&root, 1, 11)?;
-    let mut right = launch(&root, 2, 22)?;
+    let mut left = launch(&root, 1, 11, true)?;
+    let mut right = launch(&root, 2, 22, false)?;
     left.check_running().context("left fixture is live")?;
     right.check_running().context("right fixture is live")?;
     assert_ne!(
@@ -255,7 +255,8 @@ mod fixture_tests {
         }
     }
 
-    pub(super) fn launch(root: &Path, id: u32, generation: u64) -> Result<Client> {
+    pub(super) fn launch(root: &Path, id: u32, generation: u64, binary: bool) -> Result<Client> {
+        use protocol::postcard::{CAPABILITY, FORCE_JSON, TEST_POSTCARD};
         let mut client = Client::command(
             CommandLaunch {
                 program: Path::new(BIN),
@@ -264,7 +265,12 @@ mod fixture_tests {
                 label: "builtin-sdk",
                 id: id.to_string(),
                 overlay: Default::default(),
-                inherited: [("PATH".into(), "".into())].into(),
+                inherited: [
+                    ("PATH".into(), "".into()),
+                    (TEST_POSTCARD.into(), "1".into()),
+                    (FORCE_JSON.into(), if binary { "0" } else { "1" }.into()),
+                ]
+                .into(),
             },
             Default::default(),
             |_, _, _| panic!("unexpected host callback"),
@@ -273,7 +279,13 @@ mod fixture_tests {
         .context("launch builtin SDK command")?;
         let ready = client.ready().context("missing Ready")?;
         assert_eq!(ready.version, 1);
-        assert_eq!(ready.capabilities, ["render"]);
+        if binary {
+            assert_eq!(ready.capabilities, ["render", CAPABILITY]);
+        } else {
+            assert_eq!(ready.capabilities, ["render"]);
+        }
+        assert_eq!(client.codec(), if binary { CAPABILITY } else { "json/1" });
+        assert_eq!(client.typed_events(false), binary);
         let initialized = client
             .group()
             .initialize(

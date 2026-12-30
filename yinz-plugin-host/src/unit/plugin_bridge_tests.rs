@@ -10752,7 +10752,23 @@ fn the_documented_sdk_knows_every_action_of_the_default_bindings() {
 }
 
 #[test]
+fn postcard_mixed_release_python_v1_peer() {
+    if yinz_test_support::reexec_test_with(|cmd| {
+        cmd.env(yinz_plugin_protocol::postcard::TEST_POSTCARD, "1")
+            .env_remove(yinz_plugin_protocol::postcard::FORCE_JSON);
+    }) {
+        println!("v1_peer.py json/1 shared rendering, stale generation, Tick OK");
+        return;
+    }
+    check_v1_render_assets();
+}
+
+#[test]
 fn v1_render_assets_distinguish_unchanged_empty_and_tick() {
+    check_v1_render_assets();
+}
+
+fn check_v1_render_assets() {
     use yinz_types::internal_ids::AttachmentGeneration;
     let mut test = TestBridge::new();
     let plugin = PluginId::new(1);

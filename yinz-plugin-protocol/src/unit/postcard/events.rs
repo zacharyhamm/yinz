@@ -50,7 +50,8 @@ fn manifest(new: bool) -> PaneManifest {
 }
 
 #[test]
-fn frozen_panes_preserve_following_record_and_independent_revisions() -> Result<()> {
+fn postcard_inventory_frozen_panes_preserve_following_record_and_independent_revisions(
+) -> Result<()> {
     for (revision, mut fixture) in [
         (3, include_bytes!("panes-v1.bin").as_slice()),
         (4, include_bytes!("panes-v2.bin").as_slice()),
@@ -78,6 +79,13 @@ fn frozen_panes_preserve_following_record_and_independent_revisions() -> Result<
                 .encode_host(&delivery(Event::PaneUpdate(manifest(true)), false))
                 .unwrap_err();
             assert!(format!("{error:#}").contains("display_title"));
+            let mut last = manifest(false);
+            last.panes.get_mut(&TabPosition::new(5)).unwrap()[2].display_title =
+                Some(String::new());
+            let error = codec
+                .encode_host(&delivery(Event::PaneUpdate(last), false))
+                .unwrap_err();
+            assert!(format!("{error:#}").contains("display_title"));
             let worker = delivery(Event::PaneUpdate(manifest(true)), true);
             assert_eq!(
                 codec.decode_host(&codec.encode_host(&worker)?[4..])?,
@@ -100,7 +108,26 @@ pub(crate) fn round_trip(event: &Event, expected: &Event) -> Result<()> {
             let frame = codec.encode_host(&delivery(event.clone(), worker))?;
             assert_eq!(&frame[6..10], &[0, id as u8, 0, revision as u8]);
             let guest = codec.decode_host(&frame[4..])?;
-            assert_eq!(guest, delivery(expected.clone(), worker));
+            let native_since = match event {
+                Event::PluginDataChanged { .. } => 6,
+                Event::UserAction(..)
+                | Event::ActionComplete(..)
+                | Event::ModeUpdate(_)
+                | Event::InitialKeybinds(_) => 5,
+                _ => 3,
+            };
+            if revision >= native_since {
+                assert_eq!(guest, delivery(expected.clone(), worker));
+            } else {
+                let HostMessage::Call(call) = guest else {
+                    panic!("missing delivery")
+                };
+                let data = match (worker, call.operation) {
+                    (false, Operation::Update(e)) | (true, Operation::Event(e)) => e.event,
+                    _ => panic!("expected legacy event"),
+                };
+                assert_eq!(&crate::decode_event(data)?, expected);
+            }
         }
     }
     Ok(())
@@ -211,7 +238,10 @@ fn binary_budget_spans_stdout_and_stderr_on_both_sides() -> Result<()> {
 }
 
 #[test]
-fn typed_reports_match_guest_views_for_both_roles() -> Result<()> {
+fn postcard_inventory_events_for_both_roles() -> Result<()> {
+    use strum::IntoEnumIterator;
+    use yinz_types::data::{CopyDestination, EventType, HostTerminalThemeMode, PermissionStatus};
+    let mut seen = std::collections::HashSet::new();
     use yinz_types::{
         data::{ClientInfo, FileMetadata, Mouse, PaneContents, StatusSegmentView, StatusStyle},
         internal_ids::{ClientId, NotificationId},
@@ -238,6 +268,67 @@ fn typed_reports_match_guest_views_for_both_roles() -> Result<()> {
     };
     let context = BTreeMap::from([("job".into(), "12".into())]);
     for event in [
+        Event::NotificationReceived(notice.clone()),
+        Event::NotificationRequested(notice.clone()),
+        Event::ModeUpdate(Default::default()),
+        Event::PaneUpdate(manifest(false)),
+        Event::PaneTabsUpdate(vec![]),
+        Event::Timer(yinz_types::units::FractionalSeconds::new(0.25)),
+        Event::CopyToClipboard(CopyDestination::System),
+        Event::SystemClipboardFailure,
+        Event::InputReceived,
+        Event::Visible(true),
+        Event::CustomMessage("answer".into(), "42".into()),
+        Event::FileSystemCreate(vec![]),
+        Event::FileSystemUpdate(vec![]),
+        Event::FileSystemDelete(vec![]),
+        Event::PermissionRequestResult(PermissionStatus::Denied),
+        Event::SessionUpdate(vec![], vec![]),
+        crate::event_tests::direct_event(0, vec![255]),
+        crate::event_tests::direct_event(2, vec![255]),
+        crate::event_tests::direct_event(3, vec![255]),
+        crate::event_tests::direct_event(4, vec![255]),
+        crate::event_tests::direct_event(5, vec![255]),
+        Event::CommandPaneOpened(terminal, context.clone()),
+        Event::EditPaneExited(terminal, Some(1), context.clone()),
+        Event::CommandPaneReRun(terminal, context.clone()),
+        Event::FailedToWriteConfigToDisk {
+            file_path: None,
+            reason: Some("full".into()),
+        },
+        Event::HostFolderChanged("/work".into()),
+        Event::FailedToChangeHostFolder(None),
+        Event::PastedText("hello".into()),
+        Event::ConfigWasWrittenToDisk,
+        Event::BeforeClose,
+        Event::CellPixelSizeChanged(None),
+        Event::InterceptedKeyPress("Ctrl a".parse().unwrap()),
+        Event::UserAction(wrapped(Action::Copy), client, None, None),
+        Event::ActionComplete(wrapped(Action::Copy), Some(pane), context.clone()),
+        Event::CwdChanged(pane, "/work".into(), vec![client]),
+        Event::AvailableLayoutInfo(vec![], vec![]),
+        Event::PluginConfigurationChanged(context.clone()),
+        Event::HighlightClicked {
+            pane_id: pane,
+            pattern: "p".into(),
+            matched_string: "p".into(),
+            context: context.clone(),
+        },
+        Event::ContextMenuRequested(Default::default()),
+        Event::ContextMenuItemSelected {
+            label: "item".into(),
+            item_context: context.clone(),
+            context: Default::default(),
+        },
+        Event::InitialKeybinds(vec![]),
+        Event::HostTerminalThemeChanged(HostTerminalThemeMode::Light),
+        Event::HintText(Default::default()),
+        Event::ActivePaneScroll(Some((1, 2))),
+        crate::event_tests::changed(vec![255], vec![]),
+        Event::ModifiersHeld {
+            modifiers: Default::default(),
+            is_live: true,
+        },
         Event::TabUpdate(vec![TabInfo {
             name: "alpha +1".into(),
             title: Some(TabTitle {
@@ -325,8 +416,13 @@ fn typed_reports_match_guest_views_for_both_roles() -> Result<()> {
         Event::StatusSegmentActivated("id".into()),
         Event::ContextMenuEntryActivated("item".into()),
     ] {
+        let kind = EventType::from(&event);
+        assert!(seen.insert(kind), "duplicate {kind}");
         let expected = crate::decode_event(crate::encode_event(&event)?)?;
-        round_trip(&event, &expected)?;
+        round_trip(&event, &expected).with_context(|| kind.to_string())?;
+    }
+    for kind in EventType::iter() {
+        assert!(seen.contains(&kind), "missing event {kind}");
     }
     Ok(())
 }
@@ -377,7 +473,8 @@ fn typed_delivery_reserves_json_for_unmigrated_events() -> Result<()> {
 }
 
 #[test]
-fn every_action_kind_has_an_independent_golden_tag_and_round_trips() -> Result<()> {
+fn postcard_inventory_every_action_kind_has_an_independent_golden_tag_and_round_trips() -> Result<()>
+{
     use strum::IntoEnumIterator;
     use yinz_types::input::actions::ActionKind;
     let mut tags = BTreeMap::new();
@@ -420,7 +517,8 @@ fn wrapped(action: Action) -> Action {
 }
 
 #[test]
-fn nested_actions_follow_sdk_visibility_and_each_delivery_revision() -> Result<()> {
+fn postcard_inventory_nested_actions_follow_sdk_visibility_and_each_delivery_revision() -> Result<()>
+{
     use yinz_types::data::{InputMode, ModeInfo};
     let new = wrapped(wrapped(Action::OpenSessions));
     let older = crate::withheld_action_kinds(|release| release != "0.1.3");

@@ -349,3 +349,38 @@ postcard/1;dir={direction};id={id};name={name};revision={revision};len=var-u32;t
   `RETIRED_IDS` and retain its historical reader and writer outside active
   dispatch. A retired number never identifies another message. Older peers
   may still advertise it. Omit it if optional and decline if required.
+
+## Compatibility checks
+
+Run these from the repository root on Linux or macOS with Python 3,
+`cargo-nextest` and the normal Yinz build tools. The mixed-release test
+also needs `tar`, the local Git object for v0.1.7-alpha.5
+(`60ff69562aa31d208857303644931d58a29f8932`) and its locked Cargo
+dependencies in the local cache. It builds that release offline in a
+disposable source archive under `target/`. Allow time for a cold build.
+
+```sh
+cargo x plugin-schema --check
+cargo x test -- -p yinz-plugin-protocol -E 'test(postcard_inventory)' --no-tests fail
+cargo x test -- -p yinz-plugin-host -p yinz-plugin-protocol -p yinz --no-capture -E 'test(postcard_mixed_release)' --no-tests fail
+cargo x test -- -p yinz-plugin-host -p yinz-plugin-protocol --no-capture -E 'test(postcard_binary_peers)' --no-tests fail
+```
+
+The inventory compares live variants with the lifecycle fixtures, event
+projections, action tags and command families. It exercises each command
+with a matching success, a denial and a wrong result model. The historical
+digest covers the release-independent wire samples in ID and revision
+order. Each input pair consists of the 64 ASCII identity characters
+followed by the complete length-prefixed frame.
+
+The released host runs its own parent and worker test against the current
+SDK. The current host runs the same exchange against the released SDK.
+Both must use JSON v1, return `tsur` and retire the worker. The current
+SDK also runs with Postcard enabled. The reload check switches a manifest
+from a JSON runner to the SDK and back with outstanding worker replies.
+
+The [Python pane peer](../yinz-plugin-protocol/src/unit/v1_conformance/pane_peer.py)
+has its own pinned identities and byte layouts. Each process implements
+one Update revision and plays either host or runner. All four exchanges
+require Postcard. They check three panes, a revision 4 GetYinzVersion
+callback and the following Tick. A JSON fallback fails the check.

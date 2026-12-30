@@ -306,3 +306,60 @@ fn large_legacy_initialize_can_use_the_whole_tag_budget() {
     assert_eq!(v1::HostMessage::Initialize(init), messages[1]);
     assert_eq!(input, [42]);
 }
+
+#[test]
+fn postcard_inventory_nested_changes_invalidate_only_enclosing_revisions() {
+    // Even if the two updated implementations agree, a shipped peer must
+    // refuse an in-place change to a nested tag or field name.
+    let published = Inventory::local();
+    let mut changed = published.clone();
+    for (row, entry) in changed.revisions.iter_mut().zip(REGISTRY.iter()) {
+        let layout = entry.layout.replace(
+            "SkipConfirm:@ActionV1(max=8)",
+            "SkipConfirm:@ActionV1(max=9)",
+        );
+        row.identity = crate::postcard::identity(
+            entry.id,
+            entry.name,
+            entry.direction,
+            entry.revision,
+            &layout,
+        );
+    }
+    let expected = select(&published, &published)
+        .unwrap()
+        .unwrap()
+        .into_iter()
+        .map(|(id, revision)| match id {
+            2 => (id, 2),
+            6 | 20 => (id, 4),
+            _ => (id, revision),
+        })
+        .collect::<Vec<_>>();
+    for (a, b) in [(&published, &changed), (&changed, &published)] {
+        assert_eq!(select(a, b).unwrap().unwrap(), expected);
+    }
+
+    // A field rename is positional but still changes the contract. With no
+    // other Update in common, even identical payload bytes cannot authorize it.
+    let mut renamed = published.clone();
+    renamed.revisions.retain(|r| r.id != 6 || r.revision == 3);
+    let row = renamed.revisions.iter_mut().find(|r| r.id == 6).unwrap();
+    let entry = REGISTRY
+        .iter()
+        .find(|e| e.id == 6 && e.revision == 3)
+        .unwrap();
+    let layout = entry
+        .layout
+        .replace("name:len+utf8,metadata:", "title:len+utf8,metadata:");
+    assert_ne!(layout, entry.layout);
+    row.identity = crate::postcard::identity(
+        entry.id,
+        entry.name,
+        entry.direction,
+        entry.revision,
+        &layout,
+    );
+    assert!(select(&published, &renamed).unwrap().is_none());
+    assert!(select(&renamed, &published).unwrap().is_none());
+}

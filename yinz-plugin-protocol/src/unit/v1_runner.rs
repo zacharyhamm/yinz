@@ -1383,7 +1383,7 @@ fn postcard_peer(
     CODEC.write_json(output, &RunnerMessage::Ready(ready))?;
     let codec = if matches!(
         mode,
-        "postcard-near" | "postcard-force" | "postcard-default"
+        "postcard-near" | "postcard-force" | "postcard-default" | "postcard-stale-force"
     ) {
         Codec::Json
     } else {
@@ -1392,7 +1392,7 @@ fn postcard_peer(
         let mut inventory = offer["PostcardOffer"].clone();
         assert_eq!(inventory["exchange_id"], 1);
         match mode {
-            "postcard-decline" => {
+            "postcard-decline" | "postcard-stale-decline" => {
                 inventory["envelope"] = json!(2);
                 control.write_json(output, &json!({"PostcardDecline":inventory}))?;
                 Codec::Json
@@ -1481,7 +1481,60 @@ fn postcard_peer(
         }
         return Ok(());
     }
-    if mode == "postcard-forbidden" {
+    if mode.starts_with("postcard-stale") {
+        let worker = matches!(init.role, Role::Worker(_));
+        let mut finished = Finished::success(2, Value::Unit);
+        if worker {
+            finished.busy = Some(false);
+            finished.worker_init = Some(WorkerInit {
+                phase: Phase::Bind,
+                eval: Capture {
+                    output: Port::default(),
+                    diagnostics: Port::default(),
+                },
+            });
+        }
+        send(RunnerMessage::Finished(finished))?;
+        let HostMessage::Call(call) = read(input)? else {
+            panic!("expected Tick")
+        };
+        assert_eq!(call.exchange_id, 3);
+        assert!(matches!(call.operation, Operation::Tick));
+        let actor = call.actor.unwrap();
+        let mut stale = actor.clone();
+        stale.generation = Some("00000000-0000-0000-0000-000000000000".into());
+        let request = |id, actor| {
+            RunnerMessage::HostCall(HostCall {
+                exchange_id: id,
+                actor: Some(Some(actor)),
+                permission_id: None,
+                command: if worker {
+                    json!("GetYinzVersion")
+                } else {
+                    json!({"Subscribe":["InputReceived"]})
+                },
+            })
+        };
+        for (id, scope) in [(3, stale), (4, actor.clone())] {
+            send(request(id, scope))?;
+            let HostMessage::HostReply(r) = read(input)? else {
+                panic!("expected HostReply")
+            };
+            assert_eq!((r.exchange_id, r.next_id), (id, id + 1));
+            if id == 3 {
+                assert!(r
+                    .reply
+                    .unwrap_err()
+                    .contains("unknown plugin acting attachment"));
+            } else if worker {
+                assert!(r.reply.unwrap().is_string());
+            } else {
+                assert_eq!(r.reply.unwrap(), Json::Null);
+            }
+        }
+        // This grant has already produced a success. No second effect is legal.
+        send(request(4, actor))?;
+    } else if mode == "postcard-forbidden" {
         send(RunnerMessage::HostCall(HostCall {
             exchange_id: 2,
             actor: None,
