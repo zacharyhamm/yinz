@@ -67,8 +67,9 @@ const FILTER_LENGTH = 200;
  * the focus.
  */
 export function PromptsPicker({ env, onPick }) {
-  // `query` is the filter that `error`, or else `prompts`, answers.
-  const [state, setState] = useState({ query: null, prompts: [], error: null });
+  // `query` is the filter that `error`, or else `prompts`, answers. `newest` is the last
+  // unfiltered answer, which a search must not discard.
+  const [state, setState] = useState({ query: null, prompts: [], newest: [], error: null });
   const [filter, setFilter] = useState('');
   const query = filter.trim();
   const loading = state.query !== query;
@@ -78,11 +79,11 @@ export function PromptsPicker({ env, onPick }) {
     const read = () => env.api.get(`/api/prompts${query ? `?query=${encodeURIComponent(query)}` : ''}`, { signal: controller.signal }).then((r) => {
       if (controller.signal.aborted) return;
       if (!r.ok) {
-        setState((last) => ({ query, prompts: last.prompts, error: describeError(r) }));
+        setState((last) => ({ ...last, query, error: describeError(r) }));
         return;
       }
       const prompts = r.data && Array.isArray(r.data.prompts) ? r.data.prompts.filter((p) => p && typeof p.text === 'string') : [];
-      setState({ query, prompts, error: null });
+      setState((last) => ({ query, prompts, newest: query ? last.newest : prompts, error: null }));
     });
     const timer = query ? setTimeout(read, FILTER_DELAY_MS) : null;
     if (!query) read();
@@ -91,7 +92,9 @@ export function PromptsPicker({ env, onPick }) {
   const shown = useMemo(() => {
     if (!loading && !error) return state.prompts;
     const q = query.toLowerCase();
-    return state.prompts.filter((p) => p.text.toLowerCase().includes(q) || String(p.description || '').toLowerCase().includes(q));
+    const newest = new Set(state.newest.map((p) => p.text));
+    const loaded = [...state.newest, ...state.prompts.filter((p) => !newest.has(p.text))];
+    return loaded.filter((p) => p.text.toLowerCase().includes(q) || String(p.description || '').toLowerCase().includes(q));
   }, [query, state]);
   return html`<div class="prompts-picker">
     <label class="field">

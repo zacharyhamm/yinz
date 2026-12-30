@@ -10885,9 +10885,10 @@ async function workbenchPrompts(open) {
     fx.fail.set('/api/prompts', { mode: 'hold', times: 1 });
     await page.fill('#prompts-filter', '');
     await until(`${at}: the unfiltered read is held`, () => fx.held.length === 1);
-    await page.focus('#inspector-panel-prompts .prompt-item');
-    await fx.held.shift().fulfill({ status: 200, json: { prompts: [{ text: 'Run the tests', description: 'tests' }, { text: 'Commit the change', description: '' }] } });
-    await until(`${at}: the newest prompts return`, async () => await page.locator('#inspector-panel-prompts .prompt-item').count() === 2);
+    await page.locator('#inspector-panel-prompts .prompt-item', { hasText: 'Commit the change' }).focus();
+    const newest = ['Review the diff', 'Run the tests', 'Commit the change'];
+    await fx.held.shift().fulfill({ status: 200, json: { prompts: newest.map((text) => ({ text, description: '' })) } });
+    await until(`${at}: the newest prompts return`, async () => await page.locator('#inspector-panel-prompts .prompt-item').count() === 3);
     check((await page.evaluate(() => document.activeElement.textContent)).includes('Commit the change'), `${at}: the answer put another prompt under the focus`);
     check(Number(await page.getAttribute('#prompts-filter', 'maxlength')) * encodeURIComponent('漢').length + 'query='.length <= 2048,
       `${at}: the longest filter does not fit in a URL`);
@@ -10895,6 +10896,31 @@ async function workbenchPrompts(open) {
     await page.fill('#prompts-filter', 'run');
     await textUntil(page, '#inspector-panel-prompts .error-text', 'Prompt search is away', `${at}: a failed search`);
     check((await page.locator('#inspector-panel-prompts .prompt-item').allTextContents()).join().includes('Run the tests'), `${at}: a failed search hid the listed prompts that match`);
+    // A search answer that leaves out the newest prompts does not discard them.
+    const listed = () => page.locator('#inspector-panel-prompts .prompt-item .prompt-text').allTextContents();
+    const answers = async (filter, expected) => {
+      await page.fill('#prompts-filter', filter);
+      await until(`${at}: ${filter} is answered`, async () => !(await exists(page, '#inspector-panel-prompts .loading, #inspector-panel-prompts .error-text'))
+        && (await listed()).join() === expected.join());
+    };
+    const fails = async (filter, message, expected) => {
+      fx.fail.set('/api/prompts', { mode: 'reply', times: 1, status: 503, body: { error: { message } } });
+      await page.fill('#prompts-filter', filter);
+      await textUntil(page, '#inspector-panel-prompts .error-text', message, `${at}: ${message}`);
+      const texts = await listed();
+      check(texts.join() === expected.join(), `${at}: ${message}: listed ${JSON.stringify(texts)}`);
+    };
+    await answers('archived', ['Archived release notes']);
+    fx.fail.set('/api/prompts', { mode: 'hold', times: 1 });
+    await page.fill('#prompts-filter', 'run');
+    await until(`${at}: the search after a narrow one is held`, () => fx.held.length === 1);
+    check((await listed()).join() === 'Run the tests', `${at}: a waiting search hid a newest prompt that matches`);
+    await fx.held.shift().fulfill({ status: 503, json: { error: { message: 'Held search failed' } } });
+    await textUntil(page, '#inspector-panel-prompts .error-text', 'Held search failed', `${at}: the held search fails`);
+    check((await listed()).join() === 'Run the tests', `${at}: a failure after a narrow search hid a newest prompt that matches`);
+    await fails('', 'Clearing failed', [...newest, 'Archived release notes']);
+    await answers('commit', ['Commit the change']);
+    await fails('', 'Clearing failed again', newest);
     await page.fill('#prompts-filter', 'commit');
     await until(`${at}: the filter applies again`, async () => await page.locator('#inspector-panel-prompts .prompt-item').count() === 1);
     await page.click('#inspector-panel-prompts .prompt-item');
