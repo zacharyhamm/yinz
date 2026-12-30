@@ -107,7 +107,7 @@ impl Negotiated {
             // The host checks the parent's selection for cross-pipe delivery.
             PostMessageToPlugin(_) if !worker => event(E::CustomMessage),
             InterceptKeyPresses if !worker => event(E::InterceptedKeyPress),
-            ScanHostFolder(_) => event(E::FileSystemRead),
+            ScanHostFolder(_) => event(E::FileSystemUpdate),
             ChangeHostFolder(_) => {
                 event(E::HostFolderChanged);
                 event(E::FailedToChangeHostFolder);
@@ -131,12 +131,13 @@ impl Negotiated {
             | OpenCommandPaneInPlaceOfPlugin(..)
             | OpenCommandPaneInNewTab(..)
             | OpenCommandPaneInPlaceOfPaneId(..)
-            | SpawnAgent { .. }
-            | RestartAgentPane { .. } => {
+            | SpawnAgent { .. } => {
                 event(E::CommandPaneOpened);
                 event(E::CommandPaneExited);
             },
-            RerunCommandPane(_) | RunCommandInPane { .. } => {
+            // A plain rerun keeps the held command's origin, if any.
+            RerunCommandPane(_) => {},
+            RestartAgentPane { .. } | RunCommandInPane { .. } => {
                 event(E::CommandPaneReRun);
                 event(E::CommandPaneExited);
             },

@@ -1752,6 +1752,13 @@ fn postcard_fixed_permissions_complete_privately_without_broadcasts() -> Result<
     Ok(())
 }
 
+fn restart_agent() -> Result<PluginCommand> {
+    yinz_plugin_protocol::decode_command(json!({"RestartAgentPane":{
+        "pane_id":{"Terminal":7},"session":"fresh","context":{"job":"test"}
+    }}))
+    .context("decode agent restart")
+}
+
 #[test]
 fn postcard_missing_or_forged_completions_never_reach_the_screen() -> Result<()> {
     use yinz_bus::screen::ScreenInstruction;
@@ -1775,8 +1782,14 @@ fn postcard_missing_or_forged_completions_never_reach_the_screen() -> Result<()>
     for worker in [false, true] {
         let offset = if worker { 200 } else { 0 };
         let (full, other) = individual_codec(!worker, &[])?;
-        let (limited, session) = individual_codec(worker, &[131 + offset, 133 + offset, 141])?;
-        let mut commands = vec![PluginCommand::ListClients, rerun.clone()];
+        let (limited, session) =
+            individual_codec(worker, &[117 + offset, 131 + offset, 133 + offset, 141])?;
+        let mut commands = vec![
+            PluginCommand::ListClients,
+            PluginCommand::ScanHostFolder("/host".into()),
+            restart_agent()?,
+            rerun.clone(),
+        ];
         if !worker {
             commands.push(PluginCommand::InterceptKeyPresses);
         }
@@ -1820,6 +1833,111 @@ fn postcard_missing_or_forged_completions_never_reach_the_screen() -> Result<()>
             screen.try_recv()?.0,
             ScreenInstruction::RunCommandInPane(..)
         ));
+    }
+    Ok(())
+}
+
+#[test]
+fn postcard_scans_and_restarts_target_the_requesting_generation() -> Result<()> {
+    use yinz_bus::screen::ScreenInstruction;
+    use yinz_runtime::channels::{unbounded, SenderWithContext};
+    use yinz_types::{
+        agent::control::RestartedAgent, data::PermissionType, internal_ids::TerminalId,
+    };
+
+    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent())
+        .context("create scan directory")?;
+    std::fs::write(root.path().join("REPORT.txt"), b"").context("create listing entry")?;
+    for worker in [false, true] {
+        let generation = identity(worker).plugin.generation;
+        let mut env = crate::test_env::test_env();
+        env.generation = Some(generation);
+        env.plugin_cwd = root.path().to_owned();
+        env.set_permissions(
+            [
+                PermissionType::RunCommands,
+                PermissionType::ChangeApplicationState,
+            ]
+            .into(),
+        );
+        let (tx, updates) = unbounded();
+        env.senders.to_plugin = Some(SenderWithContext::new(tx));
+        let (tx, screen) = unbounded();
+        env.senders.to_screen = Some(SenderWithContext::new(tx));
+
+        // No watch read, new-pane open, or corresponding events for the other role.
+        let other = if worker { 0 } else { 200 };
+        let (codec, session) = individual_codec(
+            worker,
+            &[116, 316, 126, 326, 117 + other, 127 + other, 131 + other],
+        )?;
+        service_call(
+            &session,
+            &mut env,
+            &codec,
+            PluginCommand::ScanHostFolder("/host".into()),
+            false,
+        )?;
+        let (
+            PluginInstruction::PluginEvent(plugin, client, target, Event::FileSystemUpdate(files)),
+            _,
+        ) = updates
+            .recv_timeout(Duration::from_secs(30))
+            .context("receive folder listing")?
+        else {
+            panic!("expected a targeted folder listing")
+        };
+        assert_eq!(
+            (plugin, client, target),
+            (env.plugin_id, env.client_id, generation)
+        );
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].0, Path::new("/host/REPORT.txt"));
+
+        let origin = thread::scope(|scope| -> Result<_> {
+            let responder = scope.spawn(|| {
+                let ScreenInstruction::RestartAgentPane {
+                    pane_id,
+                    originating_plugin,
+                    response,
+                    ..
+                } = screen.recv_timeout(Duration::from_secs(30)).unwrap().0
+                else {
+                    panic!("expected agent restart")
+                };
+                response
+                    .send(Ok(RestartedAgent {
+                        pane_id,
+                        session_id: None,
+                        command: vec!["agent".into()],
+                    }))
+                    .unwrap();
+                originating_plugin
+            });
+            let reply = service_call(&session, &mut env, &codec, restart_agent()?, false)?;
+            assert_eq!(reply["pane_id"], json!({"Terminal":7}));
+            Ok(responder.join().unwrap())
+        })?;
+        assert_eq!(origin.generation, Some(generation));
+        assert_eq!(
+            (origin.plugin_id, origin.client_id),
+            (env.plugin_id, env.client_id)
+        );
+        assert_eq!(origin.context["job"], "test");
+
+        // A plain rerun supplies no new origin, even on a worker.
+        let (plain, _) = individual_codec(worker, &[127, 131, 327, 331])?;
+        let pane = TerminalId::new(7);
+        service_call(
+            &session,
+            &mut env,
+            &plain,
+            PluginCommand::RerunCommandPane(pane),
+            false,
+        )?;
+        assert!(
+            matches!(screen.try_recv()?.0, ScreenInstruction::RerunCommandPane(id, None) if id == pane)
+        );
     }
     Ok(())
 }
