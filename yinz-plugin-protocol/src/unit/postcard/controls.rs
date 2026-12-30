@@ -353,6 +353,7 @@ fn invalid_targets_and_lossy_confirmations_never_reach_dispatch() -> Result<()> 
         json!({"KillConfirmedSessions":[["session",""]]}),
         json!({"RunCommandInPane":{"pane_id":{"Plugin":7},"command":{"path":"x"},"context":{}}}),
         json!({"GetPanePid":{"pane_id":{"Plugin":7}}}),
+        json!({"GetPaneCwd":{"pane_id":{"Plugin":7}}}),
         json!({"ReplaceMultipaneChild":{"id":230,"slot":2,"child":{"Existing":{"Terminal":7}}}}),
         json!({"OpenCommandPane":[{"target":{"Ssh":{"host":" "}}},{}]}),
         json!({"OpenCommandPane":[{"target":{"Bubblewrap":{"root":"relative"}}},{}]}),

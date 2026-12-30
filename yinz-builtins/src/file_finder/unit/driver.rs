@@ -475,8 +475,16 @@ fn lists_from_the_focused_directory_or_the_initial_one() {
         json!("GetFocusedPaneInfo"),
         json!({"tab_id": 1, "pane_id": {"Plugin": 3}}),
     );
+    // The SDK rejects GetPaneCwd for a plugin pane before it reaches the host.
+    opens_in(&mut test, "/initial", "Find file — initial");
+
+    let mut test = start();
+    test.expect(
+        json!("GetFocusedPaneInfo"),
+        json!({"tab_id": 1, "pane_id": {"Terminal": 7}}),
+    );
     test.refuse(
-        json!({"GetPaneCwd": {"pane_id": {"Plugin": 3}}}),
+        json!({"GetPaneCwd": {"pane_id": {"Terminal": 7}}}),
         "no directory",
     );
     opens_in(&mut test, "/initial", "Find file — initial");
