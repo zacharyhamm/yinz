@@ -14629,6 +14629,18 @@ fn native_window_settings_skip_unselected_unreadable_theme() {
 #[cfg(target_os = "linux")]
 #[test]
 fn native_font_reload_retries_each_window_and_logs_once() {
+    check_font_reload(false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn scanner_font_reload_retries_each_window_and_logs_once() {
+    check_font_reload(true);
+}
+
+#[cfg(target_os = "linux")]
+fn check_font_reload(scanner: bool) {
+    use crate::text::discovery::Discovery;
     use crate::text::font::{FaceStyle, LabelKind};
     use std::fs;
 
@@ -14667,11 +14679,6 @@ fn native_font_reload_retries_each_window_and_logs_once() {
     let fonts = root.join("fonts");
     fs::create_dir(&fonts).unwrap();
     let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
-    fs::copy(
-        assets.join("fonts/IosevkaTerm-Regular.ttf"),
-        fonts.join("initial.ttf"),
-    )
-    .unwrap();
     let (_log_root, paths) = own_paths();
     yinz_runtime::logging::configure_logger(&paths).unwrap();
     let file = root.join("config.kdl");
@@ -14681,21 +14688,85 @@ fn native_font_reload_retries_each_window_and_logs_once() {
         ..Default::default()
     };
     let mut windows = [switch_app(opts.clone()), switch_app(opts)];
-    let reload = |app: &mut App| {
-        let (sender, wakes) = mpsc::channel();
-        app.wake_reader = Arc::new(move |id| sender.send(id).is_ok());
-        app.reload().unwrap();
-        assert_eq!(
-            wakes
-                .recv_timeout(yinz_test_support::default_timeout())
-                .unwrap(),
-            FONT_WAKE
-        );
-    };
     let finish = |app: &mut App| {
         app.dispatch_user_event(FONT_WAKE, || panic!("unexpected exit"));
         assert!(app.font_reload.is_none());
     };
+    let wake_channel = |app: &mut App| {
+        let (sender, wakes) = mpsc::channel();
+        app.wake_reader = Arc::new(move |id| sender.send(id).is_ok());
+        wakes
+    };
+    let timeout = yinz_test_support::default_timeout();
+    let app = &mut windows[0];
+    fs::write(&file, "terminal { padding 8; }").unwrap();
+    let wakes = wake_channel(app);
+    let (release, blocked) = mpsc::channel();
+    app.reload_with(move || {
+        blocked.recv_timeout(timeout).unwrap();
+        Discovery::refresh()
+    })
+    .unwrap();
+    assert!(app.font_reload.is_some());
+    app.update_fonts(1.25, 1.5);
+    assert!(!app.active_fonts.system_fonts);
+    release.send(()).unwrap();
+    assert_eq!(wakes.recv_timeout(timeout).unwrap(), FONT_WAKE);
+    finish(app);
+    assert_eq!(app.settings.padding, Some(8.0));
+    assert!(!app.active_fonts.system_fonts);
+
+    // Start with system fonts enabled but no usable database.
+    app.settings.system_fonts = None;
+    app.update_fonts(1.0, 1.0);
+    assert!(!app.cache.fonts().has_discovery());
+    let reload = |app: &mut App| {
+        let wakes = wake_channel(app);
+        if scanner {
+            let directory = fonts.clone();
+            app.reload_with(move || Discovery::refresh_scanner(&directory))
+                .unwrap();
+        } else {
+            app.reload().unwrap();
+        }
+        assert_eq!(wakes.recv_timeout(timeout).unwrap(), FONT_WAKE);
+    };
+    fs::write(&file, "terminal { padding 12; }").unwrap();
+    reload(app);
+    finish(app);
+    assert_eq!(app.settings.padding, Some(12.0));
+    app.settings.button_font = Some("Absent".into());
+    app.update_fonts(1.0, 1.0);
+    assert!(app.cache.fonts().is_missing("Absent"));
+    let stamp = app.cache.atlases().mask.stamp();
+    fs::write(&file, r#"terminal { padding 14; button_font "Absent"; }"#).unwrap();
+    for count in 1..=2 {
+        reload(app);
+        finish(app);
+        assert_eq!(app.settings.padding, Some(14.0));
+        assert_eq!(app.cache.atlases().mask.stamp(), stamp);
+        assert_eq!(
+            fs::read_to_string(paths.log_file())
+                .unwrap()
+                .matches(r#"font family "Absent" could not be resolved: font rescan failed"#)
+                .count(),
+            count
+        );
+    }
+
+    fs::copy(
+        assets.join("fonts/IosevkaTerm-Regular.ttf"),
+        fonts.join("initial.ttf"),
+    )
+    .unwrap();
+    // Keep Fontconfig on the initial directory contents for the scanner run.
+    if scanner {
+        assert!(Discovery::refresh());
+    }
+    fs::write(&file, "terminal { padding 12; }").unwrap();
+    reload(&mut windows[1]);
+    finish(&mut windows[1]);
+    assert!(windows[1].active_fonts.system_fonts);
     let warnings = || {
         fs::read_to_string(paths.log_file())
             .unwrap()
@@ -14775,9 +14846,23 @@ fn native_font_reload_retries_each_window_and_logs_once() {
     }
     let stamp = app.cache.atlases().mask.stamp();
     fs::rename(&fonts, fonts.with_file_name("offline")).unwrap();
-    fs::write(&file, "terminal { font \"Not installed\"; }").unwrap();
+    fs::write(
+        &file,
+        r#"terminal { padding 16; font_size 20; font "Not installed"; }"#,
+    )
+    .unwrap();
     reload(app);
     finish(app);
     assert_eq!(app.cache.atlases().mask.stamp(), stamp);
     assert!(app.active_fonts.buttons.is_some());
+    assert_eq!(app.settings.padding, Some(16.0));
+    assert_eq!(app.settings.button_font.as_deref(), Some("Inter"));
+    assert_eq!(app.settings.font_family, None);
+    assert_eq!(
+        fs::read_to_string(paths.log_file())
+            .unwrap()
+            .matches(r#"font family "Not installed" could not be resolved: font rescan failed"#)
+            .count(),
+        1
+    );
 }

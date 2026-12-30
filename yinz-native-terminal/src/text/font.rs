@@ -450,12 +450,14 @@ pub struct FontStack {
 }
 
 impl FontStack {
-    fn missing_family(&mut self, family: &str) {
-        if !self
-            .missing
+    pub(crate) fn is_missing(&self, family: &str) -> bool {
+        self.missing
             .iter()
             .any(|name| name.eq_ignore_ascii_case(family))
-        {
+    }
+
+    fn missing_family(&mut self, family: &str) {
+        if !self.is_missing(family) {
             self.missing.push(family.to_owned());
         }
     }

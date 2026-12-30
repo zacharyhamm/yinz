@@ -181,8 +181,10 @@ or select another theme or layout.
 With system fonts enabled, each open window picks up newly installed
 terminal, style, button and title families on the next config reload
 that names them. If a family was missing, save the config again after
-installation, even if the settings are unchanged. Restart the window
-to pick up a replacement font file at the same cached path.
+installation, even if the settings are unchanged. Saving again can clear
+[temporary CLI overrides](features/configuration.md#try-a-setting-from-the-shell)
+in the session. Restart the window to pick up a replacement font file
+at the same cached path.
 
 Use four-character OpenType tags, optionally prefixed with `+` to
 enable or `-` to disable. Each list replaces the previous list. A bare

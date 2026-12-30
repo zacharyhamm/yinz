@@ -2240,7 +2240,8 @@ fn unchanged_font_reload_keeps_warmed_main_and_scaled_glyphs() {
         terminal: app.settings.clone(),
         ..Default::default()
     };
-    app.apply_reload(config, Options::default(), false).unwrap();
+    app.apply_reload(config, Options::default(), FontRefresh::Skipped)
+        .unwrap();
     assert_eq!(app.cache.atlases().mask.stamp(), stamp);
     assert_eq!(app.pane_glyph_sizes(), 1);
 }

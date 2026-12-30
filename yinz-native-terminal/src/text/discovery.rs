@@ -15,6 +15,10 @@ use scan::Scanner as Backend;
 
 static BACKEND: OnceLock<Mutex<Backend>> = OnceLock::new();
 
+// The isolated Linux window fixture can route named lookups through the scanner.
+#[cfg(all(test, target_os = "linux"))]
+static TEST_SCANNER: OnceLock<Mutex<scan::Scanner>> = OnceLock::new();
+
 // Serialize scans with each other, never with lookups. Drop the retired database
 // on the scanning thread after releasing the lookup lock.
 fn refresh<B>(slot: &OnceLock<Mutex<B>>, load: impl FnOnce() -> Option<B>) -> bool {
@@ -54,6 +58,11 @@ impl Discovery {
         refresh(&BACKEND, Backend::load)
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn refresh_scanner(directory: &std::path::Path) -> bool {
+        refresh(&TEST_SCANNER, || scan::Scanner::synthetic(directory))
+    }
+
     pub fn match_codepoint(
         &self,
         request: impl Into<FaceRequest>,
@@ -75,6 +84,10 @@ impl Discovery {
         request: impl Into<FaceRequest>,
     ) -> Option<(PathBuf, u32)> {
         let request = request.into();
+        #[cfg(all(test, target_os = "linux"))]
+        if let Some(scanner) = TEST_SCANNER.get() {
+            return scanner.lock().unwrap().match_family(family, request);
+        }
         match self.0.lock() {
             Ok(backend) => backend.match_family(family, request),
             Err(_) => {

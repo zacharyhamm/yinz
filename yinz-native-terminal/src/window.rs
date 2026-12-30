@@ -1720,35 +1720,43 @@ pub(crate) fn apply_settings(
 
 const FONT_WAKE: u64 = u64::MAX - 5;
 
+enum FontRefresh {
+    Skipped,
+    Failed,
+    Succeeded,
+}
+
 struct PendingFonts {
     config: Config,
     options: Options,
     ready: Receiver<bool>,
 }
 
+fn font_families(options: &FontOptions) -> [Option<&str>; 6] {
+    [
+        options.family.as_deref(),
+        options.bold_family.as_deref(),
+        options.italic_family.as_deref(),
+        options.bold_italic_family.as_deref(),
+        options
+            .buttons
+            .as_ref()
+            .and_then(|label| label.family.as_deref()),
+        options
+            .titles
+            .as_ref()
+            .and_then(|label| label.family.as_deref()),
+    ]
+}
+
 fn needs_font_refresh(active: &FontOptions, requested: &FontOptions, cache: &GlyphCache) -> bool {
-    fn families(options: &FontOptions) -> [Option<&str>; 6] {
-        [
-            options.family.as_deref(),
-            options.bold_family.as_deref(),
-            options.italic_family.as_deref(),
-            options.bold_italic_family.as_deref(),
-            options
-                .buttons
-                .as_ref()
-                .and_then(|label| label.family.as_deref()),
-            options
-                .titles
-                .as_ref()
-                .and_then(|label| label.family.as_deref()),
-        ]
-    }
     requested.system_fonts
-        && ((active.system_fonts && cache.fonts().needs_discovery())
-            || families(requested)
+        && (!active.system_fonts
+            || cache.fonts().needs_discovery()
+            || font_families(requested)
                 .into_iter()
                 .flatten()
-                .any(|family| !active.system_fonts || !families(active).contains(&Some(family))))
+                .any(|family| !font_families(active).contains(&Some(family))))
 }
 
 pub(crate) struct PreparedReload {
@@ -4556,6 +4564,10 @@ impl App {
         Ok(())
     }
     fn reload(&mut self) -> Result<()> {
+        self.reload_with(crate::text::discovery::Discovery::refresh)
+    }
+
+    fn reload_with(&mut self, refresh: impl FnOnce() -> bool + Send + 'static) -> Result<()> {
         // Dropping the old receiver makes even an already queued wake harmless.
         self.font_reload = None;
         let (config, options) = match load_native_config(&self.opts, &self.paths) {
@@ -4567,17 +4579,14 @@ impl App {
         };
         let requested = font_options(&config.terminal, 1.0);
         if !needs_font_refresh(&self.active_fonts, &requested, &self.cache) {
-            return self.apply_reload(config, options, false);
+            return self.apply_reload(config, options, FontRefresh::Skipped);
         }
         let (result, ready) = mpsc::channel();
         let wake = self.wake_reader.clone();
         match std::thread::Builder::new()
             .name("native-fonts".into())
             .spawn(move || {
-                if result
-                    .send(crate::text::discovery::Discovery::refresh())
-                    .is_ok()
-                {
+                if result.send(refresh()).is_ok() {
                     wake(FONT_WAKE);
                 }
             }) {
@@ -4589,7 +4598,8 @@ impl App {
                 })
             },
             Err(error) => {
-                log::error!("cannot start font discovery; retaining working configuration: {error}")
+                log::error!("cannot start font discovery: {error}");
+                return self.failed_font_reload(config, options);
             },
         }
         Ok(())
@@ -4604,22 +4614,68 @@ impl App {
                 self.font_reload = Some(pending);
                 Ok(())
             },
-            Ok(true) => self.apply_reload(pending.config, pending.options, true),
+            Ok(true) => self.apply_reload(pending.config, pending.options, FontRefresh::Succeeded),
             Ok(false) | Err(mpsc::TryRecvError::Disconnected) => {
-                log::warn!("font rescan failed; retaining working native configuration");
-                Ok(())
+                self.failed_font_reload(pending.config, pending.options)
             },
         }
     }
 
-    fn apply_reload(&mut self, config: Config, options: Options, refreshed: bool) -> Result<()> {
+    fn failed_font_reload(&mut self, mut config: Config, options: Options) -> Result<()> {
+        log::warn!("font rescan failed; retaining working fonts");
+        let requested = font_options(&config.terminal, 1.0);
+        let active = font_families(&self.active_fonts);
+        let mut reported: Vec<&str> = Vec::new();
+        for family in font_families(&requested).into_iter().flatten() {
+            if self.active_fonts.system_fonts
+                && active.contains(&Some(family))
+                && !self.cache.fonts().is_missing(family)
+            {
+                continue;
+            }
+            if !reported
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(family))
+            {
+                log::warn!("font family {family:?} could not be resolved: font rescan failed; retaining working fonts");
+                reported.push(family);
+            }
+        }
+
+        // Keep later zoom and pane builds on the same families as the live cache.
+        let next = &mut config.terminal;
+        next.system_fonts = self.settings.system_fonts;
+        next.font_size = self.settings.font_size;
+        next.font_weight = self.settings.font_weight;
+        next.button_font_size = self.settings.button_font_size;
+        next.button_font_weight = self.settings.button_font_weight;
+        next.button_font_italic = self.settings.button_font_italic;
+        next.title_font_size = self.settings.title_font_size;
+        next.title_font_weight = self.settings.title_font_weight;
+        next.title_font_italic = self.settings.title_font_italic;
+        next.font_family.clone_from(&self.settings.font_family);
+        next.font_bold.clone_from(&self.settings.font_bold);
+        next.font_italic.clone_from(&self.settings.font_italic);
+        next.font_bold_italic
+            .clone_from(&self.settings.font_bold_italic);
+        next.button_font.clone_from(&self.settings.button_font);
+        next.title_font.clone_from(&self.settings.title_font);
+        self.apply_reload(config, options, FontRefresh::Failed)
+    }
+
+    fn apply_reload(
+        &mut self,
+        config: Config,
+        options: Options,
+        refresh: FontRefresh,
+    ) -> Result<()> {
         let reload = match PreparedReload::prepare(
             config,
             options,
             &self.active_fonts,
             self.zoom,
             self.scale,
-            refreshed,
+            matches!(refresh, FontRefresh::Succeeded),
         ) {
             Ok(reload) => reload,
             Err(error) => {
@@ -4653,9 +4709,11 @@ impl App {
             &mut self.settings,
             &mut self.paints,
         );
-        self.cache
-            .fonts()
-            .report_missing(self.active_fonts.system_fonts);
+        if !matches!(refresh, FontRefresh::Failed) {
+            self.cache
+                .fonts()
+                .report_missing(self.active_fonts.system_fonts);
+        }
         self.sync_prediction_setting()?;
         self.cursor_options_changed(previous_cursor);
         if self.cache.metrics() != previous_metrics || self.scroll_settings() != previous_scroll {
