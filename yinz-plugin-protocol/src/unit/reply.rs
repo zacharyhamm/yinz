@@ -446,8 +446,24 @@ fn typed(command: CommandType, wire: Value, expected: TypedReply) {
     typed_with_canonical(command, wire.clone(), wire, expected);
 }
 
+fn callback_reply(command: CommandType, wire: &Value) -> anyhow::Result<TypedReply> {
+    let frame = crate::v1::CODEC.encode_json(&json!({
+        "HostReply": {"exchange_id":3,"next_id":4,"reply":{"Ok":wire}}
+    }))?;
+    crate::postcard::Codec::Json
+        .decode_answer(&frame[4..], &crate::postcard::Model::Legacy(()))?
+        .reply
+        .unwrap()
+        .typed(command)
+}
+
 fn typed_with_canonical(command: CommandType, wire: Value, canonical: Value, expected: TypedReply) {
     assert_eq!(reply_model(&command), expected.model());
+    assert_eq!(
+        callback_reply(command, &wire).unwrap(),
+        expected,
+        "{command}"
+    );
     assert_eq!(
         decode_typed_reply(&command, wire).unwrap_or_else(|error| panic!("{error:#}")),
         expected,
@@ -461,6 +477,10 @@ fn typed_with_canonical(command: CommandType, wire: Value, canonical: Value, exp
 }
 
 fn invalid(command: &CommandType, wire: Value) {
+    assert!(
+        callback_reply(*command, &wire).is_err(),
+        "{command} accepted {wire}"
+    );
     assert!(
         decode_typed_reply(command, wire.clone()).is_err(),
         "{command} accepted {wire}"

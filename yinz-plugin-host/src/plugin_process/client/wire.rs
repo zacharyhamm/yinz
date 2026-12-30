@@ -129,18 +129,14 @@ impl WorkerRuntime {
         self.send_frame(&frame, deadline)?;
         loop {
             let payload = self.read_public(deadline)?;
-            // The fixed failure fields occupy less than 256 bytes. Only a
-            // near-limit request can have a context too large to return.
-            let near_limit = payload.len() > postcard::MAX_JSON - 256;
             let response = self
                 .codec
-                .decode_runner(&payload)
+                .decode_response(&payload)
                 .context("decode runner response")?;
-            drop(payload);
             match response {
-                v::RunnerMessage::Ready(_) => bail!("unexpected Ready"),
-                v::RunnerMessage::HostCall(c) => {
+                postcard::Response::HostCall(c) => {
                     let allowed = state.host_call(&c)?;
+                    let next_id = state.next_id()?;
                     let reply = if allowed {
                         self.boundary(deadline)?;
                         let start = self.now();
@@ -148,18 +144,8 @@ impl WorkerRuntime {
                         if let Some(observer) = &self.observer {
                             observer(Observation::HostStart(start));
                         }
-                        let result = if near_limit
-                            && let postcard::Codec::Postcard(selection) = &self.codec
-                        {
-                            crate::event::check_postcard_completion(
-                                &c.command,
-                                selection,
-                                state.is_worker(),
-                            )
-                        } else {
-                            Ok(())
-                        }
-                        .and_then(|()| (self.host)(c.actor.flatten(), c.permission_id, c.command));
+                        let command = self.codec.pending(&state, c.command);
+                        let result = (self.host)(c.actor.flatten(), c.permission_id, command);
                         let end = self.now();
                         #[cfg(test)]
                         if let Some(observer) = &self.observer {
@@ -170,34 +156,27 @@ impl WorkerRuntime {
                     } else {
                         Err("host commands are unavailable during module initialization".into())
                     };
-                    let next_id = state.next_id()?;
-                    let response = |reply| {
-                        v::HostMessage::HostReply(v::HostReply {
-                            exchange_id: c.exchange_id,
-                            next_id,
-                            reply,
-                        })
+                    let id = c.exchange_id;
+                    let mut success = reply.is_ok();
+                    let staged = match reply {
+                        Ok(value) => self.codec.encode_success(id, next_id, value),
+                        Err(error) => self.codec.encode_denial(id, next_id, error),
                     };
-                    let mut message = response(reply);
-                    // Only a local staging failure permits substitution. The
-                    // command already ran and must never be dispatched again.
-                    let frame = match self.codec.encode_host(&message) {
+                    // Substitution is local to staging. Never repeat the effect or a write.
+                    let frame = match staged {
                         Ok(frame) => frame,
                         Err(_) => {
+                            success = false;
                             let reason = match self.codec {
                                 postcard::Codec::Json => "host reply exceeds worker transport limit: serialize runner frame: runner frame exceeds 96 MiB",
                                 postcard::Codec::Postcard(_) => "host reply exceeds Postcard transport limits",
                             };
-                            message = response(Err(reason.into()));
                             self.codec
-                                .encode_host(&message)
+                                .encode_denial(id, next_id, reason.into())
                                 .context("stage reply error")?
                         },
                     };
-                    let v::HostMessage::HostReply(r) = message else {
-                        unreachable!()
-                    };
-                    state.reply(&r)?;
+                    state.complete_reply(id, next_id, success)?;
                     if !allowed {
                         let (x, mut io) = self.split();
                         let _ = x.send_forbidden_reply(&mut io, &frame, deadline);
@@ -206,7 +185,7 @@ impl WorkerRuntime {
                     self.boundary(deadline)?;
                     self.send_frame(&frame, deadline)?;
                 },
-                v::RunnerMessage::Finished(mut f) => {
+                postcard::Response::Finished(mut f) => {
                     self.codec.finish(&mut state, &mut f, v::PORTS)?;
                     let mut binding = None;
                     if let Some(record) = f.worker_init.take() {

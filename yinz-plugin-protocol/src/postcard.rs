@@ -1,5 +1,8 @@
 //! Optional Postcard transport after a v1 Ready. No process or session state
 //! lives here. Validate grants, capabilities and operation semantics separately.
+mod callback;
+mod callback_shape;
+pub use callback::*;
 mod lifecycle;
 pub use lifecycle::*;
 mod negotiation;
@@ -109,8 +112,8 @@ macro_rules! registry {
 
 registry! {
     1 HostToRunner true Initialize { 1 => Initialize(Initialize) }
-    2 RunnerToHost true HostCall { 1 => HostCall(HostCall) }
-    3 HostToRunner true HostReply { 1 => HostReply(HostReply) }
+    2 RunnerToHost true HostCall { 1 => HostCall(HostCall), 2 => HostCallV2(BoundCall) }
+    3 HostToRunner true HostReply { 1 => HostReply(HostReply), 2 => HostReplyV2(BoundReply) }
     4 RunnerToHost true Finished { 1 => Finished(Finished), 2 => FinishedV2(Terminal) }
     5 HostToRunner true Load { 1 => Load(Load), 2 => LoadV2(ConfiguredLoad) }
     6 HostToRunner true Update { 1 => Update(Delivery), 2 => UpdateV2(EventDelivery) }

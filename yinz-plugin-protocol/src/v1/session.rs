@@ -283,7 +283,9 @@ impl Session {
         Ok(p)
     }
     /// Returns false for a forbidden callback. Send one error and retire.
-    pub fn host_call(&mut self, c: &HostCall) -> Result<bool> {
+    pub fn host_call<T>(&mut self, c: &HostCall<T>) -> Result<bool> {
+        // A callback must be answerable before the host can cause effects.
+        self.next_id()?;
         let mut p = self.pending(c.exchange_id)?;
         ensure!(
             c.actor.is_some() || c.permission_id.is_none(),
@@ -297,16 +299,22 @@ impl Session {
         Ok(p.acting)
     }
     pub fn reply(&mut self, r: &HostReply) -> Result<()> {
+        self.accept_reply(r)
+    }
+    pub fn accept_reply<T>(&mut self, r: &HostReply<T>) -> Result<()> {
+        self.complete_reply(r.exchange_id, r.next_id, r.reply.is_ok())
+    }
+    pub fn complete_reply(&mut self, id: u64, next_id: u64, success: bool) -> Result<()> {
         let mut p = self.pending.context("unsolicited host reply")?;
         ensure!(
-            p.reply && r.exchange_id == self.id && r.next_id == self.next_id()?,
+            p.reply && id == self.id && next_id == self.next_id()?,
             "invalid host reply grant"
         );
         if !p.acting {
-            ensure!(r.reply.is_err(), "forbidden host command");
+            ensure!(!success, "forbidden host command");
             self.failed = true;
         }
-        self.id = r.next_id;
+        self.id = next_id;
         p.reply = false;
         self.pending = Some(p);
         Ok(())
@@ -417,3 +425,7 @@ impl Session {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "../unit/host_call.rs"]
+mod host_call_tests;

@@ -5,42 +5,6 @@ use yinz_types::data::{Event, PaneContents, PaneId};
 use yinz_types::internal_ids::{PluginId, TerminalId};
 
 #[test]
-fn postcard_near_limit_completions_follow_update_and_event_revisions() -> Result<()> {
-    let mut ready = v1::Ready::fixture();
-    ready.capabilities.push(postcard::CAPABILITY.into());
-    let handshake = postcard::Handshake::after_ready(&ready).unwrap();
-    let control = v1::FrameCodec::new(postcard::MAX_CONTROL);
-    // The revision 2 failures fit by 10 and 19 bytes respectively.
-    // Either revision 1 wrapper adds 21 bytes.
-    let context = |remaining| {
-        json!({
-            "k": "x".repeat(postcard::MAX_JSON - remaining),
-            "yinz.sdk.request": "yinz.sdk:22:1"
-        })
-    };
-    let commands = [
-        json!({"RunCommand": [["/usr/bin/true"], {}, "/", context(135), null, null]}),
-        json!({"WebRequest": ["http://a/", "Get", {}, {"$yinz-bytes":""}, context(130), null, null]}),
-    ];
-    for (legacy_id, legacy_worker) in [(6, false), (20, true)] {
-        // Leave the other delivery at revision 2 in the same selection.
-        let mut offer: Value = control.read_json(&mut handshake.offer()?.as_slice())?;
-        offer["PostcardOffer"]["revisions"]
-            .as_array_mut()
-            .unwrap()
-            .retain(|r| r["id"] != legacy_id || r["revision"] == 1);
-        let (_, selection) = handshake.respond(&control.encode_json(&offer)?)?;
-        let selection = selection.unwrap();
-        for command in &commands {
-            check_postcard_completion(command, &selection, !legacy_worker)?;
-            let error = check_postcard_completion(command, &selection, legacy_worker).unwrap_err();
-            assert!(error.to_string().contains("completion budget"));
-        }
-    }
-    Ok(())
-}
-
-#[test]
 fn render_report_uses_cli_pane_keys_and_preserves_contents_and_event_tag() {
     let terminal = PaneContents {
         viewport: vec!["terminal output".into()],

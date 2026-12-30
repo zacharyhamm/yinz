@@ -74,7 +74,9 @@ include the prefix, one hexadecimal frame per row.
 |---|---|---|---|---|
 | 1 | Initialize | HostToRunner | 1 | yes |
 | 2 | HostCall | RunnerToHost | 1 | yes |
+| 2 | HostCall | RunnerToHost | 2 | yes |
 | 3 | HostReply | HostToRunner | 1 | yes |
+| 3 | HostReply | HostToRunner | 2 | yes |
 | 4 | Finished | RunnerToHost | 1 | yes |
 | 4 | Finished | RunnerToHost | 2 | yes |
 | 5 | Load | HostToRunner | 1 | yes |
@@ -123,10 +125,33 @@ the operation or original command separately.
 Revision 2 of Load and Describe carries configuration as unique string
 pairs. Pipe uses the same rule for arguments. Update and Event separate a
 unit name or a tagged event name from its body and allow an opaque event.
-The current application codecs use JSON leaves for event bodies, commands
-and replies. Palette and Web carry the guest message and request as JSON.
-Finished revision 2 uses a boolean pane declaration and a list of worker
-names. A zero-length Frame clears the display. Unchanged retains it.
+The application codecs use JSON leaves for event bodies. Palette and Web
+carry the guest message and request as JSON. Finished revision 2 uses a
+boolean pane declaration and a list of worker names. A zero-length Frame
+clears the display. Unchanged retains it.
+
+### Host callbacks
+
+Use matching revisions of HostCall and HostReply. If selection pairs
+different revisions, callbacks are unavailable. Revision 1 carries the
+bare command and success in Data JSON leaves. Revision 2 adds a Model tag
+to the request and each granted success. The payload after the tag is
+the same bounded UTF-8 JSON as in v1. Errors carry only the diagnostic.
+The SDK and host serialize and read the command and success directly
+using their native types.
+
+Use the [callback command list](../yinz-plugin-protocol/src/postcard/callback.rs)
+and [reply models](../yinz-plugin-protocol/src/reply_models.rs) to choose
+the tag. For example, GetPluginIds requires PluginIds and Subscribe
+requires Unit. Legacy selects the v1 projection for commands outside
+the list. A raw SDK call still uses the command's designated tag.
+Only the caller decides whether to decode the success or keep its JSON.
+
+Before dispatch, validate the grant and its successor, the acting scope,
+the full command including subscription names, the selected reply tag and
+the availability of any required completion. This also applies to raw calls.
+A denial consumes one grant. An invalid reply grant or tag retires the
+exchange. Never send another request to recover an uncertain outcome.
 
 Both binary Finished revisions use UTF-8 directly for captures. Charge the
 actual envelope and body size against the frame limit. Apply the v1 display

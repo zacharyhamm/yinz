@@ -22,7 +22,7 @@ pub const CAPABILITIES: [&str; 5] = ["render", "pipe", "palette", "web", "worker
 pub const BUILTIN_PERMISSION_CANCELLATION: &str = "yinz-builtin-sdk:cancel-permission";
 
 // Serde derives otherwise accept positional arrays for structs.
-fn object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<T, D::Error> {
+pub(crate) fn object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<T, D::Error> {
     struct Map<T>(std::marker::PhantomData<T>);
     impl<'de, T: Deserialize<'de>> de::Visitor<'de> for Map<T> {
         type Value = T;
@@ -192,7 +192,8 @@ pub struct Call {
 #[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct HostCall {
+#[cfg_attr(any(test, feature = "schema"), schemars(rename = "HostCall"))]
+pub struct HostCall<T = Json> {
     pub exchange_id: u64,
     #[serde(
         default,
@@ -206,21 +207,22 @@ pub struct HostCall {
         any(test, feature = "schema"),
         schemars(with = "yinz_types::data::PluginCommand")
     )]
-    pub command: Json,
+    pub command: T,
 }
 
 /// Echo the consumed grant and issue its exact successor.
 #[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct HostReply {
+#[cfg_attr(any(test, feature = "schema"), schemars(rename = "HostReply"))]
+pub struct HostReply<T = Json> {
     pub exchange_id: u64,
     pub next_id: u64,
     #[cfg_attr(
         any(test, feature = "schema"),
         schemars(with = "Result<crate::schema::replies::GrantedSuccess, String>")
     )]
-    pub reply: Result<Json, String>,
+    pub reply: Result<T, String>,
 }
 
 #[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]

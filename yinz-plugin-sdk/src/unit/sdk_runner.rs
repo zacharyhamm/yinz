@@ -35,6 +35,46 @@ mod native {
         fn alarm(seconds: u32) -> u32;
         fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     }
+    struct CallbackCheck;
+    impl Plugin for CallbackCheck {
+        fn load(&mut self, _: std::collections::BTreeMap<String, String>, h: &mut Host<'_>) {
+            h.command(C::Subscribe([EventType::InputReceived].into()))
+                .unwrap();
+            let ids = h.get_plugin_ids().unwrap();
+            assert_eq!(ids.client_id.get(), h.actor().id);
+            assert_eq!(ids.plugin_id.get(), h.context().plugin.id);
+            let raw = h.call_raw(C::GetPluginIds).unwrap();
+            assert_eq!(raw, json!(ids));
+            assert_eq!(
+                raw.get("session_incarnation").is_some(),
+                ids.session_incarnation.is_some()
+            );
+            assert_eq!(h.raw_json(json!("GetPluginIds")).unwrap(), raw);
+            for reply in [
+                h.command(C::GetPluginIdsForUrl("plugin".into())).map(drop),
+                h.call_raw(C::GetPluginIdsForUrl("plugin".into())).map(drop),
+                h.raw_json(json!({"GetPluginIdsForUrl":"plugin"})).map(drop),
+            ] {
+                assert!(
+                    matches!(reply, Err(Error::Host(reason)) if reason.contains("ReadApplicationState"))
+                );
+            }
+            for invalid in [
+                json!("Unknown"),
+                json!({"Subscribe":["TabUpdate","Unknown"]}),
+            ] {
+                assert!(matches!(h.raw_json(invalid), Err(Error::Host(_))));
+            }
+            assert!(matches!(h.command(C::GetYinzVersion).unwrap(),
+                yinz_plugin_sdk::TypedReply::String(version) if !version.is_empty()));
+            h.log(if ids.session_incarnation.is_some() {
+                "bundled"
+            } else {
+                "external"
+            });
+        }
+    }
+
     struct Manifest;
     struct Echo;
     impl Plugin for Manifest {
@@ -534,6 +574,9 @@ mod native {
         // SAFETY: this single-use test executable owns its lifetime timer.
         unsafe { alarm(45) };
         let mode = env::args().nth(1).unwrap();
+        if mode == "callback-check" {
+            return Ok(run(CallbackCheck)?);
+        }
         if mode == "manifest-sdk" {
             return Ok(run(Manifest)?);
         }

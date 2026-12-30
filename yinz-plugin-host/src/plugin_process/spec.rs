@@ -116,7 +116,9 @@ impl Launch {
         label: &str,
         id: String,
         cancel: [Arc<AtomicBool>; 2],
-        host: impl FnMut(Option<Actor>, Option<String>, Value) -> Result<Value> + Send + 'static,
+        host: impl FnMut(Option<Actor>, Option<String>, PendingCommand<'_>) -> Result<Granted>
+            + Send
+            + 'static,
         report: impl FnMut(&[u8]) -> std::io::Result<()> + Send + 'static,
     ) -> Result<Client> {
         let Self {

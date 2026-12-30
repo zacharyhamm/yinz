@@ -106,7 +106,7 @@ use crate::plugin_map::PluginEnv;
 use crate::plugin_panes::Surface;
 use crate::plugin_process::client::fits_in_frame;
 use crate::response::guest_error;
-use crate::response::{granted, DecodedResponse};
+use crate::response::{self, DecodedResponse};
 use crate::PluginInstruction;
 pub(crate) use agent_control::agent_event_projects;
 pub use agent_control::control_agent;
@@ -170,7 +170,7 @@ use pane_creation::{
     translate_plugin_path,
 };
 pub(crate) use permissions::check_command_permission;
-pub(crate) use permissions::permission_answer_pending;
+use permissions::permission_answer_pending;
 use permissions::{grant_plugin_permissions, request_permission};
 pub(crate) use plugins::broadcast_agent_providers;
 pub(crate) use plugins::broadcast_project_providers;
@@ -312,6 +312,51 @@ fn call_command(env: &PluginEnv, id: String, name: String, payload: Option<Strin
 /// This is the complete host capability surface. The runtime decodes a typed command,
 /// then this dispatcher checks permissions before invoking its handler.
 pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result<DecodedResponse> {
+    run_plugin_command_with(env, command, response::granted, |env, kind, permission| {
+        log::error!(
+            "Plugin '{}' permission '{}' denied - Command '{:?}' denied",
+            env.name(),
+            permission
+                .map(|p| p.to_string())
+                .unwrap_or("UNKNOWN".to_owned()),
+            kind
+        );
+        response::denied(kind, permission)
+    })
+}
+
+pub(crate) fn run_guest_command(
+    env: &mut PluginEnv,
+    command: PluginCommand,
+) -> Result<yinz_plugin_protocol::postcard::Granted> {
+    run_plugin_command_with(
+        env,
+        command,
+        response::guest_success,
+        |env, kind, permission| {
+            let permission = permission.context("permission denied")?;
+            let reason = if permission_answer_pending(env) {
+                "wait for PermissionRequestResult before calling it".into()
+            } else if env.fixed_grants {
+                format!("add \"{permission}\" to permissions in plugin.kdl and reload the plugin")
+            } else {
+                "request it with RequestPluginPermissions".into()
+            };
+            Err(guest_error(format!(
+                "'{kind}' requires '{permission}'; {reason}"
+            )))
+        },
+    )
+}
+
+// Native callers retain their historical denial values. The runner receives a
+// diagnostic on the same permission decision and keeps successes native.
+fn run_plugin_command_with<R>(
+    env: &mut PluginEnv,
+    command: PluginCommand,
+    granted: fn(&CommandType, TypedReply) -> Result<R>,
+    denied: fn(&PluginEnv, CommandType, Option<yinz_types::data::PermissionType>) -> Result<R>,
+) -> Result<R> {
     let kind = CommandType::from(&command);
     #[cfg(test)]
     let _command = crate::reply_verifier::command(env, kind);
@@ -1818,17 +1863,7 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
                 override_user_placement,
             ),
         },
-        (PermissionStatus::Denied, permission) => {
-            log::error!(
-                "Plugin '{}' permission '{}' denied - Command '{:?}' denied",
-                env.name(),
-                permission
-                    .map(|p| p.to_string())
-                    .unwrap_or("UNKNOWN".to_owned()),
-                kind
-            );
-            return crate::response::denied(kind, permission);
-        },
+        (PermissionStatus::Denied, permission) => return denied(env, kind, permission),
     };
     granted(&kind, TypedReply::Unit(()))
 }

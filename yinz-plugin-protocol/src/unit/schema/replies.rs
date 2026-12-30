@@ -280,6 +280,15 @@ fn every_command_validates_both_granted_writers() {
         let sdk = encode_typed_reply(&command, native).unwrap();
         let host = encode_host_reply(&command, sample(command)).unwrap();
         assert_eq!(sdk, host, "{name}");
+        let granted = crate::postcard::Granted::new(command, sample(command)).unwrap();
+        let frame = crate::postcard::Codec::Json
+            .encode_success(4, 5, granted)
+            .unwrap();
+        let v1::HostMessage::HostReply(reply) = v1::CODEC.read_json(&mut frame.as_slice()).unwrap()
+        else {
+            panic!("expected a success for {name}")
+        };
+        assert_eq!(reply.reply.unwrap(), host, "{name}");
         for value in [sdk, host] {
             check(validator, &value, true, &name);
             check(validator, &invalid(model, &value), false, &name);

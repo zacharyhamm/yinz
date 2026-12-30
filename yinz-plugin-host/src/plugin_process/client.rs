@@ -19,6 +19,7 @@ use unix as transport;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::Value;
 use yinz_plugin_protocol::frame::{FrameError, HEADER_LEN};
+use yinz_plugin_protocol::postcard::{Granted, PendingCommand};
 
 mod diagnostics;
 use diagnostics::{Diagnostics, Drain, Reporter};
@@ -120,7 +121,8 @@ mod wire;
 pub use wire::Initialization;
 use yinz_plugin_protocol::{postcard, v1};
 type Cancellation = [Arc<std::sync::atomic::AtomicBool>; 2];
-type Host = Box<dyn FnMut(Option<Actor>, Option<String>, Value) -> Result<Value> + Send>;
+type Host =
+    Box<dyn FnMut(Option<Actor>, Option<String>, PendingCommand<'_>) -> Result<Granted> + Send>;
 #[derive(Debug)]
 pub enum EvalError {
     Setup(anyhow::Error),
@@ -324,7 +326,9 @@ impl WorkerRuntime {
         tag: &str,
         offer_postcard: bool,
         cancel: Cancellation,
-        host: impl FnMut(Option<Actor>, Option<String>, Value) -> Result<Value> + Send + 'static,
+        host: impl FnMut(Option<Actor>, Option<String>, PendingCommand<'_>) -> Result<Granted>
+            + Send
+            + 'static,
         sink: impl FnMut(&[u8]) -> std::io::Result<()> + Send + 'static,
     ) -> Result<Self> {
         let host = Box::new(host);

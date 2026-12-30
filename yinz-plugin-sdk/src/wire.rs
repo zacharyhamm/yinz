@@ -4,7 +4,9 @@ use crate::{
     Error, Plugin,
 };
 use std::io::{self, Read, Write};
-use yinz_plugin_protocol::postcard::{Codec, Handshake, Startup, CAPABILITY};
+use yinz_plugin_protocol::postcard::{
+    CallbackSuccess, Codec, Handshake, Model, Request, Startup, CAPABILITY,
+};
 
 pub(crate) trait Transport: Read + Write {
     type Output: Display;
@@ -208,7 +210,7 @@ impl<T: Transport> Wire<T> {
 /// The payload can be staged before its subscription. The session still
 /// validates the actual grant at send time, after the subscription reply.
 pub(crate) struct Prepared {
-    call: HostCall,
+    call: HostCall<Model>,
     frame: Vec<u8>,
 }
 
@@ -218,17 +220,17 @@ pub(crate) trait Callback {
     fn prepare(
         &self,
         actor: &Actor,
-        command: Json,
+        command: Request,
         permission_id: Option<String>,
         after_subscription: bool,
     ) -> Result<Prepared, Error>;
-    fn exchange(&mut self, prepared: Prepared) -> Result<Json, Error>;
+    fn exchange(&mut self, prepared: Prepared) -> Result<CallbackSuccess, Error>;
     fn callback(
         &mut self,
         actor: &Actor,
-        command: Json,
+        command: Request,
         permission_id: Option<String>,
-    ) -> Result<Json, Error> {
+    ) -> Result<CallbackSuccess, Error> {
         let prepared = self.prepare(actor, command, permission_id, false)?;
         self.exchange(prepared)
     }
@@ -243,7 +245,7 @@ impl<T: Transport> Callback for Wire<T> {
     fn prepare(
         &self,
         actor: &Actor,
-        command: Json,
+        command: Request,
         permission_id: Option<String>,
         after_subscription: bool,
     ) -> Result<Prepared, Error> {
@@ -256,41 +258,44 @@ impl<T: Transport> Callback for Wire<T> {
             exchange_id = successor(exchange_id, self.ceiling).ok_or(Error::GrantExhausted)?;
         }
         successor(exchange_id, self.ceiling).ok_or(Error::GrantExhausted)?;
-        let message = RunnerMessage::HostCall(HostCall {
-            exchange_id,
-            actor: Some(Some(actor.clone())),
-            command,
-            permission_id,
-        });
-        let frame = self
+        let (call, frame) = self
             .codec
-            .encode_runner(&message, self.limits.frame)
+            .prepare_callback(
+                &self.session,
+                HostCall {
+                    exchange_id,
+                    actor: Some(Some(actor.clone())),
+                    command,
+                    permission_id,
+                },
+                self.limits.frame,
+            )
             .map_err(Error::local)?;
-        let RunnerMessage::HostCall(call) = message else {
-            return Err(Error::local("expected HostCall"));
-        };
         Ok(Prepared { call, frame })
     }
-    fn exchange(&mut self, Prepared { call, frame }: Prepared) -> Result<Json, Error> {
+    fn exchange(&mut self, Prepared { call, frame }: Prepared) -> Result<CallbackSuccess, Error> {
         self.check()?;
         let next = successor(call.exchange_id, self.ceiling).ok_or(Error::GrantExhausted)?;
         let mut staged = self.session.clone();
         if !staged.host_call(&call).map_err(Error::local)? {
             return Err(Error::local("forbidden callback"));
         }
-        drop(call);
+
         // Even a hook which catches an error cannot write again until a
         // complete reply has transferred ownership of the next grant.
         self.begin_exchange()?;
-        let mut exchange = || -> Result<HostReply, Error> {
+        let mut exchange = || -> Result<HostReply<CallbackSuccess>, Error> {
             send(&mut self.io, &frame)?;
-            let Some(HostMessage::HostReply(reply)) = receive(&mut self.io, &self.codec)? else {
-                return Err(Error::wire("expected HostReply"));
-            };
+            let payload = CODEC.read_payload(&mut self.io).map_err(Error::wire)?;
+            let reply = self
+                .codec
+                .decode_answer(&payload, &call.command)
+                .map_err(Error::wire)?;
+            self.io.boundary().map_err(Error::wire)?;
             if reply.next_id != next {
                 return Err(Error::wire("invalid reply successor"));
             }
-            staged.reply(&reply).map_err(Error::wire)?;
+            staged.accept_reply(&reply).map_err(Error::wire)?;
             Ok(reply)
         };
         let reply = exchange().inspect_err(|e| self.failure = Some(e.clone()))?;

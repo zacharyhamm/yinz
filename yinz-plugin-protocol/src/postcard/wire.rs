@@ -40,7 +40,7 @@ impl Budget {
         Ok(())
     }
 
-    fn json(&mut self, text: &str, mut depth: usize) -> Result<()> {
+    pub(super) fn json(&mut self, text: &str, mut depth: usize) -> Result<()> {
         ensure!(text.len() <= MAX_JSON - self.json, "opaque JSON byte limit");
         self.json += text.len();
         // Bound container nesting and elements before syntax validation. IgnoredAny
@@ -344,6 +344,21 @@ record!(HostCall {
 });
 variants!(Reply<'a> { Ok(Data<'a>), Err(&'a str) });
 record!(HostReply { exchange_id: u64, next_id: u64, reply: Reply<'a> });
+
+// Stable wire tags, independent of the order of the Rust reply model enum.
+// Legacy delegates to the command-specific v1 codec for other families.
+variants!(Model {
+    Legacy(()), Unit(()), String(()), NullableString(()), StringMap(()),
+    NullableSigned(()), Plugins(()), PluginIds(()), PluginInfo(()), PluginCheck(()),
+    CellPixelSize(()), Notifications(()),
+});
+record!(BoundCall {
+    exchange_id: u64, actor: Option<Option<Actor<'a>>>, permission_id: Option<&'a str>,
+    model: Model, command: Json<'a>,
+});
+record!(Success { model: Model, value: Json<'a> });
+variants!(Answer<'a> { Ok(Success<'a>), Err(&'a str) });
+record!(BoundReply { exchange_id: u64, next_id: u64, reply: Answer<'a> });
 
 variants!(Completion<'a> {
     Unit(()), Frame(&'a str), Unchanged(()), Status(bool), Pane(Json<'a>), Names(Json<'a>), Error(&'a str),

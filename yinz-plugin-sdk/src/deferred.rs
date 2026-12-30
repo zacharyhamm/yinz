@@ -2,7 +2,10 @@
 //! hook or an earlier callback can still revoke a matched delivery.
 use crate::{
     palette::{Invocation, Registry},
-    protocol,
+    protocol::{
+        self,
+        postcard::{CallbackSuccess, Request},
+    },
     types::{
         data::EventType,
         pick::{PickCommand, PickOptions},
@@ -373,27 +376,34 @@ impl Host<'_> {
     /// All public command paths meet here, before projecting a typed reply.
     pub(crate) fn direct(
         &mut self,
-        mut command: Json,
+        mut command: Request,
         permission: Option<String>,
-    ) -> Result<Json, Error> {
+    ) -> Result<CallbackSuccess, Error> {
         if permission.as_deref().is_some_and(|s| s.starts_with(PREFIX)) {
             return Err(Error::local("reserved permission id"));
         }
-        let recognized = [
-            "Subscribe",
-            "Unsubscribe",
-            "RunCommand",
-            "WebRequest",
-            "Pick",
-        ]
-        .iter()
-        .any(|tag| command.get(tag).is_some());
-        let decoded = recognized
-            .then(|| protocol::decode_command(command.clone()).ok())
-            .flatten();
-        let (subscribe, events) = match decoded {
-            Some(Command::Subscribe(events)) => (true, events),
-            Some(Command::Unsubscribe(events)) => (false, events),
+        let decoded;
+        let check = match &command {
+            Request::Typed(c) => Some(c.as_ref()),
+            Request::Raw(value) => {
+                let recognized = [
+                    "Subscribe",
+                    "Unsubscribe",
+                    "RunCommand",
+                    "WebRequest",
+                    "Pick",
+                ]
+                .iter()
+                .any(|tag| value.get(tag).is_some());
+                decoded = recognized
+                    .then(|| protocol::decode_command(value.clone()).ok())
+                    .flatten();
+                decoded.as_ref()
+            },
+        };
+        let (subscribe, events) = match check {
+            Some(Command::Subscribe(events)) => (true, events.clone()),
+            Some(Command::Unsubscribe(events)) => (false, events.clone()),
             Some(
                 Command::RunCommand(_, _, _, context, ..)
                 | Command::WebRequest(_, _, _, _, context, ..),
@@ -410,7 +420,15 @@ impl Host<'_> {
                 "workers cannot Subscribe or Unsubscribe. Manage subscriptions in the parent and use generation-tagged replies in the worker",
             ));
         }
-        if !subscribe && let Some(list) = command["Unsubscribe"].as_array_mut() {
+        if let Request::Typed(c) = &mut command
+            && let Command::Unsubscribe(list) = c.as_mut()
+        {
+            list.retain(|e| self.tasks.interests.get(e).is_none_or(|i| i.count == 0));
+        }
+        if !subscribe
+            && let Request::Raw(value) = &mut command
+            && let Some(list) = value["Unsubscribe"].as_array_mut()
+        {
             // Filter the original list, including alternate representations
             // of unit variants understood by the command decoder.
             if events
@@ -452,12 +470,12 @@ impl Host<'_> {
 
     fn send(&mut self, actor: &Actor, command: Command) -> Result<(), Error> {
         let kind = CommandType::from(&command);
-        let command = protocol::encode_command(command).map_err(Error::local)?;
-        let value = self.wire.callback(actor, command, None)?;
+        let value = self.wire.callback(actor, command.into(), None)?;
         Self::ack(kind, value)
     }
-    fn ack(kind: CommandType, value: Json) -> Result<(), Error> {
-        let reply = protocol::decode_typed_reply(&kind, value)
+    fn ack(kind: CommandType, value: CallbackSuccess) -> Result<(), Error> {
+        let reply = value
+            .typed(kind)
             .map_err(|e| Error::Reply(format!("{e:#}")))?;
         match (kind, reply) {
             (CommandType::Pick, TypedReply::Pick(None)) | (_, TypedReply::Unit(())) => Ok(()),
@@ -534,7 +552,6 @@ impl Host<'_> {
         action: Action,
     ) -> Result<TaskId, WaitSetupError> {
         let kind = CommandType::from(&command);
-        let command = protocol::encode_command(command).map_err(Error::local)?;
         let permission = (wait == Wait::Permission).then(|| self.tasks.token(id.serial));
         let subscription = self.tasks.subscription(wait);
         let subscribe = subscription.is_some_and(|e| {
@@ -545,7 +562,7 @@ impl Host<'_> {
         });
         let prepared = self
             .wire
-            .prepare(self.actor, command, permission, subscribe)?;
+            .prepare(self.actor, command.into(), permission, subscribe)?;
         if let Some(event) = subscription {
             self.membership(event, self.actor, true)?;
         }

@@ -20,6 +20,28 @@ fn start(mode: &str, calls: Arc<AtomicUsize>) -> Result<Client> {
 
 fn start_with_policy(mode: &str, calls: Arc<AtomicUsize>, force_json: bool) -> Result<Client> {
     let sdk = matches!(mode, "manifest-sdk" | "deferred");
+    start_peer(mode, sdk, force_json, move |scope, permission, command| {
+        let command = command.decode()?;
+        assert!(sdk, "unexpected callback");
+        assert_eq!(scope, Some(actor()));
+        assert_eq!(permission, None);
+        assert_eq!(
+            yinz_plugin_protocol::reply_model(&CommandType::from(&command)),
+            yinz_plugin_protocol::ReplyModel::Unit
+        );
+        calls.fetch_add(1, Ordering::Relaxed);
+        Granted::new(CommandType::from(&command), TypedReply::Unit(()))
+    })
+}
+
+fn start_peer(
+    mode: &str,
+    sdk: bool,
+    force_json: bool,
+    host: impl FnMut(Option<Actor>, Option<String>, PendingCommand<'_>) -> Result<Granted>
+        + Send
+        + 'static,
+) -> Result<Client> {
     let program = std::env::var_os(if sdk {
         "YINZ_TEST_SDK_RUNNER"
     } else {
@@ -44,14 +66,7 @@ fn start_with_policy(mode: &str, calls: Arc<AtomicUsize>, force_json: bool) -> R
             inherited,
         },
         Default::default(),
-        move |scope, permission, command| {
-            assert!(sdk, "unexpected callback");
-            assert_eq!(scope, Some(actor()));
-            assert_eq!(permission, None);
-            assert!(command.is_object());
-            calls.fetch_add(1, Ordering::Relaxed);
-            Ok(Value::Null)
-        },
+        host,
         |_| Ok(()),
     )
 }
@@ -399,5 +414,83 @@ fn postcard_interrupted_write_never_replays_the_grant() -> Result<()> {
     assert!(turn(&mut client, load()).is_err());
     assert_eq!(written.load(Ordering::Relaxed), 4);
     assert_eq!(calls.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+#[test]
+fn postcard_and_json_authorize_sdk_callbacks_and_never_repeat_an_effect() -> Result<()> {
+    for force_json in [false, true] {
+        for (builtin, interrupt) in [(false, false), (true, false), (false, true)] {
+            let mut env = crate::test_env::test_env();
+            env.builtin_sdk = builtin;
+            env.plugin_id = crate::PluginId::new(9);
+            env.generation = Some(22);
+            env.fixed_grants = true;
+            let owner = env.client_id;
+            env.issued_actors.insert(crate::ClientId::for_attachment(
+                7,
+                yinz_types::render_negotiation::AttachmentGeneration(
+                    *uuid::Uuid::parse_str(actor().generation.as_deref().unwrap())?.as_bytes(),
+                ),
+            ));
+            let subscriptions = env.subscriptions.clone();
+            let effects = Arc::new(AtomicUsize::new(0));
+            let count = effects.clone();
+            let mut client = start_peer(
+                "callback-check",
+                true,
+                force_json,
+                move |scope, permission, command| {
+                    assert_eq!(scope, Some(actor()));
+                    let result = dispatch_scoped(&mut env, scope, permission, || {
+                        let command = command.decode()?;
+                        if matches!(command, PluginCommand::Subscribe(_)) {
+                            count.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Ok(command)
+                    });
+                    assert_eq!(env.client_id, owner);
+                    result
+                },
+            )?;
+            assert_eq!(
+                client.codec(),
+                if force_json { "json/1" } else { CAPABILITY }
+            );
+            initialize(&mut client, false)?;
+            if interrupt {
+                let stop = client.interruption_handle();
+                client.test_runtime().observe(move |event| {
+                    if matches!(event, Observation::HostEnd(_)) {
+                        stop.interrupt();
+                    }
+                    Instant::now()
+                });
+            }
+            let load = || Op::ConfiguredLoad {
+                configuration: BTreeMap::new(),
+                initial_render: false,
+            };
+            let outcome = client.group().call(Some(Entry::Enter(actor())), load());
+            if interrupt {
+                assert!(outcome.is_err());
+                assert!(client.test_runtime().reaped_status()().is_some());
+                assert!(turn(&mut client, load()).is_err());
+            } else {
+                let outcome = outcome?;
+                assert!(outcome.result?.loaded);
+                assert!(outcome
+                    .logs
+                    .contains(if builtin { "bundled" } else { "external" }));
+            }
+            // This peer sends exactly one valid Subscribe and then only queries
+            // or invalid input. The synchronous host owns all effects.
+            assert_eq!(effects.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                *subscriptions.lock().unwrap(),
+                [EventType::InputReceived].into()
+            );
+        }
+    }
     Ok(())
 }

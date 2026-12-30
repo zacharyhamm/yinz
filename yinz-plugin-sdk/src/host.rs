@@ -43,11 +43,15 @@ impl Host<'_> {
     }
     /// Send an opaque bare command and preserve its success JSON.
     pub fn raw_json(&mut self, command: Json) -> Result<Json, Error> {
-        self.direct(command, None)
+        self.direct(protocol::postcard::Request::Raw(command), None)?
+            .raw()
+            .map_err(Error::wire)
     }
     /// Encode the typed command, leaving its success JSON untouched.
     pub fn call_raw(&mut self, command: PluginCommand) -> Result<Json, Error> {
-        self.raw_json(protocol::encode_command(command).map_err(Error::local)?)
+        self.direct(command.into(), None)?
+            .raw()
+            .map_err(Error::wire)
     }
     fn typed(
         &mut self,
@@ -55,14 +59,14 @@ impl Host<'_> {
         permission_id: Option<String>,
     ) -> Result<TypedReply, Error> {
         let kind = CommandType::from(&command);
-        let command = protocol::encode_command(command).map_err(Error::local)?;
-        let value = self.direct(command, permission_id)?;
-        protocol::decode_typed_reply(&kind, value).map_err(|e| {
-            Error::Reply(format!(
-                "expected {:?}: {e:#}",
-                protocol::reply_model(&kind)
-            ))
-        })
+        self.direct(command.into(), permission_id)?
+            .typed(kind)
+            .map_err(|e| {
+                Error::Reply(format!(
+                    "expected {:?}: {e:#}",
+                    protocol::reply_model(&kind)
+                ))
+            })
     }
     /// Send one command and validate the granted success against its model.
     /// Host errors remain available verbatim in [Error::Host].

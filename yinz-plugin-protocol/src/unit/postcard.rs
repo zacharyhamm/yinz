@@ -139,10 +139,25 @@ fn samples() -> Vec<Packet<'static>> {
                 value: Child(Data::Bytes(Bytes(&[0, 255, 128]))),
             }]),
         }),
+        Packet::HostCallV2(BoundCall {
+            exchange_id: 3,
+            actor: Some(None),
+            permission_id: None,
+            model: Model::String(()),
+            command: Json(r#""GetYinzVersion""#),
+        }),
         Packet::HostReply(HostReply {
             exchange_id: 3,
             next_id: 4,
             reply: Reply::Ok(Data::Json(Json("true"))),
+        }),
+        Packet::HostReplyV2(BoundReply {
+            exchange_id: 3,
+            next_id: 4,
+            reply: Answer::Ok(Success {
+                model: Model::String(()),
+                value: Json(r#""1.0""#),
+            }),
         }),
         Packet::Finished(Finished {
             exchange_id: 4,

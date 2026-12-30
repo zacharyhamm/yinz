@@ -157,7 +157,9 @@ impl Client {
     pub fn command(
         launch: CommandLaunch<'_>,
         cancel: Cancellation,
-        host: impl FnMut(Option<Actor>, Option<String>, Value) -> Result<Value> + Send + 'static,
+        host: impl FnMut(Option<Actor>, Option<String>, PendingCommand<'_>) -> Result<Granted>
+            + Send
+            + 'static,
         sink: impl FnMut(&[u8]) -> std::io::Result<()> + Send + 'static,
     ) -> Result<Self> {
         let argv: Vec<_> = std::iter::once(launch.program.as_os_str())

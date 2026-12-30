@@ -81,7 +81,7 @@ impl Codec {
     }
 }
 
-fn opaque(value: &impl serde::Serialize) -> Result<String> {
+pub(super) fn opaque(value: &impl serde::Serialize) -> Result<String> {
     let mut frame = FrameCodec::new(MAX_JSON)
         .encode_json(value)
         .context("stage opaque JSON")?;
@@ -102,13 +102,13 @@ fn data(value: Data<'_>) -> Result<v::Json> {
     json(text)
 }
 
-fn actor(a: &v::Actor) -> Actor<'_> {
+pub(super) fn actor(a: &v::Actor) -> Actor<'_> {
     Actor {
         id: a.id,
         generation: a.generation.as_deref(),
     }
 }
-fn owned(a: Actor<'_>) -> v::Actor {
+pub(super) fn owned(a: Actor<'_>) -> v::Actor {
     v::Actor {
         id: a.id,
         generation: a.generation.map(str::to_owned),
@@ -173,21 +173,12 @@ impl Negotiated {
                 incarnation: i.server.incarnation.as_deref(),
                 runner: Json(&opaque(&i.runner)?),
             })),
-            Host::HostReply(r) => {
-                let text;
-                let reply = match &r.reply {
-                    Ok(value) => {
-                        text = opaque(value)?;
-                        Reply::Ok(Data::Json(Json(&text)))
-                    },
-                    Err(message) => Reply::Err(message),
-                };
-                send(Packet::HostReply(HostReply {
-                    exchange_id: r.exchange_id,
-                    next_id: r.next_id,
-                    reply,
-                }))
-            },
+            Host::HostReply(r) => self.answer(
+                r.exchange_id,
+                r.next_id,
+                Model::Legacy(()),
+                r.reply.as_ref().map_err(Clone::clone),
+            ),
             Host::Call(c) => self.operation(c),
         }
     }
@@ -420,6 +411,16 @@ fn host_message(packet: Packet<'_>) -> Result<Host> {
                 runner: json(i.runner)?,
             }))
         },
+        Packet::HostReplyV2(r) => {
+            return Ok(Host::HostReply(v::HostReply {
+                exchange_id: r.exchange_id,
+                next_id: r.next_id,
+                reply: match r.reply {
+                    Answer::Ok(success) => Ok(json(success.value)?),
+                    Answer::Err(s) => Err(s.into()),
+                },
+            }))
+        },
         Packet::HostReply(r) => {
             return Ok(Host::HostReply(v::HostReply {
                 exchange_id: r.exchange_id,
@@ -580,14 +581,12 @@ impl Negotiated {
         let f = match message {
             Runner::Ready(_) => bail!("Ready must use JSON"),
             Runner::HostCall(c) => {
-                return self.encode(
-                    RunnerToHost,
-                    &Packet::HostCall(HostCall {
-                        exchange_id: c.exchange_id,
-                        actor: c.actor.as_ref().map(|scope| scope.as_ref().map(actor)),
-                        permission_id: c.permission_id.as_deref(),
-                        command: Data::Json(Json(&opaque(&c.command)?)),
-                    }),
+                return self.callback(
+                    c.exchange_id,
+                    c.actor.as_ref(),
+                    c.permission_id.as_deref(),
+                    &Model::raw(&c.command)?,
+                    &opaque(&c.command)?,
                 )
             },
             Runner::Finished(f) => f,
@@ -701,7 +700,7 @@ impl Negotiated {
     }
 }
 
-fn runner_message(packet: Packet<'_>) -> Result<Runner> {
+pub(super) fn runner_message(packet: Packet<'_>) -> Result<Runner> {
     let (
         exchange_id,
         value,
@@ -714,6 +713,16 @@ fn runner_message(packet: Packet<'_>) -> Result<Runner> {
         error_detail,
         edit,
     ) = match packet {
+        Packet::HostCallV2(c) => {
+            let command = json(c.command)?;
+            ensure!(Model::raw(&command)? == c.model, "mismatched reply model");
+            return Ok(Runner::HostCall(v::HostCall {
+                exchange_id: c.exchange_id,
+                actor: c.actor.map(|s| s.map(owned)),
+                permission_id: c.permission_id.map(str::to_owned),
+                command,
+            }));
+        },
         Packet::HostCall(c) => {
             return Ok(Runner::HostCall(v::HostCall {
                 exchange_id: c.exchange_id,

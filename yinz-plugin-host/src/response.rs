@@ -45,6 +45,20 @@ pub(crate) fn layout_parsing_error(error: LayoutParsingError) -> anyhow::Error {
     }
 }
 
+pub(crate) fn guest_success(
+    kind: &CommandType,
+    reply: TypedReply,
+) -> Result<yinz_plugin_protocol::postcard::Granted> {
+    #[cfg(test)]
+    crate::reply_verifier::preflight(kind, &reply);
+    let success = yinz_plugin_protocol::postcard::Granted::new(*kind, reply)?;
+    #[cfg(test)]
+    if crate::reply_verifier::capture().is_some() {
+        crate::reply_verifier::wire(kind, &success.raw()?);
+    }
+    Ok(success)
+}
+
 pub(crate) fn granted(kind: &CommandType, reply: TypedReply) -> Result<DecodedResponse> {
     #[cfg(test)]
     crate::reply_verifier::preflight(kind, &reply);

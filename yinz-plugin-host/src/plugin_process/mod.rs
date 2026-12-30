@@ -27,11 +27,15 @@ use yinz_types::data::{
 use yinz_types::input::actions::ActionKind;
 
 use crate::plugin_map::{PluginEnv, CANCELLED_BY_HOST};
+#[cfg(test)]
 use crate::response::DecodedResponse;
-use crate::yinz_exports::{
-    check_command_permission, permission_answer_pending, run_plugin_command,
-};
+#[cfg(test)]
+use crate::yinz_exports::run_plugin_command;
 use crate::PluginInstruction;
+use yinz_plugin_protocol::{
+    postcard::{Granted, PendingCommand},
+    TypedReply,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EventAdmission {
@@ -649,10 +653,12 @@ impl PluginProcess {
         };
         let stderr = stderr_tag(&tag, generation, worker);
         let worker_started = Instant::now();
-        let host_callback = move |actor, permission_id, command: Value| {
+        let host_callback = move |actor, permission_id, command: PendingCommand<'_>| {
             #[cfg(test)]
-            if let Some(name) = command.as_str().filter(|s| s.starts_with("describe-")) {
-                marker.record(Report::Command(name.into()));
+            if command.text().starts_with("\"describe-")
+                && let Ok(name) = serde_json::from_str(command.text())
+            {
+                marker.record(Report::Command(name));
             }
             let mut host = commands
                 .lock()
@@ -660,7 +666,7 @@ impl PluginProcess {
             let env = host
                 .as_mut()
                 .context("host commands are unavailable during module initialization")?;
-            dispatch(env, actor, permission_id, command)
+            dispatch_scoped(env, actor, permission_id, || command.decode())
         };
         let report = move |bytes: &[u8]| {
             let text = String::from_utf8_lossy(bytes);
@@ -1537,12 +1543,25 @@ pub(crate) fn dispose_generation(generation: u64) {
     RUNTIMES.with(|runtimes| runtimes.borrow_mut().remove(&generation));
 }
 
+#[cfg(test)]
 pub(crate) fn dispatch(
     env: &mut PluginEnv,
     actor: Option<Actor>,
     permission_id: Option<String>,
     command: Value,
 ) -> Result<Value> {
+    dispatch_scoped(env, actor, permission_id, || {
+        yinz_plugin_protocol::decode_command(command)
+    })?
+    .raw()
+}
+
+fn dispatch_scoped(
+    env: &mut PluginEnv,
+    actor: Option<Actor>,
+    permission_id: Option<String>,
+    command: impl FnOnce() -> Result<PluginCommand>,
+) -> Result<Granted> {
     let Some(actor) = actor else {
         return dispatch_command(env, command, permission_id);
     };
@@ -1590,15 +1609,14 @@ fn warn_slow_host_command(env: &PluginEnv, command_type: CommandType, elapsed: D
 
 fn dispatch_command(
     env: &mut PluginEnv,
-    value: Value,
+    decode: impl FnOnce() -> Result<PluginCommand>,
     permission_id: Option<String>,
-) -> Result<Value> {
+) -> Result<Granted> {
     if env.cancel.load(Ordering::Acquire) {
         env.cancel_tripped.store(true, Ordering::Release);
         bail!(CANCELLED_BY_HOST);
     }
-    let command =
-        yinz_plugin_protocol::decode_command(value).context("invalid yinz command or arguments")?;
+    let command = decode().context("invalid yinz command or arguments")?;
     let command_type = CommandType::from(&command);
     // Trace request kinds only so in-process tests can count work across a queued rerun.
     if matches!(
@@ -1634,50 +1652,20 @@ fn dispatch_command(
         let _accepted = crate::reply_verifier::request("Accepted", key);
         #[cfg(test)]
         let _command = crate::reply_verifier::command(env, command_type);
-        let reply = yinz_plugin_protocol::TypedReply::Unit(());
-        #[cfg(test)]
-        crate::reply_verifier::preflight(&command_type, &reply);
-        let result = yinz_plugin_protocol::encode_host_reply(&command_type, reply);
-        #[cfg(test)]
-        if let Ok(v) = &result {
-            crate::reply_verifier::wire(&command_type, v)
-        }
-        return result;
-    }
-    if let (PermissionStatus::Denied, Some(permission)) = check_command_permission(env, &command) {
-        if permission_answer_pending(env) {
-            bail!("'{command_type}' requires '{permission}'; wait for PermissionRequestResult before calling it");
-        }
-        if env.fixed_grants {
-            bail!("'{command_type}' requires '{permission}'; add \"{permission}\" to permissions in plugin.kdl and reload the plugin");
-        }
-        bail!("'{command_type}' requires '{permission}'; request it with RequestPluginPermissions");
+        return crate::response::guest_success(&command_type, TypedReply::Unit(()));
     }
     let started = Instant::now();
     #[cfg(test)]
     let _command = crate::reply_verifier::command(env, command_type);
-    let result = run_plugin_command(env, command);
+    let result = crate::yinz_exports::run_guest_command(env, command);
     warn_slow_host_command(env, command_type, started.elapsed());
-    match result.map_err(|error| {
+    result.map_err(|error| {
         if error.is::<crate::response::GuestError>() {
             error
         } else {
             error.context("yinz command failed")
         }
-    })? {
-        DecodedResponse::Json(value) => Ok(value),
-        DecodedResponse::Bytes(bytes) => {
-            let result = yinz_plugin_protocol::encode_host_reply(
-                &command_type,
-                yinz_plugin_protocol::TypedReply::FsRead(bytes),
-            );
-            #[cfg(test)]
-            if let Ok(v) = &result {
-                crate::reply_verifier::wire(&command_type, v)
-            }
-            result
-        },
-    }
+    })
 }
 
 fn deliver_permission(
