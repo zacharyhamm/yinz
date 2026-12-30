@@ -23,7 +23,7 @@ pub(super) struct Budget {
 impl Budget {
     pub(super) fn for_message(id: u16) -> Self {
         Self {
-            command: id == 2,
+            command: id == 2 || (1000..2000).contains(&id),
             ..Default::default()
         }
     }
@@ -287,26 +287,62 @@ macro_rules! record {
     };
 }
 
-// Postcard's Serde enum tags are zero-based indices in declaration order.
-type ReadVariant<'a, T> = fn(&mut Reader<'a>, usize) -> Result<T>;
+mod tags;
+
+// Individual messages commit to the selected branch alone. Nested sums
+// still include every possible branch, ordered by their fixed tag numbers.
+pub(super) trait Cases {
+    fn case(&self) -> &'static str;
+    fn branch(name: &str) -> String;
+    fn enclosing(name: &str, body: String) -> String;
+}
 macro_rules! variants {
     ($name:ident $(<$life:lifetime>)? { $($variant:ident($ty:ty)),+ $(,)? }) => {
-        #[derive(Debug, Clone, PartialEq, Serialize)]
+        #[derive(Debug, Clone, PartialEq)]
         pub enum $name $(<$life>)? { $($variant($ty)),+ }
+
+        impl $(<$life>)? Serialize for $name $(<$life>)? {
+            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                match self { $(Self::$variant(v) =>
+                    (tags::$name::$variant as u32, v).serialize(s)),+ }
+            }
+        }
+
+        impl $(<$life>)? Cases for $name $(<$life>)? {
+            fn case(&self) -> &'static str {
+                match self { $(Self::$variant(_) => stringify!($variant)),+ }
+            }
+            fn enclosing(name: &str, body: String) -> String {
+                match name {
+                    $(stringify!($variant) => format!("{}<{}={}:{}>", stringify!($name),
+                        tags::$name::$variant as u32, name, body),)+
+                    _ => panic!("unknown {} branch {name}", stringify!($name)),
+                }
+            }
+            fn branch(name: &str) -> String {
+                match name {
+                    $(stringify!($variant) => Self::enclosing(name, <$ty>::layout()),)+
+                    _ => panic!("unknown {} branch {name}", stringify!($name)),
+                }
+            }
+        }
 
         impl<'a> Wire<'a> for $name $(<$life>)? {
             fn read(input: &mut Reader<'a>, depth: usize) -> Result<Self> {
-                let tag = input.take::<u32>()? as usize;
-                let readers: &[ReadVariant<'a,Self>] =
-                    &[$(|r, d| Ok(Self::$variant(<$ty>::read(r, d)?))),+];
-                readers.get(tag).context("unknown Postcard variant")?(input, depth)
+                match input.take::<u32>()? {
+                    $(tag if tag == tags::$name::$variant as u32 =>
+                        Ok(Self::$variant(<$ty>::read(input, depth)?)),)+
+                    _ => anyhow::bail!("unknown Postcard variant"),
+                }
             }
             fn check(&self, b: &mut Budget, depth: usize) -> Result<()> {
                 match self { $(Self::$variant(v) => v.check(b, depth)),+ }
             }
             fn layout() -> String {
-                let tags = [$(format!("{}:{}", stringify!($variant), <$ty>::layout())),+];
-                format!("{}<{}>", stringify!($name), tags.iter().enumerate()
+                let mut tags = [$( (tags::$name::$variant as u32,
+                    format!("{}:{}", stringify!($variant), <$ty>::layout())) ),+];
+                tags.sort_unstable_by_key(|(tag, _)| *tag);
+                format!("{}<{}>", stringify!($name), tags.into_iter()
                     .map(|(i,t)| format!("{i}={t}")).collect::<Vec<_>>().join(","))
             }
         }
@@ -419,9 +455,23 @@ record!(Terminal {
 
 #[macro_use]
 mod events;
-#[cfg(test)]
 pub(super) use events::Project;
 pub use events::*;
 pub mod controls;
 pub(super) use controls::{control_json, validate_target};
 pub use controls::{Control, ControlCall, ControlModel, ControlSuccess, ControlValue};
+
+use controls::{Direct, DirectValue};
+variants!(RequestBody<'a> {
+    Direct(Box<Direct<'a>>), Configuration(Box<ConfigCommand<'a>>),
+    Control(Box<Control<'a>>), Service(Box<ServiceCommand<'a>>)
+});
+variants!(SuccessBody<'a> {
+    Direct(Box<DirectValue<'a>>), Configuration(Box<ConfigSuccess<'a>>),
+    Control(Box<ControlValue<'a>>), Service(Box<ServiceSuccess<'a>>)
+});
+record!(RequestHeader {
+    exchange_id: u64, actor: Option<Option<Actor<'a>>>, permission_id: Option<&'a str>,
+    success: (u16, u16), error: (u16, u16), completions: Vec<(u16,u16)>
+});
+record!(@impl ReplyHeader { exchange_id: u64, next_id: u64, command: u16 });

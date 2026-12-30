@@ -19,30 +19,30 @@ mod delivery_baseline;
 #[path = "mixed_release.rs"]
 mod mixed_release;
 
-const SDK_REVISIONS: [(u16, u16); 22] = [
-    (1, 1),
-    (2, 4),
-    (3, 4),
-    (4, 2),
-    (5, 2),
-    (6, 6),
-    (7, 1),
-    (8, 1),
-    (9, 1),
-    (10, 1),
-    (11, 1),
-    (12, 1),
-    (13, 1),
-    (14, 2),
-    (15, 2),
-    (16, 2),
-    (17, 2),
-    (18, 1),
-    (19, 1),
-    (20, 6),
-    (21, 1),
-    (22, 1),
-];
+// Pin the expected current SDK selection independently of the registry.
+fn sdk_revisions() -> Vec<(u16, u16)> {
+    [1, 5]
+        .into_iter()
+        .chain(7..=19)
+        .chain(30..=36)
+        .chain(40..=42)
+        .chain(100..=165)
+        .chain(300..=365)
+        .chain(1000..=1302)
+        .chain(2000..=2302)
+        .chain(3000..=3302)
+        .map(|id| {
+            (
+                id,
+                if matches!(id, 5 | 14..=17 | 105 | 305) {
+                    2
+                } else {
+                    1
+                },
+            )
+        })
+        .collect()
+}
 
 fn fixture(mode: &str, pane: &str) -> (tempfile::TempDir, PathBuf) {
     let dir = tempdir().unwrap();
@@ -833,7 +833,7 @@ permissions "ReadApplicationState"
             if codec == "json/1" {
                 assert!(revisions.is_empty());
             } else {
-                assert_eq!(revisions, &SDK_REVISIONS);
+                assert_eq!(revisions, &sdk_revisions());
             }
             let record =
                 format!("generation={generation} phase=worker_ready role={role} codec={codec} ");
@@ -6116,7 +6116,7 @@ fn check_sdk_round_trip(runner: &Path, binary: bool) {
             );
             assert_eq!(
                 runtime.selected_revisions(),
-                if binary { &SDK_REVISIONS[..] } else { &[] }
+                if binary { sdk_revisions() } else { vec![] }
             );
             // The status probe holds a weak reference. Keep the process handle through join.
             observed

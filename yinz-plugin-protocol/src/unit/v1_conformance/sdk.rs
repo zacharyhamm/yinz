@@ -85,10 +85,10 @@ fn postcard_sdk_rejects_padded_control_and_worker_without_event() -> Result<()> 
         let expected = if missing_event {
             assert!(ready.supports("workers"));
             let mut offer: Json = CODEC.read_json(&mut handshake.offer()?.as_slice())?;
-            offer["PostcardOffer"]["revisions"]
+            offer["PostcardMessages"]["revisions"]
                 .as_array_mut()
                 .unwrap()
-                .retain(|r| r["id"] != 20);
+                .retain(|r| !(300..500).contains(&r["id"].as_u64().unwrap()));
             let frame = CODEC.encode_json(&offer)?;
             writer.write_all(&frame)?;
             let (selection, negotiated) = handshake.respond(&frame)?;

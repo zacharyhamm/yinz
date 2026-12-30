@@ -6,6 +6,7 @@ use crate::{
 use std::io::{self, Read, Write};
 use yinz_plugin_protocol::postcard::{
     CallbackSuccess, Codec, ExpectedReply, Handshake, Request, Startup, CAPABILITY,
+    MESSAGE_CAPABILITY,
 };
 
 pub(crate) trait Transport: Read + Write {
@@ -72,7 +73,7 @@ impl<T: Transport> Wire<T> {
             capabilities.extend(["workers", "describe", "describe-names"].map(String::from));
         }
         if io.postcard() {
-            capabilities.push(CAPABILITY.into());
+            capabilities.extend([CAPABILITY, MESSAGE_CAPABILITY].map(String::from));
         }
         let ready = Ready {
             exchange_id: 1,

@@ -199,6 +199,12 @@ macro_rules! successes {
     ($($name:ident($ty:ty)),+) => {
         variants!(ConfigSuccess<'a> { $($name($ty)),+ });
         impl<'a> ConfigSuccess<'a> {
+            pub(in crate::postcard) fn name(kind: CommandType) -> &'static str {
+                match reply_model(&kind) {
+                    $(crate::ReplyModel::$name => stringify!($name),)+
+                    _ => panic!("unregistered configuration success for {kind}"),
+                }
+            }
             pub(in crate::postcard) fn project(reply: &'a TypedReply) -> Result<Self> {
                 if let TypedReply::Configuration(s) = reply {
                     let nodes = s.saved.iter().chain(&s.actions)

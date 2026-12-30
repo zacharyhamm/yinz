@@ -182,14 +182,18 @@ Hello and Ready always use JSON. For a JSON-only runner, omit
 JSON Initialize next. No binary dependency or environment setting is needed.
 
 If Ready advertises that exact capability, a current host normally sends
-a JSON PostcardOffer. Expect JSON Initialize instead for a shared parent
+a JSON PostcardOffer. Advertise `yinz-postcard-messages/1` as well to
+receive [PostcardMessages](PLUGIN_POSTCARD.md#independent-message-selection)
+from current hosts. Each pipe selects independent revisions for individual
+events, commands, results and errors. Keep accepting the original bounded
+PostcardOffer from older hosts. Expect JSON Initialize for a shared parent
 advertising `pipe` and all its workers, which can reply to named commands.
 Also accept JSON Initialize from older hosts and hosts forcing JSON.
 Reply to an offer with PostcardSelection or a valid
 PostcardDecline on grant 1. After selection, use the negotiated binary
 layout from Initialize through cleanup. A decline keeps the stream on
 JSON. Invalid negotiation ends the process. Never retry a call on another
-codec. See the [handshake transcript](PLUGIN_POSTCARD.md#handshake-and-grants)
+codec. See the [handshake transcript](PLUGIN_POSTCARD.md#original-handshake-and-grants)
 and [message registry](PLUGIN_POSTCARD.md#envelope-1).
 
 Each parent and worker chooses independently. Check `phase=worker_ready`

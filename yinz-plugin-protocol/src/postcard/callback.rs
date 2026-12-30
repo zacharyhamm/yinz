@@ -3,8 +3,11 @@
 //! Revision 4 binds service requests to command-specific binary replies.
 //! Typed controls share the v1 actor, grant, permission and dispatch path.
 use super::*;
+mod individual;
 use crate::{reply_model, v1 as v, ReplyModel, TypedReply};
 use anyhow::bail;
+pub(super) use individual::individual_raw;
+use messages::Body as MessageBody;
 use serde::{de, Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 use std::collections::BTreeMap;
@@ -70,6 +73,7 @@ fn direct(kind: CommandType) -> bool {
 
 /// A producer success checked against its originating command.
 pub struct Granted {
+    kind: CommandType,
     model: Model,
     payload: Payload,
 }
@@ -86,7 +90,7 @@ enum Payload {
 macro_rules! models {
     ($($name:ident),*) => {
         impl Model {
-            fn for_kind(kind: CommandType) -> Result<Self> {
+            pub(super) fn for_kind(kind: CommandType) -> Result<Self> {
                 if !direct(kind) {
                     return Ok(Self::Legacy(()));
                 }
@@ -144,7 +148,7 @@ macro_rules! models {
                 } else {
                     Payload::Native(Box::new(reply))
                 };
-                Ok(Self { model, payload })
+                Ok(Self { kind, model, payload })
             }
 
             #[cfg(feature = "test-support")]
@@ -164,7 +168,14 @@ macro_rules! models {
 
         impl Codec {
             pub fn encode_success(&self, id: u64, next: u64, success: Granted) -> Result<Vec<u8>> {
-                let Granted { model, payload } = success;
+                let Granted { kind, model, payload } = success;
+                if let Self::Postcard(n)=self && n.individual() {
+                    let reply = match &payload {
+                        Payload::Configuration(_,r)|Payload::Control(_,r)|Payload::Service(_,r)|Payload::Native(r)=>r,
+                        Payload::Legacy(_)=>bail!("missing native success"),
+                    };
+                    return n.success(id,next,kind,reply)
+                }
                 match payload {
                     Payload::Configuration(kind, reply) => {
                         if let Self::Postcard(n) = self && (n.has(3, 3) || n.has(3, 4)) {
@@ -391,6 +402,8 @@ impl Model {
 /// Local grant state. Keep the published revision 2 Model unchanged.
 #[derive(Clone)]
 pub enum ExpectedReply {
+    Raw,
+    Individual(CommandType),
     Previous(Model),
     Configuration(CommandType),
     Control(CommandType),
@@ -423,6 +436,8 @@ impl CallbackSuccess {
 /// Borrow the application payload until the grant and actor have been checked.
 pub struct CommandBody<'a>(Body<'a>);
 enum Body<'a> {
+    Raw(&'a str),
+    Individual(CommandType, Vec<(u16, u16)>, RequestBody<'a>),
     Text(&'a str, Option<Model>),
     V3(RequestV3<'a>),
     Control(Box<Control<'a>>, ControlModel),
@@ -451,9 +466,33 @@ impl<'de> de::Visitor<'de> for CommandTag {
 }
 
 impl CommandBody<'_> {
-    fn decode(self, codec: &Codec) -> Result<PluginCommand> {
+    pub fn origin(&self) -> Option<CommandType> {
+        match self.0 {
+            Body::Individual(kind, ..) => Some(kind),
+            _ => None,
+        }
+    }
+    fn decode(self, codec: &Codec, worker: bool) -> Result<PluginCommand> {
         let v4 = matches!(self.0, Body::V4(_));
         let (text, model, other) = match self.0 {
+            Body::Raw(text) => {
+                let kind = serde_json::Deserializer::from_str(text)
+                    .deserialize_any(CommandTag)
+                    .context("read raw command tag")?;
+                bail!("malformed or unbound raw request for {kind}")
+            },
+            Body::Individual(kind, paths, body) => {
+                let Codec::Postcard(n) = codec else {
+                    bail!("expected Postcard")
+                };
+                let command = body.command()?;
+                ensure!(kind == CommandType::from(&command), "wrong command ID");
+                ensure!(
+                    paths == n.completions(&command, worker)?,
+                    "wrong completion paths"
+                );
+                return Ok(command);
+            },
             Body::Control(command, model) => {
                 ensure!(
                     matches!(codec, Codec::Postcard(n) if n.controls()?),
@@ -531,7 +570,7 @@ impl<'a> PendingCommand<'a> {
     }
 
     pub fn decode(self) -> Result<PluginCommand> {
-        let command = self.body.decode(self.codec)?;
+        let command = self.body.decode(self.codec, self.session.is_worker())?;
         self.codec.admit(self.session, &command)?;
         Ok(command)
     }
@@ -539,11 +578,14 @@ impl<'a> PendingCommand<'a> {
     #[cfg(feature = "test-support")]
     pub fn text(&self) -> &str {
         match &self.body.0 {
-            Body::Text(text, _) => text,
+            Body::Raw(text) | Body::Text(text, _) => text,
             Body::V3(RequestV3::Other(c)) | Body::V4(RequestV4::Previous(RequestV3::Other(c))) => {
                 c.command.0
             },
-            Body::V3(RequestV3::Configuration(_)) | Body::V4(_) | Body::Control(..) => "",
+            Body::Individual(..)
+            | Body::V3(RequestV3::Configuration(_))
+            | Body::V4(_)
+            | Body::Control(..) => "",
         }
     }
 }
@@ -679,6 +721,9 @@ impl Codec {
     /// new request format cannot assume the peer selected its reply format.
     fn check_pair(&self) -> Result<()> {
         if let Self::Postcard(n) = self {
+            if n.individual() {
+                return n.check_terminal(30);
+            }
             ensure!(
                 (1..=4).any(|rev| n.has(2, rev) && n.has(3, rev)),
                 "no matching HostReply revision"
@@ -719,6 +764,10 @@ impl Codec {
             check_context_copies(action, context, bytes, items)?;
         }
         if let Self::Postcard(n) = self {
+            if n.individual() {
+                n.pair(command.into())?;
+                n.completions(command, worker)?;
+            }
             let typed = n.typed_events(worker);
             if matches!(command, RunAction(..) | OverrideLayout(..)) {
                 ensure!(
@@ -788,6 +837,48 @@ impl Codec {
     ) -> Result<(v::HostCall<ExpectedReply>, Vec<u8>)> {
         self.check_pair()?;
         let codec = FrameCodec::new(limit);
+        if let Self::Postcard(n) = self
+            && n.individual()
+        {
+            let command = match call.command {
+                Request::Raw(value) => individual_raw(value)?,
+                typed => typed,
+            };
+            let actor = call.actor.as_ref();
+            let permission = call.permission_id.as_deref();
+            let (expected, frame) = match command {
+                Request::Raw(value) => (
+                    ExpectedReply::Raw,
+                    n.raw_request(call.exchange_id, actor, permission, &value)?,
+                ),
+                Request::Typed(command) => {
+                    self.admit(session, &command)?;
+                    let kind = CommandType::from(command.as_ref());
+                    (
+                        ExpectedReply::Individual(kind),
+                        n.request(
+                            call.exchange_id,
+                            actor,
+                            permission,
+                            &command,
+                            session.is_worker(),
+                        )?,
+                    )
+                },
+            };
+            codec
+                .checked_size(frame.len() - HEADER_LEN)
+                .context("runner frame limit")?;
+            return Ok((
+                v::HostCall {
+                    exchange_id: call.exchange_id,
+                    actor: call.actor,
+                    permission_id: call.permission_id,
+                    command: expected,
+                },
+                frame,
+            ));
+        }
         let kind = match &call.command {
             Request::Typed(c) => Some(CommandType::from(c.as_ref())),
             Request::Raw(value) => raw_kind(value),
@@ -907,6 +998,29 @@ impl Codec {
                 Incoming::Finished(f) => return Ok(Response::Finished(f)),
             },
             Self::Postcard(n) => match n.decode_payload(RunnerToHost, payload)? {
+                Packet::Individual(m) => match m.body {
+                    MessageBody::Finished(f) => {
+                        let v::RunnerMessage::Finished(f) =
+                            lifecycle::runner_message(Packet::FinishedV2(f))?
+                        else {
+                            bail!("expected Finished")
+                        };
+                        return Ok(Response::Finished(f));
+                    },
+                    MessageBody::Raw(h, text) => (
+                        h.exchange_id,
+                        h.actor.map(|a| a.map(lifecycle::owned)),
+                        h.permission_id.map(str::to_owned),
+                        Body::Raw(text.0),
+                    ),
+                    MessageBody::Command(kind, h, body) => (
+                        h.exchange_id,
+                        h.actor.map(|a| a.map(lifecycle::owned)),
+                        h.permission_id.map(str::to_owned),
+                        Body::Individual(kind, h.completions, body),
+                    ),
+                    _ => bail!("expected runner response"),
+                },
                 Packet::ControlCall(c) => {
                     ensure!(n.controls()?, "unpaired control");
                     (
@@ -962,6 +1076,55 @@ impl Codec {
         }))
     }
 
+    /// Scripted peers can answer an opaque command. The production host
+    /// always rejects this request before invoking a command handler.
+    pub fn encode_raw_success(&self, id: u64, next: u64, value: &v::Json) -> Result<Vec<u8>> {
+        let Self::Postcard(n) = self else {
+            bail!("expected Postcard")
+        };
+        n.raw_paths()?;
+        n.message(
+            41,
+            MessageBody::RawSuccess(
+                ReplyHeader {
+                    exchange_id: id,
+                    next_id: next,
+                    command: 40,
+                },
+                Json(&lifecycle::opaque(value)?),
+            ),
+        )
+    }
+
+    pub fn encode_denial_for(
+        &self,
+        origin: Option<CommandType>,
+        id: u64,
+        next: u64,
+        error: String,
+    ) -> Result<Vec<u8>> {
+        if let Self::Postcard(n) = self
+            && n.individual()
+        {
+            if let Some(kind) = origin {
+                return n.denial(id, next, kind, &error);
+            }
+            n.raw_paths()?;
+            return n.message(
+                42,
+                MessageBody::RawError(
+                    ReplyHeader {
+                        exchange_id: id,
+                        next_id: next,
+                        command: 40,
+                    },
+                    &error,
+                ),
+            );
+        }
+        self.encode_denial(id, next, error)
+    }
+
     pub fn encode_denial(&self, id: u64, next: u64, error: String) -> Result<Vec<u8>> {
         self.answer::<()>(id, next, Model::Legacy(()), Err(error))
     }
@@ -1009,6 +1172,37 @@ impl Codec {
                 )
             },
             Self::Postcard(n) => match n.decode_payload(HostToRunner, payload)? {
+                Packet::Individual(m) => {
+                    if matches!(expected, ExpectedReply::Raw) {
+                        let (h, reply) = match m.body {
+                            MessageBody::RawSuccess(h, json) => {
+                                (h, Ok(CallbackSuccess::Text(json.0.into())))
+                            },
+                            MessageBody::RawError(h, error) => (h, Err(error.into())),
+                            _ => bail!("wrong raw reply"),
+                        };
+                        return Ok(v::HostReply {
+                            exchange_id: h.exchange_id,
+                            next_id: h.next_id,
+                            reply,
+                        });
+                    }
+                    let ExpectedReply::Individual(origin) = expected else {
+                        bail!("missing expected command")
+                    };
+                    n.pair(origin)?;
+                    match m.body {
+                        MessageBody::Success(kind, h, body) if kind == origin => (
+                            h.exchange_id,
+                            h.next_id,
+                            Ok(CallbackSuccess::Native(kind, Box::new(body.reply(kind)?))),
+                        ),
+                        MessageBody::Error(kind, h, error) if kind == origin => {
+                            (h.exchange_id, h.next_id, Err(error.into()))
+                        },
+                        _ => bail!("wrong answer for {origin}"),
+                    }
+                },
                 Packet::ControlSuccess(r) => {
                     let ExpectedReply::Control(kind) = expected else {
                         bail!("unexpected control success")

@@ -51,7 +51,91 @@ configuration, then start fresh processes. Remove the override and
 repeat the same checks to restore automatic selection. Never change a
 codec midstream or replay a command with an unknown outcome.
 
-## Handshake and grants
+## Independent message selection
+
+The opt-in Rust SDK advertises both `yinz-postcard/1` and
+`yinz-postcard-messages/1` in Ready. The second capability enables the
+[message transcript](../yinz-plugin-protocol/src/unit/postcard/messages.jsonl).
+The first two frames are JSON Hello and Ready. The host sends
+`PostcardMessages` only when it sees both capabilities. A runner recognizes
+the inventory by the offer key. An older host can still send the original
+`PostcardOffer`, which always gets the original small response. Neither
+capability changes the default JSON Initialize path.
+
+The two inventories use the same named revision records and selection
+algorithm described below. For PostcardMessages allow up to 1,536 revisions
+and 262,144 payload bytes per control frame. The complete opening object
+key must fit in the first 65,536 bytes, including whitespace. Check it
+before allocating the remaining body. Use `Handshake::limit()` when
+reading a selection. The current offer has 1,073 revisions. The host
+recomputes the exact sorted selection from both sets of identities.
+Both sides require all mandatory IDs. An unmatched optional ID becomes
+unavailable even when other members of its family match. Never retry a
+missing message using a family ID, a lower unselected revision or JSON.
+
+The [message registry](../yinz-plugin-protocol/src/postcard/messages.rs)
+assigns the following envelope 1 IDs. The
+[frame samples](../yinz-plugin-protocol/src/unit/postcard/messages.hex)
+are sorted by ID and revision. Use the
+[explicit Postcard tags](../yinz-plugin-protocol/src/postcard/wire/tags.rs)
+for every tagged field, independent of language enum order.
+
+| IDs | Direction | Contents |
+|---|---|---|
+| 1, 5, 7–19 | Host to runner | Existing lifecycle layouts in the table below |
+| 30–36 | Runner to host | Finished Unit, Frame, Unchanged, Status, Pane, Names, Error |
+| 40, 41, 42 | Request, success, error | Opaque scripted callback |
+| 100–165 | Host to parent | Individual Update events |
+| 300–365 | Host to worker | Same event numbers plus 200 |
+| 1000–1302 | Runner to host | Individual commands |
+| 2000–2302 | Host to runner | Request ID + 1000, with its own success revision |
+| 3000–3302 | Host to runner | Request ID + 2000, with its own error revision |
+
+Unit, Status and Error are mandatory Finished paths. Each uses the
+Terminal record with its own fixed Outcome tag. A Render needs both
+Frame and Unchanged. Describe needs Pane and DescribeNames needs Names.
+Require Message and at least one worker event for workers. Continue to
+apply Ready capabilities, grants and role checks. IDs 2, 3, 4, 6, 20,
+21 and 22 belong only to the original offer.
+
+Each Update or worker event starts with Call. PaneUpdate IDs 105 and 305
+have two revisions. Revision 1 carries ManifestV1 immediately after Call.
+Reject a present display title anywhere in the manifest, even an empty
+string. Revision 2 carries EventV6 with Previous and PaneUpdate tags
+followed by ManifestV2. All other events currently use revision 1 and the
+corresponding EventV6 branch. Check every tag against the envelope ID.
+For example, ID 109 carries Previous, Report, Timer and the finite f64
+bits. Its revision is independent of both pane IDs.
+
+A command carries RequestHeader with the grant, actor scope, permission
+ID, selected success and error pairs and a sorted list of required
+completion pairs. Each pair is two var-u16 values, ID then revision.
+Follow it with RequestBody, including the family and command tags.
+Use the [native direct projections](../yinz-plugin-protocol/src/postcard/wire/controls/direct.rs)
+for all 44 direct commands and their results. Subscription sets use
+unique parent Update IDs. Configuration, control and service payloads
+reuse their frozen native declarations.
+
+Before sending or dispatching, check the selected request, success,
+error and [completion paths](../yinz-plugin-protocol/src/postcard/callback/individual.rs).
+Compute the list from the actual command and the initiating role. For
+example, a streaming RunCommand requires both output and result on that
+role's pipe. Check a deferred request before sending its subscription.
+A success carries ReplyHeader with grant, successor and original command
+ID, then SuccessBody with the designated family and result tags. An error
+carries the same header followed by a diagnostic string. Bind either to
+the exact outstanding command, even for two commands returning unit.
+Use `Codec::encode_denial_for` with the received command's `origin()`.
+
+A known raw SDK request uses the same selected native path. Raw callers
+recover the v1 success projection, including literal JSON metadata. ID 40
+is reserved for unknown or malformed direct requests. Its RequestHeader
+selects IDs 41 and 42 with no completions, followed by one opaque JSON
+value. A scripted peer can return ReplyHeader with command 40 and
+opaque JSON or a diagnostic string. The production host only denies
+these requests. This path never dispatches a command.
+
+## Original handshake and grants
 
 The [wire transcript](../yinz-plugin-protocol/src/unit/postcard/transcript.jsonl)
 contains four complete JSON payloads in order. Prefix each with its unsigned
@@ -153,7 +237,7 @@ include the prefix, one hexadecimal frame per row.
 | 21 | ControlCall | RunnerToHost | 1 | no |
 | 22 | ControlSuccess | HostToRunner | 1 | no |
 
-## Payloads and evolution
+## Original family payloads and evolution
 
 Use the [wire declarations](../yinz-plugin-protocol/src/postcard/wire.rs)
 in field order. Each call operation has its own ID. Call carries the grant,
@@ -222,8 +306,8 @@ property values use bounded JSON leaves. Setting ranges carry finite f64 bits.
 
 Revision 4 wraps revision 3 in tag 0, including denials. Tag 1 carries
 [service commands](../yinz-plugin-protocol/src/postcard/wire/events/services.rs)
-and their successes. Request and success use the same command index, in
-declaration order. Use this path for raw SDK calls too. The earlier family
+and their successes. Request and success use the same frozen command index from the
+tag table. Use this path for raw SDK calls too. The earlier family
 cannot carry these commands in revision 4. Preserve agent and browser
 payloads as strings and plugin-defined project values as opaque JSON.
 Paths used by commands must be valid UTF-8.
@@ -357,8 +441,11 @@ fitting. A named command gets the usual `failed` result with its original
 call ID. Substitution happens only before writing any bytes. Other oversized
 events are still skipped.
 
-The [registry](../yinz-plugin-protocol/src/postcard.rs) produces the
-dispatcher and both inventories. Each Entry exposes the expanded layout.
+The [original registry](../yinz-plugin-protocol/src/postcard.rs) and
+individual message registry produce the dispatcher and inventories.
+An individual identity expands only the selected branch at each
+message tag and the complete layouts of nested fields and adapters.
+Each Entry exposes the expanded layout.
 The identity hashes the following UTF-8 string without a newline. Substitute
 decimal numbers, the exact registry name and layout, with no added spaces.
 `@Data` and `@Tree` refer back to their enclosing recursive declarations.
@@ -434,7 +521,9 @@ selects Postcard with both environment settings absent. The reload check switche
 from a JSON runner to the SDK and back with outstanding worker replies.
 
 The [Python pane peer](../yinz-plugin-protocol/src/unit/v1_conformance/pane_peer.py)
-has its own pinned identities and byte layouts. Each process implements
-one Update revision and plays either host or runner. All four exchanges
-require Postcard. They check three panes, a revision 4 GetYinzVersion
-callback and the following Tick. A JSON fallback fails the check.
+has its own pinned identities and byte layouts. Each process plays host
+or runner. Four individual exchanges select PaneUpdate revision 1 or 2,
+exchange three panes and a native GetYinzVersion callback, then deliver
+Timer revision 1 on the same Update stream. Four historical exchanges
+continue to check Update 3 or 4, the revision 4 callback and a Tick.
+A JSON fallback fails the check.

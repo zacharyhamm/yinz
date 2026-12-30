@@ -1,4 +1,10 @@
 use super::*;
+// Session and action placements have distinct frozen tag tables.
+mod tags {
+    pub(super) use super::super::super::tags::{
+        Machine, Switch, SwitchResult, WarpPlacement as Placement,
+    };
+}
 
 choices!(Placement => d::WarpPlacement { NewTab, FocusedTab, Floating });
 view!(Connection<'a> => d::ConnectToSession {

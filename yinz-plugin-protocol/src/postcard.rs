@@ -5,15 +5,17 @@ mod callback_shape;
 pub use callback::*;
 mod lifecycle;
 pub use lifecycle::*;
+mod messages;
 mod negotiation;
 mod wire;
 
 use crate::frame::{FrameCodec, HEADER_LEN};
 use crate::v1::CODEC;
 use anyhow::{ensure, Context, Result};
+pub use messages::{Individual, MESSAGES};
 use sha2::{Digest, Sha256};
 use std::sync::LazyLock;
-use wire::{Budget, Reader, Wire};
+use wire::{Budget, Cases, Reader, Wire};
 
 pub use negotiation::*;
 pub use wire::*;
@@ -45,7 +47,8 @@ pub struct Entry {
     pub revision: u16,
     pub layout: String,
     pub identity: String,
-    decode: for<'a> fn(&mut Reader<'a>) -> Result<Packet<'a>>,
+    decode: for<'a> fn(&Entry, &mut Reader<'a>) -> Result<Packet<'a>>,
+    route: Option<messages::Route>,
 }
 
 fn identity(id: u16, name: &str, direction: Direction, revision: u16, layout: &str) -> String {
@@ -75,6 +78,7 @@ macro_rules! registry {
     })+) => {
         #[derive(Debug, Clone, PartialEq)]
         pub enum Packet<'a> {
+            Individual(Box<Individual<'a>>),
             $($($variant($ty<'a>)),+,)+
         }
 
@@ -92,19 +96,20 @@ macro_rules! registry {
                         revision: $revision,
                         identity: identity($id, stringify!($name), direction, $revision, &layout),
                         layout,
-                        decode: |r| Ok(Packet::$variant($ty::read(r, 0)?)),
+                        route: None, decode: |_, r| Ok(Packet::$variant($ty::read(r, 0)?)),
                     });
                 )+
             )+
+            entries.sort_unstable_by_key(|e| (e.id,e.revision));
             entries
         });
 
         impl Packet<'_> {
             pub fn key(&self) -> (u16, u16) {
-                match self { $($(Self::$variant(_) => ($id, $revision)),+,)+ }
+                match self { Self::Individual(m) => m.key, $($(Self::$variant(_) => ($id, $revision)),+,)+ }
             }
             fn encode(&self, entry: &Entry) -> Result<Vec<u8>> {
-                match self { $($(Self::$variant(body) => encode_body(entry, body)),+,)+ }
+                match self { Self::Individual(m) => m.encode(entry), $($(Self::$variant(body) => encode_body(entry, body)),+,)+ }
             }
         }
     }
@@ -140,6 +145,10 @@ registry! {
 fn encode_body<'a>(entry: &Entry, body: &impl Wire<'a>) -> Result<Vec<u8>> {
     body.check(&mut Budget::for_message(entry.id), 0)
         .context("check Postcard value")?;
+    encode_checked(entry, body)
+}
+
+fn encode_checked(entry: &Entry, body: &impl serde::Serialize) -> Result<Vec<u8>> {
     let n = ::postcard::experimental::serialized_size(body).context("measure Postcard body")?;
     let size = CODEC
         .checked_size(ENVELOPE_LEN + n)
@@ -171,17 +180,24 @@ fn payload(codec: FrameCodec, frame: &[u8]) -> Result<&[u8]> {
 
 impl Negotiated {
     fn entry(&self, direction: Direction, key: (u16, u16)) -> Result<&'static Entry> {
-        let entry = self
-            .entries()
-            .find(|e| (e.id, e.revision) == key)
-            .context("unnegotiated message or revision")?;
+        ensure!(self.has(key.0, key.1), "unnegotiated message or revision");
+        let entries = if key.0 < 30 { &REGISTRY } else { &MESSAGES };
+        let index = entries
+            .binary_search_by_key(&key, |e| (e.id, e.revision))
+            .ok()
+            .context("unknown message")?;
+        let entry = &entries[index];
         ensure!(entry.direction == direction, "wrong message direction");
+        if direction == Direction::HostToRunner && entry.id < 1000 {
+            self.check_terminal(entry.id)?;
+        }
         Ok(entry)
     }
 
     /// Stage a complete frame including the length prefix.
     pub fn encode(&self, direction: Direction, packet: &Packet<'_>) -> Result<Vec<u8>> {
         let entry = self.entry(direction, packet.key())?;
+        self.check_paths(packet)?;
         packet.encode(entry).context("encode negotiated packet")
     }
 
@@ -208,8 +224,9 @@ impl Negotiated {
             bytes,
             budget: Budget::for_message(entry.id),
         };
-        let packet = (entry.decode)(&mut input).context("decode negotiated packet")?;
+        let packet = (entry.decode)(entry, &mut input).context("decode negotiated packet")?;
         ensure!(input.bytes.is_empty(), "trailing Postcard bytes");
+        self.check_paths(&packet)?;
         Ok(packet)
     }
 }

@@ -46,6 +46,20 @@ impl Pipe {
             .as_array_mut()
             .unwrap()
             .retain(|r| r["revision"].as_u64().unwrap() <= revision && (palette || r["id"] != 15));
+        Self::from_offer(host, offer)
+    }
+    fn messages(omit: Option<u64>) -> Self {
+        let host = with_capabilities(vec![CAPABILITY.into(), MESSAGE_CAPABILITY.into()]);
+        let mut offer: Json = CODEC
+            .read_json(&mut host.offer().unwrap().as_slice())
+            .unwrap();
+        offer["PostcardMessages"]["revisions"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|row| row["id"].as_u64() != omit);
+        Self::from_offer(host, offer)
+    }
+    fn from_offer(host: Handshake, offer: Json) -> Self {
         let offer = CODEC.encode_json(&offer).unwrap();
         let (selection, negotiated) = host.respond(&offer).unwrap();
         let codec = Codec::Postcard(negotiated.unwrap());
@@ -398,6 +412,9 @@ impl Transport for &mut Pipe {
 }
 
 fn handshake() -> Handshake {
+    with_capabilities(vec![CAPABILITY.into()])
+}
+fn with_capabilities(capabilities: Vec<String>) -> Handshake {
     Handshake::after_ready(&Ready {
         exchange_id: 1,
         version: VERSION,
@@ -405,7 +422,7 @@ fn handshake() -> Handshake {
             name: "peer".into(),
             version: "1".into(),
         },
-        capabilities: vec![CAPABILITY.into()],
+        capabilities,
     })
     .unwrap()
 }
@@ -571,6 +588,7 @@ fn literal_configuration_and_raw_alias_replies_survive_both_transports() {
             Pipe::handshake(),
             Pipe::postcard_peer(1, true),
             Pipe::postcard_peer(2, true),
+            Pipe::messages(None),
         ] {
             let mut d = loading(Alias(map.clone()), pipe, json!(map));
             for id in 3..=5 {
@@ -655,7 +673,11 @@ fn postcard_controls_bind_typed_and_raw_calls_to_the_grant() {
             );
         }
     }
-    for pipe in [Pipe::handshake(), Pipe::postcard_peer(2, true)] {
+    for pipe in [
+        Pipe::handshake(),
+        Pipe::postcard_peer(2, true),
+        Pipe::messages(None),
+    ] {
         let mut driver = loading(Controls, pipe, json!({}));
         driver
             .wire
@@ -715,4 +737,30 @@ fn postcard_wrong_launch_success_retires_the_exchange() {
     assert!(
         matches!(&driver.wire.io.sent[2..], [RunnerMessage::HostCall(c)] if c.exchange_id == 3)
     );
+}
+
+#[test]
+fn postcard_individual_palette_missing_return_paths_never_subscribes() {
+    struct Provider;
+    impl Plugin for Provider {
+        const CAPABILITIES: Capabilities = Capabilities {
+            palette: true,
+            ..Capabilities::NONE
+        };
+        fn load(&mut self, _: Values, h: &mut Host<'_>) {
+            assert!(matches!(
+                palette::register(h, "id", "Title", Root::Static(vec![])),
+                Err(Error::Local(_))
+            ));
+        }
+    }
+    // CommandPalette, its success and denial, and BeforeClose for the
+    // prerequisite subscription. No first write is allowed in any case.
+    for missing in [1002, 2002, 3002, 138] {
+        let mut driver = loading(Provider, Pipe::messages(Some(missing)), json!({}));
+        assert!(driver.step().unwrap());
+        assert!(
+            matches!(&driver.wire.io.sent[2..],[RunnerMessage::Finished(f)] if f.exchange_id==3 && f.loaded && f.value.is_ok())
+        );
+    }
 }
