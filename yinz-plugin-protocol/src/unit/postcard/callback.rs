@@ -74,9 +74,14 @@ fn request(command: PluginCommand) -> v1::HostCall<Request> {
 }
 
 #[test]
-fn host_call_uses_native_model_on_json_and_both_postcard_revisions() -> Result<()> {
+fn host_call_uses_native_model_on_json_and_all_postcard_revisions() -> Result<()> {
     let session = session(false);
-    for codec in [Codec::Json, peer(|_, rev| rev == 1), peer(|_, _| true)] {
+    for codec in [
+        Codec::Json,
+        peer(|_, rev| rev == 1),
+        peer(|_, rev| rev <= 2),
+        peer(|_, _| true),
+    ] {
         let command = PluginCommand::GetPluginAliasConfiguration("$yinz-bytes".into());
         crate::encode::REJECT_PROJECTION.set(true);
         let (sent, frame) =
@@ -111,7 +116,12 @@ fn raw_reply_preserves_nested_literal_keys_and_values() -> Result<()> {
     let value = json!([{"$serde_json::private::RawValue":"literal", "other":42},
         {"nested":[{"$serde_json::private::RawValue":"{\"changed\":true}"}]},
         {"$yinz-bytes":"%%%"}, null, false, u64::MAX, i64::MIN, -1.5]);
-    for codec in [Codec::Json, peer(|_, rev| rev == 1), peer(|_, _| true)] {
+    for codec in [
+        Codec::Json,
+        peer(|_, rev| rev == 1),
+        peer(|_, rev| rev <= 2),
+        peer(|_, _| true),
+    ] {
         let model = Model::Legacy(());
         let frame = codec.answer(3, 4, model.clone(), Ok(&value))?;
         let payload = &frame[HEADER_LEN..];
@@ -126,7 +136,7 @@ fn raw_reply_preserves_nested_literal_keys_and_values() -> Result<()> {
 }
 
 #[test]
-fn scripted_host_reply_requires_a_bound_success_only_on_revision_two() -> Result<()> {
+fn scripted_host_reply_requires_a_bound_success_on_bound_revisions() -> Result<()> {
     let generic = |reply| {
         v1::HostMessage::HostReply(v1::HostReply {
             exchange_id: 3,
@@ -134,11 +144,16 @@ fn scripted_host_reply_requires_a_bound_success_only_on_revision_two() -> Result
             reply,
         })
     };
-    for codec in [Codec::Json, peer(|_, rev| rev == 1), peer(|_, _| true)] {
+    for codec in [
+        Codec::Json,
+        peer(|_, rev| rev == 1),
+        peer(|_, rev| rev <= 2),
+        peer(|_, _| true),
+    ] {
         let unbound = codec.encode_host(&generic(Ok(Value::Null)));
         let unit = Granted::new(CommandType::Subscribe, TypedReply::Unit(()))?;
         let frame = codec.encode_success(3, 4, unit)?;
-        if matches!(&codec, Codec::Postcard(n) if n.has(3, 2)) {
+        if matches!(&codec, Codec::Postcard(n) if !n.has(3, 1)) {
             assert!(unbound.unwrap_err().to_string().contains("encode_success"));
         } else {
             assert_eq!(unbound?, frame);
@@ -188,6 +203,18 @@ fn host_call_refuses_unknown_commands_events_and_wrong_models_before_dispatch() 
 fn host_call_requires_matching_revisions_and_available_completion_paths() {
     for id in [2, 3] {
         let codec = peer(|key, rev| key != id || rev == 1);
+        // A missing callback pair does not disable the independent Finished path.
+        let runners: Vec<v::RunnerMessage> =
+            serde_json::from_str(include_str!("../v1/runner.json")).unwrap();
+        let finished = runners
+            .iter()
+            .find(|m| matches!(m, v::RunnerMessage::Finished(_)))
+            .unwrap();
+        let bytes = codec.encode_runner(finished, v::MAX_FRAME).unwrap();
+        assert!(matches!(
+            codec.decode_response(&bytes[HEADER_LEN..]),
+            Ok(Response::Finished(_))
+        ));
         let call = request(PluginCommand::GetPluginIds);
         assert!(codec
             .prepare_callback(&session(false), call, v::MAX_FRAME)
@@ -220,4 +247,371 @@ fn host_call_requires_matching_revisions_and_available_completion_paths() {
             .prepare_callback(&worker, request(command), v::MAX_FRAME)
             .is_err());
     }
+}
+
+fn configuration_pairs() -> Vec<(PluginCommand, Value)> {
+    use yinz_types::{
+        data::{
+            ContextMenuItem, ExpectedBindings, InputLayer, InputMode, LayerBinding, LayoutInfo,
+            ModeInfo,
+        },
+        input::actions::Action,
+        internal_ids::{ContextMenuRequestId, TabId},
+    };
+    use PluginCommand as C;
+    let layout = LayoutInfo::File("work".into(), Default::default());
+    let snapshot = json!({
+        "revision":"7","catalog":[],"saved":[{"name":"x","arguments":[{"$yinz-bytes":"raw"}],
+            "properties":{},"children":[{"name":"child","arguments":[],"properties":{},"children":[]}]}],
+        "clients":{},"overrides":[],"notice":"","actions":[],"action_properties":{"a":{"n":1.25}},
+        "action_children":{},"sections":[],"section_timing":{},"templates":{}
+    });
+    let edit = serde_json::from_value(json!({
+        "revision":"7","destination":"session","patches":[{"path":["x"],"node":{"name":"x"}}]
+    }))
+    .unwrap();
+    let key = || "Ctrl a".parse().unwrap();
+    let bytes = Action::SkipConfirm {
+        action: Box::new(Action::SearchInput {
+            input: vec![255, 0, 128],
+        }),
+    };
+    let actions = vec![Action::Copy, bytes.clone(), Action::OpenSessions];
+    let rebind = || vec![(InputMode::Locked, key(), actions.clone())];
+    let expected = ExpectedBindings::from(&ModeInfo {
+        keybinds: vec![(InputMode::Locked, vec![(key(), actions.clone())])],
+        ..Default::default()
+    });
+    let context = || [("key".into(), "value".into())].into();
+    vec![
+        (
+            C::InspectConfiguration(Some("light".into())),
+            snapshot.clone(),
+        ),
+        (C::EditConfiguration(edit), snapshot),
+        (C::NewTabsWithLayout("layout".into()), json!([2, 1])),
+        (
+            C::DumpSessionLayout {
+                tab_index: Some(TabId::new(3)),
+            },
+            json!({"layout":"layout","metadata":null}),
+        ),
+        (C::NewTabsWithLayoutInfo(layout.clone()), json!([7])),
+        (C::Reconfigure("mode".into(), false), Value::Null),
+        (
+            C::RebindKeys {
+                keys_to_rebind: rebind(),
+                keys_to_unbind: vec![],
+                write_config_to_disk: true,
+            },
+            Value::Null,
+        ),
+        (
+            C::RebindKeysGuarded {
+                keys_to_rebind: rebind(),
+                keys_to_unbind: vec![(InputMode::Normal, key())],
+                write_config_to_disk: false,
+                expected: Box::new(expected),
+            },
+            json!({"Conflict":{"reason":"changed"}}),
+        ),
+        (
+            C::SetInputLayer {
+                layer: Some(InputLayer {
+                    bindings: vec![LayerBinding {
+                        keys: vec![key(), key()],
+                        actions: actions.clone(),
+                    }],
+                    swallow_unmatched: true,
+                }),
+            },
+            Value::Null,
+        ),
+        (
+            C::RegisterDefaultKeybindings("bindings".into()),
+            Value::Null,
+        ),
+        (C::RunAction(bytes, context()), Value::Null),
+        (
+            C::OverrideLayout(layout, true, false, true, context()),
+            Value::Null,
+        ),
+        (
+            C::SaveLayout {
+                layout_name: "a".into(),
+                layout_kdl: "layout".into(),
+                overwrite: true,
+            },
+            json!(true),
+        ),
+        (
+            C::DeleteLayout {
+                layout_name: "a".into(),
+            },
+            json!(false),
+        ),
+        (
+            C::RenameLayout {
+                old_layout_name: "a".into(),
+                new_layout_name: "b".into(),
+            },
+            json!(true),
+        ),
+        (
+            C::EditLayout {
+                layout_name: "b".into(),
+                context: context(),
+            },
+            json!(true),
+        ),
+        (C::GenerateRandomName, json!("name")),
+        (C::DumpLayout("b".into()), json!("layout")),
+        (
+            C::ParseLayout("layout".into()),
+            json!({"tabs":[],"creation_time":"","update_time":""}),
+        ),
+        (C::GetLayoutDir, json!("/layouts")),
+        (
+            C::SetContextMenu {
+                request_id: ContextMenuRequestId::new(42),
+                items: vec![ContextMenuItem::new("items", actions)],
+            },
+            Value::Null,
+        ),
+        (C::GetConfigurationRevision, json!("7")),
+    ]
+}
+
+#[test]
+fn configuration_commands_bind_typed_and_raw_successes_across_revisions() -> Result<()> {
+    let session = session(false);
+    let pairs = configuration_pairs();
+    assert_eq!(pairs.len(), 22);
+    for codec in [
+        Codec::Json,
+        peer(|_, r| r == 1),
+        peer(|_, r| r <= 2),
+        peer(|_, _| true),
+    ] {
+        let native = matches!(&codec, Codec::Postcard(n) if n.has(2, 3));
+        for (command, value) in &pairs {
+            let kind = CommandType::from(command);
+            let raw = crate::encode_command(command.clone())?;
+            for source in [Request::from(command.clone()), Request::Raw(raw.clone())] {
+                let request = v::HostCall {
+                    command: source,
+                    ..request(command.clone())
+                };
+                let (sent, frame) = codec.prepare_callback(&session, request, v::MAX_FRAME)?;
+                if native {
+                    assert!(matches!(sent.command, ExpectedReply::Configuration(k) if k == kind));
+                    let name = kind.to_string();
+                    assert!(!frame.windows(name.len()).any(|w| w == name.as_bytes()));
+                }
+                let Response::HostCall(call) = codec.decode_response(&frame[HEADER_LEN..])? else {
+                    panic!()
+                };
+                assert_eq!(
+                    codec.pending(&session, call.command).decode()?,
+                    *command,
+                    "{kind}"
+                );
+                let reply = || crate::decode_typed_reply(&kind, value.clone());
+                let answer = codec.encode_success(3, 4, Granted::new(kind, reply()?)?)?;
+                let receive = || {
+                    codec
+                        .decode_answer(&answer[HEADER_LEN..], &sent.command)
+                        .map(|r| r.reply.unwrap())
+                };
+                assert_eq!(receive()?.typed(kind)?, reply()?);
+                assert_eq!(receive()?.raw()?, *value);
+                if native {
+                    assert!(codec
+                        .decode_answer(&answer[HEADER_LEN..], &Model::Legacy(()))
+                        .is_err());
+                    let wrong = codec.encode_success(
+                        3,
+                        4,
+                        Granted::new(CommandType::Subscribe, TypedReply::Unit(()))?,
+                    )?;
+                    assert!(codec
+                        .decode_answer(&wrong[HEADER_LEN..], &sent.command)
+                        .is_err());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn malformed_actions_and_unsafe_downgrades_never_reach_effects() -> Result<()> {
+    use yinz_types::input::actions::Action;
+    let session = session(false);
+    let codec = peer(|_, _| true);
+    let Codec::Postcard(n) = &codec else { panic!() };
+    let run = |action| PluginCommand::RunAction(action, Default::default());
+    let mut deep = Action::OpenSessions;
+    for _ in 0..MAX_DEPTH {
+        deep = Action::SkipConfirm {
+            action: Box::new(deep),
+        };
+    }
+    let mut raw = request(run(deep.clone()));
+    let mut nested = json!("OpenSessions");
+    for _ in 0..MAX_DEPTH {
+        nested = json!({"SkipConfirm":{"action":nested}});
+    }
+    raw.command = Request::Raw(json!({"RunAction":[nested,{}]}));
+    assert!(codec.prepare_callback(&session, raw, v::MAX_FRAME).is_err());
+    assert!(codec
+        .prepare_callback(&session, request(run(deep)), v::MAX_FRAME)
+        .is_err());
+    for rev in [1, 2] {
+        let old = peer(|id, r| !matches!(id, 2 | 3) || r == rev);
+        let mut deep = Action::Copy;
+        for _ in 0..MAX_DEPTH {
+            deep = Action::SkipConfirm {
+                action: Box::new(deep),
+            };
+        }
+        assert!(old
+            .prepare_callback(&session, request(run(deep)), v::MAX_FRAME)
+            .is_err());
+    }
+    let mut bad = request(run(Action::Copy));
+    bad.command = Request::Raw(json!({"RunAction":[{"SkipConfirm":{"action":"Future"}},{}]}));
+    assert!(codec.prepare_callback(&session, bad, v::MAX_FRAME).is_err());
+
+    // Simulate a hostile runner bypassing both SDK entry points.
+    let mut effects = 0;
+    let mut dispatch = |frame: &[u8]| -> Result<()> {
+        let Response::HostCall(call) = codec.decode_response(&frame[HEADER_LEN..])? else {
+            panic!()
+        };
+        let _command = codec.pending(&session, call.command).decode()?;
+        effects += 1;
+        Ok(())
+    };
+    let (_, mut frame) =
+        codec.prepare_callback(&session, request(run(Action::Copy)), v::MAX_FRAME)?;
+    assert!(frame.ends_with(&[0x18, 0]));
+    let tag = frame.len() - 2;
+    frame[tag] = 0;
+    assert!(dispatch(&frame).is_err());
+    frame.splice(tag..=tag, [0x94, 1].repeat(MAX_DEPTH));
+    assert!(dispatch(&frame).is_err());
+    for text in [
+        r#"{"RunAction":["Copy",{}]}"#,
+        r#"{"RunAction":["Future",{}]}"#,
+    ] {
+        let frame = n.callback(3, None, None, &Model::Legacy(()), text)?;
+        assert!(dispatch(&frame).is_err());
+    }
+    assert_eq!(effects, 0);
+
+    let (action, _) = crate::event_tests::projected_actions().remove(0);
+    let command = run(action);
+    for rev in [1, 2] {
+        let old = peer(|id, r| !matches!(id, 2 | 3) || r == rev);
+        assert!(old
+            .prepare_callback(&session, request(command.clone()), v::MAX_FRAME)
+            .is_err());
+    }
+    let (_, frame) = codec.prepare_callback(&session, request(command.clone()), v::MAX_FRAME)?;
+    let Response::HostCall(call) = codec.decode_response(&frame[HEADER_LEN..])? else {
+        panic!()
+    };
+    assert_eq!(codec.pending(&session, call.command).decode()?, command);
+    Ok(())
+}
+
+#[test]
+fn mixed_revisions_require_a_deliverable_action_completion_even_for_raw_calls() -> Result<()> {
+    use yinz_types::input::actions::Action;
+    for worker in [false, true] {
+        let session = session(worker);
+        let event_id = if worker { 20 } else { 6 };
+        let codec = peer(|id, rev| id != event_id || rev == 4);
+        let command = PluginCommand::RunAction(
+            Action::SearchInput {
+                input: vec![128; MAX_ITEMS + 1],
+            },
+            Default::default(),
+        );
+        let mut raw = request(command.clone());
+        raw.command = Request::Raw(crate::encode_command(command.clone())?);
+        assert!(codec.prepare_callback(&session, raw, v::MAX_FRAME).is_err());
+        assert!(codec
+            .prepare_callback(&session, request(command.clone()), v::MAX_FRAME)
+            .is_err());
+        let (_, frame) =
+            peer(|_, _| true).prepare_callback(&session, request(command), v::MAX_FRAME)?;
+        let Response::HostCall(call) = codec.decode_response(&frame[HEADER_LEN..])? else {
+            panic!()
+        };
+        assert!(codec.pending(&session, call.command).decode().is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn recursive_tiled_layouts_and_configuration_children_are_bounded() -> Result<()> {
+    use strum::IntoEnumIterator;
+    use yinz_types::{
+        configuration::Node,
+        input::{actions::Action, layout::TiledPaneLayout},
+    };
+    let session = session(false);
+    let codec = peer(|_, _| true);
+    let mut layout = TiledPaneLayout::default();
+    for _ in 1..MAX_DEPTH {
+        layout = TiledPaneLayout {
+            children: vec![layout],
+            ..Default::default()
+        };
+    }
+    let run = |layout| {
+        let mut action = Action::iter()
+            .find(|a| matches!(a, Action::NewTab { .. }))
+            .unwrap();
+        let Action::NewTab { tiled_layout, .. } = &mut action else {
+            unreachable!()
+        };
+        *tiled_layout = Some(layout);
+        PluginCommand::RunAction(action, Default::default())
+    };
+    let command = run(layout.clone());
+    let (_, frame) = codec.prepare_callback(&session, request(command.clone()), v::MAX_FRAME)?;
+    let Response::HostCall(call) = codec.decode_response(&frame[HEADER_LEN..])? else {
+        panic!()
+    };
+    assert_eq!(codec.pending(&session, call.command).decode()?, command);
+    let too_deep = run(TiledPaneLayout {
+        children: vec![layout],
+        ..Default::default()
+    });
+    assert!(codec
+        .prepare_callback(&session, request(too_deep), v::MAX_FRAME)
+        .is_err());
+
+    let node = |children| Node {
+        name: "n".into(),
+        arguments: vec![],
+        properties: Default::default(),
+        children,
+    };
+    let mut root = node(vec![]);
+    for _ in 0..MAX_DEPTH {
+        root = node(vec![root]);
+    }
+    let mut edit = configuration_pairs().remove(1).0;
+    let PluginCommand::EditConfiguration(config) = &mut edit else {
+        panic!()
+    };
+    config.patches[0].node = Some(root);
+    assert!(codec
+        .prepare_callback(&session, request(edit), v::MAX_FRAME)
+        .is_err());
+    Ok(())
 }

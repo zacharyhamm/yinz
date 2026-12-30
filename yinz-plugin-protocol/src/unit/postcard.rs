@@ -112,6 +112,17 @@ fn call() -> Call<'static> {
 }
 
 fn samples() -> Vec<Packet<'static>> {
+    use yinz_types::{data::Event, input::actions::Action};
+    static USER: LazyLock<Event> = LazyLock::new(|| {
+        Event::UserAction(
+            Action::SkipConfirm {
+                action: Box::new(Action::OpenSessions),
+            },
+            7.into(),
+            None,
+            None,
+        )
+    });
     let delivery = || Delivery {
         call: call(),
         payload: Data::Json(Json("{}")),
@@ -146,6 +157,12 @@ fn samples() -> Vec<Packet<'static>> {
             model: Model::String(()),
             command: Json(r#""GetYinzVersion""#),
         }),
+        Packet::HostCallV3(CallV3 {
+            exchange_id: 3,
+            actor: Some(None),
+            permission_id: None,
+            command: RequestV3::Configuration(Box::new(ConfigCommand::GetLayoutDir(()))),
+        }),
         Packet::HostReply(HostReply {
             exchange_id: 3,
             next_id: 4,
@@ -158,6 +175,11 @@ fn samples() -> Vec<Packet<'static>> {
                 model: Model::String(()),
                 value: Json(r#""1.0""#),
             }),
+        }),
+        Packet::HostReplyV3(ReplyV3 {
+            exchange_id: 3,
+            next_id: 4,
+            reply: AnswerV3::Configuration(Box::new(ConfigSuccess::String("/l"))),
         }),
         Packet::Finished(Finished {
             exchange_id: 4,
@@ -208,6 +230,10 @@ fn samples() -> Vec<Packet<'static>> {
         Packet::UpdateV4(DeliveryV4 {
             call: call(),
             event: EventV4::Report(Box::new(Report::InputReceived(()))),
+        }),
+        Packet::UpdateV5(DeliveryV5 {
+            call: call(),
+            event: EventV5::project(&USER).unwrap(),
         }),
         Packet::Tick(call()),
         Packet::RetireClient(RetireClient {
@@ -277,6 +303,10 @@ fn samples() -> Vec<Packet<'static>> {
         Packet::EventV4(DeliveryV4 {
             call: call(),
             event: EventV4::Report(Box::new(Report::InputReceived(()))),
+        }),
+        Packet::EventV5(DeliveryV5 {
+            call: call(),
+            event: EventV5::InitialKeybinds(vec![]),
         }),
     ]
 }

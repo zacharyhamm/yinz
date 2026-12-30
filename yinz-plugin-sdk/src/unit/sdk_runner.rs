@@ -75,6 +75,58 @@ mod native {
         }
     }
 
+    struct ActionCheck;
+    impl Plugin for ActionCheck {
+        fn update(&mut self, event: Event, h: &mut Host<'_>) -> bool {
+            use yinz_plugin_sdk::{
+                types::{
+                    data::{ExpectedBindings, InputMode, RebindOutcome},
+                    input::actions::Action,
+                },
+                TypedReply,
+            };
+            let Event::ModeUpdate(mode) = event else {
+                panic!("expected mode")
+            };
+            assert_eq!(mode.mode, InputMode::Locked);
+            assert_eq!(
+                mode.keybinds[0].1[0].1,
+                [Action::Copy, Action::NoOp, Action::Quit]
+            );
+            let rebind = C::RebindKeysGuarded {
+                keys_to_rebind: vec![(mode.mode, "Ctrl x".parse().unwrap(), vec![Action::Copy])],
+                keys_to_unbind: vec![],
+                write_config_to_disk: false,
+                expected: Box::new(ExpectedBindings::from(&mode)),
+            };
+            assert_eq!(
+                h.command(rebind.clone()).unwrap(),
+                TypedReply::Rebind(RebindOutcome::Conflict {
+                    reason: "mode changed".into()
+                })
+            );
+            let conflict = json!({"Conflict":{"reason":"mode changed"}});
+            assert_eq!(h.call_raw(rebind.clone()).unwrap(), conflict);
+            assert_eq!(h.raw_json(json!(rebind)).unwrap(), conflict);
+            assert!(h
+                .raw_json(json!({"RunAction":[{"SkipConfirm":{"action":"Future"}},{}]}))
+                .is_err());
+            h.command(C::RunAction(
+                Action::SearchInput {
+                    input: vec![0, 255, 128],
+                },
+                Default::default(),
+            ))
+            .unwrap();
+            assert_eq!(
+                h.raw_json(json!("GetLayoutDir")).unwrap(),
+                json!("/layouts")
+            );
+            h.log("guarded callbacks complete");
+            false
+        }
+    }
+
     struct Manifest;
     struct Echo;
     impl Plugin for Manifest {
@@ -616,6 +668,9 @@ mod native {
         // SAFETY: this single-use test executable owns its lifetime timer.
         unsafe { alarm(45) };
         let mode = env::args().nth(1).unwrap();
+        if mode == "action-check" {
+            return Ok(run(ActionCheck)?);
+        }
         if mode == "callback-check" {
             return Ok(run(CallbackCheck)?);
         }

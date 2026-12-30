@@ -39,7 +39,7 @@ pub(crate) fn command_bytes(command: &mut PluginCommand) -> Option<&mut Vec<u8>>
     }
 }
 
-fn action_bytes(mut action: &mut Action) -> Option<&mut Vec<u8>> {
+pub(crate) fn action_bytes(mut action: &mut Action) -> Option<&mut Vec<u8>> {
     loop {
         match action {
             Action::Write { bytes, .. } | Action::WriteToPaneId { bytes, .. } => {

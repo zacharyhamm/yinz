@@ -1,6 +1,6 @@
 //! Command admission and the correlated reply on the already negotiated stream.
-//! Keep the v1 application encoding, but read and write the selected native
-//! model directly. Only raw callers and legacy projections need a JSON tree.
+//! Revision 3 binds configuration callbacks to their binary success type.
+//! Other families keep their negotiated v1 application encoding.
 use super::*;
 use crate::{reply_model, v1 as v, ReplyModel, TypedReply};
 use anyhow::bail;
@@ -66,6 +66,7 @@ pub struct Granted {
     payload: Payload,
 }
 enum Payload {
+    Configuration(CommandType, Box<TypedReply>),
     Native(Box<TypedReply>),
     Legacy(v::Json),
 }
@@ -88,13 +89,20 @@ macro_rules! models {
 
         impl CallbackSuccess {
             pub fn typed(self, kind: CommandType) -> Result<TypedReply> {
+                let text = match self {
+                    Self::Native(origin, reply) => {
+                        ensure!(origin == kind, "unexpected reply for {kind}");
+                        return Ok(*reply);
+                    },
+                    Self::Text(text) => text,
+                };
                 let reply = match Model::for_kind(kind)? {
                     $(Model::$name(()) => TypedReply::$name(
-                        serde_json::from_str(&self.0).context("reading reply")?
+                        serde_json::from_str(&text).context("reading reply")?
                     ),)*
-                    Model::Legacy(()) => return crate::decode_typed_reply(&kind, self.raw()?),
+                    Model::Legacy(()) => return crate::decode_typed_reply(&kind, Self::Text(text).raw()?),
                 };
-                super::callback_shape::check(&reply, &self.0)?;
+                super::callback_shape::check(&reply, &text)?;
                 crate::reply_validation::validate(&reply)?;
                 Ok(reply)
             }
@@ -104,7 +112,9 @@ macro_rules! models {
             pub fn new(kind: CommandType, reply: TypedReply) -> Result<Self> {
                 let model = Model::for_kind(kind)?;
                 ensure!(reply_model(&kind) == reply.model(), "wrong reply model for {kind}");
-                let payload = if model == Model::Legacy(()) {
+                let payload = if ConfigCommand::supports(kind) {
+                    Payload::Configuration(kind, Box::new(reply))
+                } else if model == Model::Legacy(()) {
                     Payload::Legacy(crate::encode_host_reply(&kind, reply)?)
                 } else {
                     Payload::Native(Box::new(reply))
@@ -115,6 +125,7 @@ macro_rules! models {
             #[cfg(feature = "test-support")]
             pub fn raw(&self) -> Result<v::Json> {
                 match &self.payload {
+                    Payload::Configuration(_, reply) => ConfigSuccess::project(reply)?.raw(),
                     Payload::Legacy(value) => Ok(value.clone()),
                     Payload::Native(reply) => match reply.as_ref() {
                         $(TypedReply::$name(value) => serde_json::to_value(value).context("inspect reply"),)*
@@ -128,6 +139,16 @@ macro_rules! models {
             pub fn encode_success(&self, id: u64, next: u64, success: Granted) -> Result<Vec<u8>> {
                 let Granted { model, payload } = success;
                 match payload {
+                    Payload::Configuration(kind, reply) => {
+                        if let Self::Postcard(n) = self && n.has(3, 3) {
+                            let answer = ConfigSuccess::project(&reply)?;
+                            n.encode(HostToRunner, &Packet::HostReplyV3(ReplyV3 {
+                                exchange_id: id, next_id: next, reply: AnswerV3::Configuration(Box::new(answer))
+                            }))
+                        } else {
+                            self.answer(id, next, model, Ok(crate::encode_host_reply(&kind, *reply)?))
+                        }
+                    },
                     Payload::Legacy(value) => self.answer(id, next, model, Ok(value)),
                     Payload::Native(reply) => match *reply {
                         $(TypedReply::$name(value) => self.answer(id, next, model, Ok(value)),)*
@@ -166,29 +187,86 @@ impl From<PluginCommand> for Request {
     }
 }
 
+pub(super) fn raw_kind(command: &v::Json) -> Option<CommandType> {
+    command
+        .as_str()
+        .or_else(|| command.as_object()?.keys().next().map(String::as_str))?
+        .parse()
+        .ok()
+}
+
+// Bound recursion before a domain deserializer sees a raw SDK tree.
+pub(super) fn check_raw_depth(value: &v::Json) -> Result<()> {
+    fn check(v: &v::Json, depth: usize, wrappers: usize) -> Result<()> {
+        let wrapper = v.as_object().is_some_and(|fields| {
+            fields.len() == 1
+                && fields
+                    .get("SkipConfirm")
+                    .is_some_and(|inner| inner.get("action").is_some() || inner.is_array())
+        });
+        let wrappers = wrappers + usize::from(wrapper);
+        ensure!(wrappers <= MAX_ACTION_WRAPPERS, "action nesting limit");
+        ensure!(depth <= MAX_DEPTH, "raw command nesting limit");
+        match v {
+            v::Json::Array(items) => items.iter().try_for_each(|v| check(v, depth + 1, wrappers)),
+            v::Json::Object(fields) => fields
+                .values()
+                .try_for_each(|v| check(v, depth + 1, wrappers)),
+            _ => Ok(()),
+        }
+    }
+    check(value, 0, 0)
+}
+
+pub(super) fn raw_config(value: v::Json) -> Result<PluginCommand> {
+    check_raw_depth(&value)?;
+    crate::decode_command(value)
+}
+
 impl Model {
     pub(super) fn raw(command: &v::Json) -> Result<Self> {
-        let tag = command
-            .as_str()
-            .or_else(|| command.as_object()?.keys().next().map(String::as_str));
-        match tag.and_then(|s| s.parse().ok()) {
+        match raw_kind(command) {
             Some(kind) => Self::for_kind(kind),
             None => Ok(Self::Legacy(())),
         }
     }
 }
 
-pub struct CallbackSuccess(String);
+/// Local grant state. Keep the published revision 2 Model unchanged.
+#[derive(Clone)]
+pub enum ExpectedReply {
+    Previous(Model),
+    Configuration(CommandType),
+}
+impl From<&Model> for ExpectedReply {
+    fn from(model: &Model) -> Self {
+        Self::Previous(model.clone())
+    }
+}
+impl From<&ExpectedReply> for ExpectedReply {
+    fn from(expected: &ExpectedReply) -> Self {
+        expected.clone()
+    }
+}
+
+pub enum CallbackSuccess {
+    Text(String),
+    Native(CommandType, Box<TypedReply>),
+}
 impl CallbackSuccess {
     pub fn raw(self) -> Result<v::Json> {
-        v::literal::parse(&self.0).context("read raw success")
+        match self {
+            Self::Text(text) => v::literal::parse(&text).context("read raw success"),
+            Self::Native(kind, reply) => crate::encode_host_reply(&kind, *reply),
+        }
     }
 }
 
 /// Borrow the application payload until the grant and actor have been checked.
-pub struct CommandBody<'a> {
-    text: &'a str,
-    model: Option<Model>,
+pub struct CommandBody<'a>(Body<'a>);
+enum Body<'a> {
+    Text(&'a str, Option<Model>),
+    V3(RequestV3<'a>),
 }
 
 // Read one tag without allocating an object or traversing nested values into
@@ -213,19 +291,40 @@ impl<'de> de::Visitor<'de> for CommandTag {
 }
 
 impl CommandBody<'_> {
-    fn decode(&self) -> Result<PluginCommand> {
-        let kind = serde_json::Deserializer::from_str(self.text)
+    fn decode(self) -> Result<PluginCommand> {
+        let (text, model, other) = match self.0 {
+            Body::Text(text, model) => (text, model, false),
+            Body::V3(RequestV3::Other(c)) => (c.command.0, Some(c.model), true),
+            Body::V3(RequestV3::Configuration(c)) => return c.guest(),
+        };
+        let kind = serde_json::Deserializer::from_str(text)
             .deserialize_any(CommandTag)
             .context("read command tag")?;
-        let model = Model::for_kind(kind)?;
         ensure!(
-            self.model.as_ref().is_none_or(|m| m == &model),
+            !other || !ConfigCommand::supports(kind),
+            "configuration command requires typed payload"
+        );
+        let required = Model::for_kind(kind)?;
+        ensure!(
+            model.as_ref().is_none_or(|m| m == &required),
             "mismatched reply model for {kind}"
         );
         if direct(kind) {
-            serde_json::from_str(self.text).context("decode plugin command")
+            serde_json::from_str(text).context("decode plugin command")
         } else {
-            crate::decode_command(v::literal::parse(self.text).context("read legacy command")?)
+            let value = v::literal::parse(text).context("read legacy command")?;
+            if matches!(
+                kind,
+                CommandType::RunAction
+                    | CommandType::RebindKeys
+                    | CommandType::RebindKeysGuarded
+                    | CommandType::SetContextMenu
+                    | CommandType::SetInputLayer
+            ) {
+                raw_config(value)
+            } else {
+                crate::decode_command(value)
+            }
         }
     }
 }
@@ -247,7 +346,11 @@ impl PendingCommand<'_> {
 
     #[cfg(feature = "test-support")]
     pub fn text(&self) -> &str {
-        self.body.text
+        match &self.body.0 {
+            Body::Text(text, _) => text,
+            Body::V3(RequestV3::Other(c)) => c.command.0,
+            Body::V3(RequestV3::Configuration(_)) => "",
+        }
     }
 }
 
@@ -277,7 +380,7 @@ impl Codec {
     fn check_pair(&self) -> Result<()> {
         if let Self::Postcard(n) = self {
             ensure!(
-                (n.has(2, 1) && n.has(3, 1)) || (n.has(2, 2) && n.has(3, 2)),
+                (1..=3).any(|rev| n.has(2, rev) && n.has(3, rev)),
                 "no matching HostReply revision"
             );
             ensure!(n.has(4, 1) || n.has(4, 2), "missing Finished");
@@ -308,6 +411,34 @@ impl Codec {
             // Typed completions carry the admitted command's context as string
             // pairs. The failure adds no pairs and uses native bytes for its text.
             let typed = n.typed_events(worker);
+            let event_id = if worker { 20 } else { 6 };
+            if matches!(command, RunAction(..) | OverrideLayout(..)) {
+                ensure!(
+                    typed || n.has(event_id, 1) || n.has(event_id, 2),
+                    "missing action completion"
+                );
+                if !n.has(event_id, 5)
+                    && let RunAction(action, context) = command
+                {
+                    // Legacy events expand bytes into JSON arrays. Check the
+                    // worst pane ID before allowing the action to run.
+                    check_action(action)?;
+                    let mut action = action.clone();
+                    ensure!(
+                        crate::command::action_bytes(&mut action)
+                            .is_none_or(|bytes| bytes.len() <= MAX_ITEMS),
+                        "action exceeds legacy completion budget"
+                    );
+                    let pane = yinz_types::data::PaneId::Terminal(
+                        yinz_types::internal_ids::TerminalId::new(u32::MAX),
+                    );
+                    let completion = Event::ActionComplete(action, Some(pane), context.clone());
+                    let text = lifecycle::opaque(&crate::encode_event(&completion)?)?;
+                    Budget::default()
+                        .json(&text, 0)
+                        .context("action exceeds legacy completion budget")?;
+                }
+            }
             if !typed && let Some(failure) = completion_failure(command) {
                 let failure = failure.context("project Postcard completion")?;
                 let body = if n.separates_event_tag(worker) {
@@ -357,7 +488,47 @@ impl Codec {
         session: &v::Session,
         mut call: v::HostCall<Request>,
         limit: usize,
-    ) -> Result<(v::HostCall<Model>, Vec<u8>)> {
+    ) -> Result<(v::HostCall<ExpectedReply>, Vec<u8>)> {
+        self.check_pair()?;
+        let codec = FrameCodec::new(limit);
+        if let Self::Postcard(n) = self {
+            let kind = match &call.command {
+                Request::Typed(c) => Some(CommandType::from(c.as_ref())),
+                Request::Raw(value) => raw_kind(value),
+            };
+            if let Some(kind) = kind.filter(|k| ConfigCommand::supports(*k)) {
+                let command = match call.command {
+                    Request::Typed(c) => c,
+                    Request::Raw(value) => Box::new(raw_config(value)?),
+                };
+                if !n.has(2, 3) {
+                    // Preflight recursive inputs before the legacy JSON
+                    // projection. Its serializer cannot safely bound itself.
+                    ConfigCommand::project(&command)?.check(&mut Budget::default(), 0)?;
+                    call.command = Request::Typed(command);
+                } else {
+                    self.admit(session, &command)?;
+                    let frame = n.config_call(
+                        call.exchange_id,
+                        call.actor.as_ref(),
+                        call.permission_id.as_deref(),
+                        &command,
+                    )?;
+                    codec
+                        .checked_size(frame.len() - HEADER_LEN)
+                        .context("runner frame limit")?;
+                    return Ok((
+                        v::HostCall {
+                            exchange_id: call.exchange_id,
+                            actor: call.actor,
+                            permission_id: call.permission_id,
+                            command: ExpectedReply::Configuration(kind),
+                        },
+                        frame,
+                    ));
+                }
+            }
+        }
         let model = match call.command {
             Request::Typed(command) => {
                 self.admit(session, &command)?;
@@ -371,12 +542,8 @@ impl Codec {
                 };
                 model
             },
-            Request::Raw(ref command) => {
-                self.check_pair()?;
-                Model::raw(command)?
-            },
+            Request::Raw(ref command) => Model::raw(command)?,
         };
-        let codec = FrameCodec::new(limit);
         let frame = match self {
             Self::Json => codec
                 .encode_json(&Outgoing::HostCall(&call))
@@ -401,31 +568,35 @@ impl Codec {
                 exchange_id: call.exchange_id,
                 actor: call.actor,
                 permission_id: call.permission_id,
-                command: model,
+                command: ExpectedReply::Previous(model),
             },
             frame,
         ))
     }
 
     pub fn decode_response<'a>(&self, payload: &'a [u8]) -> Result<Response<'a>> {
-        let (exchange_id, actor, permission_id, text, model) = match self {
+        let (exchange_id, actor, permission_id, body) = match self {
             Self::Json => match serde_json::from_slice(payload).context("decode runner JSON")? {
                 Incoming::HostCall(c) => (
                     c.exchange_id,
                     c.actor,
                     c.permission_id,
-                    c.command.get(),
-                    None,
+                    Body::Text(c.command.get().trim(), None),
                 ),
                 Incoming::Finished(f) => return Ok(Response::Finished(f)),
             },
             Self::Postcard(n) => match n.decode_payload(RunnerToHost, payload)? {
+                Packet::HostCallV3(c) => (
+                    c.exchange_id,
+                    c.actor.map(|a| a.map(lifecycle::owned)),
+                    c.permission_id.map(str::to_owned),
+                    Body::V3(c.command),
+                ),
                 Packet::HostCallV2(c) => (
                     c.exchange_id,
                     c.actor.map(|a| a.map(lifecycle::owned)),
                     c.permission_id.map(str::to_owned),
-                    c.command.0,
-                    Some(c.model),
+                    Body::Text(c.command.0.trim(), Some(c.model)),
                 ),
                 Packet::HostCall(c) => {
                     let Data::Json(text) = c.command else {
@@ -435,8 +606,7 @@ impl Codec {
                         c.exchange_id,
                         c.actor.map(|a| a.map(lifecycle::owned)),
                         c.permission_id.map(str::to_owned),
-                        text.0,
-                        None,
+                        Body::Text(text.0.trim(), None),
                     )
                 },
                 packet => {
@@ -452,10 +622,7 @@ impl Codec {
             exchange_id,
             actor,
             permission_id,
-            command: CommandBody {
-                text: text.trim(),
-                model,
-            },
+            command: CommandBody(body),
         }))
     }
 
@@ -485,20 +652,32 @@ impl Codec {
     pub fn decode_answer(
         &self,
         payload: &[u8],
-        expected: &Model,
+        expected: impl Into<ExpectedReply>,
     ) -> Result<v::HostReply<CallbackSuccess>> {
+        let expected = expected.into();
+        let previous = |success: Success<'_>| -> Result<CallbackSuccess> {
+            ensure!(
+                matches!(&expected, ExpectedReply::Previous(model) if model == &success.model),
+                "mismatched HostReply model"
+            );
+            Ok(CallbackSuccess::Text(success.value.0.into()))
+        };
         let (exchange_id, next_id, reply) = match self {
             Self::Json => {
                 let Return::HostReply(r) =
                     serde_json::from_slice(payload).context("expected HostReply")?;
-                (r.exchange_id, r.next_id, r.reply.map(RawValue::get))
+                (
+                    r.exchange_id,
+                    r.next_id,
+                    r.reply.map(|v| CallbackSuccess::Text(v.get().into())),
+                )
             },
             Self::Postcard(n) => match n.decode_payload(HostToRunner, payload)? {
                 Packet::HostReply(r) => (
                     r.exchange_id,
                     r.next_id,
                     match r.reply {
-                        Reply::Ok(Data::Json(text)) => Ok(text.0),
+                        Reply::Ok(Data::Json(text)) => Ok(CallbackSuccess::Text(text.0.into())),
                         Reply::Ok(_) => bail!("unsupported success encoding"),
                         Reply::Err(e) => Err(e.into()),
                     },
@@ -507,11 +686,25 @@ impl Codec {
                     r.exchange_id,
                     r.next_id,
                     match r.reply {
-                        Answer::Ok(success) => {
-                            ensure!(&success.model == expected, "mismatched HostReply model");
-                            Ok(success.value.0)
-                        },
+                        Answer::Ok(success) => Ok(previous(success)?),
                         Answer::Err(e) => Err(e.into()),
+                    },
+                ),
+                Packet::HostReplyV3(r) => (
+                    r.exchange_id,
+                    r.next_id,
+                    match r.reply {
+                        AnswerV3::Other(Answer::Err(e)) => Err(e.into()),
+                        AnswerV3::Other(Answer::Ok(success)) => Ok(previous(success)?),
+                        AnswerV3::Configuration(success) => {
+                            let ExpectedReply::Configuration(kind) = expected else {
+                                bail!("unexpected configuration success")
+                            };
+                            Ok(CallbackSuccess::Native(
+                                kind,
+                                Box::new(success.checked(kind)?),
+                            ))
+                        },
                     },
                 ),
                 _ => bail!("expected HostReply"),
@@ -520,7 +713,7 @@ impl Codec {
         Ok(v::HostReply {
             exchange_id,
             next_id,
-            reply: reply.map(|s| CallbackSuccess(s.to_owned())),
+            reply,
         })
     }
 }
@@ -567,6 +760,24 @@ fn completion_failure(command: &PluginCommand) -> Option<Result<v::Json>> {
 }
 
 impl Negotiated {
+    pub(super) fn config_call(
+        &self,
+        exchange_id: u64,
+        actor: Option<&Option<v::Actor>>,
+        permission_id: Option<&str>,
+        command: &PluginCommand,
+    ) -> Result<Vec<u8>> {
+        self.encode(
+            RunnerToHost,
+            &Packet::HostCallV3(CallV3 {
+                exchange_id,
+                actor: actor.map(|a| a.as_ref().map(lifecycle::actor)),
+                permission_id,
+                command: RequestV3::Configuration(Box::new(ConfigCommand::project(command)?)),
+            }),
+        )
+    }
+
     pub(super) fn callback(
         &self,
         exchange_id: u64,
@@ -576,7 +787,17 @@ impl Negotiated {
         text: &str,
     ) -> Result<Vec<u8>> {
         let actor = actor.map(|a| a.as_ref().map(lifecycle::actor));
-        let packet = if self.has(2, 2) {
+        let packet = if self.has(2, 3) {
+            Packet::HostCallV3(CallV3 {
+                exchange_id,
+                actor,
+                permission_id,
+                command: RequestV3::Other(OtherRequest {
+                    model: model.clone(),
+                    command: Json(text),
+                }),
+            })
+        } else if self.has(2, 2) {
             Packet::HostCallV2(BoundCall {
                 exchange_id,
                 actor,
@@ -603,7 +824,7 @@ impl Negotiated {
         reply: Result<T, String>,
     ) -> Result<Vec<u8>> {
         let text;
-        let packet = if self.has(3, 2) {
+        let packet = if !self.has(3, 1) {
             let reply = match reply {
                 Ok(value) => {
                     text = lifecycle::opaque(&value)?;
@@ -614,11 +835,19 @@ impl Negotiated {
                 },
                 Err(ref e) => Answer::Err(e),
             };
-            Packet::HostReplyV2(BoundReply {
-                exchange_id,
-                next_id,
-                reply,
-            })
+            if self.has(3, 3) {
+                Packet::HostReplyV3(ReplyV3 {
+                    exchange_id,
+                    next_id,
+                    reply: AnswerV3::Other(reply),
+                })
+            } else {
+                Packet::HostReplyV2(BoundReply {
+                    exchange_id,
+                    next_id,
+                    reply,
+                })
+            }
         } else {
             let reply = match reply {
                 Ok(value) => {

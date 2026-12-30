@@ -56,7 +56,7 @@ fn frozen_panes_preserve_following_record_and_independent_revisions() -> Result<
         (4, include_bytes!("panes-v2.bin").as_slice()),
     ] {
         let selection = negotiate_revision(6, revision);
-        assert!(selection.has(7, 1) && selection.has(20, 4));
+        assert!(selection.has(7, 1) && selection.has(20, 5));
         let codec = Codec::Postcard(selection);
         let update = delivery(Event::PaneUpdate(manifest(revision == 4)), false);
         let bytes = codec.encode_host(&update)?;
@@ -95,7 +95,7 @@ fn frozen_panes_preserve_following_record_and_independent_revisions() -> Result<
 
 pub(crate) fn round_trip(event: &Event, expected: &Event) -> Result<()> {
     for (id, worker) in [(6, false), (20, true)] {
-        for revision in [3, 4] {
+        for revision in [3, 4, 5] {
             let codec = Codec::Postcard(negotiate_revision(id, revision));
             let frame = codec.encode_host(&delivery(event.clone(), worker))?;
             assert_eq!(&frame[6..10], &[0, id as u8, 0, revision as u8]);
@@ -355,6 +355,298 @@ fn typed_delivery_reserves_json_for_unmigrated_events() -> Result<()> {
             panic!()
         };
         assert_eq!(crate::decode_event(e.event)?, event);
+    }
+    Ok(())
+}
+
+#[test]
+fn every_action_kind_has_an_independent_golden_tag_and_round_trips() -> Result<()> {
+    use strum::IntoEnumIterator;
+    use yinz_types::input::actions::ActionKind;
+    let mut tags = BTreeMap::new();
+    let mut used = std::collections::BTreeSet::new();
+    for line in include_str!("actions.hex").lines() {
+        let (hex, name) = line.split_once(' ').unwrap();
+        let bytes = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect::<Vec<_>>();
+        assert!(used.insert(bytes.clone()));
+        assert!(tags.insert(name, bytes).is_none());
+    }
+    assert_eq!(tags.len(), ActionKind::iter().count());
+    let codec = Codec::Postcard(negotiate_revision(6, 5));
+    for action in Action::iter() {
+        let kind = format!("{:?}", ActionKind::from(&action));
+        let tag = tags.remove(kind.as_str()).unwrap();
+        let update = delivery(Event::UserAction(action, 7.into(), None, None), false);
+        let frame = codec.encode_host(&update).with_context(|| kind.clone())?;
+        // The fixed Call fixture takes seven bytes, followed by UserAction.
+        assert_eq!(frame[BODY + 7], 5);
+        assert!(frame[BODY + 8..].starts_with(&tag), "{kind}");
+        assert_eq!(codec.decode_host(&frame[4..])?, update, "{kind}");
+    }
+    assert!(tags.is_empty());
+    for e in REGISTRY.iter() {
+        assert_eq!(
+            e.layout.contains("ActionV1<"),
+            matches!((e.id, e.revision), (2, 3) | (6 | 20, 5))
+        );
+    }
+    Ok(())
+}
+
+fn wrapped(action: Action) -> Action {
+    Action::SkipConfirm {
+        action: Box::new(action),
+    }
+}
+
+#[test]
+fn nested_actions_follow_sdk_visibility_and_each_delivery_revision() -> Result<()> {
+    use yinz_types::data::{InputMode, ModeInfo};
+    let new = wrapped(wrapped(Action::OpenSessions));
+    let older = crate::withheld_action_kinds(|release| release != "0.1.3");
+    let mode = |slot: Action, mode| ModeInfo {
+        mode,
+        over_ssh: Some(mode == InputMode::Locked),
+        keybinds: vec![
+            (
+                InputMode::Locked,
+                vec![
+                    (
+                        "Alt x".parse().unwrap(),
+                        vec![Action::Copy, slot, Action::Quit],
+                    ),
+                    ("Alt y".parse().unwrap(), vec![Action::NoOp]),
+                ],
+            ),
+            (InputMode::Normal, vec![]),
+        ],
+        ..Default::default()
+    };
+    for worker in [false, true] {
+        let codec = Codec::Postcard(negotiate_revision(if worker { 6 } else { 20 }, 4));
+        for (withheld, visible) in [(older.as_slice(), Action::NoOp), (&[][..], new.clone())] {
+            let events = |action: Action| {
+                [
+                    Event::ModeUpdate(mode(action.clone(), InputMode::Normal)),
+                    Event::ModeUpdate(mode(action.clone(), InputMode::Locked)),
+                    Event::InitialKeybinds(mode(action.clone(), InputMode::Locked).keybinds),
+                    Event::UserAction(
+                        action.clone(),
+                        7.into(),
+                        Some(TerminalId::new(2)),
+                        Some(3.into()),
+                    ),
+                    Event::ActionComplete(
+                        action,
+                        Some(PaneId::default()),
+                        [("k".into(), "v".into())].into(),
+                    ),
+                ]
+            };
+            for (input, expected) in events(new.clone()).into_iter().zip(events(visible)) {
+                let event = crate::withhold_actions(&input, withheld);
+                let bytes = codec.encode_host(&delivery(event.clone().into_owned(), worker))?;
+                assert_eq!(bytes[9], 5);
+                assert_eq!(
+                    codec.decode_host(&bytes[4..])?,
+                    delivery(expected.clone(), worker)
+                );
+                let old = codec.encode_host(&delivery(event.into_owned(), !worker))?;
+                assert_eq!(old[9], 4);
+                let HostMessage::Call(call) = codec.decode_host(&old[4..])? else {
+                    panic!()
+                };
+                let (Operation::Update(e) | Operation::Event(e)) = call.operation else {
+                    panic!()
+                };
+                assert_eq!(crate::decode_event(e.event)?, expected);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn action_bounds_are_checked_in_both_directions() -> Result<()> {
+    let codec = Codec::Postcard(negotiate_revision(6, 5));
+    let event = |action| {
+        delivery(
+            Event::ActionComplete(action, None, Default::default()),
+            false,
+        )
+    };
+    let mut action = Action::Copy;
+    for _ in 0..MAX_ACTION_WRAPPERS {
+        action = wrapped(action);
+    }
+    let mut frame = codec.encode_host(&event(action.clone()))?;
+    assert_eq!(codec.decode_host(&frame[4..])?, event(action.clone()));
+    assert!(codec.encode_host(&event(wrapped(action))).is_err());
+    frame.splice(BODY + 8..BODY + 8, [0x94, 1]);
+    assert!(codec.decode_host(&frame[4..]).is_err());
+    let mut invalid = codec.encode_host(&event(Action::Copy))?;
+    invalid[BODY + 8] = 0;
+    assert!(codec.decode_host(&invalid[4..]).is_err());
+    let bytes = vec![255; MAX_JSON + 1];
+    let update = event(wrapped(Action::Write {
+        key_with_modifier: Some("Ctrl a".parse().unwrap()),
+        bytes,
+        is_kitty_keyboard_protocol: true,
+    }));
+    let frame = codec.encode_host(&update)?;
+    assert_eq!(codec.decode_host(&frame[4..])?, update);
+    Ok(())
+}
+
+#[test]
+fn typed_action_projections_match_guarded_guest_views() -> Result<()> {
+    use crate::event_tests::{action_events, projected_actions};
+    for (input, expected) in projected_actions() {
+        for (e, projected) in action_events(&input)
+            .into_iter()
+            .zip(action_events(&expected))
+        {
+            for worker in [false, true] {
+                let codec = Codec::Postcard(negotiate_revision(6, 5));
+                let frame = codec.encode_host(&delivery(e.clone(), worker))?;
+                assert_eq!(
+                    codec.decode_host(&frame[4..])?,
+                    delivery(projected.clone(), worker)
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_mode_paths_are_lossy_and_only_the_bad_action_is_hidden() -> Result<()> {
+    use std::os::unix::ffi::OsStringExt;
+    let bad = std::path::PathBuf::from(std::ffi::OsString::from_vec(vec![b'/', 255]));
+    let action = wrapped(Action::SwitchSession {
+        name: "other".into(),
+        tab_position: None,
+        pane_id: None,
+        layout: None,
+        cwd: Some(bad.clone()),
+    });
+    let codec = Codec::Postcard(negotiate_revision(20, 5));
+    for mut event in crate::event_tests::action_events(&action) {
+        if let Event::ModeUpdate(mode) = &mut event {
+            mode.shell = Some(bad.clone());
+            mode.editor = Some(bad.clone());
+        }
+        let guest = crate::decode_event(crate::encode_event(&event)?)?;
+        let frame = codec.encode_host(&delivery(event, true))?;
+        assert_eq!(codec.decode_host(&frame[4..])?, delivery(guest, true));
+    }
+    Ok(())
+}
+
+#[test]
+fn raw_delivery_hides_the_entire_unknown_wrapper_and_preserves_neighbors() -> Result<()> {
+    let action = wrapped(Action::Copy);
+    for (input, expected) in crate::event_tests::action_events(&action)
+        .into_iter()
+        .zip(crate::event_tests::action_events(&Action::NoOp))
+    {
+        let json = crate::encode_event(&input)?
+            .to_string()
+            .replace(r#""action":"Copy""#, r#""action":"Future""#);
+        for worker in [false, true] {
+            let codec = Codec::Postcard(negotiate_revision(6, 5));
+            let mut msg = delivery(input.clone(), worker);
+            let HostMessage::Call(call) = &mut msg else {
+                panic!()
+            };
+            let e = v1::Event {
+                event: serde_json::from_str(&json)?,
+            };
+            call.operation = if worker {
+                Operation::Event(e)
+            } else {
+                Operation::Update(e)
+            };
+            let bytes = codec.encode_host(&msg)?;
+            assert_eq!(
+                codec.decode_host(&bytes[4..])?,
+                delivery(expected.clone(), worker)
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn action_payloads_preserve_launch_configuration_agent_and_session_targets() -> Result<()> {
+    use yinz_types::{
+        data::LayoutInfo,
+        input::{
+            git_plugin::{GitPlugin, GitRevision},
+            layout::{PluginAlias, RunPlugin, RunPluginLocation, RunPluginOrAlias},
+        },
+        internal_ids::{TabId, TabNumber},
+    };
+    let mut plugin = RunPlugin {
+        location: RunPluginLocation::Git(GitPlugin {
+            repo: "/tmp/local".into(),
+            entrypoint: "plugin.kdl".into(),
+            revision: Some(GitRevision::Branch("dev".into())),
+        }),
+        initial_cwd: Some("/tmp".into()),
+        ..Default::default()
+    };
+    plugin
+        .configuration
+        .insert("name", "preserve this launch key");
+    let plugin = RunPluginOrAlias::Alias(PluginAlias {
+        name: "launch".into(),
+        configuration: None,
+        initial_cwd: None,
+        run_plugin: Some(plugin),
+    });
+    let pane_id = PaneId::Plugin(PluginId::new(42));
+    let codec = Codec::Postcard(negotiate_revision(6, 5));
+    for action in [
+        Action::LaunchPlugin {
+            plugin,
+            should_float: true,
+            should_open_in_place: false,
+            close_replaced_pane: true,
+            skip_cache: true,
+            cwd: Some("/work".into()),
+            no_focus: true,
+            tab_id: Some(TabId::new(8)),
+        },
+        Action::SetPaneAgent {
+            pane_id,
+            agent: Some(serde_json::from_value(
+                v1::json!({"kind":"test","state":"Waiting","session_id":"s","run_id":"r"}),
+            )?),
+        },
+        Action::SwitchSession {
+            name: "other".into(),
+            tab_position: Some(TabNumber::new(3)),
+            pane_id: Some(pane_id),
+            layout: Some(LayoutInfo::BuiltIn("compact".into())),
+            cwd: Some("/tmp".into()),
+        },
+    ] {
+        let event = Event::UserAction(wrapped(action), 7.into(), None, None);
+        let frame = codec.encode_host(&delivery(event.clone(), false))?;
+        let HostMessage::Call(v1::Call {
+            operation: Operation::ParentUpdate { event: decoded },
+            ..
+        }) = codec.decode_host(&frame[4..])?
+        else {
+            panic!()
+        };
+        // Plugin alias equality ignores part of the resolved launch state.
+        assert_eq!(crate::encode_event(&decoded)?, crate::encode_event(&event)?);
     }
     Ok(())
 }

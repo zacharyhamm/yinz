@@ -444,3 +444,40 @@ pub(in crate::postcard) fn legacy_event(value: &serde_json::Value) -> bool {
         )
     )
 }
+
+// A recursive edge always passes through a bounded sequence. Its containing
+// record supplies the full layout exactly once.
+macro_rules! recursive_child {
+    ($child:ident, $record:ident, $domain:path) => {
+        #[derive(Debug, Clone, PartialEq, Serialize)]
+        pub struct $child<'a>($record<'a>);
+        impl SequenceItem for $child<'_> {
+            const MIN_SIZE: usize = $record::MIN_SIZE;
+        }
+        impl<'a> Wire<'a> for $child<'a> {
+            fn read(r: &mut Reader<'a>, depth: usize) -> Result<Self> {
+                Ok(Self($record::read(r, depth)?))
+            }
+            fn check(&self, b: &mut Budget, depth: usize) -> Result<()> {
+                self.0.check(b, depth)
+            }
+            fn layout() -> String {
+                concat!("@", stringify!($record)).into()
+            }
+        }
+        impl<'a> Project<'a, $domain> for $child<'a> {
+            fn project(v: &'a $domain) -> Result<Self> {
+                Ok(Self($record::project(v)?))
+            }
+            fn guest(self) -> Result<$domain> {
+                self.0.guest()
+            }
+        }
+    };
+}
+
+mod actions;
+pub use actions::*;
+
+mod configuration;
+pub use configuration::*;

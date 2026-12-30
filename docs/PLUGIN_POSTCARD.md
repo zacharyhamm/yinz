@@ -75,8 +75,10 @@ include the prefix, one hexadecimal frame per row.
 | 1 | Initialize | HostToRunner | 1 | yes |
 | 2 | HostCall | RunnerToHost | 1 | yes |
 | 2 | HostCall | RunnerToHost | 2 | yes |
+| 2 | HostCall | RunnerToHost | 3 | yes |
 | 3 | HostReply | HostToRunner | 1 | yes |
 | 3 | HostReply | HostToRunner | 2 | yes |
+| 3 | HostReply | HostToRunner | 3 | yes |
 | 4 | Finished | RunnerToHost | 1 | yes |
 | 4 | Finished | RunnerToHost | 2 | yes |
 | 5 | Load | HostToRunner | 1 | yes |
@@ -85,6 +87,7 @@ include the prefix, one hexadecimal frame per row.
 | 6 | Update | HostToRunner | 2 | yes |
 | 6 | Update | HostToRunner | 3 | yes |
 | 6 | Update | HostToRunner | 4 | yes |
+| 6 | Update | HostToRunner | 5 | yes |
 | 7 | Tick | HostToRunner | 1 | yes |
 | 8 | RetireClient | HostToRunner | 1 | yes |
 | 9 | PermissionResult | HostToRunner | 1 | yes |
@@ -106,6 +109,7 @@ include the prefix, one hexadecimal frame per row.
 | 20 | Event | HostToRunner | 2 | no |
 | 20 | Event | HostToRunner | 3 | no |
 | 20 | Event | HostToRunner | 4 | no |
+| 20 | Event | HostToRunner | 5 | no |
 
 ## Payloads and evolution
 
@@ -155,7 +159,7 @@ Scripted Rust hosts should build a success with `Granted::new(kind, reply)`
 using the received command's kind, then call
 `Codec::encode_success(id, next_id, success)`. For example, acknowledge
 Subscribe with `TypedReply::Unit(())`. The generic `Codec::encode_host`
-rejects successful revision 2 HostReply messages because they lack the
+rejects successful revision 2 and 3 HostReply messages because they lack the
 command needed to select the tag. Use `Codec::encode_denial` for errors.
 
 Before dispatch, validate the grant and its successor, the acting scope,
@@ -163,6 +167,43 @@ the full command including subscription names, the selected reply tag and
 the availability of any required completion. This also applies to raw calls.
 A denial consumes one grant. An invalid reply grant or tag retires the
 exchange. Never send another request to recover an uncertain outcome.
+
+Revision 3 adds a family tag before the request or reply. Tag 0 retains
+the revision 2 model and JSON pair, including its error arm for all denials.
+Tag 1 selects a [configuration command or success](../yinz-plugin-protocol/src/postcard/wire/events/configuration.rs).
+Use it for all 22 commands listed there, including raw calls. The command
+determines the allowed success tag through the same reply model table.
+An error or guarded conflict consumes the usual grant. A conflict is a
+successful Rebind outcome. Menu commands carry actions even though menu
+reports omit them. Configuration node arguments, properties and action
+property values use bounded JSON leaves. Setting ranges carry finite f64 bits.
+
+### Actions and bindings
+
+Update and Event revision 5 keep the revision 4 pane and report tags.
+Only PluginDataChanged uses tag 2. Tags 3 through 6 carry ModeUpdate,
+InitialKeybinds, UserAction and ActionComplete respectively. A mode carries
+the receiving client's own fields. Initial bindings remain a separate
+event. Modes, keys, actions and layer sequences preserve order and repeats.
+
+These two revisions and HostCall revision 3 pin [ActionV1](../yinz-plugin-protocol/src/postcard/wire/events/actions.rs).
+Use the [frozen tag bytes](../yinz-plugin-protocol/src/unit/postcard/actions.hex)
+followed by the listed fields in order. SkipConfirm prefixes another action.
+Allow at most eight wrappers per action. Each uses one level of the
+nesting budget and one action allocation. Unknown binary tags,
+unrepresentable commands and excessive depth fail before dispatch. Keep
+the existing v1 JSON projection for embedded styles, warp handoffs, resume
+state and agent themes. Tiled children and configuration node children
+refer back to the enclosing record. Input and rename buffers are native
+bytes and share the 64 MiB aggregate allowance.
+
+Before sending an event, apply [SDK action availability](../yinz-plugin-protocol/src/action_versions.rs)
+to each action slot, replacing an unsupported action and all its wrappers
+with one NoOp. Use the same guest view for guarded expectations. Keep
+lossy editor and shell paths and omit pane-count swap sets in event
+actions as in JSON v1. Commands never apply that fallback. Append an
+action revision and new enclosing revisions when adding a tag. Leave
+HostReply and unrelated messages alone unless their own payload changes.
 
 ### Typed events
 
@@ -191,8 +232,9 @@ to LayoutPaneV1. The [first](../yinz-plugin-protocol/src/unit/postcard/panes-v1.
 and [second](../yinz-plugin-protocol/src/unit/postcard/panes-v2.bin) binary
 fixtures each contain three panes followed by a revision 1 Tick.
 
-Only pane output, command output, command result stdout and stderr, web
-result bodies and web stream chunks use native event bytes. Their lengths
+In revisions 3 and 4, only pane output, command output, command result
+stdout and stderr, web result bodies and web stream chunks use native
+event bytes. Their lengths
 sum to at most 64 MiB per event, including both command streams together.
 Check the aggregate on send and receive before copying into guest buffers.
 The frame limit still applies. A native command or web completion carries

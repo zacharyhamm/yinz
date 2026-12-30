@@ -722,3 +722,103 @@ fn drain_replies(force_json: bool) -> Result<()> {
     assert_eq!(output, "update/1/update/3/callback/3update/2/callback/2");
     Ok(())
 }
+
+#[test]
+fn postcard_and_json_sdk_guarded_conflicts_keep_the_same_guest_bindings() -> Result<()> {
+    use yinz_types::{
+        data::{ExpectedBindings, InputMode, ModeInfo, RebindOutcome},
+        input::actions::Action,
+    };
+    let mode = ModeInfo {
+        mode: InputMode::Locked,
+        session_name: Some("work".into()),
+        keybinds: vec![(
+            InputMode::Locked,
+            vec![(
+                "Alt y".parse().unwrap(),
+                vec![
+                    Action::Copy,
+                    Action::SkipConfirm {
+                        action: Box::new(Action::OpenSessions),
+                    },
+                    Action::Quit,
+                ],
+            )],
+        )],
+        ..Default::default()
+    };
+    let withheld = yinz_plugin_protocol::withheld_action_kinds(|introduced| introduced != "0.1.3");
+    for force_json in [true, false] {
+        let mut visible = mode.clone();
+        visible.keybinds[0].1[0].1[1] = Action::NoOp;
+        let seen = Arc::new(Mutex::new(vec![]));
+        let calls = seen.clone();
+        let mut parent = start_peer(
+            "action-check",
+            true,
+            force_json,
+            move |scope, permission, command| {
+                assert_eq!(scope, Some(actor()));
+                assert_eq!(permission, None);
+                let command = command.decode()?;
+                let kind = CommandType::from(&command);
+                let answer = match command {
+                    PluginCommand::RebindKeysGuarded {
+                        expected,
+                        keys_to_rebind,
+                        ..
+                    } => {
+                        assert_eq!(*expected, ExpectedBindings::from(&visible));
+                        assert_eq!(keys_to_rebind[0].2, [Action::Copy]);
+                        TypedReply::Rebind(RebindOutcome::Conflict {
+                            reason: "mode changed".into(),
+                        })
+                    },
+                    PluginCommand::RunAction(Action::SearchInput { input }, _) => {
+                        assert_eq!(input, [0, 255, 128]);
+                        TypedReply::Unit(())
+                    },
+                    PluginCommand::GetLayoutDir => TypedReply::String("/layouts".into()),
+                    _ => panic!("unexpected command {kind}"),
+                };
+                calls.lock().unwrap().push(kind);
+                Granted::new(kind, answer)
+            },
+        )?;
+        assert_eq!(
+            parent.codec(),
+            if force_json { "json/1" } else { CAPABILITY }
+        );
+        initialize(&mut parent, false)?;
+        turn(
+            &mut parent,
+            Op::ConfiguredLoad {
+                configuration: BTreeMap::new(),
+                initial_render: false,
+            },
+        )?;
+        let op = encode_for(
+            &withheld,
+            &Event::ModeUpdate(mode.clone()),
+            !force_json,
+            false,
+        )?;
+        let result = parent.group().call(Some(Entry::Enter(actor())), op)?;
+        result.result?;
+        assert!(result.logs.contains("guarded callbacks complete"));
+        // The hook runs these callbacks synchronously, including a rejected
+        // unknown action between the final conflict and valid byte input.
+        use CommandType::*;
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                RebindKeysGuarded,
+                RebindKeysGuarded,
+                RebindKeysGuarded,
+                RunAction,
+                GetLayoutDir
+            ]
+        );
+    }
+    Ok(())
+}

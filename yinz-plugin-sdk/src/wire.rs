@@ -5,7 +5,7 @@ use crate::{
 };
 use std::io::{self, Read, Write};
 use yinz_plugin_protocol::postcard::{
-    CallbackSuccess, Codec, Handshake, Model, Request, Startup, CAPABILITY,
+    CallbackSuccess, Codec, ExpectedReply, Handshake, Request, Startup, CAPABILITY,
 };
 
 pub(crate) trait Transport: Read + Write {
@@ -210,7 +210,7 @@ impl<T: Transport> Wire<T> {
 /// The payload can be staged before its subscription. The session still
 /// validates the actual grant at send time, after the subscription reply.
 pub(crate) struct Prepared {
-    call: HostCall<Model>,
+    call: HostCall<ExpectedReply>,
     frame: Vec<u8>,
 }
 
