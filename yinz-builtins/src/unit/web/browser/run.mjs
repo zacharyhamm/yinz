@@ -10891,6 +10891,10 @@ async function workbenchPrompts(open) {
     check((await page.evaluate(() => document.activeElement.textContent)).includes('Commit the change'), `${at}: the answer put another prompt under the focus`);
     check(Number(await page.getAttribute('#prompts-filter', 'maxlength')) * encodeURIComponent('漢').length + 'query='.length <= 2048,
       `${at}: the longest filter does not fit in a URL`);
+    fx.fail.set('/api/prompts', { mode: 'reply', times: 1, status: 503, body: { error: { message: 'Prompt search is away' } } });
+    await page.fill('#prompts-filter', 'run');
+    await textUntil(page, '#inspector-panel-prompts .error-text', 'Prompt search is away', `${at}: a failed search`);
+    check((await page.locator('#inspector-panel-prompts .prompt-item').allTextContents()).join().includes('Run the tests'), `${at}: a failed search hid the listed prompts that match`);
     await page.fill('#prompts-filter', 'commit');
     await until(`${at}: the filter applies again`, async () => await page.locator('#inspector-panel-prompts .prompt-item').count() === 1);
     await page.click('#inspector-panel-prompts .prompt-item');

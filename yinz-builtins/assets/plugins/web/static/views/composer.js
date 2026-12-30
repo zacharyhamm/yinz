@@ -61,12 +61,13 @@ const FILTER_LENGTH = 200;
 
 /**
  * Past prompts with a live filter. The host returns only the newest matches, so each
- * filter asks again. Until it answers, the prompts already here are filtered. The request
- * belongs to the picker: closing its sheet or inspector tab, or switching agents, aborts it.
- * Rows are keyed by text, so an answer cannot put another prompt under a press or the focus.
+ * filter asks again. Until it answers, or if it fails, the prompts already here are filtered.
+ * The request belongs to the picker: closing its sheet or inspector tab, or switching agents,
+ * aborts it. Rows are keyed by text, so an answer cannot put another prompt under a press or
+ * the focus.
  */
 export function PromptsPicker({ env, onPick }) {
-  // `query` is the filter that `prompts` or `error` answers.
+  // `query` is the filter that `error`, or else `prompts`, answers.
   const [state, setState] = useState({ query: null, prompts: [], error: null });
   const [filter, setFilter] = useState('');
   const query = filter.trim();
@@ -76,15 +77,19 @@ export function PromptsPicker({ env, onPick }) {
     const controller = new AbortController();
     const read = () => env.api.get(`/api/prompts${query ? `?query=${encodeURIComponent(query)}` : ''}`, { signal: controller.signal }).then((r) => {
       if (controller.signal.aborted) return;
-      const prompts = r.ok && r.data && Array.isArray(r.data.prompts) ? r.data.prompts.filter((p) => p && typeof p.text === 'string') : [];
-      setState({ query, prompts, error: r.ok ? null : describeError(r) });
+      if (!r.ok) {
+        setState((last) => ({ query, prompts: last.prompts, error: describeError(r) }));
+        return;
+      }
+      const prompts = r.data && Array.isArray(r.data.prompts) ? r.data.prompts.filter((p) => p && typeof p.text === 'string') : [];
+      setState({ query, prompts, error: null });
     });
     const timer = query ? setTimeout(read, FILTER_DELAY_MS) : null;
     if (!query) read();
     return () => { clearTimeout(timer); controller.abort(); };
   }, [query]);
   const shown = useMemo(() => {
-    if (!loading) return state.prompts;
+    if (!loading && !error) return state.prompts;
     const q = query.toLowerCase();
     return state.prompts.filter((p) => p.text.toLowerCase().includes(q) || String(p.description || '').toLowerCase().includes(q));
   }, [query, state]);
