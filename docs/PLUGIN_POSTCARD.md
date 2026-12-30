@@ -8,9 +8,11 @@ memory regressions and measurement limits.
 
 The host keeps a shared parent that advertises `pipe` and all its named
 workers on JSON v1. The parent can register [named commands](PLUGINS.md#named-commands)
-after startup, and any of these processes can answer them. Current binary
-revisions encode `ReplyToCall` as opaque JSON with a 4 MiB budget. JSON v1
-preserves the 32 MiB reply limit without retrying an executed command.
+after startup, and any of these processes can answer them. Individual
+message 1175 carries a typed `ReplyToCall`, but a peer using the original
+offer encodes it as opaque JSON with a 4 MiB budget. Keeping the entire
+provider on JSON v1 preserves the 32 MiB reply limit across mixed versions
+without retrying an executed command.
 
 ## Diagnostics and rollback
 
@@ -31,7 +33,7 @@ The codec field records the result without logging frame contents.
 
 | Observation | What to check |
 |---|---|
-| `codec=yinz-postcard/1` | Both inventories agreed. Check the effective capabilities for the required hooks. Ready alone cannot guarantee a negotiated Render or worker Event. |
+| `codec=yinz-postcard/1` | Both inventories agreed. This label covers both offers. Check the effective capabilities for the required hooks. Ready alone cannot guarantee a negotiated Render or worker Event. |
 | `codec=json/1` | Expected for shared pipe providers and their workers. Also check for a legacy peer, a missing exact capability, a force setting or a valid decline. The old `YINZ_TEST_PLUGIN_POSTCARD` flag has no effect on current builds. |
 | `codec=unavailable` or startup failure | Check the runner identity, stderr, startup deadline, frame bounds and selection against the transcript. A malformed offer or false decline fails startup. |
 | Missing event after startup | Inspect skipped event diagnostics and the selected codec's budgets. A failed exchange can retire the runner. Reconcile any external effects before issuing another command. |
@@ -53,22 +55,22 @@ codec midstream or replay a command with an unknown outcome.
 
 ## Independent message selection
 
-The opt-in Rust SDK advertises both `yinz-postcard/1` and
-`yinz-postcard-messages/1` in Ready. The second capability enables the
+The Rust SDK advertises both `yinz-postcard/1` and
+`yinz-postcard-messages/1` in Ready by default. The second enables the
 [message transcript](../yinz-plugin-protocol/src/unit/postcard/messages.jsonl).
 The first two frames are JSON Hello and Ready. The host sends
 `PostcardMessages` only when it sees both capabilities. A runner recognizes
 the inventory by the offer key. An older host can still send the original
-`PostcardOffer`, which always gets the original small response. Neither
-capability changes the default JSON Initialize path.
+`PostcardOffer`, which always gets the original small response. Accept
+JSON Initialize directly when the host skips negotiation.
 
 The two inventories use the same named revision records and selection
 algorithm described below. For PostcardMessages allow up to 1,536 revisions
 and 262,144 payload bytes per control frame. The complete opening object
 key must fit in the first 65,536 bytes, including whitespace. Check it
 before allocating the remaining body. Use `Handshake::limit()` when
-reading a selection. The current offer has 1,073 revisions. The host
-recomputes the exact sorted selection from both sets of identities.
+reading a selection. The current offer has 1,073 revisions for 1,066 IDs.
+The host recomputes the exact sorted selection from both sets of identities.
 Both sides require all mandatory IDs. An unmatched optional ID becomes
 unavailable even when other members of its family match. Never retry a
 missing message using a family ID, a lower unselected revision or JSON.
@@ -147,9 +149,9 @@ value. A scripted peer can return ReplyHeader with command 40 and
 opaque JSON or a diagnostic string. The production host only denies
 these requests. This path never dispatches a command.
 
-## Original handshake and grants
+## Handshake and grants
 
-The [wire transcript](../yinz-plugin-protocol/src/unit/postcard/transcript.jsonl)
+The [original wire transcript](../yinz-plugin-protocol/src/unit/postcard/transcript.jsonl)
 contains four complete JSON payloads in order. Prefix each with its unsigned
 four-byte big-endian length, without a newline. The transcript test compares
 the offer and selection byte for byte and verifies the table below.
@@ -162,7 +164,8 @@ the offer and selection byte for byte and verifies the table below.
    call `Handshake::after_ready`. Skip the offer for shared parents with
    `pipe` and their workers. Without the capability or if the next message
    is a v1 Initialize, stay on JSON.
-3. Host sends PostcardOffer. Its inventory has exchange_id 1, envelope 1 and
+3. For a runner advertising only the original binary capability, the
+   host sends PostcardOffer. Its inventory has exchange_id 1, envelope 1 and
    at most 128 revisions. Each record carries a positive ID and revision,
    whether the message is required, and a lowercase SHA-256 identity. Each
    pair occurs once. Required status is consistent across an ID.
@@ -489,7 +492,8 @@ postcard/1;dir={direction};id={id};name={name};revision={revision};len=var-u32;t
 
 The tested release window covers this tree and v0.1.7-alpha.5 in both
 directions. That release uses JSON v1. Independent binary peers also
-exercise Update revisions 3 and 4. The registry above lists every
+exercise individual PaneUpdate revisions 1 and 2 and original Update
+revisions 3 and 4. The registries above list every
 currently supported binary revision, including older layouts that a
 current pair would skip. A peer can implement a subset if it accepts
 JSON fallback and supplies the required paths for its role.
@@ -529,8 +533,11 @@ followed by the complete length-prefixed frame.
 The released host runs its own parent and worker test against the current
 SDK. The current host runs the same exchange against the released SDK.
 Both must use JSON v1, return `tsur` and retire the worker. A current pair
-selects Postcard with both environment settings absent. The reload check switches a manifest
-from a JSON runner to the SDK and back with outstanding worker replies.
+selects all 1,066 IDs on both pipes with both environment settings absent.
+The current SDK also answers an original offer with the frozen selection
+within 65,536 bytes and completes Initialize using the original Finished.
+The reload check switches a manifest from a JSON runner to the SDK and
+back with outstanding worker replies.
 
 The [Python pane peer](../yinz-plugin-protocol/src/unit/v1_conformance/pane_peer.py)
 has its own pinned identities and byte layouts. Each process plays host
