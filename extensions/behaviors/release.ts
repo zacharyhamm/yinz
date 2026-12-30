@@ -1,5 +1,6 @@
 /** Version, build, tag and publish a Yinz release without GitHub's runners. @module */
 import { basename, join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "npm:zod@4.6.7";
 
 const REPO = "zacharyhamm/yinz";
@@ -60,7 +61,9 @@ type Archive = z.infer<typeof Archive>;
 const Channel = z.enum(["alpha", "stable"]);
 const PinArgs = z.object({
   channel: Channel,
-  publish: z.boolean().describe("Require origin's main to match local main"),
+  publish: z.boolean().describe(
+    "Wait for local merges and hold new ones until the tag is pushed",
+  ),
 }).strict();
 const ImageArgs = z.object({ rust: Rust }).strict();
 const BuildArgs = z.object({
@@ -329,6 +332,57 @@ function localMain(c: Context) {
   return git(c, ["rev-parse", "--verify", "refs/heads/main^{commit}"]);
 }
 
+let mergeLock: Deno.FsFile | undefined;
+/**
+ * Wait for the lock that the issue lifecycle holds while it rebases onto and
+ * advances main. Swamp runs a workflow's steps in one process, so pin takes the
+ * lock and tag releases it. A run that fails in between releases it by exiting.
+ */
+async function takeMergeLock(c: Context) {
+  if (mergeLock) return;
+  const common = await git(c, [
+    ...["rev-parse", "--path-format=absolute", "--git-common-dir"],
+  ]);
+  const directory = join(common, "yinz-lifecycle");
+  await Deno.mkdir(directory, { recursive: true });
+  const file = await Deno.open(join(directory, "merge.lock"), {
+    create: true,
+    write: true,
+  });
+  try {
+    let waiting = false;
+    while (!await file.tryLock(true)) {
+      if (!waiting) c.logger.info("Waiting for a local merge to finish", {});
+      waiting = true;
+      // Queued merges poll this often too.
+      await sleep(50, undefined, { signal: c.signal });
+    }
+  } catch (error) {
+    file.close();
+    throw error;
+  }
+  mergeLock = file;
+}
+
+export function releaseMergeLock() {
+  mergeLock?.close();
+  mergeLock = undefined;
+}
+
+/** Local commits are pushed with the tag, so origin's main can't have others. */
+async function requirePushable(c: Context, refs: Refs, commit: string) {
+  const pushed = refs.get("refs/heads/main");
+  try {
+    // This also fails if the commit on origin was never fetched.
+    await git(c, ["merge-base", "--is-ancestor", `${pushed}`, commit]);
+  } catch {
+    c.signal.throwIfAborted();
+    throw new Error(
+      `Origin's main (${pushed}) has commits that local main lacks. Pull, then start a new run`,
+    );
+  }
+}
+
 /** Commit a version bump on top of `base` without touching any checkout or ref. */
 async function prepare(
   c: Context,
@@ -363,14 +417,20 @@ async function prepare(
 }
 
 async function pin(args: z.infer<typeof PinArgs>, c: Context) {
+  if (!args.publish) return await pinMain(args, c);
+  await takeMergeLock(c);
+  try {
+    return await pinMain(args, c);
+  } catch (error) {
+    releaseMergeLock();
+    throw error;
+  }
+}
+
+async function pinMain(args: z.infer<typeof PinArgs>, c: Context) {
   const base = await localMain(c);
   const refs = await remoteRefs(c);
-  const pushed = refs.get("refs/heads/main");
-  if (args.publish && pushed !== base) {
-    throw new Error(
-      `Local main (${base}) and origin's main (${pushed}) differ. Push or pull first`,
-    );
-  }
+  if (args.publish) await requirePushable(c, refs, base);
   const manifest = await git(c, ["show", `${base}:Cargo.toml`]);
   const { version: current, rust } = workspacePackage(manifest);
   const tagged = tagCommit(refs, `v${current}`) !== undefined;
@@ -523,40 +583,32 @@ async function assemble(args: z.infer<typeof AssembleArgs>, c: Context) {
   };
 }
 
-/** Push the built commit and its tag together, then update local main. */
+async function tag(args: z.infer<typeof TagArgs>, c: Context) {
+  // A resumed run doesn't hold the lock yet.
+  await takeMergeLock(c);
+  try {
+    return await pushTag(args, c);
+  } finally {
+    releaseMergeLock();
+  }
+}
+
+/** Push main, the built commit and its tag together, then update local main. */
 async function pushTag({ source }: z.infer<typeof TagArgs>, c: Context) {
   const { tag, commit, base } = source;
-  const common = await git(c, [
-    ...["rev-parse", "--path-format=absolute", "--git-common-dir"],
-  ]);
-  const locks = join(common, "yinz-lifecycle");
-  await Deno.mkdir(locks, { recursive: true });
-  // The issue lifecycle holds this while it rebases onto and advances main.
-  using lock = await Deno.open(join(locks, "merge.lock"), {
-    create: true,
-    write: true,
-  });
-  if (!await lock.tryLock(true)) {
-    throw new Error("A local merge is running. Resume when it finishes");
-  }
   const refs = await remoteRefs(c);
   const existing = tagCommit(refs, tag);
   if (existing && existing !== commit) {
     throw new Error(`${tag} on origin names ${existing}, not ${commit}`);
   }
   if (!existing) {
-    for (
-      const [name, head] of [
-        ["Origin's main", refs.get("refs/heads/main")],
-        ["Local main", await localMain(c)],
-      ]
-    ) {
-      if (head !== base) {
-        throw new Error(
-          `${name} moved from ${base} to ${head} during the build. Start a new run`,
-        );
-      }
+    const head = await localMain(c);
+    if (head !== base) {
+      throw new Error(
+        `Local main moved from ${base} to ${head} since the build. Start a new run`,
+      );
     }
+    await requirePushable(c, refs, base);
     // Without a local ref, a rejected push leaves nothing to clean up.
     const tagger = await git(c, ["var", "GIT_COMMITTER_IDENT"]);
     const object = await git(c, ["mktag"], {
@@ -726,9 +778,10 @@ export const behavior = {
     },
     tag: {
       kind: "action",
-      description: "Push the built commit to main with its annotated tag",
+      description:
+        "Push main and the built commit with its annotated tag, then let merges continue",
       arguments: TagArgs,
-      execute: pushTag,
+      execute: tag,
     },
     publish: {
       kind: "action",

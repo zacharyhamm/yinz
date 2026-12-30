@@ -24,7 +24,7 @@ jobs:
     description: Decide what gets released
     steps:
       - name: pin
-        description: Infer the next version from main, commit its bump off-branch and save the source
+        description: Wait for local merges, infer the next version from main and save its source
         task:
           type: behavior
           behaviorType: "@yinz/release"
@@ -134,7 +134,7 @@ jobs:
         weight: 0
         allowFailure: false
       - name: tag
-        description: Push the version commit to main with its tag, unless publish is false
+        description: Push main and the version commit with its tag, unless publish is false
         guard: ${{ !inputs.publish }}
         task:
           type: behavior

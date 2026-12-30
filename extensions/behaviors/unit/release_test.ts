@@ -6,6 +6,7 @@ import {
   type Context,
   nextVersion,
   parseRefs,
+  releaseMergeLock,
   setVersion,
   tagCommit,
   TARGETS,
@@ -108,6 +109,9 @@ version = "0.1.7"
 class Fixture {
   readonly outputs: Record<string, Record<string, unknown>> = {};
   readonly warnings: string[] = [];
+  readonly controller = new AbortController();
+  /** Settles once a step reports that it is waiting for a merge. */
+  readonly waiting = Promise.withResolvers<void>();
   readonly #saved = new Map<string, string | undefined>();
   private constructor(readonly root: string) {}
 
@@ -152,6 +156,7 @@ class Fixture {
   }
 
   async [Symbol.asyncDispose]() {
+    releaseMergeLock();
     for (const [name, value] of this.#saved) {
       if (value === undefined) Deno.env.delete(name);
       else Deno.env.set(name, value);
@@ -184,6 +189,27 @@ class Fixture {
   resolve(repo: string, revision: string) {
     return this.git("-C", repo, "rev-parse", "--verify", revision);
   }
+  /** Take the lock as a lifecycle merge does, or return null if it is held. */
+  async merge() {
+    const locks = join(this.repo, ".git/yinz-lifecycle");
+    await Deno.mkdir(locks, { recursive: true });
+    const lock = await Deno.open(join(locks, "merge.lock"), {
+      create: true,
+      write: true,
+    });
+    if (await lock.tryLock(true)) return lock;
+    lock.close();
+    return null;
+  }
+  async mergeIsBlocked() {
+    using lock = await this.merge();
+    return lock === null;
+  }
+  async moveMain(notes: string) {
+    await Deno.writeTextFile(join(this.repo, "notes"), notes);
+    await this.commit(notes);
+    return await this.resolve(this.repo, "main");
+  }
   /** Every ref on origin and in the checkout, to show that nothing moved. */
   async refs() {
     return await this.git("-C", this.repo, "for-each-ref") +
@@ -205,9 +231,11 @@ class Fixture {
   get context(): Context {
     return {
       repoDir: this.repo,
-      signal: new AbortController().signal,
+      signal: this.controller.signal,
       logger: {
-        info: () => {},
+        info: (message) => {
+          if (message.startsWith("Waiting")) this.waiting.resolve();
+        },
         warning: (message) => void this.warnings.push(message),
       },
       writeResource: (_spec, name, value) => {
@@ -419,13 +447,63 @@ Deno.test("a version set by hand is released without another commit", async () =
   equal(f.outputs.source.commit, f.outputs.source.base);
 });
 
-Deno.test("only a dry run accepts unpushed commits", async () => {
+Deno.test("unpushed commits reach origin only with the tag", async () => {
   await using f = await Fixture.create();
-  await Deno.writeTextFile(join(f.repo, "notes"), "unpushed\n");
-  await f.commit("Unpushed");
-  await rejects(() => f.pin("stable"), "Push or pull first");
+  const unpushed = await f.moveMain("unpushed");
+  const before = await f.refs();
+  await f.pin("stable");
+  equal(f.outputs.source.base, unpushed);
+  equal(await f.refs(), before);
+  await f.tag();
+  equal(await f.resolve(f.origin, "main^"), unpushed);
+  equal(await f.resolve(f.origin, "main"), f.outputs.source.commit);
+});
+
+Deno.test("only a dry run ignores commits that local main lacks", async () => {
+  await using f = await Fixture.create();
+  const other = await f.git(
+    ...["-C", f.origin, "commit-tree", "main^{tree}", "-p", "main"],
+    ...["-m", "Never fetched"],
+  );
+  await f.git("-C", f.origin, "update-ref", "refs/heads/main", other);
+  await rejects(() => f.pin("stable"), "commits that local main lacks");
+  equal(await f.mergeIsBlocked(), false);
   await f.pin("stable", false);
   equal(f.outputs.source.tag, "v0.1.8");
+  equal(await f.mergeIsBlocked(), false);
+});
+
+Deno.test("a release waits for a running merge and includes it", async () => {
+  await using f = await Fixture.create();
+  let merged: string;
+  let pinned: Promise<unknown>;
+  {
+    using _lock = await f.merge();
+    pinned = f.pin("stable");
+    await f.waiting.promise;
+    merged = await f.moveMain("merged");
+  }
+  await pinned;
+  equal(f.outputs.source.base, merged);
+});
+
+Deno.test("cancelling a release stops its wait for a merge", async () => {
+  await using f = await Fixture.create();
+  using _lock = await f.merge();
+  const pinned = f.pin("stable");
+  await f.waiting.promise;
+  f.controller.abort();
+  await rejects(() => pinned, "aborted");
+});
+
+Deno.test("merges wait until the tag is pushed", async () => {
+  await using f = await Fixture.create();
+  await f.pin("stable");
+  equal(await f.mergeIsBlocked(), true);
+  await f.assemble();
+  equal(await f.mergeIsBlocked(), true);
+  await f.tag();
+  equal(await f.mergeIsBlocked(), false);
 });
 
 Deno.test("an inferred version that already has a tag is refused", async () => {
@@ -460,29 +538,29 @@ Deno.test("tagging pushes the commit with an annotated tag and updates main", as
   equal(f.outputs.source.tag, "v0.1.9-alpha.0");
 });
 
-Deno.test("tagging pushes nothing after main moves or during a merge", async () => {
+Deno.test("a resumed run pushes nothing if main moved", async () => {
   await using f = await Fixture.create();
   await f.pin("stable");
-  const locks = join(f.repo, ".git/yinz-lifecycle");
-  await Deno.mkdir(locks);
+  const { base } = f.outputs.source;
+  // The failed run's exit released the lock, so a merge could start.
+  releaseMergeLock();
+  let tagged: Promise<unknown>;
   {
-    using lock = await Deno.open(join(locks, "merge.lock"), {
-      create: true,
-      write: true,
-    });
-    await lock.lock(true);
-    const before = await f.refs();
-    await rejects(() => f.tag(), "A local merge is running");
-    equal(await f.refs(), before);
+    using _lock = await f.merge();
+    tagged = f.tag();
+    // Handle an early failure here instead of as an unhandled rejection.
+    tagged.catch(() => {});
+    await f.waiting.promise;
+    await f.moveMain("merged");
   }
-  await Deno.writeTextFile(join(f.repo, "notes"), "moved\n");
-  await f.commit("Move main");
   const moved = await f.refs();
-  await rejects(() => f.tag(), "Local main moved");
+  await rejects(() => tagged, "Local main moved");
   equal(await f.refs(), moved);
+  equal(await f.mergeIsBlocked(), false);
   await f.git("-C", f.repo, "push", "--quiet", "origin", "main");
+  await f.git("-C", f.repo, "reset", "--quiet", "--hard", `${base}`);
   const pushed = await f.refs();
-  await rejects(() => f.tag(), "Origin's main moved");
+  await rejects(() => f.tag(), "commits that local main lacks");
   equal(await f.refs(), pushed);
 });
 
