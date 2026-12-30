@@ -459,6 +459,18 @@ pub enum Operation {
     Event(Event),
     // Native forms of the same operations. JSON readers keep the existing
     // representations above, including the timing of guest payload validation.
+    #[serde(rename = "Update")]
+    #[cfg_attr(any(test, feature = "schema"), schemars(skip))]
+    ParentUpdate {
+        #[serde(serialize_with = "guest_event")]
+        event: Box<yinz_types::data::Event>,
+    },
+    #[serde(rename = "Event")]
+    #[cfg_attr(any(test, feature = "schema"), schemars(skip))]
+    WorkerEvent {
+        #[serde(serialize_with = "guest_event")]
+        event: Box<yinz_types::data::Event>,
+    },
     #[serde(rename = "Load")]
     #[cfg_attr(any(test, feature = "schema"), schemars(skip))]
     ConfiguredLoad {
@@ -476,6 +488,15 @@ pub enum Operation {
         message: yinz_types::data::PipeMessage,
     },
 }
+fn guest_event<S: serde::Serializer>(
+    event: &yinz_types::data::Event,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    crate::encode_event(event)
+        .map_err(serde::ser::Error::custom)?
+        .serialize(serializer)
+}
+
 /// A frame can be empty. Unchanged keeps the prior recipient asset.
 #[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize)]

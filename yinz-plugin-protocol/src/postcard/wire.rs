@@ -16,6 +16,7 @@ pub(super) struct Budget {
     allocation: usize,
     json: usize,
     bytes: usize,
+    event_bytes: usize,
 }
 
 impl Budget {
@@ -97,7 +98,7 @@ impl<'a> Reader<'a> {
     fn take<T: Deserialize<'a>>(&mut self) -> Result<T> {
         let (value, rest) =
             ::postcard::take_from_bytes(self.bytes).context("read Postcard primitive")?;
-        // Only unit, bool and unsigned varints use this primitive reader.
+        // Only unit, bool and integer varints use this primitive reader.
         // Reject redundant high zero groups accepted by Postcard.
         let n = self.bytes.len() - rest.len();
         ensure!(
@@ -134,6 +135,9 @@ macro_rules! scalar {
 }
 scalar!((), "unit");
 scalar!(bool, "bool:0/1");
+scalar!(i32, "zigzag-i32");
+scalar!(i64, "zigzag-i64");
+scalar!(u16, "var-u16");
 scalar!(u32, "var-u32");
 scalar!(u64, "var-u64");
 
@@ -253,10 +257,13 @@ impl<'a, T: Wire<'a> + SequenceItem> Wire<'a> for Vec<T> {
 
 macro_rules! record {
     ($name:ident { $($field:ident : $ty:ty),+ $(,)? }) => {
+        record!(@impl $name<'a> { $($field: $ty),+ });
+    };
+    (@impl $name:ident $(<$life:lifetime>)? { $($field:ident : $ty:ty),+ $(,)? }) => {
         #[derive(Debug, Clone, PartialEq, Serialize)]
-        pub struct $name<'a> { $(pub $field: $ty),+ }
+        pub struct $name $(<$life>)? { $(pub $field: $ty),+ }
 
-        impl<'a> Wire<'a> for $name<'a> {
+        impl<'a> Wire<'a> for $name $(<$life>)? {
             fn read(input: &mut Reader<'a>, depth: usize) -> Result<Self> {
                 Ok(Self { $($field: <$ty>::read(input, depth)?),+ })
             }
@@ -401,3 +408,6 @@ record!(Terminal {
     output: &'a str, diagnostics: &'a str, busy: Option<bool>, worker_init: Option<WorkerInit<'a>>,
     error_detail: Option<ErrorDetail<'a>>, edit: Option<Edit<'a>>,
 });
+
+mod events;
+pub use events::*;

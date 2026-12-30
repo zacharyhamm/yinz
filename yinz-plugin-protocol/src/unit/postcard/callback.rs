@@ -13,10 +13,6 @@ fn session(worker: bool) -> v1::Session {
 
 #[test]
 fn postcard_near_limit_completions_follow_update_and_event_revisions() -> Result<()> {
-    let mut ready = v1::Ready::fixture();
-    ready.capabilities.push(CAPABILITY.into());
-    let handshake = Handshake::after_ready(&ready).unwrap();
-    let control = v1::FrameCodec::new(MAX_CONTROL);
     // The revision 2 failures fit by 10 and 19 bytes respectively.
     // Either revision 1 wrapper adds 21 bytes.
     let context = |remaining| {
@@ -30,19 +26,21 @@ fn postcard_near_limit_completions_follow_update_and_event_revisions() -> Result
         json!({"WebRequest": ["http://a/", "Get", {}, {"$yinz-bytes":""}, context(130), null, null]}),
     ];
     for (legacy_id, legacy_worker) in [(6, false), (20, true)] {
-        // Leave the other delivery at revision 2 in the same selection.
-        let mut offer: Value = control.read_json(&mut handshake.offer()?.as_slice())?;
-        offer["PostcardOffer"]["revisions"]
-            .as_array_mut()
-            .unwrap()
-            .retain(|r| r["id"] != legacy_id || r["revision"] == 1);
-        let (_, selection) = handshake.respond(&control.encode_json(&offer)?)?;
-        let codec = Codec::Postcard(selection.unwrap());
-        for command in &commands {
-            let command = crate::decode_command(command.clone())?;
-            codec.admit(&session(!legacy_worker), &command)?;
-            let error = codec.admit(&session(legacy_worker), &command).unwrap_err();
-            assert!(error.to_string().contains("completion budget"));
+        // The other role can fit the JSON body alone or use native pairs.
+        for revision in [2, 3, 4] {
+            let codec = peer(|id, rev| {
+                if id == legacy_id {
+                    rev == 1
+                } else {
+                    rev <= revision
+                }
+            });
+            for command in &commands {
+                let command = crate::decode_command(command.clone())?;
+                codec.admit(&session(!legacy_worker), &command)?;
+                let error = codec.admit(&session(legacy_worker), &command).unwrap_err();
+                assert!(error.to_string().contains("completion budget"));
+            }
         }
     }
     Ok(())

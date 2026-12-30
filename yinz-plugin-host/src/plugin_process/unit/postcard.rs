@@ -218,7 +218,7 @@ fn message(tag: &str, value: &str) -> Op {
 }
 
 #[test]
-fn postcard_near_limit_command_completes_on_revision_two() -> Result<()> {
+fn postcard_near_limit_command_completes_with_native_context() -> Result<()> {
     let mut parent = deferred(false)?;
     turn(&mut parent, message("render", "near-limit-command"))?;
     turn(&mut parent, render())?;
@@ -232,8 +232,10 @@ fn postcard_near_limit_command_completes_on_revision_two() -> Result<()> {
     let event = encode_for(
         &[],
         &Event::RunCommandResult(Some(0), vec![], vec![], context),
+        true,
+        false,
     )?;
-    assert!(turn(&mut parent, Op::Update(v::Event { event }))?.render_requested);
+    assert!(turn(&mut parent, event)?.render_requested);
     assert_eq!(turn(&mut parent, render())?.frame.as_deref(), Some("done"));
     Ok(())
 }
@@ -246,8 +248,14 @@ fn postcard_oversized_completions_settle_same_size_renders() -> Result<()> {
     assert_eq!(turn(&mut parent, render())?.frame.as_deref(), Some("F"));
     for (n, pending, size, expected) in [
         (1, "X", 3 << 20, "X"),
-        (2, "web", 3 << 20, "result exceeds Postcard limits"),
-        (3, "web", 64, "received 64 bytes"),
+        (2, "web", 5 << 20, "received 5242880 bytes"),
+        (
+            3,
+            "web",
+            yinz_types::compact_bytes::MAX_BYTES + 1,
+            "result exceeds Postcard limits",
+        ),
+        (4, "web", 64, "received 64 bytes"),
     ] {
         turn(&mut parent, message("render", pending))?;
         assert_eq!(turn(&mut parent, render())?.frame.as_deref(), Some("F"));
@@ -263,8 +271,15 @@ fn postcard_oversized_completions_settle_same_size_renders() -> Result<()> {
                 context,
             )
         };
-        let event = encode_for(&[], &result)?;
-        assert!(turn(&mut parent, Op::Update(v::Event { event }))?.render_requested);
+        assert!(
+            turn(
+                &mut parent,
+                Op::ParentUpdate {
+                    event: Box::new(result)
+                }
+            )?
+            .render_requested
+        );
         assert_eq!(
             turn(&mut parent, render())?.frame.as_deref(),
             Some(expected)
@@ -279,11 +294,18 @@ fn postcard_oversized_completions_settle_same_size_renders() -> Result<()> {
 fn postcard_oversized_named_reply_keeps_id_and_ordinary_skip() -> Result<()> {
     let mut parent = deferred(false)?;
     // A normal oversized message still skips without spending the grant.
-    let quotes = "\"".repeat(1 << 20);
-    let reply = json!({"id":"call","result":{"Ok":quotes}}).to_string();
-    let err = turn(&mut parent, message("render", &reply)).unwrap_err();
+    let oversized = |tag: &str| Op::ParentUpdate {
+        event: Box::new(Event::CustomMessage(
+            tag.into(),
+            format!(
+                r#"{{"id":"call","result":{{"Ok":"{}"}}}}"#,
+                "x".repeat(v::MAX_FRAME)
+            ),
+        )),
+    };
+    let err = turn(&mut parent, oversized("render")).unwrap_err();
     assert!(err.is::<NotSent>());
-    turn(&mut parent, message("command-result", &reply))?;
+    turn(&mut parent, oversized("command-result"))?;
     let frame = turn(&mut parent, render())?.frame.unwrap();
     assert_eq!(
         serde_json::from_str::<Value>(&frame)?,
@@ -292,6 +314,8 @@ fn postcard_oversized_named_reply_keeps_id_and_ordinary_skip() -> Result<()> {
         })
     );
     let mut parent = deferred(true)?;
+    let quotes = "\"".repeat(1 << 20);
+    let reply = json!({"id":"call","result":{"Ok":quotes}}).to_string();
     turn(&mut parent, message("command-result", &reply))?;
     assert_eq!(
         turn(&mut parent, render())?.frame.as_deref(),
@@ -391,9 +415,26 @@ fn postcard_forbidden_or_duplicate_grant_stays_retired() -> Result<()> {
 
 #[test]
 fn postcard_interrupted_write_never_replays_the_grant() -> Result<()> {
+    for force_json in [false, true] {
+        for worker in [false, true] {
+            let op = encode_for(&[], &Event::ConfigWasWrittenToDisk, !force_json, worker)?;
+            interrupt_call(force_json, worker, op)?;
+        }
+    }
+    interrupt_call(
+        false,
+        false,
+        Op::ConfiguredLoad {
+            configuration: BTreeMap::new(),
+            initial_render: false,
+        },
+    )
+}
+
+fn interrupt_call(force_json: bool, worker: bool, op: Op) -> Result<()> {
     let calls = Arc::new(AtomicUsize::new(0));
-    let mut client = start("manifest-sdk", calls.clone())?;
-    initialize(&mut client, false)?;
+    let mut client = start_with_policy("manifest-sdk", calls.clone(), force_json)?;
+    initialize(&mut client, worker)?;
     let stop = client.interruption_handle();
     let written = Arc::new(AtomicUsize::new(0));
     let observed = written.clone();
@@ -405,13 +446,10 @@ fn postcard_interrupted_write_never_replays_the_grant() -> Result<()> {
             stop.interrupt();
         }
     });
-    let load = || Op::ConfiguredLoad {
-        configuration: BTreeMap::new(),
-        initial_render: false,
-    };
-    assert!(turn(&mut client, load()).is_err());
+    let error = turn(&mut client, op.clone()).unwrap_err();
+    assert!(!error.is::<NotSent>());
     assert!(client.test_runtime().reaped_status()().is_some());
-    assert!(turn(&mut client, load()).is_err());
+    assert!(turn(&mut client, op).is_err());
     assert_eq!(written.load(Ordering::Relaxed), 4);
     assert_eq!(calls.load(Ordering::Relaxed), 0);
     Ok(())
@@ -492,5 +530,195 @@ fn postcard_and_json_authorize_sdk_callbacks_and_never_repeat_an_effect() -> Res
             );
         }
     }
+    Ok(())
+}
+
+#[test]
+fn postcard_unload_drains_actor_scoped_replies() -> Result<()> {
+    drain_replies(false)
+}
+
+#[test]
+fn postcard_json_unload_drains_actor_scoped_replies() -> Result<()> {
+    drain_replies(true)
+}
+
+fn drain_replies(force_json: bool) -> Result<()> {
+    use crate::{
+        test_env::{queued, test_env},
+        ClientId,
+    };
+    use yinz_bus::background_jobs::BackgroundJob;
+    use yinz_plugin_protocol::postcard::{Codec, Handshake, MAX_ITEMS};
+    use yinz_runtime::channels::{self, SenderWithContext};
+    use yinz_types::{data::PermissionType, internal_ids::AttachmentGeneration};
+    if yinz_test_support::reexec_test_with(|cmd| {
+        cmd.env(TEST_POSTCARD, "1")
+            .env(FORCE_JSON, if force_json { "1" } else { "0" });
+    }) {
+        return Ok(());
+    }
+
+    let _direct = crate::reply_verifier::direct().unwrap();
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("drain");
+    let mut spec = peer::spec(&path, "drain");
+    let Recipe::Command { program, args, .. } = &mut spec.recipe else {
+        unreachable!()
+    };
+    *program = std::env::var_os("YINZ_TEST_SDK_RUNNER").unwrap().into();
+    args.truncate(1);
+    let frames = Arc::new(Mutex::new([Vec::new(), Vec::new()]));
+    let captured = frames.clone();
+    let _trace = source_observation::observe(&path, move |_, phase| {
+        if let source_observation::Phase::Ready(runtime) = phase {
+            let frames = captured.clone();
+            runtime.trace_wire(move |write, bytes| {
+                frames.lock().unwrap()[usize::from(write)].extend_from_slice(bytes)
+            });
+        }
+    });
+    let (tx, jobs) = channels::unbounded();
+    let mut env = test_env();
+    env.resolved_source_path = Some(path);
+    env.senders.to_background_jobs = Some(SenderWithContext::new(tx));
+    *env.permissions.lock().unwrap() = Some([PermissionType::RunCommands].into());
+    let client = |n| ClientId::for_attachment(n, AttachmentGeneration([n as u8; 16]));
+    let owner = client(1);
+    env.owner_client_id = owner;
+    env.client_id = owner;
+    for id in 1..=3 {
+        env.senders.session.register_attachment(client(id));
+    }
+    let mut plugin = PluginProcess::start(spec, env, Arc::default())?;
+    assert_eq!(plugin.typed_events, !force_json);
+    let generation = plugin.generation();
+    plugin.load(&BTreeMap::new(), false)?;
+    if !force_json {
+        let completion = crate::permissions::Completion {
+            request: crate::permissions::Request::new(
+                generation,
+                owner,
+                vec![PermissionType::RunCommands],
+                "read".into(),
+            ),
+            result: Ok(PermissionStatus::Granted),
+        };
+        let oversized = Event::CommandChanged(
+            yinz_types::data::PaneId::default(),
+            vec![String::new(); MAX_ITEMS + 1],
+            false,
+            vec![],
+        );
+        plugin.env_mut().client_id = client(2);
+        plugin.with_lifecycle(|runtime| {
+            let (state, unsent) = runtime.update_with_permissions(
+                Op::ParentUpdate {
+                    event: Box::new(oversized),
+                },
+                vec![completion],
+            )?;
+            assert!(unsent.is_some());
+            Ok(state)
+        })?;
+        assert!(!plugin.env().issued_actors.contains(&client(2)));
+    }
+    let mut pending = vec![];
+    for id in [2, 3] {
+        let actor = client(id);
+        plugin.env_mut().client_id = actor;
+        plugin.update(&Event::InputReceived)?;
+        let context = jobs
+            .try_iter()
+            .find_map(|(job, _)| match job {
+                BackgroundJob::RunCommand(_, caller, _, _, _, _, context, _, _, g) => {
+                    assert_eq!((caller, g), (actor, Some(generation)));
+                    Some(context)
+                },
+                _ => None,
+            })
+            .expect("synchronous command registration");
+        pending.push((
+            actor,
+            Event::RunCommandResult(Some(0), vec![id as u8, 0, 255], vec![128], context),
+        ));
+    }
+    // Reject a stale token, then drain the two live waits in reverse
+    // registration order. The closed mailbox cannot service a second claim.
+    let stale = [(
+        "yinz.sdk.request".into(),
+        format!("yinz.sdk:{}:1", generation + 1),
+    )]
+    .into();
+    let _stale = queued(
+        generation,
+        owner,
+        Event::RunCommandResult(None, vec![], vec![], stale),
+    );
+    let claims: Vec<_> = pending
+        .into_iter()
+        .rev()
+        .map(|(actor, e)| queued(generation, actor, e))
+        .collect();
+    plugin.dispose_with_cleanup(true);
+    assert!(claims.into_iter().all(|c| c.claim().is_none()));
+
+    let codec = if force_json {
+        Codec::Json
+    } else {
+        let mut ready = v::Ready::fixture();
+        ready.capabilities.push(CAPABILITY.into());
+        let handshake = Handshake::after_ready(&ready).unwrap();
+        Codec::Postcard(handshake.respond(&handshake.offer()?)?.1.unwrap())
+    };
+    let frames = frames.lock().unwrap();
+    let mut writes = frames[1].as_slice();
+    let mut replies = vec![];
+    let mut permission = false;
+    let mut unloading = false;
+    let mut cancelled = false;
+    while !writes.is_empty() {
+        let v::HostMessage::Call(c) = codec.decode_host(&v::CODEC.read_payload(&mut writes)?)?
+        else {
+            continue;
+        };
+        assert_eq!(c.generation, generation);
+        match c.operation {
+            Op::PermissionResult(p) => {
+                assert_eq!(c.actor, Some(actor_context(owner)));
+                assert_eq!(c.entry, v::Entry::Enter);
+                assert_eq!(p.id, "read");
+                permission = true;
+            },
+            Op::Unload => {
+                assert_eq!(c.actor, Some(actor_context(owner)));
+                unloading = true;
+            },
+            Op::Update(_) | Op::ParentUpdate { .. } if unloading => {
+                assert_eq!(c.entry, v::Entry::Enter);
+                replies.push(c.actor.unwrap());
+            },
+            Op::Cancel => {
+                assert_eq!(c.entry, v::Entry::Restore);
+                assert_eq!(c.actor, Some(actor_context(owner)));
+                cancelled = true;
+            },
+            _ => {},
+        }
+    }
+    assert_eq!(permission, !force_json);
+    assert_eq!(replies, [owner, client(3), client(2)].map(actor_context));
+    assert!(cancelled);
+    let mut reads = frames[0].as_slice();
+    let mut output = String::new();
+    while !reads.is_empty() {
+        if let v::RunnerMessage::Finished(f) =
+            codec.decode_runner(&v::CODEC.read_payload(&mut reads)?)?
+        {
+            assert!(f.value.is_ok(), "{:?}", f.value);
+            output.push_str(&f.output.into_text(v::PORTS.display)?);
+        }
+    }
+    assert_eq!(output, "update/1/update/3/callback/3update/2/callback/2");
     Ok(())
 }

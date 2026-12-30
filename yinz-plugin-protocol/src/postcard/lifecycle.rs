@@ -1,11 +1,11 @@
 //! Map the negotiated records directly to the session's lifecycle types.
-//! Only application payloads use the existing guest JSON codecs.
+//! Preserve the original guest projections for JSON and older revisions.
 use super::*;
 use crate::v1 as v;
 use anyhow::bail;
 use serde::Deserialize;
 use v::{HostMessage as Host, Operation as Op, RunnerMessage as Runner};
-use yinz_types::data::{PaneId, PipeMessage, PipeSource};
+use yinz_types::data::{Event, PaneId, PipeMessage, PipeSource};
 use yinz_types::internal_ids::PluginId;
 use Direction::{HostToRunner, RunnerToHost};
 
@@ -144,11 +144,92 @@ fn strings(entries: Vec<Pair<'_>>) -> Result<std::collections::BTreeMap<String, 
     Ok(values)
 }
 
+enum EventSource<'a> {
+    Typed(&'a Event),
+    Legacy(Json<'a>),
+}
+
 impl Negotiated {
     /// Update and Event independently negotiate whether the tag is outside
     /// the opaque JSON budget.
     pub fn separates_event_tag(&self, worker: bool) -> bool {
         self.has(if worker { 20 } else { 6 }, 2)
+    }
+
+    /// The role determines which independently selected revision to use.
+    pub fn typed_events(&self, worker: bool) -> bool {
+        let id = if worker { 20 } else { 6 };
+        self.has(id, 3) || self.has(id, 4)
+    }
+
+    fn typed(&self, call: Call<'_>, worker: bool, event: EventSource<'_>) -> Result<Vec<u8>> {
+        let packet = if self.has(if worker { 20 } else { 6 }, 3) {
+            let event = match event {
+                EventSource::Typed(e) => EventV3::project(e)?,
+                EventSource::Legacy(json) => EventV3::Legacy(json),
+            };
+            let d = DeliveryV3 { call, event };
+            if worker {
+                Packet::EventV3(d)
+            } else {
+                Packet::UpdateV3(d)
+            }
+        } else {
+            let event = match event {
+                EventSource::Typed(e) => EventV4::project(e)?,
+                EventSource::Legacy(json) => EventV4::Legacy(json),
+            };
+            let d = DeliveryV4 { call, event };
+            if worker {
+                Packet::EventV4(d)
+            } else {
+                Packet::UpdateV4(d)
+            }
+        };
+        self.encode(HostToRunner, &packet)
+    }
+
+    fn json_event(&self, call: Call<'_>, worker: bool, value: &v::Json) -> Result<Vec<u8>> {
+        if self.typed_events(worker) {
+            if legacy_event(value) {
+                return self.typed(call, worker, EventSource::Legacy(Json(&opaque(value)?)));
+            }
+            let event = crate::decode_event(value.clone())?;
+            return self.typed(call, worker, EventSource::Typed(&event));
+        }
+        let text;
+        let packet = if self.separates_event_tag(worker) {
+            let event = match value {
+                v::Json::String(name) => EventBody::Unit(name),
+                v::Json::Object(map) if map.len() == 1 => {
+                    let (name, body) = map.iter().next().context("missing event tag")?;
+                    text = opaque(body)?;
+                    EventBody::Tagged(Tagged {
+                        name,
+                        body: Data::Json(Json(&text)),
+                    })
+                },
+                other => {
+                    text = opaque(other)?;
+                    EventBody::Opaque(Json(&text))
+                },
+            };
+            let packet = EventDelivery { call, event };
+            if worker {
+                Packet::EventV2(packet)
+            } else {
+                Packet::UpdateV2(packet)
+            }
+        } else {
+            text = opaque(value)?;
+            let packet = delivery(call, &text);
+            if worker {
+                Packet::Event(packet)
+            } else {
+                Packet::Update(packet)
+            }
+        };
+        self.encode(HostToRunner, &packet)
     }
 
     fn host(&self, message: &Host) -> Result<Vec<u8>> {
@@ -299,39 +380,25 @@ impl Negotiated {
                     request: Json(&text),
                 })
             },
+            Op::ParentUpdate { event } | Op::WorkerEvent { event } => {
+                let worker = matches!(c.operation, Op::WorkerEvent { .. });
+                if self.typed_events(worker)
+                    && !matches!(
+                        event.as_ref(),
+                        Event::UserAction(..)
+                            | Event::ActionComplete(..)
+                            | Event::ModeUpdate(_)
+                            | Event::InitialKeybinds(_)
+                            | Event::PluginDataChanged { .. }
+                    )
+                {
+                    return self.typed(call, worker, EventSource::Typed(event));
+                }
+                return self.json_event(call, worker, &crate::encode_event(event)?);
+            },
             Op::Update(e) | Op::Event(e) => {
                 let worker = matches!(c.operation, Op::Event(_));
-                if self.separates_event_tag(worker) {
-                    let event = match &e.event {
-                        v::Json::String(name) => EventBody::Unit(name),
-                        v::Json::Object(map) if map.len() == 1 => {
-                            let (name, body) = map.iter().next().context("missing event tag")?;
-                            text = opaque(body)?;
-                            EventBody::Tagged(Tagged {
-                                name,
-                                body: Data::Json(Json(&text)),
-                            })
-                        },
-                        other => {
-                            text = opaque(other)?;
-                            EventBody::Opaque(Json(&text))
-                        },
-                    };
-                    let packet = EventDelivery { call, event };
-                    if worker {
-                        Packet::EventV2(packet)
-                    } else {
-                        Packet::UpdateV2(packet)
-                    }
-                } else {
-                    text = opaque(&e.event)?;
-                    let packet = delivery(call, &text);
-                    if worker {
-                        Packet::Event(packet)
-                    } else {
-                        Packet::Update(packet)
-                    }
-                }
+                return self.json_event(call, worker, &e.event);
             },
             Op::Describe(d) => {
                 text = opaque(&d.configuration)?;
@@ -486,6 +553,10 @@ fn host_message(packet: Packet<'_>) -> Result<Host> {
                 payload: m.payload.into(),
             }),
         ),
+        Packet::UpdateV3(d) => (d.call, d.event.guest(false)?),
+        Packet::UpdateV4(d) => (d.call, d.event.guest(false)?),
+        Packet::EventV3(d) => (d.call, d.event.guest(true)?),
+        Packet::EventV4(d) => (d.call, d.event.guest(true)?),
         Packet::UpdateV2(d) => (d.call, Op::Update(event(d.event)?)),
         Packet::EventV2(d) => (d.call, Op::Event(event(d.event)?)),
         Packet::DescribeV2(d) => (

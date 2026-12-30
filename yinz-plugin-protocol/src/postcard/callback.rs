@@ -305,7 +305,10 @@ impl Codec {
             ensure!(!worker, "workers cannot Subscribe or Unsubscribe");
         }
         if let Self::Postcard(n) = self {
-            if let Some(failure) = completion_failure(command) {
+            // Typed completions carry the admitted command's context as string
+            // pairs. The failure adds no pairs and uses native bytes for its text.
+            let typed = n.typed_events(worker);
+            if !typed && let Some(failure) = completion_failure(command) {
                 let failure = failure.context("project Postcard completion")?;
                 let body = if n.separates_event_tag(worker) {
                     failure
@@ -334,7 +337,7 @@ impl Codec {
                 | TestPlugin { .. }
                 | CancelPluginTest(_) => {
                     ensure!(
-                        available(if worker { 20 } else { 6 }),
+                        typed || available(if worker { 20 } else { 6 }),
                         "unsupported event delivery"
                     );
                 },
@@ -528,13 +531,19 @@ pub fn failure_event(
     web: bool,
     context: std::collections::BTreeMap<String, String>,
 ) -> Result<v::Json> {
+    crate::encode_event(&native_failure_event(web, context))
+}
+
+pub fn native_failure_event(
+    web: bool,
+    context: std::collections::BTreeMap<String, String>,
+) -> Event {
     let reason = b"result exceeds Postcard limits".to_vec();
-    let event = if web {
+    if web {
         Event::WebRequestResult(400, Default::default(), reason, context)
     } else {
         Event::RunCommandResult(Some(2), vec![], reason, context)
-    };
-    crate::encode_event(&event)
+    }
 }
 
 fn completion_failure(command: &PluginCommand) -> Option<Result<v::Json>> {

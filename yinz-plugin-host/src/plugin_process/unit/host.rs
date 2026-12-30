@@ -596,7 +596,7 @@ fn builtin_permission_cancellation_preserves_detached_owner_wait_in_same_drain()
         .with_runtime(true, |callback| {
             session.retire_attachment(owner);
             callback
-                .update(crate::event::event_to_json(&stale)?)?
+                .deliver(encode_for(&[], &stale, false, false)?)?
                 .unwrap();
             Ok(())
         })

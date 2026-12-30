@@ -83,6 +83,8 @@ include the prefix, one hexadecimal frame per row.
 | 5 | Load | HostToRunner | 2 | yes |
 | 6 | Update | HostToRunner | 1 | yes |
 | 6 | Update | HostToRunner | 2 | yes |
+| 6 | Update | HostToRunner | 3 | yes |
+| 6 | Update | HostToRunner | 4 | yes |
 | 7 | Tick | HostToRunner | 1 | yes |
 | 8 | RetireClient | HostToRunner | 1 | yes |
 | 9 | PermissionResult | HostToRunner | 1 | yes |
@@ -102,6 +104,8 @@ include the prefix, one hexadecimal frame per row.
 | 19 | Message | HostToRunner | 1 | no |
 | 20 | Event | HostToRunner | 1 | no |
 | 20 | Event | HostToRunner | 2 | no |
+| 20 | Event | HostToRunner | 3 | no |
+| 20 | Event | HostToRunner | 4 | no |
 
 ## Payloads and evolution
 
@@ -125,7 +129,7 @@ the operation or original command separately.
 Revision 2 of Load and Describe carries configuration as unique string
 pairs. Pipe uses the same rule for arguments. Update and Event separate a
 unit name or a tagged event name from its body and allow an opaque event.
-The application codecs use JSON leaves for event bodies. Palette and Web
+These older revisions use JSON leaves for event bodies. Palette and Web
 carry the guest message and request as JSON. Finished revision 2 uses a
 boolean pane declaration and a list of worker names. A zero-length Frame
 clears the display. Unchanged retains it.
@@ -159,6 +163,44 @@ the full command including subscription names, the selected reply tag and
 the availability of any required completion. This also applies to raw calls.
 A denial consumes one grant. An invalid reply grant or tag retires the
 exchange. Never send another request to recover an uncertain outcome.
+
+### Typed events
+
+Update and Event each negotiate revisions 3 and 4 independently. After
+Call, tag 0 carries a pane manifest, tag 1 a [typed report](../yinz-plugin-protocol/src/postcard/wire/events/reports.rs)
+and tag 2 a v1 JSON event. Only UserAction, ActionComplete, ModeUpdate,
+InitialKeybinds and PluginDataChanged use tag 2. Keep their existing action
+filtering and compact byte rules. Decode typed reports directly into the
+SDK event shared by the ordinary hook and deferred waits.
+
+Use zigzag varints for signed fields. A timer carries its f64 bits as a
+u64 varint. Durations use seconds and subsecond nanoseconds. Maps carry
+unique key-value pairs ordered by key. Pane identities distinguish terminals
+and plugins even at the same number. Paths use the v1 readable UTF-8
+projection. Pane annotations retain opaque JSON values. A marker-shaped
+object in metadata is ordinary JSON. Session reports omit checkpoint host,
+web peer and agent completion state. Menu items omit configured actions.
+
+The [pane layouts](../yinz-plugin-protocol/src/postcard/wire/events/panes.rs)
+are positional. Revision 3 uses PaneV1 with `name`. Read it as `title`
+and set `display_title` to None. Revision 4 uses PaneV2 with `title`
+and a required option tag for `display_title` in **each** pane. Reject
+downgrade of any present value, including the empty string. Both revisions
+pin session manifests to PaneV2, pane tabs to PaneTabV1 and layout tabs
+to LayoutPaneV1. The [first](../yinz-plugin-protocol/src/unit/postcard/panes-v1.bin)
+and [second](../yinz-plugin-protocol/src/unit/postcard/panes-v2.bin) binary
+fixtures each contain three panes followed by a revision 1 Tick.
+
+Only pane output, command output, command result stdout and stderr, web
+result bodies and web stream chunks use native event bytes. Their lengths
+sum to at most 64 MiB per event, including both command streams together.
+Check the aggregate on send and receive before copying into guest buffers.
+The frame limit still applies. A native command or web completion carries
+the original context as string pairs, so its body and context do not use
+the opaque JSON budget. During unload keep each reply's actor and grant
+order and restore the unload actor for Cancel.
+
+### Frame budgets
 
 Both binary Finished revisions use UTF-8 directly for captures. Charge the
 actual envelope and body size against the frame limit. Apply the v1 display

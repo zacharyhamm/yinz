@@ -188,7 +188,7 @@ impl<P: Plugin, T: Transport> Driver<P, T> {
             },
             (Active, UnloadStatus | Cancel) => return Err("premature cleanup operation".into()),
             (Active, ConfiguredLoad { .. }) if state.loaded => return Err("duplicate load".into()),
-            (Active, _) | (Unloading(_), Update(_)) => {},
+            (Active, _) | (Unloading(_), Update(_) | ParentUpdate { .. }) => {},
             _ => return Err("invalid operation during cleanup".into()),
         }
         match op {
@@ -250,8 +250,8 @@ impl<P: Plugin, T: Transport> Driver<P, T> {
                 state.loaded = true;
                 f.render_requested = initial_render;
             },
-            Update(event) => {
-                let Some(event) = host.known_event(event.event) else {
+            Update(_) | ParentUpdate { .. } => {
+                let Some(event) = host.delivery(op) else {
                     return Ok(());
                 };
                 if matches!(event, crate::Event::BeforeClose) {

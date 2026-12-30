@@ -116,7 +116,8 @@ registry! {
     3 HostToRunner true HostReply { 1 => HostReply(HostReply), 2 => HostReplyV2(BoundReply) }
     4 RunnerToHost true Finished { 1 => Finished(Finished), 2 => FinishedV2(Terminal) }
     5 HostToRunner true Load { 1 => Load(Load), 2 => LoadV2(ConfiguredLoad) }
-    6 HostToRunner true Update { 1 => Update(Delivery), 2 => UpdateV2(EventDelivery) }
+    6 HostToRunner true Update { 1 => Update(Delivery), 2 => UpdateV2(EventDelivery),
+        3 => UpdateV3(DeliveryV3), 4 => UpdateV4(DeliveryV4) }
     7 HostToRunner true Tick { 1 => Tick(Call) }
     8 HostToRunner true RetireClient { 1 => RetireClient(RetireClient) }
     9 HostToRunner true PermissionResult { 1 => PermissionResult(PermissionResult) }
@@ -130,7 +131,8 @@ registry! {
     17 HostToRunner false Describe { 1 => Describe(Delivery), 2 => DescribeV2(Describe) }
     18 HostToRunner false DescribeNames { 1 => DescribeNames(Call) }
     19 HostToRunner false Message { 1 => Message(Message) }
-    20 HostToRunner false Event { 1 => Event(Delivery), 2 => EventV2(EventDelivery) }
+    20 HostToRunner false Event { 1 => Event(Delivery), 2 => EventV2(EventDelivery),
+        3 => EventV3(DeliveryV3), 4 => EventV4(DeliveryV4) }
 }
 
 fn encode_body<'a>(entry: &Entry, body: &impl Wire<'a>) -> Result<Vec<u8>> {
@@ -212,4 +214,4 @@ impl Negotiated {
 
 #[cfg(test)]
 #[path = "unit/postcard.rs"]
-mod tests;
+pub(crate) mod tests;

@@ -111,6 +111,19 @@ mod native {
     }
     impl Worker for Echo {
         fn message(&mut self, name: &str, payload: &str, h: &mut Host<'_>) -> Result<Job, Error> {
+            if name == "native" {
+                let actor = h.actor().clone();
+                return h
+                    .run_command(request(), move |h, result| {
+                        assert_eq!(h.actor(), &actor);
+                        assert_eq!(result.exit_code, Some(-7));
+                        assert_eq!(result.stdout.len(), 5 << 20);
+                        assert!(result.stdout.iter().all(|b| *b == 255));
+                        assert_eq!(result.stderr, [0, 128, 255]);
+                        h.post_plugin("received", "native")
+                    })
+                    .map(Job::Pending);
+            }
             if name == "run" {
                 return h
                     .run_command(request(), |h, result| {
@@ -209,6 +222,37 @@ mod native {
         }
     }
 
+    #[derive(Default)]
+    struct Drain(Vec<TaskId>);
+    impl Plugin for Drain {
+        fn update(&mut self, event: Event, h: &mut Host<'_>) -> bool {
+            match event {
+                Event::InputReceived => {
+                    let actor = h.actor().clone();
+                    self.0.push(
+                        h.run_command(request(), move |h, result| {
+                            assert_eq!(h.actor(), &actor);
+                            assert_eq!(result.stdout, [actor.id as u8, 0, 255]);
+                            assert_eq!(result.stderr, [128]);
+                            print!("callback/{}", actor.id);
+                            Ok(())
+                        })
+                        .unwrap(),
+                    );
+                },
+                Event::RunCommandResult(..) => print!("update/{}/", h.actor().id),
+                _ => panic!("unexpected drain event"),
+            }
+            false
+        }
+        fn unload(&mut self, h: &mut Host<'_>) {
+            assert_eq!(self.0.len(), 2);
+            for id in self.0.drain(..) {
+                h.await_unload(id).unwrap();
+            }
+        }
+    }
+
     struct Deferred<'a> {
         frame: &'a mut String,
         picker: Option<TaskId>,
@@ -243,15 +287,13 @@ mod native {
             match event {
                 Event::CustomMessage(tag, value) => match tag.as_str() {
                     "large-context" => {
-                        // The command fits, but returning the context alongside
-                        // even a compact failure would exceed the opaque limit.
+                        // A typed result can return this context even though
+                        // a compact JSON failure would exceed the opaque limit.
                         let context = "x".repeat((4 << 20) - 64);
                         let result = h.raw_json(
                             json!({"RunCommand":[["inert"],{},"/",{"k":context},null,null]}),
                         );
-                        assert!(
-                            matches!(result, Err(Error::Host(reason)) if reason.contains("completion budget"))
-                        );
+                        result.unwrap();
                     },
                     "render" | "refresh" | "command-result" => {
                         *self.frame = value;
@@ -576,6 +618,9 @@ mod native {
         let mode = env::args().nth(1).unwrap();
         if mode == "callback-check" {
             return Ok(run(CallbackCheck)?);
+        }
+        if mode == "drain" {
+            return Ok(run(Drain::default())?);
         }
         if mode == "manifest-sdk" {
             return Ok(run(Manifest)?);

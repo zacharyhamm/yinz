@@ -186,6 +186,7 @@ pub struct PluginProcess {
     pub(crate) ribbon_arrows: Option<bool>,
     skipped_events: SkippedEvents,
     withheld_actions: Vec<ActionKind>,
+    typed_events: bool,
 }
 
 pub(crate) fn withheld_actions(env: &PluginEnv) -> Vec<ActionKind> {
@@ -203,10 +204,27 @@ pub(crate) fn withheld_actions(env: &PluginEnv) -> Vec<ActionKind> {
     })
 }
 
-fn encode_for(withheld: &[ActionKind], event: &Event) -> Result<Value> {
+fn encode_for(withheld: &[ActionKind], event: &Event, typed: bool, worker: bool) -> Result<Op> {
     #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     let _codec = crate::delivery::probe::time(crate::delivery::Phase::Codec);
-    crate::event::event_to_json(&yinz_plugin_protocol::withhold_actions(event, withheld))
+    let event = yinz_plugin_protocol::withhold_actions(event, withheld);
+    if typed {
+        let event = Box::new(event.into_owned());
+        Ok(if worker {
+            Op::WorkerEvent { event }
+        } else {
+            Op::ParentUpdate { event }
+        })
+    } else {
+        let delivery = v::Event {
+            event: crate::event::event_to_json(&event)?,
+        };
+        Ok(if worker {
+            Op::Event(delivery)
+        } else {
+            Op::Update(delivery)
+        })
+    }
 }
 
 /// The types of the events that could not be sent. Each is logged once: a lasting cause would
@@ -336,10 +354,10 @@ impl<'a> Callback<'a> {
             .as_deref_mut()
             .context("missing plugin delivery environment")?;
         let selected = env.as_mut().context("missing plugin environment")?;
-        selected.issued_actors.insert(client);
+        let newly_issued = selected.issued_actors.insert(client);
         let previous = std::mem::replace(&mut selected.client_id, client);
         *self.host.lock().unwrap_or_else(|e| e.into_inner()) = env.take();
-        let _scope = EnvScope {
+        let scope = EnvScope {
             env,
             host: self.host.clone(),
             previous,
@@ -350,7 +368,16 @@ impl<'a> Callback<'a> {
             Entry::Restore(actor_context(client))
         };
         self.entered = true;
-        call(&mut self.worker, entry)
+        let result = call(&mut self.worker, entry);
+        drop(scope);
+        // A skipped frame never authorized this attachment in the runner.
+        if newly_issued && result.as_ref().is_err_and(|e| e.is::<NotSent>()) {
+            env.as_mut()
+                .context("missing restored plugin environment")?
+                .issued_actors
+                .remove(&client);
+        }
+        result
     }
 
     fn acting(&mut self, operation: v::Operation) -> Result<Outcome<LifecycleResult>> {
@@ -468,10 +495,6 @@ impl<'a> Callback<'a> {
         self.collect(outcome)
     }
 
-    fn worker_event(&mut self, event: Value) -> Result<Result<LifecycleResult, NotSent>> {
-        self.event(self.client, !self.entered, Op::Event(v::Event { event }))
-    }
-
     fn tick(&mut self) -> Result<LifecycleResult> {
         let outcome = self.acting(Op::Tick)?;
         self.collect(outcome)
@@ -515,18 +538,18 @@ impl<'a> Callback<'a> {
         self.collect(outcome)
     }
 
-    fn update(&mut self, event: Value) -> Result<Result<LifecycleResult, NotSent>> {
-        self.event(self.client, !self.entered, Op::Update(v::Event { event }))
+    fn deliver(&mut self, event: Op) -> Result<Result<LifecycleResult, NotSent>> {
+        self.event(self.client, !self.entered, event)
     }
 
     /// Deliver an event and the permission results that came with it. The results arrive even if
     /// the event cannot be sent.
     fn update_with_permissions(
         &mut self,
-        event: Value,
+        event: Op,
         completions: Vec<crate::permissions::Completion>,
     ) -> Result<(LifecycleResult, Option<NotSent>)> {
-        let (mut result, unsent) = match self.update(event)? {
+        let (mut result, unsent) = match self.deliver(event)? {
             Ok(result) => (result, None),
             Err(unsent) => (LifecycleResult::default(), Some(unsent)),
         };
@@ -694,6 +717,7 @@ impl PluginProcess {
         let runtime = runtime?;
         env.runner = runtime.ready().cloned();
         let withheld_actions = withheld_actions(&env);
+        let typed_events = runtime.typed_events(worker.is_some());
         for capability in required {
             env.require_startup_capability(capability)?;
         }
@@ -813,6 +837,7 @@ impl PluginProcess {
             ribbon_arrows,
             skipped_events: SkippedEvents::default(),
             withheld_actions,
+            typed_events,
         };
         if plugin.env().require_capability("web").is_ok()
             && plugin
@@ -1084,7 +1109,7 @@ impl PluginProcess {
             yinz_types::data::EventType::from(event)
         ));
         // Encode before the permission results are taken, so that a skip cannot lose them.
-        let encoded = match encode_for(&self.withheld_actions, event) {
+        let encoded = match encode_for(&self.withheld_actions, event, self.typed_events, false) {
             Ok(encoded) => encoded,
             Err(error) => {
                 self.skip_event(event, &error);
@@ -1179,7 +1204,7 @@ impl PluginProcess {
     /// Send an event to a named worker, and return whether the worker is busy after it. `None`
     /// means that the worker is disposed.
     fn worker_event(&mut self, event: &Event, busy: bool) -> Result<Option<bool>> {
-        let encoded = match encode_for(&self.withheld_actions, event) {
+        let encoded = match encode_for(&self.withheld_actions, event, self.typed_events, true) {
             Ok(encoded) => encoded,
             Err(error) => {
                 self.skip_event(event, &error);
@@ -1188,7 +1213,7 @@ impl PluginProcess {
         };
         let mut unsent = None;
         let state = self.try_lifecycle(|runtime| {
-            Ok(match runtime.worker_event(encoded)? {
+            Ok(match runtime.deliver(encoded)? {
                 Ok(state) => state,
                 Err(error) => {
                     unsent = Some(error);
@@ -1395,6 +1420,7 @@ impl PluginProcess {
             let log_tag = self.log_tag();
             let mut skipped = std::mem::take(&mut self.skipped_events);
             let withheld = self.withheld_actions.clone();
+            let typed = self.typed_events;
             let cleanup = self.with_runtime(true, |runtime| {
                 runtime.unload()?;
                 loop {
@@ -1414,9 +1440,9 @@ impl PluginProcess {
                     if let Ok((client, event)) =
                         replies.recv_timeout(remaining.min(Duration::from_millis(10)))
                     {
-                        let sent = match encode_for(&withheld, &event) {
+                        let sent = match encode_for(&withheld, &event, typed, false) {
                             Ok(event) => runtime
-                                .event(client, true, Op::Update(v::Event { event }))?
+                                .event(client, true, event)?
                                 .map_err(anyhow::Error::from),
                             Err(error) => Err(error),
                         };

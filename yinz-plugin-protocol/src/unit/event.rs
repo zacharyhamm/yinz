@@ -602,6 +602,9 @@ fn events_with_a_path_that_is_not_utf8_carry_its_readable_form() {
     };
     let mut refused = vec![];
     for (event, expected) in events(&raw).into_iter().zip(events(&readable)) {
+        if !matches!(event, Event::ModeUpdate(_)) {
+            crate::postcard::tests::events::round_trip(&event, &expected).unwrap();
+        }
         match encode_event(&event) {
             Ok(wire) => assert_eq!(decode_event(wire).unwrap(), expected),
             Err(error) => {

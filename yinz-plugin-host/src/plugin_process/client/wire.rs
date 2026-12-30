@@ -104,11 +104,8 @@ impl WorkerRuntime {
             // validated actor, operation, group, generation and grant.
             if matches!(self.codec, postcard::Codec::Postcard(_))
                 && let v::HostMessage::Call(call) = &mut message
-                && let v::Operation::Update(event) | v::Operation::Event(event) =
-                    &mut call.operation
-                && let Some(failure) = crate::event::postcard_failure(&event.event)?
+                && crate::event::postcard_failure(&mut call.operation)?
             {
-                event.event = failure;
                 return self
                     .codec
                     .encode_host(&message)

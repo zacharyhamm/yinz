@@ -201,6 +201,14 @@ fn samples() -> Vec<Packet<'static>> {
             call: call(),
             event: EventBody::Unit("Tick"),
         }),
+        Packet::UpdateV3(DeliveryV3 {
+            call: call(),
+            event: EventV3::Report(Box::new(Report::InputReceived(()))),
+        }),
+        Packet::UpdateV4(DeliveryV4 {
+            call: call(),
+            event: EventV4::Report(Box::new(Report::InputReceived(()))),
+        }),
         Packet::Tick(call()),
         Packet::RetireClient(RetireClient {
             call: call(),
@@ -261,6 +269,14 @@ fn samples() -> Vec<Packet<'static>> {
                 name: "X",
                 body: Data::Json(Json("1")),
             }),
+        }),
+        Packet::EventV3(DeliveryV3 {
+            call: call(),
+            event: EventV3::Report(Box::new(Report::InputReceived(()))),
+        }),
+        Packet::EventV4(DeliveryV4 {
+            call: call(),
+            event: EventV4::Report(Box::new(Report::InputReceived(()))),
         }),
     ]
 }
@@ -523,3 +539,6 @@ fn binary_worker_ports_charge_each_phase_without_json_selection() {
     assert_eq!(received, f);
     assert!(codec.finish(&mut session, &mut received, limits).is_err());
 }
+
+#[path = "postcard/events.rs"]
+pub(crate) mod events;

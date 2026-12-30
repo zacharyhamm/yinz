@@ -1,10 +1,11 @@
-//! JSON event encoding without runtime-specific values.
+//! Guest event encoding and pre-write completion failures.
 
 use crate::pipes::CallFailure;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use yinz_plugin_protocol::postcard;
+use yinz_plugin_protocol::{postcard, v1};
 use yinz_runtime::errors::prelude::*;
+use yinz_types::data::Event;
 
 pub(crate) use yinz_plugin_protocol::encode_event as event_to_json;
 
@@ -25,7 +26,38 @@ pub(crate) fn oversized_command_result(id: &str) -> String {
 
 /// Only terminal replies have a substitute. Leave ordinary oversized events
 /// to the existing skip path, including unrelated custom messages.
-pub(crate) fn postcard_failure(event: &Value) -> Result<Option<Value>> {
+pub(crate) fn postcard_failure(operation: &mut v1::Operation) -> Result<bool> {
+    use v1::Operation as Op;
+    match operation {
+        Op::ParentUpdate { event } | Op::WorkerEvent { event } => {
+            **event = match event.as_mut() {
+                Event::RunCommandResult(_, _, _, context) => {
+                    postcard::native_failure_event(false, std::mem::take(context))
+                },
+                Event::WebRequestResult(_, _, _, context) => {
+                    postcard::native_failure_event(true, std::mem::take(context))
+                },
+                Event::CustomMessage(name, body) if name == "command-result" => {
+                    let Some(error) = named_failure(body) else {
+                        return Ok(false);
+                    };
+                    Event::CustomMessage(name.clone(), error)
+                },
+                _ => return Ok(false),
+            };
+        },
+        Op::Update(delivery) | Op::Event(delivery) => {
+            let Some(error) = legacy_failure(&delivery.event)? else {
+                return Ok(false);
+            };
+            delivery.event = error;
+        },
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+fn legacy_failure(event: &Value) -> Result<Option<Value>> {
     if let Some(context) = event.pointer("/RunCommandResult/3") {
         return postcard::failure_event(
             false,
@@ -40,6 +72,16 @@ pub(crate) fn postcard_failure(event: &Value) -> Result<Option<Value>> {
         )
         .map(Some);
     }
+    if event.pointer("/CustomMessage/0").and_then(Value::as_str) == Some("command-result")
+        && let Some(body) = event.pointer("/CustomMessage/1").and_then(Value::as_str)
+        && let Some(error) = named_failure(body)
+    {
+        return Ok(Some(json!({"CustomMessage":["command-result",error]})));
+    }
+    Ok(None)
+}
+
+fn named_failure(body: &str) -> Option<String> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Reply {
@@ -47,16 +89,9 @@ pub(crate) fn postcard_failure(event: &Value) -> Result<Option<Value>> {
         #[serde(rename = "result")]
         _result: Result<serde::de::IgnoredAny, serde::de::IgnoredAny>,
     }
-    if event.pointer("/CustomMessage/0").and_then(Value::as_str) == Some("command-result")
-        && let Some(body) = event.pointer("/CustomMessage/1").and_then(Value::as_str)
-        && let Ok(reply) = serde_json::from_str::<Reply>(body)
-        && reply.id.len() <= crate::yinz_exports::MAX_CALL_ID_BYTES
-    {
-        return Ok(Some(
-            json!({"CustomMessage":["command-result", oversized_command_result(&reply.id)]}),
-        ));
-    }
-    Ok(None)
+    let reply = serde_json::from_str::<Reply>(body).ok()?;
+    (reply.id.len() <= crate::yinz_exports::MAX_CALL_ID_BYTES)
+        .then(|| oversized_command_result(&reply.id))
 }
 
 #[cfg(test)]

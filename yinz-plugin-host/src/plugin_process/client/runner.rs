@@ -211,6 +211,9 @@ impl Client {
     pub fn codec(&self) -> &'static str {
         self.0.codec()
     }
+    pub fn typed_events(&self, worker: bool) -> bool {
+        matches!(&self.0.codec,postcard::Codec::Postcard(selection) if selection.typed_events(worker))
+    }
     pub fn ready(&self) -> Option<&v::Ready> {
         self.0.ready()
     }

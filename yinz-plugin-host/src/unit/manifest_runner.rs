@@ -5739,8 +5739,22 @@ fn manifest_build_log_hint_falls_back_to_quoted_absolute_path() {
 
 #[test]
 fn postcard_oversized_command_releases_queued_worker_job() {
+    worker_completion(false, true)
+}
+
+#[test]
+fn postcard_native_worker_completion() {
+    worker_completion(false, false)
+}
+
+#[test]
+fn postcard_v1_worker_completion() {
+    worker_completion(true, false)
+}
+
+fn worker_completion(force_json: bool, oversized: bool) {
     use yinz_bus::background_jobs::BackgroundJob;
-    if reexec_with_postcard(false) {
+    if reexec_with_postcard(force_json) {
         return;
     }
     let dir = tempdir().unwrap();
@@ -5758,7 +5772,7 @@ fn postcard_oversized_command_releases_queued_worker_job() {
     let (child, queued, _) = workers.worker_state("echo");
     let jobs = test.receiver::<BackgroundJob>();
     let instructions = test.receiver::<PluginInstruction>();
-    post(&workers, "echo", "run");
+    post(&workers, "echo", if oversized { "run" } else { "native" });
     post(&workers, "echo", "next");
     workers.barrier(child);
     assert!(queued.load(Ordering::Acquire) > 0);
@@ -5772,13 +5786,47 @@ fn postcard_oversized_command_releases_queued_worker_job() {
             _ => None,
         })
         .expect("worker issued command");
+    // A stale token must not release the active job. A local encoding
+    // failure must also preserve busy and the grant for the genuine result.
+    let stale = [(
+        "yinz.sdk.request".into(),
+        format!("yinz.sdk:{}:1", workers.parent_generation),
+    )]
+    .into();
+    let mut pending = vec![(
+        actor,
+        Event::RunCommandResult(Some(0), vec![], vec![], stale),
+        None,
+    )];
+    if !force_json {
+        pending.push((
+            actor,
+            Event::RunCommandOutput {
+                data: vec![0; yinz_types::compact_bytes::MAX_BYTES + 1],
+                stderr: true,
+                context: context.clone(),
+            },
+            None,
+        ));
+    }
+    test.bridge
+        .plugin_replies(id, child, pending, tokio::sync::mpsc::channel(1).0)
+        .unwrap();
+    test.settle(id);
+    workers.barrier(child);
+    assert!(queued.load(Ordering::Acquire) > 0);
+    let size = if oversized {
+        yinz_types::compact_bytes::MAX_BYTES
+    } else {
+        5 << 20
+    };
     test.bridge
         .senders
         .send_plugin_event(
             id,
             actor,
             Some(child),
-            Event::RunCommandResult(Some(0), vec![0; 3 << 20], vec![], context),
+            Event::RunCommandResult(Some(-7), vec![255; size], vec![0, 128, 255], context),
         )
         .unwrap();
     let (event, claim) = instructions
@@ -5817,7 +5865,11 @@ fn postcard_oversized_command_releases_queued_worker_job() {
     assert_eq!(
         answers,
         [
-            Event::CustomMessage("failed".into(), "result exceeds Postcard limits".into()),
+            if oversized {
+                Event::CustomMessage("failed".into(), "result exceeds Postcard limits".into())
+            } else {
+                Event::CustomMessage("received".into(), "native".into())
+            },
             Event::CustomMessage("next".into(), "body".into()),
         ]
     );

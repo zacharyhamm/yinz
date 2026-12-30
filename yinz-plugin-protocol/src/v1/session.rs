@@ -218,7 +218,7 @@ impl Session {
         );
         ensure!(
             matches!(op, Tick | PermissionResult(_))
-                || self.worker == matches!(op, Message(_) | Event(_)),
+                || self.worker == matches!(op, Message(_) | Event(_) | WorkerEvent { .. }),
             "operation for wrong role"
         );
         let cap = match op {
@@ -226,7 +226,7 @@ impl Session {
             Pipe(_) | PipeMessage { .. } => Some("pipe"),
             Palette(_) => Some("palette"),
             Web(_) => Some("web"),
-            Message(_) | Event(_) => Some("workers"),
+            Message(_) | Event(_) | WorkerEvent { .. } => Some("workers"),
             _ => None,
         };
         if let Some(cap) = cap {

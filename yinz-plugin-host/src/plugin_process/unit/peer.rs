@@ -549,7 +549,8 @@ fn a_permission_result_arrives_when_its_event_cannot_be_sent() {
     let state = plugin
         .with_lifecycle(|runtime| {
             let state;
-            (state, unsent) = runtime.update_with_permissions(event, vec![completion])?;
+            (state, unsent) = runtime
+                .update_with_permissions(Op::Update(v::Event { event }), vec![completion])?;
             Ok(state)
         })
         .unwrap();

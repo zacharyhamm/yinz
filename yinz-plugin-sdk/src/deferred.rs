@@ -881,20 +881,24 @@ impl Tasks {
             self.revoke(id);
         }
     }
+    fn skip_update(&mut self, actor: Option<&Actor>, event: &Event) {
+        if matches!(event, Event::Timer(_)) {
+            self.timers(true);
+        } else {
+            if matches!(event, Event::BeforeClose) {
+                self.stop_palette();
+            }
+            self.event(actor, event);
+        }
+    }
     pub fn skip(&mut self, actor: Option<&Actor>, operation: Operation) {
         match operation {
             Operation::Update(update) => {
-                if let Ok(e) = protocol::decode_event(update.event) {
-                    if matches!(e, Event::Timer(_)) {
-                        self.timers(true);
-                    } else {
-                        if matches!(e, Event::BeforeClose) {
-                            self.stop_palette();
-                        }
-                        self.event(actor, &e);
-                    }
+                if let Ok(event) = protocol::decode_event(update.event) {
+                    self.skip_update(actor, &event);
                 }
             },
+            Operation::ParentUpdate { event } => self.skip_update(actor, &event),
             Operation::PermissionResult(p) => self.permission(&p),
             Operation::Unload => {
                 self.stop_palette();
@@ -1253,6 +1257,13 @@ impl Host<'_> {
         }
         Rendered::Cached(key)
     }
+    pub(crate) fn delivery(&mut self, op: Operation) -> Option<Event> {
+        match op {
+            Operation::ParentUpdate { event } | Operation::WorkerEvent { event } => Some(*event),
+            Operation::Update(e) | Operation::Event(e) => self.known_event(e.event),
+            _ => unreachable!("expected an event delivery"),
+        }
+    }
     /// Decode an event. A later host can send one that this SDK does not know, which is skipped:
     /// the call around it is valid, and the plugin goes on with the next one.
     pub(crate) fn known_event(&mut self, event: Json) -> Option<Event> {
@@ -1306,8 +1317,8 @@ impl Host<'_> {
                     Err(error) => self.tasks.report(error),
                 }
             },
-            Operation::Event(delivery) => {
-                let Some(event) = self.known_event(delivery.event) else {
+            Operation::Event(_) | Operation::WorkerEvent { .. } => {
+                let Some(event) = self.delivery(op) else {
                     return Ok(self.tasks.job.is_some());
                 };
                 self.tasks.event(Some(self.actor), &event);
