@@ -69,29 +69,33 @@ fn start_peer(
     )
 }
 
+fn identity(worker: bool) -> Initialization {
+    Initialization {
+        plugin: v::Plugin {
+            id: 9,
+            generation: if worker { 33 } else { 22 },
+            location: v::RunPluginLocation::File("/plugin.kdl".into()),
+        },
+        role: if worker {
+            v::Role::Worker(v::Worker {
+                name: "echo".into(),
+            })
+        } else {
+            v::Role::Parent
+        },
+        server: v::ServerMetadata {
+            binary: "yinz".into(),
+            session: Some("fixture".into()),
+            incarnation: None,
+        },
+    }
+}
+
 fn initialize(client: &mut Client, worker: bool) -> Result<()> {
     let mut group = client.group();
     group
         .initialize(
-            Initialization {
-                plugin: v::Plugin {
-                    id: 9,
-                    generation: if worker { 33 } else { 22 },
-                    location: v::RunPluginLocation::File("/plugin.kdl".into()),
-                },
-                role: if worker {
-                    v::Role::Worker(v::Worker {
-                        name: "echo".into(),
-                    })
-                } else {
-                    v::Role::Parent
-                },
-                server: v::ServerMetadata {
-                    binary: "yinz".into(),
-                    session: Some("fixture".into()),
-                    incarnation: None,
-                },
-            },
+            identity(worker),
             Payload {
                 root: "/".into(),
                 entry: None,
@@ -1630,6 +1634,190 @@ fn postcard_agent_failure_requires_the_matching_reply_envelope() -> Result<()> {
             let mut op = encode_for(&[], &event, typed, false)?;
             assert!(!crate::event::postcard_failure(&mut op)?);
         }
+    }
+    Ok(())
+}
+
+fn individual_codec(worker: bool, omitted: &[u64]) -> Result<(postcard::Codec, v::Session)> {
+    let mut ready = v::Ready::fixture();
+    ready
+        .capabilities
+        .extend([CAPABILITY, postcard::MESSAGE_CAPABILITY].map(String::from));
+    let mut session = v::Session::negotiate(&v::Hello::default(), ready)?;
+    let handshake = postcard::Handshake::after_ready(session.ready()).unwrap();
+    let mut offer: Value = v::CODEC.read_json(&mut handshake.offer()?.as_slice())?;
+    offer["PostcardMessages"]["revisions"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|r| !omitted.contains(&r["id"].as_u64().unwrap()));
+    let (_, selection) = handshake.respond(&v::CODEC.encode_json(&offer)?)?;
+    let Initialization {
+        plugin,
+        role,
+        server,
+    } = identity(worker);
+    session.initialize(&v::Initialize {
+        exchange_id: 2,
+        plugin,
+        role,
+        server,
+        entry: None,
+        root: "/".into(),
+        runner: Value::Null,
+    })?;
+    Ok((postcard::Codec::Postcard(selection.unwrap()), session))
+}
+
+#[test]
+fn postcard_worker_checks_parent_before_posting_or_intercepting() -> Result<()> {
+    use crate::background_worker::Workers;
+    use yinz_runtime::channels::{unbounded, SenderWithContext};
+    use yinz_types::data::{PermissionType, PluginMessage};
+
+    // Neither parent-bound event needs to exist on the worker pipe.
+    let (worker, session) = individual_codec(true, &[114, 314, 141, 341])?;
+    for missing in [114, 141] {
+        let (parent, _) = individual_codec(false, &[missing])?;
+        let mut env = crate::test_env::test_env();
+        env.generation = Some(33);
+        env.workers = Some(Arc::new(Workers::for_parent(22, &parent)));
+        *env.permissions.lock().unwrap() = Some([PermissionType::InterceptInput].into());
+        let (tx, updates) = unbounded();
+        env.senders.to_plugin = Some(SenderWithContext::new(tx));
+        let _mailbox = PluginReplies::new(22);
+        let post = PluginCommand::PostMessageToPlugin(PluginMessage::new_to_plugin("next", "ok"));
+        let result = service_call(&session, &mut env, &worker, post, false);
+        if missing == 114 {
+            assert!(result.unwrap_err().to_string().contains("CustomMessage"));
+            assert!(updates.is_empty());
+        } else {
+            result?;
+            let (PluginInstruction::PluginReply(_, client, 22, event, claim), _) =
+                updates.try_recv()?
+            else {
+                panic!("expected parent reply")
+            };
+            assert_eq!(event, Event::CustomMessage("next".into(), "ok".into()));
+            assert_eq!(claim.claim(), Some((client, event)));
+        }
+        let result = service_call(
+            &session,
+            &mut env,
+            &worker,
+            PluginCommand::InterceptKeyPresses,
+            true,
+        );
+        if missing == 141 {
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("InterceptedKeyPress"));
+        } else {
+            result?;
+        }
+        assert_eq!(env.intercepting_key_presses, missing != 141);
+    }
+    Ok(())
+}
+
+#[test]
+fn postcard_fixed_permissions_complete_privately_without_broadcasts() -> Result<()> {
+    use yinz_types::data::PermissionType;
+    let (codec, session) = individual_codec(false, &[119, 319])?;
+    let workers = Arc::new(crate::background_worker::Workers::for_parent(22, &codec));
+    let mut env = crate::test_env::test_env();
+    env.generation = Some(22);
+    env.fixed_grants = true;
+    env.workers = Some(workers.clone());
+    *env.permissions.lock().unwrap() = Some([PermissionType::ReadApplicationState].into());
+    for permission in [
+        PermissionType::ReadApplicationState,
+        PermissionType::RunCommands,
+    ] {
+        service_call(
+            &session,
+            &mut env,
+            &codec,
+            PluginCommand::RequestPluginPermissions(vec![permission]),
+            false,
+        )?;
+    }
+    let results = workers.take_permission_completions(&mut env)?;
+    assert_eq!(
+        results.iter().map(|c| c.result.clone()).collect::<Vec<_>>(),
+        [Ok(PermissionStatus::Granted), Ok(PermissionStatus::Denied)]
+    );
+    Ok(())
+}
+
+#[test]
+fn postcard_missing_or_forged_completions_never_reach_the_screen() -> Result<()> {
+    use yinz_bus::screen::ScreenInstruction;
+    use yinz_runtime::channels::{unbounded, SenderWithContext};
+    use yinz_types::data::PermissionType;
+
+    let mut env = crate::test_env::test_env();
+    *env.permissions.lock().unwrap() = Some(
+        [
+            PermissionType::ReadApplicationState,
+            PermissionType::RunCommands,
+            PermissionType::InterceptInput,
+        ]
+        .into(),
+    );
+    let (tx, screen) = unbounded();
+    env.senders.to_screen = Some(SenderWithContext::new(tx));
+    let rerun = yinz_plugin_protocol::decode_command(json!({"RunCommandInPane":{
+        "pane_id":{"Terminal":7},"command":{"path":"/usr/bin/true","args":[]},"context":{}
+    }}))?;
+    for worker in [false, true] {
+        let offset = if worker { 200 } else { 0 };
+        let (full, other) = individual_codec(!worker, &[])?;
+        let (limited, session) = individual_codec(worker, &[131 + offset, 133 + offset, 141])?;
+        let mut commands = vec![PluginCommand::ListClients, rerun.clone()];
+        if !worker {
+            commands.push(PluginCommand::InterceptKeyPresses);
+        }
+        for command in commands {
+            // A hostile runner declares the opposite role's selected paths
+            // (an empty list for worker-initiated interception). Also try an
+            // honest header against a selection missing the actual event.
+            for sender in [&session, &other] {
+                let (_, frame) = full.prepare_callback(
+                    sender,
+                    v::HostCall {
+                        exchange_id: 3,
+                        actor: Some(None),
+                        permission_id: None,
+                        command: command.clone().into(),
+                    },
+                    v::MAX_FRAME,
+                )?;
+                let mut dispatch = || -> Result<Granted> {
+                    let postcard::Response::HostCall(call) =
+                        limited.decode_response(&frame[4..])?
+                    else {
+                        panic!("expected HostCall")
+                    };
+                    let pending = limited.pending(&session, call.command);
+                    dispatch_scoped(
+                        &mut env,
+                        None,
+                        None,
+                        Some(pending.action_completion()),
+                        || pending.decode(),
+                    )
+                };
+                assert!(dispatch().is_err());
+                assert!(!env.intercepting_key_presses && screen.is_empty());
+            }
+        }
+        let (without_open, _) = individual_codec(worker, &[126 + offset])?;
+        service_call(&session, &mut env, &without_open, rerun.clone(), false)?;
+        assert!(matches!(
+            screen.try_recv()?.0,
+            ScreenInstruction::RunCommandInPane(..)
+        ));
     }
     Ok(())
 }

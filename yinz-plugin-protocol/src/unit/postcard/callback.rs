@@ -748,13 +748,19 @@ mod services;
 
 #[test]
 fn postcard_inventory_command_families_and_granted_results() -> Result<()> {
-    use crate::schema_tests::replies::sample;
     use std::collections::HashSet;
     use strum::IntoEnumIterator;
 
     let session = session(false);
     let binary = peer(|_, _| true);
     let individual = crate::postcard::tests::messages(|_, _| true)?;
+    let sample = |kind| {
+        let mut reply = crate::schema_tests::replies::sample(kind);
+        if let TypedReply::Configuration(snapshot) = &mut reply {
+            snapshot.catalog[0].range = Some([-1.25, 7.5]);
+        }
+        reply
+    };
     let mut seen = HashSet::new();
     let mut check = |command: PluginCommand, family: fn(CommandType) -> bool| -> Result<()> {
         let kind = CommandType::from(&command);
@@ -952,5 +958,89 @@ fn postcard_inventory_raw_script_never_dispatches_an_unbound_request() -> Result
             .as_deref(),
         Some("invalid")
     );
+    Ok(())
+}
+
+#[test]
+fn postcard_inventory_effects_require_exact_destination_events() -> Result<()> {
+    use crate::postcard::tests::messages;
+    use strum::IntoEnumIterator;
+    use PluginCommand as C;
+    let full = messages(|_, _| true)?;
+    let Codec::Postcard(n) = &full else {
+        unreachable!()
+    };
+    let rerun = crate::decode_command(json!({"RunCommandInPane":{
+        "pane_id":{"Terminal":7},"command":{"path":"echo","args":[],"cwd":null,"target":null},"context":{},"keep_scrollback":true
+    }}))?;
+    let action = |a| C::RunAction(a, BTreeMap::new());
+    let edit = Action::iter()
+        .find(|a| matches!(a, Action::EditFile { .. }))
+        .unwrap();
+    let run = Action::iter()
+        .find(|a| matches!(a, Action::Run { .. }))
+        .unwrap();
+    let mut tab = Action::iter()
+        .find(|a| matches!(a, Action::NewTab { .. }))
+        .unwrap();
+    let empty_tab = tab.clone();
+    let Action::NewTab { initial_panes, .. } = &mut tab else {
+        unreachable!()
+    };
+    *initial_panes = Some(vec![CommandOrPlugin::Command(Default::default()); 2]);
+    for worker in [false, true] {
+        let session = session(worker);
+        let offset = if worker { 200 } else { 0 };
+        let mut cases = vec![
+            (C::ListClients, vec![133]),
+            (rerun.clone(), vec![127, 131]),
+            (action(run.clone()), vec![126, 127, 144]),
+            (action(tab.clone()), vec![126, 127, 144]),
+            (action(edit.clone()), vec![129, 130, 144]),
+            (action(empty_tab.clone()), vec![144]),
+        ];
+        if !worker {
+            cases.push((C::InterceptKeyPresses, vec![141]));
+        }
+        for (command, events) in cases {
+            let expected: Vec<_> = events.iter().map(|id| (id + offset, 1)).collect();
+            let (_, frame) =
+                full.prepare_callback(&session, request(command.clone()), v::MAX_FRAME)?;
+            let admit = |codec: &Codec, frame: &[u8]| -> Result<PluginCommand> {
+                let Response::HostCall(c) = codec.decode_response(&frame[HEADER_LEN..])? else {
+                    panic!("expected HostCall")
+                };
+                codec.pending(&session, c.command).decode()
+            };
+            let mut packet = n.decode(RunnerToHost, &frame)?;
+            let Packet::Individual(m) = &mut packet else {
+                unreachable!()
+            };
+            let MessageBody::Command(_, h, _) = &mut m.body else {
+                unreachable!()
+            };
+            assert_eq!(h.completions, expected);
+            // Simulate a peer that advertises a different, selected completion.
+            h.completions = vec![(109 + offset, 1)];
+            let forged = n.encode(RunnerToHost, &packet)?;
+            assert!(admit(&full, &forged).is_err());
+            for (missing, _) in &expected {
+                let limited = messages(|id, _| id != u64::from(*missing))?;
+                assert!(limited
+                    .prepare_callback(&session, request(command.clone()), v::MAX_FRAME)
+                    .is_err());
+                assert!(admit(&limited, &frame).is_err());
+                assert!(admit(&limited, &forged).is_err());
+            }
+            // In particular a replacement needs no CommandPaneOpened.
+            let minimal = messages(|id, _| {
+                !(100..500).contains(&id)
+                    || expected.iter().any(|&(event, _)| id == u64::from(event))
+            })?;
+            let (_, allowed) =
+                minimal.prepare_callback(&session, request(command.clone()), v::MAX_FRAME)?;
+            assert_eq!(admit(&minimal, &allowed)?, command);
+        }
+    }
     Ok(())
 }

@@ -11,7 +11,7 @@ use std::{
     thread,
 };
 use yinz_runtime::errors::prelude::*;
-use yinz_types::data::Event;
+use yinz_types::data::{Event, EventType};
 
 pub(super) const POST_BUDGET: usize = 64 * 1024 * 1024;
 // Include the inline message and room for the channel's per-slot/block bookkeeping.
@@ -88,6 +88,8 @@ impl Worker {
 
 pub(crate) struct Workers {
     pub parent_generation: u64,
+    pub parent_custom_message: bool,
+    pub parent_intercepted_key: bool,
     #[cfg(test)]
     pub pause_order: yinz_test_support::Watched<Vec<u64>>,
     #[cfg(test)]
@@ -133,9 +135,22 @@ impl Workers {
         Ok(arrivals)
     }
 
+    #[cfg(test)]
     pub fn new(parent_generation: u64) -> Self {
+        Self::for_parent(
+            parent_generation,
+            &yinz_plugin_protocol::postcard::Codec::Json,
+        )
+    }
+
+    pub fn for_parent(
+        parent_generation: u64,
+        codec: &yinz_plugin_protocol::postcard::Codec,
+    ) -> Self {
         Self {
             parent_generation,
+            parent_custom_message: codec.supports_update(EventType::CustomMessage),
+            parent_intercepted_key: codec.supports_update(EventType::InterceptedKeyPress),
             #[cfg(test)]
             pause_order: Default::default(),
             #[cfg(test)]

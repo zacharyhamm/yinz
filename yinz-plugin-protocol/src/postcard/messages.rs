@@ -486,6 +486,11 @@ fn command_layout(kind: CommandType, name: &str) -> (String, String) {
         "Service" => (ServiceCommand::branch(name), ServiceSuccess::branch(model)),
         _ => (Direct::branch(name), DirectValue::branch(model)),
     };
+    let success = match crate::reply_model(&kind) {
+        crate::ReplyModel::Configuration => format!("{success};{RANGE_ADAPTER}"),
+        crate::ReplyModel::SessionList => format!("{success};{DURATION_ADAPTER}"),
+        _ => success,
+    };
     let adapter = match kind {
         CommandType::Subscribe | CommandType::Unsubscribe => "set:unique-update-ids",
         CommandType::Write | CommandType::WriteToPaneId => {
@@ -519,6 +524,10 @@ fn event_layout(kind: EventType, name: &str) -> String {
                 Timer => EventV5::enclosing(
                     "Report",
                     format!("{};finite-f64-bits", Report::branch(name)),
+                ),
+                SessionUpdate => EventV5::enclosing(
+                    "Report",
+                    format!("{};{DURATION_ADAPTER}", Report::branch(name)),
                 ),
                 _ => EventV5::enclosing("Report", Report::branch(name)),
             };
@@ -742,6 +751,16 @@ fn encode_pair<'a, A: Wire<'a>, B: Wire<'a>>(entry: &Entry, pair: (&A, &B)) -> R
     pair.0.check(&mut budget, 0)?;
     pair.1.check(&mut budget, 0)?;
     encode_checked(entry, &pair)
+}
+
+impl Codec {
+    /// A worker cannot determine the parent's independently selected updates.
+    pub fn supports_update(&self, kind: EventType) -> bool {
+        match self {
+            Self::Postcard(n) if n.individual() => n.revision(event_id(kind, false)).is_some(),
+            _ => true,
+        }
+    }
 }
 
 impl Negotiated {

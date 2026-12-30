@@ -71,7 +71,18 @@ impl Negotiated {
         match command {
             Subscribe(events) => events.iter().copied().for_each(event),
             SubscribePaneOutput(_) => event(E::PaneOutput),
-            RunAction(..) | OverrideLayout(..) => event(E::ActionComplete),
+            ListClients => event(E::ListClients),
+            RunAction(action, _) => {
+                event(E::ActionComplete);
+                if matches!(action, Action::EditFile { .. }) {
+                    event(E::EditPaneOpened);
+                    event(E::EditPaneExited);
+                } else if pane_origins(action) != 0 {
+                    event(E::CommandPaneOpened);
+                    event(E::CommandPaneExited);
+                }
+            },
+            OverrideLayout(..) => event(E::ActionComplete),
             RunCommand(.., stream) => {
                 event(E::RunCommandResult);
                 if *stream == Some(true) {
@@ -92,8 +103,10 @@ impl Negotiated {
             | TestPlugin { .. }
             | CancelPluginTest(_)
             | AgentControl { .. }
-            | AgentView { .. }
-            | PostMessageToPlugin(_) => event(E::CustomMessage),
+            | AgentView { .. } => event(E::CustomMessage),
+            // The host checks the parent's selection for cross-pipe delivery.
+            PostMessageToPlugin(_) if !worker => event(E::CustomMessage),
+            InterceptKeyPresses if !worker => event(E::InterceptedKeyPress),
             ScanHostFolder(_) => event(E::FileSystemRead),
             ChangeHostFolder(_) => {
                 event(E::HostFolderChanged);
@@ -105,10 +118,8 @@ impl Negotiated {
                 event(E::FileSystemUpdate);
                 event(E::FileSystemDelete);
             },
-            RequestPluginPermissions(_) => {
-                event(E::PermissionRequestResult);
-                ids.push(9);
-            },
+            // The private FIFO completes requests even without a public broadcast.
+            RequestPluginPermissions(_) => ids.push(9),
             OpenCommandPane(..)
             | OpenCommandPaneFloating(..)
             | OpenCommandPaneOverlay(..)
@@ -121,12 +132,11 @@ impl Negotiated {
             | OpenCommandPaneInNewTab(..)
             | OpenCommandPaneInPlaceOfPaneId(..)
             | SpawnAgent { .. }
-            | RestartAgentPane { .. }
-            | RunCommandInPane { .. } => {
+            | RestartAgentPane { .. } => {
                 event(E::CommandPaneOpened);
                 event(E::CommandPaneExited);
             },
-            RerunCommandPane(_) => {
+            RerunCommandPane(_) | RunCommandInPane { .. } => {
                 event(E::CommandPaneReRun);
                 event(E::CommandPaneExited);
             },

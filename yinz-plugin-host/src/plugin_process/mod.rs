@@ -646,10 +646,6 @@ impl PluginProcess {
         });
         let (payload, launch, role) = recipe.prepare(&env, worker)?;
         env.generation = Some(generation);
-        env.workers
-            .get_or_insert_with(|| Arc::new(crate::background_worker::Workers::new(generation)));
-        #[cfg(test)]
-        crate::reply_verifier::register(&env);
         let host: HostEnv = Arc::default();
         let commands = host.clone();
         let activity = Activity::new();
@@ -722,6 +718,15 @@ impl PluginProcess {
             worker_started.elapsed(), runtime.is_ok()
         );
         let runtime = runtime?;
+        // A child inherits this coordinator and must never substitute its own selection.
+        env.workers.get_or_insert_with(|| {
+            Arc::new(crate::background_worker::Workers::for_parent(
+                generation,
+                runtime.wire_codec(),
+            ))
+        });
+        #[cfg(test)]
+        crate::reply_verifier::register(&env);
         env.runner = runtime.ready().cloned();
         let withheld_actions = withheld_actions(&env);
         let typed_events = runtime.typed_events(worker.is_some());
@@ -1653,6 +1658,19 @@ fn dispatch_command(
     }
     let command = decode().context("invalid yinz command or arguments")?;
     let command_type = CommandType::from(&command);
+    if let Some(parent) = &env.workers {
+        match command_type {
+            CommandType::PostMessageToPlugin => anyhow::ensure!(
+                parent.parent_custom_message,
+                "parent did not negotiate CustomMessage"
+            ),
+            CommandType::InterceptKeyPresses => anyhow::ensure!(
+                parent.parent_intercepted_key,
+                "parent did not negotiate InterceptedKeyPress"
+            ),
+            _ => {},
+        }
+    }
     // Trace request kinds only so in-process tests can count work across a queued rerun.
     if matches!(
         command_type,
