@@ -195,11 +195,8 @@ pub fn register(
         Root::Dynamic(source) => source,
     };
     let token = h.tasks.palette.token();
-    h.retain_palette()?;
-    if let Err(e) = h.palette_register(id, title, &token, static_actions) {
-        h.tasks.release_palette(h.actor);
-        return Err(e);
-    }
+    let command = Host::palette_registration(id, title, &token, static_actions);
+    h.register_managed_palette(command)?;
     h.tasks.palette.managed = true;
     h.tasks.palette.providers.insert(
         token.clone(),

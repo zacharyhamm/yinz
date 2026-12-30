@@ -43,15 +43,13 @@ impl Host<'_> {
     }
     /// Send an opaque bare command and preserve its success JSON.
     pub fn raw_json(&mut self, command: Json) -> Result<Json, Error> {
-        self.direct(protocol::postcard::Request::Raw(command), None)?
-            .raw()
-            .map_err(Error::wire)
+        let success = self.direct(protocol::postcard::Request::Raw(command), None)?;
+        self.wire.raw_success(success)
     }
     /// Encode the typed command, leaving its success JSON untouched.
     pub fn call_raw(&mut self, command: PluginCommand) -> Result<Json, Error> {
-        self.direct(command.into(), None)?
-            .raw()
-            .map_err(Error::wire)
+        let success = self.direct(command.into(), None)?;
+        self.wire.raw_success(success)
     }
     fn typed(
         &mut self,
@@ -156,12 +154,25 @@ impl Host<'_> {
         registration: &str,
         static_actions: bool,
     ) -> Result<(), Error> {
-        self.call_unit(PluginCommand::CommandPalette(Command::Register {
+        self.call_unit(Self::palette_registration(
+            id,
+            title,
+            registration,
+            static_actions,
+        ))
+    }
+    pub(crate) fn palette_registration(
+        id: &str,
+        title: &str,
+        registration: &str,
+        static_actions: bool,
+    ) -> PluginCommand {
+        PluginCommand::CommandPalette(Command::Register {
             id: id.into(),
             title: title.into(),
             registration: registration.into(),
             static_actions,
-        }))
+        })
     }
     /// Send the original result so the host can release handles even on validation failure.
     pub fn palette_reply(

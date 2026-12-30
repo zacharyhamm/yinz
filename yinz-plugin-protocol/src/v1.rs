@@ -6,6 +6,7 @@ use serde::{de, Deserialize, Deserializer, Serialize};
 pub use serde_json::{json, Value as Json};
 use std::{fmt, path::PathBuf};
 pub use yinz_types::{data::PermissionStatus, input::layout::RunPluginLocation};
+pub(crate) mod literal;
 mod ports;
 mod session;
 pub use ports::*;
@@ -153,6 +154,7 @@ pub struct Initialize {
     pub root: PathBuf,
     #[serde(deserialize_with = "object")]
     pub server: ServerMetadata,
+    #[serde(deserialize_with = "literal::read")]
     pub runner: Json,
 }
 
@@ -233,6 +235,7 @@ pub struct Load {
         any(test, feature = "schema"),
         schemars(with = "std::collections::BTreeMap<String, String>")
     )]
+    #[serde(deserialize_with = "literal::read")]
     pub configuration: Json,
     pub initial_render: bool,
 }
@@ -245,6 +248,7 @@ pub struct Configuration {
         any(test, feature = "schema"),
         schemars(with = "std::collections::BTreeMap<String, String>")
     )]
+    #[serde(deserialize_with = "literal::read")]
     pub configuration: Json,
 }
 
@@ -257,6 +261,7 @@ pub struct Event {
         any(test, feature = "schema"),
         schemars(with = "yinz_types::data::Event")
     )]
+    #[serde(deserialize_with = "literal::read")]
     pub event: Json,
 }
 
@@ -264,6 +269,7 @@ pub struct Event {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Delivery {
+    #[serde(deserialize_with = "literal::read")]
     pub message: Json,
 }
 
@@ -271,6 +277,7 @@ pub struct Delivery {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Web {
+    #[serde(deserialize_with = "literal::read")]
     pub request: Json,
 }
 
@@ -386,13 +393,13 @@ pub enum HostMessage {
     Hello(#[serde(deserialize_with = "object")] Hello),
     Initialize(#[serde(deserialize_with = "object")] Initialize),
     Call(#[serde(deserialize_with = "object")] Call),
-    HostReply(#[serde(deserialize_with = "object")] HostReply),
+    HostReply(#[serde(deserialize_with = "literal::reply")] HostReply),
 }
 #[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum RunnerMessage {
     Ready(#[serde(deserialize_with = "object")] Ready),
-    HostCall(#[serde(deserialize_with = "object")] HostCall),
+    HostCall(#[serde(deserialize_with = "literal::call")] HostCall),
     Finished(#[serde(deserialize_with = "object")] Finished),
 }
 
@@ -532,6 +539,9 @@ impl Actor {
 struct Named<T>(#[serde(deserialize_with = "object")] T);
 
 macro_rules! tagged {
+    (@raw Pane, $map:ident) => { $map.next_value::<literal::Literal>()?.0 };
+    (@raw Names, $map:ident) => { $map.next_value::<literal::Literal>()?.0 };
+    (@raw $variant:ident, $map:ident) => { $map.next_value()? };
     (@field $field:ident = $wire:literal) => {$wire};
     (@field $field:ident) => {stringify!($field)};
     ($ty:ident, [$($unit:ident = $name:literal),*], [$($field:ident $(= $wire:literal)?),*], [$($raw:ident),*]) => {
@@ -558,7 +568,7 @@ macro_rules! tagged {
                                 end_variant(map,value)
                             },)*
                             $(stringify!($raw)=>{
-                                let value=$ty::$raw(map.next_value()?);
+                                let value=$ty::$raw(tagged!(@raw $raw, map));
                                 end_variant(map,value)
                             },)*
                             _=>Err(A::Error::custom(concat!("unexpected ",stringify!($ty)," variant"))),

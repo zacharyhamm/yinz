@@ -181,7 +181,7 @@ impl Model {
 pub struct CallbackSuccess(String);
 impl CallbackSuccess {
     pub fn raw(self) -> Result<v::Json> {
-        serde_json::from_str(&self.0).context("read raw success")
+        v::literal::parse(&self.0).context("read raw success")
     }
 }
 
@@ -225,7 +225,7 @@ impl CommandBody<'_> {
         if direct(kind) {
             serde_json::from_str(self.text).context("decode plugin command")
         } else {
-            crate::decode_command(serde_json::from_str(self.text).context("read legacy command")?)
+            crate::decode_command(v::literal::parse(self.text).context("read legacy command")?)
         }
     }
 }

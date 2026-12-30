@@ -34,6 +34,8 @@ impl Codec {
         }
     }
 
+    /// For a successful revision 2 HostReply use [Self::encode_success]
+    /// with the command that selected the reply model.
     pub fn encode_host(&self, message: &Host) -> Result<Vec<u8>> {
         match self {
             Self::Json => CODEC.encode_json(message).context("encode host JSON"),
@@ -90,7 +92,7 @@ pub(super) fn opaque(value: &impl serde::Serialize) -> Result<String> {
 }
 
 fn json(text: Json<'_>) -> Result<v::Json> {
-    serde_json::from_str(text.0).context("read guest JSON")
+    v::literal::parse(text.0).context("read guest JSON")
 }
 
 fn data(value: Data<'_>) -> Result<v::Json> {
@@ -173,6 +175,9 @@ impl Negotiated {
                 incarnation: i.server.incarnation.as_deref(),
                 runner: Json(&opaque(&i.runner)?),
             })),
+            Host::HostReply(r) if self.has(3, 2) && r.reply.is_ok() => {
+                bail!("revision 2 HostReply success requires Codec::encode_success")
+            },
             Host::HostReply(r) => self.answer(
                 r.exchange_id,
                 r.next_id,

@@ -1120,6 +1120,15 @@ fn ordinary_notification_replies() {
         *wrong.pointer_mut(path).unwrap() = json!(3);
         invalid(&ListNotifications, json!([older.clone(), wrong]));
     }
+    for (path, variant) in [
+        ("/outcome/delivery", "Toast"),
+        ("/outcome/original/delivery", "Both"),
+        ("/outcome/original/source", "Osc9"),
+    ] {
+        let mut wrong = resolved.clone();
+        *wrong.pointer_mut(path).unwrap() = json!({variant:null});
+        invalid(&ListNotifications, json!([older.clone(), wrong]));
+    }
     let mut missing_resolution_key = resolved.clone();
     missing_resolution_key["outcome"] = without(resolved["outcome"].clone(), "suppressed");
     invalid(
@@ -1321,6 +1330,21 @@ fn ordinary_agent_provider_replies() {
             ..Default::default()
         }),
     );
+    let mut report = minimal.clone();
+    report["outline"] = json!([{"line":1,"kind":"Define","text":"x"}]);
+    report["permissions"] = json!(["ReadApplicationState"]);
+    assert_eq!(
+        callback_reply(CommandType::CheckPlugin, &report).unwrap(),
+        decode_typed_reply(&CommandType::CheckPlugin, report.clone()).unwrap()
+    );
+    for (path, variant) in [
+        ("/outline/0/kind", "Define"),
+        ("/permissions/0", "ReadApplicationState"),
+    ] {
+        let mut wrong = report.clone();
+        *wrong.pointer_mut(path).unwrap() = json!({variant:null});
+        invalid(&CommandType::CheckPlugin, wrong);
+    }
     invalid(&CommandType::CheckPlugin, without(minimal, "diagnostics"));
 }
 

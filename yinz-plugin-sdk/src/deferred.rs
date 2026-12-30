@@ -483,8 +483,9 @@ impl Host<'_> {
         }
     }
 
-    pub(crate) fn retain_palette(&mut self) -> Result<(), Error> {
-        self.membership(EventType::BeforeClose, self.actor, true)?;
+    pub(crate) fn register_managed_palette(&mut self, command: Command) -> Result<(), Error> {
+        let prepared = self.prepare_subscribed(command, None, Some(EventType::BeforeClose))?;
+        Self::ack(CommandType::CommandPalette, self.wire.exchange(prepared)?)?;
         if let Some(i) = self.tasks.interests.get_mut(&EventType::BeforeClose) {
             i.count += 1;
         }
@@ -544,16 +545,12 @@ impl Host<'_> {
         );
         id
     }
-    fn start(
+    fn prepare_subscribed(
         &mut self,
-        id: TaskId,
-        wait: Wait,
         command: Command,
-        action: Action,
-    ) -> Result<TaskId, WaitSetupError> {
-        let kind = CommandType::from(&command);
-        let permission = (wait == Wait::Permission).then(|| self.tasks.token(id.serial));
-        let subscription = self.tasks.subscription(wait);
+        permission: Option<String>,
+        subscription: Option<EventType>,
+    ) -> Result<crate::wire::Prepared, Error> {
         let subscribe = subscription.is_some_and(|e| {
             self.tasks
                 .interests
@@ -566,6 +563,19 @@ impl Host<'_> {
         if let Some(event) = subscription {
             self.membership(event, self.actor, true)?;
         }
+        Ok(prepared)
+    }
+    fn start(
+        &mut self,
+        id: TaskId,
+        wait: Wait,
+        command: Command,
+        action: Action,
+    ) -> Result<TaskId, WaitSetupError> {
+        let kind = CommandType::from(&command);
+        let permission = (wait == Wait::Permission).then(|| self.tasks.token(id.serial));
+        let prepared =
+            self.prepare_subscribed(command, permission, self.tasks.subscription(wait))?;
         if let Err(err) = self
             .wire
             .exchange(prepared)

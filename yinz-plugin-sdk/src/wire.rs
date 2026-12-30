@@ -225,6 +225,7 @@ pub(crate) trait Callback {
         after_subscription: bool,
     ) -> Result<Prepared, Error>;
     fn exchange(&mut self, prepared: Prepared) -> Result<CallbackSuccess, Error>;
+    fn raw_success(&mut self, success: CallbackSuccess) -> Result<Json, Error>;
     fn callback(
         &mut self,
         actor: &Actor,
@@ -241,6 +242,14 @@ impl<T: Transport> Callback for Wire<T> {
     }
     fn frame_limit(&self) -> usize {
         self.limits.frame
+    }
+    fn raw_success(&mut self, success: CallbackSuccess) -> Result<Json, Error> {
+        // The envelope can be valid while the deferred payload still fails
+        // JSON decoding. Raw callers treat that as a terminal wire error.
+        success
+            .raw()
+            .map_err(Error::wire)
+            .inspect_err(|e| self.failure = Some(e.clone()))
     }
     fn prepare(
         &self,

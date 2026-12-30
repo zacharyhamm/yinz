@@ -414,6 +414,20 @@ fn count_must_fit_before_reserving_sequence_storage() {
 
 #[test]
 fn lifecycle_preserves_v1_fields_and_uses_only_selected_revisions() {
+    let encode = |codec: &Codec, message: &v1::HostMessage| {
+        if let v1::HostMessage::HostReply(reply) = message
+            && let Ok(ids) = &reply.reply
+        {
+            // Both successful fixture replies answer GetPluginIds.
+            let kind = yinz_types::data::CommandType::GetPluginIds;
+            let success =
+                Granted::new(kind, crate::decode_typed_reply(&kind, ids.clone()).unwrap()).unwrap();
+            return codec
+                .encode_success(reply.exchange_id, reply.next_id, success)
+                .unwrap();
+        }
+        codec.encode_host(message).unwrap()
+    };
     let hosts: Vec<v1::HostMessage> = serde_json::from_str(include_str!("v1/host.json")).unwrap();
     let runners: Vec<v1::RunnerMessage> =
         serde_json::from_str(include_str!("v1/runner.json")).unwrap();
@@ -437,13 +451,13 @@ fn lifecycle_preserves_v1_fields_and_uses_only_selected_revisions() {
                     "is_private":true, "pane_id":{"Terminal":9}, "call":"ticket"
                 });
             }
-            let current = codec.encode_host(&message).unwrap();
+            let current = encode(&codec, &message);
             let id = u16::from_be_bytes([current[6], current[7]]);
             let peer = Codec::Postcard(negotiate_revision(
                 id,
                 revision.min(u16::from_be_bytes([current[8], current[9]])),
             ));
-            let frame = peer.encode_host(&message).unwrap();
+            let frame = encode(&peer, &message);
             let decoded = peer.decode_host(&frame[HEADER_LEN..]).unwrap();
             // Native fields and their JSON projections use identical public shapes.
             let projected: v1::HostMessage = CODEC

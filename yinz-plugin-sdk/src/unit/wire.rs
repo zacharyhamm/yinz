@@ -3,8 +3,10 @@ use crate::{
     capture::Buffer,
     dispatch::Driver,
     lifecycle::{actor, load},
+    palette::{self, Root, Values},
+    protocol::postcard::Granted,
     testing::parent,
-    Capabilities, Host,
+    Capabilities, CommandType, Host, PluginCommand, TypedReply,
 };
 use std::collections::VecDeque;
 
@@ -15,6 +17,8 @@ enum SelectionFailure {
 
 #[derive(Default)]
 struct Pipe {
+    codec: Codec,
+    selection: Option<Vec<u8>>,
     input: VecDeque<u8>,
     pending: Vec<u8>,
     sent: Vec<RunnerMessage>,
@@ -33,12 +37,42 @@ impl Pipe {
             ..Self::default()
         }
     }
+    fn postcard_peer(revision: u64, palette: bool) -> Self {
+        let host = handshake();
+        let mut offer: Json = CODEC
+            .read_json(&mut host.offer().unwrap().as_slice())
+            .unwrap();
+        offer["PostcardOffer"]["revisions"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|r| r["revision"].as_u64().unwrap() <= revision && (palette || r["id"] != 15));
+        let offer = CODEC.encode_json(&offer).unwrap();
+        let (selection, negotiated) = host.respond(&offer).unwrap();
+        let codec = Codec::Postcard(negotiated.unwrap());
+        let init = codec
+            .encode_host(&HostMessage::Initialize(parent()))
+            .unwrap();
+        Self {
+            codec,
+            selection: Some(selection),
+            after_flush: [offer, init].into(),
+            ..Self::handshake()
+        }
+    }
+    fn success(&mut self, id: u64, kind: CommandType, reply: TypedReply) {
+        let success = Granted::new(kind, reply).unwrap();
+        self.after_flush
+            .push_back(self.codec.encode_success(id, id + 1, success).unwrap());
+    }
 }
 fn frame(m: HostMessage) -> Vec<u8> {
     CODEC.encode_json(&m).unwrap()
 }
 impl Transport for Pipe {
     type Output = Buffer;
+    fn postcard(&self) -> bool {
+        self.selection.is_some()
+    }
     fn capture(&self, n: usize) -> io::Result<Buffer> {
         Ok(Buffer::new(n))
     }
@@ -74,8 +108,15 @@ impl Write for Pipe {
         if self.flush_error {
             return Err(io::Error::other("flush failed"));
         }
-        self.sent
-            .push(CODEC.read_json(&mut self.pending.as_slice()).unwrap());
+        if self.sent.is_empty() {
+            self.sent
+                .push(CODEC.read_json(&mut self.pending.as_slice()).unwrap());
+        } else if let Some(selection) = self.selection.take() {
+            assert_eq!(self.pending, selection);
+        } else {
+            let payload = CODEC.read_payload(&mut self.pending.as_slice()).unwrap();
+            self.sent.push(self.codec.decode_runner(&payload).unwrap());
+        }
         self.pending.clear();
         match self.fail_selection {
             Some(SelectionFailure::ShortWrite) => self.partial = true,
@@ -356,9 +397,8 @@ impl Transport for &mut Pipe {
     }
 }
 
-#[test]
-fn postcard_incomplete_selection_never_reads_initialize_or_retries() {
-    let host = Handshake::after_ready(&Ready {
+fn handshake() -> Handshake {
+    Handshake::after_ready(&Ready {
         exchange_id: 1,
         version: VERSION,
         runner: Identity {
@@ -367,7 +407,12 @@ fn postcard_incomplete_selection_never_reads_initialize_or_retries() {
         },
         capabilities: vec![CAPABILITY.into()],
     })
-    .unwrap();
+    .unwrap()
+}
+
+#[test]
+fn postcard_incomplete_selection_never_reads_initialize_or_retries() {
+    let host = handshake();
     let offer = host.offer().unwrap();
     let (selection, _) = host.respond(&offer).unwrap();
     for fault in [SelectionFailure::ShortWrite, SelectionFailure::Flush] {
@@ -408,4 +453,182 @@ fn worker_failed_bind_sends_one_idle_terminal() {
     assert_eq!(bind.phase, Phase::Bind);
     assert_eq!(bind.eval.output, Port::default());
     assert_eq!(bind.eval.diagnostics, Port::default());
+}
+
+fn loading<P: Plugin>(plugin: P, pipe: Pipe, configuration: Json) -> Driver<P, Pipe> {
+    let mut driver = Driver::start(plugin, pipe).unwrap();
+    let op = Operation::Load(Load {
+        configuration,
+        initial_render: false,
+    });
+    let pipe = &mut driver.wire.io;
+    pipe.input = pipe
+        .codec
+        .encode_host(&HostMessage::Call(call(3, op)))
+        .unwrap()
+        .into();
+    driver
+}
+
+#[test]
+fn managed_palette_preflights_delivery_and_both_grants_before_subscribing() {
+    struct Provider {
+        explicit: bool,
+        error: Option<Error>,
+    }
+    impl Plugin for Provider {
+        const CAPABILITIES: Capabilities = Capabilities {
+            palette: true,
+            ..Capabilities::NONE
+        };
+        fn load(&mut self, _: Values, h: &mut Host<'_>) {
+            if self.explicit {
+                h.command(PluginCommand::Subscribe(
+                    [crate::types::data::EventType::BeforeClose].into(),
+                ))
+                .unwrap();
+            }
+            self.error = palette::register(h, "id", "Title", Root::Static(vec![])).err();
+        }
+    }
+    for revision in [1, 2] {
+        for (palette, ceiling, explicit) in [
+            (false, 5, false),
+            (true, 4, false),
+            (true, 5, false),
+            (true, 5, true),
+        ] {
+            let mut d = loading(
+                Provider {
+                    explicit,
+                    error: None,
+                },
+                Pipe::postcard_peer(revision, palette),
+                json!({}),
+            );
+            d.wire.ceiling = ceiling;
+            let pipe = &mut d.wire.io;
+            let allowed = palette && ceiling == 5;
+            if allowed {
+                pipe.success(3, CommandType::Subscribe, TypedReply::Unit(()));
+                pipe.success(4, CommandType::CommandPalette, TypedReply::Unit(()));
+            }
+            assert!(d.step().unwrap());
+            let (terminal, calls) = d.wire.io.sent[2..].split_last().unwrap();
+            assert!(
+                matches!(terminal, RunnerMessage::Finished(f) if f.loaded && f.value.is_ok() && f.exchange_id == if allowed {5} else {3})
+            );
+            if allowed {
+                assert!(d.plugin.error.is_none());
+                assert!(
+                    matches!(calls, [RunnerMessage::HostCall(sub), RunnerMessage::HostCall(reg)]
+                    if sub.exchange_id == 3 && sub.command == json!({"Subscribe":["BeforeClose"]})
+                        && reg.exchange_id == 4 && reg.command["CommandPalette"]["type"] == "register"
+                        && reg.command["CommandPalette"]["id"] == "id"),
+                    "{calls:?}"
+                );
+            } else {
+                assert!(calls.is_empty());
+                if palette {
+                    assert!(matches!(d.plugin.error, Some(Error::GrantExhausted)));
+                } else {
+                    assert!(
+                        matches!(d.plugin.error, Some(Error::Local(s)) if s.contains("unsupported palette delivery"))
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn literal_configuration_and_raw_alias_replies_survive_both_transports() {
+    struct Alias(Values);
+    impl Plugin for Alias {
+        fn load(&mut self, configuration: Values, h: &mut Host<'_>) {
+            assert_eq!(configuration, self.0);
+            let command = PluginCommand::GetPluginAliasConfiguration("alias".into());
+            assert_eq!(
+                h.command(command.clone()).unwrap(),
+                TypedReply::StringMap(self.0.clone())
+            );
+            assert_eq!(h.call_raw(command).unwrap(), json!(self.0));
+            assert_eq!(
+                h.raw_json(json!({"GetPluginAliasConfiguration":"alias"}))
+                    .unwrap(),
+                json!(self.0)
+            );
+        }
+    }
+    for (key, value) in [
+        ("greeting", "ordinary"),
+        ("$serde_json::private::RawValue", "literal"),
+        ("$serde_json::private::RawValue", r#"{"greeting":"wrong"}"#),
+        ("$serde_json::private::RawValue", "42"),
+    ] {
+        let map = Values::from([(key.into(), value.into())]);
+        for pipe in [
+            Pipe::handshake(),
+            Pipe::postcard_peer(1, true),
+            Pipe::postcard_peer(2, true),
+        ] {
+            let mut d = loading(Alias(map.clone()), pipe, json!(map));
+            for id in 3..=5 {
+                d.wire.io.success(
+                    id,
+                    CommandType::GetPluginAliasConfiguration,
+                    TypedReply::StringMap(map.clone()),
+                );
+            }
+            assert!(d.step().unwrap());
+            assert!(
+                matches!(d.wire.io.sent.last(), Some(RunnerMessage::Finished(f)) if f.exchange_id == 6 && f.loaded && f.value.is_ok()),
+                "{:?}",
+                d.wire.io.sent
+            );
+        }
+    }
+}
+
+#[test]
+fn raw_reply_number_overflow_blocks_the_next_call_and_terminal() {
+    #[derive(Default)]
+    struct Catch {
+        raw_json: bool,
+        errors: Vec<Error>,
+    }
+    impl Plugin for Catch {
+        fn load(&mut self, _: Values, h: &mut Host<'_>) {
+            let result = if self.raw_json {
+                h.raw_json(json!("GetPluginIds"))
+            } else {
+                h.call_raw(PluginCommand::GetPluginIds)
+            };
+            self.errors.push(result.unwrap_err());
+            self.errors.push(h.get_plugin_ids().unwrap_err());
+        }
+    }
+    for raw_json in [false, true] {
+        let mut d = loading(
+            Catch {
+                raw_json,
+                ..Default::default()
+            },
+            Pipe::handshake(),
+            json!({}),
+        );
+        d.wire.io.after_flush.push_back(raw(
+            br#"{"HostReply":{"exchange_id":3,"next_id":4,"reply":{"Ok":1e1000}}}"#,
+        ));
+        let Err(Error::Wire(error)) = d.step() else {
+            panic!("expected terminal wire failure")
+        };
+        assert!(error.contains("number out of range"));
+        assert!(
+            matches!(d.plugin.errors.as_slice(), [Error::Wire(first),Error::Wire(second)] if *first == error && first == second)
+        );
+        assert!(d.step().is_err());
+        assert!(matches!(&d.wire.io.sent[2..], [RunnerMessage::HostCall(c)] if c.exchange_id == 3));
+        assert_eq!(d.wire.io.attempts, 3);
+    }
 }

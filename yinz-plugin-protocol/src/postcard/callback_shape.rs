@@ -23,6 +23,13 @@ fn records(text: &str) -> Result<Vec<&RawValue>> {
     serde_json::from_str(text).context("expected reply records")
 }
 
+// Serde also accepts {"Variant":null} for a unit variant. The native
+// decoder has already checked the name, so only the JSON type remains.
+fn unit_enum(value: &RawValue) -> Result<()> {
+    ensure!(value.get().starts_with('"'), "expected a string enum");
+    Ok(())
+}
+
 pub(super) fn check(reply: &TypedReply, text: &str) -> Result<()> {
     match reply {
         TypedReply::PluginIds(ids) => {
@@ -70,7 +77,11 @@ pub(super) fn check(reply: &TypedReply, text: &str) -> Result<()> {
                 "expected omitted optional fields"
             );
             for entry in records(check["outline"].get())? {
-                fields(entry.get(), &["line", "kind", "text"])?;
+                let outline = fields(entry.get(), &["line", "kind", "text"])?;
+                unit_enum(outline["kind"])?;
+            }
+            for permission in records(check["permissions"].get())? {
+                unit_enum(permission)?;
             }
         },
         TypedReply::Notifications(_) => {
@@ -112,6 +123,9 @@ pub(super) fn check(reply: &TypedReply, text: &str) -> Result<()> {
                         original.contains_key("pane_id") && original.contains_key("plugin_id"),
                         "missing notification source IDs"
                     );
+                    unit_enum(resolution["delivery"])?;
+                    unit_enum(original["delivery"])?;
+                    unit_enum(original["source"])?;
                 }
             }
         },

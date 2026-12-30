@@ -147,6 +147,13 @@ requires Unit. Legacy selects the v1 projection for commands outside
 the list. A raw SDK call still uses the command's designated tag.
 Only the caller decides whether to decode the success or keep its JSON.
 
+Scripted Rust hosts should build a success with `Granted::new(kind, reply)`
+using the received command's kind, then call
+`Codec::encode_success(id, next_id, success)`. For example, acknowledge
+Subscribe with `TypedReply::Unit(())`. The generic `Codec::encode_host`
+rejects successful revision 2 HostReply messages because they lack the
+command needed to select the tag. Use `Codec::encode_denial` for errors.
+
 Before dispatch, validate the grant and its successor, the acting scope,
 the full command including subscription names, the selected reply tag and
 the availability of any required completion. This also applies to raw calls.

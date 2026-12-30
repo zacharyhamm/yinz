@@ -109,6 +109,55 @@ fn host_call_uses_native_model_on_json_and_both_postcard_revisions() -> Result<(
 }
 
 #[test]
+fn raw_reply_preserves_nested_literal_keys_and_values() -> Result<()> {
+    let value = json!([{"$serde_json::private::RawValue":"literal", "other":42},
+        {"nested":[{"$serde_json::private::RawValue":"{\"changed\":true}"}]},
+        {"$yinz-bytes":"%%%"}, null, false, u64::MAX, i64::MIN, -1.5]);
+    for codec in [Codec::Json, peer(|_, rev| rev == 1), peer(|_, _| true)] {
+        let model = Model::Legacy(());
+        let frame = codec.answer(3, 4, model.clone(), Ok(&value))?;
+        let payload = &frame[HEADER_LEN..];
+        let answer = codec.decode_answer(payload, &model)?;
+        assert_eq!(answer.reply.unwrap().raw()?, value);
+        let v1::HostMessage::HostReply(reply) = codec.decode_host(payload)? else {
+            panic!()
+        };
+        assert_eq!(reply.reply.unwrap(), value);
+    }
+    Ok(())
+}
+
+#[test]
+fn scripted_host_reply_requires_a_bound_success_only_on_revision_two() -> Result<()> {
+    let generic = |reply| {
+        v1::HostMessage::HostReply(v1::HostReply {
+            exchange_id: 3,
+            next_id: 4,
+            reply,
+        })
+    };
+    for codec in [Codec::Json, peer(|_, rev| rev == 1), peer(|_, _| true)] {
+        let unbound = codec.encode_host(&generic(Ok(Value::Null)));
+        let unit = Granted::new(CommandType::Subscribe, TypedReply::Unit(()))?;
+        let frame = codec.encode_success(3, 4, unit)?;
+        if matches!(&codec, Codec::Postcard(n) if n.has(3, 2)) {
+            assert!(unbound.unwrap_err().to_string().contains("encode_success"));
+        } else {
+            assert_eq!(unbound?, frame);
+        }
+        let answer = codec.decode_answer(&frame[HEADER_LEN..], &Model::Unit(()))?;
+        assert_eq!(
+            answer.reply.unwrap().typed(CommandType::Subscribe)?,
+            TypedReply::Unit(())
+        );
+        let denial = codec.encode_host(&generic(Err("denied".into())))?;
+        let answer = codec.decode_answer(&denial[HEADER_LEN..], &Model::Unit(()))?;
+        assert_eq!(answer.reply.err().as_deref(), Some("denied"));
+    }
+    Ok(())
+}
+
+#[test]
 fn host_call_refuses_unknown_commands_events_and_wrong_models_before_dispatch() -> Result<()> {
     let codec = peer(|_, _| true);
     let Codec::Postcard(n) = &codec else { panic!() };
