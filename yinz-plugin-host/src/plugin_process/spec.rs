@@ -222,7 +222,7 @@ pub fn probe_manifest(
         (expected, "render"),
         (!launch.manifest.workers.is_empty(), "workers"),
     ] {
-        if required && !ready.capabilities.iter().any(|value| value == capability) {
+        if required && !ready.supports(capability) {
             report
                 .diagnostics
                 .push(format!("manifest requires missing {capability} capability"));

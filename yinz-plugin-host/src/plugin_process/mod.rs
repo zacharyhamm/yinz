@@ -679,8 +679,11 @@ impl PluginProcess {
             report,
         );
         log::info!(
-            "startup: {} plugin={} client={} generation={generation} phase=worker_ready elapsed={:?} ok={}",
-            env.log_identity(), env.plugin_id, env.client_id, worker_started.elapsed(), runtime.is_ok()
+            "startup: {} plugin={} client={} generation={generation} phase=worker_ready role={} codec={} elapsed={:?} ok={}",
+            env.log_identity(), env.plugin_id, env.client_id,
+            if worker.is_some() { "worker" } else { "parent" },
+            runtime.as_ref().map_or("unavailable", Client::codec),
+            worker_started.elapsed(), runtime.is_ok()
         );
         let runtime = runtime?;
         env.runner = runtime.ready().cloned();

@@ -572,8 +572,12 @@ fn manifest_runner_configured_and_git() {
 
 #[test]
 fn manifest_runner_directed_and_broadcast_pipes() {
+    check_directed_and_broadcast_pipes("pane");
+}
+
+fn check_directed_and_broadcast_pipes(unsupported: &str) {
     for cached in [false, true] {
-        let (_dir, root) = fixture("pane", "");
+        let (_dir, root) = fixture(unsupported, "");
         let mut test = TestBridge::new();
         let id = start(&mut test, run(&root));
         let (_other, peer) = fixture("pipe", "");
@@ -641,6 +645,110 @@ fn manifest_runner_directed_and_broadcast_pipes() {
         }
         assert!(!calls(&root).lines().any(|l| l == "pipe"));
         assert_eq!(calls(&peer).lines().filter(|l| *l == "pipe").count(), 1);
+        assert_running(&status(&mut test, id));
+    }
+}
+
+fn reexec_with_postcard(force_json: bool) -> bool {
+    use yinz_plugin_protocol::postcard::{FORCE_JSON, TEST_POSTCARD};
+    yinz_test_support::reexec_test_with(|cmd| {
+        cmd.env(TEST_POSTCARD, "1")
+            .env(FORCE_JSON, if force_json { "1" } else { "0" });
+    })
+}
+
+#[test]
+fn postcard_unsupported_directed_and_broadcast_pipes() {
+    if reexec_with_postcard(false) {
+        return;
+    }
+    check_directed_and_broadcast_pipes("postcard-no-pipe");
+}
+
+#[test]
+fn postcard_missing_pane_or_child_messages_prevent_load() {
+    if reexec_with_postcard(false) {
+        return;
+    }
+    for (mode, declaration, cap, expected) in [
+        ("postcard-no-render", "pane", "render", "init\ndescribe\n"),
+        ("postcard-no-event", "workers \"echo\"", "workers", "init\n"),
+        (
+            "postcard-no-message",
+            "workers \"echo\"",
+            "workers",
+            "init\n",
+        ),
+    ] {
+        let (_dir, root) = fixture(mode, declaration);
+        let mut test = TestBridge::new();
+        let config = test.bridge.select_plugin(&run(&root)).unwrap();
+        let context = test.selected_context(1, ClientId::new(1), config, declaration == "pane");
+        let error = format!("{:#}", test.load(context).unwrap_err());
+        assert!(
+            error.contains(&format!("lacks capability {cap}")),
+            "{mode}: {error}"
+        );
+        assert_eq!(calls(&root), expected);
+    }
+    let (_dir, root) = fixture("postcard-pane", "pane");
+    let mut test = TestBridge::new();
+    let id = start(&mut test, run(&root));
+    assert!(frames(&mut test, id).contains(&"size ready".into()));
+}
+
+#[test]
+fn postcard_live_codec_log_on_reload() {
+    check_live_codec_log(false);
+}
+
+#[test]
+fn postcard_live_codec_log_when_json_forced() {
+    check_live_codec_log(true);
+}
+
+fn check_live_codec_log(force_json: bool) {
+    if reexec_with_postcard(force_json) {
+        return;
+    }
+    capture_history();
+    let (_dir, root) = fixture("workers", "workers \"echo\"");
+    let mut test = TestBridge::new();
+    let id = start(&mut test, run(&root));
+    let generations = |test: &TestBridge| {
+        let workers = registry(test);
+        (workers.parent_generation, workers.worker_state("echo").0)
+    };
+    let before = generations(&test);
+    let sdk = std::env::var_os("YINZ_TEST_SDK_RUNNER").unwrap();
+    yinz_test_support::link_executable(Path::new(&sdk), &root.join("sdk"));
+    let path = root.join("plugin.kdl");
+    fs::write(
+        &path,
+        r#"runner "exec"
+command "./sdk" "manifest-sdk"
+workers "echo"
+permissions "ReadApplicationState"
+"#,
+    )
+    .unwrap();
+    test.bridge.reload_plugin_with_id(id).unwrap();
+    test.finish_reload(id);
+    let after = generations(&test);
+    assert_ne!(before.0, after.0);
+    assert_ne!(before.1, after.1);
+    let log = history(&path);
+    let selected = if force_json {
+        "json/1"
+    } else {
+        "yinz-postcard/1"
+    };
+    for ((parent, child), codec) in [(before, "json/1"), (after, selected)] {
+        for (role, generation) in [("parent", parent), ("worker", child)] {
+            let record =
+                format!("generation={generation} phase=worker_ready role={role} codec={codec} ");
+            assert!(log.contains(&record), "missing {record} in {log}");
+        }
     }
 }
 

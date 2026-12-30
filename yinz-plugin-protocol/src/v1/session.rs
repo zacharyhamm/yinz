@@ -166,6 +166,9 @@ impl Session {
     pub fn ready(&self) -> &Ready {
         &self.ready
     }
+    pub(crate) fn retain_capabilities(&mut self, usable: impl Fn(&str) -> bool) {
+        self.ready.capabilities.retain(|cap| usable(cap));
+    }
     pub fn current(&self) -> u64 {
         self.id
     }

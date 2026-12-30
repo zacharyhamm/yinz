@@ -47,6 +47,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         capabilities: vec!["workers".into(), "render".into(), "unknown".into()],
     };
+    let script = mode.strip_prefix("manifest-").unwrap_or(&mode);
+    if script.starts_with("postcard-") {
+        return postcard_peer(script, ready, &mut input, &mut output);
+    }
     if mode.starts_with("manifest-") {
         ready.capabilities.clear();
         if mode.contains("-names") {
@@ -113,9 +117,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         "absent" => return Ok(()),
         _ => {},
-    }
-    if mode.starts_with("postcard-") {
-        return postcard_peer(&mode, ready, &mut input, &mut output);
     }
     CODEC.write_json(&mut output, &RunnerMessage::Ready(ready))?;
     let HostMessage::Initialize(init) = CODEC.read_json(&mut input)? else {
@@ -1363,6 +1364,13 @@ fn postcard_peer(
     output: &mut impl Write,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use yinz_plugin_protocol::postcard::{Codec, Handshake, CAPABILITY, MAX_CONTROL};
+    let pane = matches!(mode, "postcard-pane" | "postcard-no-render");
+    if pane {
+        ready.capabilities.push("describe".into());
+    }
+    if mode == "postcard-no-pipe" {
+        ready.capabilities.push("pipe".into());
+    }
     ready.capabilities.push(
         if mode == "postcard-near" {
             "yinz-postcard/10"
@@ -1399,6 +1407,31 @@ fn postcard_peer(
                 assert_eq!(input.read(&mut [0])?, 0);
                 return Ok(());
             },
+            mode if mode.starts_with("postcard-no-") => {
+                // The parent completes Initialize before its child starts.
+                // Only the child lacks a worker delivery path.
+                let missing = match mode {
+                    "postcard-no-render" => Some(13),
+                    "postcard-no-pipe" => Some(14),
+                    "postcard-no-message" if std::path::Path::new("calls").exists() => Some(19),
+                    "postcard-no-event" if std::path::Path::new("calls").exists() => Some(20),
+                    _ => None,
+                };
+                if let Some(id) = missing {
+                    inventory["revisions"]
+                        .as_array_mut()
+                        .unwrap()
+                        .retain(|r| r["id"] != id);
+                }
+                // The host offered the full local registry. Compute the same
+                // intersection in reverse, then advertise the reduced inventory.
+                let reduced = control.encode_json(&json!({"PostcardOffer": inventory}))?;
+                let (selection, n) = handshake.unwrap().respond(&reduced)?;
+                let mut response: Json = control.read_json(&mut selection.as_slice())?;
+                response["PostcardSelection"]["runner"] = inventory;
+                control.write_json(output, &response)?;
+                Codec::Postcard(n.unwrap())
+            },
             _ => {
                 let (selection, n) = handshake.unwrap().respond(&control.encode_json(&offer)?)?;
                 output.write_all(&selection)?;
@@ -1417,6 +1450,37 @@ fn postcard_peer(
         panic!("expected Initialize")
     };
     assert_eq!(init.exchange_id, 2);
+    if pane || mode.starts_with("postcard-no-") {
+        assert_eq!(init.role, Role::Parent);
+        let mut log = std::fs::File::create("calls")?;
+        writeln!(log, "init")?;
+        send(RunnerMessage::Finished(Finished::success(2, Value::Unit)))?;
+        while let Ok(HostMessage::Call(call)) = read(input) {
+            let mut finished = Finished::success(call.exchange_id, Value::Unit);
+            match call.operation {
+                Operation::DescribeMap { .. } => {
+                    writeln!(log, "describe")?;
+                    finished.value = Ok(Value::Pane(json!(pane)));
+                },
+                Operation::ConfiguredLoad { .. } => {
+                    writeln!(log, "load")?;
+                    finished.loaded = true;
+                },
+                Operation::Tick => {
+                    finished.loaded = true;
+                    finished.render_requested = pane;
+                },
+                Operation::Render(_) => finished.value = Ok(Value::Frame("size ready;".into())),
+                Operation::Unload | Operation::Cancel => {},
+                Operation::UnloadStatus => {
+                    finished.value = Ok(Value::Status(Status { finished: true }))
+                },
+                other => panic!("unexpected {other:?}"),
+            }
+            send(RunnerMessage::Finished(finished))?;
+        }
+        return Ok(());
+    }
     if mode == "postcard-forbidden" {
         send(RunnerMessage::HostCall(HostCall {
             exchange_id: 2,

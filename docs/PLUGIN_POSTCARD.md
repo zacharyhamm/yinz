@@ -6,11 +6,15 @@ or the handshake probe. The Rust SDK runner must also inherit this setting.
 `YINZ_PLUGIN_FORCE_JSON=1` overrides opt-in on either side. A runner's
 environment overlay cannot opt the host in or override its force-JSON setting.
 
-Run `yinz plugins check <name> --handshake` to see the selected codec
-(`json/1` or `yinz-postcard/1`) alongside the Ready capabilities. The probe
-runs Initialize and Describe under the original startup deadline. Host debug
-logs include the codec name without frame contents. Each new parent and
-worker negotiates independently, including after reload.
+For a trusted manifest whose runner supports Describe, run
+`yinz plugins check <name> --handshake` to see the selected codec
+(`json/1` or `yinz-postcard/1`) and usable capabilities. The probe starts
+a separate parent and runs Initialize and Describe under the startup deadline.
+
+For a live plugin, run `yinz plugins log TARGET` and look for
+`phase=worker_ready`. Each parent and worker negotiates independently,
+including after reload. The Info record in `yinz.log` shows the role,
+generation and codec without frame contents.
 
 ## Handshake and grants
 
@@ -38,13 +42,17 @@ the offer and selection byte for byte and verifies the table below.
    envelopes or missing mandatory paths return PostcardDecline with the
    runner inventory instead. Each of these control payloads, including the
    offer, is limited to 65536 bytes. Use a correspondingly limited frame
-   reader before allocating.
+   reader before allocating. For a larger legacy Initialize, the opening
+   object and complete Initialize key must fit in the first 65536 bytes,
+   including whitespace. Its body keeps the v1 frame limit.
 
 The host recomputes the result from both inventories. An invalid control
 frame, wrong grant, false decline or different selection terminates the
 exchange. A valid decline continues with JSON. Switch only after the complete
 selection is written and validated. Ready capabilities and permissions still
-apply independently. Never send an omitted ID or silently mix encodings.
+apply independently. A capability needs its corresponding negotiated message.
+In particular, a pane needs Render and workers need both Message and Event.
+Never send an omitted ID or silently mix encodings.
 Keep this choice through cleanup. Retire the stream after interrupted writes,
 failed exchanges and invalid grants. An ambiguous command must never be replayed.
 

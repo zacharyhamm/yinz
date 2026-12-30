@@ -95,6 +95,9 @@ impl<T: Transport> Wire<T> {
             Startup::Initialize(init) => (Codec::Json, init),
             Startup::Response(frame, selection) => {
                 send(&mut io, &frame)?;
+                if let Some(negotiated) = &selection {
+                    negotiated.restrict_capabilities(&mut session);
+                }
                 let codec = selection.into();
                 let Some(HostMessage::Initialize(init)) = receive(&mut io, &codec)? else {
                     return Err(Error::wire("expected Initialize"));

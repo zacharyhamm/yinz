@@ -150,6 +150,22 @@ fn select(host: &Inventory, runner: &Inventory) -> Result<Option<Vec<(u16, u16)>
 pub struct Negotiated(Vec<(u16, u16)>);
 
 impl Negotiated {
+    /// Restrict Ready before either peer admits work. Tick and PermissionResult
+    /// are mandatory, but workers also need both optional delivery paths.
+    pub fn restrict_capabilities(&self, session: &mut v1::Session) {
+        let selected = |id| self.0.binary_search_by_key(&id, |&(key, _)| key).is_ok();
+        session.retain_capabilities(|cap| match cap {
+            "render" => selected(13),
+            "pipe" => selected(14),
+            "palette" => selected(15),
+            "web" => selected(16),
+            "describe" => selected(17),
+            "describe-names" => selected(18),
+            "workers" => selected(19) && selected(20),
+            _ => true,
+        });
+    }
+
     pub(super) fn has(&self, id: u16, revision: u16) -> bool {
         self.0.binary_search(&(id, revision)).is_ok()
     }
@@ -296,7 +312,8 @@ impl Startup {
 
         // Authenticate the outer tag before reserving a large body. A JSON
         // encoder can escape each of the ten ASCII letters as six bytes.
-        let mut body = std::io::BufReader::new(input.take(size.payload_len() as u64));
+        // Limit the underlying reader so whitespace and read-ahead both count.
+        let mut body = std::io::BufReader::new(input.take(MAX_CONTROL as u64));
         let mut byte = [0];
         for expected in *b"{\"" {
             loop {
@@ -322,7 +339,10 @@ impl Startup {
             "oversized startup control"
         );
         let mut bytes = b"{\"Initialize\"".to_vec();
-        let remaining = body.get_ref().limit() as usize + body.buffer().len();
+        let fetched = MAX_CONTROL - body.get_ref().limit() as usize;
+        let unread = size.payload_len() - fetched;
+        body.get_mut().set_limit(unread as u64);
+        let remaining = unread + body.buffer().len();
         bytes
             .try_reserve_exact(remaining)
             .context("reserve Initialize")?;

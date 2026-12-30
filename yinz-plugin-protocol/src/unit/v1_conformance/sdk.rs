@@ -66,6 +66,58 @@ fn status() -> Value {
 }
 
 #[test]
+fn postcard_sdk_rejects_padded_control_and_worker_without_event() -> Result<()> {
+    use yinz_plugin_protocol::postcard::{
+        Codec, Handshake, FORCE_JSON, MAX_CONTROL, TEST_POSTCARD,
+    };
+    for missing_event in [false, true] {
+        let mut cmd = command("manifest-sdk");
+        cmd.env(TEST_POSTCARD, "1").env_remove(FORCE_JSON);
+        let child = ProcessSupervisor::spawn(cmd)?;
+        let end = Instant::now() + Duration::from_secs(20);
+        let mut writer = Timed(child.pipes.stdin, end);
+        let mut reader = Timed(child.pipes.stdout, end);
+        CODEC.write_json(&mut writer, &HostMessage::Hello(Hello::default()))?;
+        let RunnerMessage::Ready(ready) = CODEC.read_json(&mut reader)? else {
+            bail!("expected Ready")
+        };
+        let handshake = Handshake::after_ready(&ready).context("expected Postcard")?;
+        let expected = if missing_event {
+            assert!(ready.supports("workers"));
+            let mut offer: Json = CODEC.read_json(&mut handshake.offer()?.as_slice())?;
+            offer["PostcardOffer"]["revisions"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|r| r["id"] != 20);
+            let frame = CODEC.encode_json(&offer)?;
+            writer.write_all(&frame)?;
+            let (selection, negotiated) = handshake.respond(&frame)?;
+            assert_eq!(CODEC.read_payload(&mut reader)?, selection[4..]);
+            let codec = Codec::Postcard(negotiated.context("expected selection")?);
+            let mut init = initialize(true);
+            init.role = Role::Worker(Worker {
+                name: "echo".into(),
+            });
+            writer.write_all(&codec.encode_host(&HostMessage::Initialize(init))?)?;
+            "lacks capability workers"
+        } else {
+            // Leave stdin open with the rest of the declared frame withheld.
+            writer.write_all(&((2 * MAX_CONTROL) as u32).to_be_bytes())?;
+            writer.write_all(&vec![b' '; MAX_CONTROL])?;
+            "invalid startup frame"
+        };
+        assert_eq!(reader.read(&mut [0])?, 0);
+        let mut log = String::new();
+        Timed(child.pipes.stderr, end)
+            .take(4096)
+            .read_to_string(&mut log)?;
+        assert!(log.contains(expected), "{log}");
+        exited(child.supervisor, end, false)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn postcard_ready_accepts_an_old_hosts_large_json_initialize() -> Result<()> {
     use yinz_plugin_protocol::postcard::{CAPABILITY, FORCE_JSON, MAX_CONTROL, TEST_POSTCARD};
     let mut cmd = command("normal");

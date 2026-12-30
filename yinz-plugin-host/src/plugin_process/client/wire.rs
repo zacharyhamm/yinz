@@ -43,9 +43,11 @@ impl WorkerRuntime {
                     .accept_payload(&payload)
                     .map_err(|_| anyhow!("invalid Postcard selection or decline"))?;
                 self.boundary(deadline)?;
+                if let Some(selection) = &choice {
+                    selection.restrict_capabilities(self.wire.as_mut().context("missing Ready")?);
+                }
                 self.codec = choice.into();
             }
-            log::debug!("plugin protocol v1 codec={}", self.codec.name());
             Ok(())
         })();
         result.with_context(|| hello.diagnostic(&bytes))

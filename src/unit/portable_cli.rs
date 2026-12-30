@@ -3016,6 +3016,45 @@ build "./build""#,
     }
 
     #[test]
+    fn manifest_cli_handshake_postcard_pane_needs_shared_render() {
+        let dir = fixture();
+        let root = dir.path();
+        let folder = root.join("plugins/demo");
+        let peer = std::env::var("YINZ_TEST_V1_RUNNER").unwrap();
+        fs::write(
+            folder.join("plugin.kdl"),
+            "runner \"custom\"\nentrypoint \"entry\"\npane",
+        )
+        .unwrap();
+        for mode in ["postcard-pane", "postcard-no-render"] {
+            fs::write(
+                root.join("config.kdl"),
+                format!("plugin_runners {{ custom \"{peer}\" \"{mode}\"; }}"),
+            )
+            .unwrap();
+            let output = cli(root, &["check", "./plugins/demo", "--handshake", "--json"])
+                .env("YINZ_TEST_PLUGIN_POSTCARD", "1")
+                .env_remove("YINZ_PLUGIN_FORCE_JSON")
+                .output()
+                .unwrap();
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            let line = report["outline"][0]["text"].as_str().unwrap_or_default();
+            assert!(line.contains("codec yinz-postcard/1"), "{report}");
+            assert_eq!(
+                fs::read_to_string(folder.join("calls")).unwrap(),
+                "init\ndescribe\n"
+            );
+            assert_eq!(output.status.success(), mode == "postcard-pane", "{report}");
+            if mode == "postcard-no-render" {
+                assert_eq!(
+                    report["diagnostics"],
+                    json!(["manifest requires missing render capability"])
+                );
+            }
+        }
+    }
+
+    #[test]
     fn manifest_cli_handshake_postcard() {
         let dir = fixture();
         let root = dir.path();

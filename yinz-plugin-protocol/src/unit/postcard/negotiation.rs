@@ -130,6 +130,49 @@ fn missing_command_reply_or_completion_and_incompatible_envelope_decline() {
 }
 
 #[test]
+fn negotiated_messages_can_only_narrow_ready_capabilities() {
+    let mut ready = v1::Ready::fixture();
+    ready
+        .capabilities
+        .extend(["describe", "describe-names"].map(String::from));
+    let session = v1::Session::negotiate(&v1::Hello::default(), ready).unwrap();
+    for (id, cap) in [
+        (13, "render"),
+        (14, "pipe"),
+        (15, "palette"),
+        (16, "web"),
+        (17, "describe"),
+        (18, "describe-names"),
+        (19, "workers"),
+        (20, "workers"),
+    ] {
+        let mut peer = Inventory::local();
+        peer.revisions.retain(|r| r.id != id);
+        let mut limited = session.clone();
+        let (_, selected) = handshake()
+            .respond(&Control::Offer(peer).frame().unwrap())
+            .unwrap();
+        selected.unwrap().restrict_capabilities(&mut limited);
+        for other in &session.ready().capabilities {
+            assert_eq!(
+                limited.ready().supports(other),
+                other != cap,
+                "ID {id}, {other}"
+            );
+        }
+        // A shared first revision is sufficient even when a newer one exists.
+        let mut legacy = session.clone();
+        negotiate_revision(id, 1).restrict_capabilities(&mut legacy);
+        assert_eq!(legacy.ready(), session.ready());
+    }
+    let mut minimal = v1::Ready::fixture();
+    minimal.capabilities.clear();
+    let mut bare = v1::Session::negotiate(&v1::Hello::default(), minimal).unwrap();
+    negotiate_revision(20, 1).restrict_capabilities(&mut bare);
+    assert!(bare.ready().capabilities.is_empty());
+}
+
+#[test]
 fn unsupported_optional_messages_are_unavailable_in_both_directions() {
     let mut peer = Inventory::local();
     for r in peer.revisions.iter_mut().filter(|r| r.id == 13) {
@@ -229,4 +272,37 @@ fn oversized_offer_never_reads_past_the_control_budget() {
         assert!(Startup::read(&mut input, Some(handshake())).is_err());
         assert!(input.len() >= 1024);
     }
+    let offer = handshake().offer().unwrap();
+    for offset in [0, 1] {
+        // Pad before the object or between the opening brace and its key.
+        let mut payload = offer[4..].to_vec();
+        payload.splice(offset..offset, std::iter::repeat_n(b' ', MAX_CONTROL * 2));
+        let mut frame = (payload.len() as u32).to_be_bytes().to_vec();
+        frame.extend(&payload);
+        let mut input = frame.as_slice();
+        assert!(Startup::read(&mut input, Some(handshake())).is_err());
+        assert!(payload.len() - input.len() <= MAX_CONTROL);
+    }
+}
+
+#[test]
+fn large_legacy_initialize_can_use_the_whole_tag_budget() {
+    let mut messages: Vec<v1::HostMessage> =
+        serde_json::from_str(include_str!("../v1/host.json")).unwrap();
+    let v1::HostMessage::Initialize(init) = &mut messages[1] else {
+        panic!()
+    };
+    init.runner = v1::Json::String("x".repeat(70_000));
+    let mut body = serde_json::to_vec(&messages[1]).unwrap();
+    let padding = MAX_CONTROL - br#"{"Initialize""#.len();
+    body.splice(1..1, std::iter::repeat_n(b' ', padding));
+    let mut frame = (body.len() as u32).to_be_bytes().to_vec();
+    frame.extend(body);
+    frame.push(42);
+    let mut input = frame.as_slice();
+    let Startup::Initialize(init) = Startup::read(&mut input, Some(handshake())).unwrap() else {
+        panic!()
+    };
+    assert_eq!(v1::HostMessage::Initialize(init), messages[1]);
+    assert_eq!(input, [42]);
 }
