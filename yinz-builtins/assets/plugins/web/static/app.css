@@ -687,10 +687,28 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 .details-html pre.details, pre.details { margin: 0; padding: 10px; background: var(--surface-2); }
 .details-nav { display: flex; flex-wrap: wrap; gap: 8px; }
 .reader { display: grid; gap: 8px; min-width: 0; }
+.reader-controls { margin-top: 0; flex-wrap: wrap; font: 600 16px system-ui, sans-serif; }
+.reader-controls .button { min-width: var(--tap); padding: 0 6px; }
+.reader-controls [aria-disabled="true"] { opacity: 0.5; cursor: not-allowed; }
+.reader-controls .segment { flex: 1 0 auto; padding: 0 4px; font-family: var(--reader-font); }
+[data-reader-font="sans-serif"] { --reader-font: system-ui, sans-serif; }
+[data-reader-font="serif"] { --reader-font: Georgia, "Times New Roman", serif; }
+[data-reader-size="14"] { --reader-size: 0.875rem; }
+[data-reader-size="16"] { --reader-size: 1rem; }
+[data-reader-size="18"] { --reader-size: 1.125rem; }
+[data-reader-size="20"] { --reader-size: 1.25rem; }
+[data-reader-size="22"] { --reader-size: 1.375rem; }
+[data-reader-size="24"] { --reader-size: 1.5rem; }
+[data-reader-size="26"] { --reader-size: 1.625rem; }
+[data-reader-size="28"] { --reader-size: 1.75rem; }
+.reader-body, .tool-records { font: var(--reader-size)/1.55 var(--reader-font); }
 /* The sheet or inspector already names the item. */
 .reader-body > .reader > h2:first-child { display: none; }
 .reader-body { min-width: 0; overflow-wrap: anywhere; }
-.reader-body pre { background: var(--surface-2); padding: 8px; overflow-x: auto; }
+.reader-body pre { font-size: inherit; background: var(--surface-2); padding: 8px; overflow-x: auto; }
+.reader-body pre.markdown { font-family: inherit; }
+.reader-body .markdown :is(table, h3, h4, h5, h6) { font-size: inherit; }
+.reader-body .markdown :is(h1, h2) { font-size: 1.125em; }
 /* Tool records: what ran, how it ended, then its output in a bounded scroller. */
 .tool-record {
   display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; padding: 8px 10px;
@@ -699,14 +717,14 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 .sheet .tool-record { background: var(--bg); }
 .tool-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 1ch; }
 .tool-name { color: var(--text-strong); overflow-wrap: anywhere; }
-.tool-status { font-size: 13px; color: var(--muted); }
+.tool-status { font-size: 0.875em; color: var(--muted); }
 .tool-status[data-tone="danger"] { color: var(--danger); font-weight: 700; }
 .tool-status[data-tone="warn"] { color: var(--waiting); }
 .tool-head .event-time { margin-inline-start: auto; }
-.tool-argument { max-height: 24em; overflow: auto; font-size: 14px; color: var(--text-strong); white-space: pre-wrap; overflow-wrap: anywhere; }
-.tool-record pre { margin: 0; padding: 8px; max-height: 24em; overflow: auto; background: var(--surface-2); }
+.tool-argument { max-height: 24em; overflow: auto; color: var(--text-strong); white-space: pre-wrap; overflow-wrap: anywhere; }
+.tool-record pre { margin: 0; padding: 8px; font-size: inherit; max-height: 24em; overflow: auto; background: var(--surface-2); }
 .tool-record .tool-error { border-inline-start: 3px solid var(--danger); }
-.tool-record summary { min-height: 32px; align-content: center; color: var(--muted); font-size: 14px; cursor: pointer; }
+.tool-record summary { min-height: 32px; align-content: center; color: var(--muted); font-size: 0.875em; cursor: pointer; }
 
 /* Composer: thumb zone, safe-area padding, 16 px text so iOS does not zoom. */
 .composer-dock {

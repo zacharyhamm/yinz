@@ -11,6 +11,8 @@ export const KEYS = Object.freeze({
   notice: 'yinz.web.v1.notice',
   submissionPrefix: 'yinz.web.v1.submission:',
   inspectorWidth: 'yinz.web.v1.inspector-width',
+  readerFont: 'yinz.web.v1.reader-font',
+  readerSize: 'yinz.web.v1.reader-size',
   sendKey: 'yinz.web.v1.send-key',
   lastStart: 'yinz.web.v1.last-start',
   lastView: 'yinz.web.v1.last-view',

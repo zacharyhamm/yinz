@@ -10663,6 +10663,49 @@ async function workbenchReaderColumn(open) {
   await expectInspector(page, true, 'Back into the details entry shows Info');
 }
 
+async function readerFonts(open) {
+  const { page, fx } = await open({ viewport: { width: 1100, height: 800 } });
+  fx.readerHtml = `<article class="reader"><h2>Agent</h2><div class="markdown"><p>Run <code>cargo test</code> again.</p><p>${FILLER}</p></div></article>`;
+  await openDetail(page);
+  await page.click('.event-read');
+  await inspectorReaderReady(page, 'cargo test', 'Reader font controls in the column');
+  const controls = page.getByRole('group', { name: 'Reader font' });
+  const button = (name) => controls.getByRole('button', { name, exact: true });
+  const font = (selector) => styleOf(page, selector, 'fontFamily', 'fontSize');
+  const text = '.reader-body p';
+  const timeline = await font('#timeline .event-body');
+  const [sans, size] = await font(text);
+  check(sans.endsWith('sans-serif') && await button('Sans-serif').getAttribute('aria-pressed') === 'true', 'Reader did not start in sans-serif');
+  await button('Increase font size').click();
+  await button('Serif').click();
+  const [serif, larger] = await font(text);
+  check(serif !== sans && serif.endsWith('serif') && parseFloat(larger) > parseFloat(size), 'Reader did not enlarge the text and switch to serif');
+  const [code, codeSize] = await font('.reader-body code');
+  check(code.endsWith('monospace') && codeSize === larger, 'Reader code should scale and stay monospaced');
+  check((await font('#timeline .event-body')).join() === timeline.join(), 'Reader font changed the timeline');
+  await desktopCheck(page, 'Reader font controls in the column');
+
+  await page.setViewportSize({ width: 320, height: 700 });
+  await sheetReady(page, 'sheet-reader', 'Reader font controls on a phone');
+  check((await font(text)).join() === [serif, larger].join() && await button('Serif').getAttribute('aria-pressed') === 'true',
+    'the phone sheet lost the Reader font');
+  await touchTargets(page, 'Reader font controls', '#sheet-reader');
+  await button('Decrease font size').click();
+  await button('Sans-serif').click();
+  check((await font(text)).join() === [sans, size].join(), 'the phone controls did not restore the original font');
+  const smaller = button('Decrease font size');
+  const bigger = button('Increase font size');
+  await smaller.press('Enter');
+  check((await font(text))[1] === '14px' && await smaller.isDisabled() && await isFocused(smaller), 'minimum size lost focus or allowed shrinking');
+  for (let px = 16; px <= 28; px += 2) {
+    await bigger.press('Enter');
+    check((await font(text))[1] === `${px}px`, `Reader size did not advance to ${px}px`);
+  }
+  check(await bigger.isDisabled() && await isFocused(bigger), 'maximum size lost focus or allowed growing');
+  await noClippedControls(page, 'Reader font controls on a phone');
+  check(fx.count('/api/event') === 1, 'changing the Reader font refetched the message');
+}
+
 async function workbenchReaderDrawer(open) {
   const { page, fx } = await open({ viewport: { width: 1024, height: 720 } });
   await openDetail(page);
@@ -17121,6 +17164,7 @@ async function main() {
   await scenario('right inspector: drawer at 720px and 1024px', rightInspectorDrawer);
   await scenario('inspector workbench: Reader column at 1280px', workbenchReaderColumn);
   await scenario('inspector workbench: Reader drawer at 1024px', workbenchReaderDrawer);
+  await scenario('inspector workbench: Reader fonts on desktop and phone', readerFonts);
   await scenario('inspector workbench: Keys instant and sequence', workbenchKeys);
   await scenario('inspector workbench: Keys target_changed', workbenchKeysTargetChanged);
   await scenario('inspector workbench: Prompts filter and insertion', workbenchPrompts);

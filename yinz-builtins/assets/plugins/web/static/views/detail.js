@@ -8,7 +8,7 @@
 // At 1100 px and wider, Move, Close and Check launch are inspector tasks
 // instead of modal sheets; `sheet` stays their single source of truth.
 import {
-  clientTimezone, describeError, freshnessText,
+  KEYS, clientTimezone, describeError, freshnessText,
 } from '../api.js';
 import { ToolsReader, dayStart, timelineContext, timelineRows, toolRecords } from '../timeline.js';
 import { Component, h } from '../vendor/preact.module.js';
@@ -541,9 +541,7 @@ function ReaderBody({ reader, error, loading, kind = null }) {
   if (error) return html`<p class="error-text" role="alert">${error}</p>`;
   if (loading && !reader) return html`<${Loading} label="Loading message…" />`;
   if (!reader) return null;
-  return html`<div class="reader">
-    <${ServerHtml} html=${reader.html} class=${cx('reader-body', kind === 'prompt' && 'kind-prompt')} />
-  </div>`;
+  return html`<${ServerHtml} html=${reader.html} class=${cx('reader-body', kind === 'prompt' && 'kind-prompt')} />`;
 }
 
 const TOOL_STATUS_TONES = { failed: 'danger', denied: 'danger', cancelled: 'warn' };
@@ -700,12 +698,46 @@ function ToolsReaderBody({ env, holder, tz }) {
     ${reader.pages.length ? html`<p class="hint">Bounded previews of retained tool records, 30 per page.</p>` : null}`;
 }
 
+const READER_SIZES = [14, 16, 18, 20, 22, 24, 26, 28];
+
+function Reader({ env, holder, tz }) {
+  const Body = holder.type === 'tools' ? ToolsReaderBody : EventReaderBody;
+  const [font, setFont] = useState(() => env.local.get(KEYS.readerFont).value === 'serif' ? 'serif' : 'sans-serif');
+  const [size, setSize] = useState(() => {
+    const saved = Number(env.local.get(KEYS.readerSize).value);
+    return READER_SIZES.includes(saved) ? saved : 16;
+  });
+  function sizeButton(step, label, text) {
+    const next = READER_SIZES[READER_SIZES.indexOf(size) + step];
+    function resize() {
+      if (!next) return;
+      setSize(next);
+      env.local.set(KEYS.readerSize, String(next));
+    }
+    return html`<button type="button" class="button" aria-label=${label} title=${label}
+      aria-disabled=${next ? null : 'true'} onClick=${resize}>${text}</button>`;
+  }
+  function chooseFont(value) {
+    setFont(value);
+    env.local.set(KEYS.readerFont, value);
+  }
+  return html`<div class="reader" data-reader-font=${font} data-reader-size=${size}>
+    <div class="segmented reader-controls" role="group" aria-label="Reader font">
+      ${sizeButton(-1, 'Decrease font size', 'A−')}
+      ${sizeButton(1, 'Increase font size', 'A+')}
+      ${[['serif', 'Serif'], ['sans-serif', 'Sans-serif']].map(([value, label]) => html`<button type="button"
+        class=${cx('segment', font === value && 'segment-active')} data-reader-font=${value}
+        aria-pressed=${String(font === value)} onClick=${() => chooseFont(value)}>${label}</button>`)}
+    </div>
+    <${Body} key=${holder.id} env=${env} holder=${holder} tz=${tz} />
+  </div>`;
+}
+
 /** The phone reader sheet. A hand-off from the inspector passes its holder and an opener. */
 function ReaderSheet({ env, holder, tz, onClose, inactive, opener, fallbackFocusRef }) {
-  const Body = holder.type === 'tools' ? ToolsReaderBody : EventReaderBody;
   return html`<${Sheet} id="sheet-reader" title=${readerTitle(holder)}
     onClose=${onClose} wide=${true} inactive=${inactive} opener=${opener} fallbackFocusRef=${fallbackFocusRef}>
-    <${Body} env=${env} holder=${holder} tz=${tz} />
+    <${Reader} env=${env} holder=${holder} tz=${tz} />
   <//>`;
 }
 
@@ -2256,8 +2288,7 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
         <h2 class="inspector-heading" id="inspector-reader-heading">${readerTitle(inspectorReader)}</h2>
         <button type="button" class="button" id="reader-clear" onClick=${clearReader}>Clear</button>
       </div>
-      <${inspectorReader.type === 'tools' ? ToolsReaderBody : EventReaderBody} key=${inspectorReader.id} env=${env}
-        holder=${inspectorReader} tz=${tz} />
+      <${Reader} env=${env} holder=${inspectorReader} tz=${tz} />
     </section>`;
   const keysTab = () => sheet?.type === 'keys' ? sheetNote('Send keys is open in a sheet.')
     : html`<${KeysPad} env=${env} target=${currentRef} state=${keysPad} setState=${setKeysPad} lock=${keysLock}

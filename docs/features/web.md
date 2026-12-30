@@ -59,6 +59,10 @@ only once.
 | **Split** | Show the timeline and terminal together in windows at least 1100 CSS pixels wide. The Inspector stays open or closed as you left it. Below 800 pixels of center space, the timeline stacks above the terminal. |
 | **Details** or **Inspector → Info** | Check usage or follow **Previous run**, **Original run** and **Latest**. Earlier runs are read-only. |
 
+At the top of **Reader**, use **A−** and **A+** to resize the text.
+Choose **Serif** or **Sans-serif** for prose. Code stays monospaced.
+Your browser remembers both settings.
+
 Each card previews the latest reply in the main conversation. For Codex,
 Yinz records completed messages from the active turn and fills gaps from
 the local transcript as hooks arrive. Earlier replies recovered this way
