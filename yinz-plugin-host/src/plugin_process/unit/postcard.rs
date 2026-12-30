@@ -346,10 +346,12 @@ fn postcard_fallback_and_fresh_selection_respects_each_peers_override() -> Resul
             |_| Ok(()),
         )?;
         let ready = client.ready().unwrap();
-        assert_eq!(
-            ready.capabilities.iter().any(|cap| cap == CAPABILITY),
-            sdk_force == "0"
-        );
+        for cap in [CAPABILITY, postcard::MESSAGE_CAPABILITY] {
+            assert_eq!(
+                ready.capabilities.iter().any(|name| name == cap),
+                sdk_force == "0"
+            );
+        }
         let binary = host_force == "0" && sdk_force == "0";
         assert_eq!(client.codec(), if binary { CAPABILITY } else { "json/1" });
         initialize(&mut client, false)?;
