@@ -22,8 +22,9 @@ pub enum PostcardPolicy {
 
 impl PostcardPolicy {
     pub(crate) fn parent(shared: bool) -> Self {
-        // Only shared parents with pipe can register commands. ReplyToCall
-        // is opaque JSON in every current revision (4 MiB vs 32 MiB replies).
+        // Only shared parents with pipe can register commands. Any worker
+        // could use the original offer, where ReplyToCall is opaque JSON
+        // (4 MiB vs 32 MiB replies). Keep the whole provider on JSON.
         if shared {
             Self::UnlessPipe
         } else {

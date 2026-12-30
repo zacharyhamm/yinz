@@ -146,11 +146,12 @@ impl Peer {
         // service this probe after recording its selection and binding.
         workers.barrier(child);
         let binary = std::env::var_os(FORCE_JSON).is_none_or(|v| v != "1");
+        let expected = if binary { sdk_revisions() } else { vec![] };
         let selections = selections.lock().unwrap();
         for (role, generation) in [("parent", workers.parent_generation), ("worker", child)] {
             let (codec, revisions) = &selections[&generation];
             assert_eq!(*codec, if binary { CAPABILITY } else { "json/1" });
-            assert_eq!(revisions, if binary { &SDK_REVISIONS[..] } else { &[] });
+            assert_eq!(revisions, &expected);
             println!("delivery peer {role} generation={generation} codec={codec} revisions={revisions:?}");
         }
         Self {

@@ -47,9 +47,12 @@ fn preflight(fixture: &Fixture, b: &Path) {
     .unwrap();
     let ready = client.ready().unwrap();
     assert_eq!(ready.version, 1);
-    let codec = yinz_plugin_sdk::protocol::postcard::CAPABILITY;
-    assert_eq!(ready.capabilities, ["render", codec]);
-    assert_eq!(client.codec(), codec);
+    use yinz_plugin_sdk::protocol::postcard::{CAPABILITY, MESSAGE_CAPABILITY};
+    assert_eq!(
+        ready.capabilities,
+        ["render", CAPABILITY, MESSAGE_CAPABILITY]
+    );
+    assert_eq!(client.codec(), CAPABILITY);
     client
         .group()
         .initialize(

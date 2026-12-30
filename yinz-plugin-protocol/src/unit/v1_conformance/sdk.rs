@@ -12,6 +12,7 @@ use std::{
 };
 use yinz_plugin_protocol::{
     exchange::AttachedError,
+    postcard::{CAPABILITY, MESSAGE_CAPABILITY},
     supervisor::{ProcessStatus, ProcessSupervisor, Retirement, RetirementOutcome, SignalOutcome},
 };
 
@@ -28,7 +29,7 @@ fn ready(s: &Session) {
     assert_eq!(s.ready().runner.name, "yinz-plugin-sdk");
     assert_eq!(
         s.ready().capabilities,
-        ["render", yinz_plugin_protocol::postcard::CAPABILITY]
+        ["render", CAPABILITY, MESSAGE_CAPABILITY]
     );
     assert_eq!(s.ready().version, 1);
 }
@@ -119,7 +120,7 @@ fn postcard_sdk_rejects_padded_control_and_worker_without_event() -> Result<()> 
 
 #[test]
 fn postcard_ready_accepts_an_old_hosts_large_json_initialize() -> Result<()> {
-    use yinz_plugin_protocol::postcard::{CAPABILITY, MAX_CONTROL};
+    use yinz_plugin_protocol::postcard::MAX_CONTROL;
     let mut peer = Peer::spawn(command("normal"));
     peer.send(HostMessage::Hello(Hello::default()))?;
     let RunnerMessage::Ready(ready) = peer.receive()? else {
@@ -135,6 +136,39 @@ fn postcard_ready_accepts_an_old_hosts_large_json_initialize() -> Result<()> {
     );
     peer.retire();
     Ok(())
+}
+
+#[test]
+fn postcard_mixed_release_sdk_accepts_original_offer() -> Result<()> {
+    use yinz_plugin_protocol::postcard::{Codec, Handshake, MAX_CONTROL};
+    let child = ProcessSupervisor::spawn(command("normal"))?;
+    let end = Instant::now() + Duration::from_secs(20);
+    let mut writer = Timed(child.pipes.stdin, end);
+    let mut reader = Timed(child.pipes.stdout, end);
+    CODEC.write_json(&mut writer, &HostMessage::Hello(Hello::default()))?;
+    let RunnerMessage::Ready(mut ready) = CODEC.read_json(&mut reader)? else {
+        bail!("expected Ready")
+    };
+    // An older host ignores the second capability. The current SDK must
+    // answer within the original limit and use the original Finished ID.
+    assert!(ready
+        .capabilities
+        .iter()
+        .any(|cap| cap == MESSAGE_CAPABILITY));
+    ready.capabilities.retain(|cap| cap != MESSAGE_CAPABILITY);
+    let host = Handshake::after_ready(&ready).context("missing original capability")?;
+    writer.write_all(&host.offer()?)?;
+    let response = FrameCodec::new(MAX_CONTROL).read_payload(&mut reader)?;
+    let transcript = include_str!("../postcard/transcript.jsonl");
+    assert_eq!(response, transcript.lines().nth(3).unwrap().as_bytes());
+    let codec = Codec::Postcard(host.accept_payload(&response)?.context("declined offer")?);
+    writer.write_all(&codec.encode_host(&HostMessage::Initialize(initialize(false)))?)?;
+    assert_eq!(
+        codec.decode_runner(&CODEC.read_payload(&mut reader)?)?,
+        RunnerMessage::Finished(Finished::success(2, Value::Unit))
+    );
+    drop(writer);
+    exited(child.supervisor, end, true)
 }
 
 #[test]

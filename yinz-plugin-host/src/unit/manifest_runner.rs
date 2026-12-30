@@ -1918,19 +1918,30 @@ fn postcard_named_command_provider_and_worker_selection() {
         let observed = codecs.clone();
         let _guard = source::observe(&root.join("plugin.kdl"), move |generation, phase| {
             if let source::Phase::Ready(runtime) = phase {
-                observed.lock().insert(generation, runtime.codec());
+                observed
+                    .lock()
+                    .insert(generation, (runtime.codec(), runtime.selected_revisions()));
             }
         });
         let mut test = TestBridge::new();
         start(&mut test, shared(&root, is_shared));
         let workers = registry(&test);
         for generation in [workers.parent_generation, workers.worker_state(worker).0] {
-            let codec = codecs.wait_until("runner selection", rv::default_timeout(), |seen| {
-                seen.get(&generation).copied()
-            });
+            let (codec, revisions) =
+                codecs.wait_until("runner selection", rv::default_timeout(), |seen| {
+                    seen.get(&generation).cloned()
+                });
             assert_eq!(
                 codec, expected,
                 "{mode} shared={is_shared} generation={generation}"
+            );
+            assert_eq!(
+                revisions,
+                if expected == CAPABILITY {
+                    sdk_revisions()
+                } else {
+                    vec![]
+                }
             );
         }
     }
