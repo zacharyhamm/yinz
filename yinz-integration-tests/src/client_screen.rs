@@ -87,10 +87,19 @@ impl ClientScreen {
             let received = self.inner.received_bytes.lock().unwrap();
             (received.bytes.clone(), received.writes.clone())
         };
+        // Replay the history once. The first selected frame still needs the entire
+        // prefix, including any terminal state established before `start`.
+        let mut pane = build_terminal_pane(size);
+        let mut parser = vte::Parser::new();
+        let mut parsed = 0;
         writes
             .into_iter()
             .filter(|(end, _)| *end > start)
-            .map(|(end, at)| (at, render_bytes(&bytes[..end], size)))
+            .map(|(end, at)| {
+                parser.advance(pane.grid_mut(), &bytes[parsed..end]);
+                parsed = end;
+                (at, snapshot_terminal_pane(&mut pane))
+            })
             .collect()
     }
 

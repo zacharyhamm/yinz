@@ -36,6 +36,39 @@ fn a_configured_menu_action_can_also_appear_in_the_fallback() {
 }
 
 #[test]
+fn frames_after_matches_full_replay_across_split_writes() {
+    use std::io::Write;
+
+    let size = crate::TERMINAL_SIZE;
+    let screen = super::ClientScreen::new(super::Arc::new(super::Mutex::new(size)));
+    let mut writer = screen.writer();
+    // This writer alone sets the frame boundaries. Split both an SGR and a UTF-8 glyph.
+    for bytes in [
+        b"base".as_slice(),
+        b"\x1b[1;",
+        b"31m\xf0\x9f",
+        b"\x8c\x90",
+        b"\rX",
+    ] {
+        writer.write_all(bytes).unwrap();
+    }
+    let writes = screen.inner.received_bytes.lock().unwrap().writes.clone();
+    let bytes = screen.raw_bytes();
+    for start in [0, 4, 5, bytes.len()] {
+        let frames = screen.frames_after(start);
+        let expected = writes.iter().filter(|(end, _)| *end > start);
+        assert_eq!(frames.len(), expected.clone().count());
+        for ((at, frame), &(end, written)) in frames.iter().zip(expected) {
+            let prefix = super::render_bytes(&bytes[..end], size);
+            assert_eq!(*at, written);
+            assert_eq!(frame.text, prefix.text);
+            assert_eq!(frame.cursor, prefix.cursor);
+            assert_eq!(frame.styles, prefix.styles);
+        }
+    }
+}
+
+#[test]
 fn a_screen_check_can_request_more_output_without_blocking_the_writer() {
     use std::io::Write;
 
