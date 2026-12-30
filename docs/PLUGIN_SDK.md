@@ -69,7 +69,9 @@ See [offline builds](../yinz-plugin-sdk/DEPENDENCIES.md) in the repository.
 
 The standalone pin above uses JSON v1. In this checkout, `run` advertises
 `yinz-postcard/1` automatically on stdio. A matching host normally selects
-Postcard. A JSON-only host can still send Initialize directly. Keep
+Postcard. Shared plugins with `Capabilities::pipe` and their workers stay
+on JSON v1 so they can send named command replies up to 32 MiB.
+A JSON-only host can still send Initialize directly. Keep
 using the same hooks, commands and typed replies on either path. The SDK
 owns negotiation for each parent and named worker. Even raw commands
 must satisfy the selected command and reply models.

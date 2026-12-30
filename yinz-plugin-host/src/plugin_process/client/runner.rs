@@ -12,6 +12,44 @@ use std::{
 use std::{ffi::OsString, os::unix::process::CommandExt, path::PathBuf};
 use yinz_plugin_protocol::v1 as v;
 
+#[derive(Clone, Copy, Default)]
+pub enum PostcardPolicy {
+    #[default]
+    Automatic,
+    UnlessPipe,
+    Json,
+}
+
+impl PostcardPolicy {
+    pub(crate) fn parent(shared: bool) -> Self {
+        // Only shared parents with pipe can register commands. ReplyToCall
+        // is opaque JSON in every current revision (4 MiB vs 32 MiB replies).
+        if shared {
+            Self::UnlessPipe
+        } else {
+            Self::Automatic
+        }
+    }
+
+    // A named worker can reply on its parent's behalf regardless of its
+    // own capabilities. Decide using the parent's Ready in that case.
+    pub(crate) fn worker(self, parent: &v::Ready) -> Self {
+        if self.offer(parent) {
+            Self::Automatic
+        } else {
+            Self::Json
+        }
+    }
+
+    pub(super) fn offer(self, ready: &v::Ready) -> bool {
+        match self {
+            Self::Automatic => true,
+            Self::UnlessPipe => !ready.supports("pipe"),
+            Self::Json => false,
+        }
+    }
+}
+
 pub struct CommandLaunch<'a> {
     pub program: &'a Path,
     pub args: &'a [OsString],
@@ -20,6 +58,7 @@ pub struct CommandLaunch<'a> {
     pub id: String,
     pub overlay: BTreeMap<String, String>,
     pub inherited: BTreeMap<OsString, OsString>,
+    pub postcard: PostcardPolicy,
 }
 
 // Keep the immutable backing allocations alive through the pre_exec callback.
@@ -168,14 +207,19 @@ impl Client {
         let tag = format!("runner {:?} command {argv:?}", launch.label);
         // Decide before applying the runner overlay. A child can opt out,
         // but cannot override the server's force-JSON policy.
-        let offer_postcard = launch
+        let postcard = if launch
             .inherited
             .get(OsStr::new(postcard::FORCE_JSON))
-            .is_none_or(|value| value != "1");
+            .is_some_and(|value| value == "1")
+        {
+            PostcardPolicy::Json
+        } else {
+            launch.postcard
+        };
         let command = launch
             .prepare()
             .with_context(|| format!("{tag} invalid command, stderr=<unavailable>"))?;
-        WorkerRuntime::launch_exact(command, &tag, offer_postcard, cancel, host, sink).map(Self)
+        WorkerRuntime::launch_exact(command, &tag, postcard, cancel, host, sink).map(Self)
     }
     /// Consume a fresh ordinary client without granting access to lifecycle calls.
     pub fn probe(

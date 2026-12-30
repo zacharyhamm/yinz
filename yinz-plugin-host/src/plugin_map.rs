@@ -1140,6 +1140,7 @@ pub struct PluginEnv {
         Option<std::sync::Arc<crate::plugin_authoring::worker::PinnedExecutable>>,
     pub(crate) manifest_attempt: Arc<crate::plugin_loader::ManifestAttempt>,
     pub(crate) runner: Option<yinz_plugin_protocol::v1::Ready>,
+    pub(crate) postcard: crate::plugin_process::client::runner::PostcardPolicy,
     /// The session's paths: the plugin `/tmp`, the log, caches and config search.
     pub paths: Arc<yinz_runtime::RuntimePaths>,
     pub(crate) ui: Option<crate::ui_contributions::Registry>,

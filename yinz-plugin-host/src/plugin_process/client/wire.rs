@@ -16,7 +16,11 @@ impl WorkerRuntime {
         let (x, mut io) = self.split();
         x.receive(&mut io, deadline, v::CODEC)
     }
-    pub(super) fn negotiate(&mut self, deadline: Instant, offer_postcard: bool) -> Result<()> {
+    pub(super) fn negotiate(
+        &mut self,
+        deadline: Instant,
+        policy: runner::PostcardPolicy,
+    ) -> Result<()> {
         let hello = v::Hello::default();
         let mut bytes = vec![];
         let result = (|| {
@@ -31,6 +35,7 @@ impl WorkerRuntime {
             };
             let state = v::Session::negotiate(&hello, ready)?;
             self.boundary(deadline)?;
+            let offer_postcard = policy.offer(state.ready());
             let handshake = postcard::Handshake::after_ready(state.ready());
             self.wire = Some(state);
             if offer_postcard && let Some(handshake) = handshake {

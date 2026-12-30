@@ -36,6 +36,7 @@ pub(crate) fn test_env() -> PluginEnv {
         worker_image: None,
         manifest_attempt: Default::default(),
         runner: None,
+        postcard: Default::default(),
         fixed_grants: false,
         paths: test_paths(),
         issued_actors: Default::default(),

@@ -709,6 +709,7 @@ impl PluginProcess {
         let runtime = launch.start(
             &label,
             env.plugin_id.get().to_string(),
+            env.postcard,
             [env.cancel.clone(), client_cancel.clone()],
             host_callback,
             report,

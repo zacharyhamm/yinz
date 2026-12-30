@@ -30,7 +30,9 @@ Other failures can leave the stream between boundaries.
 ## Choosing the wire format
 
 JSON v1 remains the common protocol. The host prefers Postcard after a
-[compatible Ready](PLUGIN_RUNNERS.md#handshake). The Hello, Ready,
+[compatible Ready](PLUGIN_RUNNERS.md#handshake). It keeps shared parents
+that advertise `pipe` and their workers on JSON v1 to preserve the
+`ReplyToCall` size limit. The Hello, Ready,
 offer and selection or decline are JSON. The optional negotiation records
 have their own [control format and transcript](PLUGIN_POSTCARD.md#handshake-and-grants).
 Apply the public JSON Schema to ordinary JSON v1 messages only.

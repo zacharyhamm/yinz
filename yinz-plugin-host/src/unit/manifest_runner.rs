@@ -1860,10 +1860,7 @@ fn named_command_call_stops_when_the_provider_unloads_or_crashes() {
     }
 }
 
-/// The real builtin waits for the screen to save the session. The list must answer meanwhile, and
-/// a stop must report the call, because the save cannot finish within the unload's grace.
-#[test]
-fn host_command_in_flight_leaves_the_list_free_and_ends_as_stopped() {
+fn start_host_command(cwd: Option<PathBuf>) -> (TestBridge, PluginId) {
     use yinz_types::plugin_commands::owner;
     let mut test = TestBridge::new();
     test.bridge.worker_image = Some(
@@ -1884,18 +1881,125 @@ fn host_command_in_flight_leaves_the_list_free_and_ends_as_stopped() {
             &Some(run.clone()),
             None,
             Size { rows: 5, cols: 40 },
-            None,
+            cwd.clone(),
             false,
             Some(client),
             PaneRequest::Parked {
                 run: RunPluginOrAlias::RunPlugin(run),
-                cwd: None,
+                cwd,
                 client_id: client,
             },
         )
         .unwrap();
     test.finish_reload(id);
     assert_eq!(owner("yinz.host"), Some(id));
+    (test, id)
+}
+
+#[test]
+fn postcard_named_command_provider_and_worker_selection() {
+    use yinz_plugin_protocol::postcard::CAPABILITY;
+    if reexec_with_postcard(false) {
+        return;
+    }
+    for (mode, worker, is_shared, expected) in [
+        ("commands", "test", true, "json/1"),
+        ("commands", "test", false, CAPABILITY),
+        ("manifest-sdk", "echo", true, CAPABILITY),
+    ] {
+        let dir = tempdir().unwrap();
+        let pane = if mode == "commands" { "pane" } else { "" };
+        let root = yinz_test_support::stage_sdk_peer(
+            dir.path(),
+            mode,
+            &format!("{pane}\nworkers \"{worker}\"\npermissions \"ReadApplicationState\""),
+        );
+        let codecs = Watched::new(HashMap::new());
+        let observed = codecs.clone();
+        let _guard = source::observe(&root.join("plugin.kdl"), move |generation, phase| {
+            if let source::Phase::Ready(runtime) = phase {
+                observed.lock().insert(generation, runtime.codec());
+            }
+        });
+        let mut test = TestBridge::new();
+        start(&mut test, shared(&root, is_shared));
+        let workers = registry(&test);
+        for generation in [workers.parent_generation, workers.worker_state(worker).0] {
+            let codec = codecs.wait_until("runner selection", rv::default_timeout(), |seen| {
+                seen.get(&generation).copied()
+            });
+            assert_eq!(
+                codec, expected,
+                "{mode} shared={is_shared} generation={generation}"
+            );
+        }
+    }
+}
+
+#[test]
+fn host_command_large_read_default() {
+    check_host_command_read(false);
+}
+
+#[test]
+fn host_command_large_read_forced_json() {
+    check_host_command_read(true);
+}
+
+fn check_host_command_read(force_json: bool) {
+    use yinz_plugin_protocol::{decode_typed_reply, TypedReply};
+    use yinz_types::data::CommandType;
+
+    if reexec_with_postcard(force_json) {
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let (mut test, id) = start_host_command(Some(root.clone()));
+    for size in [24, 4 << 20] {
+        let bytes = vec![0xab; size];
+        fs::write(root.join("fixture"), &bytes).unwrap();
+        call_command(
+            &mut test,
+            id,
+            "read",
+            "yinz.host",
+            r#"{"FsRead":{"path":"/host/fixture","max_bytes":null,"offset":null}}"#,
+        );
+        test.wait_for_executor(id);
+        for (instruction, _) in test.receiver::<PluginInstruction>().try_iter() {
+            if let PluginInstruction::ReplyToCall {
+                plugin_id,
+                instance_id,
+                call,
+                result,
+            } = instruction
+            {
+                let text = result.expect("successful read");
+                test.bridge
+                    .reply_to_call(plugin_id, instance_id, &call, Ok(text));
+            }
+        }
+        let [(stream, text)] = &outputs(&test)[..] else {
+            panic!("expected one CLI reply")
+        };
+        assert_eq!(stream, "read");
+        let value = serde_json::from_str(text).unwrap();
+        let TypedReply::FsRead(contents) = decode_typed_reply(&CommandType::FsRead, value).unwrap()
+        else {
+            panic!("expected file bytes")
+        };
+        assert!(contents == bytes);
+    }
+}
+
+/// The real builtin waits for the screen to save the session. The list must answer meanwhile, and
+/// a stop must report the call, because the save cannot finish within the unload's grace.
+#[test]
+fn host_command_in_flight_leaves_the_list_free_and_ends_as_stopped() {
+    use yinz_types::plugin_commands::owner;
+    let (mut test, id) = start_host_command(None);
+    let client = ClientId::new(1);
     let idle = status(&mut test, id);
     let instance = test.instance_id(id, client);
     let screen = test.receiver::<ScreenInstruction>();

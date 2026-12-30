@@ -324,7 +324,7 @@ impl WorkerRuntime {
     fn launch_exact(
         command: Command,
         tag: &str,
-        offer_postcard: bool,
+        postcard: runner::PostcardPolicy,
         cancel: Cancellation,
         host: impl FnMut(Option<Actor>, Option<String>, PendingCommand<'_>) -> Result<Granted>
             + Send
@@ -376,7 +376,7 @@ impl WorkerRuntime {
         let deadline = started + DEADLINE;
         #[cfg(test)]
         let probe = runner::startup_probe(&mut runtime, started, deadline);
-        if let Err(error) = runtime.negotiate(deadline, offer_postcard) {
+        if let Err(error) = runtime.negotiate(deadline, postcard) {
             runtime.process.terminate();
             runtime.diagnostics.retire(runtime.transport.stderr(), true);
             #[cfg(test)]

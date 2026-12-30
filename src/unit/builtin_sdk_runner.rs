@@ -264,6 +264,7 @@ mod fixture_tests {
                 root,
                 label: "builtin-sdk",
                 id: id.to_string(),
+                postcard: Default::default(),
                 overlay: Default::default(),
                 inherited: [
                     ("PATH".into(), "".into()),

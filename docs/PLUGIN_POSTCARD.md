@@ -6,6 +6,12 @@ support by default. JSON-only runners need no changes. The
 [delivery comparison](PLUGIN_DELIVERY_COMPARISON.md) covers the gains,
 memory regressions and measurement limits.
 
+The host keeps a shared parent that advertises `pipe` and all its named
+workers on JSON v1. The parent can register [named commands](PLUGINS.md#named-commands)
+after startup, and any of these processes can answer them. Current binary
+revisions encode `ReplyToCall` as opaque JSON with a 4 MiB budget. JSON v1
+preserves the 32 MiB reply limit without retrying an executed command.
+
 ## Diagnostics and rollback
 
 For a trusted manifest whose runner supports Describe, compare these
@@ -26,7 +32,7 @@ The codec field records the result without logging frame contents.
 | Observation | What to check |
 |---|---|
 | `codec=yinz-postcard/1` | Both inventories agreed. Check the effective capabilities for the required hooks. Ready alone cannot guarantee a negotiated Render or worker Event. |
-| `codec=json/1` | Look for a legacy peer, a missing exact capability, a force setting or a valid decline. The old `YINZ_TEST_PLUGIN_POSTCARD` flag has no effect on current builds. |
+| `codec=json/1` | Expected for shared pipe providers and their workers. Also check for a legacy peer, a missing exact capability, a force setting or a valid decline. The old `YINZ_TEST_PLUGIN_POSTCARD` flag has no effect on current builds. |
 | `codec=unavailable` or startup failure | Check the runner identity, stderr, startup deadline, frame bounds and selection against the transcript. A malformed offer or false decline fails startup. |
 | Missing event after startup | Inspect skipped event diagnostics and the selected codec's budgets. A failed exchange can retire the runner. Reconcile any external effects before issuing another command. |
 
@@ -57,8 +63,9 @@ the offer and selection byte for byte and verifies the table below.
    30000 ms.
 2. Runner sends v1 Ready for grant 1, version 1. Only the exact capability
    `yinz-postcard/1` permits the host to offer the upgrade. After v1 validation
-   call `Handshake::after_ready`. Without the capability or if the next
-   message is a v1 Initialize, stay on JSON.
+   call `Handshake::after_ready`. Skip the offer for shared parents with
+   `pipe` and their workers. Without the capability or if the next message
+   is a v1 Initialize, stay on JSON.
 3. Host sends PostcardOffer. Its inventory has exchange_id 1, envelope 1 and
    at most 128 revisions. Each record carries a positive ID and revision,
    whether the message is required, and a lowercase SHA-256 identity. Each

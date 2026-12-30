@@ -109,8 +109,9 @@ measures real parent and worker callbacks in an opt-in host test.
    JSON schema, mixed-release processes and independent binary peers.
    Use the local object for the last shipped release and its locked
    dependencies. Record both commits, negotiated versions and any
-   limitations. A fallback to JSON is expected with a JSON-only peer.
-   It invalidates an intended binary comparison.
+   limitations. Expect JSON with a JSON-only peer and for shared parents
+   advertising `pipe` and their workers. Exclude JSON runs from binary
+   measurements.
 2. Run the checks below for the default, forced JSON, legacy Initialize,
    interrupted selection, the JSON-only walkthrough and the Rust examples.
    The existing fixtures need no new SDK or codec dependency.
@@ -125,6 +126,7 @@ measures real parent and worker callbacks in an opt-in host test.
    reach the replacement. Check the previous runner can still start.
 
 ```sh
+cargo x test -- -p yinz-plugin-host --lib -E 'test(host_command_large_read) + test(postcard_named_command_provider_and_worker_selection)' --no-tests fail
 cargo x test -- -p yinz-plugin-host -p yinz-plugin-protocol -p yinz-plugin-sdk -p yinz -E 'test(manifest_worker_sdk_round_trip) + test(postcard_fallback_and_fresh_selection) + test(manifest_cli_handshake) + test(postcard_ready_accepts_an_old_hosts_large_json_initialize) + test(sdk_v1_lifecycle_one_host_call) + test(postcard_incomplete_selection)' --no-tests fail
 cargo x test -- -p yinz-plugin-protocol -p yinz-config -E 'test(documented_frames_match_goldens) + test(walkthrough_replays_framed_session) + test(plugin_runners_parse_roundtrip) + test(complete_manifest_inventory) + test(validates_the_documented) + test(validates_workspace_member_build_example)' --no-tests fail
 cargo x test -- -p yinz -p yinz-plugin-sdk -E 'test(plugins_docs_) + test(the_documented_revision_is_the_one_whose_version_the_host_knows)' --no-tests fail

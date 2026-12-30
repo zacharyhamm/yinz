@@ -1,6 +1,7 @@
 use crate::plugin_bridge::LoadingContext;
 use crate::plugin_map::{PluginEnv, PluginMap, RunningPlugin, CANCELLED_BY_HOST};
 use crate::plugin_panes::Surface;
+use crate::plugin_process::client::runner::PostcardPolicy;
 use crate::runner::{Entry, PreparedEntry, Runner};
 use crate::{ClientId, PluginId};
 use std::{
@@ -754,6 +755,9 @@ impl PluginLoader {
 
     fn worker_env(&self, parent: &PluginEnv) -> PluginEnv {
         let mut env = self.create_plugin_env();
+        if let Some(ready) = &parent.runner {
+            env.postcard = parent.postcard.worker(ready);
+        }
         env.instance_id = parent.instance_id;
         env.permissions = parent.permissions.clone();
         env.permissions_requested = parent.permissions_requested.clone();
@@ -801,6 +805,7 @@ impl PluginLoader {
             worker_image: self.worker_image.clone(),
             manifest_attempt: self.manifest_attempt.clone(),
             runner: None,
+            postcard: PostcardPolicy::parent(self.plugin_config.is_shared()),
             paths: self.paths.clone(),
             issued_actors: Default::default(),
             ui: None,

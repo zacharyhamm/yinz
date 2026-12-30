@@ -142,6 +142,9 @@ impl Peer {
         let workers = instance.lock().unwrap().env().workers.clone().unwrap();
         let child = workers.worker_state("probe").0;
         assert_ne!(child, workers.parent_generation);
+        // Worker admission precedes the Ready observer. The worker can only
+        // service this probe after recording its selection and binding.
+        workers.barrier(child);
         let binary = std::env::var_os(FORCE_JSON).is_none_or(|v| v != "1");
         let selections = selections.lock().unwrap();
         for (role, generation) in [("parent", workers.parent_generation), ("worker", child)] {

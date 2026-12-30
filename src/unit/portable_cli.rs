@@ -3055,6 +3055,36 @@ build "./build""#,
     }
 
     #[test]
+    fn manifest_cli_handshake_shared_pipe_uses_json() {
+        let dir = fixture();
+        let root = dir.path().canonicalize().unwrap();
+        let peer = std::env::var("YINZ_TEST_SDK_RUNNER").unwrap();
+        fs::write(
+            root.join("config.kdl"),
+            format!(
+                "plugin_runners {{ custom \"{peer}\" \"commands\"; }}\nplugins {{ chosen location=\"file:{}/plugins/demo\" {{ shared true; }}; }}",
+                root.display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("plugins/demo/plugin.kdl"),
+            "runner \"custom\"\nentrypoint \"entry\"\npane\nworkers \"test\"",
+        )
+        .unwrap();
+        for (target, expected) in [("chosen", "json/1"), ("./plugins/demo", "yinz-postcard/1")] {
+            let report = success(
+                cli(&root, &["check", target, "--handshake", "--json"])
+                    .env_remove("YINZ_PLUGIN_FORCE_JSON")
+                    .output()
+                    .unwrap(),
+            );
+            let text = report["outline"][0]["text"].as_str().unwrap();
+            assert!(text.contains(&format!("codec {expected}")), "{text}");
+        }
+    }
+
+    #[test]
     fn manifest_cli_handshake_postcard() {
         let dir = fixture();
         let root = dir.path();

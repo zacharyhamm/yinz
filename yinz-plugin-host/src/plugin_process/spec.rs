@@ -1,6 +1,6 @@
 //! A spec is consumed once, on the owning thread. Command recipes use public v1.
 use super::*;
-use crate::plugin_process::client::runner::{Initialization, Payload};
+use crate::plugin_process::client::runner::{Initialization, Payload, PostcardPolicy};
 use std::{ffi::OsString, path::PathBuf};
 use yinz_runtime::{builtins::BUILTIN_SDK_RUNNER_ARG, own_binary::VerifiedImage};
 
@@ -115,6 +115,7 @@ impl Launch {
         self,
         label: &str,
         id: String,
+        postcard: PostcardPolicy,
         cancel: [Arc<AtomicBool>; 2],
         host: impl FnMut(Option<Actor>, Option<String>, PendingCommand<'_>) -> Result<Granted>
             + Send
@@ -141,6 +142,7 @@ impl Launch {
                 root: &root,
                 label,
                 id,
+                postcard,
                 overlay,
                 inherited: server_environment().collect(),
             },
@@ -202,6 +204,11 @@ pub fn probe_manifest(
     let client = command.start(
         name,
         "1".into(),
+        PostcardPolicy::parent(
+            configuration
+                .get("shared")
+                .is_some_and(|v| v.trim() == "true"),
+        ),
         cancellation.clone(),
         |_, _, _| bail!("host commands are unavailable during handshake"),
         |_| Ok(()),

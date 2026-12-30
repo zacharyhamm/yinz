@@ -36,6 +36,7 @@ fn preflight(fixture: &Fixture, b: &Path) {
             root: fixture.root.path(),
             label: SDK_ALIAS,
             id: "1".into(),
+            postcard: Default::default(),
             overlay: Default::default(),
             inherited: Default::default(),
         },
