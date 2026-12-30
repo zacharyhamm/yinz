@@ -187,6 +187,9 @@ view!(ManifestV1<'a> => d::PaneManifest { panes: Vec<(u64, Vec<PaneV1<'a>>)> });
 view!(ManifestV2<'a> => d::PaneManifest { panes: Vec<(u64, Vec<PaneV2<'a>>)> });
 
 view!(TabGroup<'a> => yinz_types::tab_bar::TabGroupInfo { id: u32, name: &'a str });
+view!(TabTitle<'a> => yinz_types::tab_bar::TabTitle {
+    before: &'a str, names: Vec<&'a str>, after: &'a str, after_short: &'a str
+});
 impl Project<'_, yinz_types::multiplayer::ColorSlot> for u32 {
     fn project(v: &yinz_types::multiplayer::ColorSlot) -> Result<Self> {
         Ok(v.get().into())
@@ -196,7 +199,8 @@ impl Project<'_, yinz_types::multiplayer::ColorSlot> for u32 {
     }
 }
 view!(TabV1<'a> => d::TabInfo {
-    group: Option<TabGroup<'a>>, position: u64, name: &'a str, active: bool,
+    group: Option<TabGroup<'a>>, position: u64, name: &'a str, title: Option<TabTitle<'a>>,
+    active: bool,
     focus_history_rank: Option<u64>,
     panes_to_hide: u64, is_fullscreen_active: bool, is_sync_panes_active: bool,
     are_floating_panes_visible: bool,

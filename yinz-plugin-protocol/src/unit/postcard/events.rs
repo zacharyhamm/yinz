@@ -4,6 +4,7 @@ use yinz_types::{
     compact_bytes::MAX_BYTES,
     data::{
         ContextMenuContext, ContextMenuItem, Event, PaneId, PaneInfo, PaneManifest, SessionInfo,
+        TabInfo,
     },
     input::actions::Action,
     internal_ids::{PluginId, TabPosition, TerminalId},
@@ -108,6 +109,10 @@ pub(crate) fn round_trip(event: &Event, expected: &Event) -> Result<()> {
 #[test]
 fn session_manifests_stay_on_v2_and_only_guest_fields_cross() -> Result<()> {
     let mut session = SessionInfo::new("visible".into());
+    session.tabs.push(TabInfo {
+        name: "work".into(),
+        ..Default::default()
+    });
     session.panes = manifest(true);
     let pane = &mut session.panes.panes.get_mut(&TabPosition::new(5)).unwrap()[0];
     pane.metadata.insert(
@@ -208,14 +213,13 @@ fn binary_budget_spans_stdout_and_stderr_on_both_sides() -> Result<()> {
 #[test]
 fn typed_reports_match_guest_views_for_both_roles() -> Result<()> {
     use yinz_types::{
-        data::{
-            ClientInfo, FileMetadata, Mouse, PaneContents, StatusSegmentView, StatusStyle, TabInfo,
-        },
+        data::{ClientInfo, FileMetadata, Mouse, PaneContents, StatusSegmentView, StatusStyle},
         internal_ids::{ClientId, NotificationId},
         notifications::{
             NotificationData, NotificationDelivery, NotificationResolution, NotificationSource,
         },
         pick::PickResult,
+        tab_bar::TabTitle,
         units::UnixMillis,
     };
     let terminal = TerminalId::new(42);
@@ -235,6 +239,13 @@ fn typed_reports_match_guest_views_for_both_roles() -> Result<()> {
     let context = BTreeMap::from([("job".into(), "12".into())]);
     for event in [
         Event::TabUpdate(vec![TabInfo {
+            name: "alpha +1".into(),
+            title: Some(TabTitle {
+                before: "🔔 ".into(),
+                names: vec!["alpha".into(), "beta + gamma".into()],
+                after: " (done)".into(),
+                after_short: " 2 (done)".into(),
+            }),
             active: true,
             focus_history_rank: Some(3),
             other_focused_clients: vec![client],
