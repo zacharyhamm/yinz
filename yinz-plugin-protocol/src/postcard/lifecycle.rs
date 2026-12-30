@@ -3,6 +3,7 @@
 use super::*;
 use crate::v1 as v;
 use anyhow::bail;
+use messages::{event_id, Body as IndividualBody};
 use serde::Deserialize;
 use v::{HostMessage as Host, Operation as Op, RunnerMessage as Runner};
 use yinz_types::data::{Event, PaneId, PipeMessage, PipeSource};
@@ -77,6 +78,36 @@ impl Codec {
             },
             Self::Postcard(n) => {
                 let packet = n.decode_payload(RunnerToHost, payload)?;
+                if let Packet::Individual(m) = packet {
+                    return match m.body {
+                        IndividualBody::Raw(h, text) => Ok(Runner::HostCall(v::HostCall {
+                            exchange_id: h.exchange_id,
+                            actor: h.actor.map(|a| a.map(owned)),
+                            permission_id: h.permission_id.map(str::to_owned),
+                            command: json(text)?,
+                        })),
+                        IndividualBody::Command(kind, h, body) => {
+                            let command = body.command()?;
+                            ensure!(kind == (&command).into(), "wrong command ID");
+                            // Scripted readers have no session. The host additionally
+                            // checks the initiating role in PendingCommand::decode.
+                            ensure!(
+                                [false, true].into_iter().any(|worker| n
+                                    .completions(&command, worker)
+                                    .is_ok_and(|paths| paths == h.completions)),
+                                "wrong completion paths"
+                            );
+                            Ok(Runner::HostCall(v::HostCall {
+                                exchange_id: h.exchange_id,
+                                actor: h.actor.map(|a| a.map(owned)),
+                                permission_id: h.permission_id.map(str::to_owned),
+                                command: crate::encode_command(command)?,
+                            }))
+                        },
+                        IndividualBody::Finished(f) => runner_message(Packet::FinishedV2(f)),
+                        _ => bail!("expected runner packet"),
+                    };
+                }
                 let typed = matches!(packet, Packet::ControlCall(_));
                 let message = runner_message(packet)?;
                 if let Runner::HostCall(c) = &message
@@ -194,12 +225,34 @@ impl Negotiated {
 
     pub(super) fn typed_actions(&self, worker: bool) -> bool {
         let id = if worker { 20 } else { 6 };
-        self.has(id, 5) || self.has(id, 6)
+        self.individual() || self.has(id, 5) || self.has(id, 6)
     }
 
     fn typed(&self, call: Call<'_>, worker: bool, event: EventSource<'_>) -> Result<Vec<u8>> {
         let view;
         let id = if worker { 20 } else { 6 };
+        if self.individual() {
+            let EventSource::Typed(event) = event else {
+                bail!("expected typed event")
+            };
+            let id = event_id(event.into(), worker);
+            let (_, revision) = self.selected(id)?;
+            let body = if let Event::PaneUpdate(panes) = event
+                && revision == 1
+            {
+                IndividualBody::Panes(worker, call, ManifestV1::project(panes)?)
+            } else {
+                view = event_view(event)?;
+                IndividualBody::Event(
+                    worker,
+                    DeliveryV6 {
+                        call,
+                        event: EventV6::project(&view)?,
+                    },
+                )
+            };
+            return self.message(id, body);
+        }
         let packet = if self.has(id, 6) {
             let EventSource::Typed(event) = event else {
                 bail!("expected typed event")
@@ -257,6 +310,7 @@ impl Negotiated {
     fn json_event(&self, call: Call<'_>, worker: bool, value: &v::Json) -> Result<Vec<u8>> {
         if self.typed_events(worker) {
             if legacy_event(value)
+                && !self.individual()
                 && !self.has(if worker { 20 } else { 6 }, 6)
                 && (!self.typed_actions(worker) || value.get("PluginDataChanged").is_some())
             {
@@ -457,7 +511,9 @@ impl Negotiated {
                 let worker = matches!(c.operation, Op::WorkerEvent { .. });
                 if self.typed_events(worker)
                     && match event.as_ref() {
-                        Event::PluginDataChanged { .. } => self.has(if worker { 20 } else { 6 }, 6),
+                        Event::PluginDataChanged { .. } => {
+                            self.individual() || self.has(if worker { 20 } else { 6 }, 6)
+                        },
                         Event::UserAction(..)
                         | Event::ActionComplete(..)
                         | Event::ModeUpdate(_)
@@ -535,6 +591,41 @@ fn event(body: EventBody<'_>) -> Result<v::Event> {
 
 fn host_message(packet: Packet<'_>) -> Result<Host> {
     let (c, operation) = match packet {
+        Packet::Individual(m) => match m.body {
+            IndividualBody::Panes(worker, c, panes) => {
+                (c, EventV3::PaneUpdate(panes).guest(worker)?)
+            },
+            IndividualBody::Event(worker, d) => (d.call, d.event.guest(worker)?),
+            IndividualBody::RawSuccess(h, text) => {
+                return Ok(Host::HostReply(v::HostReply {
+                    exchange_id: h.exchange_id,
+                    next_id: h.next_id,
+                    reply: Ok(json(text)?),
+                }))
+            },
+            IndividualBody::RawError(h, error) => {
+                return Ok(Host::HostReply(v::HostReply {
+                    exchange_id: h.exchange_id,
+                    next_id: h.next_id,
+                    reply: Err(error.into()),
+                }))
+            },
+            IndividualBody::Success(kind, h, body) => {
+                return Ok(Host::HostReply(v::HostReply {
+                    exchange_id: h.exchange_id,
+                    next_id: h.next_id,
+                    reply: Ok(crate::encode_host_reply(&kind, body.reply(kind)?)?),
+                }))
+            },
+            IndividualBody::Error(_, h, text) => {
+                return Ok(Host::HostReply(v::HostReply {
+                    exchange_id: h.exchange_id,
+                    next_id: h.next_id,
+                    reply: Err(text.into()),
+                }))
+            },
+            _ => bail!("expected host packet"),
+        },
         Packet::Initialize(i) => {
             return Ok(Host::Initialize(v::Initialize {
                 exchange_id: i.exchange_id,
@@ -773,6 +864,26 @@ impl Negotiated {
         let f = match message {
             Runner::Ready(_) => bail!("Ready must use JSON"),
             Runner::HostCall(c) => {
+                if self.individual() {
+                    let command = match callback::individual_raw(c.command.clone())? {
+                        Request::Raw(value) => {
+                            return self.raw_request(
+                                c.exchange_id,
+                                c.actor.as_ref(),
+                                c.permission_id.as_deref(),
+                                &value,
+                            )
+                        },
+                        Request::Typed(command) => command,
+                    };
+                    return self.request(
+                        c.exchange_id,
+                        c.actor.as_ref(),
+                        c.permission_id.as_deref(),
+                        &command,
+                        false,
+                    );
+                }
                 if raw_kind(&c.command).is_some_and(|kind| self.typed_call_supported(kind)) {
                     check_raw_command(&c.command)?;
                     return self.typed_call(
@@ -841,7 +952,7 @@ impl Negotiated {
             },
         });
         let text;
-        let packet = if self.has(4, 2) {
+        let packet = if self.individual() || self.has(4, 2) {
             let value = match &f.value {
                 Ok(v::Value::Unit) => Outcome::Unit(()),
                 Ok(v::Value::Frame(s)) => Outcome::Frame(s),
@@ -863,7 +974,7 @@ impl Negotiated {
                 ),
                 Err(s) => Outcome::Error(s),
             };
-            Packet::FinishedV2(Terminal {
+            let terminal = Terminal {
                 exchange_id,
                 value,
                 render_requested,
@@ -874,7 +985,20 @@ impl Negotiated {
                 worker_init,
                 error_detail,
                 edit,
-            })
+            };
+            if self.individual() {
+                let id = match terminal.value {
+                    Outcome::Unit(_) => 30,
+                    Outcome::Frame(_) => 31,
+                    Outcome::Unchanged(_) => 32,
+                    Outcome::Status(_) => 33,
+                    Outcome::Pane(_) => 34,
+                    Outcome::Names(_) => 35,
+                    Outcome::Error(_) => 36,
+                };
+                return self.message(id, IndividualBody::Finished(terminal));
+            }
+            Packet::FinishedV2(terminal)
         } else {
             let value = match &f.value {
                 Ok(v::Value::Unit) => Completion::Unit(()),

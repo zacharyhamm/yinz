@@ -267,6 +267,8 @@ fn postcard_inventory_events_for_both_roles() -> Result<()> {
         delivery: NotificationDelivery::Both,
     };
     let context = BTreeMap::from([("job".into(), "12".into())]);
+    let individual = messages(|_, _| true)?;
+    let older = messages(|id, rev| !matches!(id, 105 | 305) || rev == 1)?;
     for event in [
         Event::NotificationReceived(notice.clone()),
         Event::NotificationRequested(notice.clone()),
@@ -420,6 +422,19 @@ fn postcard_inventory_events_for_both_roles() -> Result<()> {
         assert!(seen.insert(kind), "duplicate {kind}");
         let expected = crate::decode_event(crate::encode_event(&event)?)?;
         round_trip(&event, &expected).with_context(|| kind.to_string())?;
+        for worker in [false, true] {
+            let id = messages::event_id(kind, worker);
+            let old_panes = (kind == EventType::PaneUpdate).then_some(&older);
+            for codec in std::iter::once(&individual).chain(old_panes) {
+                let frame = codec.encode_host(&delivery(event.clone(), worker))?;
+                assert_eq!(&frame[6..8], &id.to_be_bytes());
+                golden(&frame);
+                assert_eq!(
+                    codec.decode_host(&frame[4..])?,
+                    delivery(expected.clone(), worker)
+                );
+            }
+        }
     }
     for kind in EventType::iter() {
         assert!(seen.contains(&kind), "missing event {kind}");
@@ -824,5 +839,37 @@ fn watch_event_budget_spans_all_rows_on_encode_and_decode() -> Result<()> {
     frame.insert(end - 4, 128);
     let error = codec.decode_host(&frame[4..]).unwrap_err();
     assert!(format!("{error:#}").contains("aggregate blob limit"));
+    Ok(())
+}
+
+#[test]
+fn postcard_inventory_mixed_updates_and_omissions_are_role_local() -> Result<()> {
+    let full = messages(|_, _| true)?;
+    let old = messages(|id, rev| (id != 105 || rev == 1) && id != 309 && id != 32)?;
+    let panes = delivery(Event::PaneUpdate(manifest(true)), false);
+    let worker = delivery(Event::PaneUpdate(manifest(true)), true);
+    assert!(format!("{:#}", old.encode_host(&panes).unwrap_err()).contains("display_title"));
+    assert!(old.decode_host(&full.encode_host(&panes)?[4..]).is_err());
+    assert_eq!(old.decode_host(&old.encode_host(&worker)?[4..])?, worker);
+    let timer = Event::Timer(yinz_types::units::FractionalSeconds::new(0.25));
+    let parent = delivery(timer.clone(), false);
+    assert_eq!(old.decode_host(&old.encode_host(&parent)?[4..])?, parent);
+    let omitted = delivery(timer, true);
+    let mut render = parent;
+    let HostMessage::Call(call) = &mut render else {
+        panic!()
+    };
+    call.operation = Operation::Render(v1::Render {
+        rows: 12,
+        columns: 80,
+    });
+    for message in [omitted, render] {
+        assert!(old.encode_host(&message).is_err());
+        assert!(old.decode_host(&full.encode_host(&message)?[4..]).is_err());
+    }
+    // The tag must agree with the independently negotiated envelope ID.
+    let mut forged = full.encode_host(&delivery(Event::InputReceived, false))?;
+    forged[7] = 113; // Visible
+    assert!(full.decode_host(&forged[4..]).is_err());
     Ok(())
 }

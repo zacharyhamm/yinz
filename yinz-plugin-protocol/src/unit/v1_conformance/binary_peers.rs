@@ -1,6 +1,8 @@
 //! A positional writer/reader independent of Rust's wire types and registry.
 use super::*;
-use yinz_plugin_protocol::postcard::{Codec, Granted, Handshake, Startup, CAPABILITY};
+use yinz_plugin_protocol::postcard::{
+    Codec, Granted, Handshake, Startup, CAPABILITY, MESSAGE_CAPABILITY,
+};
 use yinz_types::{
     data::{Event as GuestEvent, PaneId, PaneInfo, PaneManifest},
     internal_ids::{TabPosition, TerminalId},
@@ -31,7 +33,7 @@ fn panes(new: bool) -> Operation {
 
 #[test]
 fn postcard_binary_peers() -> Result<()> {
-    for version in [3, 4] {
+    for version in [1, 2, 3, 4] {
         for host in [true, false] {
             let role = if host { "runner" } else { "host" };
             let mut cmd = Command::new("python3");
@@ -55,7 +57,11 @@ fn postcard_binary_peers() -> Result<()> {
             result.with_context(|| format!("pane peer v{version} {role}: {log}"))?;
             assert!(log.is_empty(), "{log}");
             exited(child.supervisor, end, true)?;
-            println!("Rust ↔ Python {role} yinz-postcard/1 Update={version} Load=2 Finished=2 HostCall=HostReply=4 panes=3 callback=1.0 Tick=1 grant=6");
+            if version <= 2 {
+                println!("Rust ↔ Python {role} yinz-postcard-messages/1 Update.PaneUpdate={version} panes=3 Update.Timer=1 GetYinzVersion=1 Success.GetYinzVersion=1 grant=6");
+            } else {
+                println!("Rust ↔ Python {role} yinz-postcard/1 Update={version} Load=2 Finished=2 HostCall=HostReply=4 panes=3 callback=1.0 Tick=1 grant=6");
+            }
         }
     }
     Ok(())
@@ -67,6 +73,7 @@ fn exchange(
     input: &mut impl Read,
     output: &mut impl Write,
 ) -> Result<()> {
+    let individual = version <= 2;
     let (mut session, selected) = if host {
         let hello = Hello::default();
         CODEC.write_json(output, &HostMessage::Hello(hello.clone()))?;
@@ -84,6 +91,9 @@ fn exchange(
         };
         let mut ready = Ready::fixture();
         ready.capabilities = vec![CAPABILITY.into()];
+        if individual {
+            ready.capabilities.push(MESSAGE_CAPABILITY.into());
+        }
         let session = Session::negotiate(&hello, ready.clone())?;
         CODEC.write_json(output, &RunnerMessage::Ready(ready))?;
         let Startup::Response(response, selected) =
@@ -100,20 +110,41 @@ fn exchange(
             .entries()
             .map(|e| (e.id, e.revision))
             .collect::<Vec<_>>(),
-        [
-            (1, 1),
-            (2, 4),
-            (3, 4),
-            (4, 2),
-            (5, 2),
-            (6, version),
-            (7, 1),
-            (8, 1),
-            (9, 1),
-            (10, 1),
-            (11, 1),
-            (12, 1)
-        ]
+        if individual {
+            vec![
+                (1, 1),
+                (5, 2),
+                (7, 1),
+                (8, 1),
+                (9, 1),
+                (10, 1),
+                (11, 1),
+                (12, 1),
+                (30, 1),
+                (33, 1),
+                (36, 1),
+                (105, version),
+                (109, 1),
+                (1014, 1),
+                (2014, 1),
+                (3014, 1),
+            ]
+        } else {
+            vec![
+                (1, 1),
+                (2, 4),
+                (3, 4),
+                (4, 2),
+                (5, 2),
+                (6, version),
+                (7, 1),
+                (8, 1),
+                (9, 1),
+                (10, 1),
+                (11, 1),
+                (12, 1),
+            ]
+        }
     );
     selected.restrict_capabilities(&mut session);
     let codec = Codec::Postcard(selected);
@@ -131,7 +162,7 @@ fn exchange(
             operation,
         })
     };
-    if version == 3 {
+    if version % 2 == 1 {
         let err = codec.encode_host(&call(4, panes(true))).unwrap_err();
         assert!(format!("{err:#}").contains("display_title"));
     }
@@ -147,8 +178,19 @@ fn exchange(
                 initial_render: true,
             },
         ),
-        call(4, panes(version == 4)),
-        call(6, Operation::Tick),
+        call(4, panes(version.is_multiple_of(2))),
+        call(
+            6,
+            if individual {
+                Operation::ParentUpdate {
+                    event: Box::new(GuestEvent::Timer(
+                        yinz_types::units::FractionalSeconds::new(0.25),
+                    )),
+                }
+            } else {
+                Operation::Tick
+            },
+        ),
     ] {
         let id = match &message {
             HostMessage::Initialize(i) => {

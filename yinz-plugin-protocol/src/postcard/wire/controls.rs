@@ -282,3 +282,6 @@ impl<'a> Control<'a> {
 
 mod validation;
 pub(in crate::postcard) use validation::validate_target;
+
+mod direct;
+pub use direct::{Direct, DirectValue};

@@ -43,7 +43,7 @@ impl WorkerRuntime {
                 self.send_frame(&offer, deadline)?;
                 let (x, mut io) = self.split();
                 let payload =
-                    x.receive(&mut io, deadline, v::FrameCodec::new(postcard::MAX_CONTROL))?;
+                    x.receive(&mut io, deadline, v::FrameCodec::new(handshake.limit()))?;
                 let choice = handshake
                     .accept_payload(&payload)
                     .map_err(|_| anyhow!("invalid Postcard selection or decline"))?;
@@ -137,6 +137,7 @@ impl WorkerRuntime {
                 .context("decode runner response")?;
             match response {
                 postcard::Response::HostCall(c) => {
+                    let origin = c.command.origin();
                     let allowed = state.host_call(&c)?;
                     let next_id = state.next_id()?;
                     let reply = if allowed {
@@ -162,7 +163,7 @@ impl WorkerRuntime {
                     let mut success = reply.is_ok();
                     let staged = match reply {
                         Ok(value) => self.codec.encode_success(id, next_id, value),
-                        Err(error) => self.codec.encode_denial(id, next_id, error),
+                        Err(error) => self.codec.encode_denial_for(origin, id, next_id, error),
                     };
                     // Substitution is local to staging. Never repeat the effect or a write.
                     let frame = match staged {
@@ -174,7 +175,7 @@ impl WorkerRuntime {
                                 postcard::Codec::Postcard(_) => "host reply exceeds Postcard transport limits",
                             };
                             self.codec
-                                .encode_denial(id, next_id, reason.into())
+                                .encode_denial_for(origin, id, next_id, reason.into())
                                 .context("stage reply error")?
                         },
                     };

@@ -771,7 +771,9 @@ fn drain_replies(force_json: bool) -> Result<()> {
         Codec::Json
     } else {
         let mut ready = v::Ready::fixture();
-        ready.capabilities.push(CAPABILITY.into());
+        ready
+            .capabilities
+            .extend([CAPABILITY, postcard::MESSAGE_CAPABILITY].map(String::from));
         let handshake = Handshake::after_ready(&ready).unwrap();
         Codec::Postcard(handshake.respond(&handshake.offer()?)?.1.unwrap())
     };

@@ -754,6 +754,7 @@ fn postcard_inventory_command_families_and_granted_results() -> Result<()> {
 
     let session = session(false);
     let binary = peer(|_, _| true);
+    let individual = crate::postcard::tests::messages(|_, _| true)?;
     let mut seen = HashSet::new();
     let mut check = |command: PluginCommand, family: fn(CommandType) -> bool| -> Result<()> {
         let kind = CommandType::from(&command);
@@ -773,7 +774,7 @@ fn postcard_inventory_command_families_and_granted_results() -> Result<()> {
         };
         assert!(Granted::new(kind, wrong).is_err(), "{kind}");
         let expected = crate::encode_host_reply(&kind, sample(kind))?;
-        for codec in [&Codec::Json, &binary] {
+        for codec in [&Codec::Json, &binary, &individual] {
             for raw in [false, true] {
                 let (sent, bytes) = codec
                     .prepare_callback(&session, callback_request(&command, raw)?, v::MAX_FRAME)
@@ -784,6 +785,10 @@ fn postcard_inventory_command_families_and_granted_results() -> Result<()> {
                         "{kind}"
                     );
                 }
+                let record = matches!(sent.command, ExpectedReply::Individual(_)) && !raw;
+                if record {
+                    crate::postcard::tests::golden(&bytes);
+                }
                 let Response::HostCall(call) = codec.decode_response(&bytes[HEADER_LEN..])? else {
                     panic!("{kind}")
                 };
@@ -793,6 +798,9 @@ fn postcard_inventory_command_families_and_granted_results() -> Result<()> {
                     "{kind}"
                 );
                 let frame = codec.encode_success(3, 4, Granted::new(kind, sample(kind))?)?;
+                if record {
+                    crate::postcard::tests::golden(&frame);
+                }
                 let reply = codec.decode_answer(&frame[HEADER_LEN..], &sent.command)?;
                 assert_eq!((reply.exchange_id, reply.next_id), (3, 4));
                 let success = reply.reply.unwrap();
@@ -801,7 +809,10 @@ fn postcard_inventory_command_families_and_granted_results() -> Result<()> {
                 } else {
                     assert_eq!(success.typed(kind)?, sample(kind), "{kind}");
                 }
-                let denied = codec.encode_denial(3, 4, "denied".into())?;
+                let denied = codec.encode_denial_for(Some(kind), 3, 4, "denied".into())?;
+                if record {
+                    crate::postcard::tests::golden(&denied);
+                }
                 let reply = codec.decode_answer(&denied[HEADER_LEN..], &sent.command)?;
                 assert_eq!((reply.exchange_id, reply.next_id), (3, 4));
                 assert_eq!(reply.reply.err().as_deref(), Some("denied"), "{kind}");
@@ -841,5 +852,105 @@ fn postcard_inventory_command_families_and_granted_results() -> Result<()> {
     for kind in CommandType::iter() {
         assert!(seen.contains(&kind), "missing Postcard command {kind}");
     }
+    Ok(())
+}
+
+#[test]
+fn postcard_inventory_individual_callback_checks_all_paths_before_effects() -> Result<()> {
+    use crate::postcard::tests::messages;
+    let full = messages(|_, _| true)?;
+    let parent = session(false);
+    let worker = session(true);
+    let version = PluginCommand::GetYinzVersion;
+    let (sent, frame) = full.prepare_callback(&parent, request(version.clone()), v::MAX_FRAME)?;
+    assert!(matches!(
+        sent.command,
+        ExpectedReply::Individual(CommandType::GetYinzVersion)
+    ));
+    // The unit request body contains no JSON name or generic Model tag.
+    assert_eq!(&frame[10..], &[3, 1, 0, 0, 222, 15, 1, 198, 23, 1, 0, 0, 1]);
+    for id in [1014, 2014, 3014] {
+        let limited = messages(|key, _| key != id)?;
+        for raw in [true, false] {
+            assert!(limited
+                .prepare_callback(&parent, callback_request(&version, raw)?, v::MAX_FRAME)
+                .is_err());
+        }
+        assert!(limited.decode_response(&frame[4..]).is_err());
+        limited.prepare_callback(&parent, request(PluginCommand::GetPluginIds), v::MAX_FRAME)?;
+    }
+    // Swap the request, its success or its error to another selected ID, or
+    // claim another revision. All are rejected before returning a pending call.
+    for offset in [7, 14, 16, 17, 19, 22] {
+        let mut bad = frame.clone();
+        bad[offset] ^= 1;
+        assert!(full.decode_response(&bad[4..]).is_err(), "byte {offset}");
+    }
+    let other = CommandType::GetUserPluginDir;
+    for answer in [
+        full.encode_success(3, 4, Granted::new(other, TypedReply::String("v".into()))?)?,
+        full.encode_denial_for(Some(other), 3, 4, "denied".into())?,
+    ] {
+        assert!(full.decode_answer(&answer[4..], &sent.command).is_err());
+    }
+    let timer = PluginCommand::SetTimeout(yinz_types::units::FractionalSeconds::new(0.25));
+    for (role, other, id) in [(&parent, &worker, 109), (&worker, &parent, 309)] {
+        let limited = messages(|key, _| key != id)?;
+        let (_, bytes) = full.prepare_callback(role, request(timer.clone()), v::MAX_FRAME)?;
+        let receive = |codec: &Codec, session: &v::Session| -> Result<PluginCommand> {
+            let Response::HostCall(c) = codec.decode_response(&bytes[4..])? else {
+                panic!()
+            };
+            codec.pending(session, c.command).decode()
+        };
+        assert_eq!(receive(&full, role)?, timer);
+        assert!(receive(&full, other).is_err());
+        assert!(receive(&limited, role).is_err());
+        assert!(limited
+            .prepare_callback(role, request(timer.clone()), v::MAX_FRAME)
+            .is_err());
+        limited.prepare_callback(other, request(timer.clone()), v::MAX_FRAME)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn postcard_inventory_raw_script_never_dispatches_an_unbound_request() -> Result<()> {
+    use crate::postcard::tests::{golden, messages};
+    let codec = messages(|_, _| true)?;
+    let session = session(false);
+    let opaque = json!({"Future":{"$yinz-bytes":"%%%","$serde_json::private::RawValue":"literal","number":u64::MAX}});
+    let mut call = request(PluginCommand::GetPluginIds);
+    call.command = Request::Raw(opaque.clone());
+    let (sent, frame) = codec.prepare_callback(&session, call, v::MAX_FRAME)?;
+    golden(&frame);
+    let v::RunnerMessage::HostCall(raw) = codec.decode_runner(&frame[4..])? else {
+        panic!()
+    };
+    assert_eq!(raw.command, opaque);
+    let Response::HostCall(c) = codec.decode_response(&frame[4..])? else {
+        panic!()
+    };
+    assert!(codec.pending(&session, c.command).decode().is_err());
+    let success = codec.encode_raw_success(3, 4, &opaque)?;
+    golden(&success);
+    assert_eq!(
+        codec
+            .decode_answer(&success[4..], &sent.command)?
+            .reply
+            .unwrap()
+            .raw()?,
+        opaque
+    );
+    let failure = codec.encode_denial_for(None, 3, 4, "invalid".into())?;
+    golden(&failure);
+    assert_eq!(
+        codec
+            .decode_answer(&failure[4..], &sent.command)?
+            .reply
+            .err()
+            .as_deref(),
+        Some("invalid")
+    );
     Ok(())
 }

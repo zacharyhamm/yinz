@@ -357,16 +357,17 @@ fn samples() -> Vec<Packet<'static>> {
     ]
 }
 
+fn hex_digest(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut hex = String::new();
+    for byte in bytes {
+        write!(&mut hex, "{byte:02x}").unwrap();
+    }
+    hex
+}
+
 #[test]
 fn postcard_inventory_every_revision_reads_and_writes_its_frozen_frame() {
-    fn hex_digest(bytes: &[u8]) -> String {
-        use std::fmt::Write;
-        let mut hex = String::new();
-        for byte in bytes {
-            write!(&mut hex, "{byte:02x}").unwrap();
-        }
-        hex
-    }
     let frames = include_str!("postcard/frames.hex")
         .lines()
         .collect::<Vec<_>>();
@@ -714,3 +715,96 @@ fn binary_worker_ports_charge_each_phase_without_json_selection() {
 
 #[path = "postcard/events.rs"]
 pub(crate) mod events;
+
+pub(super) fn messages(keep: impl Fn(u64, u64) -> bool) -> Result<Codec> {
+    let mut ready = v1::Ready::fixture();
+    ready
+        .capabilities
+        .extend([CAPABILITY, MESSAGE_CAPABILITY].map(String::from));
+    let host = Handshake::after_ready(&ready).unwrap();
+    let mut offer: v1::Json = CODEC.read_json(&mut host.offer()?.as_slice())?;
+    offer["PostcardMessages"]["revisions"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|r| keep(r["id"].as_u64().unwrap(), r["revision"].as_u64().unwrap()));
+    let (_, runner) = host.respond(&CODEC.encode_json(&offer)?)?;
+    Ok(Codec::Postcard(runner.unwrap()))
+}
+
+pub(super) fn golden(frame: &[u8]) {
+    let hex = hex_digest(frame);
+    let key = (
+        u16::from_be_bytes([frame[6], frame[7]]),
+        u16::from_be_bytes([frame[8], frame[9]]),
+    );
+    let index = MESSAGES
+        .binary_search_by_key(&key, |e| (e.id, e.revision))
+        .unwrap();
+    assert_eq!(
+        hex,
+        include_str!("postcard/messages.hex")
+            .lines()
+            .nth(index)
+            .unwrap(),
+        "{key:?}"
+    );
+}
+
+#[test]
+fn postcard_inventory_messages_transcript() -> Result<()> {
+    let mut lines = include_str!("postcard/transcript.jsonl").lines();
+    let hello = lines.next().unwrap();
+    let v1::RunnerMessage::Ready(mut ready) = serde_json::from_str(lines.next().unwrap())? else {
+        panic!()
+    };
+    ready.capabilities.push(MESSAGE_CAPABILITY.into());
+    let host = Handshake::after_ready(&ready).unwrap();
+    let offer = host.offer()?;
+    let (response, runner) = host.respond(&offer)?;
+    let host = host.accept(&response)?.unwrap();
+    assert_eq!(
+        host.entries().map(|e| e.id).collect::<Vec<_>>(),
+        runner.unwrap().entries().map(|e| e.id).collect::<Vec<_>>()
+    );
+    let mut transcript = include_str!("postcard/messages.jsonl").lines();
+    assert_eq!(transcript.next(), Some(hello));
+    assert_eq!(
+        transcript.next().unwrap(),
+        serde_json::to_string(&v1::RunnerMessage::Ready(ready))?
+    );
+    for frame in [offer, response] {
+        assert_eq!(transcript.next().unwrap().as_bytes(), &frame[4..]);
+    }
+    assert!(transcript.next().is_none());
+    let frames = include_str!("postcard/messages.hex");
+    assert_eq!(frames.lines().count(), MESSAGES.len());
+    let mut archive = Sha256::new();
+    for (e, hex) in MESSAGES.iter().zip(frames.lines()) {
+        archive.update(e.identity.as_bytes());
+        for i in (0..hex.len()).step_by(2) {
+            archive.update([u8::from_str_radix(&hex[i..i + 2], 16)?]);
+        }
+    }
+    assert_eq!(
+        hex_digest(&archive.finalize()),
+        "25932d9007f2a05ef1de86e56dda015b86f67eab9e354976f92032af9a93fbf7"
+    );
+    let codec = Codec::Postcard(host);
+    for value in [
+        Ok(v1::Value::Unit),
+        Ok(v1::Value::Frame("hello".into())),
+        Ok(v1::Value::Unchanged),
+        Ok(v1::Value::Status(v1::Status { finished: true })),
+        Ok(v1::Value::Pane(true.into())),
+        Ok(v1::Value::WorkerNames(vec!["echo".into()])),
+        Err("failed".into()),
+    ] {
+        let mut f = v1::Finished::success(3, v1::Value::Unit);
+        f.value = value;
+        let m = v1::RunnerMessage::Finished(f);
+        let frame = codec.encode_runner(&m, v1::MAX_FRAME)?;
+        golden(&frame);
+        assert_eq!(codec.decode_runner(&frame[4..])?, m);
+    }
+    Ok(())
+}

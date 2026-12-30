@@ -363,3 +363,89 @@ fn postcard_inventory_nested_changes_invalidate_only_enclosing_revisions() {
     assert!(select(&published, &renamed).unwrap().is_none());
     assert!(select(&renamed, &published).unwrap().is_none());
 }
+
+fn current() -> Handshake {
+    let mut ready = v1::Ready::fixture();
+    ready
+        .capabilities
+        .extend([CAPABILITY, MESSAGE_CAPABILITY].map(String::from));
+    Handshake::after_ready(&ready).unwrap()
+}
+
+#[test]
+fn postcard_inventory_full_offer_is_bounded_and_legacy_controls_stay_small() -> Result<()> {
+    let legacy = handshake().offer()?;
+    let (reply, selection) = current().respond(&legacy)?;
+    assert!(selection.unwrap().has(6, 6));
+    assert!(reply.len() <= MAX_CONTROL + 4);
+    assert!(handshake().accept(&reply)?.unwrap().has(2, 4));
+    let offer = current().offer()?;
+    assert!(offer.len() > MAX_CONTROL + 4);
+    assert!(handshake().respond(&offer).is_err());
+    let Startup::Response(response, runner) =
+        Startup::read(&mut offer.as_slice(), Some(current()))?
+    else {
+        panic!()
+    };
+    assert!(response.len() <= MESSAGE_CONTROL + 4);
+    assert_eq!(current().accept(&response)?.unwrap().0, runner.unwrap().0);
+    assert!(handshake().accept(&response).is_err());
+    let mut excess = Inventory::messages();
+    for revision in 2..=MESSAGE_REVISIONS as u16 {
+        extra(&mut excess, 1, revision);
+    }
+    assert!(excess.validate().is_err());
+    assert!(current()
+        .respond(&((MESSAGE_CONTROL + 1) as u32).to_be_bytes())
+        .is_err());
+    Ok(())
+}
+
+#[test]
+fn postcard_inventory_independent_selection_rejects_forgery_and_nested_drift() -> Result<()> {
+    use crate::postcard::{identity, MESSAGES};
+    let full = Inventory::messages();
+    let mut peer = full.clone();
+    // Drift in the nested pane adapter only changes the enclosing revision.
+    for (id, rev, from, to) in [
+        (105, 2, "metadata:len+opaque-json-utf8", "metadata:base64"),
+        (109, 1, "finite-f64-bits", "seconds"),
+        (2012, 1, "height:var-u64", "height:var-u32"),
+    ] {
+        let entry = MESSAGES
+            .iter()
+            .find(|e| (e.id, e.revision) == (id, rev))
+            .unwrap();
+        let layout = entry.layout.replace(from, to);
+        assert_ne!(layout, entry.layout);
+        let row = peer
+            .revisions
+            .iter_mut()
+            .find(|r| (r.id, r.revision) == (id, rev))
+            .unwrap();
+        row.identity = identity(id, entry.name, entry.direction, rev, &layout);
+    }
+    let (frame, runner) = current().respond(&Control::Messages(peer.clone()).frame()?)?;
+    let runner = runner.unwrap();
+    assert!(runner.has(105, 1) && runner.has(305, 2) && runner.has(309, 1));
+    assert!(runner.revision(109).is_none() && runner.revision(2012).is_none());
+    assert!(runner.has(1012, 1) && runner.has(3012, 1));
+    // Reverse host and runner. Selection must be symmetric.
+    let choice = |selected| {
+        Control::Selection(Selection {
+            runner: peer.clone(),
+            selected,
+        })
+        .frame()
+    };
+    assert_eq!(
+        current().accept(&choice(runner.0.clone())?)?.unwrap().0,
+        runner.0
+    );
+    assert!(current().accept(&frame).is_err());
+    let mut forged = runner.0;
+    forged.iter_mut().find(|(id, _)| *id == 305).unwrap().1 = 1;
+    assert!(current().accept(&choice(forged)?).is_err());
+    assert!(current().accept(&Control::Decline(full).frame()?).is_err());
+    Ok(())
+}
