@@ -1712,7 +1712,7 @@ fn recent_prompts_are_the_librarys_newest_without_reading_the_rest() {
     );
     let limit = page as usize;
 
-    let recent = recent_prompts(&backend, limit).unwrap();
+    let recent = recent_prompts(&backend, "", limit).unwrap();
 
     assert_eq!(backend.fetches.get(), 2);
     assert_eq!(backend.rows.get(), 2 * limit);
@@ -1733,7 +1733,7 @@ fn recent_prompts_of_a_small_archive_are_the_whole_library() {
         prompt(6, "again", Some(20)),
     ]);
 
-    let recent = recent_prompts(&backend, 500).unwrap();
+    let recent = recent_prompts(&backend, "", 500).unwrap();
 
     assert_eq!(recent, prompt_library(&backend).unwrap());
     assert_eq!(
@@ -1763,7 +1763,7 @@ fn recent_prompts_read_on_past_repeats_and_pages_cut_by_size() {
     }));
     let backend = with_prompts(entries);
 
-    let recent = recent_prompts(&backend, 8).unwrap();
+    let recent = recent_prompts(&backend, "", 8).unwrap();
 
     assert_eq!(recent.len(), 8);
     assert_eq!(&*recent[6].text, "again");
@@ -1772,9 +1772,40 @@ fn recent_prompts_read_on_past_repeats_and_pages_cut_by_size() {
 }
 
 #[test]
+fn recent_prompts_search_the_whole_archive() {
+    let page = u64::from(RECENT_PROMPT_ROWS);
+    let envelope = "<task-notification>\n<status>needle</status>\n</task-notification>";
+    let mut entries = vec![
+        prompt(1, "Find the NEEDLE here", Some(1)),
+        prompt(2, "Une AIGUILLE CACHÉE", Some(2)),
+        prompt(3, "100% done", Some(3)),
+        prompt(4, &format!("{envelope}\n\nonly machinery matches"), Some(4)),
+    ];
+    entries.extend((5..=page * 3).map(|r| prompt(r, &format!("prompt {r}"), Some(r as i64))));
+    let backend = with_prompts(entries);
+    let found = |query: &str, limit| {
+        recent_prompts(&backend, query, limit)
+            .unwrap()
+            .into_iter()
+            .map(|p| p.text.to_string())
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(found("needle", 5), ["Find the NEEDLE here"]);
+    assert_eq!(backend.rows.get(), 2);
+    assert_eq!(found("cachée", 5), ["Une AIGUILLE CACHÉE"]);
+    assert_eq!(found("0% d", 5), ["100% done"]);
+    let newest = [page * 3, page * 3 - 1].map(|r| format!("prompt {r}"));
+    assert_eq!(found("Prompt", 2), newest);
+    // The agent kind matches, but not the rest of the run id.
+    assert_eq!(found("claude", 2), newest);
+    assert_eq!(found("recent", 5), [""; 0]);
+}
+
+#[test]
 fn recent_prompts_are_empty_without_an_archive_or_a_limit() {
     let backend = with_prompts(vec![prompt(1, "one", Some(1))]);
-    assert_eq!(recent_prompts(&backend, 0).unwrap(), []);
+    assert_eq!(recent_prompts(&backend, "", 0).unwrap(), []);
     assert_eq!(backend.fetches.get(), 0);
-    assert_eq!(recent_prompts(&with_prompts(vec![]), 500).unwrap(), []);
+    assert_eq!(recent_prompts(&with_prompts(vec![]), "", 500).unwrap(), []);
 }

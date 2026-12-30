@@ -946,6 +946,8 @@ pub struct LibraryPrompt {
 /// Distinct prompts, collected from rows given newest first.
 #[derive(Default)]
 struct PromptCollector {
+    /// Lowercase. Only prompts with this in their words or agent kind are kept.
+    query: String,
     prompts: Vec<LibraryPrompt>,
     positions: HashMap<Arc<str>, usize>,
 }
@@ -969,6 +971,14 @@ impl PromptCollector {
             Some(DataValue::Text(id)) => agents::run_id_kind(id).map(str::to_owned),
             _ => None,
         };
+        if !self.query.is_empty()
+            && !text.to_lowercase().contains(&self.query)
+            && !agent
+                .as_ref()
+                .is_some_and(|kind| kind.contains(&self.query))
+        {
+            return;
+        }
         if let Some(position) = self.positions.get(text) {
             let prompt = &mut self.prompts[*position];
             prompt.uses = prompt.uses.saturating_add(1);
@@ -1018,19 +1028,32 @@ pub fn prompt_library(backend: &impl Backend) -> Result<Vec<LibraryPrompt>, Stri
 /// Rows per read of [`recent_prompts`]. Few enough that a short list costs one small read.
 const RECENT_PROMPT_ROWS: u32 = 200;
 
-/// The newest `limit` distinct prompts, without reading the archive's older ones.
+/// The newest `limit` distinct prompts with `query` in their words or agent kind, in any case,
+/// without reading the archive's older ones. An empty query matches every prompt.
 ///
 /// Rows are read by descending id, the order they were recorded in, until enough distinct
 /// prompts turn up, and those prompts are then ordered by last use. So `uses` counts only the rows
 /// read, and a lot of old history recorded late can keep more recent prompts from being read.
-pub fn recent_prompts(backend: &impl Backend, limit: usize) -> Result<Vec<LibraryPrompt>, String> {
-    let newest = FetchRequest::entity(rows::ENTRY_ENTITY)
+pub fn recent_prompts(
+    backend: &impl Backend,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<LibraryPrompt>, String> {
+    let mut newest = FetchRequest::entity(rows::ENTRY_ENTITY)
         .filter(Pred::eq("kind", RunEntryKind::Prompt.label()))
         .select(["id", "text", "created_at_ms", "run_id"])
         .sort_by("id", SortDir::Desc)
         .limit(RECENT_PROMPT_ROWS);
+    // The store leaves out most rows that cannot match. The collector decides, because these also
+    // match inside envelopes and run ids. SQLite ignores case only in ASCII.
+    if !query.is_empty() && query.is_ascii() {
+        newest = newest.filter(Pred::contains("text", query).or(Pred::contains("run_id", query)));
+    }
     let mut request = newest.clone();
-    let mut prompts = PromptCollector::default();
+    let mut prompts = PromptCollector {
+        query: query.to_lowercase(),
+        ..Default::default()
+    };
     while prompts.prompts.len() < limit {
         let page = backend.fetch(&request)?;
         for row in &page.rows {

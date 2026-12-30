@@ -559,11 +559,15 @@ pub(crate) fn prompt_library(data: &DataAccess) -> Result<Vec<PromptRecord>, Str
         .collect())
 }
 
-/// The newest distinct prompts, described for the web app's picker. How often each was used is
-/// left out, because only the archive's newest rows were read.
-pub(crate) fn recent_prompts(data: &DataAccess, limit: usize) -> Result<Vec<PromptRecord>, String> {
+/// The newest distinct prompts that match `query`, described for the web app's picker. How often
+/// each was used is left out, because only the archive's newest rows were read.
+pub(crate) fn recent_prompts(
+    data: &DataAccess,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<PromptRecord>, String> {
     let now_ms = agent_proto::agents::now_ms();
-    Ok(history::recent_prompts(&Reader(data), limit)?
+    Ok(history::recent_prompts(&Reader(data), query, limit)?
         .into_iter()
         .map(|prompt| prompt_record(prompt, now_ms, None))
         .collect())

@@ -17,7 +17,9 @@ use std::{
     time::{Duration, Instant},
 };
 use yinz_bus::{
-    command_palette::{self as palette, AgentAction, AgentReply, HistoryAction, HistoryReply},
+    command_palette::{
+        self as palette, AgentAction, AgentReply, HistoryAction, HistoryReply, PromptRecord,
+    },
     screen::ScreenInstruction,
     thread_bus::ThreadSenders,
     web::{
@@ -37,6 +39,7 @@ use yinz_types::{
     },
     data::WebAgentCard,
     internal_ids::ClientId,
+    web::MAX_RESPONSE_BODY,
 };
 
 const MAX_TOOL_PREVIEW_BYTES: usize = 64 * 1024;
@@ -158,7 +161,10 @@ enum Operation {
         run: String,
         filter: history::ReplyFilter,
     },
-    Prompts {},
+    Prompts {
+        #[serde(default)]
+        query: String,
+    },
     AnswerQuestion {
         agent: WebAgentRef,
         run: String,
@@ -534,7 +540,12 @@ impl Operation {
                     .validate()
                     .map_err(invalid)?;
             },
-            Self::List { .. } | Self::Prompts {} => {},
+            Self::Prompts { query } => {
+                if query.len() > 1024 {
+                    return Err(invalid("Search text too long"));
+                }
+            },
+            Self::List { .. } => {},
         }
         Ok(op)
     }
@@ -1292,8 +1303,28 @@ fn group_preview(mut text: String, limit: usize) -> String {
     text
 }
 
-/// How many past prompts the web app's picker offers.
-const WEB_PROMPTS: usize = 500;
+/// How many past prompts the web app's picker offers at once. Its filter searches all of them.
+const WEB_PROMPTS: usize = 100;
+
+/// The past prompts as a response body. Prompts are whole texts, so even these few can encode to
+/// more than a response may hold. One that does not fit is left out in favor of older ones.
+fn prompts_body(prompts: Vec<PromptRecord>) -> Value {
+    let mut left = MAX_RESPONSE_BODY - json!({"prompts":[]}).to_string().len();
+    let prompts: Vec<_> = prompts
+        .into_iter()
+        .map(|p| json!({"text":p.text,"description":p.description}))
+        .filter(|prompt| {
+            let separated = prompt.to_string().len() + 1;
+            let fits = separated <= left;
+            if fits {
+                left -= separated;
+            }
+            fits
+        })
+        .collect();
+    json!({"prompts":prompts})
+}
+
 const MAX_FILE_PREVIEW_BYTES: usize = 256 * 1024;
 
 fn preview_path_alias(path: &Path) -> Cow<'_, Path> {
@@ -2158,10 +2189,9 @@ fn execute(
                 .map_err(|e| error("failed", e))?}),
             )
         },
-        Operation::Prompts {} => Ok(
-            json!({"prompts":history::recent_prompts(data, WEB_PROMPTS).map_err(|e| error("failed",e))?
-            .into_iter().map(|p| json!({"text":p.text,"description":p.description})).collect::<Vec<_>>()}),
-        ),
+        Operation::Prompts { query } => Ok(prompts_body(
+            history::recent_prompts(data, &query, WEB_PROMPTS).map_err(|e| error("failed", e))?,
+        )),
         Operation::Usage { agent } => {
             let live = detail_target(snapshot(senders)?, &agent)
                 .ok_or_else(|| error("not_found", "Agent not found"))?;

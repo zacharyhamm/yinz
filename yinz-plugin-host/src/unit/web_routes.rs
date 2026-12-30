@@ -365,6 +365,18 @@ fn all_routes_and_methods() {
 #[test]
 fn paging_and_query_bounds() {
     let mut routes = Routes::new(false);
+    let longest = "q".repeat(1024);
+    // A pasted line of code can hold tabs.
+    for query in [longest.as_str(), "if x:\treturn"] {
+        assert_eq!(
+            routes.accepted(&get("/api/prompts", &[("query", query)]), "prompts")["query"],
+            json!(query)
+        );
+    }
+    routes.invalid(
+        &get("/api/prompts", &[("query", &format!("{longest}q"))]),
+        "invalid query",
+    );
     let cursor = r#"{"created_at_ms":-377705116800000,"revision":2}"#;
     let null_cursor = r#"{"created_at_ms":null,"revision":3}"#;
     let scope = r#"{"start":null,"end":null,"worker":null}"#;

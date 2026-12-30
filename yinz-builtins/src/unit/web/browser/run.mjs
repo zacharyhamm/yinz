@@ -557,8 +557,13 @@ function fixtureReply(fx, entry) {
         usage: { provider: 'codex', status: 'ok', observed_at_ms: 1, plan: null, windows: [{ label: '5h', used_percent: 42, resets_at_ms: null }, { label: '7d', used_percent: 91, resets_at_ms: 2 }], message: null },
         display: { weekly_label: 'Weekly', value: 9, remaining: 9, stale: false, short: '5hr · 58%', other: [], compact: 'Weekly · 9% · 5hr · 58%', reset: '2d left' },
       }];
-    case '/api/prompts':
-      return [200, { prompts: [{ text: 'Run the tests', description: 'tests' }, { text: 'Commit the change', description: '' }] }];
+    case '/api/prompts': {
+      const recent = [{ text: 'Run the tests', description: 'tests' }, { text: 'Commit the change', description: '' }];
+      const query = (q.get('query') ?? '').toLowerCase();
+      // Only a search reaches the older one.
+      const prompts = query ? [...recent, { text: 'Archived release notes', description: 'codex' }].filter((p) => p.text.toLowerCase().includes(query)) : recent;
+      return [200, { prompts }];
+    }
     default:
       return agentRoute(fx, entry);
   }
@@ -10870,6 +10875,24 @@ async function workbenchPrompts(open) {
       && await page.getAttribute('#composer-prompts', 'aria-haspopup') === null, `${at}: ☰ does not describe the inspector`);
     await page.fill('#prompts-filter', 'commit');
     await until(`${at}: live filter`, async () => await page.locator('#inspector-panel-prompts .prompt-item').count() === 1);
+    await page.fill('#prompts-filter', 'archived');
+    await textUntil(page, '#inspector-panel-prompts', 'Archived release notes', `${at}: the filter searches prompts that were not listed`);
+    await page.fill('#prompts-filter', 'nothing like it');
+    await textUntil(page, '#inspector-panel-prompts', 'No matching prompts.', `${at}: a filter without matches`);
+    await page.fill('#prompts-filter', 'commit');
+    await until(`${at}: a filter with one match`, async () => await page.locator('#inspector-panel-prompts .prompt-item').count() === 1
+      && !(await exists(page, '#inspector-panel-prompts .loading')));
+    fx.fail.set('/api/prompts', { mode: 'hold', times: 1 });
+    await page.fill('#prompts-filter', '');
+    await until(`${at}: the unfiltered read is held`, () => fx.held.length === 1);
+    await page.focus('#inspector-panel-prompts .prompt-item');
+    await fx.held.shift().fulfill({ status: 200, json: { prompts: [{ text: 'Run the tests', description: 'tests' }, { text: 'Commit the change', description: '' }] } });
+    await until(`${at}: the newest prompts return`, async () => await page.locator('#inspector-panel-prompts .prompt-item').count() === 2);
+    check((await page.evaluate(() => document.activeElement.textContent)).includes('Commit the change'), `${at}: the answer put another prompt under the focus`);
+    check(Number(await page.getAttribute('#prompts-filter', 'maxlength')) * encodeURIComponent('漢').length + 'query='.length <= 2048,
+      `${at}: the longest filter does not fit in a URL`);
+    await page.fill('#prompts-filter', 'commit');
+    await until(`${at}: the filter applies again`, async () => await page.locator('#inspector-panel-prompts .prompt-item').count() === 1);
     await page.click('#inspector-panel-prompts .prompt-item');
     await until(`${at}: the pick appends on its own line and focuses the composer`, async () =>
       await valueOf(page, '#composer-input') === 'Existing draft\nCommit the change' && await activeId(page) === 'composer-input');

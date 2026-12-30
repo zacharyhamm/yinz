@@ -1110,7 +1110,6 @@ fn web_agents_history_distinguishes_closed_questions_and_live_permissions_from_u
     use nix::poll::{poll, PollFd, PollFlags};
     use std::os::{fd::AsFd, unix::net::UnixListener};
     use yinz_process::{pty_host::protocol, questions::Submission};
-    use yinz_types::web::MAX_RESPONSE_BODY;
 
     #[derive(serde::Deserialize)]
     enum LegacyMessage {
@@ -2188,6 +2187,94 @@ fn web_agents_peer_controls_keep_wire_guard_and_retry_id_on_disconnect() {
     );
     drop(listener);
     std::fs::remove_file(socket).unwrap();
+}
+
+#[test]
+fn web_agents_prompts_keep_the_newest_that_fit_a_response() {
+    use agent_proto::agents::{rows, RunEntry, RunEntryKind};
+    let (_dir, data) = data();
+    // JSON writes a line break as two bytes, so these texts fit a response only before encoding.
+    let filler = "\n".repeat(MAX_RESPONSE_BODY / 50);
+    let count: u64 = 40;
+    assert!(filler.len() * (count as usize) < MAX_RESPONSE_BODY);
+    let too_large = "\n".repeat(MAX_RESPONSE_BODY / 2);
+    for revision in 1..=count + 1 {
+        let text = if revision > count {
+            format!("too large{too_large}.")
+        } else {
+            format!("prompt {revision}{filler}.")
+        };
+        let entry = rows::entry_mutation(
+            "prompts",
+            &yinz_types::internal_ids::HostId::new("test-host"),
+            &RunEntry {
+                revision,
+                created_at_ms: Some(revision as i64),
+                kind: RunEntryKind::Prompt,
+                text,
+                worker_id: None,
+                conversation_turn_id: None,
+                event_id: None,
+                tool: None,
+            },
+        );
+        data.plugin_data()
+            .apply(project_data::store::SHARED, &[entry])
+            .unwrap();
+    }
+
+    let shown = |request: Value| -> Vec<String> {
+        let reply = handle(
+            &request.to_string(),
+            true,
+            ClientId::new(1),
+            &ThreadSenders {
+                context: Some(crate::test_env::test_context()),
+                ..Default::default()
+            },
+            &data,
+        );
+        assert!(reply["ok"].to_string().len() <= MAX_RESPONSE_BODY);
+        reply["ok"]["prompts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|prompt| {
+                prompt["text"]
+                    .as_str()
+                    .unwrap()
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .into()
+            })
+            .collect()
+    };
+    let newest: Vec<_> = (1..=count)
+        .rev()
+        .take(24)
+        .map(|revision| format!("prompt {revision}"))
+        .collect();
+    assert_eq!(shown(json!({"op":"prompts"})), newest);
+    // A search still finds one that the list has no room for.
+    assert_eq!(
+        shown(json!({"op":"prompts","query":"PROMPT 7"})),
+        ["prompt 7"]
+    );
+}
+
+#[test]
+fn web_agents_prompts_can_fill_a_response_exactly() {
+    let record = |text: String| PromptRecord {
+        text: text.into(),
+        description: String::new(),
+    };
+    let empty = prompts_body(vec![record(String::new())]).to_string().len();
+    // The comma is counted for the first prompt too, so one byte stays free.
+    let room = MAX_RESPONSE_BODY - empty - 1;
+    let body = |len| prompts_body(vec![record("x".repeat(len))]);
+    assert_eq!(body(room).to_string().len(), MAX_RESPONSE_BODY - 1);
+    assert_eq!(body(room + 1), json!({"prompts":[]}));
 }
 
 #[test]

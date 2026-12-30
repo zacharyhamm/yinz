@@ -3918,7 +3918,7 @@ fn palette_prompt_library_replies_with_described_prompts_from_a_real_store() {
     );
     // The web app's list reads only the newest rows, so it cannot say how often one was used.
     let described = |limit| {
-        history::recent_prompts(&data, limit)
+        history::recent_prompts(&data, "", limit)
             .unwrap()
             .into_iter()
             .map(|p| (p.text.to_string(), p.description))
@@ -3935,7 +3935,7 @@ fn palette_prompt_library_is_empty_before_the_archive_is_defined() {
     let temp = tempfile::tempdir().unwrap();
     let data = DataAccess::sqlite(temp.path());
     assert_eq!(history::prompt_library(&data).unwrap(), vec![]);
-    assert_eq!(history::recent_prompts(&data, 500).unwrap(), vec![]);
+    assert_eq!(history::recent_prompts(&data, "", 500).unwrap(), vec![]);
 }
 
 #[test]

@@ -28,6 +28,8 @@ enum Field {
     Identity,
     Agent,
     Text(usize),
+    /// Text to find in a prompt, which can hold tabs.
+    PromptFilter(usize),
     Decimal(i64),
     Revisions,
     Cursor,
@@ -140,7 +142,13 @@ const ROUTES: &[Route] = &[
         &[("agent", Agent), ("run", Identity), ("filter", Object),],
         Required(&["agent", "run", "filter"])
     ),
-    route!(Get, ["api", "prompts"], "prompts", &[], Required(&[])),
+    route!(
+        Get,
+        ["api", "prompts"],
+        "prompts",
+        &[("query", PromptFilter(1024))],
+        Required(&[])
+    ),
     route!(
         Get,
         ["api", "agent", "launch-choices"],
@@ -681,6 +689,7 @@ impl Field {
                 exact_keys(value, &keys) && keys.iter().all(|key| identity(&value[*key]))
             },
             Text(limit) => text(limit, &[]),
+            PromptFilter(limit) => text(limit, &['\t']),
             Cursor => cursor(value),
             Range => {
                 exact_keys(value, &["start", "end", "worker"])

@@ -54,43 +54,57 @@ function FullText({ text }) {
   return html`<p class="submission-text submission-full" tabindex="0">${text}</p>`;
 }
 
+// A pause in typing this long asks the host, which searches every stored prompt.
+const FILTER_DELAY_MS = 200;
+// The host refuses a URL query over 2048 bytes. A character can encode to nine.
+const FILTER_LENGTH = 200;
+
 /**
- * Past prompts with a live filter. The request belongs to the picker: closing
- * its sheet or inspector tab, or switching agents, aborts it.
+ * Past prompts with a live filter. The host returns only the newest matches, so each
+ * filter asks again. Until it answers, the prompts already here are filtered. The request
+ * belongs to the picker: closing its sheet or inspector tab, or switching agents, aborts it.
+ * Rows are keyed by text, so an answer cannot put another prompt under a press or the focus.
  */
 export function PromptsPicker({ env, onPick }) {
-  const [state, setState] = useState({ loading: true, prompts: [], error: null });
+  // `query` is the filter that `prompts` or `error` answers.
+  const [state, setState] = useState({ query: null, prompts: [], error: null });
   const [filter, setFilter] = useState('');
+  const query = filter.trim();
+  const loading = state.query !== query;
+  const error = loading ? null : state.error;
   useEffect(() => {
     const controller = new AbortController();
-    env.api.get('/api/prompts', { signal: controller.signal }).then((r) => {
+    const read = () => env.api.get(`/api/prompts${query ? `?query=${encodeURIComponent(query)}` : ''}`, { signal: controller.signal }).then((r) => {
       if (controller.signal.aborted) return;
       const prompts = r.ok && r.data && Array.isArray(r.data.prompts) ? r.data.prompts.filter((p) => p && typeof p.text === 'string') : [];
-      setState({ loading: false, prompts, error: r.ok ? null : describeError(r) });
+      setState({ query, prompts, error: r.ok ? null : describeError(r) });
     });
-    return () => controller.abort();
-  }, []);
+    const timer = query ? setTimeout(read, FILTER_DELAY_MS) : null;
+    if (!query) read();
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [query]);
   const shown = useMemo(() => {
-    const q = filter.trim().toLowerCase();
-    return q ? state.prompts.filter((p) => p.text.toLowerCase().includes(q) || String(p.description || '').toLowerCase().includes(q)) : state.prompts;
-  }, [filter, state.prompts]);
+    if (!loading) return state.prompts;
+    const q = query.toLowerCase();
+    return state.prompts.filter((p) => p.text.toLowerCase().includes(q) || String(p.description || '').toLowerCase().includes(q));
+  }, [query, state]);
   return html`<div class="prompts-picker">
     <label class="field">
       <span class="field-label">Filter</span>
-      <input type="search" id="prompts-filter" class="input" value=${filter} autocomplete="off" data-autofocus
+      <input type="search" id="prompts-filter" class="input" value=${filter} autocomplete="off" maxlength=${FILTER_LENGTH} data-autofocus
         onInput=${(e) => setFilter(e.currentTarget.value)} />
     </label>
-    ${state.loading ? html`<${Loading} label="Loading past prompts…" />` : null}
-    ${state.error ? html`<p class="error-text" role="alert">${state.error}</p>` : null}
-    ${!state.loading && !state.error && !shown.length ? html`<p class="empty">No matching prompts.</p>` : null}
+    ${error ? html`<p class="error-text" role="alert">${error}</p>` : null}
+    ${!loading && !error && !shown.length ? html`<p class="empty">No matching prompts.</p>` : null}
     <ul class="prompt-list">
-      ${shown.slice(0, 200).map((p, i) => html`<li key=${i}>
+      ${shown.map((p) => html`<li key=${p.text}>
         <button type="button" class="prompt-item" onClick=${() => onPick(p.text)}>
           <span class="prompt-text">${preview(p.text)}</span>
           ${p.description ? html`<span class="prompt-desc">${String(p.description)}</span>` : null}
         </button>
       </li>`)}
     </ul>
+    ${loading ? html`<${Loading} label="Loading past prompts…" />` : null}
   </div>`;
 }
 
