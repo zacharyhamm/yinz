@@ -241,7 +241,10 @@ successes!(
 );
 
 // Bound the producer before the recursive projection builds any child lists.
-fn check_nodes<'a>(nodes: impl Iterator<Item = &'a cfg::Node>, depth: usize) -> Result<()> {
+pub(super) fn check_nodes<'a>(
+    nodes: impl Iterator<Item = &'a cfg::Node>,
+    depth: usize,
+) -> Result<()> {
     for node in nodes {
         ensure!(depth < MAX_DEPTH, "configuration nesting limit");
         check_nodes(node.children.iter(), depth + 1)?;

@@ -12,6 +12,7 @@ pub const MAX_ALLOCATION: usize = 8 << 20;
 
 #[derive(Default)]
 pub(super) struct Budget {
+    pub(super) command: bool,
     items: usize,
     allocation: usize,
     json: usize,
@@ -20,6 +21,13 @@ pub(super) struct Budget {
 }
 
 impl Budget {
+    pub(super) fn for_message(id: u16) -> Self {
+        Self {
+            command: id == 2,
+            ..Default::default()
+        }
+    }
+
     fn sequence<T>(&mut self, n: usize, depth: usize) -> Result<()> {
         ensure!(depth < MAX_DEPTH, "Postcard nesting limit");
         ensure!(n <= MAX_ITEMS - self.items, "Postcard item limit");

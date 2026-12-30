@@ -34,7 +34,7 @@ impl Codec {
         }
     }
 
-    /// For a successful revision 2 or 3 HostReply use [Self::encode_success]
+    /// For a successful revision 2 or higher HostReply use [Self::encode_success]
     /// with the command that selected the reply model.
     pub fn encode_host(&self, message: &Host) -> Result<Vec<u8>> {
         match self {
@@ -188,13 +188,32 @@ impl Negotiated {
     /// The role determines which independently selected revision to use.
     pub fn typed_events(&self, worker: bool) -> bool {
         let id = if worker { 20 } else { 6 };
-        self.has(id, 3) || self.has(id, 4) || self.has(id, 5)
+        self.has(id, 3) || self.has(id, 4) || self.typed_actions(worker)
+    }
+
+    pub(super) fn typed_actions(&self, worker: bool) -> bool {
+        let id = if worker { 20 } else { 6 };
+        self.has(id, 5) || self.has(id, 6)
     }
 
     fn typed(&self, call: Call<'_>, worker: bool, event: EventSource<'_>) -> Result<Vec<u8>> {
         let view;
         let id = if worker { 20 } else { 6 };
-        let packet = if self.has(id, 5) {
+        let packet = if self.has(id, 6) {
+            let EventSource::Typed(event) = event else {
+                bail!("expected typed event")
+            };
+            view = event_view(event)?;
+            let d = DeliveryV6 {
+                call,
+                event: EventV6::project(&view)?,
+            };
+            if worker {
+                Packet::EventV6(d)
+            } else {
+                Packet::UpdateV6(d)
+            }
+        } else if self.has(id, 5) {
             let event = match event {
                 EventSource::Typed(e) => {
                     view = event_view(e)?;
@@ -237,8 +256,8 @@ impl Negotiated {
     fn json_event(&self, call: Call<'_>, worker: bool, value: &v::Json) -> Result<Vec<u8>> {
         if self.typed_events(worker) {
             if legacy_event(value)
-                && (!self.has(if worker { 20 } else { 6 }, 5)
-                    || value.get("PluginDataChanged").is_some())
+                && !self.has(if worker { 20 } else { 6 }, 6)
+                && (!self.typed_actions(worker) || value.get("PluginDataChanged").is_some())
             {
                 return self.typed(call, worker, EventSource::Legacy(Json(&opaque(value)?)));
             }
@@ -310,7 +329,7 @@ impl Negotiated {
                 runner: Json(&opaque(&i.runner)?),
             })),
             Host::HostReply(r) if !self.has(3, 1) && r.reply.is_ok() => {
-                bail!("revision 2 or 3 HostReply success requires Codec::encode_success")
+                bail!("revision 2 or higher HostReply success requires Codec::encode_success")
             },
             Host::HostReply(r) => self.answer(
                 r.exchange_id,
@@ -436,15 +455,14 @@ impl Negotiated {
             Op::ParentUpdate { event } | Op::WorkerEvent { event } => {
                 let worker = matches!(c.operation, Op::WorkerEvent { .. });
                 if self.typed_events(worker)
-                    && !matches!(event.as_ref(), Event::PluginDataChanged { .. })
-                    && (self.has(if worker { 20 } else { 6 }, 5)
-                        || !matches!(
-                            event.as_ref(),
-                            Event::UserAction(..)
-                                | Event::ActionComplete(..)
-                                | Event::ModeUpdate(_)
-                                | Event::InitialKeybinds(_)
-                        ))
+                    && match event.as_ref() {
+                        Event::PluginDataChanged { .. } => self.has(if worker { 20 } else { 6 }, 6),
+                        Event::UserAction(..)
+                        | Event::ActionComplete(..)
+                        | Event::ModeUpdate(_)
+                        | Event::InitialKeybinds(_) => self.typed_actions(worker),
+                        _ => true,
+                    }
                 {
                     return self.typed(call, worker, EventSource::Typed(event));
                 }
@@ -538,11 +556,31 @@ fn host_message(packet: Packet<'_>) -> Result<Host> {
                 runner: json(i.runner)?,
             }))
         },
-        Packet::HostReplyV3(r) => {
+        Packet::HostReplyV4(ReplyV4 {
+            exchange_id,
+            next_id,
+            reply: AnswerV4::Service(s),
+        }) => {
             return Ok(Host::HostReply(v::HostReply {
-                exchange_id: r.exchange_id,
-                next_id: r.next_id,
-                reply: match r.reply {
+                exchange_id,
+                next_id,
+                reply: Ok(s.raw()?),
+            }))
+        },
+        Packet::HostReplyV4(ReplyV4 {
+            exchange_id,
+            next_id,
+            reply: AnswerV4::Previous(reply),
+        })
+        | Packet::HostReplyV3(ReplyV3 {
+            exchange_id,
+            next_id,
+            reply,
+        }) => {
+            return Ok(Host::HostReply(v::HostReply {
+                exchange_id,
+                next_id,
+                reply: match reply {
                     AnswerV3::Other(Answer::Ok(s)) => Ok(json(s.value)?),
                     AnswerV3::Other(Answer::Err(e)) => Err(e.into()),
                     AnswerV3::Configuration(s) => Ok(s.raw()?),
@@ -631,6 +669,8 @@ fn host_message(packet: Packet<'_>) -> Result<Host> {
         Packet::UpdateV5(d) => (d.call, d.event.guest(false)?),
         Packet::EventV3(d) => (d.call, d.event.guest(true)?),
         Packet::EventV4(d) => (d.call, d.event.guest(true)?),
+        Packet::UpdateV6(d) => (d.call, d.event.guest(false)?),
+        Packet::EventV6(d) => (d.call, d.event.guest(true)?),
         Packet::EventV5(d) => (d.call, d.event.guest(true)?),
         Packet::UpdateV2(d) => (d.call, Op::Update(event(d.event)?)),
         Packet::EventV2(d) => (d.call, Op::Event(event(d.event)?)),
@@ -732,12 +772,13 @@ impl Negotiated {
         let f = match message {
             Runner::Ready(_) => bail!("Ready must use JSON"),
             Runner::HostCall(c) => {
-                if self.has(2, 3) && raw_kind(&c.command).is_some_and(ConfigCommand::supports) {
-                    return self.config_call(
+                if raw_kind(&c.command).is_some_and(|kind| self.typed_call_supported(kind)) {
+                    check_raw_command(&c.command)?;
+                    return self.typed_call(
                         c.exchange_id,
                         c.actor.as_ref(),
                         c.permission_id.as_deref(),
-                        &raw_config(c.command.clone())?,
+                        &crate::decode_command(c.command.clone())?,
                     );
                 }
                 if let Some(kind) = raw_kind(&c.command).filter(|kind| Control::covers(*kind))
@@ -870,6 +911,25 @@ impl Negotiated {
     }
 }
 
+fn previous_command(command: RequestV3<'_>, typed_services: bool) -> Result<v::Json> {
+    match command {
+        RequestV3::Configuration(command) => crate::encode_command(command.guest()?),
+        RequestV3::Other(other) => {
+            let command = json(other.command)?;
+            ensure!(
+                !raw_kind(&command).is_some_and(|k| ConfigCommand::supports(k)
+                    || (typed_services && ServiceCommand::supports(k))),
+                "expected typed command"
+            );
+            ensure!(
+                Model::raw(&command)? == other.model,
+                "mismatched reply model"
+            );
+            Ok(command)
+        },
+    }
+}
+
 pub(super) fn runner_message(packet: Packet<'_>) -> Result<Runner> {
     let (
         exchange_id,
@@ -883,21 +943,10 @@ pub(super) fn runner_message(packet: Packet<'_>) -> Result<Runner> {
         error_detail,
         edit,
     ) = match packet {
-        Packet::HostCallV3(c) => {
+        Packet::HostCallV4(c) => {
             let command = match c.command {
-                RequestV3::Configuration(command) => crate::encode_command(command.guest()?)?,
-                RequestV3::Other(other) => {
-                    let command = json(other.command)?;
-                    ensure!(
-                        !raw_kind(&command).is_some_and(ConfigCommand::supports),
-                        "expected typed configuration command"
-                    );
-                    ensure!(
-                        Model::raw(&command)? == other.model,
-                        "mismatched reply model"
-                    );
-                    command
-                },
+                RequestV4::Service(s) => crate::encode_command(s.guest()?)?,
+                RequestV4::Previous(command) => previous_command(command, true)?,
             };
             return Ok(Runner::HostCall(v::HostCall {
                 exchange_id: c.exchange_id,
@@ -913,6 +962,15 @@ pub(super) fn runner_message(packet: Packet<'_>) -> Result<Runner> {
                 permission_id: c.permission_id.map(str::to_owned),
                 command: crate::encode_command(c.command.decode(c.model)?)?,
             }))
+        },
+        Packet::HostCallV3(c) => {
+            let command = previous_command(c.command, false)?;
+            return Ok(Runner::HostCall(v::HostCall {
+                exchange_id: c.exchange_id,
+                actor: c.actor.map(|s| s.map(owned)),
+                permission_id: c.permission_id.map(str::to_owned),
+                command,
+            }));
         },
         Packet::HostCallV2(c) => {
             let command = json(c.command)?;

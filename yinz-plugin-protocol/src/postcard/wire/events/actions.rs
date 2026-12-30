@@ -24,7 +24,7 @@ impl<'a> Project<'a, ids::SupervisorId> for &'a str {
 // Event actions go through the same guest projection as guarded comparisons.
 impl<'a> Project<'a, PathBuf> for &'a str {
     fn project(path: &'a PathBuf) -> Result<Self> {
-        path.to_str().context("non-UTF-8 action path")
+        path.to_str().context("non-UTF-8 command path")
     }
     fn guest(self) -> Result<PathBuf> {
         Ok(self.into())

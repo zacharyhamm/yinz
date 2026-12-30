@@ -56,7 +56,7 @@ fn frozen_panes_preserve_following_record_and_independent_revisions() -> Result<
         (4, include_bytes!("panes-v2.bin").as_slice()),
     ] {
         let selection = negotiate_revision(6, revision);
-        assert!(selection.has(7, 1) && selection.has(20, 5));
+        assert!(selection.has(7, 1) && selection.has(20, 6));
         let codec = Codec::Postcard(selection);
         let update = delivery(Event::PaneUpdate(manifest(revision == 4)), false);
         let bytes = codec.encode_host(&update)?;
@@ -95,7 +95,7 @@ fn frozen_panes_preserve_following_record_and_independent_revisions() -> Result<
 
 pub(crate) fn round_trip(event: &Event, expected: &Event) -> Result<()> {
     for (id, worker) in [(6, false), (20, true)] {
-        for revision in [3, 4, 5] {
+        for revision in [3, 4, 5, 6] {
             let codec = Codec::Postcard(negotiate_revision(id, revision));
             let frame = codec.encode_host(&delivery(event.clone(), worker))?;
             assert_eq!(&frame[6..10], &[0, id as u8, 0, revision as u8]);
@@ -332,6 +332,23 @@ fn typed_reports_match_guest_views_for_both_roles() -> Result<()> {
 }
 
 #[test]
+fn nonfinite_timer_events_fail_in_both_directions() -> Result<()> {
+    let codec = Codec::Postcard(negotiate_revision(20, 6));
+    let timer = |n| {
+        delivery(
+            Event::Timer(yinz_types::units::FractionalSeconds::new(n)),
+            true,
+        )
+    };
+    assert!(codec.encode_host(&timer(f64::INFINITY)).is_err());
+    let mut frame = codec.encode_host(&timer(0.0))?;
+    assert_eq!(frame.pop(), Some(0));
+    frame.extend_from_slice(::postcard::to_slice(&f64::NAN.to_bits(), &mut [0; 10])?);
+    assert!(codec.decode_host(&frame[4..]).is_err());
+    Ok(())
+}
+
+#[test]
 fn typed_delivery_reserves_json_for_unmigrated_events() -> Result<()> {
     let selection = negotiate_revision(20, 3);
     let packet = Packet::EventV3(DeliveryV3 {
@@ -390,7 +407,7 @@ fn every_action_kind_has_an_independent_golden_tag_and_round_trips() -> Result<(
     for e in REGISTRY.iter() {
         assert_eq!(
             e.layout.contains("ActionV1<"),
-            matches!((e.id, e.revision), (2, 3) | (6 | 20, 5))
+            matches!((e.id, e.revision), (2, 3 | 4) | (6 | 20, 5 | 6))
         );
     }
     Ok(())
@@ -449,7 +466,7 @@ fn nested_actions_follow_sdk_visibility_and_each_delivery_revision() -> Result<(
             for (input, expected) in events(new.clone()).into_iter().zip(events(visible)) {
                 let event = crate::withhold_actions(&input, withheld);
                 let bytes = codec.encode_host(&delivery(event.clone().into_owned(), worker))?;
-                assert_eq!(bytes[9], 5);
+                assert_eq!(bytes[9], 6);
                 assert_eq!(
                     codec.decode_host(&bytes[4..])?,
                     delivery(expected.clone(), worker)
@@ -648,5 +665,66 @@ fn action_payloads_preserve_launch_configuration_agent_and_session_targets() -> 
         // Plugin alias equality ignores part of the resolved launch state.
         assert_eq!(crate::encode_event(&decoded)?, crate::encode_event(&event)?);
     }
+    Ok(())
+}
+
+#[test]
+fn changed_rows_use_native_buffers_and_independent_role_revisions() -> Result<()> {
+    let mut event = crate::event_tests::changed(vec![255, 0, 128], vec![]);
+    let Event::PluginDataChanged { truncated, .. } = &mut event else {
+        panic!()
+    };
+    *truncated = false; // Independent of rows.truncated.
+    let json = crate::encode_event(&event)?;
+    for (worker, other_id) in [(false, 20), (true, 6)] {
+        let codec = Codec::Postcard(negotiate_revision(other_id, 5));
+        let native = delivery(event.clone(), worker);
+        let frame = codec.encode_host(&native)?;
+        assert_eq!(frame[9], 6);
+        assert!(frame.windows(3).any(|b| b == [255, 0, 128]));
+        assert_eq!(codec.decode_host(&frame[4..])?, native);
+        let mut raw = native.clone();
+        let HostMessage::Call(c) = &mut raw else {
+            panic!()
+        };
+        let raw_event = v1::Event {
+            event: json.clone(),
+        };
+        c.operation = if worker {
+            Operation::Event(raw_event)
+        } else {
+            Operation::Update(raw_event)
+        };
+        assert_eq!(codec.encode_host(&raw)?, frame);
+        let older = codec.encode_host(&delivery(event.clone(), !worker))?;
+        assert_eq!(older[9], 5);
+        let HostMessage::Call(c) = codec.decode_host(&older[4..])? else {
+            panic!()
+        };
+        let (Operation::Update(e) | Operation::Event(e)) = c.operation else {
+            panic!()
+        };
+        assert_eq!(e.event, json);
+    }
+    Ok(())
+}
+
+#[test]
+fn watch_event_budget_spans_all_rows_on_encode_and_decode() -> Result<()> {
+    let codec = Codec::Postcard(negotiate_revision(6, 6));
+    let change = |n| {
+        delivery(
+            crate::event_tests::changed(vec![255; MAX_BYTES - 1], vec![128; n]),
+            false,
+        )
+    };
+    assert!(codec.encode_host(&change(2)).is_err());
+    let mut frame = codec.encode_host(&change(1))?;
+    let end = frame.len();
+    assert_eq!(&frame[end - 6..], &[1, 128, 1, 1, 10, 1]);
+    frame[end - 6] = 2;
+    frame.insert(end - 4, 128);
+    let error = codec.decode_host(&frame[4..]).unwrap_err();
+    assert!(format!("{error:#}").contains("aggregate blob limit"));
     Ok(())
 }

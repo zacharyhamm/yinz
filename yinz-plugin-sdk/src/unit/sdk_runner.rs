@@ -10,6 +10,7 @@ mod notifications;
 mod observers;
 mod peers;
 mod sections;
+mod services;
 mod site;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod native {
@@ -671,6 +672,9 @@ mod native {
         // SAFETY: this single-use test executable owns its lifetime timer.
         unsafe { alarm(45) };
         let mode = env::args().nth(1).unwrap();
+        if mode == "service-check" {
+            return Ok(run(super::services::Services::default())?);
+        }
         if mode == "action-check" {
             return Ok(run(ActionCheck)?);
         }

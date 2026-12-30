@@ -1010,3 +1010,100 @@ fn postcard_action_completion_checks_populated_commands_and_resolved_tabs_before
     }
     Ok(())
 }
+
+#[test]
+fn postcard_and_json_sdk_services_dispatch_once_and_deliver_the_registered_watch() -> Result<()> {
+    use yinz_bus::background_jobs::BackgroundJob;
+    use yinz_runtime::channels::{self, SenderWithContext};
+    use yinz_storage::data_access::DataAccess;
+    use yinz_types::{
+        data::PermissionType::*, input::layout::RunPluginLocation,
+        internal_ids::AttachmentGeneration,
+    };
+    for force_json in [true, false] {
+        let root = tempfile::tempdir().context("service fixture")?;
+        let mut env = crate::test_env::test_env();
+        env.plugin_config.location = RunPluginLocation::File("plugin.kdl".into());
+        env.plugin_cwd = root.path().to_owned();
+        env.data_access = Arc::new(DataAccess::sqlite(root.path()));
+        env.plugin_id = crate::PluginId::new(9);
+        let generation = next_generation()?;
+        let _mailbox = PluginReplies::new(generation);
+        env.generation = Some(generation);
+        env.fixed_grants = true;
+        env.set_permissions([ReadFiles, WriteFiles, PluginData, RunCommands, WebAccess].into());
+        let client = crate::ClientId::for_attachment(
+            7,
+            AttachmentGeneration(
+                *uuid::Uuid::parse_str(actor().generation.as_deref().unwrap())?.as_bytes(),
+            ),
+        );
+        env.issued_actors.insert(client);
+        let (tx, jobs) = channels::unbounded();
+        env.senders.to_background_jobs = Some(SenderWithContext::new(tx));
+        let (tx, updates) = channels::unbounded();
+        env.senders.to_plugin = Some(SenderWithContext::new(tx));
+        let mut peer = start_peer(
+            "service-check",
+            true,
+            force_json,
+            move |scope, permission, pending| {
+                assert_eq!(scope, Some(actor()));
+                dispatch_scoped(
+                    &mut env,
+                    scope,
+                    permission,
+                    Some(pending.action_completion()),
+                    || pending.decode(),
+                )
+            },
+        )?;
+        assert_eq!(peer.codec(), if force_json { "json/1" } else { CAPABILITY });
+        initialize(&mut peer, false)?;
+        let load = peer.group().call(
+            Some(Entry::Enter(actor())),
+            Op::ConfiguredLoad {
+                configuration: BTreeMap::new(),
+                initial_render: false,
+            },
+        )?;
+        assert!(load.result.with_context(|| load.logs)?.loaded);
+
+        // Load is synchronous. These channels have no job executor or other
+        // writers, so any duplicate append, request or cancellation is observable.
+        assert_eq!(
+            std::fs::read(root.path().join("exchange")).context("read append")?,
+            [0, 128, 255]
+        );
+        let BackgroundJob::WebRequest(_, caller, _, _, _, body, context, stream, _, g) =
+            jobs.try_recv()?.0
+        else {
+            panic!()
+        };
+        assert_eq!((caller, g), (client, Some(generation)));
+        assert_eq!(body, [0, 128, 255]);
+        assert_eq!(context["token"], "opaque");
+        assert_eq!(stream.as_deref(), Some("stream"));
+        let BackgroundJob::CancelWebRequest(_, caller, id) = jobs.try_recv()?.0 else {
+            panic!()
+        };
+        assert_eq!((caller, id.as_str()), (client, "stream"));
+        assert!(jobs.is_empty());
+
+        let PluginInstruction::PluginReply(_, caller, g, event, claim) = updates.try_recv()?.0
+        else {
+            panic!()
+        };
+        assert_eq!((caller, g), (client, generation));
+        assert_eq!(claim.claim(), Some((client, event.clone())));
+        assert!(claim.claim().is_none());
+        let result = peer.group().call(
+            Some(Entry::Enter(actor())),
+            encode_for(&[], &event, !force_json, false)?,
+        )?;
+        result.result?;
+        assert!(result.logs.contains("service callbacks complete"));
+        assert!(updates.is_empty());
+    }
+    Ok(())
+}

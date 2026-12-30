@@ -76,9 +76,11 @@ include the prefix, one hexadecimal frame per row.
 | 2 | HostCall | RunnerToHost | 1 | yes |
 | 2 | HostCall | RunnerToHost | 2 | yes |
 | 2 | HostCall | RunnerToHost | 3 | yes |
+| 2 | HostCall | RunnerToHost | 4 | yes |
 | 3 | HostReply | HostToRunner | 1 | yes |
 | 3 | HostReply | HostToRunner | 2 | yes |
 | 3 | HostReply | HostToRunner | 3 | yes |
+| 3 | HostReply | HostToRunner | 4 | yes |
 | 4 | Finished | RunnerToHost | 1 | yes |
 | 4 | Finished | RunnerToHost | 2 | yes |
 | 5 | Load | HostToRunner | 1 | yes |
@@ -88,6 +90,7 @@ include the prefix, one hexadecimal frame per row.
 | 6 | Update | HostToRunner | 3 | yes |
 | 6 | Update | HostToRunner | 4 | yes |
 | 6 | Update | HostToRunner | 5 | yes |
+| 6 | Update | HostToRunner | 6 | yes |
 | 7 | Tick | HostToRunner | 1 | yes |
 | 8 | RetireClient | HostToRunner | 1 | yes |
 | 9 | PermissionResult | HostToRunner | 1 | yes |
@@ -110,6 +113,7 @@ include the prefix, one hexadecimal frame per row.
 | 20 | Event | HostToRunner | 3 | no |
 | 20 | Event | HostToRunner | 4 | no |
 | 20 | Event | HostToRunner | 5 | no |
+| 20 | Event | HostToRunner | 6 | no |
 | 21 | ControlCall | RunnerToHost | 1 | no |
 | 22 | ControlSuccess | HostToRunner | 1 | no |
 
@@ -161,7 +165,7 @@ Scripted Rust hosts should build a success with `Granted::new(kind, reply)`
 using the received command's kind, then call
 `Codec::encode_success(id, next_id, success)`. For example, acknowledge
 Subscribe with `TypedReply::Unit(())`. The generic `Codec::encode_host`
-rejects successful revision 2 and 3 HostReply messages because they lack the
+rejects successful revision 2 and later HostReply messages because they lack the
 command needed to select the tag. Use `Codec::encode_denial` for errors.
 
 Before dispatch, validate the grant and its successor, the acting scope,
@@ -179,6 +183,23 @@ An error or guarded conflict consumes the usual grant. A conflict is a
 successful Rebind outcome. Menu commands carry actions even though menu
 reports omit them. Configuration node arguments, properties and action
 property values use bounded JSON leaves. Setting ranges carry finite f64 bits.
+
+Revision 4 wraps revision 3 in tag 0, including denials. Tag 1 carries
+[service commands](../yinz-plugin-protocol/src/postcard/wire/events/services.rs)
+and their successes. Request and success use the same command index, in
+declaration order. Use this path for raw SDK calls too. The earlier family
+cannot carry these commands in revision 4. Preserve agent and browser
+payloads as strings and plugin-defined project values as opaque JSON.
+Paths used by commands must be valid UTF-8.
+
+Update and Event revision 6 use tag 0 for revision 5 events except
+PluginDataChanged. Tag 1 carries the watch ID, [rows](../yinz-plugin-protocol/src/postcard/wire/events/store.rs)
+and the event's own truncation flag. Rows retain their columns, ordered
+cells, truncation and cursor. Defaults, mutations, predicates and reads
+share the same value tags. Real numbers and timer delays use finite f64
+bits. Allow up to 64 MiB per command buffer or Git probe field. For data
+replies and change events the same limit covers all blobs together.
+A watch requires a delivery path for the initiating role.
 
 ### Actions and bindings
 

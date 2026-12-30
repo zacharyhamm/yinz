@@ -14,11 +14,12 @@ fn received(codec: &Codec, session: &v::Session, frame: &[u8]) -> Result<PluginC
     codec.pending(session, call.command).decode()
 }
 
-fn control_codecs() -> [Codec; 5] {
+fn control_codecs() -> [Codec; 6] {
     [
         Codec::Json,
         peer(|id, rev| id < 21 && rev == 1),
         peer(|id, rev| id < 21 && rev <= 2),
+        peer(|id, rev| id < 21 && rev <= 3),
         peer(|id, _| id < 21),
         peer(|_, _| true),
     ]
@@ -266,7 +267,7 @@ fn both_peers_require_the_pair_and_original_model() -> Result<()> {
             .is_err());
         assert!(received(&partial, &session, &valid).is_err());
     }
-    for revision in [1, 2, 3] {
+    for revision in [1, 2, 3, 4] {
         let older = peer(|id, rev| id < 21 && rev <= revision);
         // Match the outer callback revision so the rejection tests the control pair.
         let paired = peer(|_, rev| rev <= revision);
@@ -321,7 +322,7 @@ fn both_peers_require_the_pair_and_original_model() -> Result<()> {
 }
 
 #[test]
-fn configuration_and_control_unit_successes_are_not_interchangeable() -> Result<()> {
+fn typed_unit_successes_are_not_interchangeable() -> Result<()> {
     let codec = peer(|_, _| true);
     let session = session(false);
     let exchange = |command: PluginCommand| -> Result<_> {
@@ -330,14 +331,19 @@ fn configuration_and_control_unit_successes_are_not_interchangeable() -> Result<
         let frame = codec.encode_success(3, 4, Granted::new(kind, TypedReply::Unit(()))?)?;
         Ok((sent.command, frame))
     };
-    let (config, configured) = exchange(PluginCommand::Reconfigure("mode".into(), false))?;
-    let (control, written) = exchange(PluginCommand::Write(vec![0, 255]))?;
-    assert!(codec
-        .decode_answer(&configured[HEADER_LEN..], &control)
-        .is_err());
-    assert!(codec
-        .decode_answer(&written[HEADER_LEN..], &config)
-        .is_err());
+    let exchanges = [
+        exchange(PluginCommand::Reconfigure("mode".into(), false))?,
+        exchange(PluginCommand::Write(vec![0, 255]))?,
+        exchange(PluginCommand::ExecCmd(vec!["echo".into()]))?,
+    ];
+    for (i, (expected, _)) in exchanges.iter().enumerate() {
+        for (j, (_, frame)) in exchanges.iter().enumerate() {
+            assert_eq!(
+                codec.decode_answer(&frame[HEADER_LEN..], expected).is_ok(),
+                i == j
+            );
+        }
+    }
     Ok(())
 }
 

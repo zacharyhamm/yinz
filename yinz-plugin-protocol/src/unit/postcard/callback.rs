@@ -391,9 +391,10 @@ fn configuration_commands_bind_typed_and_raw_successes_across_revisions() -> Res
         Codec::Json,
         peer(|_, r| r == 1),
         peer(|_, r| r <= 2),
+        peer(|_, r| r <= 3),
         peer(|_, _| true),
     ] {
-        let native = matches!(&codec, Codec::Postcard(n) if n.has(2, 3));
+        let native = matches!(&codec, Codec::Postcard(n) if n.has(2, 3) || n.has(2, 4));
         for (command, value) in &pairs {
             let kind = CommandType::from(command);
             let raw = crate::encode_command(command.clone())?;
@@ -613,7 +614,7 @@ fn repeated_action_context_is_bounded_before_origin_population() -> Result<()> {
         for (action, large, fits) in cases {
             let rejected = PluginCommand::RunAction(action.clone(), large);
             // Bypass preparation to verify the host independently refuses it.
-            let frame = n.config_call(3, None, None, &rejected)?;
+            let frame = n.typed_call(3, None, None, &rejected)?;
             let Response::HostCall(call) = codec.decode_response(&frame[HEADER_LEN..])? else {
                 panic!()
             };
@@ -742,3 +743,5 @@ fn recursive_tiled_layouts_and_configuration_children_are_bounded() -> Result<()
 
 #[path = "controls.rs"]
 mod controls;
+#[path = "callback/services.rs"]
+mod services;

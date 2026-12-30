@@ -1,5 +1,6 @@
 //! Command admission and the correlated reply on the already negotiated stream.
 //! Revision 3 binds configuration callbacks to their binary success type.
+//! Revision 4 binds service requests to command-specific binary replies.
 //! Typed controls share the v1 actor, grant, permission and dispatch path.
 use super::*;
 use crate::{reply_model, v1 as v, ReplyModel, TypedReply};
@@ -70,6 +71,7 @@ pub struct Granted {
 enum Payload {
     Configuration(CommandType, Box<TypedReply>),
     Control(CommandType, Box<TypedReply>),
+    Service(CommandType, Box<TypedReply>),
     Native(Box<TypedReply>),
     Legacy(v::Json),
 }
@@ -119,6 +121,19 @@ macro_rules! models {
                     Payload::Configuration(kind, Box::new(reply))
                 } else if Control::covers(kind) {
                     Payload::Control(kind, Box::new(reply))
+                } else if ServiceCommand::supports(kind) {
+                    // These paths can contain native bytes. Keep the producer's
+                    // v1 guest diagnostic before the dispatch scope is released.
+                    let path = match &reply {
+                        TypedReply::Pick(Some(request)) => Some(&request.cwd),
+                        TypedReply::ProjectConfig(snapshot) => Some(&snapshot.root),
+                        _ => None,
+                    };
+                    if let Some(path) = path {
+                        path.to_str().context("path contains invalid UTF-8 characters")
+                            .context("yinz's answer could not be serialized")?;
+                    }
+                    Payload::Service(kind, Box::new(reply))
                 } else if model == Model::Legacy(()) {
                     Payload::Legacy(crate::encode_host_reply(&kind, reply)?)
                 } else {
@@ -132,6 +147,7 @@ macro_rules! models {
                 match &self.payload {
                     Payload::Configuration(_, reply) => ConfigSuccess::project(reply)?.raw(),
                     Payload::Control(_, reply) => control_json(reply),
+                    Payload::Service(kind, reply) => ServiceSuccess::project(*kind, reply)?.raw(),
                     Payload::Legacy(value) => Ok(value.clone()),
                     Payload::Native(reply) => match reply.as_ref() {
                         $(TypedReply::$name(value) => serde_json::to_value(value).context("inspect reply"),)*
@@ -146,10 +162,18 @@ macro_rules! models {
                 let Granted { model, payload } = success;
                 match payload {
                     Payload::Configuration(kind, reply) => {
-                        if let Self::Postcard(n) = self && n.has(3, 3) {
+                        if let Self::Postcard(n) = self && (n.has(3, 3) || n.has(3, 4)) {
                             let answer = ConfigSuccess::project(&reply)?;
-                            n.encode(HostToRunner, &Packet::HostReplyV3(ReplyV3 {
-                                exchange_id: id, next_id: next, reply: AnswerV3::Configuration(Box::new(answer))
+                            n.previous_answer(id, next, AnswerV3::Configuration(Box::new(answer)))
+                        } else {
+                            self.answer(id, next, model, Ok(crate::encode_host_reply(&kind, *reply)?))
+                        }
+                    },
+                    Payload::Service(kind, reply) => {
+                        if let Self::Postcard(n) = self && n.has(3, 4) {
+                            let answer = ServiceSuccess::project(kind, &reply)?;
+                            n.encode(HostToRunner, &Packet::HostReplyV4(ReplyV4 {
+                                exchange_id: id, next_id: next, reply: AnswerV4::Service(Box::new(answer))
                             }))
                         } else {
                             self.answer(id, next, model, Ok(crate::encode_host_reply(&kind, *reply)?))
@@ -236,9 +260,45 @@ pub(super) fn check_raw_depth(value: &v::Json) -> Result<()> {
     check(value, 0, 0)
 }
 
-pub(super) fn raw_config(value: v::Json) -> Result<PluginCommand> {
-    check_raw_depth(&value)?;
+fn raw_command(value: v::Json) -> Result<PluginCommand> {
+    check_raw_command(&value)?;
     crate::decode_command(value)
+}
+
+pub(super) fn check_raw_command(value: &v::Json) -> Result<()> {
+    check_raw_depth(value)?;
+    check_launch_fields(value)
+}
+
+// Serde normally ignores new struct fields. A future execution target
+// must never silently turn into a local launch on an older projection.
+// AgentSpawnSpec itself already denies unknown fields.
+fn check_launch_fields(value: &v::Json) -> Result<()> {
+    let allowed: &[&str] = match raw_kind(value) {
+        Some(CommandType::SpawnAgent) => &[
+            "spec",
+            "source_directory",
+            "cwd",
+            "name",
+            "context",
+            "start_suppressed",
+        ],
+        Some(CommandType::RestartAgentPane) => &["pane_id", "prompt", "session", "context"],
+        _ => return Ok(()),
+    };
+    if let Some(fields) = value
+        .as_object()
+        .and_then(|m| m.values().next())
+        .and_then(v::Json::as_object)
+    {
+        for key in fields.keys() {
+            ensure!(
+                allowed.contains(&key.as_str()),
+                "unrecognized launch field {key}"
+            );
+        }
+    }
+    Ok(())
 }
 
 // JSON containers do not correspond to domain levels. Check the same
@@ -329,6 +389,7 @@ pub enum ExpectedReply {
     Previous(Model),
     Configuration(CommandType),
     Control(CommandType),
+    Service(CommandType),
 }
 impl From<&Model> for ExpectedReply {
     fn from(model: &Model) -> Self {
@@ -360,6 +421,7 @@ enum Body<'a> {
     Text(&'a str, Option<Model>),
     V3(RequestV3<'a>),
     Control(Box<Control<'a>>, ControlModel),
+    V4(RequestV4<'a>),
 }
 
 // Read one tag without allocating an object or traversing nested values into
@@ -385,6 +447,7 @@ impl<'de> de::Visitor<'de> for CommandTag {
 
 impl CommandBody<'_> {
     fn decode(self, codec: &Codec) -> Result<PluginCommand> {
+        let v4 = matches!(self.0, Body::V4(_));
         let (text, model, other) = match self.0 {
             Body::Control(command, model) => {
                 ensure!(
@@ -394,8 +457,12 @@ impl CommandBody<'_> {
                 return command.decode(model);
             },
             Body::Text(text, model) => (text, model, false),
-            Body::V3(RequestV3::Other(c)) => (c.command.0, Some(c.model), true),
-            Body::V3(RequestV3::Configuration(c)) => return c.guest(),
+            Body::V3(RequestV3::Other(c)) | Body::V4(RequestV4::Previous(RequestV3::Other(c))) => {
+                (c.command.0, Some(c.model), true)
+            },
+            Body::V3(RequestV3::Configuration(c))
+            | Body::V4(RequestV4::Previous(RequestV3::Configuration(c))) => return c.guest(),
+            Body::V4(RequestV4::Service(c)) => return c.guest(),
         };
         let kind = serde_json::Deserializer::from_str(text)
             .deserialize_any(CommandTag)
@@ -403,6 +470,10 @@ impl CommandBody<'_> {
         ensure!(
             !other || !ConfigCommand::supports(kind),
             "configuration command requires typed payload"
+        );
+        ensure!(
+            !v4 || !ServiceCommand::supports(kind),
+            "service command requires typed payload"
         );
         let required = Model::for_kind(kind)?;
         ensure!(
@@ -418,15 +489,17 @@ impl CommandBody<'_> {
             serde_json::from_str(text).context("decode plugin command")
         } else {
             let value = v::literal::parse(text).context("read legacy command")?;
-            if matches!(
-                kind,
-                CommandType::RunAction
-                    | CommandType::RebindKeys
-                    | CommandType::RebindKeysGuarded
-                    | CommandType::SetContextMenu
-                    | CommandType::SetInputLayer
-            ) {
-                raw_config(value)
+            if ServiceCommand::supports(kind)
+                || matches!(
+                    kind,
+                    CommandType::RunAction
+                        | CommandType::RebindKeys
+                        | CommandType::RebindKeysGuarded
+                        | CommandType::SetContextMenu
+                        | CommandType::SetInputLayer
+                )
+            {
+                raw_command(value)
             } else {
                 let command = raw_control(kind, value)?;
                 validate_target(&command)?;
@@ -462,8 +535,10 @@ impl<'a> PendingCommand<'a> {
     pub fn text(&self) -> &str {
         match &self.body.0 {
             Body::Text(text, _) => text,
-            Body::V3(RequestV3::Other(c)) => c.command.0,
-            Body::V3(RequestV3::Configuration(_)) | Body::Control(..) => "",
+            Body::V3(RequestV3::Other(c)) | Body::V4(RequestV4::Previous(RequestV3::Other(c))) => {
+                c.command.0
+            },
+            Body::V3(RequestV3::Configuration(_)) | Body::V4(_) | Body::Control(..) => "",
         }
     }
 }
@@ -576,7 +651,7 @@ impl Codec {
     fn check_pair(&self) -> Result<()> {
         if let Self::Postcard(n) = self {
             ensure!(
-                (1..=3).any(|rev| n.has(2, rev) && n.has(3, rev)),
+                (1..=4).any(|rev| n.has(2, rev) && n.has(3, rev)),
                 "no matching HostReply revision"
             );
             ensure!(n.has(4, 1) || n.has(4, 2), "missing Finished");
@@ -601,6 +676,7 @@ impl Codec {
         use PluginCommand::*;
         let worker = session.is_worker();
         check_command_actions(command)?;
+        check_filters(command)?;
         if matches!(command, Subscribe(_) | Unsubscribe(_)) {
             ensure!(!worker, "workers cannot Subscribe or Unsubscribe");
         }
@@ -608,7 +684,7 @@ impl Codec {
         if let RunAction(action, context) = command {
             let (bytes, items) = match self {
                 Self::Json => (v::MAX_FRAME, usize::MAX),
-                Self::Postcard(n) if n.has(event_id, 5) => (v::MAX_FRAME, MAX_ITEMS),
+                Self::Postcard(n) if n.typed_actions(worker) => (v::MAX_FRAME, MAX_ITEMS),
                 Self::Postcard(_) => (MAX_JSON, MAX_ITEMS),
             };
             check_context_copies(action, context, bytes, items)?;
@@ -620,7 +696,7 @@ impl Codec {
                     typed || n.has(event_id, 1) || n.has(event_id, 2),
                     "missing action completion"
                 );
-                if !n.has(event_id, 5)
+                if !n.typed_actions(worker)
                     && let RunAction(action, _) = command
                 {
                     // Reject large byte arrays before building the legacy
@@ -632,7 +708,10 @@ impl Codec {
                     );
                 }
             }
-            if !typed && let Some(failure) = completion_failure(command) {
+            check_completion_id(command, typed)?;
+            if typed {
+                check_native_completion(command)?;
+            } else if let Some(failure) = completion_failure(command) {
                 let failure = failure.context("project Postcard completion")?;
                 let body = if n.separates_event_tag(worker) {
                     failure
@@ -654,6 +733,14 @@ impl Codec {
                 Subscribe(_)
                 | SubscribePaneOutput(_)
                 | CallCommand { .. }
+                | ScanHostFolder(_)
+                | ChangeHostFolder(_)
+                | WatchFilesystem
+                | AgentControl { .. }
+                | AgentView { .. }
+                | DataWatch { .. }
+                | SpawnAgent { .. }
+                | RestartAgentPane { .. }
                 | RunCommand(..)
                 | WebRequest(..)
                 | SetTimeout(_)
@@ -665,6 +752,7 @@ impl Codec {
                         "unsupported event delivery"
                     );
                 },
+                HttpSection { .. } => ensure!(available(16), "unsupported web delivery"),
                 CommandPalette(_) => ensure!(available(15), "unsupported palette delivery"),
                 SetCommands(_) => ensure!(available(14), "unsupported pipe delivery"),
                 PostMessageTo(_) => ensure!(n.has(19, 1), "unsupported worker message"),
@@ -690,32 +778,34 @@ impl Codec {
         };
         if let Self::Postcard(n) = self
             && let Some(kind) = kind
-            && (ConfigCommand::supports(kind) || (Control::covers(kind) && n.controls()?))
+            && (ConfigCommand::supports(kind)
+                || ServiceCommand::supports(kind)
+                || (Control::covers(kind) && n.controls()?))
         {
-            let config = ConfigCommand::supports(kind);
+            let control = Control::covers(kind);
             let command = match call.command {
                 Request::Typed(c) => c,
-                Request::Raw(value) if config => Box::new(raw_config(value)?),
-                Request::Raw(value) => Box::new(raw_control(kind, value)?),
+                Request::Raw(value) if control => Box::new(raw_control(kind, value)?),
+                Request::Raw(value) => Box::new(raw_command(value)?),
             };
-            if config && !n.has(2, 3) {
-                // Preflight recursive inputs before the legacy JSON
-                // projection. Its serializer cannot safely bound itself.
-                ConfigCommand::project(&command)?.check(&mut Budget::default(), 0)?;
-                call.command = Request::Typed(command);
-            } else {
+            if control || n.typed_call_supported(kind) {
                 self.admit(session, &command)?;
                 let actor = call.actor.as_ref();
                 let permission = call.permission_id.as_deref();
-                let (expected, frame) = if config {
-                    (
-                        ExpectedReply::Configuration(kind),
-                        n.config_call(call.exchange_id, actor, permission, &command)?,
-                    )
-                } else {
+                let (expected, frame) = if control {
                     (
                         ExpectedReply::Control(kind),
                         n.control(call.exchange_id, actor, permission, &command)?,
+                    )
+                } else {
+                    let expected = if ConfigCommand::supports(kind) {
+                        ExpectedReply::Configuration(kind)
+                    } else {
+                        ExpectedReply::Service(kind)
+                    };
+                    (
+                        expected,
+                        n.typed_call(call.exchange_id, actor, permission, &command)?,
                     )
                 };
                 codec
@@ -731,6 +821,11 @@ impl Codec {
                     frame,
                 ));
             }
+            // Bound recursion before entering the legacy serializer.
+            if ConfigCommand::supports(kind) {
+                ConfigCommand::project(&command)?.check(&mut Budget::default(), 0)?;
+            }
+            call.command = Request::Typed(command);
         }
         let model = match call.command {
             Request::Typed(command) => {
@@ -750,6 +845,7 @@ impl Codec {
                 if let Some(kind) = kind {
                     raw_target(kind, command)?;
                 }
+                check_launch_fields(command)?;
                 Model::raw(command)?
             },
         };
@@ -804,6 +900,12 @@ impl Codec {
                         Body::Control(c.command, c.model),
                     )
                 },
+                Packet::HostCallV4(c) => (
+                    c.exchange_id,
+                    c.actor.map(|a| a.map(lifecycle::owned)),
+                    c.permission_id.map(str::to_owned),
+                    Body::V4(c.command),
+                ),
                 Packet::HostCallV3(c) => (
                     c.exchange_id,
                     c.actor.map(|a| a.map(lifecycle::owned)),
@@ -924,10 +1026,35 @@ impl Codec {
                         Answer::Err(e) => Err(e.into()),
                     },
                 ),
-                Packet::HostReplyV3(r) => (
-                    r.exchange_id,
-                    r.next_id,
-                    match r.reply {
+                Packet::HostReplyV4(ReplyV4 {
+                    exchange_id,
+                    next_id,
+                    reply: AnswerV4::Service(success),
+                }) => {
+                    let (kind, reply) = success.guest()?;
+                    ensure!(
+                        matches!(expected, ExpectedReply::Service(k) if k == kind),
+                        "unexpected service success for {kind}"
+                    );
+                    (
+                        exchange_id,
+                        next_id,
+                        Ok(CallbackSuccess::Native(kind, Box::new(reply))),
+                    )
+                },
+                Packet::HostReplyV4(ReplyV4 {
+                    exchange_id,
+                    next_id,
+                    reply: AnswerV4::Previous(reply),
+                })
+                | Packet::HostReplyV3(ReplyV3 {
+                    exchange_id,
+                    next_id,
+                    reply,
+                }) => (
+                    exchange_id,
+                    next_id,
+                    match reply {
                         AnswerV3::Other(Answer::Err(e)) => Err(e.into()),
                         AnswerV3::Other(Answer::Ok(success)) => Ok(previous(success)?),
                         AnswerV3::Configuration(success) => {
@@ -976,6 +1103,52 @@ pub fn native_failure_event(
     } else {
         Event::RunCommandResult(Some(2), vec![], reason, context)
     }
+}
+
+// A typed request can be paired with an older JSON event. Agent replies
+// additionally quote the ID inside the CustomMessage payload. Leave room
+// for the envelope and a terminal failure, as for command contexts below.
+fn check_completion_id(command: &PluginCommand, typed: bool) -> Result<()> {
+    use yinz_types::pick::PickCommand;
+    let (id, nested) = match command {
+        PluginCommand::WebRequest(_, _, _, _, _, Some(id), _)
+        | PluginCommand::Pick(PickCommand::Start { request_id: id, .. }) => (id, false),
+        PluginCommand::AgentControl { id, .. } | PluginCommand::AgentView { id, .. } => (id, true),
+        _ => return Ok(()),
+    };
+    let limit = if typed { v::MAX_FRAME } else { MAX_JSON } - 256;
+    ensure!(id.len() <= limit, "completion ID exceeds event budget");
+    // Even a doubly escaped control character fits in eight bytes.
+    if id.len() <= limit / 8 || (typed && !nested) {
+        return Ok(());
+    }
+    let codec = FrameCodec::new(limit);
+    let quoted = codec.encode_json(id).context("quote completion ID")?;
+    if nested && !typed {
+        let payload = std::str::from_utf8(&quoted[HEADER_LEN..]).context("read quoted ID")?;
+        codec.encode_json(payload).context("quote agent event ID")?;
+    }
+    Ok(())
+}
+
+// The typed failure has no additional variable-length sequences. Reserve
+// space for the reason, two grants, the largest actor and all event tags.
+// Each pair contributes at most two five-byte lengths in addition to text.
+fn check_native_completion(command: &PluginCommand) -> Result<()> {
+    let context = match command {
+        PluginCommand::RunCommand(_, _, _, context, ..)
+        | PluginCommand::WebRequest(_, _, _, _, context, ..) => context,
+        _ => return Ok(()),
+    };
+    let size = context
+        .iter()
+        .map(|(k, v)| k.len() + v.len() + 10)
+        .sum::<usize>();
+    ensure!(
+        size <= v::MAX_FRAME - 256,
+        "request context exceeds Postcard completion budget"
+    );
+    Ok(())
 }
 
 fn completion_failure(command: &PluginCommand) -> Option<Result<v::Json>> {
@@ -1030,22 +1203,70 @@ impl Negotiated {
         )
     }
 
-    pub(super) fn config_call(
+    pub(super) fn typed_call_supported(&self, kind: CommandType) -> bool {
+        self.has(2, 4) && (ServiceCommand::supports(kind) || ConfigCommand::supports(kind))
+            || self.has(2, 3) && ConfigCommand::supports(kind)
+    }
+
+    pub(super) fn typed_call(
         &self,
         exchange_id: u64,
         actor: Option<&Option<v::Actor>>,
         permission_id: Option<&str>,
         command: &PluginCommand,
     ) -> Result<Vec<u8>> {
-        self.encode(
-            RunnerToHost,
-            &Packet::HostCallV3(CallV3 {
+        let actor = actor.map(|a| a.as_ref().map(lifecycle::actor));
+        let packet = if ServiceCommand::supports(command.into()) {
+            Packet::HostCallV4(CallV4 {
                 exchange_id,
-                actor: actor.map(|a| a.as_ref().map(lifecycle::actor)),
+                actor,
+                permission_id,
+                command: RequestV4::Service(Box::new(ServiceCommand::project(command)?)),
+            })
+        } else {
+            self.previous_call(CallV3 {
+                exchange_id,
+                actor,
                 permission_id,
                 command: RequestV3::Configuration(Box::new(ConfigCommand::project(command)?)),
-            }),
-        )
+            })
+        };
+        self.encode(RunnerToHost, &packet)
+    }
+
+    fn previous_call<'a>(&self, c: CallV3<'a>) -> Packet<'a> {
+        if self.has(2, 4) {
+            Packet::HostCallV4(CallV4 {
+                exchange_id: c.exchange_id,
+                actor: c.actor,
+                permission_id: c.permission_id,
+                command: RequestV4::Previous(c.command),
+            })
+        } else {
+            Packet::HostCallV3(c)
+        }
+    }
+
+    fn previous_answer(
+        &self,
+        exchange_id: u64,
+        next_id: u64,
+        reply: AnswerV3<'_>,
+    ) -> Result<Vec<u8>> {
+        let packet = if self.has(3, 4) {
+            Packet::HostReplyV4(ReplyV4 {
+                exchange_id,
+                next_id,
+                reply: AnswerV4::Previous(reply),
+            })
+        } else {
+            Packet::HostReplyV3(ReplyV3 {
+                exchange_id,
+                next_id,
+                reply,
+            })
+        };
+        self.encode(HostToRunner, &packet)
     }
 
     pub(super) fn callback(
@@ -1057,8 +1278,8 @@ impl Negotiated {
         text: &str,
     ) -> Result<Vec<u8>> {
         let actor = actor.map(|a| a.as_ref().map(lifecycle::actor));
-        let packet = if self.has(2, 3) {
-            Packet::HostCallV3(CallV3 {
+        let packet = if self.has(2, 3) || self.has(2, 4) {
+            self.previous_call(CallV3 {
                 exchange_id,
                 actor,
                 permission_id,
@@ -1105,12 +1326,8 @@ impl Negotiated {
                 },
                 Err(ref e) => Answer::Err(e),
             };
-            if self.has(3, 3) {
-                Packet::HostReplyV3(ReplyV3 {
-                    exchange_id,
-                    next_id,
-                    reply: AnswerV3::Other(reply),
-                })
+            if self.has(3, 3) || self.has(3, 4) {
+                return self.previous_answer(exchange_id, next_id, AnswerV3::Other(reply));
             } else {
                 Packet::HostReplyV2(BoundReply {
                     exchange_id,

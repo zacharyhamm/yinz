@@ -83,10 +83,13 @@ integer!(u32, u8);
 
 impl Project<'_, units::FractionalSeconds> for u64 {
     fn project(v: &units::FractionalSeconds) -> Result<Self> {
+        ensure!(v.get().is_finite(), "nonfinite timer");
         Ok(v.get().to_bits())
     }
     fn guest(self) -> Result<units::FractionalSeconds> {
-        Ok(units::FractionalSeconds::new(f64::from_bits(self)))
+        let seconds = f64::from_bits(self);
+        ensure!(seconds.is_finite(), "nonfinite timer");
+        Ok(units::FractionalSeconds::new(seconds))
     }
 }
 impl Project<'_, Duration> for (u64, u32) {
@@ -488,3 +491,8 @@ pub use actions::*;
 
 mod configuration;
 pub use configuration::*;
+
+mod store;
+pub use store::*;
+mod services;
+pub use services::{AnswerV4, CallV4, ReplyV4, RequestV4, ServiceCommand, ServiceSuccess};

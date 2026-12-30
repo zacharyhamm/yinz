@@ -123,6 +123,19 @@ fn samples() -> Vec<Packet<'static>> {
             None,
         )
     });
+    static CHANGED: LazyLock<Event> =
+        LazyLock::new(|| crate::event_tests::changed(vec![255, 0], vec![]));
+    static WRITE: LazyLock<yinz_types::data::PluginCommand> =
+        LazyLock::new(|| yinz_types::data::PluginCommand::FsWrite {
+            path: "/data/f".into(),
+            contents: vec![255, 0, 128],
+            append: true,
+            create_dirs: false,
+        });
+    let change = || DeliveryV6 {
+        call: call(),
+        event: EventV6::project(&CHANGED).unwrap(),
+    };
     let delivery = || Delivery {
         call: call(),
         payload: Data::Json(Json("{}")),
@@ -163,6 +176,12 @@ fn samples() -> Vec<Packet<'static>> {
             permission_id: None,
             command: RequestV3::Configuration(Box::new(ConfigCommand::GetLayoutDir(()))),
         }),
+        Packet::HostCallV4(CallV4 {
+            exchange_id: 3,
+            actor: Some(None),
+            permission_id: None,
+            command: RequestV4::Service(Box::new(ServiceCommand::project(&WRITE).unwrap())),
+        }),
         Packet::HostReply(HostReply {
             exchange_id: 3,
             next_id: 4,
@@ -180,6 +199,11 @@ fn samples() -> Vec<Packet<'static>> {
             exchange_id: 3,
             next_id: 4,
             reply: AnswerV3::Configuration(Box::new(ConfigSuccess::String("/l"))),
+        }),
+        Packet::HostReplyV4(ReplyV4 {
+            exchange_id: 3,
+            next_id: 4,
+            reply: AnswerV4::Service(Box::new(ServiceSuccess::FsWrite(true))),
         }),
         Packet::Finished(Finished {
             exchange_id: 4,
@@ -235,6 +259,7 @@ fn samples() -> Vec<Packet<'static>> {
             call: call(),
             event: EventV5::project(&USER).unwrap(),
         }),
+        Packet::UpdateV6(change()),
         Packet::Tick(call()),
         Packet::RetireClient(RetireClient {
             call: call(),
@@ -308,6 +333,7 @@ fn samples() -> Vec<Packet<'static>> {
             call: call(),
             event: EventV5::InitialKeybinds(vec![]),
         }),
+        Packet::EventV6(change()),
         Packet::ControlCall(ControlCall {
             exchange_id: 3,
             actor: Some(Some(Actor {
