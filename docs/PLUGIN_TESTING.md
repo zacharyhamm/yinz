@@ -103,6 +103,34 @@ for the v1 peer and [reference replay](../yinz-plugin-host/src/unit/plugin_tests
 for historical traces. The [JSON v1 delivery baseline](PLUGIN_DELIVERY_BASELINE.md)
 measures real parent and worker callbacks in an opt-in host test.
 
+### Codec release checks
+
+1. Verify the [registry and transcript](PLUGIN_POSTCARD.md#compatibility-checks),
+   JSON schema, mixed-release processes and independent binary peers.
+   Use the local object for the last shipped release and its locked
+   dependencies. Record both commits, negotiated versions and any
+   limitations. A fallback to JSON is expected with a JSON-only peer.
+   It invalidates an intended binary comparison.
+2. Run the checks below for the default, forced JSON, legacy Initialize,
+   interrupted selection, the JSON-only walkthrough and the Rust examples.
+   The existing fixtures need no new SDK or codec dependency.
+3. Repeat the [delivery comparison](PLUGIN_DELIVERY_COMPARISON.md#reproduce)
+   for a codec change. Review per-case regressions as well as total
+   allocation, wire and CPU costs. Include the results, supported revisions
+   and [rollback instructions](PLUGIN_POSTCARD.md#diagnostics-and-rollback)
+   in release notes.
+4. In a disposable session, exercise a trusted plugin with a named worker.
+   Verify each generation's codec and reply before and after forcing JSON.
+   Restore automatic selection, reload and confirm old replies cannot
+   reach the replacement. Check the previous runner can still start.
+
+```sh
+cargo x test -- -p yinz-plugin-host -p yinz-plugin-protocol -p yinz-plugin-sdk -p yinz -E 'test(manifest_worker_sdk_round_trip) + test(postcard_fallback_and_fresh_selection) + test(manifest_cli_handshake) + test(postcard_ready_accepts_an_old_hosts_large_json_initialize) + test(sdk_v1_lifecycle_one_host_call) + test(postcard_incomplete_selection)' --no-tests fail
+cargo x test -- -p yinz-plugin-protocol -p yinz-config -E 'test(documented_frames_match_goldens) + test(walkthrough_replays_framed_session) + test(plugin_runners_parse_roundtrip) + test(complete_manifest_inventory) + test(validates_the_documented) + test(validates_workspace_member_build_example)' --no-tests fail
+cargo x test -- -p yinz -p yinz-plugin-sdk -E 'test(plugins_docs_) + test(the_documented_revision_is_the_one_whose_version_the_host_knows)' --no-tests fail
+cargo x test -- -p rust-clock -p rust-plugin-examples --no-tests fail
+```
+
 ### Manifest paths
 
 On Linux and macOS, the fixture guard requires the native capabilities and

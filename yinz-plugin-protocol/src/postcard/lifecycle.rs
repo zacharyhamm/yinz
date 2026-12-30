@@ -9,6 +9,7 @@ use yinz_types::data::{Event, PaneId, PipeMessage, PipeSource};
 use yinz_types::internal_ids::PluginId;
 use Direction::{HostToRunner, RunnerToHost};
 
+/// Legacy opt-in for pre-rollout peers. Current hosts and SDKs ignore it.
 pub const TEST_POSTCARD: &str = "YINZ_TEST_PLUGIN_POSTCARD";
 pub const FORCE_JSON: &str = "YINZ_PLUGIN_FORCE_JSON";
 

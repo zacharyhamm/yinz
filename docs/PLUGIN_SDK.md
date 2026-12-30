@@ -65,6 +65,23 @@ so skip `--handshake`. Commit `Cargo.lock` and rebuild with `--locked`.
 After a successful build, run `yinz plugins reload ./plugin.kdl`.
 See [offline builds](../yinz-plugin-sdk/DEPENDENCIES.md) in the repository.
 
+### Transport and upgrades
+
+The standalone pin above uses JSON v1. In this checkout, `run` advertises
+`yinz-postcard/1` automatically on stdio. A matching host normally selects
+Postcard. A JSON-only host can still send Initialize directly. Keep
+using the same hooks, commands and typed replies on either path. The SDK
+owns negotiation for each parent and named worker. Even raw commands
+must satisfy the selected command and reply models.
+
+Test with a real host after upgrading the SDK. The in-process Harness
+does not exercise subprocess negotiation. Check `yinz plugins log TARGET`
+for each role's codec and generation. Rebuild and reload after changing
+a runner. To pin the SDK to JSON, set `YINZ_PLUGIN_FORCE_JSON=1` in its
+launch environment before reload. The same setting on the server suppresses
+offers to all runners. See the [frame budgets](PLUGIN_POSTCARD.md#frame-budgets)
+and [rollback procedure](PLUGIN_POSTCARD.md#diagnostics-and-rollback).
+
 ### Hooks and calls
 
 `run` negotiates v1 and initializes one mutable instance. Advertise only

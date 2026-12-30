@@ -20,12 +20,16 @@ fn command(mode: &str) -> Command {
         Command::new(std::env::var_os("YINZ_TEST_SDK_RUNNER").expect(
             "run `cargo x test -p yinz-plugin-protocol` to build and retain the SDK runner",
         ));
-    cmd.arg(mode);
+    cmd.arg(mode)
+        .env_remove(yinz_plugin_protocol::postcard::FORCE_JSON);
     cmd
 }
 fn ready(s: &Session) {
     assert_eq!(s.ready().runner.name, "yinz-plugin-sdk");
-    assert_eq!(s.ready().capabilities, ["render"]);
+    assert_eq!(
+        s.ready().capabilities,
+        ["render", yinz_plugin_protocol::postcard::CAPABILITY]
+    );
     assert_eq!(s.ready().version, 1);
 }
 fn start(mode: &str) -> Result<Peer> {
@@ -67,13 +71,9 @@ fn status() -> Value {
 
 #[test]
 fn postcard_sdk_rejects_padded_control_and_worker_without_event() -> Result<()> {
-    use yinz_plugin_protocol::postcard::{
-        Codec, Handshake, FORCE_JSON, MAX_CONTROL, TEST_POSTCARD,
-    };
+    use yinz_plugin_protocol::postcard::{Codec, Handshake, MAX_CONTROL};
     for missing_event in [false, true] {
-        let mut cmd = command("manifest-sdk");
-        cmd.env(TEST_POSTCARD, "1").env_remove(FORCE_JSON);
-        let child = ProcessSupervisor::spawn(cmd)?;
+        let child = ProcessSupervisor::spawn(command("manifest-sdk"))?;
         let end = Instant::now() + Duration::from_secs(20);
         let mut writer = Timed(child.pipes.stdin, end);
         let mut reader = Timed(child.pipes.stdout, end);
@@ -119,10 +119,8 @@ fn postcard_sdk_rejects_padded_control_and_worker_without_event() -> Result<()> 
 
 #[test]
 fn postcard_ready_accepts_an_old_hosts_large_json_initialize() -> Result<()> {
-    use yinz_plugin_protocol::postcard::{CAPABILITY, FORCE_JSON, MAX_CONTROL, TEST_POSTCARD};
-    let mut cmd = command("normal");
-    cmd.env(TEST_POSTCARD, "1").env_remove(FORCE_JSON);
-    let mut peer = Peer::spawn(cmd);
+    use yinz_plugin_protocol::postcard::{CAPABILITY, MAX_CONTROL};
+    let mut peer = Peer::spawn(command("normal"));
     peer.send(HostMessage::Hello(Hello::default()))?;
     let RunnerMessage::Ready(ready) = peer.receive()? else {
         bail!("expected Ready")

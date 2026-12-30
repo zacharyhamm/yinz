@@ -1,6 +1,7 @@
 //! See docs/PLUGIN_DELIVERY_BASELINE.md for measurement boundaries.
 use super::*;
 use crate::delivery::{self, probe};
+use yinz_plugin_protocol::postcard::{CAPABILITY, FORCE_JSON};
 use yinz_types::{
     data::{DataRows, DataValue, ModeInfo, PaneInfo, PaneManifest, SessionInfo},
     input::actions::Action,
@@ -114,6 +115,18 @@ impl Peer {
             plugin =
                 plugin.with_configuration(BTreeMap::from([("separate".into(), "true".into())]));
         }
+        // Observe the real handshake outside the measurement window. A
+        // successful JSON fallback would otherwise look like a binary run.
+        let selections = Arc::new(Mutex::new(HashMap::new()));
+        let observed = selections.clone();
+        let _guard = source::observe(&root.join("plugin.kdl"), move |generation, phase| {
+            if let source::Phase::Ready(runtime) = phase {
+                observed
+                    .lock()
+                    .unwrap()
+                    .insert(generation, (runtime.codec(), runtime.selected_revisions()));
+            }
+        });
         let id = start(test, plugin);
         let (instance, subs) = test
             .bridge
@@ -129,6 +142,14 @@ impl Peer {
         let workers = instance.lock().unwrap().env().workers.clone().unwrap();
         let child = workers.worker_state("probe").0;
         assert_ne!(child, workers.parent_generation);
+        let binary = std::env::var_os(FORCE_JSON).is_none_or(|v| v != "1");
+        let selections = selections.lock().unwrap();
+        for (role, generation) in [("parent", workers.parent_generation), ("worker", child)] {
+            let (codec, revisions) = &selections[&generation];
+            assert_eq!(*codec, if binary { CAPABILITY } else { "json/1" });
+            assert_eq!(revisions, if binary { &SDK_REVISIONS[..] } else { &[] });
+            println!("delivery peer {role} generation={generation} codec={codec} revisions={revisions:?}");
+        }
         Self {
             id,
             workers,

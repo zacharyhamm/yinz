@@ -27,6 +27,37 @@ consumes a response. Framing or protocol failure retires the process.
 The blocking reader consumes a full frame before a JSON decode error.
 Other failures can leave the stream between boundaries.
 
+## Choosing the wire format
+
+JSON v1 remains the common protocol. The host prefers Postcard after a
+[compatible Ready](PLUGIN_RUNNERS.md#handshake). The Hello, Ready,
+offer and selection or decline are JSON. The optional negotiation records
+have their own [control format and transcript](PLUGIN_POSTCARD.md#handshake-and-grants).
+Apply the public JSON Schema to ordinary JSON v1 messages only.
+
+After selection, keep the four-byte big-endian payload length. Follow it
+with envelope version and direction (one byte each), message ID and
+revision (two bytes each, big-endian), then the positional body. For
+example, the [golden Tick](../yinz-plugin-protocol/src/unit/postcard/frames.hex)
+is `0000000d 01 01 0007 0001 03 07 01 02 00 00 01` in hex. Its 13-byte
+payload goes from host to runner on grant 3, generation 7, actor 2
+without an attachment generation, continuing a group without restore.
+The [registry](PLUGIN_POSTCARD.md#envelope-1) pins direction, layout
+and revision per message. Never infer a layout from a release number.
+
+### Migrating a schema
+
+Keep JSON readers compatible with the previous shape. A missing field
+and an explicitly empty value may differ. For binary records, freeze
+field order, tags, defaults and all nested layouts. Add new revisions
+to each affected outer message and test both projections. For example,
+Update and Event revision 3 read the old pane name as a title with no
+display title. Revision 4 adds a presence byte to each pane. Reject a
+downgrade that would lose a present display title. Test the following
+frame too, so a bad boundary cannot consume the next grant. See the
+[pane fixtures](PLUGIN_POSTCARD.md#typed-events) and
+[support window](PLUGIN_POSTCARD.md#support-window).
+
 ## Public v1 JSON Schema
 
 Export the installed schema for validation or code generation.

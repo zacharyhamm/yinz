@@ -166,15 +166,12 @@ impl Client {
             .chain(launch.args.iter().map(|a| a.as_os_str()))
             .collect();
         let tag = format!("runner {:?} command {argv:?}", launch.label);
-        // Only the host environment can opt in. A runner overlay cannot
-        // override the server's force-JSON policy.
-        let enabled = |key: &str| {
-            launch
-                .inherited
-                .get(OsStr::new(key))
-                .is_some_and(|v| v == "1")
-        };
-        let offer_postcard = enabled(postcard::TEST_POSTCARD) && !enabled(postcard::FORCE_JSON);
+        // Decide before applying the runner overlay. A child can opt out,
+        // but cannot override the server's force-JSON policy.
+        let offer_postcard = launch
+            .inherited
+            .get(OsStr::new(postcard::FORCE_JSON))
+            .is_none_or(|value| value != "1");
         let command = launch
             .prepare()
             .with_context(|| format!("{tag} invalid command, stderr=<unavailable>"))?;

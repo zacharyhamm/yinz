@@ -679,8 +679,12 @@ fn check_directed_and_broadcast_pipes(unsupported: &str) {
 fn reexec_with_postcard(force_json: bool) -> bool {
     use yinz_plugin_protocol::postcard::{FORCE_JSON, TEST_POSTCARD};
     yinz_test_support::reexec_test_with(|cmd| {
-        cmd.env(TEST_POSTCARD, "1")
-            .env(FORCE_JSON, if force_json { "1" } else { "0" });
+        cmd.env_remove(TEST_POSTCARD);
+        if force_json {
+            cmd.env(FORCE_JSON, "1");
+        } else {
+            cmd.env_remove(FORCE_JSON);
+        }
     })
 }
 
@@ -5966,16 +5970,12 @@ fn worker_completion(force_json: bool, oversized: bool) {
 
 #[test]
 fn manifest_worker_sdk_round_trip() {
-    if yinz_test_support::reexec_test_with(|cmd| {
-        cmd.env_remove(yinz_plugin_protocol::postcard::TEST_POSTCARD)
-            .env_remove(yinz_plugin_protocol::postcard::FORCE_JSON);
-    }) {
-        return;
+    if !reexec_with_postcard(true) {
+        check_sdk_round_trip(
+            Path::new(&std::env::var_os("YINZ_TEST_SDK_RUNNER").unwrap()),
+            false,
+        );
     }
-    check_sdk_round_trip(
-        Path::new(&std::env::var_os("YINZ_TEST_SDK_RUNNER").unwrap()),
-        false,
-    );
 }
 
 #[test]

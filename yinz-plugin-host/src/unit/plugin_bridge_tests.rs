@@ -10754,7 +10754,7 @@ fn the_documented_sdk_knows_every_action_of_the_default_bindings() {
 #[test]
 fn postcard_mixed_release_python_v1_peer() {
     if yinz_test_support::reexec_test_with(|cmd| {
-        cmd.env(yinz_plugin_protocol::postcard::TEST_POSTCARD, "1")
+        cmd.env_remove(yinz_plugin_protocol::postcard::TEST_POSTCARD)
             .env_remove(yinz_plugin_protocol::postcard::FORCE_JSON);
     }) {
         println!("v1_peer.py json/1 shared rendering, stale generation, Tick OK");

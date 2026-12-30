@@ -5,6 +5,9 @@ the Postcard comparison in #1470. With one parent, the average framed
 `ModeUpdate` fell from 4,888 bytes with 26 bindings to 3,420 bytes with
 separate bindings. A 16 KiB `PaneOutput` used 22,031 bytes per call.
 
+See the [matched comparison](PLUGIN_DELIVERY_COMPARISON.md) for current
+results, including regressions and the automatic selection decision.
+
 ## Repeat the measurement
 
 The JSON implementation is from `926513e72f1e454733525aed3f0fab93eb958fc9`.
@@ -20,7 +23,7 @@ process isolation because allocation counters cover the whole process.
 `cargo x` builds and stages this checkout's real SDK runner.
 
 ```sh
-cargo x test -p yinz-plugin-host --lib --run-ignored only -E 'test(plugin_delivery_baseline)' --no-tests fail --no-capture
+env YINZ_PLUGIN_FORCE_JSON=1 cargo x test -p yinz-plugin-host --lib --run-ignored only -E 'test(plugin_delivery_baseline)' --no-tests fail --no-capture
 ```
 
 Check for a passing test before extracting the lines beginning with

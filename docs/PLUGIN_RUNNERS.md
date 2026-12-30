@@ -177,13 +177,28 @@ Unknown kinds, invalid selection and late or absent Ready fail startup.
 The diagnostic gives the offered and selected versions, using unknown
 for unreadable fields.
 
-The [Postcard test mode](PLUGIN_POSTCARD.md) can negotiate a binary codec
-after Ready. Hello and Ready always use JSON. Existing runners that omit
-`yinz-postcard/1` continue directly to JSON Initialize.
+Hello and Ready always use JSON. For a JSON-only runner, omit
+`yinz-postcard/1` as in the [walkthrough](#runner-walkthrough). Expect
+JSON Initialize next. No binary dependency or environment setting is needed.
+
+If Ready advertises that exact capability, a current host normally sends
+a JSON PostcardOffer. Still accept JSON Initialize from older hosts and
+hosts forcing JSON. Reply to an offer with PostcardSelection or a valid
+PostcardDecline on grant 1. After selection, use the negotiated binary
+layout from Initialize through cleanup. A decline keeps the stream on
+JSON. Invalid negotiation ends the process. Never retry a call on another
+codec. See the [handshake transcript](PLUGIN_POSTCARD.md#handshake-and-grants)
+and [message registry](PLUGIN_POSTCARD.md#envelope-1).
+
+Each parent and worker chooses independently. Check `phase=worker_ready`
+in `yinz plugins log TARGET` for each new generation. Set
+`YINZ_PLUGIN_FORCE_JSON=1` before starting the server to disable offers,
+or in a configured Rust runner's environment to suppress its advertisement.
+See [diagnostics and rollback](PLUGIN_POSTCARD.md#diagnostics-and-rollback).
 
 ## Initialize
 
-`Initialize` follows `Ready` and binds the process to exactly one role. The host
+`Initialize` follows the handshake and binds the process to exactly one role. The host
 sends it once per process.
 
 | Field | Meaning |
@@ -326,7 +341,7 @@ job can delay detection. Retries skip workers that finished cleanup.
 
 ## Robustness
 
-The startup deadline for Hello and Ready is 30 seconds after spawn.
+Hello, Ready and any codec negotiation share the 30-second startup deadline after spawn.
 Each call gets the advertised deadline (normally 30 seconds) plus time
 spent answering HostCalls. The supervisor retains the first 64 KiB of
 stderr, marks overflow and keeps draining it. Interruption kills the
@@ -361,6 +376,7 @@ fails startup and identifies the plugin, runner and capability.
 | `web` | Offer web routes and handle Web |
 | `describe` | Confirm the effective pane declaration |
 | `describe-names` | Confirm the manifest worker list |
+| `yinz-postcard/1` | Accept an optional binary offer after Ready |
 
 ## Runners
 

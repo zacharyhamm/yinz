@@ -256,7 +256,7 @@ mod fixture_tests {
     }
 
     pub(super) fn launch(root: &Path, id: u32, generation: u64, binary: bool) -> Result<Client> {
-        use protocol::postcard::{CAPABILITY, FORCE_JSON, TEST_POSTCARD};
+        use protocol::postcard::{CAPABILITY, FORCE_JSON};
         let mut client = Client::command(
             CommandLaunch {
                 program: Path::new(BIN),
@@ -267,7 +267,6 @@ mod fixture_tests {
                 overlay: Default::default(),
                 inherited: [
                     ("PATH".into(), "".into()),
-                    (TEST_POSTCARD.into(), "1".into()),
                     (FORCE_JSON.into(), if binary { "0" } else { "1" }.into()),
                 ]
                 .into(),

@@ -122,9 +122,8 @@ impl Write for Pipes {
 impl Transport for Pipes {
     type Output = Capture;
     fn postcard(&self) -> bool {
-        use yinz_plugin_protocol::postcard::{FORCE_JSON, TEST_POSTCARD};
-        let enabled = |key: &str| std::env::var_os(key).is_some_and(|v| v == "1");
-        enabled(TEST_POSTCARD) && !enabled(FORCE_JSON)
+        std::env::var_os(yinz_plugin_protocol::postcard::FORCE_JSON)
+            .is_none_or(|value| value != "1")
     }
     fn capture(&self, limit: usize) -> io::Result<Capture> {
         Capture::start(self.sink.clone(), limit)

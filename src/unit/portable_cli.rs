@@ -3033,7 +3033,7 @@ build "./build""#,
             )
             .unwrap();
             let output = cli(root, &["check", "./plugins/demo", "--handshake", "--json"])
-                .env("YINZ_TEST_PLUGIN_POSTCARD", "1")
+                .env_remove("YINZ_TEST_PLUGIN_POSTCARD")
                 .env_remove("YINZ_PLUGIN_FORCE_JSON")
                 .output()
                 .unwrap();
@@ -3073,7 +3073,7 @@ build "./build""#,
         )
         .unwrap();
         for (opt_in, force, expected) in [
-            ("0", "0", "json/1"),
+            ("0", "0", "yinz-postcard/1"),
             ("1", "0", "yinz-postcard/1"),
             ("1", "1", "json/1"),
         ] {
@@ -4502,7 +4502,7 @@ fn sdk_host_session(permission_race: bool, binary: bool) -> Session {
     Session::start_with_command(
         |dir, command| {
             command
-                .env("YINZ_TEST_PLUGIN_POSTCARD", "1")
+                .env_remove("YINZ_TEST_PLUGIN_POSTCARD")
                 .env("YINZ_PLUGIN_FORCE_JSON", if binary { "0" } else { "1" });
             let gate = dir.canonicalize().unwrap().join("sdk-permission-gate");
             std::fs::write(&gate, "").unwrap();

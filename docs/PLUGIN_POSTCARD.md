@@ -1,20 +1,49 @@
 # Postcard runner contract
 
-[JSON v1](PLUGIN_RUNNERS.md) is the default. For a test, set
-`YINZ_TEST_PLUGIN_POSTCARD=1` in the environment that starts the Yinz server
-or the handshake probe. The Rust SDK runner must also inherit this setting.
-`YINZ_PLUGIN_FORCE_JSON=1` overrides opt-in on either side. A runner's
-environment overlay cannot opt the host in or override its force-JSON setting.
+Current hosts prefer Postcard automatically after a compatible
+[JSON v1 handshake](PLUGIN_RUNNERS.md#handshake). The Rust SDK advertises
+support by default. JSON-only runners need no changes. The
+[delivery comparison](PLUGIN_DELIVERY_COMPARISON.md) covers the gains,
+memory regressions and measurement limits.
 
-For a trusted manifest whose runner supports Describe, run
-`yinz plugins check <name> --handshake` to see the selected codec
-(`json/1` or `yinz-postcard/1`) and usable capabilities. The probe starts
-a separate parent and runs Initialize and Describe under the startup deadline.
+## Diagnostics and rollback
 
-For a live plugin, run `yinz plugins log TARGET` and look for
-`phase=worker_ready`. Each parent and worker negotiates independently,
-including after reload. The Info record in `yinz.log` shows the role,
-generation and codec without frame contents.
+For a trusted manifest whose runner supports Describe, compare these
+two offline probes in the same configuration.
+
+```sh
+yinz plugins check NAME --handshake
+env YINZ_PLUGIN_FORCE_JSON=1 yinz plugins check NAME --handshake
+```
+
+The probe starts a separate parent and runs Initialize and Describe.
+Check its reported codec and capabilities. For a running instance, use
+`yinz plugins log TARGET`. Match the plugin, client and generation in
+the Info records with `phase=worker_ready`. Check both `role=parent`
+and `role=worker`. Each process negotiates afresh, including after reload.
+The codec field records the result without logging frame contents.
+
+| Observation | What to check |
+|---|---|
+| `codec=yinz-postcard/1` | Both inventories agreed. Check the effective capabilities for the required hooks. Ready alone cannot guarantee a negotiated Render or worker Event. |
+| `codec=json/1` | Look for a legacy peer, a missing exact capability, a force setting or a valid decline. The old `YINZ_TEST_PLUGIN_POSTCARD` flag has no effect on current builds. |
+| `codec=unavailable` or startup failure | Check the runner identity, stderr, startup deadline, frame bounds and selection against the transcript. A malformed offer or false decline fails startup. |
+| Missing event after startup | Inspect skipped event diagnostics and the selected codec's budgets. A failed exchange can retire the runner. Reconcile any external effects before issuing another command. |
+
+To roll back one configured SDK runner, set `YINZ_PLUGIN_FORCE_JSON` to
+the string `"1"` in its [environment](PLUGIN_RUNNERS.md#runners), apply
+the configuration and run `yinz plugins reload TARGET`. For a server-wide
+rollback, start a replacement server with `YINZ_PLUGIN_FORCE_JSON=1` in
+its environment. The host checks this before applying runner overrides.
+A child can suppress its own advertisement but cannot re-enable offers.
+Changing a CLI client's environment leaves existing server processes
+and live streams unchanged.
+
+Confirm `json/1` on each new generation and exercise a callback and
+worker reply. If necessary restore the previous executable and matching
+configuration, then start fresh processes. Remove the override and
+repeat the same checks to restore automatic selection. Never change a
+codec midstream or replay a command with an unknown outcome.
 
 ## Handshake and grants
 
@@ -350,6 +379,24 @@ postcard/1;dir={direction};id={id};name={name};revision={revision};len=var-u32;t
   dispatch. A retired number never identifies another message. Older peers
   may still advertise it. Omit it if optional and decline if required.
 
+## Support window
+
+The tested release window covers this tree and v0.1.7-alpha.5 in both
+directions. That release uses JSON v1. Independent binary peers also
+exercise Update revisions 3 and 4. The registry above lists every
+currently supported binary revision, including older layouts that a
+current pair would skip. A peer can implement a subset if it accepts
+JSON fallback and supplies the required paths for its role.
+
+For a release, check the last shipped host against the candidate SDK
+and the candidate host against the last shipped SDK. Keep a common
+path through the rollback window. Before withdrawing a revision, check
+whether either direction still relies on it, publish the affected IDs
+and replacement revisions, and verify the downgrade or JSON decline
+with the old peer. Retain the historical fixtures and reserve withdrawn
+IDs as described above. The [release checklist](PLUGIN_TESTING.md#codec-release-checks)
+covers the checks to repeat when moving the release boundary.
+
 ## Compatibility checks
 
 Run these from the repository root on Linux or macOS with Python 3,
@@ -361,7 +408,7 @@ disposable source archive under `target/`. Allow time for a cold build.
 
 ```sh
 cargo x plugin-schema --check
-cargo x test -- -p yinz-plugin-protocol -E 'test(postcard_inventory)' --no-tests fail
+cargo x test -- -p yinz-plugin-protocol -E 'test(postcard_inventory) + test(plugin_schema_is_current)' --no-tests fail
 cargo x test -- -p yinz-plugin-host -p yinz-plugin-protocol -p yinz --no-capture -E 'test(postcard_mixed_release)' --no-tests fail
 cargo x test -- -p yinz-plugin-host -p yinz-plugin-protocol --no-capture -E 'test(postcard_binary_peers)' --no-tests fail
 ```
@@ -375,8 +422,8 @@ followed by the complete length-prefixed frame.
 
 The released host runs its own parent and worker test against the current
 SDK. The current host runs the same exchange against the released SDK.
-Both must use JSON v1, return `tsur` and retire the worker. The current
-SDK also runs with Postcard enabled. The reload check switches a manifest
+Both must use JSON v1, return `tsur` and retire the worker. A current pair
+selects Postcard with both environment settings absent. The reload check switches a manifest
 from a JSON runner to the SDK and back with outstanding worker replies.
 
 The [Python pane peer](../yinz-plugin-protocol/src/unit/v1_conformance/pane_peer.py)

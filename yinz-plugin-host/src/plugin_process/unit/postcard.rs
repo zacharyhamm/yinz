@@ -5,7 +5,7 @@ use client::{
 };
 use serde_json::json;
 use std::{ffi::OsString, sync::atomic::AtomicUsize};
-use yinz_plugin_protocol::postcard::{self, CAPABILITY, FORCE_JSON, TEST_POSTCARD};
+use yinz_plugin_protocol::postcard::{self, CAPABILITY, FORCE_JSON};
 
 fn actor() -> Actor {
     Actor {
@@ -49,9 +49,6 @@ fn start_peer(
     })
     .unwrap();
     let mut inherited = BTreeMap::new();
-    if mode != "postcard-default" {
-        inherited.insert(TEST_POSTCARD.into(), "1".into());
-    }
     if force_json {
         inherited.insert(FORCE_JSON.into(), "1".into());
     }
@@ -325,6 +322,36 @@ fn postcard_oversized_named_reply_keeps_id_and_ordinary_skip() -> Result<()> {
 }
 
 #[test]
+fn postcard_fallback_and_fresh_selection_respects_each_peers_override() -> Result<()> {
+    let sdk = std::env::var_os("YINZ_TEST_SDK_RUNNER").unwrap();
+    for (host_force, sdk_force) in [("1", "0"), ("0", "1"), ("0", "0")] {
+        let mut client = Client::command(
+            CommandLaunch {
+                program: Path::new(&sdk),
+                root: Path::new("/"),
+                args: &[OsString::from("manifest-sdk")],
+                label: "test",
+                id: "9".into(),
+                inherited: BTreeMap::from([(FORCE_JSON.into(), host_force.into())]),
+                overlay: BTreeMap::from([(FORCE_JSON.into(), sdk_force.into())]),
+            },
+            Default::default(),
+            |_, _, _| panic!("unexpected callback during Initialize"),
+            |_| Ok(()),
+        )?;
+        let ready = client.ready().unwrap();
+        assert_eq!(
+            ready.capabilities.iter().any(|cap| cap == CAPABILITY),
+            sdk_force == "0"
+        );
+        let binary = host_force == "0" && sdk_force == "0";
+        assert_eq!(client.codec(), if binary { CAPABILITY } else { "json/1" });
+        initialize(&mut client, false)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn postcard_fallback_and_fresh_selection() -> Result<()> {
     for mode in [
         "postcard-default",
@@ -334,10 +361,10 @@ fn postcard_fallback_and_fresh_selection() -> Result<()> {
         "postcard-render",
     ] {
         let mut client = start(mode, Arc::default())?;
-        let binary = mode == "postcard-render";
+        let binary = matches!(mode, "postcard-render" | "postcard-default");
         assert_eq!(client.codec(), if binary { CAPABILITY } else { "json/1" });
         initialize(&mut client, false)?;
-        if binary {
+        if mode == "postcard-render" {
             let render = || {
                 Op::Render(v::Render {
                     rows: 2,
@@ -629,8 +656,7 @@ fn drain_replies(force_json: bool) -> Result<()> {
     use yinz_runtime::channels::{self, SenderWithContext};
     use yinz_types::{data::PermissionType, internal_ids::AttachmentGeneration};
     if yinz_test_support::reexec_test_with(|cmd| {
-        cmd.env(TEST_POSTCARD, "1")
-            .env(FORCE_JSON, if force_json { "1" } else { "0" });
+        cmd.env(FORCE_JSON, if force_json { "1" } else { "0" });
     }) {
         return Ok(());
     }

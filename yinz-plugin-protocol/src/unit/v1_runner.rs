@@ -1383,7 +1383,7 @@ fn postcard_peer(
     CODEC.write_json(output, &RunnerMessage::Ready(ready))?;
     let codec = if matches!(
         mode,
-        "postcard-near" | "postcard-force" | "postcard-default" | "postcard-stale-force"
+        "postcard-near" | "postcard-force" | "postcard-stale-force"
     ) {
         Codec::Json
     } else {
