@@ -71,6 +71,19 @@ mod native {
     }
     impl Worker for Echo {
         fn message(&mut self, name: &str, payload: &str, h: &mut Host<'_>) -> Result<Job, Error> {
+            if name == "run" {
+                return h
+                    .run_command(request(), |h, result| {
+                        assert_eq!(result.exit_code, Some(2));
+                        assert!(result.stdout.is_empty());
+                        h.post_plugin("failed", &String::from_utf8(result.stderr).unwrap())
+                    })
+                    .map(Job::Pending);
+            }
+            if name == "next" {
+                h.post_plugin("next", payload)?;
+                return Ok(Job::Complete);
+            }
             assert_eq!(name, "reverse");
             // All four attempts must fail locally before this client's timer
             // and reply can proceed with the parent's registration intact.
@@ -189,7 +202,18 @@ mod native {
         fn update(&mut self, event: Event, h: &mut Host<'_>) -> bool {
             match event {
                 Event::CustomMessage(tag, value) => match tag.as_str() {
-                    "render" | "refresh" => {
+                    "large-context" => {
+                        // The command fits, but returning the context alongside
+                        // even a compact failure would exceed the opaque limit.
+                        let context = "x".repeat((4 << 20) - 64);
+                        let result = h.raw_json(
+                            json!({"RunCommand":[["inert"],{},"/",{"k":context},null,null]}),
+                        );
+                        assert!(
+                            matches!(result, Err(Error::Host(reason)) if reason.contains("completion budget"))
+                        );
+                    },
+                    "render" | "refresh" | "command-result" => {
                         *self.frame = value;
                         if tag == "refresh" {
                             h.request_render();
@@ -269,7 +293,7 @@ mod native {
                     },
                     _ => panic!("unexpected message"),
                 },
-                Event::RunCommandResult(..) => {
+                Event::RunCommandResult(..) | Event::WebRequestResult(..) => {
                     print!("update/");
                     return true;
                 },
@@ -290,6 +314,31 @@ mod native {
                 "X" | "Y" => Frame::Pending(
                     h.run_command(request(), move |h, _| h.finish_frame(text))
                         .unwrap(),
+                ),
+                "web" => Frame::Pending(
+                    h.web_request(
+                        C::WebRequest(
+                            "https://example.invalid".into(),
+                            yinz_plugin_sdk::types::data::HttpVerb::Get,
+                            Default::default(),
+                            vec![],
+                            Default::default(),
+                            None,
+                            None,
+                        ),
+                        |h, result| {
+                            let frame = if result.status == 400 {
+                                assert!(result.headers.is_empty());
+                                String::from_utf8(result.body).unwrap()
+                            } else {
+                                assert_eq!(result.status, 200);
+                                assert_eq!(result.headers["header"], "value");
+                                format!("received {} bytes", result.body.len())
+                            };
+                            h.finish_frame(frame)
+                        },
+                    )
+                    .unwrap(),
                 ),
                 _ => Frame::Ready(text),
             }

@@ -97,6 +97,27 @@ impl WorkerRuntime {
         self.diagnostics.retire(self.transport.stderr(), false);
     }
 
+    pub(super) fn stage_call(&self, call: v::Call) -> Result<Vec<u8>> {
+        let mut message = v::HostMessage::Call(call);
+        self.codec.encode_host(&message).or_else(|error| {
+            // Before the first write only the body can change. Keep the
+            // validated actor, operation, group, generation and grant.
+            if matches!(self.codec, postcard::Codec::Postcard(_))
+                && let v::HostMessage::Call(call) = &mut message
+                && let v::Operation::Update(event) | v::Operation::Event(event) =
+                    &mut call.operation
+                && let Some(failure) = crate::event::postcard_failure(&event.event)?
+            {
+                event.event = failure;
+                return self
+                    .codec
+                    .encode_host(&message)
+                    .context("stage completion failure");
+            }
+            Err(error)
+        })
+    }
+
     pub(super) fn public_exchange(
         &mut self,
         mut state: v::Session,
@@ -108,6 +129,10 @@ impl WorkerRuntime {
         self.send_frame(&frame, deadline)?;
         loop {
             let payload = self.read_public(deadline)?;
+            // The fixed failure fields occupy less than 256 bytes. Only a
+            // near-limit request can have a context too large to return.
+            let check_completion = matches!(self.codec, postcard::Codec::Postcard(_))
+                && payload.len() > postcard::MAX_JSON - 256;
             let response = self
                 .codec
                 .decode_runner(&payload)
@@ -124,7 +149,12 @@ impl WorkerRuntime {
                         if let Some(observer) = &self.observer {
                             observer(Observation::HostStart(start));
                         }
-                        let result = (self.host)(c.actor.flatten(), c.permission_id, c.command);
+                        let result = if check_completion {
+                            crate::event::check_postcard_completion(&c.command)
+                        } else {
+                            Ok(())
+                        }
+                        .and_then(|()| (self.host)(c.actor.flatten(), c.permission_id, c.command));
                         let end = self.now();
                         #[cfg(test)]
                         if let Some(observer) = &self.observer {

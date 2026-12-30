@@ -15,7 +15,11 @@ fn actor() -> Actor {
 }
 
 fn start(mode: &str, calls: Arc<AtomicUsize>) -> Result<Client> {
-    let sdk = mode == "manifest-sdk";
+    start_with_policy(mode, calls, mode == "postcard-force")
+}
+
+fn start_with_policy(mode: &str, calls: Arc<AtomicUsize>, force_json: bool) -> Result<Client> {
+    let sdk = matches!(mode, "manifest-sdk" | "deferred");
     let program = std::env::var_os(if sdk {
         "YINZ_TEST_SDK_RUNNER"
     } else {
@@ -26,7 +30,7 @@ fn start(mode: &str, calls: Arc<AtomicUsize>) -> Result<Client> {
     if mode != "postcard-default" {
         inherited.insert(TEST_POSTCARD.into(), "1".into());
     }
-    if mode == "postcard-force" {
+    if force_json {
         inherited.insert(FORCE_JSON.into(), "1".into());
     }
     Client::command(
@@ -165,6 +169,98 @@ fn postcard_sdk_parent_and_worker_callbacks_and_cleanup() -> Result<()> {
         .call(Some(Entry::Restore(actor())), Op::Cancel)?
         .result?;
     assert!(calls.load(Ordering::Relaxed) >= 5);
+    Ok(())
+}
+
+fn deferred(force_json: bool) -> Result<Client> {
+    let mut parent = start_with_policy("deferred", Arc::default(), force_json)?;
+    assert_eq!(
+        parent.codec(),
+        if force_json { "json/1" } else { CAPABILITY }
+    );
+    initialize(&mut parent, false)?;
+    turn(
+        &mut parent,
+        Op::ConfiguredLoad {
+            configuration: BTreeMap::new(),
+            initial_render: true,
+        },
+    )?;
+    Ok(parent)
+}
+
+fn render() -> Op {
+    Op::Render(v::Render {
+        rows: 3,
+        columns: 4,
+    })
+}
+
+fn message(tag: &str, value: &str) -> Op {
+    Op::Update(v::Event {
+        event: json!({"CustomMessage":[tag, value]}),
+    })
+}
+
+#[test]
+fn postcard_oversized_completions_settle_same_size_renders() -> Result<()> {
+    let mut parent = deferred(false)?;
+    turn(&mut parent, message("large-context", ""))?;
+    turn(&mut parent, message("render", "F"))?;
+    assert_eq!(turn(&mut parent, render())?.frame.as_deref(), Some("F"));
+    for (n, pending, size, expected) in [
+        (1, "X", 3 << 20, "X"),
+        (2, "web", 3 << 20, "result exceeds Postcard limits"),
+        (3, "web", 64, "received 64 bytes"),
+    ] {
+        turn(&mut parent, message("render", pending))?;
+        assert_eq!(turn(&mut parent, render())?.frame.as_deref(), Some("F"));
+        let context = [("yinz.sdk.request".into(), format!("yinz.sdk:22:{n}"))].into();
+        let body = vec![0; size];
+        let result = if pending == "X" {
+            Event::RunCommandResult(Some(0), body, vec![], context)
+        } else {
+            Event::WebRequestResult(
+                200,
+                [("header".into(), "value".into())].into(),
+                body,
+                context,
+            )
+        };
+        let event = encode_for(&[], &result)?;
+        assert!(turn(&mut parent, Op::Update(v::Event { event }))?.render_requested);
+        assert_eq!(
+            turn(&mut parent, render())?.frame.as_deref(),
+            Some(expected)
+        );
+        turn(&mut parent, message("refresh", "F"))?;
+        assert_eq!(turn(&mut parent, render())?.frame.as_deref(), Some("F"));
+    }
+    Ok(())
+}
+
+#[test]
+fn postcard_oversized_named_reply_keeps_id_and_ordinary_skip() -> Result<()> {
+    let mut parent = deferred(false)?;
+    // A normal oversized message still skips without spending the grant.
+    let quotes = "\"".repeat(1 << 20);
+    let reply = json!({"id":"call","result":{"Ok":quotes}}).to_string();
+    let err = turn(&mut parent, message("render", &reply)).unwrap_err();
+    assert!(err.is::<NotSent>());
+    turn(&mut parent, message("command-result", &reply))?;
+    let frame = turn(&mut parent, render())?.frame.unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&frame)?,
+        json!({
+            "id":"call", "result":{"Err":{"kind":"failed","message":"the reply is too large"}}
+        })
+    );
+    let mut parent = deferred(true)?;
+    turn(&mut parent, message("command-result", &reply))?;
+    assert_eq!(
+        turn(&mut parent, render())?.frame.as_deref(),
+        Some(reply.as_str())
+    );
     Ok(())
 }
 

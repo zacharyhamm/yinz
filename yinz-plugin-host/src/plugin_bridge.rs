@@ -3728,18 +3728,11 @@ impl PluginBridge {
     /// The result belongs to the generation that made the call: it is dropped if that instance
     /// is gone, and a replacement never receives it.
     fn send_command_result(&self, caller: CommandCaller, result: Result<String, CallFailure>) {
-        let encode = |result: Result<String, CallFailure>| {
-            let result = result.map_err(|failure| {
-                let (kind, message) = failure.into_kind();
-                serde_json::json!({ "kind": kind, "message": message })
-            });
-            serde_json::json!({ "id": caller.id, "result": result }).to_string()
-        };
-        let mut json = encode(result);
+        let mut json = crate::event::command_result(&caller.id, result);
         // The event nests this text in a JSON frame. A frame over the limit would count as a
         // crash of the caller.
         if !fits_in_frame(&json) {
-            json = encode(Err(CallFailure::Failed("the reply is too large".into())));
+            json = crate::event::oversized_command_result(&caller.id);
         }
         self.senders
             .send_plugin_event(

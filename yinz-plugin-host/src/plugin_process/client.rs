@@ -440,10 +440,7 @@ impl WorkerRuntime {
         state.call(&call)?;
         #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
         let _codec = crate::delivery::probe::time(crate::delivery::Phase::Codec);
-        let frame = self
-            .codec
-            .encode_host(&v1::HostMessage::Call(call))
-            .map_err(NotSent)?;
+        let frame = self.stage_call(call).map_err(NotSent)?;
         #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
         drop(_codec);
         #[cfg(test)]

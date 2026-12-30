@@ -5738,6 +5738,95 @@ fn manifest_build_log_hint_falls_back_to_quoted_absolute_path() {
 }
 
 #[test]
+fn postcard_oversized_command_releases_queued_worker_job() {
+    use yinz_bus::background_jobs::BackgroundJob;
+    if reexec_with_postcard(false) {
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let sdk = std::env::var_os("YINZ_TEST_SDK_RUNNER").unwrap();
+    yinz_test_support::link_executable(Path::new(&sdk), &root.join("peer"));
+    write(
+        &root,
+        "sdk",
+        "workers \"echo\"\npermissions \"RunCommands\"",
+    );
+    let mut test = TestBridge::new();
+    let id = start(&mut test, run(&root));
+    let workers = registry(&test);
+    let (child, queued, _) = workers.worker_state("echo");
+    let jobs = test.receiver::<BackgroundJob>();
+    let instructions = test.receiver::<PluginInstruction>();
+    post(&workers, "echo", "run");
+    post(&workers, "echo", "next");
+    workers.barrier(child);
+    assert!(queued.load(Ordering::Acquire) > 0);
+    let (actor, context) = jobs
+        .try_iter()
+        .find_map(|(job, _)| match job {
+            BackgroundJob::RunCommand(pid, actor, _, _, _, _, context, None, None, Some(g)) => {
+                assert_eq!((pid, g), (id, child));
+                Some((actor, context))
+            },
+            _ => None,
+        })
+        .expect("worker issued command");
+    test.bridge
+        .senders
+        .send_plugin_event(
+            id,
+            actor,
+            Some(child),
+            Event::RunCommandResult(Some(0), vec![0; 3 << 20], vec![], context),
+        )
+        .unwrap();
+    let (event, claim) = instructions
+        .try_iter()
+        .find_map(|(i, _)| match i {
+            PluginInstruction::PluginReply(pid, client, g, event, claim) => {
+                assert_eq!((pid, client, g), (id, actor, child));
+                Some((event, claim))
+            },
+            _ => None,
+        })
+        .unwrap();
+    test.bridge
+        .plugin_replies(
+            id,
+            child,
+            vec![(actor, event, Some(claim))],
+            tokio::sync::mpsc::channel(1).0,
+        )
+        .unwrap();
+    test.settle(id);
+    workers.barrier(child);
+    assert!(claim.claim().is_none());
+    assert_eq!(queued.load(Ordering::Acquire), 0);
+    // Both posts and the sole completion precede the barriers. Neither job has a timer.
+    let answers: Vec<_> = instructions
+        .try_iter()
+        .filter_map(|(i, _)| match i {
+            PluginInstruction::PluginReply(pid, client, g, event, _) => {
+                assert_eq!((pid, client, g), (id, actor, workers.parent_generation));
+                Some(event)
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        answers,
+        [
+            Event::CustomMessage("failed".into(), "result exceeds Postcard limits".into()),
+            Event::CustomMessage("next".into(), "body".into()),
+        ]
+    );
+    assert!(!jobs
+        .try_iter()
+        .any(|(job, _)| matches!(job, BackgroundJob::RunCommand(..))));
+}
+
+#[test]
 fn manifest_worker_sdk_round_trip() {
     let logs = description::capture();
     let dir = tempdir().unwrap();

@@ -139,6 +139,14 @@ once), and 8 MiB of sequence storage. Text and bytes borrow the frame.
 Check the remaining bytes, depth and cumulative budgets before reservation.
 Extra bytes, invalid tags and truncated fields fail the frame.
 
+If a command or web result exceeds these limits, the host sends a failure
+with the original request context. A command gets exit code 2 and the reason
+on stderr. A web request gets status 400 and the reason in the body. The
+host refuses requests whose context would prevent even this failure from
+fitting. A named command gets the usual `failed` result with its original
+call ID. Substitution happens only before writing any bytes. Other oversized
+events are still skipped.
+
 The [registry](../yinz-plugin-protocol/src/postcard.rs) produces the
 dispatcher and both inventories. Each Entry exposes the expanded layout.
 The identity hashes the following UTF-8 string without a newline. Substitute
