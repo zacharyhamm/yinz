@@ -256,7 +256,7 @@ mod fixture_tests {
     }
 
     pub(super) fn launch(root: &Path, id: u32, generation: u64, binary: bool) -> Result<Client> {
-        use protocol::postcard::{CAPABILITY, FORCE_JSON};
+        use protocol::postcard::{CAPABILITY, FORCE_JSON, MESSAGE_CAPABILITY};
         let mut client = Client::command(
             CommandLaunch {
                 program: Path::new(BIN),
@@ -280,7 +280,10 @@ mod fixture_tests {
         let ready = client.ready().context("missing Ready")?;
         assert_eq!(ready.version, 1);
         if binary {
-            assert_eq!(ready.capabilities, ["render", CAPABILITY]);
+            assert_eq!(
+                ready.capabilities,
+                ["render", CAPABILITY, MESSAGE_CAPABILITY]
+            );
         } else {
             assert_eq!(ready.capabilities, ["render"]);
         }
