@@ -246,7 +246,7 @@ fn session_snapshot_omits_checkpoint_state() -> Result<()> {
     let kind = CommandType::GetSessionList;
     let frame = codec.encode_success(3, 4, Granted::new(kind, snapshot(live))?)?;
     assert!(!frame.windows(7).any(|s| s == b"private"));
-    let reply = codec.decode_answer(&frame[HEADER_LEN..], &ExpectedReply::Control(kind))?;
+    let reply = codec.decode_answer(&frame[HEADER_LEN..], ExpectedReply::Control(kind))?;
     assert_eq!(reply.reply.unwrap().typed(kind)?, snapshot(visible));
     Ok(())
 }
@@ -267,10 +267,12 @@ fn both_peers_require_the_pair_and_original_model() -> Result<()> {
     }
     for revision in [1, 2, 3] {
         let older = peer(|id, rev| id < 21 && rev <= revision);
+        // Match the outer callback revision so the rejection tests the control pair.
+        let paired = peer(|_, rev| rev <= revision);
         let (old, legacy) =
             older.prepare_callback(&session, request(command.clone()), v::MAX_FRAME)?;
         assert_eq!(received(&older, &session, &legacy)?, command);
-        assert!(received(&codec, &session, &legacy).is_err());
+        assert!(received(&paired, &session, &legacy).is_err());
         let frame = older.encode_success(
             3,
             4,
@@ -287,7 +289,7 @@ fn both_peers_require_the_pair_and_original_model() -> Result<()> {
                 .raw()?,
             true
         );
-        assert!(codec
+        assert!(paired
             .decode_answer(&frame[HEADER_LEN..], &sent.command)
             .is_err());
     }
@@ -314,6 +316,27 @@ fn both_peers_require_the_pair_and_original_model() -> Result<()> {
             .as_deref(),
         Some("permission denied")
     );
+    Ok(())
+}
+
+#[test]
+fn configuration_and_control_unit_successes_are_not_interchangeable() -> Result<()> {
+    let codec = peer(|_, _| true);
+    let session = session(false);
+    let exchange = |command: PluginCommand| -> Result<_> {
+        let kind = CommandType::from(&command);
+        let (sent, _) = codec.prepare_callback(&session, request(command), v::MAX_FRAME)?;
+        let frame = codec.encode_success(3, 4, Granted::new(kind, TypedReply::Unit(()))?)?;
+        Ok((sent.command, frame))
+    };
+    let (config, configured) = exchange(PluginCommand::Reconfigure("mode".into(), false))?;
+    let (control, written) = exchange(PluginCommand::Write(vec![0, 255]))?;
+    assert!(codec
+        .decode_answer(&configured[HEADER_LEN..], &control)
+        .is_err());
+    assert!(codec
+        .decode_answer(&written[HEADER_LEN..], &config)
+        .is_err());
     Ok(())
 }
 
@@ -512,7 +535,7 @@ fn launch_nullability_and_pane_kinds_are_distinct_on_the_wire() -> Result<()> {
             OpenPluginPaneInPlaceOfPaneId,
         ] {
             let answer =
-                codec.decode_answer(&frame[HEADER_LEN..], &ExpectedReply::Control(expected));
+                codec.decode_answer(&frame[HEADER_LEN..], ExpectedReply::Control(expected));
             if expected == kind {
                 assert_eq!(
                     answer?.reply.unwrap().typed(kind)?,
@@ -552,7 +575,7 @@ fn destination_switch_preserves_expected_occupant_and_remote_listing() -> Result
     let kind = CommandType::SwitchSessionDestination;
     let result = crate::decode_typed_reply(&kind, listing.clone())?;
     let frame = binary.encode_success(3, 4, Granted::new(kind, result)?)?;
-    let reply = binary.decode_answer(&frame[HEADER_LEN..], &ExpectedReply::Control(kind))?;
+    let reply = binary.decode_answer(&frame[HEADER_LEN..], ExpectedReply::Control(kind))?;
     assert_eq!(reply.reply.unwrap().raw()?, listing);
     Ok(())
 }

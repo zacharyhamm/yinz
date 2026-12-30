@@ -57,8 +57,8 @@ mod targets;
 pub use targets::Overlay;
 pub use targets::*;
 mod sessions;
-pub use sessions::{Placement, Snapshot};
 pub use sessions::*;
+pub use sessions::{Placement, Snapshot};
 
 macro_rules! controls {
     (units { $($unit:ident),+ }
