@@ -1,6 +1,5 @@
 import { ageText, describeError, freshnessText } from '../api.js';
 import { SectionNav } from './shell.js';
-import { SiriContent } from './siri.js';
 import { cx, html, useLayoutEffect, usePressed, useRef, useState } from './ui.js';
 import { Fragment } from '../vendor/preact.module.js';
 
@@ -54,8 +53,6 @@ export function WorkbenchBar({ env, route, state, now, stale, refresh, waiting, 
   const confirm = confirmRoute === route && !logoutProgress;
   const metadata = useRef(null);
   const metadataButton = useRef(null);
-  const siri = useRef(null);
-  const siriButton = useRef(null);
   const pushPanel = useRef(null);
   const pushErrorButton = useRef(null);
   const pushButton = useRef(null);
@@ -70,8 +67,8 @@ export function WorkbenchBar({ env, route, state, now, stale, refresh, waiting, 
   const [requested, requestRefresh] = usePressed(refresh);
   const active = document.activeElement;
   const pushOpener = support ? pushButton : pushErrorButton;
-  const panels = { metadata, siri, push: pushPanel };
-  const openers = { metadata: metadataButton, siri: siriButton, push: pushOpener };
+  const panels = { metadata, push: pushPanel };
+  const openers = { metadata: metadataButton, push: pushOpener };
   const atPushDetails = pushOpener.current === active || pushPanel.current?.contains(active);
   const abandoned = !!disclosure && !open;
   const abandonConfirm = !!confirmRoute && !confirm;
@@ -107,18 +104,6 @@ export function WorkbenchBar({ env, route, state, now, stale, refresh, waiting, 
     returnFocus.current?.current?.focus({ preventScroll: true });
     returnFocus.current = null;
   }, [open, confirm]);
-  useLayoutEffect(() => {
-    if (open !== 'siri') return;
-    const panel = siri.current;
-    const install = panel.querySelector('a');
-    const link = install.getBoundingClientRect();
-    // Reveal the link inside the disclosure while leaving the workbench panes alone.
-    const top = panel.getBoundingClientRect().top + panel.clientTop;
-    const bottom = top + panel.clientHeight;
-    const focusMargin = 4;
-    panel.scrollTop += Math.max(0, Math.min(link.top - top - focusMargin, link.bottom - bottom + focusMargin));
-    install.focus({ preventScroll: true });
-  }, [open]);
   useLayoutEffect(() => {
     if (confirm) cancel.current.focus({ preventScroll: true });
   }, [confirm]);
@@ -224,16 +209,6 @@ export function WorkbenchBar({ env, route, state, now, stale, refresh, waiting, 
       ${open === 'push' ? html`<p id="workbench-push-details" class="workbench-popover" ref=${pushPanel}>${pushDetails}</p>` : null}
     </div>
     <span id="workbench-push-status" role="status" class="visually-hidden">${pushFeedback}</span>
-    <div class="workbench-disclosure">
-      <button type="button" class="button" id="workbench-siri" ref=${siriButton} title="Siri" aria-expanded=${String(open === 'siri')}
-        aria-controls="workbench-siri-panel" onClick=${() => toggle('siri')}>
-        <span class="workbench-full-label">Siri ▾</span><span class="workbench-short-label workbench-tight-label">Siri</span>
-        <${CommandIcon} path="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3Zm-7 9a7 7 0 0 0 14 0m-7 7v3m-3 0h6" />
-      </button>
-      ${open === 'siri' ? html`<section id="workbench-siri-panel" class="workbench-popover" aria-label="Add to Siri" ref=${siri}>
-        <${SiriContent} operation=${env.siri} keepFocus=${true} />
-      </section>` : null}
-    </div>
     ${logoutProgress
       ? html`<span id="workbench-logout-progress" ref=${progress} tabindex="-1" title=${logoutProgress}>
           <span class="workbench-tight-label">${logoutProgress}</span><${CommandIcon} path=${refreshIcon} />

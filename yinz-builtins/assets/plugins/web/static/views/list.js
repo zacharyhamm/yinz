@@ -500,7 +500,6 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
   const { groupKey, navigation } = route;
   const detail = route.view === 'detail' ? route : null;
   const now = useNow(1000);
-  const [siri, setSiri] = useState(false);
   const [menu, setMenu] = useState(false);
   const [picker, setPicker] = useState(false);
   const [confirmAll, setConfirmAll] = useState(false);
@@ -513,7 +512,6 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
   useLayoutEffect(() => {
     if (!desktop) return;
     setMenu(false);
-    setSiri(false);
     setConfirmAll(false);
     // The desktop panel replaces the picker. Its focused choice moves to the panel.
     if (picker) {
@@ -953,7 +951,7 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
       <${GroupLinks} groups=${groups} markers=${markers} pageKey=${pageKey} onPick=${() => setPicker(false)} />
     <//>` : null}
     <${ShellMenu} env=${env} current="agents" agentsHome=${!detail} desktop=${desktop}
-      menu=${menu} setMenu=${setMenu} siri=${siri} setSiri=${setSiri} confirmAll=${confirmAll} setConfirmAll=${setConfirmAll} />
+      menu=${menu} setMenu=${setMenu} confirmAll=${confirmAll} setConfirmAll=${setConfirmAll} />
   </div>`;
   return html`<${Fragment}>
     ${desktop ? html`<${WorkbenchBar} env=${env} route=${route} state=${state} now=${now} stale=${stale}

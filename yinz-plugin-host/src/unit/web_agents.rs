@@ -1573,7 +1573,7 @@ fn agent_settings_are_available_in_archived_web_details() {
 }
 
 #[test]
-fn siri_archive_reads_exclude_worker_messages() {
+fn main_only_archive_reads_exclude_worker_messages() {
     let (_dir, data) = history_navigation_data();
     let source = palette::AgentRunSource {
         id: "run".into(),

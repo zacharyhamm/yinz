@@ -14,17 +14,6 @@ const {
   describeError, normalizeConfig, saveReturn, takeReturn, logoutNotice, freshnessText,
 } = api;
 
-test('Siri pairing link resolves the installed shortcut and preserves its text input', async () => {
-  const { pairingLink } = await import(staticUrl('views/siri.js'));
-  const origin = 'https://phone.example:8443';
-  const code = 'pair+&%';
-  const link = pairingLink(origin, code);
-  assert.match(link, /[?]name=Talk%20to%20Yinz&/);
-  const query = new URL(link).searchParams;
-  assert.equal(query.get('input'), 'text');
-  assert.deepEqual(JSON.parse(query.get('text')), { origin, code });
-});
-
 test('last view stores canonical routes and resumes only a unique matching agent and run', () => {
   const agent = { id: 'live:dev:7', run: 'run-7', session: 'dev' };
   const hash = detailHash({ ...agent, tab: 'split' });
@@ -723,7 +712,7 @@ test('section routes round-trip exact URL-safe subpaths for registered ids only'
 
 // ---- static tree policy -------------------------------------------------------
 
-const SERVED = /\.(js|mjs|css|svg|png|ico|webmanifest|shortcut|json|woff2|txt)$/;
+const SERVED = /\.(js|mjs|css|svg|png|ico|webmanifest|json|woff2|txt)$/;
 
 function walk(dir, out = []) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {

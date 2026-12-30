@@ -153,25 +153,25 @@ Git history.
 
 | Measure | Yinz | Upstream | Combined |
 | --- | ---: | ---: | ---: |
-| Product fixes | 1,746 | 727 | 2,473 |
-| Detected | 1,746 | 658 | 2,404 |
-| Share | 100.00% | 90.51% | 97.21% |
-| Hunk | 322 | 13 | 335 |
+| Product fixes | 1,737 | 727 | 2,464 |
+| Detected | 1,737 | 658 | 2,395 |
+| Share | 100.00% | 90.51% | 97.20% |
+| Hunk | 321 | 13 | 334 |
 | Segment | 517 | 52 | 569 |
-| Fault | 848 | 549 | 1,397 |
+| Fault | 842 | 549 | 1,391 |
 | Baseline | 0 | 2 | 2 |
-| Other checks | 59 | 42 | 101 |
+| Other checks | 57 | 42 | 99 |
 | No demonstrated detection | 0 | 69 | 69 |
 | Build fixes | 45 | 68 | 113 |
 | CI and test fixes | 423 | 32 | 455 |
 | Build and CI detections | 337 | 61 | 398 |
 | Of those, isolated warning examples | 5 | 28 | 33 |
-| All active fixes | 2,214 | 827 | 3,041 |
-| All detections | 2,083 | 719 | 2,802 |
-| Share of all active fixes | 94.08% | 86.94% | 92.14% |
-| Detections excluding isolated examples | 2,078 | 691 | 2,769 |
-| Share excluding isolated examples | 93.86% | 83.56% | 91.06% |
-| Retired code | 345 | 174 | 519 |
+| All active fixes | 2,205 | 827 | 3,032 |
+| All detections | 2,074 | 719 | 2,793 |
+| Share of all active fixes | 94.06% | 86.94% | 92.12% |
+| Detections excluding isolated examples | 2,069 | 691 | 2,760 |
+| Share excluding isolated examples | 93.83% | 83.56% | 91.03% |
+| Retired code | 354 | 174 | 528 |
 | Other commits | 1,472 | 2,315 | 3,787 |
 
 The inventory also covers tests associated with 267 build and CI fixes.

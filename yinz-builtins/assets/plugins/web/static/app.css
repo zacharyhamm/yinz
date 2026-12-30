@@ -1214,8 +1214,8 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 }
 /* Reserve room for a readable status before shortening the agent commands. */
 @container (inline-size < 110ch) {
-  :is(.workbench-status, .workbench-refresh, #workbench-siri) > .workbench-full-label { display: none; }
-  :is(.workbench-status, .workbench-refresh, #workbench-siri) > .workbench-short-label { display: inline; }
+  :is(.workbench-status, .workbench-refresh) > .workbench-full-label { display: none; }
+  :is(.workbench-status, .workbench-refresh) > .workbench-short-label { display: inline; }
 }
 /* Leave room for both retry states and the full sign-out confirmation. */
 @container (inline-size < 73ch) {
@@ -1232,24 +1232,17 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
    when choosing the compact presentation. Preserve names and current states
    in the accessibility tree when the icons replace command text. */
 @container (inline-size < calc(220px + 45ch)) or (block-size < 1.85ch) {
-  .button:has(> .workbench-tight-icon):not(#workbench-siri) >
+  .button:has(> .workbench-tight-icon) >
     :is(.workbench-full-label, .workbench-short-label, .workbench-compact-label, .workbench-tight-label),
   #workbench-logout-progress > .workbench-tight-label, .workbench-passive-count > .workbench-tight-label,
   #start-agent > :not(svg), #logout > .workbench-logout-label {
     position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%);
   }
   .workbench-tight-icon, .workbench-icon-label { display: block; flex: none; }
-  #workbench-siri > .workbench-tight-icon { display: none; }
   .workbench-tight-count {
     display: block; max-width: 2.5ch; overflow: hidden; text-overflow: ellipsis;
   }
   .workbench-passive-count { display: flex; align-items: center; gap: 2px; }
-}
-@container (inline-size < calc(440px + 26ch)) or (block-size < 1.85ch) {
-  #workbench-siri > :is(.workbench-full-label, .workbench-short-label) {
-    position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%);
-  }
-  #workbench-siri > .workbench-tight-icon { display: block; }
 }
 /* The confirmation row uses inline-size containment so its text can set its
    height. Use width alone to make room for the question and its answers. */
@@ -1324,7 +1317,7 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
   right: auto;
   overflow-wrap: anywhere;
 }
-[aria-disabled="true"].workbench-siri-action, #workbench-push[aria-disabled="true"] { opacity: 0.5; cursor: not-allowed; }
+#workbench-push[aria-disabled="true"] { opacity: 0.5; cursor: not-allowed; }
 
 /* Plugin sections. Below desktop: header, Menu and the module. At desktop the
    command bar stays above the module. The nav strip scrolls rather than grow
@@ -1416,7 +1409,7 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
   .workbench-bar > .button, .workbench-disclosure > .button { padding-inline: 8px; }
   .workbench-bar > :is(.button, .badge, .workbench-disclosure) { margin-inline-end: 4px; }
   /* :where() keeps these below the hover rules. */
-  .workbench-bar :where(#workbench-connection, #list-refresh, #workbench-push, #workbench-siri, #logout, #logout-all) {
+  .workbench-bar :where(#workbench-connection, #list-refresh, #workbench-push, #logout, #logout-all) {
     background: transparent; border-color: transparent;
   }
 }

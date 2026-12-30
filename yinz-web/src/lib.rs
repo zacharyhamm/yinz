@@ -17,7 +17,6 @@ pub mod push;
 mod request;
 pub mod server;
 mod service;
-mod siri;
 mod site;
 mod terminal_socket;
 

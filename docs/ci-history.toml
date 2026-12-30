@@ -3,7 +3,7 @@
 # or find the corresponding group in the external checks below.
 # Review and unverified cases earn no detection credit.
 
-[yinz.bug] # 1695
+[yinz.bug] # 1686
 hunk = [
     "6d6033946", "c9e3ada4d", "6a9366402", "8375b2bf6", "e3f663022", "750cfd2b3", "5e70e6ddc",
     "23438b636", "33dc57976", "58ceba7b6", "92779c324", "9c9ec3639", "9e7c776c7", "e0507f779",
@@ -31,7 +31,7 @@ hunk = [
     "45b726bed", "9be52b55f", "f01e529ae", "3a5065ffe", "23e5fbdac", "c499753dd", "4f701d4e5",
     "155e92faf", "ad8cca7d9", "957bee139", "c52c1dc75", "ae65acfe0", "2c0aea855", "e175529da",
     "32aea927f", "ade495383", "007b5333c", "0d4b12b0c", "c10ce7fbc", "93df8787d", "c0591d58f",
-    "e667e2958", "be325277c", "d29472b41", "e0c5ca6ee", "8cb8a6842", "9cef5d67e", "5b746e68f",
+    "e667e2958", "be325277c", "d29472b41", "e0c5ca6ee", "8cb8a6842", "9cef5d67e",
     "d6a73f43d", "3cd1ae81c", "99ce3d372", "8b271aa00", "a9cf3a10b", "769a46fa0", "7431db12f",
     "070841fec", "000207f4e", "d60c84620", "4a70b139e", "d401bbe4c", "8eb3bfbc3", "fd8531253",
     "dbbaa4571", "49ece6e03", "85dfb0bda", "d9da3f6b4", "9426d83fc", "2f6c4fa87", "0bf362386",
@@ -173,8 +173,8 @@ fault = [
     "29ab0827a", "12f0fb0e6", "024bcdb5b", "ccbe91492", "3938e476b", "6a3ce4bed", "8fdbc9771",
     "b1b3e2091", "ccb609a6c", "3d4dfebd3", "52dc04406", "fef811d2e", "c9b6273d3", "3e23db0d2",
     "3de58b04c", "f12fa7f3f", "a519ecd24", "ff617f5e8", "617f7c28e", "10df747d7", "1a46565d3",
-    "37250f750", "9c9f59e54", "6cfa20492", "2651a614e", "8ff35f0c8", "94600474b", "a13ec27d6",
-    "bacf21167", "dbe31c803", "3e20a4392", "4761b9ba0", "c61da896d", "93a6ff39b", "81768bfd8",
+    "37250f750", "9c9f59e54", "6cfa20492", "2651a614e", "8ff35f0c8",
+    "c61da896d", "93a6ff39b", "81768bfd8",
     "b75f1c0f5", "37b65fbaa", "abf364061", "a1cbe8837", "a04ef4b72", "b88c1d29a", "affdabca6",
     "385c2f35e", "475543789", "d203a7468", "b062b8464", "bae71a33b", "b33e3f0ba", "d4f848f30",
     "1d8cc9da6", "8cf37f094", "3f73b4ee4", "31b8f68cb", "93c99f5cb", "511f52caf", "600b750d6",
@@ -249,7 +249,7 @@ browser = [
     "56c551100", "c2a15dae1", "043fb595e", "c30cd8fc1", "a115c903d", "4ff04f4dd", "2712e27e9",
     "4adb25217", "83ed7bb13", "52aaa198d", "55822086c", "684ffc488", "dd490461d", "1e4c8c7a7",
     "6c79c961f", "a81895418", "4afa8573c", "361557bfe", "ea1ee1f16", "34ca1758e", "5c6e027f3",
-    "600424694", "49318d496", "b34c59367", "87ba83eb4", "142f6b6e3", "fcc38e51b", "a248cd098",
+    "600424694", "49318d496", "87ba83eb4", "142f6b6e3", "a248cd098",
     "17835a8b4", "5f8498691", "06431299e", "5c0c47b8c", "554bfae4b", "407e3e224", "b099734ee",
     "43c807e5e", "35e05b0f4", "b28c7323f", "a58576050", "309ec2eae", "a491ea3d7", "a3381d777",
     "4f6bc3c19", "9bb3105af", "51eeccf2e", "22f5c15b6", "c8c19770d", "e83c0d011", "6c495fd73",
@@ -377,8 +377,10 @@ example = ["f361a2f80", "ee02f6f88", "7e50aa9b4", "8101e8776", "652e4872b"]
 review = ["a9bca9d46", "774106940", "98024d1e2"]
 unverified = ["b1c815336"]
 
-[yinz.retired] # 345
+[yinz.retired] # 354
 retired = [
+    "94600474b", "a13ec27d6", "5b746e68f", "bacf21167", "dbe31c803", "3e20a4392", "4761b9ba0",
+    "fcc38e51b", "b34c59367",
     "2803da1c4", "3ec7f4f09", "e03e2c6dd", "102b806db", "c46f50a14", "5845b8a29", "c401fdda8",
     "a173e06b3", "fa00bbe3c", "c080a7981", "91d33e131", "743198649", "c45a71329", "70ad385c4",
     "84dac43d7", "6b6185d5a", "01f454422", "8f8f736c1", "968e34dcd", "5fc105877", "8012ef3d4",
@@ -681,8 +683,6 @@ retired = [
 "browser.default.workbench Push shares state and recovers from errors" = [
     "49318d496", "5f8498691",
 ]
-"browser.default.workbench Siri disclosure, actions and keyboard access" = ["fcc38e51b"]
-"browser.default.workbench Siri reveals focus in a short viewport" = ["b34c59367"]
 "browser.default.workbench command row and Push with enlarged text (28px)" = ["34ca1758e"]
 "browser.default.workbench command row and Push with enlarged text (48px)" = ["5c6e027f3"]
 "browser.default.workbench command row and Push with enlarged text (72px)" = [

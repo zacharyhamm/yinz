@@ -536,8 +536,6 @@ function fixtureReply(fx, entry) {
   switch (entry.path) {
     case '/api/agents': return [200, agents(fx)];
     case '/api/push': return [200, entry.method === 'GET' ? { public_key: 'BAUG' } : {}];
-    case '/api/siri/code': return [200, { code: '0123456789abcdef0123456789abcdef' }];
-    case '/api/siri/revoke': return [200, {}];
     case '/api/history': return [200, history(fx, q)];
     case '/api/event':
       return [200, {
@@ -772,7 +770,7 @@ async function openContext(options = {}, activeBrowser = browser) {
   await context.route((u) => u.origin === ORIGIN && intercepted(u.pathname)
     && !(options.liveHistory && u.pathname === '/api/history'), (route) => handle(context, route, fx));
   if (options.systemFixtures) {
-    await context.route((u) => u.origin === ORIGIN && ['/api/push', '/api/siri/code', '/api/siri/revoke'].includes(u.pathname),
+    await context.route((u) => u.origin === ORIGIN && u.pathname === '/api/push',
       (route) => handle(context, route, fx));
   }
   context.on('request', (req) => {
@@ -6486,8 +6484,8 @@ async function workbenchGeometry(page, width, coarse, {
   const iconFor = (id) => geometry.buttons.some((button) => button.id === id && button.icon);
   const expected = enlarged >= 26
     ? [iconFor('list-refresh') ? 'Refresh' : '↻', iconFor('start-agent') ? 'Start agent' : 'Start',
-      'Siri', 'Log out']
-    : [enlarged ? '↻' : 'Refresh', '+ Start agent', enlarged ? 'Siri' : 'Siri ▾', 'Log out'];
+      'Log out']
+    : [enlarged ? '↻' : 'Refresh', '+ Start agent', 'Log out'];
   expected.push(...(confirm ? ['Yes', 'Cancel'] : ['Log out all']));
   if (pushError) expected.push(iconFor('list-refresh') ? 'Push error details' : '!');
   const labels = geometry.buttons.map((item) => item.label);
@@ -6951,7 +6949,7 @@ async function workbenchPush(open, enlarged = false) {
   check(await push.isDisabled() && await activeId(page) === 'workbench-push', 'pending Push save lost keyboard focus');
   await page.keyboard.press('Enter');
   await page.keyboard.press('Tab');
-  check(await activeId(page) === 'workbench-siri', 'pending Push save trapped Tab');
+  check(await activeId(page) === 'logout', 'pending Push save trapped Tab');
   await page.keyboard.press('Shift+Tab');
   check(await activeId(page) === 'workbench-push', 'pending Push was removed from the tab order');
   await fx.held.shift().fulfill({ status: 503, json: { error: { code: 'failed' } } });
@@ -7130,177 +7128,6 @@ async function workbenchPushOwnership(open) {
   check(fx.count('/api/push', 'POST') === 2, 'resuming the first sign-in wrote ownership of the shared endpoint again');
 }
 
-async function workbenchSiri(open) {
-  const { page, fx } = await open({ viewport: { width: 1100, height: 720 }, systemFixtures: true });
-  fx.rows = [row(fx, AGENT_ID, 'busy'), ...Array.from({ length: 15 }, (_, i) => row(fx, `live:dev:${20 + i}`, 'idle'))];
-  await openList(page);
-  await textUntil(page, '#timeline', 'Message 45', 'implicit timeline');
-  const siri = page.locator('#workbench-siri');
-  const panel = page.locator('#workbench-siri-panel');
-  const install = panel.getByRole('link', { name: 'Install Talk to Yinz' });
-  const create = panel.getByRole('button', { name: 'Create pairing link' });
-  const renew = panel.getByRole('button', { name: 'Renew pairing link' });
-  const revoke = panel.getByRole('button', { name: 'Revoke Siri access' });
-  await siri.focus();
-  await page.keyboard.press('Enter');
-  check(await siri.getAttribute('aria-expanded') === 'true' &&
-    await install.getAttribute('href') === '/static/talk-to-yinz.shortcut' &&
-    await install.evaluate((el) => el === document.activeElement), 'Siri disclosure or keyboard entry is missing');
-  check(!await exists(page, '.sheet-backdrop, body.scroll-locked'), 'Siri locked or darkened the workbench');
-  const scrolled = await page.evaluate(() => {
-    const list = document.querySelector('.list-page');
-    const timeline = document.getElementById('timeline');
-    const oldTimeline = timeline.scrollTop;
-    list.scrollTop = 640;
-    timeline.scrollTop = 0;
-    return list.scrollTop === 640 && oldTimeline > 0 && timeline.scrollTop === 0 &&
-      document.getElementById('workbench-bar').getBoundingClientRect().top === 0;
-  });
-  check(scrolled, 'Siri prevented independent pane scrolling or moved the bar');
-
-  await create.click();
-  const pairing = panel.getByRole('link', { name: 'Pair this phone' });
-  const link = new URL(await pairing.getAttribute('href'));
-  check(link.protocol === 'shortcuts:' &&
-    JSON.parse(link.searchParams.get('text')).origin === ORIGIN &&
-    JSON.parse(link.searchParams.get('text')).code === '0123456789abcdef0123456789abcdef', 'Siri pairing link is malformed');
-  fx.fail.set('/api/siri/code', { mode: 'reply', times: 1, status: 200, body: {} });
-  await renew.click();
-  await textUntil(page, '#workbench-siri-panel [role=status]', /response|reply/i, 'malformed pairing response shown in place');
-  check(!await pairing.count(), 'malformed Siri code produced a link');
-
-  fx.fail.set('/api/siri/code', { mode: 'hold', times: 1 });
-  const codesBefore = fx.count('/api/siri/code', 'POST');
-  await create.focus();
-  await page.keyboard.press('Enter');
-  await until('pairing request is waiting for a reply', () => fx.held.length === 1);
-  check(await create.isDisabled() && await create.evaluate((el) => el === document.activeElement),
-    'the pending pairing action lost keyboard focus');
-  await page.keyboard.press('Enter');
-  await fx.held.shift().fulfill({ status: 503, json: { error: { code: 'busy', message: 'Pairing unavailable.' } } });
-  await textUntil(page, '#workbench-siri-panel [role=status]', 'Pairing unavailable.', 'pairing error shown in place');
-  check(fx.count('/api/siri/code', 'POST') === codesBefore + 1 &&
-    await create.evaluate((el) => el === document.activeElement), 'pairing failure prevented a focused retry or duplicated a request');
-  await page.keyboard.press('Enter');
-  await pairing.waitFor();
-
-  fx.fail.set('/api/siri/revoke', { mode: 'hold', times: 1 });
-  await revoke.focus();
-  await page.keyboard.press('Enter');
-  await until('revoke is waiting for a reply', () => fx.held.length === 1);
-  check(await revoke.isDisabled() && await revoke.evaluate((el) => el === document.activeElement),
-    'the pending revoke action lost keyboard focus');
-  await page.keyboard.press('Tab');
-  check(await activeId(page) === 'logout', 'a pending Siri request trapped Tab');
-  await fx.held.shift().fulfill({ status: 503, json: { error: { code: 'busy', message: 'Revoke unavailable.' } } });
-  await textUntil(page, '#workbench-siri-panel [role=status]', 'Revoke unavailable.', 'revoke error shown in place');
-  check(await activeId(page) === 'logout', 'the revoke error stole focus after Tab left Siri');
-
-  fx.fail.set('/api/siri/revoke', { mode: 'hold', times: 1 });
-  await revoke.click();
-  await until('revoke mutation is in flight', () => fx.held.length === 1);
-  await page.keyboard.press('Escape');
-  await until('Escape closes Siri and restores the trigger', async () => !await panel.count() && await activeId(page) === 'workbench-siri');
-  await page.keyboard.press('Enter');
-  check(await create.isDisabled(), 'reopening allowed a second concurrent Siri mutation');
-  await fx.held.shift().fulfill({ status: 200, json: {} });
-  await until('Siri unlocks after the earlier write', async () => !await create.isDisabled());
-  check(!await textOf(page, '#workbench-siri-panel [role=status]'), 'dismissed Siri operation wrote into a new disclosure');
-  await revoke.click();
-  await textUntil(page, '#workbench-siri-panel [role=status]', 'Siri access revoked', 'revoke success feedback');
-  await revoke.focus();
-  await page.keyboard.press('Tab');
-  check(await activeId(page) === 'logout', 'Tab from Siri could not reach the next command');
-  await tabUntil(page, 'start-agent', { shift: true });
-  await page.keyboard.press('Enter');
-  await page.locator('#task-start').waitFor();
-  check(!await panel.count(), 'keyboard opening the Start task left an active Siri disclosure');
-  check(!await exists(page, '.sheet-layer'), 'Start opened a modal sheet at 1100px');
-  await page.keyboard.press('Escape');
-  await until('one Escape cancelled the Start task', async () => !await exists(page, '#task-start') && await activeId(page) === 'start-agent');
-  await siri.click();
-  await page.focus('#toolbar-move');
-  await page.keyboard.press('Enter');
-  await page.locator('#task-move').waitFor();
-  check(!await panel.count(), 'keyboard opening the Move task left an active Siri disclosure');
-  await page.keyboard.press('Escape');
-  await until('one Escape cancelled the Move task', async () => !await exists(page, '#task-move') && await activeId(page) === 'toolbar-move');
-  await setInspector(page, false);
-  // The Siri popover covers the left of the center tablist; show Timeline first,
-  // then click a point of the Term tab it leaves uncovered.
-  await page.click('#tab-timeline');
-  await page.locator('#panel-timeline').waitFor();
-  await siri.click();
-  const uncovered = await page.evaluate(() => {
-    const tab = document.getElementById('tab-term');
-    const box = tab.getBoundingClientRect();
-    const y = box.top + box.height / 2;
-    for (let x = box.left + 6; x < box.right - 6; x += 4) {
-      if (tab.contains(document.elementFromPoint(x, y))) return { x: x - box.left, y: box.height / 2 };
-    }
-    return null;
-  });
-  check(uncovered, 'the Siri popover covers the whole Term tab');
-  await page.click('#tab-term', { position: uncovered });
-  await until('outside click closes Siri and opens the clicked detail tab', async () => !await panel.count() && await exists(page, '#panel-term'));
-  check(await activeId(page) === 'tab-term', 'Siri dismissal stole the outside click focus');
-  await siri.click();
-  await page.setViewportSize({ width: 719, height: 720 });
-  await page.locator('#detail-back').waitFor();
-  await page.setViewportSize({ width: 1100, height: 720 });
-  await siri.waitFor();
-  check(!await panel.count(), 'desktop Siri disclosure survived leaving its tier');
-}
-
-async function workbenchSiriShortViewport(open) {
-  const { page, fx } = await open({ viewport: { width: 1100, height: 185 }, hasTouch: true });
-  fx.rows = [row(fx, AGENT_ID, 'busy'), ...Array.from({ length: 15 }, (_, i) => row(fx, `live:dev:${20 + i}`, 'idle'))];
-  await openList(page);
-  await textUntil(page, '#timeline', 'Message 45', 'implicit timeline');
-  // The timeline opens at its newest message and keeps that position through layout
-  // changes it has not measured yet, so a scroll made while the page still lays out is
-  // undone. Scroll once the page is idle, until both panes keep their positions.
-  await idle(page);
-  let before = null;
-  await until('short viewport panes keep their scroll positions', async () => {
-    await page.evaluate(() => {
-      document.querySelector('.list-page').scrollTop = 160;
-      document.getElementById('timeline').scrollTop = 40;
-    });
-    await nextFrame(page);
-    before = await page.evaluate(() => ({
-      list: document.querySelector('.list-page').scrollTop, timeline: document.getElementById('timeline').scrollTop,
-    }));
-    return before.list === 160 && before.timeline === 40;
-  });
-  await page.locator('#workbench-siri').focus();
-  await page.keyboard.press('Enter');
-  const install = page.locator('#workbench-siri-panel').getByRole('link', { name: 'Install Talk to Yinz' });
-  const focus = await install.evaluate((link) => {
-    const panel = link.closest('#workbench-siri-panel');
-    const viewport = panel.getBoundingClientRect();
-    const box = link.getBoundingClientRect();
-    const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
-    return {
-      active: document.activeElement === link,
-      visible: box.top >= viewport.top + panel.clientTop &&
-        box.bottom <= viewport.top + panel.clientTop + panel.clientHeight && link.contains(hit),
-      link: [box.top, box.bottom],
-      panel: [viewport.top, viewport.bottom],
-      panelScroll: panel.scrollTop,
-      list: document.querySelector('.list-page').scrollTop,
-      timeline: document.getElementById('timeline').scrollTop,
-      coarse: matchMedia('(pointer: coarse)').matches,
-    };
-  });
-  check(focus.coarse && focus.active && focus.visible && focus.panelScroll > 0 &&
-    focus.list === before.list && focus.timeline === before.timeline,
-  `Siri did not reveal its focus inside the short popover: ${JSON.stringify(focus)}`);
-  await page.keyboard.press('Escape');
-  await until('Escape closes Siri and returns focus to its opener', async () =>
-    !await exists(page, '#workbench-siri-panel') && await activeId(page) === 'workbench-siri');
-}
-
 async function workbenchLogout(open, transportError = false) {
   const { context, page, fx } = await open({ viewport: { width: 1100, height: 720 }, clock: !transportError });
   const other = transportError ? null : await open();
@@ -7328,10 +7155,9 @@ async function workbenchLogout(open, transportError = false) {
   });
   try {
     if (!transportError) {
-      for (const surface of ['#sheet-menu', '#sheet-siri', '#sheet-logout-all']) {
+      for (const surface of ['#sheet-menu', '#sheet-logout-all']) {
         await page.setViewportSize({ width: 719, height: 720 });
         await page.click('#menu-button');
-        if (surface === '#sheet-siri') await page.getByRole('button', { name: 'Add to Siri' }).click();
         if (surface === '#sheet-logout-all') await page.click('#logout-all');
         await page.locator(surface).waitFor();
         await page.setViewportSize({ width: 1100, height: 720 });
@@ -8800,17 +8626,13 @@ async function sectionsDesktop(open) {
   await fixtureReady(page, '');
   await focusedOn(page, 'section-main', 'switching back focuses the section');
 
-  await page.click('#workbench-siri');
-  await page.locator('#workbench-siri-panel').waitFor();
-  await page.keyboard.press('Escape');
-  await until('Siri closes and returns focus', async () => !await exists(page, '#workbench-siri-panel') && await activeId(page) === 'workbench-siri');
   await page.click('#logout-all');
   await page.locator('.workbench-confirm').getByRole('button', { name: 'Cancel' }).click();
   await focusedOn(page, 'logout-all', 'cancelled Revoke all restores focus');
 
   // Crossing the desktop boundary from bar or header controls keeps focus in the section.
   const mountsBefore = await textOf(page, '#fixture-mounts');
-  await page.focus('#workbench-siri');
+  await page.focus('#logout');
   await page.setViewportSize({ width: 1000, height: 800 });
   await page.locator('#section-header').waitFor();
   await focusedOn(page, 'section-main', 'narrowing from the bar keeps focus');
@@ -8837,11 +8659,11 @@ async function sectionsDesktop(open) {
   // The narrowest desktop bar holds every allowed section without hiding commands.
   await page.setViewportSize({ width: 1100, height: 720 });
   await noHorizontalOverflow(page, '1100px Agents bar with eight sections');
-  await trailingControlsVisible(page, '1100px Agents bar', ['list-refresh', 'start-agent', 'workbench-push', 'workbench-siri', 'logout', 'logout-all']);
+  await trailingControlsVisible(page, '1100px Agents bar', ['list-refresh', 'start-agent', 'workbench-push', 'logout', 'logout-all']);
   await page.goBack();
   await fixtureReady(page, '');
   await noHorizontalOverflow(page, '1100px section bar with eight sections');
-  await trailingControlsVisible(page, '1100px section bar', ['workbench-push', 'workbench-siri', 'logout', 'logout-all']);
+  await trailingControlsVisible(page, '1100px section bar', ['workbench-push', 'logout', 'logout-all']);
   await page.click('#workbench-bar [data-section-nav="filler-8"]');
   await until('the last section through the scrolled strip', async () => hashOf(page) === '#/s/filler-8' && await exists(page, '#fixture-heading'));
   await page.setViewportSize({ width: 1280, height: 800 });
@@ -17106,10 +16928,6 @@ async function main() {
       firefoxUserPrefs: { 'font.minimum-size.x-western': minimum },
     });
   }
-  await scenario('workbench Siri disclosure, actions and keyboard access', workbenchSiri);
-  await scenario('workbench Siri reveals focus in a short viewport', workbenchSiriShortViewport, {
-    firefoxUserPrefs: { 'font.minimum-size.x-western': 26 },
-  });
   await scenario('compact agent list 1024px desktop', (open) => compactAgentList(open, 1024, 'light'));
   await scenario('short phone viewport with a long retry and sparse cached card', cachedAgentList);
   await scenario('Agents group membership, fallback and poll updates', groupedAgentList);

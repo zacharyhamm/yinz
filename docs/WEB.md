@@ -365,44 +365,6 @@ open **Menu** for troubleshooting or **Disable notifications**.
   subscriptions. Sign-in expiry, revocation or password rotation ends
   delivery. HTTP `404` or `410` removes expired browser endpoints.
 
-## Talk to Yinz with Siri
-
-[Pair the shortcut](features/web.md#use-siri), then say “Siri, Talk to
-Yinz.” Each command accepts up to 8192 UTF-8 bytes.
-
-| Example | Result |
-| --- | --- |
-| “Find the waiting Claude agents in swamp” | Filter by task, project, session or branch. |
-| “Find the agent that mentioned session renewal” | Search recorded replies. Say “read that match” or “read its latest reply.” |
-| “Tell the login agent in swamp to run the tests” | Keep the message while choosing a match by name or number. Say “more” for the next five. |
-| “Did it reply?” | Check the last send. Say “continue” to resume reading or “show me that agent” to open the timeline. |
-| “Open a new Claude agent in a swamp worktree” | Create a branch or add “on branch mobile login” to select a checkout. Say “check again” for an uncertain launch. |
-
-If no target matches a message, identify the agent in your next command
-within two minutes. Another command drops the pending message.
-
-Shortcuts stores its credential and pending request under the device name.
-Give phones distinct names if they share an iCloud Shortcuts folder.
-Keep the same server URL reachable. Pairing survives a session rename
-but ends when the listener rebinds or the parent sign-in expires.
-**Revoke Siri access** disconnects just this pairing.
-
-### Signing the shortcut
-
-The signed asset ships with the builtin web app. After changing the actions in
-`scripts/siri/shortcut.py`, set `SIRI_SIGNING_HOST` in the local Swamp vault
-to the SSH alias of a Mac with Shortcuts. Run these commands from the worktree.
-
-```sh
-swamp vault put default SIRI_SIGNING_HOST
-swamp workflow validate sign-siri-shortcut
-swamp workflow run sign-siri-shortcut
-```
-
-The workflow sends the generic shortcut to the configured Mac, signs it for
-anyone, and replaces the bundled file after signing succeeds.
-[Apple’s Shortcuts signing guide](https://support.apple.com/guide/shortcuts-mac/run-shortcuts-from-the-command-line-apd455c82f02/mac)
-
 ## Testing the builtin app
 
 See [builtin web app tests](PLUGIN_TESTING.md#builtin-web-app) for

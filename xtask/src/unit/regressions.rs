@@ -96,7 +96,7 @@ fn every_demonstrated_regression_keeps_a_check() {
     // The historical cohort is fixed at b2afd1e3d. Dropping a whole section
     // from both files used to silently pass the correspondence check above.
     assert_eq!(seen.len(), 3560);
-    assert_eq!(active, 3041);
+    assert_eq!(active, 3032);
     assert!(detected * 10 >= active * 9, "{detected} of {active} fixes");
     assert!(registered.is_empty(), "unmatched cases {registered:?}");
     assert!(

@@ -154,22 +154,13 @@ icon and sign in. Choose **Menu → Enable notifications** and allow delivery.
 Tap a notification to open Agents. For missing alerts, see
 [push requirements](../WEB.md#push-notifications-on-iphone-and-ipad).
 
-### Use Siri
-
-Choose **Menu → Add to Siri** and install **Talk to Yinz**. Return to Yinz,
-choose **Create pairing link** and press **Pair this phone** within five
-minutes. Pair again if the listener restarts.
-
-Say “Siri, Talk to Yinz,” then try “Find the waiting agents” or “Read
-its latest reply.” See [Siri commands and pairing](../WEB.md#talk-to-yinz-with-siri).
-
 ## Manage sign-ins
 
 Use **Remember this device** to keep a sign-in across browser restarts.
 [Idle and absolute expiry](../WEB.md#bearer-sessions-and-native-endpoints)
 still apply. Choose **Log out** to end this sign-in or **Log out all**
 (**Menu → Log out everywhere** on narrow screens) to revoke every
-sign-in, including push delivery and Siri access.
+sign-in, including push delivery.
 
 Password commands and `yinz web status` always run locally. Run them on
 the server machine. If you use a custom `--data-dir`, pass the same one.

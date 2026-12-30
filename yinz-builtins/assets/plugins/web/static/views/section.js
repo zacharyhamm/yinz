@@ -43,7 +43,7 @@ export function InspectorSection({ env, view }) {
 
 // Controls that a tier change unmounts; focus inside one moves to its
 // counterpart (same id) or to the section's main region.
-const TIER_CHROME = '#section-header, #workbench-bar, #sheet-menu, #sheet-siri, #sheet-logout-all';
+const TIER_CHROME = '#section-header, #workbench-bar, #sheet-menu, #sheet-logout-all';
 
 // At desktop width the section's main region scrolls; below it the document does.
 export function sectionScrollPort() {
@@ -74,7 +74,6 @@ export function SectionPage({ env, route, section, renewed, tiers }) {
   const [tier, setTier] = useState(tiers.current);
   const desktop = tier === 'desktop';
   const [menu, setMenu] = useState(false);
-  const [siri, setSiri] = useState(false);
   const [confirmAll, setConfirmAll] = useState(false);
   const [hostState, setHostState] = useState({ status: 'loading' });
   const mountPoint = useRef(null);
@@ -95,7 +94,6 @@ export function SectionPage({ env, route, section, renewed, tiers }) {
   useLayoutEffect(() => {
     if (!desktop) return;
     setMenu(false);
-    setSiri(false);
     setConfirmAll(false);
   }, [desktop]);
 
@@ -204,6 +202,6 @@ export function SectionPage({ env, route, section, renewed, tiers }) {
       <div key=${section.id} class="section-mount" id="section-mount" hidden=${error} ref=${mountPoint}></div>
     </main>
     <${ShellMenu} env=${env} current=${section.id} desktop=${desktop}
-      menu=${menu} setMenu=${setMenu} siri=${siri} setSiri=${setSiri} confirmAll=${confirmAll} setConfirmAll=${setConfirmAll} />
+      menu=${menu} setMenu=${setMenu} confirmAll=${confirmAll} setConfirmAll=${setConfirmAll} />
   </div>`;
 }

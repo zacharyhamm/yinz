@@ -35,7 +35,7 @@ and press `Ctrl+e`, `n` in the session.
 | [Sessions, sharing and recovery](sessions.md) | Share a session, move running programs or update Yinz. |
 | [Terminal windows and display](terminal.md) | Open a native window, resize text and use the clipboard. |
 | [Remote sessions and panes](remote.md) | Run a session or a single pane over SSH. |
-| [Browser and phone access](web.md) | Reply to agents, approve requests and set up notifications or Siri. |
+| [Browser and phone access](web.md) | Reply to agents, approve requests and set up notifications. |
 | [Palette, shortcuts and configuration](configuration.md) | Find commands, change keys, preview themes and save settings. |
 | [Shell automation](automation.md) | Run jobs, wait for results and follow events. |
 | [Plugins, hooks and shared data](plugins.md) | Customize builtins, install plugins or build your own. |

@@ -13,7 +13,6 @@ pub(crate) type Body = Full<Bytes>;
 pub(crate) struct State {
     pub settings: WebSettings,
     pub auth: Arc<crate::auth::Auth>,
-    pub siri_commands: [tokio::sync::Mutex<()>; 16],
     pub request_id: std::sync::atomic::AtomicU64,
     pub io_work: Arc<tokio::sync::Semaphore>,
     pub backend: Arc<dyn Backend>,
@@ -40,7 +39,7 @@ pub(crate) async fn file_work<T: Send + 'static>(
     .await
     .map_err(|_| ())
 }
-pub(crate) fn response(
+fn response(
     status: StatusCode,
     body: impl Into<Bytes>,
     content_type: &'static str,
@@ -67,7 +66,7 @@ fn retry(mut response: Response<Body>, seconds: u64) -> Response<Body> {
     }
     response
 }
-pub(crate) fn auth_response(r: crate::auth::AuthResponse) -> Response<Body> {
+fn auth_response(r: crate::auth::AuthResponse) -> Response<Body> {
     let mut out = if r.status == 204 {
         response(StatusCode::NO_CONTENT, Bytes::new(), "application/json")
     } else {
@@ -86,7 +85,7 @@ pub(crate) fn auth_response(r: crate::auth::AuthResponse) -> Response<Body> {
     }
     out
 }
-pub(crate) fn unauthenticated() -> Response<Body> {
+fn unauthenticated() -> Response<Body> {
     let mut r = error(StatusCode::UNAUTHORIZED, "unauthenticated");
     r.headers_mut()
         .insert("www-authenticate", HeaderValue::from_static("Bearer"));
@@ -251,8 +250,7 @@ async fn handle(
         return (error(StatusCode::BAD_REQUEST, "unexpected_body"), true);
     }
     let native = match normalized.path.as_str() {
-        "/api/login" | "/api/logout" | "/api/logout-all" | "/api/siri/code"
-        | "/api/siri/revoke" | "/api/siri/pair" | "/api/siri/command" => Some("POST"),
+        "/api/login" | "/api/logout" | "/api/logout-all" => Some("POST"),
         "/api/session" | crate::terminal_socket::PATH => Some("GET"),
         "/api/push" => Some(if post { "POST" } else { "GET" }),
         _ => None,
@@ -276,11 +274,7 @@ async fn handle(
         let output = crate::terminal_socket::Output::from_query(&normalized.query);
         return crate::terminal_socket::upgrade(&mut parts, peer, state, socket, output);
     }
-    let session = if normalized.path.starts_with("/api/")
-        && !matches!(
-            normalized.path.as_str(),
-            "/api/login" | "/api/siri/pair" | "/api/siri/command"
-        ) {
+    let session = if normalized.path.starts_with("/api/") && normalized.path != "/api/login" {
         let bearer = policy::single(&parts.headers, "authorization")
             .ok()
             .flatten()
@@ -362,21 +356,6 @@ async fn handle(
         return (
             retry(error(StatusCode::SERVICE_UNAVAILABLE, "no_password"), 1),
             true,
-        );
-    }
-    if normalized.path.starts_with("/api/siri/") {
-        return (
-            crate::siri::handle(
-                state,
-                instance,
-                &normalized.path,
-                session.as_ref(),
-                &parts.headers,
-                &bytes,
-                deadline_ms,
-            )
-            .await,
-            false,
         );
     }
     if normalized.path == "/api/login" {
@@ -597,12 +576,6 @@ async fn handle(
     response
         .headers_mut()
         .insert("cache-control", HeaderValue::from_static("no-cache"));
-    if normalized.path == "/static/talk-to-yinz.shortcut" {
-        response.headers_mut().insert(
-            "content-disposition",
-            HeaderValue::from_static(r#"attachment; filename="Talk to Yinz.shortcut""#),
-        );
-    }
     if normalized.path == "/static/sw.js" {
         response
             .headers_mut()
@@ -611,11 +584,7 @@ async fn handle(
     (response, false)
 }
 
-pub(crate) async fn dispatch(
-    backend: &dyn Backend,
-    request: WebRequest,
-    timeout: Duration,
-) -> Response<Body> {
+async fn dispatch(backend: &dyn Backend, request: WebRequest, timeout: Duration) -> Response<Body> {
     match tokio::time::timeout(timeout, backend.dispatch(request)).await {
         Err(_) => error(StatusCode::GATEWAY_TIMEOUT, "timeout"),
         Ok(None) => retry(error(StatusCode::SERVICE_UNAVAILABLE, "unavailable"), 1),

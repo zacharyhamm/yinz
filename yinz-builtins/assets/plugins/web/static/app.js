@@ -12,7 +12,6 @@ import { Inspector } from './views/inspector.js';
 import { StartSheet, takeLeftStart, useSubmitLock } from './views/manage.js';
 import { SectionPage, visibleSectionPosition } from './views/section.js';
 import { useNotifications } from './views/notifications.js';
-import { useSiriOperation } from './views/siri.js';
 import { TimelineCache } from './timeline.js';
 
 const config = readBootstrapConfig(document);
@@ -245,7 +244,7 @@ function AgentPages({ route, env }) {
       // StartSheet itself restores focus inside its Start task across the tier change.
       if (active?.closest('#inspector-toggle, #detail-inspector') && !active.closest('#task-start')) {
         pendingFocus.current = { id: 'inspector-toggle' };
-      } else if (active?.closest('#detail-back, #workbench-bar, #list-header, #tab-groups-panel, #list-filter, #waiting-elsewhere, #sheet-menu, #sheet-siri, #sheet-logout-all')
+      } else if (active?.closest('#detail-back, #workbench-bar, #list-header, #tab-groups-panel, #list-filter, #waiting-elsewhere, #sheet-menu, #sheet-logout-all')
         || (hideList && active?.closest('.list-page'))) {
         pendingFocus.current = { id: active.id };
       }
@@ -634,7 +633,6 @@ function initialRoute() {
 
 function App({ initialNotice }) {
   const push = useNotifications(api, visibility, desktopLayout);
-  const siri = useSiriOperation(api);
   const [route, setRoute] = useState(initialRoute);
   const [agentTabs, setAgentTabs] = useState(() => new Map());
   useLayoutEffect(() => {
@@ -718,7 +716,6 @@ function App({ initialNotice }) {
       setAgentTabs((tabs) => tabs.get(key) === tab ? tabs : new Map(tabs).set(key, tab));
     },
     push,
-    siri,
     api,
     config,
     local,
