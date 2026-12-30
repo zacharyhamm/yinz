@@ -1,6 +1,6 @@
 //! Command admission and the correlated reply on the already negotiated stream.
 //! Revision 3 binds configuration callbacks to their binary success type.
-//! Other families keep their negotiated v1 application encoding.
+//! Typed controls share the v1 actor, grant, permission and dispatch path.
 use super::*;
 use crate::{reply_model, v1 as v, ReplyModel, TypedReply};
 use anyhow::bail;
@@ -69,6 +69,7 @@ pub struct Granted {
 }
 enum Payload {
     Configuration(CommandType, Box<TypedReply>),
+    Control(CommandType, Box<TypedReply>),
     Native(Box<TypedReply>),
     Legacy(v::Json),
 }
@@ -116,6 +117,8 @@ macro_rules! models {
                 ensure!(reply_model(&kind) == reply.model(), "wrong reply model for {kind}");
                 let payload = if ConfigCommand::supports(kind) {
                     Payload::Configuration(kind, Box::new(reply))
+                } else if Control::covers(kind) {
+                    Payload::Control(kind, Box::new(reply))
                 } else if model == Model::Legacy(()) {
                     Payload::Legacy(crate::encode_host_reply(&kind, reply)?)
                 } else {
@@ -128,6 +131,7 @@ macro_rules! models {
             pub fn raw(&self) -> Result<v::Json> {
                 match &self.payload {
                     Payload::Configuration(_, reply) => ConfigSuccess::project(reply)?.raw(),
+                    Payload::Control(_, reply) => control_json(reply),
                     Payload::Legacy(value) => Ok(value.clone()),
                     Payload::Native(reply) => match reply.as_ref() {
                         $(TypedReply::$name(value) => serde_json::to_value(value).context("inspect reply"),)*
@@ -150,6 +154,15 @@ macro_rules! models {
                         } else {
                             self.answer(id, next, model, Ok(crate::encode_host_reply(&kind, *reply)?))
                         }
+                    },
+                    Payload::Control(kind, reply) => {
+                        if let Self::Postcard(n) = self && n.controls()? {
+                            let value = Box::new(ControlValue::project(&reply)?);
+                            return n.encode(HostToRunner, &Packet::ControlSuccess(ControlSuccess {
+                                exchange_id: id, next_id: next, value,
+                            }));
+                        }
+                        self.answer(id, next, model, Ok(crate::encode_host_reply(&kind, *reply)?))
                     },
                     Payload::Legacy(value) => self.answer(id, next, model, Ok(value)),
                     Payload::Native(reply) => match *reply {
@@ -256,6 +269,41 @@ fn check_command_actions(command: &PluginCommand) -> Result<()> {
     }
 }
 
+// Serde normally ignores unknown record fields. A newer raw caller may
+// supply an owner or a confirmation that this version cannot represent.
+// Check the supplied session fields, allowing v1 defaults to be filled in.
+pub(super) fn raw_control(kind: CommandType, value: v::Json) -> Result<PluginCommand> {
+    use CommandType::*;
+    if !matches!(
+        kind,
+        SwitchSession
+            | SwitchSessionDestination
+            | WarpPaneToSession
+            | WarpPaneFromSession
+            | WarpTabToSession
+            | WarpTabFromSession
+            | AdoptOrphanedPane
+    ) {
+        return crate::decode_command(value);
+    }
+    fn preserved(input: &v::Json, output: &v::Json) -> bool {
+        match (input, output) {
+            (v::Json::Object(a), v::Json::Object(b)) => a.iter().all(|(key, v)| {
+                b.get(key).is_some_and(|o| preserved(v, o))
+                    || (key == "tab_incarnation" && v.is_null())
+            }),
+            _ => input == output,
+        }
+    }
+    let command = PluginCommand::deserialize(&value).context("read session control")?;
+    let projected = serde_json::to_value(&command).context("check session fields")?;
+    ensure!(
+        preserved(&value, &projected),
+        "lossy session control conversion"
+    );
+    Ok(command)
+}
+
 impl Model {
     pub(super) fn raw(command: &v::Json) -> Result<Self> {
         match raw_kind(command) {
@@ -270,6 +318,7 @@ impl Model {
 pub enum ExpectedReply {
     Previous(Model),
     Configuration(CommandType),
+    Control(CommandType),
 }
 impl From<&Model> for ExpectedReply {
     fn from(model: &Model) -> Self {
@@ -300,6 +349,7 @@ pub struct CommandBody<'a>(Body<'a>);
 enum Body<'a> {
     Text(&'a str, Option<Model>),
     V3(RequestV3<'a>),
+    Control(Box<Control<'a>>, ControlModel),
 }
 
 // Read one tag without allocating an object or traversing nested values into
@@ -324,8 +374,15 @@ impl<'de> de::Visitor<'de> for CommandTag {
 }
 
 impl CommandBody<'_> {
-    fn decode(self) -> Result<PluginCommand> {
+    fn decode(self, codec: &Codec) -> Result<PluginCommand> {
         let (text, model, other) = match self.0 {
+            Body::Control(command, model) => {
+                ensure!(
+                    matches!(codec, Codec::Postcard(n) if n.controls()?),
+                    "unpaired control"
+                );
+                return command.decode(model);
+            },
             Body::Text(text, model) => (text, model, false),
             Body::V3(RequestV3::Other(c)) => (c.command.0, Some(c.model), true),
             Body::V3(RequestV3::Configuration(c)) => return c.guest(),
@@ -342,6 +399,11 @@ impl CommandBody<'_> {
             model.as_ref().is_none_or(|m| m == &required),
             "mismatched reply model for {kind}"
         );
+        if Control::covers(kind)
+            && let Codec::Postcard(n) = codec
+        {
+            ensure!(!n.controls()?, "expected a typed control request");
+        }
         if direct(kind) {
             serde_json::from_str(text).context("decode plugin command")
         } else {
@@ -379,7 +441,7 @@ impl<'a> PendingCommand<'a> {
     }
 
     pub fn decode(self) -> Result<PluginCommand> {
-        let command = self.body.decode()?;
+        let command = self.body.decode(self.codec)?;
         self.codec.admit(self.session, &command)?;
         Ok(command)
     }
@@ -389,7 +451,7 @@ impl<'a> PendingCommand<'a> {
         match &self.body.0 {
             Body::Text(text, _) => text,
             Body::V3(RequestV3::Other(c)) => c.command.0,
-            Body::V3(RequestV3::Configuration(_)) => "",
+            Body::V3(RequestV3::Configuration(_)) | Body::Control(..) => "",
         }
     }
 }
@@ -610,42 +672,52 @@ impl Codec {
     ) -> Result<(v::HostCall<ExpectedReply>, Vec<u8>)> {
         self.check_pair()?;
         let codec = FrameCodec::new(limit);
-        if let Self::Postcard(n) = self {
-            let kind = match &call.command {
-                Request::Typed(c) => Some(CommandType::from(c.as_ref())),
-                Request::Raw(value) => raw_kind(value),
+        let kind = match &call.command {
+            Request::Typed(c) => Some(CommandType::from(c.as_ref())),
+            Request::Raw(value) => raw_kind(value),
+        };
+        if let Self::Postcard(n) = self
+            && let Some(kind) = kind
+            && (ConfigCommand::supports(kind) || (Control::covers(kind) && n.controls()?))
+        {
+            let config = ConfigCommand::supports(kind);
+            let command = match call.command {
+                Request::Typed(c) => c,
+                Request::Raw(value) if config => Box::new(raw_config(value)?),
+                Request::Raw(value) => Box::new(raw_control(kind, value)?),
             };
-            if let Some(kind) = kind.filter(|k| ConfigCommand::supports(*k)) {
-                let command = match call.command {
-                    Request::Typed(c) => c,
-                    Request::Raw(value) => Box::new(raw_config(value)?),
-                };
-                if !n.has(2, 3) {
-                    // Preflight recursive inputs before the legacy JSON
-                    // projection. Its serializer cannot safely bound itself.
-                    ConfigCommand::project(&command)?.check(&mut Budget::default(), 0)?;
-                    call.command = Request::Typed(command);
+            if config && !n.has(2, 3) {
+                // Preflight recursive inputs before the legacy JSON
+                // projection. Its serializer cannot safely bound itself.
+                ConfigCommand::project(&command)?.check(&mut Budget::default(), 0)?;
+                call.command = Request::Typed(command);
+            } else {
+                self.admit(session, &command)?;
+                let actor = call.actor.as_ref();
+                let permission = call.permission_id.as_deref();
+                let (expected, frame) = if config {
+                    (
+                        ExpectedReply::Configuration(kind),
+                        n.config_call(call.exchange_id, actor, permission, &command)?,
+                    )
                 } else {
-                    self.admit(session, &command)?;
-                    let frame = n.config_call(
-                        call.exchange_id,
-                        call.actor.as_ref(),
-                        call.permission_id.as_deref(),
-                        &command,
-                    )?;
-                    codec
-                        .checked_size(frame.len() - HEADER_LEN)
-                        .context("runner frame limit")?;
-                    return Ok((
-                        v::HostCall {
-                            exchange_id: call.exchange_id,
-                            actor: call.actor,
-                            permission_id: call.permission_id,
-                            command: ExpectedReply::Configuration(kind),
-                        },
-                        frame,
-                    ));
-                }
+                    (
+                        ExpectedReply::Control(kind),
+                        n.control(call.exchange_id, actor, permission, &command)?,
+                    )
+                };
+                codec
+                    .checked_size(frame.len() - HEADER_LEN)
+                    .context("runner frame limit")?;
+                return Ok((
+                    v::HostCall {
+                        exchange_id: call.exchange_id,
+                        actor: call.actor,
+                        permission_id: call.permission_id,
+                        command: expected,
+                    },
+                    frame,
+                ));
             }
         }
         let model = match call.command {
@@ -705,6 +777,15 @@ impl Codec {
                 Incoming::Finished(f) => return Ok(Response::Finished(f)),
             },
             Self::Postcard(n) => match n.decode_payload(RunnerToHost, payload)? {
+                Packet::ControlCall(c) => {
+                    ensure!(n.controls()?, "unpaired control");
+                    (
+                        c.exchange_id,
+                        c.actor.map(|a| a.map(lifecycle::owned)),
+                        c.permission_id.map(str::to_owned),
+                        Body::Control(c.command, c.model),
+                    )
+                },
                 Packet::HostCallV3(c) => (
                     c.exchange_id,
                     c.actor.map(|a| a.map(lifecycle::owned)),
@@ -792,6 +873,22 @@ impl Codec {
                 )
             },
             Self::Postcard(n) => match n.decode_payload(HostToRunner, payload)? {
+                Packet::ControlSuccess(r) => {
+                    let ExpectedReply::Control(kind) = expected else {
+                        bail!("unexpected control success")
+                    };
+                    ensure!(n.controls()?, "unpaired control");
+                    let reply = r.value.guest()?;
+                    ensure!(
+                        reply.model() == reply_model(&kind),
+                        "mismatched control success for {kind}"
+                    );
+                    (
+                        r.exchange_id,
+                        r.next_id,
+                        Ok(CallbackSuccess::Native(kind, Box::new(reply))),
+                    )
+                },
                 Packet::HostReply(r) => (
                     r.exchange_id,
                     r.next_id,
@@ -829,6 +926,11 @@ impl Codec {
                 _ => bail!("expected HostReply"),
             },
         };
+        ensure!(
+            !matches!(reply, Ok(CallbackSuccess::Text(_)))
+                || matches!(expected, ExpectedReply::Previous(_)),
+            "expected a typed success"
+        );
         Ok(v::HostReply {
             exchange_id,
             next_id,
@@ -879,6 +981,37 @@ fn completion_failure(command: &PluginCommand) -> Option<Result<v::Json>> {
 }
 
 impl Negotiated {
+    // An older peer with neither layout keeps its negotiated JSON callbacks.
+    // A partial match must never trigger an implicit downgrade.
+    pub(super) fn controls(&self) -> Result<bool> {
+        ensure!(
+            self.has(21, 1) == self.has(22, 1),
+            "incompatible control request and success layouts"
+        );
+        Ok(self.has(21, 1))
+    }
+
+    pub(super) fn control(
+        &self,
+        exchange_id: u64,
+        actor: Option<&Option<v::Actor>>,
+        permission_id: Option<&str>,
+        command: &PluginCommand,
+    ) -> Result<Vec<u8>> {
+        let model = ControlModel::expected(CommandType::from(command))?;
+        let command = Box::new(Control::from_command(command)?);
+        self.encode(
+            RunnerToHost,
+            &Packet::ControlCall(ControlCall {
+                exchange_id,
+                actor: actor.map(|a| a.as_ref().map(lifecycle::actor)),
+                permission_id,
+                model,
+                command,
+            }),
+        )
+    }
+
     pub(super) fn config_call(
         &self,
         exchange_id: u64,

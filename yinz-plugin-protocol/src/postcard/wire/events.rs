@@ -1,4 +1,4 @@
-//! Guest projections shared by the two typed delivery revisions. A field's
+//! Guest projections shared by typed events and controls. A field's
 //! wire type determines both directions. Domain Serde derives never determine
 //! a positional layout, including for fields omitted from guest views.
 use super::*;
@@ -16,7 +16,7 @@ use yinz_types::{
     position as pos, program_status as status, units,
 };
 
-trait Project<'a, T>: Sized {
+pub(in crate::postcard) trait Project<'a, T>: Sized {
     fn project(value: &'a T) -> Result<Self>;
     fn guest(self) -> Result<T>;
 }
@@ -41,13 +41,20 @@ macro_rules! identity {
         }
     )+};
 }
-identity!(u32, ids::ClientId, ids::TerminalId, ids::PluginId);
+identity!(
+    u32,
+    ids::ProcessId,
+    ids::ClientId,
+    ids::TerminalId,
+    ids::PluginId
+);
 identity!(
     u64,
     ids::NotificationId,
     ids::ContextMenuRequestId,
     ids::ContextMenuItemId,
     units::UnixMillis,
+    units::UnixSeconds,
     units::ElapsedMillis,
     ids::TabPosition,
     ids::TabId,
@@ -307,7 +314,7 @@ impl Project<'_, d::PaneId> for Pane {
     }
 }
 
-type Strings<'a> = Vec<(&'a str, &'a str)>;
+pub(super) type Strings<'a> = Vec<(&'a str, &'a str)>;
 
 // Each projection constructs the domain value exhaustively. Private fields
 // must be named explicitly and are never part of the serialized record.

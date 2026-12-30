@@ -24,6 +24,12 @@ use yinz_types::{
 pub fn validate_command_native_metadata(command: &PluginCommand) -> Result<()> {
     let mut path = Path::default();
     match command {
+        PluginCommand::DisconnectConfirmedClients(ids) => {
+            for id in ids {
+                validate_client_id(&path, "DisconnectConfirmedClients", Some(*id))?;
+            }
+            Ok(())
+        },
         PluginCommand::GetClientTimezone { client_id } => {
             validate_client_id(&path, "GetClientTimezone.client_id", *client_id)
         },

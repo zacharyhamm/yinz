@@ -51,6 +51,9 @@ mod native {
             );
             assert_eq!(h.raw_json(json!("GetPluginIds")).unwrap(), raw);
             for reply in [
+                h.command(C::GetFocusedPaneInfo).map(drop),
+                h.call_raw(C::GetDisconnectTargets).map(drop),
+                h.raw_json(json!("GetSessionList")).map(drop),
                 h.command(C::GetPluginIdsForUrl("plugin".into())).map(drop),
                 h.call_raw(C::GetPluginIdsForUrl("plugin".into())).map(drop),
                 h.raw_json(json!({"GetPluginIdsForUrl":"plugin"})).map(drop),

@@ -308,6 +308,26 @@ fn samples() -> Vec<Packet<'static>> {
             call: call(),
             event: EventV5::InitialKeybinds(vec![]),
         }),
+        Packet::ControlCall(ControlCall {
+            exchange_id: 3,
+            actor: Some(Some(Actor {
+                id: 7,
+                generation: Some("g"),
+            })),
+            permission_id: None,
+            model: ControlModel::Boolean(()),
+            command: Box::new(Control::DeleteConfirmedSession(
+                controls::DeleteConfirmedSession {
+                    session: "work",
+                    generation: "save-2",
+                },
+            )),
+        }),
+        Packet::ControlSuccess(ControlSuccess {
+            exchange_id: 3,
+            next_id: 4,
+            value: Box::new(ControlValue::Boolean(true)),
+        }),
     ]
 }
 

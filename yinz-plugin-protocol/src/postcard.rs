@@ -133,6 +133,8 @@ registry! {
     19 HostToRunner false Message { 1 => Message(Message) }
     20 HostToRunner false Event { 1 => Event(Delivery), 2 => EventV2(EventDelivery),
         3 => EventV3(DeliveryV3), 4 => EventV4(DeliveryV4), 5 => EventV5(DeliveryV5) }
+    21 RunnerToHost false ControlCall { 1 => ControlCall(ControlCall) }
+    22 HostToRunner false ControlSuccess { 1 => ControlSuccess(ControlSuccess) }
 }
 
 fn encode_body<'a>(entry: &Entry, body: &impl Wire<'a>) -> Result<Vec<u8>> {

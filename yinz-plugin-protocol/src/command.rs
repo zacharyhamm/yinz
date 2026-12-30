@@ -18,8 +18,30 @@ pub fn decode_command(mut value: Value) -> Result<PluginCommand> {
     } else {
         None
     };
+    // The literal reader has already decoded plugin metadata. Deserializing
+    // a Value again would interpret Serde's private RawValue key as syntax.
+    let metadata = value.pointer_mut("/SetPaneMetadata/2").map(Value::take);
+    let mut descriptors = Vec::new();
+    if let Some(Value::Array(tabs)) = value.pointer_mut("/PaneTabs/Mount/layout/tabs") {
+        for (index, tab) in tabs.iter_mut().enumerate() {
+            if let Some(Value::Object(map)) = tab.get_mut("metadata") {
+                descriptors.push((index, std::mem::take(map)));
+            }
+        }
+    }
     let mut command: PluginCommand =
         serde_json::from_value(value).context("decode plugin command")?;
+    if let (PluginCommand::SetPaneMetadata(_, _, field), Some(value)) = (&mut command, metadata) {
+        *field = value;
+    }
+    if let PluginCommand::PaneTabs(yinz_types::pane_tabs::PaneTabsCommand::Mount {
+        layout, ..
+    }) = &mut command
+    {
+        for (index, map) in descriptors {
+            layout.tabs[index].metadata = map.into_iter().collect();
+        }
+    }
     if let Some(bytes) = bytes {
         *command_bytes(&mut command).context("missing decoded command byte field")? = bytes;
     }

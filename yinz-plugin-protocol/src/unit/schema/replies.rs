@@ -113,7 +113,7 @@ fn node() -> Value {
 
 // Literal samples exercise the public decoder before either writer. Use
 // native builders for the byte-bearing and more deeply nested records.
-fn sample(command: CommandType) -> TypedReply {
+pub(crate) fn sample(command: CommandType) -> TypedReply {
     use ReplyModel::*;
     let wire = match crate::reply_model(&command) {
         Unit => Value::Null,

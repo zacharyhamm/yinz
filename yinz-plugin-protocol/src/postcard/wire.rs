@@ -409,5 +409,11 @@ record!(Terminal {
     error_detail: Option<ErrorDetail<'a>>, edit: Option<Edit<'a>>,
 });
 
+#[macro_use]
 mod events;
+#[cfg(test)]
+pub(super) use events::Project;
 pub use events::*;
+pub mod controls;
+pub(super) use controls::control_json;
+pub use controls::{Control, ControlCall, ControlModel, ControlSuccess, ControlValue};

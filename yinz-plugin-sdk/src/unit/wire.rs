@@ -632,3 +632,87 @@ fn raw_reply_number_overflow_blocks_the_next_call_and_terminal() {
         assert_eq!(d.wire.io.attempts, 3);
     }
 }
+
+#[test]
+fn postcard_controls_bind_typed_and_raw_calls_to_the_grant() {
+    struct Controls;
+    impl Plugin for Controls {
+        fn load(&mut self, _: Values, host: &mut Host<'_>) {
+            assert_eq!(
+                host.command(PluginCommand::Write(vec![0, 128, 255]))
+                    .unwrap(),
+                TypedReply::Unit(())
+            );
+            assert_eq!(
+                host.call_raw(PluginCommand::GetSessionRun("work".into()))
+                    .unwrap(),
+                "run"
+            );
+            assert_eq!(
+                host.raw_json(json!({"OpenTerminal":{"path":"/work"}}))
+                    .unwrap(),
+                Json::Null
+            );
+        }
+    }
+    for pipe in [Pipe::handshake(), Pipe::postcard_peer(2, true)] {
+        let mut driver = loading(Controls, pipe, json!({}));
+        driver
+            .wire
+            .io
+            .success(3, CommandType::Write, TypedReply::Unit(()));
+        driver.wire.io.success(
+            4,
+            CommandType::GetSessionRun,
+            TypedReply::String("run".into()),
+        );
+        driver.wire.io.success(
+            5,
+            CommandType::OpenTerminal,
+            TypedReply::Launch(crate::protocol::LaunchReply::NullableTerminal(None)),
+        );
+        assert!(driver.step().unwrap());
+        let [RunnerMessage::HostCall(write), RunnerMessage::HostCall(run), RunnerMessage::HostCall(open), RunnerMessage::Finished(end)] =
+            &driver.wire.io.sent[2..]
+        else {
+            panic!("expected three controls")
+        };
+        assert_eq!(write.command, json!({"Write":{"$yinz-bytes":"AID/"}}));
+        assert_eq!(
+            (
+                write.exchange_id,
+                run.exchange_id,
+                open.exchange_id,
+                end.exchange_id
+            ),
+            (3, 4, 5, 6)
+        );
+        assert_eq!(write.actor, Some(Some(actor(1))));
+        assert!(end.loaded && end.value.is_ok());
+    }
+}
+
+#[test]
+fn postcard_wrong_launch_success_retires_the_exchange() {
+    struct Launch;
+    impl Plugin for Launch {
+        fn load(&mut self, _: Values, host: &mut Host<'_>) {
+            for _ in 0..2 {
+                assert!(matches!(
+                    host.raw_json(json!({"OpenTerminal":{"path":"/work"}})),
+                    Err(Error::Wire(_))
+                ));
+            }
+        }
+    }
+    let mut driver = loading(Launch, Pipe::postcard_peer(2, true), json!({}));
+    driver.wire.io.success(
+        3,
+        CommandType::OpenPluginPaneFloating,
+        TypedReply::Launch(crate::protocol::LaunchReply::NullablePlugin(None)),
+    );
+    assert!(matches!(driver.step(), Err(Error::Wire(_))));
+    assert!(
+        matches!(&driver.wire.io.sent[2..], [RunnerMessage::HostCall(c)] if c.exchange_id == 3)
+    );
+}

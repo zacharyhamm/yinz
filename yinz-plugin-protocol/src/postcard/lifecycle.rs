@@ -67,7 +67,17 @@ impl Codec {
     pub fn decode_runner(&self, payload: &[u8]) -> Result<Runner> {
         match self {
             Self::Json => serde_json::from_slice(payload).context("decode runner JSON"),
-            Self::Postcard(n) => runner_message(n.decode_payload(RunnerToHost, payload)?),
+            Self::Postcard(n) => {
+                let packet = n.decode_payload(RunnerToHost, payload)?;
+                let typed = matches!(packet, Packet::ControlCall(_));
+                let message = runner_message(packet)?;
+                if let Runner::HostCall(c) = &message
+                    && raw_kind(&c.command).is_some_and(Control::covers)
+                {
+                    ensure!(typed == n.controls()?, "wrong control request encoding");
+                }
+                Ok(message)
+            },
         }
     }
 
@@ -520,6 +530,13 @@ fn host_message(packet: Packet<'_>) -> Result<Host> {
                 },
             }))
         },
+        Packet::ControlSuccess(r) => {
+            return Ok(Host::HostReply(v::HostReply {
+                exchange_id: r.exchange_id,
+                next_id: r.next_id,
+                reply: Ok(control_json(&r.value.guest()?)?),
+            }))
+        },
         Packet::HostReplyV2(r) => {
             return Ok(Host::HostReply(v::HostReply {
                 exchange_id: r.exchange_id,
@@ -704,6 +721,16 @@ impl Negotiated {
                         &raw_config(c.command.clone())?,
                     );
                 }
+                if let Some(kind) = raw_kind(&c.command).filter(|kind| Control::covers(*kind))
+                    && self.controls()?
+                {
+                    return self.control(
+                        c.exchange_id,
+                        c.actor.as_ref(),
+                        c.permission_id.as_deref(),
+                        &raw_control(kind, c.command.clone())?,
+                    );
+                }
                 return self.callback(
                     c.exchange_id,
                     c.actor.as_ref(),
@@ -858,6 +885,14 @@ pub(super) fn runner_message(packet: Packet<'_>) -> Result<Runner> {
                 permission_id: c.permission_id.map(str::to_owned),
                 command,
             }));
+        },
+        Packet::ControlCall(c) => {
+            return Ok(Runner::HostCall(v::HostCall {
+                exchange_id: c.exchange_id,
+                actor: c.actor.map(|s| s.map(owned)),
+                permission_id: c.permission_id.map(str::to_owned),
+                command: crate::encode_command(c.command.decode(c.model)?)?,
+            }))
         },
         Packet::HostCallV2(c) => {
             let command = json(c.command)?;

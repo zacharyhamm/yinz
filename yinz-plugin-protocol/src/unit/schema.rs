@@ -25,7 +25,7 @@ mod docs;
 #[path = "schema/inventory.rs"]
 mod inventory;
 #[path = "schema/replies.rs"]
-mod replies;
+pub(crate) mod replies;
 
 const GUIDE: &str = include_str!("../../../docs/PLUGIN_PROTOCOL.md");
 

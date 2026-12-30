@@ -739,3 +739,6 @@ fn recursive_tiled_layouts_and_configuration_children_are_bounded() -> Result<()
         .is_err());
     Ok(())
 }
+
+#[path = "controls.rs"]
+mod controls;

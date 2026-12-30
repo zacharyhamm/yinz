@@ -110,6 +110,8 @@ include the prefix, one hexadecimal frame per row.
 | 20 | Event | HostToRunner | 3 | no |
 | 20 | Event | HostToRunner | 4 | no |
 | 20 | Event | HostToRunner | 5 | no |
+| 21 | ControlCall | RunnerToHost | 1 | no |
+| 22 | ControlSuccess | HostToRunner | 1 | no |
 
 ## Payloads and evolution
 
@@ -205,6 +207,41 @@ actions as in JSON v1. Commands never apply that fallback. Append an
 action revision and new enclosing revisions when adding a tag. Leave
 HostReply and unrelated messages alone unless their own payload changes.
 
+### Typed pane, tab, launch and session callbacks
+
+Negotiate ControlCall (21) and ControlSuccess (22) independently. When
+both revision 1 layouts are selected, use them for every command in the
+[control inventory](../yinz-plugin-protocol/src/postcard/wire/controls.rs),
+including raw SDK calls. If neither is selected, use the original HostCall
+and HostReply pair. If exactly one is selected, reject these commands on
+both peers before dispatch. Other commands continue to use HostCall.
+
+ControlCall carries the HostCall grant, actor and permission ID, followed
+by a ControlModel tag and a Control command. Check the tag against the
+[command's reply model](../yinz-plugin-protocol/src/reply_models.rs) before
+dispatch. ControlSuccess carries the same grant, its successor and a
+ControlValue tagged with the selected model. A denial still uses HostReply.
+Reject a JSON success for a typed call and a mismatched result tag even if
+the two payloads could encode the same value, such as an absent terminal
+and an absent plugin. Keep the original grant and actor checks on every path.
+
+Write and WriteToPaneId carry up to 64 MiB of native bytes. Scrollback
+uses Contents. Pane metadata uses literal JSON. Pane, tab, pane tab and
+session queries pin PaneV2, TabV1, PaneTabsV1 and SessionV1 respectively.
+A tab number retains its legacy zero alias for the first tab. Tab positions
+are zero-based and stable tab IDs are separate targets. Launch paths require
+UTF-8. Validate the target before launching, including nested multipane
+commands. Transfer requests carry explicit pane or tab identities and
+orphan adoption carries the supervisor ID.
+
+Preserve session run, saved generation, tab incarnation, switch request ID
+and expected bookmark fields. Confirmed client lists use the public ordered
+client numbers. Reject a native attachment generation on a disconnect
+request because converting it to a number would discard a condition.
+The actor's attachment generation travels separately. The
+[command fixtures](../yinz-plugin-protocol/src/unit/postcard/controls.jsonl)
+exercise the v1 and binary codecs without applying the operations.
+
 ### Typed events
 
 Update and Event each negotiate revisions 3 and 4 independently. After
@@ -267,7 +304,7 @@ The [registry](../yinz-plugin-protocol/src/postcard.rs) produces the
 dispatcher and both inventories. Each Entry exposes the expanded layout.
 The identity hashes the following UTF-8 string without a newline. Substitute
 decimal numbers, the exact registry name and layout, with no added spaces.
-`@Data` refers back to the enclosing recursive Data declaration.
+`@Data` and `@Tree` refer back to their enclosing recursive declarations.
 
 ```text
 postcard/1;dir={direction};id={id};name={name};revision={revision};len=var-u32;tag=var-u32;items=65536;depth=32;allocation=8388608;{layout}
