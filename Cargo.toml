@@ -60,7 +60,6 @@ names = { workspace = true }
 nix = { workspace = true, features = ["fs", "poll", "process", "signal", "term"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
-suggest = { workspace = true }
 thiserror = { workspace = true }
 tempfile = { workspace = true }
 # Static libcurl and OpenSSL for the isahc clients in yinz-bus, enabled by
@@ -303,7 +302,6 @@ signal-hook = { version = "0.3", default-features = false, features = ["iterator
 strip-ansi-escapes = { version = "0.2.1", default-features = false }
 strum = { version = "0.28.0", default-features = false, features = ["std"] }
 strum_macros = { version = "0.28.0", default-features = false }
-suggest = { version = "0.5.1", default-features = false }
 tempfile = { version = "3.2.0", default-features = false }
 # Not `sync`: each crate that uses `tokio::sync` names it. interprocess turns it on in nearly every
 # graph, so a crate that forgets it still builds until that changes.

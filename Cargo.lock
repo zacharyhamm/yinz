@@ -3022,12 +3022,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "lev_distance"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72d9d1bd215936bc8647ad92986bb56f3f216550b53c44ab785e3217ae33625e"
-
-[[package]]
 name = "libc"
 version = "0.2.189"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5485,15 +5479,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
-name = "suggest"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ea0e0ed5f30fcbe4c59fa9d387c9e853c964109e6d046d2e56c8960d3969fb8"
-dependencies = [
- "lev_distance",
-]
-
-[[package]]
 name = "superboring"
 version = "0.1.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7085,7 +7070,6 @@ dependencies = [
  "sha2 0.11.0",
  "signal-hook",
  "ssh2",
- "suggest",
  "sysinfo",
  "tar",
  "tempfile",
