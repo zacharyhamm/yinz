@@ -13,14 +13,45 @@ use fontconfig::Fontconfig as Backend;
 #[cfg(any(target_os = "macos", windows))]
 use scan::Scanner as Backend;
 
-static BACKEND: OnceLock<Option<Mutex<Backend>>> = OnceLock::new();
+static BACKEND: OnceLock<Mutex<Backend>> = OnceLock::new();
+
+// Serialize scans with each other, never with lookups. Drop the retired database
+// on the scanning thread after releasing the lookup lock.
+fn refresh<B>(slot: &OnceLock<Mutex<B>>, load: impl FnOnce() -> Option<B>) -> bool {
+    static SCAN: Mutex<()> = Mutex::new(());
+    let _scan = SCAN.lock().unwrap_or_else(|error| error.into_inner());
+    let Some(backend) = load() else { return false };
+    if let Some(existing) = slot.get() {
+        let Ok(mut current) = existing.lock() else {
+            report!("the font discovery mutex was poisoned");
+            return false;
+        };
+        let old = std::mem::replace(&mut *current, backend);
+        drop(current);
+        drop(old);
+    } else {
+        return slot.set(Mutex::new(backend)).is_ok();
+    }
+    true
+}
 
 #[derive(Clone, Copy)]
 pub struct Discovery(&'static Mutex<Backend>);
 
 impl Discovery {
     pub fn open() -> Option<Self> {
-        BACKEND.get_or_init(Backend::load).as_ref().map(Discovery)
+        // A failed first open is retried only on reload, never by zoom or pane sizing.
+        static INITIAL: std::sync::Once = std::sync::Once::new();
+        INITIAL.call_once(|| {
+            if BACKEND.get().is_none() {
+                refresh(&BACKEND, Backend::load);
+            }
+        });
+        BACKEND.get().map(Discovery)
+    }
+
+    pub(crate) fn refresh() -> bool {
+        refresh(&BACKEND, Backend::load)
     }
 
     pub fn match_codepoint(
@@ -87,7 +118,6 @@ impl Discovery {
 mod fontconfig {
     use std::ffi::{c_char, c_int, c_void, CStr, CString};
     use std::path::PathBuf;
-    use std::sync::Mutex;
 
     use crate::text::font::FaceRequest;
 
@@ -154,6 +184,8 @@ mod fontconfig {
     }
 
     struct Api {
+        config_get_fonts: unsafe extern "C" fn(*mut Config, c_int) -> *const FontSet,
+        config_destroy: unsafe extern "C" fn(*mut Config),
         init_load_config_and_fonts: unsafe extern "C" fn() -> *mut Config,
         pattern_create: unsafe extern "C" fn() -> *mut Pattern,
         pattern_destroy: unsafe extern "C" fn(*mut Pattern),
@@ -190,8 +222,14 @@ mod fontconfig {
 
     unsafe impl Send for Fontconfig {}
 
+    impl Drop for Fontconfig {
+        fn drop(&mut self) {
+            unsafe { (self.api.config_destroy)(self.config) };
+        }
+    }
+
     impl Fontconfig {
-        pub(super) fn load() -> Option<Mutex<Self>> {
+        pub(super) fn load() -> Option<Self> {
             let Some(library) = library_name() else {
                 report!(
                     "system font discovery has no backend on this platform; \
@@ -202,7 +240,7 @@ mod fontconfig {
             Self::load_from(library)
         }
 
-        pub(super) fn load_from(library: &str) -> Option<Mutex<Self>> {
+        pub(super) fn load_from(library: &str) -> Option<Self> {
             let api = match unsafe { load(library) } {
                 Ok(api) => api,
                 Err(e) => {
@@ -221,7 +259,14 @@ mod fontconfig {
                 return None;
             }
 
-            Some(Mutex::new(Self { api, config }))
+            const FC_SET_SYSTEM: c_int = 0;
+            Self { api, config }.with_fonts(FC_SET_SYSTEM)
+        }
+
+        // Fontconfig can return a valid config even when no directory was readable.
+        fn with_fonts(self, set: c_int) -> Option<Self> {
+            let fonts = unsafe { (self.api.config_get_fonts)(self.config, set) };
+            (!fonts.is_null() && unsafe { (*fonts).nfont > 0 }).then_some(self)
         }
 
         #[cfg(test)]
@@ -233,13 +278,16 @@ mod fontconfig {
             let config_create: ConfigCreate = *unsafe { extra.get(b"FcConfigCreate\0") }.ok()?;
             let add_font_dir: AddFontDir =
                 *unsafe { extra.get(b"FcConfigAppFontAddDir\0") }.ok()?;
+            let directory = CString::new(directory.to_str()?).ok()?;
             let config = unsafe { config_create() };
             if config.is_null() {
                 return None;
             }
-            let directory = CString::new(directory.to_str()?).ok()?;
             let added = unsafe { add_font_dir(config, directory.as_ptr().cast::<u8>()) };
-            (added != 0).then_some(Self { api, config })
+            const FC_SET_APPLICATION: c_int = 1;
+            (added != 0)
+                .then_some(Self { api, config })?
+                .with_fonts(FC_SET_APPLICATION)
         }
 
         pub(super) fn match_codepoint(
@@ -532,6 +580,8 @@ mod fontconfig {
             }
 
             Ok(Api {
+                config_get_fonts: symbol!(b"FcConfigGetFonts\0"),
+                config_destroy: symbol!(b"FcConfigDestroy\0"),
                 init_load_config_and_fonts: symbol!(b"FcInitLoadConfigAndFonts\0"),
                 pattern_create: symbol!(b"FcPatternCreate\0"),
                 pattern_destroy: symbol!(b"FcPatternDestroy\0"),

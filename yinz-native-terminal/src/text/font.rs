@@ -437,6 +437,7 @@ pub struct FontStack {
     context: ScaleContext,
     shaping: ShapeContext,
     discovery: Option<Discovery>,
+    missing: Vec<String>,
     files: HashMap<PathBuf, &'static [u8]>,
     loaded: HashMap<(PathBuf, u32, u16), FontId>,
     resolved: HashMap<(FaceStyle, char), Option<Glyph>>,
@@ -449,6 +450,33 @@ pub struct FontStack {
 }
 
 impl FontStack {
+    fn missing_family(&mut self, family: &str) {
+        if !self
+            .missing
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(family))
+        {
+            self.missing.push(family.to_owned());
+        }
+    }
+
+    pub(crate) fn needs_discovery(&self) -> bool {
+        self.discovery.is_none() || !self.missing.is_empty()
+    }
+
+    // Only the window reports these. Compact panes and scale changes build extra stacks.
+    pub(crate) fn report_missing(&self, system_fonts: bool) {
+        for family in &self.missing {
+            if !system_fonts {
+                report!("font family {family:?} is not looked up: system_fonts is off; using fallback fonts");
+            } else if self.discovery.is_none() {
+                report!("font family {family:?} could not be looked up: system font discovery unavailable; using fallback fonts");
+            } else {
+                report!("no font family named {family:?} resolved; using fallback fonts");
+            }
+        }
+    }
+
     pub fn build(options: &FontOptions) -> Result<Self> {
         let discovery = if options.system_fonts {
             Discovery::open()
@@ -512,6 +540,7 @@ impl FontStack {
             context: ScaleContext::new(),
             shaping: ShapeContext::new(),
             discovery,
+            missing: Vec::new(),
             files: HashMap::new(),
             loaded: HashMap::new(),
             resolved: HashMap::new(),
@@ -522,28 +551,11 @@ impl FontStack {
         };
 
         if let Some(family) = &options.family {
-            if stack.discovery.is_none() {
-                report!(
-                    "font family {:?} is not looked up: {}; using embedded fonts",
-                    family,
-                    if options.system_fonts {
-                        "system font discovery unavailable"
-                    } else {
-                        "system_fonts is off"
-                    }
-                );
+            if let Some(primary) = stack.requested_family(family) {
+                stack.primary = primary;
+                stack.named_primary = true;
             } else {
-                match stack.requested_family(family) {
-                    Some(primary) => {
-                        stack.primary = primary;
-                        stack.named_primary = true;
-                    },
-                    None => report!(
-                        "no font family named {:?} resolved; \
-                     rendering with the embedded font instead",
-                        family
-                    ),
-                }
+                stack.missing_family(family);
             }
         }
         stack.adopt_system_emoji();

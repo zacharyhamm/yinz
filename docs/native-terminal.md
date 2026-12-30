@@ -178,6 +178,12 @@ or select another theme or layout.
 | `underline_thickness` | Add −64 to 64 whole logical pixels. Strokes stay inside the cell and at least one physical pixel thick. |
 | `ligatures` (alias `font_ligatures`) | Programming ligatures, on by default. |
 
+With system fonts enabled, each open window picks up newly installed
+terminal, style, button and title families on the next config reload
+that names them. If a family was missing, save the config again after
+installation, even if the settings are unchanged. Restart the window
+to pick up a replacement font file at the same cached path.
+
 Use four-character OpenType tags, optionally prefixed with `+` to
 enable or `-` to disable. Each list replaces the previous list. A bare
 `font_features` clears it. Explicit tags override `ligatures` for that

@@ -2225,3 +2225,22 @@ fn an_input_ack_needs_the_agreement_and_changes_no_cells() {
         assert_eq!(shown(&fixture), before);
     }
 }
+
+#[test]
+fn unchanged_font_reload_keeps_warmed_main_and_scaled_glyphs() {
+    let mut fixture = Fixture::scaled(200);
+    let app = &mut fixture.app;
+    app.prepare_pane_glyphs();
+    assert_eq!(app.pane_glyph_sizes(), 1);
+    app.cache
+        .glyph(crate::text::font::FaceStyle::Regular, 'x', 1);
+    assert!(app.cache.entries() > 0);
+    let stamp = app.cache.atlases().mask.stamp();
+    let config = Config {
+        terminal: app.settings.clone(),
+        ..Default::default()
+    };
+    app.apply_reload(config, Options::default(), false).unwrap();
+    assert_eq!(app.cache.atlases().mask.stamp(), stamp);
+    assert_eq!(app.pane_glyph_sizes(), 1);
+}

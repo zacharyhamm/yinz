@@ -131,31 +131,12 @@ impl FontStack {
             let Some(family) = options.style_family(style) else {
                 continue;
             };
-            if self.discovery.is_none() {
-                report!(
-                    "family {:?} set for {:?} text is not looked up: {}",
-                    family,
-                    style,
-                    if options.system_fonts {
-                        "system font discovery unavailable"
-                    } else {
-                        "system_fonts is off"
-                    }
-                );
-                continue;
-            }
             match self.requested_style(family, style) {
                 Some(font) => {
                     let in_cell = self.shares_cell(font, &options.cell);
                     styled[style.index()] = Some(StyleFace { font, in_cell });
                 },
-                None => report!(
-                    "no font family named {:?} resolved for {:?} text; \
-                     using the main font's {:?} face",
-                    family,
-                    style,
-                    style
-                ),
+                None => self.missing_family(family),
             }
         }
         styled

@@ -435,6 +435,10 @@ impl GlyphCache {
     ) -> CellMetrics {
         self.fonts.scaled_metrics(size, &options.cell)
     }
+    pub(crate) fn fonts(&self) -> &FontStack {
+        &self.fonts
+    }
+
     pub fn metrics(&self) -> CellMetrics {
         self.fonts.metrics()
     }

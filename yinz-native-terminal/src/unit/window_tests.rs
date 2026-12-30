@@ -14625,3 +14625,159 @@ fn native_window_settings_skip_unselected_unreadable_theme() {
         );
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn native_font_reload_retries_each_window_and_logs_once() {
+    use crate::text::font::{FaceStyle, LabelKind};
+    use std::fs;
+
+    // Isolate Fontconfig and the process logger from other tests.
+    const ROOT: &str = "YINZ_TEST_NATIVE_FONT_ROOT";
+    let Some(root) = std::env::var_os(ROOT).map(std::path::PathBuf::from) else {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let file = root.join("fonts.conf");
+        fs::write(
+            &file,
+            format!(
+                "<fontconfig><dir>{}/fonts</dir><cachedir>{}/cache</cachedir></fontconfig>",
+                root.display(),
+                root.display()
+            ),
+        )
+        .unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(ROOT, root)
+            .env("FONTCONFIG_FILE", file)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    };
+    let fonts = root.join("fonts");
+    fs::create_dir(&fonts).unwrap();
+    let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+    fs::copy(
+        assets.join("fonts/IosevkaTerm-Regular.ttf"),
+        fonts.join("initial.ttf"),
+    )
+    .unwrap();
+    let (_log_root, paths) = own_paths();
+    yinz_runtime::logging::configure_logger(&paths).unwrap();
+    let file = root.join("config.kdl");
+    let opts = CliArgs {
+        config: Some(file.clone()),
+        config_dir: Some(root),
+        ..Default::default()
+    };
+    let mut windows = [switch_app(opts.clone()), switch_app(opts)];
+    let reload = |app: &mut App| {
+        let (sender, wakes) = mpsc::channel();
+        app.wake_reader = Arc::new(move |id| sender.send(id).is_ok());
+        app.reload().unwrap();
+        assert_eq!(
+            wakes
+                .recv_timeout(yinz_test_support::default_timeout())
+                .unwrap(),
+            FONT_WAKE
+        );
+    };
+    let finish = |app: &mut App| {
+        app.dispatch_user_event(FONT_WAKE, || panic!("unexpected exit"));
+        assert!(app.font_reload.is_none());
+    };
+    let warnings = || {
+        fs::read_to_string(paths.log_file())
+            .unwrap()
+            .matches("no font family named \"Inter\"")
+            .count()
+    };
+    fs::write(&file, "terminal { button_font \"Inter\"; }").unwrap();
+    for app in &mut windows {
+        reload(app);
+        finish(app);
+        assert!(app.cache.fonts().needs_discovery());
+        app.update_fonts(1.25, 1.5);
+        app.compact_row();
+    }
+    assert_eq!(warnings(), 2);
+    reload(&mut windows[0]);
+    finish(&mut windows[0]);
+    assert_eq!(warnings(), 3);
+    fs::copy(
+        assets.join("test-fonts/Inter-Regular.otf"),
+        fonts.join("added.otf"),
+    )
+    .unwrap();
+    for app in &mut windows {
+        reload(app);
+        app.update_fonts(1.5, 2.0);
+        finish(app);
+        assert_eq!(
+            app.active_fonts,
+            effective_font_options(&app.settings, 1.5, 2.0)
+        );
+        assert!(!app.cache.fonts().needs_discovery());
+        for kind in [LabelKind::Button, LabelKind::Title] {
+            let style = FaceStyle::Regular;
+            assert_ne!(
+                app.cache.label_face(kind, style).unwrap().font,
+                app.cache.primary_of(style)
+            );
+        }
+        let stamp = app.cache.atlases().mask.stamp();
+        app.reload().unwrap();
+        assert!(app.font_reload.is_none());
+        assert_eq!(app.cache.atlases().mask.stamp(), stamp);
+    }
+    assert_eq!(warnings(), 3);
+
+    let app = &mut windows[0];
+    fs::write(&file, "terminal { font \"Not installed\"; }").unwrap();
+    reload(app);
+    fs::write(&file, "terminal { button_font \"Inter\"; }").unwrap();
+    app.reload().unwrap();
+    finish(app);
+    assert!(app.active_fonts.family.is_none());
+    fs::copy(
+        assets.join("fonts/NotoSansMonoCJK-Regular.otf"),
+        fonts.join("new.otf"),
+    )
+    .unwrap();
+    for key in [
+        "font",
+        "font_bold",
+        "font_italic",
+        "font_bold_italic",
+        "title_font",
+    ] {
+        fs::write(
+            &file,
+            format!("terminal {{ {key} \"Noto Sans Mono CJK SC\"; }}"),
+        )
+        .unwrap();
+        reload(app);
+        finish(app);
+        assert!(!app.cache.fonts().needs_discovery(), "{key}");
+        fs::write(&file, "terminal { button_font \"Inter\"; }").unwrap();
+        reload(app);
+        finish(app);
+    }
+    let stamp = app.cache.atlases().mask.stamp();
+    fs::rename(&fonts, fonts.with_file_name("offline")).unwrap();
+    fs::write(&file, "terminal { font \"Not installed\"; }").unwrap();
+    reload(app);
+    finish(app);
+    assert_eq!(app.cache.atlases().mask.stamp(), stamp);
+    assert!(app.active_fonts.buttons.is_some());
+}

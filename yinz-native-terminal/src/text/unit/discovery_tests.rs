@@ -217,3 +217,49 @@ fn every_style_is_matched_without_crashing() {
         }
     }
 }
+
+fn check_refresh<B>(
+    load: impl Fn(&std::path::Path) -> Option<B>,
+    matches: impl Fn(&B, &str) -> bool,
+) {
+    let directory = tempfile::tempdir().unwrap();
+    let slot = OnceLock::new();
+    let empty = tempfile::tempdir().unwrap();
+    assert!(!refresh(&slot, || load(empty.path())));
+    let install = |file: &str| {
+        std::fs::copy(embedded_font_dir().join(file), directory.path().join(file)).unwrap();
+    };
+    install("IosevkaTerm-Regular.ttf");
+    assert!(refresh(&slot, || load(directory.path())));
+    let database = slot.get().unwrap();
+    let added = "Noto Sans Mono CJK SC";
+    install("NotoSansMonoCJK-Regular.otf");
+    assert!(refresh(&slot, || {
+        let old = database.try_lock().unwrap();
+        assert!(matches(&old, "Iosevka Term"));
+        assert!(!matches(&old, added));
+        load(directory.path())
+    }));
+    assert!(matches(&database.lock().unwrap(), added));
+    assert!(!refresh(&slot, || load(empty.path())));
+    assert!(matches(&database.lock().unwrap(), added));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn fontconfig_refresh_keeps_working_fonts_on_failure() {
+    check_refresh(fontconfig::Fontconfig::synthetic, |backend, name| {
+        backend
+            .match_family(name, FaceStyle::Regular.into())
+            .is_some()
+    });
+}
+
+#[test]
+fn scanner_refresh_keeps_working_fonts_on_failure() {
+    check_refresh(scan::Scanner::synthetic, |backend, name| {
+        backend
+            .match_family(name, FaceStyle::Regular.into())
+            .is_some()
+    });
+}

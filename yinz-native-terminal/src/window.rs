@@ -207,6 +207,7 @@ struct App {
     paints: Paints,
     cache: GlyphCache,
     active_fonts: FontOptions,
+    font_reload: Option<PendingFonts>,
     connection_geometry: ConnectionGeometry,
     last_measured_geometry: Option<Geometry>,
     retained: RetainedScene,
@@ -412,12 +413,13 @@ const REMOTE_WAKE: u64 = u64::MAX;
 /// Wakes reserved above every connection id. `dispatch_user_event` routes each to its own
 /// handler before treating an id as a connection, so two equal entries would leave one
 /// handler unreachable.
-const RESERVED_WAKES: [u64; 5] = [
+const RESERVED_WAKES: [u64; 6] = [
     REMOTE_WAKE,
     INVENTORY_WAKE,
     PASTE_WAKE,
     reopen::REOPEN_WAKE,
     background::BACKGROUND_WAKE,
+    FONT_WAKE,
 ];
 const _: () = {
     let mut i = 0;
@@ -1508,6 +1510,10 @@ pub(crate) fn prepare_fonts(active: &FontOptions, requested: &FontOptions) -> Re
     if comparison == *requested {
         return Ok(FontUpdate::CellOnly);
     }
+    replace_fonts(requested)
+}
+
+fn replace_fonts(requested: &FontOptions) -> Result<FontUpdate> {
     Ok(FontUpdate::Replacement(Box::new(GlyphCache::new(
         requested
             .stack(1.0)
@@ -1712,6 +1718,39 @@ pub(crate) fn apply_settings(
     *paints = next_paints;
 }
 
+const FONT_WAKE: u64 = u64::MAX - 5;
+
+struct PendingFonts {
+    config: Config,
+    options: Options,
+    ready: Receiver<bool>,
+}
+
+fn needs_font_refresh(active: &FontOptions, requested: &FontOptions, cache: &GlyphCache) -> bool {
+    fn families(options: &FontOptions) -> [Option<&str>; 6] {
+        [
+            options.family.as_deref(),
+            options.bold_family.as_deref(),
+            options.italic_family.as_deref(),
+            options.bold_italic_family.as_deref(),
+            options
+                .buttons
+                .as_ref()
+                .and_then(|label| label.family.as_deref()),
+            options
+                .titles
+                .as_ref()
+                .and_then(|label| label.family.as_deref()),
+        ]
+    }
+    requested.system_fonts
+        && ((active.system_fonts && cache.fonts().needs_discovery())
+            || families(requested)
+                .into_iter()
+                .flatten()
+                .any(|family| !active.system_fonts || !families(active).contains(&Some(family))))
+}
+
 pub(crate) struct PreparedReload {
     env: yinz_types::envs::EnvironmentVariables,
     middle_click_target: ClipboardTarget,
@@ -1722,6 +1761,7 @@ pub(crate) struct PreparedReload {
 }
 
 impl PreparedReload {
+    #[cfg(test)]
     pub(crate) fn load(
         paths: &yinz_runtime::RuntimePaths,
         opts: &CliArgs,
@@ -1731,8 +1771,23 @@ impl PreparedReload {
     ) -> Result<Self> {
         let (config, options) =
             load_native_config(opts, paths).context("reload native terminal configuration")?;
+        Self::prepare(config, options, active, zoom, scale, false)
+    }
+
+    fn prepare(
+        config: Config,
+        options: Options,
+        active: &FontOptions,
+        zoom: f32,
+        scale: f64,
+        refreshed: bool,
+    ) -> Result<Self> {
         let requested = effective_font_options(&config.terminal, zoom, scale);
-        let update = prepare_fonts(active, &requested)?;
+        let update = if refreshed {
+            replace_fonts(&requested)?
+        } else {
+            prepare_fonts(active, &requested)?
+        };
         Ok(Self {
             paints: paints_for(&config, &options),
             middle_click_target: middle_click_target(&options),
@@ -2583,6 +2638,7 @@ impl App {
         let fonts = active_fonts
             .stack(1.0)
             .context("load native terminal fonts")?;
+        fonts.report_missing(active_fonts.system_fonts);
         let now = Instant::now();
         let paints = paints_for(&config, &options);
         let middle_click_target = middle_click_target(&options);
@@ -2626,6 +2682,7 @@ impl App {
             paints,
             cache: GlyphCache::new(fonts),
             active_fonts,
+            font_reload: None,
             handshake: Default::default(),
             endpoint: Default::default(),
             connection_geometry: ConnectionGeometry::new(opening_size, now),
@@ -4499,13 +4556,70 @@ impl App {
         Ok(())
     }
     fn reload(&mut self) -> Result<()> {
-        self.tabs = Default::default();
-        let reload = match PreparedReload::load(
-            &self.paths,
-            &self.opts,
+        // Dropping the old receiver makes even an already queued wake harmless.
+        self.font_reload = None;
+        let (config, options) = match load_native_config(&self.opts, &self.paths) {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                log::error!("retaining working native configuration: {error:#}");
+                return Ok(());
+            },
+        };
+        let requested = font_options(&config.terminal, 1.0);
+        if !needs_font_refresh(&self.active_fonts, &requested, &self.cache) {
+            return self.apply_reload(config, options, false);
+        }
+        let (result, ready) = mpsc::channel();
+        let wake = self.wake_reader.clone();
+        match std::thread::Builder::new()
+            .name("native-fonts".into())
+            .spawn(move || {
+                if result
+                    .send(crate::text::discovery::Discovery::refresh())
+                    .is_ok()
+                {
+                    wake(FONT_WAKE);
+                }
+            }) {
+            Ok(_) => {
+                self.font_reload = Some(PendingFonts {
+                    config,
+                    options,
+                    ready,
+                })
+            },
+            Err(error) => {
+                log::error!("cannot start font discovery; retaining working configuration: {error}")
+            },
+        }
+        Ok(())
+    }
+
+    fn finish_font_reload(&mut self) -> Result<()> {
+        let Some(pending) = self.font_reload.take() else {
+            return Ok(());
+        };
+        match pending.ready.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => {
+                self.font_reload = Some(pending);
+                Ok(())
+            },
+            Ok(true) => self.apply_reload(pending.config, pending.options, true),
+            Ok(false) | Err(mpsc::TryRecvError::Disconnected) => {
+                log::warn!("font rescan failed; retaining working native configuration");
+                Ok(())
+            },
+        }
+    }
+
+    fn apply_reload(&mut self, config: Config, options: Options, refreshed: bool) -> Result<()> {
+        let reload = match PreparedReload::prepare(
+            config,
+            options,
             &self.active_fonts,
             self.zoom,
             self.scale,
+            refreshed,
         ) {
             Ok(reload) => reload,
             Err(error) => {
@@ -4523,12 +4637,15 @@ impl App {
             self.inventory_env = Arc::new(reload.env.clone());
         }
         self.middle_click_target = reload.middle_click_target;
-        if !matches!(reload.update, FontUpdate::Unchanged)
-            && let Some(splash) = &mut self.splash
-        {
-            splash.invalidate();
+        self.tabs = Default::default();
+        if matches!(reload.update, FontUpdate::Unchanged) {
+            self.mark_pane_scenes();
+        } else {
+            if let Some(splash) = &mut self.splash {
+                splash.invalidate();
+            }
+            self.forget_pane_glyphs();
         }
-        self.forget_pane_glyphs();
         reload.apply(
             &mut self.active_fonts,
             &mut self.cache,
@@ -4536,6 +4653,9 @@ impl App {
             &mut self.settings,
             &mut self.paints,
         );
+        self.cache
+            .fonts()
+            .report_missing(self.active_fonts.system_fonts);
         self.sync_prediction_setting()?;
         self.cursor_options_changed(previous_cursor);
         if self.cache.metrics() != previous_metrics || self.scroll_settings() != previous_scroll {
@@ -6723,6 +6843,12 @@ impl App {
             self.take_write_loss(Instant::now());
             if self.exit_requested {
                 exit();
+            }
+            return;
+        }
+        if id == FONT_WAKE {
+            if let Err(error) = self.finish_font_reload() {
+                self.fail_with(error, exit);
             }
             return;
         }

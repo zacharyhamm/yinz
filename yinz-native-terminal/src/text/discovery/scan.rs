@@ -128,10 +128,10 @@ pub fn family_choice(faces: &[Face], family: &str, request: FaceRequest) -> Opti
         .min_by_key(|index| (style_distance(&faces[*index], request), *index))
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(test, target_os = "macos", windows))]
 pub use scanner::Scanner;
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(test, target_os = "macos", windows))]
 mod scanner {
     use std::path::PathBuf;
     use std::sync::Mutex;
@@ -153,14 +153,14 @@ mod scanner {
     }
 
     impl Scanner {
-        pub fn load() -> Option<Mutex<Self>> {
+        pub fn load() -> Option<Self> {
             let mut database = fontdb::Database::new();
             database.load_system_fonts();
             let scanner = Self::from_database(database);
             if scanner.is_none() {
                 report!("no system fonts were found; falling back to the embedded fonts");
             }
-            scanner.map(Mutex::new)
+            scanner
         }
 
         #[cfg(test)]

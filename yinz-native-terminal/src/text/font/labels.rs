@@ -111,7 +111,7 @@ impl FontStack {
             let named = label
                 .family
                 .as_deref()
-                .and_then(|family| self.named_faces(kind, family, label, options));
+                .and_then(|family| self.named_faces(kind, family, label));
             let terminal = named.is_none() || self.is_terminal_family(label, options);
             let faces = named.unwrap_or_else(|| self.terminal_faces(kind, label, options));
             let requested = label
@@ -158,21 +158,7 @@ impl FontStack {
         kind: LabelKind,
         family: &str,
         label: &LabelFont,
-        options: &FontOptions,
     ) -> Option<[FontId; 4]> {
-        if self.discovery.is_none() {
-            report!(
-                "{:?} font family {:?} is not looked up: {}; using the terminal's font",
-                kind,
-                family,
-                if options.system_fonts {
-                    "system font discovery unavailable"
-                } else {
-                    "system_fonts is off"
-                }
-            );
-            return None;
-        }
         let mut found = self.requested_faces(family, label);
         if found
             .iter()
@@ -186,15 +172,10 @@ impl FontStack {
             );
             return None;
         }
-        let regular = found.iter().flatten().next().copied();
-        if regular.is_none() {
-            report!(
-                "no font family named {:?} resolved for {:?} labels; using the terminal's font",
-                family,
-                kind
-            );
-        }
-        let regular = regular?;
+        let Some(regular) = found.iter().flatten().next().copied() else {
+            self.missing_family(family);
+            return None;
+        };
         Some(FaceStyle::ALL.map(|style| found[style.index()].take().unwrap_or(regular)))
     }
 
