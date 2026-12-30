@@ -800,8 +800,7 @@ pub fn section_blocks(section: &Section) -> Vec<markdown::MdBlock> {
 
 /// The reader's body: every section's rows, and where each section's rows begin.
 ///
-/// Rendered per section and concatenated rather than as one document, so a caller can put a
-/// cursor on a section. The spans tile `lines` exactly.
+/// Each section has a span so the cursor can select it. The spans tile `lines` exactly.
 ///
 /// A fold's body is drawn flush left and **unescaped**: a `<result>` is prose the agent wrote,
 /// and it gets rendered the way a `result:` entry already is, headings and lists and all.

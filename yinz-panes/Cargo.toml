@@ -28,7 +28,6 @@ vte = { workspace = true }
 base64 = { workspace = true }
 yinz-bus = { path = "../yinz-bus", features = ["test-support"] }
 yinz-config = { workspace = true }
-interprocess = { workspace = true }
 kdl = { workspace = true }
 hegeltest = "0.29.3"
 insta = "1.48"

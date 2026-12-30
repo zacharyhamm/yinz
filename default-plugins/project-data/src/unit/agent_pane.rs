@@ -55,11 +55,10 @@ fn agent_pane_reports_a_held_pane_before_its_exit() {
             None,
         )
         .status
-        .as_str()
     };
-    assert_eq!(status(true, true), "held");
-    assert_eq!(status(false, true), "exited");
-    assert_eq!(status(false, false), "running");
+    assert_eq!(status(true, true), AgentStatus::Held);
+    assert_eq!(status(false, true), AgentStatus::Exited);
+    assert_eq!(status(false, false), AgentStatus::Running);
 }
 
 #[test]

@@ -18,9 +18,10 @@
 //! owner while it is in flight — that the pane leaves one session, arrives in the
 //! other keeping everything it had, and is never told to exit.
 
-use crate::hook_fixtures::flat_hook;
 use serde_json::json;
 use yinz_cli::args::CliAction;
+use yinz_integration_tests::harness::agent_response;
+use yinz_integration_tests::hook_fixtures::flat_hook;
 use yinz_integration_tests::{
     keys, FakePtyHandle, GridSnapshot, LayoutInfo, TestRunner, TestSession, WarpFailure, PROMPT,
     TERMINAL_SIZE,
@@ -1817,40 +1818,6 @@ fn palette_all_tabs_failure_retains_completed_and_unattempted_tabs() {
     assert!(!panes[1].is_exited());
 }
 
-fn agent_connection(
-    session: &TestSession,
-) -> (
-    yinz_ipc::ipc::IpcSenderWithContext<yinz_ipc::ipc::ClientToServerMsg>,
-    yinz_ipc::ipc::IpcReceiverWithContext<yinz_ipc::ipc::ServerToClientMsg>,
-) {
-    let socket = yinz_ipc::consts::ipc_connect(
-        &yinz_integration_tests::test_env::paths()
-            .socket_dir()
-            .to_path_buf()
-            .join(session.session_name()),
-    )
-    .unwrap();
-    let sender = yinz_ipc::ipc::IpcSenderWithContext::new(socket);
-    let receiver = sender.get_receiver().unwrap();
-    receiver
-        .set_recv_timeout(Some(std::time::Duration::from_secs(30)))
-        .unwrap();
-    (sender, receiver)
-}
-
-fn agent_response(
-    receiver: &mut yinz_ipc::ipc::IpcReceiverWithContext<yinz_ipc::ipc::ServerToClientMsg>,
-) -> yinz_types::agent::control::AgentResponse {
-    use yinz_ipc::ipc::{IpcRecv, ServerToClientMsg};
-    loop {
-        match receiver.recv_server_msg() {
-            IpcRecv::Msg(ServerToClientMsg::AgentControl(response), _) => return response,
-            IpcRecv::Msg(_, _) => continue,
-            _ => panic!("agent response disconnected or timed out"),
-        }
-    }
-}
-
 fn codex_report(session: &TestSession, pane: &FakePtyHandle, name: &str, turn: &str, prompt: &str) {
     tracking_report(session, pane, "codex", name, turn, prompt);
 }
@@ -1880,7 +1847,7 @@ fn tracking_report(
         "prompt": (name == "UserPromptSubmit").then_some(prompt),
     }));
     let trace = yinz_agent_runtime::report::ReportTrace::new(std::time::Instant::now(), None);
-    let (mut sender, mut receiver) = agent_connection(session);
+    let (mut sender, mut receiver) = session.agent_connection();
     sender
         .send_client_msg(ClientToServerMsg::AgentReport(AgentReport {
             report_id: trace.report_id,
@@ -1931,7 +1898,7 @@ fn codex_control_survives_pane_tab_and_failed_adoption_without_reinitialization(
             sender.expect_pty_spawn().output(PROMPT);
         }
         sender.wait_until("source shell is rendered", |grid| grid.contains("$"));
-        let (mut control, mut replies) = agent_connection(&sender);
+        let (mut control, mut replies) = sender.agent_connection();
         let cwd = tempfile::tempdir().unwrap();
         control
             .send_client_msg(ClientToServerMsg::AgentControl(AgentRequest::Spawn {
@@ -2018,7 +1985,7 @@ fn codex_control_survives_pane_tab_and_failed_adoption_without_reinitialization(
         assert_eq!(arrived.run_command(), command);
         let pane_id = PaneId::Terminal(arrived.terminal_id());
         destination.wait_until("the adopted agent record to be installed", |_| {
-            let (mut control, mut replies) = agent_connection(destination);
+            let (mut control, mut replies) = destination.agent_connection();
             control
                 .send_client_msg(ClientToServerMsg::AgentControl(AgentRequest::Status {
                     pane_id,
@@ -2032,7 +1999,7 @@ fn codex_control_survives_pane_tab_and_failed_adoption_without_reinitialization(
                     status.agent.session_id.as_deref() == Some("warp-conversation")
                 })
         });
-        let (mut control, mut replies) = agent_connection(destination);
+        let (mut control, mut replies) = destination.agent_connection();
         control
             .send_client_msg(ClientToServerMsg::AgentControl(AgentRequest::Status {
                 pane_id,
@@ -2136,11 +2103,9 @@ fn warp_disconnected_destination_restores_the_only_held_pane() {
     // Initialize isolation before resolving the lazy socket directory.
     yinz_integration_tests::test_env::init();
     let name = format!("warp-disconnect-{}", std::process::id());
-    std::fs::create_dir_all(yinz_integration_tests::test_env::paths().socket_dir()).unwrap();
-    let path = yinz_integration_tests::test_env::paths()
-        .socket_dir()
-        .to_path_buf()
-        .join(&name);
+    let paths = yinz_integration_tests::test_env::paths();
+    std::fs::create_dir_all(paths.socket_dir()).unwrap();
+    let path = paths.socket_dir().join(&name);
     let _socket = RemoveOnDrop(path.clone());
     let listener = ListenerOptions::new()
         .name(path.as_path().to_fs_name::<GenericFilePath>().unwrap())
@@ -2270,7 +2235,7 @@ fn exercise_agent_tracking_warps(kind: &str) {
             start_with_a_shell().0
         };
         let cwd = tempfile::tempdir().unwrap();
-        let (mut control, mut replies) = agent_connection(&sender);
+        let (mut control, mut replies) = sender.agent_connection();
         control
             .send_client_msg(ClientToServerMsg::AgentControl(AgentRequest::Spawn {
                 placement: AgentPlacement::Tab(yinz_types::internal_ids::TabId::new(0)),
@@ -2348,7 +2313,7 @@ fn exercise_agent_tracking_warps(kind: &str) {
             .find(|pane| pane.run_command() == command)
             .unwrap();
         let status = |session: &TestSession, pane: &FakePtyHandle| {
-            let (mut control, mut replies) = agent_connection(session);
+            let (mut control, mut replies) = session.agent_connection();
             control
                 .send_client_msg(ClientToServerMsg::AgentControl(AgentRequest::Status {
                     pane_id: PaneId::Terminal(pane.terminal_id()),
@@ -2425,7 +2390,7 @@ fn restored_claude_observer_after_adoption() {
     let HookOutcome::Reported(agent) = hook_outcome("claude", &hook) else {
         panic!("expected Claude agent state");
     };
-    let (mut sender, mut replies) = agent_connection(&source);
+    let (mut sender, mut replies) = source.agent_connection();
     let trace = yinz_agent_runtime::report::ReportTrace::new(std::time::Instant::now(), None);
     sender
         .send_client_msg(ClientToServerMsg::AgentReport(AgentReport {
@@ -2451,7 +2416,7 @@ fn restored_claude_observer_after_adoption() {
     assert_eq!(terminal, arrived.terminal_id());
     assert_eq!(conversation, "warp-conversation");
     assert!(publish(Some(AgentState::Waiting)));
-    let (mut sender, mut replies) = agent_connection(&receiver);
+    let (mut sender, mut replies) = receiver.agent_connection();
     sender
         .send_client_msg(ClientToServerMsg::AgentControl(AgentRequest::Status {
             pane_id: PaneId::Terminal(terminal),
@@ -2592,9 +2557,6 @@ fn semantic_warp_preserves_fullscreen_prompt_redraws_for_panes_tabs_companions_a
         );
     }
 }
-
-#[path = "unit/hook_fixtures.rs"]
-mod hook_fixtures;
 
 #[test]
 fn compact_tooltip_is_absent_after_resurrection_and_whole_tab_warp() {

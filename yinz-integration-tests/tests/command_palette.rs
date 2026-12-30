@@ -1009,10 +1009,11 @@ fn command_palette_detaches_only_its_client() {
 #[test]
 fn command_palette_offers_saved_sessions_and_keeps_source_when_resurrection_fails() {
     use yinz_runtime::session_checkpoint::write_checkpoint;
-    std::fs::create_dir_all(yinz_integration_tests::test_env::paths().session_info_dir()).unwrap();
+    let paths = yinz_integration_tests::test_env::paths();
+    std::fs::create_dir_all(paths.session_info_dir()).unwrap();
     let saved = tempfile::Builder::new()
         .prefix("exited-")
-        .tempdir_in(yinz_integration_tests::test_env::paths().session_info_dir())
+        .tempdir_in(paths.session_info_dir())
         .unwrap();
     let name = saved.path().file_name().unwrap().to_str().unwrap();
     write_checkpoint(

@@ -144,17 +144,14 @@ fn read(
         layout_dir,
         mode,
     )?;
-    let layout = crate::kdl::layout::from_kdl_with(
+    let mut layout = crate::kdl::layout::from_kdl_with(
         &text,
         Some(path.clone()),
         swap.as_ref().map(|(f, p)| (f.as_str(), p.as_str())),
         cwd,
         mode,
     )?;
-    let swap_tiled = layout.swap_tiled_layouts.clone();
-    let swap_floating = layout.swap_floating_layouts.clone();
-    let mut tabs = layout.tabs();
-    if tabs.len() > 1 {
+    if layout.tabs.len() > 1 {
         let error = KdlError {
             error_message: "Tab layout cannot itself have tabs".to_owned(),
             src: Some(NamedSource::new(path, text)),
@@ -164,10 +161,10 @@ fn read(
         };
         return Err(ConfigError::KdlError(error));
     }
-    let (tab_name, tiled, floating) = match tabs.pop() {
+    let (tab_name, tiled, floating) = match layout.tabs.pop() {
         Some(tab) => tab,
         None => {
-            let (tiled, floating) = layout.new_tab();
+            let (tiled, floating) = layout.template.unwrap_or_default();
             (None, tiled, floating)
         },
     };
@@ -177,8 +174,8 @@ fn read(
             tab_name,
             tiled,
             floating,
-            swap_tiled,
-            swap_floating,
+            swap_tiled: layout.swap_tiled_layouts,
+            swap_floating: layout.swap_floating_layouts,
         },
     ))
 }

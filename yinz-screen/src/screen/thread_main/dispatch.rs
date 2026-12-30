@@ -338,35 +338,8 @@ pub(super) fn dispatch(
         ScreenInstruction::ToggleFullscreen {
             target,
             no_ui,
-            mut completion,
-        } => match (target, no_ui) {
-            (PaneTarget::Focused(client_id), false) => {
-                panes::toggle_active_terminal_fullscreen(screen, client_id)?
-            },
-            (PaneTarget::Focused(client_id), true) => {
-                panes::toggle_active_terminal_no_ui_fullscreen(screen, client_id)?
-            },
-            (PaneTarget::PaneUnreported(pane_id), false) => {
-                if let Some(tab) = screen.tab_containing_pane_mut(pane_id) {
-                    tab.toggle_pane_fullscreen(pane_id);
-                }
-                // Rendering no longer reconciles nested guests, so a zoomed guest
-                // must learn here that its host left fullscreen.
-                screen.sync_nested_guest_fullscreen_state();
-                screen.render()?;
-            },
-            (target @ PaneTarget::PaneUnreported(_), true) => Screen::refuse_target(
-                "ToggleFullscreen without UI",
-                target.kind(),
-                &mut completion,
-            ),
-            (PaneTarget::Pane(pane_id), false) => {
-                panes::toggle_fullscreen_with_pane_id(screen, pane_id, completion)?
-            },
-            (PaneTarget::Pane(pane_id), true) => {
-                panes::toggle_no_ui_fullscreen_with_pane_id(screen, pane_id, completion)?
-            },
-        },
+            completion,
+        } => panes::toggle_fullscreen(screen, target, no_ui, completion)?,
         ScreenInstruction::CloseFocus {
             target,
             mut completion,
@@ -635,34 +608,36 @@ pub(super) fn dispatch(
             completion,
         )?,
         ScreenInstruction::SwitchFocus(client_id, _completion_tx) => {
-            input::switch_focus(screen, client_id)?
+            screen.cycle_focus(client_id, true)?;
+            screen.render()?;
+            screen.log_and_report_session_state()?
         },
         ScreenInstruction::FocusNextPane(client_id, _completion_tx) => {
-            input::focus_next_pane(screen, client_id, _completion_tx)?
+            input::cycle_focus(screen, client_id, true, _completion_tx)?
         },
         ScreenInstruction::FocusPreviousPane(client_id, _completion_tx) => {
-            input::focus_previous_pane(screen, client_id, _completion_tx)?
+            input::cycle_focus(screen, client_id, false, _completion_tx)?
         },
         ScreenInstruction::FocusLastPane(client_id, _completion_tx) => {
             input::focus_last_pane(screen, client_id)?
         },
         ScreenInstruction::MoveFocusLeft(client_id, _completion_tx) => {
-            input::move_focus_left(screen, client_id, _completion_tx)?
+            input::move_focus(screen, client_id, Direction::Left, false, _completion_tx)?
         },
         ScreenInstruction::MoveFocusLeftOrPreviousTab(client_id, _completion_tx) => {
-            input::move_focus_left_or_previous_tab(screen, client_id, _completion_tx)?
+            input::move_focus(screen, client_id, Direction::Left, true, _completion_tx)?
         },
         ScreenInstruction::MoveFocusDown(client_id, _completion_tx) => {
-            input::move_focus_down(screen, client_id, _completion_tx)?
+            input::move_focus(screen, client_id, Direction::Down, false, _completion_tx)?
         },
         ScreenInstruction::MoveFocusRight(client_id, _completion_tx) => {
-            input::move_focus_right(screen, client_id, _completion_tx)?
+            input::move_focus(screen, client_id, Direction::Right, false, _completion_tx)?
         },
         ScreenInstruction::MoveFocusRightOrNextTab(client_id, _completion_tx) => {
-            input::move_focus_right_or_next_tab(screen, client_id, _completion_tx)?
+            input::move_focus(screen, client_id, Direction::Right, true, _completion_tx)?
         },
         ScreenInstruction::MoveFocusUp(client_id, _completion_tx) => {
-            input::move_focus_up(screen, client_id, _completion_tx)?
+            input::move_focus(screen, client_id, Direction::Up, false, _completion_tx)?
         },
         ScreenInstruction::DumpScreen(request) => {
             let DumpScreenRequest {

@@ -442,10 +442,10 @@ fn switch_to_next_pane_fullscreen() {
 
     // order is now 1 ->2 -> 3 -> 4 due to how new panes are inserted
 
-    active_tab.switch_next_pane_fullscreen(crate::ClientId::new(1));
-    active_tab.switch_next_pane_fullscreen(crate::ClientId::new(1));
-    active_tab.switch_next_pane_fullscreen(crate::ClientId::new(1));
-    active_tab.switch_next_pane_fullscreen(crate::ClientId::new(1));
+    active_tab.focus_next_pane(crate::ClientId::new(1));
+    active_tab.focus_next_pane(crate::ClientId::new(1));
+    active_tab.focus_next_pane(crate::ClientId::new(1));
+    active_tab.focus_next_pane(crate::ClientId::new(1));
 
     // position should now be back in terminal 4.
 
@@ -520,10 +520,10 @@ fn switch_to_prev_pane_fullscreen() {
     active_tab.toggle_active_pane_fullscreen(crate::ClientId::new(1));
     // order is now 1 2 3 4
 
-    active_tab.switch_prev_pane_fullscreen(crate::ClientId::new(1));
-    active_tab.switch_prev_pane_fullscreen(crate::ClientId::new(1));
-    active_tab.switch_prev_pane_fullscreen(crate::ClientId::new(1));
-    active_tab.switch_prev_pane_fullscreen(crate::ClientId::new(1));
+    active_tab.focus_previous_pane(crate::ClientId::new(1));
+    active_tab.focus_previous_pane(crate::ClientId::new(1));
+    active_tab.focus_previous_pane(crate::ClientId::new(1));
+    active_tab.focus_previous_pane(crate::ClientId::new(1));
 
     // the position should now be in Terminal 4.
 
@@ -599,7 +599,7 @@ fn switch_to_last_pane_fullscreen() {
 
     // order is now 1 2 3 4, current active is Terminal 4
 
-    active_tab.switch_last_pane_fullscreen(crate::ClientId::new(1));
+    active_tab.focus_last_pane(crate::ClientId::new(1));
 
     // the position should now be in Terminal 3
 
@@ -611,7 +611,7 @@ fn switch_to_last_pane_fullscreen() {
         "Active pane did not switch to the last pane in fullscreen mode"
     );
 
-    active_tab.switch_last_pane_fullscreen(crate::ClientId::new(1));
+    active_tab.focus_last_pane(crate::ClientId::new(1));
 
     // the position should now be back in Terminal 4
 

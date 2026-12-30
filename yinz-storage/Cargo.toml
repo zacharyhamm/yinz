@@ -15,10 +15,8 @@ log = { workspace = true }
 nix = { workspace = true, features = ["time"] }
 rusqlite = { version = "0.30", default-features = false, features = ["bundled", "hooks"] }
 serde_json = { workspace = true }
-sha2 = { workspace = true }
 
 [dev-dependencies]
-uuid = { workspace = true }
 tempfile = { workspace = true }
 hegeltest = "0.29.3"
 yinz-test-support = { path = "../yinz-test-support", features = ["synced-fixture"] }

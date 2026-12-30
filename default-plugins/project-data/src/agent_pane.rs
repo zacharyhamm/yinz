@@ -22,16 +22,6 @@ pub enum AgentStatus {
     Exited,
 }
 
-impl AgentStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            AgentStatus::Running => "running",
-            AgentStatus::Held => "held",
-            AgentStatus::Exited => "exited",
-        }
-    }
-}
-
 /// One terminal pane, cut down to what detection and listing need.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentPane {
@@ -162,9 +152,7 @@ pub fn is_shell(command: &str) -> bool {
 /// now beats the memory of what it was doing, so a pane that has become a different
 /// agent is reported as the one it is.
 ///
-/// The latch comes last and is the only part that survives a pane shelling out. It
-/// is `"auto"` like any other detection — `source` is a contract with the model in
-/// `list_json`, and a third value there would earn nothing.
+/// The last detected kind survives shelling out and still counts as automatic.
 pub fn classify(
     pane: &AgentPane,
     manual: &BTreeMap<u32, String>,

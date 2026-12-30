@@ -686,7 +686,7 @@ fn checkpoint_namespace_covers_command_save_and_intentional_shutdown() {
                     )
                     .unwrap();
                     parsed
-                        .tabs()
+                        .tabs
                         .iter()
                         .any(|(name, _, _)| name.as_deref() == Some("saved-in-A"))
                         .then_some(())

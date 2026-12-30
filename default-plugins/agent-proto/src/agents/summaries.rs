@@ -9,13 +9,8 @@ use std::collections::BTreeMap;
 // Idle summaries
 // ---------------------------------------------------------------------------
 
-/// How many lines of a pane the model is shown when summarising an idle agent.
-///
-/// Far more than a `preview`: this has to cover the last exchange, not merely say what is
-/// on screen, and it is paid for once per busy→idle edge rather than on every `agent_list`.
-pub const SUMMARY_LINES: usize = 120;
-/// The hard ceiling on one summary request, whatever those lines hold.
-pub const SUMMARY_CHARS: usize = 6000;
+pub(super) const SUMMARY_LINES: usize = 120;
+pub(super) const SUMMARY_CHARS: usize = 6000;
 /// The longest summary worth storing. A model told to be brief occasionally is not, and a
 /// row of the agent list has nowhere to put an essay.
 pub(super) const SUMMARY_TEXT_CHARS: usize = 400;
@@ -57,6 +52,46 @@ four words naming the task, with no trailing punctuation, to be used as the name
 pane. Write about the work, not about the history: do not begin with \"the agent\" or \
 quote the events back.";
 
+/// Skip blank space below the prompt before taking the last screenfuls of text.
+pub fn summary_tail(text: &str) -> String {
+    let mut lines: Vec<_> = text
+        .lines()
+        .rev()
+        .skip_while(|line| line.trim().is_empty())
+        .take(SUMMARY_LINES)
+        .collect();
+    lines.reverse();
+    lines
+        .join("\n")
+        .chars()
+        .filter(|c| *c == '\n' || !c.is_control())
+        .take(SUMMARY_CHARS)
+        .collect()
+}
+
+fn summary_header(kind: &str, cwd: Option<&str>, branch: Option<&str>) -> String {
+    let mut header = format!("Agent: {kind}.");
+    if let Some(cwd) = cwd {
+        header.push_str(&format!(" Folder: {cwd}."));
+    }
+    if let Some(branch) = branch {
+        header.push_str(&format!(" Branch: {branch}."));
+    }
+    header
+}
+
+fn summary_body(model: &str, system: &str, user: &str) -> Vec<u8> {
+    let body = json!({
+        "model": model,
+        "stream": false,
+        "messages": [
+            { "role": "system", "content": system },
+            { "role": "user", "content": user },
+        ],
+    });
+    serde_json::to_vec(&body).expect("serializing a summary request cannot fail")
+}
+
 /// The body of one completion asking what a run has been, or was.
 ///
 /// The counterpart of [`summary_request_body`] for a pane that reports for itself.
@@ -75,27 +110,12 @@ pub fn run_summary_request_body(
     prompt: Option<&str>,
     message: &str,
 ) -> Vec<u8> {
-    let mut header = format!("Agent: {kind}.");
-    if let Some(cwd) = cwd {
-        header.push_str(&format!(" Folder: {cwd}."));
-    }
-    if let Some(branch) = branch {
-        header.push_str(&format!(" Branch: {branch}."));
-    }
-    let mut user = header;
+    let mut user = summary_header(kind, cwd, branch);
     if let Some(prompt) = prompt.map(str::trim).filter(|p| !p.is_empty()) {
         user.push_str(&format!("\n\n--- the user asked ---\n{prompt}"));
     }
     user.push_str(&format!("\n\n--- run history ---\n{message}"));
-    let body = json!({
-        "model": model,
-        "stream": false,
-        "messages": [
-            { "role": "system", "content": RUN_SUMMARY_SYSTEM_PROMPT },
-            { "role": "user", "content": user },
-        ],
-    });
-    serde_json::to_vec(&body).expect("serializing a summary request cannot fail")
+    summary_body(model, RUN_SUMMARY_SYSTEM_PROMPT, &user)
 }
 
 /// A summary made from the agent's own words, with no model asked.
@@ -211,15 +231,16 @@ pub struct Summary {
 /// Deliberately not `PartialEq`. The hash is a fact about the pane's screen at the moment the
 /// summary was made, and the stamp is a fact about when it was made; neither is part of what
 /// the summary *says*, and a re-summary that changed no word is the same answer told twice.
-pub fn summary_says_same(a: &Summary, b: &Summary) -> bool {
+fn summary_says_same(a: &Summary, b: &Summary) -> bool {
     a.text == b.text && a.title == b.title && a.awaiting == b.awaiting
 }
 
 /// Stamp `summary` with the time it was made, keeping `previous`'s stamp where the two say
 /// the same thing.
 ///
-/// Repeating the same answer leaves the stored row untouched. Preserve its
-/// original timestamp in memory so the age stays consistent across restarts.
+/// Repeating an unchanged summary should preserve its original age.
+/// Call it after any fixup to `awaiting`: it is part of what a summary says, so a stamp taken
+/// before the fixup compares the wrong summary.
 pub fn stamp_summary(summary: &mut Summary, previous: Option<&Summary>, now_ms: i64) {
     summary.created_at_ms = previous
         .filter(|previous| summary_says_same(previous, summary))
@@ -260,59 +281,37 @@ pub fn prompt_title(prompt: &str) -> Option<String> {
         .or_else(|| crate::agent::clean_line(prompt))
 }
 
-/// One summary as the toast the daemon shows the moment it is made.
-///
-/// The inset over agent's transcript only draws while the user is standing in the agents
-/// pane with that row selected, which is precisely when they already know. This is the other
-/// channel: a box in the corner, over whatever pane they are actually in, saying which pane
-/// went idle and what it said. Same reasoning as agent's confirmation toast — a thing worth
-/// reading must not wait in a pane nobody is looking at.
-///
-/// Headline then text, on two lines: the toast renderer takes `\n` as a hard row break, so
-/// what is written here is what appears. The text is passed through whole and the renderer
-/// wraps and ellipsizes what will not fit — cutting it here would only mean two places
-/// disagreeing about how much room a toast has.
-///
-/// `kind` is optional because a pane's classification can fail; the pane id alone still says
-/// which pane this is, so the segment is dropped rather than the whole toast.
-pub fn summary_toast(pane_id: u32, kind: Option<&str>, summary: &Summary) -> String {
-    let state = match summary.awaiting {
-        true => "waiting",
-        false => "idle",
-    };
-    // `{pane_id} · {kind}`, the spelling the inset's own header uses, so the two namings of
-    // one pane read alike.
+fn agent_toast(
+    state: &str,
+    pane_id: u32,
+    kind: Option<&str>,
+    hooked: bool,
+    detail: &str,
+) -> String {
     let mut headline = format!("agent {state} · {pane_id}");
     if let Some(kind) = kind {
-        headline.push_str(&format!(" · {kind}"));
+        headline.push_str(" · ");
+        headline.push_str(kind);
+        if hooked {
+            headline.push('◆');
+        }
     }
-    format!("{headline}\n{}", summary.text)
+    format!("{headline}\n{detail}")
 }
 
-/// The moment an agent starts waiting, as the toast that says so.
-///
-/// The other half of the reason [`summary_toast`] exists, and the more urgent one: a
-/// summary describes work that is over, while this describes work that has *stopped* and
-/// will not resume until somebody answers. Before the hook feed there was no way to draw
-/// this in time — the screen heuristic needed fifteen seconds of stillness and a round
-/// trip to a model to reach the same conclusion, by which point the interruption was
-/// stale. Direct questions arrive immediately; Claude permission notifications confirm waits.
-///
-/// Shaped exactly like [`summary_toast`], down to the `·` separators, so a user who has
-/// seen one recognises the other: headline, then one line saying what is being asked.
+pub fn summary_toast(pane_id: u32, kind: Option<&str>, hooked: bool, summary: &Summary) -> String {
+    let state = if summary.awaiting { "waiting" } else { "idle" };
+    agent_toast(state, pane_id, kind, hooked, &summary.text)
+}
+
 pub fn waiting_toast(pane_id: u32, kind: Option<&str>, feed: &HookFeed) -> String {
-    let mut headline = format!("agent waiting · {pane_id}");
-    if let Some(kind) = kind {
-        headline.push_str(&format!(" · {kind}"));
-    }
-    // A wait we could not name is still worth interrupting for: the pane id in the
-    // headline is what the user acts on, and the toast focuses that pane when clicked.
     let detail = feed
         .waiting_on
         .as_deref()
         .unwrap_or("waiting for you to answer");
-    format!("{headline}\n{detail}")
+    agent_toast("waiting", pane_id, kind, true, detail)
 }
+
 /// Whether a pane holds enough to be worth asking about.
 pub fn worth_summarizing(text: &str) -> bool {
     text.trim().chars().count() >= SUMMARY_MIN_CHARS
@@ -331,22 +330,12 @@ pub fn summary_request_body(
     branch: Option<&str>,
     tail: &str,
 ) -> Vec<u8> {
-    let mut header = format!("Agent: {kind}.");
-    if let Some(cwd) = cwd {
-        header.push_str(&format!(" Folder: {cwd}."));
-    }
-    if let Some(branch) = branch {
-        header.push_str(&format!(" Branch: {branch}."));
-    }
-    let body = json!({
-        "model": model,
-        "stream": false,
-        "messages": [
-            { "role": "system", "content": SUMMARY_SYSTEM_PROMPT },
-            { "role": "user", "content": format!("{header}\n\n--- pane ---\n{tail}") },
-        ],
-    });
-    serde_json::to_vec(&body).expect("serializing a summary request cannot fail")
+    let header = summary_header(kind, cwd, branch);
+    summary_body(
+        model,
+        SUMMARY_SYSTEM_PROMPT,
+        &format!("{header}\n\n--- pane ---\n{tail}"),
+    )
 }
 
 /// The `{...}` a model wrapped in fences, prose, or both.

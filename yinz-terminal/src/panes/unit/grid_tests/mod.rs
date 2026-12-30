@@ -1037,7 +1037,6 @@ pub struct KittySession {
     interceptor: KittyApcInterceptor,
 }
 
-#[allow(dead_code)]
 impl KittySession {
     pub fn new(rows: usize, columns: usize) -> Self {
         Self::from_parts(new_kitty_grid(rows, columns))

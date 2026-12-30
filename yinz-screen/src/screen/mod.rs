@@ -2743,48 +2743,46 @@ impl Screen {
         Ok(())
     }
 
-    /// Move the client's focus one pane in `direction`, escalating to the host session when the
-    /// tab reports the focus stayed put. An overlay holding the keyboard is checked once the tab
-    /// has had its turn - a multipane's halves may trade the keyboard, and a dismissible overlay
-    /// gives it up to a pane the move lands on - and a move that went nowhere under it is a
-    /// no-op, never a hop to the host, as `move_focus_{left_or_previous,right_or_next}_tab` treat
-    /// the same move. The modal test stays beside the overlay one: `Tab::overlay_holds_focus`
-    /// counts an overlay only while one is drawn, and a modal owns the keyboard regardless.
-    pub(crate) fn move_focus_in_direction_or_escalate(
+    /// A horizontal move may cross a tab boundary. In that case the tab navigation
+    /// code also decides whether the move should bubble to a host session.
+    pub(crate) fn move_focus_in_direction(
         &mut self,
         direction: Direction,
         client_id: ClientId,
+        switch_tabs: bool,
     ) -> Result<()> {
         let old_pane_id = self.get_active_pane_id(&client_id);
-        active_tab_and_connected_client_id!(
-            self,
-            client_id,
-            |tab: &mut Tab, client_id: ClientId| match direction {
-                Direction::Left => tab.move_focus_left(client_id),
-                Direction::Down => tab.move_focus_down(client_id),
-                Direction::Up => tab.move_focus_up(client_id),
-                Direction::Right => tab.move_focus_right(client_id),
-            },
-            ?
-        );
-        let new_pane_id = self.get_active_pane_id(&client_id);
-        if old_pane_id == new_pane_id
-            && (self.active_tab_modal_holds_focus(client_id)
-                || self.active_tab_overlay_holds_focus(client_id))
-        {
-            return self.log_and_report_session_state();
-        }
-        if let (Some(old), Some(new)) = (old_pane_id, new_pane_id) {
-            if old == new {
-                self.bubble_focus_to_host(client_id, direction);
+        let switch_tabs = switch_tabs && direction.is_horizontal();
+        if switch_tabs {
+            if direction == Direction::Left {
+                self.move_focus_left_or_previous_tab(client_id)?;
             } else {
-                self.report_key_passthrough_state_with_direction(
-                    client_id,
-                    old,
-                    new,
-                    Some(direction),
-                );
+                self.move_focus_right_or_next_tab(client_id)?;
             }
+        } else {
+            active_tab_and_connected_client_id!(
+                self,
+                client_id,
+                |tab: &mut Tab, client_id: ClientId| tab.move_focus(client_id, direction),
+                ?
+            );
+        }
+        let new_pane_id = self.get_active_pane_id(&client_id);
+        if !switch_tabs && old_pane_id == new_pane_id {
+            // Check after the move. A multipane may transfer the keyboard between
+            // its halves and a dismissible overlay may give it up to a pane.
+            if self.active_tab_modal_holds_focus(client_id)
+                || self.active_tab_overlay_holds_focus(client_id)
+            {
+                return self.log_and_report_session_state();
+            }
+            if old_pane_id.is_some() {
+                self.bubble_focus_to_host(client_id, direction);
+            }
+        } else if let (Some(old), Some(new)) = (old_pane_id, new_pane_id)
+            && old != new
+        {
+            self.report_key_passthrough_state_with_direction(client_id, old, new, Some(direction));
         }
         self.clear_bell_for_focused_pane(client_id);
         self.add_active_pane_to_group_if_marking(&client_id);
@@ -2793,13 +2791,18 @@ impl Screen {
         self.log_and_report_session_state()
     }
     pub fn move_focus_left_or_previous_tab(&mut self, client_id: ClientId) -> Result<()> {
-        let err_context = || {
-            format!(
-                "failed to move focus left or to previous tab for client {}",
-                client_id
-            )
+        self.move_focus_or_tab(client_id, false)
+    }
+    pub fn move_focus_right_or_next_tab(&mut self, client_id: ClientId) -> Result<()> {
+        self.move_focus_or_tab(client_id, true)
+    }
+    fn move_focus_or_tab(&mut self, client_id: ClientId, forward: bool) -> Result<()> {
+        let (direction, description) = if forward {
+            (Direction::Right, "right or to next tab")
+        } else {
+            (Direction::Left, "left or to previous tab")
         };
-
+        let err_context = || format!("failed to move focus {description} for client {client_id}");
         let client_id = if self.get_active_tab(client_id).is_ok() {
             Some(client_id)
         } else {
@@ -2807,9 +2810,8 @@ impl Screen {
         };
         if let Some(client_id) = client_id {
             let moved = match self.get_active_tab_mut(client_id) {
-                Ok(active_tab) => Some(
-                    active_tab
-                        .move_focus_left(client_id)
+                Ok(tab) => Some(
+                    tab.move_focus(client_id, direction)
                         .with_context(err_context)?,
                 ),
                 Err(err) => {
@@ -2817,77 +2819,27 @@ impl Screen {
                     None
                 },
             };
-            // A move that went nowhere while an overlay holds the keyboard is a no-op, not a hop
-            // to another tab or the host session: a modal owns the keyboard, and a dismissible
-            // overlay is what the user is looking at - agent would carry its panel into the new
-            // tab. Across a multipane's divider the tab has already moved
-            // (`Tab::move_focus_to_overlay_sibling`).
+            // A modal or dismissible overlay keeps the keyboard at the edge of the tab.
             if moved == Some(false) && !self.active_tab_overlay_holds_focus(client_id) {
                 if self
                     .navigation_tabs(self.core.active_tab_ids[&client_id])
                     .len()
                     == 1
                 {
-                    self.bubble_focus_to_host(client_id, Direction::Left);
+                    self.bubble_focus_to_host(client_id, direction);
+                } else if forward {
+                    self.switch_tab_next(Some(direction), true, client_id)
+                        .context("failed to move focus to next tab")
+                        .with_context(err_context)?;
                 } else {
-                    self.switch_tab_prev(Some(Direction::Left), true, client_id)
+                    self.switch_tab_prev(Some(direction), true, client_id)
                         .context("failed to move focus to previous tab")
                         .with_context(err_context)?;
                 }
             }
         }
         self.log_and_report_session_state()
-            .with_context(err_context)?;
-        Ok(())
-    }
-    pub fn move_focus_right_or_next_tab(&mut self, client_id: ClientId) -> Result<()> {
-        let err_context = || {
-            format!(
-                "failed to move focus right or to next tab for client {}",
-                client_id
-            )
-        };
-
-        let client_id = if self.get_active_tab(client_id).is_ok() {
-            Some(client_id)
-        } else {
-            self.get_first_client_id()
-        };
-
-        if let Some(client_id) = client_id {
-            let moved = match self.get_active_tab_mut(client_id) {
-                Ok(active_tab) => Some(
-                    active_tab
-                        .move_focus_right(client_id)
-                        .with_context(err_context)?,
-                ),
-                Err(err) => {
-                    Err::<(), _>(err).with_context(err_context).non_fatal();
-                    None
-                },
-            };
-            // A move that went nowhere while an overlay holds the keyboard is a no-op, not a hop
-            // to another tab or the host session: a modal owns the keyboard, and a dismissible
-            // overlay is what the user is looking at - agent would carry its panel into the new
-            // tab. Across a multipane's divider the tab has already moved
-            // (`Tab::move_focus_to_overlay_sibling`).
-            if moved == Some(false) && !self.active_tab_overlay_holds_focus(client_id) {
-                if self
-                    .navigation_tabs(self.core.active_tab_ids[&client_id])
-                    .len()
-                    == 1
-                {
-                    self.bubble_focus_to_host(client_id, Direction::Right);
-                } else {
-                    self.switch_tab_next(Some(Direction::Right), true, client_id)
-                        .context("failed to move focus to next tab")
-                        .with_context(err_context)?;
-                }
-            }
-        }
-        self.log_and_report_session_state()
-            .with_context(err_context)?;
-        Ok(())
+            .with_context(err_context)
     }
     pub fn toggle_tab(&mut self, client_id: ClientId) -> Result<()> {
         let tab = self
@@ -4626,202 +4578,135 @@ impl Screen {
         with_contents: bool,
         purpose: LayoutPurpose,
     ) -> (LayoutPanes, LayoutPanes, bool) {
-        {
-            let for_warp = purpose == LayoutPurpose::Warp;
-            let hide_floating_panes = !tab.are_floating_panes_visible();
-            // keyed by the stand-in, which is what the loops below are walking:
-            // a slot occupied by a scrollback editor serializes as the pane the
-            // editor is editing
-            let mut scrollback_editor_subjects: HashMap<PaneId, &dyn Pane> = HashMap::new();
-            for (_pane_id, suppressed) in tab.get_suppressed_panes() {
-                if let Some(stand_in) = suppressed.restored_by
-                    && ((stand_in.is_scrollback_editor && !for_warp)
-                        || tab
-                            .get_pane_with_id(stand_in.pane_id)
-                            .is_some_and(|p| p.tooltip_owner().is_some()))
-                {
-                    scrollback_editor_subjects.insert(stand_in.pane_id, suppressed.pane.as_ref());
-                }
+        let for_warp = purpose == LayoutPurpose::Warp;
+        let hide_floating_panes = !tab.are_floating_panes_visible();
+        // Serialize the pane behind a scrollback editor or tooltip under the stand-in's slot.
+        let mut scrollback_editor_subjects: HashMap<PaneId, &dyn Pane> = HashMap::new();
+        for (_pane_id, suppressed) in tab.get_suppressed_panes() {
+            if let Some(stand_in) = suppressed.restored_by
+                && ((stand_in.is_scrollback_editor && !for_warp)
+                    || tab
+                        .get_pane_with_id(stand_in.pane_id)
+                        .is_some_and(|p| p.tooltip_owner().is_some()))
+            {
+                scrollback_editor_subjects.insert(stand_in.pane_id, suppressed.pane.as_ref());
             }
+        }
 
-            let all_connected_clients: Vec<ClientId> = self
-                .core
-                .connected_clients
-                .borrow()
+        let active_pane_ids: HashMap<ClientId, Option<PaneId>> = self
+            .core
+            .connected_clients
+            .borrow()
+            .iter()
+            .filter(|c| self.core.active_tab_ids.get(c) == Some(&tab_index))
+            .map(|&client| (client, tab.get_active_pane_id(client)))
+            .collect();
+
+        let stack_list_geoms = if for_warp {
+            HashMap::new()
+        } else {
+            tab.stack_list_serialization_geoms()
+        };
+        let layout_pane = |pane_id, p: &dyn Pane, geom, borderless| {
+            let focused_clients: Vec<ClientId> = active_pane_ids
                 .iter()
-                .copied()
-                .filter(|c| self.core.active_tab_ids.get(c) == Some(&tab_index))
+                .filter_map(|(c_id, p_id)| (*p_id == Some(pane_id)).then_some(*c_id))
                 .collect();
-
-            let mut active_pane_ids: HashMap<ClientId, Option<PaneId>> = HashMap::new();
-            for connected_client_id in &all_connected_clients {
-                active_pane_ids.insert(
-                    *connected_client_id,
-                    tab.get_active_pane_id(*connected_client_id),
-                );
-            }
-
-            let stack_list_geoms = if for_warp {
-                HashMap::new()
-            } else {
-                tab.stack_list_serialization_geoms()
-            };
-            let project = |p: &dyn Pane, pane: &mut PaneLayoutMetadata| {
-                tab.omit_tooltip_slot(p, &mut pane.pane_tabs);
-                if p.tooltip_owner().is_some() {
-                    let tabs = pane.pane_tabs.as_ref()?;
-                    let slot = &tabs.tabs[tabs.active];
-                    // Mount validated the descriptor. Resolve it without starting a source guest.
-                    let mut plugin = yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
-                        &slot.location,
-                        &Some(slot.configuration.clone()),
-                        None,
-                        slot.initial_cwd.clone(),
-                    )
-                    .inspect_err(|e| log::error!("cannot restore pane tab: {e}"))
-                    .ok()?;
-                    if slot.initial_cwd.is_some() {
-                        plugin = plugin.with_initial_cwd(slot.initial_cwd.clone());
-                    }
-                    plugin.populate_run_plugin_if_needed(&self.core.plugin_aliases);
-                    pane.project_plugin(plugin);
-                }
-                Some(())
-            };
-            let tiled_panes: Vec<(PaneId, PaneLayoutMetadata)> = tab
-                .get_tiled_panes()
-                .map(|(pane_id, p)| {
-                    // here we look to see if this pane triggers any suppressed pane,
-                    // and if so we take that suppressed pane - we do this because this
-                    // is currently only the case the scrollback editing panes, and
-                    // when dumping the layout we want the "real" pane and not the
-                    // editor pane
-                    let geom_override = stack_list_geoms.get(pane_id).copied();
-                    let (pane_id, p) = match scrollback_editor_subjects.remove(pane_id) {
-                        Some(subject) => (subject.pid(), subject),
-                        None => (*pane_id, p.as_ref()),
-                    };
-                    (
-                        pane_id,
-                        p,
-                        geom_override.unwrap_or_else(|| p.position_and_size()),
-                    )
-                })
-                .chain(if for_warp {
-                    vec![]
+            let (default_fg, default_bg) = p
+                .terminal()
+                .map(|term| term.get_pane_default_colors())
+                .unwrap_or_default();
+            let mut pane = PaneLayoutMetadata::new(
+                pane_id,
+                geom,
+                borderless,
+                p.invoked_with().clone(),
+                p.custom_title(),
+                !focused_clients.is_empty(),
+                if with_contents {
+                    p.terminal()
+                        .and_then(|term| term.serialize(self.core.scrollback_lines_to_serialize))
                 } else {
-                    tab.hidden_stack_list_members_for_serialization(false)
-                })
-                .filter_map(|(pane_id, p, mut geom)| {
-                    if p.is_builtin_tab_bar() && !geom.is_stacked() {
-                        geom.rows.constraint = p.configured_rows().constraint;
-                    }
-                    let focused_clients: Vec<ClientId> = active_pane_ids
-                        .iter()
-                        .filter_map(|(c_id, p_id)| {
-                            p_id.and_then(|p_id| if p_id == pane_id { Some(*c_id) } else { None })
-                        })
-                        .collect();
-                    let (default_fg, default_bg) = p
-                        .terminal()
-                        .map(|term| term.get_pane_default_colors())
-                        .unwrap_or_default();
-                    let mut pane = PaneLayoutMetadata::new(
-                        pane_id,
-                        geom,
-                        p.borderless(),
-                        p.invoked_with().clone(),
-                        p.custom_title(),
-                        !focused_clients.is_empty(),
-                        if with_contents {
-                            p.terminal().and_then(|term| {
-                                term.serialize(self.core.scrollback_lines_to_serialize)
-                            })
-                        } else {
-                            None
-                        },
-                        focused_clients,
-                        default_fg,
-                        default_bg,
-                    )
-                    .with_sync_exclusion(p.exclude_from_sync())
-                    .with_pane_state(
-                        p.metadata(),
-                        p.pane_tabs()
-                            .map(|info| (info, tab.blank_pane_tab_slot(info.id))),
-                        p.pending_pane_tabs_layout(),
-                        |id| {
-                            tab.get_pane_with_id(id)
-                                .map(|member| member.metadata().clone())
-                        },
-                    );
-                    project(p, &mut pane)?;
-                    Some((pane_id, purpose.apply_agent(pane, p.terminal())))
-                })
-                .collect();
-            let floating_panes: Vec<(PaneId, PaneLayoutMetadata)> = if for_warp {
+                    None
+                },
+                focused_clients,
+                default_fg,
+                default_bg,
+            )
+            .with_sync_exclusion(p.exclude_from_sync())
+            .with_pane_state(
+                p.metadata(),
+                p.pane_tabs()
+                    .map(|info| (info, tab.blank_pane_tab_slot(info.id))),
+                p.pending_pane_tabs_layout(),
+                |id| {
+                    tab.get_pane_with_id(id)
+                        .map(|member| member.metadata().clone())
+                },
+            );
+            tab.omit_tooltip_slot(p, &mut pane.pane_tabs);
+            if p.tooltip_owner().is_some() {
+                let tabs = pane.pane_tabs.as_ref()?;
+                let slot = &tabs.tabs[tabs.active];
+                // Mount validated the descriptor. Resolve it without starting a source guest.
+                let mut plugin = yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
+                    &slot.location,
+                    &Some(slot.configuration.clone()),
+                    None,
+                    slot.initial_cwd.clone(),
+                )
+                .inspect_err(|e| log::error!("cannot restore pane tab: {e}"))
+                .ok()?;
+                if slot.initial_cwd.is_some() {
+                    plugin = plugin.with_initial_cwd(slot.initial_cwd.clone());
+                }
+                plugin.populate_run_plugin_if_needed(&self.core.plugin_aliases);
+                pane.project_plugin(plugin);
+            }
+            Some((pane_id, purpose.apply_agent(pane, p.terminal())))
+        };
+        let tiled_panes: LayoutPanes = tab
+            .get_tiled_panes()
+            .map(|(pane_id, p)| {
+                let geom_override = stack_list_geoms.get(pane_id).copied();
+                let (pane_id, p) = match scrollback_editor_subjects.remove(pane_id) {
+                    Some(subject) => (subject.pid(), subject),
+                    None => (*pane_id, p.as_ref()),
+                };
+                (
+                    pane_id,
+                    p,
+                    geom_override.unwrap_or_else(|| p.position_and_size()),
+                )
+            })
+            .chain(if for_warp {
                 vec![]
             } else {
-                tab.hidden_stack_list_members_for_serialization(true)
-            }
-            .into_iter()
-            .chain(tab.get_floating_panes().map(|(pane_id, p)| {
-                // here we look to see if this pane triggers any suppressed pane,
-                // and if so we take that suppressed pane - we do this because this
-                // is currently only the case the scrollback editing panes, and
-                // when dumping the layout we want the "real" pane and not the
-                // editor pane
-                match scrollback_editor_subjects.remove(pane_id) {
-                    Some(subject) => (subject.pid(), subject, p.position_and_size()),
-                    None => (*pane_id, p.as_ref(), p.position_and_size()),
+                tab.hidden_stack_list_members_for_serialization(false)
+            })
+            .filter_map(|(pane_id, p, mut geom)| {
+                if p.is_builtin_tab_bar() && !geom.is_stacked() {
+                    geom.rows.constraint = p.configured_rows().constraint;
                 }
-            }))
-            .filter_map(|(pane_id, p, geom)| {
-                let focused_clients: Vec<ClientId> = active_pane_ids
-                    .iter()
-                    .filter_map(|(c_id, p_id)| {
-                        p_id.and_then(|p_id| if p_id == pane_id { Some(*c_id) } else { None })
-                    })
-                    .collect();
-                let (default_fg, default_bg) = p
-                    .terminal()
-                    .map(|term| term.get_pane_default_colors())
-                    .unwrap_or_default();
-                let mut pane = PaneLayoutMetadata::new(
-                    pane_id,
-                    geom,
-                    false, // floating panes are never borderless
-                    p.invoked_with().clone(),
-                    p.custom_title(),
-                    !focused_clients.is_empty(),
-                    if with_contents {
-                        p.terminal().and_then(|term| {
-                            term.serialize(self.core.scrollback_lines_to_serialize)
-                        })
-                    } else {
-                        None
-                    },
-                    focused_clients,
-                    default_fg,
-                    default_bg,
-                )
-                .with_sync_exclusion(p.exclude_from_sync())
-                .with_pane_state(
-                    p.metadata(),
-                    p.pane_tabs()
-                        .map(|info| (info, tab.blank_pane_tab_slot(info.id))),
-                    p.pending_pane_tabs_layout(),
-                    |id| {
-                        tab.get_pane_with_id(id)
-                            .map(|member| member.metadata().clone())
-                    },
-                );
-                project(p, &mut pane)?;
-                Some((pane_id, purpose.apply_agent(pane, p.terminal())))
+                layout_pane(pane_id, p, geom, p.borderless())
             })
             .collect();
-            (tiled_panes, floating_panes, hide_floating_panes)
+        let floating_panes: LayoutPanes = if for_warp {
+            vec![]
+        } else {
+            tab.hidden_stack_list_members_for_serialization(true)
         }
+        .into_iter()
+        .chain(tab.get_floating_panes().map(|(pane_id, p)| {
+            match scrollback_editor_subjects.remove(pane_id) {
+                Some(subject) => (subject.pid(), subject, p.position_and_size()),
+                None => (*pane_id, p.as_ref(), p.position_and_size()),
+            }
+        }))
+        // Floating panes are never serialized as borderless.
+        .filter_map(|(pane_id, p, geom)| layout_pane(pane_id, p, geom, false))
+        .collect();
+        (tiled_panes, floating_panes, hide_floating_panes)
     }
     fn accepts_plugin_output(&self, client_id: ClientId) -> bool {
         (self.core.bus.senders.session.owns_attachment(client_id)

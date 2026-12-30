@@ -1,17 +1,11 @@
 use crate::shared_test::SharedTest;
+use crate::test_support::actor;
 use std::collections::BTreeMap;
 use yinz_plugin_sdk::{
     testing::{parent, Harness},
     v1::{Operation, Value},
     *,
 };
-
-fn actor(id: u32) -> Actor {
-    Actor {
-        id,
-        generation: None,
-    }
-}
 
 fn ids(test: &mut Harness<SharedTest>, id: u32) {
     let fixture: Json = include_str!("fixtures/shared-test.json").parse().unwrap();

@@ -19,5 +19,5 @@ pub type RestoredAgentObserver = std::sync::Arc<
 >;
 
 #[cfg(test)]
-#[path = "unit/hook_fixtures.rs"]
+#[path = "../../yinz-test-support/fixtures/hook_fixtures.rs"]
 mod hook_fixtures;

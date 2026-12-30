@@ -1,16 +1,19 @@
-use super::history::{CAPPED_MARKER, ENTRY_HEAD_BYTES};
-use super::presentation::{awaiting_confirmation, PREVIEW_CHARS, PREVIEW_LINES};
-use super::summaries::{SUMMARY_MIN_CHARS, SUMMARY_TEXT_CHARS, SUMMARY_TITLE_CHARS};
+use super::history::{
+    cap_rows, labelled_blocks, AGE_WIDTH, CAPPED_MARKER, ENTRY_HEAD_BLOCKS, ENTRY_HEAD_BYTES,
+    MAX_ENTRY_ROWS,
+};
+use super::summaries::{
+    SUMMARY_CHARS, SUMMARY_LINES, SUMMARY_MIN_CHARS, SUMMARY_TEXT_CHARS, SUMMARY_TITLE_CHARS,
+};
 use super::*;
 use crate::hook_fixtures::{flat_hook, with_fields};
 use crate::location::Location;
 use crate::markdown::MdLine;
-use crate::service_api::AgentCounts;
-use crate::wire::PollReply;
+use crate::{service_api::AgentCounts, wire::PollReply};
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use unicode_width::UnicodeWidthStr;
-use yinz_tile::prelude::{wall_clock, HostId, TabId};
+use yinz_tile::prelude::{HostId, TabId};
 use yinz_types::agent::AgentHook;
 use yinz_types::internal_ids::DataRevision;
 use yinz_types::plugin_data::REV_ABSENT;
@@ -38,10 +41,6 @@ fn a_registered_record_names_the_kind_and_nothing_it_does_not_know() {
     );
 }
 
-/// A feed read off a record clears `waiting_on` on every phase that is not a wait, the
-/// way a feed built from events does. A row that says `idle` beside a question, or a
-/// `list_json` item carrying `"state":"idle"` and a `waiting_on` together, is a record
-/// disagreeing with itself in front of whoever reads it.
 #[test]
 fn a_feed_off_a_record_only_waits_on_something_while_it_is_waiting() {
     let record = |state, waiting_on: Option<&str>| AgentInfo {
@@ -99,19 +98,6 @@ fn manual(pairs: &[(u32, &str)]) -> BTreeMap<u32, String> {
         .iter()
         .map(|(id, kind)| (*id, (*kind).to_owned()))
         .collect()
-}
-
-fn owners(pairs: &[(u32, &str)]) -> BTreeMap<u32, String> {
-    manual(pairs)
-}
-
-fn branches(pairs: &[(u32, &str)]) -> BTreeMap<u32, String> {
-    manual(pairs)
-}
-
-/// A session where nothing reports for itself.
-fn no_hooks() -> HookFeeds {
-    HookFeeds::new()
 }
 
 /// One pane's feed, in the phase named.
@@ -386,24 +372,15 @@ fn is_shell_reads_whole_program_names_only() {
 }
 
 #[test]
-fn preview_keeps_the_last_lines_without_the_trailing_blanks() {
-    let text = (1..=30).fold(String::new(), |mut all, line| {
-        all.push_str(&format!("line {line}\n"));
-        all
-    }) + "\n\n\n";
-    let preview = preview(&text);
-    assert!(preview.starts_with("line 11\n"));
-    assert!(preview.ends_with("line 30"));
-    assert_eq!(preview.lines().count(), PREVIEW_LINES);
-}
-
-/// Same convention as `ui::wrap`: the control character goes, whatever followed it
-/// stays. A pane read is already rendered text, so this is a belt-and-braces pass.
-#[test]
-fn preview_drops_control_characters_and_stops_at_the_ceiling() {
-    assert_eq!(preview("re\u{7}ad\ty"), "ready");
-    assert!(!preview("\x1b[0mready").contains('\x1b'));
-    assert_eq!(preview(&"x".repeat(900)).len(), PREVIEW_CHARS);
+fn summary_tail_drops_control_characters_and_stops_at_the_character_limit() {
+    assert_eq!(summary_tail("re\u{7}ad\ty"), "ready");
+    assert!(!summary_tail("\x1b[0mready").contains('\x1b'));
+    assert_eq!(
+        summary_tail(&"界".repeat(SUMMARY_CHARS + 1))
+            .chars()
+            .count(),
+        SUMMARY_CHARS
+    );
 }
 
 #[test]
@@ -530,20 +507,16 @@ fn activity_hash_is_the_hash_the_poll_recorded() {
     assert_ne!(activity_hash(&activity, 3), Some(first));
 }
 
-/// One trimmer for the preview and the summary, so they cannot disagree about what a
-/// pane's tail is.
 #[test]
-fn tail_is_the_body_preview_is_built_from() {
+fn summary_tail_takes_the_last_lines_before_trailing_blanks() {
     let text = (1..=200).fold(String::new(), |mut all, line| {
         all.push_str(&format!("line {line}\n"));
         all
-    });
-    assert_eq!(preview(&text), tail(&text, PREVIEW_LINES, PREVIEW_CHARS));
-
-    let big = tail(&text, SUMMARY_LINES, SUMMARY_CHARS);
-    assert_eq!(big.lines().count(), SUMMARY_LINES);
-    assert!(big.starts_with("line 81\n"), "{big:.20}");
-    assert!(big.ends_with("line 200"));
+    }) + "\n  \n\n";
+    let tail = summary_tail(&text);
+    assert_eq!(tail.lines().count(), SUMMARY_LINES);
+    assert!(tail.starts_with("line 81\n"));
+    assert!(tail.ends_with("line 200"));
 }
 
 #[test]
@@ -733,13 +706,29 @@ fn toast_summary(text: &str, awaiting: bool) -> Summary {
 /// nothing about which of several agents produced it.
 #[test]
 fn a_toast_names_the_pane_above_what_it_said() {
-    let toast = summary_toast(3, Some("claude"), &toast_summary("Ran the tests.", false));
+    let toast = summary_toast(
+        3,
+        Some("claude"),
+        false,
+        &toast_summary("Ran the tests.", false),
+    );
     assert_eq!(toast, "agent idle · 3 · claude\nRan the tests.");
 }
 
 #[test]
+fn a_summary_marks_a_reporting_agent() {
+    let toast = summary_toast(3, Some("claude"), true, &toast_summary("Ready", false));
+    assert_eq!(toast, "agent idle · 3 · claude◆\nReady");
+}
+
+#[test]
 fn a_toast_for_an_agent_blocked_on_the_user_says_so() {
-    let toast = summary_toast(7, Some("codex"), &toast_summary("Shall I push?", true));
+    let toast = summary_toast(
+        7,
+        Some("codex"),
+        false,
+        &toast_summary("Shall I push?", true),
+    );
     assert!(
         toast.starts_with("agent waiting · 7 · codex\n"),
         "got {toast:?}"
@@ -749,7 +738,7 @@ fn a_toast_for_an_agent_blocked_on_the_user_says_so() {
 /// A pane whose kind would not classify still gets a toast - the id names it.
 #[test]
 fn a_toast_without_a_kind_still_names_the_pane() {
-    let toast = summary_toast(9, None, &toast_summary("Done.", false));
+    let toast = summary_toast(9, None, false, &toast_summary("Done.", false));
     assert_eq!(toast, "agent idle · 9\nDone.");
 }
 
@@ -758,7 +747,7 @@ fn a_toast_without_a_kind_still_names_the_pane() {
 #[test]
 fn a_toast_carries_the_summary_whole() {
     let long = "x".repeat(SUMMARY_TEXT_CHARS);
-    let toast = summary_toast(3, Some("claude"), &toast_summary(&long, false));
+    let toast = summary_toast(3, Some("claude"), false, &toast_summary(&long, false));
     assert!(
         toast.ends_with(&long),
         "the text is passed through untouched"
@@ -1814,127 +1803,50 @@ fn a_records_stored_run_is_named_or_derived_or_neither() {
     assert_eq!(stored_run_id(&record(Some("  "), Some(" "))), None);
 }
 
-fn said(text: &str) -> Summary {
-    Summary {
-        text: text.to_owned(),
-        title: String::new(),
-        awaiting: false,
-        hash: 0,
-        created_at_ms: None,
-    }
-}
-
-/// Two sessions, one store file, one pane id. These rows used to be uid'd by the pane id
-/// alone, so each session's write landed on the other's row and each session's prune
-/// deleted the other's rows.
 #[test]
-fn per_pane_rows_belong_to_one_session() {
+fn per_pane_rows_belong_to_one_host_and_session() {
     use crate::store::{self, Backend};
+    use yinz_tile::prelude::{DataValue, Mutation, Pred};
 
-    let here = store::Local::shared("agent");
-    here.define_all(&store::shared_defs()).unwrap();
-    let there = here.joined(store::SHARED, "agent");
-
-    here.apply(vec![rows::summary_mutation(
-        &owner("here"),
-        5,
-        &said("reviewer"),
-    )])
-    .unwrap();
-    there
-        .apply(vec![rows::summary_mutation(
-            &owner("there"),
-            5,
-            &said("builder"),
-        )])
-        .unwrap();
-    let summaries_of = |backend: &dyn Backend, session: &str| {
-        let rows = backend
-            .fetch(&rows::owned_rows_request(
+    let here = owner("main");
+    for other in [
+        owner("other"),
+        rows::Owner::new(HostId::new("build-box"), "main".into()),
+    ] {
+        let local = store::Local::shared("agent");
+        local.define_all(&store::shared_defs()).unwrap();
+        let peer = local.joined(store::SHARED, "agent");
+        let put = |owner: &rows::Owner, text: &str| {
+            Mutation::put(rows::SUMMARY_ENTITY)
+                .uid(format!("{}:{}:5", owner.host_id, owner.yinz_session_name))
+                .set("host_id", owner.host_id.clone())
+                .set("yinz_session_name", owner.yinz_session_name.clone())
+                .set("pane_id", 5_u32)
+                .set("text", text)
+                .build()
+        };
+        local.apply(vec![put(&here, "reviewer")]).unwrap();
+        peer.apply(vec![put(&other, "builder")]).unwrap();
+        let read = |backend: &dyn Backend, owner: &rows::Owner| {
+            let rows = backend
+                .fetch(&store::owned_rows_request(rows::SUMMARY_ENTITY, owner))
+                .unwrap();
+            rows.rows
+                .iter()
+                .map(|row| rows.get(row, "text").cloned().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(read(&local, &here), [DataValue::Text("reviewer".into())]);
+        assert_eq!(read(&peer, &other), [DataValue::Text("builder".into())]);
+        local
+            .apply(vec![Mutation::delete(
                 rows::SUMMARY_ENTITY,
-                &owner(session),
-            ))
+                Pred::eq("pane_id", 5_u32).and(store::owned_by(&here)),
+            )])
             .unwrap();
-        rows::summaries_from_rows(&rows)
-    };
-    assert_eq!(
-        summaries_of(&here, "here"),
-        BTreeMap::from([(5, said("reviewer"))])
-    );
-    assert_eq!(
-        summaries_of(&there, "there"),
-        BTreeMap::from([(5, said("builder"))])
-    );
-
-    // And a prune reaches only its own.
-    here.apply(vec![rows::summary_delete_mutation(&owner("here"), [5])])
-        .unwrap();
-    assert!(summaries_of(&here, "here").is_empty());
-    assert_eq!(
-        summaries_of(&there, "there"),
-        BTreeMap::from([(5, said("builder"))]),
-        "the other session's pane 5 is a different pane"
-    );
-}
-
-/// The same collision one size up: two host identities in one store, one session name, one pane
-/// id. Session names are not unique between machines — `main` is the obvious case — so
-/// scoping by session alone put two machines' pane 5 back into the row the session key had
-/// just separated, and each machine's prune deleted the other's.
-#[test]
-fn per_pane_rows_belong_to_one_machine_as_well_as_one_session() {
-    use crate::store::{self, Backend};
-
-    let laptop = store::Local::shared("agent");
-    laptop.define_all(&store::shared_defs()).unwrap();
-    let build_box = laptop.joined(store::SHARED, "agent");
-
-    // Both sessions are called `main`, which is what makes this a collision rather than a
-    // coincidence.
-    let on_laptop = rows::Owner::new(HostId::new("host-laptop"), "main".into());
-    let on_build_box = rows::Owner::new(HostId::new("host-build-box"), "main".into());
-
-    laptop
-        .apply(vec![rows::summary_mutation(
-            &on_laptop,
-            5,
-            &said("reviewer"),
-        )])
-        .unwrap();
-    build_box
-        .apply(vec![rows::summary_mutation(
-            &on_build_box,
-            5,
-            &said("builder"),
-        )])
-        .unwrap();
-
-    let summaries_of = |backend: &dyn Backend, owner: &rows::Owner| {
-        let rows = backend
-            .fetch(&rows::owned_rows_request(rows::SUMMARY_ENTITY, owner))
-            .unwrap();
-        rows::summaries_from_rows(&rows)
-    };
-    assert_eq!(
-        summaries_of(&laptop, &on_laptop),
-        BTreeMap::from([(5, said("reviewer"))])
-    );
-    assert_eq!(
-        summaries_of(&build_box, &on_build_box),
-        BTreeMap::from([(5, said("builder"))]),
-        "the other machine's pane 5 is a different pane"
-    );
-
-    // And a prune reaches only its own machine's.
-    laptop
-        .apply(vec![rows::summary_delete_mutation(&on_laptop, [5])])
-        .unwrap();
-    assert!(summaries_of(&laptop, &on_laptop).is_empty());
-    assert_eq!(
-        summaries_of(&build_box, &on_build_box),
-        BTreeMap::from([(5, said("builder"))]),
-        "one machine's prune deleted another machine's row"
-    );
+        assert!(read(&local, &here).is_empty());
+        assert_eq!(read(&peer, &other), [DataValue::Text("builder".into())]);
+    }
 }
 
 /// The ownership guard, one size up. A run released by one session is written under a
@@ -2034,7 +1946,7 @@ fn the_pane_id_only_entities_migrate_rather_than_refusing() {
     let read = |request| local.fetch(&request).unwrap().rows.len();
     assert_eq!(read(FetchRequest::entity("agent_latch")), 3);
     for session in ["here", "there"] {
-        let mine = rows::owned_rows_request("agent_latch", &owner(session));
+        let mine = store::owned_rows_request("agent_latch", &owner(session));
         assert_eq!(read(mine), 1);
     }
 }
@@ -2191,13 +2103,13 @@ fn a_summary_that_predates_the_host_column_is_not_adopted() {
         .expect("a summary from before the column");
 
     let mine = local
-        .fetch(&rows::owned_rows_request(
+        .fetch(&store::owned_rows_request(
             rows::SUMMARY_ENTITY,
             &owner("yinz"),
         ))
         .unwrap();
     assert!(
-        rows::summaries_from_rows(&mine).is_empty(),
+        mine.is_empty(),
         "a summary naming no machine is not this machine's to restore"
     );
     local.apply(rows::stale_unowned_delete_mutations()).unwrap();
@@ -2219,14 +2131,14 @@ fn a_waiting_toast_names_the_pane_and_what_it_is_asking() {
         cwd: None,
     };
     assert_eq!(
-        waiting_toast(7, Some("claude◆"), &feed(Some("Bash cargo"))),
+        waiting_toast(7, Some("claude"), &feed(Some("Bash cargo"))),
         "agent waiting · 7 · claude◆\nBash cargo"
     );
     // A wait we could not name is still worth interrupting for: the pane id is what
     // the user acts on, and the toast focuses that pane when it is clicked.
     assert_eq!(
         waiting_toast(7, Some("claude"), &feed(None)),
-        "agent waiting · 7 · claude\nwaiting for you to answer"
+        "agent waiting · 7 · claude◆\nwaiting for you to answer"
     );
     // A pane whose classification failed keeps the id and loses the segment.
     assert_eq!(
@@ -2235,220 +2147,38 @@ fn a_waiting_toast_names_the_pane_and_what_it_is_asking() {
     );
 }
 
-fn snapshot(panes: Vec<AgentPane>) -> PollReply {
-    serde_json::from_value(json!({"panes": panes, "activity": {}})).unwrap()
-}
-
 #[test]
-fn counts_include_visible_agents_and_respect_pane_lifecycle() {
-    let mut held = pane(4, "claude", Some("claude"));
-    held.status = AgentStatus::Held;
-    let mut exited = pane(5, "claude", Some("claude"));
-    exited.status = AgentStatus::Exited;
-    let mut view = snapshot(vec![
-        pane(1, "codex", Some("codex")),
-        pane(2, "claude", Some("claude")),
-        latched(3, "codex", "git"),
-        held,
-        exited,
-        pane(6, "shell", Some("zsh")),
-        pane(7, "shell", Some("zsh")),
-    ]);
-    view.manual_kinds = manual(&[(6, "custom")]);
-    view.suppressed_panes.push(pane(8, "codex", Some("codex")));
-    view.hooks = feeds(&[(4, HookPhase::Waiting), (5, HookPhase::Waiting)]);
-    view.activity = Activity::from([(1, (1, 0)), (2, (1, 1)), (3, (2, 1))]);
-    view.summaries = summaries(&[(1, true), (2, true), (3, true)]);
-    assert_eq!(
-        AgentCounts::from_snapshot(&view),
-        AgentCounts {
-            total: 6,
-            busy: 1,
-            waiting: 1,
-            idle: 1,
-            held: 1,
-            exited: 1,
-            unknown: 1,
-        }
-    );
-    view.panes = None;
-    assert_eq!(AgentCounts::from_snapshot(&view), AgentCounts::default());
-}
-
-#[test]
-fn counts_prefer_pane_state_then_hook_phase_over_screen_samples() {
-    for (state, phase, polls) in [
-        (AgentState::Busy, HookPhase::Idle, 10),
-        (AgentState::Idle, HookPhase::Busy, 0),
-        (AgentState::Waiting, HookPhase::Busy, 0),
-        (AgentState::Busy, HookPhase::Waiting, 10),
-        (AgentState::Exited, HookPhase::Waiting, 0),
+fn counts_prefer_pane_state_over_stale_hooks_and_screen_samples() {
+    for source in [
+        AgentSource::Spawned,
+        AgentSource::Registered,
+        AgentSource::Reported,
     ] {
-        let mut pane = pane(12, "codex", Some("codex"));
-        let mut view = snapshot(vec![pane.clone()]);
-        view.hooks = feeds(&[(12, phase)]);
-        view.activity.insert(12, (1, polls));
-        view.summaries = summaries(&[(12, true)]);
-        let counts = AgentCounts::from_snapshot(&view);
-        assert_eq!(counts.busy, u64::from(phase == HookPhase::Busy));
-        assert_eq!(counts.idle, u64::from(phase == HookPhase::Idle));
-        assert_eq!(counts.waiting, u64::from(phase == HookPhase::Waiting));
-
-        for source in [
-            AgentSource::Spawned,
-            AgentSource::Registered,
-            AgentSource::Reported,
+        for (state, phase, polls, expected) in [
+            (AgentState::Busy, HookPhase::Idle, 10, (1, 0, 0, 0)),
+            (AgentState::Idle, HookPhase::Busy, 0, (0, 0, 1, 0)),
+            (AgentState::Waiting, HookPhase::Busy, 0, (0, 1, 0, 0)),
+            (AgentState::Exited, HookPhase::Waiting, 10, (0, 0, 0, 1)),
         ] {
-            let mut record = registered_agent("codex", None);
-            record.source = source;
-            record.state = state;
-            pane.agent = Some(record);
-            view.panes = Some(vec![pane.clone()]);
-            let counts = AgentCounts::from_snapshot(&view);
-            assert_eq!(counts.total, 1);
-            assert_eq!(counts.busy, u64::from(state == AgentState::Busy));
-            assert_eq!(counts.idle, u64::from(state == AgentState::Idle));
-            assert_eq!(counts.waiting, u64::from(state == AgentState::Waiting));
-            assert_eq!(counts.exited, u64::from(state == AgentState::Exited));
+            let mut pane = pane(12, "codex", Some("codex"));
+            pane.agent = Some(AgentInfo {
+                state,
+                source,
+                ..registered_agent("codex", None)
+            });
+            let counts = AgentCounts::from_snapshot(&PollReply {
+                panes: Some(vec![pane]),
+                activity: Activity::from([(12, (1, polls))]),
+                hooks: feeds(&[(12, phase)]),
+                ..Default::default()
+            });
+            assert_eq!(
+                (counts.busy, counts.waiting, counts.idle, counts.exited),
+                expected,
+                "{source:?} {state:?}"
+            );
         }
     }
-}
-
-#[test]
-fn kind_cell_includes_the_provider_marker_and_host() {
-    assert_eq!(kind_cell("claude", None, false), "claude");
-    assert_eq!(kind_cell("claude", None, true), "claude◆");
-    assert_eq!(kind_cell("claude", Some("box"), true), "claude◆@box");
-    assert_eq!(kind_cell("claude", Some("box"), false), "claude@box");
-}
-
-#[test]
-fn list_json_reports_waiting_only_for_agents_with_evidence() {
-    let json = list_json(
-        &[
-            pane(3, "codex", Some("codex")),
-            pane(4, "aider", Some("aider")),
-        ],
-        &manual(&[]),
-        &Activity::from([(3, (1, 2)), (4, (1, 2))]),
-        &owners(&[]),
-        &branches(&[]),
-        &summaries(&[(3, true)]),
-        &no_hooks(),
-        |_| String::new(),
-    );
-    let value: Value = serde_json::from_str(&json).unwrap();
-    assert_eq!(value[0]["summary"], "did a thing");
-    assert_eq!(value[0]["awaiting_confirmation"], true);
-    // An agent that has never gone idle says nothing rather than saying "false".
-    assert!(value[1].get("summary").is_none());
-    assert!(value[1].get("awaiting_confirmation").is_none());
-}
-
-#[test]
-fn list_json_does_not_claim_a_stale_summary_is_awaiting_confirmation() {
-    let json = list_json(
-        &[pane(3, "codex", Some("codex"))],
-        &manual(&[]),
-        // Idle on hash 2; the summary below was made for hash 1.
-        &Activity::from([(3, (2, 2))]),
-        &owners(&[]),
-        &branches(&[]),
-        &summaries(&[(3, true)]),
-        &no_hooks(),
-        |_| String::new(),
-    );
-    let value: Value = serde_json::from_str(&json).unwrap();
-    // The stale text is still surfaced (it is the last thing known), but not as an
-    // answer to the pane's current screen.
-    assert_eq!(value[0]["summary"], "did a thing");
-    assert_eq!(value[0]["awaiting_confirmation"], false);
-}
-
-#[test]
-fn status_cell_grades_a_running_agent_by_how_long_its_pane_sat_still() {
-    let cell = |polls| status_cell(AgentStatus::Running, Some(&(1, polls)), None);
-    assert_eq!(status_cell(AgentStatus::Running, None, None), "running");
-    assert_eq!(cell(0), "busy");
-    assert_eq!(cell(11), "idle");
-    assert_eq!(cell(12), "idle 1m");
-    assert_eq!(cell(36), "idle 3m");
-    // A pane that is not running has a better word than any guess.
-    assert_eq!(status_cell(AgentStatus::Held, Some(&(1, 40)), None), "held");
-}
-
-/// The whole point of the feed: a pane whose agent reports for itself is read off
-/// that report, not off how long its picture has held still. A `Stop` names the
-/// pane idle on the poll it arrives, where the heuristic would have called the
-/// same reading `busy` and then spent three more polls settling.
-#[test]
-fn a_reporting_agent_is_read_off_its_own_report_not_off_its_screen() {
-    let feed = |phase| HookFeed {
-        phase,
-        detail: None,
-        waiting_on: None,
-        session_id: "s1".to_owned(),
-        cwd: None,
-    };
-    let just_moved = Some(&(1u64, 0u32));
-
-    assert_eq!(
-        status_cell(AgentStatus::Running, just_moved, None),
-        "busy",
-        "without a feed, a screen that just moved is a working agent"
-    );
-    assert_eq!(
-        status_cell(
-            AgentStatus::Running,
-            just_moved,
-            Some(&feed(HookPhase::Idle))
-        ),
-        "idle",
-        "with one, the same reading is the start of an idle stretch"
-    );
-    assert_eq!(
-        status_cell(
-            AgentStatus::Running,
-            just_moved,
-            Some(&feed(HookPhase::Waiting))
-        ),
-        "waiting"
-    );
-    // The idle clock is still `activity`'s, so one pane's minutes read like
-    // every other pane's.
-    assert_eq!(
-        status_cell(
-            AgentStatus::Running,
-            Some(&(1, 36)),
-            Some(&feed(HookPhase::Idle))
-        ),
-        "idle 3m"
-    );
-    // A pane that is not running has a better word than any report about it.
-    assert_eq!(
-        status_cell(AgentStatus::Held, just_moved, Some(&feed(HookPhase::Busy))),
-        "held"
-    );
-}
-
-/// The tool hint rides in the status cell rather than in a variant of its own.
-#[test]
-fn a_running_tool_is_named_in_the_status_cell() {
-    let busy = |detail: Option<&str>| {
-        status_cell(
-            AgentStatus::Running,
-            Some(&(1, 0)),
-            Some(&HookFeed {
-                phase: HookPhase::Busy,
-                detail: detail.map(str::to_owned),
-                waiting_on: None,
-                session_id: "s1".to_owned(),
-                cwd: None,
-            }),
-        )
-    };
-    assert_eq!(busy(None), "busy");
-    assert_eq!(busy(Some("Bash cargo")), "busy · Bash cargo");
 }
 
 /// One hook event carrying nothing but its name.
@@ -2769,36 +2499,6 @@ fn a_prompt_title_is_one_bounded_line_of_what_was_asked_for() {
     assert_eq!(prompt_title("").as_deref(), None);
 }
 
-/// Whatever the toast is given, the row gets the short form: a sidebar cell that
-/// carried the whole of a question would push every tab name off the end of the
-/// line beside it.
-#[test]
-fn a_waiting_row_carries_the_question_cut_to_the_sidebars_budget() {
-    let waiting = |waiting_on: Option<&str>| {
-        status_cell(
-            AgentStatus::Running,
-            Some(&(1, 0)),
-            Some(&HookFeed {
-                phase: HookPhase::Waiting,
-                detail: None,
-                waiting_on: waiting_on.map(str::to_owned),
-                session_id: "s1".to_owned(),
-                cwd: None,
-            }),
-        )
-    };
-    assert_eq!(waiting(None), "waiting");
-    assert_eq!(waiting(Some("Bash cargo")), "waiting · Bash cargo");
-
-    let long = waiting(Some("Which library should we use for date formatting?"));
-    assert!(long.starts_with("waiting · Which library"), "{long}");
-    assert!(long.ends_with('…'), "{long}");
-    assert_eq!(
-        long.chars().count(),
-        "waiting · ".chars().count() + HOOK_DETAIL_CHARS
-    );
-}
-
 /// `tool_input` is free-form text an agent's own input can steer, so the little
 /// that is taken from it is cut short and stripped of anything that could move a
 /// cursor or break a row.
@@ -2864,28 +2564,66 @@ fn a_tool_hint_is_short_and_holds_no_control_characters() {
     );
 }
 
-/// A pane can be blocked on the user before anything has been written about it,
-/// which the summary path could never say - it only ever answered where a summary
-/// existed, and gated that on the screen not having moved since.
 #[test]
-fn list_json_reports_a_waiting_agent_that_has_no_summary_yet() {
-    let json = list_json(
-        &[pane(3, "claude", Some("claude"))],
-        &manual(&[]),
-        &Activity::from([(3, (9, 0))]),
-        &owners(&[]),
-        &branches(&[]),
-        &Summaries::new(),
-        &feeds(&[(3, HookPhase::Waiting)]),
-        |_| String::new(),
-    );
-    let value: Value = serde_json::from_str(&json).unwrap();
-    assert_eq!(value[0]["awaiting_confirmation"], true);
-    assert!(value[0].get("summary").is_none());
+fn counts_use_hooks_then_activity_and_only_fresh_idle_summaries() {
+    let mut view = PollReply {
+        panes: Some(vec![pane(7, "claude", Some("claude"))]),
+        summaries: summaries(&[(7, true)]),
+        ..Default::default()
+    };
+    for (hook, screen, expected) in [
+        (Some(HookPhase::Waiting), (1, 0), (0, 1, 0)),
+        (Some(HookPhase::Busy), (1, 2), (1, 0, 0)),
+        (Some(HookPhase::Idle), (1, 2), (0, 0, 1)),
+        (None, (1, 0), (1, 0, 0)),
+        (None, (2, 2), (0, 0, 1)),
+        (None, (1, 2), (0, 1, 0)),
+    ] {
+        view.hooks = hook.map(|phase| feeds(&[(7, phase)])).unwrap_or_default();
+        view.activity.insert(7, screen);
+        let counts = AgentCounts::from_snapshot(&view);
+        assert_eq!(
+            (counts.busy, counts.waiting, counts.idle),
+            expected,
+            "{hook:?} {screen:?}"
+        );
+    }
 }
 
 #[test]
-fn automatic_permissions_have_no_waiting_marker() {
+fn counts_skip_hidden_and_ordinary_shells_and_ignore_waits_on_finished_panes() {
+    let view = PollReply {
+        panes: Some(vec![
+            AgentPane {
+                status: AgentStatus::Held,
+                ..pane(6, "claude", Some("claude"))
+            },
+            AgentPane {
+                status: AgentStatus::Exited,
+                ..pane(7, "claude", Some("claude"))
+            },
+            pane(8, "shell", Some("bash")),
+            pane(9, "shell", Some("bash")),
+        ]),
+        suppressed_panes: vec![pane(10, "claude", Some("claude"))],
+        manual_kinds: manual(&[(8, "reviewer")]),
+        hooks: feeds(&[(6, HookPhase::Waiting), (7, HookPhase::Waiting)]),
+        ..Default::default()
+    };
+    assert_eq!(
+        AgentCounts::from_snapshot(&view),
+        AgentCounts {
+            total: 3,
+            held: 1,
+            exited: 1,
+            unknown: 1,
+            ..Default::default()
+        }
+    );
+}
+
+#[test]
+fn automatic_permissions_keep_the_agent_busy() {
     for kind in ["claude", "codex"] {
         let event = with_fields(
             &(event("PermissionRequest")),
@@ -2901,164 +2639,8 @@ fn automatic_permissions_have_no_waiting_marker() {
         };
         let hooks = HookFeeds::from([(3, HookFeed::from_agent(&record).unwrap())]);
         assert_eq!(hook_phase(kind, &event), Some(HookPhase::Busy));
-        assert_eq!(
-            status_cell(AgentStatus::Running, None, hooks.get(&3)),
-            "busy · Bash git"
-        );
-        assert!(!awaiting_confirmation(
-            &Summaries::new(),
-            &Activity::new(),
-            &hooks,
-            AgentStatus::Running,
-            3
-        ));
-        let json = list_json(
-            &[pane(3, kind, Some(kind))],
-            &manual(&[]),
-            &Activity::new(),
-            &owners(&[]),
-            &branches(&[]),
-            &Summaries::new(),
-            &hooks,
-            |_| String::new(),
-        );
-        let value: Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(value[0]["state"], "busy · Bash git");
-        assert_eq!(value[0]["awaiting_confirmation"], false);
+        assert_eq!(hooks[&3].phase, HookPhase::Busy);
     }
-}
-
-#[test]
-fn a_non_running_pane_does_not_wait_on_a_stale_feed() {
-    let mut held = pane(3, "claude", Some("claude"));
-    held.status = AgentStatus::Held;
-    let panes = [held];
-    let hooks = feeds(&[(3, HookPhase::Waiting)]);
-
-    let json = list_json(
-        &panes,
-        &manual(&[]),
-        &Activity::new(),
-        &owners(&[]),
-        &branches(&[]),
-        &Summaries::new(),
-        &hooks,
-        |_| String::new(),
-    );
-    let value: Value = serde_json::from_str(&json).unwrap();
-    assert_eq!(value[0]["state"], "held");
-    assert_eq!(value[0]["awaiting_confirmation"], false);
-}
-
-#[test]
-fn mention_context_resolves_ids_and_kinds_and_skips_what_it_cannot() {
-    let tabbed = AgentPane {
-        tab: Some((TabId::new(9), "work".to_owned())),
-        ..pane(3, "codex", Some("codex"))
-    };
-    let panes = [tabbed, pane(5, "zsh", Some("zsh"))];
-    let kinds = manual(&[(5, "reviewer")]);
-    let activity = Activity::from([(3, (1, 24)), (5, (1, 0))]);
-
-    assert_eq!(
-        mention_context(
-            "ask @codex and @5, please",
-            &panes,
-            &kinds,
-            &activity,
-            &no_hooks()
-        ),
-        Some(
-            "[@codex is agent pane 3 (codex, idle 2m) on tab \"work\"]\n\
-             [@5 is agent pane 5 (reviewer, busy)]"
-                .to_owned()
-        ),
-    );
-    // An id mention, a duplicate, and punctuation after the body.
-    assert_eq!(
-        mention_context("@3 @codex again", &panes, &kinds, &activity, &no_hooks(),),
-        Some("[@3 is agent pane 3 (codex, idle 2m) on tab \"work\"]".to_owned()),
-    );
-    // Unresolved kinds, non-agent panes, embedded @ and bare @ say nothing.
-    assert_eq!(
-        mention_context("@aider @7 a@b @", &panes, &kinds, &activity, &no_hooks(),),
-        None
-    );
-    assert_eq!(
-        mention_context("no mentions here", &panes, &kinds, &activity, &no_hooks(),),
-        None
-    );
-}
-
-#[test]
-fn mention_candidates_are_each_kind_once_then_every_pane_id() {
-    let panes = [
-        pane(3, "codex", Some("codex")),
-        pane(4, "codex", Some("codex")),
-        pane(5, "zsh", Some("zsh")),
-    ];
-    assert_eq!(
-        mention_candidates(&panes, &manual(&[(5, "reviewer")])),
-        vec!["codex", "reviewer", "3", "4", "5"],
-    );
-}
-
-#[test]
-fn list_json_carries_the_tab_when_the_pane_has_one() {
-    let tabbed = AgentPane {
-        tab: Some((TabId::new(9), "work".to_owned())),
-        ..pane(3, "codex", Some("codex"))
-    };
-    let json = list_json(
-        &[tabbed],
-        &manual(&[]),
-        &Activity::new(),
-        &owners(&[]),
-        &branches(&[]),
-        &Summaries::new(),
-        &no_hooks(),
-        |_| String::new(),
-    );
-    let value: Value = serde_json::from_str(&json).unwrap();
-    assert_eq!(value[0]["tab_id"], 9);
-    assert_eq!(value[0]["tab"], "work");
-}
-
-#[test]
-fn list_json_reads_each_agent_once_and_no_other_pane() {
-    let panes = vec![
-        pane(3, "codex", Some("codex")),
-        pane(4, "zsh", Some("zsh")),
-        AgentPane {
-            status: AgentStatus::Held,
-            ..pane(5, "shell", Some("zsh"))
-        },
-    ];
-    let mut reads = Vec::new();
-    // Pane 5 has activity too, but it is held, so no idle_seconds for it.
-    let activity = Activity::from([(3, (1, 24)), (5, (1, 2))]);
-    let json = list_json(
-        &panes,
-        &manual(&[(5, "reviewer")]),
-        &activity,
-        &owners(&[]),
-        &branches(&[]),
-        &Summaries::new(),
-        &no_hooks(),
-        |pane_id| {
-            reads.push(pane_id);
-            "ready".to_owned()
-        },
-    );
-
-    assert_eq!(reads, vec![3, 5]);
-    assert_eq!(
-        serde_json::from_str::<Value>(&json).unwrap(),
-        serde_json::json!([
-            {"idle_seconds":120,"kind":"codex","pane_id":3,"preview":"ready","source":"auto","status":"running","title":"codex"},
-            {"kind":"reviewer","pane_id":5,"preview":"ready","source":"manual","status":"held","title":"shell"}
-        ]),
-    );
 }
 
 fn in_folder(pane_id: u32, kind: &str, cwd: &str, tab_id: TabId) -> AgentPane {
@@ -3067,57 +2649,6 @@ fn in_folder(pane_id: u32, kind: &str, cwd: &str, tab_id: TabId) -> AgentPane {
         tab: Some((tab_id, format!("tab {tab_id}"))),
         ..pane(pane_id, kind, Some(kind))
     }
-}
-
-#[test]
-fn list_json_carries_the_folder_the_project_and_the_branch() {
-    let pane = in_folder(3, "codex", "/work/agent/src", TabId::new(9));
-    let json = list_json(
-        &[pane],
-        &manual(&[]),
-        &Activity::new(),
-        &owners(&[(3, "agent")]),
-        &branches(&[(3, "topic")]),
-        &Summaries::new(),
-        &no_hooks(),
-        |_| String::new(),
-    );
-
-    assert_eq!(
-        serde_json::from_str::<Value>(&json).unwrap(),
-        serde_json::json!([{"branch":"topic","cwd":"/work/agent/src","kind":"codex","pane_id":3,"preview":"","project":"agent","source":"auto","status":"running","tab":"tab 9","tab_id":9,"title":"codex"}]),
-    );
-}
-
-#[test]
-fn tab_projects_agree_only_when_one_project_owns_the_tab() {
-    let untabbed = AgentPane {
-        cwd: Some("/work/agent".to_owned()),
-        ..pane(9, "codex", Some("codex"))
-    };
-    let panes = vec![
-        // Tab 1 agrees, even though pane 4 has no known project.
-        in_folder(3, "codex", "/work/agent", TabId::new(1)),
-        in_folder(4, "aider", "/elsewhere", TabId::new(1)),
-        // Tab 2 has two projects, so it agrees on nothing.
-        in_folder(5, "codex", "/work/agent", TabId::new(2)),
-        in_folder(6, "aider", "/work/pocus", TabId::new(2)),
-        // Tab 3 has a shell, not an agent, and pane 9 is in no tab at all.
-        in_folder(7, "zsh", "/work/agent", TabId::new(3)),
-        untabbed,
-    ];
-    let owners = owners(&[
-        (3, "agent"),
-        (5, "agent"),
-        (6, "pocus"),
-        (7, "agent"),
-        (9, "agent"),
-    ]);
-
-    assert_eq!(
-        tab_projects(&panes, &manual(&[]), &owners),
-        BTreeMap::from([(TabId::new(1), "agent".to_owned())]),
-    );
 }
 
 #[test]
@@ -3139,23 +2670,17 @@ fn tab_project_labels_name_a_tab_after_every_project_in_it() {
         in_folder(7, "zsh", "/work/agent", TabId::new(3)),
         untabbed,
     ];
-    let owners = owners(&[
-        (3, "agent"),
-        (4, "agent"),
-        (5, "pocus"),
-        (6, "agent"),
-        (7, "agent"),
-        (9, "agent"),
+    let owners = BTreeMap::from([
+        (3, ("agent".into(), None)),
+        (4, ("agent".into(), None)),
+        (5, ("pocus".into(), None)),
+        (6, ("agent".into(), None)),
+        (7, ("agent".into(), None)),
+        (9, ("agent".into(), None)),
     ]);
 
     assert_eq!(
-        tab_project_labels(
-            &panes,
-            &owners
-                .iter()
-                .map(|(id, name)| (*id, (name.clone(), None)))
-                .collect()
-        ),
+        tab_project_labels(&panes, &owners),
         BTreeMap::from([
             (TabId::new(1), vec![("agent".to_owned(), None)]),
             (
@@ -3165,27 +2690,6 @@ fn tab_project_labels_name_a_tab_after_every_project_in_it() {
             (TabId::new(3), vec![("agent".to_owned(), None)]),
         ]),
     );
-}
-
-/// The other half of the split from `tab_projects`, which counts only agents
-/// because an assignment says whose *work* a tab is doing. A name says where
-/// the tab is, and a shell answers that.
-#[test]
-fn only_the_label_counts_a_shell_the_assignment_does_not() {
-    let panes = vec![in_folder(7, "zsh", "/work/agent", TabId::new(3))];
-    let owners = owners(&[(7, "agent")]);
-
-    assert_eq!(
-        tab_project_labels(
-            &panes,
-            &owners
-                .iter()
-                .map(|(id, name)| (*id, (name.clone(), None)))
-                .collect()
-        ),
-        BTreeMap::from([(TabId::new(3), vec![("agent".to_owned(), None)])]),
-    );
-    assert!(tab_projects(&panes, &manual(&[]), &owners).is_empty());
 }
 
 #[test]
@@ -3272,19 +2776,7 @@ fn a_tab_whose_agents_have_no_project_is_left_out() {
     assert!(tab_project_labels(&panes, &BTreeMap::new()).is_empty());
 }
 
-#[test]
-fn a_tab_that_two_projects_disagree_over_stays_unassigned() {
-    // Pane 7 agrees with pane 5, but pane 6 already broke the tab. Order
-    // must not be able to heal it.
-    let panes = vec![
-        in_folder(5, "codex", "/work/agent", TabId::new(1)),
-        in_folder(6, "aider", "/work/pocus", TabId::new(1)),
-        in_folder(7, "codex", "/work/agent", TabId::new(1)),
-    ];
-    let owners = owners(&[(5, "agent"), (6, "pocus"), (7, "agent")]);
-
-    assert!(tab_projects(&panes, &manual(&[]), &owners).is_empty());
-}
+// -- the idle summary in the history half --------------------------------
 
 /// History rows as they read, for the assertions that are about the words rather than
 /// about how they are painted.
@@ -3292,62 +2784,249 @@ fn texts(lines: &[MdLine]) -> Vec<&str> {
     lines.iter().map(|line| line.text.as_str()).collect()
 }
 
-fn preview_lines(kind: &str, text: &str, width: usize) -> Vec<MdLine> {
-    EntryPresentation::new(kind, text, false).lines(kind, width, &age_gutter(10, Some(10)))
+fn event_lines(kind: &str, text: &str, width: usize) -> Vec<MdLine> {
+    EntryPresentation::new(kind, text, false).lines(kind, width, &age_gutter(0, None))
 }
 
 #[test]
-fn entry_previews_cap_long_partial_and_truncated_text() {
-    for kind in ["message", "tool_call", "tool_result", "result"] {
-        for (text, truncated) in [
-            (
-                "first\n\nsecond\n\nthird\n\nfourth\n\nfifth".to_owned(),
-                false,
-            ),
-            ("界".repeat(ENTRY_HEAD_BYTES), false),
-            ("a short excerpt".to_owned(), true),
-        ] {
-            let rows = EntryPresentation::new(kind, &text, truncated).lines(kind, 40, "now ");
-            assert!(rows.len() <= MAX_ENTRY_ROWS);
-            assert_eq!(rows.last().unwrap().text, format!("    {CAPPED_MARKER}"));
-        }
-    }
-    let rows = preview_lines("tool_call", "one\ntwo\nthree\nfour", 40);
-    assert_eq!(rows.len(), MAX_ENTRY_ROWS);
-    assert_eq!(rows.last().unwrap().text, "    four");
-}
-
-#[test]
-fn entry_previews_wrap_at_the_current_width_and_refresh_the_age() {
-    for (kind, text) in [
-        ("summary", "- **first**\n- second"),
-        ("result", "# Heading\n\n> some quoted words"),
-        ("prompt", "**hello** 界\n\n- first\n- second"),
-        ("message", "a message that goes on for quite some time"),
-        ("tool_result", "literal **text**\n- a second line"),
+fn only_entries_that_overflow_or_were_truncated_get_a_marker() {
+    for (text, truncated, capped) in [
+        ("- one\n- two\n- three\n- four", false, false),
+        ("- one\n- two\n- three\n- four", true, true),
+        ("- one\n- two\n- three\n- four\n- five", false, true),
     ] {
-        let mut entry = EntryPresentation::new(kind, text, false);
-        for width in [60, 22, 30, 60] {
-            let lines = entry.lines(kind, width, "now ");
-            assert_eq!(lines, preview_lines(kind, text, width));
-            assert!(lines.iter().all(|row| row.text.width() <= width));
-            assert_eq!(lines[0].styles[0].color, Some(1));
-            assert!(!lines[0].styles[0].dim);
-            let aged = entry.lines(kind, width, " 2m ");
-            assert!(aged[0].text.starts_with(" 2m "));
-            assert_eq!(&lines[1..], &aged[1..]);
+        let mut event = EntryPresentation::new("prompt", text, truncated);
+        let rows = event.lines("prompt", 38, "    ");
+        assert_eq!(rows.len(), MAX_ENTRY_ROWS);
+        assert_eq!(rows.last().unwrap().text.trim() == CAPPED_MARKER, capped);
+    }
+}
+
+#[test]
+fn cached_rows_follow_width_and_age_changes() {
+    let text = "fix the **flaky** test and run the suite";
+    let mut event = EntryPresentation::new("prompt", text, false);
+    for (width, age) in [
+        (20, "now "),
+        (20, " 1m "),
+        (80, " 1m "),
+        (80, " 1m "),
+        (20, " 2m "),
+    ] {
+        let expected = EntryPresentation::new("prompt", text, false).lines("prompt", width, age);
+        assert_eq!(event.lines("prompt", width, age), expected);
+    }
+}
+
+#[test]
+fn one_enormous_block_is_parsed_only_as_far_as_its_head() {
+    let table = std::iter::once("| id | what |\n|---|---|".to_owned())
+        .chain((0..4_000).map(|n| format!("| {n} | {} |", "cell ".repeat(4))))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let fence = format!(
+        "```\n{}\n```",
+        (0..5_000)
+            .map(|n| format!("let line_{n} = {n};"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    for (shape, text) in [
+        ("paragraph", "word ".repeat(20_000)),
+        ("fence", fence),
+        ("table", table),
+    ] {
+        assert!(text.len() >= 100_000, "{shape} is {} bytes", text.len());
+        let mut parsed = EntryPresentation::new("message", &text, false);
+        assert!(parsed.parsed_chars() <= ENTRY_HEAD_BYTES, "{shape}");
+        let rows = parsed.lines("message", 58, "    ");
+        assert_eq!(rows.len(), MAX_ENTRY_ROWS, "{shape}");
+        assert_eq!(rows.last().unwrap().text.trim(), CAPPED_MARKER, "{shape}");
+    }
+}
+
+/// An event parsed only in part says there is more even when its head fits: what was
+/// parsed is not all it said. Whole, the same rows are left alone.
+#[test]
+fn a_partly_parsed_event_is_capped_however_short_its_head() {
+    let rows = vec![MdLine::plain("one"), MdLine::plain("two")];
+    let whole = cap_rows(rows.clone(), 2, true);
+    assert_eq!(whole, rows);
+
+    let part = cap_rows(rows, 2, false);
+    assert_eq!(part.len(), 3);
+    assert_eq!(part[..2], whole[..]);
+    assert_eq!(part[2].text.trim(), CAPPED_MARKER);
+}
+
+#[test]
+fn a_parsed_head_draws_what_the_whole_parse_draws() {
+    for text in [
+        "fix the **flaky** test",
+        &task_notification(3),
+        "- one\n- two\n\n# Then\n\ndone",
+        &"word ".repeat(80),
+        "Fixed it.",
+    ] {
+        let whole = crate::markdown::parse(text);
+        let (head, complete) =
+            crate::markdown::parse_head(text, ENTRY_HEAD_BLOCKS, ENTRY_HEAD_BYTES);
+        for width in [20, 30, 57, 80] {
+            let draw = |blocks: &[crate::markdown::MdBlock], complete| {
+                cap_rows(labelled_blocks(blocks, "message", 3, width), 3, complete)
+            };
+            assert_eq!(
+                draw(&head, complete),
+                draw(&whole, true),
+                "{text:?} at {width}"
+            );
         }
     }
+}
+
+#[test]
+fn a_run_s_history_is_rendered_as_markdown() {
+    let rows = event_lines("prompt", "Do it:\n\n- one\n- two", 38);
+    assert_eq!(
+        texts(&rows),
+        [
+            "                                Do it:",
+            "                                • one",
+            "                                • two",
+        ]
+    );
+    let rows = event_lines("summary", "Ran the **tests**, all green.", 38);
+    assert_eq!(texts(&rows), ["    summary: Ran the tests, all green."]);
+    let summary = &rows[0];
+    let emphasised: String = summary
+        .text
+        .chars()
+        .zip(&summary.styles)
+        .filter(|(_, style)| style.bold)
+        .map(|(ch, _)| ch)
+        .collect();
+    assert_eq!(
+        emphasised, "summary: tests",
+        "the model's emphasis, and the label that marks the row as a summary"
+    );
+    assert!(
+        summary.styles[AGE_WIDTH..AGE_WIDTH + 8]
+            .iter()
+            .all(|style| !style.dim),
+        "the summary's label is the one piece of furniture that is not dimmed"
+    );
+}
+
+#[test]
+fn outgoing_lists_keep_their_markers() {
+    assert_eq!(
+        texts(&event_lines("prompt", "1. one\n2. two", 38)),
+        [
+            "                                1. one",
+            "                                2. two",
+        ]
+    );
+    assert_eq!(
+        texts(&event_lines("prompt", "- one\n- two", 38)),
+        [
+            "                                 • one",
+            "                                 • two",
+        ]
+    );
 }
 
 #[test]
 fn a_summary_that_opens_with_a_marker_gives_the_label_a_row() {
-    let rows = preview_lines("summary", "- first\n- second", 40);
     assert_eq!(
-        texts(&rows),
-        ["now summary:", "    • first", "    • second"]
+        texts(&event_lines("summary", "- ran the tests", 38)),
+        ["    summary:", "    • ran the tests"]
     );
-    assert!(rows[0].styles[AGE_WIDTH].bold);
+    assert_eq!(
+        texts(&event_lines("summary", "ran the tests", 38)),
+        ["    summary: ran the tests"]
+    );
+}
+
+#[test]
+fn prompt_paragraphs_have_no_blank_rows_between_them() {
+    assert_eq!(
+        texts(&event_lines("prompt", "first\n\nsecond", 38)),
+        [
+            "                                first",
+            "                                second"
+        ]
+    );
+}
+
+#[test]
+fn a_label_never_swallows_the_block_it_names() {
+    assert_eq!(
+        texts(&event_lines("result", "- one\n- two", 38)),
+        ["    result:", "    • one", "    • two"]
+    );
+}
+
+#[test]
+fn history_rows_fit_the_available_width() {
+    for width in [20, 28, 44, 78] {
+        for (kind, text) in [
+            (
+                "result",
+                "Every word of this sentence is short enough to fit but the whole of it is not",
+            ),
+            (
+                "summary",
+                "Moved the renderer into agent-proto so both panes draw one dialect.",
+            ),
+        ] {
+            for line in event_lines(kind, text, width) {
+                assert!(line.text.width() <= width, "{width}: {:?}", line.text);
+            }
+        }
+    }
+}
+
+#[test]
+fn an_entry_wears_its_age_in_the_left_hand_column() {
+    let minute = 60_000;
+    for (kind, text, at, expected) in [
+        (
+            "prompt",
+            "run the tests",
+            Some(100 * minute),
+            " 6m                                          run the tests",
+        ),
+        (
+            "question",
+            "which ones?",
+            Some(105 * minute),
+            " 1m question: which ones?",
+        ),
+        ("plan", "all of them", None, "    plan: all of them"),
+    ] {
+        let mut event = EntryPresentation::new(kind, text, false);
+        let rows = event.lines(kind, 58, &age_gutter(106 * minute, at));
+        assert_eq!(texts(&rows), [expected]);
+    }
+}
+
+#[test]
+fn the_age_is_the_undimmed_part_of_the_furniture() {
+    let mut event = EntryPresentation::new("prompt", "run the tests", false);
+    let rows = event.lines("prompt", 58, &age_gutter(5 * 60_000, Some(0)));
+    let row = &rows[0];
+    assert!(
+        row.styles[..AGE_WIDTH]
+            .iter()
+            .all(|style| !style.dim && style.color == Some(1)),
+        "the age"
+    );
+    assert!(
+        row.styles[row.styles.len() - "run the tests".len()..]
+            .iter()
+            .all(|style| !style.dim && style.color == Some(0)),
+        "the outgoing prompt uses its theme color"
+    );
 }
 
 /// The buckets, at the edges. Truncated rather than rounded: a row cares that an entry is
@@ -3372,64 +3051,6 @@ fn short_age_counts_whole_minutes_hours_and_days() {
         "now",
         "a clock that went backwards is not a negative age"
     );
-}
-
-/// The epoch, the two directions an offset can go, and the year boundaries the era shift
-/// exists to get right.
-#[test]
-fn wall_clock_reads_an_epoch_millisecond_as_a_date_and_a_time() {
-    let cases = [
-        // The epoch itself, and the offsets either side of it.
-        (0_i64, 0_i32, "1970-01-01 00:00:00 +00:00"),
-        (0, 3600, "1970-01-01 01:00:00 +01:00"),
-        (0, -18_000, "1969-12-31 19:00:00 -05:00"),
-        // An offset that carries the local time over a day boundary in each direction.
-        (86_399_000, 3600, "1970-01-02 00:59:59 +01:00"),
-        (3_600_000, -18_000, "1969-12-31 20:00:00 -05:00"),
-        // An offset that is not a whole hour, which is what the minutes field is for.
-        (0, 20_700, "1970-01-01 05:45:00 +05:45"),
-        // A leap day, and the day after it.
-        (1_709_208_000_000, 0, "2024-02-29 12:00:00 +00:00"),
-        (1_709_294_400_000, 0, "2024-03-01 12:00:00 +00:00"),
-        // A non-leap century, which the /100 and /400 terms disagree about.
-        (4_107_542_400_000, 0, "2100-03-01 00:00:00 +00:00"),
-        // Well before the epoch, where truncating division would floor the wrong way.
-        (-2_208_988_800_000, 0, "1900-01-01 00:00:00 +00:00"),
-    ];
-    for (epoch_ms, offset, expected) in cases {
-        assert_eq!(
-            wall_clock(yinz_tile::prelude::SignedUnixMillis::new(epoch_ms), offset),
-            expected,
-            "{epoch_ms}ms at {offset}s"
-        );
-    }
-}
-
-/// The seconds of the day, at both ends of it: a rendering that read the hour off a
-/// truncating division would put midnight and noon in the same place on a pre-epoch date.
-#[test]
-fn wall_clock_keeps_the_time_of_day_inside_the_day() {
-    for day in [-800_i64, -1, 0, 1, 20_000] {
-        let midnight = day * 86_400_000;
-        assert!(
-            wall_clock(yinz_tile::prelude::SignedUnixMillis::new(midnight), 0)
-                .ends_with("00:00:00 +00:00"),
-            "day {day} did not start at midnight: {}",
-            wall_clock(yinz_tile::prelude::SignedUnixMillis::new(midnight), 0)
-        );
-        assert!(
-            wall_clock(
-                yinz_tile::prelude::SignedUnixMillis::new(midnight + 86_399_000),
-                0
-            )
-            .ends_with("23:59:59 +00:00"),
-            "day {day} did not end a second before midnight: {}",
-            wall_clock(
-                yinz_tile::prelude::SignedUnixMillis::new(midnight + 86_399_000),
-                0
-            )
-        );
-    }
 }
 
 fn a_pane_run() -> AgentRun {
@@ -3483,26 +3104,6 @@ fn a_run_id_names_the_kind_that_minted_it() {
     }
 }
 
-#[test]
-fn short_run_ids_keep_the_kind_and_recognizable_session_or_pane() {
-    assert_eq!(
-        short_run_id("claude:9f3c1a7e-4b21-4d0a-8c55-7e2f6b1d90aa"),
-        "claude:9f3c1a7e",
-    );
-    assert_eq!(short_run_id("claude:pane:7:1764618000000"), "claude:pane:7");
-    // The shape that names the machine too, which `splitn(4, ':')` reaches without being
-    // taught there are two fallbacks: everything after the epoch lands in the part that is
-    // thrown away.
-    assert_eq!(
-        short_run_id("claude:pane:7:1764618000000:9f3c1a7e-4b21-4d0a-8c55-7e2f6b1d90aa"),
-        "claude:pane:7",
-    );
-    // Short enough to be read whole is left whole.
-    assert_eq!(short_run_id("claude:session-1"), "claude:session-1");
-    // Neither shape: not ours to shorten.
-    assert_eq!(short_run_id("whatever"), "whatever");
-}
-
 /// [`age_gutter`] right-aligns into a fixed column and pads without truncating, so an
 /// age wider than the column would push that row's label one place further in than
 /// every other row's. `short_age` is what guarantees it cannot.
@@ -3522,6 +3123,8 @@ fn an_age_never_outgrows_the_column_it_is_drawn_in() {
     assert_eq!(short_age(99 * day, 0), "99d");
     assert_eq!(short_age(3_650 * day, 0), "99d");
 }
+
+// -- prompts that a harness wrote ----------------------------------------
 
 /// A notification of the shape Claude Code actually submits, with `result` as long as the
 /// caller asks for.
@@ -3564,7 +3167,8 @@ fn run_of_prompts(prompts: &[&str]) -> AgentRun {
 /// arrived in.
 #[test]
 fn a_task_notification_on_the_timeline_reads_as_what_it_is() {
-    let rows = texts(&preview_lines("prompt", &task_notification(3), 50)).join("\n");
+    let history = event_lines("prompt", &task_notification(3), 50);
+    let rows = texts(&history).join("\n");
 
     assert!(!rows.contains("prompt:"), "{rows}");
     assert!(rows.contains('✓'), "{rows}");
@@ -3578,7 +3182,7 @@ fn a_task_notification_on_the_timeline_reads_as_what_it_is() {
 }
 
 #[test]
-fn the_digest_fits_the_rows_a_timeline_entry_gets() {
+fn the_digest_fits_the_timeline_even_with_wide_characters() {
     let wide = format!(
         "<task-notification>\n\
          <task-id>a10fe836c6a9fa4ca</task-id>\n\
@@ -3589,12 +3193,20 @@ fn the_digest_fits_the_rows_a_timeline_entry_gets() {
         "代理审查了这个补丁 ".repeat(6),
         "a line of the review\n".repeat(400),
     );
-    for prompt in [task_notification(400), wide] {
+    for text in [task_notification(400), wide] {
         for width in [20, 28, 44, 50, 78] {
-            let rows = preview_lines("prompt", &prompt, width);
-            assert!(rows.len() <= MAX_ENTRY_ROWS, "{width}");
+            let rows = event_lines("prompt", &text, width);
+            assert!(
+                rows.len() <= MAX_ENTRY_ROWS,
+                "{} rows at {width}",
+                rows.len()
+            );
             if width >= 44 {
-                assert!(texts(&rows).join("\n").contains('▸'), "{width}: {rows:?}");
+                let rows = texts(&rows).join("\n");
+                assert!(
+                    rows.contains('▸'),
+                    "the affordances row was cut at {width}: {rows}"
+                );
             }
         }
     }
@@ -3603,9 +3215,10 @@ fn the_digest_fits_the_rows_a_timeline_entry_gets() {
 #[test]
 fn a_plain_prompt_keeps_its_prose_and_markdown() {
     let prose = "fix the flaky reconnect test\n\n- check the timeout\n- check the retry";
-    let entries = preview_lines("prompt", prose, 50);
+    let mut entry = EntryPresentation::new("prompt", prose, false);
+    let rows = entry.lines("prompt", 50, "now ");
     assert_eq!(
-        texts(&entries),
+        texts(&rows),
         [
             "now                   fix the flaky reconnect test",
             "                      • check the timeout",
@@ -3844,9 +3457,10 @@ fn panes_keep_their_checkout_location() {
 
 #[test]
 fn history_messages_use_opposite_alignment_and_theme_colors() {
-    for width in [22, 40, 80] {
-        let outgoing = &preview_lines("prompt", "**hello** 界", width)[0];
-        let incoming = &preview_lines("message", "**hello** 界", width)[0];
+    for width in [20, 38, 78] {
+        let text = "**hello** 界";
+        let outgoing = &event_lines("prompt", text, width)[0];
+        let incoming = &event_lines("message", text, width)[0];
         assert_eq!(outgoing.text.width(), width);
         assert_eq!(&incoming.text[AGE_WIDTH..], "hello 界");
         for (row, color) in [(outgoing, 0), (incoming, 2)] {
@@ -3855,6 +3469,74 @@ fn history_messages_use_opposite_alignment_and_theme_colors() {
             assert!(body[..5].iter().all(|style| style.bold));
             assert!(!row.text.contains("prompt:"));
             assert!(!row.text.contains("message:"));
+        }
+    }
+}
+
+#[test]
+fn short_run_ids_keep_the_kind_and_recognizable_session_or_pane() {
+    assert_eq!(
+        short_run_id("claude:9f3c1a7e-4b21-4d0a-8c55-7e2f6b1d90aa"),
+        "claude:9f3c1a7e",
+    );
+    assert_eq!(short_run_id("claude:pane:7:1764618000000"), "claude:pane:7");
+    // The shape that names the machine too, which `splitn(4, ':')` reaches without being
+    // taught there are two fallbacks: everything after the epoch lands in the part that is
+    // thrown away.
+    assert_eq!(
+        short_run_id("claude:pane:7:1764618000000:9f3c1a7e-4b21-4d0a-8c55-7e2f6b1d90aa"),
+        "claude:pane:7",
+    );
+    // Short enough to be read whole is left whole.
+    assert_eq!(short_run_id("claude:session-1"), "claude:session-1");
+    // Neither shape: not ours to shorten.
+    assert_eq!(short_run_id("whatever"), "whatever");
+}
+
+fn preview_lines(kind: &str, text: &str, width: usize) -> Vec<MdLine> {
+    EntryPresentation::new(kind, text, false).lines(kind, width, &age_gutter(10, Some(10)))
+}
+
+#[test]
+fn entry_previews_cap_long_partial_and_truncated_text() {
+    for kind in ["message", "tool_call", "tool_result", "result"] {
+        for (text, truncated) in [
+            (
+                "first\n\nsecond\n\nthird\n\nfourth\n\nfifth".to_owned(),
+                false,
+            ),
+            ("界".repeat(ENTRY_HEAD_BYTES), false),
+            ("a short excerpt".to_owned(), true),
+        ] {
+            let rows = EntryPresentation::new(kind, &text, truncated).lines(kind, 40, "now ");
+            assert!(rows.len() <= MAX_ENTRY_ROWS);
+            assert_eq!(rows.last().unwrap().text, format!("    {CAPPED_MARKER}"));
+        }
+    }
+    let rows = preview_lines("tool_call", "one\ntwo\nthree\nfour", 40);
+    assert_eq!(rows.len(), MAX_ENTRY_ROWS);
+    assert_eq!(rows.last().unwrap().text, "    four");
+}
+
+#[test]
+fn entry_previews_wrap_at_the_current_width_and_refresh_the_age() {
+    for (kind, text) in [
+        ("summary", "- **first**\n- second"),
+        ("result", "# Heading\n\n> some quoted words"),
+        ("prompt", "**hello** 界\n\n- first\n- second"),
+        ("message", "a message that goes on for quite some time"),
+        ("tool_result", "literal **text**\n- a second line"),
+    ] {
+        let mut entry = EntryPresentation::new(kind, text, false);
+        for width in [60, 22, 30, 60] {
+            let lines = entry.lines(kind, width, "now ");
+            assert_eq!(lines, preview_lines(kind, text, width));
+            assert!(lines.iter().all(|row| row.text.width() <= width));
+            assert_eq!(lines[0].styles[0].color, Some(1));
+            assert!(!lines[0].styles[0].dim);
+            let aged = entry.lines(kind, width, " 2m ");
+            assert!(aged[0].text.starts_with(" 2m "));
+            assert_eq!(&lines[1..], &aged[1..]);
         }
     }
 }

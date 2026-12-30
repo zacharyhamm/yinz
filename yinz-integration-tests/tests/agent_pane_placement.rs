@@ -2,10 +2,11 @@
 //! Where a spawned agent pane lands, seen from a real session.
 //!
 use yinz_cli::args::CliAction;
+use yinz_integration_tests::harness::agent_response;
 use yinz_integration_tests::{
     claim_first_terminal_and_wait_for_prompt, start_yinz, TestRunner, PROMPT, TERMINAL_SIZE,
 };
-use yinz_ipc::ipc::{ClientToServerMsg, IpcRecv, IpcSenderWithContext, ServerToClientMsg};
+use yinz_ipc::ipc::{ClientToServerMsg, IpcRecv, ServerToClientMsg};
 use yinz_types::agent::{
     control::{AgentOutcome, AgentPlacement, AgentRequest},
     AgentSpawnSpec,
@@ -65,18 +66,7 @@ fn cli_agent_spawn_preserves_keyboard_focus_in_current_existing_and_new_tabs() {
         });
 
         // A CLI connection has no attached screen, so placement uses the attached-client fallback.
-        let socket = yinz_ipc::consts::ipc_connect(
-            &yinz_integration_tests::test_env::paths()
-                .socket_dir()
-                .to_path_buf()
-                .join(yinz.session_name()),
-        )
-        .unwrap();
-        let mut sender = IpcSenderWithContext::<ClientToServerMsg>::new(socket);
-        let mut receiver = sender.get_receiver::<ServerToClientMsg>().unwrap();
-        receiver
-            .set_recv_timeout(Some(std::time::Duration::from_secs(30)))
-            .unwrap();
+        let (mut sender, mut receiver) = yinz.agent_connection();
         let cwd = tempfile::tempdir().unwrap();
         sender
             .send_client_msg(ClientToServerMsg::AgentControl(AgentRequest::Spawn {
@@ -281,18 +271,7 @@ fn cli_new_project_spawn_creates_an_agent_at_the_root_and_preserves_focus() {
     });
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap().join("new-app");
-    let socket = yinz_ipc::consts::ipc_connect(
-        &yinz_integration_tests::test_env::paths()
-            .socket_dir()
-            .to_path_buf()
-            .join(yinz.session_name()),
-    )
-    .unwrap();
-    let mut sender = IpcSenderWithContext::<ClientToServerMsg>::new(socket);
-    let mut receiver = sender.get_receiver::<ServerToClientMsg>().unwrap();
-    receiver
-        .set_recv_timeout(Some(std::time::Duration::from_secs(30)))
-        .unwrap();
+    let (mut sender, mut receiver) = yinz.agent_connection();
     sender
         .send_client_msg(ClientToServerMsg::AgentControl(
             AgentRequest::SpawnNewProject {
@@ -308,13 +287,7 @@ fn cli_new_project_spawn_creates_an_agent_at_the_root_and_preserves_focus() {
             },
         ))
         .unwrap();
-    let response = loop {
-        match receiver.recv_server_msg() {
-            IpcRecv::Msg(ServerToClientMsg::AgentControl(response), _) => break response,
-            IpcRecv::Msg(_, _) => continue,
-            _ => panic!("agent reply disconnected or timed out"),
-        }
-    };
+    let response = agent_response(&mut receiver);
     assert_eq!(response.outcome, AgentOutcome::Ok, "{response:?}");
     let spawned = response.spawned.unwrap();
     assert!(spawned.created_tab_id.is_some());

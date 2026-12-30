@@ -89,45 +89,34 @@ pub(super) fn write_character(
     Ok(())
 }
 
-pub(super) fn switch_focus(screen: &mut Screen, client_id: ClientId) -> Result<()> {
-    screen.cycle_focus(client_id, true)?;
-    screen.render()?;
-    screen.log_and_report_session_state()?;
-    Ok(())
-}
-
-pub(super) fn focus_next_pane(
-    screen: &mut Screen,
-    client_id: ClientId,
-    mut _completion_tx: Option<NotificationEnd>,
-) -> Result<()> {
-    if screen.get_first_client_id().is_none() {
-        log::error!("No connected clients to change focus for");
-        if let Some(ref mut c) = _completion_tx {
-            c.set_exit_status(1);
-            c.set_error_message("No connected clients to change focus for".to_string());
-        }
-    } else {
-        screen.cycle_focus(client_id, true)?;
-        screen.render()?;
-        screen.log_and_report_session_state()?;
+fn has_focus_client(
+    screen: &Screen,
+    completion: &mut Option<NotificationEnd>,
+    message: &str,
+) -> bool {
+    if screen.get_first_client_id().is_some() {
+        return true;
     }
-    Ok(())
+    log::error!("{message}");
+    if let Some(completion) = completion {
+        completion.set_exit_status(1);
+        completion.set_error_message(message.to_owned());
+    }
+    false
 }
 
-pub(super) fn focus_previous_pane(
+pub(super) fn cycle_focus(
     screen: &mut Screen,
     client_id: ClientId,
-    mut _completion_tx: Option<NotificationEnd>,
+    forward: bool,
+    mut completion: Option<NotificationEnd>,
 ) -> Result<()> {
-    if screen.get_first_client_id().is_none() {
-        log::error!("No connected clients to change focus for");
-        if let Some(ref mut c) = _completion_tx {
-            c.set_exit_status(1);
-            c.set_error_message("No connected clients to change focus for".to_string());
-        }
-    } else {
-        screen.cycle_focus(client_id, false)?;
+    if has_focus_client(
+        screen,
+        &mut completion,
+        "No connected clients to change focus for",
+    ) {
+        screen.cycle_focus(client_id, forward)?;
         screen.render()?;
         screen.log_and_report_session_state()?;
     }
@@ -149,142 +138,22 @@ pub(super) fn focus_last_pane(screen: &mut Screen, client_id: ClientId) -> Resul
     Ok(())
 }
 
-pub(super) fn move_focus_left(
+pub(super) fn move_focus(
     screen: &mut Screen,
     client_id: ClientId,
-    mut _completion_tx: Option<NotificationEnd>,
+    direction: Direction,
+    switch_tabs: bool,
+    mut completion: Option<NotificationEnd>,
 ) -> Result<()> {
-    if screen.get_first_client_id().is_none() {
-        log::error!("No connected clients to move focus for");
-        if let Some(ref mut c) = _completion_tx {
-            c.set_exit_status(1);
-            c.set_error_message("No connected clients to move focus for".to_string());
-        }
-    } else {
-        screen.move_focus_in_direction_or_escalate(Direction::Left, client_id)?;
+    if !has_focus_client(
+        screen,
+        &mut completion,
+        "No connected clients to move focus for",
+    ) {
+        return Ok(());
     }
-    Ok(())
+    screen.move_focus_in_direction(direction, client_id, switch_tabs)
 }
-
-pub(super) fn move_focus_left_or_previous_tab(
-    screen: &mut Screen,
-    client_id: ClientId,
-    mut _completion_tx: Option<NotificationEnd>,
-) -> Result<()> {
-    if screen.get_first_client_id().is_none() {
-        log::error!("No connected clients to move focus for");
-        if let Some(ref mut c) = _completion_tx {
-            c.set_exit_status(1);
-            c.set_error_message("No connected clients to move focus for".to_string());
-        }
-    } else {
-        let old_pane_id = screen.get_active_pane_id(&client_id);
-        screen.move_focus_left_or_previous_tab(client_id)?;
-        let new_pane_id = screen.get_active_pane_id(&client_id);
-        if let (Some(old), Some(new)) = (old_pane_id, new_pane_id)
-            && old != new
-        {
-            screen.report_key_passthrough_state_with_direction(
-                client_id,
-                old,
-                new,
-                Some(Direction::Left),
-            );
-        }
-        screen.clear_bell_for_focused_pane(client_id);
-        screen.add_active_pane_to_group_if_marking(&client_id);
-        screen.sync_scroll_mode_on_focus(client_id)?;
-        screen.render()?;
-        screen.log_and_report_session_state()?;
-    }
-    Ok(())
-}
-
-pub(super) fn move_focus_down(
-    screen: &mut Screen,
-    client_id: ClientId,
-    mut _completion_tx: Option<NotificationEnd>,
-) -> Result<()> {
-    if screen.get_first_client_id().is_none() {
-        log::error!("No connected clients to move focus for");
-        if let Some(ref mut c) = _completion_tx {
-            c.set_exit_status(1);
-            c.set_error_message("No connected clients to move focus for".to_string());
-        }
-    } else {
-        screen.move_focus_in_direction_or_escalate(Direction::Down, client_id)?;
-    }
-    Ok(())
-}
-
-pub(super) fn move_focus_right(
-    screen: &mut Screen,
-    client_id: ClientId,
-    mut _completion_tx: Option<NotificationEnd>,
-) -> Result<()> {
-    if screen.get_first_client_id().is_none() {
-        log::error!("No connected clients to move focus for");
-        if let Some(ref mut c) = _completion_tx {
-            c.set_exit_status(1);
-            c.set_error_message("No connected clients to move focus for".to_string());
-        }
-    } else {
-        screen.move_focus_in_direction_or_escalate(Direction::Right, client_id)?;
-    }
-    Ok(())
-}
-
-pub(super) fn move_focus_right_or_next_tab(
-    screen: &mut Screen,
-    client_id: ClientId,
-    mut _completion_tx: Option<NotificationEnd>,
-) -> Result<()> {
-    if screen.get_first_client_id().is_none() {
-        log::error!("No connected clients to move focus for");
-        if let Some(ref mut c) = _completion_tx {
-            c.set_exit_status(1);
-            c.set_error_message("No connected clients to move focus for".to_string());
-        }
-    } else {
-        let old_pane_id = screen.get_active_pane_id(&client_id);
-        screen.move_focus_right_or_next_tab(client_id)?;
-        let new_pane_id = screen.get_active_pane_id(&client_id);
-        if let (Some(old), Some(new)) = (old_pane_id, new_pane_id)
-            && old != new
-        {
-            screen.report_key_passthrough_state_with_direction(
-                client_id,
-                old,
-                new,
-                Some(Direction::Right),
-            );
-        }
-        screen.clear_bell_for_focused_pane(client_id);
-        screen.add_active_pane_to_group_if_marking(&client_id);
-        screen.sync_scroll_mode_on_focus(client_id)?;
-        screen.render()?;
-        screen.log_and_report_session_state()?;
-    }
-    Ok(())
-}
-
-pub(super) fn move_focus_up(
-    screen: &mut Screen,
-    client_id: ClientId,
-    mut _completion_tx: Option<NotificationEnd>,
-) -> Result<()> {
-    if screen.get_first_client_id().is_none() {
-        log::error!("No connected clients to move focus for");
-        if let Some(ref mut c) = _completion_tx {
-            c.set_exit_status(1);
-            c.set_error_message("No connected clients to move focus for".to_string());
-        }
-    } else {
-        screen.move_focus_in_direction_or_escalate(Direction::Up, client_id)?;
-    }
-    Ok(())
-}
-
 pub(super) fn get_focused_pane_info(
     screen: &mut Screen,
     client_id: ClientId,

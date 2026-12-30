@@ -11,25 +11,15 @@
 //! unit level, indexed in the module doc of `yinz-terminal-graphics/src/kitty_graphics/mod.rs`.
 #![cfg(unix)]
 
+use base64::prelude::*;
+
 use yinz_integration_tests::kitty_protocol::{
-    apc_b64, base64_encode, contains_bytes, contains_graphics_apc, parse_replies, rgb_block,
-    KittyReply,
+    apc_b64, contains_bytes, contains_graphics_apc, parse_replies, rgb_block, setup_kitty_host,
+    KittyReply, KITTY_PROBE_ACK,
 };
 use yinz_integration_tests::{
     claim_first_terminal_and_wait_for_prompt, start_yinz, FakePtyHandle, TestSession,
 };
-
-const KITTY_PROBE_ACK: &[u8] = b"\x1b_Gi=31;OK\x1b\\";
-
-/// Complete the capability handshake so the pane believes the host terminal can show images.
-fn setup_kitty_host(yinz: &TestSession, terminal: &FakePtyHandle) {
-    terminal.disable_echo();
-    yinz.send_stdin(KITTY_PROBE_ACK);
-    // Pixel updates follow capability replies through the same server and screen queues.
-    yinz.send_stdin(b"\x1b[6;21;8t");
-    terminal.wait_for_cell_size(8, 21);
-    yinz_integration_tests::kitty_protocol::wait_for_kitty_host(terminal);
-}
 
 /// The replies yinz has written back to the application, once one matching `predicate` arrives.
 fn wait_for_reply(
@@ -126,7 +116,7 @@ fn a_chunked_image_from_a_real_pane_reaches_the_client_as_one_image() {
 
     terminal.output(b"\x1b[H");
     let raster = rgb_block(40, 40);
-    let encoded = base64_encode(&raster);
+    let encoded = BASE64_STANDARD.encode(&raster);
     let chunk_size = 1024;
     let chunks: Vec<&str> = encoded
         .as_bytes()

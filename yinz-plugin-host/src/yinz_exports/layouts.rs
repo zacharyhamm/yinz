@@ -14,11 +14,11 @@ use yinz_routing::{route_action, ActionCaller};
 use yinz_runtime::errors::prelude::*;
 use yinz_types::data::{
     FileToOpen, LayoutInfo, LayoutMetadata, LayoutParsingError, NewPanePlacement, NewTabResponse,
-    NewTabUnfocusedResponse, NewTiledPaneInTabResponse, PermissionType, TabMetadata,
+    NewTabUnfocusedResponse, NewTiledPaneInTabResponse, PermissionType,
 };
 use yinz_types::input::actions::Action;
 use yinz_types::input::command::{OpenFilePayload, RunCommand, RunCommandAction, TerminalAction};
-use yinz_types::input::layout::{Layout, Run, TabLayoutInfo};
+use yinz_types::input::layout::{Layout, Run};
 use yinz_types::internal_ids::{TabId, TabPosition};
 
 pub(super) fn dump_layout(env: &mut PluginEnv, layout_name: String) -> Result<TypedReply> {
@@ -65,26 +65,7 @@ pub(super) fn parse_layout(layout_string: String) -> Result<TypedReply> {
 
     match parse_result {
         Ok(layout) => {
-            // Extract tabs from layout
-            // This logic matches LayoutMetadata::from in data.rs:1762-1772
-            let layout_tabs = layout.tabs();
-            let tabs = if layout_tabs.is_empty() {
-                // Use default template if no explicit tabs defined
-                let (tiled_pane_layout, floating_pane_layout) = layout.new_tab();
-                vec![TabMetadata::from(&(
-                    None,
-                    tiled_pane_layout,
-                    floating_pane_layout,
-                ))]
-            } else {
-                layout
-                    .tabs()
-                    .into_iter()
-                    .map(|tab| TabMetadata::from(&tab))
-                    .collect()
-            };
-
-            // Get current time as Unix epoch timestamp
+            let tabs = yinz_config::layout::tab_metadata(&layout);
             let current_time = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -737,38 +718,8 @@ pub(super) fn override_layout(
 ) -> Result<()> {
     let layout = layout_from_plugin_info(env, layout_info)?;
 
-    // Convert all tabs to Vec<TabLayoutInfo>
-    let tabs: Vec<TabLayoutInfo> = layout
-        .tabs
-        .iter()
-        .enumerate()
-        .map(|(index, (tab_name, tiled, floating))| TabLayoutInfo {
-            tab_index: TabPosition::new(index),
-            tab_name: tab_name.clone(),
-            tiled_layout: tiled.clone(),
-            floating_layouts: floating.clone(),
-            swap_tiled_layouts: Some(layout.swap_tiled_layouts.clone()),
-            swap_floating_layouts: Some(layout.swap_floating_layouts.clone()),
-        })
-        .collect();
-
-    // If no tabs, create default tab
-    let tabs = if tabs.is_empty() {
-        let (tiled, floating) = layout.new_tab();
-        vec![TabLayoutInfo {
-            tab_index: TabPosition::new(0),
-            tab_name: None,
-            tiled_layout: tiled,
-            floating_layouts: floating,
-            swap_tiled_layouts: Some(layout.swap_tiled_layouts),
-            swap_floating_layouts: Some(layout.swap_floating_layouts),
-        }]
-    } else {
-        tabs
-    };
-
     let action = Action::OverrideLayout {
-        tabs,
+        tabs: layout.into_tab_layouts(),
         retain_existing_terminal_panes,
         retain_existing_plugin_panes,
         apply_only_to_active_tab,

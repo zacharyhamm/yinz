@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::actor;
 use crate::web_actions::response;
 use std::{cell::Cell, rc::Rc, time::Duration};
 use yinz_plugin_sdk::{
@@ -15,13 +16,6 @@ fn decode(request: &Value) -> std::result::Result<Value, Response> {
         Some("refused") => Err(response(400, "invalid", Some("fixture refusal"))),
         Some(op) => Ok(json!({"op": op})),
         None => Err(response(404, "not_found", None)),
-    }
-}
-
-fn actor(id: u32) -> Actor {
-    Actor {
-        id,
-        generation: None,
     }
 }
 

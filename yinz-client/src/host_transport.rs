@@ -16,6 +16,7 @@
 //! before the first frame rather than a round trip later, and costs nothing when it is wrong,
 //! since the probe is still there.
 
+#[cfg(any(test, not(target_os = "linux")))]
 use std::collections::HashMap;
 
 /// Transports whose own terminal emulator repaints the screen and cannot pass a kitty graphics
@@ -108,7 +109,7 @@ fn process_table_from_ps() -> HashMap<u32, (u32, String)> {
 }
 
 /// `pid ppid comm` per line. BSD `ps` may print a path for `comm`, so take the basename.
-#[allow(dead_code)]
+#[cfg(any(test, not(target_os = "linux")))]
 fn parse_process_table(output: &str) -> HashMap<u32, (u32, String)> {
     let mut table = HashMap::new();
     for line in output.lines() {

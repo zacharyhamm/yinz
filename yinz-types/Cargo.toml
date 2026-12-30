@@ -9,11 +9,10 @@ description = "Shared domain contracts for Yinz"
 workspace = true
 
 [features]
-schema = ["dep:schemars", "yinz-plugin-types/schema"]
+schema = ["yinz-plugin-types/schema"]
 test-support = ["dep:hegeltest"]
 
 [dependencies]
-schemars = { workspace = true, optional = true }
 yinz-core = { workspace = true }
 yinz-agent-types = { workspace = true }
 yinz-layout-types = { workspace = true }
@@ -32,5 +31,3 @@ strum_macros = { workspace = true }
 
 [dev-dependencies]
 hegeltest = "0.29.3"
-
-[target.'cfg(not(target_family = "wasm"))'.dependencies]

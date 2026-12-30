@@ -175,7 +175,7 @@ fn checked_native_first_client_uses_resolved_layout() {
     ));
     let (config, layout) =
         load_config_and_layout(&assets, &yinz_runtime::ConfigSearch::empty()).unwrap();
-    assert_eq!(layout.tabs()[0].0.as_deref(), Some("Inline"));
+    assert_eq!(layout.tabs[0].0.as_deref(), Some("Inline"));
     assert_eq!(config.terminal.underline_thickness, Some(4));
 
     // A user layout selected by the checked resolver may have the same
@@ -199,7 +199,7 @@ fn checked_native_first_client_uses_resolved_layout() {
     assets.layout = identity;
     let (_, layout) =
         load_config_and_layout(&assets, &yinz_runtime::ConfigSearch::empty()).unwrap();
-    assert_eq!(layout.tabs()[0].0.as_deref(), Some("User layout"));
+    assert_eq!(layout.tabs[0].0.as_deref(), Some("User layout"));
 }
 
 #[cfg(unix)]
@@ -274,7 +274,7 @@ fn checked_native_first_client_refuses_replaced_layout() {
     symlink(elsewhere.join("source.kdl"), &primary).unwrap();
     let (_, layout) =
         load_config_and_layout(&assets, &yinz_runtime::ConfigSearch::empty()).unwrap();
-    let tab = &layout.tabs()[0];
+    let tab = &layout.tabs[0];
     assert_eq!(tab.0.as_deref(), Some("Symlink"));
     assert!(format!("{:?}", tab.1).contains("beside the symlink"));
 }

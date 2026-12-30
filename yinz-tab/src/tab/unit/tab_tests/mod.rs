@@ -133,6 +133,36 @@ impl ServerEnvironment for FakeInputOutput {
     }
 }
 
+#[track_caller]
+fn split_horizontally(tab: &mut Tab, pane_id: PaneId) {
+    tab.horizontal_split(pane_id, None, None, TEST_TAB_CLIENT, None, None)
+        .unwrap();
+}
+
+#[track_caller]
+fn split_vertically(tab: &mut Tab, pane_id: PaneId) {
+    tab.vertical_split(pane_id, None, None, TEST_TAB_CLIENT, None, None)
+        .unwrap();
+}
+
+#[track_caller]
+fn assert_tiled_bounds(
+    tab: &Tab,
+    pane_id: PaneId,
+    (x, y): (usize, usize),
+    (cols, rows): (usize, usize),
+) {
+    let pane = tab
+        .tiled_panes
+        .get_pane(pane_id)
+        .unwrap_or_else(|| panic!("missing pane {pane_id:?}"));
+    assert_eq!(
+        Viewport::from(pane.position_and_size()),
+        Viewport { x, y, cols, rows },
+        "{pane_id:?}"
+    );
+}
+
 fn tab_resize_increase(tab: &mut Tab, id: ClientId) {
     tab.resize(id, ResizeStrategy::new(Resize::Increase, None))
         .unwrap();

@@ -12,7 +12,6 @@ import os
 from pathlib import Path
 import select
 import shutil
-import signal
 import subprocess
 import sys
 import tarfile

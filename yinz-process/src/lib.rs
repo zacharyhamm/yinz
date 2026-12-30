@@ -15,5 +15,5 @@ pub use yinz_process_api::AsyncReader;
 pub mod questions;
 
 #[cfg(test)]
-#[path = "unit/hook_fixtures.rs"]
+#[path = "../../yinz-test-support/fixtures/hook_fixtures.rs"]
 mod hook_fixtures;

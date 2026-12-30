@@ -1,12 +1,10 @@
-use async_trait::async_trait;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::internal_ids::SessionName;
 use yinz_types::pane_size::Size;
 use yinz_types::style::default_palette;
 
 use crate::os_input_output_unix::{
-    disable_mouse_support, enable_mouse_support, set_signal_keys, setup_ipc, AsyncSignalListener,
-    BlockingSignalIterator,
+    disable_mouse_support, enable_mouse_support, set_signal_keys, setup_ipc, BlockingSignalIterator,
 };
 use std::io::prelude::*;
 use std::io::IsTerminal;
@@ -33,50 +31,9 @@ pub(crate) const ENABLE_MOUSE_SUPPORT: &str =
 pub(crate) const DISABLE_MOUSE_SUPPORT: &str =
     "\u{1b}[?1006l\u{1b}[?1015l\u{1b}[?1003l\u{1b}[?1002l\u{1b}[?1000l";
 
-/// Trait for async stdin reading, allowing for testable implementations
-#[async_trait]
-pub trait AsyncStdin: Send {
-    async fn read(&mut self) -> io::Result<Vec<u8>>;
-}
-
-pub struct AsyncStdinReader {
-    stdin: tokio::io::Stdin,
-    buffer: Vec<u8>,
-}
-
-impl AsyncStdinReader {
-    pub fn new() -> Self {
-        Self {
-            stdin: tokio::io::stdin(),
-            buffer: vec![0u8; 10 * 1024],
-        }
-    }
-}
-
-impl Default for AsyncStdinReader {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[async_trait]
-impl AsyncStdin for AsyncStdinReader {
-    async fn read(&mut self) -> io::Result<Vec<u8>> {
-        use tokio::io::AsyncReadExt;
-        let n = self.stdin.read(&mut self.buffer).await?;
-        Ok(self.buffer[..n].to_vec())
-    }
-}
-
 pub enum SignalEvent {
     Resize,
     Quit,
-}
-
-/// Trait for async signal listening, allowing for testable implementations
-#[async_trait]
-pub trait AsyncSignals: Send {
-    async fn recv(&mut self) -> Option<SignalEvent>;
 }
 
 pub(crate) fn get_terminal_size() -> Size {
@@ -265,13 +222,6 @@ pub trait StdioAccess {
     fn stdin_is_terminal(&self) -> bool {
         true
     }
-    fn stdout_is_terminal(&self) -> bool {
-        true
-    }
-    /// Returns an async stdin reader that can be polled in tokio::select
-    fn get_async_stdin_reader(&self) -> Box<dyn AsyncStdin> {
-        Box::new(AsyncStdinReader::new())
-    }
 }
 
 /// How long a client waits for the server's socket to appear before giving up.
@@ -455,10 +405,6 @@ pub trait SignalSource {
     ) -> Result<SignalListener>;
     fn env_variable(&self, _name: &str) -> Option<String> {
         None
-    }
-    /// Returns an async signal listener that can be polled in tokio::select
-    fn get_async_signal_listener(&self) -> io::Result<Box<dyn AsyncSignals>> {
-        Ok(Box::new(AsyncSignalListener::new()?))
     }
 }
 
@@ -645,11 +591,6 @@ impl StdioAccess for ClientOsInputOutput {
     fn stdin_is_terminal(&self) -> bool {
         let stdin = ::std::io::stdin();
         stdin.is_terminal()
-    }
-
-    fn stdout_is_terminal(&self) -> bool {
-        let stdout = ::std::io::stdout();
-        stdout.is_terminal()
     }
 }
 
@@ -968,8 +909,6 @@ pub fn get_cli_client_os_input() -> Result<ClientOsInputOutput, std::io::Error> 
         orig_termios: None,
     })
 }
-
-pub const DEFAULT_STDIN_POLL_TIMEOUT_MS: u64 = 10;
 
 /// A serialized stdout writer that waits out transient terminal backpressure.
 pub(crate) fn stdout_writer(for_teardown: bool) -> Box<dyn io::Write> {

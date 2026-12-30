@@ -47,8 +47,6 @@ mod tests;
 #[path = "ipc/unit/write_deadline.rs"]
 mod write_deadline_tests;
 
-type SessionId = u64;
-
 /// A bidirectional byte stream that supports cloning for simultaneous read/write.
 pub trait IpcStream: Read + Write + Send + 'static {
     fn try_clone_stream(&self) -> io::Result<Box<dyn IpcStream>>;
@@ -113,23 +111,6 @@ fn allow_closed_peer(set: io::Result<()>) -> io::Result<()> {
         },
         set => set,
     }
-}
-
-#[derive(PartialEq, Eq, Serialize, Deserialize, Hash)]
-pub struct Session {
-    // Unique ID for this session
-    id: SessionId,
-    // Identifier for the underlying IPC primitive (socket, pipe)
-    conn_name: String,
-    // User configured alias for the session
-    alias: String,
-}
-
-// How do we want to connect to a session?
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ClientType {
-    Reader,
-    Writer,
 }
 
 #[derive(Default, Serialize, Deserialize, Debug, Clone)]

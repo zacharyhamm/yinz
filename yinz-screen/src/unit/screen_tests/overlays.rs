@@ -4467,7 +4467,7 @@ fn a_directional_move_crosses_a_left_right_multipane_to_its_sibling() {
     assert_eq!(screen.active_pane_id(CLIENT_1), Some(children[0]));
 
     screen
-        .move_focus_in_direction_or_escalate(Direction::Right, CLIENT_1)
+        .move_focus_in_direction(Direction::Right, CLIENT_1, false)
         .expect("TEST");
     assert_eq!(
         screen.active_pane_id(CLIENT_1),
@@ -4568,7 +4568,7 @@ fn a_focus_move_at_the_edge_under_a_dismissible_overlay_does_not_bubble_to_the_h
     };
 
     screen
-        .move_focus_in_direction_or_escalate(Direction::Down, CLIENT_1)
+        .move_focus_in_direction(Direction::Down, CLIENT_1, false)
         .expect("TEST");
     assert_nothing_bubbled("MoveFocus down");
     assert_eq!(
@@ -6929,7 +6929,7 @@ fn multipane_structural_commands_and_transfers_keep_mixed_children_contained() {
             tab.hide_overlay_pane(children[selected]);
             assert!(children.iter().all(|id| tab.overlay_carry_for(*id).hidden));
             tab.show_overlay_pane(children[1 - selected]);
-            tab.toggle_fullscreen_by_pane_id(children[selected]);
+            tab.toggle_pane_fullscreen(children[selected]);
             assert_contained(&screen);
             screen
                 .break_multiple_panes_to_tab_with_id(

@@ -1507,9 +1507,30 @@ impl Layout {
         !self.tabs.is_empty()
     }
 
-    pub fn tabs(&self) -> Vec<(Option<String>, TiledPaneLayout, Vec<FloatingPaneLayout>)> {
-        // String is the tab name
-        self.tabs.clone()
+    /// Each explicit tab gets its own swap layouts. Without explicit tabs, open the template.
+    pub fn into_tab_layouts(mut self) -> Vec<TabLayoutInfo> {
+        if self.tabs.is_empty() {
+            let (tiled, floating) = self.template.unwrap_or_default();
+            self.tabs.push((None, tiled, floating));
+        }
+        let swaps = std::iter::repeat_n(
+            (self.swap_tiled_layouts, self.swap_floating_layouts),
+            self.tabs.len(),
+        );
+        let mut tabs = Vec::with_capacity(self.tabs.len());
+        for ((tab_name, tiled_layout, floating_layouts), (tiled, floating)) in
+            self.tabs.into_iter().zip(swaps)
+        {
+            tabs.push(TabLayoutInfo {
+                tab_index: TabPosition::new(tabs.len()),
+                tab_name,
+                tiled_layout,
+                floating_layouts,
+                swap_tiled_layouts: Some(tiled),
+                swap_floating_layouts: Some(floating),
+            });
+        }
+        tabs
     }
 
     pub fn focused_tab_index(&self) -> Option<TabPosition> {

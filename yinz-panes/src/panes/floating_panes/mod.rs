@@ -26,8 +26,7 @@ use yinz_runtime::errors::prelude::*;
 use yinz_types::pane_size::{Dimension, Offset, PaneGeom, Size, Viewport};
 use {
     yinz_types::input::command::RunCommand, yinz_types::input::layout::FloatingPaneLayout,
-    yinz_types::input::layout::Run, yinz_types::input::layout::RunPluginOrAlias,
-    yinz_types::input::options::PaneFrameStyle,
+    yinz_types::input::layout::Run, yinz_types::input::options::PaneFrameStyle,
 };
 
 const RESIZE_INCREMENT_WIDTH: usize = 5;
@@ -333,7 +332,8 @@ impl FloatingPanes {
         if self.width_anchored_panes.remove(&pane_id) {
             self.width_anchored_panes.insert(with_pane_id);
         }
-        self.move_clients_between_panes(pane_id, with_pane_id);
+        self.active_panes
+            .move_clients(pane_id, with_pane_id, &self.panes);
         self.active_panes.retarget_last_pane(pane_id, with_pane_id);
         if let Some((id, _, _)) = self.pane_being_moved_with_mouse.as_mut()
             && *id == pane_id
@@ -420,11 +420,7 @@ impl FloatingPanes {
     /// Which clients have this pane focused. Needed when a pane leaves this collection for
     /// another one while keeping its focus.
     pub fn clients_focused_on(&self, pane_id: &PaneId) -> Vec<ClientId> {
-        self.active_panes
-            .iter()
-            .filter(|(_, p_id)| *p_id == pane_id)
-            .map(|(c_id, _)| *c_id)
-            .collect()
+        self.active_panes.clients_focused_on(pane_id)
     }
     pub fn pane_is_focused(&self, pane_id: &PaneId) -> bool {
         self.active_panes.pane_id_is_focused(pane_id)
@@ -450,14 +446,7 @@ impl FloatingPanes {
         floating_pane_grid.find_room_for_new_pane()
     }
     pub fn move_client_focus_to_existing_panes(&mut self) {
-        let existing_pane_ids: Vec<PaneId> = self.panes.keys().copied().collect();
-        let nonexisting_panes_that_are_focused = self
-            .active_panes
-            .values()
-            .filter(|pane_id| !existing_pane_ids.contains(pane_id))
-            .copied()
-            .collect::<Vec<_>>();
-        for pane_id in nonexisting_panes_that_are_focused {
+        for pane_id in self.active_panes.missing_panes(&self.panes) {
             self.move_clients_out_of_pane(pane_id);
         }
     }
@@ -935,16 +924,31 @@ impl FloatingPanes {
             self.set_fullscreen(pane_id, covers_ui);
         }
     }
+    fn rendered_grid(&mut self) -> FloatingPaneGrid<'_> {
+        let rendered = self.rendered_pane_ids();
+        FloatingPaneGrid::new(
+            self.panes
+                .iter_mut()
+                .filter(|(id, _)| rendered.contains(id)),
+            &mut self.desired_pane_positions,
+            self.context.display_area.get(),
+            self.context.viewport.get(),
+        )
+    }
+    fn repaint_focus_change(&mut self, client_id: ClientId, next: PaneId) {
+        if let Some(previous) = self.get_active_pane_mut(client_id) {
+            previous.render_full_viewport();
+        }
+        if let Some(pane) = self.get_pane_mut(next) {
+            pane.render_full_viewport();
+        }
+    }
     pub fn move_focus(
         &mut self,
         client_id: ClientId,
         connected_clients: &HashSet<ClientId>,
         direction: &Direction,
     ) -> Result<bool> {
-        // true => successfully moved
-        let _err_context = || {
-            format!("failed to move focus of floating pane {direction:?} for client {client_id}")
-        };
         // An unfocused client has no starting pane; leave other clients and the stack alone.
         let Some(active_pane_id) = self
             .active_panes
@@ -963,72 +967,20 @@ impl FloatingPanes {
             return ret;
         }
 
-        let display_area = self.context.display_area.get();
-        let viewport = self.context.viewport.get();
-        let updated_active_pane = {
-            let rendered_pane_ids = self.rendered_pane_ids();
-            let floating_pane_grid = FloatingPaneGrid::new(
-                self.panes
-                    .iter_mut()
-                    .filter(|(pane_id, _)| rendered_pane_ids.contains(pane_id)),
-                &mut self.desired_pane_positions,
-                display_area,
-                viewport,
-            );
-            let next_index = match direction {
-                Direction::Left => {
-                    floating_pane_grid.next_selectable_pane_id_to_the_left(&active_pane_id)
-                },
-                Direction::Down => {
-                    floating_pane_grid.next_selectable_pane_id_below(&active_pane_id)
-                },
-                Direction::Up => floating_pane_grid.next_selectable_pane_id_above(&active_pane_id),
-                Direction::Right => {
-                    floating_pane_grid.next_selectable_pane_id_to_the_right(&active_pane_id)
-                },
-            };
-            match next_index {
-                Some(p) => {
-                    // render previously active pane so that its frame does not remain actively
-                    // colored
-                    let Some(previously_active_pane) = self.get_active_pane_mut(client_id) else {
-                        log::error!("Failed to get active pane");
-                        return Ok(false);
-                    };
-
-                    // we render the full viewport to remove any ui elements that might have been
-                    // there before (eg. another user's cursor)
-                    previously_active_pane.render_full_viewport();
-
-                    let Some(next_active_pane) = self.get_pane_mut(p) else {
-                        log::error!("Failed to get next active pane");
-                        return Ok(false);
-                    };
-                    // we render the full viewport to remove any ui elements that might have been
-                    // there before (eg. another user's cursor)
-                    next_active_pane.render_full_viewport();
-
-                    // move all clients
-                    let connected_clients: Vec<ClientId> =
-                        connected_clients.iter().copied().collect();
-                    for client_id in connected_clients {
-                        self.focus_pane(p, client_id);
-                    }
-                    self.set_pane_active_at(p);
-
-                    self.set_force_render();
-                    return Ok(true);
-                },
-                None => active_pane_id,
-            }
-        };
-        let connected_clients: Vec<ClientId> = connected_clients.iter().copied().collect();
-        for client_id in connected_clients {
-            self.focus_pane(updated_active_pane, client_id);
+        let next = self
+            .rendered_grid()
+            .adjacent_pane(active_pane_id, *direction);
+        if let Some(target) = next {
+            self.repaint_focus_change(client_id, target);
         }
-        self.set_pane_active_at(updated_active_pane);
+        // Even at the edge all clients must agree on the active floating pane.
+        let target = next.unwrap_or(active_pane_id);
+        for &client in connected_clients {
+            self.focus_pane(target, client);
+        }
+        self.set_pane_active_at(target);
         self.set_force_render();
-        Ok(false)
+        Ok(next.is_some())
     }
     pub fn focus_pane_on_edge(&mut self, direction: Direction, client_id: ClientId) {
         if self.fullscreen_pane_id.is_some() {
@@ -1039,18 +991,7 @@ impl FloatingPanes {
             self.reenter_fullscreen_on_active_pane(client_id, previous_pane, covers_ui);
             return;
         }
-        let display_area = self.context.display_area.get();
-        let viewport = self.context.viewport.get();
-        let rendered_pane_ids = self.rendered_pane_ids();
-        let floating_pane_grid = FloatingPaneGrid::new(
-            self.panes
-                .iter_mut()
-                .filter(|(pane_id, _)| rendered_pane_ids.contains(pane_id)),
-            &mut self.desired_pane_positions,
-            display_area,
-            viewport,
-        );
-        if let Some(pane_id) = floating_pane_grid.pane_id_on_edge(direction) {
+        if let Some(pane_id) = self.rendered_grid().pane_id_on_edge(direction) {
             self.focus_pane(pane_id, client_id);
             self.set_force_render();
         }
@@ -1061,32 +1002,8 @@ impl FloatingPanes {
         direction: Direction,
         client_id: ClientId,
     ) -> Option<PaneId> {
-        if !self.panes.contains_key(&pane_id) {
-            return None;
-        }
-        let display_area = self.context.display_area.get();
-        let viewport = self.context.viewport.get();
-        let rendered_pane_ids = self.rendered_pane_ids();
-        let floating_pane_grid = FloatingPaneGrid::new(
-            self.panes
-                .iter_mut()
-                .filter(|(pane_id, _)| rendered_pane_ids.contains(pane_id)),
-            &mut self.desired_pane_positions,
-            display_area,
-            viewport,
-        );
-        let next_index = match direction {
-            Direction::Left => floating_pane_grid.next_selectable_pane_id_to_the_left(&pane_id),
-            Direction::Down => floating_pane_grid.next_selectable_pane_id_below(&pane_id),
-            Direction::Up => floating_pane_grid.next_selectable_pane_id_above(&pane_id),
-            Direction::Right => floating_pane_grid.next_selectable_pane_id_to_the_right(&pane_id),
-        }?;
-        if let Some(previously_active_pane) = self.get_active_pane_mut(client_id) {
-            previously_active_pane.render_full_viewport();
-        }
-        if let Some(next_active_pane) = self.get_pane_mut(next_index) {
-            next_active_pane.render_full_viewport();
-        }
+        let next_index = self.rendered_grid().adjacent_pane(pane_id, direction)?;
+        self.repaint_focus_change(client_id, next_index);
         self.focus_pane(next_index, client_id);
         self.set_pane_active_at(next_index);
         self.set_force_render();
@@ -1179,67 +1096,19 @@ impl FloatingPanes {
             .map(|(pane_id, _pane)| *pane_id)
     }
 
-    pub fn move_pane_down(&mut self, pane_id: PaneId) {
+    pub fn move_pane_in_direction(&mut self, pane_id: PaneId, direction: Direction) {
         if self.fullscreen_pane_id.is_some() {
             return;
         }
-        let display_area = self.context.display_area.get();
         let viewport = self.move_surface();
-        let mut floating_pane_grid = FloatingPaneGrid::new(
+        FloatingPaneGrid::new(
             &mut self.panes,
             &mut self.desired_pane_positions,
-            display_area,
+            self.context.display_area.get(),
             viewport,
-        );
-        floating_pane_grid.move_pane_down(&pane_id).non_fatal();
-        self.width_anchored_panes.insert(pane_id);
-        self.set_force_render();
-    }
-    pub fn move_pane_up(&mut self, pane_id: PaneId) {
-        if self.fullscreen_pane_id.is_some() {
-            return;
-        }
-        let display_area = self.context.display_area.get();
-        let viewport = self.move_surface();
-        let mut floating_pane_grid = FloatingPaneGrid::new(
-            &mut self.panes,
-            &mut self.desired_pane_positions,
-            display_area,
-            viewport,
-        );
-        floating_pane_grid.move_pane_up(&pane_id).non_fatal();
-        self.width_anchored_panes.insert(pane_id);
-        self.set_force_render();
-    }
-    pub fn move_pane_left(&mut self, pane_id: PaneId) {
-        if self.fullscreen_pane_id.is_some() {
-            return;
-        }
-        let display_area = self.context.display_area.get();
-        let viewport = self.move_surface();
-        let mut floating_pane_grid = FloatingPaneGrid::new(
-            &mut self.panes,
-            &mut self.desired_pane_positions,
-            display_area,
-            viewport,
-        );
-        floating_pane_grid.move_pane_left(&pane_id).non_fatal();
-        self.width_anchored_panes.insert(pane_id);
-        self.set_force_render();
-    }
-    pub fn move_pane_right(&mut self, pane_id: PaneId) {
-        if self.fullscreen_pane_id.is_some() {
-            return;
-        }
-        let display_area = self.context.display_area.get();
-        let viewport = self.move_surface();
-        let mut floating_pane_grid = FloatingPaneGrid::new(
-            &mut self.panes,
-            &mut self.desired_pane_positions,
-            display_area,
-            viewport,
-        );
-        floating_pane_grid.move_pane_right(&pane_id).non_fatal();
+        )
+        .move_pane_in_direction(pane_id, direction)
+        .non_fatal();
         self.width_anchored_panes.insert(pane_id);
         self.set_force_render();
     }
@@ -1254,11 +1123,7 @@ impl FloatingPanes {
                 self.context.display_area.get(),
                 self.context.viewport.get(),
             );
-            if search_backwards {
-                pane_grid.previous_selectable_pane_id(&pane_id)
-            } else {
-                pane_grid.next_selectable_pane_id(&pane_id)
-            }
+            pane_grid.cycle_target(pane_id, !search_backwards)
         };
         if let Some(new_position_id) = new_position_id {
             let Some(current_position) = self.panes.get(&pane_id) else {
@@ -1379,46 +1244,16 @@ impl FloatingPanes {
         self.context.viewport.get()
     }
     pub fn move_clients_out_of_pane(&mut self, pane_id: PaneId) {
-        let active_panes: Vec<(ClientId, PaneId)> = self
-            .active_panes
-            .iter()
-            .map(|(cid, pid)| (*cid, *pid))
-            .collect();
-
-        // find the most recently active pane
-        let mut next_active_pane_candidates: Vec<(&PaneId, &Box<dyn Pane>)> = self
-            .panes
-            .iter()
-            .filter(|(_p_id, p)| p.selectable())
-            .collect();
-        next_active_pane_candidates.sort_by(|(_pane_id_a, pane_a), (_pane_id_b, pane_b)| {
-            pane_a.active_at().cmp(&pane_b.active_at())
-        });
-        let next_active_pane_id = next_active_pane_candidates
-            .last()
-            .map(|(pane_id, _pane)| **pane_id);
-        let last_active_pane_id = next_active_pane_candidates
-            .iter()
-            .rev()
-            .nth(1)
-            .map(|(pane_id, _pane)| **pane_id);
-
-        for (client_id, active_pane_id) in active_panes {
-            if active_pane_id == pane_id {
-                match next_active_pane_id {
-                    Some(next_active_pane_id) => {
-                        self.active_panes
-                            .insert(client_id, next_active_pane_id, &self.panes);
-                        self.focus_pane(next_active_pane_id, client_id);
-                        if let Some(last_active_pane_id) = last_active_pane_id {
-                            self.active_panes
-                                .set_last_pane(client_id, last_active_pane_id);
-                        }
-                    },
-                    None => {
-                        self.defocus_pane(client_id);
-                    },
+        let (next, last) = ActivePanes::most_recent(self.panes.iter());
+        for client in self.clients_focused_on(&pane_id) {
+            if let Some(next) = next {
+                self.active_panes.insert(client, next, &self.panes);
+                self.focus_pane(next, client);
+                if let Some(last) = last {
+                    self.active_panes.set_last_pane(client, last);
                 }
+            } else {
+                self.defocus_pane(client);
             }
         }
     }
@@ -1521,50 +1356,33 @@ impl FloatingPanes {
             self.set_force_render();
         }
     }
+    pub fn toggle_active_fullscreen(&mut self, client_id: ClientId, covers_ui: bool) {
+        if let Some(pane_id) = self
+            .fullscreen_pane_id
+            .or_else(|| self.get_active_pane_id(client_id))
+        {
+            self.toggle_fullscreen_of(pane_id, covers_ui);
+        }
+    }
+
     pub fn toggle_pane_fullscreen(&mut self, pane_id: PaneId) {
-        if !self.panes.contains_key(&pane_id) {
-            return;
-        }
-        if self.fullscreen_pane_id.is_some() {
-            let was_no_ui = self.floating_fullscreen_covers_ui;
-            self.unset_fullscreen();
-            if was_no_ui {
-                self.set_fullscreen(pane_id, false);
-            }
-        } else {
-            self.set_fullscreen(pane_id, false);
-        }
+        self.toggle_fullscreen_of(pane_id, false);
     }
     pub fn toggle_pane_no_ui_fullscreen(&mut self, pane_id: PaneId) {
+        self.toggle_fullscreen_of(pane_id, true);
+    }
+
+    pub fn toggle_fullscreen_of(&mut self, pane_id: PaneId, covers_ui: bool) {
         if !self.panes.contains_key(&pane_id) {
             return;
         }
-        if self.fullscreen_pane_id.is_some() {
-            let was_no_ui = self.floating_fullscreen_covers_ui;
-            self.unset_fullscreen();
-            if !was_no_ui {
-                self.set_fullscreen(pane_id, true);
-            }
-        } else {
-            self.set_fullscreen(pane_id, true);
+        let collapse = self.fullscreen_is_active() && self.fullscreen_covers_ui() == covers_ui;
+        self.unset_fullscreen();
+        if !collapse {
+            self.set_fullscreen(pane_id, covers_ui);
         }
     }
-    pub fn toggle_active_pane_fullscreen(&mut self, client_id: ClientId) {
-        if let Some(active_pane_id) = self
-            .fullscreen_pane_id
-            .or_else(|| self.get_active_pane_id(client_id))
-        {
-            self.toggle_pane_fullscreen(active_pane_id);
-        }
-    }
-    pub fn toggle_active_pane_no_ui_fullscreen(&mut self, client_id: ClientId) {
-        if let Some(active_pane_id) = self
-            .fullscreen_pane_id
-            .or_else(|| self.get_active_pane_id(client_id))
-        {
-            self.toggle_pane_no_ui_fullscreen(active_pane_id);
-        }
-    }
+
     pub fn focus_pane(&mut self, pane_id: PaneId, client_id: ClientId) {
         if !self.pane_is_selectable(&pane_id) {
             log::error!("Cannot focus pane {:?} as it is not selectable!", pane_id);
@@ -1780,22 +1598,7 @@ impl FloatingPanes {
         self.pane_being_moved_with_mouse = None;
         self.z_indices.clear();
         self.desired_pane_positions.clear();
-        match self.panes.iter().next().map(|(pid, _p)| *pid) {
-            Some(first_pid) => self.panes.split_off(&first_pid),
-            None => BTreeMap::new(),
-        }
-    }
-    fn move_clients_between_panes(&mut self, from_pane_id: PaneId, to_pane_id: PaneId) {
-        let clients_in_pane: Vec<ClientId> = self
-            .active_panes
-            .iter()
-            .filter(|(_cid, pid)| **pid == from_pane_id)
-            .map(|(cid, _pid)| *cid)
-            .collect();
-        for client_id in clients_in_pane {
-            self.active_panes.remove(&client_id, &self.panes);
-            self.active_panes.insert(client_id, to_pane_id, &self.panes);
-        }
+        std::mem::take(&mut self.panes)
     }
     pub fn reapply_pane_focus(&mut self) {
         let focused_by_connected_client = {
@@ -1866,15 +1669,6 @@ impl FloatingPanes {
             self.focus_pane_for_all_clients(active_pane_id);
         }
     }
-    pub fn get_plugin_pane_id(&self, run_plugin_or_alias: &RunPluginOrAlias) -> Option<PaneId> {
-        self.panes
-            .iter()
-            .find(|(_id, pane)| {
-                pane.tooltip_owner().is_none()
-                    && run_plugin_or_alias.is_equivalent_to_run(pane.invoked_with())
-            })
-            .map(|(id, _)| *id)
-    }
     pub fn focus_pane_if_exists(&mut self, pane_id: PaneId, client_id: ClientId) -> Result<()> {
         if self.panes.contains_key(&pane_id) {
             self.focus_pane(pane_id, client_id);
@@ -1911,50 +1705,7 @@ impl FloatingPanes {
             },
         }
     }
-    pub fn next_selectable_pane_id_above(&mut self, pane_id: &PaneId) -> Option<PaneId> {
-        let display_area = self.context.display_area.get();
-        let viewport = self.context.viewport.get();
-        let floating_pane_grid = FloatingPaneGrid::new(
-            &mut self.panes,
-            &mut self.desired_pane_positions,
-            display_area,
-            viewport,
-        );
-        floating_pane_grid.next_selectable_pane_id_above(pane_id)
-    }
-    pub fn next_selectable_pane_id_below(&mut self, pane_id: &PaneId) -> Option<PaneId> {
-        let display_area = self.context.display_area.get();
-        let viewport = self.context.viewport.get();
-        let floating_pane_grid = FloatingPaneGrid::new(
-            &mut self.panes,
-            &mut self.desired_pane_positions,
-            display_area,
-            viewport,
-        );
-        floating_pane_grid.next_selectable_pane_id_below(pane_id)
-    }
-    pub fn next_selectable_pane_id_to_the_left(&mut self, pane_id: &PaneId) -> Option<PaneId> {
-        let display_area = self.context.display_area.get();
-        let viewport = self.context.viewport.get();
-        let floating_pane_grid = FloatingPaneGrid::new(
-            &mut self.panes,
-            &mut self.desired_pane_positions,
-            display_area,
-            viewport,
-        );
-        floating_pane_grid.next_selectable_pane_id_to_the_left(pane_id)
-    }
-    pub fn next_selectable_pane_id_to_the_right(&mut self, pane_id: &PaneId) -> Option<PaneId> {
-        let display_area = self.context.display_area.get();
-        let viewport = self.context.viewport.get();
-        let floating_pane_grid = FloatingPaneGrid::new(
-            &mut self.panes,
-            &mut self.desired_pane_positions,
-            display_area,
-            viewport,
-        );
-        floating_pane_grid.next_selectable_pane_id_to_the_right(pane_id)
-    }
+
     fn make_sure_pinned_panes_are_on_top(&mut self) {
         let pinned_status: std::collections::HashMap<_, _> = self
             .z_indices

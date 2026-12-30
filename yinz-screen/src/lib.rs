@@ -50,5 +50,5 @@ pub(crate) use {
 };
 
 #[cfg(test)]
-#[path = "unit/hook_fixtures.rs"]
+#[path = "../../yinz-test-support/fixtures/hook_fixtures.rs"]
 mod hook_fixtures;

@@ -1,4 +1,3 @@
-use crate::hook_fixtures::flat_hook;
 use std::{
     ffi::OsString,
     io::{Read, Write},
@@ -6,6 +5,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+use yinz_integration_tests::hook_fixtures::flat_hook;
 use yinz_integration_tests::{claim_first_terminal_and_wait_for_prompt, TestRunner, TERMINAL_SIZE};
 use yinz_runtime::errors::prelude::*;
 use yinz_test_support::{deadlines, default_timeout, Watched};

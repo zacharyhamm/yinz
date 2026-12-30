@@ -18,8 +18,8 @@ use yinz_bus::warp::ReleasedPaneForWarp;
 use yinz_runtime::errors::prelude::*;
 use yinz_session::session_serialization;
 use yinz_types::diagnostics::ContextType;
-use yinz_types::input::command::{RunCommand, TerminalAction};
-use yinz_types::input::layout::{Layout, Run};
+use yinz_types::input::command::RunCommand;
+use yinz_types::input::layout::Layout;
 
 pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
     pty.register_child_state_callback();
@@ -65,33 +65,10 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                 completion_tx,
                 set_blocking,
             ) => {
-                let (run_command, pane_title, open_file_payload) = match &terminal_action {
-                    Some(TerminalAction::RunCommand(run_command)) => {
-                        (Some(run_command.clone()), name, None)
-                    },
-                    Some(TerminalAction::OpenFile(open_file_payload)) => {
-                        (None, name, Some(open_file_payload.clone()))
-                    },
-                    _ => (None, name, None),
-                };
-                let invoked_with = match &terminal_action {
-                    Some(TerminalAction::RunCommand(run_command)) => {
-                        Some(Run::Command(run_command.clone()))
-                    },
-                    Some(TerminalAction::OpenFile(payload)) => Some(Run::EditFile(
-                        payload.path.clone(),
-                        payload.line_number,
-                        payload.cwd.clone(),
-                    )),
-                    _ => None,
-                };
                 pty.spawn_pane(
                     terminal_action,
                     PendingPaneSpawn {
-                        run_command,
-                        open_file_payload,
-                        pane_title,
-                        invoked_with,
+                        pane_title: name,
                         client_or_tab_index,
                         completion_tx,
                         placement: PanePlacement::New {
@@ -117,33 +94,10 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                 client_id_tab_index_or_pane_id,
                 completion_tx,
             ) => {
-                let (run_command, pane_title, open_file_payload) = match &terminal_action {
-                    Some(TerminalAction::RunCommand(run_command)) => {
-                        (Some(run_command.clone()), name, None)
-                    },
-                    Some(TerminalAction::OpenFile(open_file_payload)) => {
-                        (None, name, Some(open_file_payload.clone()))
-                    },
-                    _ => (None, name, None),
-                };
-                let invoked_with = match &terminal_action {
-                    Some(TerminalAction::RunCommand(run_command)) => {
-                        Some(Run::Command(run_command.clone()))
-                    },
-                    Some(TerminalAction::OpenFile(payload)) => Some(Run::EditFile(
-                        payload.path.clone(),
-                        payload.line_number,
-                        payload.cwd.clone(),
-                    )),
-                    _ => None,
-                };
                 pty.spawn_pane(
                     terminal_action,
                     PendingPaneSpawn {
-                        run_command,
-                        open_file_payload,
-                        pane_title,
-                        invoked_with,
+                        pane_title: name,
                         client_or_tab_index: client_id_tab_index_or_pane_id,
                         completion_tx,
                         placement: PanePlacement::InPlace { replaced },
@@ -526,7 +480,7 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                         Some((terminal_id, message)) => {
                             if run_command.hold_on_close {
                                 send_pane_error_to_screen(
-                                    pty.bus.senders.clone(),
+                                    &pty.bus.senders,
                                     terminal_id,
                                     message,
                                     run_command,

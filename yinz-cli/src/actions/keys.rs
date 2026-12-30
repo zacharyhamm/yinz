@@ -5,42 +5,34 @@ use yinz_types::input::actions::Action;
 use yinz_types::keys::KeyWithModifier;
 
 pub(super) fn send_keys(keys: Vec<String>, pane_id: Option<String>) -> Result<Vec<Action>, String> {
-    let mut actions = Vec::new();
-
+    let mut actions = Vec::with_capacity(keys.len());
+    let mut target = None;
     for (index, key_str) in keys.iter().enumerate() {
-        let key = KeyWithModifier::from_str(key_str).map_err(|e| {
-            let suggestion = suggest_key_fix(key_str);
+        let key = parse_key(key_str).map_err(|error| {
             format!(
-                "Invalid key at position {}: \"{}\"\n  Error: {}\n{}",
+                "Invalid key at position {}: \"{}\"\n  Error: {}",
                 index + 1,
                 key_str,
-                e,
-                suggestion
+                error
             )
         })?;
-
+        // Validate the first key before the target. An empty sequence has no target to check.
+        if index == 0 {
+            target = pane_id.as_deref().map(parse_pane_id).transpose()?;
+        }
         let bytes = yinz_key_codec::keys::serialize_kitty(&key)
             .map(|s| s.into_bytes())
             .unwrap_or_default();
 
-        match &pane_id {
-            Some(pane_id_str) => {
-                let parsed_pane_id = parse_pane_id(pane_id_str)?;
-                actions.push(Action::WriteToPaneId {
-                    bytes,
-                    pane_id: parsed_pane_id,
-                });
+        actions.push(match target {
+            Some(pane_id) => Action::WriteToPaneId { bytes, pane_id },
+            None => Action::Write {
+                key_with_modifier: Some(key),
+                bytes,
+                is_kitty_keyboard_protocol: true,
             },
-            None => {
-                actions.push(Action::Write {
-                    key_with_modifier: Some(key),
-                    bytes,
-                    is_kitty_keyboard_protocol: true,
-                });
-            },
-        }
+        });
     }
-
     Ok(actions)
 }
 

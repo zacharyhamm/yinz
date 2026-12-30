@@ -1,4 +1,4 @@
-//! Render conversation entries for the agent picker.
+//! Cached history entries for the command palette.
 
 use crate::markdown::{MdLine, MdStyle};
 use unicode_width::UnicodeWidthStr;
@@ -53,34 +53,43 @@ impl EntryPresentation {
         {
             return rows.clone();
         }
+        let indent = gutter.width();
         let mut rows = cap_rows(
-            labelled_blocks(
-                &self.blocks,
-                kind,
-                gutter.width(),
-                width,
-                if kind == "summary" {
-                    SUMMARY_LABEL_STYLE
-                } else {
-                    LABEL_STYLE
-                },
-            ),
-            gutter.width(),
+            labelled_blocks(&self.blocks, kind, indent, width),
+            indent,
             self.complete,
         );
         if let Some(first) = rows.first_mut() {
-            *first = first.clone().prepend(gutter, AGE_STYLE);
+            *first = std::mem::take(first).prepend(gutter, AGE_STYLE);
         }
         self.rows = Some((width, gutter.to_owned(), rows.clone()));
         rows
     }
+
+    #[cfg(test)]
+    pub(super) fn parsed_chars(&self) -> usize {
+        self.blocks
+            .iter()
+            .map(|block| {
+                let cells = block.table.as_ref().map_or(0, |table| {
+                    table
+                        .head
+                        .iter()
+                        .chain(table.rows.iter().flatten())
+                        .map(Vec::len)
+                        .sum()
+                });
+                block.chars.len() + cells
+            })
+            .sum()
+    }
 }
 
-/// Maximum preview height, including the overflow marker.
-pub const MAX_ENTRY_ROWS: usize = 4;
+/// One event preview includes the overflow marker in its row budget.
+pub(super) const MAX_ENTRY_ROWS: usize = 4;
 
-/// A partial parse always needs a marker, even if the parsed head fits.
-fn cap_rows(mut rows: Vec<MdLine>, indent: usize, complete: bool) -> Vec<MdLine> {
+/// A partially parsed event always gets a marker, even if its head fits.
+pub(super) fn cap_rows(mut rows: Vec<MdLine>, indent: usize, complete: bool) -> Vec<MdLine> {
     if complete && rows.len() <= MAX_ENTRY_ROWS {
         return rows;
     }
@@ -96,13 +105,17 @@ fn cap_rows(mut rows: Vec<MdLine>, indent: usize, complete: bool) -> Vec<MdLine>
 /// What the last row of a capped event says. See [`cap_rows`].
 pub(super) const CAPPED_MARKER: &str = "… more";
 
-/// One extra block lets the renderer detect overflow without parsing the full entry.
-const ENTRY_HEAD_BLOCKS: usize = MAX_ENTRY_ROWS + 1;
+/// One extra block tells us whether the event overflows.
+pub(super) const ENTRY_HEAD_BLOCKS: usize = MAX_ENTRY_ROWS + 1;
 
-/// Bound the parse even for a single large code fence or table.
+/// A single code fence or table can exhaust the byte budget before the block limit.
 pub(super) const ENTRY_HEAD_BYTES: usize = 16 * 1024;
 
-/// Stop after the first row that would overflow the preview.
+/// [`crate::markdown::wrap`] with compact blocks, stopped once it has more than `limit` rows.
+///
+/// All [`cap_rows`] needs to know is whether an event overflows, and the first row past the
+/// cap answers that; the rows after it would be wrapped only to be dropped. That holds inside a
+/// block as well as between them, since one block can be the whole of a long event.
 fn wrap_head(blocks: &[crate::markdown::MdBlock], cols: usize, limit: usize) -> Vec<MdLine> {
     if blocks.is_empty() {
         return vec![MdLine::blank()];
@@ -120,15 +133,13 @@ fn wrap_head(blocks: &[crate::markdown::MdBlock], cols: usize, limit: usize) -> 
     lines
 }
 
-/// Add the label after parsing so headings and lists keep their Markdown structure.
-/// A list marker or quote bar gets its own line below the label. Leave space for
-/// the age gutter on continuation lines.
-fn labelled_blocks(
+/// Keep list and quote markers intact by placing their label on a separate row.
+/// The first row reserves space for the caller to prepend the age.
+pub(super) fn labelled_blocks(
     blocks: &[crate::markdown::MdBlock],
     label: &str,
     indent: usize,
     width: usize,
-    style: MdStyle,
 ) -> Vec<MdLine> {
     if matches!(label, "prompt" | "message") {
         let outgoing = label == "prompt";
@@ -144,36 +155,37 @@ fn labelled_blocks(
             for style in &mut row.styles {
                 style.color = Some(if outgoing { 0 } else { 2 });
             }
-            *row = row
-                .clone()
-                .indent(offset + if index == 0 { 0 } else { indent });
+            *row = std::mem::take(row).indent(offset + if index == 0 { 0 } else { indent });
         }
         return rows;
     }
+    let style = if label == "summary" {
+        SUMMARY_LABEL_STYLE
+    } else {
+        LABEL_STYLE
+    };
     let label = format!("{label}: ");
     let inline = blocks
         .first()
         .is_some_and(|block| block.prefix.is_empty() && !block.chars.is_empty());
     if inline {
+        // Reserve the label width before wrapping, or the first row could be clipped.
         let body = width
             .saturating_sub(indent)
             .saturating_sub(label.width())
             .max(1);
-        let mut lines = wrap_head(blocks, body, MAX_ENTRY_ROWS);
-        let first = lines.remove(0);
-        let mut rows = vec![first.prepend(&label, style)];
-        rows.extend(lines.into_iter().map(|line| line.indent(indent)));
+        let mut lines = wrap_head(blocks, body, MAX_ENTRY_ROWS).into_iter();
+        let mut rows = vec![lines.next().unwrap_or_default().prepend(&label, style)];
+        rows.extend(lines.map(|line| line.indent(indent)));
         return rows;
     }
-    // Nothing shares the label's row in this branch, so the body gets the width back - all
-    // but the gutter, which every row of an entry leaves clear.
-    let mut lines = wrap_head(
+    let lines = wrap_head(
         blocks,
         width.saturating_sub(indent).max(1),
         MAX_ENTRY_ROWS - 1,
     );
     let mut labelled = vec![MdLine::plain("").prepend(label.trim_end(), style)];
-    labelled.extend(lines.drain(..).map(|line| line.indent(indent)));
+    labelled.extend(lines.into_iter().map(|line| line.indent(indent)));
     labelled
 }
 
@@ -185,8 +197,8 @@ const LABEL_STYLE: MdStyle = MdStyle {
     strike: false,
 };
 
-/// Three columns for the age and a space before the entry.
-pub const AGE_WIDTH: usize = 4;
+/// Three columns for the age and one separating space.
+pub(super) const AGE_WIDTH: usize = 4;
 
 const AGE_STYLE: MdStyle = MdStyle {
     bold: false,
@@ -210,12 +222,10 @@ pub fn age_gutter(now_ms: i64, then_ms: Option<i64>) -> String {
     }
 }
 
-/// Current time in epoch milliseconds.
 pub fn now_ms() -> i64 {
     yinz_tile::prelude::now_ms().get()
 }
 
-/// Whole minutes, hours or days, bounded to fit the age gutter.
 pub fn short_age(now_ms: i64, then_ms: i64) -> String {
     let seconds = now_ms.saturating_sub(then_ms).max(0) / 1000;
     match seconds {

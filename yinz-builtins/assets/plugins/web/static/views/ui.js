@@ -4,7 +4,7 @@
 import { createContext, h, render } from '../vendor/preact.module.js';
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from '../vendor/hooks.module.js';
 import htm from '../vendor/htm.module.js';
-import { createPoller, describeError, freshnessText } from '../api.js';
+import { createPoller, describeError } from '../api.js';
 
 export const html = htm.bind(h);
 export { h, render, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState };
@@ -119,12 +119,6 @@ export function usePressed(action) {
     setBusy(true);
     return Promise.resolve(action()).finally(() => { if (mounted.current) setBusy(false); });
   }];
-}
-
-export function Freshness({ state, now, id }) {
-  if (!state) return null;
-  const stale = state.status === 'offline' || state.status === 'retrying' || state.status === 'error';
-  return html`<span id=${id} class=${cx('freshness', stale && 'freshness-stale')}>${freshnessText(state, now)}</span>`;
 }
 
 const STATE_LABELS = { waiting: 'Needs you', busy: 'Working', idle: 'Idle' };

@@ -483,7 +483,7 @@ function AgentCard({ row, session, href, identity, current, desktop, env, onKeys
 // AgentPages owns Start agent: `start` opens it (null while a launch wait runs
 // here or any inspector task is busy), and `launch` is this entry's launch wait.
 // `finished` says whether a row's agent finished while the user looked elsewhere.
-export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLaunch, agents, groups, selected, currentRow, route, entry, wide, desktop, waiting, listJump, resizePosition, consumeResizePosition, peerStatus, rejectPeer, reopenPeer,
+export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLaunch, agents, groups, selected, currentRow, route, wide, desktop, waiting, listJump, resizePosition, consumeResizePosition, peerStatus, rejectPeer, reopenPeer,
   launch, endLaunch, start, startActive, finished = () => false }) {
   const { groupKey, navigation } = route;
   const detail = route.view === 'detail' ? route : null;

@@ -8,7 +8,7 @@ use yinz_types::agent::hook_model::AgentHook;
 
 /// The hook a flat JSON object describes, refusing any key no hook field owns.
 #[track_caller]
-pub(crate) fn flat_hook(fields: Value) -> AgentHook {
+pub fn flat_hook(fields: Value) -> AgentHook {
     let lossless = AgentHook::try_from(fields.clone())
         .unwrap_or_else(|error| panic!("not a flat hook: {error}"));
     assert!(
@@ -21,7 +21,7 @@ pub(crate) fn flat_hook(fields: Value) -> AgentHook {
 
 /// `base` with the given flat fields set on top of it.
 #[track_caller]
-pub(crate) fn with_fields(base: &AgentHook, fields: Value) -> AgentHook {
+pub fn with_fields(base: &AgentHook, fields: Value) -> AgentHook {
     let mut flat = serde_json::to_value(base).expect("a hook serializes");
     let (Some(flat_fields), Value::Object(fields)) = (flat.as_object_mut(), fields) else {
         panic!("flat hook fields are an object");

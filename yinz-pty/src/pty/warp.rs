@@ -823,8 +823,7 @@ pub(super) fn strand_pane_after_warp(
             "\u{1b}[33mThe process is still running — recover it with `{recovery}`\u{1b}[0m\r\n"
         ));
     }
-    send_pane_error_to_screen(pty.bus.senders.clone(), terminal_id, message, run_command)
-        .non_fatal();
+    send_pane_error_to_screen(&pty.bus.senders, terminal_id, message, run_command).non_fatal();
 }
 
 pub(super) fn warp_restart_command(pty: &Pty, terminal_id: TerminalId) -> RunCommand {

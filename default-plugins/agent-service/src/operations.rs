@@ -1,8 +1,6 @@
 use crate::{Host, State};
 use agent_proto::{
-    agents,
-    pane_operations::{plan_swap, PaneDirection, PanePosition},
-    panes,
+    agents, panes,
     projects::{self, Probed, Project, Registry},
     store::{self, Backend, TabProject},
 };
@@ -130,14 +128,7 @@ pub fn operation(
         "pane_swap" => {
             let first = pane_id(args, "first", "invalid first pane: ")?;
             let second = pane_id(args, "second", "invalid second pane: ")?;
-            let direction =
-                plan_swap(&positions(&session), first, second).map_err(|error| anyhow!(error))?;
-            let direction = match direction {
-                PaneDirection::Left => Direction::Left,
-                PaneDirection::Right => Direction::Right,
-                PaneDirection::Up => Direction::Up,
-                PaneDirection::Down => Direction::Down,
-            };
+            let direction = plan_swap(&session, first, second)?;
             host.command(PluginCommand::MovePaneWithPaneIdInDirection(
                 first, direction,
             ))?;
@@ -370,27 +361,85 @@ fn find(session: &SessionInfo, id: PaneId) -> Result<&PaneInfo> {
         .ok_or_else(|| anyhow!("pane is unavailable"))
 }
 
-fn positions(session: &SessionInfo) -> Vec<PanePosition> {
-    session
-        .tabs
-        .iter()
-        .flat_map(|tab| {
-            let panes = session.panes.panes.get(&tab.position);
-            panes.into_iter().flatten().map(|pane| PanePosition {
-                id: pane.id,
-                tab_position: Some(tab.position),
-                x: pane.geometry.outer.x.get(),
-                y: pane.geometry.outer.y.get(),
-                columns: pane.geometry.outer.columns.get(),
-                rows: pane.geometry.outer.rows.get(),
-                visible: !pane.focus.is_suppressed,
-                selectable: pane.focus.is_selectable,
-                floating: pane.focus.is_floating,
-                fullscreen: tab.is_fullscreen_active,
-                floating_layer_visible: tab.are_floating_panes_visible,
+/// Both sides of the shared edge must have exactly one eligible neighbor.
+fn plan_swap(session: &SessionInfo, first_id: PaneId, second_id: PaneId) -> Result<Direction> {
+    if first_id == second_id {
+        return Err(anyhow!("swap_panes needs two different panes"));
+    }
+    let locate = |id| {
+        session
+            .tabs
+            .iter()
+            .find_map(|tab| {
+                let panes = session.panes.panes.get(&tab.position)?;
+                let pane = panes.iter().find(|pane| pane.id == id)?;
+                Some((tab, panes, pane))
             })
-        })
-        .collect()
+            .context("pane is not in the current session; call list_session again")
+    };
+    let (tab, panes, first) = locate(first_id)?;
+    let (other_tab, _, second) = locate(second_id)?;
+    if tab.position != other_tab.position {
+        return Err(anyhow!("swap_panes needs both panes in the same tab"));
+    }
+    let eligible = |pane: &PaneInfo| {
+        !pane.focus.is_suppressed && pane.focus.is_selectable && !pane.focus.is_floating
+    };
+    if tab.is_fullscreen_active
+        || tab.are_floating_panes_visible
+        || !eligible(first)
+        || !eligible(second)
+    {
+        return Err(anyhow!(
+            "swap_panes only supports visible selectable tiled panes"
+        ));
+    }
+    let direction = adjacent_direction(first, second)
+        .context("panes are not adjacent; do not retry with move_pane")?;
+    let opposite = adjacent_direction(second, first).expect("adjacency is symmetric");
+    for (source, edge) in [(first, direction), (second, opposite)] {
+        let neighbors = panes
+            .iter()
+            .filter(|pane| {
+                pane.id != source.id
+                    && eligible(pane)
+                    && adjacent_direction(source, pane) == Some(edge)
+            })
+            .count();
+        if neighbors != 1 {
+            return Err(anyhow!(
+                "the requested edge has multiple adjacent panes; swap is ambiguous"
+            ));
+        }
+    }
+    Ok(direction)
+}
+
+fn adjacent_direction(first: &PaneInfo, second: &PaneInfo) -> Option<Direction> {
+    let bounds = |rect: PaneInfoRect| {
+        let (x, y) = (rect.x.get(), rect.y.get());
+        (
+            x,
+            y,
+            x.saturating_add(rect.columns.get()),
+            y.saturating_add(rect.rows.get()),
+        )
+    };
+    let (left, top, right, bottom) = bounds(first.geometry.outer);
+    let (other_left, other_top, other_right, other_bottom) = bounds(second.geometry.outer);
+    let rows_overlap = top < other_bottom && other_top < bottom;
+    let columns_overlap = left < other_right && other_left < right;
+    if other_right == left && rows_overlap {
+        Some(Direction::Left)
+    } else if right == other_left && rows_overlap {
+        Some(Direction::Right)
+    } else if other_bottom == top && columns_overlap {
+        Some(Direction::Up)
+    } else if bottom == other_top && columns_overlap {
+        Some(Direction::Down)
+    } else {
+        None
+    }
 }
 
 fn text<'a>(args: &'a Value, name: &str) -> Result<&'a str> {

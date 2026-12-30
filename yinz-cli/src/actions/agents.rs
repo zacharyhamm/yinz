@@ -1,5 +1,5 @@
 //! Translate native agent reports while retaining hook validation and input limits.
-use super::parse_pane_id;
+use super::caller_pane_id;
 use std::path::PathBuf;
 use yinz_types::agent::{AgentHook, AgentInfo, AgentSource, AgentState};
 use yinz_types::data::PaneId;
@@ -18,8 +18,7 @@ pub fn actions_from_hook_report(
     observe: impl FnOnce(&str, PaneId, AgentHook),
 ) -> Result<Vec<Action>, String> {
     use std::io::Read;
-    let pane_id =
-        parse_pane_id(pane_id.ok_or("No --pane-id provided and no resolved caller pane")?)?;
+    let pane_id = caller_pane_id(pane_id)?;
     let kind = agent_kind(kind);
     let mut json = String::new();
     std::io::stdin()
@@ -49,11 +48,7 @@ pub(super) fn agent_report(
     if hook_json {
         return actions_from_hook_report(pane_id.as_deref(), kind.as_deref(), |_, _, _| {});
     }
-    let pane_id_str = match pane_id {
-        Some(id) => id,
-        None => return Err("No --pane-id provided and no resolved caller pane".to_string()),
-    };
-    let pane_id = parse_pane_id(&pane_id_str)?;
+    let pane_id = caller_pane_id(pane_id.as_deref())?;
     let kind = agent_kind(kind.as_deref());
     let agent = if clear {
         None

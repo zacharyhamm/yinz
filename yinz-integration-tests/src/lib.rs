@@ -5,6 +5,8 @@ pub mod fake_client_os_api;
 pub mod fake_pty;
 pub mod fake_server_os_api;
 pub mod harness;
+#[path = "../../yinz-test-support/fixtures/hook_fixtures.rs"]
+pub mod hook_fixtures;
 pub mod keys;
 pub mod kitty_protocol;
 pub mod nested;

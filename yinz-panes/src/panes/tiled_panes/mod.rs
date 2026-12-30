@@ -13,7 +13,7 @@ mod pane_resizer_test_mock;
 mod pane_resizer_tests;
 
 use crate::resize_pty;
-use tiled_pane_grid::{split, TiledPaneGrid, RESIZE_PERCENT};
+use tiled_pane_grid::{split, Navigation, TiledPaneGrid, RESIZE_PERCENT};
 
 use crate::{
     layout_applier::offset_viewport_for_ui_panes,
@@ -39,8 +39,7 @@ use yinz_types::{
 };
 use {
     yinz_types::data::ModeInfo, yinz_types::data::PaneInfo, yinz_types::input::command::RunCommand,
-    yinz_types::input::layout::Run, yinz_types::input::layout::RunPluginOrAlias,
-    yinz_types::input::options::PaneFrameStyle,
+    yinz_types::input::layout::Run, yinz_types::input::options::PaneFrameStyle,
 };
 
 use std::{
@@ -358,7 +357,8 @@ impl TiledPanes {
         // move clients from the previously active pane to the new pane we just inserted
         if let Some(previously_active_pane) = previously_active_pane.as_ref() {
             let previously_active_pane_id = previously_active_pane.pid();
-            self.move_clients_between_panes(previously_active_pane_id, pane_id);
+            self.active_panes
+                .move_clients(previously_active_pane_id, pane_id, &self.panes);
         }
         previously_active_pane
     }
@@ -394,7 +394,8 @@ impl TiledPanes {
         });
 
         // move clients from the previously active pane to the new pane we just inserted
-        self.move_clients_between_panes(pane_id, with_pane_id);
+        self.active_panes
+            .move_clients(pane_id, with_pane_id, &self.panes);
         self.reapply_pane_frames();
         removed_pane
     }
@@ -625,12 +626,7 @@ impl TiledPanes {
         })
     }
     pub fn room_left_in_stack_of_pane_id(&mut self, pane_id: &PaneId) -> Option<usize> {
-        let mut pane_grid = TiledPaneGrid::new(
-            &mut self.panes,
-            &self.panes_to_hide,
-            display_area_viewport(&self.context.display_area),
-            self.context.viewport.get(),
-        );
+        let mut pane_grid = self.grid();
         pane_grid.room_left_in_stack_of_pane_id(pane_id)
     }
 
@@ -660,12 +656,7 @@ impl TiledPanes {
     ) -> Vec<Box<dyn Pane>> {
         let mut not_placed = vec![];
         for mut pane in panes {
-            let mut pane_grid = TiledPaneGrid::new(
-                &mut self.panes,
-                &self.panes_to_hide,
-                display_area_viewport(&self.context.display_area),
-                self.context.viewport.get(),
-            );
+            let mut pane_grid = self.grid();
             match pane_grid.make_room_in_stack_of_pane_id_for_pane(pane_id_in_stack) {
                 Ok(new_pane_geom) => {
                     pane.set_geom(new_pane_geom);
@@ -751,12 +742,7 @@ impl TiledPanes {
                 self.add_pane_to_stack_of_pane_id(pane_id, pane, id)
             },
             Some(NewPaneSpot::InStack(member)) => {
-                let mut pane_grid = TiledPaneGrid::new(
-                    &mut self.panes,
-                    &self.panes_to_hide,
-                    display_area_viewport(&self.context.display_area),
-                    self.context.viewport.get(),
-                );
+                let mut pane_grid = self.grid();
                 let new_pane_geom = match member {
                     Some(member) => pane_grid.make_room_in_stack_of_pane_id_for_pane(&member),
                     None => pane_grid.make_room_in_stack_for_pane(),
@@ -2286,110 +2272,69 @@ impl TiledPanes {
         result
     }
 
-    pub fn focus_next_pane(&mut self, client_id: ClientId) {
-        let Some(active_pane_id) = self.get_active_pane_id(client_id) else {
+    pub fn cycle_focus(&mut self, client_id: ClientId, forward: bool) {
+        self.with_fullscreen_restored(client_id, |panes| {
+            panes.cycle_tiled_focus(client_id, forward);
+        });
+    }
+    fn cycle_tiled_focus(&mut self, client_id: ClientId, forward: bool) {
+        let Some(active) = self.get_active_pane_id(client_id) else {
             return;
         };
-        let next_active_pane_id = {
-            let pane_grid = TiledPaneGrid::new(
-                &mut self.panes,
-                &self.panes_to_hide,
-                display_area_viewport(&self.context.display_area),
-                self.context.viewport.get(),
-            );
-            pane_grid.next_selectable_pane_id(&active_pane_id)
-        };
-        let Some(next_active_pane_id) = next_active_pane_id else {
+        let Some(next) = self.grid().cycle_target(active, forward) else {
             return;
         };
-        if self
-            .panes
-            .get(&next_active_pane_id)
-            .map(|p| p.current_geom().is_stacked())
-            .unwrap_or(false)
-        {
-            let _ = StackedPanes::new_from_btreemap(&mut self.panes, &self.panes_to_hide)
-                .expand_pane(&next_active_pane_id);
-            self.reapply_pane_frames();
+        self.expand_if_stacked(next);
+        if active != next {
+            self.active_panes.set_last_pane(client_id, active);
         }
-
-        if active_pane_id != next_active_pane_id {
-            self.active_panes.set_last_pane(client_id, active_pane_id);
-        }
-        self.active_panes
-            .insert(client_id, next_active_pane_id, &self.panes);
-        self.set_pane_active_at(next_active_pane_id);
+        self.active_panes.insert(client_id, next, &self.panes);
+        self.set_pane_active_at(next);
         self.reset_boundaries();
     }
-    pub fn focus_previous_pane(&mut self, client_id: ClientId) {
-        let Some(active_pane_id) = self.get_active_pane_id(client_id) else {
-            return;
-        };
-        let next_active_pane_id = {
-            let pane_grid = TiledPaneGrid::new(
-                &mut self.panes,
-                &self.panes_to_hide,
-                display_area_viewport(&self.context.display_area),
-                self.context.viewport.get(),
-            );
-            pane_grid.previous_selectable_pane_id(&active_pane_id)
-        };
-        let Some(next_active_pane_id) = next_active_pane_id else {
-            return;
-        };
-
+    fn expand_if_stacked(&mut self, id: PaneId) {
         if self
             .panes
-            .get(&next_active_pane_id)
-            .map(|p| p.current_geom().is_stacked())
-            .unwrap_or(false)
+            .get(&id)
+            .is_some_and(|pane| pane.current_geom().is_stacked())
         {
             let _ = StackedPanes::new_from_btreemap(&mut self.panes, &self.panes_to_hide)
-                .expand_pane(&next_active_pane_id);
+                .expand_pane(&id);
             self.reapply_pane_frames();
         }
-        if active_pane_id != next_active_pane_id {
-            self.active_panes.set_last_pane(client_id, active_pane_id);
-        }
-        self.active_panes
-            .insert(client_id, next_active_pane_id, &self.panes);
-        self.set_pane_active_at(next_active_pane_id);
-        self.reset_boundaries();
     }
     pub fn focus_last_pane(&mut self, client_id: ClientId) {
-        let Some(last_pane_id) = self.get_last_pane_id(client_id) else {
-            self.focus_previous_pane(client_id);
-            return;
-        };
-
-        // active_panes is cleared when the last pane is removed, but last_panes is not, so
-        // get_last_pane_id can hand us an id with nothing focused to move away from
-        let Some(&previously_active_pane_id) = self.active_panes.get(&client_id) else {
-            return;
-        };
-        if !self.panes.contains_key(&last_pane_id) || last_pane_id == previously_active_pane_id {
-            self.focus_previous_pane(client_id);
-            return;
+        self.with_fullscreen_restored(client_id, |panes| {
+            let Some(active) = panes.get_active_pane_id(client_id) else {
+                return;
+            };
+            if let Some(last) = panes.get_last_pane_id(client_id)
+                && last != active
+                && panes.panes.contains_key(&last)
+            {
+                panes.focus_and_repaint(last, client_id, true);
+            } else {
+                panes.cycle_tiled_focus(client_id, false);
+            }
+        });
+    }
+    fn focus_and_repaint(&mut self, next: PaneId, client_id: ClientId, sync_stack: bool) {
+        // Clear the previous focus decoration and any other client's cursor.
+        if let Some(id) = self.get_active_pane_id(client_id)
+            && let Some(previous) = self.panes.get_mut(&id)
+        {
+            previous.render_full_viewport();
         }
-
-        if let Some(previously_active_pane) = self.panes.get_mut(&previously_active_pane_id) {
-            previously_active_pane.render_full_viewport();
-        }
-        let Some(next_active_pane) = self.panes.get_mut(&last_pane_id) else {
+        let Some(pane) = self.panes.get_mut(&next) else {
             return;
         };
-        let stacked = next_active_pane.current_geom().stacked;
-        // we render the full viewport to remove any ui elements that might have been
-        // there before (eg. another user's cursor)
-        next_active_pane.render_full_viewport();
-
-        self.focus_pane(last_pane_id, client_id);
-        self.set_pane_active_at(last_pane_id);
-        if let Some(stack_id) = stacked {
-            // we do this because a stack pane focus change also changes its
-            // geometry and we need to let the pty know about this (like in a
-            // normal size change)
-            self.focus_pane_for_all_clients_in_stack(last_pane_id, stack_id);
+        let stacked = pane.current_geom().stacked;
+        pane.render_full_viewport();
+        self.focus_pane(next, client_id);
+        self.set_pane_active_at(next);
+        if sync_stack && let Some(stack_id) = stacked {
+            // Moving inside a stack changes geometry for every client and its PTY.
+            self.focus_pane_for_all_clients_in_stack(next, stack_id);
             self.reapply_pane_frames();
         }
     }
@@ -2405,37 +2350,13 @@ impl TiledPanes {
         })
     }
     pub fn focus_pane_on_edge(&mut self, direction: Direction, client_id: ClientId) {
-        let pane_grid = TiledPaneGrid::new(
-            &mut self.panes,
-            &self.panes_to_hide,
-            display_area_viewport(&self.context.display_area),
-            self.context.viewport.get(),
-        );
-        let Some(next_index) = pane_grid.pane_id_on_edge(direction) else {
-            return;
-        };
-        // render previously active pane so that its frame does not remain actively
-        // colored
-        let Some(&previously_active_pane_id) = self.active_panes.get(&client_id) else {
-            return;
-        };
-        let Some(previously_active_pane) = self.panes.get_mut(&previously_active_pane_id) else {
-            return;
-        };
-
-        // we render the full viewport to remove any ui elements that might have been
-        // there before (eg. another user's cursor)
-        previously_active_pane.render_full_viewport();
-
-        let Some(next_active_pane) = self.panes.get_mut(&next_index) else {
-            return;
-        };
-        // we render the full viewport to remove any ui elements that might have been
-        // there before (eg. another user's cursor)
-        next_active_pane.render_full_viewport();
-
-        self.focus_pane(next_index, client_id);
-        self.set_pane_active_at(next_index);
+        if self
+            .get_active_pane_id(client_id)
+            .is_some_and(|id| self.panes.contains_key(&id))
+            && let Some(next) = self.grid().pane_id_on_edge(direction)
+        {
+            self.focus_and_repaint(next, client_id, false);
+        }
     }
     pub fn focus_pane_adjacent_to(
         &mut self,
@@ -2443,181 +2364,26 @@ impl TiledPanes {
         direction: Direction,
         client_id: ClientId,
     ) -> Option<PaneId> {
-        if !self.panes.contains_key(&pane_id) {
-            return None;
-        }
-        let pane_grid = TiledPaneGrid::new(
-            &mut self.panes,
-            &self.panes_to_hide,
-            display_area_viewport(&self.context.display_area),
-            self.context.viewport.get(),
-        );
-        let next_index = match direction {
-            Direction::Left => pane_grid.next_selectable_pane_id_to_the_left(&pane_id),
-            Direction::Down => pane_grid.next_selectable_pane_id_below(&pane_id, false, true),
-            Direction::Up => pane_grid.next_selectable_pane_id_above(&pane_id, false, true),
-            Direction::Right => pane_grid.next_selectable_pane_id_to_the_right(&pane_id),
-        }?;
-        if let Some(previously_active_pane) = self
-            .active_panes
-            .get(&client_id)
-            .copied()
-            .and_then(|active_pane_id| self.panes.get_mut(&active_pane_id))
-        {
-            previously_active_pane.render_full_viewport();
-        }
-        if let Some(next_active_pane) = self.panes.get_mut(&next_index) {
-            next_active_pane.render_full_viewport();
-        }
-        self.focus_pane(next_index, client_id);
-        self.set_pane_active_at(next_index);
-        Some(next_index)
+        let next = self
+            .grid()
+            .navigation_target(pane_id, direction, Navigation::FocusAdjacent)?;
+        self.focus_and_repaint(next, client_id, false);
+        Some(next)
     }
-    pub fn move_focus_left(&mut self, client_id: ClientId) -> bool {
-        match self.get_active_pane_id(client_id) {
-            Some(active_pane_id) => {
-                let pane_grid = TiledPaneGrid::new(
-                    &mut self.panes,
-                    &self.panes_to_hide,
-                    display_area_viewport(&self.context.display_area),
-                    self.context.viewport.get(),
-                );
-                let next_index = pane_grid.next_selectable_pane_id_to_the_left(&active_pane_id);
-                match next_index {
-                    Some(p) => {
-                        if let Some(previously_active_pane) = self.panes.get_mut(&active_pane_id) {
-                            previously_active_pane.render_full_viewport();
-                        }
-
-                        if let Some(next_active_pane) = self.panes.get_mut(&p) {
-                            next_active_pane.render_full_viewport();
-                        }
-
-                        self.focus_pane(p, client_id);
-                        self.set_pane_active_at(p);
-
-                        true
-                    },
-                    None => false,
-                }
-            },
-            None => false,
-        }
-    }
-    pub fn move_focus_down(&mut self, client_id: ClientId) -> bool {
-        match self.get_active_pane_id(client_id) {
-            Some(active_pane_id) => {
-                let mut pane_grid = TiledPaneGrid::new(
-                    &mut self.panes,
-                    &self.panes_to_hide,
-                    display_area_viewport(&self.context.display_area),
-                    self.context.viewport.get(),
-                );
-                let next_index = pane_grid
-                    .next_selectable_pane_id_below(&active_pane_id, false, true)
-                    .or_else(|| pane_grid.progress_stack_down_if_in_stack(&active_pane_id, true));
-                match next_index {
-                    Some(p) => {
-                        if let Some(previously_active_pane) = self.panes.get_mut(&active_pane_id) {
-                            previously_active_pane.render_full_viewport();
-                        }
-
-                        let mut next_active_pane_stack_id = None;
-                        if let Some(next_active_pane) = self.panes.get_mut(&p) {
-                            next_active_pane_stack_id = next_active_pane.current_geom().stacked;
-                            next_active_pane.render_full_viewport();
-                        }
-
-                        self.focus_pane(p, client_id);
-                        self.set_pane_active_at(p);
-                        if let Some(stack_id) = next_active_pane_stack_id {
-                            // we do this because a stack pane focus change also changes its
-                            // geometry and we need to let the pty know about this (like in a
-                            // normal size change)
-                            self.focus_pane_for_all_clients_in_stack(p, stack_id);
-                            self.reapply_pane_frames();
-                        }
-
-                        true
-                    },
-                    None => false,
-                }
-            },
-            None => false,
-        }
-    }
-    pub fn move_focus_up(&mut self, client_id: ClientId) -> bool {
-        match self.get_active_pane_id(client_id) {
-            Some(active_pane_id) => {
-                let mut pane_grid = TiledPaneGrid::new(
-                    &mut self.panes,
-                    &self.panes_to_hide,
-                    display_area_viewport(&self.context.display_area),
-                    self.context.viewport.get(),
-                );
-                let next_index = pane_grid
-                    .next_selectable_pane_id_above(&active_pane_id, false, true)
-                    .or_else(|| pane_grid.progress_stack_up_if_in_stack(&active_pane_id, true));
-                match next_index {
-                    Some(p) => {
-                        if let Some(previously_active_pane) = self.panes.get_mut(&active_pane_id) {
-                            previously_active_pane.render_full_viewport();
-                        }
-
-                        let mut next_active_pane_stack_id = None;
-                        if let Some(next_active_pane) = self.panes.get_mut(&p) {
-                            next_active_pane_stack_id = next_active_pane.current_geom().stacked;
-                            next_active_pane.render_full_viewport();
-                        }
-
-                        self.focus_pane(p, client_id);
-                        self.set_pane_active_at(p);
-                        if let Some(stack_id) = next_active_pane_stack_id {
-                            // we do this because a stack pane focus change also changes its
-                            // geometry and we need to let the pty know about this (like in a
-                            // normal size change)
-                            self.focus_pane_for_all_clients_in_stack(p, stack_id);
-                            self.reapply_pane_frames();
-                        }
-
-                        true
-                    },
-                    None => false,
-                }
-            },
-            None => false,
-        }
-    }
-    pub fn move_focus_right(&mut self, client_id: ClientId) -> bool {
-        match self.get_active_pane_id(client_id) {
-            Some(active_pane_id) => {
-                let pane_grid = TiledPaneGrid::new(
-                    &mut self.panes,
-                    &self.panes_to_hide,
-                    display_area_viewport(&self.context.display_area),
-                    self.context.viewport.get(),
-                );
-                let next_index = pane_grid.next_selectable_pane_id_to_the_right(&active_pane_id);
-                match next_index {
-                    Some(p) => {
-                        if let Some(previously_active_pane) = self.panes.get_mut(&active_pane_id) {
-                            previously_active_pane.render_full_viewport();
-                        }
-
-                        if let Some(next_active_pane) = self.panes.get_mut(&p) {
-                            next_active_pane.render_full_viewport();
-                        }
-
-                        self.focus_pane(p, client_id);
-                        self.set_pane_active_at(p);
-
-                        true
-                    },
-                    None => false,
-                }
-            },
-            None => false,
-        }
+    pub fn move_focus(&mut self, client_id: ClientId, direction: Direction) -> bool {
+        self.with_fullscreen_restored(client_id, |panes| {
+            let Some(active) = panes.get_active_pane_id(client_id) else {
+                return false;
+            };
+            let Some(next) = panes
+                .grid()
+                .navigation_target(active, direction, Navigation::Focus)
+            else {
+                return false;
+            };
+            panes.focus_and_repaint(next, client_id, direction.is_vertical());
+            true
+        })
     }
     /// Exchange the on-screen positions of two panes: each takes the other's geometry and
     /// geometry override, is told its new size, and is marked for render. Focus and frames are
@@ -2673,126 +2439,34 @@ impl TiledPanes {
         }
     }
     pub fn move_pane(&mut self, search_backwards: bool, pane_id: PaneId) {
-        let new_position_id = {
-            let pane_grid = TiledPaneGrid::new(
-                &mut self.panes,
-                &self.panes_to_hide,
-                display_area_viewport(&self.context.display_area),
-                self.context.viewport.get(),
-            );
-            if search_backwards {
-                pane_grid.previous_selectable_pane_id(&pane_id)
-            } else {
-                pane_grid.next_selectable_pane_id(&pane_id)
-            }
-        };
-        let Some(new_position_id) = new_position_id else {
-            return;
-        };
-        if self
-            .panes
-            .get(&new_position_id)
-            .map(|p| p.current_geom().is_stacked())
-            .unwrap_or(false)
-        {
-            let _ = StackedPanes::new_from_btreemap(&mut self.panes, &self.panes_to_hide)
-                .expand_pane(&new_position_id);
-            self.reapply_pane_frames();
+        if let Some(target) = self.grid().cycle_target(pane_id, !search_backwards) {
+            self.expand_if_stacked(target);
+            self.move_pane_to(pane_id, target);
         }
-
-        self.swap_pane_geoms(pane_id, new_position_id).non_fatal();
+    }
+    pub fn move_pane_in_direction(&mut self, pane_id: PaneId, direction: Direction) {
+        if let Some(target) =
+            self.grid()
+                .navigation_target(pane_id, direction, Navigation::MovePane)
+        {
+            self.move_pane_to(pane_id, target);
+        }
+    }
+    fn move_pane_to(&mut self, pane_id: PaneId, target: PaneId) {
+        self.swap_pane_geoms(pane_id, target).non_fatal();
         self.reapply_pane_focus();
         self.set_pane_frames(self.pane_frame_style);
     }
-    pub fn move_pane_down(&mut self, pane_id: PaneId) {
-        let mut pane_grid = TiledPaneGrid::new(
-            &mut self.panes,
-            &self.panes_to_hide,
-            display_area_viewport(&self.context.display_area),
-            self.context.viewport.get(),
-        );
-        let next_index = pane_grid
-            .next_selectable_pane_id_below(&pane_id, false, false)
-            .or_else(|| pane_grid.progress_stack_down_if_in_stack(&pane_id, false));
-        if let Some(p) = next_index {
-            self.swap_pane_geoms(pane_id, p).non_fatal();
-            self.reapply_pane_focus();
-            self.set_pane_frames(self.pane_frame_style);
-        }
-    }
-    pub fn move_pane_left(&mut self, pane_id: PaneId) {
-        let pane_grid = TiledPaneGrid::new(
-            &mut self.panes,
-            &self.panes_to_hide,
-            display_area_viewport(&self.context.display_area),
-            self.context.viewport.get(),
-        );
-        let next_index = pane_grid.next_selectable_pane_id_to_the_left(&pane_id);
-        if let Some(p) = next_index {
-            self.swap_pane_geoms(pane_id, p).non_fatal();
-            self.reapply_pane_focus();
-            self.set_pane_frames(self.pane_frame_style);
-        }
-    }
-    pub fn move_pane_right(&mut self, pane_id: PaneId) {
-        let pane_grid = TiledPaneGrid::new(
-            &mut self.panes,
-            &self.panes_to_hide,
-            display_area_viewport(&self.context.display_area),
-            self.context.viewport.get(),
-        );
-        let next_index = pane_grid.next_selectable_pane_id_to_the_right(&pane_id);
-        if let Some(p) = next_index {
-            self.swap_pane_geoms(pane_id, p).non_fatal();
-            self.reapply_pane_focus();
-            self.set_pane_frames(self.pane_frame_style);
-        }
-    }
-    pub fn move_pane_up(&mut self, pane_id: PaneId) {
-        let mut pane_grid = TiledPaneGrid::new(
-            &mut self.panes,
-            &self.panes_to_hide,
-            display_area_viewport(&self.context.display_area),
-            self.context.viewport.get(),
-        );
-        let next_index = pane_grid
-            .next_selectable_pane_id_above(&pane_id, false, false)
-            .or_else(|| pane_grid.progress_stack_up_if_in_stack(&pane_id, false));
-        if let Some(p) = next_index {
-            self.swap_pane_geoms(pane_id, p).non_fatal();
-            self.reapply_pane_focus();
-            self.set_pane_frames(self.pane_frame_style);
-        }
-    }
     pub fn move_clients_out_of_pane(&mut self, pane_id: PaneId) {
-        let active_panes: Vec<(ClientId, PaneId)> = self
-            .active_panes
-            .iter()
-            .map(|(cid, pid)| (*cid, *pid))
-            .collect();
-        let clients_need_to_be_moved = active_panes.iter().any(|(_c_id, p_id)| *p_id == pane_id);
-        if !clients_need_to_be_moved {
+        let clients = self.active_panes.clients_focused_on(&pane_id);
+        if clients.is_empty() {
             return;
         }
-
-        // find the most recently active pane
-        let mut next_active_pane_candidates: Vec<(&PaneId, &Box<dyn Pane>)> = self
-            .panes
-            .iter()
-            .filter(|(p_id, p)| !self.panes_to_hide.contains(p_id) && p.selectable())
-            .collect();
-        next_active_pane_candidates.sort_by(|(_pane_id_a, pane_a), (_pane_id_b, pane_b)| {
-            pane_a.active_at().cmp(&pane_b.active_at())
-        });
-        let next_active_pane_id = next_active_pane_candidates
-            .last()
-            .map(|(pane_id, _pane)| **pane_id);
-        let last_active_pane_id = next_active_pane_candidates
-            .iter()
-            .rev()
-            .nth(1)
-            .map(|(pane_id, _pane)| **pane_id);
-
+        let (next_active_pane_id, last_active_pane_id) = ActivePanes::most_recent(
+            self.panes
+                .iter()
+                .filter(|(id, _)| !self.panes_to_hide.contains(id)),
+        );
         match next_active_pane_id {
             Some(next_active_pane_id) => {
                 if self
@@ -2803,14 +2477,12 @@ impl TiledPanes {
                 {
                     self.expand_pane_in_stack(next_active_pane_id);
                 }
-                for (client_id, active_pane_id) in active_panes {
-                    if active_pane_id == pane_id {
+                for client_id in clients {
+                    self.active_panes
+                        .insert(client_id, next_active_pane_id, &self.panes);
+                    if let Some(last_active_pane_id) = last_active_pane_id {
                         self.active_panes
-                            .insert(client_id, next_active_pane_id, &self.panes);
-                        if let Some(last_active_pane_id) = last_active_pane_id {
-                            self.active_panes
-                                .set_last_pane(client_id, last_active_pane_id);
-                        }
+                            .set_last_pane(client_id, last_active_pane_id);
                     }
                 }
             },
@@ -2887,45 +2559,27 @@ impl TiledPanes {
             self.rerun_layout_solver_and_rerender();
         }
     }
-    pub fn toggle_active_pane_fullscreen(&mut self, client_id: ClientId) {
-        if let Some(active_pane_id) = self.get_active_pane_id(client_id) {
-            self.toggle_pane_fullscreen(active_pane_id);
-        }
-    }
-
-    pub fn toggle_active_pane_no_ui_fullscreen(&mut self, client_id: ClientId) {
-        if let Some(active_pane_id) = self.get_active_pane_id(client_id) {
-            self.toggle_pane_no_ui_fullscreen(active_pane_id);
+    pub fn toggle_active_fullscreen(&mut self, client_id: ClientId, covers_ui: bool) {
+        if let Some(pane_id) = self.get_active_pane_id(client_id) {
+            self.toggle_fullscreen_of(pane_id, covers_ui);
         }
     }
 
     pub fn toggle_pane_fullscreen(&mut self, pane_id: PaneId) {
-        if !self.panes.contains_key(&pane_id) {
-            return;
-        }
-        if self.fullscreen_is_active.is_some() {
-            let was_no_ui = self.fullscreen_covers_ui.get();
-            self.unset_fullscreen();
-            if was_no_ui {
-                self.set_fullscreen(pane_id, false);
-            }
-        } else {
-            self.set_fullscreen(pane_id, false);
-        }
+        self.toggle_fullscreen_of(pane_id, false);
+    }
+    pub fn toggle_pane_no_ui_fullscreen(&mut self, pane_id: PaneId) {
+        self.toggle_fullscreen_of(pane_id, true);
     }
 
-    pub fn toggle_pane_no_ui_fullscreen(&mut self, pane_id: PaneId) {
+    pub fn toggle_fullscreen_of(&mut self, pane_id: PaneId, covers_ui: bool) {
         if !self.panes.contains_key(&pane_id) {
             return;
         }
-        if self.fullscreen_is_active.is_some() {
-            let was_no_ui = self.fullscreen_covers_ui.get();
-            self.unset_fullscreen();
-            if !was_no_ui {
-                self.set_fullscreen(pane_id, true);
-            }
-        } else {
-            self.set_fullscreen(pane_id, true);
+        let collapse = self.fullscreen_is_active() && self.fullscreen_covers_ui() == covers_ui;
+        self.unset_fullscreen();
+        if !collapse {
+            self.set_fullscreen(pane_id, covers_ui);
         }
     }
 
@@ -3016,65 +2670,21 @@ impl TiledPanes {
         self.resize(display_area).non_fatal();
     }
 
-    fn reenter_active_pane_fullscreen(&mut self, client_id: ClientId, covers_ui: bool) {
-        if covers_ui {
-            self.toggle_active_pane_no_ui_fullscreen(client_id);
-        } else {
-            self.toggle_active_pane_fullscreen(client_id);
+    /// Navigate the underlying grid and restore the original fullscreen mode even
+    /// when the move found no destination.
+    fn with_fullscreen_restored<T>(
+        &mut self,
+        client_id: ClientId,
+        navigate: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        if !self.fullscreen_is_active() {
+            return navigate(self);
         }
-    }
-
-    pub fn focus_pane_left_fullscreen(&mut self, client_id: ClientId) -> bool {
         let covers_ui = self.fullscreen_covers_ui.get();
         self.unset_fullscreen();
-        let ret = self.move_focus_left(client_id);
-        self.reenter_active_pane_fullscreen(client_id, covers_ui);
-        ret
-    }
-
-    pub fn focus_pane_right_fullscreen(&mut self, client_id: ClientId) -> bool {
-        let covers_ui = self.fullscreen_covers_ui.get();
-        self.unset_fullscreen();
-        let ret = self.move_focus_right(client_id);
-        self.reenter_active_pane_fullscreen(client_id, covers_ui);
-        ret
-    }
-
-    pub fn focus_pane_up_fullscreen(&mut self, client_id: ClientId) -> bool {
-        let covers_ui = self.fullscreen_covers_ui.get();
-        self.unset_fullscreen();
-        let ret = self.move_focus_up(client_id);
-        self.reenter_active_pane_fullscreen(client_id, covers_ui);
-        ret
-    }
-
-    pub fn focus_pane_down_fullscreen(&mut self, client_id: ClientId) -> bool {
-        let covers_ui = self.fullscreen_covers_ui.get();
-        self.unset_fullscreen();
-        let ret = self.move_focus_down(client_id);
-        self.reenter_active_pane_fullscreen(client_id, covers_ui);
-        ret
-    }
-
-    pub fn switch_next_pane_fullscreen(&mut self, client_id: ClientId) {
-        let covers_ui = self.fullscreen_covers_ui.get();
-        self.unset_fullscreen();
-        self.focus_next_pane(client_id);
-        self.reenter_active_pane_fullscreen(client_id, covers_ui);
-    }
-
-    pub fn switch_prev_pane_fullscreen(&mut self, client_id: ClientId) {
-        let covers_ui = self.fullscreen_covers_ui.get();
-        self.unset_fullscreen();
-        self.focus_previous_pane(client_id);
-        self.reenter_active_pane_fullscreen(client_id, covers_ui);
-    }
-
-    pub fn switch_last_pane_fullscreen(&mut self, client_id: ClientId) {
-        let covers_ui = self.fullscreen_covers_ui.get();
-        self.unset_fullscreen();
-        self.focus_last_pane(client_id);
-        self.reenter_active_pane_fullscreen(client_id, covers_ui);
+        let result = navigate(self);
+        self.toggle_active_fullscreen(client_id, covers_ui);
+        result
     }
 
     pub fn panes_to_hide_count(&self) -> usize {
@@ -3093,10 +2703,7 @@ impl TiledPanes {
     }
     pub fn drain(&mut self) -> BTreeMap<PaneId, Box<dyn Pane>> {
         self.unset_fullscreen();
-        match self.panes.iter().next().map(|(pid, _p)| *pid) {
-            Some(first_pid) => self.panes.split_off(&first_pid),
-            None => BTreeMap::new(),
-        }
+        std::mem::take(&mut self.panes)
     }
     pub fn active_panes(&self) -> ActivePanes {
         self.active_panes.clone()
@@ -3108,32 +2715,13 @@ impl TiledPanes {
         self.active_panes.forget_client(&client_id);
     }
     pub fn move_client_focus_to_existing_panes(&mut self) {
-        let existing_pane_ids: Vec<PaneId> = self.panes.keys().copied().collect();
-        let nonexisting_panes_that_are_focused = self
-            .active_panes
-            .values()
-            .filter(|pane_id| !existing_pane_ids.contains(pane_id))
-            .copied()
-            .collect::<Vec<_>>();
-        for pane_id in nonexisting_panes_that_are_focused {
+        for pane_id in self.active_panes.missing_panes(&self.panes) {
             self.move_clients_out_of_pane(pane_id);
         }
     }
     /// Have the clients that are away from this tab, and were on `from`, return to `to`.
     pub fn retarget_away_clients(&mut self, from: PaneId, to: PaneId) {
         self.active_panes.retarget_unseen(from, to);
-    }
-    fn move_clients_between_panes(&mut self, from_pane_id: PaneId, to_pane_id: PaneId) {
-        let clients_in_pane: Vec<ClientId> = self
-            .active_panes
-            .iter()
-            .filter(|(_cid, pid)| **pid == from_pane_id)
-            .map(|(cid, _pid)| *cid)
-            .collect();
-        for client_id in clients_in_pane {
-            self.active_panes.remove(&client_id, &self.panes);
-            self.active_panes.insert(client_id, to_pane_id, &self.panes);
-        }
     }
     /// The boundaries this client was last drawn, unless they were invalidated since.
     pub fn last_boundaries(&self, client_id: ClientId) -> Option<&Boundaries> {
@@ -3151,15 +2739,6 @@ impl TiledPanes {
     }
     pub fn reset_boundaries(&mut self) {
         self.client_id_to_boundaries.clear();
-    }
-    pub fn get_plugin_pane_id(&self, run_plugin_or_alias: &RunPluginOrAlias) -> Option<PaneId> {
-        self.panes
-            .iter()
-            .find(|(_id, pane)| {
-                pane.tooltip_owner().is_none()
-                    && run_plugin_or_alias.is_equivalent_to_run(pane.invoked_with())
-            })
-            .map(|(id, _)| *id)
     }
     pub fn pane_info(&self, current_pane_group: &HashMap<ClientId, Vec<PaneId>>) -> Vec<PaneInfo> {
         let mut pane_infos = vec![];
@@ -3203,44 +2782,6 @@ impl TiledPanes {
     ) -> Result<(HashSet<PaneId>, HashSet<PaneId>)> {
         StackedPanes::new_from_btreemap(&mut self.panes, &self.panes_to_hide)
             .stacked_pane_ids_under_and_over_flexible_panes()
-    }
-    pub fn next_selectable_pane_id_above(&mut self, pane_id: &PaneId) -> Option<PaneId> {
-        let pane_grid = TiledPaneGrid::new(
-            &mut self.panes,
-            &self.panes_to_hide,
-            display_area_viewport(&self.context.display_area),
-            self.context.viewport.get(),
-        );
-        let include_panes_in_stack = true;
-        pane_grid.next_selectable_pane_id_above(pane_id, include_panes_in_stack, false)
-    }
-    pub fn next_selectable_pane_id_below(&mut self, pane_id: &PaneId) -> Option<PaneId> {
-        let pane_grid = TiledPaneGrid::new(
-            &mut self.panes,
-            &self.panes_to_hide,
-            display_area_viewport(&self.context.display_area),
-            self.context.viewport.get(),
-        );
-        let include_panes_in_stack = true;
-        pane_grid.next_selectable_pane_id_below(pane_id, include_panes_in_stack, false)
-    }
-    pub fn next_selectable_pane_id_to_the_left(&mut self, pane_id: &PaneId) -> Option<PaneId> {
-        let pane_grid = TiledPaneGrid::new(
-            &mut self.panes,
-            &self.panes_to_hide,
-            display_area_viewport(&self.context.display_area),
-            self.context.viewport.get(),
-        );
-        pane_grid.next_selectable_pane_id_to_the_left(pane_id)
-    }
-    pub fn next_selectable_pane_id_to_the_right(&mut self, pane_id: &PaneId) -> Option<PaneId> {
-        let pane_grid = TiledPaneGrid::new(
-            &mut self.panes,
-            &self.panes_to_hide,
-            display_area_viewport(&self.context.display_area),
-            self.context.viewport.get(),
-        );
-        pane_grid.next_selectable_pane_id_to_the_right(pane_id)
     }
 }
 

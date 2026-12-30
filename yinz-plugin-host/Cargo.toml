@@ -40,7 +40,6 @@ http = { workspace = true }
 chrono = { workspace = true }
 crossbeam = { version = "0.8", default-features = false, features = ["crossbeam-channel", "std"] }
 kdl = { workspace = true }
-lazy_static = { workspace = true }
 log = { workspace = true }
 isahc = { workspace = true }
 notify-debouncer-full = { workspace = true }
@@ -52,7 +51,6 @@ sha2 = { workspace = true }
 strum = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["sync"] }
-unicode-width = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
 
@@ -71,7 +69,6 @@ yinz-bus = { path = "../yinz-bus", features = ["test-support"] }
 rusqlite = { version = "0.30", default-features = false, features = ["bundled"] }
 interprocess = { workspace = true }
 flate2 = "1.1.9"
-png = "0.17.16"
 regex = { workspace = true }
 hegeltest = "0.29.3"
 insta = "1.48"

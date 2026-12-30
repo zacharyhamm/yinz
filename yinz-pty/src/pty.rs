@@ -32,49 +32,6 @@ pub use thread_main::pty_thread_main;
 
 pub use yinz_bus::pty::*;
 
-/// A single pane's terminal has been spawned, or has failed to: put it on
-/// screen and tell the plugin that asked for it.
-fn finish_pane_spawn(
-    pty: &mut Pty,
-    mut pending: PendingPaneSpawn,
-    result: Result<(TerminalId, bool)>,
-) -> Result<()> {
-    let client_or_tab_index = pending.client_or_tab_index;
-    let err_context = move || format!("failed to spawn terminal for {client_or_tab_index:?}");
-    match result.with_context(err_context) {
-        Ok((terminal_id, starts_held)) => {
-            if let Some(completion) = pending.completion_tx.as_mut() {
-                completion.set_affected_pane_id(PaneId::Terminal(terminal_id));
-            }
-            let hold_for_command = starts_held.then(|| pending.run_command.clone()).flatten();
-            pty.announce_pane_opened(
-                terminal_id,
-                pending.run_command.as_ref(),
-                pending.open_file_payload.as_ref(),
-            )
-            .with_context(err_context)?;
-            pty.bus
-                .senders
-                .send_to_screen(pending.screen_instruction(terminal_id, hold_for_command))
-                .with_context(err_context)
-        },
-        Err(err) => {
-            if let Some(completion) = pending
-                .completion_tx
-                .as_mut()
-                .filter(|c| c.wait_for_agent_start)
-            {
-                completion.set_error_message(format!("agent process failed to start: {err:#}"));
-                if let Some((terminal_id, _)) = pane_start_failure(&err) {
-                    completion.set_affected_pane_id(PaneId::Terminal(terminal_id));
-                }
-            }
-            let run_command = pending.run_command.clone();
-            report_pane_start_failure(pty, err, run_command, Some(pending), err_context)
-        },
-    }
-}
-
 fn finish_command_rerun(
     pty: &mut Pty,
     pane_id: PaneId,
@@ -82,75 +39,22 @@ fn finish_command_rerun(
     result: Result<()>,
 ) -> Result<()> {
     let err_context = move || format!("failed to rerun command in pane {pane_id:?}");
-    match result.with_context(err_context) {
-        Ok(()) => Ok(()),
-        Err(err) => report_pane_start_failure(pty, err, Some(run_command), None, err_context),
-    }
-}
-
-/// A pane's command could not start. When the command shows start failures,
-/// the reason is written into the pane and the plugin that asked for it is
-/// told the command exited; `placeholder` is the pane to put up for that
-/// message when Screen has not seen one yet (a spawn, as opposed to a rerun).
-/// Otherwise a pane Screen has not seen is released, and one it has is left
-/// as it was.
-fn report_pane_start_failure(
-    pty: &mut Pty,
-    err: anyhow::Error,
-    run_command: Option<RunCommand>,
-    placeholder: Option<PendingPaneSpawn>,
-    err_context: impl Fn() -> String + Copy,
-) -> Result<()> {
-    let shows_start_failure = run_command
-        .as_ref()
-        .is_some_and(|command| command.shows_start_failure());
-    match pane_start_failure(&err) {
-        Some((terminal_id, message)) if shows_start_failure => {
-            if let Some(placeholder) = placeholder {
-                pty.bus
-                    .senders
-                    .send_to_screen(placeholder.screen_instruction(terminal_id, None))
+    if let Err(error) = result.with_context(err_context) {
+        match pane_start_failure(&error) {
+            Some((terminal_id, message)) if run_command.shows_start_failure() => {
+                pty.report_command_failure(terminal_id, message, run_command)
                     .with_context(err_context)?;
-            }
-            let Some(run_command) = run_command else {
-                return Ok(());
-            };
-            if let Some(originating_plugin) = run_command.originating_plugin.clone() {
-                pty.bus
-                    .senders
-                    .send_plugin_event(
-                        originating_plugin.plugin_id,
-                        originating_plugin.client_id,
-                        originating_plugin.generation,
-                        Event::CommandPaneExited(terminal_id, Some(2), originating_plugin.context),
-                    )
-                    .with_context(err_context)?;
-            }
-            send_pane_error_to_screen(pty.bus.senders.clone(), terminal_id, message, run_command)
-                .with_context(err_context)?;
-        },
-        Some((terminal_id, _)) => {
-            if placeholder.is_some() {
-                Err::<(), _>(anyhow!("{err:?}"))
-                    .context("failed to spawn terminal")
-                    .non_fatal();
-                pty.close_pane(PaneId::Terminal(terminal_id))
-                    .with_context(err_context)?;
-            }
-        },
-        None => Err::<(), _>(err).non_fatal(),
+            },
+            Some(_) => {},
+            None => Err::<(), _>(error).non_fatal(),
+        }
     }
     Ok(())
 }
 
-/// A pane whose terminal is being spawned: what Screen and the plugin that
-/// asked for it need once its id is known.
-#[derive(Clone, Debug)]
+/// Placement requested by the caller, before a terminal ID has been reserved.
 struct PendingPaneSpawn {
-    run_command: Option<RunCommand>,
-    open_file_payload: Option<OpenFilePayload>,
     pane_title: Option<String>,
-    invoked_with: Option<Run>,
     client_or_tab_index: ClientTabIndexOrPaneId,
     completion_tx: Option<NotificationEnd>,
     placement: PanePlacement,
@@ -170,13 +74,16 @@ enum PanePlacement {
 }
 
 impl PendingPaneSpawn {
-    /// The instruction that puts the pane on screen - the running pane, or the
-    /// placeholder that shows why it could not start.
     fn screen_instruction(
         self,
         terminal_id: TerminalId,
-        hold_for_command: Option<RunCommand>,
+        invoked_with: Option<Run>,
+        starts_held: bool,
     ) -> ScreenInstruction {
+        let hold_for_command = match &invoked_with {
+            Some(Run::Command(command)) if starts_held => Some(command.clone()),
+            _ => None,
+        };
         match self.placement {
             PanePlacement::New {
                 new_pane_placement,
@@ -186,7 +93,7 @@ impl PendingPaneSpawn {
                 pane_id: PaneId::Terminal(terminal_id),
                 initial_pane_title: self.pane_title,
                 hold_for_command,
-                invoked_with: self.invoked_with,
+                invoked_with,
                 new_pane_placement,
                 start_suppressed,
                 client_or_tab_index: self.client_or_tab_index,
@@ -198,7 +105,7 @@ impl PendingPaneSpawn {
                     new_pane_id: PaneId::Terminal(terminal_id),
                     hold_for_command,
                     pane_title: self.pane_title,
-                    invoked_with: self.invoked_with,
+                    invoked_with,
                     replaced,
                     client_id_tab_index_or_pane_id: self.client_or_tab_index,
                     completion_tx: self.completion_tx,
@@ -826,28 +733,22 @@ impl Pty {
         terminal_action: Option<TerminalAction>,
         client_or_tab_index: ClientTabIndexOrPaneId,
     ) -> TerminalAction {
+        let mut action = terminal_action.unwrap_or_else(|| self.get_default_terminal(None, None));
         match client_or_tab_index {
             ClientTabIndexOrPaneId::ClientId(client_id)
             | ClientTabIndexOrPaneId::ClientIdNoFocus(client_id) => {
-                let mut terminal_action =
-                    terminal_action.unwrap_or_else(|| self.get_default_terminal(None, None));
-                self.fill_cwd(&mut terminal_action, client_id);
-                terminal_action
+                self.fill_cwd(&mut action, client_id);
             },
             ClientTabIndexOrPaneId::TabIndex(_)
             | ClientTabIndexOrPaneId::TabIndexNoFocus(_)
-            | ClientTabIndexOrPaneId::TabIndexForClient(_, _) => {
-                terminal_action.unwrap_or_else(|| self.get_default_terminal(None, None))
-            },
+            | ClientTabIndexOrPaneId::TabIndexForClient(_, _) => {},
             ClientTabIndexOrPaneId::PaneId(pane_id)
             | ClientTabIndexOrPaneId::PaneIdNoFocus(pane_id)
             | ClientTabIndexOrPaneId::PaneIdOrClient(pane_id, _) => {
-                let mut terminal_action =
-                    terminal_action.unwrap_or_else(|| self.get_default_terminal(None, None));
-                self.fill_cwd_from_pane_id(&mut terminal_action, &pane_id);
-                terminal_action
+                self.fill_cwd_from_pane_id(&mut action, &pane_id);
             },
         }
+        action
     }
 
     /// Hand a spawn to a worker thread. Reaching an SSH host and starting it there can take minutes, and
@@ -1149,10 +1050,6 @@ impl Pty {
             .unwrap_or_default();
         let mut keep_pane = true;
         let mut completion = self.pending_start_completions.remove(&terminal_id);
-        let command = match &pending.terminal_action {
-            TerminalAction::RunCommand(command) => Some(command.clone()),
-            TerminalAction::OpenFile(_) => None,
-        };
         if let Err(error) = &spawned
             && let Some(completion) = completion.as_mut()
         {
@@ -1160,27 +1057,22 @@ impl Pty {
         }
         match spawned {
             Ok(spawned) => {
-                if command.as_ref().is_some_and(RunCommand::defers_spawn) {
+                let deferred = matches!(&pending.terminal_action,
+                    TerminalAction::RunCommand(command) if command.defers_spawn());
+                if deferred {
                     self.bus
                         .senders
                         .send_to_screen(ScreenInstruction::RemotePaneReady(terminal_id))?;
                 }
                 self.start_spawned_terminal(&pending.terminal_action, spawned);
-                match &pending.terminal_action {
-                    TerminalAction::RunCommand(command) if !command.defers_spawn() => {
-                        self.announce_pane_opened(terminal_id, Some(command), None)?;
-                    },
-                    TerminalAction::OpenFile(payload) => {
-                        self.announce_pane_opened(terminal_id, None, Some(payload))?;
-                    },
-                    _ => {},
+                if !deferred {
+                    self.announce_pane_opened(terminal_id, &pending.terminal_action)?;
                 }
             },
             Err(error) => {
-                let show_failure = command
-                    .as_ref()
-                    .is_some_and(|command| command.shows_start_failure() || command.defers_spawn());
-                if show_failure {
+                if let TerminalAction::RunCommand(command) = pending.terminal_action
+                    && (command.shows_start_failure() || command.defers_spawn())
+                {
                     self.cancel_failed_startup_writes(
                         terminal_id,
                         pending.generation,
@@ -1192,24 +1084,10 @@ impl Pty {
                             terminal_id,
                             b"\x1b[3J\x1b[2J\x1b[H".to_vec(),
                         ))?;
-                    let command = command.context("a command pane must have a command")?;
-                    if let Some(plugin) = command.originating_plugin.as_ref() {
-                        self.bus.senders.send_plugin_event(
-                            plugin.plugin_id,
-                            plugin.client_id,
-                            plugin.generation,
-                            Event::CommandPaneExited(terminal_id, Some(2), plugin.context.clone()),
-                        )?;
-                    }
                     let message = pane_start_failure(&error)
                         .map(|(_, message)| message)
                         .unwrap_or_else(|| format!("{error:#}"));
-                    send_pane_error_to_screen(
-                        self.bus.senders.clone(),
-                        terminal_id,
-                        message,
-                        command,
-                    )?;
+                    self.report_command_failure(terminal_id, message, command)?;
                 } else {
                     Err::<(), _>(error)
                         .context("failed to start placed terminal")
@@ -1562,31 +1440,49 @@ impl Pty {
         )
     }
 
-    /// Tell the plugin that asked for this pane that it is open: a command pane
-    /// gets `CommandPaneOpened` (and is registered as the plugin's), an edit
-    /// pane gets `EditPaneOpened`. A pane nobody asked for is told to no one.
     fn announce_pane_opened(
         &mut self,
         terminal_id: TerminalId,
-        run_command: Option<&RunCommand>,
-        open_file_payload: Option<&OpenFilePayload>,
+        action: &TerminalAction,
     ) -> Result<()> {
-        if let Some(originating_plugin) =
-            run_command.and_then(|command| command.originating_plugin.clone())
-        {
-            self.inform_originating_plugin_of_open(terminal_id, originating_plugin)?;
-        }
-        if let Some(originating_plugin) =
-            open_file_payload.and_then(|payload| payload.originating_plugin.clone())
-        {
-            self.bus.senders.send_plugin_event(
-                originating_plugin.plugin_id,
-                originating_plugin.client_id,
-                originating_plugin.generation,
-                Event::EditPaneOpened(terminal_id, originating_plugin.context),
-            )?;
+        match action {
+            TerminalAction::RunCommand(command) => {
+                if let Some(plugin) = &command.originating_plugin {
+                    self.inform_originating_plugin_of_open(terminal_id, plugin.clone())?;
+                }
+            },
+            TerminalAction::OpenFile(payload) => {
+                if let Some(plugin) = &payload.originating_plugin {
+                    self.bus.senders.send_plugin_event(
+                        plugin.plugin_id,
+                        plugin.client_id,
+                        plugin.generation,
+                        Event::EditPaneOpened(terminal_id, plugin.context.clone()),
+                    )?;
+                }
+            },
         }
         Ok(())
+    }
+
+    fn report_command_failure(
+        &self,
+        terminal_id: TerminalId,
+        message: String,
+        command: RunCommand,
+    ) -> Result<()> {
+        if let Some(plugin) = &command.originating_plugin {
+            self.bus
+                .senders
+                .send_plugin_event(
+                    plugin.plugin_id,
+                    plugin.client_id,
+                    plugin.generation,
+                    Event::CommandPaneExited(terminal_id, Some(2), plugin.context.clone()),
+                )
+                .context("notify plugin of command failure")?;
+        }
+        send_pane_error_to_screen(&self.bus.senders, terminal_id, message, command)
     }
 
     /// Reserve and place a pane, then let its worker start with the assigned size.
@@ -1618,8 +1514,17 @@ impl Pty {
         terminal_action: Option<TerminalAction>,
         mut pending: PendingPaneSpawn,
     ) -> Result<()> {
-        let terminal_action =
-            self.prepare_terminal_action(terminal_action, pending.client_or_tab_index);
+        // Retain the requested invocation before applying a default shell or inherited cwd.
+        let mut invoked_with = terminal_action.as_ref().map(|action| match action {
+            TerminalAction::RunCommand(command) => Run::Command(command.clone()),
+            TerminalAction::OpenFile(payload) => Run::EditFile(
+                payload.path.clone(),
+                payload.line_number,
+                payload.cwd.clone(),
+            ),
+        });
+        let client_or_tab_index = pending.client_or_tab_index;
+        let terminal_action = self.prepare_terminal_action(terminal_action, client_or_tab_index);
         let terminal_id = self.reserve_terminal_id()?;
         let starts_held = matches!(&terminal_action, TerminalAction::RunCommand(command) if command.hold_on_start);
         let completes_after_start = !starts_held
@@ -1632,14 +1537,8 @@ impl Pty {
                 .completion_tx
                 .as_ref()
                 .is_some_and(|completion| completes_after_start || completion.wait_for_agent_start);
-        if completes_after_start {
-            // The pane must exist for placement, but local opened callbacks still mean
-            // its process is running. The action retains both plugin reply targets.
-            pending.run_command = None;
-            pending.open_file_payload = None;
-            if let Some(Run::Command(command)) = &mut pending.invoked_with {
-                command.project_directory = None;
-            }
+        if completes_after_start && let Some(Run::Command(command)) = &mut invoked_with {
+            command.project_directory = None;
         }
         if wait_for_start && let Some(completion) = pending.completion_tx.take() {
             let (placement, startup) = completion.split_for_startup();
@@ -1660,7 +1559,20 @@ impl Pty {
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(terminal_id, gate);
         }
-        finish_pane_spawn(self, pending, Ok((terminal_id, starts_held)))?;
+        if let Some(completion) = pending.completion_tx.as_mut() {
+            completion.set_affected_pane_id(PaneId::Terminal(terminal_id));
+        }
+        let err_context = || format!("failed to spawn terminal for {client_or_tab_index:?}");
+        // Held and deferred commands open at placement. Local commands and editors
+        // notify their originating plugin only once the worker has started them.
+        if !completes_after_start && invoked_with.is_some() {
+            self.announce_pane_opened(terminal_id, &terminal_action)
+                .with_context(err_context)?;
+        }
+        self.bus
+            .senders
+            .send_to_screen(pending.screen_instruction(terminal_id, invoked_with, starts_held))
+            .with_context(err_context)?;
         if !starts_held {
             self.defer_spawn(SpawnJob::Terminal(PendingTerminalSpawn {
                 terminal_id,
@@ -2235,7 +2147,7 @@ fn pane_start_failure(err: &anyhow::Error) -> Option<(TerminalId, String)> {
 }
 
 fn send_pane_error_to_screen(
-    senders: ThreadSenders,
+    senders: &ThreadSenders,
     terminal_id: TerminalId,
     message: String,
     run_command: RunCommand,
@@ -2251,7 +2163,7 @@ fn send_pane_error_to_screen(
         .send_to_screen(ScreenInstruction::HoldPane(
             PaneId::Terminal(terminal_id),
             Some(2),
-            run_command.clone(),
+            run_command,
         ))
         .with_context(err_context)?;
     Ok(())

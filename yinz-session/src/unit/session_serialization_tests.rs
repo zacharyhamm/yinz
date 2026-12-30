@@ -78,7 +78,7 @@ fn editor_line_numbers_survive_tiled_and_floating_session_serialization() {
         };
         let (raw, _) = serialize_session_layout(manifest).unwrap();
         let layout = yinz_config::kdl::layout::from_kdl(&raw, None, None, None).unwrap();
-        let (_, tiled, floating) = &layout.tabs()[0];
+        let (_, tiled, floating) = &layout.tabs[0];
         let expected = Some(Run::EditFile(
             "/tmp/notes.md".into(),
             line_number.filter(|line| i64::try_from(*line).is_ok()),
@@ -110,7 +110,7 @@ fn pane_metadata_round_trips_through_tiled_and_floating_layouts() {
     };
     let (saved, _) = serialize_session_layout(manifest).unwrap();
     let layout = yinz_config::kdl::layout::from_kdl(&saved, None, None, None).unwrap();
-    let (_, tiled, floating) = &layout.tabs()[0];
+    let (_, tiled, floating) = &layout.tabs[0];
     assert_eq!(tiled.children[0].metadata["swamp.issue"], reference);
     assert_eq!(floating[0].metadata["swamp.issue"], reference);
 }
@@ -1623,7 +1623,7 @@ fn save_and_reload_tab(panes: &[(String, PaneGeom)]) -> (String, TiledPaneLayout
     .unwrap();
     let layout = yinz_config::kdl::layout::from_kdl(&saved, None, None, None)
         .unwrap_or_else(|error| panic!("{saved}: {error}"));
-    let tiled = layout.tabs().remove(0).1;
+    let tiled = layout.tabs.into_iter().next().unwrap().1;
     (saved, tiled)
 }
 

@@ -1,12 +1,15 @@
 #![cfg(unix)]
 
+use base64::prelude::*;
+
+use yinz_integration_tests::kitty_protocol::{
+    contains_bytes, find_bytes, setup_kitty_host, KITTY_PROBE_ACK,
+};
 use yinz_integration_tests::{
     claim_first_terminal_and_wait_for_prompt, col, keys, split_down_and_wait_for_prompt,
-    split_right_and_wait_for_prompt, start_yinz, FakePtyHandle, TestRunner, TestSession,
-    TERMINAL_SIZE,
+    split_right_and_wait_for_prompt, start_yinz, TestRunner, TERMINAL_SIZE,
 };
 
-const KITTY_PROBE_ACK: &[u8] = b"\x1b_Gi=31;OK\x1b\\";
 const TRANSMIT_HEADER: &[u8] = b"\x1b_Ga=t,q=2,f=32,o=z,t=d,i=2000000000,s=2,v=2,m=0;";
 const PLACEMENT: &[u8] = b"\x1b_Ga=p,q=2,i=2000000000,p=1,x=0,y=0,w=2,h=2,X=0,Y=0,z=0,C=1\x1b\\";
 const IMAGE_FREE_DELETE: &[u8] = b"\x1b_Ga=d,q=2,d=I,i=2000000000\x1b\\";
@@ -16,56 +19,11 @@ fn rgb_tall_transmit_and_display() -> Vec<u8> {
     let width = 2usize;
     let height = 48usize;
     let raster = vec![0xffu8; width * height * 3];
-    let payload = base64_encode(&raster);
+    let payload = BASE64_STANDARD.encode(&raster);
     let mut out = format!("\x1b_Ga=T,q=2,f=24,s={},v={},C=1,m=0;", width, height).into_bytes();
     out.extend_from_slice(payload.as_bytes());
     out.extend_from_slice(b"\x1b\\");
     out
-}
-
-fn base64_encode(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
-        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(triple & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
-}
-
-fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack
-        .windows(needle.len())
-        .any(|window| window == needle)
-}
-
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
-}
-
-fn setup_kitty_host(yinz: &TestSession, terminal: &FakePtyHandle) {
-    terminal.disable_echo();
-    yinz.send_stdin(KITTY_PROBE_ACK);
-    // Pixel updates follow capability replies through the same server and screen queues.
-    yinz.send_stdin(b"\x1b[6;21;8t");
-    terminal.wait_for_cell_size(8, 21);
-    yinz_integration_tests::kitty_protocol::wait_for_kitty_host(terminal);
 }
 
 #[test]
@@ -396,7 +354,7 @@ fn scaled_rgb_transmit_and_display(cell_columns: usize, cell_rows: usize) -> Vec
         cell_columns, cell_rows
     )
     .into_bytes();
-    out.extend_from_slice(base64_encode(&raster).as_bytes());
+    out.extend_from_slice(BASE64_STANDARD.encode(&raster).as_bytes());
     out.extend_from_slice(b"\x1b\\");
     out
 }
@@ -740,7 +698,7 @@ fn temp_file_transmission_probe_and_image_reach_the_client() {
     terminal.output(
         format!(
             "\x1b_Gi=31,s=1,v=1,a=q,t=t;{}\x1b\\",
-            base64_encode(probe_path.as_bytes())
+            BASE64_STANDARD.encode(probe_path.as_bytes())
         )
         .as_bytes(),
     );
@@ -763,7 +721,7 @@ fn temp_file_transmission_probe_and_image_reach_the_client() {
     terminal.output(
         format!(
             "\x1b_Gf=32,s=2,v=2,c=2,r=1,a=T,t=t;{}\x1b\\\x1b[5n",
-            base64_encode(image_path.as_bytes())
+            BASE64_STANDARD.encode(image_path.as_bytes())
         )
         .as_bytes(),
     );

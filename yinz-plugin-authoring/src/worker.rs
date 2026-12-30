@@ -24,18 +24,6 @@ pub const MAX: usize = yinz_runtime::consts::MAX_IPC_FRAME_LEN;
 #[cfg(test)]
 const DEADLINE: Duration = Duration::from_secs(30);
 
-pub fn server_executable() -> Result<PathBuf> {
-    if let Some(pinned) = PINNED_EXECUTABLE
-        .lock()
-        .to_anyhow()
-        .context("read worker executable generation")?
-        .upgrade()
-    {
-        return Ok(pinned.path.clone());
-    }
-    unpinned_server_executable()
-}
-
 fn unpinned_server_executable() -> Result<PathBuf> {
     let binary = std::env::var_os("YINZ_TEST_WORKER_BINARY")
         .map(PathBuf::from)
@@ -185,14 +173,6 @@ fn pin_executable(binary: &Path, test_generation: Option<&Path>) -> Result<Pinne
     })
 }
 
-/// How many workers this process has spawned. Tests assert deltas against it, never
-/// absolutes: under `cargo test` every test in the binary shares the counter.
-static SPAWNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-pub fn spawn_count() -> usize {
-    SPAWNS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
 struct Reap(Child, bool);
 impl Drop for Reap {
     fn drop(&mut self) {
@@ -294,7 +274,6 @@ pub fn supervise_cancel(
             .context("spawn worker")?,
         owns_group,
     );
-    SPAWNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let stdin = child.0.stdin.take().context("worker stdin")?;
     let mut stdout = child.0.stdout.take().context("worker stdout")?;
     let mut stderr = child.0.stderr.take().context("worker stderr")?;

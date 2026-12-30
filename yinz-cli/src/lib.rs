@@ -19,9 +19,6 @@ mod cross_contracts;
 mod kdl_action_props;
 pub mod options;
 #[cfg(test)]
-#[path = "unit/options.rs"]
-mod options_tests;
-#[cfg(test)]
 #[path = "unit/session_checkpoint_tests.rs"]
 mod session_checkpoint_tests;
 pub mod session_picker;

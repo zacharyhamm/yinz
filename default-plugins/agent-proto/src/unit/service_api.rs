@@ -273,6 +273,14 @@ fn store_checks_sender_after_parsing_and_commits_only_decoded_sequences() {
 }
 
 #[test]
+fn a_quiet_snapshot_has_zero_agent_counts() {
+    assert_eq!(
+        AgentCounts::from_snapshot(&PollReply::default()),
+        AgentCounts::default()
+    );
+}
+
+#[test]
 fn counts_validate_the_whole_payload_before_advancing() {
     let mut bar = ReplySequence::default();
     let count = |seq, id, payload: &str| {

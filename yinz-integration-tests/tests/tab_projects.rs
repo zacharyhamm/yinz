@@ -8,6 +8,7 @@
 //! made it onto the bar. Only a real session with a real grid says that.
 
 use yinz_cli::args::CliAction;
+use yinz_integration_tests::harness::agent_response;
 use yinz_integration_tests::test_env::{self, write_git_repository, write_git_worktree};
 use yinz_integration_tests::{keys, LayoutInfo, TestRunner, TestSession, TERMINAL_SIZE};
 use yinz_test_support::write_warm_script;
@@ -714,7 +715,7 @@ fn registry_updates_palette_and_switching_project_preserves_focus() {
 
 #[test]
 fn non_git_provider_labels_discovers_and_filters_agents() {
-    use yinz_ipc::ipc::{ClientToServerMsg, IpcRecv, IpcSenderWithContext, ServerToClientMsg};
+    use yinz_ipc::ipc::ClientToServerMsg;
     use yinz_types::agent::control::{AgentOutcome, AgentRequest};
     let directory = tempfile::tempdir().unwrap();
     let first_root = directory.path().join("first");
@@ -778,30 +779,13 @@ fn non_git_provider_labels_discovers_and_filters_agents() {
                 && screen.contains("Agent filters…")
         },
     );
-    let socket = yinz_ipc::consts::ipc_connect(
-        &yinz_integration_tests::test_env::paths()
-            .socket_dir()
-            .to_path_buf()
-            .join(yinz.session_name()),
-    )
-    .unwrap();
-    let mut sender = IpcSenderWithContext::<ClientToServerMsg>::new(socket);
-    let mut receiver = sender.get_receiver::<ServerToClientMsg>().unwrap();
-    receiver
-        .set_recv_timeout(Some(std::time::Duration::from_secs(30)))
-        .unwrap();
+    let (mut sender, mut receiver) = yinz.agent_connection();
     sender
         .send_client_msg(ClientToServerMsg::AgentControl(AgentRequest::List {
             project: Some("MarkerWork".into()),
         }))
         .unwrap();
-    let response = loop {
-        match receiver.recv_server_msg() {
-            IpcRecv::Msg(ServerToClientMsg::AgentControl(response), _) => break response,
-            IpcRecv::Msg(_, _) => {},
-            _ => panic!("missing agent list"),
-        }
-    };
+    let response = agent_response(&mut receiver);
     assert_eq!(response.outcome, AgentOutcome::Ok, "{response:?}");
     use yinz_types::data::PaneId;
     let mut agents = response

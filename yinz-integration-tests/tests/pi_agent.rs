@@ -1,10 +1,10 @@
 #![cfg(unix)]
 //! Pi's launch and prompt-control path through the host, PTY and screen threads.
-use crate::hook_fixtures::flat_hook;
 use serde_json::json;
-use std::time::Duration;
+use yinz_integration_tests::harness::agent_response;
+use yinz_integration_tests::hook_fixtures::flat_hook;
 use yinz_integration_tests::{TestRunner, TERMINAL_SIZE};
-use yinz_ipc::ipc::{ClientToServerMsg, IpcRecv, IpcSenderWithContext, ServerToClientMsg};
+use yinz_ipc::ipc::{ClientToServerMsg, IpcRecv, ServerToClientMsg};
 use yinz_types::{
     agent::{
         control::{AgentOutcome, AgentPlacement, AgentRequest},
@@ -39,18 +39,7 @@ fn exercise_pi_launch(suppressed: bool) {
     yinz.wait_until("original shell is rendered", |snapshot| {
         snapshot.contains("shell$")
     });
-    let socket = yinz_ipc::consts::ipc_connect(
-        &yinz_integration_tests::test_env::paths()
-            .socket_dir()
-            .to_path_buf()
-            .join(yinz.session_name()),
-    )
-    .unwrap();
-    let mut sender = IpcSenderWithContext::<ClientToServerMsg>::new(socket);
-    let mut receiver = sender.get_receiver::<ServerToClientMsg>().unwrap();
-    receiver
-        .set_recv_timeout(Some(Duration::from_secs(30)))
-        .unwrap();
+    let (mut sender, mut receiver) = yinz.agent_connection();
     let cwd = tempfile::tempdir().unwrap();
     sender
         .send_client_msg(ClientToServerMsg::AgentControl(AgentRequest::Spawn {
@@ -69,13 +58,7 @@ fn exercise_pi_launch(suppressed: bool) {
             remote_host: None,
         }))
         .unwrap();
-    let response = loop {
-        match receiver.recv_server_msg() {
-            IpcRecv::Msg(ServerToClientMsg::AgentControl(response), _) => break response,
-            IpcRecv::Msg(_, _) => continue,
-            _ => panic!("agent reply disconnected, malformed, or timed out"),
-        }
-    };
+    let response = agent_response(&mut receiver);
     assert_eq!(response.outcome, AgentOutcome::Ok, "{response:?}");
     let agent = yinz.expect_pty_spawn();
     let spawned = response.spawned.unwrap();
@@ -119,18 +102,7 @@ fn exercise_pi_launch(suppressed: bool) {
             "last_assistant_message": (name == "Stop").then_some("done"),
         }));
         let raw = serde_json::to_string(&hook).unwrap();
-        let socket = yinz_ipc::consts::ipc_connect(
-            &yinz_integration_tests::test_env::paths()
-                .socket_dir()
-                .to_path_buf()
-                .join(yinz.session_name()),
-        )
-        .unwrap();
-        let mut sender = IpcSenderWithContext::<ClientToServerMsg>::new(socket);
-        let mut receiver = sender.get_receiver::<ServerToClientMsg>().unwrap();
-        receiver
-            .set_recv_timeout(Some(Duration::from_secs(30)))
-            .unwrap();
+        let (mut sender, mut receiver) = yinz.agent_connection();
         let trace = yinz_agent_runtime::report::ReportTrace::new(std::time::Instant::now(), None);
         sender
             .send_client_msg(ClientToServerMsg::AgentReport(AgentReport {
@@ -161,13 +133,7 @@ fn exercise_pi_launch(suppressed: bool) {
             timeout_ms: 30_000,
         }))
         .unwrap();
-    let response = loop {
-        match receiver.recv_server_msg() {
-            IpcRecv::Msg(ServerToClientMsg::AgentControl(response), _) => break response,
-            IpcRecv::Msg(_, _) => continue,
-            _ => panic!("agent reply disconnected, malformed, or timed out"),
-        }
-    };
+    let response = agent_response(&mut receiver);
     assert!(response.agents[0].ready, "{response:?}");
     assert_eq!(response.agents[0].is_suppressed, suppressed);
     sender
@@ -199,13 +165,7 @@ fn exercise_pi_launch(suppressed: bool) {
     report(&mut yinz, "UserPromptSubmit", "turn-1");
     report(&mut yinz, "Stop", "stale-turn");
     report(&mut yinz, "Stop", "turn-1");
-    let response = loop {
-        match receiver.recv_server_msg() {
-            IpcRecv::Msg(ServerToClientMsg::AgentControl(response), _) => break response,
-            IpcRecv::Msg(_, _) => continue,
-            _ => panic!("agent reply disconnected, malformed, or timed out"),
-        }
-    };
+    let response = agent_response(&mut receiver);
     assert_eq!(response.outcome, AgentOutcome::Completed, "{response:?}");
     assert!(response.acknowledged);
     assert_eq!(response.turn_id.as_deref(), Some("turn-1"));
@@ -231,13 +191,7 @@ fn exercise_pi_launch(suppressed: bool) {
             sender
                 .send_client_msg(ClientToServerMsg::AgentControl(request))
                 .unwrap();
-            let response = loop {
-                match receiver.recv_server_msg() {
-                    IpcRecv::Msg(ServerToClientMsg::AgentControl(response), _) => break response,
-                    IpcRecv::Msg(_, _) => continue,
-                    _ => panic!("agent visibility reply disconnected or timed out"),
-                }
-            };
+            let response = agent_response(&mut receiver);
             assert_eq!(response.outcome, AgentOutcome::Ok, "{response:?}");
             assert_eq!(response.agents[0].is_suppressed, !showing);
             if reading {
@@ -266,6 +220,3 @@ fn exercise_pi_launch(suppressed: bool) {
     drop(receiver);
     yinz.quit();
 }
-
-#[path = "unit/hook_fixtures.rs"]
-mod hook_fixtures;

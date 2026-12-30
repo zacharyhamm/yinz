@@ -47,9 +47,6 @@ pub enum PtyWriteInstruction {
 }
 
 /// Maximum pending bytes per terminal before dropping the buffer.
-///
-/// Exposed (but not `pub`) so tests in this module can reference it.
-#[allow(dead_code)]
 const MAX_PENDING_BYTES: usize = 10 * 1024 * 1024;
 
 /// When pending writes exist, poll for new instructions with this timeout

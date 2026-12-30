@@ -2195,54 +2195,6 @@ impl PermissionCache {
         kdl_doucment.to_string()
     }
 }
-pub fn parse_plugin_user_configuration(
-    plugin_block: &KdlNode,
-) -> Result<BTreeMap<String, String>, ConfigError> {
-    let mut configuration = BTreeMap::new();
-    for user_configuration_entry in plugin_block.entries() {
-        let name = user_configuration_entry.name();
-        let value = user_configuration_entry.value();
-        if let Some(name) = name {
-            let name = name.to_string();
-            if KdlLayoutParser::is_a_reserved_plugin_property(&name) {
-                continue;
-            }
-            configuration.insert(name, value.to_string());
-        }
-    }
-    if let Some(user_config) = kdl_children_nodes!(plugin_block) {
-        for user_configuration_entry in user_config {
-            let config_entry_name = kdl_name!(user_configuration_entry);
-            if KdlLayoutParser::is_a_reserved_plugin_property(config_entry_name) {
-                continue;
-            }
-            let config_entry_str_value =
-                kdl_first_entry_as_string!(user_configuration_entry).map(|s| s.to_string());
-            let config_entry_int_value =
-                kdl_first_entry_as_i64!(user_configuration_entry).map(|s| s.to_string());
-            let config_entry_bool_value =
-                kdl_first_entry_as_bool!(user_configuration_entry).map(|s| s.to_string());
-            let config_entry_children = user_configuration_entry
-                .children()
-                .map(|s| s.to_string().trim().to_string());
-            let config_entry_value = config_entry_str_value
-                .or(config_entry_int_value)
-                .or(config_entry_bool_value)
-                .or(config_entry_children)
-                .ok_or(ConfigError::new_kdl_error(
-                    format!(
-                        "Failed to parse plugin block configuration: {:?}",
-                        user_configuration_entry
-                    ),
-                    plugin_block.span().offset(),
-                    plugin_block.span().len(),
-                ))?;
-            configuration.insert(config_entry_name.into(), config_entry_value);
-        }
-    }
-    Ok(configuration)
-}
-
 #[cfg(test)]
 #[path = "./unit/mod.rs"]
 mod kdl_tests;

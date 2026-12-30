@@ -13,11 +13,8 @@ use yinz_types::{
     pane_size::{Offset, PaneGeom, Size, Viewport},
 };
 use {
-    yinz_types::data::ModeInfo,
-    yinz_types::data::OverlayKind,
-    yinz_types::data::OverlayPlacement,
-    yinz_types::data::PaneInfo,
-    yinz_types::input::layout::{Run, RunPluginOrAlias},
+    yinz_types::data::ModeInfo, yinz_types::data::OverlayKind, yinz_types::data::OverlayPlacement,
+    yinz_types::data::PaneInfo, yinz_types::input::layout::Run,
 };
 
 use crate::pane::{pane_info_for_pane, Pane};
@@ -604,11 +601,6 @@ impl OverlayPanes {
     }
     pub fn len(&self) -> usize {
         self.pane_ids().count()
-    }
-    pub fn get_plugin_pane_id(&self, run: &RunPluginOrAlias) -> Option<PaneId> {
-        self.get_panes()
-            .find(|(_, pane)| run.is_equivalent_to_run(pane.invoked_with()))
-            .map(|(id, _)| *id)
     }
     pub fn has_panes(&self) -> bool {
         self.panes.values().any(|overlay| !overlay.carry.hidden)
@@ -1353,7 +1345,7 @@ impl OverlayPanes {
         self.set_force_render();
         changed
     }
-    fn toggle_fullscreen_of(&mut self, pane_id: PaneId, covers_ui: bool) -> bool {
+    pub fn toggle_fullscreen_of(&mut self, pane_id: PaneId, covers_ui: bool) -> bool {
         let same = self
             .overlay(&pane_id)
             .is_some_and(|overlay| overlay.fullscreen == Some(covers_ui));
@@ -1382,21 +1374,10 @@ impl OverlayPanes {
     pub fn toggle_pane_no_ui_fullscreen(&mut self, pane_id: PaneId) -> bool {
         self.toggle_fullscreen_of(pane_id, true)
     }
-    pub fn toggle_active_pane_fullscreen(&mut self, client_id: ClientId) -> bool {
-        match self.fullscreen_target(client_id) {
-            Some(pane_id) => self.toggle_pane_fullscreen(pane_id),
-            None => false,
-        }
-    }
-    pub fn toggle_active_pane_no_ui_fullscreen(&mut self, client_id: ClientId) -> bool {
-        match self.fullscreen_target(client_id) {
-            Some(pane_id) => self.toggle_pane_no_ui_fullscreen(pane_id),
-            None => false,
-        }
-    }
-    fn fullscreen_target(&self, client_id: ClientId) -> Option<PaneId> {
+    pub fn toggle_active_fullscreen(&mut self, client_id: ClientId, covers_ui: bool) -> bool {
         self.fullscreen_pane_id()
             .or_else(|| self.active_pane_id(client_id))
+            .is_some_and(|pane_id| self.toggle_fullscreen_of(pane_id, covers_ui))
     }
     pub fn set_pane_being_moved_with_mouse(&mut self, pane_id: PaneId, last_position: Position) {
         if let Some((last_pane_id, initial_position)) = self

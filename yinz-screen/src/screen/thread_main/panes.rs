@@ -5,7 +5,7 @@ use yinz_bus::plugins::PluginId;
 use yinz_bus::pty::ClientTabIndexOrPaneId;
 use yinz_bus::pty::ReplacedPane;
 use yinz_bus::route::NotificationEnd;
-use yinz_bus::screen::{HoldForCommand, InitialTitle};
+use yinz_bus::screen::{HoldForCommand, InitialTitle, PaneTarget};
 use yinz_bus::ClientId;
 use yinz_bus::PaneId;
 use yinz_types::data::NewPanePlacement;
@@ -450,28 +450,49 @@ pub(super) fn set_pane_caption(
     Ok(())
 }
 
-pub(super) fn toggle_active_terminal_fullscreen(
+pub(super) fn toggle_fullscreen(
     screen: &mut Screen,
-    client_id: ClientId,
+    target: PaneTarget,
+    no_ui: bool,
+    mut completion: Option<NotificationEnd>,
 ) -> Result<()> {
-    active_tab_and_connected_client_id!(screen, client_id, |tab: &mut Tab, client_id: ClientId| {
-        tab.toggle_active_pane_fullscreen(client_id)
-    });
+    match target {
+        PaneTarget::Focused(client_id) => {
+            active_tab_and_connected_client_id!(
+                screen,
+                client_id,
+                |tab: &mut Tab, client_id: ClientId| {
+                    tab.toggle_active_fullscreen(client_id, no_ui)
+                }
+            );
+        },
+        PaneTarget::Pane(pane_id) => {
+            if let Some(tab) = screen.tab_containing_pane_mut(pane_id) {
+                tab.toggle_fullscreen_of(pane_id, no_ui);
+            } else {
+                Screen::report_pane_not_found(pane_id, &mut completion);
+            }
+        },
+        PaneTarget::PaneUnreported(pane_id) => {
+            if no_ui {
+                Screen::refuse_target(
+                    "ToggleFullscreen without UI",
+                    target.kind(),
+                    &mut completion,
+                );
+                return Ok(());
+            }
+            if let Some(tab) = screen.tab_containing_pane_mut(pane_id) {
+                tab.toggle_pane_fullscreen(pane_id);
+            }
+            // Rendering no longer reconciles nested guests. Notify a zoomed guest
+            // here when its host leaves fullscreen.
+            screen.sync_nested_guest_fullscreen_state();
+            return screen.render();
+        },
+    }
     screen.render()?;
-    screen.log_and_report_session_state()?;
-    Ok(())
-}
-
-pub(super) fn toggle_active_terminal_no_ui_fullscreen(
-    screen: &mut Screen,
-    client_id: ClientId,
-) -> Result<()> {
-    active_tab_and_connected_client_id!(screen, client_id, |tab: &mut Tab, client_id: ClientId| {
-        tab.toggle_active_pane_no_ui_fullscreen(client_id)
-    });
-    screen.render()?;
-    screen.log_and_report_session_state()?;
-    Ok(())
+    screen.log_and_report_session_state()
 }
 
 pub(super) fn toggle_pane_frames(screen: &mut Screen) -> Result<()> {
@@ -938,36 +959,6 @@ pub(super) fn move_pane_backwards_with_pane_id(
 ) -> Result<()> {
     if let Some(tab) = screen.tab_containing_pane_mut(pane_id) {
         tab.move_pane_backwards_by_pane_id(pane_id);
-    } else {
-        Screen::report_pane_not_found(pane_id, &mut _completion_tx);
-    }
-    screen.render()?;
-    screen.log_and_report_session_state()?;
-    Ok(())
-}
-
-pub(super) fn toggle_fullscreen_with_pane_id(
-    screen: &mut Screen,
-    pane_id: PaneId,
-    mut _completion_tx: Option<NotificationEnd>,
-) -> Result<()> {
-    if let Some(tab) = screen.tab_containing_pane_mut(pane_id) {
-        tab.toggle_fullscreen_by_pane_id(pane_id);
-    } else {
-        Screen::report_pane_not_found(pane_id, &mut _completion_tx);
-    }
-    screen.render()?;
-    screen.log_and_report_session_state()?;
-    Ok(())
-}
-
-pub(super) fn toggle_no_ui_fullscreen_with_pane_id(
-    screen: &mut Screen,
-    pane_id: PaneId,
-    mut _completion_tx: Option<NotificationEnd>,
-) -> Result<()> {
-    if let Some(tab) = screen.tab_containing_pane_mut(pane_id) {
-        tab.toggle_no_ui_fullscreen_by_pane_id(pane_id);
     } else {
         Screen::report_pane_not_found(pane_id, &mut _completion_tx);
     }

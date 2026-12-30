@@ -572,7 +572,7 @@ function AgentPages({ route, env }) {
   return html`<${PluginActionScope} items=${cardItems}><div class=${cx(wide && 'split-view', desktop && 'desktop-workbench',
     desktop && ((inspectorOpen && detail) || startPanel) && 'inspector-open')}>
     ${showList && html`<${ListView} env=${env} state=${listState} refresh=${refresh} agentsRequestId=${agentsRequestId} setWaitingForLaunch=${setListWait}
-      agents=${agents} groups=${groups} selected=${selected} currentRow=${currentRow} route=${route} entry=${entry}
+      agents=${agents} groups=${groups} selected=${selected} currentRow=${currentRow} route=${route}
       wide=${wide} desktop=${desktop} waiting=${waiting} listJump=${listJump} resizePosition=${position?.route === route ? position : null} consumeResizePosition=${consumeResizePosition}
       peerStatus=${peerStatus} rejectPeer=${rejectPeer} reopenPeer=${reopenPeer}
       launch=${launchWait} endLaunch=${() => setLauncher((value) => value?.launch === launchWait ? null : value)}

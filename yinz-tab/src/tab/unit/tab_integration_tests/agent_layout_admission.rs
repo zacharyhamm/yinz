@@ -18,11 +18,16 @@ fn agent(id: u32) -> PaneId {
 
 /// The shipped default layout and swap layouts, with the plugin aliases resolved as the default
 /// config resolves them.
-fn shipped_default_layout() -> Layout {
-    shipped_layout(|kdl| {
+pub(super) fn shipped_default_layout() -> Layout {
+    let layout = shipped_layout(|kdl| {
         kdl.replace(r#"location="tab-bar""#, r#"location="yinz:tab-bar""#)
             .replace(r#"location="status-bar""#, r#"location="yinz:status-bar""#)
-    })
+    });
+    assert!(layout
+        .swap_tiled_layouts
+        .iter()
+        .any(|(_, name)| name.as_deref() == Some("vertical")));
+    layout
 }
 
 /// The shipped default layout and swap layouts, after `edit`.
@@ -39,7 +44,7 @@ pub(super) fn shipped_layout(edit: impl Fn(String) -> String) -> Layout {
     .unwrap()
 }
 
-fn plugin_ids() -> HashMap<RunPluginOrAlias, Vec<crate::PluginId>> {
+pub(super) fn plugin_ids() -> HashMap<RunPluginOrAlias, Vec<crate::PluginId>> {
     [("yinz:tab-bar", TAB_BAR), ("yinz:status-bar", STATUS_BAR)]
         .into_iter()
         .map(|(url, id)| {

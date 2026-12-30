@@ -1,4 +1,5 @@
 use super::*;
+use crate::pty_host::tests::sample_run_command;
 use yinz_types::internal_ids::ProcessId;
 use yinz_types::internal_ids::SupervisorId;
 
@@ -7,24 +8,6 @@ use nix::pty::openpty;
 use nix::sys::termios;
 use std::io::Cursor;
 use std::os::fd::AsFd;
-
-fn sample_run_command() -> RunCommand {
-    RunCommand {
-        resume_agent: None,
-        agent_theme: None,
-        command: std::path::PathBuf::from("/bin/sh"),
-        args: vec!["-c".to_owned(), "echo hi".to_owned()],
-        cwd: Some(std::path::PathBuf::from("/tmp")),
-        hold_on_close: true,
-        hold_on_start: false,
-        originating_plugin: None,
-        use_terminal_title: true,
-        target: Default::default(),
-        remote_default_shell: false,
-        require_cwd: false,
-        project_directory: None,
-    }
-}
 
 #[test]
 fn framed_messages_round_trip() {

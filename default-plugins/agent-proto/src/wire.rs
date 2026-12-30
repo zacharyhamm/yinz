@@ -47,10 +47,6 @@ pub const AGENT_REFRESH: &str = "agent_refresh";
 /// running daemon and launch a second one. A broadcast only ever reaches plugins that are
 /// already running, and this name is handled in the daemon and nowhere else.
 pub const AGENT_SUMMARIZE: &str = "agent_summarize";
-/// CLI → store: change something.
-pub const STORE_MUTATE: &str = "store_mutate";
-/// agent/CLI → store: read something without a subscription.
-pub const STORE_QUERY: &str = "store_query";
 
 /// → agent-service: one stateless completion, from a plugin or from `yinz pipe`.
 ///
@@ -71,10 +67,8 @@ pub const COMPLETE: &str = "llm_complete";
 /// so that a caller does not read
 /// somebody else's answer. A CLI caller is answered on its own pipe instead.
 pub const COMPLETE_RESULT: &str = "llm_complete_result";
-/// One agent poll: what goes out and what comes back. The activity map rides
-/// along both ways so the caller's copy stays the only truth — the poller keeps
-/// no state of its own.
-#[derive(Serialize, Deserialize)]
+/// The service's latest session snapshot.
+#[derive(Default, Serialize, Deserialize)]
 pub struct PollReply {
     /// `None` means no current session — a quiet reply, not a dead poller.
     pub panes: Option<Vec<agents::AgentPane>>,
@@ -146,7 +140,7 @@ pub use crate::agent::AgentEvent;
 /// event means. Its serde is the flat hook JSON's.
 pub use crate::agent::AgentHook;
 
-/// Request a summary of a live pane or an archived run. Supply exactly one identifier.
+/// [`AGENT_SUMMARIZE`] names a live pane or an archived run in the shared store.
 #[derive(Serialize, Deserialize)]
 pub struct SummarizeRequest {
     #[serde(default)]
@@ -162,20 +156,6 @@ pub struct Mutation {
     /// Unused by the CLI, which is answered on its own pipe and has nothing to
     /// correlate. Kept so that a caller with several calls in flight could tell
     /// the answers apart.
-    #[serde(default)]
-    pub request_id: String,
-    /// Opt in to a JSON success/error envelope. Raw pipe replies remain the default.
-    #[serde(default)]
-    pub structured_reply: bool,
-    pub op: String,
-    #[serde(default)]
-    pub args: serde_json::Value,
-}
-
-/// A read from a shell. agent reads the rows itself and never sends one.
-#[derive(Serialize, Deserialize)]
-pub struct Query {
-    /// Unused, for the reason given on `Mutation`.
     #[serde(default)]
     pub request_id: String,
     /// Opt in to a JSON success/error envelope. Raw pipe replies remain the default.
@@ -280,7 +260,9 @@ pub struct CompletionUsage {
     pub total_tokens: u64,
 }
 
-/// Completion result with an empty error on success.
+/// What became of a [`CompletionRequest`].
+///
+/// An empty `error` indicates success.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CompletionReply {
     pub request_id: String,

@@ -178,20 +178,7 @@ impl State {
             owner: Owner::new(rows.host_id.clone(), SessionName::default()),
             rows,
             providers,
-            view: PollReply {
-                panes: None,
-                suppressed_panes: Vec::new(),
-                activity: BTreeMap::new(),
-                manual_kinds: BTreeMap::new(),
-                yinz_session_name: SessionName::default(),
-                repositories: BTreeMap::new(),
-                tab_projects: BTreeMap::new(),
-                focused: None,
-                last_focused_agent: None,
-                summaries: BTreeMap::new(),
-                hooks: BTreeMap::new(),
-                runs: Vec::new(),
-            },
+            view: PollReply::default(),
             pending_manifest: None,
             pending_observations: Vec::new(),
             tabs: BTreeSet::new(),
@@ -976,8 +963,8 @@ impl State {
                     && let Some(pane) = self.view.panes.iter().flatten().find(|p| p.pane_id == *id)
                     && let Some(feed) = self.view.hooks.get(id)
                 {
-                    let kind = agents::classify(pane, &self.view.manual_kinds)
-                        .map(|(kind, _)| agents::kind_cell(&kind, None, true));
+                    let kind =
+                        agents::classify(pane, &self.view.manual_kinds).map(|(kind, _)| kind);
                     effects.waiting.push(WaitingNotification {
                         pane: TerminalId::new(*id),
                         text: agents::waiting_toast(*id, kind.as_deref(), feed),

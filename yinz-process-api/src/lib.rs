@@ -106,18 +106,6 @@ pub enum ReleasedPane {
 }
 
 impl ReleasedPane {
-    /// How to name this pane to a user who has to go and recover it by hand.
-    ///
-    /// Both halves of a warp put this in their failure messages, which is why it
-    /// lives with the type rather than at either call site.
-    pub fn recovery_id(&self) -> String {
-        match self {
-            ReleasedPane::Held(_) => "held terminal".into(),
-            ReleasedPane::Local(local) => local.host_id.to_string(),
-            ReleasedPane::Remote(remote) => format!("{}:{}", remote.host, remote.pane_token),
-        }
-    }
-
     /// The command that gets this pane back.
     pub fn recovery_command(&self) -> String {
         match self {

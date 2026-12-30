@@ -894,14 +894,14 @@ impl Service {
                     _ => return,
                 }
             },
-            "llm_complete" => send(db, self.completions.start(&m, &self.config, &self.env)),
-            "agent_refresh" => {
+            wire::COMPLETE => send(db, self.completions.start(&m, &self.config, &self.env)),
+            wire::AGENT_REFRESH => {
                 let steps = self
                     .probes
                     .refresh(&self.state, &mut Turn(db), Instant::now());
                 self.steps(db, steps);
             },
-            "agent_summarize" => {
+            wire::AGENT_SUMMARIZE => {
                 if let Ok(r) = serde_json::from_str::<wire::SummarizeRequest>(payload) {
                     if let Some(p) = r.pane_id {
                         self.summary(db, SummaryTarget::Pane(TerminalId::new(p)), None);
@@ -968,7 +968,7 @@ fn answered_cli_pipe(message: &PipeMessage) -> Option<&str> {
     match message.name.as_str() {
         "agent_action" => Some(pipe),
         // The end of the caller's input is not a request.
-        "llm_complete" if message.payload.is_some() => Some(pipe),
+        wire::COMPLETE if message.payload.is_some() => Some(pipe),
         _ => None,
     }
 }

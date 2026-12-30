@@ -23,7 +23,6 @@ yinz-tunnel = { workspace = true }
 yinz-types = { workspace = true }
 yinz-runtime = { workspace = true }
 anyhow = { workspace = true }
-async-trait = { workspace = true }
 crossterm = { workspace = true, features = ["events", "bracketed-paste"] }
 interprocess = { workspace = true }
 lazy_static = { workspace = true }

@@ -106,12 +106,7 @@ impl Tab {
             self.floating_panes.active_pane_id(client_id) != Some(before)
         } else {
             let before = self.tiled_panes.get_active_pane_id(client_id);
-            match (self.tiled_panes.fullscreen_is_active(), forward) {
-                (true, true) => self.switch_next_pane_fullscreen(client_id),
-                (true, false) => self.switch_prev_pane_fullscreen(client_id),
-                (false, true) => self.tiled_panes.focus_next_pane(client_id),
-                (false, false) => self.tiled_panes.focus_previous_pane(client_id),
-            }
+            self.tiled_panes.cycle_focus(client_id, forward);
             self.tiled_panes.get_active_pane_id(client_id) != before
         };
         // A cycle that lands where it started must not dismiss a popup.
@@ -136,11 +131,7 @@ impl Tab {
             }
         } else {
             let before = self.tiled_panes.get_active_pane_id(client_id);
-            if self.tiled_panes.fullscreen_is_active() {
-                self.switch_last_pane_fullscreen(client_id);
-            } else {
-                self.tiled_panes.focus_last_pane(client_id);
-            }
+            self.tiled_panes.focus_last_pane(client_id);
             if self.tiled_panes.get_active_pane_id(client_id) != before {
                 self.release_overlay_focus_to_lower_layer(client_id);
             }
@@ -189,159 +180,55 @@ impl Tab {
         }
         focused
     }
-    // returns a boolean that indicates whether the focus moved
     pub fn move_focus_left(&mut self, client_id: ClientId) -> Result<bool> {
-        let err_context = || format!("failed to move focus left for client {}", client_id);
-
-        if self.move_focus_to_overlay_sibling(Direction::Left, client_id) {
-            return Ok(true);
-        }
-        if !self.lower_layer_may_take_focus(client_id) {
-            return Ok(false);
-        }
-        let moved = if self.floating_panes.panes_are_visible() {
-            self.floating_panes
-                .move_focus(
-                    client_id,
-                    &self.connected_clients.to_set(),
-                    &Direction::Left,
-                )
-                .with_context(err_context)
-        } else if !self.has_selectable_panes() {
-            Ok(false)
-        } else if self.tiled_panes.fullscreen_is_active() {
-            Ok(self.focus_pane_left_fullscreen(client_id))
-        } else {
-            Ok(self.tiled_panes.move_focus_left(client_id))
-        };
-        // only now, and only if it happened: a move that found nothing in the direction asked for
-        // has changed nothing, and dismissing a popup on it would let a dead keypress close the
-        // thing the user was reading
-        if matches!(moved, Ok(true)) {
-            self.release_overlay_focus_to_lower_layer(client_id);
-        }
-        moved
+        self.move_focus(client_id, Direction::Left)
     }
-    pub fn move_focus_down(&mut self, client_id: ClientId) -> Result<bool> {
-        let err_context = || format!("failed to move focus down for client {}", client_id);
-
-        if self.move_focus_to_overlay_sibling(Direction::Down, client_id) {
-            return Ok(true);
-        }
-        if !self.lower_layer_may_take_focus(client_id) {
-            return Ok(false);
-        }
-        if self.floating_panes.panes_are_visible()
-            && self.move_focus_within_stack_list(client_id, true, false)
-        {
-            self.release_overlay_focus_to_lower_layer(client_id);
-            return Ok(true);
-        }
-        let moved = if self.floating_panes.panes_are_visible() {
-            let moved = self
-                .floating_panes
-                .move_focus(
-                    client_id,
-                    &self.connected_clients.to_set(),
-                    &Direction::Down,
-                )
-                .with_context(err_context)?;
-            Ok(moved || self.move_focus_within_stack_list(client_id, true, true))
-        } else if !self.has_selectable_panes() {
-            Ok(false)
-        } else if self.tiled_panes.fullscreen_is_active() {
-            Ok(self.focus_pane_down_fullscreen(client_id))
-        } else if self.stacked_pane_list_is_active()
-            && self.move_focus_within_stack_list(client_id, true, false)
-        {
-            Ok(true)
-        } else {
-            Ok(self.tiled_panes.move_focus_down(client_id)
-                || (self.stacked_pane_list_is_active()
-                    && self.move_focus_within_stack_list(client_id, true, true)))
-        };
-        // only now, and only if it happened: a move that found nothing in the direction asked for
-        // has changed nothing, and dismissing a popup on it would let a dead keypress close the
-        // thing the user was reading
-        if matches!(moved, Ok(true)) {
-            self.release_overlay_focus_to_lower_layer(client_id);
-        }
-        moved
+    pub fn move_focus_right(&mut self, client_id: ClientId) -> Result<bool> {
+        self.move_focus(client_id, Direction::Right)
     }
     pub fn move_focus_up(&mut self, client_id: ClientId) -> Result<bool> {
-        let err_context = || format!("failed to move focus up for client {}", client_id);
-
-        if self.move_focus_to_overlay_sibling(Direction::Up, client_id) {
-            return Ok(true);
-        }
-        if !self.lower_layer_may_take_focus(client_id) {
-            return Ok(false);
-        }
-        if self.floating_panes.panes_are_visible()
-            && self.move_focus_within_stack_list(client_id, false, false)
-        {
-            self.release_overlay_focus_to_lower_layer(client_id);
-            return Ok(true);
-        }
-        let moved = if self.floating_panes.panes_are_visible() {
-            let moved = self
-                .floating_panes
-                .move_focus(client_id, &self.connected_clients.to_set(), &Direction::Up)
-                .with_context(err_context)?;
-            Ok(moved || self.move_focus_within_stack_list(client_id, false, true))
-        } else if !self.has_selectable_panes() {
-            Ok(false)
-        } else if self.tiled_panes.fullscreen_is_active() {
-            Ok(self.focus_pane_up_fullscreen(client_id))
-        } else if self.stacked_pane_list_is_active()
-            && self.move_focus_within_stack_list(client_id, false, false)
-        {
-            Ok(true)
-        } else {
-            Ok(self.tiled_panes.move_focus_up(client_id)
-                || (self.stacked_pane_list_is_active()
-                    && self.move_focus_within_stack_list(client_id, false, true)))
-        };
-        // only now, and only if it happened: a move that found nothing in the direction asked for
-        // has changed nothing, and dismissing a popup on it would let a dead keypress close the
-        // thing the user was reading
-        if matches!(moved, Ok(true)) {
-            self.release_overlay_focus_to_lower_layer(client_id);
-        }
-        moved
+        self.move_focus(client_id, Direction::Up)
     }
-    // returns a boolean that indicates whether the focus moved
-    pub fn move_focus_right(&mut self, client_id: ClientId) -> Result<bool> {
-        let err_context = || format!("failed to move focus right for client {}", client_id);
+    pub fn move_focus_down(&mut self, client_id: ClientId) -> Result<bool> {
+        self.move_focus(client_id, Direction::Down)
+    }
 
-        if self.move_focus_to_overlay_sibling(Direction::Right, client_id) {
+    pub fn move_focus(&mut self, client_id: ClientId, direction: Direction) -> Result<bool> {
+        if self.move_focus_to_overlay_sibling(direction, client_id) {
             return Ok(true);
         }
         if !self.lower_layer_may_take_focus(client_id) {
             return Ok(false);
         }
-        let moved = if self.floating_panes.panes_are_visible() {
-            self.floating_panes
-                .move_focus(
-                    client_id,
-                    &self.connected_clients.to_set(),
-                    &Direction::Right,
-                )
-                .with_context(err_context)
-        } else if !self.has_selectable_panes() {
-            Ok(false)
-        } else if self.tiled_panes.fullscreen_is_active() {
-            Ok(self.focus_pane_right_fullscreen(client_id))
+        let floating = self.floating_panes.panes_are_visible();
+        if !floating && !self.has_selectable_panes() {
+            return Ok(false);
+        }
+        let navigate_list = direction.is_vertical()
+            && (floating
+                || (!self.tiled_panes.fullscreen_is_active()
+                    && self.stacked_pane_list_is_active()));
+        let down = direction == Direction::Down;
+        // Try the next list member first, then a neighboring pane, then wrap the list.
+        let moved = if navigate_list && self.move_focus_within_stack_list(client_id, down, false) {
+            true
         } else {
-            Ok(self.tiled_panes.move_focus_right(client_id))
+            let moved = if floating {
+                self.floating_panes
+                    .move_focus(client_id, &self.connected_clients.to_set(), &direction)
+                    .with_context(|| {
+                        format!("failed to move focus {direction:?} for client {client_id}")
+                    })?
+            } else {
+                self.tiled_panes.move_focus(client_id, direction)
+            };
+            moved || (navigate_list && self.move_focus_within_stack_list(client_id, down, true))
         };
-        // only now, and only if it happened: a move that found nothing in the direction asked for
-        // has changed nothing, and dismissing a popup on it would let a dead keypress close the
-        // thing the user was reading
-        if matches!(moved, Ok(true)) {
+        // An unsuccessful move must leave a dismissible popup open.
+        if moved {
             self.release_overlay_focus_to_lower_layer(client_id);
         }
-        moved
+        Ok(moved)
     }
     /// Move a pane within its own layer. One dispatch for the thirteen public entry points
     /// below, so that they cannot disagree about the rules:
@@ -381,16 +268,9 @@ impl Tab {
                     PaneMove::Next { backwards } => {
                         self.floating_panes.move_pane(backwards, pane_id)
                     },
-                    PaneMove::Toward(Direction::Down) => {
-                        self.floating_panes.move_pane_down(pane_id)
-                    },
-                    PaneMove::Toward(Direction::Up) => self.floating_panes.move_pane_up(pane_id),
-                    PaneMove::Toward(Direction::Left) => {
-                        self.floating_panes.move_pane_left(pane_id)
-                    },
-                    PaneMove::Toward(Direction::Right) => {
-                        self.floating_panes.move_pane_right(pane_id)
-                    },
+                    PaneMove::Toward(direction) => self
+                        .floating_panes
+                        .move_pane_in_direction(pane_id, direction),
                 }
             }
             self.swap_layouts.set_is_floating_damaged();
@@ -415,10 +295,9 @@ impl Tab {
             }
             match movement {
                 PaneMove::Next { backwards } => self.tiled_panes.move_pane(backwards, pane_id),
-                PaneMove::Toward(Direction::Down) => self.tiled_panes.move_pane_down(pane_id),
-                PaneMove::Toward(Direction::Up) => self.tiled_panes.move_pane_up(pane_id),
-                PaneMove::Toward(Direction::Left) => self.tiled_panes.move_pane_left(pane_id),
-                PaneMove::Toward(Direction::Right) => self.tiled_panes.move_pane_right(pane_id),
+                PaneMove::Toward(direction) => {
+                    self.tiled_panes.move_pane_in_direction(pane_id, direction)
+                },
             }
         }
     }

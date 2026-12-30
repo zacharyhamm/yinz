@@ -1402,10 +1402,7 @@ impl AgentHook {
                 state,
                 source: AgentSource::Reported,
                 detail: self.detail_for(kind),
-                // Only on a wait, the way the plugin-side feed clears it on every phase that is
-                // not one. A record that says `idle` and carries a question is a record that
-                // disagrees with itself, and the row, the toast and `agent_list` all read both
-                // halves of it.
+                // A notification can contain a question after the wait has ended.
                 waiting_on: (state == AgentState::Waiting)
                     .then(|| self.waiting_detail())
                     .flatten(),

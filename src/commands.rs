@@ -1169,10 +1169,8 @@ pub(crate) fn start_client(paths: &yinz_runtime::RuntimePaths, mut opts: CliArgs
             options,
         })) = opts.command.clone()
         {
-            let config_options = match options.as_deref() {
-                Some(SessionCommand::Options(o)) => {
-                    yinz_cli::options::merge_from_cli(&config_options, o.to_owned().into())
-                },
+            let config_options = match options.map(|options| *options) {
+                Some(SessionCommand::Options(options)) => config_options.merge(options.into()),
                 None => config_options,
             };
             let session_name = session_name.map(SessionName::new);

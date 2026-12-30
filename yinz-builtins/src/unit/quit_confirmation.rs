@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::actor;
 use yinz_plugin_sdk::{
     testing::{parent, Harness},
     types::{
@@ -10,17 +11,10 @@ use yinz_plugin_sdk::{
         take_columns, text::width,
     },
     v1::Value,
-    Actor, TypedReply,
+    TypedReply,
 };
 
 type Pane = Harness<QuitConfirmation>;
-
-fn actor(id: u32) -> Actor {
-    Actor {
-        id,
-        generation: None,
-    }
-}
 
 fn expect(pane: &mut Pane, command: PluginCommand) {
     pane.expect(command, TypedReply::Unit(())).unwrap();

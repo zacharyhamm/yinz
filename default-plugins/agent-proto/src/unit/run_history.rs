@@ -621,6 +621,18 @@ fn assistant_messages_are_searchable_and_pageable_after_archival_and_summary() {
     assert_eq!(page.entries[0], recorded.entries[0]);
     let page = entry_page(&backend, &recorded.id, Some(2), 1).unwrap();
     assert_eq!(page.entries[0], recorded.entries[1]);
+    for (entry, expected) in recorded
+        .entries
+        .iter()
+        .zip(["commentary about the lexer", "result: lexer"])
+    {
+        let kind = entry.kind.label();
+        let mut document = crate::agents::EntryPresentation::new(kind, &entry.text, false);
+        assert!(document
+            .lines(kind, 78, "    ")
+            .iter()
+            .any(|row| row.text.contains(expected)));
+    }
 }
 
 #[test]

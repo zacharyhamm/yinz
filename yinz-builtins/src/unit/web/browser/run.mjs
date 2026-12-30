@@ -14056,7 +14056,6 @@ const sameRects = (before, after, what) => {
   check(!moved.length, `${what}: ${moved.map((key) => `${key} moved from ${before[key]} to ${after[key]}`).join('; ')}`);
 };
 const loadingTexts = (page, scope) => page.locator(`${scope} .loading`).allTextContents();
-const heldRead = async (fx, pathname, what) => until(what, () => fx.held.length === 1 && fx.log.some((e) => e.path === pathname));
 const answerHeld = (fx, pathname) => {
   const [status, json] = fixtureReply(fx, fx.log.findLast((e) => e.path === pathname));
   return fx.held.shift().fulfill({ status, json });

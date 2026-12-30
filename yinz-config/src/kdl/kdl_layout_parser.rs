@@ -1242,137 +1242,66 @@ impl<'a> KdlLayoutParser<'a> {
         Self::reject_metadata_child(kdl_node)?;
         let exclude_from_sync =
             kdl_get_bool_property_or_child_value_with_error!(kdl_node, "exclude_from_sync");
-        match pane_template {
+        let mut pane_template = match pane_template {
             PaneOrFloatingPane::Pane(_) => {
                 let pane_template_name = kdl_get_string_property_or_child_value_with_error!(
                     pane_template_kdl_node,
                     "name"
                 )
                 .map(|name| name.to_string());
-                Err(ConfigError::new_layout_kdl_error(
+                return Err(ConfigError::new_layout_kdl_error(
                     format!("pane_template {}, is a non-floating pane template (derived from its properties) and cannot be applied to a floating pane", pane_template_name.unwrap_or("".into())),
                     kdl_node.span().offset(),
                     kdl_node.span().len(),
-                ))
+                ));
             },
-            PaneOrFloatingPane::FloatingPane(mut pane_template) => {
-                let focus = kdl_get_bool_property_or_child_value_with_error!(kdl_node, "focus");
-                let name = kdl_get_string_property_or_child_value_with_error!(kdl_node, "name")
-                    .map(|name| name.to_string());
-                let args = self.parse_args(kdl_node)?;
-                let close_on_exit =
-                    kdl_get_bool_property_or_child_value_with_error!(kdl_node, "close_on_exit");
-                let start_suspended =
-                    kdl_get_bool_property_or_child_value_with_error!(kdl_node, "start_suspended");
-                let run = self.parse_command_plugin_or_edit_block_for_template(kdl_node)?;
-                self.assert_no_bare_attributes_in_pane_node_with_template(
-                    &run,
-                    &pane_template.run,
-                    &args,
-                    &close_on_exit,
-                    &start_suspended,
-                    kdl_node,
-                )?;
-                self.merge_pane_metadata(kdl_node, &mut pane_template.metadata)?;
-                pane_template.run = self.merge_run(&pane_template.run, &run, kdl_node)?;
-                self.apply_line_number(kdl_node, &mut pane_template.run)?;
-                if let Some(pane_template_run_command) = pane_template.run.as_mut() {
-                    // we need to do this because panes consuming a pane_template
-                    // can have bare args without a command
-                    pane_template_run_command.add_args(args);
-                    pane_template_run_command.add_close_on_exit(close_on_exit);
-                    pane_template_run_command.add_start_suspended(start_suspended);
-                };
-                if let Some(focus) = focus {
-                    pane_template.focus = Some(focus);
-                }
-                if let Some(name) = name {
-                    pane_template.name = Some(name);
-                }
-                let height = self.parse_percent_or_fixed(kdl_node, "height", false)?;
-                let width = self.parse_percent_or_fixed(kdl_node, "width", false)?;
-                let x = self.parse_percent_or_fixed(kdl_node, "x", true)?;
-                let y = self.parse_percent_or_fixed(kdl_node, "y", true)?;
-                let pinned = kdl_get_bool_property_or_child_value_with_error!(kdl_node, "pinned");
-                if let Some(height) = height {
-                    pane_template.height = Some(height);
-                }
-                if let Some(width) = width {
-                    pane_template.width = Some(width);
-                }
-                if let Some(y) = y {
-                    pane_template.y = Some(y);
-                }
-                if let Some(x) = x {
-                    pane_template.x = Some(x);
-                }
-                pane_template.exclude_from_sync =
-                    exclude_from_sync.or(pane_template.exclude_from_sync);
-                if let Some(pinned) = pinned {
-                    pane_template.pinned = Some(pinned);
-                }
-                Ok(pane_template)
-            },
-            PaneOrFloatingPane::Either(mut pane_template) => {
-                let focus = kdl_get_bool_property_or_child_value_with_error!(kdl_node, "focus");
-                let name = kdl_get_string_property_or_child_value_with_error!(kdl_node, "name")
-                    .map(|name| name.to_string());
-                let args = self.parse_args(kdl_node)?;
-                let close_on_exit =
-                    kdl_get_bool_property_or_child_value_with_error!(kdl_node, "close_on_exit");
-                let start_suspended =
-                    kdl_get_bool_property_or_child_value_with_error!(kdl_node, "start_suspended");
-                let run = self.parse_command_plugin_or_edit_block_for_template(kdl_node)?;
-                self.assert_no_bare_attributes_in_pane_node_with_template(
-                    &run,
-                    &pane_template.run,
-                    &args,
-                    &close_on_exit,
-                    &start_suspended,
-                    kdl_node,
-                )?;
-                self.merge_pane_metadata(kdl_node, &mut pane_template.metadata)?;
-                pane_template.run = self.merge_run(&pane_template.run, &run, kdl_node)?;
-                self.apply_line_number(kdl_node, &mut pane_template.run)?;
-                if let Some(pane_template_run_command) = pane_template.run.as_mut() {
-                    // we need to do this because panes consuming a pane_template
-                    // can have bare args without a command
-                    pane_template_run_command.add_args(args);
-                    pane_template_run_command.add_close_on_exit(close_on_exit);
-                    pane_template_run_command.add_start_suspended(start_suspended);
-                };
-                if let Some(focus) = focus {
-                    pane_template.focus = Some(focus);
-                }
-                if let Some(name) = name {
-                    pane_template.name = Some(name);
-                }
-                let height = self.parse_percent_or_fixed(kdl_node, "height", false)?;
-                let width = self.parse_percent_or_fixed(kdl_node, "width", false)?;
-                let x = self.parse_percent_or_fixed(kdl_node, "x", true)?;
-                let y = self.parse_percent_or_fixed(kdl_node, "y", true)?;
-                let pinned = kdl_get_bool_property_or_child_value_with_error!(kdl_node, "pinned");
-                let mut floating_pane = FloatingPaneLayout::from(&pane_template);
-                floating_pane.exclude_from_sync =
-                    exclude_from_sync.or(pane_template.exclude_from_sync);
-                if let Some(height) = height {
-                    floating_pane.height = Some(height);
-                }
-                if let Some(width) = width {
-                    floating_pane.width = Some(width);
-                }
-                if let Some(y) = y {
-                    floating_pane.y = Some(y);
-                }
-                if let Some(x) = x {
-                    floating_pane.x = Some(x);
-                }
-                if let Some(pinned) = pinned {
-                    floating_pane.pinned = Some(pinned);
-                }
-                Ok(floating_pane)
-            },
+            PaneOrFloatingPane::FloatingPane(template) => template,
+            PaneOrFloatingPane::Either(template) => FloatingPaneLayout::from(&template),
+        };
+        let focus = kdl_get_bool_property_or_child_value_with_error!(kdl_node, "focus");
+        let name = kdl_get_string_property_or_child_value_with_error!(kdl_node, "name")
+            .map(|name| name.to_string());
+        let args = self.parse_args(kdl_node)?;
+        let close_on_exit =
+            kdl_get_bool_property_or_child_value_with_error!(kdl_node, "close_on_exit");
+        let start_suspended =
+            kdl_get_bool_property_or_child_value_with_error!(kdl_node, "start_suspended");
+        let run = self.parse_command_plugin_or_edit_block_for_template(kdl_node)?;
+        self.assert_no_bare_attributes_in_pane_node_with_template(
+            &run,
+            &pane_template.run,
+            &args,
+            &close_on_exit,
+            &start_suspended,
+            kdl_node,
+        )?;
+        self.merge_pane_metadata(kdl_node, &mut pane_template.metadata)?;
+        pane_template.run = self.merge_run(&pane_template.run, &run, kdl_node)?;
+        self.apply_line_number(kdl_node, &mut pane_template.run)?;
+        if let Some(pane_template_run_command) = pane_template.run.as_mut() {
+            // A template consumer can supply args without repeating the command.
+            pane_template_run_command.add_args(args);
+            pane_template_run_command.add_close_on_exit(close_on_exit);
+            pane_template_run_command.add_start_suspended(start_suspended);
         }
+        pane_template.focus = focus.or(pane_template.focus);
+        pane_template.name = name.or(pane_template.name);
+        pane_template.height = self
+            .parse_percent_or_fixed(kdl_node, "height", false)?
+            .or(pane_template.height);
+        pane_template.width = self
+            .parse_percent_or_fixed(kdl_node, "width", false)?
+            .or(pane_template.width);
+        pane_template.x = self
+            .parse_percent_or_fixed(kdl_node, "x", true)?
+            .or(pane_template.x);
+        pane_template.y = self
+            .parse_percent_or_fixed(kdl_node, "y", true)?
+            .or(pane_template.y);
+        pane_template.pinned = kdl_get_bool_property_or_child_value_with_error!(kdl_node, "pinned")
+            .or(pane_template.pinned);
+        pane_template.exclude_from_sync = exclude_from_sync.or(pane_template.exclude_from_sync);
+        Ok(pane_template)
     }
     fn parse_split_direction(&self, kdl_node: &KdlNode) -> Result<SplitDirection, ConfigError> {
         match kdl_get_string_property_or_child_value_with_error!(kdl_node, "split_direction") {

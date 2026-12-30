@@ -1207,7 +1207,6 @@ pub struct PluginEnv {
     /// The client this instance is keyed under in the `PluginMap`. Equal to `client_id` for
     /// non-shared plugins.
     pub owner_client_id: ClientId,
-    #[allow(dead_code)]
     pub plugin_own_data_dir: PathBuf,
     /// Production environments own /data; standalone interpreter tests supply their own fixtures.
     pub temporary_data_dir: Option<Arc<yinz_runtime::owned_dir::OwnedDir>>,

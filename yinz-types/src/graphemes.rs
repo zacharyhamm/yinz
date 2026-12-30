@@ -146,17 +146,6 @@ pub fn cluster_index_of_char(s: &str, char_index: usize) -> Option<usize> {
     None
 }
 
-pub fn cluster_char_ranges(s: &str) -> Vec<(usize, usize)> {
-    let mut ranges = Vec::new();
-    let mut seen_chars = 0;
-    for cluster in s.graphemes(true) {
-        let count = cluster.chars().count();
-        ranges.push((seen_chars, seen_chars + count));
-        seen_chars += count;
-    }
-    ranges
-}
-
 pub fn previous_cluster_start(s: &str, byte_offset: usize) -> usize {
     let mut previous = 0;
     for (index, _) in s.grapheme_indices(true) {

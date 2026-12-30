@@ -80,35 +80,15 @@ fn stop_yinz(channel: &mut ssh2::Channel) {
         .unwrap();
 }
 
-fn start_yinz(channel: &mut ssh2::Channel) {
+fn start_yinz(channel: &mut ssh2::Channel, mirrored_layout: Option<&str>) {
     stop_yinz(channel);
-    channel
-        .write_all(
-            format!(
-                "{} {} --session {} --data-dir {}\n",
-                SET_ENV_VARIABLES, YINZ_EXECUTABLE_LOCATION, SESSION_NAME, YINZ_DATA_DIR
-            )
-            .as_bytes(),
-        )
-        .unwrap();
-    channel.flush().unwrap();
-}
-
-fn start_yinz_mirrored_session_with_layout(channel: &mut ssh2::Channel, layout_file_name: &str) {
-    stop_yinz(channel);
-    channel
-        .write_all(
-            format!(
-                "{} {} --session {} --data-dir {} --new-session-with-layout {} options --mirror-session true --serialization-interval 1\n",
-                SET_ENV_VARIABLES,
-                YINZ_EXECUTABLE_LOCATION,
-                SESSION_NAME,
-                YINZ_DATA_DIR,
-                format_args!("{}/{}", YINZ_FIXTURE_PATH, layout_file_name)
-            )
-            .as_bytes(),
-        )
-        .unwrap();
+    let options = mirrored_layout.map(|name| format!(
+        " --new-session-with-layout {YINZ_FIXTURE_PATH}/{name} options --mirror-session true --serialization-interval 1"
+    )).unwrap_or_default();
+    let command = format!(
+        "{SET_ENV_VARIABLES} {YINZ_EXECUTABLE_LOCATION} --session {SESSION_NAME} --data-dir {YINZ_DATA_DIR}{options}\n"
+    );
+    channel.write_all(command.as_bytes()).unwrap();
     channel.flush().unwrap();
 }
 
@@ -203,46 +183,30 @@ fn read_from_channel(
                         should_sleep = false;
                     }
                     let mut buf = [0u8; 1280000];
-                    match channel.lock().unwrap().read(&mut buf) {
-                        Ok(0) => {
-                            let current_snapshot = take_snapshot(&mut terminal_output);
-                            let mut last_snapshot = last_snapshot.lock().unwrap();
-                            *cursor_coordinates.lock().unwrap() = terminal_output
-                                .cursor_coordinates()
-                                .map(|(x, y, _)| (x, y))
-                                .unwrap_or((0, 0));
-                            *last_snapshot = current_snapshot;
-                            should_sleep = true;
+                    let mut channel = channel.lock().unwrap();
+                    let count = match channel.read(&mut buf) {
+                        Ok(count) => count,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => 0,
+                        Err(_) if retries_left > 0 => {
+                            retries_left -= 1;
+                            continue;
                         },
-                        Ok(count) => {
-                            vte_parser.advance(terminal_output.grid_mut(), &buf[..count]);
-                            let current_snapshot = take_snapshot(&mut terminal_output);
-                            let mut last_snapshot = last_snapshot.lock().unwrap();
-                            *cursor_coordinates.lock().unwrap() = terminal_output
-                                .grid()
-                                .cursor_coordinates()
-                                .map(|(x, y, _)| (x, y))
-                                .unwrap_or((0, 0));
-                            *last_snapshot = current_snapshot;
-                            should_sleep = true;
-                        },
-                        Err(e) => {
-                            if e.kind() == std::io::ErrorKind::WouldBlock {
-                                let current_snapshot = take_snapshot(&mut terminal_output);
-                                let mut last_snapshot = last_snapshot.lock().unwrap();
-                                *cursor_coordinates.lock().unwrap() = terminal_output
-                                    .cursor_coordinates()
-                                    .map(|(x, y, _)| (x, y))
-                                    .unwrap_or((0, 0));
-                                *last_snapshot = current_snapshot;
-                                should_sleep = true;
-                            } else if retries_left > 0 {
-                                retries_left -= 1;
-                            } else {
-                                break;
-                            }
-                        },
+                        Err(_) => break,
+                    };
+                    if count > 0 {
+                        vte_parser.advance(terminal_output.grid_mut(), &buf[..count]);
                     }
+                    let snapshot = take_snapshot(&mut terminal_output);
+                    let mut last_snapshot = last_snapshot.lock().unwrap();
+                    let cursor = if count > 0 {
+                        terminal_output.grid().cursor_coordinates()
+                    } else {
+                        terminal_output.cursor_coordinates()
+                    };
+                    *cursor_coordinates.lock().unwrap() =
+                        cursor.map(|(x, y, _)| (x, y)).unwrap_or((0, 0));
+                    *last_snapshot = snapshot;
+                    should_sleep = true;
                 }
             }
         })
@@ -250,7 +214,7 @@ fn read_from_channel(
     (should_keep_running, thread)
 }
 
-pub fn take_snapshot(terminal_output: &mut TerminalPane) -> String {
+fn take_snapshot(terminal_output: &mut TerminalPane) -> String {
     let output_lines = terminal_output.read_buffer_as_lines();
     let cursor_coordinates = terminal_output
         .cursor_coordinates()
@@ -281,31 +245,13 @@ pub struct RemoteTerminal {
     last_snapshot: Arc<Mutex<String>>,
 }
 
-impl std::fmt::Debug for RemoteTerminal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "cursor x: {}\ncursor_y: {}\ncurrent_snapshot:\n{}",
-            self.cursor_x,
-            self.cursor_y,
-            *self.last_snapshot.lock().unwrap()
-        )
-    }
-}
-
 impl RemoteTerminal {
     pub fn cursor_position_is(&self, x: usize, y: usize) -> bool {
         x == self.cursor_x && y == self.cursor_y
     }
     pub fn status_bar_appears(&self) -> bool {
-        self.last_snapshot.lock().unwrap().contains("Ctrl +")
-            && self.last_snapshot.lock().unwrap().contains("LOCK")
-    }
-    pub fn ctrl_plus_appears(&self) -> bool {
-        self.last_snapshot.lock().unwrap().contains("Ctrl +")
-    }
-    pub fn tab_bar_appears(&self) -> bool {
-        self.last_snapshot.lock().unwrap().contains("Tab #1")
+        let snapshot = self.last_snapshot.lock().unwrap();
+        snapshot.contains("Ctrl +") && snapshot.contains("LOCK")
     }
     pub fn snapshot_contains(&self, text: &str) -> bool {
         self.last_snapshot.lock().unwrap().contains(text)
@@ -361,43 +307,29 @@ impl RemoteTerminal {
     }
 }
 
-#[derive(Clone)]
 pub struct Step {
     pub instruction: fn(RemoteTerminal) -> bool,
     pub name: &'static str,
 }
 
-pub struct RemoteRunner {
-    steps: Vec<Step>,
-    current_step_index: usize,
+struct RemoteRunner {
     channel: Arc<Mutex<ssh2::Channel>>,
-    currently_running_step: Option<String>,
-    retries_left: usize,
     last_snapshot: Arc<Mutex<String>>,
     cursor_coordinates: Arc<Mutex<(usize, usize)>>, // x, y
     reader_thread: (Arc<AtomicBool>, std::thread::JoinHandle<()>),
-    pub test_timed_out: bool,
 }
 
 impl RemoteRunner {
-    pub fn new(win_size: Size) -> Self {
+    fn new(win_size: Size, mirrored_layout: Option<&str>) -> Self {
         let sess = ssh_connect();
         let mut channel = sess.channel_session().unwrap();
-        let mut rows = Dimension::fixed(win_size.rows);
-        let mut cols = Dimension::fixed(win_size.cols);
-        rows.set_inner(win_size.rows);
-        cols.set_inner(win_size.cols);
         let pane_geom = PaneGeom {
-            x: 0,
-            y: 0,
-            rows,
-            cols,
-            stacked: None,
-            is_pinned: false,
-            logical_position: None,
+            rows: Dimension::fixed(win_size.rows),
+            cols: Dimension::fixed(win_size.cols),
+            ..Default::default()
         };
         setup_remote_environment(&mut channel, win_size);
-        start_yinz(&mut channel);
+        start_yinz(&mut channel, mirrored_layout);
         let channel = Arc::new(Mutex::new(channel));
         let last_snapshot = Arc::new(Mutex::new(String::new()));
         let cursor_coordinates = Arc::new(Mutex::new((0, 0)));
@@ -405,59 +337,20 @@ impl RemoteRunner {
         let reader_thread =
             read_from_channel(&channel, &last_snapshot, &cursor_coordinates, &pane_geom);
         wait_for_startup(&last_snapshot);
-        // Pin titles so process-name polling cannot race terminal snapshots.
-        run_fixture_action("rename-tab 'Tab #1'");
-        run_fixture_action("rename-pane 'Pane #1'");
-        RemoteRunner {
-            steps: vec![],
+        if mirrored_layout.is_none() {
+            // Pin titles so process-name polling cannot race terminal snapshots.
+            run_fixture_action("rename-tab 'Tab #1'");
+            run_fixture_action("rename-pane 'Pane #1'");
+        }
+        Self {
             channel,
-            currently_running_step: None,
-            current_step_index: 0,
-            retries_left: RETRIES,
-            test_timed_out: false,
             last_snapshot,
             cursor_coordinates,
             reader_thread,
         }
     }
-    pub fn new_mirrored_session_with_layout(win_size: Size, layout_file_name: &str) -> Self {
-        let sess = ssh_connect();
-        let mut channel = sess.channel_session().unwrap();
-        let mut rows = Dimension::fixed(win_size.rows);
-        let mut cols = Dimension::fixed(win_size.cols);
-        rows.set_inner(win_size.rows);
-        cols.set_inner(win_size.cols);
-        let pane_geom = PaneGeom {
-            x: 0,
-            y: 0,
-            rows,
-            cols,
-            stacked: None,
-            is_pinned: false,
-            logical_position: None,
-        };
-        setup_remote_environment(&mut channel, win_size);
-        start_yinz_mirrored_session_with_layout(&mut channel, layout_file_name);
-        let channel = Arc::new(Mutex::new(channel));
-        let last_snapshot = Arc::new(Mutex::new(String::new()));
-        let cursor_coordinates = Arc::new(Mutex::new((0, 0)));
-        sess.set_blocking(false);
-        let reader_thread =
-            read_from_channel(&channel, &last_snapshot, &cursor_coordinates, &pane_geom);
-        wait_for_startup(&last_snapshot);
-        RemoteRunner {
-            steps: vec![],
-            channel,
-            currently_running_step: None,
-            current_step_index: 0,
-            retries_left: RETRIES,
-            test_timed_out: false,
-            last_snapshot,
-            cursor_coordinates,
-            reader_thread,
-        }
-    }
-    pub fn kill_running_sessions(win_size: Size) {
+
+    fn kill_running_sessions(win_size: Size) {
         let sess = ssh_connect();
         let mut channel = sess.channel_session().unwrap();
         setup_remote_environment(&mut channel, win_size);
@@ -469,76 +362,42 @@ impl RemoteRunner {
         sess.set_blocking(false);
         wait_for_shell_output(&mut channel, CLEANUP_DONE_MARKER);
     }
-    pub fn add_step(mut self, step: Step) -> Self {
-        self.steps.push(step);
-        self
-    }
-    pub fn run_next_step(&mut self) {
-        if let Some(next_step) = self.steps.get(self.current_step_index) {
-            println!(
-                "running step: {}, retries left: {}",
-                next_step.name, self.retries_left
-            );
+    fn run_step(&self, step: &Step) -> bool {
+        for retries_left in (1..=RETRIES).rev() {
+            println!("running step: {}, retries left: {retries_left}", step.name);
             let (cursor_x, cursor_y) = *self.cursor_coordinates.lock().unwrap();
-            let remote_terminal = RemoteTerminal {
+            let terminal = RemoteTerminal {
                 cursor_x,
                 cursor_y,
                 last_snapshot: self.last_snapshot.clone(),
                 channel: self.channel.clone(),
             };
-            let instruction = next_step.instruction;
-            self.currently_running_step = Some(String::from(next_step.name));
-            if instruction(remote_terminal) {
-                self.retries_left = RETRIES;
-                self.current_step_index += 1;
-            } else {
-                self.retries_left = self.retries_left.saturating_sub(1);
-                std::thread::sleep(std::time::Duration::from_millis(100));
+            if (step.instruction)(terminal) {
+                return true;
             }
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
+        false
     }
-    pub fn steps_left(&self) -> bool {
-        self.steps.get(self.current_step_index).is_some()
-    }
-    pub fn take_snapshot_after(&mut self, step: Step) -> String {
-        let mut retries_left = RETRIES;
-        let instruction = step.instruction;
-        loop {
-            println!(
-                "taking snapshot: {}, retries left: {}",
-                step.name, retries_left
-            );
-            if retries_left == 0 {
-                self.test_timed_out = true;
-                return self.last_snapshot.lock().unwrap().clone();
-            }
-            let (cursor_x, cursor_y) = *self.cursor_coordinates.lock().unwrap();
-            let remote_terminal = RemoteTerminal {
-                cursor_x,
-                cursor_y,
-                last_snapshot: self.last_snapshot.clone(),
-                channel: self.channel.clone(),
-            };
-            if instruction(remote_terminal) {
-                return self.last_snapshot.lock().unwrap().clone();
-            } else {
-                retries_left -= 1;
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                continue;
-            }
+}
+
+pub fn run_scenario(win_size: Size, mirrored_layout: Option<&str>, steps: &[Step]) -> String {
+    let (ready, actions) = steps
+        .split_last()
+        .expect("a scenario needs a snapshot condition");
+    let mut retries_left = RETRIES;
+    loop {
+        RemoteRunner::kill_running_sessions(win_size);
+        let runner = RemoteRunner::new(win_size, mirrored_layout);
+        let actions_completed = actions.iter().all(|step| runner.run_step(step));
+        // Also wait for the final render on failure so the diagnostic includes the last output.
+        let rendered = runner.run_step(ready);
+        let snapshot = runner.last_snapshot.lock().unwrap().clone();
+        if actions_completed && rendered {
+            return snapshot;
         }
-    }
-    pub fn run_all_steps(&mut self) {
-        println!();
-        loop {
-            self.run_next_step();
-            if !self.steps_left() {
-                break;
-            } else if self.retries_left == 0 {
-                self.test_timed_out = true;
-                break;
-            }
-        }
+        assert!(retries_left > 0, "terminal steps timed out:\n{snapshot}");
+        retries_left -= 1;
     }
 }
 

@@ -1,21 +1,18 @@
 //! Persisted agent rows and host/session ownership.
 //!
-//! The `agent_summary` rows in `shared:yinz`, what the daemon last said about each idle pane, and
-//! the runs with their entries. These are scoped by [`Owner`], a host and a session name. What the
-//! user set on a session's own panes and tabs belongs to the session itself, whatever its name:
-//! see `store::SessionRows`.
+//! Runs and their entries belong to an [`Owner`]. Per-session data such as pane
+//! and tab assignments uses [`crate::store::SessionRows`] across session renames.
 
 use yinz_tile::prelude::HostId;
 
-use super::{AgentRun, AgentRunHeader, RunEntry, RunEntryKind, Summaries, Summary};
+use super::{AgentRun, AgentRunHeader, RunEntry, RunEntryKind};
 use crate::store::Backend;
 use std::collections::{BTreeMap, BTreeSet};
 use yinz_tile::prelude::{
-    DataRevision, DataRows, DataValue, FetchRequest, Mutation, Pred, PutBuilder, MAX_FETCH_ROWS,
+    DataRevision, DataRows, DataValue, FetchRequest, Mutation, Pred, MAX_FETCH_ROWS,
 };
 
-use crate::store::owned_by;
-pub use crate::store::{owned_rows_request, Owner};
+pub use crate::store::Owner;
 
 pub const SUMMARY_ENTITY: &str = "agent_summary";
 pub const RUN_ENTITY: &str = "agent_run";
@@ -23,7 +20,7 @@ pub const ENTRY_ENTITY: &str = "agent_run_entry";
 
 /// This server's open runs, for the restore at load.
 ///
-/// Scoped by [`owned_or_unclaimed`] rather than [`owned_by`]: a run recorded before the
+/// Scoped by [`owned_or_unclaimed`] rather than [`crate::store::owned_by`]: a run recorded before the
 /// store could be shared between machines names no machine, and it is this one's. Read
 /// strictly, the first launch after the upgrade would restore none of its own open runs
 /// and could not close them either — see [`owned_or_unclaimed`].
@@ -209,25 +206,11 @@ pub fn hydrate_entries(backend: &impl Backend, runs: &mut [AgentRun]) -> BTreeSe
     hydrated
 }
 
-fn pane_id_at(rows: &DataRows, row: &[DataValue]) -> Option<u32> {
-    match rows.get(row, "pane_id") {
-        Some(DataValue::Int(id)) => u32::try_from(*id).ok(),
-        _ => None,
-    }
-}
-
 fn text_at(rows: &DataRows, row: &[DataValue], column: &str) -> String {
     match rows.get(row, column) {
         Some(DataValue::Text(text)) => text.clone(),
         _ => String::new(),
     }
-}
-
-/// A pane's row key: the machine, the session on it, and the pane.
-///
-/// Session and host identity keep local pane ids distinct across servers and installations.
-fn pane_uid(owner: &Owner, pane_id: u32) -> String {
-    format!("{}:{}:{}", owner.host_id, owner.yinz_session_name, pane_id)
 }
 
 /// This server's rows, and the rows that name no server at all — which are also this
@@ -270,15 +253,6 @@ pub fn claim_unowned_runs(runs: &mut [AgentRun], owner: &Owner) {
     }
 }
 
-/// The two columns that say who a row belongs to, for a `Put` that writes one.
-///
-/// Always both, and in one place, so that a row cannot be written with a uid naming a host
-/// and a column that disagrees.
-fn owner_values(put: PutBuilder, owner: &Owner) -> PutBuilder {
-    put.set("host_id", owner.host_id.clone())
-        .set("yinz_session_name", owner.yinz_session_name.clone())
-}
-
 /// Rows left behind by earlier versions of this entity: the one that keyed on the pane id alone,
 /// and the one that keyed on the session without the machine.
 ///
@@ -292,49 +266,6 @@ fn owner_values(put: PutBuilder, owner: &Owner) -> PutBuilder {
 /// way, and a stale summary is worth less than a wrong one.
 pub fn stale_unowned_delete_mutations() -> Vec<Mutation> {
     vec![Mutation::delete(SUMMARY_ENTITY, Pred::eq("host_id", ""))]
-}
-
-pub fn summary_mutation(owner: &Owner, pane_id: u32, summary: &Summary) -> Mutation {
-    let mut put = owner_values(
-        Mutation::put(SUMMARY_ENTITY)
-            .uid(pane_uid(owner, pane_id))
-            .set("pane_id", pane_id),
-        owner,
-    )
-    .set("text", summary.text.clone())
-    .set("title", summary.title.clone())
-    .set("awaiting", summary.awaiting);
-    if let Some(created_at_ms) = summary.created_at_ms {
-        put = put.set("created_at_ms", created_at_ms);
-    }
-    put.build()
-}
-
-pub fn summary_delete_mutation(owner: &Owner, pane_ids: impl IntoIterator<Item = u32>) -> Mutation {
-    Mutation::delete(
-        SUMMARY_ENTITY,
-        Pred::is_in("pane_id", pane_ids).and(owned_by(owner)),
-    )
-}
-
-/// The summaries these rows describe, with no activity hash: the hash is a fact about a
-/// run, and a restored summary is refreshed by the daemon on its own schedule.
-pub fn summaries_from_rows(rows: &DataRows) -> Summaries {
-    rows.rows
-        .iter()
-        .filter_map(|row| {
-            Some((
-                pane_id_at(rows, row)?,
-                Summary {
-                    text: text_at(rows, row, "text"),
-                    title: text_at(rows, row, "title"),
-                    awaiting: matches!(rows.get(row, "awaiting"), Some(DataValue::Bool(true))),
-                    hash: 0,
-                    created_at_ms: int_at(rows, row, "created_at_ms"),
-                },
-            ))
-        })
-        .collect()
 }
 
 /// The columns a run is stored as. One list, so a `Put` and a guarded `Update` cannot

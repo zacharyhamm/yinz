@@ -18,86 +18,16 @@ pub fn resize_down_with_pane_above() {
     let stacked_resize = true;
     let mut tab = create_new_tab(size, stacked_resize);
     let new_pane_id = PaneId::Terminal(crate::TerminalId::new(2));
-    tab.horizontal_split(new_pane_id, None, None, crate::ClientId::new(1), None, None)
+    tab.horizontal_split(new_pane_id, None, None, TEST_TAB_CLIENT, None, None)
         .unwrap();
-    tab_resize_down(&mut tab, crate::ClientId::new(1));
+    tab_resize_down(&mut tab, TEST_TAB_CLIENT);
 
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(new_pane_id)
-            .unwrap()
-            .position_and_size()
-            .x,
-        0,
-        "focused pane x position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(new_pane_id)
-            .unwrap()
-            .position_and_size()
-            .y,
-        11,
-        "focused pane y position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(new_pane_id)
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        121,
-        "focused pane column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(new_pane_id)
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        9,
-        "focused pane row count"
-    );
-
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
-            .unwrap()
-            .position_and_size()
-            .x,
-        0,
-        "pane above x position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
-            .unwrap()
-            .position_and_size()
-            .y,
-        0,
-        "pane above y position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        121,
-        "pane above column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        11,
-        "pane above row count"
+    assert_tiled_bounds(&tab, new_pane_id, (0, 11), (121, 9));
+    assert_tiled_bounds(
+        &tab,
+        PaneId::Terminal(TerminalId::new(1)),
+        (0, 0),
+        (121, 11),
     );
 }
 
@@ -118,87 +48,17 @@ pub fn resize_down_with_pane_below() {
     let stacked_resize = true;
     let mut tab = create_new_tab(size, stacked_resize);
     let new_pane_id = PaneId::Terminal(crate::TerminalId::new(2));
-    tab.horizontal_split(new_pane_id, None, None, crate::ClientId::new(1), None, None)
+    tab.horizontal_split(new_pane_id, None, None, TEST_TAB_CLIENT, None, None)
         .unwrap();
-    tab.move_focus_up(crate::ClientId::new(1)).unwrap();
-    tab_resize_down(&mut tab, crate::ClientId::new(1));
+    tab.move_focus_up(TEST_TAB_CLIENT).unwrap();
+    tab_resize_down(&mut tab, TEST_TAB_CLIENT);
 
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(new_pane_id)
-            .unwrap()
-            .position_and_size()
-            .x,
-        0,
-        "pane below x position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(new_pane_id)
-            .unwrap()
-            .position_and_size()
-            .y,
-        11,
-        "pane below y position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(new_pane_id)
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        121,
-        "pane below column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(new_pane_id)
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        9,
-        "pane below row count"
-    );
-
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
-            .unwrap()
-            .position_and_size()
-            .x,
-        0,
-        "focused pane x position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
-            .unwrap()
-            .position_and_size()
-            .y,
-        0,
-        "focused pane y position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        121,
-        "focused pane column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        11,
-        "focused pane row count"
+    assert_tiled_bounds(&tab, new_pane_id, (0, 11), (121, 9));
+    assert_tiled_bounds(
+        &tab,
+        PaneId::Terminal(TerminalId::new(1)),
+        (0, 0),
+        (121, 11),
     );
 }
 
@@ -225,143 +85,14 @@ pub fn resize_down_with_panes_above_and_below() {
     let first_pane_id = PaneId::Terminal(crate::TerminalId::new(1));
     let new_pane_id_1 = PaneId::Terminal(crate::TerminalId::new(2));
     let new_pane_id_2 = PaneId::Terminal(crate::TerminalId::new(3));
-    tab.horizontal_split(
-        new_pane_id_1,
-        None,
-        None,
-        crate::ClientId::new(1),
-        None,
-        None,
-    )
-    .unwrap();
-    tab.horizontal_split(
-        new_pane_id_2,
-        None,
-        None,
-        crate::ClientId::new(1),
-        None,
-        None,
-    )
-    .unwrap();
-    tab.move_focus_up(crate::ClientId::new(1)).unwrap();
-    tab_resize_down(&mut tab, crate::ClientId::new(1));
+    split_horizontally(&mut tab, new_pane_id_1);
+    split_horizontally(&mut tab, new_pane_id_2);
+    tab.move_focus_up(TEST_TAB_CLIENT).unwrap();
+    tab_resize_down(&mut tab, TEST_TAB_CLIENT);
 
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(new_pane_id_1)
-            .unwrap()
-            .position_and_size()
-            .x,
-        0,
-        "focused pane x position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(new_pane_id_1)
-            .unwrap()
-            .position_and_size()
-            .y,
-        15,
-        "focused pane y position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(new_pane_id_1)
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        121,
-        "focused pane column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(new_pane_id_1)
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        9,
-        "focused pane row count"
-    );
-
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(new_pane_id_2)
-            .unwrap()
-            .position_and_size()
-            .x,
-        0,
-        "pane below x position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(new_pane_id_2)
-            .unwrap()
-            .position_and_size()
-            .y,
-        24,
-        "pane below y position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(new_pane_id_2)
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        121,
-        "pane below column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(new_pane_id_2)
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        6,
-        "pane below row count"
-    );
-
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(first_pane_id)
-            .unwrap()
-            .position_and_size()
-            .x,
-        0,
-        "pane above x position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(first_pane_id)
-            .unwrap()
-            .position_and_size()
-            .y,
-        0,
-        "pane above y position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(first_pane_id)
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        121,
-        "pane above column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(first_pane_id)
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        15,
-        "pane above row count"
-    );
+    assert_tiled_bounds(&tab, new_pane_id_1, (0, 15), (121, 9));
+    assert_tiled_bounds(&tab, new_pane_id_2, (0, 24), (121, 6));
+    assert_tiled_bounds(&tab, first_pane_id, (0, 0), (121, 15));
 }
 
 #[test]
@@ -383,144 +114,15 @@ pub fn resize_down_with_multiple_panes_above() {
     let first_pane_id = PaneId::Terminal(crate::TerminalId::new(1));
     let new_pane_id_1 = PaneId::Terminal(crate::TerminalId::new(2));
     let new_pane_id_2 = PaneId::Terminal(crate::TerminalId::new(3));
-    tab.horizontal_split(
-        new_pane_id_1,
-        None,
-        None,
-        crate::ClientId::new(1),
-        None,
-        None,
-    )
-    .unwrap();
-    tab.move_focus_up(crate::ClientId::new(1)).unwrap();
-    tab.vertical_split(
-        new_pane_id_2,
-        None,
-        None,
-        crate::ClientId::new(1),
-        None,
-        None,
-    )
-    .unwrap();
-    tab.move_focus_down(crate::ClientId::new(1)).unwrap();
-    tab_resize_down(&mut tab, crate::ClientId::new(1));
+    split_horizontally(&mut tab, new_pane_id_1);
+    tab.move_focus_up(TEST_TAB_CLIENT).unwrap();
+    split_vertically(&mut tab, new_pane_id_2);
+    tab.move_focus_down(TEST_TAB_CLIENT).unwrap();
+    tab_resize_down(&mut tab, TEST_TAB_CLIENT);
 
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(new_pane_id_1)
-            .unwrap()
-            .position_and_size()
-            .x,
-        0,
-        "focused pane x position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(new_pane_id_1)
-            .unwrap()
-            .position_and_size()
-            .y,
-        16,
-        "focused pane y position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(new_pane_id_1)
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        121,
-        "focused pane column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(new_pane_id_1)
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        14,
-        "focused pane row count"
-    );
-
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(new_pane_id_2)
-            .unwrap()
-            .position_and_size()
-            .x,
-        61,
-        "first pane above x position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(new_pane_id_2)
-            .unwrap()
-            .position_and_size()
-            .y,
-        0,
-        "first pane above y position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(new_pane_id_2)
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        60,
-        "first pane above column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(new_pane_id_2)
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        16,
-        "first pane above row count"
-    );
-
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(first_pane_id)
-            .unwrap()
-            .position_and_size()
-            .x,
-        0,
-        "second pane above x position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(first_pane_id)
-            .unwrap()
-            .position_and_size()
-            .y,
-        0,
-        "second pane above y position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(first_pane_id)
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        61,
-        "second pane above column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(first_pane_id)
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        16,
-        "second pane above row count"
-    );
+    assert_tiled_bounds(&tab, new_pane_id_1, (0, 16), (121, 14));
+    assert_tiled_bounds(&tab, new_pane_id_2, (61, 0), (60, 16));
+    assert_tiled_bounds(&tab, first_pane_id, (0, 0), (61, 16));
 }
 
 #[test]
@@ -543,185 +145,18 @@ pub fn resize_down_with_panes_above_aligned_left_with_current_pane() {
     let pane_to_the_left = PaneId::Terminal(crate::TerminalId::new(2));
     let focused_pane = PaneId::Terminal(crate::TerminalId::new(3));
     let pane_above = PaneId::Terminal(crate::TerminalId::new(4));
-    tab.horizontal_split(
-        pane_to_the_left,
-        None,
-        None,
-        crate::ClientId::new(1),
-        None,
-        None,
-    )
-    .unwrap();
-    tab.vertical_split(
-        focused_pane,
-        None,
-        None,
-        crate::ClientId::new(1),
-        None,
-        None,
-    )
-    .unwrap();
-    tab.move_focus_up(crate::ClientId::new(1)).unwrap();
-    tab.vertical_split(pane_above, None, None, crate::ClientId::new(1), None, None)
+    split_horizontally(&mut tab, pane_to_the_left);
+    split_vertically(&mut tab, focused_pane);
+    tab.move_focus_up(TEST_TAB_CLIENT).unwrap();
+    tab.vertical_split(pane_above, None, None, TEST_TAB_CLIENT, None, None)
         .unwrap();
-    tab.move_focus_down(crate::ClientId::new(1)).unwrap();
-    tab_resize_down(&mut tab, crate::ClientId::new(1));
+    tab.move_focus_down(TEST_TAB_CLIENT).unwrap();
+    tab_resize_down(&mut tab, TEST_TAB_CLIENT);
 
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(focused_pane)
-            .unwrap()
-            .position_and_size()
-            .x,
-        61,
-        "focused pane x position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(focused_pane)
-            .unwrap()
-            .position_and_size()
-            .y,
-        16,
-        "focused pane y position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(focused_pane)
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        60,
-        "focused pane column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(focused_pane)
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        14,
-        "focused pane row count"
-    );
-
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(pane_above_and_left)
-            .unwrap()
-            .position_and_size()
-            .x,
-        0,
-        "pane above and to the left x position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(pane_above_and_left)
-            .unwrap()
-            .position_and_size()
-            .y,
-        0,
-        "pane above and to the left y position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(pane_above_and_left)
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        61,
-        "pane above and to the left column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(pane_above_and_left)
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        15,
-        "pane above and to the left row count"
-    );
-
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(pane_above)
-            .unwrap()
-            .position_and_size()
-            .x,
-        61,
-        "pane above x position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(pane_above)
-            .unwrap()
-            .position_and_size()
-            .y,
-        0,
-        "pane above y position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(pane_above)
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        60,
-        "pane above column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(pane_above)
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        16,
-        "pane above row count"
-    );
-
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(pane_to_the_left)
-            .unwrap()
-            .position_and_size()
-            .x,
-        0,
-        "pane to the left x position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(pane_to_the_left)
-            .unwrap()
-            .position_and_size()
-            .y,
-        15,
-        "pane to the left y position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(pane_to_the_left)
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        61,
-        "pane to the left column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(pane_to_the_left)
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        15,
-        "pane to the left row count"
-    );
+    assert_tiled_bounds(&tab, focused_pane, (61, 16), (60, 14));
+    assert_tiled_bounds(&tab, pane_above_and_left, (0, 0), (61, 15));
+    assert_tiled_bounds(&tab, pane_above, (61, 0), (60, 16));
+    assert_tiled_bounds(&tab, pane_to_the_left, (0, 15), (61, 15));
 }
 
 #[test]
@@ -745,184 +180,17 @@ pub fn resize_down_with_panes_below_aligned_left_with_current_pane() {
     let pane_below_and_left = PaneId::Terminal(crate::TerminalId::new(2));
     let pane_below = PaneId::Terminal(crate::TerminalId::new(3));
     let focused_pane = PaneId::Terminal(crate::TerminalId::new(4));
-    tab.horizontal_split(
-        pane_below_and_left,
-        None,
-        None,
-        crate::ClientId::new(1),
-        None,
-        None,
-    )
-    .unwrap();
-    tab.vertical_split(pane_below, None, None, crate::ClientId::new(1), None, None)
+    split_horizontally(&mut tab, pane_below_and_left);
+    tab.vertical_split(pane_below, None, None, TEST_TAB_CLIENT, None, None)
         .unwrap();
-    tab.move_focus_up(crate::ClientId::new(1)).unwrap();
-    tab.vertical_split(
-        focused_pane,
-        None,
-        None,
-        crate::ClientId::new(1),
-        None,
-        None,
-    )
-    .unwrap();
-    tab_resize_down(&mut tab, crate::ClientId::new(1));
+    tab.move_focus_up(TEST_TAB_CLIENT).unwrap();
+    split_vertically(&mut tab, focused_pane);
+    tab_resize_down(&mut tab, TEST_TAB_CLIENT);
 
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(focused_pane)
-            .unwrap()
-            .position_and_size()
-            .x,
-        61,
-        "focused pane x position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(focused_pane)
-            .unwrap()
-            .position_and_size()
-            .y,
-        0,
-        "focused pane y position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(focused_pane)
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        60,
-        "focused pane column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(focused_pane)
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        16,
-        "focused pane row count"
-    );
-
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(pane_to_the_left)
-            .unwrap()
-            .position_and_size()
-            .x,
-        0,
-        "pane above and to the left x position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(pane_to_the_left)
-            .unwrap()
-            .position_and_size()
-            .y,
-        0,
-        "pane above and to the left y position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(pane_to_the_left)
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        61,
-        "pane above and to the left column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(pane_to_the_left)
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        15,
-        "pane above and to the left row count"
-    );
-
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(pane_below)
-            .unwrap()
-            .position_and_size()
-            .x,
-        61,
-        "pane above x position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(pane_below)
-            .unwrap()
-            .position_and_size()
-            .y,
-        16,
-        "pane above y position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(pane_below)
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        60,
-        "pane above column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(pane_below)
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        14,
-        "pane above row count"
-    );
-
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(pane_below_and_left)
-            .unwrap()
-            .position_and_size()
-            .x,
-        0,
-        "pane to the left x position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(pane_below_and_left)
-            .unwrap()
-            .position_and_size()
-            .y,
-        15,
-        "pane to the left y position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(pane_below_and_left)
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        61,
-        "pane to the left column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(pane_below_and_left)
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        15,
-        "pane to the left row count"
-    );
+    assert_tiled_bounds(&tab, focused_pane, (61, 0), (60, 16));
+    assert_tiled_bounds(&tab, pane_to_the_left, (0, 0), (61, 15));
+    assert_tiled_bounds(&tab, pane_below, (61, 16), (60, 14));
+    assert_tiled_bounds(&tab, pane_below_and_left, (0, 15), (61, 15));
 }
 
 #[test]
@@ -946,193 +214,18 @@ pub fn resize_down_with_panes_above_aligned_right_with_current_pane() {
     let focused_pane = PaneId::Terminal(crate::TerminalId::new(2));
     let pane_to_the_right = PaneId::Terminal(crate::TerminalId::new(3));
     let pane_above_and_right = PaneId::Terminal(crate::TerminalId::new(4));
-    tab.horizontal_split(
-        focused_pane,
-        None,
-        None,
-        crate::ClientId::new(1),
-        None,
-        None,
-    )
-    .unwrap();
-    tab.vertical_split(
-        pane_to_the_right,
-        None,
-        None,
-        crate::ClientId::new(1),
-        None,
-        None,
-    )
-    .unwrap();
-    tab.move_focus_up(crate::ClientId::new(1)).unwrap();
-    tab.vertical_split(
-        pane_above_and_right,
-        None,
-        None,
-        crate::ClientId::new(1),
-        None,
-        None,
-    )
-    .unwrap();
-    tab.move_focus_down(crate::ClientId::new(1)).unwrap();
-    tab.move_focus_left(crate::ClientId::new(1)).unwrap();
-    tab_resize_down(&mut tab, crate::ClientId::new(1));
+    split_horizontally(&mut tab, focused_pane);
+    split_vertically(&mut tab, pane_to_the_right);
+    tab.move_focus_up(TEST_TAB_CLIENT).unwrap();
+    split_vertically(&mut tab, pane_above_and_right);
+    tab.move_focus_down(TEST_TAB_CLIENT).unwrap();
+    tab.move_focus_left(TEST_TAB_CLIENT).unwrap();
+    tab_resize_down(&mut tab, TEST_TAB_CLIENT);
 
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(focused_pane)
-            .unwrap()
-            .position_and_size()
-            .x,
-        0,
-        "focused pane x position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(focused_pane)
-            .unwrap()
-            .position_and_size()
-            .y,
-        16,
-        "focused pane y position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(focused_pane)
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        61,
-        "focused pane column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(focused_pane)
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        14,
-        "focused pane row count"
-    );
-
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(pane_above)
-            .unwrap()
-            .position_and_size()
-            .x,
-        0,
-        "pane above x position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(pane_above)
-            .unwrap()
-            .position_and_size()
-            .y,
-        0,
-        "pane above y position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(pane_above)
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        61,
-        "pane above column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(pane_above)
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        16,
-        "pane above row count"
-    );
-
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(pane_to_the_right)
-            .unwrap()
-            .position_and_size()
-            .x,
-        61,
-        "pane to the right x position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(pane_to_the_right)
-            .unwrap()
-            .position_and_size()
-            .y,
-        15,
-        "pane to the right y position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(pane_to_the_right)
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        60,
-        "pane to the right column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(pane_to_the_right)
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        15,
-        "pane to the right row count"
-    );
-
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(pane_above_and_right)
-            .unwrap()
-            .position_and_size()
-            .x,
-        61,
-        "pane above and to the right x position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(pane_above_and_right)
-            .unwrap()
-            .position_and_size()
-            .y,
-        0,
-        "pane above and to the right y position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(pane_above_and_right)
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        60,
-        "pane above and to the right column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(pane_above_and_right)
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        15,
-        "pane above and to the right row count"
-    );
+    assert_tiled_bounds(&tab, focused_pane, (0, 16), (61, 14));
+    assert_tiled_bounds(&tab, pane_above, (0, 0), (61, 16));
+    assert_tiled_bounds(&tab, pane_to_the_right, (61, 15), (60, 15));
+    assert_tiled_bounds(&tab, pane_above_and_right, (61, 0), (60, 15));
 }
 
 #[test]
@@ -1156,185 +249,18 @@ pub fn resize_down_with_panes_below_aligned_right_with_current_pane() {
     let pane_below = PaneId::Terminal(crate::TerminalId::new(2));
     let pane_below_and_right = PaneId::Terminal(crate::TerminalId::new(3));
     let pane_to_the_right = PaneId::Terminal(crate::TerminalId::new(4));
-    tab.horizontal_split(pane_below, None, None, crate::ClientId::new(1), None, None)
+    tab.horizontal_split(pane_below, None, None, TEST_TAB_CLIENT, None, None)
         .unwrap();
-    tab.vertical_split(
-        pane_below_and_right,
-        None,
-        None,
-        crate::ClientId::new(1),
-        None,
-        None,
-    )
-    .unwrap();
-    tab.move_focus_up(crate::ClientId::new(1)).unwrap();
-    tab.vertical_split(
-        pane_to_the_right,
-        None,
-        None,
-        crate::ClientId::new(1),
-        None,
-        None,
-    )
-    .unwrap();
-    tab.move_focus_left(crate::ClientId::new(1)).unwrap();
-    tab_resize_down(&mut tab, crate::ClientId::new(1));
+    split_vertically(&mut tab, pane_below_and_right);
+    tab.move_focus_up(TEST_TAB_CLIENT).unwrap();
+    split_vertically(&mut tab, pane_to_the_right);
+    tab.move_focus_left(TEST_TAB_CLIENT).unwrap();
+    tab_resize_down(&mut tab, TEST_TAB_CLIENT);
 
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(focused_pane)
-            .unwrap()
-            .position_and_size()
-            .x,
-        0,
-        "focused pane x position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(focused_pane)
-            .unwrap()
-            .position_and_size()
-            .y,
-        0,
-        "focused pane y position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(focused_pane)
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        61,
-        "focused pane column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(focused_pane)
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        16,
-        "focused pane row count"
-    );
-
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(pane_below)
-            .unwrap()
-            .position_and_size()
-            .x,
-        0,
-        "pane below x position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(pane_below)
-            .unwrap()
-            .position_and_size()
-            .y,
-        16,
-        "pane below y position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(pane_below)
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        61,
-        "pane below column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(pane_below)
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        14,
-        "pane below row count"
-    );
-
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(pane_below_and_right)
-            .unwrap()
-            .position_and_size()
-            .x,
-        61,
-        "pane below and to the right x position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(pane_below_and_right)
-            .unwrap()
-            .position_and_size()
-            .y,
-        15,
-        "pane below and to the right y position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(pane_below_and_right)
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        60,
-        "pane below and to the right column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(pane_below_and_right)
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        15,
-        "pane below and to the right row count"
-    );
-
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(pane_to_the_right)
-            .unwrap()
-            .position_and_size()
-            .x,
-        61,
-        "pane to the right x position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(pane_to_the_right)
-            .unwrap()
-            .position_and_size()
-            .y,
-        0,
-        "pane to the right y position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(pane_to_the_right)
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        60,
-        "pane to the right column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(pane_to_the_right)
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        15,
-        "pane to the right row count"
-    );
+    assert_tiled_bounds(&tab, focused_pane, (0, 0), (61, 16));
+    assert_tiled_bounds(&tab, pane_below, (0, 16), (61, 14));
+    assert_tiled_bounds(&tab, pane_below_and_right, (61, 15), (60, 15));
+    assert_tiled_bounds(&tab, pane_to_the_right, (61, 0), (60, 15));
 }
 
 #[test]
@@ -1354,288 +280,46 @@ pub fn resize_down_with_panes_above_aligned_left_and_right_with_current_pane() {
     };
     let stacked_resize = true;
     let mut tab = create_new_tab(size, stacked_resize);
-    tab.horizontal_split(
-        PaneId::Terminal(crate::TerminalId::new(2)),
-        None,
-        None,
-        crate::ClientId::new(1),
-        None,
-        None,
-    )
-    .unwrap();
-    tab.vertical_split(
-        PaneId::Terminal(crate::TerminalId::new(3)),
-        None,
-        None,
-        crate::ClientId::new(1),
-        None,
-        None,
-    )
-    .unwrap();
-    tab.vertical_split(
-        PaneId::Terminal(crate::TerminalId::new(4)),
-        None,
-        None,
-        crate::ClientId::new(1),
-        None,
-        None,
-    )
-    .unwrap();
-    tab.move_focus_up(crate::ClientId::new(1)).unwrap();
-    tab.vertical_split(
-        PaneId::Terminal(crate::TerminalId::new(5)),
-        None,
-        None,
-        crate::ClientId::new(1),
-        None,
-        None,
-    )
-    .unwrap();
-    tab.vertical_split(
-        PaneId::Terminal(crate::TerminalId::new(6)),
-        None,
-        None,
-        crate::ClientId::new(1),
-        None,
-        None,
-    )
-    .unwrap();
-    tab.move_focus_left(crate::ClientId::new(1)).unwrap();
-    tab.move_focus_down(crate::ClientId::new(1)).unwrap();
-    tab_resize_down(&mut tab, crate::ClientId::new(1));
+    split_horizontally(&mut tab, PaneId::Terminal(TerminalId::new(2)));
+    split_vertically(&mut tab, PaneId::Terminal(TerminalId::new(3)));
+    split_vertically(&mut tab, PaneId::Terminal(TerminalId::new(4)));
+    tab.move_focus_up(TEST_TAB_CLIENT).unwrap();
+    split_vertically(&mut tab, PaneId::Terminal(TerminalId::new(5)));
+    split_vertically(&mut tab, PaneId::Terminal(TerminalId::new(6)));
+    tab.move_focus_left(TEST_TAB_CLIENT).unwrap();
+    tab.move_focus_down(TEST_TAB_CLIENT).unwrap();
+    tab_resize_down(&mut tab, TEST_TAB_CLIENT);
 
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
-            .unwrap()
-            .position_and_size()
-            .x,
-        0,
-        "pane 1 x position"
+    assert_tiled_bounds(&tab, PaneId::Terminal(TerminalId::new(1)), (0, 0), (61, 15));
+    assert_tiled_bounds(
+        &tab,
+        PaneId::Terminal(TerminalId::new(2)),
+        (0, 15),
+        (61, 15),
     );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
-            .unwrap()
-            .position_and_size()
-            .y,
-        0,
-        "pane 1 y position"
+    assert_tiled_bounds(
+        &tab,
+        PaneId::Terminal(TerminalId::new(3)),
+        (61, 16),
+        (30, 14),
     );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        61,
-        "pane 1 column count"
+    assert_tiled_bounds(
+        &tab,
+        PaneId::Terminal(TerminalId::new(4)),
+        (91, 15),
+        (30, 15),
     );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        15,
-        "pane 1 row count"
+    assert_tiled_bounds(
+        &tab,
+        PaneId::Terminal(TerminalId::new(5)),
+        (61, 0),
+        (30, 16),
     );
-
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
-            .unwrap()
-            .position_and_size()
-            .x,
-        0,
-        "pane 2 x position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
-            .unwrap()
-            .position_and_size()
-            .y,
-        15,
-        "pane 2 y position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        61,
-        "pane 2 column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        15,
-        "pane 2 row count"
-    );
-
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
-            .unwrap()
-            .position_and_size()
-            .x,
-        61,
-        "pane 3 x position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
-            .unwrap()
-            .position_and_size()
-            .y,
-        16,
-        "pane 3 y position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        30,
-        "pane 3 column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        14,
-        "pane 3 row count"
-    );
-
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
-            .unwrap()
-            .position_and_size()
-            .x,
-        91,
-        "pane 4 x position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
-            .unwrap()
-            .position_and_size()
-            .y,
-        15,
-        "pane 4 y position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        30,
-        "pane 4 column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        15,
-        "pane 4 row count"
-    );
-
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(5)))
-            .unwrap()
-            .position_and_size()
-            .x,
-        61,
-        "pane 5 x position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(5)))
-            .unwrap()
-            .position_and_size()
-            .y,
-        0,
-        "pane 5 y position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(5)))
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        30,
-        "pane 5 column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(5)))
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        16,
-        "pane 5 row count"
-    );
-
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(6)))
-            .unwrap()
-            .position_and_size()
-            .x,
-        91,
-        "pane 6 x position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(6)))
-            .unwrap()
-            .position_and_size()
-            .y,
-        0,
-        "pane 6 y position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(6)))
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        30,
-        "pane 6 column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(6)))
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        15,
-        "pane 6 row count"
+    assert_tiled_bounds(
+        &tab,
+        PaneId::Terminal(TerminalId::new(6)),
+        (91, 0),
+        (30, 15),
     );
 }
 
@@ -1656,287 +340,45 @@ pub fn resize_down_with_panes_below_aligned_left_and_right_with_current_pane() {
     };
     let stacked_resize = true;
     let mut tab = create_new_tab(size, stacked_resize);
-    tab.horizontal_split(
-        PaneId::Terminal(crate::TerminalId::new(2)),
-        None,
-        None,
-        crate::ClientId::new(1),
-        None,
-        None,
-    )
-    .unwrap();
-    tab.vertical_split(
-        PaneId::Terminal(crate::TerminalId::new(3)),
-        None,
-        None,
-        crate::ClientId::new(1),
-        None,
-        None,
-    )
-    .unwrap();
-    tab.vertical_split(
-        PaneId::Terminal(crate::TerminalId::new(4)),
-        None,
-        None,
-        crate::ClientId::new(1),
-        None,
-        None,
-    )
-    .unwrap();
-    tab.move_focus_up(crate::ClientId::new(1)).unwrap();
-    tab.vertical_split(
-        PaneId::Terminal(crate::TerminalId::new(5)),
-        None,
-        None,
-        crate::ClientId::new(1),
-        None,
-        None,
-    )
-    .unwrap();
-    tab.vertical_split(
-        PaneId::Terminal(crate::TerminalId::new(6)),
-        None,
-        None,
-        crate::ClientId::new(1),
-        None,
-        None,
-    )
-    .unwrap();
-    tab.move_focus_left(crate::ClientId::new(1)).unwrap();
-    tab_resize_down(&mut tab, crate::ClientId::new(1));
+    split_horizontally(&mut tab, PaneId::Terminal(TerminalId::new(2)));
+    split_vertically(&mut tab, PaneId::Terminal(TerminalId::new(3)));
+    split_vertically(&mut tab, PaneId::Terminal(TerminalId::new(4)));
+    tab.move_focus_up(TEST_TAB_CLIENT).unwrap();
+    split_vertically(&mut tab, PaneId::Terminal(TerminalId::new(5)));
+    split_vertically(&mut tab, PaneId::Terminal(TerminalId::new(6)));
+    tab.move_focus_left(TEST_TAB_CLIENT).unwrap();
+    tab_resize_down(&mut tab, TEST_TAB_CLIENT);
 
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
-            .unwrap()
-            .position_and_size()
-            .x,
-        0,
-        "pane 1 x position"
+    assert_tiled_bounds(&tab, PaneId::Terminal(TerminalId::new(1)), (0, 0), (61, 15));
+    assert_tiled_bounds(
+        &tab,
+        PaneId::Terminal(TerminalId::new(2)),
+        (0, 15),
+        (61, 15),
     );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
-            .unwrap()
-            .position_and_size()
-            .y,
-        0,
-        "pane 1 y position"
+    assert_tiled_bounds(
+        &tab,
+        PaneId::Terminal(TerminalId::new(3)),
+        (61, 16),
+        (30, 14),
     );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        61,
-        "pane 1 column count"
+    assert_tiled_bounds(
+        &tab,
+        PaneId::Terminal(TerminalId::new(4)),
+        (91, 15),
+        (30, 15),
     );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        15,
-        "pane 1 row count"
+    assert_tiled_bounds(
+        &tab,
+        PaneId::Terminal(TerminalId::new(5)),
+        (61, 0),
+        (30, 16),
     );
-
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
-            .unwrap()
-            .position_and_size()
-            .x,
-        0,
-        "pane 2 x position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
-            .unwrap()
-            .position_and_size()
-            .y,
-        15,
-        "pane 2 y position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        61,
-        "pane 2 column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        15,
-        "pane 2 row count"
-    );
-
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
-            .unwrap()
-            .position_and_size()
-            .x,
-        61,
-        "pane 3 x position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
-            .unwrap()
-            .position_and_size()
-            .y,
-        16,
-        "pane 3 y position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        30,
-        "pane 3 column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        14,
-        "pane 3 row count"
-    );
-
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
-            .unwrap()
-            .position_and_size()
-            .x,
-        91,
-        "pane 4 x position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
-            .unwrap()
-            .position_and_size()
-            .y,
-        15,
-        "pane 4 y position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        30,
-        "pane 4 column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        15,
-        "pane 4 row count"
-    );
-
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(5)))
-            .unwrap()
-            .position_and_size()
-            .x,
-        61,
-        "pane 5 x position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(5)))
-            .unwrap()
-            .position_and_size()
-            .y,
-        0,
-        "pane 5 y position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(5)))
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        30,
-        "pane 5 column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(5)))
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        16,
-        "pane 5 row count"
-    );
-
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(6)))
-            .unwrap()
-            .position_and_size()
-            .x,
-        91,
-        "pane 6 x position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(6)))
-            .unwrap()
-            .position_and_size()
-            .y,
-        0,
-        "pane 6 y position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(6)))
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        30,
-        "pane 6 column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(6)))
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        15,
-        "pane 6 row count"
+    assert_tiled_bounds(
+        &tab,
+        PaneId::Terminal(TerminalId::new(6)),
+        (91, 0),
+        (30, 15),
     );
 }
 
@@ -1957,385 +399,61 @@ pub fn resize_down_with_panes_above_aligned_left_and_right_with_panes_to_the_lef
     };
     let stacked_resize = true;
     let mut tab = create_new_tab(size, stacked_resize);
-    tab.horizontal_split(
-        PaneId::Terminal(crate::TerminalId::new(2)),
-        None,
-        None,
-        crate::ClientId::new(1),
-        None,
-        None,
-    )
-    .unwrap();
-    tab.move_focus_up(crate::ClientId::new(1)).unwrap();
-    tab.vertical_split(
-        PaneId::Terminal(crate::TerminalId::new(3)),
-        None,
-        None,
-        crate::ClientId::new(1),
-        None,
-        None,
-    )
-    .unwrap();
-    tab.vertical_split(
-        PaneId::Terminal(crate::TerminalId::new(4)),
-        None,
-        None,
-        crate::ClientId::new(1),
-        None,
-        None,
-    )
-    .unwrap();
-    tab.move_focus_down(crate::ClientId::new(1)).unwrap();
-    tab.vertical_split(
-        PaneId::Terminal(crate::TerminalId::new(5)),
-        None,
-        None,
-        crate::ClientId::new(1),
-        None,
-        None,
-    )
-    .unwrap();
-    tab.vertical_split(
-        PaneId::Terminal(crate::TerminalId::new(6)),
-        None,
-        None,
-        crate::ClientId::new(1),
-        None,
-        None,
-    )
-    .unwrap();
-    tab.move_focus_left(crate::ClientId::new(1)).unwrap();
-    tab.vertical_split(
-        PaneId::Terminal(crate::TerminalId::new(7)),
-        None,
-        None,
-        crate::ClientId::new(1),
-        None,
-        None,
-    )
-    .unwrap();
-    tab.vertical_split(
-        PaneId::Terminal(crate::TerminalId::new(8)),
-        None,
-        None,
-        crate::ClientId::new(1),
-        None,
-        None,
-    )
-    .unwrap();
-    tab.move_focus_left(crate::ClientId::new(1)).unwrap();
-    tab_resize_down(&mut tab, crate::ClientId::new(1));
+    split_horizontally(&mut tab, PaneId::Terminal(TerminalId::new(2)));
+    tab.move_focus_up(TEST_TAB_CLIENT).unwrap();
+    split_vertically(&mut tab, PaneId::Terminal(TerminalId::new(3)));
+    split_vertically(&mut tab, PaneId::Terminal(TerminalId::new(4)));
+    tab.move_focus_down(TEST_TAB_CLIENT).unwrap();
+    split_vertically(&mut tab, PaneId::Terminal(TerminalId::new(5)));
+    split_vertically(&mut tab, PaneId::Terminal(TerminalId::new(6)));
+    tab.move_focus_left(TEST_TAB_CLIENT).unwrap();
+    split_vertically(&mut tab, PaneId::Terminal(TerminalId::new(7)));
+    split_vertically(&mut tab, PaneId::Terminal(TerminalId::new(8)));
+    tab.move_focus_left(TEST_TAB_CLIENT).unwrap();
+    tab_resize_down(&mut tab, TEST_TAB_CLIENT);
 
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
-            .unwrap()
-            .position_and_size()
-            .x,
-        0,
-        "pane 1 x position"
+    assert_tiled_bounds(&tab, PaneId::Terminal(TerminalId::new(1)), (0, 0), (60, 15));
+    assert_tiled_bounds(
+        &tab,
+        PaneId::Terminal(TerminalId::new(2)),
+        (0, 15),
+        (60, 15),
     );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
-            .unwrap()
-            .position_and_size()
-            .y,
-        0,
-        "pane 1 y position"
+    assert_tiled_bounds(
+        &tab,
+        PaneId::Terminal(TerminalId::new(3)),
+        (60, 0),
+        (31, 16),
     );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        60,
-        "pane 1 column count"
+    assert_tiled_bounds(
+        &tab,
+        PaneId::Terminal(TerminalId::new(4)),
+        (91, 0),
+        (31, 15),
     );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        15,
-        "pane 1 row count"
+    assert_tiled_bounds(
+        &tab,
+        PaneId::Terminal(TerminalId::new(5)),
+        (60, 16),
+        (15, 14),
     );
-
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
-            .unwrap()
-            .position_and_size()
-            .x,
-        0,
-        "pane 2 x position"
+    assert_tiled_bounds(
+        &tab,
+        PaneId::Terminal(TerminalId::new(6)),
+        (91, 15),
+        (31, 15),
     );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
-            .unwrap()
-            .position_and_size()
-            .y,
-        15,
-        "pane 2 y position"
+    assert_tiled_bounds(
+        &tab,
+        PaneId::Terminal(TerminalId::new(7)),
+        (75, 16),
+        (8, 14),
     );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        60,
-        "pane 2 column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        15,
-        "pane 2 row count"
-    );
-
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
-            .unwrap()
-            .position_and_size()
-            .x,
-        60,
-        "pane 3 x position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
-            .unwrap()
-            .position_and_size()
-            .y,
-        0,
-        "pane 3 y position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        31,
-        "pane 3 column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        16,
-        "pane 3 row count"
-    );
-
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
-            .unwrap()
-            .position_and_size()
-            .x,
-        91,
-        "pane 4 x position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
-            .unwrap()
-            .position_and_size()
-            .y,
-        0,
-        "pane 4 y position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        31,
-        "pane 4 column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        15,
-        "pane 4 row count"
-    );
-
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(5)))
-            .unwrap()
-            .position_and_size()
-            .x,
-        60,
-        "pane 5 x position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(5)))
-            .unwrap()
-            .position_and_size()
-            .y,
-        16,
-        "pane 5 y position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(5)))
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        15,
-        "pane 5 column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(5)))
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        14,
-        "pane 5 row count"
-    );
-
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(6)))
-            .unwrap()
-            .position_and_size()
-            .x,
-        91,
-        "pane 6 x position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(6)))
-            .unwrap()
-            .position_and_size()
-            .y,
-        15,
-        "pane 6 y position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(6)))
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        31,
-        "pane 6 column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(6)))
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        15,
-        "pane 6 row count"
-    );
-
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(7)))
-            .unwrap()
-            .position_and_size()
-            .x,
-        75,
-        "pane 7 x position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(7)))
-            .unwrap()
-            .position_and_size()
-            .y,
-        16,
-        "pane 7 y position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(7)))
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        8,
-        "pane 7 column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(7)))
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        14,
-        "pane 7 row count"
-    );
-
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(8)))
-            .unwrap()
-            .position_and_size()
-            .x,
-        83,
-        "pane 8 x position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(8)))
-            .unwrap()
-            .position_and_size()
-            .y,
-        16,
-        "pane 8 y position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(8)))
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        8,
-        "pane 8 column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(8)))
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        14,
-        "pane 8 row count"
+    assert_tiled_bounds(
+        &tab,
+        PaneId::Terminal(TerminalId::new(8)),
+        (83, 16),
+        (8, 14),
     );
 }
 
@@ -2356,387 +474,53 @@ pub fn resize_down_with_panes_below_aligned_left_and_right_with_to_the_left_and_
     };
     let stacked_resize = true;
     let mut tab = create_new_tab(size, stacked_resize);
-    tab.horizontal_split(
-        PaneId::Terminal(crate::TerminalId::new(2)),
-        None,
-        None,
-        crate::ClientId::new(1),
-        None,
-        None,
-    )
-    .unwrap();
-    tab.move_focus_up(crate::ClientId::new(1)).unwrap();
-    tab.vertical_split(
-        PaneId::Terminal(crate::TerminalId::new(3)),
-        None,
-        None,
-        crate::ClientId::new(1),
-        None,
-        None,
-    )
-    .unwrap();
-    tab.vertical_split(
-        PaneId::Terminal(crate::TerminalId::new(4)),
-        None,
-        None,
-        crate::ClientId::new(1),
-        None,
-        None,
-    )
-    .unwrap();
-    tab.move_focus_left(crate::ClientId::new(1)).unwrap();
-    tab.vertical_split(
-        PaneId::Terminal(crate::TerminalId::new(5)),
-        None,
-        None,
-        crate::ClientId::new(1),
-        None,
-        None,
-    )
-    .unwrap();
-    tab.vertical_split(
-        PaneId::Terminal(crate::TerminalId::new(6)),
-        None,
-        None,
-        crate::ClientId::new(1),
-        None,
-        None,
-    )
-    .unwrap();
-    tab.move_focus_down(crate::ClientId::new(1)).unwrap();
-    tab.vertical_split(
-        PaneId::Terminal(crate::TerminalId::new(7)),
-        None,
-        None,
-        crate::ClientId::new(1),
-        None,
-        None,
-    )
-    .unwrap();
-    tab.vertical_split(
-        PaneId::Terminal(crate::TerminalId::new(8)),
-        None,
-        None,
-        crate::ClientId::new(1),
-        None,
-        None,
-    )
-    .unwrap();
-    tab.move_focus_left(crate::ClientId::new(1)).unwrap();
-    tab.move_focus_up(crate::ClientId::new(1)).unwrap();
-    tab.move_focus_left(crate::ClientId::new(1)).unwrap();
-    tab_resize_down(&mut tab, crate::ClientId::new(1));
+    split_horizontally(&mut tab, PaneId::Terminal(TerminalId::new(2)));
+    tab.move_focus_up(TEST_TAB_CLIENT).unwrap();
+    split_vertically(&mut tab, PaneId::Terminal(TerminalId::new(3)));
+    split_vertically(&mut tab, PaneId::Terminal(TerminalId::new(4)));
+    tab.move_focus_left(TEST_TAB_CLIENT).unwrap();
+    split_vertically(&mut tab, PaneId::Terminal(TerminalId::new(5)));
+    split_vertically(&mut tab, PaneId::Terminal(TerminalId::new(6)));
+    tab.move_focus_down(TEST_TAB_CLIENT).unwrap();
+    split_vertically(&mut tab, PaneId::Terminal(TerminalId::new(7)));
+    split_vertically(&mut tab, PaneId::Terminal(TerminalId::new(8)));
+    tab.move_focus_left(TEST_TAB_CLIENT).unwrap();
+    tab.move_focus_up(TEST_TAB_CLIENT).unwrap();
+    tab.move_focus_left(TEST_TAB_CLIENT).unwrap();
+    tab_resize_down(&mut tab, TEST_TAB_CLIENT);
 
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
-            .unwrap()
-            .position_and_size()
-            .x,
-        0,
-        "pane 1 x position"
+    assert_tiled_bounds(&tab, PaneId::Terminal(TerminalId::new(1)), (0, 0), (60, 15));
+    assert_tiled_bounds(
+        &tab,
+        PaneId::Terminal(TerminalId::new(2)),
+        (0, 15),
+        (60, 15),
     );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
-            .unwrap()
-            .position_and_size()
-            .y,
-        0,
-        "pane 1 y position"
+    assert_tiled_bounds(
+        &tab,
+        PaneId::Terminal(TerminalId::new(3)),
+        (60, 0),
+        (15, 16),
     );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        60,
-        "pane 1 column count"
+    assert_tiled_bounds(
+        &tab,
+        PaneId::Terminal(TerminalId::new(4)),
+        (91, 0),
+        (31, 15),
     );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        15,
-        "pane 1 row count"
+    assert_tiled_bounds(&tab, PaneId::Terminal(TerminalId::new(5)), (75, 0), (8, 16));
+    assert_tiled_bounds(&tab, PaneId::Terminal(TerminalId::new(6)), (83, 0), (8, 16));
+    assert_tiled_bounds(
+        &tab,
+        PaneId::Terminal(TerminalId::new(7)),
+        (60, 16),
+        (31, 14),
     );
-
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
-            .unwrap()
-            .position_and_size()
-            .x,
-        0,
-        "pane 2 x position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
-            .unwrap()
-            .position_and_size()
-            .y,
-        15,
-        "pane 2 y position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        60,
-        "pane 2 column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        15,
-        "pane 2 row count"
-    );
-
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
-            .unwrap()
-            .position_and_size()
-            .x,
-        60,
-        "pane 3 x position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
-            .unwrap()
-            .position_and_size()
-            .y,
-        0,
-        "pane 3 y position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        15,
-        "pane 3 column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        16,
-        "pane 3 row count"
-    );
-
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
-            .unwrap()
-            .position_and_size()
-            .x,
-        91,
-        "pane 4 x position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
-            .unwrap()
-            .position_and_size()
-            .y,
-        0,
-        "pane 4 y position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        31,
-        "pane 4 column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        15,
-        "pane 4 row count"
-    );
-
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(5)))
-            .unwrap()
-            .position_and_size()
-            .x,
-        75,
-        "pane 5 x position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(5)))
-            .unwrap()
-            .position_and_size()
-            .y,
-        0,
-        "pane 5 y position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(5)))
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        8,
-        "pane 5 column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(5)))
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        16,
-        "pane 5 row count"
-    );
-
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(6)))
-            .unwrap()
-            .position_and_size()
-            .x,
-        83,
-        "pane 6 x position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(6)))
-            .unwrap()
-            .position_and_size()
-            .y,
-        0,
-        "pane 6 y position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(6)))
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        8,
-        "pane 6 column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(6)))
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        16,
-        "pane 6 row count"
-    );
-
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(7)))
-            .unwrap()
-            .position_and_size()
-            .x,
-        60,
-        "pane 7 x position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(7)))
-            .unwrap()
-            .position_and_size()
-            .y,
-        16,
-        "pane 7 y position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(7)))
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        31,
-        "pane 7 column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(7)))
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        14,
-        "pane 7 row count"
-    );
-
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(8)))
-            .unwrap()
-            .position_and_size()
-            .x,
-        91,
-        "pane 8 x position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(8)))
-            .unwrap()
-            .position_and_size()
-            .y,
-        15,
-        "pane 8 y position"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(8)))
-            .unwrap()
-            .position_and_size()
-            .cols
-            .as_usize(),
-        31,
-        "pane 8 column count"
-    );
-    assert_eq!(
-        tab.tiled_panes
-            .get_pane(PaneId::Terminal(crate::TerminalId::new(8)))
-            .unwrap()
-            .position_and_size()
-            .rows
-            .as_usize(),
-        15,
-        "pane 8 row count"
+    assert_tiled_bounds(
+        &tab,
+        PaneId::Terminal(TerminalId::new(8)),
+        (91, 15),
+        (31, 15),
     );
 }
 
@@ -2755,17 +539,9 @@ pub fn cannot_resize_down_when_pane_below_is_at_minimum_height() {
     };
     let stacked_resize = true;
     let mut tab = create_new_tab(size, stacked_resize);
-    tab.horizontal_split(
-        PaneId::Terminal(crate::TerminalId::new(2)),
-        None,
-        None,
-        crate::ClientId::new(1),
-        None,
-        None,
-    )
-    .unwrap();
-    tab.move_focus_up(crate::ClientId::new(1)).unwrap();
-    tab_resize_down(&mut tab, crate::ClientId::new(1));
+    split_horizontally(&mut tab, PaneId::Terminal(TerminalId::new(2)));
+    tab.move_focus_up(TEST_TAB_CLIENT).unwrap();
+    tab_resize_down(&mut tab, TEST_TAB_CLIENT);
 
     assert_eq!(
         tab.tiled_panes
@@ -2813,7 +589,7 @@ pub fn cannot_resize_down_when_pane_has_fixed_rows() {
         ..Default::default()
     };
     let mut tab = create_new_tab_with_layout(size, initial_layout);
-    tab_resize_down(&mut tab, crate::ClientId::new(1));
+    tab_resize_down(&mut tab, TEST_TAB_CLIENT);
 
     assert_eq!(
         tab.tiled_panes
@@ -2861,7 +637,7 @@ pub fn cannot_resize_down_when_pane_below_has_fixed_rows() {
         ..Default::default()
     };
     let mut tab = create_new_tab_with_layout(size, initial_layout);
-    tab_resize_down(&mut tab, crate::ClientId::new(1));
+    tab_resize_down(&mut tab, TEST_TAB_CLIENT);
 
     assert_eq!(
         tab.tiled_panes
@@ -2909,7 +685,7 @@ pub fn cannot_resize_up_when_pane_below_has_fixed_rows() {
         ..Default::default()
     };
     let mut tab = create_new_tab_with_layout(size, initial_layout);
-    tab_resize_up(&mut tab, crate::ClientId::new(1));
+    tab_resize_up(&mut tab, TEST_TAB_CLIENT);
 
     assert_eq!(
         tab.tiled_panes

@@ -23,6 +23,11 @@ import {
   type EvidenceTargetSchema,
   type RoleSchema,
 } from "./issue_evidence.ts";
+import {
+  ensurePrivateDirectory,
+  type PrivateDirectory,
+  publishReadOnlyFile,
+} from "./private_files.ts";
 import { isInlineBaseline } from "./review_continuity.ts";
 import {
   baselineBytes,
@@ -427,12 +432,12 @@ async function verifyPublished(
 
 /** Publishes one file atomically, or verifies the file already there. */
 async function publishFile(
-  directory: string,
-  uid: number,
+  parent: PrivateDirectory,
   name: string,
   expected: Expected,
   produce: () => Promise<Uint8Array | undefined> | Uint8Array | undefined,
 ) {
+  const { path: directory, uid } = parent;
   const path = join(directory, name);
   let exists = true;
   try {
@@ -460,42 +465,12 @@ async function publishFile(
     !bytes || bytes.length !== expected.bytes ||
     sha256(bytes) !== expected.sha256
   ) throw unreproducible();
-  const temporary = join(directory, `.publishing-${crypto.randomUUID()}`);
-  const file = await Deno.open(temporary, {
-    write: true,
-    createNew: true,
-    mode: 0o600,
-  });
-  try {
-    try {
-      if ((await file.stat()).uid !== uid) {
-        throw new Error("Assignment directory must be owned locally");
-      }
-      let offset = 0;
-      while (offset < bytes.length) {
-        offset += await file.write(bytes.subarray(offset));
-      }
-      await Deno.chmod(temporary, 0o400);
-      await file.sync();
-    } finally {
-      file.close();
-    }
-    try {
-      // Hard-link publication is atomic and fails if the final name exists.
-      await Deno.link(temporary, path);
-    } catch (error) {
-      if (!(error instanceof Deno.errors.AlreadyExists)) throw error;
-    }
-    const published = await Deno.open(directory, { read: true });
-    try {
-      await published.sync();
-    } finally {
-      published.close();
-    }
-    await verifyPublished(path, name, uid, expected);
-  } finally {
-    await Deno.remove(temporary);
-  }
+  await publishReadOnlyFile(
+    parent,
+    path,
+    bytes,
+    () => verifyPublished(path, name, uid, expected),
+  );
 }
 
 /**
@@ -512,18 +487,7 @@ export async function publishAssignmentFiles(
   const files = AssignmentFilesSchema.parse(task.assignmentFiles);
   const directory = files.directory;
   await Deno.mkdir(dirname(directory), { recursive: true });
-  try {
-    await Deno.mkdir(directory, { mode: 0o700 });
-  } catch (error) {
-    if (!(error instanceof Deno.errors.AlreadyExists)) throw error;
-  }
-  const info = await Deno.lstat(directory);
-  if (
-    !info.isDirectory || info.uid === null || info.mode === null ||
-    (info.mode & 0o777) !== 0o700
-  ) {
-    throw new Error("Assignment directory must be private and owned locally");
-  }
+  const parent = await ensurePrivateDirectory(directory, "Assignment");
   let contents: Map<AssignmentFileKey, Uint8Array> | undefined;
   for (
     const [key, file] of Object.entries(files.files) as [
@@ -538,7 +502,7 @@ export async function publishAssignmentFiles(
         `Assignment file ${name} is outside its assignment directory; refusing delivery`,
       );
     }
-    await publishFile(directory, info.uid, name, file, async () => {
+    await publishFile(parent, name, file, async () => {
       if (key === "helper") {
         return await Deno.readFile(evidenceHelper(task.submission.controlDir));
       }
@@ -564,7 +528,7 @@ export async function publishAssignmentFiles(
     });
   }
   const manifest = manifestBytes(files);
-  await publishFile(directory, info.uid, MANIFEST, {
+  await publishFile(parent, MANIFEST, {
     sha256: sha256(manifest),
     bytes: manifest.length,
   }, () => manifest);

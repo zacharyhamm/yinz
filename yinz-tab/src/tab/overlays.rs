@@ -549,9 +549,7 @@ impl Tab {
                             &self.style,
                             FrameColorState {
                                 host_colors: other.host_colors(),
-                                frame_color_override: other.frame_color_override(client_id).map(
-                                    |color| (color, other.frame_color_override_strength(client_id)),
-                                ),
+                                frame_color_override: other.frame_color_override(client_id),
                                 // Test a positive pulse, even at the cycle's zero point or before
                                 // its first sample. Otherwise visibility could stop its own clock.
                                 waiting_pulse: (pulse && *id == pane_id).then_some(0.4),

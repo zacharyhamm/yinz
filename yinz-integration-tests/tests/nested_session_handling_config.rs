@@ -1,10 +1,7 @@
 #![cfg(unix)]
 
-use yinz_integration_tests::{keys, GridSnapshot, NestedHarness, PROMPT, TERMINAL_SIZE};
-
-fn modal_visible(grid_snapshot: &GridSnapshot) -> bool {
-    grid_snapshot.contains("Nested Yinz session detected")
-}
+use yinz_integration_tests::nested::modal_visible;
+use yinz_integration_tests::{keys, NestedHarness, PROMPT, TERMINAL_SIZE};
 
 fn descend_config() -> &'static str {
     r#"nested_session_handling "descend""#

@@ -33,6 +33,10 @@ fn removing_a_client_only_clears_its_own_frame_override() {
     for owner in [None, Some(other), Some(client)] {
         pane.add_client(client);
         pane.add_highlight_pane_frame_color_override(Some("highlight".into()), owner);
+        assert_eq!(
+            pane.frame_color_override(client),
+            (owner != Some(other)).then_some((pane.style.colors.frame_highlight.base, 1.0))
+        );
         let previous_override = pane.pane_frame_color_override.clone();
         pane.set_should_render(false);
         pane.remove_client(client);

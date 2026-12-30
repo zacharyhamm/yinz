@@ -78,6 +78,15 @@ fn units_line_side(root: &PaneGeom, units: &[PaneUnit], direction: Direction) ->
 /// like in the resizer.
 type RequestedSizes = HashMap<PaneId, Dimension>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Navigation {
+    Focus,
+    /// Move from a specified pane without changing a vertical stack.
+    FocusAdjacent,
+    /// Swaps use layout coordinates, even when the content is centered.
+    MovePane,
+}
+
 pub struct TiledPaneGrid<'a, G: TiledGridPane + ?Sized> {
     panes: Rc<RefCell<HashMap<PaneId, &'a mut G>>>,
     display_area: Viewport, // includes all panes (including eg. the status bar and tab bar in the default layout); a tab fills the screen, so its x/y is always (0, 0)
@@ -1084,196 +1093,74 @@ impl<'a, G: TiledGridPane + ?Sized> TiledPaneGrid<'a, G> {
             .unwrap_or(false)
     }
 
-    /// The selectable panes in focus-cycling order: top-to-bottom, then left-to-right.
-    fn sorted_selectable_pane_ids(&self) -> Vec<PaneId> {
-        let panes = self.panes.borrow();
-        let mut panes: Vec<(&PaneId, &&mut G)> =
-            panes.iter().filter(|(_, p)| p.selectable()).collect();
-        panes.sort_by(|(_a_id, a_pane), (_b_id, b_pane)| {
-            if a_pane.y() == b_pane.y() {
-                a_pane.x().cmp(&b_pane.x())
-            } else {
-                a_pane.y().cmp(&b_pane.y())
-            }
-        });
-        panes.iter().map(|(id, _)| **id).collect()
+    pub(super) fn cycle_target(&self, active: PaneId, forward: bool) -> Option<PaneId> {
+        super::ActivePanes::cycle_target(
+            self.panes.borrow().iter().map(|(&id, pane)| (id, &**pane)),
+            active,
+            forward,
+        )
     }
 
-    /// The selectable pane after `current_pane_id` in grid order, wrapping to the first; `None`
-    /// when the pane is not a selectable pane of this grid.
-    pub fn next_selectable_pane_id(&self, current_pane_id: &PaneId) -> Option<PaneId> {
-        let panes = self.sorted_selectable_pane_ids();
-        let current_position = panes.iter().position(|id| id == current_pane_id)?;
-        panes
-            .get(current_position + 1)
-            .or_else(|| panes.first())
-            .copied()
-    }
-
-    /// The selectable pane before `current_pane_id` in grid order, wrapping to the last; `None`
-    /// when the pane is not a selectable pane of this grid.
-    pub fn previous_selectable_pane_id(&self, current_pane_id: &PaneId) -> Option<PaneId> {
-        let panes = self.sorted_selectable_pane_ids();
-        let current_position = panes.iter().position(|id| id == current_pane_id)?;
-        if current_position == 0 {
-            panes.last().copied()
-        } else {
-            panes.get(current_position - 1).copied()
-        }
-    }
-
-    pub fn next_selectable_pane_id_to_the_left(&self, current_pane_id: &PaneId) -> Option<PaneId> {
-        let panes = self.panes.borrow();
-        let current_pane = panes.get(current_pane_id)?;
-        let panes: Vec<(PaneId, &&mut G)> = panes
-            .iter()
-            .filter(|(_, p)| p.selectable())
-            .map(|(p_id, p)| (*p_id, p))
-            .collect();
-        let next_pane = panes
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, c))| {
-                c.is_directly_left_of(current_pane.current_geom())
-                    && c.horizontally_overlaps_with(current_pane.current_geom())
-            })
-            .max_by_key(|(_, (_, c))| c.active_at())
-            .map(|(_, (_, pane))| pane);
-        let next_pane_is_stacked = next_pane
-            .map(|p| p.current_geom().is_stacked())
-            .unwrap_or(false);
-        if next_pane_is_stacked && let Some(next_pane_id) = next_pane.map(|p| p.pid()) {
-            return StackedPanes::new(self.panes.clone()).flexible_pane_id_in_stack(&next_pane_id);
-        }
-        next_pane.map(|p| p.pid())
-    }
-    pub fn progress_stack_up_if_in_stack(
-        &mut self,
-        source_pane_id: &PaneId,
-        rendered_spans: bool,
-    ) -> Option<PaneId> {
-        let destination_pane_id_in_stack = {
-            let panes = self.panes.borrow();
-            let source_pane = panes.get(source_pane_id)?;
-            let pane_list: Vec<(PaneId, &&mut G)> = panes
-                .iter()
-                .filter(|(_, p)| p.selectable())
-                .map(|(p_id, p)| (*p_id, p))
-                .collect();
-
-            pane_list
-                .iter()
-                .enumerate()
-                .filter(|(_, (_, c))| {
-                    let overlaps = if rendered_spans {
-                        let source = source_pane.render_geom();
-                        let candidate = c.render_geom();
-                        source.x < candidate.x + candidate.cols.as_usize()
-                            && candidate.x < source.x + source.cols.as_usize()
-                    } else {
-                        c.vertically_overlaps_with(source_pane.current_geom())
-                    };
-                    c.is_directly_above(source_pane.current_geom())
-                        && overlaps
-                        && c.current_geom().is_stacked()
-                })
-                .max_by_key(|(_, (_, c))| c.active_at())
-                .map(|(_, (pid, _))| pid)
-                .copied()
-        };
-
-        match destination_pane_id_in_stack {
-            Some(destination_pane_id) => {
-                StackedPanes::new(self.panes.clone())
-                    .move_up(source_pane_id, &destination_pane_id)
-                    .ok()?;
-                Some(destination_pane_id)
-            },
-            None => None,
-        }
-    }
-    pub fn progress_stack_down_if_in_stack(
-        &mut self,
-        source_pane_id: &PaneId,
-        rendered_spans: bool,
-    ) -> Option<PaneId> {
-        let destination_pane_id_in_stack = {
-            let panes = self.panes.borrow();
-            let source_pane = panes.get(source_pane_id)?;
-            let pane_list: Vec<(PaneId, &&mut G)> = panes
-                .iter()
-                .filter(|(_, p)| p.selectable())
-                .map(|(p_id, p)| (*p_id, p))
-                .collect();
-
-            pane_list
-                .iter()
-                .enumerate()
-                .filter(|(_, (_, c))| {
-                    let overlaps = if rendered_spans {
-                        let source = source_pane.render_geom();
-                        let candidate = c.render_geom();
-                        source.x < candidate.x + candidate.cols.as_usize()
-                            && candidate.x < source.x + source.cols.as_usize()
-                    } else {
-                        c.vertically_overlaps_with(source_pane.current_geom())
-                    };
-                    c.is_directly_below(source_pane.current_geom())
-                        && overlaps
-                        && c.current_geom().is_stacked()
-                })
-                .max_by_key(|(_, (_, c))| c.active_at())
-                .map(|(_, (pid, _))| pid)
-                .copied()
-        };
-
-        match destination_pane_id_in_stack {
-            Some(destination_pane_id) => {
-                StackedPanes::new(self.panes.clone())
-                    .move_down(source_pane_id, &destination_pane_id)
-                    .ok()?;
-                Some(destination_pane_id)
-            },
-            None => None,
-        }
-    }
-    pub fn next_selectable_pane_id_below(
+    pub(super) fn navigation_target(
         &self,
-        current_pane_id: &PaneId,
-        include_panes_in_stack: bool,
-        rendered_spans: bool,
+        source: PaneId,
+        direction: Direction,
+        action: Navigation,
     ) -> Option<PaneId> {
-        let panes = self.panes.borrow();
-        let current_pane = panes.get(current_pane_id)?;
-        let panes: Vec<(PaneId, &&mut G)> = panes
-            .iter()
-            .filter(|(_, p)| p.selectable())
-            .map(|(p_id, p)| (*p_id, p))
-            .collect();
-
-        panes
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, c))| {
-                let overlaps = if rendered_spans {
-                    let current = current_pane.render_geom();
-                    let candidate = c.render_geom();
-                    current.x < candidate.x + candidate.cols.as_usize()
-                        && candidate.x < current.x + current.cols.as_usize()
-                } else {
-                    c.vertically_overlaps_with(current_pane.current_geom())
-                };
-                if include_panes_in_stack {
-                    c.is_directly_below(current_pane.current_geom()) && overlaps
-                } else {
-                    c.is_directly_below(current_pane.current_geom())
-                        && overlaps
-                        && !c.current_geom().is_stacked()
-                }
-            })
-            .max_by_key(|(_, (_, c))| c.active_at())
-            .map(|(_, (pid, _))| pid)
-            .copied()
+        let (target, stacked) = {
+            let panes = self.panes.borrow();
+            let current = panes.get(&source)?;
+            let geom = current.current_geom();
+            let rendered = (direction.is_vertical() && action != Navigation::MovePane)
+                .then(|| current.render_geom());
+            panes
+                .iter()
+                .filter(|(_, pane)| pane.selectable())
+                .filter(|(_, pane)| match direction {
+                    Direction::Left => {
+                        pane.is_directly_left_of(geom) && pane.horizontally_overlaps_with(geom)
+                    },
+                    Direction::Right => {
+                        pane.is_directly_right_of(geom) && pane.horizontally_overlaps_with(geom)
+                    },
+                    Direction::Up | Direction::Down => {
+                        let adjacent = if direction == Direction::Up {
+                            pane.is_directly_above(geom)
+                        } else {
+                            pane.is_directly_below(geom)
+                        };
+                        if !adjacent {
+                            return false;
+                        }
+                        if let Some(current) = rendered {
+                            let candidate = pane.render_geom();
+                            current.x < candidate.x + candidate.cols.as_usize()
+                                && candidate.x < current.x + current.cols.as_usize()
+                        } else {
+                            pane.vertically_overlaps_with(geom)
+                        }
+                    },
+                })
+                // Vertical movement only enters a stack if no ordinary pane is available.
+                .max_by_key(|(_, pane)| {
+                    (
+                        direction.is_horizontal() || !pane.current_geom().is_stacked(),
+                        pane.active_at(),
+                    )
+                })
+                .map(|(&id, pane)| (id, pane.current_geom().is_stacked()))?
+        };
+        if !stacked {
+            return Some(target);
+        }
+        let mut stack = StackedPanes::new(self.panes.clone());
+        match direction {
+            Direction::Left | Direction::Right => return stack.flexible_pane_id_in_stack(&target),
+            _ if action == Navigation::FocusAdjacent => return None,
+            Direction::Up => stack.move_up(&source, &target).ok()?,
+            Direction::Down => stack.move_down(&source, &target).ok()?,
+        }
+        Some(target)
     }
     /// Coming from a neighboring tab, prefer the most recently active pane
     /// touching the entry edge. Panes of different widths can share a right
@@ -1284,7 +1171,7 @@ impl<'a, G: TiledGridPane + ?Sized> TiledPaneGrid<'a, G> {
             .iter()
             .filter(|(_, pane)| pane.selectable())
             .max_by(|(_, a), (_, b)| {
-                let edge = match direction {
+                match direction {
                     Direction::Left => a
                         .right_boundary_x_coords()
                         .cmp(&b.right_boundary_x_coords()),
@@ -1293,76 +1180,12 @@ impl<'a, G: TiledGridPane + ?Sized> TiledPaneGrid<'a, G> {
                         .bottom_boundary_y_coords()
                         .cmp(&b.bottom_boundary_y_coords()),
                     Direction::Down => b.y().cmp(&a.y()),
-                };
-                edge.then_with(|| a.active_at().cmp(&b.active_at()))
-            })
-            .map(|(id, _)| *id)
-    }
-
-    pub fn next_selectable_pane_id_above(
-        &self,
-        current_pane_id: &PaneId,
-        include_panes_in_stack: bool,
-        rendered_spans: bool,
-    ) -> Option<PaneId> {
-        let panes = self.panes.borrow();
-        let current_pane = panes.get(current_pane_id)?;
-        let panes: Vec<(PaneId, &&mut G)> = panes
-            .iter()
-            .filter(|(_, p)| p.selectable())
-            .map(|(p_id, p)| (*p_id, p))
-            .collect();
-
-        panes
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, c))| {
-                let overlaps = if rendered_spans {
-                    let current = current_pane.render_geom();
-                    let candidate = c.render_geom();
-                    current.x < candidate.x + candidate.cols.as_usize()
-                        && candidate.x < current.x + current.cols.as_usize()
-                } else {
-                    c.vertically_overlaps_with(current_pane.current_geom())
-                };
-                if include_panes_in_stack {
-                    c.is_directly_above(current_pane.current_geom()) && overlaps
-                } else {
-                    c.is_directly_above(current_pane.current_geom())
-                        && overlaps
-                        && !c.current_geom().is_stacked()
                 }
+                .then_with(|| a.active_at().cmp(&b.active_at()))
             })
-            .max_by_key(|(_, (_, c))| c.active_at())
-            .map(|(_, (pid, _))| pid)
-            .copied()
+            .map(|(&id, _)| id)
     }
-    pub fn next_selectable_pane_id_to_the_right(&self, current_pane_id: &PaneId) -> Option<PaneId> {
-        let panes = self.panes.borrow();
-        let current_pane = panes.get(current_pane_id)?;
-        let panes: Vec<(PaneId, &&mut G)> = panes
-            .iter()
-            .filter(|(_, p)| p.selectable())
-            .map(|(p_id, p)| (*p_id, p))
-            .collect();
-        let next_pane = panes
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, c))| {
-                c.is_directly_right_of(current_pane.current_geom())
-                    && c.horizontally_overlaps_with(current_pane.current_geom())
-            })
-            .max_by_key(|(_, (_, c))| c.active_at())
-            .map(|(_, (_pid, pane))| pane)
-            .copied();
-        let next_pane_is_stacked = next_pane
-            .map(|p| p.current_geom().is_stacked())
-            .unwrap_or(false);
-        if next_pane_is_stacked && let Some(next_pane_id) = next_pane.map(|p| p.pid()) {
-            return StackedPanes::new(self.panes.clone()).flexible_pane_id_in_stack(&next_pane_id);
-        }
-        next_pane.map(|p| p.pid())
-    }
+
     fn horizontal_borders(&self, pane_ids: &[PaneId]) -> HashSet<usize> {
         pane_ids.iter().fold(HashSet::new(), |mut borders, p| {
             if let Some(pane_geom) = self.get_pane_geom(p) {

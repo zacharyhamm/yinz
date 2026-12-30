@@ -1,22 +1,12 @@
 #![cfg(unix)]
 
 use insta::assert_snapshot;
+use yinz_integration_tests::nested::{last_line_contains, modal_visible};
 use yinz_integration_tests::{
     keys, normalized, GridSnapshot, NestedHarness, PROMPT, TERMINAL_SIZE,
 };
 
 const ARROW_DOWN: &[u8] = b"\x1b[B";
-
-fn last_line_contains(grid_snapshot: &GridSnapshot, needle: &str) -> bool {
-    grid_snapshot
-        .lines()
-        .last()
-        .is_some_and(|last_line| last_line.contains(needle))
-}
-
-fn modal_visible(grid_snapshot: &GridSnapshot) -> bool {
-    grid_snapshot.contains("Nested Yinz session detected")
-}
 
 fn grid_contains_line_starting_with(grid_snapshot: &GridSnapshot, prefix: &str) -> bool {
     grid_snapshot

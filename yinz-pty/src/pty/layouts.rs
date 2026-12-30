@@ -612,7 +612,7 @@ impl Pty {
                             .map(|(_, message)| message)
                             .unwrap_or_else(|| format!("{err:#}"));
                         send_pane_error_to_screen(
-                            self.bus.senders.clone(),
+                            &self.bus.senders,
                             terminal_id,
                             message,
                             run_command.clone(),

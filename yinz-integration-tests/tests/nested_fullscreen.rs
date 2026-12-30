@@ -2,59 +2,17 @@
 
 use insta::assert_snapshot;
 use yinz_cli::args::CliAction;
+use yinz_integration_tests::nested::{
+    ascend_via_focus_host_binding, boot_and_descend_on_first_load, descend_into_guest_on_the_left,
+    guest_ui_settled, last_line_contains, pane_mode_bar_settled, session_mode_bar_settled,
+    sgr_mouse_report, ARROW_LEFT, ASCEND_KEY, DESCEND_KEY,
+};
 use yinz_integration_tests::{
     claim_first_terminal_and_wait_for_prompt, col, host_descended_bar_with_ascend_keys_settled,
     keys, normalized, split_right_and_wait_for_prompt, start_yinz, GridSnapshot,
     NestedDepthThreeHarness, NestedHarness, TERMINAL_SIZE,
 };
 use yinz_ipc::nested_session::NestedSessionMessage;
-
-const ASCEND_KEY: &[u8] = b"]";
-const DESCEND_KEY: &[u8] = b"[";
-const ARROW_LEFT: &[u8] = b"\x1b[D";
-
-fn sgr_mouse_report(column: usize, line: usize, button: u8) -> Vec<u8> {
-    format!("\u{1b}[<{};{};{}M", button, column, line).into_bytes()
-}
-
-fn last_line_contains(grid_snapshot: &GridSnapshot, needle: &str) -> bool {
-    grid_snapshot
-        .lines()
-        .last()
-        .is_some_and(|last_line| last_line.contains(needle))
-}
-
-fn session_mode_bar_settled(grid_snapshot: &GridSnapshot) -> bool {
-    last_line_contains(grid_snapshot, "SESS") && last_line_contains(grid_snapshot, "Detach")
-}
-
-fn pane_mode_bar_settled(grid_snapshot: &GridSnapshot) -> bool {
-    last_line_contains(grid_snapshot, "Fullscreen")
-}
-
-fn guest_normal_mode_bar_settled(guest_grid: &GridSnapshot) -> bool {
-    guest_grid.lines().last().is_some_and(|last_line| {
-        if last_line.contains("LOCK") {
-            return true;
-        }
-        let tokens: Vec<String> = last_line
-            .replace('\u{e0b0}', " ")
-            .split_whitespace()
-            .map(|token| token.to_owned())
-            .collect();
-        ["g", "e", "p", "t", "n", "h", "s", "o", "q"]
-            .iter()
-            .all(|mode_letter| tokens.iter().any(|token| token == mode_letter))
-    })
-}
-
-fn guest_ui_settled(guest_grid: &GridSnapshot) -> bool {
-    guest_grid
-        .tab_bar_line()
-        .is_some_and(|first_line| first_line.contains("Tab #1"))
-        && last_line_contains(guest_grid, "Ctrl +")
-        && guest_normal_mode_bar_settled(guest_grid)
-}
 
 fn guest_fullscreen_breadcrumb_line(guest_grid: &GridSnapshot) -> bool {
     guest_grid
@@ -76,18 +34,6 @@ fn ancestor_segment_range(first_line: &str) -> (usize, usize) {
         first_line[..start].chars().count(),
         first_line[..end].chars().count() + 1,
     )
-}
-
-fn boot_and_descend_on_first_load(nested: &NestedHarness) {
-    nested.wait_for_guest_to_announce();
-    nested.wait_for_host_to_acknowledge_guest();
-    nested.descend_into_guest_via_modal();
-    nested.guest.wait_for_app_load();
-    nested.wait_for_host_to_ping_guest();
-    nested.wait_for_guest_to_reply_to_ping();
-    nested
-        .guest
-        .wait_until("guest settled in normal mode", guest_ui_settled);
 }
 
 fn enter_fullscreen_from_descended_guest(nested: &NestedHarness) {
@@ -683,23 +629,6 @@ fn fullscreen_from_inner_while_middle_already_fullscreen_does_not_cancel() {
 
 const FLOATING_MARKER: &str = "HOST-FLOAT";
 
-fn ascend_via_focus_host_binding(nested: &NestedHarness) {
-    let requested = nested.mark_guest_to_host();
-    let ascended = nested.mark_host_to_guest();
-    nested.guest.wait_until(
-        "guest settled in normal mode before the mode key is passed through",
-        guest_ui_settled,
-    );
-    nested.host.send_stdin(&keys::ctrl('o'));
-    nested.guest.wait_until(
-        "guest entered session mode after the passed-through mode key",
-        session_mode_bar_settled,
-    );
-    nested.host.send_stdin(ASCEND_KEY);
-    nested.wait_for_guest_to_request_host_focus_after(requested);
-    nested.wait_for_host_to_ascend_from_guest_after(ascended);
-}
-
 fn split_host_sibling(nested: &NestedHarness) -> yinz_integration_tests::FakePtyHandle {
     nested.host.send_stdin(&keys::ctrl('p'));
     nested.host.wait_until(
@@ -714,23 +643,6 @@ fn split_host_sibling(nested: &NestedHarness) -> yinz_integration_tests::FakePty
         |host_grid| host_grid.contains("HOST-SIBLING"),
     );
     sibling
-}
-
-fn descend_into_guest_on_the_left(nested: &NestedHarness) {
-    let descended = nested.mark_host_to_guest();
-    nested.host.send_stdin(&keys::ctrl('p'));
-    nested.host.wait_until(
-        "host entered pane mode before the focus-left key",
-        pane_mode_bar_settled,
-    );
-    nested.host.send_stdin(ARROW_LEFT);
-    nested.host.send_stdin(&keys::ctrl('o'));
-    nested.host.wait_until(
-        "host entered session mode before the descend key",
-        session_mode_bar_settled,
-    );
-    nested.host.send_stdin(DESCEND_KEY);
-    nested.wait_for_host_to_descend_into_guest_after(descended);
 }
 
 #[test]

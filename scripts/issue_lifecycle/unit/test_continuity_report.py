@@ -1,6 +1,5 @@
 """The report consumes exports without touching lifecycle state or executing checks."""
 import copy
-import json
 from pathlib import Path
 import sys
 import unittest

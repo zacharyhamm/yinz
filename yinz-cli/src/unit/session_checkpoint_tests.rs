@@ -37,7 +37,7 @@ fn server_startup_loads_the_checkpoint_after_a_session_rename() {
     )
     .unwrap();
     assert_eq!(
-        loaded.tabs()[0].1.children[0]
+        loaded.tabs[0].1.children[0]
             .pane_initial_contents
             .as_deref(),
         Some("restored")
@@ -70,7 +70,7 @@ fn checkpoint_lock_covers_parsing_pane_contents() {
     ));
     let parsed = yinz_config::layout::from_path_without_config(&checkpoint.layout_path()).unwrap();
     assert_eq!(
-        parsed.tabs()[0].1.children[0]
+        parsed.tabs[0].1.children[0]
             .pane_initial_contents
             .as_deref(),
         Some("restored")

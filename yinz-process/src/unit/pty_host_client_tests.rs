@@ -10,6 +10,7 @@
 //! frame, and `read_msg`'s exact-sized reads leave it there for `recv_fd`.
 
 use super::*;
+use crate::pty_host::tests::{process_alive, sh, wait_until, TEST_TIMEOUT};
 use yinz_types::internal_ids::ProcessId;
 use yinz_types::internal_ids::SupervisorId;
 
@@ -23,40 +24,6 @@ use std::os::unix::net::UnixListener;
 use std::os::unix::process::ExitStatusExt;
 use std::sync::Mutex;
 use std::thread::JoinHandle;
-
-const TEST_TIMEOUT: Duration = Duration::from_secs(10);
-
-fn sh(script: &str) -> RunCommand {
-    RunCommand {
-        resume_agent: None,
-        agent_theme: None,
-        command: PathBuf::from("/bin/sh"),
-        args: vec!["-c".to_owned(), script.to_owned()],
-        cwd: None,
-        hold_on_close: false,
-        hold_on_start: false,
-        originating_plugin: None,
-        use_terminal_title: false,
-        target: Default::default(),
-        remote_default_shell: false,
-        require_cwd: false,
-        project_directory: None,
-    }
-}
-
-fn process_alive(pid: ProcessId) -> bool {
-    kill(Pid::from_raw(i32::try_from(pid).unwrap()), None).is_ok()
-}
-
-fn wait_until(mut condition: impl FnMut() -> bool, what: &str) {
-    let start = Instant::now();
-    while !condition() {
-        if start.elapsed() > TEST_TIMEOUT {
-            panic!("timed out waiting for {what}");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
 
 /// A long-lived stand-in for a supervisor process, for the paths that care about
 /// the pid rather than the protocol.

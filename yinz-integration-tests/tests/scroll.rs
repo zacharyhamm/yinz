@@ -3,22 +3,10 @@
 use insta::assert_snapshot;
 use yinz_cli::args::CliAction;
 use yinz_integration_tests::{
-    claim_first_terminal_and_wait_for_prompt, keys, normalized, split_right_and_wait_for_prompt,
-    start_yinz, FakePtyHandle, GridSnapshot, TestSession,
+    claim_first_terminal_and_wait_for_prompt,
+    harness::{fill_pane_past_viewport, LAST_SCROLL_LINE},
+    keys, normalized, split_right_and_wait_for_prompt, start_yinz, GridSnapshot,
 };
-
-const LAST_LINE: &str = "line40";
-
-fn fill_pane_past_viewport(yinz: &TestSession) -> FakePtyHandle {
-    let terminal = claim_first_terminal_and_wait_for_prompt(yinz);
-    for line in 1..=40 {
-        terminal.output(format!("line{:02}\r\n", line).as_bytes());
-    }
-    yinz.wait_until("pane filled past its viewport", |grid_snapshot| {
-        grid_snapshot.contains(LAST_LINE)
-    });
-    terminal
-}
 
 fn first_terminal_line_is(snapshot: &GridSnapshot, expected: &str) -> bool {
     snapshot
@@ -38,7 +26,7 @@ fn page_scroll_up() {
 
     let grid_snapshot = yinz.wait_until("scrolled up by a page", |grid_snapshot| {
         grid_snapshot.contains("PgDn|PgUp")
-            && !grid_snapshot.contains(LAST_LINE)
+            && !grid_snapshot.contains(LAST_SCROLL_LINE)
             && first_terminal_line_is(grid_snapshot, "$ line01")
             && grid_snapshot.contains("SCROLL 20/")
     });
@@ -55,7 +43,7 @@ fn page_scroll_down() {
     yinz.send_stdin(&keys::ctrl('b'));
     yinz.wait_until("scrolled up by a page", |grid_snapshot| {
         grid_snapshot.contains("PgDn|PgUp")
-            && !grid_snapshot.contains(LAST_LINE)
+            && !grid_snapshot.contains(LAST_SCROLL_LINE)
             && first_terminal_line_is(grid_snapshot, "$ line01")
             && grid_snapshot.contains("SCROLL 20/")
     });
@@ -65,7 +53,7 @@ fn page_scroll_down() {
     // Landing back at the bottom leaves Scroll mode: the mode follows the pane's scroll
     // position, so the status bar here is the normal-mode one and not the scroll hints.
     let grid_snapshot = yinz.wait_until("scrolled back down toward the bottom", |grid_snapshot| {
-        grid_snapshot.contains(LAST_LINE)
+        grid_snapshot.contains(LAST_SCROLL_LINE)
             && grid_snapshot.status_bar_appears()
             && first_terminal_line_is(grid_snapshot, "line21")
             && grid_snapshot.contains("SCROLL 0/")
@@ -84,7 +72,7 @@ fn half_page_scroll_up() {
 
     let grid_snapshot = yinz.wait_until("scrolled up by half a page", |grid_snapshot| {
         grid_snapshot.contains("PgDn|PgUp")
-            && !grid_snapshot.contains(LAST_LINE)
+            && !grid_snapshot.contains(LAST_SCROLL_LINE)
             && first_terminal_line_is(grid_snapshot, "line11")
             && grid_snapshot.contains("SCROLL 10/")
     });
@@ -101,7 +89,7 @@ fn half_page_scroll_down() {
     yinz.send_stdin(&keys::key('u'));
     yinz.wait_until("scrolled up by half a page", |grid_snapshot| {
         grid_snapshot.contains("PgDn|PgUp")
-            && !grid_snapshot.contains(LAST_LINE)
+            && !grid_snapshot.contains(LAST_SCROLL_LINE)
             && first_terminal_line_is(grid_snapshot, "line11")
             && grid_snapshot.contains("SCROLL 10/")
     });
@@ -110,7 +98,7 @@ fn half_page_scroll_down() {
 
     // As in `page_scroll_down`: back at the bottom is back in the default mode.
     let grid_snapshot = yinz.wait_until("scrolled back down toward the bottom", |grid_snapshot| {
-        grid_snapshot.contains(LAST_LINE)
+        grid_snapshot.contains(LAST_SCROLL_LINE)
             && grid_snapshot.status_bar_appears()
             && first_terminal_line_is(grid_snapshot, "line21")
             && grid_snapshot.contains("SCROLL 0/")
@@ -153,7 +141,7 @@ fn scroll_to_bottom() {
     yinz.send_stdin(&keys::ctrl('b'));
     yinz.wait_until("scrolled up by a page", |grid_snapshot| {
         grid_snapshot.contains("PgDn|PgUp")
-            && !grid_snapshot.contains(LAST_LINE)
+            && !grid_snapshot.contains(LAST_SCROLL_LINE)
             && first_terminal_line_is(grid_snapshot, "$ line01")
             && grid_snapshot.contains("SCROLL 20/")
     });
@@ -162,7 +150,7 @@ fn scroll_to_bottom() {
 
     let grid_snapshot = yinz.wait_until("returned to the bottom in normal mode", |grid_snapshot| {
         grid_snapshot.status_bar_appears()
-            && grid_snapshot.contains(LAST_LINE)
+            && grid_snapshot.contains(LAST_SCROLL_LINE)
             && first_terminal_line_is(grid_snapshot, "line21")
             && grid_snapshot.contains("SCROLL 0/")
     });

@@ -7,7 +7,7 @@ use crate::pane_tabs::PaneTabsTransfer;
 use crate::panes::grid::{FullDump, PendingNotification, UnrenderedChanges};
 use crate::panes::kitty_graphics::KittyHostSupport;
 use crate::panes::nested_session_modal::GuestModalShortcuts;
-use crate::panes::{FloatingPanes, PaneId, TiledPanes};
+use crate::panes::{FloatingPanes, FrameColorOverride, PaneId, TiledPanes};
 use crate::pty::VteBytes;
 use crate::route::NotificationEnd;
 use crate::ui::{
@@ -31,7 +31,7 @@ use yinz_types::input::command::RunCommand;
 use yinz_types::input::layout::{Run, RunPluginLocation};
 use yinz_types::internal_ids::SessionName;
 use yinz_types::keys::KeyWithModifier;
-use yinz_types::mouse::MouseEvent;
+use yinz_types::mouse::{MouseEvent, MouseEventType};
 use yinz_types::pane_size::{Offset, PaneGeom, SizeInPixels, TerminalSize};
 use yinz_types::position::Position;
 use yinz_types::structured_render::CellDensity;
@@ -165,8 +165,6 @@ pub trait PluginPaneControl {
     /// the client came or the plugin loaded, and there is no error to show instead.
     fn awaits_first_frame(&self, client_id: ClientId) -> bool;
     fn show_cursor(&mut self, client_id: ClientId, cursor_position: Option<(usize, usize)>);
-    fn set_should_be_suppressed(&mut self, should_be_suppressed: bool);
-    fn query_should_be_suppressed(&self) -> bool;
     fn set_mouse_selection_support(&mut self, selection_support: bool);
     fn adjust_input_to_plugin(
         &mut self,
@@ -251,32 +249,14 @@ pub trait PaneGeometry {
     fn bottom_boundary_y_coords(&self) -> usize {
         self.y() + self.rows()
     }
-    fn reduce_width(&mut self, percent: f64);
-    fn increase_width(&mut self, percent: f64);
-    fn push_down(&mut self, count: usize);
-    fn push_right(&mut self, count: usize);
-    fn pull_left(&mut self, count: usize);
-    fn pull_up(&mut self, count: usize);
-    fn is_right_of(&self, other: PaneGeom) -> bool {
-        self.x() > other.x
-    }
     fn is_directly_right_of(&self, other: PaneGeom) -> bool {
         self.x() == other.x + other.cols.as_usize()
-    }
-    fn is_left_of(&self, other: PaneGeom) -> bool {
-        self.x() < other.x
     }
     fn is_directly_left_of(&self, other: PaneGeom) -> bool {
         self.x() + self.cols() == other.x
     }
-    fn is_below(&self, other: PaneGeom) -> bool {
-        self.y() > other.y
-    }
     fn is_directly_below(&self, other: PaneGeom) -> bool {
         self.y() == other.y + other.rows.as_usize()
-    }
-    fn is_above(&self, other: PaneGeom) -> bool {
-        self.y() < other.y
     }
     fn is_directly_above(&self, other: PaneGeom) -> bool {
         self.y() + self.rows() == other.y
@@ -457,10 +437,6 @@ pub trait TerminalPaneOps: TerminalPaneIo {
     fn mouse_event(&self, event: &MouseEvent, client_id: ClientId) -> Option<String>;
     fn mouse_left_click(&self, position: &Position, is_held: bool) -> Option<String>;
     fn mouse_left_click_release(&self, position: &Position) -> Option<String>;
-    fn mouse_right_click(&self, position: &Position, is_held: bool) -> Option<String>;
-    fn mouse_right_click_release(&self, position: &Position) -> Option<String>;
-    fn mouse_middle_click(&self, position: &Position, is_held: bool) -> Option<String>;
-    fn mouse_middle_click_release(&self, position: &Position) -> Option<String>;
     fn mouse_scroll_up(&self, position: &Position) -> Option<String>;
     fn mouse_scroll_down(&self, position: &Position) -> Option<String>;
     fn focus_event(&self) -> Option<String>;
@@ -861,12 +837,6 @@ pub trait Pane: TiledGridPane {
         let palette = yinz_types::style::Palette::default();
         (palette.fg, palette.bg)
     }
-    fn right_boundary_x_content_coords(&self) -> usize {
-        self.get_content_x() + self.get_content_columns()
-    }
-    fn bottom_boundary_y_content_coords(&self) -> usize {
-        self.get_content_y() + self.get_content_rows()
-    }
     /// Invalidate all cached rows and frames and schedule a repaint for every client.
     /// A pane can be idle when a layout change exposes it.
     fn render_full_viewport(&mut self);
@@ -922,56 +892,93 @@ pub trait Pane: TiledGridPane {
             (false, false) => PaneEdge::BottomRight,
         })
     }
-    fn intercept_mouse_event_on_frame(&mut self, event: &MouseEvent, client_id: ClientId) -> bool;
+    fn intercept_mouse_event_on_frame(&mut self, event: &MouseEvent, client_id: ClientId) -> bool {
+        if let MouseEventType::Press = event.event_type
+            && self.position_is_on_frame(&event.position)
+            && let Some(frame) = self.last_frame(client_id)
+            && frame.clicked_on_pinned(self.relative_position(&event.position))
+        {
+            self.toggle_pinned();
+            return true;
+        }
+        false
+    }
     /// The titles of the frame last rendered for `client_id`, in the cells its window draws
     /// titles in.
-    fn scaled_titles(&self, _client_id: ClientId) -> &[ScaledTitle] {
-        &[]
+    fn scaled_titles(&self, client_id: ClientId) -> &[ScaledTitle] {
+        self.last_frame(client_id)
+            .filter(|_| !self.borderless())
+            .map_or(&[], PaneFrame::scaled_titles)
     }
     fn store_pane_name(&mut self);
     fn load_pane_name(&mut self);
-    fn set_borderless(&mut self, borderless: bool);
-    /// Set border metadata and the content inset together, without a temporary frame resize.
-    fn set_borderless_with_content_offset(&mut self, borderless: bool, offset: Offset) {
-        self.set_borderless(borderless);
-        self.set_content_offset(offset);
+    fn set_borderless(&mut self, borderless: bool) {
+        let offset = if borderless {
+            Offset::default()
+        } else {
+            Offset::frame(1)
+        };
+        self.set_borderless_with_content_offset(borderless, offset);
     }
+    /// Set border metadata and the content inset together, without a temporary frame resize.
+    fn set_borderless_with_content_offset(&mut self, borderless: bool, offset: Offset);
     fn set_exclude_from_sync(&mut self, exclude_from_sync: bool);
     fn exclude_from_sync(&self) -> bool;
+    fn frame_colors(&self) -> &Styling;
+    fn frame_override(&self) -> Option<&FrameColorOverride>;
+    fn frame_override_mut(&mut self) -> &mut Option<FrameColorOverride>;
+    fn set_frame_override(&mut self, value: FrameColorOverride) {
+        if FrameColorOverride::set_if_changed(self.frame_override_mut(), value) {
+            self.set_should_render(true);
+        }
+    }
     fn add_red_pane_frame_color_override(
         &mut self,
         error_text: Option<String>,
         owner: Option<ClientId>,
-    );
+    ) {
+        let color = self.frame_colors().exit_code_error.base;
+        self.set_frame_override(FrameColorOverride::new(color, error_text, owner));
+    }
     fn add_highlight_pane_frame_color_override(
         &mut self,
         text: Option<String>,
-        client_id: Option<ClientId>,
-    );
-    /// Put up a bell flash: the same highlight colour, but easing back out on its own rather than
-    /// waiting to be cleared. Every client sees it, because a bell is a fact about the pane.
-    fn flash_pane_frame_color_override(&mut self, now: Instant);
-    /// Whether a fading frame override has reached the end of its fade. `true` when there is
-    /// nothing fading, so a caller can stop asking for frames.
-    fn frame_color_override_strength_is_settled(&self, now: Instant) -> bool;
-    /// Take the override down. `None` clears whatever is there; a client only
-    /// clears an override that was put up for that same client.
-    fn clear_pane_frame_color_override(&mut self, client_id: Option<ClientId>);
-    /// The override colour as `client_id` sees it - `None` when there is no
-    /// override, or when the one there is drawn for somebody else.
-    fn frame_color_override(&self, client_id: ClientId) -> Option<PaletteColor>;
-    /// How strongly `frame_color_override` applies right now: `1.0` unless it is fading out.
-    ///
-    /// Separate from the colour rather than folded into it because only the *consumer* knows what
-    /// a fading override should blend towards - see `ui::pane_contents_and_ui::frame_color`.
-    ///
-    /// This reads the clock itself rather than taking the frame's instant, which is the one place
-    /// the "sample once per frame" rule is relaxed. Threading `now` down to here would mean
-    /// changing every frame- and boundary-drawing signature in the render for a value that is a
-    /// display detail and at most a fraction of a millisecond stale. The bell fade is driven and
-    /// tested through `FrameColorOverride::strength(now)`, which does take an instant.
-    fn frame_color_override_strength(&self, _client_id: ClientId) -> f32 {
-        1.0
+        owner: Option<ClientId>,
+    ) {
+        let highlight = &self.frame_colors().frame_highlight;
+        let color = match self.pid() {
+            PaneId::Plugin(_) => highlight.base,
+            PaneId::Terminal(_) => highlight.emphasis_0,
+        };
+        self.set_frame_override(FrameColorOverride::new(color, text, owner));
+    }
+    /// A bell flash applies to all clients and fades out on its own.
+    fn flash_pane_frame_color_override(&mut self, now: Instant) {
+        let color = self.frame_colors().frame_highlight.emphasis_0;
+        *self.frame_override_mut() = Some(FrameColorOverride::flashing(color, now));
+    }
+    fn frame_color_override_strength_is_settled(&self, now: Instant) -> bool {
+        self.frame_override()
+            .is_none_or(|value| value.is_faded_out(now))
+    }
+    /// A client can clear only its own override. Passing None clears any override.
+    fn clear_pane_frame_color_override(&mut self, client_id: Option<ClientId>) {
+        if self
+            .frame_override()
+            .is_some_and(|value| value.is_cleared_by(client_id))
+        {
+            *self.frame_override_mut() = None;
+            self.set_should_render(true);
+        }
+    }
+    fn frame_override_for(&self, client_id: ClientId) -> Option<&FrameColorOverride> {
+        self.frame_override()
+            .filter(|value| value.applies_to(client_id))
+    }
+    /// The renderer blends the visible color at the current point in the bell fade.
+    fn frame_color_override(&self, client_id: ClientId) -> Option<(PaletteColor, f32)> {
+        self.frame_override_for(client_id)
+            .map(|value| (value.color, value.strength(Instant::now())))
     }
     /// Start of the current human-input waiting episode, retained until that wait ends.
     fn waiting_pulse_started_at(&self) -> Option<Instant> {
@@ -1068,7 +1075,9 @@ pub trait Pane: TiledGridPane {
     fn update_render_options(&mut self, styled_underlines: bool, osc8_hyperlinks: bool);
     fn update_kitty_host_support(&mut self, supported: KittyHostSupport);
     fn update_rounded_corners(&mut self, rounded_corners: bool);
-    fn toggle_pinned(&mut self);
+    fn toggle_pinned(&mut self) {
+        self.set_pinned(!self.position_and_size().is_pinned);
+    }
     fn set_pinned(&mut self, should_be_pinned: bool);
     fn reset_logical_position(&mut self);
     fn pane_contents(

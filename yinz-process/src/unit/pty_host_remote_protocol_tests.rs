@@ -15,26 +15,9 @@ fn legacy_remote_status_does_not_verify_group_termination() {
     ));
 }
 
+use crate::pty_host::tests::sample_run_command;
 use hegel::generators;
 use std::io::Cursor;
-
-fn sample_run_command() -> RunCommand {
-    RunCommand {
-        resume_agent: None,
-        agent_theme: None,
-        command: std::path::PathBuf::from("/bin/sh"),
-        args: vec!["-c".to_owned(), "echo hi".to_owned()],
-        cwd: Some(std::path::PathBuf::from("/tmp")),
-        hold_on_close: true,
-        hold_on_start: false,
-        originating_plugin: None,
-        use_terminal_title: true,
-        target: Default::default(),
-        remote_default_shell: false,
-        require_cwd: false,
-        project_directory: None,
-    }
-}
 
 fn server_messages() -> Vec<ServerToBrokerMsg> {
     vec![

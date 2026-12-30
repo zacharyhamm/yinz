@@ -1,5 +1,6 @@
 use super::*;
 use crate::hook_fixtures::{flat_hook, with_fields};
+use crate::pty_host::tests::{process_alive, sh, wait_until, TEST_TIMEOUT};
 use yinz_types::internal_ids::ProcessId;
 use yinz_types::internal_ids::SupervisorId;
 
@@ -11,8 +12,6 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::thread::JoinHandle;
 use std::time::Instant;
-
-const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[test]
 fn zeroed_waitid_info_is_no_event() {
@@ -209,28 +208,6 @@ impl TestHost {
     }
 }
 
-fn sh(script: &str) -> RunCommand {
-    RunCommand {
-        resume_agent: None,
-        agent_theme: None,
-        command: PathBuf::from("/bin/sh"),
-        args: vec!["-c".to_owned(), script.to_owned()],
-        cwd: None,
-        hold_on_close: false,
-        hold_on_start: false,
-        originating_plugin: None,
-        use_terminal_title: false,
-        target: Default::default(),
-        remote_default_shell: false,
-        require_cwd: false,
-        project_directory: None,
-    }
-}
-
-fn process_alive(pid: ProcessId) -> bool {
-    kill(Pid::from_raw(i32::try_from(pid).unwrap()), None).is_ok()
-}
-
 /// The argv of `pid` as the kernel currently sees it, so a test can tell a shell
 /// apart from what it has `exec`ed into.
 fn process_argv(pid: ProcessId) -> Option<Vec<String>> {
@@ -268,16 +245,6 @@ fn wait_for_exec_into(pid: ProcessId, program: &str) {
         || process_argv(pid).is_some_and(|argv| argv[0].contains(program)),
         &format!("the pane's process to exec into {program}"),
     );
-}
-
-fn wait_until(mut condition: impl FnMut() -> bool, what: &str) {
-    let start = Instant::now();
-    while !condition() {
-        if start.elapsed() > TEST_TIMEOUT {
-            panic!("timed out waiting for {what}");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
 }
 
 /// Read until `needle` shows up, so the test does not depend on how the pty

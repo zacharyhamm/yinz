@@ -1,14 +1,14 @@
 use crate::{
     args::{tests::try_parse_cli, CliArgs, Command, SessionCommand, Sessions},
-    options::merge_from_cli,
+    options::CliOptions,
     setup::Setup,
 };
 use clap::Parser;
 use yinz_runtime::errors::prelude::*;
-use yinz_types::input::options::Options;
+use yinz_types::input::options::{HostNotificationProtocol, Options};
 
 fn boolean_options(value: Option<bool>) -> Options {
-    Options {
+    CliOptions {
         simplified_ui: value,
         disable_splash_screen: value,
         screensaver: value,
@@ -30,6 +30,7 @@ fn boolean_options(value: Option<bool>) -> Options {
         context_menu_on_right_click: value,
         ..Default::default()
     }
+    .into()
 }
 
 #[test]
@@ -38,14 +39,10 @@ fn explicit_cli_booleans_override_config_and_can_be_applied_twice() {
         for supplied in [None, Some(false), Some(true)] {
             let base = boolean_options(configured);
             let cli = boolean_options(supplied);
-            assert_eq!(
-                Options::from(crate::options::CliOptions::from(cli.clone())),
-                cli
-            );
             let expected = boolean_options(supplied.or(configured));
-            let merged = merge_from_cli(&base, cli.clone());
+            let merged = base.merge(cli.clone());
             assert_eq!(merged, expected, "config={configured:?}, cli={supplied:?}");
-            assert_eq!(merge_from_cli(&merged, cli), expected);
+            assert_eq!(merged.merge(cli), expected);
         }
     }
 }
@@ -94,15 +91,12 @@ fn attach_boolean_options_survive_setup_and_the_final_command_merge() -> Result<
                     assert_eq!(base.pane_frames, expected);
                     assert_eq!(base.disable_splash_screen, expected);
                     // The attach command reapplies its options after Setup::from_cli_args.
+                    let merged = base.merge(cli.clone().into());
                     assert_eq!(
-                        merge_from_cli(&base, cli.clone().into()).pane_frames,
-                        expected,
+                        merged.pane_frames, expected,
                         "config={configured}, cli={supplied:?}"
                     );
-                    assert_eq!(
-                        merge_from_cli(&base, cli.clone().into()).disable_splash_screen,
-                        expected
-                    );
+                    assert_eq!(merged.disable_splash_screen, expected);
                 }
             }
         }
@@ -245,4 +239,116 @@ fn native_cli_paths_fit_the_opening_message() {
             .to_string();
         assert!(error.contains(flag) && error.contains("UTF-8"), "{error}");
     }
+}
+
+#[test]
+fn max_agent_width_cli_precedence() {
+    let config = Options {
+        max_agent_width: Some(100),
+        ..Options::default()
+    };
+    for value in [None, Some(0), Some(1), Some(79), Some(80), Some(81)] {
+        let options = CliOptions {
+            max_agent_width: value,
+            ..Default::default()
+        };
+        let options = Options::from(options);
+        assert_eq!(options.max_agent_width, value);
+        assert_eq!(config.merge(options).max_agent_width, value.or(Some(100)));
+    }
+}
+
+#[test]
+fn agent_mouse_override_cli_precedence() {
+    let config = Options {
+        context_menu_override_agent_mouse: Some(true),
+        ..Default::default()
+    };
+    for value in [None, Some(false), Some(true)] {
+        let options = CliOptions {
+            context_menu_override_agent_mouse: value,
+            ..Default::default()
+        };
+        let options = Options::from(options);
+        assert_eq!(options.context_menu_override_agent_mouse, value);
+        assert_eq!(
+            config.merge(options).context_menu_override_agent_mouse,
+            value.or(Some(true))
+        );
+    }
+}
+
+#[test]
+fn agent_double_escape_cli_value() {
+    for value in [None, Some(false), Some(true)] {
+        let options = CliOptions {
+            agent_double_escape: value,
+            ..Default::default()
+        };
+        let options = Options::from(options);
+        assert_eq!(options.agent_double_escape, value);
+        assert_eq!(Options::default().merge(options).agent_double_escape, value);
+    }
+}
+
+#[test]
+fn a_host_notification_protocol_unset_everywhere_stays_unset() {
+    assert_eq!(
+        Options::default()
+            .merge(CliOptions::default().into())
+            .host_notification_protocol,
+        None
+    );
+}
+
+#[test]
+fn a_host_notification_protocol_given_on_the_command_line_wins() {
+    let config = Options {
+        host_notification_protocol: Some(HostNotificationProtocol::Osc9),
+        ..Default::default()
+    };
+    let cli = CliOptions {
+        host_notification_protocol: Some(HostNotificationProtocol::Off),
+        ..Default::default()
+    };
+    assert_eq!(
+        config.merge(cli.into()).host_notification_protocol,
+        Some(HostNotificationProtocol::Off)
+    );
+}
+
+#[test]
+fn a_host_notification_protocol_absent_from_the_command_line_keeps_the_configured_one() {
+    let config = Options {
+        host_notification_protocol: Some(HostNotificationProtocol::Osc99),
+        ..Default::default()
+    };
+    assert_eq!(
+        config
+            .merge(CliOptions::default().into())
+            .host_notification_protocol,
+        Some(HostNotificationProtocol::Osc99),
+    );
+}
+
+#[test]
+fn tab_groups_cli_value_overrides_instead_of_toggling_config() {
+    let base = Options {
+        tab_groups: Some(true),
+        ..Default::default()
+    };
+    for enabled in [false, true] {
+        let override_options = CliOptions {
+            tab_groups: Some(enabled),
+            ..Default::default()
+        };
+        assert_eq!(
+            base.merge(override_options.into()).tab_groups,
+            Some(enabled)
+        );
+    }
+    assert_eq!(
+        base.merge(CliOptions::default().into()).tab_groups,
+        Some(true)
+    );
 }

@@ -1,5 +1,9 @@
 import { z } from "npm:zod@4.6.7";
 import { isAbsolute, join } from "node:path";
+import {
+  ensurePrivateDirectory,
+  publishReadOnlyFile,
+} from "./private_files.ts";
 import { AgentKindSchema } from "./worker_selection.ts";
 
 const Text = z.string().trim().min(1);
@@ -704,21 +708,10 @@ export async function publishPromptArtifact(
   }
   // cwd is the canonical worker worktree, never a shared target or Swamp store.
   const directory = join(cwd, ".yinz-agent-prompts");
-  try {
-    await Deno.mkdir(directory, { mode: 0o700 });
-  } catch (error) {
-    if (!(error instanceof Deno.errors.AlreadyExists)) throw error;
-  }
-  const privateDirectory = await Deno.lstat(directory);
-  if (
-    !privateDirectory.isDirectory || privateDirectory.uid === null ||
-    privateDirectory.mode === null ||
-    (privateDirectory.mode & 0o777) !== 0o700
-  ) {
-    throw new Error(
-      "Prompt artifact directory must be private and owned locally",
-    );
-  }
+  const privateDirectory = await ensurePrivateDirectory(
+    directory,
+    "Prompt artifact",
+  );
   const path = join(
     directory,
     `${await promptDigest(submissionId)}-${digest}.txt`,
@@ -744,45 +737,8 @@ export async function publishPromptArtifact(
       );
     }
   }
-  const temporary = join(directory, `.publishing-${crypto.randomUUID()}`);
-  const file = await Deno.open(temporary, {
-    write: true,
-    createNew: true,
-    mode: 0o600,
-  });
-  try {
-    try {
-      // A newly created file is owned by this process's effective user. Compare
-      // that owner before writing any prompt bytes (no extra sys permission).
-      if ((await file.stat()).uid !== privateDirectory.uid) {
-        throw new Error("Prompt artifact directory must be owned locally");
-      }
-      let offset = 0;
-      while (offset < bytes.length) {
-        offset += await file.write(bytes.subarray(offset));
-      }
-      await Deno.chmod(temporary, 0o400);
-      await file.sync();
-    } finally {
-      file.close();
-    }
-    try {
-      // Hard-link publication is atomic and fails if the final name exists.
-      await Deno.link(temporary, path);
-    } catch (error) {
-      if (!(error instanceof Deno.errors.AlreadyExists)) throw error;
-    }
-    const publishedDirectory = await Deno.open(directory, { read: true });
-    try {
-      await publishedDirectory.sync();
-    } finally {
-      publishedDirectory.close();
-    }
-    await verify();
-    return path;
-  } finally {
-    await Deno.remove(temporary);
-  }
+  await publishReadOnlyFile(privateDirectory, path, bytes, verify);
+  return path;
 }
 
 // A host-side Git check cannot establish access inside AGY's terminal sandbox.

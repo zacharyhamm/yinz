@@ -891,9 +891,7 @@ pub struct Grid {
     active_charset: CharsetIndex,
     preceding_char: Option<TerminalCharacter>,
     repeated_character: bool,
-    #[allow(dead_code)]
     terminal_emulator_colors: Rc<RefCell<Palette>>,
-    #[allow(dead_code)]
     terminal_emulator_color_codes: Rc<RefCell<HashMap<usize, String>>>,
     pub(crate) output_buffer: OutputBuffer,
     title_stack: Vec<String>,

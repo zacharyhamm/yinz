@@ -30,163 +30,19 @@ pub fn non_empty(map: &BTreeMap<String, String>, key: &str) -> Option<String> {
 /// http://localhost:11434            -> http://localhost:11434/v1/chat/completions
 /// ```
 ///
-/// A base already pointing at the *other* endpoint is re-pointed for the same reason
-/// [`responses_url`] re-points one written this way: `base_url` names the API root for
-/// everything agent does, so switching transports must not depend on which of the two the
-/// user happened to spell.
+/// Trim either endpoint suffix before adding the configured API version.
 pub fn completions_url(base: &str) -> String {
-    format!("{}/chat/completions", api_root(base))
-}
-
-/// The Responses endpoint, for the same `base_url` and the same four shapes.
-///
-/// ```text
-/// https://api.openai.com/v1         -> https://api.openai.com/v1/responses
-/// https://api.openai.com/v1/        -> https://api.openai.com/v1/responses
-/// https://host/v1/chat/completions  -> https://host/v1/responses
-/// http://localhost:11434            -> http://localhost:11434/v1/responses
-/// ```
-///
-/// A base already pointing at one of the two endpoints is re-pointed rather than left
-/// alone: `base_url` names the API root for everything agent does, and switching
-/// transports must not depend on the user having spelled it one particular way.
-pub fn responses_url(base: &str) -> String {
-    format!("{}/responses", api_root(base))
-}
-
-/// The model list that sits beside the completions endpoint. Same four shapes of base URL
-/// as [`completions_url`], since it is the same `base_url` setting.
-///
-/// ```text
-/// https://api.openai.com/v1         -> https://api.openai.com/v1/models
-/// https://api.openai.com/v1/        -> https://api.openai.com/v1/models
-/// https://host/v1/chat/completions  -> https://host/v1/models
-/// https://host/v1/responses         -> https://host/v1/models
-/// http://localhost:11434            -> http://localhost:11434/v1/models
-/// ```
-pub fn models_url(base: &str) -> String {
-    format!("{}/models", api_root(base))
-}
-
-/// Whether `model` names one of OpenAI's reasoning models, which are the only ones that
-/// accept a `reasoning` object at all - every other model 400s on the field.
-///
-/// A prefix list rather than a lookup: nothing on the wire answers the question, and the
-/// families are named consistently enough that a prefix is as good as it gets. An
-/// unrecognised name simply gets no default effort, which is the safe direction to be
-/// wrong in: a reasoning model without one thinks at OpenAI's own default anyway, while a
-/// non-reasoning model with one cannot make the request at all.
-pub fn is_reasoning_model(model: &str) -> bool {
-    let model = model.trim().to_ascii_lowercase();
-    ["gpt-5", "o1", "o3", "o4"]
-        .iter()
-        .any(|family| model.starts_with(family))
-}
-
-/// The `/v1` root a configured `base_url` names, whichever endpoint it was written as.
-fn api_root(base: &str) -> String {
     let base = base.trim().trim_end_matches('/');
     let base = base
         .strip_suffix("/chat/completions")
         .or_else(|| base.strip_suffix("/responses"))
-        .unwrap_or(base);
-    let base = base.trim_end_matches('/');
+        .unwrap_or(base)
+        .trim_end_matches('/');
     if base.ends_with("/v1") {
-        base.to_owned()
+        format!("{base}/chat/completions")
     } else {
-        format!("{base}/v1")
+        format!("{base}/v1/chat/completions")
     }
-}
-
-/// How long to wait before resending a request the endpoint turned away, or `None` when the
-/// status is not one worth resending.
-///
-/// The transient set is deliberately narrow. A 429 is the one this exists for — a per-minute
-/// token budget refills on its own, and the request that hit it is still exactly the right
-/// request to send. 500/502/503/504/529 are the same shape of "nothing about the body was
-/// wrong"; every other status describes something a resend would only repeat.
-///
-/// The plugin host hands the caller `(status, body)` and no headers, so `Retry-After` is out of
-/// reach. OpenAI writes the wait into the message instead — "Please try again in 3.565s", or
-/// "in 1m2s" for a longer one — and that hint is the endpoint's own arithmetic on its own
-/// budget, so it beats anything guessed here. `attempt` (0 for the first resend) supplies the
-/// `2^attempt` fallback when there is no hint, and the result is clamped either way: a hint of
-/// zero would spin, and one of ten minutes would look like a hang.
-pub fn retry_delay(status: u16, body: &[u8], attempt: u32) -> Option<f64> {
-    if !matches!(status, 429 | 500 | 502 | 503 | 504 | 529) {
-        return None;
-    }
-    let hinted = retry_hint(&api_error_message(status, body));
-    let seconds = hinted.unwrap_or_else(|| f64::from(1u32 << attempt.min(6)));
-    Some(seconds.clamp(MIN_RETRY_SECONDS, MAX_RETRY_SECONDS))
-}
-
-/// The same question for an error that arrived *inside* a stream, where there is a message and
-/// no status to go with it.
-///
-/// Stricter than the status form on purpose. A status of 429 is the endpoint saying, in the one
-/// place it cannot be mistaken, that nothing about the request was wrong; a mid-stream error is
-/// free text, and most of what arrives that way - a refusal, a context-length complaint, a
-/// malformed tool call - is a thing a resend would only repeat. So this asks the message to
-/// name a rate limit or an h2 protocol error before it will wait on one.
-pub fn streamed_retry_delay(message: &str, attempt: u32) -> Option<f64> {
-    let lowered = message.to_ascii_lowercase();
-    let retryable = [
-        "rate limit",
-        "tokens per min",
-        "requests per min",
-        "too many requests",
-        "h2 protocol error",
-    ]
-    .iter()
-    .any(|marker| lowered.contains(marker));
-    if !retryable {
-        return None;
-    }
-    let seconds = retry_hint(message).unwrap_or_else(|| f64::from(1u32 << attempt.min(6)));
-    Some(seconds.clamp(MIN_RETRY_SECONDS, MAX_RETRY_SECONDS))
-}
-
-/// Never resend faster than this. A hint of `0s` is a busy loop, and the endpoint is no worse
-/// off for half a second of patience.
-const MIN_RETRY_SECONDS: f64 = 0.5;
-/// Never wait longer than this. Past a minute a retry is indistinguishable from a hang, and
-/// the person watching would rather be told and decide for themselves.
-const MAX_RETRY_SECONDS: f64 = 60.0;
-
-/// The wait an error message names, in seconds.
-///
-/// Read from the first `try again in ` in the message, so a number appearing anywhere else in
-/// the prose - the limit, the tokens used, the tokens requested - is never mistaken for a
-/// delay. What follows is a Go-style duration: one or more `<number><unit>` pairs, units `ms`,
-/// `s`, `m` and `h`. OpenAI writes all of `20ms`, `3.565s` and `1m2s`, so all of them are read,
-/// and scanning stops at the first byte that cannot continue one.
-fn retry_hint(message: &str) -> Option<f64> {
-    const MARKER: &str = "try again in ";
-    let mut rest = message.split_once(MARKER).map(|(_, rest)| rest)?;
-    let mut total = 0.0;
-    let mut read_any = false;
-    while !rest.is_empty() {
-        let digits = rest
-            .find(|c: char| !c.is_ascii_digit() && c != '.')
-            .unwrap_or(rest.len());
-        let Ok(value) = rest[..digits].parse::<f64>() else {
-            break;
-        };
-        rest = &rest[digits..];
-        // Longest unit first: `ms` must not be read as `m` with a stray `s` behind it.
-        let (unit, scale) = match rest {
-            _ if rest.starts_with("ms") => ("ms", 0.001),
-            _ if rest.starts_with('s') => ("s", 1.0),
-            _ if rest.starts_with('m') => ("m", 60.0),
-            _ if rest.starts_with('h') => ("h", 3600.0),
-            _ => break,
-        };
-        total += value * scale;
-        read_any = true;
-        rest = &rest[unit.len()..];
-    }
-    read_any.then_some(total)
 }
 
 /// Best-effort human-readable message from a non-2xx response body.

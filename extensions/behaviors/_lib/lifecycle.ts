@@ -117,7 +117,6 @@ export const BaselineCheckSchema = z.object({
   id: CheckId,
   command: CheckCommand,
 }).strict();
-export type BaselineCheck = z.infer<typeof BaselineCheckSchema>;
 const Step = z.object({ id: Text, description: Text }).strict();
 function planSteps<T extends z.ZodType<{ id: string }>>(step: T) {
   return z.array(step).min(1).refine(
@@ -1675,7 +1674,6 @@ export const ActionSchemas = {
   merged: z.object({ receipt: ReceiptSchema }).strict(),
   done: StateSchema.shape.outcome.unwrap().strict(),
 };
-export type LifecycleAction = keyof typeof ActionSchemas;
 
 export function createState(
   issue: Issue,

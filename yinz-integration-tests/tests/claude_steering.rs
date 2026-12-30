@@ -1,10 +1,11 @@
 #![cfg(unix)]
 //! Claude steering and background activity across IPC, screen, and PTY delivery.
-use hook_fixtures::flat_hook;
-use serde_json::{json, Value};
+use serde_json::json;
 use std::time::Duration;
+use yinz_integration_tests::harness::agent_response;
+use yinz_integration_tests::hook_fixtures::{flat_hook, with_fields};
 use yinz_integration_tests::{LayoutInfo, TestRunner, TERMINAL_SIZE};
-use yinz_ipc::ipc::{ClientToServerMsg, IpcRecv, IpcSenderWithContext, ServerToClientMsg};
+use yinz_ipc::ipc::{ClientToServerMsg, IpcRecv, ServerToClientMsg};
 use yinz_types::agent::{
     control::{AgentOutcome, AgentRequest, AgentResponse},
     hook_outcome,
@@ -34,22 +35,9 @@ fn claude_steering_delivers_without_interrupting_and_publishes_background_activi
         snapshot.contains("Claude composer")
     });
 
-    let socket_path = yinz_integration_tests::test_env::paths()
-        .socket_dir()
-        .to_path_buf()
-        .join(yinz.session_name());
-    let connect = || {
-        let socket = yinz_ipc::consts::ipc_connect(&socket_path).unwrap();
-        let sender = IpcSenderWithContext::<ClientToServerMsg>::new(socket);
-        let receiver = sender.get_receiver::<ServerToClientMsg>().unwrap();
-        receiver
-            .set_recv_timeout(Some(Duration::from_secs(30)))
-            .unwrap();
-        (sender, receiver)
-    };
-    let (mut sender, mut receiver) = connect();
+    let (mut sender, mut receiver) = yinz.agent_connection();
     let send_report = |hook: AgentHook| {
-        let (mut reports, mut replies) = connect();
+        let (mut reports, mut replies) = yinz.agent_connection();
         let trace = yinz_agent_runtime::report::ReportTrace::new(std::time::Instant::now(), None);
         reports
             .send_client_msg(ClientToServerMsg::AgentReport(AgentReport {
@@ -94,25 +82,15 @@ fn claude_steering_delivers_without_interrupting_and_publishes_background_activi
         }));
         send_report(hook);
     };
-    let reply =
-        |receiver: &mut yinz_ipc::ipc::IpcReceiverWithContext<ServerToClientMsg>| -> AgentResponse {
-            loop {
-                match receiver.recv_server_msg() {
-                    IpcRecv::Msg(ServerToClientMsg::AgentControl(response), _) => return response,
-                    IpcRecv::Msg(_, _) => {},
-                    _ => panic!("agent response disconnected or timed out"),
-                }
-            }
-        };
     let status = || {
-        let (mut sender, mut receiver) = connect();
+        let (mut sender, mut receiver) = yinz.agent_connection();
         sender
             .send_client_msg(ClientToServerMsg::AgentControl(AgentRequest::Status {
                 pane_id: pane,
                 expected_session_id: None,
             }))
             .unwrap();
-        reply(&mut receiver)
+        agent_response(&mut receiver)
     };
     report("SessionStart", "", None, None);
     sender
@@ -133,7 +111,7 @@ fn claude_steering_delivers_without_interrupting_and_publishes_background_activi
         bytes.ends_with(b"\x1b[200~start\x1b[201~\r")
     });
     report("UserPromptSubmit", "initial", None, None);
-    let submitted = reply(&mut receiver);
+    let submitted = agent_response(&mut receiver);
     assert_eq!(submitted.outcome, AgentOutcome::Submitted);
     assert_eq!(submitted.submission_id.as_deref(), Some("initial"));
     assert!(submitted.acknowledged);
@@ -149,7 +127,7 @@ fn claude_steering_delivers_without_interrupting_and_publishes_background_activi
             expected_session_id: None,
         }))
         .unwrap();
-    let working = reply(&mut receiver);
+    let working = agent_response(&mut receiver);
     assert_eq!(working.agents[0].agent.state, AgentState::Busy);
     assert!(working.agents[0].ready, "{working:?}");
     assert!(!working.agents[0].background);
@@ -186,17 +164,14 @@ fn claude_steering_delivers_without_interrupting_and_publishes_background_activi
         .to_string(),
     )
     .unwrap();
-    launch.claude_mut().update_notifications(|evidence| {
-        evidence.source = Some(yinz_types::agent::claude_notifications::Source {
-            pid: 123,
-            started: 456,
-        })
-    });
+    launch
+        .claude_mut()
+        .update_notifications(|evidence| evidence.source = Some(NotificationIpc::source()));
     send_report(launch);
     // Claude's session registry still shows the worker and background Bash running.
     report("Stop", "initial", None, Some(true));
     report("Stop", "steering", None, Some(true));
-    let completed = reply(&mut receiver);
+    let completed = agent_response(&mut receiver);
     assert_eq!(completed.outcome, AgentOutcome::Completed);
     assert_eq!(completed.submission_id.as_deref(), Some("steering"));
     assert_eq!(completed.message.as_deref(), Some("finished steering"));
@@ -220,20 +195,17 @@ fn claude_steering_delivers_without_interrupting_and_publishes_background_activi
         "session_id": "claude-session",
         "prompt_id": "notification",
         "_yinz_claude_notifications": yinz_types::agent::claude_notifications::Evidence {
-        source: Some(yinz_types::agent::claude_notifications::Source {
-            pid: 123,
-            started: 456,
-        }),
-        notice: Some(yinz_types::agent::claude_notifications::Notice {
-            task: "bash".into(),
-            tool: "bash-tool".into(),
-            run: "run".into(),
-            prompt: "notification".into(),
-            row: "row".into(),
-            queued: false,
-        }),
-        ..Default::default()
-    },
+            source: Some(NotificationIpc::source()),
+            notice: Some(yinz_types::agent::claude_notifications::Notice {
+                task: "bash".into(),
+                tool: "bash-tool".into(),
+                run: "run".into(),
+                prompt: "notification".into(),
+                row: "row".into(),
+                queued: false,
+            }),
+            ..Default::default()
+        },
     })));
     // A status reply is a screen-thread barrier after every preceding report.
     sender
@@ -242,7 +214,10 @@ fn claude_steering_delivers_without_interrupting_and_publishes_background_activi
             expected_session_id: None,
         }))
         .unwrap();
-    assert_eq!(reply(&mut receiver).agents[0].agent.state, AgentState::Busy);
+    assert_eq!(
+        agent_response(&mut receiver).agents[0].agent.state,
+        AgentState::Busy
+    );
     let pane_state = |json: &str| -> Option<String> {
         let event: serde_json::Value = serde_json::from_str(json).ok()?;
         event["PaneUpdate"]["panes"]
@@ -275,19 +250,14 @@ fn claude_steering_delivers_without_interrupting_and_publishes_background_activi
         "_yinz_claude_background": false,
         "last_assistant_message": "finished notification",
     }));
-    confirmation.claude_mut().notifications = Some(
+    confirmation.claude_mut().set_notifications(Some(
         yinz_types::agent::claude_notifications::Evidence {
-            source: Some(yinz_types::agent::claude_notifications::Source {
-                pid: 123,
-                started: 456,
-            }),
+            source: Some(NotificationIpc::source()),
             ..Default::default()
-        }
-        .into(),
-    )
-    .into();
+        },
+    ));
     send_report(confirmation);
-    let idle = reply(&mut receiver);
+    let idle = agent_response(&mut receiver);
     assert_eq!(idle.outcome, AgentOutcome::Ok);
     assert_eq!(idle.message.as_deref(), Some("finished notification"));
     assert_eq!(idle.agents[0].agent.state, AgentState::Idle);
@@ -301,7 +271,7 @@ fn claude_steering_delivers_without_interrupting_and_publishes_background_activi
         }))
         .unwrap();
     assert_eq!(
-        reply(&mut receiver).message.as_deref(),
+        agent_response(&mut receiver).message.as_deref(),
         Some("finished notification")
     );
     yinz.wait_until(
@@ -350,44 +320,12 @@ impl NotificationIpc {
         fixture
     }
 
-    fn connect(
-        &self,
-    ) -> (
-        IpcSenderWithContext<ClientToServerMsg>,
-        yinz_ipc::ipc::IpcReceiverWithContext<ServerToClientMsg>,
-    ) {
-        let path = yinz_integration_tests::test_env::paths()
-            .socket_dir()
-            .to_path_buf()
-            .join(self.yinz.session_name());
-        let sender = IpcSenderWithContext::<ClientToServerMsg>::new(
-            yinz_ipc::consts::ipc_connect(&path).unwrap(),
-        );
-        let receiver = sender.get_receiver().unwrap();
-        receiver
-            .set_recv_timeout(Some(Duration::from_secs(30)))
-            .unwrap();
-        (sender, receiver)
-    }
-
-    fn reply(
-        receiver: &mut yinz_ipc::ipc::IpcReceiverWithContext<ServerToClientMsg>,
-    ) -> AgentResponse {
-        loop {
-            match receiver.recv_server_msg() {
-                IpcRecv::Msg(ServerToClientMsg::AgentControl(response), _) => return response,
-                IpcRecv::Msg(_, _) => {},
-                _ => panic!("agent response disconnected or timed out"),
-            }
-        }
-    }
-
     fn request(&self, request: AgentRequest) -> AgentResponse {
-        let (mut sender, mut receiver) = self.connect();
+        let (mut sender, mut receiver) = self.yinz.agent_connection();
         sender
             .send_client_msg(ClientToServerMsg::AgentControl(request))
             .unwrap();
-        Self::reply(&mut receiver)
+        agent_response(&mut receiver)
     }
 
     fn status(&self) -> AgentResponse {
@@ -406,7 +344,7 @@ impl NotificationIpc {
     }
 
     fn report(&self, hook: AgentHook) -> AgentResponse {
-        let (mut sender, mut receiver) = self.connect();
+        let (mut sender, mut receiver) = self.yinz.agent_connection();
         let trace = yinz_agent_runtime::report::ReportTrace::new(std::time::Instant::now(), None);
         sender
             .send_client_msg(ClientToServerMsg::AgentReport(AgentReport {
@@ -523,7 +461,7 @@ fn notification_disposition_over_ipc(disposition: &str) {
             events.wait_for_event_matching("agent_lifecycle", |json| {
                 serde_json::from_str::<serde_json::Value>(json).unwrap()["event_type"] == "ready"
             });
-            let (mut waiter, mut waited) = fixture.connect();
+            let (mut waiter, mut waited) = fixture.yinz.agent_connection();
             let wait = || AgentRequest::Wait {
                 pane_id: fixture.pane,
                 expected_session_id: None,
@@ -606,7 +544,7 @@ fn notification_disposition_over_ipc(disposition: &str) {
             } else {
                 "FINAL"
             };
-            let done = NotificationIpc::reply(&mut waited);
+            let done = agent_response(&mut waited);
             assert_eq!(done.outcome, AgentOutcome::Ok);
             assert_eq!(done.message.as_deref(), Some(expected));
             assert_eq!(fixture.request(wait()).message.as_deref(), Some(expected));
@@ -851,7 +789,7 @@ fn claude_steering_resume_replaces_provider_without_a_new_async_launch() {
         fixture.report(resume()).agents[0].agent.state,
         AgentState::Busy
     );
-    let (mut waiter, mut waited) = fixture.connect();
+    let (mut waiter, mut waited) = fixture.yinz.agent_connection();
     let wait = || AgentRequest::Wait {
         pane_id: fixture.pane,
         expected_session_id: None,
@@ -869,14 +807,14 @@ fn claude_steering_resume_replaces_provider_without_a_new_async_launch() {
         }))
         .unwrap();
     assert_eq!(
-        NotificationIpc::reply(&mut waited).agents[0].agent.state,
+        agent_response(&mut waited).agents[0].agent.state,
         AgentState::Busy
     );
     let adopted = fixture.report(sourced(resume(), replacement.clone()));
     assert_eq!(adopted.agents[0].agent.state, AgentState::Idle);
     assert!(!adopted.agents[0].background);
     assert_eq!(
-        NotificationIpc::reply(&mut waited).outcome,
+        agent_response(&mut waited).outcome,
         AgentOutcome::TargetChanged
     );
     fixture.report(sourced(
@@ -905,7 +843,7 @@ fn claude_steering_resume_replaces_provider_without_a_new_async_launch() {
         }))
         .unwrap();
     assert_eq!(
-        NotificationIpc::reply(&mut waited).agents[0].agent.state,
+        agent_response(&mut waited).agents[0].agent.state,
         AgentState::Busy
     );
     let done = fixture.report(sourced(
@@ -915,7 +853,7 @@ fn claude_steering_resume_replaces_provider_without_a_new_async_launch() {
     assert_eq!(done.agents[0].agent.state, AgentState::Idle);
     assert!(done.agents[0].ready);
     assert!(!done.agents[0].background);
-    let answer = NotificationIpc::reply(&mut waited);
+    let answer = agent_response(&mut waited);
     assert_eq!(answer.outcome, AgentOutcome::Ok);
     assert_eq!(answer.message.as_deref(), Some("NEW_ANSWER"));
     assert_eq!(
@@ -1003,12 +941,12 @@ fn claude_steering_resume_replaces_provider_without_a_new_async_launch() {
             expected_session_id: None,
         }))
         .unwrap();
-    assert!(NotificationIpc::reply(&mut waited).agents[0].background);
+    assert!(agent_response(&mut waited).agents[0].background);
     fixture.report(sourced(
         fixture.stop("notice-actual", "FINAL_NEW"),
         replacement,
     ));
-    let final_answer = NotificationIpc::reply(&mut waited);
+    let final_answer = agent_response(&mut waited);
     assert_eq!(final_answer.outcome, AgentOutcome::Ok);
     assert_eq!(final_answer.message.as_deref(), Some("FINAL_NEW"));
     assert!(!fixture.status().agents[0].background);
@@ -1017,17 +955,3 @@ fn claude_steering_resume_replaces_provider_without_a_new_async_launch() {
 #[cfg(target_os = "linux")]
 #[path = "unit/claude_steering/permission_status.rs"]
 mod permission_status;
-
-#[path = "unit/hook_fixtures.rs"]
-mod hook_fixtures;
-
-/// `base` with the given flat fields set on top of it.
-#[track_caller]
-fn with_fields(base: &AgentHook, fields: Value) -> AgentHook {
-    let mut flat = serde_json::to_value(base).expect("a hook serializes");
-    let (Some(flat_fields), Value::Object(fields)) = (flat.as_object_mut(), fields) else {
-        panic!("flat hook fields are an object");
-    };
-    flat_fields.extend(fields);
-    hook_fixtures::flat_hook(flat)
-}

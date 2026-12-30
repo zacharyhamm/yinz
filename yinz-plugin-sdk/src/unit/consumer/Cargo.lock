@@ -842,8 +842,6 @@ version = "0.1.7-alpha.5"
 dependencies = [
  "base64",
  "fuzzy-matcher",
- "serde",
- "serde_json",
  "unicode-width",
  "yinz-errors",
  "yinz-types",

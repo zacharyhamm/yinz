@@ -202,6 +202,9 @@ mod parity;
 #[path = "unit/shared_test.rs"]
 mod shared_test_tests;
 #[cfg(test)]
+#[path = "unit/support.rs"]
+mod test_support;
+#[cfg(test)]
 #[path = "unit/registry.rs"]
 mod tests;
 

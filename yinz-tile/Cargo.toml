@@ -15,8 +15,6 @@ yinz-errors = { workspace = true }
 yinz-types = { workspace = true }
 base64 = { version = "0.22", default-features = false, features = ["std"] }
 fuzzy-matcher = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
 unicode-width = { workspace = true }
 
 [dev-dependencies]

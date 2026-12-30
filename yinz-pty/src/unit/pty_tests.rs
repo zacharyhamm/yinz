@@ -40,7 +40,7 @@ use crate::plugins::PluginInstruction;
 use crate::thread_bus::Bus;
 use interprocess::local_socket::Stream as LocalSocketStream;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use yinz_runtime::channels::{self, SenderWithContext, Shutdown};
@@ -289,8 +289,13 @@ impl TerminalProcesses for MockOsApi {
         _default_editor: Option<PathBuf>,
         _report_progress: &mut dyn FnMut(&str),
     ) -> anyhow::Result<crate::os_input_output::ResolvedSpawn> {
-        let TerminalAction::RunCommand(command) = terminal_action else {
-            unreachable!()
+        let command = match terminal_action {
+            TerminalAction::RunCommand(command) => command,
+            TerminalAction::OpenFile(payload) => RunCommand {
+                command: "editor".into(),
+                cwd: payload.cwd,
+                ..Default::default()
+            },
         };
         if command.defers_spawn() {
             self.spawn_started.wait();
@@ -1449,6 +1454,17 @@ fn place_launches(pty: &mut Pty) {
         )
         .unwrap();
     }
+}
+
+fn resolved_terminal(
+    rx: &channels::Receiver<(PtyInstruction, ErrorContext)>,
+) -> (PendingTerminalSpawn, Result<SpawnedTerminal>) {
+    let (instruction, _) = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    let PtyInstruction::SpawnResolved(PendingSpawn::Terminal(pending, spawned)) = instruction
+    else {
+        panic!("expected a resolved terminal, got {instruction:?}")
+    };
+    (pending, spawned)
 }
 
 /// Take the one `SpawnResolved(Rerun)` a worker sent back.
@@ -4063,15 +4079,9 @@ fn collect_plugin_events(rx: &PluginReceiver) -> Vec<Event> {
 }
 
 /// A pane spawned to take over another one, as `SpawnInPlaceTerminal` asks.
-fn in_place_spawn(
-    run_command: Option<RunCommand>,
-    open_file_payload: Option<OpenFilePayload>,
-) -> PendingPaneSpawn {
+fn in_place_spawn() -> PendingPaneSpawn {
     PendingPaneSpawn {
-        run_command,
-        open_file_payload,
         pane_title: None,
-        invoked_with: None,
         client_or_tab_index: ClientTabIndexOrPaneId::ClientId(crate::ClientId::new(1)),
         completion_tx: None,
         placement: PanePlacement::InPlace {
@@ -4093,7 +4103,7 @@ fn originating_pane_replies_preserve_generation_on_open_rerun_exit_and_failure()
         };
         let terminal = TerminalId::new(41);
         let pane = PaneId::Terminal(terminal);
-        pty.announce_pane_opened(terminal, Some(&command), None)
+        pty.announce_pane_opened(terminal, &TerminalAction::RunCommand(command.clone()))
             .unwrap();
         // A user rerun with no new origin inherits the complete stored identity.
         let (pty_tx, pty_rx) = channels::unbounded();
@@ -4109,16 +4119,8 @@ fn originating_pane_replies_preserve_generation_on_open_rerun_exit_and_failure()
             &TerminalAction::RunCommand(command.clone()),
         );
         callback(pane, Some(0), command.clone());
-        finish_pane_spawn(
-            &mut pty,
-            in_place_spawn(Some(command.clone()), None),
-            Err(YinzError::CommandNotFound {
-                terminal_id: terminal,
-                command: "missing".into(),
-            }
-            .into()),
-        )
-        .unwrap();
+        pty.report_command_failure(terminal, "missing".into(), command.clone())
+            .unwrap();
         finish_command_rerun(
             &mut pty,
             pane,
@@ -4132,7 +4134,7 @@ fn originating_pane_replies_preserve_generation_on_open_rerun_exit_and_failure()
         .unwrap();
         let payload = OpenFilePayload::new(PathBuf::from("notes.md"), None, None)
             .with_originating_plugin(origin.clone());
-        pty.announce_pane_opened(terminal, None, Some(&payload))
+        pty.announce_pane_opened(terminal, &TerminalAction::OpenFile(payload.clone()))
             .unwrap();
         terminal_quit_callback(pty.bus.senders.clone(), &TerminalAction::OpenFile(payload))(
             pane,
@@ -4172,6 +4174,17 @@ fn originating_pane_replies_preserve_generation_on_open_rerun_exit_and_failure()
     }
 }
 
+fn start_in_place(pty: &mut Pty, action: TerminalAction, plugin_rx: &PluginReceiver) {
+    let (tx, rx) = channels::unbounded();
+    pty.bus.senders.to_pty = Some(SenderWithContext::new(tx));
+    pty.spawn_pane(Some(action), in_place_spawn()).unwrap();
+    place_launches(pty);
+    let (pending, spawned) = resolved_terminal(&rx);
+    // Local open events belong to successful worker completion, never placement.
+    assert!(collect_plugin_events(plugin_rx).is_empty());
+    pty.handle_terminal_spawned(pending, spawned).unwrap();
+}
+
 #[test]
 fn an_in_place_command_pane_tells_its_plugin_it_opened() {
     let (mut pty, plugin_rx, screen_rx) = make_pty_with_screen_receiver(MockOsApi::new());
@@ -4180,13 +4193,7 @@ fn an_in_place_command_pane_tells_its_plugin_it_opened() {
         originating_plugin: Some(step_origin("x")),
         ..Default::default()
     };
-    finish_pane_spawn(
-        &mut pty,
-        in_place_spawn(Some(command), None),
-        Ok((TerminalId::new(0), false)),
-    )
-    .unwrap();
-
+    start_in_place(&mut pty, TerminalAction::RunCommand(command), &plugin_rx);
     let events = collect_plugin_events(&plugin_rx);
     assert!(
         matches!(
@@ -4207,8 +4214,9 @@ fn an_in_place_command_pane_tells_its_plugin_it_opened() {
     assert!(
         matches!(
             &screen[..],
-            [ScreenInstruction::ReplacePane(request)]
+            [ScreenInstruction::ReplacePane(request), ..]
                 if request.new_pane_id == PaneId::Terminal(TerminalId::new(0))
+                    && matches!(&request.invoked_with, Some(Run::Command(command)) if command.command == Path::new("htop"))
                     && request.hold_for_command.is_none()
                     && matches!(request.replaced, ReplacedPane::Close)
         ),
@@ -4218,16 +4226,15 @@ fn an_in_place_command_pane_tells_its_plugin_it_opened() {
 
 #[test]
 fn an_in_place_edit_pane_tells_its_plugin_it_opened() {
-    let (mut pty, plugin_rx, _screen_rx) = make_pty_with_screen_receiver(MockOsApi::new());
-    let payload = OpenFilePayload::new(PathBuf::from("notes.md"), None, None)
+    let (mut pty, plugin_rx, screen_rx) = make_pty_with_screen_receiver(MockOsApi::new());
+    let payload = OpenFilePayload::new(PathBuf::from("notes.md"), Some(5), None)
         .with_originating_plugin(step_origin("e"));
-    finish_pane_spawn(
-        &mut pty,
-        in_place_spawn(None, Some(payload)),
-        Ok((TerminalId::new(0), false)),
-    )
-    .unwrap();
-
+    start_in_place(&mut pty, TerminalAction::OpenFile(payload), &plugin_rx);
+    assert!(matches!(
+        &drain_screen(&screen_rx)[..],
+        [ScreenInstruction::ReplacePane(request), ..]
+            if matches!(&request.invoked_with, Some(Run::EditFile(path, Some(5), None)) if path == Path::new("notes.md"))
+    ));
     let events = collect_plugin_events(&plugin_rx);
     assert!(
         matches!(
@@ -4244,87 +4251,43 @@ fn an_in_place_edit_pane_tells_its_plugin_it_opened() {
 }
 
 #[test]
-fn an_in_place_command_pane_that_cannot_start_tells_its_plugin_it_exited() {
-    let not_found = || -> anyhow::Error {
-        YinzError::CommandNotFound {
-            terminal_id: TerminalId::new(41),
-            command: "htop".to_owned(),
+fn in_place_failure_reports_a_held_command_or_closes_the_pane() {
+    let id = TerminalId::new(0);
+    for hold_on_close in [true, false] {
+        let os = MockOsApi::new();
+        os.fail_rerun_of(id);
+        let (mut pty, plugin_rx, screen_rx) = make_pty_with_screen_receiver(os);
+        let command = RunCommand {
+            command: "htop".into(),
+            hold_on_close,
+            originating_plugin: Some(step_origin("x")),
+            ..Default::default()
+        };
+        start_in_place(&mut pty, TerminalAction::RunCommand(command), &plugin_rx);
+        let screen = drain_screen(&screen_rx);
+        assert!(
+            matches!(screen.first(), Some(ScreenInstruction::ReplacePane(request))
+            if request.new_pane_id == PaneId::Terminal(id) && request.hold_for_command.is_none())
+        );
+        let events = collect_plugin_events(&plugin_rx);
+        if hold_on_close {
+            assert!(screen.iter().any(
+                |event| matches!(event, ScreenInstruction::PtyBytes(reason_for, bytes)
+                if *reason_for == id && String::from_utf8_lossy(bytes).contains("htop"))
+            ));
+            assert!(screen.iter().any(|event| matches!(event, ScreenInstruction::HoldPane(PaneId::Terminal(held), Some(2), _) if *held == id)));
+            assert!(
+                matches!(&events[..], [Event::CommandPaneExited(exited, Some(2), _)] if *exited == id)
+            );
+        } else {
+            assert!(events.is_empty());
+            assert!(screen.iter().any(|event| matches!(event, ScreenInstruction::ClosePane(PaneId::Terminal(closed), ..) if *closed == id)));
+            assert!(!screen.iter().any(|event| matches!(
+                event,
+                ScreenInstruction::PtyBytes(..) | ScreenInstruction::HoldPane(..)
+            )));
         }
-        .into()
-    };
-    let shown = RunCommand {
-        command: PathBuf::from("htop"),
-        hold_on_close: true,
-        originating_plugin: Some(step_origin("x")),
-        ..Default::default()
-    };
-
-    let os_api = MockOsApi::new();
-    let (mut pty, plugin_rx, screen_rx) = make_pty_with_screen_receiver(os_api.clone());
-    finish_pane_spawn(
-        &mut pty,
-        in_place_spawn(Some(shown.clone()), None),
-        Err(not_found()),
-    )
-    .unwrap();
-
-    let screen = drain_screen(&screen_rx);
-    assert!(
-        matches!(
-            &screen[..],
-            [
-                ScreenInstruction::ReplacePane(placeholder),
-                ScreenInstruction::PtyBytes(reason_for, reason),
-                ScreenInstruction::HoldPane(PaneId::Terminal(held), Some(2), _),
-            ] if placeholder.new_pane_id == PaneId::Terminal(TerminalId::new(41))
-                && placeholder.hold_for_command.is_none()
-                && *reason_for == TerminalId::new(41)
-                && *held == TerminalId::new(41)
-                && String::from_utf8_lossy(reason).contains("htop")
-        ),
-        "the pane is put up, told why, and held, got: {screen:?}"
-    );
-    let events = collect_plugin_events(&plugin_rx);
-    assert!(
-        matches!(&events[..], [Event::CommandPaneExited(id, Some(2), _)] if *id == TerminalId::new(41)),
-        "the plugin is told the command exited, got: {events:?}"
-    );
-    assert!(
-        os_api.cleared_terminal_ids.lock().unwrap().is_empty(),
-        "the pane stays up to show the reason"
-    );
-
-    // Without `hold_on_close` nothing shows the failure: the reserved pane is
-    // released and nobody is told.
-    let silent = RunCommand {
-        hold_on_close: false,
-        ..shown
-    };
-    let os_api = MockOsApi::new();
-    let (mut pty, plugin_rx, screen_rx) = make_pty_with_screen_receiver(os_api.clone());
-    finish_pane_spawn(
-        &mut pty,
-        in_place_spawn(Some(silent), None),
-        Err(not_found()),
-    )
-    .unwrap();
-    assert_eq!(
-        *os_api.cleared_terminal_ids.lock().unwrap(),
-        vec![TerminalId::new(41)]
-    );
-    let screen = drain_screen(&screen_rx);
-    assert!(
-        !screen.iter().any(|instruction| {
-            matches!(
-                instruction,
-                ScreenInstruction::ReplacePane(..)
-                    | ScreenInstruction::PtyBytes(..)
-                    | ScreenInstruction::HoldPane(..)
-            )
-        }),
-        "nothing shows the failure; only the closed pane's bookkeeping remains, got: {screen:?}"
-    );
-    assert!(collect_plugin_events(&plugin_rx).is_empty());
+    }
 }
 
 #[test]
@@ -4953,12 +4916,9 @@ fn warp_adoption_failure_cleans_up_held_reservations() {
     assert!(mock.rerun_commands().is_empty());
 }
 
-fn pending_control_agent(command: RunCommand, completion: NotificationEnd) -> PendingPaneSpawn {
+fn pending_control_agent(completion: NotificationEnd) -> PendingPaneSpawn {
     PendingPaneSpawn {
-        run_command: Some(command.clone()),
         pane_title: None,
-        open_file_payload: None,
-        invoked_with: Some(Run::Command(command)),
         client_or_tab_index: ClientTabIndexOrPaneId::TabIndexNoFocus(TabId::new(7)),
         completion_tx: Some(completion),
         placement: PanePlacement::New {
@@ -4983,8 +4943,8 @@ fn direct_agent_startup_places_before_execution_and_waits_for_the_process() {
         let mut completion = NotificationEnd::new(tx);
         completion.wait_for_agent_start = true;
         pty.spawn_pane(
-            Some(TerminalAction::RunCommand(command.clone())),
-            pending_control_agent(command, completion),
+            Some(TerminalAction::RunCommand(command)),
+            pending_control_agent(completion),
         )
         .unwrap();
         os_api.spawn_started.wait();
@@ -5011,11 +4971,7 @@ fn direct_agent_startup_places_before_execution_and_waits_for_the_process() {
             place_launches(&mut pty);
         }
         os_api.spawn_release.wait();
-        let (instruction, _) = pty_rx.recv_timeout(Duration::from_secs(30)).unwrap();
-        let PtyInstruction::SpawnResolved(PendingSpawn::Terminal(pending, spawned)) = instruction
-        else {
-            panic!("expected resolved spawn");
-        };
+        let (pending, spawned) = resolved_terminal(&pty_rx);
         pty.handle_terminal_spawned(pending, spawned).unwrap();
         let result = rx.blocking_recv().unwrap();
         assert_eq!(result.error_message.is_some(), cancel);
@@ -5023,44 +4979,6 @@ fn direct_agent_startup_places_before_execution_and_waits_for_the_process() {
         assert!(pty.pending_start_completions.is_empty());
         assert_eq!(os_api.resolved_spawns.lock().unwrap().is_empty(), cancel);
     }
-}
-
-#[test]
-fn agent_process_start_failure_is_not_success_even_when_a_placeholder_is_placed() {
-    let (mut pty, _, screen) = make_pty_with_screen_receiver(MockOsApi::new());
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let mut completion = NotificationEnd::new(tx);
-    completion.wait_for_agent_start = true;
-    let command = RunCommand {
-        command: "missing-agent".into(),
-        hold_on_close: true,
-        ..Default::default()
-    };
-    finish_pane_spawn(
-        &mut pty,
-        pending_control_agent(command, completion),
-        Err(YinzError::CommandNotFound {
-            terminal_id: TerminalId::new(41),
-            command: "missing-agent".into(),
-        }
-        .into()),
-    )
-    .unwrap();
-    for (instruction, _) in screen.try_iter() {
-        if let ScreenInstruction::NewPane(request) = instruction
-            && let Some(mut completion) = request.completion_tx
-        {
-            completion.wait_for_placement();
-            completion.complete_pane_placement(TabId::new(7));
-        }
-    }
-    let result = rx.blocking_recv().unwrap();
-    assert!(result.error_message.unwrap().contains("failed to start"));
-    assert_eq!(
-        result.affected_pane_id,
-        Some(PaneId::Terminal(TerminalId::new(41)))
-    );
-    assert_eq!(result.affected_tab_id, Some(TabId::new(7)));
 }
 
 #[test]
@@ -5385,11 +5303,8 @@ fn local_commands_wait_for_placement_and_ignore_stale_or_invalid_acknowledgments
             command: "sh".into(),
             ..Default::default()
         };
-        pty.spawn_pane(
-            Some(TerminalAction::RunCommand(command.clone())),
-            in_place_spawn(Some(command), None),
-        )
-        .unwrap();
+        pty.spawn_pane(Some(TerminalAction::RunCommand(command)), in_place_spawn())
+            .unwrap();
         let (id, generation) = screen
             .try_iter()
             .find_map(|(instruction, _)| match instruction {
@@ -5432,11 +5347,7 @@ fn local_commands_wait_for_placement_and_ignore_stale_or_invalid_acknowledgments
             )),
         )
         .unwrap();
-        let (instruction, _) = rx.recv_timeout(Duration::from_secs(30)).unwrap();
-        let PtyInstruction::SpawnResolved(PendingSpawn::Terminal(pending, result)) = instruction
-        else {
-            panic!("expected spawn");
-        };
+        let (pending, result) = resolved_terminal(&rx);
         assert_eq!(pending.generation, generation);
         pty.handle_terminal_spawned(pending, result).unwrap();
         if !close {
@@ -5473,19 +5384,13 @@ fn project_terminal_rejects_replacement_during_placement() {
     let (mut pty, _, screen) = make_pty_with_screen_receiver(os.clone());
     let (tx, rx) = channels::unbounded();
     pty.bus.senders.to_pty = Some(SenderWithContext::new(tx));
-    pty.spawn_pane(
-        Some(TerminalAction::RunCommand(command.clone())),
-        in_place_spawn(Some(command), None),
-    )
-    .unwrap();
+    pty.spawn_pane(Some(TerminalAction::RunCommand(command)), in_place_spawn())
+        .unwrap();
     assert_eq!(pty.awaiting_placement.len(), 1);
     fs::rename(&root, parent.path().join("original")).unwrap();
     fs::create_dir(&root).unwrap();
     place_launches(&mut pty);
-    let (event, _) = rx.recv_timeout(Duration::from_secs(30)).unwrap();
-    let PtyInstruction::SpawnResolved(PendingSpawn::Terminal(pending, spawned)) = event else {
-        panic!("expected terminal result");
-    };
+    let (pending, spawned) = resolved_terminal(&rx);
     assert!(spawned
         .as_ref()
         .is_err_and(|error| error.to_string().contains("Project folder changed")));
@@ -5523,10 +5428,7 @@ fn rejected_or_zero_sized_placement_cancels_a_local_launch() {
         let generation = pty.awaiting_placement[&TERMINAL_41].generation;
         pty.terminal_placed(TERMINAL_41, generation, placement)
             .unwrap();
-        let (event, _) = rx.recv_timeout(Duration::from_secs(30)).unwrap();
-        let PtyInstruction::SpawnResolved(PendingSpawn::Terminal(pending, spawned)) = event else {
-            panic!("expected result");
-        };
+        let (pending, spawned) = resolved_terminal(&rx);
         pty.handle_terminal_spawned(pending, spawned).unwrap();
         assert!(os.resolved_spawns.lock().unwrap().is_empty());
         assert_eq!(*os.cleared_terminal_ids.lock().unwrap(), [TERMINAL_41]);
@@ -5551,15 +5453,12 @@ fn local_spawn_failure_closes_or_holds_the_placed_pane_and_completes_agent_contr
             ..Default::default()
         };
         pty.spawn_pane(
-            Some(TerminalAction::RunCommand(command.clone())),
-            pending_control_agent(command, completion),
+            Some(TerminalAction::RunCommand(command)),
+            pending_control_agent(completion),
         )
         .unwrap();
         place_launches(&mut pty);
-        let (event, _) = rx.recv_timeout(Duration::from_secs(30)).unwrap();
-        let PtyInstruction::SpawnResolved(PendingSpawn::Terminal(pending, spawned)) = event else {
-            panic!("expected result");
-        };
+        let (pending, spawned) = resolved_terminal(&rx);
         pty.handle_terminal_spawned(pending, spawned).unwrap();
         let mut instructions: Vec<_> = screen.try_iter().map(|(event, _)| event).collect();
         for instruction in &mut instructions {
@@ -5569,7 +5468,13 @@ fn local_spawn_failure_closes_or_holds_the_placed_pane_and_completes_agent_contr
                 completion.complete_pane_placement(TabId::new(7));
             }
         }
-        assert!(result.blocking_recv().unwrap().error_message.is_some());
+        let result = result.blocking_recv().unwrap();
+        assert!(result.error_message.unwrap().contains("failed to start"));
+        assert_eq!(
+            result.affected_pane_id,
+            Some(PaneId::Terminal(TerminalId::new(0)))
+        );
+        assert_eq!(result.affected_tab_id, Some(TabId::new(7)));
         assert_eq!(
             instructions
                 .iter()
@@ -5616,10 +5521,7 @@ fn closing_after_placement_still_cancels_a_command_whose_target_is_resolving() {
     place_launches(&mut pty);
     pty.close_pane(PaneId::Terminal(TERMINAL_41)).unwrap();
     os.spawn_release.wait();
-    let (event, _) = rx.recv_timeout(Duration::from_secs(30)).unwrap();
-    let PtyInstruction::SpawnResolved(PendingSpawn::Terminal(pending, spawned)) = event else {
-        panic!("expected result");
-    };
+    let (pending, spawned) = resolved_terminal(&rx);
     pty.handle_terminal_spawned(pending, spawned).unwrap();
     assert!(os.resolved_spawns.lock().unwrap().is_empty());
 }
@@ -5643,8 +5545,8 @@ fn an_exit_inside_spawn_waits_for_handback_before_closing_or_holding_the_pane() 
             ..Default::default()
         };
         pty.spawn_pane(
-            Some(TerminalAction::RunCommand(command.clone())),
-            pending_control_agent(command, completion),
+            Some(TerminalAction::RunCommand(command)),
+            pending_control_agent(completion),
         )
         .unwrap();
         place_launches(&mut pty);
@@ -5752,17 +5654,10 @@ fn failed_startup_waits_for_write_cancellation_before_retry_and_ignores_stale_ac
             pty.bus.senders.to_pty = Some(SenderWithContext::new(tx));
             let (writer_tx, writer_rx) = channels::unbounded();
             pty.bus.senders.to_pty_writer = Some(SenderWithContext::new(writer_tx));
-            pty.spawn_pane(
-                Some(TerminalAction::RunCommand(command.clone())),
-                in_place_spawn(Some(command), None),
-            )
-            .unwrap();
+            pty.spawn_pane(Some(TerminalAction::RunCommand(command)), in_place_spawn())
+                .unwrap();
             place_launches(&mut pty);
-            let (event, _) = rx.recv_timeout(Duration::from_secs(30)).unwrap();
-            let PtyInstruction::SpawnResolved(PendingSpawn::Terminal(pending, spawned)) = event
-            else {
-                panic!("expected startup handback");
-            };
+            let (pending, spawned) = resolved_terminal(&rx);
             let generation = pending.generation;
             pty.request_rerun(PaneId::Terminal(id), RunCommand::default(), None)
                 .unwrap();
@@ -7043,8 +6938,8 @@ fn launch_transaction_typed_admission_and_final_claim_fence_process_execution() 
         let (tx, _rx) = tokio::sync::oneshot::channel();
         let mut completion = NotificationEnd::new(tx);
         completion.launch = Some(gate.clone());
-        pty.spawn_pane(Some(TerminalAction::RunCommand(command.clone())), {
-            let mut pending = in_place_spawn(Some(command), None);
+        pty.spawn_pane(Some(TerminalAction::RunCommand(command)), {
+            let mut pending = in_place_spawn();
             pending.completion_tx = Some(completion);
             pending
         })
@@ -7106,11 +7001,7 @@ fn launch_transaction_typed_admission_and_final_claim_fence_process_execution() 
             assert!(!gate.snapshot().cleanup_confirmed);
             os.transport_release.wait();
         }
-        let (instruction, _) = returned.recv_timeout(Duration::from_secs(30)).unwrap();
-        let PtyInstruction::SpawnResolved(PendingSpawn::Terminal(pending, spawned)) = instruction
-        else {
-            panic!("spawn handback");
-        };
+        let (pending, spawned) = resolved_terminal(&returned);
         pty.handle_terminal_spawned(pending, spawned).unwrap();
         assert_eq!(
             os.resolved_spawns.lock().unwrap().len(),

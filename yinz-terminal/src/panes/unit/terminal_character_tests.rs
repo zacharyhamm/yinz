@@ -113,3 +113,23 @@ fn restoring_at_the_table_limit_keeps_the_cell() {
     assert_eq!(restored.text(), "e\u{0301}");
     cluster_table::set_limit_for_tests(cluster_table::DEFAULT_BYTE_LIMIT);
 }
+
+#[test]
+fn first_run_banner_centers_the_message_and_controls_independently() {
+    use super::{render_first_run_banner, RunCommand, Style};
+
+    let command = RunCommand {
+        command: "界界".into(),
+        ..Default::default()
+    };
+    let style = Style::default();
+    let waiting = render_first_run_banner(80, 24, &style, None);
+    let ready = render_first_run_banner(80, 24, &style, Some(&command));
+    assert!(waiting.contains("\x1b[12;31H"));
+    assert!(ready.contains("\x1b[12;30H"));
+    let (_, controls) = ready.split_once("\x1b[14;17H").unwrap();
+    assert_eq!(waiting.split_once("\x1b[14;17H").unwrap().1, controls);
+    for key in ["ENTER", "ESC", "Ctrl-c"] {
+        assert!(controls.contains(key));
+    }
+}

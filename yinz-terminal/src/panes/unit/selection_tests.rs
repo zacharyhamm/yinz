@@ -55,258 +55,149 @@ fn swap_ends_round_trips_and_keeps_the_selected_region() {
     assert_eq!(selection.end, Position::new(10, 9));
 }
 
+fn active_selection() -> Selection {
+    Selection {
+        start: Position::new(10, 10),
+        end: Position::new(20, 20),
+        active: true,
+        ..Selection::default()
+    }
+}
+
 #[test]
 fn add_word_to_position_extend_line_above() {
-    let selection_start = Position::new(10, 10);
-    let selection_end = Position::new(20, 20);
-    let last_word_start = Position::new(10, 10);
-    let last_word_end = Position::new(10, 15);
-    let mut selection = Selection {
-        start: selection_start,
-        end: selection_end,
-        active: true,
-        last_added_word_position: Some((last_word_start, last_word_end)),
-        last_added_line_index: None,
-    };
+    let mut selection = active_selection();
+    let original = selection;
+    selection.last_added_word_position = Some((Position::new(10, 10), Position::new(10, 15)));
     let word_start = Position::new(9, 5);
     let word_end = Position::new(9, 6);
     selection.add_word_to_position(word_start, word_end);
-
     assert_eq!(selection.start, word_start);
-    assert_eq!(selection.end, selection_end);
+    assert_eq!(selection.end, original.end);
 }
 
 #[test]
 fn add_word_to_position_extend_line_below() {
-    let selection_start = Position::new(10, 10);
-    let selection_end = Position::new(20, 20);
-    let last_word_start = Position::new(20, 15);
-    let last_word_end = Position::new(20, 20);
-    let mut selection = Selection {
-        start: selection_start,
-        end: selection_end,
-        active: true,
-        last_added_word_position: Some((last_word_start, last_word_end)),
-        last_added_line_index: None,
-    };
+    let mut selection = active_selection();
+    let original = selection;
+    selection.last_added_word_position = Some((Position::new(20, 15), Position::new(20, 20)));
     let word_start = Position::new(21, 5);
     let word_end = Position::new(21, 6);
     selection.add_word_to_position(word_start, word_end);
-
-    assert_eq!(selection.start, selection_start);
+    assert_eq!(selection.start, original.start);
     assert_eq!(selection.end, word_end);
 }
 
 #[test]
 fn add_word_to_position_reduce_from_above() {
-    let selection_start = Position::new(10, 10);
-    let selection_end = Position::new(20, 20);
-    let last_word_start = Position::new(10, 10);
-    let last_word_end = Position::new(10, 20);
-    let mut selection = Selection {
-        start: selection_start,
-        end: selection_end,
-        active: true,
-        last_added_word_position: Some((last_word_start, last_word_end)),
-        last_added_line_index: None,
-    };
+    let mut selection = active_selection();
+    let original = selection;
+    selection.last_added_word_position = Some((Position::new(10, 10), Position::new(10, 20)));
     let word_start = Position::new(11, 5);
     let word_end = Position::new(11, 6);
     selection.add_word_to_position(word_start, word_end);
-
     assert_eq!(selection.start, word_start);
-    assert_eq!(selection.end, selection_end);
+    assert_eq!(selection.end, original.end);
 }
 
 #[test]
 fn add_word_to_position_reduce_from_below() {
-    let selection_start = Position::new(10, 10);
-    let selection_end = Position::new(20, 20);
-    let last_word_start = Position::new(20, 10);
-    let last_word_end = Position::new(20, 20);
-    let mut selection = Selection {
-        start: selection_start,
-        end: selection_end,
-        active: true,
-        last_added_word_position: Some((last_word_start, last_word_end)),
-        last_added_line_index: None,
-    };
+    let mut selection = active_selection();
+    let original = selection;
+    selection.last_added_word_position = Some((Position::new(20, 10), Position::new(20, 20)));
     let word_start = Position::new(19, 5);
     let word_end = Position::new(19, 6);
     selection.add_word_to_position(word_start, word_end);
-
-    assert_eq!(selection.start, selection_start);
+    assert_eq!(selection.start, original.start);
     assert_eq!(selection.end, word_end);
 }
 
 #[test]
 fn add_word_to_position_extend_right() {
-    let selection_start = Position::new(10, 10);
-    let selection_end = Position::new(20, 20);
-    let last_word_start = Position::new(20, 10);
-    let last_word_end = Position::new(20, 20);
-    let mut selection = Selection {
-        start: selection_start,
-        end: selection_end,
-        active: true,
-        last_added_word_position: Some((last_word_start, last_word_end)),
-        last_added_line_index: None,
-    };
+    let mut selection = active_selection();
+    let original = selection;
+    selection.last_added_word_position = Some((Position::new(20, 10), Position::new(20, 20)));
     let word_start = Position::new(20, 21);
     let word_end = Position::new(20, 23);
     selection.add_word_to_position(word_start, word_end);
-
-    assert_eq!(selection.start, selection_start);
+    assert_eq!(selection.start, original.start);
     assert_eq!(selection.end, word_end);
 }
 
 #[test]
 fn add_word_to_position_extend_left() {
-    let selection_start = Position::new(10, 10);
-    let selection_end = Position::new(20, 20);
-    let last_word_start = Position::new(10, 10);
-    let last_word_end = Position::new(10, 20);
-    let mut selection = Selection {
-        start: selection_start,
-        end: selection_end,
-        active: true,
-        last_added_word_position: Some((last_word_start, last_word_end)),
-        last_added_line_index: None,
-    };
+    let mut selection = active_selection();
+    let original = selection;
+    selection.last_added_word_position = Some((Position::new(10, 10), Position::new(10, 20)));
     let word_start = Position::new(10, 5);
     let word_end = Position::new(10, 9);
     selection.add_word_to_position(word_start, word_end);
-
     assert_eq!(selection.start, word_start);
-    assert_eq!(selection.end, selection_end);
+    assert_eq!(selection.end, original.end);
 }
 
 #[test]
 fn add_word_to_position_reduce_from_left() {
-    let selection_start = Position::new(10, 10);
-    let selection_end = Position::new(20, 20);
-    let last_word_start = Position::new(10, 10);
-    let last_word_end = Position::new(10, 20);
-    let mut selection = Selection {
-        start: selection_start,
-        end: selection_end,
-        active: true,
-        last_added_word_position: Some((last_word_start, last_word_end)),
-        last_added_line_index: None,
-    };
+    let mut selection = active_selection();
+    let original = selection;
+    selection.last_added_word_position = Some((Position::new(10, 10), Position::new(10, 20)));
     let word_start = Position::new(10, 20);
     let word_end = Position::new(10, 30);
     selection.add_word_to_position(word_start, word_end);
-
     assert_eq!(selection.start, word_start);
-    assert_eq!(selection.end, selection_end);
+    assert_eq!(selection.end, original.end);
 }
 
 #[test]
 fn add_word_to_position_reduce_from_right() {
-    let selection_start = Position::new(10, 10);
-    let selection_end = Position::new(20, 20);
-    let last_word_start = Position::new(20, 10);
-    let last_word_end = Position::new(20, 20);
-    let mut selection = Selection {
-        start: selection_start,
-        end: selection_end,
-        active: true,
-        last_added_word_position: Some((last_word_start, last_word_end)),
-        last_added_line_index: None,
-    };
+    let mut selection = active_selection();
+    let original = selection;
+    selection.last_added_word_position = Some((Position::new(20, 10), Position::new(20, 20)));
     let word_start = Position::new(20, 5);
     let word_end = Position::new(20, 10);
     selection.add_word_to_position(word_start, word_end);
-
-    assert_eq!(selection.start, selection_start);
+    assert_eq!(selection.start, original.start);
     assert_eq!(selection.end, word_end);
 }
 
 #[test]
-fn add_line_to_position_extend_upwards() {
-    let selection_start = Position::new(10, 10);
-    let selection_end = Position::new(20, 20);
-    let last_added_line_index = 10;
-    let mut selection = Selection {
-        start: selection_start,
-        end: selection_end,
-        active: true,
-        last_added_word_position: None,
-        last_added_line_index: Some(last_added_line_index),
-    };
-    let line_index_to_add = 9;
-    let last_index_in_line = 21;
-    selection.add_line_to_position(line_index_to_add, last_index_in_line);
-
-    assert_eq!(selection.start, Position::new(line_index_to_add as i32, 0));
-    assert_eq!(selection.end, selection_end);
+fn add_line_to_position_extends_and_reduces_both_edges() {
+    let original = active_selection();
+    for (last, line, start, end) in [
+        (10, 9, Position::new(9, 0), original.end),
+        (10, 11, Position::new(11, 0), original.end),
+        (20, 21, original.start, Position::new(21, 21)),
+        (20, 19, original.start, Position::new(19, 21)),
+        (20, 20, original.start, original.end),
+    ] {
+        let mut selection = original;
+        selection.last_added_line_index = Some(last);
+        selection.add_line_to_position(line, 21);
+        assert_eq!(
+            (selection.start, selection.end),
+            (start, end),
+            "{last} to {line}"
+        );
+        assert_eq!(selection.last_added_line_index, Some(line));
+    }
 }
 
 #[test]
-fn add_line_to_position_extend_downwards() {
-    let selection_start = Position::new(10, 10);
-    let selection_end = Position::new(20, 20);
-    let last_added_line_index = 20;
-    let mut selection = Selection {
-        start: selection_start,
-        end: selection_end,
-        active: true,
-        last_added_word_position: None,
-        last_added_line_index: Some(last_added_line_index),
-    };
-    let line_index_to_add = 21;
-    let last_index_in_line = 21;
-    selection.add_line_to_position(line_index_to_add, last_index_in_line);
-
-    assert_eq!(selection.start, selection_start);
-    assert_eq!(
-        selection.end,
-        Position::new(line_index_to_add as i32, last_index_in_line as u16)
-    );
-}
-
-#[test]
-fn add_line_to_position_reduce_from_below() {
-    let selection_start = Position::new(10, 10);
-    let selection_end = Position::new(20, 20);
-    let last_added_line_index = 20;
-    let mut selection = Selection {
-        start: selection_start,
-        end: selection_end,
-        active: true,
-        last_added_word_position: None,
-        last_added_line_index: Some(last_added_line_index),
-    };
-    let line_index_to_add = 19;
-    let last_index_in_line = 21;
-    selection.add_line_to_position(line_index_to_add, last_index_in_line);
-
-    assert_eq!(selection.start, selection_start);
-    assert_eq!(
-        selection.end,
-        Position::new(line_index_to_add as i32, last_index_in_line as u16)
-    );
-}
-
-#[test]
-fn add_line_to_position_reduce_from_above() {
-    let selection_start = Position::new(10, 10);
-    let selection_end = Position::new(20, 20);
-    let last_added_line_index = 10;
-    let mut selection = Selection {
-        start: selection_start,
-        end: selection_end,
-        active: true,
-        last_added_word_position: None,
-        last_added_line_index: Some(last_added_line_index),
-    };
-    let line_index_to_add = 9;
-    let last_index_in_line = 21;
-    selection.add_line_to_position(line_index_to_add, last_index_in_line);
-
-    assert_eq!(selection.start, Position::new(line_index_to_add as i32, 0));
-    assert_eq!(selection.end, selection_end);
+fn the_first_and_repeated_samples_only_record_the_anchor() {
+    let mut selection = active_selection();
+    let word = (Position::new(8, 0), Position::new(8, 4));
+    for _ in 0..2 {
+        selection.add_word_to_position(word.0, word.1);
+        selection.add_line_to_position(8, 12);
+        assert_eq!(
+            selection,
+            Selection {
+                last_added_word_position: Some(word),
+                last_added_line_index: Some(8),
+                ..active_selection()
+            }
+        );
+    }
 }
 
 #[test]

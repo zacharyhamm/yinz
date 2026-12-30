@@ -37,6 +37,19 @@ impl std::fmt::Debug for ActivePanes {
 }
 
 impl ActivePanes {
+    /// Grid order is top to bottom, then left to right, wrapping at either end.
+    pub(super) fn cycle_target<'a, P: crate::pane::TiledGridPane + ?Sized + 'a>(
+        panes: impl Iterator<Item = (PaneId, &'a P)>,
+        active: PaneId,
+        forward: bool,
+    ) -> Option<PaneId> {
+        let mut panes: Vec<_> = panes.filter(|(_, pane)| pane.selectable()).collect();
+        panes.sort_by_key(|(_, pane)| (pane.y(), pane.x()));
+        let current = panes.iter().position(|(id, _)| *id == active)?;
+        let offset = if forward { 1 } else { panes.len() - 1 };
+        Some(panes[(current + offset) % panes.len()].0)
+    }
+
     pub fn new(terminal_io: Arc<dyn TerminalIo>) -> Self {
         ActivePanes {
             active_panes: HashMap::new(),
@@ -58,6 +71,38 @@ impl ActivePanes {
         self.active_panes.insert(client_id, pane_id);
         self.focus_pane(pane_id, panes);
     }
+    pub(super) fn clients_focused_on(&self, pane_id: &PaneId) -> Vec<ClientId> {
+        self.iter()
+            .filter_map(|(client, pane)| (pane == pane_id).then_some(*client))
+            .collect()
+    }
+
+    pub(super) fn move_clients(&mut self, from: PaneId, to: PaneId, panes: &impl PaneLookup) {
+        for client in self.clients_focused_on(&from) {
+            self.remove(&client, panes);
+            self.insert(client, to, panes);
+        }
+    }
+
+    pub(super) fn missing_panes(&self, panes: &impl PaneLookup) -> Vec<PaneId> {
+        self.values()
+            .filter(|id| panes.pane(id).is_none())
+            .copied()
+            .collect()
+    }
+
+    pub(super) fn most_recent<'a>(
+        panes: impl Iterator<Item = (&'a PaneId, &'a Box<dyn Pane>)>,
+    ) -> (Option<PaneId>, Option<PaneId>) {
+        let mut candidates: Vec<_> = panes
+            .filter(|(_, pane)| pane.selectable())
+            .map(|(id, pane)| (pane.active_at(), *id))
+            .collect();
+        candidates.sort_by_key(|(time, _)| *time);
+        let mut ids = candidates.into_iter().rev().map(|(_, id)| id);
+        (ids.next(), ids.next())
+    }
+
     pub fn set_last_pane(&mut self, client_id: ClientId, pane_id: PaneId) {
         self.last_panes.insert(client_id, pane_id);
     }

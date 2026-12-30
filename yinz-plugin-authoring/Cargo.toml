@@ -10,16 +10,15 @@ workspace = true
 
 [features]
 default = ["worker"]
-worker = ["dep:anyhow", "dep:libc", "dep:serde_json", "dep:sha2", "dep:tempfile", "dep:yinz-config", "dep:yinz-runtime"]
+worker = ["dep:anyhow", "dep:libc", "dep:serde", "dep:serde_json", "dep:sha2", "dep:tempfile", "dep:yinz-config", "dep:yinz-runtime", "dep:yinz-types"]
 
 [dependencies]
 yinz-config = { workspace = true, optional = true }
-strum = { workspace = true }
 yinz-runtime = { workspace = true, optional = true }
-yinz-types = { workspace = true }
+yinz-types = { workspace = true, optional = true }
 anyhow = { workspace = true, optional = true }
 libc = { workspace = true, optional = true }
-serde = { workspace = true }
+serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }

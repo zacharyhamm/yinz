@@ -1,8 +1,7 @@
 //! `Tab::arrange_panes`, the command plugins use to lay out a tab's tiled panes as a tree.
 
-use super::agent_new_tab_layout::{
-    load_plugins, plugin_ids, shipped_default_layout, STATUS_BAR, TAB_BAR,
-};
+use super::agent_layout_admission::{plugin_ids, shipped_default_layout, STATUS_BAR, TAB_BAR};
+use super::agent_new_tab_layout::load_plugins;
 use super::*;
 use yinz_panes::panes::PaneCollection;
 use yinz_types::data::PaneTree;

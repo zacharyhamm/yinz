@@ -1,6 +1,6 @@
 use crate::pane::{MIN_TERMINAL_HEIGHT, MIN_TERMINAL_WIDTH};
 use crate::{pane::Pane, panes::PaneId};
-use std::cmp::Ordering;
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::geometry::{Direction, ResizeStrategy};
@@ -9,8 +9,8 @@ use yinz_types::pane_size::{Dimension, PaneGeom, Size, Viewport};
 use std::cell::RefCell;
 use std::rc::Rc;
 
-const MOVE_INCREMENT_HORIZONTAL: usize = 10;
-const MOVE_INCREMENT_VERTICAL: usize = 5;
+const MOVE_INCREMENT_HORIZONTAL: isize = 10;
+const MOVE_INCREMENT_VERTICAL: isize = 5;
 
 const MAX_PANES: usize = 100;
 
@@ -262,20 +262,18 @@ impl<'a> FloatingPaneGrid<'a> {
         Ok(())
     }
 
-    pub fn move_pane_left(&mut self, pane_id: &PaneId) -> Result<()> {
-        self.move_pane_by(*pane_id, -(MOVE_INCREMENT_HORIZONTAL as isize), 0)
-    }
-
-    pub fn move_pane_right(&mut self, pane_id: &PaneId) -> Result<()> {
-        self.move_pane_by(*pane_id, MOVE_INCREMENT_HORIZONTAL as isize, 0)
-    }
-
-    pub fn move_pane_down(&mut self, pane_id: &PaneId) -> Result<()> {
-        self.move_pane_by(*pane_id, 0, MOVE_INCREMENT_VERTICAL as isize)
-    }
-
-    pub fn move_pane_up(&mut self, pane_id: &PaneId) -> Result<()> {
-        self.move_pane_by(*pane_id, 0, -(MOVE_INCREMENT_VERTICAL as isize))
+    pub(super) fn move_pane_in_direction(
+        &mut self,
+        pane_id: PaneId,
+        direction: Direction,
+    ) -> Result<()> {
+        let (dx, dy) = match direction {
+            Direction::Left => (-MOVE_INCREMENT_HORIZONTAL, 0),
+            Direction::Right => (MOVE_INCREMENT_HORIZONTAL, 0),
+            Direction::Down => (0, MOVE_INCREMENT_VERTICAL),
+            Direction::Up => (0, -MOVE_INCREMENT_VERTICAL),
+        };
+        self.move_pane_by(pane_id, dx, dy)
     }
 
     pub fn change_pane_size(
@@ -300,204 +298,65 @@ impl<'a> FloatingPaneGrid<'a> {
             .with_context(err_context)
     }
 
-    pub fn next_selectable_pane_id_to_the_left(&self, current_pane_id: &PaneId) -> Option<PaneId> {
+    pub(super) fn adjacent_pane(&self, source: PaneId, direction: Direction) -> Option<PaneId> {
         let panes = self.panes.borrow();
-        let current_pane = panes.get(current_pane_id)?.render_geom();
-        let panes: Vec<(PaneId, PaneGeom)> = panes
+        let current = panes.get(&source)?.render_geom();
+        let candidates = panes
             .iter()
-            .filter(|(_, p)| p.selectable())
-            .map(|(p_id, p)| (*p_id, p.render_geom()))
-            .collect();
-
-        panes
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, c))| {
-                c.x < current_pane.x
-                    && c.y < current_pane.y + current_pane.rows.as_usize()
-                    && current_pane.y < c.y + c.rows.as_usize()
-            })
-            .max_by(|(_, (_, a)), (_, (_, b))| {
-                let x_comparison = a.x.cmp(&b.x);
-                match x_comparison {
-                    Ordering::Equal => a.y.cmp(&b.y),
-                    _ => x_comparison,
+            .filter(|(_, pane)| pane.selectable())
+            .map(|(&id, pane)| (id, pane.render_geom()))
+            .filter(|(_, candidate)| {
+                if direction.is_horizontal() {
+                    candidate.y < current.y + current.rows.as_usize()
+                        && current.y < candidate.y + candidate.rows.as_usize()
+                } else {
+                    candidate.x < current.x + current.cols.as_usize()
+                        && current.x < candidate.x + candidate.cols.as_usize()
                 }
-            })
-            .map(|(_, (pid, _))| pid)
-            .copied()
+            });
+        // Preserve the secondary axis for panes the same distance away.
+        match direction {
+            Direction::Left => candidates
+                .filter(|(_, g)| g.x < current.x)
+                .max_by_key(|(_, g)| (g.x, g.y)),
+            Direction::Right => candidates
+                .filter(|(_, g)| g.x > current.x)
+                .min_by_key(|(_, g)| (g.x, g.y)),
+            Direction::Up => candidates
+                .filter(|(_, g)| g.y < current.y)
+                .max_by_key(|(_, g)| (g.y, Reverse(g.x))),
+            Direction::Down => candidates
+                .filter(|(_, g)| g.y > current.y)
+                .min_by_key(|(_, g)| (g.y, Reverse(g.x))),
+        }
+        .map(|(id, _)| id)
     }
+
     pub fn pane_id_on_edge(&self, direction: Direction) -> Option<PaneId> {
-        let panes = self.panes.borrow();
-        let panes: Vec<(PaneId, PaneGeom)> = panes
+        self.panes
+            .borrow()
             .iter()
-            .filter(|(_, p)| p.selectable())
-            .map(|(p_id, p)| (*p_id, p.render_geom()))
-            .collect();
-
-        panes
-            .iter()
-            .enumerate()
-            .max_by(|(_, (_, a)), (_, (_, b))| match direction {
-                Direction::Left => {
-                    let x_comparison = a.x.cmp(&b.x);
-                    match x_comparison {
-                        Ordering::Equal => a.y.cmp(&b.y),
-                        _ => x_comparison,
-                    }
-                },
-                Direction::Right => {
-                    let x_comparison = b.x.cmp(&a.x);
-                    match x_comparison {
-                        Ordering::Equal => a.y.cmp(&b.y),
-                        _ => x_comparison,
-                    }
-                },
-                Direction::Up => {
-                    let y_comparison = a.y.cmp(&b.y);
-                    match y_comparison {
-                        Ordering::Equal => a.x.cmp(&b.x),
-                        _ => y_comparison,
-                    }
-                },
-                Direction::Down => {
-                    let y_comparison = b.y.cmp(&a.y);
-                    match y_comparison {
-                        Ordering::Equal => b.x.cmp(&a.x),
-                        _ => y_comparison,
-                    }
-                },
+            .filter(|(_, pane)| pane.selectable())
+            .map(|(&id, pane)| (id, pane.render_geom()))
+            .max_by(|(_, a), (_, b)| match direction {
+                Direction::Left => (a.x, a.y).cmp(&(b.x, b.y)),
+                Direction::Right => b.x.cmp(&a.x).then_with(|| a.y.cmp(&b.y)),
+                Direction::Up => (a.y, a.x).cmp(&(b.y, b.x)),
+                Direction::Down => (b.y, b.x).cmp(&(a.y, a.x)),
             })
-            .map(|(_, (pid, _))| pid)
-            .copied()
+            .map(|(id, _)| id)
     }
-    pub fn next_selectable_pane_id_below(&self, current_pane_id: &PaneId) -> Option<PaneId> {
-        let panes = self.panes.borrow();
-        let current_pane = panes.get(current_pane_id)?.render_geom();
-        let panes: Vec<(PaneId, PaneGeom)> = panes
-            .iter()
-            .filter(|(_, p)| p.selectable())
-            .map(|(p_id, p)| (*p_id, p.render_geom()))
-            .collect();
-
-        panes
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, c))| {
-                c.y > current_pane.y
-                    && c.x < current_pane.x + current_pane.cols.as_usize()
-                    && current_pane.x < c.x + c.cols.as_usize()
-            })
-            .min_by(|(_, (_, a)), (_, (_, b))| {
-                let y_comparison = a.y.cmp(&b.y);
-                match y_comparison {
-                    Ordering::Equal => b.x.cmp(&a.x),
-                    _ => y_comparison,
-                }
-            })
-            .map(|(_, (pid, _))| pid)
-            .copied()
+    pub(super) fn cycle_target(&self, active: PaneId, forward: bool) -> Option<PaneId> {
+        super::ActivePanes::cycle_target(
+            self.panes
+                .borrow()
+                .iter()
+                .map(|(&id, pane)| (id, pane.as_ref())),
+            active,
+            forward,
+        )
     }
-    pub fn next_selectable_pane_id_above(&self, current_pane_id: &PaneId) -> Option<PaneId> {
-        let panes = self.panes.borrow();
-        let current_pane = panes.get(current_pane_id)?.render_geom();
-        let panes: Vec<(PaneId, PaneGeom)> = panes
-            .iter()
-            .filter(|(_, p)| p.selectable())
-            .map(|(p_id, p)| (*p_id, p.render_geom()))
-            .collect();
 
-        panes
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, c))| {
-                c.y < current_pane.y
-                    && c.x < current_pane.x + current_pane.cols.as_usize()
-                    && current_pane.x < c.x + c.cols.as_usize()
-            })
-            .max_by(|(_, (_, a)), (_, (_, b))| {
-                let y_comparison = a.y.cmp(&b.y);
-                match y_comparison {
-                    Ordering::Equal => b.x.cmp(&a.x),
-                    _ => y_comparison,
-                }
-            })
-            .map(|(_, (pid, _))| pid)
-            .copied()
-    }
-    pub fn next_selectable_pane_id_to_the_right(&self, current_pane_id: &PaneId) -> Option<PaneId> {
-        let panes = self.panes.borrow();
-        let current_pane = panes.get(current_pane_id)?.render_geom();
-        let panes: Vec<(PaneId, PaneGeom)> = panes
-            .iter()
-            .filter(|(_, p)| p.selectable())
-            .map(|(p_id, p)| (*p_id, p.render_geom()))
-            .collect();
-
-        panes
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, c))| {
-                c.x > current_pane.x
-                    && c.y < current_pane.y + current_pane.rows.as_usize()
-                    && current_pane.y < c.y + c.rows.as_usize()
-            })
-            .min_by(|(_, (_, a)), (_, (_, b))| {
-                let x_comparison = a.x.cmp(&b.x);
-                match x_comparison {
-                    Ordering::Equal => a.y.cmp(&b.y),
-                    _ => x_comparison,
-                }
-            })
-            .map(|(_, (pid, _))| pid)
-            .copied()
-    }
-    pub fn next_selectable_pane_id(&self, current_pane_id: &PaneId) -> Option<PaneId> {
-        let panes = self.panes.borrow();
-        let mut panes: Vec<(PaneId, &&mut Box<dyn Pane>)> = panes
-            .iter()
-            .filter(|(_, p)| p.selectable())
-            .map(|(p_id, p)| (*p_id, p))
-            .collect();
-        panes.sort_by(|(_a_id, a_pane), (_b_id, b_pane)| {
-            if a_pane.y() == b_pane.y() {
-                a_pane.x().cmp(&b_pane.x())
-            } else {
-                a_pane.y().cmp(&b_pane.y())
-            }
-        });
-        let active_pane_position = panes.iter().position(|(id, _)| id == current_pane_id)?;
-
-        let next_active_pane_id = panes
-            .get(active_pane_position + 1)
-            .or_else(|| panes.first())
-            .map(|p| p.0)?;
-        Some(next_active_pane_id)
-    }
-    pub fn previous_selectable_pane_id(&self, current_pane_id: &PaneId) -> Option<PaneId> {
-        let panes = self.panes.borrow();
-        let mut panes: Vec<(PaneId, &&mut Box<dyn Pane>)> = panes
-            .iter()
-            .filter(|(_, p)| p.selectable())
-            .map(|(p_id, p)| (*p_id, p))
-            .collect();
-        panes.sort_by(|(_a_id, a_pane), (_b_id, b_pane)| {
-            if a_pane.y() == b_pane.y() {
-                a_pane.x().cmp(&b_pane.x())
-            } else {
-                a_pane.y().cmp(&b_pane.y())
-            }
-        });
-        let active_pane_position = panes.iter().position(|(id, _)| id == current_pane_id)?;
-
-        let last_pane = panes.last()?;
-        let previous_active_pane_id = if active_pane_position == 0 {
-            last_pane.0
-        } else {
-            panes.get(active_pane_position - 1)?.0
-        };
-        Some(previous_active_pane_id)
-    }
     pub fn find_room_for_new_pane(&self) -> Option<PaneGeom> {
         let panes = self.panes.borrow();
         let pane_geoms: Vec<PaneGeom> = panes.values().map(|p| p.position_and_size()).collect();

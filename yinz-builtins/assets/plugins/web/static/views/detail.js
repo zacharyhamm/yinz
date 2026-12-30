@@ -207,7 +207,7 @@ function QuestionForm({ group, draft, changeDraft, submit, stale, moves }) {
     if (checkbox && !event.repeat) event.target.click();
   }
   if (done) return html`<p role="status" tabindex="-1" data-answer-card>Answer submitted.</p>`;
-  const missing = group.questions.filter((q, i) => !answered(answers[i]));
+  const missing = group.questions.filter((_, i) => !answered(answers[i]));
   // One plain choice needs no reminder of what is left.
   const hint = !busy && !stale && missing.length > 0 && (group.questions.length > 1 || missing[0].multiple);
   return html`<form class="question-form timeline-item" onSubmit=${send} onKeyDown=${keyDown} tabindex="-1" data-answer-card

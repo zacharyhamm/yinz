@@ -1,4 +1,7 @@
 use super::*;
+use crate::test_support::{
+    actor, assign_handles, handle, palette_scope, verify_commands, UNAVAILABLE,
+};
 use std::time::Duration;
 use yinz_plugin_sdk::{
     palette::{Action as Row, Command, Context, Field, Message, Reply, ResolvedError, Scope, View},
@@ -20,7 +23,6 @@ use yinz_plugin_sdk::{
     Actor, Event, PluginCommand as C, PluginIds, TypedReply as T,
 };
 
-const UNAVAILABLE: &str = "Palette callback is no longer available";
 const SHELL: PaneId = PaneId::Terminal(TerminalId::new(4));
 const PLUGIN: PaneId = PaneId::Plugin(PluginId::new(4));
 const ROOTS: [(&str, &str); 20] = [
@@ -48,13 +50,6 @@ const ROOTS: [(&str, &str); 20] = [
     ),
     ("update-status", "Yinz update status"),
 ];
-
-fn actor(id: u32) -> Actor {
-    Actor {
-        id,
-        generation: None,
-    }
-}
 
 fn pane(id: PaneId, title: &str) -> PaneInfo {
     let mut pane = PaneInfo {
@@ -361,32 +356,6 @@ fn connect(name: &str) -> ConnectToSession {
     }
 }
 
-/// The handle of a named action, of the nested source, or of the form's submission.
-fn handle(reply: &Reply, id: &str) -> String {
-    let (actions, other) = match reply {
-        Reply::Actions { actions } => (actions, None),
-        Reply::View {
-            view: View::Actions {
-                actions, source, ..
-            },
-        } => (actions, source.clone()),
-        Reply::View {
-            view: View::Form {
-                actions, handle, ..
-            },
-        } => (actions, Some(handle.clone())),
-        _ => panic!("no handles in {reply:?}"),
-    };
-    if id.is_empty() {
-        return other.unwrap();
-    }
-    let found = actions.iter().find(|action| action.id == id);
-    found
-        .unwrap_or_else(|| panic!("no {id} in {reply:?}"))
-        .handle
-        .clone()
-}
-
 /// Scripts every host command and reply exactly, so a repeated or extra operation fails.
 /// The SDK numbers handles in the order it stages them.
 struct Test {
@@ -394,7 +363,7 @@ struct Test {
     sessions: SessionListSnapshot,
     inventory: Option<Inventory>,
     projects: DataRows,
-    tokens: usize,
+    next: usize,
     /// The requests that the plugin has numbered.
     requests: u32,
     actor: Actor,
@@ -429,7 +398,7 @@ impl Test {
             sessions,
             inventory: None,
             projects: project("", ""),
-            tokens: 1,
+            next: 2,
             requests: 0,
             actor: actor(1),
             opening: 1,
@@ -439,12 +408,7 @@ impl Test {
     }
 
     fn scope(&self) -> Scope {
-        Scope {
-            registration: "palette:1".into(),
-            opening: self.opening,
-            view: 1,
-            revision: self.revision,
-        }
+        palette_scope(self.opening, self.revision)
     }
 
     fn context(&self) -> Context {
@@ -530,32 +494,8 @@ impl Test {
         self.host(C::GetDisconnectTargets, T::Clients(clients));
     }
 
-    fn token(&mut self) -> String {
-        self.tokens += 1;
-        format!("palette:{}", self.tokens)
-    }
-
     fn expect_reply(&mut self, mut reply: Reply) -> Reply {
-        let (actions, last) = match &mut reply {
-            Reply::Actions { actions } => (Some(actions), None),
-            Reply::View {
-                view: View::Actions {
-                    actions, source, ..
-                },
-            } => (Some(actions), source.as_mut()),
-            Reply::View {
-                view: View::Form {
-                    actions, handle, ..
-                },
-            } => (Some(actions), Some(handle)),
-            _ => (None, None),
-        };
-        for action in actions.into_iter().flatten() {
-            action.handle = self.token();
-        }
-        if let Some(last) = last {
-            *last = self.token();
-        }
+        assign_handles(&mut reply, &mut self.next);
         self.expect_result(Ok(reply.clone()));
         reply
     }
@@ -565,18 +505,10 @@ impl Test {
         self.unit(C::CommandPalette(Command::Reply { scope, result }));
     }
 
-    /// Every command since `start` ran as the acting client, and the script is exhausted.
-    fn finish(&self, start: usize) {
-        self.harness.verify().unwrap();
-        for command in &self.harness.commands()[start..] {
-            assert_eq!(command.call.actor, Some(Some(self.actor.clone())));
-        }
-    }
-
     fn message(&mut self, message: Message) {
         let start = self.harness.commands().len();
         self.harness.palette(self.actor.clone(), message).unwrap();
-        self.finish(start);
+        verify_commands(&self.harness, &self.actor, start);
     }
 
     fn send(&mut self, handle: String, values: &[(&str, &str)]) {
@@ -659,7 +591,7 @@ impl Test {
         self.harness.advance(Duration::from_millis(100)).unwrap();
         let event = Event::Timer(FractionalSeconds::new(0.1));
         self.harness.update(self.actor.clone(), event).unwrap();
-        self.finish(start);
+        verify_commands(&self.harness, &self.actor, start);
     }
 
     /// The client is still preparing the switch, so the plugin waits again.

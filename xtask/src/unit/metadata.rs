@@ -1097,6 +1097,15 @@ fn plugin_schema_is_opt_in_and_validator_is_dev_only() {
     for name in owners {
         let pkg = packages.iter().find(|p| p["name"] == name).unwrap();
         let deps = pkg["dependencies"].as_array().unwrap();
+        // yinz-types forwards the feature to the crates that derive JsonSchema.
+        if name == "yinz-types" {
+            assert_eq!(
+                pkg["features"]["schema"],
+                json!(["yinz-plugin-types/schema"])
+            );
+            assert!(deps.iter().all(|d| d["name"] != "schemars"));
+            continue;
+        }
         let schema = deps
             .iter()
             .find(|d| d["name"] == "schemars" && d["kind"].is_null())

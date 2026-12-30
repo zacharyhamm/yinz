@@ -693,18 +693,17 @@ fn metadata_from_path_with(path: &Path, mode: ConfigRead) -> LayoutMetadata {
     }
 }
 
-fn layout_metadata(layout: &Layout, path: &Path) -> LayoutMetadata {
-    let layout_tabs = layout.tabs();
-    let tabs = if layout_tabs.is_empty() {
-        let (tiled_pane_layout, floating_pane_layout) = layout.new_tab();
-        vec![TabMetadata::from(&(
-            None,
-            tiled_pane_layout,
-            floating_pane_layout,
-        ))]
+pub fn tab_metadata(layout: &Layout) -> Vec<TabMetadata> {
+    if layout.has_tabs() {
+        layout.tabs.iter().map(TabMetadata::from).collect()
     } else {
-        layout_tabs.iter().map(TabMetadata::from).collect()
-    };
+        let (tiled, floating) = layout.new_tab();
+        vec![TabMetadata::from(&(None, tiled, floating))]
+    }
+}
+
+fn layout_metadata(layout: &Layout, path: &Path) -> LayoutMetadata {
+    let tabs = tab_metadata(layout);
     let (creation_time, update_time) = creation_and_update_times(path);
     LayoutMetadata {
         tabs,

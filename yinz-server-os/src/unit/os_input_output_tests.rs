@@ -208,18 +208,11 @@ fn local_codex_wrappers_use_current_binary_and_keep_portable_reruns() {
     }
 }
 
-#[allow(dead_code)]
-fn long_running_cmd() -> Command {
-    let mut cmd = Command::new("sleep");
-    cmd.arg("60");
-    cmd
-}
-
-#[allow(dead_code)]
-fn echo_cmd(msg: &str) -> Command {
-    let mut cmd = Command::new("echo");
-    cmd.arg(msg);
-    cmd
+fn long_running_child() -> std::process::Child {
+    Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .expect("failed to spawn long-running process")
 }
 
 /// Wait, bounded, for a signalled child to die; the signal it died of, or a panic if it
@@ -292,9 +285,7 @@ fn get_cwd() {
 
 #[test]
 fn kill_sends_sighup_to_process() {
-    let mut child = long_running_cmd()
-        .spawn()
-        .expect("failed to spawn long-running process");
+    let mut child = long_running_child();
     let pid = child.id();
 
     let server = make_server();
@@ -312,9 +303,7 @@ fn kill_sends_sighup_to_process() {
 
 #[test]
 fn force_kill_sends_sigkill_to_process() {
-    let mut child = long_running_cmd()
-        .spawn()
-        .expect("failed to spawn long-running process");
+    let mut child = long_running_child();
     let pid = child.id();
 
     let server = make_server();
@@ -332,9 +321,7 @@ fn force_kill_sends_sigkill_to_process() {
 #[test]
 fn send_sigint_to_process() {
     // `sleep` keeps SIGINT's default disposition, so it dies of it rather than ignoring it.
-    let mut child = long_running_cmd()
-        .spawn()
-        .expect("failed to spawn long-running process");
+    let mut child = long_running_child();
     let pid = child.id();
 
     let server = make_server();

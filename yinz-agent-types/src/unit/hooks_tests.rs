@@ -966,8 +966,6 @@ fn a_record_says_whether_its_wait_wants_a_person() {
     }
 }
 
-/// A record that says `idle` and carries a question is a record that disagrees with
-/// itself, and every reader of it — the row, the toast, `agent_list` — reads both halves.
 /// The only source of a wait's text is [`waiting_detail`], which will answer for an
 /// `Elicitation` or a `Notification` whatever the state around it turned out to be.
 #[test]

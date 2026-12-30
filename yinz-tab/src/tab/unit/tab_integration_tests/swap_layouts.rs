@@ -287,518 +287,195 @@ fn pending_tab_parks_arrivals_when_no_tiled_room_remains() {
     tab.assert_invariants();
 }
 
-#[test]
-fn layout_with_plugins_and_commands_swaped_properly() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
+const SWAP_SIZE: Size = Size {
+    cols: 121,
+    rows: 20,
+};
+const BARS: &[(u32, &str, &str)] = &[
+    (1, "yinz:tab-bar", "I am a tab bar"),
+    (2, "yinz:status-bar", "I am a\n\rstatus bar"),
+];
+
+fn command_panes(hold_on_close: bool) -> [Option<RunCommand>; 3] {
+    let command = |name: &str| {
+        Some(RunCommand {
+            command: PathBuf::from(name),
+            hold_on_close,
+            ..Default::default()
+        })
     };
-    let client_id = ClientId::new(1);
+    [command("command1"), None, command("command2")]
+}
+
+fn swapped_tab(
+    base: &str,
+    swap: &str,
+    commands: [Option<RunCommand>; 3],
+    bars: &[(u32, &str, &str)],
+) -> Tab {
+    let parse = |kdl| {
+        yinz_config::kdl::layout::from_kdl(kdl, Some("file_name.kdl".into()), None, None).unwrap()
+    };
+    let (tiled, floating) = parse(base).template.unwrap();
+    let layouts = parse(swap);
+    let terminals = (1..)
+        .zip(commands)
+        .map(|(id, command)| (TerminalId::new(id), command))
+        .collect();
+    let (tiled_ids, floating_ids) = if floating.is_empty() {
+        (terminals, vec![])
+    } else {
+        // Floating fixtures still need a tiled terminal beneath them.
+        (vec![(TerminalId::new(4), None)], terminals)
+    };
+    let mut plugin_ids = HashMap::new();
+    for &(id, url, _) in bars {
+        let plugin =
+            yinz_runtime::plugin_location::run_plugin_or_alias_from_url(url, &None, None, None)
+                .unwrap();
+        plugin_ids.insert(plugin, vec![crate::PluginId::new(id)]);
+    }
+    let mut tab = create_new_tab_with_swap_layouts(
+        SWAP_SIZE,
+        ModeInfo::default(),
+        (layouts.swap_tiled_layouts, layouts.swap_floating_layouts),
+        Some((tiled, floating, tiled_ids, floating_ids, plugin_ids)),
+        true,
+        true,
+    );
+    for &(id, _, text) in bars {
+        tab.handle_plugin_bytes(
+            crate::PluginId::new(id),
+            TEST_TAB_CLIENT,
+            text.as_bytes().to_vec(),
+        )
+        .unwrap();
+    }
+    tab.next_swap_layout().unwrap();
+    tab
+}
+
+fn render_swapped_tab(tab: &mut Tab) -> String {
     let mut output = Output::default();
-    let base_layout = r#"
-        layout {
-            pane size=1 borderless=true {
-                plugin location="yinz:tab-bar"
-            }
-            pane split_direction="vertical" {
+    tab.render(&mut output, None).unwrap();
+    take_snapshot(
+        output.serialize().unwrap().get(&TEST_TAB_CLIENT).unwrap(),
+        SWAP_SIZE.rows,
+        SWAP_SIZE.cols,
+        Palette::default(),
+    )
+}
+
+const TILED_BASE: &str = r#"
+    layout {
+        pane size=1 borderless=true {
+            plugin location="yinz:tab-bar"
+        }
+        pane split_direction="vertical" {
+            pane command="command1"
+            pane
+            pane command="command2"
+        }
+        pane size=2 borderless=true {
+            plugin location="yinz:status-bar"
+        }
+    }
+"#;
+
+const TILED_SWAP: &str = r#"
+    layout {
+        swap_tiled_layout {
+            tab {
+                pane size=2 borderless=true {
+                    plugin location="yinz:status-bar"
+                }
+                pane command="command2"
                 pane command="command1"
                 pane
-                pane command="command2"
-            }
-            pane size=2 borderless=true {
-                plugin location="yinz:status-bar"
-            }
-        }
-    "#;
-    // this swap layout changes both the split direction of the two command panes and the location
-    // of the plugins - we want to make sure that they are all placed properly and not switched
-    // around
-    let swap_layouts = r#"
-        layout {
-            swap_tiled_layout {
-                tab {
-                    pane size=2 borderless=true {
-                        plugin location="yinz:status-bar"
-                    }
-                    pane command="command2"
-                    pane command="command1"
-                    pane
-                    pane size=1 borderless=true {
-                        plugin location="yinz:tab-bar"
-                    }
+                pane size=1 borderless=true {
+                    plugin location="yinz:tab-bar"
                 }
             }
         }
-    "#;
-    let (base_layout, base_floating_layout) =
-        yinz_config::kdl::layout::from_kdl(base_layout, Some("file_name.kdl".into()), None, None)
-            .unwrap()
-            .template
-            .unwrap();
+    }
+"#;
 
-    let command_1 = RunCommand {
-        command: PathBuf::from("command1"),
-        hold_on_close: true,
-        ..Default::default()
-    };
-    let command_2 = RunCommand {
-        command: PathBuf::from("command2"),
-        hold_on_close: true,
-        ..Default::default()
-    };
-    let new_terminal_ids = vec![
-        (TerminalId::new(1), Some(command_1)),
-        (TerminalId::new(2), None),
-        (TerminalId::new(3), Some(command_2)),
-    ];
-    let new_floating_terminal_ids = vec![];
-    let mut new_plugin_ids = HashMap::new();
-    new_plugin_ids.insert(
-        yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
-            "yinz:tab-bar",
-            &None,
-            None,
-            None,
-        )
-        .unwrap(),
-        vec![yinz_types::internal_ids::PluginId::new(1)],
-    );
-    new_plugin_ids.insert(
-        yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
-            "yinz:status-bar",
-            &None,
-            None,
-            None,
-        )
-        .unwrap(),
-        vec![yinz_types::internal_ids::PluginId::new(2)],
-    );
+const TILED_BASE_WITHOUT_COMMANDS: &str = r#"
+    layout {
+        pane size=1 borderless=true {
+            plugin location="yinz:tab-bar"
+        }
+        pane split_direction="vertical" {
+            pane
+            pane
+            pane
+        }
+        pane size=2 borderless=true {
+            plugin location="yinz:status-bar"
+        }
+    }
+"#;
 
-    let swap_layout =
-        yinz_config::kdl::layout::from_kdl(swap_layouts, Some("file_name.kdl".into()), None, None)
-            .unwrap();
-    let swap_tiled_layouts = swap_layout.swap_tiled_layouts.clone();
-    let swap_floating_layouts = swap_layout.swap_floating_layouts.clone();
-    let stacked_resize = true;
-    let mut tab = create_new_tab_with_swap_layouts(
-        size,
-        ModeInfo::default(),
-        (swap_tiled_layouts, swap_floating_layouts),
-        Some((
-            base_layout,
-            base_floating_layout,
-            new_terminal_ids,
-            new_floating_terminal_ids,
-            new_plugin_ids,
-        )),
-        true,
-        stacked_resize,
-    );
-    let _ = tab.handle_plugin_bytes(
-        crate::PluginId::new(1),
-        crate::ClientId::new(1),
-        "I am a tab bar".as_bytes().to_vec(),
-    );
-    let _ = tab.handle_plugin_bytes(
-        crate::PluginId::new(2),
-        crate::ClientId::new(1),
-        "I am a\n\rstatus bar".as_bytes().to_vec(),
-    );
-    tab.next_swap_layout().unwrap();
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+const TILED_SWAP_WITHOUT_COMMANDS: &str = r#"
+    layout {
+        swap_tiled_layout {
+            tab {
+                pane size=2 borderless=true {
+                    plugin location="yinz:status-bar"
+                }
+                pane
+                pane
+                pane
+                pane size=1 borderless=true {
+                    plugin location="yinz:tab-bar"
+                }
+            }
+        }
+    }
+"#;
 
+#[test]
+fn layout_with_plugins_and_commands_swaped_properly() {
+    let mut tab = swapped_tab(TILED_BASE, TILED_SWAP, command_panes(true), BARS);
+    let snapshot = render_swapped_tab(&mut tab);
     assert_snapshot!(snapshot);
 }
 
 #[test]
 fn base_layout_is_included_in_swap_layouts() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut output = Output::default();
-    let base_layout = r#"
-        layout {
-            pane size=1 borderless=true {
-                plugin location="yinz:tab-bar"
-            }
-            pane split_direction="vertical" {
-                pane command="command1"
-                pane
-                pane command="command2"
-            }
-            pane size=2 borderless=true {
-                plugin location="yinz:status-bar"
-            }
-        }
-    "#;
-    // this swap layout changes both the split direction of the two command panes and the location
-    // of the plugins - we want to make sure that they are all placed properly and not switched
-    // around
-    let swap_layouts = r#"
-        layout {
-            swap_tiled_layout {
-                tab {
-                    pane size=2 borderless=true {
-                        plugin location="yinz:status-bar"
-                    }
-                    pane command="command2"
-                    pane command="command1"
-                    pane
-                    pane size=1 borderless=true {
-                        plugin location="yinz:tab-bar"
-                    }
-                }
-            }
-        }
-    "#;
-    let (base_layout, base_floating_layout) =
-        yinz_config::kdl::layout::from_kdl(base_layout, Some("file_name.kdl".into()), None, None)
-            .unwrap()
-            .template
-            .unwrap();
-
-    let command_1 = RunCommand {
-        command: PathBuf::from("command1"),
-        ..Default::default()
-    };
-    let command_2 = RunCommand {
-        command: PathBuf::from("command2"),
-        ..Default::default()
-    };
-    let new_terminal_ids = vec![
-        (TerminalId::new(1), Some(command_1)),
-        (TerminalId::new(2), None),
-        (TerminalId::new(3), Some(command_2)),
-    ];
-    let new_floating_terminal_ids = vec![];
-    let mut new_plugin_ids = HashMap::new();
-    new_plugin_ids.insert(
-        yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
-            "yinz:tab-bar",
-            &None,
-            None,
-            None,
-        )
-        .unwrap(),
-        vec![yinz_types::internal_ids::PluginId::new(1)],
-    );
-    new_plugin_ids.insert(
-        yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
-            "yinz:status-bar",
-            &None,
-            None,
-            None,
-        )
-        .unwrap(),
-        vec![yinz_types::internal_ids::PluginId::new(2)],
-    );
-
-    let swap_layout =
-        yinz_config::kdl::layout::from_kdl(swap_layouts, Some("file_name.kdl".into()), None, None)
-            .unwrap();
-    let swap_tiled_layouts = swap_layout.swap_tiled_layouts.clone();
-    let swap_floating_layouts = swap_layout.swap_floating_layouts.clone();
-    let stacked_resize = true;
-    let mut tab = create_new_tab_with_swap_layouts(
-        size,
-        ModeInfo::default(),
-        (swap_tiled_layouts, swap_floating_layouts),
-        Some((
-            base_layout,
-            base_floating_layout,
-            new_terminal_ids,
-            new_floating_terminal_ids,
-            new_plugin_ids,
-        )),
-        true,
-        stacked_resize,
-    );
-    let _ = tab.handle_plugin_bytes(
-        crate::PluginId::new(1),
-        crate::ClientId::new(1),
-        "I am a tab bar".as_bytes().to_vec(),
-    );
-    let _ = tab.handle_plugin_bytes(
-        crate::PluginId::new(2),
-        crate::ClientId::new(1),
-        "I am a\n\rstatus bar".as_bytes().to_vec(),
-    );
-    tab.next_swap_layout().unwrap();
-    tab.previous_swap_layout().unwrap(); // move back to the base layout
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
-
+    let mut tab = swapped_tab(TILED_BASE, TILED_SWAP, command_panes(false), BARS);
+    tab.previous_swap_layout().unwrap();
+    let snapshot = render_swapped_tab(&mut tab);
     assert_snapshot!(snapshot);
 }
 
 #[test]
 fn swap_layouts_including_command_panes_absent_from_existing_layout() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut output = Output::default();
-    let base_layout = r#"
-        layout {
-            pane size=1 borderless=true {
-                plugin location="yinz:tab-bar"
-            }
-            pane split_direction="vertical" {
-                pane
-                pane
-                pane
-            }
-            pane size=2 borderless=true {
-                plugin location="yinz:status-bar"
-            }
-        }
-    "#;
-    // this swap layout changes both the split direction of the two command panes and the location
-    // of the plugins - we want to make sure that they are all placed properly and not switched
-    // around
-    let swap_layouts = r#"
-        layout {
-            swap_tiled_layout {
-                tab {
-                    pane size=2 borderless=true {
-                        plugin location="yinz:status-bar"
-                    }
-                    pane command="command2"
-                    pane command="command1"
-                    pane
-                    pane size=1 borderless=true {
-                        plugin location="yinz:tab-bar"
-                    }
-                }
-            }
-        }
-    "#;
-    let (base_layout, base_floating_layout) =
-        yinz_config::kdl::layout::from_kdl(base_layout, Some("file_name.kdl".into()), None, None)
-            .unwrap()
-            .template
-            .unwrap();
-
-    let new_terminal_ids = vec![
-        (TerminalId::new(1), None),
-        (TerminalId::new(2), None),
-        (TerminalId::new(3), None),
-    ];
-    let new_floating_terminal_ids = vec![];
-    let mut new_plugin_ids = HashMap::new();
-    new_plugin_ids.insert(
-        yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
-            "yinz:tab-bar",
-            &None,
-            None,
-            None,
-        )
-        .unwrap(),
-        vec![yinz_types::internal_ids::PluginId::new(1)],
+    let mut tab = swapped_tab(
+        TILED_BASE_WITHOUT_COMMANDS,
+        TILED_SWAP,
+        [None, None, None],
+        BARS,
     );
-    new_plugin_ids.insert(
-        yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
-            "yinz:status-bar",
-            &None,
-            None,
-            None,
-        )
-        .unwrap(),
-        vec![yinz_types::internal_ids::PluginId::new(2)],
-    );
-
-    let swap_layout =
-        yinz_config::kdl::layout::from_kdl(swap_layouts, Some("file_name.kdl".into()), None, None)
-            .unwrap();
-    let swap_tiled_layouts = swap_layout.swap_tiled_layouts.clone();
-    let swap_floating_layouts = swap_layout.swap_floating_layouts.clone();
-    let stacked_resize = true;
-    let mut tab = create_new_tab_with_swap_layouts(
-        size,
-        ModeInfo::default(),
-        (swap_tiled_layouts, swap_floating_layouts),
-        Some((
-            base_layout,
-            base_floating_layout,
-            new_terminal_ids,
-            new_floating_terminal_ids,
-            new_plugin_ids,
-        )),
-        true,
-        stacked_resize,
-    );
-    let _ = tab.handle_plugin_bytes(
-        crate::PluginId::new(1),
-        crate::ClientId::new(1),
-        "I am a tab bar".as_bytes().to_vec(),
-    );
-    let _ = tab.handle_plugin_bytes(
-        crate::PluginId::new(2),
-        crate::ClientId::new(1),
-        "I am a\n\rstatus bar".as_bytes().to_vec(),
-    );
-    tab.next_swap_layout().unwrap();
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
-
+    let snapshot = render_swapped_tab(&mut tab);
     assert_snapshot!(snapshot);
 }
 
 #[test]
 fn swap_layouts_not_including_command_panes_present_in_existing_layout() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut output = Output::default();
-    let base_layout = r#"
-        layout {
-            pane size=1 borderless=true {
-                plugin location="yinz:tab-bar"
-            }
-            pane split_direction="vertical" {
-                pane command="command1"
-                pane
-                pane command="command2"
-            }
-            pane size=2 borderless=true {
-                plugin location="yinz:status-bar"
-            }
-        }
-    "#;
-    // this swap layout changes both the split direction of the two command panes and the location
-    // of the plugins - we want to make sure that they are all placed properly and not switched
-    // around
-    let swap_layouts = r#"
-        layout {
-            swap_tiled_layout {
-                tab {
-                    pane size=2 borderless=true {
-                        plugin location="yinz:status-bar"
-                    }
-                    pane
-                    pane
-                    pane
-                    pane size=1 borderless=true {
-                        plugin location="yinz:tab-bar"
-                    }
-                }
-            }
-        }
-    "#;
-    let (base_layout, base_floating_layout) =
-        yinz_config::kdl::layout::from_kdl(base_layout, Some("file_name.kdl".into()), None, None)
-            .unwrap()
-            .template
-            .unwrap();
-
-    let command_1 = RunCommand {
-        command: PathBuf::from("command1"),
-        ..Default::default()
-    };
-    let command_2 = RunCommand {
-        command: PathBuf::from("command2"),
-        ..Default::default()
-    };
-    let new_terminal_ids = vec![
-        (TerminalId::new(1), Some(command_1)),
-        (TerminalId::new(2), None),
-        (TerminalId::new(3), Some(command_2)),
-    ];
-    let new_floating_terminal_ids = vec![];
-    let mut new_plugin_ids = HashMap::new();
-    new_plugin_ids.insert(
-        yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
-            "yinz:tab-bar",
-            &None,
-            None,
-            None,
-        )
-        .unwrap(),
-        vec![yinz_types::internal_ids::PluginId::new(1)],
+    let mut tab = swapped_tab(
+        TILED_BASE,
+        TILED_SWAP_WITHOUT_COMMANDS,
+        command_panes(false),
+        BARS,
     );
-    new_plugin_ids.insert(
-        yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
-            "yinz:status-bar",
-            &None,
-            None,
-            None,
-        )
-        .unwrap(),
-        vec![yinz_types::internal_ids::PluginId::new(2)],
-    );
-
-    let swap_layout =
-        yinz_config::kdl::layout::from_kdl(swap_layouts, Some("file_name.kdl".into()), None, None)
-            .unwrap();
-    let swap_tiled_layouts = swap_layout.swap_tiled_layouts.clone();
-    let swap_floating_layouts = swap_layout.swap_floating_layouts.clone();
-    let stacked_resize = true;
-    let mut tab = create_new_tab_with_swap_layouts(
-        size,
-        ModeInfo::default(),
-        (swap_tiled_layouts, swap_floating_layouts),
-        Some((
-            base_layout,
-            base_floating_layout,
-            new_terminal_ids,
-            new_floating_terminal_ids,
-            new_plugin_ids,
-        )),
-        true,
-        stacked_resize,
-    );
-    let _ = tab.handle_plugin_bytes(
-        crate::PluginId::new(1),
-        crate::ClientId::new(1),
-        "I am a tab bar".as_bytes().to_vec(),
-    );
-    let _ = tab.handle_plugin_bytes(
-        crate::PluginId::new(2),
-        crate::ClientId::new(1),
-        "I am a\n\rstatus bar".as_bytes().to_vec(),
-    );
-    tab.next_swap_layout().unwrap();
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
-
+    let snapshot = render_swapped_tab(&mut tab);
     assert_snapshot!(snapshot);
 }
 
 #[test]
 fn swap_layouts_including_plugin_panes_absent_from_existing_layout() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut output = Output::default();
-    let base_layout = r#"
+    let base = r#"
         layout {
             pane size=2 borderless=true
             pane split_direction="vertical" {
@@ -809,197 +486,43 @@ fn swap_layouts_including_plugin_panes_absent_from_existing_layout() {
             pane size=1 borderless=true
         }
     "#;
-    // this swap layout changes both the split direction of the two command panes and the location
-    // of the plugins - we want to make sure that they are all placed properly and not switched
-    // around
-    let swap_layouts = r#"
-        layout {
-            swap_tiled_layout {
-                tab {
-                    pane size=2 borderless=true {
-                        plugin location="yinz:status-bar"
-                    }
-                    pane
-                    pane
-                    pane
-                    pane size=1 borderless=true {
-                        plugin location="yinz:tab-bar"
-                    }
-                }
-            }
-        }
-    "#;
-    let (base_layout, base_floating_layout) =
-        yinz_config::kdl::layout::from_kdl(base_layout, Some("file_name.kdl".into()), None, None)
-            .unwrap()
-            .template
-            .unwrap();
-
-    let new_terminal_ids = vec![
-        (TerminalId::new(1), None),
-        (TerminalId::new(2), None),
-        (TerminalId::new(3), None),
-    ];
-    let new_floating_terminal_ids = vec![];
-    let new_plugin_ids = HashMap::new();
-
-    let swap_layout =
-        yinz_config::kdl::layout::from_kdl(swap_layouts, Some("file_name.kdl".into()), None, None)
-            .unwrap();
-    let swap_tiled_layouts = swap_layout.swap_tiled_layouts.clone();
-    let swap_floating_layouts = swap_layout.swap_floating_layouts.clone();
-    let stacked_resize = true;
-    let mut tab = create_new_tab_with_swap_layouts(
-        size,
-        ModeInfo::default(),
-        (swap_tiled_layouts, swap_floating_layouts),
-        Some((
-            base_layout,
-            base_floating_layout,
-            new_terminal_ids,
-            new_floating_terminal_ids,
-            new_plugin_ids,
-        )),
-        true,
-        stacked_resize,
-    );
-    tab.next_swap_layout().unwrap();
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
-
+    let mut tab = swapped_tab(base, TILED_SWAP_WITHOUT_COMMANDS, [None, None, None], &[]);
+    let snapshot = render_swapped_tab(&mut tab);
     assert_snapshot!(snapshot);
 }
 
 #[test]
 fn swap_layouts_not_including_plugin_panes_present_in_existing_layout() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut output = Output::default();
-    let base_layout = r#"
-        layout {
-            pane size=1 borderless=true {
-                plugin location="yinz:tab-bar"
-            }
-            pane split_direction="vertical" {
-                pane command="command1"
-                pane
-                pane command="command2"
-            }
-            pane size=2 borderless=true {
-                plugin location="yinz:status-bar"
-            }
-        }
-    "#;
-    // this swap layout changes both the split direction of the two command panes and the location
-    // of the plugins - we want to make sure that they are all placed properly and not switched
-    // around
-    let swap_layouts = r#"
+    let swap = r#"
         layout {
             swap_tiled_layout {
                 tab {
-                    pane size=2 borderless=true {
-                        plugin location="yinz:status-bar"
-                    }
+                    pane size=2 borderless=true
                     pane
                     pane
                     pane
-                    pane size=1 borderless=true {
-                        plugin location="yinz:tab-bar"
-                    }
+                    pane size=1 borderless=true
                 }
             }
         }
     "#;
-    let (base_layout, base_floating_layout) =
-        yinz_config::kdl::layout::from_kdl(base_layout, Some("file_name.kdl".into()), None, None)
-            .unwrap()
-            .template
-            .unwrap();
-
-    let command_1 = RunCommand {
-        command: PathBuf::from("command1"),
-        ..Default::default()
-    };
-    let command_2 = RunCommand {
-        command: PathBuf::from("command2"),
-        ..Default::default()
-    };
-    let new_terminal_ids = vec![
-        (TerminalId::new(1), Some(command_1)),
-        (TerminalId::new(2), None),
-        (TerminalId::new(3), Some(command_2)),
-    ];
-    let new_floating_terminal_ids = vec![];
-    let mut new_plugin_ids = HashMap::new();
-    new_plugin_ids.insert(
-        yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
-            "yinz:tab-bar",
-            &None,
-            None,
-            None,
-        )
-        .unwrap(),
-        vec![yinz_types::internal_ids::PluginId::new(1)],
+    let mut tab = swapped_tab(TILED_BASE_WITHOUT_COMMANDS, swap, [None, None, None], BARS);
+    // The swap has no plugin slots. Both bars and all three terminals must survive,
+    // including the borderless pane that has no visible text.
+    let ids: HashSet<_> = tab.tiled_panes.get_panes().map(|(id, _)| *id).collect();
+    assert_eq!(
+        ids,
+        HashSet::from([
+            PaneId::Plugin(crate::PluginId::new(1)),
+            PaneId::Plugin(crate::PluginId::new(2)),
+            PaneId::Terminal(TerminalId::new(1)),
+            PaneId::Terminal(TerminalId::new(2)),
+            PaneId::Terminal(TerminalId::new(3)),
+        ])
     );
-    new_plugin_ids.insert(
-        yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
-            "yinz:status-bar",
-            &None,
-            None,
-            None,
-        )
-        .unwrap(),
-        vec![yinz_types::internal_ids::PluginId::new(2)],
-    );
-
-    let swap_layout =
-        yinz_config::kdl::layout::from_kdl(swap_layouts, Some("file_name.kdl".into()), None, None)
-            .unwrap();
-    let swap_tiled_layouts = swap_layout.swap_tiled_layouts.clone();
-    let swap_floating_layouts = swap_layout.swap_floating_layouts.clone();
-    let stacked_resize = true;
-    let mut tab = create_new_tab_with_swap_layouts(
-        size,
-        ModeInfo::default(),
-        (swap_tiled_layouts, swap_floating_layouts),
-        Some((
-            base_layout,
-            base_floating_layout,
-            new_terminal_ids,
-            new_floating_terminal_ids,
-            new_plugin_ids,
-        )),
-        true,
-        stacked_resize,
-    );
-    let _ = tab.handle_plugin_bytes(
-        crate::PluginId::new(1),
-        crate::ClientId::new(1),
-        "I am a tab bar".as_bytes().to_vec(),
-    );
-    let _ = tab.handle_plugin_bytes(
-        crate::PluginId::new(2),
-        crate::ClientId::new(1),
-        "I am a\n\rstatus bar".as_bytes().to_vec(),
-    );
-    tab.next_swap_layout().unwrap();
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
-
-    assert_snapshot!(snapshot);
+    let snapshot = render_swapped_tab(&mut tab);
+    assert!(snapshot.contains("I am a tab bar"), "{snapshot}");
+    assert!(snapshot.contains("status bar"), "{snapshot}");
 }
 
 #[test]
@@ -1512,266 +1035,58 @@ fn when_closing_a_pane_in_auto_layout_the_focus_goes_to_last_focused_pane() {
     assert_snapshot!(snapshot);
 }
 
-#[test]
-fn floating_layout_with_plugins_and_commands_swaped_properly() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut output = Output::default();
-    let base_layout = r#"
-        layout {
+const FLOATING_BASE: &str = r#"
+    layout {
+        floating_panes {
+            pane x=0 y=0 {
+                plugin location="yinz:tab-bar"
+            }
+            pane x=0 y=10 command="command1"
+            pane
+            pane x=50 y=10 command="command2"
+            pane x=50 y=0 {
+                plugin location="yinz:status-bar"
+            }
+        }
+    }
+"#;
+
+const FLOATING_SWAP: &str = r#"
+    layout {
+        swap_floating_layout {
             floating_panes {
                 pane x=0 y=0 {
-                    plugin location="yinz:tab-bar"
-                }
-                pane x=0 y=10 command="command1"
-                pane
-                pane x=50 y=10 command="command2"
-                pane x=50 y=0 {
                     plugin location="yinz:status-bar"
                 }
-            }
-        }
-    "#;
-    // this swap layout swaps between the location of the plugins and the commands
-    let swap_layouts = r#"
-        layout {
-            swap_floating_layout {
-                floating_panes {
-                    pane x=0 y=0 {
-                        plugin location="yinz:status-bar"
-                    }
-                    pane x=0 y=10 command="command2"
-                    pane
-                    pane x=50 y=10 command="command1"
-                    pane x=50 y=0 {
-                        plugin location="yinz:tab-bar"
-                    }
+                pane x=0 y=10 command="command2"
+                pane
+                pane x=50 y=10 command="command1"
+                pane x=50 y=0 {
+                    plugin location="yinz:tab-bar"
                 }
             }
         }
-    "#;
-    let (base_layout, base_floating_layout) =
-        yinz_config::kdl::layout::from_kdl(base_layout, Some("file_name.kdl".into()), None, None)
-            .unwrap()
-            .template
-            .unwrap();
+    }
+"#;
 
-    let command_1 = RunCommand {
-        command: PathBuf::from("command1"),
-        ..Default::default()
-    };
-    let command_2 = RunCommand {
-        command: PathBuf::from("command2"),
-        ..Default::default()
-    };
-    let new_floating_terminal_ids = vec![
-        (TerminalId::new(1), Some(command_1)),
-        (TerminalId::new(2), None),
-        (TerminalId::new(3), Some(command_2)),
-    ];
-    let new_terminal_ids = vec![(TerminalId::new(4), None)];
-    let mut new_plugin_ids = HashMap::new();
-    new_plugin_ids.insert(
-        yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
-            "yinz:tab-bar",
-            &None,
-            None,
-            None,
-        )
-        .unwrap(),
-        vec![yinz_types::internal_ids::PluginId::new(1)],
-    );
-    new_plugin_ids.insert(
-        yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
-            "yinz:status-bar",
-            &None,
-            None,
-            None,
-        )
-        .unwrap(),
-        vec![yinz_types::internal_ids::PluginId::new(2)],
-    );
-
-    let swap_layout =
-        yinz_config::kdl::layout::from_kdl(swap_layouts, Some("file_name.kdl".into()), None, None)
-            .unwrap();
-    let swap_tiled_layouts = swap_layout.swap_tiled_layouts.clone();
-    let swap_floating_layouts = swap_layout.swap_floating_layouts.clone();
-    let stacked_resize = true;
-    let mut tab = create_new_tab_with_swap_layouts(
-        size,
-        ModeInfo::default(),
-        (swap_tiled_layouts, swap_floating_layouts),
-        Some((
-            base_layout,
-            base_floating_layout,
-            new_terminal_ids,
-            new_floating_terminal_ids,
-            new_plugin_ids,
-        )),
-        true,
-        stacked_resize,
-    );
-    let _ = tab.handle_plugin_bytes(
-        crate::PluginId::new(1),
-        crate::ClientId::new(1),
-        "I am a tab bar".as_bytes().to_vec(),
-    );
-    let _ = tab.handle_plugin_bytes(
-        crate::PluginId::new(2),
-        crate::ClientId::new(1),
-        "I am a\n\rstatus bar".as_bytes().to_vec(),
-    );
-    tab.next_swap_layout().unwrap();
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
-
+#[test]
+fn floating_layout_with_plugins_and_commands_swaped_properly() {
+    let mut tab = swapped_tab(FLOATING_BASE, FLOATING_SWAP, command_panes(false), BARS);
+    let snapshot = render_swapped_tab(&mut tab);
     assert_snapshot!(snapshot);
 }
 
 #[test]
 fn base_floating_layout_is_included_in_swap_layouts() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut output = Output::default();
-    let base_layout = r#"
-        layout {
-            floating_panes {
-                pane x=0 y=0 {
-                    plugin location="yinz:tab-bar"
-                }
-                pane x=0 y=10 command="command1"
-                pane
-                pane x=50 y=10 command="command2"
-                pane x=50 y=0 {
-                    plugin location="yinz:status-bar"
-                }
-            }
-        }
-    "#;
-    // this swap layout swaps between the location of the plugins and the commands
-    let swap_layouts = r#"
-        layout {
-            swap_floating_layout {
-                floating_panes {
-                    pane x=0 y=0 {
-                        plugin location="yinz:status-bar"
-                    }
-                    pane x=0 y=10 command="command2"
-                    pane
-                    pane x=50 y=10 command="command1"
-                    pane x=50 y=0 {
-                        plugin location="yinz:tab-bar"
-                    }
-                }
-            }
-        }
-    "#;
-    let (base_layout, base_floating_layout) =
-        yinz_config::kdl::layout::from_kdl(base_layout, Some("file_name.kdl".into()), None, None)
-            .unwrap()
-            .template
-            .unwrap();
-
-    let command_1 = RunCommand {
-        command: PathBuf::from("command1"),
-        ..Default::default()
-    };
-    let command_2 = RunCommand {
-        command: PathBuf::from("command2"),
-        ..Default::default()
-    };
-    let new_floating_terminal_ids = vec![
-        (TerminalId::new(1), Some(command_1)),
-        (TerminalId::new(2), None),
-        (TerminalId::new(3), Some(command_2)),
-    ];
-    let new_terminal_ids = vec![(TerminalId::new(4), None)];
-    let mut new_plugin_ids = HashMap::new();
-    new_plugin_ids.insert(
-        yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
-            "yinz:tab-bar",
-            &None,
-            None,
-            None,
-        )
-        .unwrap(),
-        vec![yinz_types::internal_ids::PluginId::new(1)],
-    );
-    new_plugin_ids.insert(
-        yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
-            "yinz:status-bar",
-            &None,
-            None,
-            None,
-        )
-        .unwrap(),
-        vec![yinz_types::internal_ids::PluginId::new(2)],
-    );
-
-    let swap_layout =
-        yinz_config::kdl::layout::from_kdl(swap_layouts, Some("file_name.kdl".into()), None, None)
-            .unwrap();
-    let swap_tiled_layouts = swap_layout.swap_tiled_layouts.clone();
-    let swap_floating_layouts = swap_layout.swap_floating_layouts.clone();
-    let stacked_resize = true;
-    let mut tab = create_new_tab_with_swap_layouts(
-        size,
-        ModeInfo::default(),
-        (swap_tiled_layouts, swap_floating_layouts),
-        Some((
-            base_layout,
-            base_floating_layout,
-            new_terminal_ids,
-            new_floating_terminal_ids,
-            new_plugin_ids,
-        )),
-        true,
-        stacked_resize,
-    );
-    let _ = tab.handle_plugin_bytes(
-        crate::PluginId::new(1),
-        crate::ClientId::new(1),
-        "I am a tab bar".as_bytes().to_vec(),
-    );
-    let _ = tab.handle_plugin_bytes(
-        crate::PluginId::new(2),
-        crate::ClientId::new(1),
-        "I am a\n\rstatus bar".as_bytes().to_vec(),
-    );
-    tab.next_swap_layout().unwrap();
-    tab.previous_swap_layout().unwrap(); // move back to the base layout
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
-
+    let mut tab = swapped_tab(FLOATING_BASE, FLOATING_SWAP, command_panes(false), BARS);
+    tab.previous_swap_layout().unwrap();
+    let snapshot = render_swapped_tab(&mut tab);
     assert_snapshot!(snapshot);
 }
 
 #[test]
 fn swap_floating_layouts_including_command_panes_absent_from_existing_layout() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut output = Output::default();
-    let base_layout = r#"
+    let base = r#"
         layout {
             floating_panes {
                 pane {
@@ -1786,10 +1101,7 @@ fn swap_floating_layouts_including_command_panes_absent_from_existing_layout() {
             }
         }
     "#;
-    // this swap layout changes both the split direction of the two command panes and the location
-    // of the plugins - we want to make sure that they are all placed properly and not switched
-    // around
-    let swap_layouts = r#"
+    let swap = r#"
         layout {
             swap_floating_layout {
                 floating_panes {
@@ -1806,91 +1118,14 @@ fn swap_floating_layouts_including_command_panes_absent_from_existing_layout() {
             }
         }
     "#;
-    let (base_layout, base_floating_layout) =
-        yinz_config::kdl::layout::from_kdl(base_layout, Some("file_name.kdl".into()), None, None)
-            .unwrap()
-            .template
-            .unwrap();
-
-    let new_floating_terminal_ids = vec![
-        (TerminalId::new(1), None),
-        (TerminalId::new(2), None),
-        (TerminalId::new(3), None),
-    ];
-    let new_terminal_ids = vec![(TerminalId::new(4), None)];
-    let mut new_plugin_ids = HashMap::new();
-    new_plugin_ids.insert(
-        yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
-            "yinz:tab-bar",
-            &None,
-            None,
-            None,
-        )
-        .unwrap(),
-        vec![yinz_types::internal_ids::PluginId::new(1)],
-    );
-    new_plugin_ids.insert(
-        yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
-            "yinz:status-bar",
-            &None,
-            None,
-            None,
-        )
-        .unwrap(),
-        vec![yinz_types::internal_ids::PluginId::new(2)],
-    );
-
-    let swap_layout =
-        yinz_config::kdl::layout::from_kdl(swap_layouts, Some("file_name.kdl".into()), None, None)
-            .unwrap();
-    let swap_tiled_layouts = swap_layout.swap_tiled_layouts.clone();
-    let swap_floating_layouts = swap_layout.swap_floating_layouts.clone();
-    let stacked_resize = true;
-    let mut tab = create_new_tab_with_swap_layouts(
-        size,
-        ModeInfo::default(),
-        (swap_tiled_layouts, swap_floating_layouts),
-        Some((
-            base_layout,
-            base_floating_layout,
-            new_terminal_ids,
-            new_floating_terminal_ids,
-            new_plugin_ids,
-        )),
-        true,
-        stacked_resize,
-    );
-    let _ = tab.handle_plugin_bytes(
-        crate::PluginId::new(1),
-        crate::ClientId::new(1),
-        "I am a tab bar".as_bytes().to_vec(),
-    );
-    let _ = tab.handle_plugin_bytes(
-        crate::PluginId::new(2),
-        crate::ClientId::new(1),
-        "I am a\n\rstatus bar".as_bytes().to_vec(),
-    );
-    tab.next_swap_layout().unwrap();
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
-
+    let mut tab = swapped_tab(base, swap, [None, None, None], BARS);
+    let snapshot = render_swapped_tab(&mut tab);
     assert_snapshot!(snapshot);
 }
 
 #[test]
 fn swap_floating_layouts_not_including_command_panes_present_in_existing_layout() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut output = Output::default();
-    let base_layout = r#"
+    let base = r#"
         layout {
             floating_panes {
                 pane {
@@ -1905,10 +1140,7 @@ fn swap_floating_layouts_not_including_command_panes_present_in_existing_layout(
             }
         }
     "#;
-    // this swap layout changes both the split direction of the two command panes and the location
-    // of the plugins - we want to make sure that they are all placed properly and not switched
-    // around
-    let swap_layouts = r#"
+    let swap = r#"
         layout {
             swap_floating_layout {
                 floating_panes {
@@ -1925,99 +1157,14 @@ fn swap_floating_layouts_not_including_command_panes_present_in_existing_layout(
             }
         }
     "#;
-    let (base_layout, base_floating_layout) =
-        yinz_config::kdl::layout::from_kdl(base_layout, Some("file_name.kdl".into()), None, None)
-            .unwrap()
-            .template
-            .unwrap();
-
-    let command_1 = RunCommand {
-        command: PathBuf::from("command1"),
-        ..Default::default()
-    };
-    let command_2 = RunCommand {
-        command: PathBuf::from("command2"),
-        ..Default::default()
-    };
-    let new_floating_terminal_ids = vec![
-        (TerminalId::new(1), Some(command_1)),
-        (TerminalId::new(2), None),
-        (TerminalId::new(3), Some(command_2)),
-    ];
-    let new_terminal_ids = vec![(TerminalId::new(4), None)];
-    let mut new_plugin_ids = HashMap::new();
-    new_plugin_ids.insert(
-        yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
-            "yinz:tab-bar",
-            &None,
-            None,
-            None,
-        )
-        .unwrap(),
-        vec![yinz_types::internal_ids::PluginId::new(1)],
-    );
-    new_plugin_ids.insert(
-        yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
-            "yinz:status-bar",
-            &None,
-            None,
-            None,
-        )
-        .unwrap(),
-        vec![yinz_types::internal_ids::PluginId::new(2)],
-    );
-
-    let swap_layout =
-        yinz_config::kdl::layout::from_kdl(swap_layouts, Some("file_name.kdl".into()), None, None)
-            .unwrap();
-    let swap_tiled_layouts = swap_layout.swap_tiled_layouts.clone();
-    let swap_floating_layouts = swap_layout.swap_floating_layouts.clone();
-    let stacked_resize = true;
-    let mut tab = create_new_tab_with_swap_layouts(
-        size,
-        ModeInfo::default(),
-        (swap_tiled_layouts, swap_floating_layouts),
-        Some((
-            base_layout,
-            base_floating_layout,
-            new_terminal_ids,
-            new_floating_terminal_ids,
-            new_plugin_ids,
-        )),
-        true,
-        stacked_resize,
-    );
-    let _ = tab.handle_plugin_bytes(
-        crate::PluginId::new(1),
-        crate::ClientId::new(1),
-        "I am a tab bar".as_bytes().to_vec(),
-    );
-    let _ = tab.handle_plugin_bytes(
-        crate::PluginId::new(2),
-        crate::ClientId::new(1),
-        "I am a\n\rstatus bar".as_bytes().to_vec(),
-    );
-    tab.next_swap_layout().unwrap();
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
-
+    let mut tab = swapped_tab(base, swap, command_panes(false), BARS);
+    let snapshot = render_swapped_tab(&mut tab);
     assert_snapshot!(snapshot);
 }
 
 #[test]
 fn swap_floating_layouts_including_plugin_panes_absent_from_existing_layout() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut output = Output::default();
-    let base_layout = r#"
+    let base = r#"
         layout {
             floating_panes {
                 pane
@@ -2026,7 +1173,7 @@ fn swap_floating_layouts_including_plugin_panes_absent_from_existing_layout() {
             }
         }
     "#;
-    let swap_layouts = r#"
+    let swap = r#"
         layout {
             swap_floating_layout {
                 floating_panes {
@@ -2041,61 +1188,14 @@ fn swap_floating_layouts_including_plugin_panes_absent_from_existing_layout() {
             }
         }
     "#;
-    let (base_layout, base_floating_layout) =
-        yinz_config::kdl::layout::from_kdl(base_layout, Some("file_name.kdl".into()), None, None)
-            .unwrap()
-            .template
-            .unwrap();
-
-    let new_floating_terminal_ids = vec![
-        (TerminalId::new(1), None),
-        (TerminalId::new(2), None),
-        (TerminalId::new(3), None),
-    ];
-    let new_terminal_ids = vec![(TerminalId::new(4), None)];
-    let new_plugin_ids = HashMap::new();
-
-    let swap_layout =
-        yinz_config::kdl::layout::from_kdl(swap_layouts, Some("file_name.kdl".into()), None, None)
-            .unwrap();
-    let swap_tiled_layouts = swap_layout.swap_tiled_layouts.clone();
-    let swap_floating_layouts = swap_layout.swap_floating_layouts.clone();
-    let stacked_resize = true;
-    let mut tab = create_new_tab_with_swap_layouts(
-        size,
-        ModeInfo::default(),
-        (swap_tiled_layouts, swap_floating_layouts),
-        Some((
-            base_layout,
-            base_floating_layout,
-            new_terminal_ids,
-            new_floating_terminal_ids,
-            new_plugin_ids,
-        )),
-        true,
-        stacked_resize,
-    );
-    tab.next_swap_layout().unwrap();
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
-
+    let mut tab = swapped_tab(base, swap, [None, None, None], &[]);
+    let snapshot = render_swapped_tab(&mut tab);
     assert_snapshot!(snapshot);
 }
 
 #[test]
 fn swap_floating_layouts_not_including_plugin_panes_present_in_existing_layout() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut output = Output::default();
-    let base_layout = r#"
+    let base = r#"
         layout {
             floating_panes {
                 pane {
@@ -2108,10 +1208,7 @@ fn swap_floating_layouts_not_including_plugin_panes_present_in_existing_layout()
             }
         }
     "#;
-    // this swap layout changes both the split direction of the two command panes and the location
-    // of the plugins - we want to make sure that they are all placed properly and not switched
-    // around
-    let swap_layouts = r#"
+    let swap = r#"
         layout {
             swap_floating_layout {
                 floating_panes {
@@ -2122,87 +1219,8 @@ fn swap_floating_layouts_not_including_plugin_panes_present_in_existing_layout()
             }
         }
     "#;
-    let (base_layout, base_floating_layout) =
-        yinz_config::kdl::layout::from_kdl(base_layout, Some("file_name.kdl".into()), None, None)
-            .unwrap()
-            .template
-            .unwrap();
-
-    let command_1 = RunCommand {
-        command: PathBuf::from("command1"),
-        ..Default::default()
-    };
-    let command_2 = RunCommand {
-        command: PathBuf::from("command2"),
-        ..Default::default()
-    };
-    let new_floating_terminal_ids = vec![
-        (TerminalId::new(1), Some(command_1)),
-        (TerminalId::new(2), None),
-        (TerminalId::new(3), Some(command_2)),
-    ];
-    let new_terminal_ids = vec![(TerminalId::new(4), None)];
-    let mut new_plugin_ids = HashMap::new();
-    new_plugin_ids.insert(
-        yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
-            "yinz:tab-bar",
-            &None,
-            None,
-            None,
-        )
-        .unwrap(),
-        vec![yinz_types::internal_ids::PluginId::new(1)],
-    );
-    new_plugin_ids.insert(
-        yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
-            "yinz:status-bar",
-            &None,
-            None,
-            None,
-        )
-        .unwrap(),
-        vec![yinz_types::internal_ids::PluginId::new(2)],
-    );
-
-    let swap_layout =
-        yinz_config::kdl::layout::from_kdl(swap_layouts, Some("file_name.kdl".into()), None, None)
-            .unwrap();
-    let swap_tiled_layouts = swap_layout.swap_tiled_layouts.clone();
-    let swap_floating_layouts = swap_layout.swap_floating_layouts.clone();
-    let stacked_resize = true;
-    let mut tab = create_new_tab_with_swap_layouts(
-        size,
-        ModeInfo::default(),
-        (swap_tiled_layouts, swap_floating_layouts),
-        Some((
-            base_layout,
-            base_floating_layout,
-            new_terminal_ids,
-            new_floating_terminal_ids,
-            new_plugin_ids,
-        )),
-        true,
-        stacked_resize,
-    );
-    let _ = tab.handle_plugin_bytes(
-        crate::PluginId::new(1),
-        crate::ClientId::new(1),
-        "I am a tab bar".as_bytes().to_vec(),
-    );
-    let _ = tab.handle_plugin_bytes(
-        crate::PluginId::new(2),
-        crate::ClientId::new(1),
-        "I am a\n\rstatus bar".as_bytes().to_vec(),
-    );
-    tab.next_swap_layout().unwrap();
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
-
+    let mut tab = swapped_tab(base, swap, command_panes(false), BARS);
+    let snapshot = render_swapped_tab(&mut tab);
     assert_snapshot!(snapshot);
 }
 

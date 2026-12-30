@@ -1501,14 +1501,6 @@ impl FrameBuilder {
         self.cursor = cursor;
     }
 
-    pub fn is_full_repaint(&self) -> bool {
-        self.flags & FLAG_FULL_REPAINT != 0
-    }
-
-    pub fn is_clear(&self) -> bool {
-        self.flags & FLAG_CLEAR != 0
-    }
-
     pub fn cols(&self) -> u16 {
         self.cols
     }

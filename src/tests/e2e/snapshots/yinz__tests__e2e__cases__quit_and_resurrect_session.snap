@@ -1,6 +1,6 @@
 ---
 source: src/tests/e2e/cases.rs
-assertion_line: 377
+assertion_line: 221
 expression: last_snapshot
 ---
  Yinz (e2e-test)  Tab #1  [6] Tab #2  [7] Tab #3  [11] Tab #4  <ENTER> run, <ESC> drop to shell, <Ctrl-c> exit  
@@ -14,7 +14,7 @@ $                                                          │$
                              │ ┌ 👇 [4] top ─────────────────────────────────── PIN [ ] ┐                               
                              │ │                                                        │                               
                              │ │                                                        │ ┐                             
-                             │ │                                                        │ │─────────────────────────────
+                             │ │                                                        │ │                             
                              │ │                  Waiting to run: top                   │ │ne #3                        
                              │ │                                                        │ │                             
                              │ │    <ENTER> run, <ESC> drop to shell, <Ctrl-c> exit     │ │                             

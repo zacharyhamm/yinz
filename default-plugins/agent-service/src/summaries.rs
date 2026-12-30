@@ -258,7 +258,7 @@ impl Summaries {
                     &kind,
                     pane.cwd.as_deref(),
                     branch,
-                    &tail(&text),
+                    &agents::summary_tail(&text),
                 );
                 (body, baseline)
             },
@@ -471,11 +471,9 @@ impl Summaries {
             ));
         }
         if (local || !summary.awaiting) && view.focused != Some(id) {
-            let kind = state
-                .kind(pane)
-                .map(|kind| agents::kind_cell(&kind, None, feed.is_some()));
+            let kind = state.kind(pane);
             commands.push(PluginCommand::Notify(
-                agents::summary_toast(id, kind.as_deref(), &summary),
+                agents::summary_toast(id, kind.as_deref(), feed.is_some(), &summary),
                 Some(PaneId::Terminal(terminal)),
                 None,
             ));
@@ -508,10 +506,6 @@ fn branch<'a>(repositories: &'a Probed, pane: &AgentPane) -> Option<&'a str> {
         .as_deref()
 }
 
-fn tail(text: &str) -> String {
-    agents::tail(text, agents::SUMMARY_LINES, agents::SUMMARY_CHARS)
-}
-
 fn latest_message(run: &AgentRun) -> Option<&str> {
     run.entries
         .iter()
@@ -538,7 +532,7 @@ fn run_history(run: &AgentRun) -> Option<String> {
             }
         })
         .collect();
-    (!lines.is_empty()).then(|| tail(&lines.join("\n")))
+    (!lines.is_empty()).then(|| agents::summary_tail(&lines.join("\n")))
 }
 
 fn attach_archived(run: &mut AgentRun, mut summary: Summary, now_ms: i64) {

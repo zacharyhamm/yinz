@@ -309,10 +309,7 @@ pub use yinz_types::agent::session_run_id;
 /// is written with an unguarded `Put` keyed on this id, so a collision does not fail: it
 /// interleaves two agents' timelines under one uid and says nothing.
 ///
-/// Appended rather than woven in, so that [`short_run_id`] reads old and new ids alike without
-/// being taught the difference, and so a run recorded before this keeps the id it has. An
-/// empty `host_id` — a caller that does not know its machine yet — leaves the old shape, which
-/// is no worse than what it replaced.
+/// An empty `host_id` preserves the legacy fallback format.
 pub fn run_id(
     kind: &str,
     pane_id: u32,

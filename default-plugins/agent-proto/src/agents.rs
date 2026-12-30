@@ -1,7 +1,5 @@
 //! Which panes hold coding agents, and what they are showing.
 //!
-//! Nothing here calls the Yinz host, so all of it runs under `make test`.
-//!
 //! There is no registry to keep in step. An agent is a terminal pane from the last
 //! session snapshot whose command or title names a known agent, plus any pane id the
 //! user registered by hand. A pane that closes stops being an agent because it stops
@@ -22,30 +20,19 @@ pub mod rows;
 mod summaries;
 pub use summaries::{
     local_summary, parse_summary, prompt_title, rename_title, run_summary_request_body,
-    stamp_summary, summary_request_body, summary_says_same, summary_toast, waiting_toast,
-    worth_summarizing, Summaries, Summary, SUMMARY_CHARS, SUMMARY_LINES,
+    stamp_summary, summary_request_body, summary_tail, summary_toast, waiting_toast,
+    worth_summarizing, Summaries, Summary,
 };
 mod history;
-pub use history::{age_gutter, now_ms, short_age, EntryPresentation, AGE_WIDTH, MAX_ENTRY_ROWS};
+pub use history::{age_gutter, now_ms, short_age, EntryPresentation};
 mod presentation;
 pub(crate) use presentation::running_state;
-pub use presentation::{
-    kind_cell, list_json, mention_candidates, mention_context, preview, tab_project_label,
-    tab_project_labels, tab_projects, tail, HOOK_MARKER,
-};
+pub use presentation::{tab_project_label, tab_project_labels};
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub use yinz_types::agent::control::submitted_prompt;
-
-#[cfg(test)]
-#[path = "unit/agents_attention.rs"]
-mod attention_tests;
-
-/// Seconds between activity observations — the same beat as `AGENT_SECONDS` in
-/// `main.rs`, restated here so idle arithmetic stays testable off the host.
-const POLL_SECONDS: u64 = 5;
 
 /// What each agent's pane showed last poll and for how many polls it has shown it:
 /// pane id → (content hash, consecutive unchanged polls).
@@ -259,10 +246,7 @@ impl HookFeed {
         Some(HookFeed {
             phase,
             detail: agent.detail.clone(),
-            // Only on a wait, which is what the pipe road does for itself: a feed built from
-            // an event clears this on every phase that is not one. Without the same rule here
-            // a pane read off the manifest could show a question beside a working agent, and
-            // `list_json` would hand a model `"state":"idle"` and a `waiting_on` in one row.
+            // Clear stale questions as soon as the agent stops waiting.
             waiting_on: (phase == HookPhase::Waiting)
                 .then(|| agent.waiting_on.clone())
                 .flatten(),
@@ -283,77 +267,6 @@ pub type HookFeeds = BTreeMap<u32, HookFeed>;
 /// state, it ends one. Callers check [`HOOK_SESSION_END`] first.
 pub fn hook_phase(kind: &str, event: &crate::wire::AgentHook) -> Option<HookPhase> {
     crate::agent::hook_state_for(kind, event).and_then(HookPhase::from_state)
-}
-
-/// A line already cleaned for a toast, cut again to what one cell of a row can hold.
-///
-/// Cutting rather than re-cleaning: the text has been through `agent::clean_line` already, so
-/// it holds no control characters and no whitespace runs, and doing that work twice would only
-/// be a second place for the two to disagree.
-fn short_hint(line: &str) -> Option<String> {
-    if line.is_empty() {
-        return None;
-    }
-    let mut chars = line.chars();
-    let mut hint: String = chars.by_ref().take(HOOK_DETAIL_CHARS).collect();
-    if chars.next().is_some() {
-        hint.pop();
-        hint.push('…');
-    }
-    Some(hint)
-}
-
-/// The status column of one agent row.
-///
-/// A pane whose agent reports for itself is rendered from that report and nothing
-/// else: `busy`, `busy · Bash`, `waiting`, `idle`, `idle Nm`. A pane without one
-/// falls back to the screen-diff heuristic, which is the plain status until activity
-/// says more, then `busy`, `idle`, and `idle Nm`.
-///
-/// Minutes are the finest label on purpose: a per-second label would make every
-/// poll a new row text for nothing. They come from `activity` on both paths, so a
-/// hook-fed pane's idle clock reads the same as every other pane's.
-pub fn status_cell(
-    status: AgentStatus,
-    activity: Option<&(u64, u32)>,
-    hook: Option<&HookFeed>,
-) -> String {
-    if status != AgentStatus::Running {
-        return status.as_str().to_owned();
-    }
-    if let Some(feed) = hook {
-        return match feed.phase {
-            // Same shape as `busy · Bash cargo` below, so the two states read alike.
-            // Cut to the sidebar's own budget rather than the toast's: `waiting_on` is
-            // written for a box fifty columns wide, and a row that carries the whole of
-            // it pushes the tab name off the end of every line beside it.
-            HookPhase::Waiting => match feed.waiting_on.as_deref().and_then(short_hint) {
-                Some(waiting_on) => format!("waiting · {waiting_on}"),
-                None => "waiting".to_owned(),
-            },
-            HookPhase::Busy => match &feed.detail {
-                Some(detail) => format!("busy · {detail}"),
-                None => "busy".to_owned(),
-            },
-            // Zero polls is `busy` on the heuristic path below, because a screen that
-            // just moved is a screen doing something. Here the agent has said it
-            // stopped, so the same reading is the start of an idle stretch.
-            HookPhase::Idle => {
-                match activity.map_or(0, |(_, polls)| u64::from(*polls)) * POLL_SECONDS {
-                    seconds if seconds < 60 => "idle".to_owned(),
-                    seconds => format!("idle {}m", seconds / 60),
-                }
-            },
-        };
-    }
-    let Some((_, polls)) = activity else {
-        return status.as_str().to_owned();
-    };
-    match u64::from(*polls) * POLL_SECONDS {
-        0 => "busy".to_owned(),
-        seconds if seconds < 60 => "idle".to_owned(),
-        seconds => format!("idle {}m", seconds / 60),
-    }
 }
 
 /// The record `agent_register` writes for a pane: the kind a person gave it, `idle` as a

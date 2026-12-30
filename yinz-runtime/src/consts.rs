@@ -4,7 +4,6 @@ use lazy_static::lazy_static;
 
 pub const YINZ_CONFIG_FILE_ENV: &str = "YINZ_CONFIG_FILE";
 pub const YINZ_CONFIG_DIR_ENV: &str = "YINZ_CONFIG_DIR";
-pub const YINZ_LAYOUT_DIR_ENV: &str = "YINZ_LAYOUT_DIR";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_SCROLL_BUFFER_SIZE: usize = 10_000;
 

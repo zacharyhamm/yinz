@@ -490,88 +490,6 @@ impl From<CliOptions> for Options {
         }
     }
 }
-impl From<Options> for CliOptions {
-    fn from(value: Options) -> Self {
-        Self {
-            tab_groups: value.tab_groups,
-            simplified_ui: value.simplified_ui,
-            disable_splash_screen: value.disable_splash_screen,
-            screensaver: value.screensaver,
-            screensaver_idle_timeout: value.screensaver_idle_timeout,
-            theme: value.theme,
-            theme_dark: value.theme_dark,
-            theme_light: value.theme_light,
-            explicit_theme_hue: value.explicit_theme_hue,
-            default_mode: value.default_mode,
-            default_shell: value.default_shell,
-            default_cwd: value.default_cwd,
-            default_layout: value.default_layout,
-            layout_dir: value.layout_dir,
-            theme_dir: value.theme_dir,
-            user_plugin_dir: value.user_plugin_dir,
-            mouse_mode: value.mouse_mode,
-            agent_double_escape: value.agent_double_escape,
-            detachable_panes: value.detachable_panes,
-            pane_frames: value.pane_frames,
-            pane_frame_style: value.pane_frame_style,
-            notification_position: value.notification_position,
-            notification_timeout: value
-                .notification_timeout
-                .map(yinz_types::units::ElapsedSeconds::get),
-            mirror_session: value.mirror_session,
-            on_force_close: value.on_force_close,
-            scroll_buffer_size: value.scroll_buffer_size,
-            max_agent_width: value.max_agent_width,
-            copy_command: value.copy_command,
-            copy_clipboard: value.copy_clipboard,
-            copy_on_select: value.copy_on_select,
-            osc8_hyperlinks: value.osc8_hyperlinks,
-            scrollback_editor: value.scrollback_editor,
-            session_name: value.session_name.map(|name| name.into_string()),
-            attach_to_session: value.attach_to_session,
-            auto_layout: value.auto_layout,
-            session_serialization: value.session_serialization,
-            host_id: value.host_id.map(|id| id.into_string()),
-            serialize_pane_viewport: value.serialize_pane_viewport,
-            scrollback_lines_to_serialize: value.scrollback_lines_to_serialize,
-            styled_underlines: value.styled_underlines,
-            serialization_interval: value.serialization_interval,
-            disable_session_metadata: value.disable_session_metadata,
-            support_kitty_keyboard_protocol: value.support_kitty_keyboard_protocol,
-            report_modifier_keys: value.report_modifier_keys,
-            support_kitty_graphics_protocol: value.support_kitty_graphics_protocol,
-            stacked_resize: value.stacked_resize,
-            agent_pane_min_columns: value.agent_pane_min_columns,
-            agent_pane_min_rows: value.agent_pane_min_rows,
-            stacked_pane_list: value.stacked_pane_list,
-            advanced_mouse_actions: value.advanced_mouse_actions,
-            mouse_scroll_resize: value.mouse_scroll_resize,
-            mouse_hover_effects: value.mouse_hover_effects,
-            mouse_hover_pane_highlight: value.mouse_hover_pane_highlight,
-            mouse_hover_tips: value.mouse_hover_tips,
-            mouse_hover_bars: value.mouse_hover_bars,
-            mouse_hover_plugins: value.mouse_hover_plugins,
-            visual_bell: value.visual_bell,
-            focus_follows_mouse: value.focus_follows_mouse,
-            mouse_click_through: value.mouse_click_through,
-            context_menu_on_right_click: value.context_menu_on_right_click,
-            context_menu_override_agent_mouse: value.context_menu_override_agent_mouse,
-            osc133_command_selection: value.osc133_command_selection,
-            agent_theme_mapping: value.agent_theme_mapping,
-            word_separators: value.word_separators,
-            host_notification_protocol: value.host_notification_protocol,
-            post_command_discovery_hook: value.post_command_discovery_hook,
-            nested_session_handling: value.nested_session_handling,
-            dangerously_enable_paste_buffer_read: value.dangerously_enable_paste_buffer_read,
-            locked_escape_timeout_ms: value
-                .locked_escape_timeout_ms
-                .map(yinz_types::units::ElapsedMillis::get),
-        }
-    }
-}
-pub fn merge_from_cli(base: &Options, other: Options) -> Options {
-    base.merge(other)
-}
 pub fn input_mode_parser() -> impl TypedValueParser<Value = InputMode> {
     clap::builder::PossibleValuesParser::new([
         "normal",
@@ -681,5 +599,5 @@ pub fn clipboard_parser() -> impl TypedValueParser<Value = Clipboard> {
     })
 }
 #[cfg(test)]
-#[path = "unit/options_tests.rs"]
+#[path = "unit/options.rs"]
 mod tests;

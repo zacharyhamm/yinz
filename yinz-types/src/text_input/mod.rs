@@ -63,18 +63,13 @@ impl TextInput {
         Self {
             buffer: initial_text,
             cursor_position,
-            undo_stack: Vec::new(),
-            redo_stack: Vec::new(),
-            last_edit_was_insert: false,
-            history: Vec::new(),
-            history_position: None,
-            history_draft: String::new(),
+            ..Self::default()
         }
     }
 
     /// Create an empty TextInput
     pub fn empty() -> Self {
-        Self::new(String::new())
+        Self::default()
     }
 
     /// Get the current text
@@ -92,30 +87,23 @@ impl TextInput {
         self.buffer.is_empty()
     }
 
-    /// Get a shorthand for cursor_position
-    #[allow(unused)]
     pub fn cursor_position(&self) -> usize {
-        self.cursor_position
+        self.get_cursor_position()
     }
 
     /// Get mutable access to the underlying buffer for direct manipulation
-    #[allow(unused)]
     pub fn get_text_mut(&mut self) -> &mut String {
         &mut self.buffer
     }
 
     /// Set the text and move cursor to the end
-    #[allow(unused)]
     pub fn set_text(&mut self, text: String) {
         self.reset_history_position();
-        self.break_coalescing();
         self.save_undo_state();
-        self.cursor_position = text.chars().count();
-        self.buffer = text;
+        self.replace_buffer(text);
     }
 
     /// Set cursor position (clamped to text length)
-    #[allow(unused)]
     pub fn set_cursor_position(&mut self, pos: usize) {
         let text_len = self.buffer.chars().count();
         self.cursor_position = pos.min(text_len);
@@ -133,7 +121,7 @@ impl TextInput {
 
     pub fn replace_text(&mut self, text: String, cursor: usize) {
         self.buffer = text;
-        self.cursor_position = cursor.min(self.buffer.chars().count());
+        self.set_cursor_position(cursor);
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.reset_history_position();
@@ -143,7 +131,6 @@ impl TextInput {
     /// Clear all text and reset cursor
     pub fn clear(&mut self) {
         self.reset_history_position();
-        self.break_coalescing();
         self.save_undo_state();
         self.buffer.clear();
         self.cursor_position = 0;
@@ -151,7 +138,10 @@ impl TextInput {
 
     /// Insert a character at the current cursor position
     pub fn insert_char(&mut self, c: char) {
-        self.save_undo_state_unless_coalescing();
+        if !self.last_edit_was_insert {
+            self.save_undo_state();
+            self.last_edit_was_insert = true;
+        }
         // Convert cursor position (char index) to byte index
         let byte_index = self.char_index_to_byte_index(self.cursor_position);
         self.buffer.insert(byte_index, c);
@@ -170,14 +160,10 @@ impl TextInput {
             return;
         }
         self.reset_history_position();
-        self.break_coalescing();
         self.save_undo_state();
         let byte_index = self.char_index_to_byte_index(self.cursor_position);
         self.buffer.insert_str(byte_index, &text);
         self.cursor_position += text.chars().count();
-        // The next typed character starts its own coalescing run rather than
-        // folding into the paste.
-        self.break_coalescing();
     }
 
     /// A paste arrives as whatever the terminal had on the clipboard. Enter
@@ -205,7 +191,6 @@ impl TextInput {
     /// Delete the character before the cursor (backspace)
     pub fn backspace(&mut self) {
         if self.cursor_position > 0 {
-            self.break_coalescing();
             self.save_undo_state();
             self.cursor_position -= 1;
             let byte_index = self.char_index_to_byte_index(self.cursor_position);
@@ -217,7 +202,6 @@ impl TextInput {
     pub fn delete(&mut self) {
         let len = self.buffer.chars().count();
         if self.cursor_position < len {
-            self.break_coalescing();
             self.save_undo_state();
             let byte_index = self.char_index_to_byte_index(self.cursor_position);
             self.buffer.remove(byte_index);
@@ -230,7 +214,6 @@ impl TextInput {
             return;
         }
 
-        self.break_coalescing();
         self.save_undo_state();
 
         let old_position = self.cursor_position;
@@ -252,7 +235,6 @@ impl TextInput {
             return;
         }
 
-        self.break_coalescing();
         self.save_undo_state();
 
         let start_position = self.cursor_position;
@@ -291,7 +273,6 @@ impl TextInput {
             return;
         }
 
-        self.break_coalescing();
         self.save_undo_state();
 
         let start_byte = self.char_index_to_byte_index(self.cursor_position);
@@ -311,7 +292,6 @@ impl TextInput {
             return;
         }
 
-        self.break_coalescing();
         self.save_undo_state();
 
         let start_byte = self.char_index_to_byte_index(start);
@@ -620,6 +600,7 @@ impl TextInput {
 
     /// Save current state to undo stack before making changes
     fn save_undo_state(&mut self) {
+        self.break_coalescing();
         if self.undo_stack.len() >= MAX_UNDO_STACK_SIZE {
             self.undo_stack.remove(0);
         }
@@ -628,64 +609,50 @@ impl TextInput {
         self.redo_stack.clear();
     }
 
-    /// Save state only if not coalescing with previous insert
-    fn save_undo_state_unless_coalescing(&mut self) {
-        if !self.last_edit_was_insert {
-            self.save_undo_state();
-        }
-        self.last_edit_was_insert = true;
-    }
-
     /// Mark that a non-insert edit occurred (breaks coalescing)
     fn break_coalescing(&mut self) {
         self.last_edit_was_insert = false;
     }
 
-    /// Undo last change
-    pub fn undo(&mut self) -> bool {
-        if let Some((buffer, cursor)) = self.undo_stack.pop() {
-            self.redo_stack
-                .push((self.buffer.clone(), self.cursor_position));
-            self.buffer = buffer;
-            self.cursor_position = cursor;
-            self.break_coalescing();
-            true
-        } else {
-            false
-        }
+    fn restore_edit(&mut self, (buffer, cursor): (String, usize)) -> (String, usize) {
+        self.break_coalescing();
+        (
+            std::mem::replace(&mut self.buffer, buffer),
+            std::mem::replace(&mut self.cursor_position, cursor),
+        )
     }
 
-    /// Redo last undone change
+    pub fn undo(&mut self) -> bool {
+        let Some(edit) = self.undo_stack.pop() else {
+            return false;
+        };
+        let current = self.restore_edit(edit);
+        self.redo_stack.push(current);
+        true
+    }
+
     pub fn redo(&mut self) -> bool {
-        if let Some((buffer, cursor)) = self.redo_stack.pop() {
-            self.undo_stack
-                .push((self.buffer.clone(), self.cursor_position));
-            self.buffer = buffer;
-            self.cursor_position = cursor;
-            self.break_coalescing();
-            true
-        } else {
-            false
-        }
+        let Some(edit) = self.redo_stack.pop() else {
+            return false;
+        };
+        let current = self.restore_edit(edit);
+        self.undo_stack.push(current);
+        true
     }
 
     /// Check if undo is available
-    #[allow(unused)]
     pub fn can_undo(&self) -> bool {
         !self.undo_stack.is_empty()
     }
 
     /// Check if redo is available
-    #[allow(unused)]
     pub fn can_redo(&self) -> bool {
         !self.redo_stack.is_empty()
     }
 
-    #[allow(unused)]
     pub fn drain_text(&mut self) -> String {
-        let text = self.buffer.clone();
-        if !text.trim().is_empty() {
-            self.history.push(text);
+        if !self.buffer.trim().is_empty() {
+            self.history.push(self.buffer.clone());
         }
         self.reset_history_position();
         self.cursor_position = 0;

@@ -1,59 +1,18 @@
 //! A tab opened for an agent pane gets its layout before the pane arrives. The pane must take
 //! the layout's content slot whenever it arrives relative to the tab's UI plugins loading.
 
+use super::agent_layout_admission::{plugin_ids, shipped_default_layout, STATUS_BAR, TAB_BAR};
 use super::*;
 use crate::tab::swap_layouts::SwapLayouts;
-use yinz_types::input::layout::{Layout, Run, RunPluginOrAlias};
+use yinz_types::input::layout::{Layout, Run};
 use yinz_types::internal_ids::PluginId;
 
 const COLS: usize = 240;
 const ROWS: usize = 50;
-pub(super) const TAB_BAR: PaneId = PaneId::Plugin(PluginId::new(1));
-pub(super) const STATUS_BAR: PaneId = PaneId::Plugin(PluginId::new(2));
 const AGENT: PaneId = PaneId::Terminal(TerminalId::new(7));
 
 fn size(rows: usize) -> Size {
     Size { cols: COLS, rows }
-}
-
-/// The shipped default layout and swap layouts, with the plugin aliases resolved as the default
-/// config resolves them: the tab bar is the builtin one, whose height follows the tab groups.
-pub(super) fn shipped_default_layout() -> Layout {
-    let resolve = |kdl: &[u8]| {
-        String::from_utf8(kdl.to_vec())
-            .unwrap()
-            .replace(r#"location="tab-bar""#, r#"location="yinz:tab-bar""#)
-            .replace(r#"location="status-bar""#, r#"location="yinz:status-bar""#)
-    };
-    let layout = resolve(yinz_config::assets::DEFAULT_LAYOUT);
-    let swap = resolve(yinz_config::assets::DEFAULT_SWAP_LAYOUT);
-    let layout = yinz_config::kdl::layout::from_kdl(
-        &layout,
-        Some("default.kdl".into()),
-        Some(("default.swap.kdl", &swap)),
-        None,
-    )
-    .unwrap();
-    assert!(layout
-        .swap_tiled_layouts
-        .iter()
-        .any(|(_, name)| name.as_deref() == Some("vertical")));
-    layout
-}
-
-pub(super) fn plugin_ids() -> HashMap<RunPluginOrAlias, Vec<crate::PluginId>> {
-    [("yinz:tab-bar", TAB_BAR), ("yinz:status-bar", STATUS_BAR)]
-        .into_iter()
-        .map(|(url, id)| {
-            let run =
-                yinz_runtime::plugin_location::run_plugin_or_alias_from_url(url, &None, None, None)
-                    .unwrap();
-            let PaneId::Plugin(id) = id else {
-                unreachable!()
-            };
-            (run, vec![id])
-        })
-        .collect()
 }
 
 fn agent_run() -> Run {

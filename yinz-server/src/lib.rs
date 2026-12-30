@@ -4898,8 +4898,9 @@ fn native_startup_tabs(
 ) -> Vec<yinz_bus::screen::InitialTab> {
     use yinz_bus::screen::InitialTab;
     let mut tabs: Vec<_> = layout
-        .tabs()
-        .into_iter()
+        .tabs
+        .iter()
+        .cloned()
         .map(|(name, tiled, floating)| InitialTab {
             completion: None,
             name,

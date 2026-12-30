@@ -64,5 +64,5 @@ pub(crate) mod provider_fixture;
 pub mod history;
 
 #[cfg(test)]
-#[path = "unit/hook_fixtures.rs"]
+#[path = "../../yinz-test-support/fixtures/hook_fixtures.rs"]
 mod hook_fixtures;

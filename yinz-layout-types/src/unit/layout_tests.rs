@@ -936,6 +936,42 @@ fn named(name: &str) -> TiledPaneLayout {
 }
 
 #[test]
+fn tab_layouts_preserve_order_and_swaps_and_fall_back_to_the_template() {
+    let mut layout = Layout {
+        template: Some((named("template"), vec![FloatingPaneLayout::default()])),
+        swap_tiled_layouts: vec![(Default::default(), Some("tiled".into()))],
+        swap_floating_layouts: vec![(Default::default(), Some("floating".into()))],
+        ..Default::default()
+    };
+    let template = layout.clone().into_tab_layouts();
+    assert_eq!(template.len(), 1);
+    assert_eq!(template[0].tab_name, None);
+    assert_eq!(template[0].tiled_layout, named("template"));
+    assert_eq!(template[0].floating_layouts.len(), 1);
+
+    layout.tabs = vec![
+        (Some("one".into()), named("first"), vec![]),
+        (None, named("second"), vec![]),
+    ];
+    let tabs = layout.clone().into_tab_layouts();
+    assert_eq!(tabs.len(), layout.tabs.len());
+    for (index, tab) in tabs.iter().enumerate() {
+        assert_eq!(tab.tab_index, TabPosition::new(index));
+        assert_eq!(tab.tab_name, layout.tabs[index].0);
+        assert_eq!(tab.tiled_layout, layout.tabs[index].1);
+        assert!(tab.floating_layouts.is_empty());
+        assert_eq!(
+            tab.swap_tiled_layouts.as_ref(),
+            Some(&layout.swap_tiled_layouts)
+        );
+        assert_eq!(
+            tab.swap_floating_layouts.as_ref(),
+            Some(&layout.swap_floating_layouts)
+        );
+    }
+}
+
+#[test]
 fn nested_layout_limits_keep_the_first_slots_and_their_attributes() {
     let layout = branch(vec![
         branch(vec![branch(vec![named("a"), named("d")]), named("c")]),

@@ -1,4 +1,6 @@
 use crate::{col, keys, FakePtyHandle, GridSnapshot, Size, TestRunner, TestSession};
+use yinz_ipc::ipc::{IpcReceiverWithContext, IpcRecv, ServerToClientMsg};
+use yinz_types::agent::control::AgentResponse;
 
 pub const TERMINAL_SIZE: Size = Size {
     cols: 120,
@@ -25,6 +27,18 @@ pub fn tab_bar_shows_no_lone_pane_id(grid_snapshot: &GridSnapshot) -> bool {
     })
 }
 
+/// Other server messages can arrive before the control response.
+#[track_caller]
+pub fn agent_response(receiver: &mut IpcReceiverWithContext<ServerToClientMsg>) -> AgentResponse {
+    loop {
+        match receiver.recv_server_msg() {
+            IpcRecv::Msg(ServerToClientMsg::AgentControl(response), _) => return response,
+            IpcRecv::Msg(..) => continue,
+            _ => panic!("agent response disconnected, malformed, or timed out"),
+        }
+    }
+}
+
 pub fn start_yinz() -> TestSession {
     TestRunner::new(TERMINAL_SIZE).start()
 }
@@ -41,6 +55,18 @@ pub fn claim_first_terminal_and_wait_for_prompt(yinz: &TestSession) -> FakePtyHa
         },
     );
     terminal
+}
+
+pub const LAST_SCROLL_LINE: &str = "line40";
+
+pub fn fill_pane_past_viewport(yinz: &TestSession) {
+    let terminal = claim_first_terminal_and_wait_for_prompt(yinz);
+    for line in 1..=40 {
+        terminal.output(format!("line{line:02}\r\n").as_bytes());
+    }
+    yinz.wait_until("pane filled past its viewport", |grid_snapshot| {
+        grid_snapshot.contains(LAST_SCROLL_LINE)
+    });
 }
 
 pub fn split_right_and_wait_for_prompt(yinz: &TestSession) -> FakePtyHandle {

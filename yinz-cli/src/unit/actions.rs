@@ -11,6 +11,22 @@ fn local_paths() -> PathResolution {
     PathResolution::Local(Box::new(|| PathBuf::from("/tmp")))
 }
 
+fn parse_action(args: &[&str]) -> CliAction {
+    let parsed = parse_cli(["yinz", "action"].into_iter().chain(args.iter().copied())).unwrap();
+    let Some(crate::args::Command::Action(action)) = parsed.command else {
+        panic!("expected an action for {args:?}");
+    };
+    *action
+}
+
+fn local_action(cli_action: CliAction) -> Action {
+    let [action] = actions_from_cli(cli_action, local_paths(), None)
+        .unwrap()
+        .try_into()
+        .expect("expected exactly one action");
+    action
+}
+
 #[test]
 fn notify_accepts_an_explicit_terminal_activation_target() {
     for (arguments, target) in [
@@ -32,7 +48,7 @@ fn notify_accepts_an_explicit_terminal_activation_target() {
             Some(7),
         ),
     ] {
-        let parsed = parse_remote_cli(arguments).unwrap();
+        let parsed = parse_cli(arguments).unwrap();
         let Some(crate::args::Command::Action(action)) = parsed.command else {
             panic!("expected action")
         };
@@ -45,9 +61,7 @@ fn notify_accepts_an_explicit_terminal_activation_target() {
         );
     }
     for invalid in ["plugin_7", "invalid", "-1"] {
-        assert!(
-            parse_remote_cli(["yinz", "action", "notify", "Ready", "--pane-id", invalid]).is_err()
-        );
+        assert!(parse_cli(["yinz", "action", "notify", "Ready", "--pane-id", invalid]).is_err());
     }
     let legacy: CliAction = serde_json::from_str(r#"{"Notify":{"text":"Ready"}}"#).unwrap();
     assert!(matches!(legacy, CliAction::Notify { pane_id: None, .. }));
@@ -78,11 +92,7 @@ fn test_send_keys_single_key() {
         keys: vec!["Enter".to_string()],
         pane_id: None,
     };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
-    assert!(result.is_ok());
-    let actions = result.unwrap();
-    assert_eq!(actions.len(), 1);
-    match &actions[0] {
+    match &local_action(cli_action) {
         Action::Write {
             key_with_modifier,
             bytes,
@@ -105,11 +115,7 @@ fn test_send_keys_with_modifier() {
         keys: vec!["Ctrl a".to_string()],
         pane_id: None,
     };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
-    assert!(result.is_ok());
-    let actions = result.unwrap();
-    assert_eq!(actions.len(), 1);
-    match &actions[0] {
+    match &local_action(cli_action) {
         Action::Write {
             key_with_modifier,
             is_kitty_keyboard_protocol,
@@ -131,7 +137,7 @@ fn test_send_keys_multiple_keys() {
         keys: vec!["Ctrl a".to_string(), "F1".to_string(), "Enter".to_string()],
         pane_id: None,
     };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
+    let result = actions_from_cli(cli_action, local_paths(), None);
     assert!(result.is_ok());
     let actions = result.unwrap();
     assert_eq!(actions.len(), 3);
@@ -154,7 +160,7 @@ fn test_send_keys_error_hyphen_syntax() {
         keys: vec!["Ctrl-a".to_string()],
         pane_id: None,
     };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
+    let result = actions_from_cli(cli_action, local_paths(), None);
     assert!(result.is_err());
     let err = result.unwrap_err();
     assert!(err.contains("Use spaces instead of hyphens"));
@@ -166,7 +172,7 @@ fn test_send_keys_error_typo() {
         keys: vec!["Ctrll a".to_string()],
         pane_id: None,
     };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
+    let result = actions_from_cli(cli_action, local_paths(), None);
     assert!(result.is_err());
     let err = result.unwrap_err();
     assert!(err.contains("Ctrl") || err.contains("modifier"));
@@ -178,11 +184,7 @@ fn test_send_keys_with_pane_id() {
         keys: vec!["a".to_string()],
         pane_id: Some("terminal_1".to_string()),
     };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
-    assert!(result.is_ok());
-    let actions = result.unwrap();
-    assert_eq!(actions.len(), 1);
-    match &actions[0] {
+    match &local_action(cli_action) {
         Action::WriteToPaneId { pane_id, bytes } => {
             assert_eq!(
                 *pane_id,
@@ -200,17 +202,12 @@ fn test_send_keys_error_invalid_pane_id() {
         keys: vec!["a".to_string()],
         pane_id: Some("invalid_id".to_string()),
     };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
+    let result = actions_from_cli(cli_action, local_paths(), None);
     assert!(result.is_err());
     let err = result.unwrap_err();
     assert!(err.contains("Malformed pane id"));
 }
 
-// =============================================
-// Category 1: Pane-targeting tests
-// =============================================
-
-// 1. ScrollUp
 #[test]
 fn test_resize_with_pane_id() {
     let cli_action = CliAction::Resize {
@@ -218,11 +215,7 @@ fn test_resize_with_pane_id() {
         direction: Some(Direction::Left),
         pane_id: Some("terminal_3".to_string()),
     };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
-    assert!(result.is_ok());
-    let actions = result.unwrap();
-    assert_eq!(actions.len(), 1);
-    match &actions[0] {
+    match &local_action(cli_action) {
         Action::ResizeByPaneId {
             pane_id,
             resize,
@@ -246,11 +239,7 @@ fn test_resize_without_pane_id() {
         direction: Some(Direction::Left),
         pane_id: None,
     };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
-    assert!(result.is_ok());
-    let actions = result.unwrap();
-    assert_eq!(actions.len(), 1);
-    match &actions[0] {
+    match &local_action(cli_action) {
         Action::Resize { resize, direction } => {
             assert!(matches!(resize, Resize::Increase));
             assert!(matches!(direction, Some(Direction::Left)));
@@ -259,18 +248,13 @@ fn test_resize_without_pane_id() {
     }
 }
 
-// 10. MovePane
 #[test]
 fn test_move_pane_with_pane_id() {
     let cli_action = CliAction::MovePane {
         direction: Some(Direction::Right),
         pane_id: Some("terminal_9".to_string()),
     };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
-    assert!(result.is_ok());
-    let actions = result.unwrap();
-    assert_eq!(actions.len(), 1);
-    match &actions[0] {
+    match &local_action(cli_action) {
         Action::MovePaneByPaneId { pane_id, direction } => {
             assert_eq!(
                 *pane_id,
@@ -288,11 +272,7 @@ fn test_move_pane_without_pane_id() {
         direction: Some(Direction::Right),
         pane_id: None,
     };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
-    assert!(result.is_ok());
-    let actions = result.unwrap();
-    assert_eq!(actions.len(), 1);
-    match &actions[0] {
+    match &local_action(cli_action) {
         Action::MovePane { direction } => {
             assert!(matches!(direction, Some(Direction::Right)));
         },
@@ -300,18 +280,13 @@ fn test_move_pane_without_pane_id() {
     }
 }
 
-// 11. MovePaneBackwards
 #[test]
 fn test_edit_scrollback_with_pane_id() {
     let cli_action = CliAction::EditScrollback {
         pane_id: Some("terminal_15".to_string()),
         ansi: false,
     };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
-    assert!(result.is_ok());
-    let actions = result.unwrap();
-    assert_eq!(actions.len(), 1);
-    match &actions[0] {
+    match &local_action(cli_action) {
         Action::EditScrollbackByPaneId { pane_id, ansi } => {
             assert_eq!(
                 *pane_id,
@@ -329,11 +304,7 @@ fn test_rename_pane_with_pane_id() {
         name: "my-pane".to_string(),
         pane_id: Some("terminal_19".to_string()),
     };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
-    assert!(result.is_ok());
-    let actions = result.unwrap();
-    assert_eq!(actions.len(), 1);
-    match &actions[0] {
+    match &local_action(cli_action) {
         Action::RenamePaneByPaneId { pane_id, name } => {
             assert_eq!(
                 *pane_id,
@@ -353,11 +324,7 @@ fn test_rename_pane_without_pane_id() {
         name: "my-pane".to_string(),
         pane_id: None,
     };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
-    assert!(result.is_ok());
-    let actions = result.unwrap();
-    assert_eq!(actions.len(), 1);
-    match &actions[0] {
+    match &local_action(cli_action) {
         Action::RenamePaneByPaneId { pane_id, name } => {
             assert!(pane_id.is_none());
             assert_eq!(name, &"my-pane".as_bytes().to_vec());
@@ -366,33 +333,23 @@ fn test_rename_pane_without_pane_id() {
     }
 }
 
-// 18. UndoRenamePane
 #[test]
 fn test_scroll_up_with_invalid_pane_id() {
     let cli_action = CliAction::ScrollUp {
         pane_id: Some("invalid_id".to_string()),
     };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
+    let result = actions_from_cli(cli_action, local_paths(), None);
     assert!(result.is_err());
     let err = result.unwrap_err();
     assert!(err.contains("Malformed pane id"));
 }
 
-// =============================================
-// Category 1: Tab-targeting tests
-// =============================================
-
-// 20. CloseTab
 #[test]
 fn test_close_tab_with_tab_id() {
     let cli_action = CliAction::CloseTab {
         tab_id: Some(TabId::new(5)),
     };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
-    assert!(result.is_ok());
-    let actions = result.unwrap();
-    assert_eq!(actions.len(), 1);
-    match &actions[0] {
+    match &local_action(cli_action) {
         Action::CloseTabById { id } => {
             assert_eq!(*id, TabId::new(5));
         },
@@ -403,47 +360,34 @@ fn test_close_tab_with_tab_id() {
 #[test]
 fn test_close_tab_without_tab_id() {
     let cli_action = CliAction::CloseTab { tab_id: None };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
-    assert!(result.is_ok());
-    let actions = result.unwrap();
-    assert_eq!(actions.len(), 1);
-    assert!(matches!(actions[0], Action::CloseTab));
+    assert_eq!(local_action(cli_action), Action::CloseTab);
 }
 
 #[test]
 fn test_set_dark_theme_cli_to_action() {
-    let result = crate::actions::actions_from_cli(CliAction::SetDarkTheme, local_paths(), None);
-    let actions = result.expect("SetDarkTheme conversion should succeed");
-    assert_eq!(actions.len(), 1);
-    assert!(matches!(actions[0], Action::SetDarkTheme));
+    assert_eq!(local_action(CliAction::SetDarkTheme), Action::SetDarkTheme);
 }
 
 #[test]
 fn test_set_light_theme_cli_to_action() {
-    let result = crate::actions::actions_from_cli(CliAction::SetLightTheme, local_paths(), None);
-    let actions = result.expect("SetLightTheme conversion should succeed");
-    assert_eq!(actions.len(), 1);
-    assert!(matches!(actions[0], Action::SetLightTheme));
+    assert_eq!(
+        local_action(CliAction::SetLightTheme),
+        Action::SetLightTheme
+    );
 }
 
 #[test]
 fn test_toggle_theme_cli_to_action() {
-    let result = crate::actions::actions_from_cli(CliAction::ToggleTheme, local_paths(), None);
-    let actions = result.expect("ToggleTheme conversion should succeed");
-    assert_eq!(actions.len(), 1);
-    assert!(matches!(actions[0], Action::ToggleTheme));
+    assert_eq!(local_action(CliAction::ToggleTheme), Action::ToggleTheme);
 }
 
-// 21. RenameTab
 #[test]
 fn open_sessions_takes_no_arguments() {
-    let parsed = parse_remote_cli(["yinz", "action", "open-sessions"]).unwrap();
-    let Some(crate::args::Command::Action(action)) = parsed.command else {
-        panic!("expected action")
-    };
-    let actions = crate::actions::actions_from_cli(*action, local_paths(), None).unwrap();
-    assert_eq!(actions, [Action::OpenSessions]);
-    assert!(parse_remote_cli(["yinz", "action", "open-sessions", "work"]).is_err());
+    assert_eq!(
+        local_action(parse_action(&["open-sessions"])),
+        Action::OpenSessions
+    );
+    assert!(parse_cli(["yinz", "action", "open-sessions", "work"]).is_err());
 }
 
 #[test]
@@ -452,11 +396,7 @@ fn test_rename_tab_with_tab_id() {
         name: "my-tab".to_string(),
         tab_id: Some(TabId::new(3)),
     };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
-    assert!(result.is_ok());
-    let actions = result.unwrap();
-    assert_eq!(actions.len(), 1);
-    match &actions[0] {
+    match &local_action(cli_action) {
         Action::RenameTabById { id, name } => {
             assert_eq!(*id, TabId::new(3));
             assert_eq!(name, "my-tab");
@@ -471,7 +411,7 @@ fn test_rename_tab_without_tab_id() {
         name: "my-tab".to_string(),
         tab_id: None,
     };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
+    let result = actions_from_cli(cli_action, local_paths(), None);
     assert!(result.is_ok());
     let actions = result.unwrap();
     assert_eq!(actions.len(), 2);
@@ -479,17 +419,12 @@ fn test_rename_tab_without_tab_id() {
     assert!(matches!(actions[1], Action::TabNameInput { .. }));
 }
 
-// 22. UndoRenameTab
 #[test]
 fn test_undo_rename_tab_with_tab_id() {
     let cli_action = CliAction::UndoRenameTab {
         tab_id: Some(TabId::new(7)),
     };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
-    assert!(result.is_ok());
-    let actions = result.unwrap();
-    assert_eq!(actions.len(), 1);
-    match &actions[0] {
+    match &local_action(cli_action) {
         Action::UndoRenameTabByTabId { id } => {
             assert_eq!(*id, TabId::new(7));
         },
@@ -500,24 +435,15 @@ fn test_undo_rename_tab_with_tab_id() {
 #[test]
 fn test_undo_rename_tab_without_tab_id() {
     let cli_action = CliAction::UndoRenameTab { tab_id: None };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
-    assert!(result.is_ok());
-    let actions = result.unwrap();
-    assert_eq!(actions.len(), 1);
-    assert!(matches!(actions[0], Action::UndoRenameTab));
+    assert_eq!(local_action(cli_action), Action::UndoRenameTab);
 }
 
-// 23. ToggleActiveSyncTab
 #[test]
 fn test_toggle_active_sync_tab_with_tab_id() {
     let cli_action = CliAction::ToggleActiveSyncTab {
         tab_id: Some(TabId::new(2)),
     };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
-    assert!(result.is_ok());
-    let actions = result.unwrap();
-    assert_eq!(actions.len(), 1);
-    match &actions[0] {
+    match &local_action(cli_action) {
         Action::ToggleActiveSyncTabByTabId { id } => {
             assert_eq!(*id, TabId::new(2));
         },
@@ -528,24 +454,15 @@ fn test_toggle_active_sync_tab_with_tab_id() {
 #[test]
 fn test_toggle_active_sync_tab_without_tab_id() {
     let cli_action = CliAction::ToggleActiveSyncTab { tab_id: None };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
-    assert!(result.is_ok());
-    let actions = result.unwrap();
-    assert_eq!(actions.len(), 1);
-    assert!(matches!(actions[0], Action::ToggleActiveSyncTab));
+    assert_eq!(local_action(cli_action), Action::ToggleActiveSyncTab);
 }
 
-// 24. ToggleFloatingPanes
 #[test]
 fn test_toggle_floating_panes_with_tab_id() {
     let cli_action = CliAction::ToggleFloatingPanes {
         tab_id: Some(TabId::new(4)),
     };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
-    assert!(result.is_ok());
-    let actions = result.unwrap();
-    assert_eq!(actions.len(), 1);
-    match &actions[0] {
+    match &local_action(cli_action) {
         Action::ToggleFloatingPanesByTabId { id } => {
             assert_eq!(*id, TabId::new(4));
         },
@@ -556,24 +473,15 @@ fn test_toggle_floating_panes_with_tab_id() {
 #[test]
 fn test_toggle_floating_panes_without_tab_id() {
     let cli_action = CliAction::ToggleFloatingPanes { tab_id: None };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
-    assert!(result.is_ok());
-    let actions = result.unwrap();
-    assert_eq!(actions.len(), 1);
-    assert!(matches!(actions[0], Action::ToggleFloatingPanes));
+    assert_eq!(local_action(cli_action), Action::ToggleFloatingPanes);
 }
 
-// 25. PreviousSwapLayout
 #[test]
 fn test_previous_swap_layout_with_tab_id() {
     let cli_action = CliAction::PreviousSwapLayout {
         tab_id: Some(TabId::new(6)),
     };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
-    assert!(result.is_ok());
-    let actions = result.unwrap();
-    assert_eq!(actions.len(), 1);
-    match &actions[0] {
+    match &local_action(cli_action) {
         Action::PreviousSwapLayoutByTabId { id } => {
             assert_eq!(*id, TabId::new(6));
         },
@@ -584,24 +492,15 @@ fn test_previous_swap_layout_with_tab_id() {
 #[test]
 fn test_previous_swap_layout_without_tab_id() {
     let cli_action = CliAction::PreviousSwapLayout { tab_id: None };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
-    assert!(result.is_ok());
-    let actions = result.unwrap();
-    assert_eq!(actions.len(), 1);
-    assert!(matches!(actions[0], Action::PreviousSwapLayout));
+    assert_eq!(local_action(cli_action), Action::PreviousSwapLayout);
 }
 
-// 26. NextSwapLayout
 #[test]
 fn test_next_swap_layout_with_tab_id() {
     let cli_action = CliAction::NextSwapLayout {
         tab_id: Some(TabId::new(8)),
     };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
-    assert!(result.is_ok());
-    let actions = result.unwrap();
-    assert_eq!(actions.len(), 1);
-    match &actions[0] {
+    match &local_action(cli_action) {
         Action::NextSwapLayoutByTabId { id } => {
             assert_eq!(*id, TabId::new(8));
         },
@@ -612,25 +511,16 @@ fn test_next_swap_layout_with_tab_id() {
 #[test]
 fn test_next_swap_layout_without_tab_id() {
     let cli_action = CliAction::NextSwapLayout { tab_id: None };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
-    assert!(result.is_ok());
-    let actions = result.unwrap();
-    assert_eq!(actions.len(), 1);
-    assert!(matches!(actions[0], Action::NextSwapLayout));
+    assert_eq!(local_action(cli_action), Action::NextSwapLayout);
 }
 
-// 27. MoveTab
 #[test]
 fn test_move_tab_with_tab_id() {
     let cli_action = CliAction::MoveTab {
         direction: Direction::Right,
         tab_id: Some(TabId::new(10)),
     };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
-    assert!(result.is_ok());
-    let actions = result.unwrap();
-    assert_eq!(actions.len(), 1);
-    match &actions[0] {
+    match &local_action(cli_action) {
         Action::MoveTabByTabId { id, direction } => {
             assert_eq!(*id, TabId::new(10));
             assert!(matches!(direction, Direction::Right));
@@ -645,11 +535,7 @@ fn test_move_tab_without_tab_id() {
         direction: Direction::Right,
         tab_id: None,
     };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
-    assert!(result.is_ok());
-    let actions = result.unwrap();
-    assert_eq!(actions.len(), 1);
-    match &actions[0] {
+    match &local_action(cli_action) {
         Action::MoveTab { direction } => {
             assert!(matches!(direction, Direction::Right));
         },
@@ -657,19 +543,16 @@ fn test_move_tab_without_tab_id() {
     }
 }
 
-// 28. ANSI flag tests
-
 #[test]
 fn test_edit_scrollback_with_ansi_flag() {
     let cli_action = CliAction::EditScrollback {
         pane_id: None,
         ansi: true,
     };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
-    assert!(result.is_ok());
-    let actions = result.unwrap();
-    assert_eq!(actions.len(), 1);
-    assert!(matches!(actions[0], Action::EditScrollback { ansi: true }));
+    assert_eq!(
+        local_action(cli_action),
+        Action::EditScrollback { ansi: true }
+    );
 }
 
 #[test]
@@ -678,11 +561,7 @@ fn test_edit_scrollback_with_pane_id_and_ansi() {
         pane_id: Some("terminal_15".to_string()),
         ansi: true,
     };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
-    assert!(result.is_ok());
-    let actions = result.unwrap();
-    assert_eq!(actions.len(), 1);
-    match &actions[0] {
+    match &local_action(cli_action) {
         Action::EditScrollbackByPaneId { pane_id, ansi } => {
             assert_eq!(
                 *pane_id,
@@ -702,11 +581,7 @@ fn test_dump_screen_with_ansi_flag() {
         pane_id: None,
         ansi: true,
     };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
-    assert!(result.is_ok());
-    let actions = result.unwrap();
-    assert_eq!(actions.len(), 1);
-    match &actions[0] {
+    match &local_action(cli_action) {
         Action::DumpScreen {
             ansi,
             include_scrollback,
@@ -727,11 +602,7 @@ fn test_dump_screen_with_pane_id_and_ansi() {
         pane_id: Some("terminal_5".to_string()),
         ansi: true,
     };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
-    assert!(result.is_ok());
-    let actions = result.unwrap();
-    assert_eq!(actions.len(), 1);
-    match &actions[0] {
+    match &local_action(cli_action) {
         Action::DumpScreen { pane_id, ansi, .. } => {
             assert_eq!(
                 *pane_id,
@@ -750,11 +621,7 @@ fn test_focus_pane_id() {
     let cli_action = CliAction::FocusPaneId {
         pane_id: "terminal_7".to_string(),
     };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
-    assert!(result.is_ok());
-    let actions = result.unwrap();
-    assert_eq!(actions.len(), 1);
-    match &actions[0] {
+    match &local_action(cli_action) {
         Action::FocusPaneByPaneId { pane_id } => {
             assert_eq!(
                 *pane_id,
@@ -770,11 +637,7 @@ fn test_focus_pane_id_bare_int() {
     let cli_action = CliAction::FocusPaneId {
         pane_id: "3".to_string(),
     };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
-    assert!(result.is_ok());
-    let actions = result.unwrap();
-    assert_eq!(actions.len(), 1);
-    match &actions[0] {
+    match &local_action(cli_action) {
         Action::FocusPaneByPaneId { pane_id } => {
             assert_eq!(
                 *pane_id,
@@ -790,11 +653,7 @@ fn test_focus_pane_id_plugin() {
     let cli_action = CliAction::FocusPaneId {
         pane_id: "plugin_2".to_string(),
     };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
-    assert!(result.is_ok());
-    let actions = result.unwrap();
-    assert_eq!(actions.len(), 1);
-    match &actions[0] {
+    match &local_action(cli_action) {
         Action::FocusPaneByPaneId { pane_id } => {
             assert_eq!(
                 *pane_id,
@@ -810,25 +669,43 @@ fn test_focus_pane_id_malformed() {
     let cli_action = CliAction::FocusPaneId {
         pane_id: "invalid_id".to_string(),
     };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
+    let result = actions_from_cli(cli_action, local_paths(), None);
     assert!(result.is_err());
 }
 
-fn new_tab_action(layout: Option<PathBuf>, source: Option<&str>) -> CliAction {
-    CliAction::NewTab {
-        name: None,
-        layout,
-        layout_string: source.map(str::to_owned),
-        layout_dir: None,
-        cwd: None,
-        initial_command: vec![],
-        initial_plugin: None,
-        close_on_exit: Default::default(),
-        start_suspended: Default::default(),
-        block_until_exit: false,
-        block_until_exit_success: false,
-        block_until_exit_failure: false,
-        no_focus: false,
+#[test]
+fn plugin_aliases_keep_their_own_cwd_unless_overridden_by_a_pane_or_tab() {
+    use yinz_types::data::CommandOrPlugin;
+    for (args, expected) in [
+        (&["new-pane", "--plugin", "files"][..], None),
+        (
+            &["new-pane", "--plugin", "files", "--cwd", "src"][..],
+            Some("/tmp/src"),
+        ),
+        (&["new-tab", "--initial-plugin", "files"][..], Some("/tmp")),
+    ] {
+        let action = local_action(parse_action(args));
+        let plugin = match &action {
+            Action::NewTiledPluginPane { plugin, .. } => plugin,
+            Action::NewTab {
+                initial_panes: Some(panes),
+                ..
+            } => {
+                let [CommandOrPlugin::Plugin(plugin)] = panes.as_slice() else {
+                    panic!("expected a single plugin, got {panes:?}");
+                };
+                plugin
+            },
+            _ => panic!("expected a plugin pane or a tab, got {action:?}"),
+        };
+        let RunPluginOrAlias::Alias(alias) = plugin else {
+            panic!("expected an alias, got {plugin:?}");
+        };
+        assert_eq!(alias.initial_cwd, expected.map(PathBuf::from));
+        assert_eq!(
+            alias.configuration.as_ref().unwrap().inner()["caller_cwd"],
+            "/tmp"
+        );
     }
 }
 
@@ -836,13 +713,21 @@ fn new_tab_action(layout: Option<PathBuf>, source: Option<&str>) -> CliAction {
 fn new_tabs_preserve_explicit_swap_layouts_through_ipc() {
     use yinz_ipc::client_server_contract::client_server_contract::Action as IpcAction;
 
-    for (layout, count) in [
-        (None, 1),
-        (Some("layout { pane; }"), 1),
-        (Some("layout { tab { pane; }; tab { pane; }; }"), 2),
+    for (args, count) in [
+        (&["new-tab"][..], 1),
+        (&["new-tab", "--layout-string", "layout { pane; }"], 1),
+        (
+            &[
+                "new-tab",
+                "--layout-string",
+                "layout { tab { pane; }; tab { pane; }; }",
+            ],
+            2,
+        ),
     ] {
-        let actions = actions_from_cli(new_tab_action(None, layout), local_paths(), None)
-            .expect("create tab actions");
+        let has_layout = args.len() > 1;
+        let actions =
+            actions_from_cli(parse_action(args), local_paths(), None).expect("create tab actions");
         assert_eq!(actions.len(), count);
         for action in actions {
             let wire = IpcAction::try_from(action).expect("encode tab");
@@ -855,20 +740,20 @@ fn new_tabs_preserve_explicit_swap_layouts_through_ipc() {
                 panic!("expected a NewTab action");
             };
             // Only a request without a layout inherits the session's swaps.
-            assert_eq!(swap_tiled_layouts, layout.map(|_| vec![]));
-            assert_eq!(swap_floating_layouts, layout.map(|_| vec![]));
+            assert_eq!(swap_tiled_layouts, has_layout.then(Vec::new));
+            assert_eq!(swap_floating_layouts, has_layout.then(Vec::new));
         }
     }
 }
 
 #[test]
 fn test_new_tab_with_layout_string() {
-    let cli_action = new_tab_action(None, Some("layout {\n    pane\n    pane\n}\n"));
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
-    assert!(result.is_ok());
-    let actions = result.unwrap();
-    assert_eq!(actions.len(), 1);
-    match &actions[0] {
+    let cli_action = parse_action(&[
+        "new-tab",
+        "--layout-string",
+        "layout {\n    pane\n    pane\n}\n",
+    ]);
+    match &local_action(cli_action) {
         Action::NewTab {
             layout_source: None,
             unresolved_layout_dir: None,
@@ -887,9 +772,46 @@ fn test_new_tab_with_layout_string() {
 }
 
 #[test]
+fn a_multi_tab_layout_keeps_names_commands_and_focus_policy() {
+    for no_focus in [false, true] {
+        let mut args = vec![
+            "new-tab",
+            "--name",
+            "fallback",
+            "--layout-string",
+            r#"layout { tab name="first"; tab; }"#,
+        ];
+        if no_focus {
+            args.push("--no-focus");
+        }
+        args.extend(["--", "echo", "hi"]);
+        let actions = actions_from_cli(parse_action(&args), local_paths(), None).unwrap();
+        assert_eq!(actions.len(), 2);
+        for (index, action) in actions.iter().enumerate() {
+            let Action::NewTab {
+                tab_name,
+                should_change_focus_to_new_tab,
+                initial_panes: Some(panes),
+                ..
+            } = action
+            else {
+                panic!("missing tab or command: {action:?}")
+            };
+            assert_eq!(tab_name.as_deref(), Some(["first", "fallback"][index]));
+            assert_eq!(*should_change_focus_to_new_tab, !no_focus && index == 0);
+            let [yinz_types::data::CommandOrPlugin::Command(command)] = panes.as_slice() else {
+                panic!("expected a single command, got {panes:?}");
+            };
+            assert_eq!(command.command, PathBuf::from("echo"));
+            assert_eq!(command.args, ["hi"]);
+        }
+    }
+}
+
+#[test]
 fn test_new_tab_with_invalid_layout_string() {
-    let cli_action = new_tab_action(None, Some("invalid { kdl"));
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
+    let cli_action = parse_action(&["new-tab", "--layout-string", "invalid { kdl"]);
+    let result = actions_from_cli(cli_action, local_paths(), None);
     let error = result.unwrap_err();
     assert!(error.contains("layout-string"), "{error}");
     assert!(error.contains("invalid { kdl"), "{error}");
@@ -899,26 +821,11 @@ fn test_new_tab_with_invalid_layout_string() {
 fn layout_errors_are_reported_against_the_file_that_failed() {
     let root = tempfile::tempdir().unwrap();
     let layout = root.path().join("broken.kdl");
-    let new_tab = || new_tab_action(Some(layout.clone()), None);
-    let override_layout = || CliAction::OverrideLayout {
-        layout: Some(layout.clone()),
-        layout_string: None,
-        layout_dir: None,
-        retain_existing_terminal_panes: false,
-        retain_existing_plugin_panes: false,
-        apply_only_to_active_tab: false,
-    };
-    let switch_session = || CliAction::SwitchSession {
-        name: "target".into(),
-        tab_position: None,
-        pane_id: None,
-        layout: Some(layout.clone()),
-        layout_string: None,
-        layout_dir: None,
-        cwd: None,
-    };
-    let report =
-        |action| crate::actions::actions_from_cli(action, local_paths(), None).unwrap_err();
+    let path = layout.to_str().unwrap();
+    let new_tab = || parse_action(&["new-tab", "--layout", path]);
+    let override_layout = || parse_action(&["override-layout", path]);
+    let switch_session = || parse_action(&["switch-session", "target", "--layout", path]);
+    let report = |action| actions_from_cli(action, local_paths(), None).unwrap_err();
     std::fs::write(&layout, "layout {\n    pane\n}\n").unwrap();
     std::fs::write(
         root.path().join("broken.swap.kdl"),
@@ -956,11 +863,7 @@ fn test_override_layout_with_layout_string() {
         retain_existing_plugin_panes: false,
         apply_only_to_active_tab: false,
     };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
-    assert!(result.is_ok());
-    let actions = result.unwrap();
-    assert_eq!(actions.len(), 1);
-    match &actions[0] {
+    match &local_action(cli_action) {
         Action::OverrideLayout { tabs, .. } => {
             assert!(!tabs.is_empty());
         },
@@ -970,7 +873,7 @@ fn test_override_layout_with_layout_string() {
 
 #[test]
 fn test_override_layout_with_invalid_layout_string() {
-    let error = crate::actions::actions_from_cli(
+    let error = actions_from_cli(
         CliAction::OverrideLayout {
             layout: None,
             layout_string: Some("invalid { kdl".into()),
@@ -998,11 +901,7 @@ fn test_switch_session_with_layout_string() {
         layout_dir: None,
         cwd: None,
     };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
-    assert!(result.is_ok());
-    let actions = result.unwrap();
-    assert_eq!(actions.len(), 1);
-    match &actions[0] {
+    match &local_action(cli_action) {
         Action::SwitchSession { layout, .. } => {
             assert!(matches!(
                 layout,
@@ -1024,7 +923,7 @@ fn test_switch_session_with_invalid_layout_string() {
         layout_dir: None,
         cwd: None,
     };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
+    let result = actions_from_cli(cli_action, local_paths(), None);
     let error = result.unwrap_err();
     assert!(error.contains("layout-string"), "{error}");
     assert!(error.contains("invalid { kdl"), "{error}");
@@ -1072,7 +971,7 @@ fn remote_new_pane(command: Vec<String>, cwd: Option<PathBuf>) -> CliAction {
 }
 
 fn tiled_run_command(cli_action: CliAction) -> RunCommandAction {
-    let actions = crate::actions::actions_from_cli(cli_action, local_paths(), None)
+    let actions = actions_from_cli(cli_action, local_paths(), None)
         .expect("the cli action should be accepted");
     match &actions[0] {
         Action::NewTiledPane {
@@ -1125,62 +1024,16 @@ fn an_explicit_cwd_reaches_a_remote_pane_untouched() {
 /// getting its shell from the server, not from an empty `RunCommandAction`.
 #[test]
 fn a_local_pane_with_no_command_is_still_commandless() {
-    let mut cli_action = remote_new_pane(vec![], None);
-    if let CliAction::NewPane { remote_host, .. } = &mut cli_action {
-        *remote_host = None;
-    }
-    let actions = crate::actions::actions_from_cli(cli_action, local_paths(), None)
-        .expect("the cli action should be accepted");
-    match &actions[0] {
+    match local_action(parse_action(&["new-pane"])) {
         Action::NewTiledPane { command, .. } => assert!(command.is_none()),
         other => panic!("expected a tiled pane, got {other:?}"),
     }
 }
 
-// Tab-targeting for pane creation commands
-
 #[test]
 fn test_new_pane_tiled_with_tab_id() {
-    let cli_action = CliAction::NewPane {
-        remote_host: None,
-
-        direction: Some(Direction::Right),
-        command: vec![],
-        plugin: None,
-        cwd: None,
-        floating: false,
-        in_place: false,
-        close_replaced_pane: false,
-        pane_id: None,
-        name: None,
-        close_on_exit: false,
-        start_suspended: false,
-        configuration: None,
-        configuration_json: None,
-        skip_plugin_cache: false,
-        x: None,
-        y: None,
-        width: None,
-        height: None,
-        pinned: None,
-        overlay: None,
-        modal: None,
-        stacked: false,
-        blocking: false,
-        block_until_exit_success: false,
-        block_until_exit_failure: false,
-        block_until_exit: false,
-        unblock_condition: None,
-        near_current_pane: false,
-        no_focus: false,
-        borderless: None,
-        tab_id: Some(TabId::new(3)),
-    };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
-    assert!(result.is_ok());
-    let actions = result.unwrap();
-    assert_eq!(actions.len(), 1);
-    match &actions[0] {
+    let cli_action = parse_action(&["new-pane", "--direction", "right", "--tab-id", "3"]);
+    match &local_action(cli_action) {
         Action::NewTiledPane { tab_id, .. } => {
             assert_eq!(*tab_id, Some(TabId::new(3)));
         },
@@ -1190,46 +1043,8 @@ fn test_new_pane_tiled_with_tab_id() {
 
 #[test]
 fn test_new_pane_tiled_without_tab_id() {
-    let cli_action = CliAction::NewPane {
-        remote_host: None,
-
-        direction: None,
-        command: vec![],
-        plugin: None,
-        cwd: None,
-        floating: false,
-        in_place: false,
-        close_replaced_pane: false,
-        pane_id: None,
-        name: None,
-        close_on_exit: false,
-        start_suspended: false,
-        configuration: None,
-        configuration_json: None,
-        skip_plugin_cache: false,
-        x: None,
-        y: None,
-        width: None,
-        height: None,
-        pinned: None,
-        overlay: None,
-        modal: None,
-        stacked: false,
-        blocking: false,
-        block_until_exit_success: false,
-        block_until_exit_failure: false,
-        block_until_exit: false,
-        unblock_condition: None,
-        near_current_pane: false,
-        no_focus: false,
-        borderless: None,
-        tab_id: None,
-    };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
-    assert!(result.is_ok());
-    let actions = result.unwrap();
-    assert_eq!(actions.len(), 1);
-    match &actions[0] {
+    let cli_action = parse_action(&["new-pane"]);
+    match &local_action(cli_action) {
         Action::NewTiledPane { tab_id, .. } => {
             assert_eq!(*tab_id, None);
         },
@@ -1239,46 +1054,14 @@ fn test_new_pane_tiled_without_tab_id() {
 
 #[test]
 fn test_new_in_place_pane_with_pane_id_to_replace() {
-    let cli_action = CliAction::NewPane {
-        remote_host: None,
-
-        direction: None,
-        command: vec![],
-        plugin: None,
-        cwd: None,
-        floating: false,
-        in_place: true,
-        close_replaced_pane: true,
-        pane_id: Some("terminal_4".to_string()),
-        name: None,
-        close_on_exit: false,
-        start_suspended: false,
-        configuration: None,
-        configuration_json: None,
-        skip_plugin_cache: false,
-        x: None,
-        y: None,
-        width: None,
-        height: None,
-        pinned: None,
-        overlay: None,
-        modal: None,
-        stacked: false,
-        blocking: false,
-        block_until_exit_success: false,
-        block_until_exit_failure: false,
-        block_until_exit: false,
-        unblock_condition: None,
-        near_current_pane: false,
-        no_focus: false,
-        borderless: None,
-        tab_id: None,
-    };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
-    assert!(result.is_ok());
-    let actions = result.unwrap();
-    assert_eq!(actions.len(), 1);
-    match &actions[0] {
+    let cli_action = parse_action(&[
+        "new-pane",
+        "--in-place",
+        "--close-replaced-pane",
+        "--pane-id",
+        "terminal_4",
+    ]);
+    match &local_action(cli_action) {
         Action::NewInPlacePane {
             pane_id_to_replace, ..
         } => {
@@ -1295,88 +1078,16 @@ fn test_new_in_place_pane_with_pane_id_to_replace() {
 
 #[test]
 fn test_new_in_place_pane_with_malformed_pane_id() {
-    let cli_action = CliAction::NewPane {
-        remote_host: None,
-
-        direction: None,
-        command: vec![],
-        plugin: None,
-        cwd: None,
-        floating: false,
-        in_place: true,
-        close_replaced_pane: false,
-        pane_id: Some("not_a_pane".to_string()),
-        name: None,
-        close_on_exit: false,
-        start_suspended: false,
-        configuration: None,
-        configuration_json: None,
-        skip_plugin_cache: false,
-        x: None,
-        y: None,
-        width: None,
-        height: None,
-        pinned: None,
-        overlay: None,
-        modal: None,
-        stacked: false,
-        blocking: false,
-        block_until_exit_success: false,
-        block_until_exit_failure: false,
-        block_until_exit: false,
-        unblock_condition: None,
-        near_current_pane: false,
-        no_focus: false,
-        borderless: None,
-        tab_id: None,
-    };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
+    let cli_action = parse_action(&["new-pane", "--in-place", "--pane-id", "not_a_pane"]);
+    let result = actions_from_cli(cli_action, local_paths(), None);
     assert!(result.is_err());
     assert!(result.unwrap_err().contains("Malformed pane id"));
 }
 
 #[test]
 fn test_new_pane_floating_with_tab_id() {
-    let cli_action = CliAction::NewPane {
-        remote_host: None,
-
-        direction: None,
-        command: vec![],
-        plugin: None,
-        cwd: None,
-        floating: true,
-        in_place: false,
-        close_replaced_pane: false,
-        pane_id: None,
-        name: None,
-        close_on_exit: false,
-        start_suspended: false,
-        configuration: None,
-        configuration_json: None,
-        skip_plugin_cache: false,
-        x: None,
-        y: None,
-        width: None,
-        height: None,
-        pinned: None,
-        overlay: None,
-        modal: None,
-        stacked: false,
-        blocking: false,
-        block_until_exit_success: false,
-        block_until_exit_failure: false,
-        block_until_exit: false,
-        unblock_condition: None,
-        near_current_pane: false,
-        no_focus: false,
-        borderless: None,
-        tab_id: Some(TabId::new(5)),
-    };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
-    assert!(result.is_ok());
-    let actions = result.unwrap();
-    assert_eq!(actions.len(), 1);
-    match &actions[0] {
+    let cli_action = parse_action(&["new-pane", "--floating", "--tab-id", "5"]);
+    match &local_action(cli_action) {
         Action::NewFloatingPane { tab_id, .. } => {
             assert_eq!(*tab_id, Some(TabId::new(5)));
         },
@@ -1386,46 +1097,8 @@ fn test_new_pane_floating_with_tab_id() {
 
 #[test]
 fn test_new_pane_stacked_with_tab_id() {
-    let cli_action = CliAction::NewPane {
-        remote_host: None,
-
-        direction: None,
-        command: vec!["ls".into()],
-        plugin: None,
-        cwd: None,
-        floating: false,
-        in_place: false,
-        close_replaced_pane: false,
-        pane_id: None,
-        name: None,
-        close_on_exit: false,
-        start_suspended: false,
-        configuration: None,
-        configuration_json: None,
-        skip_plugin_cache: false,
-        x: None,
-        y: None,
-        width: None,
-        height: None,
-        pinned: None,
-        overlay: None,
-        modal: None,
-        stacked: true,
-        blocking: false,
-        block_until_exit_success: false,
-        block_until_exit_failure: false,
-        block_until_exit: false,
-        unblock_condition: None,
-        near_current_pane: false,
-        no_focus: false,
-        borderless: None,
-        tab_id: Some(TabId::new(1)),
-    };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
-    assert!(result.is_ok());
-    let actions = result.unwrap();
-    assert_eq!(actions.len(), 1);
-    match &actions[0] {
+    let cli_action = parse_action(&["new-pane", "--stacked", "--tab-id", "1", "--", "ls"]);
+    match &local_action(cli_action) {
         Action::NewStackedPane { tab_id, .. } => {
             assert_eq!(*tab_id, Some(TabId::new(1)));
         },
@@ -1438,7 +1111,7 @@ fn test_new_pane_stacked_with_tab_id() {
 #[test]
 fn reconfigure_takes_a_fragment_and_refuses_one_that_does_not_parse() {
     let reconfigure = |kdl: &str, write: bool| {
-        crate::actions::actions_from_cli(
+        actions_from_cli(
             CliAction::Reconfigure {
                 kdl: Some(kdl.to_owned()),
                 file: None,
@@ -1646,7 +1319,7 @@ fn underline_metrics_reconfigure_file_ignores_unused_switch_swap() {
     let mut config = Config::default();
     config.options.layout_dir = Some(directory.path().to_owned());
     let preflight = || {
-        crate::actions::actions_from_cli(
+        actions_from_cli(
             CliAction::Reconfigure {
                 kdl: None,
                 file: Some(fragment_file.clone()),
@@ -1695,7 +1368,7 @@ fn underline_metrics_reconfigure_file_ignores_unused_switch_swap() {
 #[test]
 fn set_hook_is_a_hooks_fragment() {
     let set_hook = |point: &str, url: &str| {
-        crate::actions::actions_from_cli(
+        actions_from_cli(
             CliAction::SetHook {
                 point: point.to_owned(),
                 url: url.to_owned(),
@@ -1962,7 +1635,7 @@ fn a_hook_event_too_big_to_hand_round_is_cut_rather_than_dropped() {
 #[test]
 fn agent_report_sets_or_clears_without_reading_cwd() {
     let report = |state: Option<&str>, clear: bool| {
-        crate::actions::actions_from_cli(
+        actions_from_cli(
             CliAction::AgentReport {
                 pane_id: Some("terminal_4".to_owned()),
                 kind: Some(" Codex ".to_owned()),
@@ -2016,7 +1689,7 @@ fn agent_report_sets_or_clears_without_reading_cwd() {
 #[test]
 fn agent_report_carries_the_run_id_it_was_given() {
     let report = |run_id: Option<&str>| {
-        crate::actions::actions_from_cli(
+        actions_from_cli(
             CliAction::AgentReport {
                 pane_id: Some("terminal_4".to_owned()),
                 kind: None,
@@ -2049,42 +1722,22 @@ fn agent_report_carries_the_run_id_it_was_given() {
 #[test]
 fn blocking_flags_map_to_their_unblock_condition() {
     let build = |success: bool, failure: bool, any: bool, direct: Option<UnblockCondition>| {
-        let cli_action = CliAction::NewPane {
-            remote_host: None,
-
-            direction: None,
-            command: vec!["ls".into()],
-            plugin: None,
-            cwd: None,
-            floating: false,
-            in_place: false,
-            close_replaced_pane: false,
-            pane_id: None,
-            name: None,
-            close_on_exit: false,
-            start_suspended: false,
-            configuration: None,
-            configuration_json: None,
-            skip_plugin_cache: false,
-            x: None,
-            y: None,
-            width: None,
-            height: None,
-            pinned: None,
-            overlay: None,
-            modal: None,
-            stacked: false,
-            blocking: false,
-            block_until_exit_success: success,
-            block_until_exit_failure: failure,
-            block_until_exit: any,
-            unblock_condition: direct,
-            near_current_pane: false,
-            no_focus: false,
-            borderless: None,
-            tab_id: None,
+        let mut cli_action = parse_action(&["new-pane", "--", "ls"]);
+        let CliAction::NewPane {
+            block_until_exit_success,
+            block_until_exit_failure,
+            block_until_exit,
+            unblock_condition,
+            ..
+        } = &mut cli_action
+        else {
+            panic!("expected new-pane")
         };
-        let actions = crate::actions::actions_from_cli(cli_action, local_paths(), None).unwrap();
+        *block_until_exit_success = success;
+        *block_until_exit_failure = failure;
+        *block_until_exit = any;
+        *unblock_condition = direct;
+        let actions = actions_from_cli(cli_action, local_paths(), None).unwrap();
         match actions.as_slice() {
             [Action::NewBlockingPane {
                 unblock_condition, ..
@@ -2113,46 +1766,8 @@ fn blocking_flags_map_to_their_unblock_condition() {
 
 #[test]
 fn test_new_pane_blocking_with_tab_id() {
-    let cli_action = CliAction::NewPane {
-        remote_host: None,
-
-        direction: None,
-        command: vec!["ls".into()],
-        plugin: None,
-        cwd: None,
-        floating: false,
-        in_place: false,
-        close_replaced_pane: false,
-        pane_id: None,
-        name: None,
-        close_on_exit: false,
-        start_suspended: false,
-        configuration: None,
-        configuration_json: None,
-        skip_plugin_cache: false,
-        x: None,
-        y: None,
-        width: None,
-        height: None,
-        pinned: None,
-        overlay: None,
-        modal: None,
-        stacked: false,
-        blocking: true,
-        block_until_exit_success: false,
-        block_until_exit_failure: false,
-        block_until_exit: false,
-        unblock_condition: None,
-        near_current_pane: false,
-        no_focus: false,
-        borderless: None,
-        tab_id: Some(TabId::new(2)),
-    };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
-    assert!(result.is_ok());
-    let actions = result.unwrap();
-    assert_eq!(actions.len(), 1);
-    match &actions[0] {
+    let cli_action = parse_action(&["new-pane", "--blocking", "--tab-id", "2", "--", "ls"]);
+    match &local_action(cli_action) {
         Action::NewBlockingPane { tab_id, .. } => {
             assert_eq!(*tab_id, Some(TabId::new(2)));
         },
@@ -2162,31 +1777,8 @@ fn test_new_pane_blocking_with_tab_id() {
 
 #[test]
 fn test_edit_with_tab_id() {
-    let cli_action = CliAction::Edit {
-        file: PathBuf::from("/tmp/test.rs"),
-        direction: None,
-        line_number: None,
-        floating: false,
-        in_place: false,
-        close_replaced_pane: false,
-        cwd: None,
-        x: None,
-        y: None,
-        width: None,
-        height: None,
-        pinned: None,
-        overlay: None,
-        modal: None,
-        near_current_pane: false,
-        no_focus: false,
-        borderless: None,
-        tab_id: Some(TabId::new(4)),
-    };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
-    assert!(result.is_ok());
-    let actions = result.unwrap();
-    assert_eq!(actions.len(), 1);
-    match &actions[0] {
+    let cli_action = parse_action(&["edit", "/tmp/test.rs", "--tab-id", "4"]);
+    match &local_action(cli_action) {
         Action::EditFile { tab_id, .. } => {
             assert_eq!(*tab_id, Some(TabId::new(4)));
         },
@@ -2196,31 +1788,8 @@ fn test_edit_with_tab_id() {
 
 #[test]
 fn test_edit_without_tab_id() {
-    let cli_action = CliAction::Edit {
-        file: PathBuf::from("/tmp/test.rs"),
-        direction: None,
-        line_number: None,
-        floating: false,
-        in_place: false,
-        close_replaced_pane: false,
-        cwd: None,
-        x: None,
-        y: None,
-        width: None,
-        height: None,
-        pinned: None,
-        overlay: None,
-        modal: None,
-        near_current_pane: false,
-        no_focus: false,
-        borderless: None,
-        tab_id: None,
-    };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
-    assert!(result.is_ok());
-    let actions = result.unwrap();
-    assert_eq!(actions.len(), 1);
-    match &actions[0] {
+    let cli_action = parse_action(&["edit", "/tmp/test.rs"]);
+    match &local_action(cli_action) {
         Action::EditFile { tab_id, .. } => {
             assert_eq!(*tab_id, None);
         },
@@ -2230,46 +1799,8 @@ fn test_edit_without_tab_id() {
 
 #[test]
 fn test_new_pane_plugin_tiled_with_tab_id() {
-    let cli_action = CliAction::NewPane {
-        remote_host: None,
-
-        direction: None,
-        command: vec![],
-        plugin: Some("yinz:strider".into()),
-        cwd: None,
-        floating: false,
-        in_place: false,
-        close_replaced_pane: false,
-        pane_id: None,
-        name: None,
-        close_on_exit: false,
-        start_suspended: false,
-        configuration: None,
-        configuration_json: None,
-        skip_plugin_cache: false,
-        x: None,
-        y: None,
-        width: None,
-        height: None,
-        pinned: None,
-        overlay: None,
-        modal: None,
-        stacked: false,
-        blocking: false,
-        block_until_exit_success: false,
-        block_until_exit_failure: false,
-        block_until_exit: false,
-        unblock_condition: None,
-        near_current_pane: false,
-        no_focus: false,
-        borderless: None,
-        tab_id: Some(TabId::new(2)),
-    };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
-    assert!(result.is_ok());
-    let actions = result.unwrap();
-    assert_eq!(actions.len(), 1);
-    match &actions[0] {
+    let cli_action = parse_action(&["new-pane", "--plugin", "yinz:strider", "--tab-id", "2"]);
+    match &local_action(cli_action) {
         Action::NewTiledPluginPane { tab_id, .. } => {
             assert_eq!(*tab_id, Some(TabId::new(2)));
         },
@@ -2279,46 +1810,15 @@ fn test_new_pane_plugin_tiled_with_tab_id() {
 
 #[test]
 fn test_new_pane_plugin_floating_with_tab_id() {
-    let cli_action = CliAction::NewPane {
-        remote_host: None,
-
-        direction: None,
-        command: vec![],
-        plugin: Some("yinz:strider".into()),
-        cwd: None,
-        floating: true,
-        in_place: false,
-        close_replaced_pane: false,
-        pane_id: None,
-        name: None,
-        close_on_exit: false,
-        start_suspended: false,
-        configuration: None,
-        configuration_json: None,
-        skip_plugin_cache: false,
-        x: None,
-        y: None,
-        width: None,
-        height: None,
-        pinned: None,
-        overlay: None,
-        modal: None,
-        stacked: false,
-        blocking: false,
-        block_until_exit_success: false,
-        block_until_exit_failure: false,
-        block_until_exit: false,
-        unblock_condition: None,
-        near_current_pane: false,
-        no_focus: false,
-        borderless: None,
-        tab_id: Some(TabId::new(1)),
-    };
-    let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
-    assert!(result.is_ok());
-    let actions = result.unwrap();
-    assert_eq!(actions.len(), 1);
-    match &actions[0] {
+    let cli_action = parse_action(&[
+        "new-pane",
+        "--floating",
+        "--plugin",
+        "yinz:strider",
+        "--tab-id",
+        "1",
+    ]);
+    match &local_action(cli_action) {
         Action::NewFloatingPluginPane { tab_id, .. } => {
             assert_eq!(*tab_id, Some(TabId::new(1)));
         },
@@ -2536,7 +2036,7 @@ mod props {
     fn each_cli_action_maps_to_its_expected_action_variant(tc: hegel::TestCase) {
         let (spelling, parsed) = tc.draw(pane_id_spelling());
         for (which, (expected_with, expected_without)) in EXPECTED_ACTIONS.iter().enumerate() {
-            let with = crate::actions::actions_from_cli(
+            let with = actions_from_cli(
                 cli_action_with_pane_id(which, Some(spelling.clone())),
                 cwd(),
                 None,
@@ -2551,12 +2051,8 @@ mod props {
                 with[0]
             );
             if which < PANE_ID_OPTIONAL_ACTIONS {
-                let without = crate::actions::actions_from_cli(
-                    cli_action_with_pane_id(which, None),
-                    cwd(),
-                    None,
-                )
-                .unwrap();
+                let without =
+                    actions_from_cli(cli_action_with_pane_id(which, None), cwd(), None).unwrap();
                 assert_eq!(
                     variant_name(&without[0]),
                     *expected_without,
@@ -2617,7 +2113,7 @@ mod props {
     fn a_pane_id_bearing_cli_action_always_yields_exactly_one_action(tc: hegel::TestCase) {
         let (spelling, _) = tc.draw(pane_id_spelling());
         for which in 0..PANE_ID_ACTIONS {
-            let with = crate::actions::actions_from_cli(
+            let with = actions_from_cli(
                 cli_action_with_pane_id(which, Some(spelling.clone())),
                 cwd(),
                 None,
@@ -2626,11 +2122,7 @@ mod props {
             if which < PANE_ID_OPTIONAL_ACTIONS {
                 cases.push((
                     "without",
-                    crate::actions::actions_from_cli(
-                        cli_action_with_pane_id(which, None),
-                        cwd(),
-                        None,
-                    ),
+                    actions_from_cli(cli_action_with_pane_id(which, None), cwd(), None),
                 ));
             }
             for (label, result) in &cases {
@@ -2658,12 +2150,12 @@ mod props {
     fn equivalent_pane_id_spellings_produce_the_same_action(tc: hegel::TestCase) {
         let n = tc.draw(generators::integers::<u32>());
         for which in 0..PANE_ID_ACTIONS {
-            let bare = crate::actions::actions_from_cli(
+            let bare = actions_from_cli(
                 cli_action_with_pane_id(which, Some(format!("{}", n))),
                 cwd(),
                 None,
             );
-            let prefixed = crate::actions::actions_from_cli(
+            let prefixed = actions_from_cli(
                 cli_action_with_pane_id(which, Some(format!("terminal_{}", n))),
                 cwd(),
                 None,
@@ -2686,12 +2178,12 @@ mod props {
         tc.assume(first_id != second_id);
 
         for which in 0..PANE_ID_ACTIONS {
-            let a = crate::actions::actions_from_cli(
+            let a = actions_from_cli(
                 cli_action_with_pane_id(which, Some(first.clone())),
                 cwd(),
                 None,
             );
-            let b = crate::actions::actions_from_cli(
+            let b = actions_from_cli(
                 cli_action_with_pane_id(which, Some(second.clone())),
                 cwd(),
                 None,
@@ -2703,11 +2195,7 @@ mod props {
                 which, first, second
             );
             if which < PANE_ID_OPTIONAL_ACTIONS {
-                let none = crate::actions::actions_from_cli(
-                    cli_action_with_pane_id(which, None),
-                    cwd(),
-                    None,
-                );
+                let none = actions_from_cli(cli_action_with_pane_id(which, None), cwd(), None);
                 assert_ne!(
                     a, none,
                     "action {} with pane id {:?} is indistinguishable from without one",
@@ -2732,7 +2220,7 @@ mod props {
             "Malformed pane id: {spelling}, expecting either a bare integer (eg. 1), a terminal pane id (eg. terminal_1) or a plugin pane id (eg. plugin_1)"
         );
         for which in 0..PANE_ID_ACTIONS {
-            let result = crate::actions::actions_from_cli(
+            let result = actions_from_cli(
                 cli_action_with_pane_id(which, Some(spelling.to_owned())),
                 cwd(),
                 None,
@@ -2918,17 +2406,12 @@ mod props {
 #[test]
 fn remote_action_paths_preserve_the_server_namespace() {
     for cwd in [None, Some("relative/work")] {
-        let mut args = vec!["yinz", "action", "new-pane"];
+        let mut args = vec!["new-pane"];
         if let Some(cwd) = cwd {
             args.extend(["--cwd", cwd]);
         }
         args.extend(["--", "/usr/bin/true"]);
-        let parsed = parse_remote_cli(args).unwrap();
-        let Some(crate::args::Command::Action(action)) = parsed.command else {
-            panic!("expected action")
-        };
-        let actions =
-            crate::actions::actions_from_cli(*action, PathResolution::Session, None).unwrap();
+        let actions = actions_from_cli(parse_action(&args), PathResolution::Session, None).unwrap();
         let Action::NewTiledPane {
             command: Some(command),
             ..
@@ -2938,11 +2421,8 @@ fn remote_action_paths_preserve_the_server_namespace() {
         };
         assert_eq!(command.cwd, cwd.map(PathBuf::from));
     }
-    let parsed = parse_remote_cli(["yinz", "action", "edit", "relative/file.rs"]).unwrap();
-    let Some(crate::args::Command::Action(action)) = parsed.command else {
-        panic!("expected action")
-    };
-    let actions = crate::actions::actions_from_cli(*action, PathResolution::Session, None).unwrap();
+    let action = parse_action(&["edit", "relative/file.rs"]);
+    let actions = actions_from_cli(action, PathResolution::Session, None).unwrap();
     let Action::EditFile { payload, .. } = &actions[0] else {
         panic!("expected editor")
     };
@@ -2952,20 +2432,14 @@ fn remote_action_paths_preserve_the_server_namespace() {
 
 #[test]
 fn remote_plugin_locations_resolve_against_an_explicit_cwd() {
-    let parsed = parse_remote_cli([
-        "yinz",
-        "action",
+    let action = parse_action(&[
         "new-pane",
         "--cwd",
         "/srv/project",
         "--plugin",
         "file:relative/plugin.kdl",
-    ])
-    .unwrap();
-    let Some(crate::args::Command::Action(action)) = parsed.command else {
-        panic!("expected action")
-    };
-    let actions = crate::actions::actions_from_cli(*action, PathResolution::Session, None).unwrap();
+    ]);
+    let actions = actions_from_cli(action, PathResolution::Session, None).unwrap();
     let Action::NewTiledPluginPane { plugin, .. } = &actions[0] else {
         panic!("expected plugin: {:?}", actions[0])
     };
@@ -2979,18 +2453,8 @@ fn remote_plugin_locations_resolve_against_an_explicit_cwd() {
 
 #[test]
 fn remote_plugin_locations_do_not_resolve_local_files() {
-    let parsed = parse_remote_cli([
-        "yinz",
-        "action",
-        "launch-plugin",
-        "--",
-        "file:relative/plugin.kdl",
-    ])
-    .unwrap();
-    let Some(crate::args::Command::Action(action)) = parsed.command else {
-        panic!("expected action")
-    };
-    let actions = crate::actions::actions_from_cli(*action, PathResolution::Session, None).unwrap();
+    let action = parse_action(&["launch-plugin", "--", "file:relative/plugin.kdl"]);
+    let actions = actions_from_cli(action, PathResolution::Session, None).unwrap();
     let Action::LaunchPlugin { plugin, cwd, .. } = &actions[0] else {
         panic!("expected plugin")
     };
@@ -3009,19 +2473,13 @@ fn remote_switch_session_sends_the_local_layouts_text() {
     let layout = dir.join("local.kdl");
     let source = "layout { pane; }\n";
     std::fs::write(&layout, source).unwrap();
-    let parsed = parse_remote_cli([
-        "yinz",
-        "action",
+    let action = parse_action(&[
         "switch-session",
         "other",
         "--layout",
         layout.to_str().unwrap(),
-    ])
-    .unwrap();
-    let Some(crate::args::Command::Action(action)) = parsed.command else {
-        panic!("expected action")
-    };
-    let actions = crate::actions::actions_from_cli(*action, PathResolution::Session, None).unwrap();
+    ]);
+    let actions = actions_from_cli(action, PathResolution::Session, None).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     let Action::SwitchSession {
         layout: Some(yinz_types::data::LayoutInfo::Stringified(sent)),
@@ -3033,7 +2491,7 @@ fn remote_switch_session_sends_the_local_layouts_text() {
     assert_eq!(sent, source);
 }
 
-fn parse_remote_cli<I, S>(args: I) -> Result<crate::args::CliArgs, clap::Error>
+fn parse_cli<I, S>(args: I) -> Result<crate::args::CliArgs, clap::Error>
 where
     I: IntoIterator<Item = S>,
     S: Into<String>,
@@ -3045,11 +2503,7 @@ where
 
 #[test]
 fn new_tab_without_a_layout_passes_its_directory_to_the_session() {
-    let mut action = new_tab_action(None, None);
-    let CliAction::NewTab { cwd, .. } = &mut action else {
-        unreachable!()
-    };
-    *cwd = Some("subdir".into());
+    let action = parse_action(&["new-tab", "--cwd", "subdir"]);
     for (paths, expected) in [
         (local_paths(), "/tmp/subdir"),
         (PathResolution::Session, "subdir"),
@@ -3071,7 +2525,7 @@ fn new_tab_without_a_layout_passes_its_directory_to_the_session() {
 fn a_missing_explicit_tab_layout_fails_instead_of_opening_the_default() {
     let dir = tempfile::tempdir().unwrap();
     let layout = dir.path().join("custom.kdl");
-    let action = new_tab_action(Some(layout.clone()), None);
+    let action = parse_action(&["new-tab", "--layout", layout.to_str().unwrap()]);
     let error = actions_from_cli(action, local_paths(), None).unwrap_err();
     assert!(error.contains(&layout.display().to_string()), "{error}");
 }

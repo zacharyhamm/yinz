@@ -223,6 +223,3 @@ fn edit_scrollback() {
 
 #[path = "unit/web.rs"]
 mod web;
-
-#[path = "unit/hook_fixtures.rs"]
-mod hook_fixtures;

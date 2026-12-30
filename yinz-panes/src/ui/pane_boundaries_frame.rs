@@ -1653,7 +1653,7 @@ impl PaneFrame {
         };
         Ok(res)
     }
-    pub fn clicked_on_pinned(&mut self, position: Position) -> bool {
+    pub fn clicked_on_pinned(&self, position: Position) -> bool {
         if !self.is_floating
             || !self.is_selectable
             || !self.show_pinned_indication

@@ -889,10 +889,7 @@ impl<'a> PaneContentsAndUi<'a> {
     fn frame_color_state(&self, client_id: ClientId) -> FrameColorState {
         FrameColorState {
             host_colors: self.pane.host_colors(),
-            frame_color_override: self
-                .pane
-                .frame_color_override(client_id)
-                .map(|color| (color, self.pane.frame_color_override_strength(client_id))),
+            frame_color_override: self.pane.frame_color_override(client_id),
             waiting_pulse: self.pane.waiting_pulse(),
             pane_is_focused: self.focused_clients.contains(&client_id),
             pane_is_in_group: self

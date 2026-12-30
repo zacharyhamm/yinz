@@ -1136,7 +1136,7 @@ fn checked_native_preparation_and_server_loader_agree_on_bare_default() {
             };
             assert_eq!(Path::new(&path), expected_path);
             assert_eq!(metadata.tabs[0].name.as_deref(), Some(tab));
-            assert_eq!(layout.tabs()[0].0.as_deref(), Some(tab));
+            assert_eq!(layout.tabs[0].0.as_deref(), Some(tab));
             assert_eq!(config.terminal.underline_thickness, Some(thickness));
             assert_eq!(options.pane_frames, Some(false));
         } else {

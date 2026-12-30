@@ -2439,11 +2439,7 @@ impl Tab {
         // there back and then refuses, and the screenful it gave up has to be repainted all the
         // same. Without this that press left a ghost of it over the panes underneath.
         let was_expanded = self.overlay_panes.fullscreen_is_active();
-        let toggled = if covers_ui {
-            self.overlay_panes.toggle_pane_no_ui_fullscreen(pane_id)
-        } else {
-            self.overlay_panes.toggle_pane_fullscreen(pane_id)
-        };
+        let toggled = self.overlay_panes.toggle_fullscreen_of(pane_id, covers_ui);
         if toggled || was_expanded {
             // the overlay is painted last, over a tab that has just had a screenful of it taken
             // away, so everything it was covering has to be asked for again
@@ -2469,12 +2465,8 @@ impl Tab {
         // the keystroke being answered
         let was_expanded = self.overlay_panes.fullscreen_is_active();
         let claimed = if on_an_overlay {
-            if covers_ui {
-                self.overlay_panes
-                    .toggle_active_pane_no_ui_fullscreen(client_id)
-            } else {
-                self.overlay_panes.toggle_active_pane_fullscreen(client_id)
-            }
+            self.overlay_panes
+                .toggle_active_fullscreen(client_id, covers_ui)
         } else {
             self.overlay_panes.unset_fullscreen()
         };
@@ -2485,69 +2477,40 @@ impl Tab {
         on_an_overlay || claimed
     }
     pub fn toggle_active_pane_fullscreen(&mut self, client_id: ClientId) {
-        if self.active_overlay_takes_fullscreen(client_id, false) {
-            return;
-        }
-        if self.floating_panes.fullscreen_is_active()
-            || (self.floating_panes.panes_are_visible() && self.floating_panes.has_active_panes())
-        {
-            self.floating_panes.toggle_active_pane_fullscreen(client_id);
-            self.set_force_render();
-            self.set_should_clear_display_before_rendering();
-            return;
-        }
-        if self.floating_panes.panes_are_visible() {
-            return;
-        }
-        self.dissolve_stack_lists_for_classic_mutation();
-        self.tiled_panes.toggle_active_pane_fullscreen(client_id);
-    }
-    pub fn toggle_pane_fullscreen(&mut self, pane_id: PaneId) {
-        if self.overlay_takes_fullscreen(pane_id, false) {
-            return;
-        }
-        if self.floating_panes.panes_contain(&pane_id) {
-            self.floating_panes.toggle_pane_fullscreen(pane_id);
-            self.set_force_render();
-            self.set_should_clear_display_before_rendering();
-            return;
-        }
-        if self.pane_is_hidden_stack_list_member(&pane_id) {
-            self.make_hidden_stack_list_member_visible(pane_id);
-        }
-        self.dissolve_stack_lists_for_classic_mutation();
-        if self.tiled_panes.panes_contain(&pane_id) {
-            self.tiled_panes.toggle_pane_fullscreen(pane_id);
-        } else {
-            log::error!("No tiled pane with id: {:?} found", pane_id);
-        }
+        self.toggle_active_fullscreen(client_id, false);
     }
     pub fn toggle_active_pane_no_ui_fullscreen(&mut self, client_id: ClientId) {
-        if self.active_overlay_takes_fullscreen(client_id, true) {
+        self.toggle_active_fullscreen(client_id, true);
+    }
+    pub fn toggle_active_fullscreen(&mut self, client_id: ClientId, covers_ui: bool) {
+        if self.active_overlay_takes_fullscreen(client_id, covers_ui) {
             return;
         }
         if self.floating_panes.fullscreen_is_active()
             || (self.floating_panes.panes_are_visible() && self.floating_panes.has_active_panes())
         {
             self.floating_panes
-                .toggle_active_pane_no_ui_fullscreen(client_id);
+                .toggle_active_fullscreen(client_id, covers_ui);
             self.set_force_render();
             self.set_should_clear_display_before_rendering();
-            return;
+        } else if !self.floating_panes.panes_are_visible() {
+            self.dissolve_stack_lists_for_classic_mutation();
+            self.tiled_panes
+                .toggle_active_fullscreen(client_id, covers_ui);
         }
-        if self.floating_panes.panes_are_visible() {
-            return;
-        }
-        self.dissolve_stack_lists_for_classic_mutation();
-        self.tiled_panes
-            .toggle_active_pane_no_ui_fullscreen(client_id);
+    }
+    pub fn toggle_pane_fullscreen(&mut self, pane_id: PaneId) {
+        self.toggle_fullscreen_of(pane_id, false);
     }
     pub fn toggle_pane_no_ui_fullscreen(&mut self, pane_id: PaneId) {
-        if self.overlay_takes_fullscreen(pane_id, true) {
+        self.toggle_fullscreen_of(pane_id, true);
+    }
+    pub fn toggle_fullscreen_of(&mut self, pane_id: PaneId, covers_ui: bool) {
+        if self.overlay_takes_fullscreen(pane_id, covers_ui) {
             return;
         }
         if self.floating_panes.panes_contain(&pane_id) {
-            self.floating_panes.toggle_pane_no_ui_fullscreen(pane_id);
+            self.floating_panes.toggle_fullscreen_of(pane_id, covers_ui);
             self.set_force_render();
             self.set_should_clear_display_before_rendering();
             return;
@@ -2557,7 +2520,7 @@ impl Tab {
         }
         self.dissolve_stack_lists_for_classic_mutation();
         if self.tiled_panes.panes_contain(&pane_id) {
-            self.tiled_panes.toggle_pane_no_ui_fullscreen(pane_id);
+            self.tiled_panes.toggle_fullscreen_of(pane_id, covers_ui);
         } else {
             log::error!("No tiled pane with id: {:?} found", pane_id);
         }
@@ -2565,11 +2528,8 @@ impl Tab {
     /// Put back *everything* that is expanded: an overlay over the screen, and the fullscreen of
     /// whichever layer underneath it has one.
     ///
-    /// Not a dispatch, unlike the four toggles above - this is the "there must be nothing
-    /// fullscreen after this" statement its callers make before they relayout, so an overlay
-    /// collapsing must not stand in for the tiled pane they were asking about. The two split
-    /// paths guard on `tiled_panes.fullscreen_is_active()` and then split into a layout that is
-    /// still collapsed to one pane if this returned early.
+    /// Both split paths check `tiled_panes.fullscreen_is_active()` before relayout.
+    /// Returning after collapsing an overlay would leave the tiled pane fullscreen.
     pub fn unset_fullscreen(&mut self) {
         if self.overlay_panes.unset_fullscreen() {
             self.set_force_render();
@@ -2632,52 +2592,6 @@ impl Tab {
     }
     pub fn are_floating_panes_visible(&self) -> bool {
         self.floating_panes.all_panes_are_visible()
-    }
-    pub fn focus_pane_left_fullscreen(&mut self, client_id: ClientId) -> bool {
-        if !self.is_fullscreen_active() {
-            return false;
-        }
-
-        self.tiled_panes.focus_pane_left_fullscreen(client_id)
-    }
-    pub fn focus_pane_right_fullscreen(&mut self, client_id: ClientId) -> bool {
-        if !self.is_fullscreen_active() {
-            return false;
-        }
-
-        self.tiled_panes.focus_pane_right_fullscreen(client_id)
-    }
-    pub fn focus_pane_up_fullscreen(&mut self, client_id: ClientId) -> bool {
-        if !self.is_fullscreen_active() {
-            return false;
-        }
-
-        self.tiled_panes.focus_pane_up_fullscreen(client_id)
-    }
-    pub fn focus_pane_down_fullscreen(&mut self, client_id: ClientId) -> bool {
-        if !self.is_fullscreen_active() {
-            return false;
-        }
-
-        self.tiled_panes.focus_pane_down_fullscreen(client_id)
-    }
-    pub fn switch_next_pane_fullscreen(&mut self, client_id: ClientId) {
-        if !self.is_fullscreen_active() {
-            return;
-        }
-        self.tiled_panes.switch_next_pane_fullscreen(client_id);
-    }
-    pub fn switch_prev_pane_fullscreen(&mut self, client_id: ClientId) {
-        if !self.is_fullscreen_active() {
-            return;
-        }
-        self.tiled_panes.switch_prev_pane_fullscreen(client_id);
-    }
-    pub fn switch_last_pane_fullscreen(&mut self, client_id: ClientId) {
-        if !self.is_fullscreen_active() {
-            return;
-        }
-        self.tiled_panes.switch_last_pane_fullscreen(client_id);
     }
     pub fn invalidate_boundaries(&mut self, client_id: ClientId) {
         self.tiled_panes.invalidate_boundaries(client_id);
@@ -3283,23 +3197,13 @@ impl Tab {
             &mut self.tiled_panes,
             self.pane_frame_style,
         );
-        if let Some(pane_id) = fullscreen_pane_to_restore
-            && self.tiled_panes.panes_contain(&pane_id)
-        {
-            if fullscreen_covered_ui {
-                self.tiled_panes.toggle_pane_no_ui_fullscreen(pane_id);
-            } else {
-                self.tiled_panes.toggle_pane_fullscreen(pane_id);
-            }
+        if let Some(pane_id) = fullscreen_pane_to_restore {
+            self.tiled_panes
+                .toggle_fullscreen_of(pane_id, fullscreen_covered_ui);
         }
-        if let Some(pane_id) = floating_fullscreen_pane_to_restore
-            && self.floating_panes.panes_contain(&pane_id)
-        {
-            if floating_fullscreen_covered_ui {
-                self.floating_panes.toggle_pane_no_ui_fullscreen(pane_id);
-            } else {
-                self.floating_panes.toggle_pane_fullscreen(pane_id);
-            }
+        if let Some(pane_id) = floating_fullscreen_pane_to_restore {
+            self.floating_panes
+                .toggle_fullscreen_of(pane_id, floating_fullscreen_covered_ui);
         }
         // `reapply_coordinates` above re-derived any expansion against `self.viewport` as it was
         // *before* `LayoutApplier::offset_viewport` recomputed it. Called here rather than beside
@@ -4801,12 +4705,6 @@ impl Tab {
         self.clear_screen_for_pane_id(pane_id);
         Ok(())
     }
-    pub fn toggle_fullscreen_by_pane_id(&mut self, pane_id: PaneId) {
-        self.toggle_pane_fullscreen(pane_id);
-    }
-    pub fn toggle_no_ui_fullscreen_by_pane_id(&mut self, pane_id: PaneId) {
-        self.toggle_pane_no_ui_fullscreen(pane_id);
-    }
     pub fn rename_pane_by_pane_id(&mut self, pane_id: PaneId, name: Vec<u8>) -> Result<()> {
         if let Some(pane) = self.get_pane_with_id_mut(pane_id) {
             pane.rename(name);
@@ -5150,11 +5048,7 @@ impl Tab {
         self.swap_layouts.restore_migration(state.swap);
         if let Some(pane) = mapped(state.fullscreen) {
             self.unset_fullscreen();
-            if state.fullscreen_covers_ui {
-                self.toggle_pane_no_ui_fullscreen(pane);
-            } else {
-                self.toggle_pane_fullscreen(pane);
-            }
+            self.toggle_fullscreen_of(pane, state.fullscreen_covers_ui);
         }
         self.set_force_render();
         Ok(())

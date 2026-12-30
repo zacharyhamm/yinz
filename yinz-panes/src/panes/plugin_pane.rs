@@ -3,7 +3,6 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 use yinz_runtime::shared::make_terminal_title;
 use yinz_types::internal_ids::{PluginId, SessionName};
-use yinz_types::mouse::{MouseEvent, MouseEventType};
 
 use crate::output::{CharacterChunk, KittyImageChunk, SixelImageChunk};
 use crate::pane::{AdjustedInput, Pane, PaneGeometry, PluginPaneControl, TiledGridPane};
@@ -18,7 +17,7 @@ use crate::plugins::PluginInstruction;
 use crate::pty::VteBytes;
 use crate::ui::{
     loading_indication::LoadingIndication,
-    pane_boundaries_frame::{FrameParams, PaneFrame, ScaledTitle},
+    pane_boundaries_frame::{FrameParams, PaneFrame},
 };
 use crate::ClientId;
 use std::cell::RefCell;
@@ -139,7 +138,6 @@ pub struct PluginPane {
     debug: bool,
     arrow_fonts: bool,
     styled_underlines: bool,
-    should_be_suppressed: bool,
     text_being_pasted: HashMap<Option<ClientId>, Vec<u8>>,
     supports_mouse_selection: bool,
 }
@@ -232,7 +230,6 @@ impl PluginPane {
             debug: environment.debug,
             arrow_fonts: environment.arrow_fonts,
             styled_underlines: environment.styled_underlines,
-            should_be_suppressed: false,
             text_being_pasted: HashMap::new(),
             supports_mouse_selection: false,
         };
@@ -400,12 +397,6 @@ impl PluginPaneControl for PluginPane {
     fn show_cursor(&mut self, client_id: ClientId, cursor_position: Option<(usize, usize)>) {
         self.cursor_visibility.insert(client_id, cursor_position);
         self.should_render.insert(client_id, true);
-    }
-    fn set_should_be_suppressed(&mut self, should_be_suppressed: bool) {
-        self.should_be_suppressed = should_be_suppressed;
-    }
-    fn query_should_be_suppressed(&self) -> bool {
-        self.should_be_suppressed
     }
     fn set_mouse_selection_support(&mut self, selection_support: bool) {
         self.supports_mouse_selection = selection_support;
@@ -608,40 +599,6 @@ impl PaneGeometry for PluginPane {
     }
     fn reset_size_and_position_override(&mut self) {
         self.geom_override = None;
-        self.resize_grids();
-        self.set_should_render(true);
-    }
-    fn reduce_width(&mut self, percent: f64) {
-        if let Some(p) = self.geom.cols.as_percent() {
-            self.geom.cols.set_percent(p - percent);
-            self.resize_grids();
-            self.set_should_render(true);
-        }
-    }
-    fn increase_width(&mut self, percent: f64) {
-        if let Some(p) = self.geom.cols.as_percent() {
-            self.geom.cols.set_percent(p + percent);
-            self.resize_grids();
-            self.set_should_render(true);
-        }
-    }
-    fn push_down(&mut self, count: usize) {
-        self.geom.y += count;
-        self.resize_grids();
-        self.set_should_render(true);
-    }
-    fn push_right(&mut self, count: usize) {
-        self.geom.x += count;
-        self.resize_grids();
-        self.set_should_render(true);
-    }
-    fn pull_left(&mut self, count: usize) {
-        self.geom.x -= count;
-        self.resize_grids();
-        self.set_should_render(true);
-    }
-    fn pull_up(&mut self, count: usize) {
-        self.geom.y -= count;
         self.resize_grids();
         self.set_should_render(true);
     }
@@ -930,14 +887,11 @@ impl Pane for PluginPane {
             .frame_geom_override
             .unwrap_or_else(|| self.render_geom());
         let err_context = || format!("failed to render frame for client {client_id}");
-        let frame_color_override = self
-            .pane_frame_color_override
-            .as_ref()
-            .filter(|override_| override_.applies_to(client_id));
         let pane_title = if frame_params.blank_title {
             String::new()
-        } else if let Some(text_color_override) =
-            frame_color_override.and_then(|override_| override_.text.as_ref())
+        } else if let Some(text_color_override) = self
+            .frame_override_for(client_id)
+            .and_then(|value| value.text.as_ref())
         {
             text_color_override.into()
         } else if self.pane_name.is_empty()
@@ -1216,16 +1170,6 @@ impl Pane for PluginPane {
             self.set_should_render(true);
         }
     }
-    fn set_borderless(&mut self, should_be_borderless: bool) {
-        self.set_borderless_with_content_offset(
-            should_be_borderless,
-            if should_be_borderless {
-                Offset::default()
-            } else {
-                Offset::frame(1)
-            },
-        );
-    }
     fn set_borderless_with_content_offset(&mut self, borderless: bool, offset: Offset) {
         self.borderless = borderless;
         self.set_content_offset(offset);
@@ -1236,60 +1180,14 @@ impl Pane for PluginPane {
     fn exclude_from_sync(&self) -> bool {
         self.exclude_from_sync
     }
-    fn add_red_pane_frame_color_override(
-        &mut self,
-        error_text: Option<String>,
-        owner: Option<ClientId>,
-    ) {
-        let override_ =
-            FrameColorOverride::new(self.style.colors.exit_code_error.base, error_text, owner);
-        if FrameColorOverride::set_if_changed(&mut self.pane_frame_color_override, override_) {
-            self.set_should_render(true);
-        }
+    fn frame_colors(&self) -> &Styling {
+        &self.style.colors
     }
-    fn add_highlight_pane_frame_color_override(
-        &mut self,
-        text: Option<String>,
-        client_id: Option<ClientId>,
-    ) {
-        let override_ =
-            FrameColorOverride::new(self.style.colors.frame_highlight.base, text, client_id);
-        if FrameColorOverride::set_if_changed(&mut self.pane_frame_color_override, override_) {
-            self.set_should_render(true);
-        }
+    fn frame_override(&self) -> Option<&FrameColorOverride> {
+        self.pane_frame_color_override.as_ref()
     }
-    fn frame_color_override_strength_is_settled(&self, now: Instant) -> bool {
-        self.pane_frame_color_override
-            .as_ref()
-            .is_none_or(|override_| override_.is_faded_out(now))
-    }
-    fn flash_pane_frame_color_override(&mut self, now: Instant) {
-        self.pane_frame_color_override = Some(FrameColorOverride::flashing(
-            self.style.colors.frame_highlight.emphasis_0,
-            now,
-        ));
-    }
-    fn clear_pane_frame_color_override(&mut self, client_id: Option<ClientId>) {
-        if self
-            .pane_frame_color_override
-            .as_ref()
-            .is_some_and(|override_| override_.is_cleared_by(client_id))
-        {
-            self.pane_frame_color_override = None;
-            self.set_should_render(true);
-        }
-    }
-    fn frame_color_override(&self, client_id: ClientId) -> Option<PaletteColor> {
-        self.pane_frame_color_override
-            .as_ref()
-            .filter(|override_| override_.applies_to(client_id))
-            .map(|override_| override_.color)
-    }
-    fn frame_color_override_strength(&self, client_id: ClientId) -> f32 {
-        self.pane_frame_color_override
-            .as_ref()
-            .filter(|override_| override_.applies_to(client_id))
-            .map_or(1.0, |override_| override_.strength(Instant::now()))
+    fn frame_override_mut(&mut self) -> &mut Option<FrameColorOverride> {
+        &mut self.pane_frame_color_override
     }
     fn tooltip_owner(&self) -> Option<ClientId> {
         self.tooltip_owner
@@ -1364,33 +1262,11 @@ impl Pane for PluginPane {
             self.set_should_render(true);
         }
     }
-    fn toggle_pinned(&mut self) {
-        self.set_pinned(!self.geom.is_pinned);
-    }
     fn set_pinned(&mut self, should_be_pinned: bool) {
         if self.geom.is_pinned != should_be_pinned {
             self.geom.is_pinned = should_be_pinned;
             self.set_should_render(true);
         }
-    }
-    fn scaled_titles(&self, client_id: ClientId) -> &[ScaledTitle] {
-        self.frame
-            .get(&client_id)
-            .filter(|_| !self.borderless)
-            .map_or(&[], PaneFrame::scaled_titles)
-    }
-    fn intercept_mouse_event_on_frame(&mut self, event: &MouseEvent, client_id: ClientId) -> bool {
-        if self.position_is_on_frame(&event.position) {
-            let relative_position = self.relative_position(&event.position);
-            if let MouseEventType::Press = event.event_type
-                && let Some(client_frame) = self.frame.get_mut(&client_id)
-                && client_frame.clicked_on_pinned(relative_position)
-            {
-                self.toggle_pinned();
-                return true;
-            }
-        }
-        false
     }
     fn reset_logical_position(&mut self) {
         self.geom.logical_position = None;

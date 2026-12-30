@@ -17,14 +17,12 @@ pub mod wire;
 
 pub use project_data::{git_probe, location, paths, projects, store};
 
-pub mod pane_operations;
-
 pub mod quota;
 
 pub mod conversation;
 
 #[cfg(test)]
-#[path = "unit/hook_fixtures.rs"]
+#[path = "../../../yinz-test-support/fixtures/hook_fixtures.rs"]
 mod hook_fixtures;
 
 #[cfg(test)]

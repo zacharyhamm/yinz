@@ -52,29 +52,16 @@ pub fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
-/// Standard padded base64, for tests that build kitty payloads by hand.
-pub fn base64_encode(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
-        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(triple & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
+pub const KITTY_PROBE_ACK: &[u8] = b"\x1b_Gi=31;OK\x1b\\";
+
+/// Complete the capability handshake so the pane believes the host terminal can show images.
+pub fn setup_kitty_host(yinz: &crate::TestSession, terminal: &crate::FakePtyHandle) {
+    terminal.disable_echo();
+    yinz.send_stdin(KITTY_PROBE_ACK);
+    // Pixel updates follow capability replies through the same server and screen queues.
+    yinz.send_stdin(b"\x1b[6;21;8t");
+    terminal.wait_for_cell_size(8, 21);
+    wait_for_kitty_host(terminal);
 }
 
 /// Wait for the applied capability; keyboard input can overtake the server's host reply.

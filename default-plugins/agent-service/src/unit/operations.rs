@@ -707,6 +707,11 @@ fn a_swap_moves_the_first_pane_toward_its_only_neighbor() {
             "the requested edge has multiple",
         ),
         (
+            "terminal_2",
+            "terminal_1",
+            "the requested edge has multiple",
+        ),
+        (
             "terminal_1",
             "terminal_9",
             "pane is not in the current session",
@@ -729,6 +734,16 @@ fn a_swap_moves_the_first_pane_toward_its_only_neighbor() {
             first,
             Direction::Down
         )]
+    );
+    world.session.tabs.push(tab(1, OPENED, false));
+    world
+        .session
+        .panes
+        .panes
+        .insert(TabPosition::new(1), vec![placed(4, 0, 0, 50, 20)]);
+    assert_eq!(
+        world.refused("pane_swap", args("terminal_2", "terminal_4")),
+        "swap_panes needs both panes in the same tab"
     );
     world.session.tabs[0].are_floating_panes_visible = true;
     assert_eq!(

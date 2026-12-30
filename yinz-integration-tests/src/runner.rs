@@ -8,6 +8,9 @@ use crate::ClientScreen;
 use yinz_cli::setup::Setup;
 use yinz_client::os_input_output::SignalEvent;
 use yinz_client::ClientInfo;
+use yinz_ipc::ipc::{
+    ClientToServerMsg, IpcReceiverWithContext, IpcSenderWithContext, ServerToClientMsg,
+};
 use yinz_types::input::actions::Action;
 use yinz_types::input::options::Options;
 use yinz_types::internal_ids::TerminalId;
@@ -672,6 +675,22 @@ impl TestSession {
             &self.session_name().into(),
         )
         .expect("resolve the test session's local socket")
+    }
+
+    /// Open an independent connection for agent commands or hook reports.
+    pub fn agent_connection(
+        &self,
+    ) -> (
+        IpcSenderWithContext<ClientToServerMsg>,
+        IpcReceiverWithContext<ServerToClientMsg>,
+    ) {
+        let socket = test_env::paths().socket_dir().join(self.session_name());
+        let sender = IpcSenderWithContext::new(yinz_ipc::consts::ipc_connect(&socket).unwrap());
+        let receiver = sender.get_receiver().unwrap();
+        receiver
+            .set_recv_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        (sender, receiver)
     }
 
     /// Check after the caller has received the command result.

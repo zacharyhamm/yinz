@@ -1123,7 +1123,7 @@ pub fn toggle_fullscreen_by_pane_id() {
     tab.horizontal_split(new_pane_id, None, None, crate::ClientId::new(1), None, None)
         .unwrap();
     assert_eq!(tab.tiled_panes.get_panes().count(), 2);
-    tab.toggle_fullscreen_by_pane_id(new_pane_id);
+    tab.toggle_pane_fullscreen(new_pane_id);
 }
 
 #[test]
@@ -1455,7 +1455,7 @@ fn float_embed_rejects_last_tiled_missing_and_no_room_targets() {
         .contains("last tiled pane"));
     assert!(!tab.pane_id_is_floating(&pane));
     // The focused pane is refused the same way, and stays fullscreen.
-    tab.toggle_no_ui_fullscreen_by_pane_id(pane);
+    tab.toggle_pane_no_ui_fullscreen(pane);
     assert!(tab.tiled_panes.fullscreen_is_active());
     assert!(tab
         .toggle_pane_embed_or_floating(ClientId::new(1))
@@ -1465,7 +1465,7 @@ fn float_embed_rejects_last_tiled_missing_and_no_room_targets() {
     assert!(tab.tiled_panes.panes_contain(&pane));
     assert!(!tab.floating_panes.panes_are_shown());
     assert!(tab.tiled_panes.fullscreen_is_active());
-    tab.toggle_no_ui_fullscreen_by_pane_id(pane);
+    tab.toggle_pane_no_ui_fullscreen(pane);
     assert!(!tab.tiled_panes.fullscreen_is_active());
     assert!(tab
         .toggle_pane_embed_or_floating_for_pane_id(other, None)
@@ -1697,7 +1697,7 @@ fn refusing_to_float_a_pane_keeps_the_floating_fullscreen() {
             .unwrap();
     }
     tab.show_floating_panes();
-    tab.toggle_fullscreen_by_pane_id(panes[1]);
+    tab.toggle_pane_fullscreen(panes[1]);
     assert_eq!(tab.floating_panes.fullscreen_pane_id(), Some(panes[1]));
 
     tab.toggle_pane_embed_or_floating_for_pane_id(panes[3], None)

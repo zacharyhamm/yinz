@@ -222,8 +222,7 @@ pub(crate) fn pane_target(
 /// Local streams end when the server closes them. Through SSH, a close without the server's
 /// `Exit` means the link dropped, which a caller must be able to tell from a finished stream.
 pub(crate) fn finish_stream(end: StreamEnd) {
-    if end == StreamEnd::Disconnected && EXIT_SIGNAL.load(std::sync::atomic::Ordering::Acquire) == 0
-    {
+    if end == StreamEnd::Disconnected && exit_signal().is_none() {
         eprintln!("Lost the connection to the remote session");
         exit(1);
     }

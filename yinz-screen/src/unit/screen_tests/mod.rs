@@ -55,8 +55,7 @@ use {
 
 use yinz_types::mouse::MouseEvent;
 use {
-    yinz_types::input::options::NestedSessionHandling, yinz_types::input::options::Options,
-    yinz_types::input::options::PaneFrameStyle,
+    yinz_types::input::options::NestedSessionHandling, yinz_types::input::options::PaneFrameStyle,
 };
 
 use crate::background_jobs::BackgroundJob;
@@ -645,8 +644,6 @@ struct MockScreen {
     pub main_client_id: ClientId,
     pub pty_receiver: Option<Receiver<(PtyInstruction, ErrorContext)>>,
     pub pty_writer_receiver: Option<Receiver<(PtyWriteInstruction, ErrorContext)>>,
-    #[allow(dead_code)]
-    pub background_jobs_receiver: Option<Receiver<(BackgroundJob, ErrorContext)>>,
     pub received_background_jobs: Watched<Vec<BackgroundJob>>,
     pub screen_receiver: Option<Receiver<(ScreenInstruction, ErrorContext)>>,
     pub server_receiver: Option<Receiver<(ServerInstruction, ErrorContext)>>,
@@ -659,8 +656,6 @@ struct MockScreen {
     pub to_background_jobs: SenderWithContext<BackgroundJob>,
     pub os_input: FakeInputOutput,
     pub client_attributes: ClientAttributes,
-    #[allow(dead_code)]
-    pub config_options: Options,
     pub session_metadata: MockSession,
     pub config: Config,
     default_layout: Box<Layout>,
@@ -1113,7 +1108,6 @@ impl MockScreen {
         };
 
         let os_input = FakeInputOutput::default();
-        let config_options = Options::default();
         let mut config = Config::default();
         config.options.pane_frame_style = Some(PaneFrameStyle::Full);
         config.options.stacked_pane_list = Some(false);
@@ -1148,7 +1142,6 @@ impl MockScreen {
             main_client_id,
             pty_receiver: Some(pty_receiver),
             pty_writer_receiver: Some(pty_writer_receiver),
-            background_jobs_receiver: None,
             received_background_jobs,
             screen_receiver: Some(screen_receiver),
             server_receiver: Some(server_receiver),
@@ -1161,7 +1154,6 @@ impl MockScreen {
             to_background_jobs,
             os_input,
             client_attributes,
-            config_options,
             session_metadata,
             last_opened_tab_index: None,
             screen_exits: Vec::new(),

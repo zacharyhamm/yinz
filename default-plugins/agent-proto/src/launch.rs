@@ -1,4 +1,4 @@
-//! Agent launch and resume planning.
+//! Agent launch planning and resume eligibility.
 pub use crate::agent::launch::*;
 use yinz_types::internal_ids::{HostId, SessionName};
 

@@ -2,7 +2,42 @@ use super::*;
 
 use hegel::generators;
 use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+use std::time::{Duration, Instant};
 use yinz_runtime::shared::ensure_secure_dir;
+use yinz_types::input::command::RunCommand;
+
+pub(super) const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub(super) fn sh(script: &str) -> RunCommand {
+    RunCommand {
+        command: "/bin/sh".into(),
+        args: vec!["-c".to_owned(), script.to_owned()],
+        ..Default::default()
+    }
+}
+
+pub(super) fn sample_run_command() -> RunCommand {
+    RunCommand {
+        cwd: Some("/tmp".into()),
+        hold_on_close: true,
+        use_terminal_title: true,
+        ..sh("echo hi")
+    }
+}
+
+pub(super) fn process_alive(pid: ProcessId) -> bool {
+    nix::sys::signal::kill(process_pid(pid).unwrap(), None).is_ok()
+}
+
+pub(super) fn wait_until(mut condition: impl FnMut() -> bool, what: &str) {
+    let start = Instant::now();
+    while !condition() {
+        if start.elapsed() > TEST_TIMEOUT {
+            panic!("timed out waiting for {what}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
 
 #[test]
 fn process_ids_cannot_signal_a_process_group_by_wrapping() {

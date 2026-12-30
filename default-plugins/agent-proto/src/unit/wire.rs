@@ -12,15 +12,10 @@ fn a_cli_mutation_parses_without_a_request_id() {
     assert_eq!(mutation.args["root"], "/work");
 }
 
-/// Same for a query — and a plugin's query keeps the id it sent, which is
-/// the only thing that lets the reply find its way back to the right call.
 #[test]
-fn a_query_carries_a_request_id_only_when_one_was_sent() {
-    let typed: Query = serde_json::from_str(r#"{"op":"project_list","args":{}}"#).expect("parsed");
-    assert!(typed.request_id.is_empty());
-
-    let from_plugin: Query =
-        serde_json::from_str(r#"{"request_id":"call_7","op":"project_list","args":{}}"#)
+fn a_plugin_action_keeps_the_request_id_for_its_reply() {
+    let from_plugin: Mutation =
+        serde_json::from_str(r#"{"request_id":"call_7","op":"agent_register","args":{}}"#)
             .expect("parsed");
     assert_eq!(from_plugin.request_id, "call_7");
 }

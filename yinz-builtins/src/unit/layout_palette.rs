@@ -1,4 +1,7 @@
 use super::*;
+use crate::test_support::{
+    actor, assign_handles, handle, palette_scope, verify_commands, UNAVAILABLE,
+};
 use yinz_errors::prelude::{anyhow, bail};
 use yinz_plugin_sdk::{
     palette::{Action, Command, Context, Field, InputOptions, Message, Reply, Scope, View},
@@ -15,15 +18,7 @@ use yinz_plugin_sdk::{
 
 const KDL: &str = "layout { pane; }";
 const GONE: &str = "Layout no longer exists";
-const UNAVAILABLE: &str = "Palette callback is no longer available";
 const INCOMPLETE: &str = "Host did not complete the operation";
-
-fn actor(id: u32) -> Actor {
-    Actor {
-        id,
-        generation: None,
-    }
-}
 
 fn tab(name: Option<&str>) -> TabMetadata {
     let pane = |name: Option<&str>, builtin| PaneMetadata {
@@ -336,32 +331,6 @@ fn values(entries: &[(&str, &str)]) -> Values {
         .collect()
 }
 
-/// The handle of a named action, of the nested source, or of the form's submission.
-fn handle(reply: &Reply, id: &str) -> String {
-    let (actions, other) = match reply {
-        Reply::Actions { actions } => (actions, None),
-        Reply::View {
-            view: View::Actions {
-                actions, source, ..
-            },
-        } => (actions, source.clone()),
-        Reply::View {
-            view: View::Form {
-                actions, handle, ..
-            },
-        } => (actions, Some(handle.clone())),
-        _ => panic!("no handles in {reply:?}"),
-    };
-    if id.is_empty() {
-        return other.unwrap();
-    }
-    let found = actions.iter().find(|action| action.id == id);
-    found
-        .unwrap_or_else(|| panic!("no {id} in {reply:?}"))
-        .handle
-        .clone()
-}
-
 fn id(name: &str) -> String {
     serde_json::json!([false, name]).to_string()
 }
@@ -423,12 +392,7 @@ impl Test {
     }
 
     fn scope(&self) -> Scope {
-        Scope {
-            registration: "palette:1".into(),
-            opening: self.opening,
-            view: 1,
-            revision: 1,
-        }
+        palette_scope(self.opening, 1)
     }
 
     fn context(&self) -> Context {
@@ -458,42 +422,8 @@ impl Test {
         self.harness.expect_raw(command, Err(reason.into()));
     }
 
-    fn token(&mut self) -> String {
-        self.next += 1;
-        format!("palette:{}", self.next - 1)
-    }
-
     fn expect_reply(&mut self, mut reply: Reply) -> Reply {
-        match &mut reply {
-            Reply::Actions { actions } => {
-                for action in actions {
-                    action.handle = self.token();
-                }
-            },
-            Reply::View {
-                view: View::Actions {
-                    actions, source, ..
-                },
-            } => {
-                for action in actions {
-                    action.handle = self.token();
-                }
-                if let Some(source) = source {
-                    *source = self.token();
-                }
-            },
-            Reply::View {
-                view: View::Form {
-                    actions, handle, ..
-                },
-            } => {
-                for action in actions {
-                    action.handle = self.token();
-                }
-                *handle = self.token();
-            },
-            _ => {},
-        }
+        assign_handles(&mut reply, &mut self.next);
         self.expect_result(Ok(reply.clone()));
         reply
     }
@@ -506,21 +436,13 @@ impl Test {
         );
     }
 
-    /// Every command since `start` ran as the acting client, and the script is exhausted.
-    fn finish(&self, start: usize) {
-        self.harness.verify().unwrap();
-        for command in &self.harness.commands()[start..] {
-            assert_eq!(command.call.actor, Some(Some(self.actor.clone())));
-        }
-    }
-
     fn send(&mut self, handle: String, values: Option<Values>) {
         let start = self.harness.commands().len();
         let (actor, scope, context) = (self.actor.clone(), self.scope(), self.context());
         self.harness
             .execute(actor, scope, context, handle, values)
             .unwrap();
-        self.finish(start);
+        verify_commands(&self.harness, &self.actor, start);
     }
 
     fn run(&mut self, from: &Reply, id: &str, with: &[(&str, &str)], expected: Reply) -> Reply {
@@ -542,7 +464,7 @@ impl Test {
         self.harness
             .discover(actor, scope, context, query, source)
             .unwrap();
-        self.finish(start);
+        verify_commands(&self.harness, &self.actor, start);
         reply
     }
 

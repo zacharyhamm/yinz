@@ -291,7 +291,7 @@ fn osc_display_keeps_provider_record_unchanged() {
 }
 
 #[test]
-fn osc_display_preserves_native_list_provider_feeds() {
+fn agent_counts_follow_osc_status_until_it_clears() {
     use yinz_types::agent::{AgentInfo, AgentSource, AgentState};
     use yinz_types::program_status::{ProgramState, ProgramStatusRecord};
     for source in [
@@ -317,29 +317,28 @@ fn osc_display_preserves_native_list_provider_feeds() {
             },
             ..Default::default()
         };
-        let list = |pane: &PaneInfo| {
-            let result = crate::agents::list_json(
-                &[agent_pane(pane, None)],
-                &Default::default(),
-                &Default::default(),
-                &Default::default(),
-                &Default::default(),
-                &Default::default(),
-                &Default::default(),
-                |_| String::new(),
-            );
-            serde_json::from_str::<serde_json::Value>(&result).unwrap()[0].clone()
+        let counts = |pane: &PaneInfo| {
+            crate::service_api::AgentCounts::from_snapshot(&crate::wire::PollReply {
+                panes: Some(vec![agent_pane(pane, None)]),
+                ..Default::default()
+            })
         };
-        let baseline = list(&pane);
+        let baseline = counts(&pane);
+        assert_eq!(baseline.idle, 1);
         for state in [ProgramState::Blocked, ProgramState::Working] {
             pane.process.program_status.current = Some(ProgramStatusRecord {
                 state: Some(state),
                 msg: Some("OSC detail".into()),
                 ..Default::default()
             });
-            assert_eq!(list(&pane)["hooks"], true);
+            let current = counts(&pane);
+            if state == ProgramState::Blocked {
+                assert_eq!(current.waiting, 1);
+            } else {
+                assert_eq!(current.busy, 1);
+            }
             pane.process.program_status = Default::default();
-            assert_eq!(list(&pane), baseline);
+            assert_eq!(counts(&pane), baseline);
         }
     }
 }

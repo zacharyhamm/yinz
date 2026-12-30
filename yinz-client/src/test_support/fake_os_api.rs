@@ -1,15 +1,14 @@
 use crate::os_input_output::{
-    AsyncSignals, AsyncStdin, ClientOsApi, ServerConnection, SignalEvent, SignalListener,
-    SignalSource, StdioAccess, TtyControl,
+    ClientOsApi, ServerConnection, SignalEvent, SignalListener, SignalSource, StdioAccess,
+    TtyControl,
 };
-use async_trait::async_trait;
 use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::mpsc;
 use yinz_test_support::Watched;
+#[cfg(test)]
 use yinz_types::diagnostics::ErrorContext;
 use yinz_types::pane_size::Size;
 use yinz_types::style::Palette;
@@ -34,8 +33,7 @@ pub struct FakeClientOsApi {
     /// Every mouse-reporting change, `true` for enable, in order.
     pub mouse_modes: Watched<Vec<bool>>,
     from_server: Arc<Mutex<VecDeque<IpcRecv<ServerToClientMsg>>>>,
-    stdin_rx: Option<Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<Vec<u8>>>>>,
-    blocking_signal_rx: Option<yinz_runtime::channels::Receiver<SignalEvent>>,
+    signal_rx: Option<yinz_runtime::channels::Receiver<SignalEvent>>,
     signal_setup_error: bool,
     before_signal_listener: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -54,8 +52,7 @@ impl Default for FakeClientOsApi {
             sent_to_server: Watched::default(),
             mouse_modes: Watched::default(),
             from_server: Arc::new(Mutex::new(VecDeque::new())),
-            stdin_rx: None,
-            blocking_signal_rx: None,
+            signal_rx: None,
             signal_setup_error: false,
             before_signal_listener: None,
         }
@@ -68,9 +65,29 @@ impl std::fmt::Debug for FakeClientOsApi {
     }
 }
 
-// A test helper offers the whole builder surface whether or not every test uses every part of it;
-// a constructor going unused for a while is the toolkit being complete, not code going stale.
-#[allow(dead_code)]
+impl FakeClientOsApi {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Keep everything written to stdout so a test can assert on the escape
+    /// sequences the client emitted.
+    pub fn capturing_stdout(mut self) -> Self {
+        self.stdout = Some(Arc::new(Mutex::new(Vec::new())));
+        self
+    }
+
+    /// Everything the client has written to stdout so far. Empty unless
+    /// `capturing_stdout` was used.
+    pub fn stdout_bytes(&self) -> Vec<u8> {
+        self.stdout
+            .as_ref()
+            .map(|buf| buf.lock().unwrap().clone())
+            .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
 impl FakeClientOsApi {
     pub fn raw_mode(&self) -> bool {
         self.raw_mode.load(Ordering::SeqCst)
@@ -84,17 +101,6 @@ impl FakeClientOsApi {
     /// Change the size this fake and its clones report, without the signal a terminal sends.
     pub fn resize_terminal(&self, size: Size) {
         *self.terminal_size.lock().unwrap() = size;
-    }
-
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Keep everything written to stdout so a test can assert on the escape
-    /// sequences the client emitted.
-    pub fn capturing_stdout(mut self) -> Self {
-        self.stdout = Some(Arc::new(Mutex::new(Vec::new())));
-        self
     }
 
     pub fn with_stdin(mut self, bytes: Vec<u8>) -> Self {
@@ -114,15 +120,8 @@ impl FakeClientOsApi {
         self
     }
 
-    /// Feed the async stdin reader from `rx`, for tests that drive the
-    /// remote-client loop.
-    pub fn with_async_stdin(mut self, rx: mpsc::UnboundedReceiver<Vec<u8>>) -> Self {
-        self.stdin_rx = Some(Arc::new(tokio::sync::Mutex::new(rx)));
-        self
-    }
-
     pub fn with_signals(mut self, rx: yinz_runtime::channels::Receiver<SignalEvent>) -> Self {
-        self.blocking_signal_rx = Some(rx);
+        self.signal_rx = Some(rx);
         self
     }
 
@@ -137,15 +136,6 @@ impl FakeClientOsApi {
     ) -> Self {
         self.before_signal_listener = Some(Arc::new(callback));
         self
-    }
-
-    /// Everything the client has written to stdout so far. Empty unless
-    /// `capturing_stdout` was used.
-    pub fn stdout_bytes(&self) -> Vec<u8> {
-        self.stdout
-            .as_ref()
-            .map(|buf| buf.lock().unwrap().clone())
-            .unwrap_or_default()
     }
 
     /// Every message the client sent to the server, in order.
@@ -204,27 +194,6 @@ impl Write for FakeStdout {
     }
 }
 
-struct FakeAsyncStdin(Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<Vec<u8>>>>);
-
-#[async_trait]
-impl AsyncStdin for FakeAsyncStdin {
-    async fn read(&mut self) -> io::Result<Vec<u8>> {
-        // A closed channel reads as EOF, which is how the loop is asked to
-        // finish.
-        Ok(self.0.lock().await.recv().await.unwrap_or_default())
-    }
-}
-
-/// The fake has no asynchronous signal source.
-struct NoSignals;
-
-#[async_trait]
-impl AsyncSignals for NoSignals {
-    async fn recv(&mut self) -> Option<SignalEvent> {
-        None
-    }
-}
-
 impl TtyControl for FakeClientOsApi {
     fn get_terminal_size(&self) -> Size {
         *self.terminal_size.lock().unwrap()
@@ -271,14 +240,6 @@ impl StdioAccess for FakeClientOsApi {
     }
     fn read_from_stdin(&mut self) -> Result<Vec<u8>, &'static str> {
         Err("Session ended")
-    }
-    fn get_async_stdin_reader(&self) -> Box<dyn AsyncStdin> {
-        match &self.stdin_rx {
-            Some(rx) => Box::new(FakeAsyncStdin(rx.clone())),
-            None => Box::new(FakeAsyncStdin(Arc::new(tokio::sync::Mutex::new(
-                mpsc::unbounded_channel().1,
-            )))),
-        }
     }
 }
 
@@ -355,7 +316,7 @@ impl SignalSource for FakeClientOsApi {
         if self.signal_setup_error {
             anyhow::bail!("signal registration failed");
         }
-        let signals = self.blocking_signal_rx.clone();
+        let signals = self.signal_rx.clone();
         let (stop, cancelled) = yinz_runtime::channels::bounded::<()>(0);
         SignalListener::spawn(
             move || drop(stop),
@@ -384,9 +345,6 @@ impl SignalSource for FakeClientOsApi {
                 }
             },
         )
-    }
-    fn get_async_signal_listener(&self) -> io::Result<Box<dyn AsyncSignals>> {
-        Ok(Box::new(NoSignals))
     }
 }
 

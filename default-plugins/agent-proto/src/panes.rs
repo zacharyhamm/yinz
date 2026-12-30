@@ -58,7 +58,6 @@ fn terminal_panes_by_visibility(
         })
         .collect();
     // The manifest is a HashMap keyed by tab position, so its order is not stable.
-    // agent_list is read by a model on every turn; give it the same order every time.
     panes.sort_by_key(|pane| pane.pane_id);
     panes
 }

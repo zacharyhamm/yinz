@@ -2,6 +2,7 @@ use super::*;
 use crate::panes::PaneEnvironment;
 use yinz_runtime::channels;
 use yinz_tile::ui_components::{image_row, place_image_sequence, png_transmit_sequence};
+use yinz_types::mouse::MouseEvent;
 use yinz_types::pane_size::Dimension;
 use yinz_types::ui_components::UI_COMPONENT_DCS_PREFIX;
 

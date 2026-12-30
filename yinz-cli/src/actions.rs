@@ -11,11 +11,13 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use uuid::Uuid;
 use yinz_config::config::{Config, ConfigError};
-use yinz_types::data::{NewPanePlacement, PaneId};
-use yinz_types::geometry::FloatingPaneCoordinates;
+use yinz_types::command::PaneTarget;
+use yinz_types::data::{NewPanePlacement, PaneId, UnblockCondition};
+use yinz_types::geometry::{Direction, FloatingPaneCoordinates};
 use yinz_types::input::actions::{warp_placement, Action};
 pub use yinz_types::input::command::{OpenFilePayload, RunCommandAction};
-use yinz_types::input::layout::PluginUserConfiguration;
+use yinz_types::input::layout::{PluginAlias, PluginUserConfiguration, RunPluginOrAlias};
+use yinz_types::input::plugins::PluginsConfigError;
 use yinz_types::internal_ids::TabId;
 
 fn parse_pane_id(pane_id: &str) -> Result<PaneId, String> {
@@ -24,6 +26,14 @@ fn parse_pane_id(pane_id: &str) -> Result<PaneId, String> {
             "Malformed pane id: {pane_id}, expecting either a bare integer (eg. 1), a terminal pane id (eg. terminal_1) or a plugin pane id (eg. plugin_1)"
         )
     })
+}
+
+fn optional_pane_id(pane_id: Option<String>) -> Result<Option<PaneId>, String> {
+    pane_id.as_deref().map(parse_pane_id).transpose()
+}
+
+fn caller_pane_id(pane_id: Option<&str>) -> Result<PaneId, String> {
+    parse_pane_id(pane_id.ok_or("No --pane-id provided and no resolved caller pane")?)
 }
 
 /// How session-side paths in CLI actions are resolved.
@@ -65,44 +75,115 @@ impl ResolvedPaths {
             Self::Session => None,
         }
     }
+
+    fn cwd(&self, cwd: Option<PathBuf>) -> Option<PathBuf> {
+        cwd.map(|path| self.join(path))
+            .or_else(|| self.default_dir())
+    }
+
+    fn plugin_or_alias(
+        &self,
+        url: &str,
+        configuration: Option<PluginUserConfiguration>,
+    ) -> Result<RunPluginOrAlias, String> {
+        let configuration = configuration.map(PluginUserConfiguration::into_inner);
+        match self {
+            Self::Session => {
+                yinz_runtime::plugin_location::run_plugin_or_alias_from_url_unresolved(
+                    url,
+                    &configuration,
+                )
+            },
+            Self::Local(current_dir) => {
+                yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
+                    url,
+                    &configuration,
+                    None,
+                    Some(current_dir.clone()),
+                )
+            },
+        }
+    }
+
+    fn pane_plugin(
+        &self,
+        url: &str,
+        configuration: Option<PluginUserConfiguration>,
+        alias_cwd: Option<PathBuf>,
+    ) -> Result<RunPluginOrAlias, String> {
+        let cwd = alias_cwd.clone().or_else(|| self.default_dir());
+        let parsed = match self {
+            Self::Session => {
+                yinz_runtime::plugin_location::run_plugin_from_url_unresolved(url, cwd.clone())
+            },
+            Self::Local(_) => {
+                yinz_runtime::plugin_location::run_plugin_from_url_with_cwd(url, cwd.clone())
+            },
+        };
+        match parsed {
+            Ok(mut plugin) => {
+                if let Some(configuration) = configuration {
+                    plugin.configuration = configuration;
+                }
+                plugin.initial_cwd = cwd;
+                Ok(RunPluginOrAlias::RunPlugin(plugin))
+            },
+            Err(
+                error @ (PluginsConfigError::UnsupportedSchemePlugin(_)
+                | PluginsConfigError::InvalidRepository(_)),
+            ) => Err(error.to_string()),
+            Err(_) => {
+                let mut alias = PluginAlias::new(
+                    url,
+                    &configuration.map(PluginUserConfiguration::into_inner),
+                    alias_cwd,
+                );
+                alias.set_caller_cwd_if_not_set(self.default_dir());
+                Ok(RunPluginOrAlias::Alias(alias))
+            },
+        }
+    }
 }
 
-fn plugin_from_url(
-    url: &str,
+fn unblock_on_exit(success: bool, failure: bool, any: bool) -> Option<UnblockCondition> {
+    if success {
+        Some(UnblockCondition::OnExitSuccess)
+    } else if failure {
+        Some(UnblockCondition::OnExitFailure)
+    } else if any {
+        Some(UnblockCondition::OnAnyExit)
+    } else {
+        None
+    }
+}
+
+fn pane_command(
+    command: Vec<String>,
+    target: PaneTarget,
     cwd: Option<PathBuf>,
-    paths: &ResolvedPaths,
-) -> Result<yinz_types::input::layout::RunPlugin, yinz_types::input::plugins::PluginsConfigError> {
-    match paths {
-        ResolvedPaths::Session => {
-            yinz_runtime::plugin_location::run_plugin_from_url_unresolved(url, cwd)
-        },
-        ResolvedPaths::Local(_) => {
-            yinz_runtime::plugin_location::run_plugin_from_url_with_cwd(url, cwd)
-        },
+    direction: Option<Direction>,
+    close_on_exit: bool,
+    start_suspended: bool,
+) -> Option<RunCommandAction> {
+    let mut args = command.into_iter();
+    let program = args.next();
+    // A local default shell needs no action. A remote login shell still needs the host,
+    // and closes on logout even if explicit commands would be held.
+    let remote_default_shell = program.is_none();
+    if remote_default_shell && !target.is_remote() {
+        return None;
     }
-}
-
-fn plugin_or_alias(
-    url: &str,
-    configuration: &Option<std::collections::BTreeMap<String, String>>,
-    paths: &ResolvedPaths,
-) -> Result<yinz_types::input::layout::RunPluginOrAlias, String> {
-    match paths {
-        ResolvedPaths::Session => {
-            yinz_runtime::plugin_location::run_plugin_or_alias_from_url_unresolved(
-                url,
-                configuration,
-            )
-        },
-        ResolvedPaths::Local(current_dir) => {
-            yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
-                url,
-                configuration,
-                None,
-                Some(current_dir.clone()),
-            )
-        },
-    }
+    Some(RunCommandAction {
+        command: program.unwrap_or_default().into(),
+        args: args.collect(),
+        cwd,
+        direction,
+        hold_on_close: !remote_default_shell && !close_on_exit,
+        hold_on_start: !remote_default_shell && start_suspended,
+        target,
+        remote_default_shell,
+        ..Default::default()
+    })
 }
 
 /// Translate CLI actions using explicit local or session-side path resolution.
@@ -117,65 +198,41 @@ pub fn actions_from_cli(
     path_resolution: PathResolution,
     config: Option<Config>,
 ) -> Result<Vec<Action>, String> {
-    match cli_action {
-        CliAction::Write { bytes, pane_id } => match pane_id {
-            Some(pane_id_str) => {
-                let parsed_pane_id = parse_pane_id(&pane_id_str)?;
-                Ok(vec![Action::WriteToPaneId {
-                    bytes,
-                    pane_id: parsed_pane_id,
-                }])
-            },
-            None => Ok(vec![Action::Write {
+    let action = match cli_action {
+        CliAction::Write { bytes, pane_id } => match optional_pane_id(pane_id)? {
+            Some(pane_id) => Action::WriteToPaneId { bytes, pane_id },
+            None => Action::Write {
                 key_with_modifier: None,
                 bytes,
                 is_kitty_keyboard_protocol: false,
-            }]),
-        },
-        CliAction::WriteChars { chars, pane_id } => match pane_id {
-            Some(pane_id_str) => {
-                let parsed_pane_id = parse_pane_id(&pane_id_str)?;
-                Ok(vec![Action::WriteCharsToPaneId {
-                    chars,
-                    pane_id: parsed_pane_id,
-                }])
             },
-            None => Ok(vec![Action::WriteChars { chars }]),
         },
-        CliAction::Paste { chars, pane_id } => match pane_id {
-            Some(pane_id_str) => {
-                let parsed_pane_id = parse_pane_id(&pane_id_str)?;
-                Ok(vec![Action::Paste {
-                    chars,
-                    pane_id: Some(parsed_pane_id),
-                }])
-            },
-            None => Ok(vec![Action::Paste {
-                chars,
-                pane_id: None,
-            }]),
+        CliAction::WriteChars { chars, pane_id } => match optional_pane_id(pane_id)? {
+            Some(pane_id) => Action::WriteCharsToPaneId { chars, pane_id },
+            None => Action::WriteChars { chars },
         },
-        CliAction::SendKeys { keys, pane_id } => keys::send_keys(keys, pane_id),
+        CliAction::Paste { chars, pane_id } => Action::Paste {
+            chars,
+            pane_id: optional_pane_id(pane_id)?,
+        },
+        CliAction::SendKeys { keys, pane_id } => return keys::send_keys(keys, pane_id),
         CliAction::Resize {
             resize,
             direction,
             pane_id,
-        } => match pane_id {
-            Some(pane_id_str) => {
-                let pane_id = parse_pane_id(&pane_id_str)?;
-                Ok(vec![Action::ResizeByPaneId {
-                    pane_id,
-                    resize,
-                    direction,
-                }])
+        } => match optional_pane_id(pane_id)? {
+            Some(pane_id) => Action::ResizeByPaneId {
+                pane_id,
+                resize,
+                direction,
             },
-            None => Ok(vec![Action::Resize { resize, direction }]),
+            None => Action::Resize { resize, direction },
         },
-        CliAction::FocusNextPane => Ok(vec![Action::FocusNextPane]),
-        CliAction::FocusPreviousPane => Ok(vec![Action::FocusPreviousPane]),
+        CliAction::FocusNextPane => Action::FocusNextPane,
+        CliAction::FocusPreviousPane => Action::FocusPreviousPane,
         CliAction::FocusPaneId { pane_id } => {
             let pane_id = parse_pane_id(&pane_id)?;
-            Ok(vec![Action::FocusPaneByPaneId { pane_id }])
+            Action::FocusPaneByPaneId { pane_id }
         },
         CliAction::WarpPane {
             to_session,
@@ -183,15 +240,15 @@ pub fn actions_from_cli(
             focused_tab,
             floating,
         } => {
-            let pane_id = pane_id.as_deref().map(parse_pane_id).transpose()?;
+            let pane_id = optional_pane_id(pane_id)?;
             if to_session.trim().is_empty() {
                 return Err("--to-session cannot be empty".to_owned());
             }
-            Ok(vec![Action::WarpPane {
+            Action::WarpPane {
                 pane_id,
                 to_session: to_session.into(),
                 placement: warp_placement(focused_tab, floating),
-            }])
+            }
         },
         CliAction::WarpTab {
             to_session,
@@ -202,10 +259,10 @@ pub fn actions_from_cli(
                 if to_session.trim().is_empty() {
                     return Err("--to-session cannot be empty".to_owned());
                 }
-                Ok(vec![Action::WarpTab {
+                Action::WarpTab {
                     tab_id,
                     to_session: to_session.into(),
-                }])
+                }
             },
             (None, Some(from_session)) => {
                 if from_session.trim().is_empty() {
@@ -215,156 +272,106 @@ pub fn actions_from_cli(
                 // the tab being named lives in a session that is not ours.
                 let tab_id =
                     tab_id.ok_or_else(|| "--from-session also needs --tab-id".to_owned())?;
-                Ok(vec![Action::WarpTabFrom {
+                Action::WarpTabFrom {
                     from_session: from_session.into(),
                     tab_id,
-                }])
+                }
             },
-            _ => Err("warp-tab needs exactly one of --to-session or --from-session".to_owned()),
+            _ => {
+                return Err(
+                    "warp-tab needs exactly one of --to-session or --from-session".to_owned(),
+                )
+            },
         },
-        CliAction::FocusPaneTabs => Ok(vec![Action::FocusPaneTabs]),
-        CliAction::PreviousPaneTab => Ok(vec![Action::PreviousPaneTab]),
-        CliAction::NextPaneTab => Ok(vec![Action::NextPaneTab]),
-        CliAction::FocusLastPane => Ok(vec![Action::FocusLastPane]),
-        CliAction::MoveFocus { direction } => Ok(vec![Action::MoveFocus { direction }]),
-        CliAction::MoveFocusOrTab { direction } => Ok(vec![Action::MoveFocusOrTab { direction }]),
-        CliAction::MovePane { direction, pane_id } => match pane_id {
-            Some(pane_id_str) => {
-                let pane_id = parse_pane_id(&pane_id_str)?;
-                Ok(vec![Action::MovePaneByPaneId { pane_id, direction }])
-            },
-            None => Ok(vec![Action::MovePane { direction }]),
+        CliAction::FocusPaneTabs => Action::FocusPaneTabs,
+        CliAction::PreviousPaneTab => Action::PreviousPaneTab,
+        CliAction::NextPaneTab => Action::NextPaneTab,
+        CliAction::FocusLastPane => Action::FocusLastPane,
+        CliAction::MoveFocus { direction } => Action::MoveFocus { direction },
+        CliAction::MoveFocusOrTab { direction } => Action::MoveFocusOrTab { direction },
+        CliAction::MovePane { direction, pane_id } => match optional_pane_id(pane_id)? {
+            Some(pane_id) => Action::MovePaneByPaneId { pane_id, direction },
+            None => Action::MovePane { direction },
         },
-        CliAction::MovePaneBackwards { pane_id } => match pane_id {
-            Some(pane_id_str) => {
-                let pane_id = parse_pane_id(&pane_id_str)?;
-                Ok(vec![Action::MovePaneBackwardsByPaneId { pane_id }])
-            },
-            None => Ok(vec![Action::MovePaneBackwards]),
+        CliAction::MovePaneBackwards { pane_id } => match optional_pane_id(pane_id)? {
+            Some(pane_id) => Action::MovePaneBackwardsByPaneId { pane_id },
+            None => Action::MovePaneBackwards,
         },
         CliAction::MoveTab { direction, tab_id } => match tab_id {
-            Some(id) => Ok(vec![Action::MoveTabByTabId { id, direction }]),
-            None => Ok(vec![Action::MoveTab { direction }]),
+            Some(id) => Action::MoveTabByTabId { id, direction },
+            None => Action::MoveTab { direction },
         },
-        CliAction::Clear { pane_id } => match pane_id {
-            Some(pane_id_str) => {
-                let pane_id = parse_pane_id(&pane_id_str)?;
-                Ok(vec![Action::ClearScreenByPaneId { pane_id }])
-            },
-            None => Ok(vec![Action::ClearScreen]),
+        CliAction::Clear { pane_id } => match optional_pane_id(pane_id)? {
+            Some(pane_id) => Action::ClearScreenByPaneId { pane_id },
+            None => Action::ClearScreen,
         },
         CliAction::DumpScreen {
             path,
             full,
             pane_id,
             ansi,
-        } => match pane_id {
-            Some(pane_id_str) => {
-                let parsed_pane_id = parse_pane_id(&pane_id_str)?;
-                Ok(vec![Action::DumpScreen {
-                    file_path: path.map(|p| p.as_os_str().to_string_lossy().into()),
-                    include_scrollback: full,
-                    pane_id: Some(parsed_pane_id),
-                    ansi,
-                }])
-            },
-            None => Ok(vec![Action::DumpScreen {
-                file_path: path.map(|p| p.as_os_str().to_string_lossy().into()),
-                include_scrollback: full,
-                pane_id: None,
-                ansi,
-            }]),
+        } => Action::DumpScreen {
+            file_path: path.map(|path| path.to_string_lossy().into_owned()),
+            include_scrollback: full,
+            pane_id: optional_pane_id(pane_id)?,
+            ansi,
         },
-        CliAction::DumpLayout => Ok(vec![Action::DumpLayout]),
-        CliAction::SaveSession => Ok(vec![Action::SaveSession]),
-        CliAction::EditScrollback { pane_id, ansi } => match pane_id {
-            Some(pane_id_str) => {
-                let pane_id = parse_pane_id(&pane_id_str)?;
-                Ok(vec![Action::EditScrollbackByPaneId { pane_id, ansi }])
-            },
-            None => Ok(vec![Action::EditScrollback { ansi }]),
+        CliAction::DumpLayout => Action::DumpLayout,
+        CliAction::SaveSession => Action::SaveSession,
+        CliAction::EditScrollback { pane_id, ansi } => match optional_pane_id(pane_id)? {
+            Some(pane_id) => Action::EditScrollbackByPaneId { pane_id, ansi },
+            None => Action::EditScrollback { ansi },
         },
-        CliAction::ScrollUp { pane_id } => match pane_id {
-            Some(pane_id_str) => {
-                let pane_id = parse_pane_id(&pane_id_str)?;
-                Ok(vec![Action::ScrollUpByPaneId { pane_id }])
-            },
-            None => Ok(vec![Action::ScrollUp]),
+        CliAction::ScrollUp { pane_id } => match optional_pane_id(pane_id)? {
+            Some(pane_id) => Action::ScrollUpByPaneId { pane_id },
+            None => Action::ScrollUp,
         },
-        CliAction::ScrollDown { pane_id } => match pane_id {
-            Some(pane_id_str) => {
-                let pane_id = parse_pane_id(&pane_id_str)?;
-                Ok(vec![Action::ScrollDownByPaneId { pane_id }])
-            },
-            None => Ok(vec![Action::ScrollDown]),
+        CliAction::ScrollDown { pane_id } => match optional_pane_id(pane_id)? {
+            Some(pane_id) => Action::ScrollDownByPaneId { pane_id },
+            None => Action::ScrollDown,
         },
-        CliAction::ScrollToBottom { pane_id } => match pane_id {
-            Some(pane_id_str) => {
-                let pane_id = parse_pane_id(&pane_id_str)?;
-                Ok(vec![Action::ScrollToBottomByPaneId { pane_id }])
-            },
-            None => Ok(vec![Action::ScrollToBottom]),
+        CliAction::ScrollToBottom { pane_id } => match optional_pane_id(pane_id)? {
+            Some(pane_id) => Action::ScrollToBottomByPaneId { pane_id },
+            None => Action::ScrollToBottom,
         },
-        CliAction::ScrollToTop { pane_id } => match pane_id {
-            Some(pane_id_str) => {
-                let pane_id = parse_pane_id(&pane_id_str)?;
-                Ok(vec![Action::ScrollToTopByPaneId { pane_id }])
-            },
-            None => Ok(vec![Action::ScrollToTop]),
+        CliAction::ScrollToTop { pane_id } => match optional_pane_id(pane_id)? {
+            Some(pane_id) => Action::ScrollToTopByPaneId { pane_id },
+            None => Action::ScrollToTop,
         },
-        CliAction::PageScrollUp { pane_id } => match pane_id {
-            Some(pane_id_str) => {
-                let pane_id = parse_pane_id(&pane_id_str)?;
-                Ok(vec![Action::PageScrollUpByPaneId { pane_id }])
-            },
-            None => Ok(vec![Action::PageScrollUp]),
+        CliAction::PageScrollUp { pane_id } => match optional_pane_id(pane_id)? {
+            Some(pane_id) => Action::PageScrollUpByPaneId { pane_id },
+            None => Action::PageScrollUp,
         },
-        CliAction::PageScrollDown { pane_id } => match pane_id {
-            Some(pane_id_str) => {
-                let pane_id = parse_pane_id(&pane_id_str)?;
-                Ok(vec![Action::PageScrollDownByPaneId { pane_id }])
-            },
-            None => Ok(vec![Action::PageScrollDown]),
+        CliAction::PageScrollDown { pane_id } => match optional_pane_id(pane_id)? {
+            Some(pane_id) => Action::PageScrollDownByPaneId { pane_id },
+            None => Action::PageScrollDown,
         },
-        CliAction::HalfPageScrollUp { pane_id } => match pane_id {
-            Some(pane_id_str) => {
-                let pane_id = parse_pane_id(&pane_id_str)?;
-                Ok(vec![Action::HalfPageScrollUpByPaneId { pane_id }])
-            },
-            None => Ok(vec![Action::HalfPageScrollUp]),
+        CliAction::HalfPageScrollUp { pane_id } => match optional_pane_id(pane_id)? {
+            Some(pane_id) => Action::HalfPageScrollUpByPaneId { pane_id },
+            None => Action::HalfPageScrollUp,
         },
-        CliAction::HalfPageScrollDown { pane_id } => match pane_id {
-            Some(pane_id_str) => {
-                let pane_id = parse_pane_id(&pane_id_str)?;
-                Ok(vec![Action::HalfPageScrollDownByPaneId { pane_id }])
-            },
-            None => Ok(vec![Action::HalfPageScrollDown]),
+        CliAction::HalfPageScrollDown { pane_id } => match optional_pane_id(pane_id)? {
+            Some(pane_id) => Action::HalfPageScrollDownByPaneId { pane_id },
+            None => Action::HalfPageScrollDown,
         },
-        CliAction::ToggleFullscreen { pane_id } => match pane_id {
-            Some(pane_id_str) => {
-                let pane_id = parse_pane_id(&pane_id_str)?;
-                Ok(vec![Action::ToggleFocusFullscreenByPaneId { pane_id }])
-            },
-            None => Ok(vec![Action::ToggleFocusFullscreen]),
+        CliAction::ToggleFullscreen { pane_id } => match optional_pane_id(pane_id)? {
+            Some(pane_id) => Action::ToggleFocusFullscreenByPaneId { pane_id },
+            None => Action::ToggleFocusFullscreen,
         },
-        CliAction::ToggleNoUiFullscreen { pane_id } => match pane_id {
-            Some(pane_id_str) => {
-                let pane_id = parse_pane_id(&pane_id_str)?;
-                Ok(vec![Action::ToggleFocusNoUiFullscreenByPaneId { pane_id }])
-            },
-            None => Ok(vec![Action::ToggleFocusNoUiFullscreen]),
+        CliAction::ToggleNoUiFullscreen { pane_id } => match optional_pane_id(pane_id)? {
+            Some(pane_id) => Action::ToggleFocusNoUiFullscreenByPaneId { pane_id },
+            None => Action::ToggleFocusNoUiFullscreen,
         },
-        CliAction::TogglePaneFrames => Ok(vec![Action::TogglePaneFrames]),
-        CliAction::SetPaneFrameStyle { style } => Ok(vec![Action::SetPaneFrameStyle(style)]),
+        CliAction::TogglePaneFrames => Action::TogglePaneFrames,
+        CliAction::SetPaneFrameStyle { style } => Action::SetPaneFrameStyle(style),
         CliAction::ToggleActiveSyncTab { tab_id } => match tab_id {
-            Some(id) => Ok(vec![Action::ToggleActiveSyncTabByTabId { id }]),
-            None => Ok(vec![Action::ToggleActiveSyncTab]),
+            Some(id) => Action::ToggleActiveSyncTabByTabId { id },
+            None => Action::ToggleActiveSyncTab,
         },
         CliAction::NewPane {
             direction,
             command,
             remote_host,
-
             plugin,
             cwd,
             floating,
@@ -417,10 +424,13 @@ pub fn actions_from_cli(
             pinned,
             stacked,
             blocking,
-            block_until_exit_success,
-            block_until_exit_failure,
-            block_until_exit,
-            unblock_condition,
+            unblock_condition.or_else(|| {
+                unblock_on_exit(
+                    block_until_exit_success,
+                    block_until_exit_failure,
+                    block_until_exit,
+                )
+            }),
             near_current_pane,
             no_focus,
             borderless,
@@ -428,7 +438,7 @@ pub fn actions_from_cli(
             modal,
             tab_id,
             &path_resolution,
-        ),
+        )?,
         CliAction::Edit {
             direction,
             file,
@@ -451,133 +461,119 @@ pub fn actions_from_cli(
         } => {
             let mut file = file;
             let paths = path_resolution.resolve();
-            let cwd = cwd
-                .map(|cwd| paths.join(cwd))
-                .or_else(|| paths.default_dir());
+            let cwd = paths.cwd(cwd);
             if matches!(paths, ResolvedPaths::Local(_))
                 && file.is_relative()
                 && let Some(cwd) = cwd.as_ref()
             {
                 file = cwd.join(file);
             }
-            let start_suppressed = false;
-            Ok(vec![Action::EditFile {
+            Action::EditFile {
                 payload: OpenFilePayload::new(file, line_number, cwd),
                 direction,
                 floating,
                 in_place,
                 close_replaced_pane,
-                start_suppressed,
+                start_suppressed: false,
                 placement: NewPanePlacement::floating_or_overlay(
                     x, y, width, height, pinned, borderless, overlay, modal,
                 ),
                 near_current_pane,
                 no_focus,
                 tab_id,
-            }])
+            }
         },
-        CliAction::SwitchMode { input_mode } => Ok(vec![Action::SwitchToMode { input_mode }]),
-        CliAction::TogglePaneEmbedOrFloating { pane_id } => match pane_id {
-            Some(pane_id_str) => {
-                let pane_id = parse_pane_id(&pane_id_str)?;
-                Ok(vec![Action::TogglePaneEmbedOrFloatingByPaneId { pane_id }])
-            },
-            None => Ok(vec![Action::TogglePaneEmbedOrFloating]),
+        CliAction::SwitchMode { input_mode } => Action::SwitchToMode { input_mode },
+        CliAction::TogglePaneEmbedOrFloating { pane_id } => match optional_pane_id(pane_id)? {
+            Some(pane_id) => Action::TogglePaneEmbedOrFloatingByPaneId { pane_id },
+            None => Action::TogglePaneEmbedOrFloating,
         },
         CliAction::ToggleFloatingPanes { tab_id } => match tab_id {
-            Some(id) => Ok(vec![Action::ToggleFloatingPanesByTabId { id }]),
-            None => Ok(vec![Action::ToggleFloatingPanes]),
+            Some(id) => Action::ToggleFloatingPanesByTabId { id },
+            None => Action::ToggleFloatingPanes,
         },
-        CliAction::ShowFloatingPanes { tab_id } => Ok(vec![Action::ShowFloatingPanes { tab_id }]),
-        CliAction::HideFloatingPanes { tab_id } => Ok(vec![Action::HideFloatingPanes { tab_id }]),
-        CliAction::AreFloatingPanesVisible { tab_id } => {
-            Ok(vec![Action::AreFloatingPanesVisible { tab_id }])
-        },
+        CliAction::ShowFloatingPanes { tab_id } => Action::ShowFloatingPanes { tab_id },
+        CliAction::HideFloatingPanes { tab_id } => Action::HideFloatingPanes { tab_id },
+        CliAction::AreFloatingPanesVisible { tab_id } => Action::AreFloatingPanesVisible { tab_id },
         CliAction::ClosePane {
             pane_ref: Some(reference),
             ..
-        } => Ok(vec![Action::ClosePaneByRef {
+        } => Action::ClosePaneByRef {
             pane_ref: reference.into(),
-        }]),
+        },
         CliAction::ClosePane {
             pane_id,
             pane_ref: None,
-        } => match pane_id {
-            Some(pane_id_str) => {
-                let pane_id = parse_pane_id(&pane_id_str)?;
-                Ok(vec![Action::CloseFocusByPaneId { pane_id }])
-            },
-            None => Ok(vec![Action::CloseFocus]),
+        } => match optional_pane_id(pane_id)? {
+            Some(pane_id) => Action::CloseFocusByPaneId { pane_id },
+            None => Action::CloseFocus,
         },
         CliAction::RenamePane { name, pane_id } => {
-            let pane_id = pane_id.as_deref().map(parse_pane_id).transpose()?;
-            Ok(vec![Action::RenamePaneByPaneId {
+            let pane_id = optional_pane_id(pane_id)?;
+            Action::RenamePaneByPaneId {
                 pane_id,
-                name: name.as_bytes().to_vec(),
-            }])
+                name: name.into_bytes(),
+            }
         },
-        CliAction::UndoRenamePane { pane_id } => match pane_id {
-            Some(pane_id_str) => {
-                let pane_id = parse_pane_id(&pane_id_str)?;
-                Ok(vec![Action::UndoRenamePaneByPaneId { pane_id }])
-            },
-            None => Ok(vec![Action::UndoRenamePane]),
+        CliAction::UndoRenamePane { pane_id } => match optional_pane_id(pane_id)? {
+            Some(pane_id) => Action::UndoRenamePaneByPaneId { pane_id },
+            None => Action::UndoRenamePane,
         },
-        CliAction::NewTabGroup { name } => Ok(vec![Action::NewNamedTabGroup { name }]),
-        CliAction::ListTabGroups { json } => Ok(vec![Action::ListTabGroups { output_json: json }]),
+        CliAction::NewTabGroup { name } => Action::NewNamedTabGroup { name },
+        CliAction::ListTabGroups { json } => Action::ListTabGroups { output_json: json },
         CliAction::CurrentTabGroupInfo { json } => {
-            Ok(vec![Action::CurrentTabGroupInfo { output_json: json }])
+            Action::CurrentTabGroupInfo { output_json: json }
         },
-        CliAction::GoToTabGroupById { id } => Ok(vec![Action::SwitchTabGroup { id }]),
-        CliAction::GoToTabGroupName { name, create } => {
-            Ok(vec![Action::GoToTabGroupName { name, create }])
-        },
-        CliAction::RenameTabGroup { name, group_id } => Ok(vec![match group_id {
+        CliAction::GoToTabGroupById { id } => Action::SwitchTabGroup { id },
+        CliAction::GoToTabGroupName { name, create } => Action::GoToTabGroupName { name, create },
+        CliAction::RenameTabGroup { name, group_id } => match group_id {
             Some(id) => Action::RenameTabGroup { id, name },
             None => Action::RenameCurrentTabGroup { name },
-        }]),
-        CliAction::CloseTabGroup { group_id } => Ok(vec![match group_id {
+        },
+        CliAction::CloseTabGroup { group_id } => match group_id {
             Some(id) => Action::CloseTabGroup { id },
             None => Action::CloseCurrentTabGroup,
-        }]),
-        CliAction::RenameTabGroupById { id, name } => Ok(vec![Action::RenameTabGroup { id, name }]),
-        CliAction::CloseTabGroupById { id } => Ok(vec![Action::CloseTabGroup { id }]),
-        CliAction::GoToNextTabGroup => Ok(vec![Action::GoToNextTabGroup]),
-        CliAction::GoToPreviousTabGroup => Ok(vec![Action::GoToPreviousTabGroup]),
-        CliAction::GoToTabInGroup { index } => Ok(vec![Action::GoToTabInGroup { index }]),
-        CliAction::MovePaneToNextTabGroup => Ok(vec![Action::MovePaneToNextTabGroup]),
-        CliAction::MovePaneToPreviousTabGroup => Ok(vec![Action::MovePaneToPreviousTabGroup]),
-        CliAction::GoToNextTab => Ok(vec![Action::GoToNextTab]),
-        CliAction::GoToPreviousTab => Ok(vec![Action::GoToPreviousTab]),
-        CliAction::CloseTab { tab_id } => match tab_id {
-            Some(id) => Ok(vec![Action::CloseTabById { id }]),
-            None => Ok(vec![Action::CloseTab]),
         },
-        CliAction::GoToTab { index } => Ok(vec![Action::GoToTab { index }]),
-        CliAction::GoToTabName { name, create } => Ok(vec![Action::GoToTabName { name, create }]),
+        CliAction::RenameTabGroupById { id, name } => Action::RenameTabGroup { id, name },
+        CliAction::CloseTabGroupById { id } => Action::CloseTabGroup { id },
+        CliAction::GoToNextTabGroup => Action::GoToNextTabGroup,
+        CliAction::GoToPreviousTabGroup => Action::GoToPreviousTabGroup,
+        CliAction::GoToTabInGroup { index } => Action::GoToTabInGroup { index },
+        CliAction::MovePaneToNextTabGroup => Action::MovePaneToNextTabGroup,
+        CliAction::MovePaneToPreviousTabGroup => Action::MovePaneToPreviousTabGroup,
+        CliAction::GoToNextTab => Action::GoToNextTab,
+        CliAction::GoToPreviousTab => Action::GoToPreviousTab,
+        CliAction::CloseTab { tab_id } => match tab_id {
+            Some(id) => Action::CloseTabById { id },
+            None => Action::CloseTab,
+        },
+        CliAction::GoToTab { index } => Action::GoToTab { index },
+        CliAction::GoToTabName { name, create } => Action::GoToTabName { name, create },
         CliAction::RenameTab { name, tab_id } => match tab_id {
-            Some(id) => Ok(vec![Action::RenameTabById { id, name }]),
-            None => Ok(vec![
-                Action::TabNameInput { input: vec![0] },
-                Action::TabNameInput {
-                    input: name.as_bytes().to_vec(),
-                },
-            ]),
+            Some(id) => Action::RenameTabById { id, name },
+            None => {
+                return Ok(vec![
+                    Action::TabNameInput { input: vec![0] },
+                    Action::TabNameInput {
+                        input: name.into_bytes(),
+                    },
+                ])
+            },
         },
         CliAction::UndoRenameTab { tab_id } => match tab_id {
-            Some(id) => Ok(vec![Action::UndoRenameTabByTabId { id }]),
-            None => Ok(vec![Action::UndoRenameTab]),
+            Some(id) => Action::UndoRenameTabByTabId { id },
+            None => Action::UndoRenameTab,
         },
-        CliAction::GoToTabById { id } => Ok(vec![Action::GoToTabById {
+        CliAction::GoToTabById { id } => Action::GoToTabById {
             id: TabId::try_from(id).map_err(|_| "Tab id is out of range")?,
-        }]),
-        CliAction::CloseTabById { id } => Ok(vec![Action::CloseTabById {
+        },
+        CliAction::CloseTabById { id } => Action::CloseTabById {
             id: TabId::try_from(id).map_err(|_| "Tab id is out of range")?,
-        }]),
-        CliAction::RenameTabById { id, name } => Ok(vec![Action::RenameTabById {
+        },
+        CliAction::RenameTabById { id, name } => Action::RenameTabById {
             id: TabId::try_from(id).map_err(|_| "Tab id is out of range")?,
             name,
-        }]),
+        },
         CliAction::NewTab {
             name,
             layout,
@@ -592,30 +588,34 @@ pub fn actions_from_cli(
             block_until_exit_failure,
             block_until_exit,
             no_focus,
-        } => layouts::new_tab(
-            name,
-            layout,
-            layout_string,
-            layout_dir,
-            cwd,
-            initial_command,
-            initial_plugin,
-            close_on_exit,
-            start_suspended,
-            block_until_exit_success,
-            block_until_exit_failure,
-            block_until_exit,
-            no_focus,
-            &path_resolution,
-            config,
-        ),
+        } => {
+            return layouts::new_tab(
+                name,
+                layout,
+                layout_string,
+                layout_dir,
+                cwd,
+                initial_command,
+                initial_plugin,
+                close_on_exit,
+                start_suspended,
+                unblock_on_exit(
+                    block_until_exit_success,
+                    block_until_exit_failure,
+                    block_until_exit,
+                ),
+                no_focus,
+                &path_resolution,
+                config,
+            )
+        },
         CliAction::PreviousSwapLayout { tab_id } => match tab_id {
-            Some(id) => Ok(vec![Action::PreviousSwapLayoutByTabId { id }]),
-            None => Ok(vec![Action::PreviousSwapLayout]),
+            Some(id) => Action::PreviousSwapLayoutByTabId { id },
+            None => Action::PreviousSwapLayout,
         },
         CliAction::NextSwapLayout { tab_id } => match tab_id {
-            Some(id) => Ok(vec![Action::NextSwapLayoutByTabId { id }]),
-            None => Ok(vec![Action::NextSwapLayout]),
+            Some(id) => Action::NextSwapLayoutByTabId { id },
+            None => Action::NextSwapLayout,
         },
         CliAction::OverrideLayout {
             layout,
@@ -632,8 +632,8 @@ pub fn actions_from_cli(
             retain_existing_plugin_panes,
             apply_only_to_active_tab,
             config,
-        ),
-        CliAction::QueryTabNames => Ok(vec![Action::QueryTabNames]),
+        )?,
+        CliAction::QueryTabNames => Action::QueryTabNames,
         CliAction::StartOrReloadPlugin {
             url,
             configuration,
@@ -641,14 +641,9 @@ pub fn actions_from_cli(
         } => {
             let configuration = select_configuration(configuration, configuration_json)?;
             let paths = path_resolution.resolve();
-            let run_plugin_or_alias = plugin_or_alias(
-                &url,
-                &configuration.map(PluginUserConfiguration::into_inner),
-                &paths,
-            )?;
-            Ok(vec![Action::StartOrReloadPlugin {
-                plugin: run_plugin_or_alias,
-            }])
+            Action::StartOrReloadPlugin {
+                plugin: paths.plugin_or_alias(&url, configuration)?,
+            }
         },
         CliAction::LaunchOrFocusPlugin {
             url,
@@ -663,20 +658,15 @@ pub fn actions_from_cli(
         } => {
             let configuration = select_configuration(configuration, configuration_json)?;
             let paths = path_resolution.resolve();
-            let run_plugin_or_alias = plugin_or_alias(
-                url.as_str(),
-                &configuration.map(PluginUserConfiguration::into_inner),
-                &paths,
-            )?;
-            Ok(vec![Action::LaunchOrFocusPlugin {
-                plugin: run_plugin_or_alias,
+            Action::LaunchOrFocusPlugin {
+                plugin: paths.plugin_or_alias(&url, configuration)?,
                 should_float: floating,
                 move_to_focused_tab,
                 should_open_in_place: in_place,
                 close_replaced_pane,
                 skip_cache: skip_plugin_cache,
                 tab_id,
-            }])
+            }
         },
         CliAction::LaunchPlugin {
             url,
@@ -691,13 +681,8 @@ pub fn actions_from_cli(
         } => {
             let configuration = select_configuration(configuration, configuration_json)?;
             let paths = path_resolution.resolve();
-            let run_plugin_or_alias = plugin_or_alias(
-                url.as_str(),
-                &configuration.map(PluginUserConfiguration::into_inner),
-                &paths,
-            )?;
-            Ok(vec![Action::LaunchPlugin {
-                plugin: run_plugin_or_alias,
+            Action::LaunchPlugin {
+                plugin: paths.plugin_or_alias(&url, configuration)?,
                 should_float: floating,
                 should_open_in_place: in_place,
                 close_replaced_pane,
@@ -705,9 +690,9 @@ pub fn actions_from_cli(
                 cwd: paths.default_dir(),
                 no_focus,
                 tab_id,
-            }])
+            }
         },
-        CliAction::RenameSession { name } => Ok(vec![Action::RenameSession { name: name.into() }]),
+        CliAction::RenameSession { name } => Action::RenameSession { name: name.into() },
         CliAction::Reconfigure { kdl, file, write } => {
             let fragment = match (kdl, file) {
                 (Some(_), Some(_)) => {
@@ -725,28 +710,17 @@ pub fn actions_from_cli(
                     kdl
                 },
             };
-            Ok(vec![reconfigure_action(
-                fragment,
-                FragmentOrigin::User,
-                write,
-                config,
-            )?])
+            reconfigure_action(fragment, FragmentOrigin::User, write, config)?
         },
         CliAction::SetHook { point, url, write } => {
-            use std::str::FromStr;
             let point = yinz_types::input::hooks::HookPoint::from_str(&point)?;
             let fragment = format!("hooks {{\n    {} {}\n}}\n", point, kdl_string(&url));
-            Ok(vec![reconfigure_action(
-                fragment,
-                FragmentOrigin::SetHook,
-                write,
-                config,
-            )?])
+            reconfigure_action(fragment, FragmentOrigin::SetHook, write, config)?
         },
-        CliAction::Wait(_) => Err("waits require a subscribing CLI client".into()),
-        CliAction::Operations(command) => Ok(vec![command.action(&mut std::io::stdin())?]),
-        CliAction::Projects(command) => Ok(vec![command.action()?]),
-        CliAction::Notify { text, .. } => Ok(vec![Action::Notify(text)]),
+        CliAction::Wait(_) => return Err("waits require a subscribing CLI client".into()),
+        CliAction::Operations(command) => command.action(&mut std::io::stdin())?,
+        CliAction::Projects(command) => command.action()?,
+        CliAction::Notify { text, .. } => Action::Notify(text),
         CliAction::Pipe {
             focus_plugin,
             name,
@@ -765,12 +739,9 @@ pub fn actions_from_cli(
             let plugin_configuration =
                 select_configuration(plugin_configuration, configuration_json)?;
             let paths = path_resolution.resolve();
-            let cwd = plugin_cwd
-                .map(|cwd| paths.join(cwd))
-                .or_else(|| paths.default_dir());
-            let skip_cache = skip_plugin_cache;
+            let cwd = paths.cwd(plugin_cwd);
             let pipe_id = Uuid::new_v4().to_string();
-            Ok(vec![Action::CliPipe {
+            Action::CliPipe {
                 focus_plugin,
                 pipe_id,
                 name,
@@ -783,10 +754,10 @@ pub fn actions_from_cli(
                 in_place: in_place_plugin,
                 cwd,
                 pane_title: plugin_title,
-                skip_cache,
-            }])
+                skip_cache: skip_plugin_cache,
+            }
         },
-        CliAction::ListClients => Ok(vec![Action::ListClients]),
+        CliAction::ListClients => Action::ListClients,
         CliAction::ListPanes {
             tab,
             command,
@@ -794,7 +765,7 @@ pub fn actions_from_cli(
             geometry,
             all,
             json,
-        } => Ok(vec![Action::ListPanes {
+        } => Action::ListPanes {
             show_tab: tab,
             show_command: command,
             show_state: state,
@@ -802,7 +773,7 @@ pub fn actions_from_cli(
             show_all: all,
             output_json: json,
             omit_commands: false,
-        }]),
+        },
         CliAction::ListTabs {
             state,
             dimensions,
@@ -810,23 +781,18 @@ pub fn actions_from_cli(
             layout,
             all,
             json,
-        } => Ok(vec![Action::ListTabs {
+        } => Action::ListTabs {
             show_state: state,
             show_dimensions: dimensions,
             show_panes: panes,
             show_layout: layout,
             show_all: all,
             output_json: json,
-        }]),
-        CliAction::CurrentTabInfo { json } => {
-            Ok(vec![Action::CurrentTabInfo { output_json: json }])
         },
-        CliAction::TogglePanePinned { pane_id } => match pane_id {
-            Some(pane_id_str) => {
-                let pane_id = parse_pane_id(&pane_id_str)?;
-                Ok(vec![Action::TogglePanePinnedByPaneId { pane_id }])
-            },
-            None => Ok(vec![Action::TogglePanePinned]),
+        CliAction::CurrentTabInfo { json } => Action::CurrentTabInfo { output_json: json },
+        CliAction::TogglePanePinned { pane_id } => match optional_pane_id(pane_id)? {
+            Some(pane_id) => Action::TogglePanePinnedByPaneId { pane_id },
+            None => Action::TogglePanePinned,
         },
         CliAction::StackPanes { pane_ids } => {
             let mut malformed_ids = vec![];
@@ -843,15 +809,12 @@ pub fn actions_from_cli(
                 )
                 .collect();
             if !malformed_ids.is_empty() {
-                Err(
-                        format!(
-                            "Malformed pane ids: {}, expecting a space separated list of either a bare integer (eg. 1), a terminal pane id (eg. terminal_1) or a plugin pane id (eg. plugin_1)",
-                            malformed_ids.join(", ")
-                        )
-                    )
-            } else {
-                Ok(vec![Action::StackPanes { pane_ids }])
+                return Err(format!(
+                    "Malformed pane ids: {}, expecting a space separated list of either a bare integer (eg. 1), a terminal pane id (eg. terminal_1) or a plugin pane id (eg. plugin_1)",
+                    malformed_ids.join(", ")
+                ));
             }
+            Action::StackPanes { pane_ids }
         },
         CliAction::ChangeFloatingPaneCoordinates {
             pane_id,
@@ -867,27 +830,21 @@ pub fn actions_from_cli(
             else {
                 return Err("Failed to parse floating pane coordinates".to_string());
             };
-            let parsed_pane_id = parse_pane_id(&pane_id)?;
-            Ok(vec![Action::ChangeFloatingPaneCoordinates {
-                pane_id: parsed_pane_id,
+            let pane_id = parse_pane_id(&pane_id)?;
+            Action::ChangeFloatingPaneCoordinates {
+                pane_id,
                 coordinates,
-            }])
+            }
         },
-        CliAction::TogglePaneBorderless { pane_id } => {
-            let parsed_pane_id = parse_pane_id(&pane_id)?;
-            Ok(vec![Action::TogglePaneBorderless {
-                pane_id: parsed_pane_id,
-            }])
+        CliAction::TogglePaneBorderless { pane_id } => Action::TogglePaneBorderless {
+            pane_id: parse_pane_id(&pane_id)?,
         },
         CliAction::SetPaneBorderless {
             pane_id,
             borderless,
-        } => {
-            let parsed_pane_id = parse_pane_id(&pane_id)?;
-            Ok(vec![Action::SetPaneBorderless {
-                pane_id: parsed_pane_id,
-                borderless,
-            }])
+        } => Action::SetPaneBorderless {
+            pane_id: parse_pane_id(&pane_id)?,
+            borderless,
         },
         CliAction::AgentReport {
             pane_id,
@@ -898,30 +855,26 @@ pub fn actions_from_cli(
             hook_json,
             clear,
             run_id,
-        } => agents::agent_report(pane_id, kind, state, detail, cwd, hook_json, clear, run_id),
+        } => {
+            return agents::agent_report(
+                pane_id, kind, state, detail, cwd, hook_json, clear, run_id,
+            )
+        },
         CliAction::SetPaneColor {
             pane_id,
             fg,
             bg,
             reset,
         } => {
-            let pane_id_str = match pane_id {
-                Some(id) => id,
-                None => return Err("No --pane-id provided and no resolved caller pane".to_string()),
-            };
-            let parsed_pane_id = parse_pane_id(&pane_id_str)?;
+            let pane_id = caller_pane_id(pane_id.as_deref())?;
             let (fg, bg) = if reset { (None, None) } else { (fg, bg) };
-            Ok(vec![Action::SetPaneColor {
-                pane_id: parsed_pane_id,
-                fg,
-                bg,
-            }])
+            Action::SetPaneColor { pane_id, fg, bg }
         },
-        CliAction::Detach => Ok(vec![Action::Detach]),
-        CliAction::SetDarkTheme => Ok(vec![Action::SetDarkTheme]),
-        CliAction::SetLightTheme => Ok(vec![Action::SetLightTheme]),
-        CliAction::ToggleTheme => Ok(vec![Action::ToggleTheme]),
-        CliAction::OpenSessions => Ok(vec![Action::OpenSessions]),
+        CliAction::Detach => Action::Detach,
+        CliAction::SetDarkTheme => Action::SetDarkTheme,
+        CliAction::SetLightTheme => Action::SetLightTheme,
+        CliAction::ToggleTheme => Action::ToggleTheme,
+        CliAction::OpenSessions => Action::OpenSessions,
         CliAction::SwitchSession {
             name,
             tab_position,
@@ -940,8 +893,9 @@ pub fn actions_from_cli(
             cwd,
             &path_resolution,
             config,
-        ),
-    }
+        )?,
+    };
+    Ok(vec![action])
 }
 
 fn reconfigure_error_position(fragment: &str, error: &ConfigError) -> Option<(usize, usize)> {

@@ -13,6 +13,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+serde_json = { workspace = true }
 yinz-cli = { workspace = true }
 yinz-config = { workspace = true }
 yinz-ipc = { workspace = true }
@@ -38,6 +39,7 @@ yinz-test-support = { path = "../yinz-test-support" }
 
 [dev-dependencies]
 insta = "1.48"
+# Match the default binary’s native window dependencies for the shared feature check.
 yinz-native-terminal = { path = "../yinz-native-terminal" }
 yinz-web = { workspace = true }
 zeroize = { workspace = true }
@@ -47,7 +49,6 @@ agent-proto = { path = "../default-plugins/agent-proto" }
 yinz-storage = { workspace = true }
 base64 = { version = "0.22", default-features = false, features = ["std"] }
 tempfile = { workspace = true }
-serde_json = { workspace = true }
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 # Unused in code. `x integration-test` builds the yinz binary first, and the root package's
 # default `vendored_curl` links libcurl statically. Asking for it here too tests the libcurl the

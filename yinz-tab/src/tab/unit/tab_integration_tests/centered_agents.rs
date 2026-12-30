@@ -1,3 +1,4 @@
+use super::stack_list_headers::host_grid;
 use super::*;
 use yinz_terminal::panes::terminal_character::AnsiCode;
 use yinz_types::agent::{AgentInfo, AgentSource, AgentState};
@@ -9,25 +10,6 @@ const DOUBLE_SIZE: CellDensity = CellDensity {
     normal: (8, 16),
     cell: (16, 32),
 };
-
-fn host_grid(size: Size) -> Grid {
-    Grid::new(
-        size.rows,
-        size.cols,
-        Rc::new(RefCell::new(Palette::default())),
-        Default::default(),
-        Rc::new(RefCell::new(LinkHandler::new())),
-        Default::default(),
-        Default::default(),
-        Default::default(),
-        Style::default(),
-        false,
-        true,
-        true,
-        true,
-        false,
-    )
-}
 
 fn render_into(tab: &mut Tab, grid: &mut Grid) {
     vte::Parser::new().advance(grid, draw(tab).as_bytes());
