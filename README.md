@@ -91,3 +91,15 @@ Run CI locally. Commit matching versions in `Cargo.toml` and `Cargo.lock`,
 then push an annotated `v<version>` tag. GitHub Actions builds and publishes
 archives, checksums and release notes. Prerelease tags publish prereleases.
 Reruns finish drafts and leave published releases intact.
+
+If GitHub's runners are down, cancel the tag's Actions run and release from
+Linux x86_64 with an Apple silicon Mac reachable over SSH (`cube` by default):
+
+```sh
+swamp workflow run yinz-release --input tag=v1.2.3 --input macHost=cube
+```
+
+This needs Swamp, Podman and an authenticated `gh`. The Mac needs `rustup`,
+Python 3.12+, `protoc` and CMake. Add `--input publish=false` to only build and
+check the archives, which stay in `~/.cache/yinz-release`. After a failure,
+`swamp workflow resume yinz-release --run <id>` retries the failed steps.

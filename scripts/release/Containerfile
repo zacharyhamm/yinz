@@ -1,0 +1,15 @@
+# Builds both Linux release archives against Ubuntu 24.04's glibc, the oldest supported.
+FROM docker.io/library/ubuntu:24.04
+ARG RUST
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y \
+        build-essential ca-certificates clang cmake crossbuild-essential-arm64 curl file git \
+        libssl-dev mold pkg-config protobuf-compiler python3 qemu-user-static zlib1g-dev \
+    # A cross GCC looks for its linker under the target's prefix.
+    && ln -s /usr/bin/mold /usr/bin/aarch64-linux-gnu-ld.mold
+RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal \
+        --default-toolchain "$RUST" --target aarch64-unknown-linux-gnu
+ENV PATH=/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+    CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
+    CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++ \
+    AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar

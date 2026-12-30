@@ -1,0 +1,162 @@
+id: d06f4b12-72e8-4466-a1f0-b8a5b95f3a8e
+name: yinz-release
+description: Build a pushed version tag here and on a Mac, then publish the GitHub release without GitHub's runners.
+tags: {}
+inputs:
+  type: object
+  required: [tag]
+  additionalProperties: false
+  properties:
+    tag:
+      type: string
+      description: Pushed version tag, such as v0.1.8.
+    macHost:
+      type: string
+      default: cube
+      description: SSH host that builds for macOS.
+    publish:
+      type: boolean
+      default: true
+      description: Set false to stop after building and checking the archives.
+jobs:
+  - name: source
+    description: Pin what gets released
+    steps:
+      - name: pin
+        description: Check the tag and save its commit's source
+        task:
+          type: behavior
+          behaviorType: "@yinz/release"
+          behaviorName: yinz-release
+          methodName: pin
+          inputs:
+            tag: ${{ inputs.tag }}
+            publish: ${{ inputs.publish }}
+        dependsOn: []
+        weight: 0
+        allowFailure: false
+    dependsOn: []
+    weight: 0
+  - name: linux
+    description: Build both Linux archives in an Ubuntu 24.04 container
+    steps:
+      - name: image
+        description: Build the container image with the pinned Rust version
+        task:
+          type: behavior
+          behaviorType: "@yinz/release"
+          behaviorName: yinz-release
+          methodName: image
+          inputs:
+            rust: ${{ steps.pin.outputs.rust }}
+        dependsOn: []
+        weight: 0
+        allowFailure: false
+      - name: linux_x86_64
+        description: Build, package and test-install the x86_64 archive
+        task:
+          type: behavior
+          behaviorType: "@yinz/release"
+          behaviorName: yinz-release-linux-x86-64
+          methodName: build
+          inputs:
+            target: x86_64-unknown-linux-gnu
+            source: ${{ steps.pin.outputs }}
+            image: ${{ steps.image.outputs.image }}
+        dependsOn:
+          - step: image
+            condition:
+              type: succeeded
+        weight: 0
+        allowFailure: false
+      - name: linux_arm64
+        description: Cross-build and package the ARM64 archive, then run it under QEMU
+        task:
+          type: behavior
+          behaviorType: "@yinz/release"
+          behaviorName: yinz-release-linux-arm64
+          methodName: build
+          inputs:
+            target: aarch64-unknown-linux-gnu
+            source: ${{ steps.pin.outputs }}
+            image: ${{ steps.image.outputs.image }}
+        dependsOn:
+          - step: image
+            condition:
+              type: succeeded
+        weight: 0
+        allowFailure: false
+    dependsOn:
+      - job: source
+        condition:
+          type: succeeded
+    weight: 0
+  - name: macos
+    description: Build the macOS archive over SSH
+    steps:
+      - name: macos_arm64
+        description: Build, package and test-install the Apple silicon archive on the Mac
+        task:
+          type: behavior
+          behaviorType: "@yinz/release"
+          behaviorName: yinz-release-macos-arm64
+          methodName: build
+          inputs:
+            target: aarch64-apple-darwin
+            source: ${{ steps.pin.outputs }}
+            host: ${{ inputs.macHost }}
+        dependsOn: []
+        weight: 0
+        allowFailure: false
+    dependsOn:
+      - job: source
+        condition:
+          type: succeeded
+    weight: 0
+  - name: release
+    description: Check the archives together and publish them
+    steps:
+      - name: assemble
+        description: Check that all archives share the pinned source and write SHA256SUMS
+        task:
+          type: behavior
+          behaviorType: "@yinz/release"
+          behaviorName: yinz-release
+          methodName: assemble
+          inputs:
+            source: ${{ steps.pin.outputs }}
+            archives:
+              - ${{ steps.linux_x86_64.outputs }}
+              - ${{ steps.linux_arm64.outputs }}
+              - ${{ steps.macos_arm64.outputs }}
+        dependsOn: []
+        weight: 0
+        allowFailure: false
+      - name: publish
+        description: Upload to a draft, compare checksums and publish, unless publish is false
+        guard: ${{ !inputs.publish }}
+        task:
+          type: behavior
+          behaviorType: "@yinz/release"
+          behaviorName: yinz-release
+          methodName: publish
+          inputs:
+            bundle: ${{ steps.assemble.outputs }}
+        dependsOn:
+          - step: assemble
+            condition:
+              type: succeeded
+        weight: 0
+        allowFailure: false
+    dependsOn:
+      - job: source
+        condition:
+          type: succeeded
+      - job: linux
+        condition:
+          type: succeeded
+      - job: macos
+        condition:
+          type: succeeded
+    weight: 0
+version: 1
