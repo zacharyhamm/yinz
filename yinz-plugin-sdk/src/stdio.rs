@@ -36,6 +36,8 @@ type Count = u32;
 unsafe extern "C" {
     fn dup2(old: RawFd, new: RawFd) -> i32;
     fn poll(fds: *mut PollFd, nfds: Count, timeout: i32) -> i32;
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn malloc_trim(pad: usize) -> i32;
     #[cfg(feature = "test-support")]
     fn fcntl(fd: RawFd, cmd: i32, ...) -> i32;
 }
@@ -124,6 +126,11 @@ impl Transport for Pipes {
     fn postcard(&self) -> bool {
         std::env::var_os(yinz_plugin_protocol::postcard::FORCE_JSON)
             .is_none_or(|value| value != "1")
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn reclaim_memory() {
+        // SAFETY: malloc_trim is thread-safe and accepts any amount of top padding.
+        unsafe { malloc_trim(0) };
     }
     fn capture(&self, limit: usize) -> io::Result<Capture> {
         Capture::start(self.sink.clone(), limit)

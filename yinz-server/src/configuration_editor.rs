@@ -727,7 +727,12 @@ impl SessionMetaData {
                 .runtime_config
                 .values_mut()
                 .chain(staged.detached_runtime_config.iter_mut())
-                .chain(staged.application_theme_source.iter_mut())
+                .chain(
+                    staged
+                        .application_theme_source
+                        .iter_mut()
+                        .map(Arc::make_mut),
+                )
                 .chain(staged.disk_view.iter_mut())
             {
                 *config = take_saved(config, &saved, &saved_patches, layout_dir)?;

@@ -258,7 +258,12 @@ impl<P: Plugin, T: Transport> Driver<P, T> {
                     host.shutdown_palette();
                 }
                 host.tasks.event(Some(&actor), &event);
+                let keymap = matches!(event, crate::Event::InitialKeybinds(_));
                 host.redraw |= self.plugin.update(event, &mut host);
+                if keymap {
+                    // The temporary JSON tree for the keymap can dwarf a runner's live heap.
+                    T::reclaim_memory();
+                }
             },
             PipeMessage { message } => host.redraw |= self.plugin.pipe(message, &mut host),
             Pipe(delivery) => {

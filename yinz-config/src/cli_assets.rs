@@ -58,7 +58,7 @@ pub fn restore_themes(
         let themes = Themes::from_string(carried, sourced_from_external_file)
             .map_err(|error| anyhow!("{}", error.diagnostic_message()))
             .context("decode carried file themes")?;
-        config.themes = config.themes.merge(themes);
+        config.themes.extend(themes);
     }
     Ok(())
 }

@@ -89,7 +89,7 @@ pub struct LoadingContext {
     pub user_plugin_dir: Option<PathBuf>,
     pub(crate) site_plugin_dir: Option<PathBuf>,
     pub default_mode: InputMode,
-    pub keybinds: Keybinds,
+    pub keybinds: Arc<Keybinds>,
     pub(crate) configuration_version: u64,
     pub(crate) pending_configuration: Arc<crate::plugin_map::PendingConfiguration>,
     pub yinz_data_dir: PathBuf,
@@ -1693,7 +1693,7 @@ impl PluginBridge {
         mode: InputMode,
     ) {
         self.reserve_client(client);
-        self.keybinds.insert(client, keybinds);
+        self.keybinds.insert(client, Arc::new(keybinds));
         self.base_modes.insert(client, mode);
         let map = self.plugin_map.lock().unwrap();
         map.client_configurations.lock().unwrap().insert(

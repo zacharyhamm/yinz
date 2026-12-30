@@ -160,11 +160,21 @@ fn text_taken_from_an_endless_line_has_no_line_breaks() {
         3,
         "each line is printed after a line break, and the long one has no other"
     );
-    for contents in [
-        grid.pane_contents(true, None),
-        grid.pane_contents_with_ansi(true, None),
+    for (contents, tail) in [
+        (
+            grid.pane_contents(true, None),
+            grid.pane_contents(true, Some(1)),
+        ),
+        (
+            grid.pane_contents_with_ansi(true, None),
+            grid.pane_contents_with_ansi(true, Some(1)),
+        ),
     ] {
         assert_eq!(contents.lines_above_viewport.len(), 2);
+        assert_eq!(
+            tail.lines_above_viewport,
+            contents.lines_above_viewport[1..]
+        );
     }
 
     let rows = i32::try_from(grid.scrollback_buffer_lines).unwrap();

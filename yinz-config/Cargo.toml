@@ -17,7 +17,7 @@ include_dir = { workspace = true }
 kdl = { workspace = true }
 log = { workspace = true }
 miette = { workspace = true }
-serde = { workspace = true }
+serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true }
 shellexpand = { version = "3.0.0", default-features = false, features = ["base-0", "tilde"] }
 strum = { workspace = true }

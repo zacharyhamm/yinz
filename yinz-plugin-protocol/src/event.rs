@@ -72,16 +72,19 @@ fn encode(event: &Event) -> Result<Value> {
         } => {
             let (rows, row_buffers) = project_rows(rows)?;
             buffers = row_buffers;
-            json!({"PluginDataChanged": {"watch_id": watch_id, "rows": rows, "truncated": truncated}})
+            let mut event = json!({"PluginDataChanged": {"watch_id": watch_id, "rows": null, "truncated": truncated}});
+            event["PluginDataChanged"]["rows"] = rows;
+            event
         },
         Event::PaneRenderReport(panes) => {
             let panes: BTreeMap<_, _> = panes
                 .iter()
                 .map(|(pane_id, contents)| (pane_id.to_string(), contents))
                 .collect();
-            return serde_json::to_value(panes)
-                .map(|panes| json!({"PaneRenderReport": panes}))
-                .context("projecting pane render report");
+            let mut report = json!({});
+            report["PaneRenderReport"] =
+                serde_json::to_value(panes).context("projecting pane render report")?;
+            return Ok(report);
         },
         _ => {
             return serde_json::to_value(event)

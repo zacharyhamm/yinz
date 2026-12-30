@@ -473,6 +473,7 @@ pub(crate) struct SessionConfiguration {
     // The threads apply shared defaults from the last reconfigure, even if
     // that client later disconnects or is absent from the next batch.
     thread_config: Arc<Config>,
+    // Without plugin defaults the editor's bindings are already effective.
     effective_keybinds: HashMap<ClientId, Keybinds>,
     plugin_default_keybinds: BTreeMap<PluginId, Keybinds>,
     background_plugins: Option<BackgroundPluginConfiguration>,
@@ -481,7 +482,7 @@ pub(crate) struct SessionConfiguration {
     /// session-wide paths: disk reloads, saved or session-wide fragments and editor edits.
     /// One client's attach options or unsaved per-client reconfigure never reach it.
     /// `None` follows `saved_config` until something changes either of them.
-    application_theme_source: Option<Config>,
+    application_theme_source: Option<Arc<Config>>,
     /// The application theme the screen holds. `None` until the session is initialized.
     published_application_theme: Option<ApplicationThemeConfig>,
     pub(super) saved_config: Config, // the config as it is on disk (not guaranteed),
@@ -746,7 +747,7 @@ impl SessionConfiguration {
         self.pending_editor_reload = None;
         self.pending_runner_saves.clear();
         self.set_disk_view(Some(config.clone()));
-        self.application_theme_source = Some(config.clone());
+        self.set_application_theme_source(config.clone());
         self.change_saved_config(config)
     }
     pub fn set_saved_configuration(&mut self, config: Config) {
@@ -761,19 +762,19 @@ impl SessionConfiguration {
     /// The creating client's merged config supplies both the initial thread
     /// defaults and the independent application theme. Nothing is sent here.
     pub fn initialize_application_theme(&mut self, source: Config) {
-        self.thread_config = Arc::new(source.clone());
-        self.application_theme_source = Some(source);
+        self.thread_config = Arc::new(source);
+        self.application_theme_source = Some(self.thread_config.clone());
         self.published_application_theme = Some(self.application_theme_configuration());
     }
     fn application_theme_source(&self) -> &Config {
         self.application_theme_source
-            .as_ref()
+            .as_deref()
             .unwrap_or(&self.saved_config)
     }
     /// Pin the source before `saved_config` changes on a path that must not move it.
     fn materialize_application_theme_source(&mut self) {
         if self.application_theme_source.is_none() {
-            self.application_theme_source = Some(self.saved_config.clone());
+            self.set_application_theme_source(self.saved_config.clone());
         }
     }
     /// The session theme the screen resolves shared application answers from.
@@ -801,7 +802,7 @@ impl SessionConfiguration {
         .map_err(|error| anyhow!(yinz_config::editor::validation_error(error)))
     }
     fn set_application_theme_source(&mut self, source: Config) {
-        self.application_theme_source = Some(source);
+        self.application_theme_source = Some(Arc::new(source));
     }
     /// Record the application theme the screen must hold now, returning it when it
     /// changed. An uninitialized session records it silently: its screen resolved the
@@ -843,15 +844,18 @@ impl SessionConfiguration {
         self.effective_keybinds.remove(&client_id);
     }
     pub fn get_client_keybinds(&self, client_id: &ClientId) -> &Keybinds {
-        self.runtime_config
-            .get(client_id)
-            .and_then(|_| self.effective_keybinds.get(client_id))
-            .or_else(|| {
-                self.detached_runtime_config
-                    .as_ref()
-                    .filter(|_| *client_id == ClientId::NONE)
-                    .map(|config| &config.keybinds)
-            })
+        if self.has_client(client_id)
+            && let Some(config) = self.editor_effective.get(client_id)
+        {
+            return self
+                .effective_keybinds
+                .get(client_id)
+                .unwrap_or(&config.keybinds);
+        }
+        self.detached_runtime_config
+            .as_ref()
+            .filter(|_| *client_id == ClientId::NONE)
+            .map(|config| &config.keybinds)
             .unwrap_or(&self.saved_config.keybinds)
     }
     pub fn get_client_default_input_mode(&self, client_id: &ClientId) -> InputMode {
@@ -1260,6 +1264,10 @@ impl SessionConfiguration {
     }
 
     fn refresh_effective_keybinds(&mut self) {
+        if self.plugin_default_keybinds.is_empty() {
+            self.effective_keybinds.clear();
+            return;
+        }
         self.effective_keybinds = self
             .editor_effective
             .iter()
@@ -2632,7 +2640,8 @@ impl SessionMetaData {
         }
         let previous = std::mem::take(&mut configuration.effective_keybinds);
         configuration.refresh_effective_keybinds();
-        for (&client, keys) in &configuration.effective_keybinds {
+        for &client in configuration.editor_effective.keys() {
+            let keys = configuration.get_client_keybinds(&client);
             if previous.get(&client) == Some(keys) {
                 continue;
             }

@@ -214,6 +214,36 @@ fn full_dumps_join_wrapped_rows_across_both_viewport_boundaries() {
 }
 
 #[test]
+fn repeated_sgr_runs_share_styles_without_changing_previous_cells() {
+    let grid = create_grid_with_content("\x1b[31ma\x1b[32mb\x1b[31mc\x1b[1md");
+    let cells = &grid.viewport[0].columns;
+    assert!(cells[0].styles.ptr_eq(&cells[2].styles));
+    assert_ne!(cells[0].styles, cells[1].styles);
+    assert_ne!(cells[2].styles, cells[3].styles);
+}
+
+#[test]
+fn completed_scrollback_rows_release_growth_capacity() {
+    let line = "x".repeat(70);
+    let grid = create_grid_with_size_and_raw(2, 80, format!("{line}\r\nb\r\nc\r\nd").as_bytes());
+    let row = grid.lines_above.front().unwrap();
+    assert_eq!(row_text(row), line);
+    assert_eq!(row.columns.capacity(), row.columns.len());
+}
+
+#[test]
+fn repeated_line_width_avoids_growth_without_limiting_the_next_row() {
+    let mut grid = create_grid_with_size_and_raw(2, 80, b"short log\r\nshort log\r\nshort log");
+    let row = grid.viewport.back().unwrap();
+    assert_eq!(row.columns.capacity(), row.len());
+    feed_bytes(&mut grid, b" with more text");
+    assert_eq!(
+        grid.dump_screen(true),
+        "short log\nshort log\nshort log with more text"
+    );
+}
+
+#[test]
 fn short_scrolled_rows_release_capacity_without_losing_content_or_metadata() {
     for text in ["", "x", "界e\u{0301}"] {
         let mut grid = create_grid_with_size_and_raw(2, 80, b"\x1b[44m\r\n\r\n");
@@ -262,6 +292,16 @@ fn scrolling_blank_lines_does_not_allocate_cells() {
         .iter()
         .chain(&grid.lines_above)
         .all(|row| { row.columns.is_empty() && row.columns.capacity() == 0 }));
+}
+
+#[test]
+fn partial_scroll_region_predicts_row_capacity_from_scrolling_content() {
+    let mut grid = create_grid_with_size_and_raw(4, 80, b"\r\n\r\nstatus 1\r\nstatus 2\x1b[1;2r");
+    feed_bytes(&mut grid, b"\r\n\r\n\r\n");
+    assert_eq!(grid.viewport[1].columns.capacity(), 0);
+
+    feed_bytes(&mut grid, b"short log\r\nshort log\r\n");
+    assert_eq!(grid.viewport[1].columns.capacity(), "short log".len());
 }
 
 #[test]

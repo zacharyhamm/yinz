@@ -283,7 +283,11 @@ fn background_jobs_with_runtime(
             themes.tick().await;
             loop {
                 let event = tokio::select! {
-                    _ = ticker.tick() => PtyInstruction::UpdateAndReportCwds,
+                    _ = ticker.tick() => {
+                        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                        yinz_runtime::shared::heap_trim::run_if_requested().await;
+                        PtyInstruction::UpdateAndReportCwds
+                    },
                     _ = themes.tick() => PtyInstruction::PollAgentThemes,
                 };
                 let _ = senders.send_to_pty(event);

@@ -133,17 +133,17 @@ pub(crate) fn project_rows(rows: &DataRows) -> Result<(Value, Bindings<&[u8]>)> 
                     _ => serde_json::to_value(cell).context("projecting plugin data cell"),
                 })
                 .collect::<Result<Vec<_>>>()
+                .map(Value::Array)
         })
         .collect::<Result<Vec<_>>>()?;
-    Ok((
-        json!({
-            "columns": rows.columns,
-            "rows": values,
-            "truncated": rows.truncated,
-            "next_cursor": rows.next_cursor,
-        }),
-        buffers,
-    ))
+    let mut data = json!({
+        "columns": rows.columns,
+        "rows": null,
+        "truncated": rows.truncated,
+        "next_cursor": rows.next_cursor,
+    });
+    data["rows"] = Value::Array(values);
+    Ok((data, buffers))
 }
 
 pub(crate) fn restore_rows(rows: &mut DataRows, buffers: &mut Bindings<Vec<u8>>) -> Result<()> {

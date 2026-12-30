@@ -5,6 +5,7 @@ use serde::{
 use std::{
     collections::{BTreeMap, HashMap},
     fmt,
+    sync::Arc,
 };
 
 use yinz_types::style::Styling;
@@ -70,7 +71,7 @@ impl FrameConfig {
 }
 
 #[derive(Clone, PartialEq, Default, Serialize, Deserialize)]
-pub struct Themes(HashMap<String, Theme>);
+pub struct Themes(Arc<HashMap<String, Theme>>);
 
 impl fmt::Debug for Themes {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -84,16 +85,19 @@ impl fmt::Debug for Themes {
 
 impl Themes {
     pub fn from_data(theme_data: HashMap<String, Theme>) -> Self {
-        Themes(theme_data)
+        Themes(Arc::new(theme_data))
     }
     pub fn insert(&mut self, theme_name: String, theme: Theme) {
-        self.0.insert(theme_name, theme);
+        Arc::make_mut(&mut self.0).insert(theme_name, theme);
     }
-    pub fn merge(&self, mut other: Themes) -> Self {
-        let mut merged = self.clone();
-        for (name, theme) in other.0.drain() {
-            merged.0.insert(name, theme);
+    pub(crate) fn extend(&mut self, other: Themes) {
+        for (name, theme) in Arc::unwrap_or_clone(other.0) {
+            self.insert(name, theme);
         }
+    }
+    pub fn merge(&self, other: Themes) -> Self {
+        let mut merged = self.clone();
+        merged.extend(other);
         merged
     }
     pub fn get_theme(&self, theme_name: &str) -> Option<&Theme> {

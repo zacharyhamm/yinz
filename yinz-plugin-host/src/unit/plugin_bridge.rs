@@ -284,7 +284,7 @@ fn deliver(plugin: &mut RunningPlugin, client: ClientId, event: Event) -> Vec<Pl
         plugin.env().plugin_id,
         &[],
         plugin,
-        &[(client, event, EventAdmission::Standard)],
+        [(client, event, EventAdmission::Standard)],
         &mut assets,
         senders,
     )
@@ -517,7 +517,7 @@ fn an_event_that_cannot_be_encoded_leaves_the_plugin_running() {
             link.env().plugin_id,
             &[],
             &mut link,
-            &batch,
+            batch,
             &mut vec![],
             senders,
         );
@@ -576,7 +576,7 @@ fn a_plugin_that_dies_on_an_event_is_marked_failed() {
     );
     let senders = plugin.env().senders.clone();
     let id = plugin.env().plugin_id;
-    apply_events_to_plugin(id, &[], &mut plugin, &[event], &mut vec![], senders).unwrap_err();
+    apply_events_to_plugin(id, &[], &mut plugin, [event], &mut vec![], senders).unwrap_err();
     assert!(plugin.is_unavailable());
 }
 

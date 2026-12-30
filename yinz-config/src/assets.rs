@@ -10,7 +10,7 @@ pub fn get_default_themes() -> Themes {
             if let Some(content) = file.contents_utf8() {
                 let sourced_from_external_file = true;
                 if let Ok(theme) = Themes::from_string(content, sourced_from_external_file) {
-                    themes = themes.merge(theme)
+                    themes.extend(theme);
                 }
             }
         }

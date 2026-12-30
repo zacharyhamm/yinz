@@ -539,7 +539,6 @@ fn start_line_if_last_is_full(
     if !row.is_canonical && lines_above.last_line_is_full_for(row) {
         row.is_canonical = true;
         row.continues_line = true;
-        lines_above.close_last_line();
         let line_index = lines_above.iter().filter(|line| line.is_canonical).count();
         kitty_grid.insert_canonical_anchor_line(line_index);
     }
@@ -640,9 +639,9 @@ pub fn parse_osc7_path(raw: &[u8]) -> Option<std::path::PathBuf> {
 }
 
 /// A row's full text, including every cell's attached code points.
-fn row_text<'a>(columns: impl IntoIterator<Item = &'a TerminalCharacter>) -> String {
-    let mut text = String::new();
-    for character in columns {
+fn row_text(row: &Row) -> String {
+    let mut text = String::with_capacity(row.len());
+    for character in &row.columns {
         character.push_text_to(&mut text);
     }
     text
@@ -656,25 +655,22 @@ fn push_line_text(lines: &mut Vec<String>, row: &Row, text: String) {
     }
 }
 
-macro_rules! dump_screen {
-    ($lines:expr_2021) => {{
-        let mut is_first = true;
-        let lines = $lines;
-        let mut buf = String::with_capacity(lines.clone().map(|l| l.len()).sum());
-        let mut line_start = 0;
-
-        for line in lines {
-            if line.starts_line() && !is_first {
-                trim_line_end(&mut buf, line_start);
-                buf.push_str("\n");
-                line_start = buf.len();
-            }
-            buf.push_str(&row_text(&line.columns));
-            is_first = false;
+fn dump_screen<'a>(lines: impl Iterator<Item = &'a Row> + Clone) -> String {
+    // Reserve the line breaks too, so an ASCII dump doesn't double in size at the end.
+    let mut buf = String::with_capacity(lines.clone().map(|line| line.len() + 1).sum());
+    let mut line_start = 0;
+    for (index, line) in lines.enumerate() {
+        if line.starts_line() && index > 0 {
+            trim_line_end(&mut buf, line_start);
+            buf.push('\n');
+            line_start = buf.len();
         }
-        trim_line_end(&mut buf, line_start);
-        buf
-    }};
+        for character in &line.columns {
+            character.push_text_to(&mut buf);
+        }
+    }
+    trim_line_end(&mut buf, line_start);
+    buf
 }
 
 /// Removes the spaces at the end of the last line in `text`, which begins at `line_start`. Rows can
@@ -888,6 +884,7 @@ pub struct Grid {
     horizontal_tabstops: BTreeSet<usize>,
     alternate_screen_state: Option<AlternateScreenState>,
     cursor: Cursor,
+    recent_styles: [RcCharacterStyles; 16],
     cursor_is_hidden: bool,
     saved_cursor_position: Option<Cursor>,
     scroll_region: (usize, usize),
@@ -1300,6 +1297,7 @@ impl Grid {
             lines_below: VecDeque::new(),
             horizontal_tabstops: create_horizontal_tabstops(columns),
             cursor: Cursor::new(0, 0, styled_underlines),
+            recent_styles: [const { RcCharacterStyles::Reset }; 16],
             cursor_is_hidden: false,
             saved_cursor_position: None,
             scroll_region: (0, rows.saturating_sub(1)),
@@ -2971,13 +2969,14 @@ impl Grid {
     /// Dumps the viewport, or all retained lines including those below a scrolled viewport.
     pub fn dump_screen(&self, full: bool) -> String {
         if !full {
-            return dump_screen!(self.viewport.iter());
+            return dump_screen(self.viewport.iter());
         }
-        dump_screen!(self
-            .lines_above
-            .iter()
-            .chain(&self.viewport)
-            .chain(&self.lines_below))
+        dump_screen(
+            self.lines_above
+                .iter()
+                .chain(&self.viewport)
+                .chain(&self.lines_below),
+        )
     }
     /// Dumps the viewport or all retained lines, with ANSI styling.
     pub fn dump_screen_with_ansi(&self, full: bool) -> String {
@@ -3230,10 +3229,18 @@ impl Grid {
                 return false;
             }
             let scroll_bg = self.cursor.pending_styles.background;
-            let new_row = Row::new()
+            let mut new_row = Row::new()
                 .canonical()
                 .with_bg_color(scroll_bg)
                 .with_agent_theme(Some(self.agent_theme.active.clone()));
+            // Fixed-width logs can skip both geometric growth and a later scrollback shrink.
+            if scroll_region_bottom > scroll_region_top
+                && let Some(last) = self.viewport.get(scroll_region_bottom)
+                && (5..=256).contains(&last.len())
+                && last.len() == self.viewport[scroll_region_bottom - 1].len()
+            {
+                new_row.columns.reserve_exact(last.len());
+            }
             self.scroll_region_up_at_bottom(new_row);
             self.kitty_invalidate_anchors();
             return true;
@@ -4947,29 +4954,14 @@ impl Grid {
         get_full_scrollback: bool,
         max_scrollback_lines: Option<usize>,
     ) -> PaneContents {
-        let mut viewport: Vec<String> = Vec::with_capacity(self.viewport.len());
-        for row in &self.viewport {
-            let s: String = row_text(&row.columns);
-            viewport.push(s);
-        }
+        let viewport = self.viewport.iter().map(row_text).collect();
         let mut contents = if get_full_scrollback {
-            let mut lines_above_viewport: Vec<String> = Vec::with_capacity(self.lines_above.len());
-            for row in &self.lines_above {
-                push_line_text(&mut lines_above_viewport, row, row_text(&row.columns));
+            let rows = self.lines_above.tail(max_scrollback_lines);
+            let mut lines_above_viewport = Vec::with_capacity(rows.len());
+            for row in rows {
+                push_line_text(&mut lines_above_viewport, row, row_text(row));
             }
-            // Truncate to last N lines if max specified (Some(0) means "all" — no truncation)
-            if let Some(max) = max_scrollback_lines
-                && max > 0
-                && lines_above_viewport.len() > max
-            {
-                let start = lines_above_viewport.len() - max;
-                lines_above_viewport = lines_above_viewport.split_off(start);
-            }
-            let mut lines_below_viewport: Vec<String> = Vec::with_capacity(self.lines_below.len());
-            for row in &self.lines_below {
-                let s: String = row_text(&row.columns);
-                lines_below_viewport.push(s);
-            }
+            let lines_below_viewport = self.lines_below.iter().map(row_text).collect();
             PaneContents::new_with_scrollback(
                 viewport,
                 self.selection.start,
@@ -4997,18 +4989,13 @@ impl Grid {
         }
 
         let mut contents = if get_full_scrollback {
-            let mut lines_above_viewport: Vec<String> = Vec::with_capacity(self.lines_above.len());
             // The scrollback keeps a line in one row, or in several if it is too long for that.
-            let rows: Vec<&Row> = self.lines_above.iter().collect();
+            let rows: Vec<&Row> = self.lines_above.tail(max_scrollback_lines).collect();
+            let mut lines_above_viewport = Vec::with_capacity(rows.len());
             for line in rows.chunk_by(|_, next| !next.starts_line()) {
-                lines_above_viewport.push(line_with_ansi(line.iter().copied()));
-            }
-            if let Some(max) = max_scrollback_lines
-                && max > 0
-                && lines_above_viewport.len() > max
-            {
-                let start = lines_above_viewport.len() - max;
-                lines_above_viewport = lines_above_viewport.split_off(start);
+                let mut text = line_with_ansi(line.iter().copied());
+                text.shrink_to_fit();
+                lines_above_viewport.push(text);
             }
             let mut lines_below_viewport: Vec<String> = Vec::with_capacity(self.lines_below.len());
             for row in &self.lines_below {

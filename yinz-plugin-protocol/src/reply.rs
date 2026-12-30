@@ -140,12 +140,9 @@ fn encode(kind: &CommandType, reply: SuccessReply) -> Result<Value> {
         },
         (ReplyModel::DataWatch, SuccessReply::DataWatch(handle)) => {
             let (rows, buffers) = project_rows(&handle.rows)?;
-            insert(
-                json!({"watch_id": handle.watch_id, "rows": rows}),
-                slots,
-                buffers,
-                false,
-            )
+            let mut watch = json!({"watch_id": handle.watch_id});
+            watch["rows"] = rows;
+            insert(watch, slots, buffers, false)
         },
         (ReplyModel::DataCatalog, SuccessReply::DataCatalog(mut entities)) => {
             let mut buffers = Bindings::new();

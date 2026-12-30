@@ -173,7 +173,7 @@ pub struct PluginLoader {
     site_plugin_dir: Option<PathBuf>,
     yinz_data_dir: PathBuf,
     default_mode: InputMode,
-    keybinds: Keybinds,
+    keybinds: Arc<Keybinds>,
     configuration_version: u64,
     _pending_configuration: Arc<crate::plugin_map::PendingConfiguration>,
     data_access: Arc<DataAccess>,

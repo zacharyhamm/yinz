@@ -113,6 +113,8 @@ pub fn screen_thread_main(
         default_mode,
         Some(bus.senders.session.current()),
     );
+    // The screen has its own resolved settings. Don't pin the source keymap for the event loop.
+    drop(config);
     let mut screen = Screen::new(
         bus,
         &client_attributes,

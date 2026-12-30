@@ -71,6 +71,8 @@ fn plugin_failure_identity_rejects_replacements_and_disconnected_clients() {
     let peer = Arc::new(AtomicBool::new(false));
     map.client_cancellations
         .insert((id, ClientId::new(2)), (Some(43), peer.clone()));
+    assert_eq!(map.generation_owner(id, 42), Some(client));
+    assert_eq!(map.generation_owner(id, 43), Some(ClientId::new(2)));
     cancel.store(true, Ordering::Release);
     assert!(!map.contains_generation(id, 42));
     assert!(map.contains_generation(id, 43));

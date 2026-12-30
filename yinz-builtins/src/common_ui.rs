@@ -14,6 +14,20 @@ pub fn effective_default_mode(mode_info: &ModeInfo) -> InputMode {
     mode_info.base_mode.unwrap_or(InputMode::Normal)
 }
 
+/// Bars subscribe to InitialKeybinds. Compare ordinary mode updates without copying the keymap.
+pub(crate) fn update_mode(current: &mut ModeInfo, next: ModeInfo) -> bool {
+    let keys = next
+        .keybinds
+        .is_empty()
+        .then(|| std::mem::take(&mut current.keybinds));
+    let changed = *current != next;
+    *current = next;
+    if let Some(keys) = keys {
+        current.keybinds = keys;
+    }
+    changed
+}
+
 /// The parts of an ordinary bar key group, ready for the caller to style.
 pub struct KeyGroup {
     /// Modifiers explicitly present on every key, in Ctrl, Alt, Shift, Super order.

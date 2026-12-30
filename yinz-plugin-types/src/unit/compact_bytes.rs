@@ -5,6 +5,7 @@ use serde_json::json;
 #[test]
 fn compact_blob_deserialization_preserves_legacy_serialization_and_generic_json() {
     let encoded = encode(&[0, 128, 255]).unwrap();
+    assert_eq!(decode(&encoded).unwrap(), [0, 128, 255]);
     let wire = json!({"Blob": encoded});
     let blob: DataValue = serde_json::from_value(wire.clone()).unwrap();
     assert_eq!(blob, DataValue::Blob(vec![0, 128, 255]));
@@ -25,6 +26,7 @@ fn compact_blob_deserialization_preserves_legacy_serialization_and_generic_json(
         json!([-1]),
         json!([1.5]),
     ] {
+        assert!(decode(&malformed).is_err());
         assert!(serde_json::from_value::<DataValue>(json!({"Blob": malformed})).is_err());
     }
 }

@@ -118,6 +118,13 @@ impl LinesAbove {
 
     #[inline]
     pub(super) fn push_back(&mut self, row: Row) {
+        // Only the newest row can still grow when the next wrapped segment scrolls up.
+        // Avoid a realloc for small savings on short lines.
+        if let Some(previous) = self.rows.back_mut()
+            && previous.columns.capacity() - previous.columns.len() >= 16
+        {
+            previous.columns.shrink_to_fit();
+        }
         self.cells += row.columns.len();
         self.rows.push_back(row);
     }
@@ -160,15 +167,24 @@ impl LinesAbove {
             .is_some_and(|line| line.columns.len() + row.columns.len() > MAX_LINE_CELLS)
     }
 
-    /// Releases the spare capacity of the last line, which nothing will be added to.
-    pub(super) fn close_last_line(&mut self) {
-        if let Some(line) = self.rows.back_mut() {
-            line.columns.shrink_to_fit();
-        }
-    }
-
     fn lines(&self) -> usize {
         self.rows.iter().filter(|row| row.starts_line()).count()
+    }
+
+    /// Select logical lines before formatting them. Zero requests the entire history.
+    pub(super) fn tail(&self, limit: Option<usize>) -> impl ExactSizeIterator<Item = &Row> {
+        let start = match limit {
+            Some(n) if n > 0 && n < self.rows.len() => self
+                .rows
+                .iter()
+                .enumerate()
+                .rev()
+                .filter(|(_, row)| row.starts_line())
+                .nth(n - 1)
+                .map_or(0, |(i, _)| i),
+            _ => 0,
+        };
+        self.rows.range(start..)
     }
 
     pub(super) fn lines_gone(&self) -> usize {
@@ -176,14 +192,23 @@ impl LinesAbove {
     }
 
     pub(super) fn clear(&mut self) {
-        self.lines_gone += self.lines();
-        self.rows.clear();
-        self.cells = 0;
+        self.take();
     }
 
     /// The width of every row, which each row remembers.
     pub(super) fn widths(&mut self) -> impl Iterator<Item = usize> + '_ {
         self.rows.iter_mut().map(Row::width_cached)
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+impl Drop for LinesAbove {
+    fn drop(&mut self) {
+        // At least 8 MiB of cells. Trimming every small pane would disrupt allocator reuse.
+        if self.cells >= 512 * 1024 {
+            self.rows = VecDeque::new();
+            yinz_runtime::shared::heap_trim::request();
+        }
     }
 }
 

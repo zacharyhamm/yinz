@@ -90,7 +90,7 @@ fn deliver(
             id,
             &clients,
             plugin,
-            &[(client, event, admission)],
+            [(client, event, admission)],
             &mut assets,
             senders.clone(),
         )

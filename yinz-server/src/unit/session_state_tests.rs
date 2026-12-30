@@ -29,6 +29,10 @@ fn plugin_default_keybinds_fill_only_free_slots_and_return_after_unbind() {
     let mut configuration = SessionConfiguration::default();
     configuration.set_saved_configuration(base.clone());
     configuration.set_client_runtime_configuration(crate::ClientId::new(1), base);
+    assert!(std::ptr::eq(
+        configuration.get_client_keybinds(&ClientId::new(1)),
+        &configuration.editor_effective[&ClientId::new(1)].keybinds
+    ));
 
     let mut defaults = Keybinds::default();
     defaults.0.entry(InputMode::Normal).or_default().insert(

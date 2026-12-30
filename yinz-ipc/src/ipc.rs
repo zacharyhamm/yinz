@@ -763,6 +763,15 @@ impl<T: Serialize> IpcSenderWithContext<T> {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "IPC sender is closed").into());
         }
         let limit = limit.min(MAX_IPC_FRAME_LEN);
+        let one_shot_output = matches!(
+            msg,
+            ServerToClientMsg::Log { .. }
+                | ServerToClientMsg::LogError { .. }
+                | ServerToClientMsg::PaneRenderUpdate {
+                    scrollback: Some(_),
+                    ..
+                }
+        );
         let proto = self.server_envelope(msg);
         let length = proto.encoded_len();
         if length > limit {
@@ -774,7 +783,8 @@ impl<T: Serialize> IpcSenderWithContext<T> {
             deadline: None,
             progress: Some(&mut progress),
         };
-        let result = write_protobuf_message(&mut writer, &proto)
+        let release_pages = one_shot_output && length >= 1024 * 1024;
+        let result = write_protobuf_message(&mut writer, &proto, release_pages)
             .and_then(|()| writer.flush().context("flush server IPC message"));
         if result.as_ref().is_err_and(|error| error.is::<io::Error>()) {
             self.closed = true;
@@ -850,7 +860,7 @@ impl<T: Serialize> IpcSenderWithContext<T> {
             deadline,
             progress: None,
         };
-        let result = write_protobuf_message(&mut writer, msg)
+        let result = write_protobuf_message(&mut writer, msg, false)
             .and_then(|()| writer.flush().map_err(Into::into));
         // A partial write loses the frame boundary. Retrying on this stream would
         // make the next message part of the failed one. Encoding/size errors occur
@@ -1429,7 +1439,11 @@ fn check_frame_len(len: usize) -> Result<()> {
     Ok(())
 }
 
-fn write_protobuf_message<T: Message>(writer: &mut impl Write, msg: &T) -> Result<()> {
+fn write_protobuf_message<T: Message>(
+    writer: &mut impl Write,
+    msg: &T,
+    release_pages: bool,
+) -> Result<()> {
     let len = msg.encoded_len();
     check_frame_len(len)?;
     // Build one complete frame before touching the socket. There is no buffered
@@ -1437,8 +1451,30 @@ fn write_protobuf_message<T: Message>(writer: &mut impl Write, msg: &T) -> Resul
     let mut frame = Vec::with_capacity(4 + len);
     frame.extend_from_slice(&(len as u32).to_le_bytes());
     msg.encode(&mut frame)?;
-    writer.write_all(&frame)?;
-    Ok(())
+    let result = writer.write_all(&frame);
+    if release_pages {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        discard_frame(frame);
+    }
+    result.context("write IPC frame")
+}
+
+/// A short-lived CLI writer can leave a full screen dump resident in each glibc arena.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn discard_frame(mut frame: Vec<u8>) {
+    // SAFETY: sysconf reads a constant system limit.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if page <= 0 {
+        return;
+    }
+    let page = page as usize;
+    let start = frame.as_ptr().align_offset(page);
+    let len = frame.len().saturating_sub(start) / page * page;
+    if len > 0 {
+        // SAFETY: only whole pages inside this exclusively owned byte buffer are discarded.
+        // The write has finished. If the kernel declines, the Vec is freed as usual.
+        unsafe { libc::madvise(frame[start..].as_mut_ptr().cast(), len, libc::MADV_DONTNEED) };
+    }
 }
 
 // Protobuf helper functions

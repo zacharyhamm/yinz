@@ -6979,6 +6979,42 @@ fn keybinds_binding(key: char) -> Keybinds {
     keybinds
 }
 
+#[test]
+fn mode_updates_keep_keybinds_for_the_cli_but_do_not_queue_them() {
+    let mut test = TestBridge::new();
+    let plugin = PluginId::new(1);
+    let client = ClientId::new(1);
+    test.bridge.subscribe_cli_client_to_events(client, vec![]);
+    let second = ClientId::new(2);
+    test.bridge
+        .subscribe_cli_client_to_events(second, vec!["ModeUpdate".into()]);
+    test.bridge
+        .subscribe_cli_client_to_events(ClientId::new(3), vec!["PaneUpdate".into()]);
+    test.bridge.cache_plugin_events(plugin);
+    let event = Event::ModeUpdate(yinz_types::data::ModeInfo {
+        keybinds: keybinds_binding('g').to_keybinds_vec(),
+        ..Default::default()
+    });
+    let expected = serde_json::to_string(&event).unwrap();
+    let (shutdown, _) = tokio::sync::mpsc::channel(1);
+    test.bridge
+        .update_plugins(vec![(Some(plugin), Some(client), event)], shutdown)
+        .unwrap();
+    let mut recipients = vec![];
+    for (message, _) in test.receiver::<ServerInstruction>().try_iter() {
+        if let ServerInstruction::EventUpdateToClient(id, _, json) = message {
+            assert_eq!(json, expected);
+            recipients.push(id);
+        }
+    }
+    recipients.sort();
+    assert_eq!(recipients, [client, second]);
+    assert!(matches!(
+        test.bridge.cached_events_for_pending_plugins[&plugin].as_slice(),
+        [EventOrPipeMessage::Event(_, Event::ModeUpdate(mode), _)] if mode.keybinds.is_empty()
+    ));
+}
+
 /// Whether `instructions` hold an `InitialKeybinds` with `keybinds`, addressed to `plugin` and
 /// `client`.
 fn sent_initial_keybinds(
@@ -7017,7 +7053,7 @@ fn a_reconfigure_without_a_client_moves_the_session_wide_keybinds() {
     assert!(!test.bridge.keybinds.contains_key(&ClientId::NONE));
     assert!(!test.bridge.base_modes.contains_key(&ClientId::NONE));
     let context = test.peer_context(1, departed.get(), "idle");
-    assert_eq!(context.keybinds, keybinds);
+    assert_eq!(*context.keybinds, keybinds);
     assert_eq!(context.default_mode, InputMode::Locked);
     let instructions = test.receiver::<PluginInstruction>();
     instructions.try_iter().for_each(drop);
@@ -7083,7 +7119,7 @@ fn orphaned_instances_follow_reconfigures_under_their_owner_id() {
         .unwrap()
         .get_running_plugin(plugin, Some(cli))
         .unwrap();
-    assert_eq!(instance.lock().unwrap().env().keybinds, keybinds);
+    assert_eq!(*instance.lock().unwrap().env().keybinds, keybinds);
     assert_eq!(
         instance.lock().unwrap().env().default_mode,
         InputMode::Locked
@@ -7120,10 +7156,10 @@ fn the_first_client_keeps_its_keybinds_when_another_reconfigures() {
         .unwrap();
 
     let context = test.peer_context(1, first.get(), "idle");
-    assert_eq!(context.keybinds, Keybinds::default());
+    assert_eq!(*context.keybinds, Keybinds::default());
     assert_eq!(context.default_mode, InputMode::Normal);
     let departed = test.peer_context(2, 9, "idle");
-    assert_eq!(departed.keybinds, keybinds);
+    assert_eq!(*departed.keybinds, keybinds);
     assert_eq!(departed.default_mode, InputMode::Locked);
 }
 
@@ -7177,7 +7213,7 @@ fn a_rekeyed_shared_plugin_takes_its_new_owners_keybinds() {
         .unwrap()
         .get_running_plugin(plugin, Some(remaining))
         .unwrap();
-    assert_eq!(instance.lock().unwrap().env().keybinds, keybinds);
+    assert_eq!(*instance.lock().unwrap().env().keybinds, keybinds);
     assert_eq!(
         instance.lock().unwrap().env().default_mode,
         InputMode::Locked
@@ -9753,7 +9789,7 @@ fn manifest_reset_updates_subscribed_plugins_and_future_loads() {
         )
         .unwrap();
     let context = test.peer_context(1, client.get(), "keys");
-    assert_eq!(context.keybinds, keybinds_binding('g'));
+    assert_eq!(*context.keybinds, keybinds_binding('g'));
     test.load(context).unwrap();
     let instructions = test.receiver::<PluginInstruction>();
     instructions.try_iter().for_each(drop);
@@ -9770,7 +9806,7 @@ fn manifest_reset_updates_subscribed_plugins_and_future_loads() {
         .unwrap()
         .get_running_plugin(plugin, Some(client))
         .unwrap();
-    assert_eq!(instance.lock().unwrap().env().keybinds, keys);
+    assert_eq!(*instance.lock().unwrap().env().keybinds, keys);
     assert!(sent_initial_keybinds(
         &instructions,
         plugin,
@@ -9778,7 +9814,11 @@ fn manifest_reset_updates_subscribed_plugins_and_future_loads() {
         instance.lock().unwrap().generation().unwrap()
     ));
     let next = test.peer_context(2, client.get(), "idle");
-    assert_eq!(next.keybinds, keys);
+    assert_eq!(*next.keybinds, keys);
+    assert!(Arc::ptr_eq(
+        &next.keybinds,
+        &instance.lock().unwrap().env().keybinds
+    ));
     assert_eq!(next.default_mode, InputMode::Locked);
     test.bridge.unload_plugin(plugin).unwrap();
 }
@@ -10011,7 +10051,7 @@ fn shared_initial_keybinds_replay_respects_lifetimes() {
                 id,
                 &[owner],
                 &mut plugin,
-                &[(peer, event, admission)],
+                [(peer, event, admission)],
                 &mut vec![],
                 senders.clone(),
             );

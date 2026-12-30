@@ -381,14 +381,7 @@ impl View {
                 self.mode.keybinds = keys;
                 changed
             },
-            Event::ModeUpdate(mut mode) => {
-                if mode.keybinds.is_empty() {
-                    mode.keybinds.clone_from(&self.mode.keybinds);
-                }
-                let changed = self.mode != mode;
-                self.mode = mode;
-                changed
-            },
+            Event::ModeUpdate(mode) => crate::common_ui::update_mode(&mut self.mode, mode),
             Event::TabUpdate(tabs) => {
                 let changed = self.tabs != tabs;
                 let old = self.usage(stream);

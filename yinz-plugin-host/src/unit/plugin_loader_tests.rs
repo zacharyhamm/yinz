@@ -378,7 +378,7 @@ fn reconfigure_snapshot_and_publication_exclude_instance_registration() {
             .unwrap();
         let plugin = plugin.lock().unwrap();
         let env = plugin.env();
-        assert_eq!(env.keybinds, configured_keybinds(InputMode::Locked));
+        assert_eq!(*env.keybinds, configured_keybinds(InputMode::Locked));
         assert_eq!(env.default_mode, InputMode::Locked);
         assert!(
             matches!(&env.default_shell, Some(TerminalAction::RunCommand(command)) if command.command == std::path::Path::new("/usr/bin/true"))
@@ -431,7 +431,7 @@ fn reconfigure_during_initialization_reaches_each_client() {
             let plugin = plugin.lock().unwrap();
             let env = plugin.env();
             assert_eq!(env.default_mode, mode);
-            assert_eq!(env.keybinds, configured_keybinds(mode));
+            assert_eq!(*env.keybinds, configured_keybinds(mode));
             assert!(
                 matches!(&env.default_shell, Some(TerminalAction::RunCommand(command)) if command.command == std::path::Path::new("/usr/bin/true"))
             );
@@ -506,7 +506,7 @@ fn reconfigure_merges_partial_updates_and_clears_optional_settings() {
         let plugin = plugin.lock().unwrap();
         let env = plugin.env();
         assert_eq!(env.default_mode, InputMode::Locked);
-        assert_eq!(env.keybinds, configured_keybinds(InputMode::Locked));
+        assert_eq!(*env.keybinds, configured_keybinds(InputMode::Locked));
         assert!(env.default_shell.is_none());
         assert!(env.layout_dir.is_none());
         assert!(env.user_plugin_dir.is_none());
@@ -524,7 +524,7 @@ fn reconfigure_merges_partial_updates_and_clears_optional_settings() {
     test.settle(id);
     let plugin = plugin.lock().unwrap();
     assert_eq!(plugin.env().default_mode, InputMode::Normal);
-    assert_eq!(plugin.env().keybinds, Keybinds::default());
+    assert_eq!(*plugin.env().keybinds, Keybinds::default());
 }
 
 #[test]
@@ -559,7 +559,7 @@ fn reconfigure_while_reload_is_queued_reaches_the_replacement() {
     let plugin = plugin.lock().unwrap();
     assert_eq!(plugin.env().default_mode, InputMode::Locked);
     assert_eq!(
-        plugin.env().keybinds,
+        *plugin.env().keybinds,
         configured_keybinds(InputMode::Locked)
     );
     assert_eq!(plugin.env().layout_dir, Some("reloaded-layouts".into()));
@@ -1170,7 +1170,7 @@ fn disconnected_shared_initializer_keeps_configuration_until_unloaded() {
         .get_running_plugin(id, Some(client))
         .unwrap();
     assert_eq!(
-        plugin.lock().unwrap().env().keybinds,
+        *plugin.lock().unwrap().env().keybinds,
         configured_keybinds(InputMode::Locked)
     );
     test.bridge.unload_plugin(id).unwrap();
@@ -2232,7 +2232,10 @@ fn reconfigure_during_initialization_reaches_each_client_at_same_version() {
         .unwrap();
     let running = running.lock().unwrap();
     assert_eq!(running.env().default_mode, InputMode::Pane);
-    assert_eq!(running.env().keybinds, configured_keybinds(InputMode::Pane));
+    assert_eq!(
+        *running.env().keybinds,
+        configured_keybinds(InputMode::Pane)
+    );
 }
 mod description {
     use super::*;

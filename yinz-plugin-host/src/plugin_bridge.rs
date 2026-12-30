@@ -282,8 +282,8 @@ pub struct PluginBridge {
     available_layouts: Vec<LayoutInfo>,
     available_layout_errors: Vec<LayoutWithError>,
     default_mode: InputMode,
-    default_keybinds: Keybinds,
-    keybinds: HashMap<ClientId, Keybinds>,
+    default_keybinds: Arc<Keybinds>,
+    keybinds: HashMap<ClientId, Arc<Keybinds>>,
     base_modes: HashMap<ClientId, InputMode>,
     previous_pane_render_report: Option<PaneRenderReport>,
     /// Whether the screen was last told that a plugin subscribes to `PaneRenderReport`. The
@@ -501,7 +501,7 @@ impl PluginBridge {
             available_layouts,
             available_layout_errors,
             default_mode,
-            default_keybinds,
+            default_keybinds: Arc::new(default_keybinds),
             keybinds: HashMap::new(),
             base_modes: HashMap::new(),
             previous_pane_render_report: None,
@@ -813,7 +813,15 @@ impl PluginBridge {
     }
 
     fn forward_event_to_cli_subscribers(&self, event_type: EventType, event: &Event) {
-        let event_json = match serde_json::to_string(event)
+        let mut recipients = self
+            .cli_event_subscribers
+            .iter()
+            .filter(|(_, wanted)| wanted.is_empty() || wanted.contains(&event_type))
+            .peekable();
+        if recipients.peek().is_none() {
+            return;
+        }
+        let mut event_json = match serde_json::to_string(event)
             .or_else(|_| serde_json::to_string(&yinz_plugin_protocol::json_form(event)))
         {
             Ok(event_json) => event_json,
@@ -826,16 +834,19 @@ impl PluginBridge {
                 return;
             },
         };
-        for (client_id, wanted) in &self.cli_event_subscribers {
-            if wanted.is_empty() || wanted.contains(&event_type) {
-                let _ = self
-                    .senders
-                    .send_to_server(ServerInstruction::EventUpdateToClient(
-                        *client_id,
-                        event_type.to_string(),
-                        event_json.clone(),
-                    ));
-            }
+        while let Some((&client_id, _)) = recipients.next() {
+            let json = if recipients.peek().is_some() {
+                event_json.clone()
+            } else {
+                std::mem::take(&mut event_json)
+            };
+            let _ = self
+                .senders
+                .send_to_server(ServerInstruction::EventUpdateToClient(
+                    client_id,
+                    event_type.to_string(),
+                    json,
+                ));
         }
     }
 
@@ -973,97 +984,91 @@ impl PluginBridge {
                     #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
                     crate::delivery::enter();
                     let _shutdown = shutdown_sender;
-                    let instances = {
-                        let mut map = plugin_map.lock().unwrap();
+                    let (owner, instance, subscriptions) = {
+                        let map = plugin_map.lock().unwrap();
                         if let Some(workers) = map.worker_routes(plugin_id, generation) {
-                            for message in &messages {
+                            for message in messages {
                                 if let EventOrPipeMessage::PluginEvent(client, _, event, reply) =
                                     message
                                 {
                                     workers.send(
                                         generation,
                                         crate::background_worker::Message::Event(
-                                            *client,
-                                            event.clone(),
-                                            *reply,
+                                            client, event, reply,
                                         ),
                                     );
                                 }
                             }
                             return;
                         }
-                        if !map.contains_generation(plugin_id, generation) {
+                        let Some(owner) = map.generation_owner(plugin_id, generation) else {
                             return;
-                        }
-                        map.running_plugins_and_subscriptions()
+                        };
+                        let Some((instance, subscriptions)) =
+                            map.get_running_plugin_and_subscriptions(plugin_id, owner)
+                        else {
+                            return;
+                        };
+                        (owner, instance, subscriptions)
                     };
                     let connected_clients = connected_clients.lock().unwrap().clone();
-                    for (id, owner, instance, subscriptions) in instances {
-                        if id != plugin_id {
-                            continue;
-                        }
-                        let subs = subscriptions.lock().unwrap().clone();
-                        let mut plugin = instance.lock().unwrap();
-                        let shared = plugin.env().plugin_config.is_shared();
-                        let events: Vec<_> = messages
-                            .iter()
-                            .filter_map(|message| {
-                                let client = message.client_for_replay(
-                                    owner,
-                                    plugin.generation(),
-                                    shared,
-                                )?;
-                                let EventOrPipeMessage::PluginEvent(_, _, event, reply) = message
-                                else {
-                                    return subs
-                                        .contains(&EventType::InitialKeybinds)
-                                        .then(|| message.keybinds_event(plugin.env()))
-                                        .flatten()
-                                        .map(|(event, admission)| (client, event, admission));
-                                };
-                                if let Some(reply) = reply {
-                                    reply.claim()?;
-                                }
-                                let event_type = EventType::from(event);
-                                (subs.contains(&event_type)
-                                    || event_type == EventType::PermissionRequestResult)
-                                    .then(|| (client, event.clone(), EventAdmission::Standard))
-                            })
-                            .collect();
-                        if events.is_empty() {
-                            continue;
-                        }
-                        let clients = if shared {
-                            connected_clients.clone()
-                        } else {
-                            vec![owner]
-                        };
-                        let mut assets = vec![];
-                        let result = apply_events_to_plugin(
+                    let subs = subscriptions.lock().unwrap().clone();
+                    let mut plugin = instance.lock().unwrap();
+                    let shared = plugin.env().plugin_config.is_shared();
+                    let events: Vec<_> = messages
+                        .into_iter()
+                        .filter_map(|message| {
+                            let client =
+                                message.client_for_replay(owner, plugin.generation(), shared)?;
+                            let EventOrPipeMessage::PluginEvent(_, _, event, reply) = message
+                            else {
+                                return subs
+                                    .contains(&EventType::InitialKeybinds)
+                                    .then(|| message.keybinds_event(plugin.env()))
+                                    .flatten()
+                                    .map(|(event, admission)| (client, event, admission));
+                            };
+                            if let Some(reply) = reply {
+                                reply.claim()?;
+                            }
+                            let event_type = EventType::from(&event);
+                            (subs.contains(&event_type)
+                                || event_type == EventType::PermissionRequestResult)
+                                .then_some((client, event, EventAdmission::Standard))
+                        })
+                        .collect();
+                    if events.is_empty() {
+                        return;
+                    }
+                    let clients = if shared {
+                        connected_clients
+                    } else {
+                        vec![owner]
+                    };
+                    let mut assets = vec![];
+                    let result = apply_events_to_plugin(
+                        plugin_id,
+                        &clients,
+                        &mut plugin,
+                        events,
+                        &mut assets,
+                        senders.clone(),
+                    );
+                    let disposed = plugin.is_disposed();
+                    let instance_id = plugin.instance_id;
+                    drop(plugin);
+                    match result {
+                        Ok(()) => {
+                            let _ = senders.send_to_screen(ScreenInstruction::PluginBytes(assets));
+                        },
+                        Err(_) if disposed => {},
+                        Err(error) => handle_plugin_crash(
                             plugin_id,
-                            &clients,
-                            &mut plugin,
-                            &events,
-                            &mut assets,
+                            Some(generation),
+                            Some(instance_id),
+                            format!("{error:#}"),
                             senders.clone(),
-                        );
-                        let disposed = plugin.is_disposed();
-                        let instance_id = plugin.instance_id;
-                        drop(plugin);
-                        match result {
-                            Ok(()) => {
-                                let _ =
-                                    senders.send_to_screen(ScreenInstruction::PluginBytes(assets));
-                            },
-                            Err(_) if disposed => {},
-                            Err(error) => handle_plugin_crash(
-                                plugin_id,
-                                Some(generation),
-                                Some(instance_id),
-                                format!("{error:#}"),
-                                senders.clone(),
-                            ),
-                        }
+                        ),
                     }
                 },
             );
@@ -1125,7 +1130,11 @@ impl PluginBridge {
             }
         }
         self.forward_events_to_cli_subscribers(&updates);
-        for (plugin_id, client_id, event) in updates.iter() {
+        for (plugin_id, client_id, event) in &mut updates {
+            // Only the CLI needs these. Delivery fills in the acting client's current bindings.
+            if let Event::ModeUpdate(mode) = event {
+                mode.keybinds = Vec::new();
+            }
             if plugin_id.is_none()
                 && client_id.is_none()
                 && let Event::HostTerminalThemeChanged(mode) = event
@@ -1143,15 +1152,8 @@ impl PluginBridge {
                 .lock()
                 .unwrap()
                 .running_plugins_and_subscriptions()
-                .iter()
-                .filter(
-                    |&(plugin_id, _client_id, _running_plugin, _subscriptions)| {
-                        !&self
-                            .cached_events_for_pending_plugins
-                            .contains_key(plugin_id)
-                    },
-                )
-                .cloned()
+                .into_iter()
+                .filter(|(id, ..)| !self.cached_events_for_pending_plugins.contains_key(id))
                 .collect()
         };
 
@@ -1224,7 +1226,7 @@ impl PluginBridge {
                         plugin_id,
                         &render_clients,
                         &mut running_plugin,
-                        &events,
+                        events,
                         &mut plugin_render_assets,
                         senders.clone(),
                     );
@@ -2853,7 +2855,8 @@ impl PluginBridge {
         client_id: ClientId,
         keybinds: Option<Keybinds>,
     ) -> Result<()> {
-        if let Some(keybinds) = keybinds.as_ref() {
+        let keybinds = keybinds.map(Arc::new);
+        if let Some(keybinds) = &keybinds {
             self.default_keybinds = keybinds.clone();
             if client_id != ClientId::NONE {
                 self.keybinds.insert(client_id, keybinds.clone());
@@ -3043,23 +3046,27 @@ impl PluginBridge {
     fn replay_events(
         &self,
         plugin_id: PluginId,
-        events: Vec<EventOrPipeMessage>,
+        mut events: Vec<EventOrPipeMessage>,
         shutdown: Sender<()>,
     ) {
         if events.is_empty() {
             return;
         }
-        let instances = self
+        let mut instances = self
             .plugin_map
             .lock()
             .unwrap()
-            .running_plugins_and_subscriptions();
+            .running_plugins_and_subscriptions()
+            .into_iter()
+            .filter(|(id, ..)| *id == plugin_id)
+            .peekable();
         let shared = self.plugin_is_shared(&plugin_id);
-        for (id, owner, instance, subscriptions) in instances {
-            if id != plugin_id {
-                continue;
-            }
-            let mut events = events.clone();
+        while let Some((id, owner, instance, subscriptions)) = instances.next() {
+            let mut events = if instances.peek().is_none() {
+                std::mem::take(&mut events)
+            } else {
+                events.clone()
+            };
             if self.tooltips.contains_key(&id) || self.compact_parents.contains_key(&id) {
                 events.retain(|m| match m {
                     EventOrPipeMessage::Event(
@@ -3161,7 +3168,7 @@ impl PluginBridge {
                             plugin_id,
                             &clients,
                             &mut plugin,
-                            &[(client, event, admission)],
+                            [(client, event, admission)],
                             &mut assets,
                             senders.clone(),
                         );
@@ -3919,7 +3926,7 @@ impl PluginBridge {
     /// The keybinds and base mode of a plugin owned by `client_id`: the client's own while it
     /// has them, otherwise the session-wide ones, which every reconfigure moves. A departed
     /// client, a CLI connection in a headless session and [`ClientId::NONE`] have none.
-    fn keybinds_and_mode_of(&self, client_id: ClientId) -> (&Keybinds, InputMode) {
+    fn keybinds_and_mode_of(&self, client_id: ClientId) -> (&Arc<Keybinds>, InputMode) {
         (
             self.keybinds
                 .get(&client_id)
@@ -4309,7 +4316,7 @@ pub(crate) fn apply_events_to_plugin(
     plugin_id: PluginId,
     render_clients: &[ClientId],
     running_plugin: &mut RunningPlugin,
-    events: &[(ClientId, Event, EventAdmission)],
+    events: impl IntoIterator<Item = (ClientId, Event, EventAdmission)>,
     plugin_render_assets: &mut Vec<PluginRenderAsset>,
     senders: ThreadSenders,
 ) -> Result<()> {
@@ -4327,7 +4334,7 @@ pub(crate) fn apply_events_to_plugin(
     // to a pipe wins, as it did when every event was its own job.
     let mut pipe_changes: HashMap<String, PipeStateChange> = HashMap::new();
     let previous = running_plugin.env().client_id;
-    for (client_id, event, admission) in events {
+    for (client_id, mut event, admission) in events {
         if matches!(
             event,
             Event::ModifiersHeld { .. }
@@ -4337,21 +4344,20 @@ pub(crate) fn apply_events_to_plugin(
                 | Event::StatusSegmentActivated(_)
                 | Event::ContextMenuEntryActivated(_)
                 | Event::ContextMenuRequested(_)
-        ) && !senders.session.owns_attachment(*client_id)
+        ) && !senders.session.owns_attachment(client_id)
         {
             continue;
         }
         if running_plugin.env().plugin_config.location.display() == "yinz:compact-bar"
-            && !senders.session.owns_attachment(*client_id)
+            && !senders.session.owns_attachment(client_id)
         {
             continue;
         }
         // host commands issued while handling this event act on behalf of the client it was
         // directed at (this only differs from the instance's owner for shared plugins)
-        running_plugin.env_mut().client_id = *client_id;
-        match check_event_permission(running_plugin.env(), event) {
+        running_plugin.env_mut().client_id = client_id;
+        match check_event_permission(running_plugin.env(), &event) {
             (PermissionStatus::Granted, _) => {
-                let mut event = event.clone();
                 // Registrations can change on different executor threads after a broadcast
                 // queues. Mirror the current registry, never an older queued snapshot.
                 if let Event::ProjectProvidersChanged(providers) = &mut event {
@@ -4370,7 +4376,7 @@ pub(crate) fn apply_events_to_plugin(
                         .lock()
                         .unwrap()
                         .contains(&EventType::InitialKeybinds);
-                    env.with_client_settings(*client_id, |keybinds, base_mode| {
+                    env.with_client_settings(client_id, |keybinds, base_mode| {
                         mode_info.base_mode.get_or_insert(base_mode);
                         mode_info.keybinds = if separate_keybinds {
                             vec![]
@@ -4396,7 +4402,7 @@ pub(crate) fn apply_events_to_plugin(
                         .non_fatal();
                 }
                 handled_any = true;
-                match render_for_acting_client(plugin_id, running_plugin, *client_id, &event) {
+                match render_for_acting_client(plugin_id, running_plugin, client_id, &event) {
                     Ok(frame) => plugin_render_assets.extend(frame),
                     Err(error) => {
                         failure = Some(error);
@@ -4404,7 +4410,7 @@ pub(crate) fn apply_events_to_plugin(
                     },
                 }
                 let updated = running_plugin
-                    .update_with_admission(&event, *admission)
+                    .update_with_admission(&event, admission)
                     .with_context(err_context);
                 let changes = pipes_to_block_or_unblock(running_plugin);
                 match updated {
@@ -4427,7 +4433,7 @@ pub(crate) fn apply_events_to_plugin(
                 // Once per plugin per event type: a plugin subscribed to something it may not
                 // read is a standing misconfiguration, and an event as frequent as
                 // `ModifiersHeld` would otherwise fill the log with the same line.
-                let event_type = EventType::from(event);
+                let event_type = EventType::from(&event);
                 if running_plugin.note_denied_event(event_type) {
                     log::error!(
                         "PluginId '{}' permission '{}' is not allowed - Event '{:?}' denied \

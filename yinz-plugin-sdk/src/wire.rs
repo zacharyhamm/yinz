@@ -15,6 +15,7 @@ pub(crate) trait Transport: Read + Write {
     }
     fn capture(&self, limit: usize) -> io::Result<Self::Output>;
     fn boundary(&mut self) -> io::Result<()>;
+    fn reclaim_memory() {}
 }
 
 fn receive(io: &mut impl Transport, codec: &Codec) -> Result<Option<HostMessage>, Error> {

@@ -1054,8 +1054,8 @@ impl From<ServerToClientMsg> for ProtoServerToClientMsg {
             } => server_to_client_msg::Message::PaneRenderUpdate(PaneRenderUpdateMsg {
                 pane_id: Some(pane_id.into()),
                 viewport,
-                scrollback: scrollback.clone().unwrap_or_default(),
                 has_scrollback: scrollback.is_some(),
+                scrollback: scrollback.unwrap_or_default(),
                 is_initial,
             }),
             ServerToClientMsg::SubscribedPaneClosed { pane_id } => {

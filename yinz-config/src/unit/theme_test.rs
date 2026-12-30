@@ -449,6 +449,17 @@ fn builtin_themes_round_trip() {
 }
 
 #[test]
+fn theme_snapshots_share_the_catalog_until_edited() {
+    let themes = Themes::from_string(include_str!("../../assets/themes/swamp.kdl"), false).unwrap();
+    let mut edited = themes.clone();
+    assert!(std::ptr::eq(themes.inner(), edited.inner()));
+    edited.insert("copy".into(), themes.get_theme("swamp").unwrap().clone());
+    assert!(themes.get_theme("copy").is_none());
+    assert_eq!(edited.get_theme("copy"), themes.get_theme("swamp"));
+    assert_eq!(themes.merge(edited.clone()), edited);
+}
+
+#[test]
 fn swamp_builtin_themes() {
     // The builtin loader returns no themes under cfg(test), so parse the asset directly.
     let themes = Themes::from_string(include_str!("../../assets/themes/swamp.kdl"), false).unwrap();

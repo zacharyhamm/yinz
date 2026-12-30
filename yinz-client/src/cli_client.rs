@@ -434,13 +434,16 @@ pub fn start_subscribe_client_at(
                     let _ = stdout.flush();
                 },
                 SubscribeFormat::Json => {
-                    let json = serde_json::json!({
+                    let mut json = serde_json::json!({
                         "event": "pane_update",
                         "pane_id": pane_id.to_string(),
-                        "viewport": viewport,
-                        "scrollback": scrollback,
+                        "viewport": null,
+                        "scrollback": null,
                         "is_initial": is_initial,
                     });
+                    // Move the strings into the JSON tree instead of copying the entire history.
+                    json["viewport"] = viewport.into();
+                    json["scrollback"] = scrollback.into();
                     let _ = writeln!(stdout, "{}", json);
                     let _ = stdout.flush();
                 },

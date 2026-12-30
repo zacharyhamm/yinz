@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use yinz_plugin_sdk::{
     testing::{parent, Harness},
     types::{
-        data::{ClientId, KeyWithModifier, StyledText},
+        data::{ClientId, KeyWithModifier, KeybindsVec, StyledText},
         internal_ids::SessionName,
         multiplayer::ColorSlot,
     },
@@ -1105,6 +1105,20 @@ fn tab_bar_colors_other_clients_by_their_slot_or_by_id_from_an_older_host() {
     focused.other_focused_client_slots = vec![];
     bar.tabs(&[focused]);
     assert_eq!(cursors(&mut bar), [true, false]);
+}
+
+#[test]
+fn tab_bar_reuses_keys_until_explicitly_cleared() {
+    let mut bar = Bar::new();
+    bar.tabs(&[tab(0, "main", true)]);
+    bar.event(Event::InitialKeybinds(swap_keybinds()));
+    let keys = bar.0.plugin().mode.keybinds.as_ptr();
+    assert!(!bar.mode(&ModeInfo::default()));
+    assert_eq!(bar.0.plugin().mode.keybinds.as_ptr(), keys);
+    bar.event(Event::InitialKeybinds(vec![]));
+    assert_eq!(bar.0.plugin().mode.keybinds, swap_keybinds());
+    assert!(bar.mode(&ModeInfo::default()));
+    assert!(bar.0.plugin().mode.keybinds.is_empty());
 }
 
 #[test]

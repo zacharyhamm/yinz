@@ -343,7 +343,7 @@ impl PluginBridge {
                         plugin_id,
                         &clients,
                         &mut runtime,
-                        &[(
+                        [(
                             client,
                             Event::PermissionRequestResult(status),
                             EventAdmission::Standard,

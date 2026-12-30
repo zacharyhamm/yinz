@@ -14,6 +14,31 @@ mod unix_only {
     }
 }
 
+/// glibc keeps freed scrollback rows in its arenas. One trim covers all panes in the process.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub mod heap_trim {
+    use crate::errors::prelude::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    pub(super) static REQUESTED: AtomicBool = AtomicBool::new(false);
+
+    pub fn request() {
+        REQUESTED.store(true, Ordering::Release);
+    }
+
+    pub async fn run_if_requested() {
+        if REQUESTED.swap(false, Ordering::Acquire) {
+            tokio::task::spawn_blocking(|| {
+                // SAFETY: malloc_trim is thread-safe and accepts any amount of top padding.
+                unsafe { libc::malloc_trim(0) };
+            })
+            .await
+            .context("join heap trim")
+            .non_fatal();
+        }
+    }
+}
+
 #[cfg(unix)]
 #[path = "secure_dir.rs"]
 mod secure_dir;

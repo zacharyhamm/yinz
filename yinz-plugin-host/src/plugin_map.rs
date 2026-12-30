@@ -151,7 +151,7 @@ impl Drop for PendingConfiguration {
 
 #[derive(Clone)]
 pub(crate) struct PluginConfiguration {
-    pub keybinds: Keybinds,
+    pub keybinds: Arc<Keybinds>,
     pub default_mode: InputMode,
     pub default_shell: Option<TerminalAction>,
     pub layout_dir: Option<PathBuf>,
@@ -790,10 +790,21 @@ impl PluginMap {
 
     /// Validate failure identity without locking an isolate that may be executing guest code.
     pub fn contains_generation(&self, plugin_id: PluginId, generation: u64) -> bool {
+        self.generation_owner(plugin_id, generation).is_some()
+    }
+
+    pub(crate) fn generation_owner(
+        &self,
+        plugin_id: PluginId,
+        generation: u64,
+    ) -> Option<ClientId> {
         self.client_cancellations
             .iter()
-            .any(|((id, _), (current, cancel))| {
-                *id == plugin_id && *current == Some(generation) && !cancel.load(Ordering::Acquire)
+            .find_map(|((id, owner), (current, cancel))| {
+                (*id == plugin_id
+                    && *current == Some(generation)
+                    && !cancel.load(Ordering::Acquire))
+                .then_some(*owner)
             })
     }
     pub(crate) fn worker_routes(
@@ -1231,7 +1242,7 @@ pub struct PluginEnv {
     pub input_pipes_to_block: Arc<Mutex<HashSet<String>>>,
     pub default_mode: InputMode,
     pub subscriptions: Arc<Mutex<Subscriptions>>,
-    pub keybinds: Keybinds,
+    pub keybinds: Arc<Keybinds>,
     pub intercepting_key_presses: bool,
     /// Held while a key layer change is sent to the server and the plugin thread, so that both
     /// see the changes of an instance and its workers in the same order.
@@ -1866,7 +1877,7 @@ impl RunningPlugin {
             false
         }
     }
-    pub fn update_keybinds(&mut self, keybinds: Keybinds) {
+    pub fn update_keybinds(&mut self, keybinds: Arc<Keybinds>) {
         self.env_mut().keybinds = keybinds;
     }
     pub fn update_default_mode(&mut self, default_mode: InputMode) {

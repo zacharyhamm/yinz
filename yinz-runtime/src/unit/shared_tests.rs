@@ -183,3 +183,14 @@ fn secure_dirs_reject_files_and_allow_concurrent_private_creation() {
     });
     ensure_secure_dir(&path).unwrap();
 }
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[tokio::test]
+async fn heap_trim_combines_requests_between_ticks() {
+    use std::sync::atomic::Ordering;
+    heap_trim::request();
+    heap_trim::request();
+    assert!(heap_trim::REQUESTED.load(Ordering::Acquire));
+    heap_trim::run_if_requested().await;
+    assert!(!heap_trim::REQUESTED.load(Ordering::Acquire));
+}

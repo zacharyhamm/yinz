@@ -714,7 +714,12 @@ impl Tab {
             connected_clients: connected_clients.view(),
             connected_clients_in_app: connected_clients_in_app.clone(),
             character_cell_size: character_cell_size.clone(),
-            default_mode_info: default_mode_info.clone(),
+            // Pane managers only use these fallbacks. The tab keeps the keybindings for plugins.
+            default_mode_info: ModeInfo {
+                mode: default_mode_info.mode,
+                session_name: default_mode_info.session_name.clone(),
+                ..Default::default()
+            },
             style,
             session_is_mirrored,
             senders: senders.clone(),
@@ -970,16 +975,7 @@ impl Tab {
         let currently_marking_pane_group = self.currently_marking_pane_group.borrow();
         let tab_plugin_ids = self.get_plugin_ids_including_suppressed();
         for client_id in &self.connected_clients.to_vec() {
-            let mut mode_info = mode_infos
-                .get(client_id)
-                .unwrap_or(&self.default_mode_info)
-                .clone();
-            mode_info.shell = Some(self.default_shell.clone());
-            mode_info.editor = self.default_editor.clone();
-            mode_info.currently_marking_pane_group =
-                currently_marking_pane_group.get(client_id).copied();
-            mode_info.pane_frame_style = Some(self.pane_frame_style);
-            mode_info.max_agent_width = Some(self.max_agent_width);
+            let mode_info = mode_infos.get(client_id).unwrap_or(&self.default_mode_info);
             for plugin_id in &tab_plugin_ids {
                 let mut mode_info = mode_info.clone();
                 if mode_info.mode == InputMode::Locked
@@ -987,6 +983,12 @@ impl Tab {
                 {
                     mode_info.mode = *mode;
                 }
+                mode_info.shell = Some(self.default_shell.clone());
+                mode_info.editor = self.default_editor.clone();
+                mode_info.currently_marking_pane_group =
+                    currently_marking_pane_group.get(client_id).copied();
+                mode_info.pane_frame_style = Some(self.pane_frame_style);
+                mode_info.max_agent_width = Some(self.max_agent_width);
                 mode_info.top_cutout = self.plugin_top_cutout(*plugin_id, *client_id);
                 if let Some(cutout) = mode_info.top_cutout {
                     sent_top_cutouts.push(((*client_id, *plugin_id), cutout));

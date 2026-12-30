@@ -17,7 +17,10 @@ pub fn encode(bytes: &[u8]) -> Result<Value, Error> {
     if bytes.len() > MAX_BYTES {
         return Err(Error("binary payload exceeds 64 MiB"));
     }
-    Ok(serde_json::json!({MARKER: STANDARD.encode(bytes)}))
+    // json! would serialize the encoded string into a second full-size allocation.
+    let mut marker = serde_json::Map::new();
+    marker.insert(MARKER.into(), Value::String(STANDARD.encode(bytes)));
+    Ok(Value::Object(marker))
 }
 
 pub fn decode(value: &Value) -> Result<Vec<u8>, serde_json::Error> {
@@ -66,7 +69,11 @@ pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>
             if map.next_key::<String>()?.as_deref() != Some(MARKER) {
                 return Err(A::Error::custom("invalid compact binary payload"));
             }
-            let encoded = map.next_value::<String>()?;
+            // A borrowed JSON value can lend us the entire base64 string, up to 85 MiB.
+            #[derive(serde::Deserialize)]
+            #[serde(transparent)]
+            struct Encoded<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
+            let Encoded(encoded) = map.next_value()?;
             if map.next_key::<String>()?.is_some() {
                 return Err(A::Error::custom("unexpected compact binary payload field"));
             }

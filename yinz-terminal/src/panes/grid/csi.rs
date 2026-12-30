@@ -1,6 +1,6 @@
 //! CSI terminal modes, cursor controls, and device reports.
 
-use super::{AlternateScreenState, Grid, MouseMode, MouseTracking, Row, RowEntry};
+use super::{AlternateScreenState, AnsiCode, Grid, MouseMode, MouseTracking, Row, RowEntry};
 use crate::panes::terminal_character::Cursor;
 use crate::panes::terminal_character::CursorShape;
 use crate::panes::terminal_character::EMPTY_TERMINAL_CHARACTER;
@@ -50,6 +50,32 @@ impl Grid {
             .update(|styles| styles.button = button);
     }
 
+    // Colored logs repeat the same few styles across thousands of separate runs.
+    fn set_graphics_rendition(&mut self, params: &mut ParamsIter<'_>) {
+        let mut styles = *self.cursor.pending_styles;
+        styles.add_style_from_ansi_params(params);
+        // Skip complex backgrounds that would evict a simple log style on each color change.
+        if !matches!(styles.background, None | Some(AnsiCode::Reset)) {
+            self.cursor.pending_styles = styles.into();
+            return;
+        }
+        let index = match styles.foreground {
+            Some(AnsiCode::NamedColor(color)) => color as usize,
+            Some(AnsiCode::ColorIndex(index)) => index as usize,
+            Some(AnsiCode::RgbCode((r, g, b))) => (r ^ g ^ b) as usize,
+            _ => {
+                self.cursor.pending_styles = styles.into();
+                return;
+            },
+        };
+        let saved = &mut self.recent_styles[index % self.recent_styles.len()];
+        if **saved != styles || saved.styled_underlines_enabled != styles.styled_underlines_enabled
+        {
+            *saved = styles.into();
+        }
+        self.cursor.pending_styles = saved.clone();
+    }
+
     pub(super) fn dispatch_csi(
         &mut self,
         params: &Params,
@@ -66,9 +92,7 @@ impl Grid {
         match c {
             'm' => {
                 if intermediates.is_empty() {
-                    self.cursor
-                        .pending_styles
-                        .update(|styles| styles.add_style_from_ansi_params(&mut params_iter))
+                    self.set_graphics_rendition(&mut params_iter);
                 } else if intermediates == b"=" {
                     self.mark_button(&mut params_iter);
                 }

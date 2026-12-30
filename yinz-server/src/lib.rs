@@ -4798,6 +4798,9 @@ fn init_session(
         "startup: worker threads spawned at {:?}",
         startup_started.elapsed()
     );
+    // Let the first background tick reclaim temporary session setup allocations.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    yinz_runtime::shared::heap_trim::request();
     Ok(())
 }
 

@@ -122,17 +122,12 @@ impl Screen {
                     .into_owned();
 
                     if let Some(os_input) = &self.core.bus.os_input {
-                        let scrollback_data = if scrollback.is_some() {
-                            Some(contents.lines_above_viewport.clone())
-                        } else {
-                            None
-                        };
                         let _ = os_input.send_to_client(
                             subscriber_client_id,
                             ServerToClientMsg::PaneRenderUpdate {
                                 pane_id: *pane_id,
                                 viewport: contents.viewport.clone(),
-                                scrollback: scrollback_data,
+                                scrollback: scrollback.map(|_| contents.lines_above_viewport),
                                 is_initial: true,
                             },
                         );
@@ -213,69 +208,42 @@ impl Screen {
         pane_map: &HashMap<yinz_types::data::PaneId, Cow<'_, PaneContents>>,
         ansi_pane_map: Option<&HashMap<yinz_types::data::PaneId, Cow<'_, PaneContents>>>,
     ) {
-        // Collect updates to send, avoiding borrow conflicts
-        let mut updates_to_send: Vec<(ClientId, ServerToClientMsg)> = Vec::new();
-        let mut dead_subscribers: Vec<ClientId> = Vec::new();
+        let os_input = self.core.bus.os_input.as_ref();
+        self.core
+            .pane_render_subscribers
+            .retain(|subscriber_id, subscription| {
+                let mut alive = true;
+                let effective_map = if subscription.ansi {
+                    ansi_pane_map.unwrap_or(pane_map)
+                } else {
+                    pane_map
+                };
 
-        for (subscriber_id, subscription) in &self.core.pane_render_subscribers {
-            let effective_map = if subscription.ansi {
-                ansi_pane_map.unwrap_or(pane_map)
-            } else {
-                pane_map
-            };
-
-            for pane_id in &subscription.pane_ids {
-                if let Some(contents) = effective_map.get(pane_id) {
-                    let changed = subscription
-                        .previous_viewports
-                        .get(pane_id)
-                        .map(|prev| prev != &contents.viewport)
-                        .unwrap_or(true);
-
-                    if changed {
-                        updates_to_send.push((
-                            *subscriber_id,
-                            ServerToClientMsg::PaneRenderUpdate {
-                                pane_id: *pane_id,
-                                viewport: contents.viewport.clone(),
-                                scrollback: None,
-                                is_initial: false,
-                            },
-                        ));
+                for pane_id in &subscription.pane_ids {
+                    let Some(contents) = effective_map.get(pane_id) else {
+                        continue;
+                    };
+                    if subscription.previous_viewports.get(pane_id) == Some(&contents.viewport) {
+                        continue;
                     }
+                    if let Some(os_input) = os_input {
+                        let update = ServerToClientMsg::PaneRenderUpdate {
+                            pane_id: *pane_id,
+                            viewport: contents.viewport.clone(),
+                            scrollback: None,
+                            is_initial: false,
+                        };
+                        if os_input.send_to_client(*subscriber_id, update).is_err() {
+                            alive = false;
+                            continue;
+                        }
+                    }
+                    subscription
+                        .previous_viewports
+                        .insert(*pane_id, contents.viewport.clone());
                 }
-            }
-        }
-
-        // Send updates and track dead subscribers
-        for (subscriber_id, msg) in &updates_to_send {
-            if let Some(os_input) = &self.core.bus.os_input
-                && os_input
-                    .send_to_client(*subscriber_id, msg.clone())
-                    .is_err()
-            {
-                dead_subscribers.push(*subscriber_id);
-            }
-        }
-
-        // Update previous viewports for successful sends
-        for (subscriber_id, msg) in updates_to_send {
-            if dead_subscribers.contains(&subscriber_id) {
-                continue;
-            }
-            if let ServerToClientMsg::PaneRenderUpdate {
-                pane_id, viewport, ..
-            } = msg
-                && let Some(subscription) =
-                    self.core.pane_render_subscribers.get_mut(&subscriber_id)
-            {
-                subscription.previous_viewports.insert(pane_id, viewport);
-            }
-        }
-
-        for id in dead_subscribers {
-            self.core.pane_render_subscribers.remove(&id);
-        }
+                alive
+            });
     }
     pub(super) fn notify_pane_closed_to_subscribers(&mut self, pane_id: yinz_types::data::PaneId) {
         self.core.pane_subscriber_dirty_panes.remove(&pane_id);

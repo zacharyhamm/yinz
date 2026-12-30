@@ -7,8 +7,8 @@ use std::{collections::BTreeMap, ops::Range};
 use yinz_plugin_sdk::{
     types::{
         data::{
-            CutoutColumns, EventType, InputMode, KeyWithModifier, KeybindsVec, ModeInfo, Mouse,
-            PaletteColor, PaneFrameStyle, StyledText, TabInfo,
+            CutoutColumns, EventType, InputMode, KeyWithModifier, ModeInfo, Mouse, PaletteColor,
+            PaneFrameStyle, StyledText, TabInfo,
         },
         graphemes::{clusters, strip_control_characters},
         input::actions::Action,
@@ -775,8 +775,8 @@ pub struct TabBar {
     hostname: String,
     hide_swap_layout: bool,
     mode: ModeInfo,
-    /// The last keymap that was not empty. Mode updates can leave theirs out.
-    keybinds: KeybindsVec,
+    /// An empty InitialKeybinds clears the displayed keys on the next mode update.
+    clear_keybinds: bool,
     /// Every tab in the session, from the last update that had an active one.
     all_tabs: Vec<TabInfo>,
     /// The tabs to show. Their positions are global, so they differ from the indexes here.
@@ -902,10 +902,10 @@ impl Plugin for TabBar {
             Event::TabUpdate(tabs) => self.tabs_changed(viewer(host.actor()), tabs),
             Event::ModeUpdate(mode) => self.mode_changed(viewer(host.actor()), mode),
             Event::InitialKeybinds(keybinds) => {
-                if !keybinds.is_empty() {
-                    self.mode.keybinds = keybinds.clone();
+                self.clear_keybinds = keybinds.is_empty();
+                if !self.clear_keybinds {
+                    self.mode.keybinds = keybinds;
                 }
-                self.keybinds = keybinds;
                 true
             },
             Event::ActivePaneScroll(scroll) => {
@@ -997,7 +997,7 @@ impl TabBar {
             hostname: String::new(),
             hide_swap_layout: false,
             mode: ModeInfo::default(),
-            keybinds: vec![],
+            clear_keybinds: false,
             all_tabs: vec![],
             tabs: vec![],
             active: 0,
@@ -1030,24 +1030,23 @@ impl TabBar {
             None => self.connections.remove(&viewer),
         };
         let reconnected = previous != connection;
-        if mode.keybinds.is_empty() {
-            mode.keybinds = self.keybinds.clone();
+        let regroup = self.mode.tab_groups != mode.tab_groups;
+        let lost_cutout = mode.top_cutout.is_none() && self.mode.top_cutout.is_some();
+        let changed = if std::mem::take(&mut self.clear_keybinds) {
+            std::mem::replace(&mut self.mode, mode) != self.mode
         } else {
-            self.keybinds = mode.keybinds.clone();
-        }
-        if self.mode == mode {
+            crate::common_ui::update_mode(&mut self.mode, mode)
+        };
+        if !changed {
             return reconnected;
         }
-        let regroup = self.mode.tab_groups != mode.tab_groups;
-        if mode.top_cutout.is_none()
-            && self.mode.top_cutout.is_some()
+        if lost_cutout
             && let Some(hint) = &mut self.hint
             && hint.keys().any(|columns| *columns > MIN_SLOT)
         {
             // The versions for the columns beside a cutout would cost tabs in a plain row.
             hint.retain(|columns, _| *columns > MIN_SLOT);
         }
-        self.mode = mode;
         if regroup {
             self.show_tabs();
         }

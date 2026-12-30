@@ -371,6 +371,31 @@ fn top_row_cutout_survives_the_attachment_envelope() {
 }
 
 #[test]
+fn large_log_frame_reaches_the_client_intact() {
+    let (_guard, name) = new_ipc();
+    let listener = bind_listener(&name);
+    let server = std::thread::spawn(move || {
+        let mut sender = IpcSenderWithContext::<ServerToClientMsg>::new(listener.accept().unwrap());
+        sender
+            .send_server_msg_observing(
+                ServerToClientMsg::Log {
+                    lines: vec!["abcd".repeat(256 * 1024), "end".into()],
+                },
+                usize::MAX,
+                || {},
+                || {},
+            )
+            .unwrap();
+    });
+    let mut receiver = IpcReceiverWithContext::<ServerToClientMsg>::new(connect_stream(&name));
+    let (ServerToClientMsg::Log { lines }, _) = receiver.recv_server_msg().msg().unwrap() else {
+        panic!("expected a log message");
+    };
+    assert_eq!(lines, ["abcd".repeat(256 * 1024), "end".into()]);
+    server.join().unwrap();
+}
+
+#[test]
 fn server_to_client_message_over_socket() {
     let (_guard, name) = new_ipc();
     let listener = bind_listener(&name);

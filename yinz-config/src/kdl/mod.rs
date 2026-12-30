@@ -1216,7 +1216,7 @@ impl Config {
         if let Some(kdl_themes) = single_top_level_block(&kdl_config, "themes")? {
             let sourced_from_external_file = false;
             let config_themes = Themes::from_kdl(kdl_themes, sourced_from_external_file)?;
-            config.themes = config.themes.merge(config_themes);
+            config.themes.extend(config_themes);
         }
         if let Some(kdl_plugin_aliases) = single_top_level_block(&kdl_config, "plugins")? {
             let config_plugins = crate::kdl::plugin_aliases::from_kdl(kdl_plugin_aliases)?;
@@ -1986,7 +1986,7 @@ impl Themes {
         for path in paths {
             // A pipe among the theme files must not block any reader.
             match Themes::from_path_with(path.clone(), ConfigRead::Checked.reader()) {
-                Ok(loaded) => themes = themes.merge(loaded),
+                Ok(loaded) => themes.extend(loaded),
                 Err(error @ ConfigError::IoPath(..))
                     if mode == ConfigRead::Saved && !is_invalid_text(&error) =>
                 {

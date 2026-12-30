@@ -3246,7 +3246,7 @@ fn merge_themes(
     let mut skipped = Vec::new();
     if let Some(user_theme_dir) = user_theme_dir {
         let (themes, broken) = Themes::from_dir_with(user_theme_dir, mode)?;
-        config.themes = config.themes.merge(themes);
+        config.themes.extend(themes);
         config.skipped_themes = broken
             .iter()
             .map(|(path, error)| SkippedTheme {

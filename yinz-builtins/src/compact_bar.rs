@@ -1209,12 +1209,8 @@ impl Plugin for CompactBar {
                     None => view.connections.remove(&viewer),
                 };
                 let reconnected = previous != connection;
-                if info.keybinds.is_empty() {
-                    info.keybinds = view.mode.keybinds.clone();
-                }
                 let mode = info.mode;
                 let previous = view.mode.mode;
-                let changed = reconnected || view.mode != info;
                 let transient = mode != info.base_mode.unwrap_or(InputMode::Normal)
                     && !matches!(
                         mode,
@@ -1226,7 +1222,7 @@ impl Plugin for CompactBar {
                             | InputMode::Tmux
                             | InputMode::Select
                     );
-                view.mode = info;
+                let changed = crate::common_ui::update_mode(&mut view.mode, info) || reconnected;
                 if self.tooltip {
                     if !self.persisted && !transient {
                         send(host, PluginCommand::CloseSelf);
