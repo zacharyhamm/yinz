@@ -4036,6 +4036,63 @@ fn cutout_tabs_with_long_titles_hide_no_other_tabs() {
     assert_eq!(squeeze(&lines), squeeze(&title.whole()), "{rows:?}");
 }
 
+/// The slots of other clients take columns beside a title as they do beside the name that is cut from
+/// it, so a long title hides no tabs in a shared session either.
+#[test]
+fn cutout_tabs_with_long_titles_and_other_clients_hide_no_other_tabs() {
+    let title = TabTitle {
+        names: [
+            "yinz:agent-session-archive-browser",
+            "main",
+            "tall-tabs-text",
+        ]
+        .map(Into::into)
+        .into(),
+        ..TabTitle::default()
+    };
+    let everywhere: &[usize] = &[0, 1, 2, 3, 4];
+    // In each of these, slots beside a title as wide as the whole tile would hide a tab.
+    let cases = [
+        (3, everywhere, 1, 3, [88].as_slice()),
+        (5, everywhere, 1, 3, &[88, 106, 126]),
+        (5, &[0], 3, 2, &[96, 118, 138]),
+        (5, &[1], 1, 3, &[86, 104, 122]),
+        (5, &[1], 3, 2, &[96, 118, 138]),
+    ];
+    for (count, shared, clients, height, widths) in cases {
+        for &columns in widths {
+            let [names, titles] = [None, Some(title.clone())].map(|title| {
+                let tabs: Vec<_> = (0..count)
+                    .map(|index| TabInfo {
+                        title: title.clone(),
+                        other_focused_clients: (1..=clients)
+                            .filter(|_| shared.contains(&index))
+                            .map(ClientId::new)
+                            .collect(),
+                        ..tab(index, "yinz:agent-session-archive-browser +2", index == 0)
+                    })
+                    .collect();
+                let mut bar = Bar::new();
+                bar.tabs(&tabs);
+                bar.mode(&tall_cutout(15, 40, height));
+                bar.render(height, columns);
+                let regions = bar.regions();
+                (0..count)
+                    .filter(|tab| {
+                        let target = Target::Tab(*tab);
+                        regions.iter().any(|region| region.target == target)
+                    })
+                    .count()
+            });
+            assert!(
+                titles >= names,
+                "{height} rows of {columns} columns, {clients} clients on {shared:?} of {count}: \
+                 {titles} tabs with titles, {names} with names"
+            );
+        }
+    }
+}
+
 /// Its whole label opens the list in one row, also when it is shortened. The names beside it and the
 /// SSH mark after it do not.
 #[test]

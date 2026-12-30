@@ -582,8 +582,12 @@ impl Strip<'_> {
         if (self.tile)(index, budget).width <= plain {
             return budget;
         }
-        // The body has a blank on both sides.
-        plain.saturating_sub(2).clamp(MIN_NAME_BUDGET, budget)
+        // The body has a blank on both sides. The slots of other clients can take more columns.
+        let most = plain.saturating_sub(2).clamp(MIN_NAME_BUDGET, budget);
+        (MIN_NAME_BUDGET..=most)
+            .rev()
+            .find(|budget| (self.tile)(index, *budget).width <= plain)
+            .unwrap_or(most)
     }
 
     /// The narrowest budget with which this draws a whole name without splitting words for it, or the
