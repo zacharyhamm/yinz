@@ -1338,6 +1338,34 @@ fn postcard_watch_checks_reply_and_change_before_publishing_and_allows_retry() -
     Ok(())
 }
 
+fn oversized_update_failure(codec: &postcard::Codec, event: &Event, typed: bool) -> Result<Event> {
+    let mut message = v::HostMessage::Call(v::Call {
+        exchange_id: 3,
+        generation: 7,
+        actor: Some(actor()),
+        entry: v::Entry::Enter,
+        group: v::Group::Continue,
+        operation: encode_for(&[], event, typed, false)?,
+    });
+    assert!(codec.encode_host(&message).is_err());
+    assert!(postcard::Codec::Json.encode_host(&message).is_ok());
+    assert!(service_codec(6)?.0.encode_host(&message).is_ok());
+    let v::HostMessage::Call(call) = &mut message else {
+        panic!()
+    };
+    assert!(crate::event::postcard_failure(&mut call.operation)?);
+    let frame = codec.encode_host(&message)?;
+    let v::HostMessage::Call(call) = codec.decode_host(&frame[4..])? else {
+        panic!()
+    };
+    assert_eq!(call.actor, Some(actor()));
+    assert_eq!((call.exchange_id, call.generation), (3, 7));
+    let Op::Update(update) = call.operation else {
+        panic!()
+    };
+    yinz_plugin_protocol::decode_event(update.event)
+}
+
 #[test]
 fn postcard_unbounded_picker_and_stream_errors_keep_their_ids() -> Result<()> {
     use yinz_types::pick::PickResult;
@@ -1355,27 +1383,7 @@ fn postcard_unbounded_picker_and_stream_errors_keep_their_ids() -> Result<()> {
                 error: Some("x".repeat(postcard::MAX_JSON)),
             },
         ] {
-            let mut message = v::HostMessage::Call(v::Call {
-                exchange_id: 3,
-                generation: 7,
-                actor: Some(actor()),
-                entry: v::Entry::Enter,
-                group: v::Group::Continue,
-                operation: encode_for(&[], &event, typed, false)?,
-            });
-            assert!(codec.encode_host(&message).is_err());
-            let v::HostMessage::Call(call) = &mut message else {
-                panic!()
-            };
-            assert!(crate::event::postcard_failure(&mut call.operation)?);
-            let frame = codec.encode_host(&message)?;
-            let v::HostMessage::Call(call) = codec.decode_host(&frame[4..])? else {
-                panic!()
-            };
-            let Op::Update(update) = call.operation else {
-                panic!()
-            };
-            let failure = yinz_plugin_protocol::decode_event(update.event)?;
+            let failure = oversized_update_failure(&codec, &event, typed)?;
             match event {
                 Event::PickResult(_) => assert!(
                     matches!(failure, Event::PickResult(PickResult {request_id, result: Err(e)}) if request_id == "pick" && e.contains("Postcard limits"))
@@ -1384,6 +1392,143 @@ fn postcard_unbounded_picker_and_stream_errors_keep_their_ids() -> Result<()> {
                     matches!(failure, Event::WebRequestStreamChunk { stream_id, done: true, error: Some(e), chunk } if stream_id == "stream" && chunk.is_empty() && e.contains("Postcard limits"))
                 ),
             }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn postcard_agent_replies_keep_the_id_after_ack_and_allow_the_next_call() -> Result<()> {
+    use yinz_bus::web::WebInstruction;
+    use yinz_runtime::channels::{self, SenderWithContext};
+    use yinz_types::{
+        agent::control::{AgentOutcome, AgentRequest, AgentResponse},
+        data::PermissionType,
+    };
+
+    let (codec, session) = service_codec(2)?;
+    let mut env = crate::test_env::test_env();
+    let generation = next_generation()?;
+    env.generation = Some(generation);
+    env.client_id = crate::ClientId::new(7);
+    env.set_permissions([PermissionType::RunCommands].into());
+    env.subscriptions
+        .lock()
+        .unwrap()
+        .insert(EventType::CustomMessage);
+    env.web.set_target(Some(env.plugin_id));
+    let (tx, replies) = channels::unbounded();
+    env.senders.to_plugin = Some(SenderWithContext::new(tx));
+    let receive = || {
+        replies
+            .recv_timeout(Duration::from_secs(30))
+            .context("agent reply")
+            .map(|(instruction, _)| instruction)
+    };
+
+    for raw in [false, true] {
+        for (id, provider) in [
+            ("x".repeat(postcard::MAX_JSON - 270), "cursor".into()),
+            ("x".repeat(postcard::MAX_JSON - 280), "cursor".into()),
+            ("q".into(), "a".repeat(postcard::MAX_JSON)),
+        ] {
+            let command = PluginCommand::AgentControl {
+                id: id.clone(),
+                request: serde_json::to_string(&AgentRequest::Usage { provider })?,
+            };
+            assert_eq!(
+                service_call(&session, &mut env, &codec, command, raw)?,
+                Value::Null
+            );
+            let PluginInstruction::PluginEvent(plugin, client, reply_generation, event) =
+                receive()?
+            else {
+                panic!("missing usage result")
+            };
+            assert_eq!(
+                (plugin, client, reply_generation),
+                (env.plugin_id, env.client_id, generation)
+            );
+            let Event::CustomMessage(name, body) = oversized_update_failure(&codec, &event, !raw)?
+            else {
+                panic!("missing agent failure")
+            };
+            assert_eq!(name, "agent-response");
+            let mut payload: Value = serde_json::from_str(&body)?;
+            assert!(payload["id"] == id);
+            let response: AgentResponse = serde_json::from_value(payload["response"].take())?;
+            assert_eq!(response.outcome, AgentOutcome::Failed);
+            assert!(response.message.unwrap().contains("Postcard limits"));
+        }
+
+        let command = PluginCommand::AgentView {
+            id: "web:7:1".into(),
+            request: r#"{"op":"prompts"}"#.into(),
+        };
+        assert_eq!(
+            service_call(&session, &mut env, &codec, command, raw)?,
+            Value::Null
+        );
+        let PluginInstruction::Web(WebInstruction::AgentView(call)) = receive()? else {
+            panic!("missing prompt request")
+        };
+        assert_eq!(call.id, "web:7:1");
+        assert_eq!(call.client, env.client_id);
+        assert_eq!(call.generation, Some(generation));
+        assert_eq!(call.request, r#"{"op":"prompts"}"#);
+        // Model the web task's response at the prompt picker limit without an archive.
+        let prompts = (0..500)
+            .map(|i| {
+                json!({
+                    "text": format!("{i:0>9000}"), "description": "codex"
+                })
+            })
+            .collect::<Vec<_>>();
+        let event = Event::CustomMessage(
+            "agent-view-response".into(),
+            json!({"id":call.id,"reply":{"ok":{"prompts":prompts}}}).to_string(),
+        );
+        let Event::CustomMessage(name, body) = oversized_update_failure(&codec, &event, !raw)?
+        else {
+            panic!("missing view failure")
+        };
+        assert_eq!(name, "agent-view-response");
+        let payload: Value = serde_json::from_str(&body)?;
+        assert_eq!(payload["id"], call.id);
+        assert_eq!(payload["reply"]["error"]["code"], "failed");
+        assert!(payload["reply"]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Postcard limits"));
+
+        assert!(service_call(
+            &session,
+            &mut env,
+            &codec,
+            PluginCommand::GetYinzVersion,
+            raw
+        )?
+        .is_string());
+        // Each usage reply was received before the next call, and the view
+        // and version dispatches above are synchronous.
+        assert!(replies.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn postcard_agent_failure_requires_the_matching_reply_envelope() -> Result<()> {
+    for (name, body) in [
+        ("agent-response", r#"{"id":"q","reply":{}}"#),
+        ("agent-view-response", r#"{"id":"q","response":{}}"#),
+        ("agent-response", r#"{"response":{}}"#),
+        ("agent-view-response", "invalid"),
+        ("other", r#"{"id":"q","response":{}}"#),
+    ] {
+        for typed in [false, true] {
+            let event = Event::CustomMessage(name.into(), body.into());
+            let mut op = encode_for(&[], &event, typed, false)?;
+            assert!(!crate::event::postcard_failure(&mut op)?);
         }
     }
     Ok(())

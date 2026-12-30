@@ -372,6 +372,54 @@ fn completion_ids_must_fit_the_receiving_roles_event_revision() -> Result<()> {
 }
 
 #[test]
+fn agent_failure_budget_includes_the_envelope_and_receiving_role() -> Result<()> {
+    for (worker, completion) in [
+        (false, AgentCompletion::Control),
+        (true, AgentCompletion::View),
+    ] {
+        let codec = peer(|id, rev| id != if worker { 20 } else { 6 } || rev == 2);
+        let limited = session(worker);
+        let native = session(!worker);
+        // Revision 2 charges the entire tagged body, including both levels of quoting.
+        let event = crate::encode_event(&completion.failure("")?)?;
+        let overhead = serde_json::to_vec(&event["CustomMessage"])?.len();
+        for extra in [0, 1] {
+            let id = "x".repeat(MAX_JSON - overhead + extra);
+            let command = if worker {
+                PluginCommand::AgentView {
+                    id,
+                    request: r#"{"op":"prompts"}"#.into(),
+                }
+            } else {
+                PluginCommand::AgentControl {
+                    id,
+                    request: r#"{"Usage":{"provider":"cursor"}}"#.into(),
+                }
+            };
+            for raw in [false, true] {
+                let call = || callback_request(&command, raw);
+                assert_eq!(
+                    codec
+                        .prepare_callback(&limited, call()?, v::MAX_FRAME)
+                        .is_ok(),
+                    extra == 0
+                );
+                // Bypass the SDK check with the native role's revision 4 request.
+                let (_, frame) = codec.prepare_callback(&native, call()?, v::MAX_FRAME)?;
+                let Response::HostCall(call) = codec.decode_response(&frame[HEADER_LEN..])? else {
+                    panic!()
+                };
+                assert_eq!(
+                    codec.pending(&limited, call.command).decode().is_ok(),
+                    extra == 0
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn malformed_service_counts_nonfinite_values_and_legacy_bypass_are_rejected() -> Result<()> {
     use yinz_types::units::FractionalSeconds;
     let session = session(false);

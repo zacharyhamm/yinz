@@ -47,11 +47,11 @@ pub(crate) fn postcard_failure(operation: &mut v1::Operation) -> Result<bool> {
                     *error = Some(RESULT_TOO_LARGE.into());
                     return Ok(true);
                 },
-                Event::CustomMessage(name, body) if name == "command-result" => {
-                    let Some(error) = named_failure(body) else {
+                Event::CustomMessage(name, body) => {
+                    let Some(error) = custom_failure(name, body)? else {
                         return Ok(false);
                     };
-                    Event::CustomMessage(name.clone(), error)
+                    error
                 },
                 _ => return Ok(false),
             };
@@ -108,13 +108,45 @@ fn legacy_failure(event: &Value) -> Result<Option<Value>> {
         )
         .map(Some);
     }
-    if event.pointer("/CustomMessage/0").and_then(Value::as_str) == Some("command-result")
+    if let Some(name) = event.pointer("/CustomMessage/0").and_then(Value::as_str)
         && let Some(body) = event.pointer("/CustomMessage/1").and_then(Value::as_str)
-        && let Some(error) = named_failure(body)
+        && let Some(error) = custom_failure(name, body)?
     {
-        return Ok(Some(json!({"CustomMessage":["command-result",error]})));
+        return event_to_json(&error).map(Some);
     }
     Ok(None)
+}
+
+fn custom_failure(name: &str, body: &str) -> Result<Option<Event>> {
+    use postcard::AgentCompletion;
+    use serde::de::IgnoredAny;
+
+    // Read only the correlation ID. The result itself may be very large.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct AgentReply {
+        id: String,
+        response: Option<IgnoredAny>,
+        reply: Option<IgnoredAny>,
+    }
+
+    match name {
+        "command-result" => {
+            Ok(named_failure(body).map(|error| Event::CustomMessage(name.into(), error)))
+        },
+        "agent-response" | "agent-view-response" => {
+            let Ok(payload) = serde_json::from_str::<AgentReply>(body) else {
+                return Ok(None);
+            };
+            let completion = match (name, payload.response, payload.reply) {
+                ("agent-response", Some(_), None) => AgentCompletion::Control,
+                ("agent-view-response", None, Some(_)) => AgentCompletion::View,
+                _ => return Ok(None),
+            };
+            completion.failure(&payload.id).map(Some)
+        },
+        _ => Ok(None),
+    }
 }
 
 fn named_failure(body: &str) -> Option<String> {

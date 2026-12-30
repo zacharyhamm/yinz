@@ -1121,6 +1121,44 @@ pub fn native_failure_event(
     }
 }
 
+/// Both admission and pre-write substitution must include the JSON envelope
+/// inside CustomMessage, even when the event itself uses a native layout.
+pub enum AgentCompletion {
+    Control,
+    View,
+}
+
+impl AgentCompletion {
+    pub fn failure(self, id: &str) -> Result<Event> {
+        use serde_json::json;
+        use yinz_types::agent::control::{AgentOutcome, AgentResponse};
+
+        let message = "agent result exceeds Postcard limits";
+        let (name, payload) = match self {
+            Self::Control => {
+                let response = AgentResponse {
+                    message: Some(message.into()),
+                    ..AgentResponse::new(AgentOutcome::Failed)
+                };
+                ("agent-response", json!({"id":id, "response":response}))
+            },
+            Self::View => (
+                "agent-view-response",
+                json!({"id":id, "reply":{"error":{"code":"failed", "message":message}}}),
+            ),
+        };
+        // Bound expansion of an escaped ID before staging the outer event.
+        let mut frame = CODEC
+            .encode_json(&payload)
+            .context("encode agent failure")?;
+        frame.drain(..HEADER_LEN);
+        Ok(Event::CustomMessage(
+            name.into(),
+            String::from_utf8(frame).context("agent failure UTF-8")?,
+        ))
+    }
+}
+
 // Reserve a full ordinary path even if every character needs JSON escaping.
 // A finder can return a longer path or an arbitrary error. The host substitutes
 // a correlated failure if that result cannot be staged.
@@ -1191,24 +1229,12 @@ impl ActionCompletion<'_> {
                     result: Ok(Some(format!("/{}", "\u{1}".repeat(PICK_PATH_BYTES - 1)))),
                 }))?;
             },
-            AgentControl { id, .. } | AgentView { id, .. } => {
-                // Agent replies quote the ID inside the CustomMessage payload.
-                let Codec::Postcard(n) = self.codec else {
-                    return Ok(());
-                };
-                let typed = n.typed_events(self.worker);
-                let limit = if typed { v::MAX_FRAME } else { MAX_JSON } - 256;
-                ensure!(id.len() <= limit, "completion ID exceeds event budget");
-                if id.len() > limit / 8 {
-                    let codec = FrameCodec::new(limit);
-                    let quoted = codec.encode_json(id).context("quote completion ID")?;
-                    if !typed {
-                        let payload =
-                            std::str::from_utf8(&quoted[HEADER_LEN..]).context("read quoted ID")?;
-                        codec.encode_json(payload).context("quote agent event ID")?;
-                    }
-                }
-            },
+            AgentControl { id, .. } => self
+                .check_event(AgentCompletion::Control.failure(id)?)
+                .context("agent-response exceeds negotiated delivery limits")?,
+            AgentView { id, .. } => self
+                .check_event(AgentCompletion::View.failure(id)?)
+                .context("agent-view-response exceeds negotiated delivery limits")?,
             _ => {},
         }
         Ok(())
