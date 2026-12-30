@@ -413,7 +413,7 @@ pub fn tab_project_label(projects: &[(String, Option<String>)]) -> Option<String
             None => project.clone(),
         })
         .collect();
-    (!names.is_empty()).then(|| TabTitle::join_names(&names))
+    (!names.is_empty()).then(|| TabTitle::label(&names))
 }
 
 /// The `@`-mention bodies in a message: the maximal leading run of kind characters

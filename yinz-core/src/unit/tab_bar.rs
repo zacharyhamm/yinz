@@ -93,8 +93,13 @@ fn names_that_do_not_fit_are_counted() {
 
 #[test]
 fn labels_of_several_projects_split_into_their_names() {
-    for names in [&["agent"][..], &["p:a", "b", "other:c++"]] {
-        let label = TabTitle::join_names(names);
+    for names in [
+        &["agent"][..],
+        &["p:a", "b", "other:c++"],
+        &["research + tools:main", "a + + b", "last"],
+    ] {
+        let names: Vec<_> = names.iter().map(|name| name.to_string()).collect();
+        let label = TabTitle::label(&names);
         assert_eq!(TabTitle::split_names(&label), names);
     }
     let title = TabTitle {

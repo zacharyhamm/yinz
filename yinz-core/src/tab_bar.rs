@@ -12,6 +12,8 @@ pub struct TabGroupInfo {
 
 /// What stands between the names of a tab that several projects share.
 const NAME_SEPARATOR: &str = " + ";
+/// The same text inside a name, which non-breaking spaces keep from separating anything.
+const PLUS_IN_NAME: &str = "\u{a0}+\u{a0}";
 
 /// A tab's whole title, in the parts that a bar needs to shorten it.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -37,20 +39,26 @@ impl TabTitle {
         }
     }
 
-    /// The names in a label that joins those of several projects.
+    /// The names in a label from [`Self::label`].
     pub fn split_names(label: &str) -> Vec<String> {
-        label.split(NAME_SEPARATOR).map(str::to_owned).collect()
+        let names = label.split(NAME_SEPARATOR);
+        names
+            .map(|name| name.replace(PLUS_IN_NAME, NAME_SEPARATOR))
+            .collect()
     }
 
     /// The label that [`Self::split_names`] takes apart.
-    pub fn join_names<T: AsRef<str>>(names: &[T]) -> String {
-        let names: Vec<_> = names.iter().map(AsRef::as_ref).collect();
+    pub fn label(names: &[String]) -> String {
+        let names: Vec<_> = names
+            .iter()
+            .map(|name| name.replace(NAME_SEPARATOR, PLUS_IN_NAME))
+            .collect();
         names.join(NAME_SEPARATOR)
     }
 
     /// Everything on one line.
     pub fn whole(&self) -> String {
-        let names = Self::join_names(&self.names);
+        let names = self.names.join(NAME_SEPARATOR);
         format!("{}{names}{}", self.before, self.after)
     }
 
@@ -67,7 +75,7 @@ impl TabTitle {
     ) -> String {
         let mut best = String::new();
         for shown in 1..=self.names.len() {
-            let names = Self::join_names(&self.names[..shown]);
+            let names = self.names[..shown].join(NAME_SEPARATOR);
             let count = match self.names.len() - shown {
                 0 => String::new(),
                 hidden => format!(" +{hidden}"),
