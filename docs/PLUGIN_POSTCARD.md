@@ -123,9 +123,13 @@ error and [completion paths](../yinz-plugin-protocol/src/postcard/callback/indiv
 Compute the list from the actual command and the initiating role. For
 example, a streaming RunCommand requires both output and result on that
 role's pipe. ListClients requires the list on the requesting pipe.
-RunCommandInPane requires rerun and exit notifications. RunAction also
-requires open and exit notifications when it gives a command or editor
-the caller's origin.
+ScanHostFolder requires FileSystemUpdate on that pipe. WatchFilesystem
+also requires create, read and delete events. RestartAgentPane and
+RunCommandInPane give the replacement command the caller's generation
+and require CommandPaneReRun and CommandPaneExited on its pipe.
+RerunCommandPane preserves the held command's origin, if any, so it
+declares no events on the caller's pipe. RunAction requires open and exit
+notifications when it gives a command or editor the caller's origin.
 
 PostMessageToPlugin and InterceptKeyPresses target the parent. For a
 worker call the host checks the parent generation's selection before

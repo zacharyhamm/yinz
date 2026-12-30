@@ -1494,11 +1494,7 @@ fn run_plugin_command_with<R>(
                         pane_id,
                         prompt,
                         session,
-                        originating_plugin: yinz_types::data::OriginatingPlugin::new(
-                            env.plugin_id,
-                            env.client_id,
-                            context,
-                        ),
+                        originating_plugin: env.originating_plugin(context),
                         response,
                     })
                     .context("route agent restart")?;

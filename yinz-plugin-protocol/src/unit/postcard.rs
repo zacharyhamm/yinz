@@ -787,7 +787,7 @@ fn postcard_inventory_messages_transcript() -> Result<()> {
     }
     assert_eq!(
         hex_digest(&archive.finalize()),
-        "07c80541e6c7890c8094d62c2ff6afde80e848e9dad159fc7ab35fcb9e142e8e"
+        "1660010b3a45cf948cf7bbc44afc46c853a6741ecae5a7a4df113606155fa26f"
     );
     let codec = Codec::Postcard(host);
     for value in [

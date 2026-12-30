@@ -973,6 +973,9 @@ fn postcard_inventory_effects_require_exact_destination_events() -> Result<()> {
     let rerun = crate::decode_command(json!({"RunCommandInPane":{
         "pane_id":{"Terminal":7},"command":{"path":"echo","args":[],"cwd":null,"target":null},"context":{},"keep_scrollback":true
     }}))?;
+    let restart = crate::decode_command(json!({"RestartAgentPane":{
+        "pane_id":{"Terminal":7},"session":"fresh","context":{}
+    }}))?;
     let action = |a| C::RunAction(a, BTreeMap::new());
     let edit = Action::iter()
         .find(|a| matches!(a, Action::EditFile { .. }))
@@ -993,6 +996,13 @@ fn postcard_inventory_effects_require_exact_destination_events() -> Result<()> {
         let offset = if worker { 200 } else { 0 };
         let mut cases = vec![
             (C::ListClients, vec![133]),
+            (C::ScanHostFolder("/host".into()), vec![117]),
+            (C::WatchFilesystem, vec![115, 116, 117, 118]),
+            (
+                C::RerunCommandPane(yinz_types::internal_ids::TerminalId::new(7)),
+                vec![],
+            ),
+            (restart.clone(), vec![127, 131]),
             (rerun.clone(), vec![127, 131]),
             (action(run.clone()), vec![126, 127, 144]),
             (action(tab.clone()), vec![126, 127, 144]),
@@ -1020,8 +1030,13 @@ fn postcard_inventory_effects_require_exact_destination_events() -> Result<()> {
                 unreachable!()
             };
             assert_eq!(h.completions, expected);
-            // Simulate a peer that advertises a different, selected completion.
-            h.completions = vec![(109 + offset, 1)];
+            // Even fully selected paths are invalid for the wrong destination.
+            h.completions = match command {
+                C::ScanHostFolder(_) => vec![(116 + offset, 1)],
+                C::RerunCommandPane(_) => vec![(127 + offset, 1), (131 + offset, 1)],
+                C::RestartAgentPane { .. } => vec![(126 + offset, 1), (127 + offset, 1)],
+                _ => vec![(109 + offset, 1)],
+            };
             let forged = n.encode(RunnerToHost, &packet)?;
             assert!(admit(&full, &forged).is_err());
             for (missing, _) in &expected {
