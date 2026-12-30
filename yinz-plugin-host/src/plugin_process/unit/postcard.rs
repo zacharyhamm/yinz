@@ -1160,15 +1160,53 @@ fn service_call(
 }
 
 #[test]
+fn postcard_spawn_aliases_fit_the_resolved_exit_budget() -> Result<()> {
+    use yinz_storage::data_access::DataAccess;
+    use yinz_types::data::{PermissionType, AGENT_PANE_CONTEXT};
+
+    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent())
+        .context("agent launch fixture")?;
+    let host = crate::yinz_exports::LaunchHost::new(false, true, false);
+    let mut env = crate::test_env::test_env();
+    env.senders = host.senders.clone();
+    env.plugin_cwd = root.path().to_owned();
+    env.data_access = Arc::new(DataAccess::sqlite(root.path()));
+    env.set_permissions([PermissionType::RunCommands].into());
+    let (codec, session) = service_codec(2)?;
+    for (alias, marker) in [("cursor-agent", "cursor"), ("antigravity", "agy")] {
+        // Update 2 charges the JSON body. The widest exit fits exactly with
+        // the resolved marker, while the longer alias would exceed the limit.
+        let body = json!([u32::MAX, i32::MIN, {"agent_pane":marker,"x":""}]);
+        let value = "x".repeat(postcard::MAX_JSON - serde_json::to_vec(&body)?.len());
+        for kind in [alias, marker] {
+            for raw in [false, true] {
+                let command = yinz_plugin_protocol::decode_command(json!({"SpawnAgent":{
+                    "spec":{"kind":kind,"allow_outside_worktree":true}, "context":{"x":value}
+                }}))?;
+                service_call(&session, &mut env, &codec, command, raw)
+                    .with_context(|| format!("spawn {kind} with raw={raw}"))?;
+                // The fake PTY records the command before acknowledging launch.
+                let mut commands = host.commands.lock();
+                assert_eq!(commands.len(), 1);
+                let command = commands.pop().unwrap();
+                let origin = command.originating_plugin.unwrap();
+                assert_eq!(origin.context[AGENT_PANE_CONTEXT], marker);
+                assert!(origin.context["x"] == value);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn postcard_checks_the_resolved_agent_marker_before_launch() -> Result<()> {
     use yinz_types::data::PermissionType;
     let mut env = crate::test_env::test_env();
     env.set_permissions([PermissionType::RunCommands].into());
     let (codec, session) = service_codec(2)?;
-    // The provisional "true" marker fits exactly. Resolving the program to
-    // "codex" adds a byte after decoding and before any launch preparation.
-    let body = json!([u32::MAX, i32::MIN, {"agent_pane":"true","x":""}]);
-    let value = "x".repeat(postcard::MAX_JSON - serde_json::to_vec(&body)?.len());
+    // The key alone fits, but the resolved "codex" exceeds the limit by one byte.
+    let body = json!([u32::MAX, i32::MIN, {"agent_pane":"codex","x":""}]);
+    let value = "x".repeat(postcard::MAX_JSON + 1 - serde_json::to_vec(&body)?.len());
     let command = yinz_plugin_protocol::decode_command(json!({"SpawnAgent":{
         "spec":{"command":"codex"}, "context":{"x":value}
     }}))?;

@@ -1150,14 +1150,11 @@ impl ActionCompletion<'_> {
     fn check_service(&self, command: &PluginCommand) -> Result<()> {
         use PluginCommand::*;
         match command {
-            SpawnAgent { spec, context, .. } => {
-                // Provider aliases are resolved only by the host. Check the
-                // proposed marker here and the actual marker before launch.
+            SpawnAgent { context, .. } => {
+                // Reserve the key even when the host will shorten an alias.
+                // The host checks the resolved value before launch.
                 let mut origin = context.clone();
-                origin.insert(
-                    AGENT_PANE_CONTEXT.into(),
-                    spec.kind.clone().unwrap_or_else(|| "true".into()),
-                );
+                origin.insert(AGENT_PANE_CONTEXT.into(), String::new());
                 self.check_agent_exit(&origin)?;
             },
             RestartAgentPane { context, .. } => self.check_agent_exit(context)?,

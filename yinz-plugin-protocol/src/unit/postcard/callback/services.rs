@@ -519,6 +519,9 @@ fn service_binary_budget_is_per_command_field_and_git_buffer_but_shared_across_r
 fn deferred_results_fit_the_callers_update_or_event_before_dispatch() -> Result<()> {
     let large = "x".repeat(MAX_JSON - 512);
     let exit = "x".repeat(MAX_JSON);
+    // The context alone fits, but even an empty agent marker costs one byte too many.
+    let body = json!([u32::MAX, i32::MIN, {"agent_pane":"","x":""}]);
+    let no_marker_room = "x".repeat(MAX_JSON + 1 - serde_json::to_vec(&body)?.len());
     let web = |id: &str| json!({"WebRequest":["url","Get",{},[],{},id,null]});
     for (worker, input) in [
         (false, web(&large)),
@@ -540,6 +543,10 @@ fn deferred_results_fit_the_callers_update_or_event_before_dispatch() -> Result<
         (
             true,
             json!({"SpawnAgent":{"spec":{"kind":"agent"},"context":{"x":exit}}}),
+        ),
+        (
+            false,
+            json!({"SpawnAgent":{"spec":{"kind":"antigravity"},"context":{"x":no_marker_room}}}),
         ),
     ] {
         let codec = peer(|id, rev| id != if worker { 20 } else { 6 } || rev == 2);

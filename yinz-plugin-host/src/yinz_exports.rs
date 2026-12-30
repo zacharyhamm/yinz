@@ -70,6 +70,8 @@ mod host_path_tests;
 mod input_layer_tests;
 mod launch_transaction;
 #[cfg(test)]
+pub(crate) use launch_transaction::tests::Host as LaunchHost;
+#[cfg(test)]
 #[path = "unit/layout_cwd_tests.rs"]
 mod layout_cwd_tests;
 mod layouts;
