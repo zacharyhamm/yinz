@@ -131,8 +131,7 @@ impl WorkerRuntime {
             let payload = self.read_public(deadline)?;
             // The fixed failure fields occupy less than 256 bytes. Only a
             // near-limit request can have a context too large to return.
-            let check_completion = matches!(self.codec, postcard::Codec::Postcard(_))
-                && payload.len() > postcard::MAX_JSON - 256;
+            let near_limit = payload.len() > postcard::MAX_JSON - 256;
             let response = self
                 .codec
                 .decode_runner(&payload)
@@ -149,8 +148,14 @@ impl WorkerRuntime {
                         if let Some(observer) = &self.observer {
                             observer(Observation::HostStart(start));
                         }
-                        let result = if check_completion {
-                            crate::event::check_postcard_completion(&c.command)
+                        let result = if near_limit
+                            && let postcard::Codec::Postcard(selection) = &self.codec
+                        {
+                            crate::event::check_postcard_completion(
+                                &c.command,
+                                selection,
+                                state.is_worker(),
+                            )
                         } else {
                             Ok(())
                         }

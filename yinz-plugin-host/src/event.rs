@@ -53,8 +53,11 @@ impl Completion<'_> {
 }
 
 /// A request near the opaque limit might leave no room even for its error.
-/// Check the larger revision-1 shape before starting any such operation.
-pub(crate) fn check_postcard_completion(command: &Value) -> Result<()> {
+pub(crate) fn check_postcard_completion(
+    command: &Value,
+    selection: &postcard::Negotiated,
+    worker: bool,
+) -> Result<()> {
     let completion = if let Some(context) = command.pointer("/RunCommand/3") {
         Completion::Run(context)
     } else if let Some(context) = command.pointer("/WebRequest/4") {
@@ -62,8 +65,18 @@ pub(crate) fn check_postcard_completion(command: &Value) -> Result<()> {
     } else {
         return Ok(());
     };
+    let failure = completion.failure()?;
+    let payload = if selection.separates_event_tag(worker) {
+        failure
+            .as_object()
+            .filter(|map| map.len() == 1)
+            .and_then(|map| map.values().next())
+            .context("expected a tagged completion")?
+    } else {
+        &failure
+    };
     v1::FrameCodec::new(postcard::MAX_JSON)
-        .encode_json(&completion.failure()?)
+        .encode_json(payload)
         .context("request context exceeds Postcard completion budget")?;
     Ok(())
 }

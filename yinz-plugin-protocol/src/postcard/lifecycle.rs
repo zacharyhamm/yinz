@@ -143,6 +143,12 @@ fn strings(entries: Vec<Pair<'_>>) -> Result<std::collections::BTreeMap<String, 
 }
 
 impl Negotiated {
+    /// Update and Event independently negotiate whether the tag is outside
+    /// the opaque JSON budget.
+    pub fn separates_event_tag(&self, worker: bool) -> bool {
+        self.has(if worker { 20 } else { 6 }, 2)
+    }
+
     fn host(&self, message: &Host) -> Result<Vec<u8>> {
         let send = |p| self.encode(HostToRunner, &p);
         match message {
@@ -299,7 +305,7 @@ impl Negotiated {
             },
             Op::Update(e) | Op::Event(e) => {
                 let worker = matches!(c.operation, Op::Event(_));
-                if self.has(if worker { 20 } else { 6 }, 2) {
+                if self.separates_event_tag(worker) {
                     let event = match &e.event {
                         v::Json::String(name) => EventBody::Unit(name),
                         v::Json::Object(map) if map.len() == 1 => {

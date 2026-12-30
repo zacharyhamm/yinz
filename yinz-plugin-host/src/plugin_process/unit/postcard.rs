@@ -203,6 +203,27 @@ fn message(tag: &str, value: &str) -> Op {
 }
 
 #[test]
+fn postcard_near_limit_command_completes_on_revision_two() -> Result<()> {
+    let mut parent = deferred(false)?;
+    turn(&mut parent, message("render", "near-limit-command"))?;
+    turn(&mut parent, render())?;
+    // With the first SDK token at generation 22 the revision 2 fallback
+    // fits with ten bytes to spare. The revision 1 wrapper costs 21 bytes.
+    let context = [
+        ("k".into(), "x".repeat((4 << 20) - 135)),
+        ("yinz.sdk.request".into(), "yinz.sdk:22:1".into()),
+    ]
+    .into();
+    let event = encode_for(
+        &[],
+        &Event::RunCommandResult(Some(0), vec![], vec![], context),
+    )?;
+    assert!(turn(&mut parent, Op::Update(v::Event { event }))?.render_requested);
+    assert_eq!(turn(&mut parent, render())?.frame.as_deref(), Some("done"));
+    Ok(())
+}
+
+#[test]
 fn postcard_oversized_completions_settle_same_size_renders() -> Result<()> {
     let mut parent = deferred(false)?;
     turn(&mut parent, message("large-context", ""))?;

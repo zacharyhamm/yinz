@@ -310,6 +310,23 @@ mod native {
             let text = self.frame.clone();
             print!("render/{text}");
             match text.as_str() {
+                "near-limit-command" => Frame::Pending(
+                    h.run_command(
+                        C::RunCommand(
+                            vec!["/usr/bin/true".into()],
+                            Default::default(),
+                            "/".into(),
+                            [("k".into(), "x".repeat((4 << 20) - 135))].into(),
+                            None,
+                            None,
+                        ),
+                        |h, result| {
+                            assert_eq!(result.exit_code, Some(0));
+                            h.finish_frame("done")
+                        },
+                    )
+                    .unwrap(),
+                ),
                 "now" | "over" => Frame::Pending(h.defer(move |h| h.finish_frame(text)).unwrap()),
                 "X" | "Y" => Frame::Pending(
                     h.run_command(request(), move |h, _| h.finish_frame(text))
