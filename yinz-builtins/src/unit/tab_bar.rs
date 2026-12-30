@@ -4040,26 +4040,39 @@ fn cutout_tabs_with_long_titles_hide_no_other_tabs() {
 /// it, so a long title hides no tabs in a shared session either.
 #[test]
 fn cutout_tabs_with_long_titles_and_other_clients_hide_no_other_tabs() {
-    let title = TabTitle {
-        names: [
+    let title = |names: [&str; 3]| TabTitle {
+        names: names.map(Into::into).into(),
+        ..TabTitle::default()
+    };
+    let long = (
+        "yinz:agent-session-archive-browser +2",
+        title([
             "yinz:agent-session-archive-browser",
             "main",
             "tall-tabs-text",
-        ]
-        .map(Into::into)
-        .into(),
-        ..TabTitle::default()
-    };
+        ]),
+    );
+    // The name is narrower than any budget of the title.
+    let short = (
+        "yinz +2",
+        title(["yinz", "agent-session-archive-browser-with-more", "docs"]),
+    );
     let everywhere: &[usize] = &[0, 1, 2, 3, 4];
     // In each of these, slots beside a title as wide as the whole tile would hide a tab.
     let cases = [
-        (3, everywhere, 1, 3, [88].as_slice()),
-        (5, everywhere, 1, 3, &[88, 106, 126]),
-        (5, &[0], 3, 2, &[96, 118, 138]),
-        (5, &[1], 1, 3, &[86, 104, 122]),
-        (5, &[1], 3, 2, &[96, 118, 138]),
+        (&long, 3, everywhere, 1, 3, [88].as_slice()),
+        (&long, 5, everywhere, 1, 3, &[88, 106, 126]),
+        (&long, 5, &[0], 3, 2, &[96, 118, 138]),
+        (&long, 5, &[1], 1, 3, &[86, 104, 122]),
+        (&long, 5, &[1], 3, 2, &[96, 118, 138]),
+        (&short, 3, everywhere, 3, 2, &[80, 87]),
+        (&short, 5, everywhere, 1, 3, &[90, 109]),
+        (&short, 5, everywhere, 3, 2, &[100, 125]),
+        (&short, 5, &[0], 3, 2, &[86, 97]),
+        (&short, 5, &[1], 1, 3, &[93]),
+        (&short, 5, &[1], 3, 2, &[96, 98]),
     ];
-    for (count, shared, clients, height, widths) in cases {
+    for ((name, title), count, shared, clients, height, widths) in cases {
         for &columns in widths {
             let [names, titles] = [None, Some(title.clone())].map(|title| {
                 let tabs: Vec<_> = (0..count)
@@ -4069,7 +4082,7 @@ fn cutout_tabs_with_long_titles_and_other_clients_hide_no_other_tabs() {
                             .filter(|_| shared.contains(&index))
                             .map(ClientId::new)
                             .collect(),
-                        ..tab(index, "yinz:agent-session-archive-browser +2", index == 0)
+                        ..tab(index, name, index == 0)
                     })
                     .collect();
                 let mut bar = Bar::new();
@@ -4086,7 +4099,7 @@ fn cutout_tabs_with_long_titles_and_other_clients_hide_no_other_tabs() {
             });
             assert!(
                 titles >= names,
-                "{height} rows of {columns} columns, {clients} clients on {shared:?} of {count}: \
+                "{name}: {height} rows of {columns} columns, {clients} clients on {shared:?} of {count}: \
                  {titles} tabs with titles, {names} with names"
             );
         }

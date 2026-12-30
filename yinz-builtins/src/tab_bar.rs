@@ -584,9 +584,13 @@ impl Strip<'_> {
         }
         // The body has a blank on both sides. The slots of other clients can take more columns.
         let most = plain.saturating_sub(2).clamp(MIN_NAME_BUDGET, budget);
-        (MIN_NAME_BUDGET..=most)
-            .rev()
-            .find(|budget| (self.tile)(index, *budget).width <= plain)
+        let width = |budget: &usize| (self.tile)(index, *budget).width;
+        let budgets = (MIN_NAME_BUDGET..=most).rev();
+        // Beside a very short name, even the narrowest title can be wider.
+        budgets
+            .clone()
+            .find(|budget| width(budget) <= plain)
+            .or_else(|| budgets.min_by_key(width))
             .unwrap_or(most)
     }
 
