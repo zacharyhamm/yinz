@@ -1178,8 +1178,13 @@ test('agent cards rank unseen finishes, questions, then latest prompts within ea
     ['finished', 'newer question', 'question', 'idle', 'permission', 'working', 'unknown', 'undated'],
     ['other'],
   ]);
-  assert.deepEqual(order(trackFinished(seen, rows, { open: rows[5] }))[0],
-    ['newer question', 'question', 'idle', 'permission', 'working', 'finished', 'unknown', 'undated']);
+  const read = trackFinished(seen, rows, { open: rows[5] });
+  assert.deepEqual(order(read), order(seen));
+  const refreshed = trackFinished(read, structuredClone(rows));
+  assert.deepEqual(order(refreshed), order(seen));
+  rows[0].state = 'idle';
+  assert.deepEqual(order(trackFinished(refreshed, rows))[0],
+    ['unknown', 'newer question', 'question', 'idle', 'permission', 'working', 'finished', 'undated']);
 });
 
 test('an agent is marked as finished until it is opened, works again or leaves', async () => {

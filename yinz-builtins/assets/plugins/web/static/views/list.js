@@ -18,7 +18,7 @@ function normalizeLabel(name) {
 
 export function groupAgents(agents, seen) {
   const priority = (row) => {
-    if (isFinished(seen, row)) return 0;
+    if (row.state === 'idle' && seen?.get(finishKey(row))?.rankFirst) return 0;
     return row.state === 'waiting' && row.waiting_for_answer ? 1 : 2;
   };
   const promptTime = (row) => row.last_prompt_at_ms ?? -Infinity;
@@ -100,7 +100,8 @@ export function trackFinished(seen, rows, { open = null, interruptions = new Map
     const before = seen?.get(key);
     const finished = row.state === 'idle' && row !== open && !!before
       && (before.finished || (before.state === 'busy' && !interruptions.has(key)));
-    return [key, { state: row.state, finished }];
+    const { state, last_prompt_at_ms, waiting_for_answer } = row;
+    return [key, { state, last_prompt_at_ms, waiting_for_answer, finished, rankFirst: finished }];
   }));
   // Suppress the transition above before retiring its interruption. A visibility
   // change can replay cached data, and a read started before Esc can finish later.
@@ -109,11 +110,22 @@ export function trackFinished(seen, rows, { open = null, interruptions = new Map
       interruptions.delete(key);
     }
   }
-  const same = seen?.size === next.size && [...next].every(([key, value]) => {
+  // Reading clears the badge, but only new activity should move the cards.
+  const sameActivity = seen?.size === next.size && [...next].every(([key, value]) => {
     const before = seen.get(key);
-    return before?.state === value.state && before.finished === value.finished;
+    return before && before.state === value.state && before.last_prompt_at_ms === value.last_prompt_at_ms
+      && before.waiting_for_answer === value.waiting_for_answer;
   });
-  return same ? seen : next;
+  if (sameActivity) {
+    let changed = false;
+    for (const [key, value] of next) {
+      const before = seen.get(key);
+      value.rankFirst = before.rankFirst;
+      changed ||= before.finished !== value.finished;
+    }
+    if (!changed) return seen;
+  }
+  return next;
 }
 
 export function isFinished(seen, row) {

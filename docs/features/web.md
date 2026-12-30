@@ -42,7 +42,8 @@ other groups** to look outside the current group.
 - On a phone, use **Switch group** and **Next**.
 - On wide screens, use **Waiting** to filter the current group.
   **Finished** means an agent became idle while you were looking
-  elsewhere. Check its latest reply for the result.
+  elsewhere. Check its latest reply for the result. Opening the card clears
+  the badge without moving the card. New agent activity can reorder the list.
 
 ## Read a run and respond
 
