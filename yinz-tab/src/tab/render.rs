@@ -30,14 +30,15 @@ pub struct PaneDensityChanges {
     pub geometry_changed: bool,
 }
 
-/// The normal columns needed for `limit` whole agent cells. Smaller text uses the same
-/// rectangle as normal text and fits more columns in it.
+/// Fit `limit` whole agent cells in normal columns, keeping at least 70% of the normal width.
 fn agent_width_limit(limit: usize, density: Option<CellDensity>) -> usize {
-    let Some(density) = density.filter(|d| d.normal.0 > 0 && d.cell.0 > d.normal.0) else {
+    let Some(density) = density.filter(|d| d.normal.0 > 0 && d.cell.0 > 0) else {
         return limit;
     };
     let pixels = limit as u128 * u128::from(density.cell.0);
-    usize::try_from(pixels.div_ceil(u128::from(density.normal.0))).unwrap_or(usize::MAX)
+    let measured = pixels.div_ceil(u128::from(density.normal.0));
+    let minimum = (limit as u128 * 7).div_ceil(10);
+    usize::try_from(measured.max(minimum)).unwrap_or(usize::MAX)
 }
 
 /// Panes sharing a rectangle need room for the widest agent in it.

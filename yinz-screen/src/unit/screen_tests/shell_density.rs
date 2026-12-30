@@ -292,7 +292,7 @@ impl Rig {
         rig
     }
 
-    fn assert_published(&self, manifest: &PaneManifest, panes: [PaneId; 2]) {
+    fn assert_published(&self, manifest: &PaneManifest, panes: impl IntoIterator<Item = PaneId>) {
         let core = &self.screen.core;
         assert_eq!(
             &core.peer_sessions_cache[&core.session_name].panes,
@@ -882,7 +882,7 @@ fn one_measurement_widens_both_stacked_agents_without_reflowing_either_grid() {
 }
 
 #[test]
-fn agent_width_follows_the_shells_measured_cell_width_down_to_normal() {
+fn agent_width_follows_the_shells_measured_cell_width_on_compact_and_reset() {
     let mut rig = Rig::new();
     rig.scaled_viewer(FIRST);
     rig.run(ScreenInstruction::RecomputeTabSize(
@@ -903,7 +903,7 @@ fn agent_width_follows_the_shells_measured_cell_width_down_to_normal() {
         (PaneTextSize::Larger, 150, 122, 81),
         (PaneTextSize::Smaller, 125, 102, 81),
         (PaneTextSize::Reset, 100, 81, 81),
-        (PaneTextSize::Compact, 80, 81, 108),
+        (PaneTextSize::Compact, 80, 61, 81),
         (PaneTextSize::Reset, 100, 81, 81),
     ] {
         rig.choose(FIRST, choice);
@@ -917,6 +917,67 @@ fn agent_width_follows_the_shells_measured_cell_width_down_to_normal() {
         );
         assert_eq!((rig.outer(SHELL), rig.outer(NEIGHBOUR)), requested);
         assert!(rig.run(ScreenInstruction::RenderToClients).is_empty());
+    }
+}
+
+#[test]
+fn agent_width_follows_every_step_from_double_to_half_size_and_back() {
+    // The eight-pixel normal cell rounds down at each step. The minimum is 57 columns.
+    let steps = [
+        (50, 57),
+        (60, 57),
+        (70, 57),
+        (80, 61),
+        (90, 71),
+        (100, 81),
+        (110, 81),
+        (125, 102),
+        (150, 122),
+        (175, 142),
+        (200, 162),
+    ];
+    for alone in [true, false] {
+        let mut rig = Rig::new();
+        rig.scaled_viewer(FIRST);
+        if alone {
+            rig.run(ScreenInstruction::ClosePane(NEIGHBOUR, None, None, None));
+        }
+        rig.run(ScreenInstruction::RecomputeTabSize(
+            FIRST,
+            Size { cols: 400, ..SIZE },
+        ));
+        rig.cap_agents(81, &[SHELL]);
+        rig.choose(FIRST, PaneTextSize::Reset);
+        rig.screen.report_pane_state().unwrap();
+        let updates = rig.pane_updates();
+        let core = &rig.screen.core;
+        let mut published = core.peer_sessions_cache[&core.session_name].panes.clone();
+        let mut previous = 100;
+        let up = steps.into_iter().skip(1);
+        let down = steps.into_iter().rev().skip(1);
+        for (percent, width) in up.clone().filter(|&(p, _)| p > 100).chain(down).chain(up) {
+            let choice = if percent > previous {
+                PaneTextSize::Larger
+            } else {
+                PaneTextSize::Smaller
+            };
+            previous = percent;
+            rig.run(ScreenInstruction::PaneTextSize(FIRST, choice));
+            assert_eq!(rig.visible(SHELL).0, width, "{percent}%, alone={alone}");
+            rig.assert_sized(
+                SHELL,
+                scaled_cell(TextScale::from_percent(percent).unwrap()),
+            );
+            if let Some(event) = updates().pop() {
+                published = event;
+            }
+            if alone {
+                rig.assert_published(&published, [SHELL]);
+            } else {
+                rig.assert_sized(NEIGHBOUR, NORMAL);
+                rig.assert_published(&published, [SHELL, NEIGHBOUR]);
+            }
+        }
     }
 }
 

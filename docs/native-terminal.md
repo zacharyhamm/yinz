@@ -355,10 +355,12 @@ to choose a size other than 100% controls the shared grid. Returning to
 window in selection order. With no remaining choice the shell returns to
 normal size. An empty tab keeps the last size.
 
-With `max_agent_width` of 80 or more, an agent pane can widen as text
-grows to preserve its column count. Smaller text retains the normal
-width limit. With room and a limit of 100, the pane fits 100 columns
-at 200% and 200 columns at 50%.
+With `max_agent_width` of 80 or more, the controlling window's measured
+cell width determines the agent pane's width for all viewers. When space
+allows, the pane widens or narrows to fit the configured columns, rounding
+up to whole normal columns. It stops shrinking at 70% of its normal width,
+also rounded up. With a limit of 110 and cells half as wide as normal,
+the pane spans 77 normal columns and fits 154 agent columns.
 
 [Pan a shared shell](features/terminal.md#pan-a-shared-shell) to see
 a clipped area. For custom bindings, `PanPane` accepts `"Left"`, `"Right"`,
