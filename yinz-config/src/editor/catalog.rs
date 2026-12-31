@@ -187,12 +187,11 @@ pub fn catalog() -> Vec<Setting> {
         .collect()
 }
 
-/// Whether `name` is a setting stored as a top-level entry of that name.
-pub(super) fn is_option(name: &str) -> bool {
-    !name.contains('.')
-        && CATALOG
-            .iter()
-            .any(|(_, entries)| entries.iter().any(|entry| entry.name == name))
+pub(super) fn option_names() -> impl Iterator<Item = &'static str> {
+    CATALOG
+        .iter()
+        .flat_map(|(_, entries)| entries.iter().map(|entry| entry.name))
+        .filter(|name| !name.contains('.'))
 }
 
 use Kind::*;

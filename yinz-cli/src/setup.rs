@@ -471,8 +471,18 @@ impl Setup {
             // against the session's layout dir.
             let session_layout_dir =
                 yinz_config::config::session_layout_dir(opts.config_dir.as_deref(), search);
-            match Config::from_path_in(&config_file, None, session_layout_dir.as_deref()) {
-                Ok(_) => writeln!(message, "[CONFIG FILE]: Well defined.")?,
+            match Config::check_file(&config_file, session_layout_dir.as_deref()) {
+                Ok(unknown) if unknown.is_empty() => {
+                    writeln!(message, "[CONFIG FILE]: Well defined.")?
+                },
+                Ok(unknown) => {
+                    for setting in unknown {
+                        writeln!(
+                            message,
+                            "[CONFIG FILE]: Unknown top-level setting {setting}"
+                        )?;
+                    }
+                },
                 Err(e) => writeln!(
                     message,
                     "[CONFIG ERROR]: {}. \n By default, yinz loads default configuration",

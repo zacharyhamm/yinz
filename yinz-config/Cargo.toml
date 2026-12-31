@@ -19,6 +19,7 @@ log = { workspace = true }
 miette = { workspace = true }
 serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true }
+strsim = "0.11"
 strum = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }

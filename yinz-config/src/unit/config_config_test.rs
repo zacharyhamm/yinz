@@ -15,6 +15,28 @@ use {
 use {yinz_types::input::options::Clipboard, yinz_types::input::options::OnForceClose};
 
 #[test]
+fn checked_reads_warn_about_unknown_config_settings_only() {
+    let dir = tempdir().unwrap();
+    let main = dir.path().join("config.kdl");
+    let layout = dir.path().join("example.kdl");
+    std::fs::write(&main, "mouse_mod false\npane_frames false").unwrap();
+    std::fs::write(&layout, "layout { pane; }").unwrap();
+    let logs = captured_config_logs();
+    let config =
+        Config::load_checked(None, Some(dir.path()), false, &ConfigSearch::empty()).unwrap();
+    assert_eq!(config.options.pane_frames, Some(false));
+    crate::layout::from_path_or_default_with(Some(&layout), None, config, ConfigRead::Checked)
+        .unwrap();
+    let logs = logs.lock();
+    let messages: Vec<_> = logs
+        .iter()
+        .filter(|line| line.contains(dir.path().to_str().unwrap()))
+        .collect();
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(messages[0].contains("mouse_mod"), "{messages:?}");
+}
+
+#[test]
 fn explicit_config_must_exist() {
     assert!(Config::load(
         Some(Path::new("nonexistent.yaml")),

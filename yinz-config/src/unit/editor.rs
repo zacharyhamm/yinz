@@ -1,6 +1,40 @@
 use super::*;
 use serde_json::json;
 
+#[test]
+fn unknown_settings_suggest_only_close_top_level_names() {
+    let document = r#"
+        mouse_mode true
+        ui { nested_typo true; }
+        configuration_edits {}
+        mouse_mod false
+        pane_frame false
+        keybind {}
+        totally_made_up {}
+        mouse_mod true
+    "#
+    .parse()
+    .unwrap();
+    assert_eq!(
+        unknown_settings(&document),
+        [
+            r#""mouse_mod" (did you mean "mouse_mode"?)"#,
+            r#""pane_frame" (did you mean "pane_frames"?)"#,
+            r#""keybind" (did you mean "keybinds"?)"#,
+            r#""totally_made_up""#,
+        ]
+    );
+}
+
+#[test]
+fn the_default_config_asset_has_no_unknown_settings() {
+    let text = std::str::from_utf8(crate::assets::DEFAULT_CONFIG).unwrap();
+    assert_eq!(
+        unknown_settings(&text.parse().unwrap()),
+        Vec::<String>::new()
+    );
+}
+
 fn patch(path: &[&str], value: Value) -> Patch {
     Patch {
         reset: false,

@@ -112,6 +112,11 @@ or standard input.
 | `yinz setup --dump-config` | Shipped defaults |
 | `yinz setup --dump-layout compact` | The compact layout as KDL |
 
+`yinz setup --check` lists unknown top-level settings in the main file and
+suggests close matches, such as `mouse_mode` for `mouse_mod`. Yinz ignores
+these settings and the check still succeeds. The log also lists unknown
+settings by file, including those in `config.d`.
+
 Yinz loads shipped defaults, then `config.kdl`, then `config.d/*.kdl` in
 filename order. Keep only overrides in your files. If an edit has no
 effect, check `config.d/yinz-managed.kdl`. A saved wizard preset, for

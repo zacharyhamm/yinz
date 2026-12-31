@@ -635,6 +635,64 @@ fn a_check_does_not_report_a_linked_configuration_as_ignored() {
 }
 
 #[test]
+fn setup_check_reports_unknown_main_settings_and_logs_each_file_once() {
+    check_unknown_settings(&[]);
+    check_unknown_settings(&["--session", "test", "--layout-string", "layout { pane; }"]);
+}
+
+fn check_unknown_settings(args: &[&str]) {
+    use std::fs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("config.kdl");
+    let extra = dir.path().join("config.d/extra.kdl");
+    fs::create_dir(extra.parent().unwrap()).unwrap();
+    fs::write(&main, "mouse_mod false\ntotally_made_up {}\n").unwrap();
+    fs::write(&extra, "keybind {}\npane_frame false\n").unwrap();
+    let output = command(dir.path())
+        .args(args)
+        .arg("--config-dir")
+        .arg(dir.path())
+        .args(["setup", "--check"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let settings: Vec<_> = stdout
+        .lines()
+        .filter(|line| line.starts_with("[CONFIG FILE]"))
+        .collect();
+    assert_eq!(
+        settings,
+        [
+            r#"[CONFIG FILE]: Unknown top-level setting "mouse_mod" (did you mean "mouse_mode"?)"#,
+            r#"[CONFIG FILE]: Unknown top-level setting "totally_made_up""#,
+        ]
+    );
+
+    let mut logs = Vec::new();
+    attachment_logs(dir.path(), &mut logs);
+    let logs = String::from_utf8_lossy(&logs);
+    let warnings: Vec<_> = logs
+        .lines()
+        .filter(|line| line.starts_with("WARN") && line.contains("unknown top-level settings"))
+        .collect();
+    assert_eq!(warnings.len(), 2, "{logs}");
+    for (file, names) in [
+        (main, ["mouse_mod", "totally_made_up"]),
+        (extra, ["keybind", "pane_frame"]),
+    ] {
+        assert!(
+            warnings
+                .iter()
+                .any(|line| line.contains(file.to_str().unwrap())
+                    && names.iter().all(|name| line.contains(name))),
+            "{logs}"
+        );
+    }
+}
+
+#[test]
 fn a_check_names_broken_theme_files_and_fails_only_for_a_selected_one() {
     let dir = tempfile::tempdir().unwrap();
     let theme = dir.path().join("themes/mine.kdl");

@@ -753,7 +753,8 @@ fn main() {
         remote_commands::exit(0);
     }
 
-    {
+    // The setup check loads its own configuration below. Preloading it would log warnings twice.
+    if !matches!(&opts.command, Some(Command::Setup(setup)) if setup.check) {
         let config = if remote_commands::selected().is_some() {
             remote_commands::config().cloned()
         } else if startup_kind.is_some() {
@@ -1049,8 +1050,8 @@ fn main() {
         remote_commands::exit(1);
     } else if opts.layout.is_some() || opts.layout_string.is_some() {
         if opts.session.is_some() || yinz_process::pane_context::inside_pane() {
-            let config = yinz_cli::setup::load_config(&opts, paths).ok();
             let options = Setup::from_cli_args(&opts, paths).ok().map(|r| r.2);
+            let config = yinz_cli::setup::load_config(&opts, paths).ok();
             let new_layout_cli_action = CliAction::NewTab {
                 layout: opts.layout.clone(),
                 layout_string: opts.layout_string.clone(),

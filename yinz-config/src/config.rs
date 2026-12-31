@@ -35,6 +35,25 @@ mod config_write_test;
 
 type ConfigResult = Result<Config, ConfigError>;
 
+pub(crate) struct ParsedLayer {
+    pub(crate) config: Config,
+    pub(crate) layout: LayoutSelections,
+    pub(crate) document: kdl::KdlDocument,
+}
+
+impl ParsedLayer {
+    fn warn_unknown_settings(&self, path: &Path) {
+        let unknown = crate::editor::unknown_settings(&self.document);
+        if !unknown.is_empty() {
+            log::warn!(
+                "{}: Ignoring unknown top-level settings: {}",
+                path.display(),
+                unknown.join(", ")
+            );
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct LayoutSelections {
     pub(crate) default_layout: bool,
@@ -1157,14 +1176,15 @@ impl Config {
     ) -> ConfigResult {
         let mut config = Config::from_default_assets()?;
         if let Some(path) = main {
-            let (layered, _) = Config::read_config_layer(
+            let layer = Config::read_config_layer(
                 path,
                 Some(config),
                 mode,
                 read_main,
                 home::get_layout_dir(config_dir.map(Path::to_path_buf)).as_deref(),
             )?;
-            config = layered;
+            layer.warn_unknown_settings(path);
+            config = layer.config;
         }
         Ok(config)
     }
@@ -1465,9 +1485,10 @@ impl Config {
             let layout_dir = home::get_layout_dir(overlay_dir.parent().map(Path::to_path_buf));
             let edits = edits_themes.then(|| text.clone());
             match Config::parse_layer_text(&path, text, Some(base), mode, layout_dir.as_deref()) {
-                Ok((layered, layer_layout)) => {
+                Ok(layer) => {
+                    layer.warn_unknown_settings(&path);
                     let held = edits
-                        .map(|text| crate::editor::held_themes_in(&layered, &text))
+                        .map(|text| crate::editor::held_themes_in(&layer.config, &text))
                         .unwrap_or_default();
                     if !held.is_empty() {
                         log::error!(
@@ -1476,8 +1497,8 @@ impl Config {
                             held.join("; ")
                         );
                     }
-                    *self = layered;
-                    layout.include(layer_layout);
+                    *self = layer.config;
+                    layout.include(layer.layout);
                     if let Some(revision) = revision
                         && let Some(observed) = &mut managed_file
                     {
@@ -1754,8 +1775,16 @@ impl Config {
         layout_dir: Option<&Path>,
     ) -> ConfigResult {
         let mode = ConfigRead::Ordinary;
-        Self::read_config_layer(path, default_config, mode, mode.reader(), layout_dir)
-            .map(|(config, _)| config)
+        let layer = Self::read_config_layer(path, default_config, mode, mode.reader(), layout_dir)?;
+        layer.warn_unknown_settings(path);
+        Ok(layer.config)
+    }
+
+    /// Validate the main file for setup without logging the same warnings again.
+    pub fn check_file(path: &Path, layout_dir: Option<&Path>) -> Result<Vec<String>, ConfigError> {
+        let mode = ConfigRead::Ordinary;
+        let layer = Self::read_config_layer(path, None, mode, mode.reader(), layout_dir)?;
+        Ok(crate::editor::unknown_settings(&layer.document))
     }
 
     fn read_config_layer(
@@ -1764,7 +1793,7 @@ impl Config {
         mode: ConfigRead,
         read: impl FnOnce(&Path) -> io::Result<String>,
         layout_dir: Option<&Path>,
-    ) -> Result<(Config, LayoutSelections), ConfigError> {
+    ) -> Result<ParsedLayer, ConfigError> {
         if path.extension().and_then(|extension| extension.to_str()) == Some("lua") {
             return Err(ConfigError::UnsupportedFormat(
                 "Lua configuration is no longer supported".into(),
@@ -1782,7 +1811,7 @@ impl Config {
         layout_dir: Option<&Path>,
     ) -> ConfigResult {
         Self::parse_layer_text(path, kdl_config, default_config, mode, layout_dir)
-            .map(|(config, _)| config)
+            .map(|layer| layer.config)
     }
 
     fn parse_layer_text(
@@ -1791,7 +1820,7 @@ impl Config {
         default_config: Option<Config>,
         mode: ConfigRead,
         layout_dir: Option<&Path>,
-    ) -> Result<(Config, LayoutSelections), ConfigError> {
+    ) -> Result<ParsedLayer, ConfigError> {
         match Config::parse_config_layer(
             &kdl_config,
             default_config,
@@ -2518,14 +2547,16 @@ impl ConfigWatchDirs {
     ) -> Result<Config, ConfigError> {
         let layers = self.layers();
         let layout_dir = self.layout_dir();
-        let (settings, _) = Config::parse_config_layer(
+        let layer = Config::parse_config_layer(
             fragment,
             Some(resolved.clone()),
             ConfigRead::Checked,
             layout_dir.as_deref(),
             crate::kdl::OverlayResolution::AfterReplay,
         )?;
-        settings.resolve_repositories_in(main, self.repository_dir(layers.as_deref()))
+        layer
+            .config
+            .resolve_repositories_in(main, self.repository_dir(layers.as_deref()))
     }
 
     /// The part of `fragment` that a running session with the settings `current` can apply, if
@@ -3407,7 +3438,7 @@ fn captured_config_logs() -> &'static yinz_test_support::Watched<Vec<String>> {
 
     impl log::Log for ConfigLogger {
         fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-            metadata.level() == log::Level::Error && metadata.target() == module_path!()
+            metadata.level() <= log::Level::Warn && metadata.target() == module_path!()
         }
 
         fn log(&self, record: &log::Record<'_>) {
@@ -3421,7 +3452,7 @@ fn captured_config_logs() -> &'static yinz_test_support::Watched<Vec<String>> {
 
     INSTALL.call_once(|| {
         log::set_logger(&ConfigLogger).unwrap();
-        log::set_max_level(log::LevelFilter::Error);
+        log::set_max_level(log::LevelFilter::Warn);
     });
     &LOGS
 }

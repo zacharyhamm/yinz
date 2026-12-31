@@ -24,6 +24,7 @@ use yinz_types::style::{
 use {
     crate::config::Config, crate::config::ConfigError, crate::config::ConfigRead,
     crate::config::KdlError, crate::config::LayoutSelections, crate::config::NotWritableIn,
+    crate::config::ParsedLayer,
 };
 use {crate::permission::GrantedPermission, crate::permission::PermissionCache};
 use {
@@ -1174,7 +1175,7 @@ impl Config {
             layout_dir,
             OverlayResolution::Immediate,
         )
-        .map(|(config, _)| config)
+        .map(|layer| layer.config)
     }
 
     /// Track explicit layout selections, including a selection that repeats an inherited value.
@@ -1184,7 +1185,7 @@ impl Config {
         mode: ConfigRead,
         layout_dir: Option<&Path>,
         overlays: OverlayResolution,
-    ) -> Result<(Config, LayoutSelections), ConfigError> {
+    ) -> Result<ParsedLayer, ConfigError> {
         let mut config = base_config.unwrap_or_default();
         let kdl_config: KdlDocument = kdl_config.parse()?;
 
@@ -1302,7 +1303,11 @@ impl Config {
         if matches!(overlays, OverlayResolution::Immediate) {
             config.discard_obsolete_attachment_tabs();
         }
-        Ok((config, layout))
+        Ok(ParsedLayer {
+            config,
+            layout,
+            document: kdl_config,
+        })
     }
     /// The whole configuration as KDL text. `Err` when a keybinding or context menu item holds
     /// an action with no config spelling: the text is refused rather than written without it.

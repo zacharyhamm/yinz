@@ -700,25 +700,57 @@ enum Root {
 }
 
 impl Root {
-    fn named(name: &str) -> Option<Self> {
-        Some(match name {
-            "themes" => Self::Themes,
-            "keybinds" => Self::Keybinds,
-            "plugins" => Self::Plugins,
-            "plugin_runners" => Self::PluginRunners,
-            "load_plugins" => Self::LoadPlugins,
-            "overlay_tab_plugins" => Self::OverlayTabPlugins,
-            "plugin_text_sizes" => Self::PluginTextSizes,
-            "hooks" => Self::Hooks,
-            "context_menu" => Self::ContextMenu,
-            "env" => Self::Env,
-            "ui" => Self::Ui,
-            "web" => Self::Web,
-            "terminal" => Self::Terminal,
-            name if catalog::is_option(name) => Self::Options,
-            _ => return None,
-        })
+    const BLOCKS: &[(&str, Self)] = &[
+        ("themes", Self::Themes),
+        ("keybinds", Self::Keybinds),
+        ("plugins", Self::Plugins),
+        ("plugin_runners", Self::PluginRunners),
+        ("load_plugins", Self::LoadPlugins),
+        ("overlay_tab_plugins", Self::OverlayTabPlugins),
+        ("plugin_text_sizes", Self::PluginTextSizes),
+        ("hooks", Self::Hooks),
+        ("context_menu", Self::ContextMenu),
+        ("env", Self::Env),
+        ("ui", Self::Ui),
+        ("web", Self::Web),
+        ("terminal", Self::Terminal),
+    ];
+
+    fn names() -> impl Iterator<Item = (&'static str, Self)> {
+        Self::BLOCKS
+            .iter()
+            .copied()
+            .chain(catalog::option_names().map(|name| (name, Self::Options)))
     }
+
+    fn named(name: &str) -> Option<Self> {
+        Self::names().find_map(|(key, root)| (key == name).then_some(root))
+    }
+}
+
+pub(crate) fn unknown_settings(document: &KdlDocument) -> Vec<String> {
+    let mut seen = HashSet::new();
+    document
+        .nodes()
+        .iter()
+        .map(|node| node.name().value())
+        .filter(|&name| name != EDITS_BLOCK && Root::named(name).is_none() && seen.insert(name))
+        .map(|name| {
+            let length = name.chars().count();
+            let limit = if length < 6 { 1 } else { 2 };
+            let suggestion = Root::names()
+                .map(|(key, _)| key)
+                .chain([EDITS_BLOCK])
+                .filter(|key| key.len().abs_diff(length) <= limit)
+                .map(|key| (strsim::osa_distance(name, key), key))
+                .min()
+                .filter(|&(distance, _)| distance <= limit);
+            match suggestion {
+                Some((_, key)) => format!("{name:?} (did you mean {key:?}?)"),
+                None => format!("{name:?}"),
+            }
+        })
+        .collect()
 }
 
 /// The normalized `patches` split into those that can apply and those inside a theme that is not
@@ -911,7 +943,7 @@ pub(crate) fn apply_with(
             overlay_tab_plugins: Some(vec![]),
             ..Default::default()
         });
-        let (mut parsed, _) = Config::parse_config_layer(
+        let mut parsed = Config::parse_config_layer(
             &document.to_string(),
             base,
             mode,
@@ -924,7 +956,8 @@ pub(crate) fn apply_with(
             } else {
                 invalid(validation_error(error))
             }
-        })?;
+        })?
+        .config;
         parked.restore(&mut parsed, lookup.source);
         match kind {
             Root::Themes => {
