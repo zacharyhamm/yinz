@@ -18,6 +18,25 @@ impl AgentController {
             .is_some_and(|lifecycle| lifecycle.background_work.is_some())
     }
 
+    /// Whether this hook reports background work of the tracked conversation and nothing else.
+    pub(in crate::controller) fn background_only(
+        &self,
+        pane: PaneId,
+        kind: &str,
+        hook: &AgentHook,
+    ) -> bool {
+        hook.background_work().is_some()
+            && hook.composer().is_none()
+            && kind != "claude"
+            && !hook.is_worker()
+            && !hook.archive_only()
+            && self.has_agent_lifecycle(pane, kind, hook.session_id())
+            && matches!(
+                yinz_types::agent::hook_outcome(kind, hook),
+                yinz_types::agent::HookOutcome::Nothing
+            )
+    }
+
     /// Replace the reported work with what a root hook of the tracked conversation says about
     /// it. A hook that says nothing changes nothing. Claude has its own evidence.
     pub(in crate::controller) fn track_background_report(

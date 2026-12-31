@@ -454,3 +454,69 @@ fn nothing_queues_behind_a_declared_reset() {
         }
     });
 }
+
+#[test]
+fn the_prompt_after_a_reset_ends_at_once_when_the_agent_exits() {
+    with_snapshot(&declared(true, Some("/new")), || {
+        for delivered in [false, true] {
+            let mut fixture = Fixture::new();
+            fixture.reset(false);
+            fixture.send(timed_prompt("next", "work", 30_000));
+            let written = fixture.advance(if delivered { 1_500 } else { 100 });
+            assert_eq!(written.ends_with(b"\n"), delivered);
+            fixture.report(hook("SessionEnd"));
+            fixture.advance(100);
+            assert_eq!(
+                fixture.outcome(),
+                None,
+                "a new conversation may still start"
+            );
+            // The pane runs a shell now.
+            fixture
+                .screen
+                .core
+                .tabs
+                .get_mut(&TabId::new(0))
+                .unwrap()
+                .get_pane_with_id_mut(PANE)
+                .unwrap()
+                .terminal_mut()
+                .unwrap()
+                .set_launch_command(RunCommand::new(PathBuf::from("bash")), Default::default());
+            assert!(fixture.advance(50).is_empty(), "{delivered}");
+            let reply = fixture.reply().expect("an answer before the deadline");
+            assert_eq!(reply.outcome, AgentOutcome::TargetChanged, "{delivered}");
+            assert_eq!(reply.submission_id.as_deref(), Some("next"));
+            assert!(fixture.advance(1_000).is_empty(), "{delivered}");
+        }
+    });
+}
+
+#[test]
+fn a_background_report_cancels_a_reset_that_is_being_prepared() {
+    with_snapshot(&declared(true, Some("/new")), || {
+        for web in [false, true] {
+            for state in ["running", "ended"] {
+                let mut fixture = Fixture::new();
+                fixture.send(if web {
+                    web_prompt(KIND, "reset", "/new")
+                } else {
+                    timed_prompt("reset", "/new", 30_000)
+                });
+                fixture.advance(100);
+                assert_eq!(fixture.outcome(), None);
+                fixture.report(with_fields(
+                    &hook("BackgroundWork"),
+                    json!({ "background_work": { "state": state } }),
+                ));
+                let written = fixture.advance(3_000);
+                assert!(!written.windows(4).any(|bytes| bytes == b"/new"));
+                assert_eq!(
+                    fixture.outcome(),
+                    Some(AgentOutcome::Interrupted),
+                    "{web} {state}"
+                );
+            }
+        }
+    });
+}

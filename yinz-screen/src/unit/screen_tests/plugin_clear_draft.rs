@@ -409,6 +409,13 @@ fn plugin_clear_draft_is_cancelled_by_other_activity_and_input() {
         ("stateless", hook("Unrecognized")),
         ("composer on a state", composer("Stop", "not_empty", None)),
         (
+            "background work",
+            with_fields(
+                &hook("BackgroundWork"),
+                json!({"background_work": {"state": "ended"}}),
+            ),
+        ),
+        (
             "composer on background work",
             with_fields(
                 &composer("Composer", "not_empty", None),
@@ -520,5 +527,54 @@ fn plugin_clear_draft_composer_reports_do_not_settle_an_unconfirmed_prompt() {
                 .refresh_agent_controls_at(Instant::now() + Duration::from_secs(10));
         }
         assert_eq!(agent.reply().is_some(), settles);
+    }
+}
+
+#[test]
+fn plugin_clear_draft_composer_reports_are_no_hook_activity() {
+    let mut agent = Agent::silent("clear-activity-test", 71_214, true);
+    let start = Instant::now();
+    let later = start + Duration::from_secs(1);
+    let set_time = |agent: &mut Agent| {
+        agent.screen.with_pane(PANE, |pane| {
+            pane.terminal_mut().unwrap().set_last_hook_at_ms(1);
+        });
+    };
+    let observe = |agent: &mut Agent, report: AgentHook| {
+        agent.screen.core.pinned_now = Some(later);
+        agent.report(report);
+        let pane = agent.screen.get_pane_info(PANE).unwrap();
+        (
+            pane.process.last_hook_at_ms != Some(1),
+            agent
+                .screen
+                .agents
+                .pane_title_hook_is_flashing(&pane, later),
+        )
+    };
+    let with_model =
+        |report: AgentHook, model: &str| with_fields(&report, json!({ "model": model }));
+    agent.screen.reap_agent_hook_flashes(later);
+    set_time(&mut agent);
+    let report = with_model(composer("Composer", "not_empty", None), "first");
+    assert_eq!(observe(&mut agent, report), (false, false));
+    // The rest of the report still counts.
+    assert!(agent.supported());
+    let model = |agent: &Agent| {
+        let tab = agent.screen.tab_containing_pane(PANE).unwrap();
+        let pane = tab.get_pane_with_id(PANE).unwrap();
+        pane.terminal().unwrap().agent_settings().model.clone()
+    };
+    assert_eq!(model(&agent).as_deref(), Some("first"));
+
+    let background = json!({"background_work": {"state": "ended"}});
+    for report in [
+        composer("Stop", "empty", None),
+        hook("Unrecognized"),
+        with_fields(&composer("Composer", "empty", None), background),
+    ] {
+        agent.screen.agents.clear_hook_flash(PANE);
+        set_time(&mut agent);
+        assert_eq!(observe(&mut agent, report), (true, true));
     }
 }

@@ -135,17 +135,24 @@ impl Agent {
         replies.remove(0)
     }
 
-    fn refused(&mut self, reason: NotReadyReason, why: &str) {
-        self.refused_for(CLIENT, reason, why);
+    fn refused(&mut self, reason: NotReadyReason, why: &str) -> AgentResponse {
+        let refused = self.refused_for(CLIENT, reason, why);
         assert!(self.replies(EARLIER).is_empty(), "{why}");
+        refused
     }
 
-    fn refused_for(&mut self, client: ClientId, reason: NotReadyReason, why: &str) {
+    fn refused_for(
+        &mut self,
+        client: ClientId,
+        reason: NotReadyReason,
+        why: &str,
+    ) -> AgentResponse {
         let written = self.send(client, text_prompt("refused", "next", true));
         assert!(written.is_empty(), "{why}: {written:?}");
         let refused = self.reply(client);
         assert_eq!(refused.outcome, AgentOutcome::Rejected, "{why}");
         assert_eq!(refused.agents[0].not_ready_reason, Some(reason), "{why}");
+        refused
     }
 }
 
@@ -284,7 +291,12 @@ fn a_possible_draft_is_refused_unless_the_clear_key_is_safe() {
                 agent.screen.agent_status_for_test().not_ready_reason,
                 Some(NotReadyReason::UnconsumedInput)
             );
-            agent.refused(NotReadyReason::UnconsumedInput, why);
+            let refused = agent.refused(NotReadyReason::UnconsumedInput, why);
+            let message = refused.message.unwrap();
+            assert!(
+                message.contains("wait until the agent is idle and send again"),
+                "{why}: {message}"
+            );
             drop(agent);
             let mut agent = start(declare(Some(mode), true));
             let written = agent.send(CLIENT, text_prompt("next", "second", true));

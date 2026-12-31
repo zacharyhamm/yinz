@@ -259,7 +259,11 @@ impl super::AgentController {
         ) && self.beside_turn(pane, &status.agent, now)
             && !self.input_consumed(host, pane, &status.agent)
         {
-            return reject(NotReadyReason::UnconsumedInput);
+            return PromptGate::Reject {
+                outcome: not_ready_refusal(NotReadyReason::UnconsumedInput).0,
+                message: "agent may have unconsumed terminal input that Yinz cannot clear during a turn; wait until the agent is idle and send again".into(),
+                unconfirmed: None,
+            };
         }
         PromptGate::Admit
     }

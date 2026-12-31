@@ -517,3 +517,76 @@ fn plugin_background_task_ids_are_bounded_without_losing_the_report() {
     assert!(status.background);
     assert_eq!(status.background_tasks.len(), 64);
 }
+
+#[test]
+fn plugin_background_reports_leave_a_prompt_in_preparation_running() {
+    let provider = Provider::new(
+        "background-prepare-test",
+        71_114,
+        Some(AgentInput::default()),
+    );
+    let kind = provider.kind;
+    let composer = json!({"composer": {"state": "empty"}});
+    for (case, reports, sent) in [
+        ("running", vec![running("BackgroundWork", &["task"])], true),
+        ("ended", vec![ended("BackgroundWork")], true),
+        (
+            "repeated",
+            vec![
+                running("BackgroundWork", &["task"]),
+                ended("BackgroundWork"),
+            ],
+            true,
+        ),
+        ("another hook", vec![hook("Unrecognized")], false),
+        (
+            "another hook first",
+            vec![hook("Unrecognized"), ended("BackgroundWork")],
+            false,
+        ),
+        ("on a turn's end", vec![ended("Stop")], false),
+        (
+            "with a composer",
+            vec![with_fields(&ended("BackgroundWork"), composer)],
+            false,
+        ),
+        (
+            "worker",
+            vec![with_fields(
+                &ended("BackgroundWork"),
+                json!({"agent_id": "worker"}),
+            )],
+            false,
+        ),
+    ] {
+        let (mut screen, messages, writes) = setup(kind);
+        report_kind(&mut screen, kind, hook("SessionStart"));
+        let now = Instant::now();
+        screen.agent_control_at(
+            prompt(true),
+            crate::screen::agent_control::Reply::Client(CLIENT),
+            now,
+        );
+        finish_paste(&writes);
+        for report in reports {
+            report_kind(&mut screen, kind, report);
+        }
+        let mut written = finish_paste(&writes);
+        for step in 1..=20 {
+            screen.refresh_agent_controls_at(now + Duration::from_millis(step * 100));
+            written.extend(finish_paste(&writes));
+        }
+        assert_eq!(
+            written.ends_with(b"\x1b[200~review\x1b[201~\r"),
+            sent,
+            "{case}: {written:?}"
+        );
+        if sent {
+            assert!(replies(&messages, CLIENT).is_empty(), "{case}");
+        } else {
+            let cancelled = reply(&messages);
+            assert_eq!(cancelled.outcome, AgentOutcome::Interrupted, "{case}");
+            assert!(cancelled.message.unwrap().contains("activity changed"));
+        }
+    }
+}

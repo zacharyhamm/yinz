@@ -9209,6 +9209,7 @@ fn agent_info_usage_and_prompt_are_scoped_to_the_selected_agent() {
         ("codex◆", None),
         ("codex", Some("selected-conversation")),
         ("codex", Some("rejected")),
+        ("codex", Some("reset")),
     ] {
         let mut screen = screen();
         let pane = PaneId::Terminal(TerminalId::new(1));
@@ -9352,12 +9353,17 @@ fn agent_info_usage_and_prompt_are_scoped_to_the_selected_agent() {
             CLIENT,
         );
         palette_key(&mut screen, BareKey::Enter);
+        let actions = palette_actions_receiver(&mut screen);
         screen.plugin_palette_instruction(Instruction::AgentReply {
             client: CLIENT,
             opening: prompt_request.opening,
             step: prompt_request.step,
             reply: if conversation == Some("rejected") {
                 Err("Send failed".into())
+            } else if conversation == Some("reset") {
+                let mut sent = AgentResponse::new(AgentOutcome::CommandSent);
+                sent.message = Some("Reset command sent.".into());
+                Ok(AgentReply::Prompted(sent))
             } else {
                 Ok(AgentReply::Prompted(AgentResponse::new(
                     AgentOutcome::Submitted,
@@ -9372,6 +9378,20 @@ fn agent_info_usage_and_prompt_are_scoped_to_the_selected_agent() {
         assert!(!rx.try_iter().any(|(instruction, _)| matches!(instruction,
             PluginInstruction::PaletteAgent(request) if matches!(request.action, AgentAction::Prompt { .. }))));
         if conversation != Some("rejected") {
+            let expected = if conversation == Some("reset") {
+                "Reset command sent."
+            } else {
+                "Prompt sent"
+            };
+            let notices: Vec<_> = actions
+                .try_iter()
+                .filter_map(|(instruction, _)| match instruction {
+                    ScreenInstruction::Notify(message, ..) => Some(message),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(notices, [expected]);
+            assert!(!frame.contains("Reset command sent."), "{frame}");
             assert!(!frame.contains("continue"), "{frame}");
             assert!(frame.contains("Agent info"), "{frame}");
             assert!(frame.contains("Weekly") && frame.contains("75%"), "{frame}");

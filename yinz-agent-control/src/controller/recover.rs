@@ -229,8 +229,14 @@ impl super::AgentController {
             && now < operation.deadline
         {
             // The old conversation ended first. Write nothing until the new one starts.
-            self.agent_draft_clears.insert(pane, operation);
-            return None;
+            if host.agent_process_matches(pane, &operation.agent.kind) {
+                self.agent_draft_clears.insert(pane, operation);
+                return None;
+            }
+            Some((
+                AgentOutcome::TargetChanged,
+                "the agent exited before it reported a new conversation",
+            ))
         } else if status.is_none() {
             Some((AgentOutcome::StatusUnavailable, "agent status unavailable"))
         } else if status.as_ref().is_some_and(|status| {

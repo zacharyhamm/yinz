@@ -201,10 +201,17 @@ impl yinz_agent_control::controller::dispatch::AgentSession for Screen {
             }
         });
     }
-    fn set_last_hook(&mut self, pane: PaneId, at: i64, settings: yinz_types::agent::AgentSettings) {
+    fn set_last_hook(
+        &mut self,
+        pane: PaneId,
+        at: Option<i64>,
+        settings: yinz_types::agent::AgentSettings,
+    ) {
         self.with_pane(pane, |p| {
             if let Some(term) = p.terminal_mut() {
-                term.set_last_hook_at_ms(at);
+                if let Some(at) = at {
+                    term.set_last_hook_at_ms(at);
+                }
                 term.update_agent_settings(&settings);
             }
         });

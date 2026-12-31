@@ -14,7 +14,13 @@ pub trait AgentSession {
     fn enqueue_event(&mut self, event: AgentEvent) -> Result<()>;
     fn frame_now(&self) -> Instant;
     fn retire_program_status(&mut self, pane: PaneId);
-    fn set_last_hook(&mut self, pane: PaneId, at: i64, settings: yinz_types::agent::AgentSettings);
+    /// Apply a hook's settings, and its time unless the hook is no agent activity.
+    fn set_last_hook(
+        &mut self,
+        pane: PaneId,
+        at: Option<i64>,
+        settings: yinz_types::agent::AgentSettings,
+    );
 }
 
 pub fn request(
@@ -369,11 +375,17 @@ pub fn apply_queued_agent_report(
     if let Some(hook) = hook.as_ref().filter(|hook| !hook.archive_only()) {
         let now = session.frame_now();
         let (agents, host) = session.agents_and_host();
-        agents.flash_agent_hook(host, now, pane_id, &report.kind, hook, cleared_agent);
-        let at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as i64;
+        let at = if agents.composer_only(pane_id, &report.kind, hook) {
+            None
+        } else {
+            agents.flash_agent_hook(host, now, pane_id, &report.kind, hook, cleared_agent);
+            Some(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as i64,
+            )
+        };
         let settings = if !hook.is_worker()
             && current.as_ref().is_some_and(|agent| {
                 agent.kind == report.kind

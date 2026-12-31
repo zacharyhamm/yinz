@@ -42,11 +42,25 @@ impl super::AgentController {
         let passive_permission = passive_claude_permission(event, hook);
         // Its own report must not cancel the clear that it confirms.
         let composer_only = hook.is_some_and(|hook| self.composer_only(pane, &event.kind, hook));
+        let background_only =
+            hook.is_some_and(|hook| self.background_only(pane, &event.kind, hook));
         if !passive_permission
             && !composer_only
             && let Some(lifecycle) = self.agent_lifecycle.get_mut(&pane)
         {
-            lifecycle.last_report = Instant::now();
+            let previous = std::mem::replace(&mut lifecycle.last_report, Instant::now());
+            // A prompt may start beside background work, so its preparation goes on. An earlier
+            // report that it has not seen yet still cancels it.
+            if background_only
+                && let Some(operation) = self.agent_draft_clears.get_mut(&pane)
+                && operation.report == Some(previous)
+                && operation
+                    .prompt
+                    .as_ref()
+                    .is_some_and(|(pending, _, _)| !pending.clear && !pending.command_resets)
+            {
+                operation.report = Some(lifecycle.last_report);
+            }
         }
         let notification = parent
             && hook.is_some_and(|hook| self.agent_task_notification(pane, &event.kind, hook));

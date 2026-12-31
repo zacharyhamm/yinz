@@ -736,7 +736,10 @@ impl Screen {
             Ok(AgentReply::Prompted(response)) => {
                 if matches!(
                     response.outcome,
-                    AgentOutcome::Ok | AgentOutcome::Submitted | AgentOutcome::Steered
+                    AgentOutcome::Ok
+                        | AgentOutcome::Submitted
+                        | AgentOutcome::Steered
+                        | AgentOutcome::CommandSent
                 ) {
                     if let Some(browser) = state.agents.browsers.get_mut(&state.widget.view()) {
                         browser.clear_prompt();
@@ -744,7 +747,12 @@ impl Screen {
                     if !state.widget.agent_prompt_sent() {
                         state.widget.back();
                     }
-                    super::notify(&self.core.bus.senders, "Prompt sent".into());
+                    // A command's message says that its acceptance is not verified.
+                    let notice = response
+                        .message
+                        .filter(|_| response.outcome == AgentOutcome::CommandSent)
+                        .unwrap_or_else(|| "Prompt sent".into());
+                    super::notify(&self.core.bus.senders, notice);
                     self.refresh_palette_history(client, false);
                 } else {
                     state.widget.set_error(
