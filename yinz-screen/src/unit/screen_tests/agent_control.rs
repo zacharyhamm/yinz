@@ -2532,7 +2532,7 @@ fn exit_wait_survives_session_end_until_exit_timeout_replacement_or_closure() {
 }
 
 #[test]
-fn exit_wait_ignores_worker_clear_reports_but_not_unrelated_parent_clears() {
+fn exit_wait_ignores_worker_and_unrelated_ends_but_not_a_clear_without_an_event() {
     for unrelated in ["no-event", "conversation", "kind", "worker"] {
         let (mut screen, messages, _writes) = setup("codex");
         report(&mut screen, hook("SessionStart"));
@@ -2570,8 +2570,8 @@ fn exit_wait_ignores_worker_clear_reports_but_not_unrelated_parent_clears() {
         )
         .unwrap();
         screen.refresh_agent_controls();
-        if unrelated == "worker" {
-            assert!(replies(&messages, CLIENT).is_empty());
+        if unrelated != "no-event" {
+            assert!(replies(&messages, CLIENT).is_empty(), "{unrelated}");
             assert_eq!(
                 screen
                     .get_pane_info(PANE)
@@ -2581,7 +2581,8 @@ fn exit_wait_ignores_worker_clear_reports_but_not_unrelated_parent_clears() {
                     .unwrap()
                     .session_id
                     .as_deref(),
-                Some("conversation")
+                Some("conversation"),
+                "{unrelated}"
             );
             continue;
         }
@@ -17564,6 +17565,45 @@ fn apply_web_move_layout(
     .unwrap()
     .is_continue());
     tab
+}
+
+/// A test or an agent started inside an agent's pane inherits its pane reference, so its end is
+/// reported there. Claude can then work through subagents only, whose hooks restore no record.
+#[test]
+fn another_conversations_end_keeps_the_live_agent() {
+    for (kind, session) in [("opencode", "nested"), ("claude", "nested")] {
+        let (mut screen, _held, _writes) = setup("claude");
+        let (to_plugin, plugins) = channels::unbounded();
+        screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(to_plugin));
+        report_kind(&mut screen, "claude", hook("SessionStart"));
+        report_kind(&mut screen, "claude", hook("UserPromptSubmit"));
+        let before = screen.get_pane_info(PANE).unwrap().process;
+        plugins.try_iter().for_each(drop);
+
+        let end = with_fields(&hook("SessionEnd"), json!({"session_id": session}));
+        report_state(&mut screen, kind, end, AgentReportState::Clear);
+
+        let after = screen.get_pane_info(PANE).unwrap().process;
+        assert_eq!(after.agent, before.agent, "{kind}");
+        assert_eq!(after.last_hook_at_ms, before.last_hook_at_ms, "{kind}");
+        assert!(reported_lifecycle(&screen, "claude", "conversation"));
+        let live = web_agents_snapshot(&mut screen);
+        assert_eq!(live.len(), 1, "{kind}");
+        assert_eq!(web_agents_reference(&live[0]).session_id, "conversation");
+        // Plugins still close the run of the conversation that ended.
+        let ended = plugins.try_iter().any(|(instruction, _)| {
+            matches!(instruction, PluginInstruction::Update(updates)
+                if updates.iter().any(|(_, _, event)| matches!(event,
+                    yinz_types::data::Event::AgentEvent(event)
+                        if event.kind == kind
+                            && event.hook == "SessionEnd"
+                            && event.session_id.as_deref() == Some(session))))
+        });
+        assert!(ended, "{kind}");
+
+        report_kind(&mut screen, "claude", hook("SessionEnd"));
+        assert!(web_agents_snapshot(&mut screen).is_empty(), "{kind}");
+    }
 }
 
 #[test]

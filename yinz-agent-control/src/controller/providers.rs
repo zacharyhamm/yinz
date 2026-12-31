@@ -9,7 +9,9 @@ pub(super) use crate::providers::{
     draft_composer, encode_prompt, is_command, startup_composer, Provider,
 };
 
-use super::{reports::ReportDecision, AgentController, AgentHook, AgentHost, AgentState, Result};
+use super::{
+    reports::ReportDecision, AgentController, AgentHook, AgentHost, AgentState, PaneId, Result,
+};
 use yinz_types::agent::report::{AgentReport, AgentReportState};
 impl AgentController {
     pub(in crate::controller) fn prepare_report(
@@ -87,6 +89,38 @@ impl AgentController {
             }
             return Ok(ReportDecision::Ignore);
         }
+        // An agent or test started inside this pane inherits its `YINZ_PANE_REF`. The end of that
+        // conversation says nothing about the one in the record. Plugins still hear of it.
+        if let Some(event) = &report.event
+            && matches!(report.state, AgentReportState::Clear)
+            && hook.is_some_and(|hook| ends_other_conversation(host, pane_id, &report.kind, hook))
+        {
+            log::debug!(
+                "agent report archived report={:?} reason=other_conversation_ended",
+                report.report_id
+            );
+            return Ok(ReportDecision::Archive(event.clone()));
+        }
         Ok(ReportDecision::Apply)
     }
+}
+
+/// Whether `hook` ends a conversation other than the one that the pane's record names. A record
+/// or a hook without a conversation id can only differ by its kind.
+fn ends_other_conversation(
+    host: &impl AgentHost,
+    pane: PaneId,
+    kind: &str,
+    hook: &AgentHook,
+) -> bool {
+    hook.hook_event_name() == "SessionEnd"
+        && !hook.is_worker()
+        && host.pane_agent(pane).is_some_and(|agent| {
+            agent.kind != kind
+                || agent.session_id.as_deref().is_some_and(|current| {
+                    !current.is_empty()
+                        && !hook.session_id().is_empty()
+                        && current != hook.session_id()
+                })
+        })
 }
