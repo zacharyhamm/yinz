@@ -35,11 +35,11 @@ impl super::AgentController {
             .map(|pending| pending.pane)
             .filter(|pane| self.may_take_up_queued(*pane, now))
             .collect();
-        let queued_ahead: std::collections::HashSet<PaneId> = self
+        let behind_idle: std::collections::HashSet<PaneId> = self
             .agent_controls
             .iter()
-            .filter(|pending| pending.awaits_take_up())
             .map(|pending| pending.pane)
+            .filter(|pane| self.turn_behind_idle(*pane, now))
             .collect();
         let mut advances = Vec::new();
         for mut pending in std::mem::take(&mut self.agent_controls) {
@@ -102,6 +102,7 @@ impl super::AgentController {
                 // The submit key failed, so the working agent never received this prompt.
                 pending.queued = false;
                 pending.submit_receipt = false;
+                pending.submitted_revision = None;
                 if let Some(submission) = pending
                     .submission_id
                     .as_deref()
@@ -288,11 +289,11 @@ impl super::AgentController {
                         && crate::providers::visible_composer(host, pending.pane, &pending.kind);
                     let mid_turn = status.as_ref().is_some_and(|status| {
                         (working && !pending.clear)
-                            // Text sent now waits behind the queued text the agent has yet to
-                            // take up, although it reports idle.
+                            // The agent has a turn, or queued text to take up first, although
+                            // it reports idle.
                             || (pending.mid_turn.declared()
                                 && status.agent.state == AgentState::Idle
-                                && queued_ahead.contains(&pending.pane))
+                                && behind_idle.contains(&pending.pane))
                             || (status.agent.state == AgentState::Waiting && editor_open_in_wait)
                     });
                     if status
@@ -350,6 +351,7 @@ impl super::AgentController {
                                 let revision = host.agent_input_revision(pending.pane);
                                 advances.push((pending.pane, pending.input_revision, revision));
                                 pending.input_revision = revision;
+                                pending.submitted_revision = Some(revision);
                                 if pending.queued
                                     && let Some(submission) = pending
                                         .submission_id
@@ -969,6 +971,7 @@ impl super::AgentController {
             after_reset: false,
             mid_turn: MidTurn::Refused,
             beside_turn: None,
+            submitted_revision: None,
         });
         Some(Completion::Refresh)
     }
@@ -1030,6 +1033,7 @@ impl super::AgentController {
             after_reset: false,
             mid_turn: MidTurn::Refused,
             beside_turn: None,
+            submitted_revision: None,
         });
         Some(Completion::Refresh)
     }

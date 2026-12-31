@@ -325,7 +325,9 @@ impl super::AgentController {
         let pre_submit_dialog = self.pi_pre_submit_dialog(pane, &status.agent);
         // Text submitted to a working agent left the editor, whether or not it was taken up yet.
         let steered = self.agent_controls.iter().any(|pending| {
-            pending.pane == pane && pending.awaits_take_up() && pending.input_revision == revision
+            pending.pane == pane
+                && pending.awaits_take_up()
+                && pending.emptied_editor_at() == Some(revision)
         });
         let dialog = ((startup
             && !(provisional
@@ -376,6 +378,9 @@ impl super::AgentController {
             for pending in &mut self.agent_controls {
                 if pending.pane == pane && pending.prompt.is_some() {
                     pending.input_revision = input_revision;
+                    if pending.submitted_revision == Some(revision) {
+                        pending.submitted_revision = Some(input_revision);
+                    }
                 }
             }
         }
@@ -738,7 +743,7 @@ impl super::AgentController {
                 self.supersede_unconfirmed(pane, &submission_id);
                 // The plugin may have declared mid-turn input after an earlier prompt was sent.
                 // That prompt still owns its turn; this one's input must not end its observation.
-                if mid_turn.declared() && self.beside_turn(pane, &status.agent) {
+                if mid_turn.declared() && self.beside_turn(pane, &status.agent, now) {
                     for pending in self.agent_controls.iter_mut().filter(|pending| {
                         pending.pane == pane && pending.mid_turn == MidTurn::Refused
                     }) {
@@ -811,6 +816,7 @@ impl super::AgentController {
             after_reset,
             mid_turn,
             beside_turn: None,
+            submitted_revision: None,
         };
         // Expose Claude's slash command before its arguments can collapse into a chip,
         // and type Codex's `/new`: a pasted command is draft text, not a command.
@@ -822,7 +828,8 @@ impl super::AgentController {
         // Claude's clearing bytes only edit text, so they need no visible editor.
         // A plugin agent's editor cannot be read, so only the record of consumed input counts.
         let keep_editor = if mid_turn.declared() {
-            self.beside_turn(pane, &status.agent) && self.input_consumed(host, pane, &status.agent)
+            self.beside_turn(pane, &status.agent, now)
+                && self.input_consumed(host, pane, &status.agent)
         } else {
             steering
                 && ((claude_steering && preserve_draft)

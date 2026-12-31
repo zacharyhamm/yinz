@@ -288,19 +288,14 @@ impl super::AgentController {
                     {
                         let key = clear_key.clone();
                         // Claude reports idle before it takes up queued text, and a plugin agent
-                        // may too, so a clear key sent while some is outstanding could interrupt
-                        // that turn.
+                        // may too, so a clear key sent then could interrupt that turn.
                         let idle = status
                             .as_ref()
                             .is_some_and(|status| status.agent.state == AgentState::Idle)
-                            && !((operation.agent.kind == "claude" || declared.is_some())
+                            && !(declared.is_some() && self.turn_behind_idle(pane, now))
+                            && !(operation.agent.kind == "claude"
                                 && self.agent_controls.iter().any(|pending| {
-                                    pending.pane == pane
-                                        && pending.queued
-                                        && pending
-                                            .prompt
-                                            .as_ref()
-                                            .is_some_and(|prompt| !prompt.acknowledged())
+                                    pending.pane == pane && pending.awaits_take_up()
                                 }));
                         if !idle && declared == Some(false) && !operation.consumed {
                             // The draft can be neither cleared nor sent along with the prompt.

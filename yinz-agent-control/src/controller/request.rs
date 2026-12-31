@@ -658,6 +658,7 @@ impl super::AgentController {
                         after_reset: false,
                         mid_turn: MidTurn::Refused,
                         beside_turn: None,
+                        submitted_revision: None,
                     });
                     return None;
                 }

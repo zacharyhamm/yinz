@@ -282,6 +282,9 @@ struct Pending {
     mid_turn: MidTurn,
     /// The latest turn known to have started without this queued prompt.
     beside_turn: Option<String>,
+    /// The pane input revision at which this claim's own submit key emptied the editor.
+    /// `input_revision` also follows later prompts, whose text may never be submitted.
+    submitted_revision: Option<u64>,
 }
 
 impl Pending {
@@ -303,6 +306,15 @@ impl Pending {
                 .prompt
                 .as_ref()
                 .is_some_and(|prompt| !prompt.acknowledged())
+    }
+
+    /// The input revision up to which this submitted prompt proves that the editor was emptied.
+    fn emptied_editor_at(&self) -> Option<u64> {
+        if self.mid_turn.declared() {
+            self.submitted_revision
+        } else {
+            Some(self.input_revision)
+        }
     }
 
     /// Whether this submit hook can be the agent taking the prompt up. Text declared to wait

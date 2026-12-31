@@ -256,7 +256,7 @@ impl super::AgentController {
                 clear_key: false,
                 ..
             }
-        ) && self.beside_turn(pane, &status.agent)
+        ) && self.beside_turn(pane, &status.agent, now)
             && !self.input_consumed(host, pane, &status.agent)
         {
             return reject(NotReadyReason::UnconsumedInput);

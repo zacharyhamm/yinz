@@ -47,7 +47,11 @@ impl super::AgentController {
             (!self.claude_steering_composer(host, pane_id))
                 .then_some(NotReadyReason::UnconsumedInput)
         } else if mid_turn.declared()
-            && self.beside_turn(pane_id, &agent)
+            && (agent.state == AgentState::Busy
+                || self
+                    .agent_controls
+                    .iter()
+                    .any(|pending| pending.pane == pane_id && pending.awaits_take_up()))
             && self.input_consumed(host, pane_id, &agent)
         {
             None
@@ -242,12 +246,31 @@ impl super::AgentController {
 
     /// Whether a prompt written now lands beside a turn: one that runs, or one the agent may
     /// still start for queued text although it reports idle.
-    pub(in crate::controller) fn beside_turn(&self, pane: PaneId, agent: &AgentInfo) -> bool {
-        agent.state == AgentState::Busy
-            || self
-                .agent_controls
-                .iter()
-                .any(|pending| pending.pane == pane && pending.awaits_take_up())
+    pub(in crate::controller) fn beside_turn(
+        &self,
+        pane: PaneId,
+        agent: &AgentInfo,
+        now: Instant,
+    ) -> bool {
+        agent.state == AgentState::Busy || self.turn_behind_idle(pane, now)
+    }
+
+    /// Whether an agent that reports idle has, or may be about to start, a turn. The end of an
+    /// older turn can be reported after the agent already took up queued text.
+    pub(in crate::controller) fn turn_behind_idle(&self, pane: PaneId, now: Instant) -> bool {
+        self.may_take_up_queued(pane, now)
+            || self.agent_lifecycle.get(&pane).is_some_and(|lifecycle| {
+                lifecycle.closeout_turn.is_some()
+                    && lifecycle.closeout_turn != lifecycle.ended_turn
+                    && self.agent_controls.iter().any(|pending| {
+                        pending.pane == pane
+                            && !pending.resolved
+                            && pending.prompt.as_ref().is_some_and(|prompt| {
+                                prompt.acknowledged()
+                                    && prompt.turn_id() == lifecycle.closeout_turn.as_deref()
+                            })
+                    })
+            })
     }
 
     /// Whether everything written to the pane is known to have left the editor. Prompts Yinz
@@ -265,7 +288,7 @@ impl super::AgentController {
             || self.agent_controls.iter().any(|pending| {
                 pending.pane == pane
                     && pending.awaits_take_up()
-                    && pending.input_revision == revision
+                    && pending.emptied_editor_at() == Some(revision)
             })
             || self.agent_dialog_inputs.get(&pane).is_some_and(|input| {
                 input.kind == agent.kind

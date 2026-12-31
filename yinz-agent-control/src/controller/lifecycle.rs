@@ -123,7 +123,27 @@ impl super::AgentController {
                     // The same owner that submission correlation picks.
                     .min_by_key(|pending| pending.queued)
             })
-            .map(|pending| pending.input_revision);
+            .and_then(|pending| {
+                if !pending.mid_turn.declared() {
+                    return Some(pending.input_revision);
+                }
+                // The claim's revision may include a later prompt's unsent text. Only submits
+                // and consumption that was already known count.
+                self.agent_controls
+                    .iter()
+                    .filter(|other| other.pane == pane && other.kind == event.kind)
+                    .filter_map(|other| other.submitted_revision)
+                    .chain(
+                        self.agent_lifecycle
+                            .get(&pane)
+                            .filter(|lifecycle| {
+                                lifecycle.kind == event.kind
+                                    && event.session_id.as_ref() == Some(&lifecycle.conversation)
+                            })
+                            .and_then(|lifecycle| lifecycle.input_revision),
+                    )
+                    .max()
+            });
         if parent {
             log::debug!(
             "agent lifecycle hook session={:?} pane={pane:?} kind={:?} conversation={:?} hook={:?} state={:?}",

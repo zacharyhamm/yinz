@@ -863,10 +863,13 @@ Without `clear_key_mid_turn`, Yinz never sends `clear_key` during a turn.
 It delivers a prompt only when no draft can be in the composer. After a
 turn that a person started by typing, it cannot know that, so it refuses
 prompts as `unconsumed_input` until the agent is idle. Prompts that Yinz
-queued and dialog answers it sent do not count as a draft.
+submitted and dialog answers it sent do not count as a draft. Text whose
+delivery ended before `submit_key`, as after a timeout, does.
 
-An agent that reports idle before it takes up a queued prompt still counts
-as busy here. A turn can also start while Yinz prepares a prompt for an
+An agent that reports idle before it takes up a submitted prompt still
+counts as busy here until three seconds after its last report, as for an
+idle wait. If it already accepted a newer turn, it counts as busy until
+that turn ends. A turn can also start while Yinz prepares a prompt for an
 idle agent. The same rules then apply, but the space that Yinz pastes first
 may already be in the composer. A prompt refused at that point says that
 partial input may remain.

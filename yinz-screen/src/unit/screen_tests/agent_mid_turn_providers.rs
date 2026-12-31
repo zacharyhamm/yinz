@@ -136,12 +136,16 @@ impl Agent {
     }
 
     fn refused(&mut self, reason: NotReadyReason, why: &str) {
-        let written = self.send(CLIENT, text_prompt("refused", "next", true));
+        self.refused_for(CLIENT, reason, why);
+        assert!(self.replies(EARLIER).is_empty(), "{why}");
+    }
+
+    fn refused_for(&mut self, client: ClientId, reason: NotReadyReason, why: &str) {
+        let written = self.send(client, text_prompt("refused", "next", true));
         assert!(written.is_empty(), "{why}: {written:?}");
-        let refused = self.reply(CLIENT);
+        let refused = self.reply(client);
         assert_eq!(refused.outcome, AgentOutcome::Rejected, "{why}");
         assert_eq!(refused.agents[0].not_ready_reason, Some(reason), "{why}");
-        assert!(self.replies(EARLIER).is_empty(), "{why}");
     }
 }
 
@@ -329,6 +333,151 @@ fn an_idle_report_before_queued_text_is_taken_up_still_counts_as_mid_turn() {
             agent.submitted("third", "three");
             agent.report("Stop", "three");
             completed(&agent.reply(CLIENT), "three");
+        }
+    }
+}
+
+#[test]
+fn a_turn_taken_up_before_the_old_one_is_seen_to_end_never_gets_the_clear_key() {
+    for draft in [false, true] {
+        for clear in [false, true] {
+            let mut agent = Agent::working(declare(Some(MidTurnInput::Queued), clear));
+            agent.send(EARLIER, text_prompt("queued", "second", false));
+            agent.submitted("second", "two");
+            agent.report("Stop", "one");
+            agent.replies(EARLIER);
+            // Turn two runs although the late report of turn one left the agent idle.
+            assert_eq!(pane_state(&agent.screen), AgentState::Idle);
+            if draft {
+                agent.type_key();
+                agent.screen.refresh_agent_controls();
+                agent.replies(EARLIER);
+            }
+            if draft && !clear {
+                agent.refused(NotReadyReason::UnresolvedTurn, "draft beside turn two");
+                // Once the turn is known to be over, the draft is replaced as usual.
+                agent.report("Interrupt", "two");
+                agent.replies(EARLIER);
+            }
+            let written = agent.send(CLIENT, text_prompt("next", "third", true));
+            let expected = if draft {
+                [PROMPT_CLEAR_SPACE, CLEAR, &pasted("third")].concat()
+            } else {
+                pasted("third")
+            };
+            assert_eq!(written, expected, "draft {draft} clear {clear}");
+            agent.report("Stop", "two");
+            assert!(agent.replies(CLIENT).is_empty());
+            agent.submitted("third", "three");
+            agent.report("Stop", "three");
+            completed(&agent.reply(CLIENT), "three");
+        }
+    }
+}
+
+#[test]
+fn a_turn_taken_up_during_preparation_never_gets_the_clear_key_after_a_late_stop() {
+    let mut agent = Agent::working(declare(Some(MidTurnInput::Queued), false));
+    agent.send(EARLIER, text_prompt("queued", "second", false));
+    agent.report("Stop", "one");
+    agent.replies(EARLIER);
+    let quiet = Instant::now() + Duration::from_secs(5);
+    agent.begin(CLIENT, text_prompt("next", "third", true), quiet);
+    agent.submitted("second", "two");
+    agent.report("Stop", "one");
+    assert_eq!(pane_state(&agent.screen), AgentState::Idle);
+    assert_eq!(finish_paste(&agent.writes), PROMPT_CLEAR_SPACE);
+    assert_eq!(agent.advance(quiet), pasted("third"));
+    agent.report("Stop", "two");
+    assert!(agent.replies(CLIENT).is_empty());
+    agent.submitted(" third", "three");
+    agent.report("Stop", "three");
+    completed(&agent.reply(CLIENT), "three");
+}
+
+#[test]
+fn an_idle_wait_and_a_prompt_agree_when_queued_text_was_never_taken_up() {
+    for mode in MODES {
+        let mut agent = Agent::working(declare(Some(mode), false));
+        agent.send(EARLIER, text_prompt("queued", "second", false));
+        agent.report("Stop", "one");
+        agent.type_key();
+        agent.screen.refresh_agent_controls();
+        agent.replies(EARLIER);
+        agent.begin(CLIENT, wait(AgentState::Idle), Instant::now());
+        assert!(agent.replies(CLIENT).is_empty(), "{mode:?}: still in doubt");
+        agent.refused_for(EARLIER, NotReadyReason::UnconsumedInput, "still in doubt");
+        // Quiet ends the doubt for both.
+        let quiet = Instant::now() + Duration::from_secs(5);
+        agent.screen.refresh_agent_controls_at(quiet);
+        assert_eq!(agent.reply(CLIENT).outcome, AgentOutcome::Ok, "{mode:?}");
+        agent.begin(CLIENT, text_prompt("next", "third", true), quiet);
+        let written = agent.advance(quiet);
+        assert_eq!(
+            written,
+            [PROMPT_CLEAR_SPACE, CLEAR, &pasted("third")].concat(),
+            "{mode:?}"
+        );
+        agent.submitted("third", "two");
+        agent.report("Stop", "two");
+        completed(&agent.reply(CLIENT), "two");
+    }
+}
+
+#[test]
+fn text_left_unsent_behind_a_queued_prompt_is_a_draft() {
+    let interrupted = ClientId::new(3);
+    for mode in MODES {
+        for clear in [false, true] {
+            for disconnect in [false, true] {
+                for taken_up in [false, true] {
+                    let why = format!(
+                        "{mode:?} clear {clear} disconnect {disconnect} taken up {taken_up}"
+                    );
+                    let mut agent = Agent::working(declare(Some(mode), clear));
+                    agent.send(EARLIER, text_prompt("queued", "second", false));
+                    let mut unsent = text_prompt("unsent", "third", true);
+                    if let AgentRequest::Prompt { timeout_ms, .. } = &mut unsent
+                        && !disconnect
+                    {
+                        *timeout_ms = 50;
+                    }
+                    let now = Instant::now();
+                    agent.begin(interrupted, unsent, now);
+                    if disconnect {
+                        agent.screen.detach_agent_controls(interrupted);
+                    }
+                    assert_eq!(agent.advance(now), b"\x1b[200~third\x1b[201~", "{why}");
+                    let turn = if mode == MidTurnInput::Joins {
+                        "one"
+                    } else {
+                        "two"
+                    };
+                    if taken_up {
+                        if mode == MidTurnInput::Queued {
+                            agent.report("Stop", "one");
+                        }
+                        // Accepting the earlier text says nothing about the later one.
+                        agent.submitted("second", turn);
+                    }
+                    agent.replies(EARLIER);
+                    let written = agent.send(CLIENT, text_prompt("next", "fourth", true));
+                    if clear {
+                        assert_eq!(
+                            written,
+                            [PROMPT_CLEAR_SPACE, CLEAR, &pasted("fourth")].concat(),
+                            "{why}"
+                        );
+                        assert!(agent.replies(CLIENT).is_empty(), "{why}");
+                    } else {
+                        assert!(written.is_empty(), "{why}: {written:?}");
+                        let refused = agent.reply(CLIENT);
+                        assert_eq!(refused.outcome, AgentOutcome::Rejected, "{why}");
+                        let message = refused.message.unwrap();
+                        assert!(message.contains("unconsumed terminal input"), "{message}");
+                    }
+                }
+            }
         }
     }
 }
