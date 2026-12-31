@@ -68,6 +68,7 @@ fn forwarding_uses_only_the_bound_routing_environment() {
         (Some("bound-token"), true),
     ] {
         let mut env = HashMap::from([("YINZ_PANE_REF".into(), "bound-pane".into())]);
+        env.insert("LD_PRELOAD".into(), "/untrusted.so".into());
         if let Some(token) = token {
             env.insert("YINZ_REMOTE_PANE_TOKEN".into(), token.into());
         }
@@ -80,6 +81,7 @@ fn forwarding_uses_only_the_bound_routing_environment() {
         };
         assert_eq!(args, expected.iter().map(OsStr::new).collect::<Vec<_>>());
         let changes: HashMap<_, _> = command.get_envs().collect();
+        assert!(!changes.contains_key(OsStr::new("LD_PRELOAD")));
         for key in ROUTE_ENV {
             assert_eq!(
                 changes.get(OsStr::new(key)).copied(),

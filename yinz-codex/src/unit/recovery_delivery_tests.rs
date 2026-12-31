@@ -71,7 +71,6 @@ async fn reconnect_recovery_delivers_only_proven_current_outcomes() {
     let peer_socket = root.path().join("peer.sock");
     let peers = tokio::net::UnixListener::bind(&peer_socket).unwrap();
     let program = root.path().join("proxy");
-    let reporter = root.path().join("reporter");
     yinz_test_support::write_warm_script(
         &program,
         &format!(
@@ -80,11 +79,6 @@ async fn reconnect_recovery_delivers_only_proven_current_outcomes() {
             std::env::current_exe().unwrap().display(),
         ),
     );
-    yinz_test_support::write_warm_script(
-        &reporter,
-        "cat >> \"$YINZ_TEST_RECOVERY_REPORT\"\nprintf '\\n' >> \"$YINZ_TEST_RECOVERY_REPORT\"",
-    );
-
     for (review, cancelled, history) in [
         (false, false, "current"),
         (true, false, "current"),
@@ -100,17 +94,14 @@ async fn reconnect_recovery_delivers_only_proven_current_outcomes() {
         (true, true, "unavailable"),
     ] {
         let case = tempfile::tempdir_in(root.path()).unwrap();
-        let output = case.path().join("reports.jsonl");
-        let mut registration = Registration::new(
-            case.path(),
-            HashMap::from([(
-                "YINZ_TEST_RECOVERY_REPORT".into(),
-                output.to_str().unwrap().into(),
-            )]),
-            &crate::tests::test_agent(),
-        )
-        .unwrap();
-        registration.reporter = Some(reporter.clone());
+        let output = case.path().join("reporter.jsonl");
+        let reporter = case.path().join("reporter");
+        yinz_test_support::write_warm_script(
+            &reporter,
+            "cat >> \"$0.jsonl\"\nprintf '\\n' >> \"$0.jsonl\"",
+        );
+        let mut registration = registration(case.path(), "aaaaaaaaaaaa");
+        registration.reporter = Some(reporter);
         {
             let mut conversations = registration.conversations.borrow_mut();
             conversations.select("selected", &registration).unwrap();

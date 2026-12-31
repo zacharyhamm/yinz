@@ -240,8 +240,9 @@ impl Registration {
     }
 }
 
-fn binding_for(root: &Path, thread_id: &str) -> Result<Option<Binding>> {
-    registry::latest_binding(root, |binding: &Binding| binding.thread_id == thread_id)
+fn binding_for(registry: &registry::Reader, thread_id: &str) -> Result<Option<Binding>> {
+    registry
+        .latest_binding(|binding: &Binding| binding.thread_id == thread_id)
         .context("read Codex pane registry")
 }
 
@@ -1615,7 +1616,11 @@ pub fn report(yinz: &Path, agent: &AgentEnvironment) -> Result<()> {
         let thread = event["session_id"]
             .as_str()
             .context("Codex hook has no conversation id")?;
-        let binding = binding_for(&directory(), thread)?;
+        let root = directory();
+        let Some(registry) = registry::Reader::for_hook(&root, agent, trace) else {
+            return Ok(());
+        };
+        let binding = binding_for(&registry, thread)?;
         let env = match binding {
             Some(binding) => binding.env,
             None => {

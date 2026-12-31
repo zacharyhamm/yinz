@@ -2,6 +2,15 @@ use super::*;
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 
+fn reader(root: &Path) -> registry::Reader<'_> {
+    registry::Reader::open(
+        root,
+        test_agent().ensure_secure_dir,
+        nix::unistd::geteuid().as_raw(),
+    )
+    .unwrap()
+}
+
 fn registration(root: &Path, pane: &str, launcher_pid: u32) -> Registration {
     Registration::new(
         root,
@@ -38,12 +47,51 @@ fn ancestors_of(pid: u32) -> HashSet<u32> {
 }
 
 #[test]
+fn session_start_and_lookup_ignore_untrusted_registrations() {
+    let root = tempfile::tempdir().unwrap();
+    let live = registration(root.path(), "aaaaaaaaaaaa", 1001);
+    let dir = live.registry.dir.path();
+    let binding = dir.join("binding.json");
+    let ensure = test_agent().ensure_secure_dir;
+    let uid = nix::unistd::geteuid().as_raw();
+    let link = root.path().join("link");
+    std::os::unix::fs::symlink(root.path(), &link).unwrap();
+    let foreign = registry::Reader::open(root.path(), ensure, uid ^ 1).unwrap();
+    let trusted = reader(root.path());
+    let bind = |registry: &registry::Reader| {
+        bind_session(registry, &ancestors_of(1001), "ses-a", Some("startup")).unwrap()
+    };
+    assert!(!bind(&foreign));
+    for name in ["launcher.pid", "env.json", "lease"] {
+        let path = dir.join(name);
+        let original = dir.join("original");
+        std::fs::rename(&path, &original).unwrap();
+        std::os::unix::fs::symlink(&original, &path).unwrap();
+        assert!(!bind(&trusted), "{name}");
+        std::fs::rename(original, path).unwrap();
+    }
+    assert!(!binding.exists());
+    assert!(bind(&trusted));
+    assert!(binding_for(&trusted, "ses-a").unwrap().is_some());
+    assert!(binding_for(&foreign, "ses-a").unwrap().is_none());
+    assert!(registry::Reader::open(&link, ensure, uid).is_err());
+    assert!(registry::Reader::open(root.path(), |_| bail!("refused"), uid).is_err());
+    let original = dir.join("original");
+    std::fs::rename(&binding, &original).unwrap();
+    std::os::unix::fs::symlink(original, &binding).unwrap();
+    assert!(!bind(&trusted));
+    assert!(binding.is_symlink());
+    assert!(binding_for(&trusted, "ses-a").unwrap().is_none());
+}
+
+#[test]
 fn registration_binds_before_muse_is_spawned() {
     let root = tempfile::tempdir().unwrap();
+    let registry = reader(root.path());
     let _live = registration(root.path(), "aaaaaaaaaaaa", std::process::id());
-    assert!(bind_session(root.path(), &ancestor_pids(), "ses-early", Some("startup")).unwrap());
+    assert!(bind_session(&registry, &ancestor_pids(), "ses-early", Some("startup")).unwrap());
     assert_eq!(
-        binding_for(root.path(), "ses-early").unwrap().unwrap().env["YINZ_PANE_REF"],
+        binding_for(&registry, "ses-early").unwrap().unwrap().env["YINZ_PANE_REF"],
         "aaaaaaaaaaaa"
     );
 }
@@ -51,64 +99,67 @@ fn registration_binds_before_muse_is_spawned() {
 #[test]
 fn sessions_bind_by_ancestry_and_route_by_session() {
     let root = tempfile::tempdir().unwrap();
+    let registry = reader(root.path());
     let first = registration(root.path(), "aaaaaaaaaaaa", 1001);
     let second = registration(root.path(), "bbbbbbbbbbbb", 1002);
-    assert!(bind_session(root.path(), &ancestors_of(1001), "ses-a", Some("startup")).unwrap());
-    assert!(bind_session(root.path(), &ancestors_of(1002), "ses-b", Some("startup")).unwrap());
+    assert!(bind_session(&registry, &ancestors_of(1001), "ses-a", Some("startup")).unwrap());
+    assert!(bind_session(&registry, &ancestors_of(1002), "ses-b", Some("startup")).unwrap());
     assert_eq!(
-        binding_for(root.path(), "ses-a").unwrap().unwrap().env["YINZ_PANE_REF"],
+        binding_for(&registry, "ses-a").unwrap().unwrap().env["YINZ_PANE_REF"],
         "aaaaaaaaaaaa"
     );
     assert_eq!(
-        binding_for(root.path(), "ses-b").unwrap().unwrap().env["YINZ_PANE_REF"],
+        binding_for(&registry, "ses-b").unwrap().unwrap().env["YINZ_PANE_REF"],
         "bbbbbbbbbbbb"
     );
     // A stranger's session binds nothing and routes nowhere: subagents, observers
     // and manual runs must not flip a pane's record.
-    assert!(!bind_session(root.path(), &ancestors_of(9999), "ses-c", Some("startup")).unwrap());
-    assert!(binding_for(root.path(), "ses-c").unwrap().is_none());
-    assert!(binding_for(root.path(), "missing").unwrap().is_none());
+    assert!(!bind_session(&registry, &ancestors_of(9999), "ses-c", Some("startup")).unwrap());
+    assert!(binding_for(&registry, "ses-c").unwrap().is_none());
+    assert!(binding_for(&registry, "missing").unwrap().is_none());
     // A dead launcher cannot own a session, even after an unclean exit.
     std::fs::rename(first.registry.dir.path(), root.path().join("dead")).unwrap();
     drop(first);
-    assert!(binding_for(root.path(), "ses-a").unwrap().is_none());
-    assert!(!bind_session(root.path(), &ancestors_of(1001), "ses-d", Some("startup")).unwrap());
+    assert!(binding_for(&registry, "ses-a").unwrap().is_none());
+    assert!(!bind_session(&registry, &ancestors_of(1001), "ses-d", Some("startup")).unwrap());
     drop(second);
-    assert!(binding_for(root.path(), "ses-b").unwrap().is_none());
+    assert!(binding_for(&registry, "ses-b").unwrap().is_none());
 }
 
 #[test]
 fn the_first_session_start_wins_unless_the_session_changed() {
     let root = tempfile::tempdir().unwrap();
+    let registry = reader(root.path());
     let _live = registration(root.path(), "aaaaaaaaaaaa", 1001);
     let ancestors = ancestors_of(1001);
-    assert!(bind_session(root.path(), &ancestors, "ses-a", Some("startup")).unwrap());
+    assert!(bind_session(&registry, &ancestors, "ses-a", Some("startup")).unwrap());
     // A second startup - a subagent announcing its own session - keeps the first.
-    assert!(bind_session(root.path(), &ancestors, "ses-b", Some("startup")).unwrap());
-    assert!(bind_session(root.path(), &ancestors, "ses-b", None).unwrap());
+    assert!(bind_session(&registry, &ancestors, "ses-b", Some("startup")).unwrap());
+    assert!(bind_session(&registry, &ancestors, "ses-b", None).unwrap());
     assert_eq!(
-        binding_for(root.path(), "ses-a").unwrap().unwrap().env["YINZ_PANE_REF"],
+        binding_for(&registry, "ses-a").unwrap().unwrap().env["YINZ_PANE_REF"],
         "aaaaaaaaaaaa"
     );
-    assert!(binding_for(root.path(), "ses-b").unwrap().is_none());
+    assert!(binding_for(&registry, "ses-b").unwrap().is_none());
     // A resume, a fork or a clear says the session itself changed, and rebinds.
     for source in ["resume", "fork", "clear"] {
-        assert!(bind_session(root.path(), &ancestors, "ses-next", Some(source)).unwrap());
-        assert!(binding_for(root.path(), "ses-a").unwrap().is_none());
-        let binding = binding_for(root.path(), "ses-next").unwrap().unwrap();
+        assert!(bind_session(&registry, &ancestors, "ses-next", Some(source)).unwrap());
+        assert!(binding_for(&registry, "ses-a").unwrap().is_none());
+        let binding = binding_for(&registry, "ses-next").unwrap().unwrap();
         assert_eq!(binding.env["YINZ_PANE_REF"], "aaaaaaaaaaaa");
-        assert!(bind_session(root.path(), &ancestors, "ses-a", Some(source)).unwrap());
+        assert!(bind_session(&registry, &ancestors, "ses-a", Some(source)).unwrap());
     }
     // A start from outside the session's own ancestry binds nothing, even naming
     // the bound session: only the session's own hooks can touch its binding.
-    assert!(!bind_session(root.path(), &ancestors_of(4242), "ses-a", Some("startup")).unwrap());
+    assert!(!bind_session(&registry, &ancestors_of(4242), "ses-a", Some("startup")).unwrap());
     for bad in ["", &"s".repeat(257)] {
-        bind_session(root.path(), &ancestors, bad, Some("startup")).unwrap_err();
+        bind_session(&registry, &ancestors, bad, Some("startup")).unwrap_err();
     }
 }
 
 #[test]
 fn reports_reach_the_bound_pane_and_nothing_else() {
+    const REFUSE_ENV: &str = "YINZ_TEST_MUSE_REFUSE_REGISTRY";
     const CHILD_ENV: &str = "YINZ_TEST_MUSE_REPORT_CHILD";
     const TEST: &str = "tests::reports_reach_the_bound_pane_and_nothing_else";
     if std::env::var_os(CHILD_ENV).is_none() {
@@ -128,7 +179,7 @@ fn reports_reach_the_bound_pane_and_nothing_else() {
         // This test process is the launcher, so the reporting child's own ancestry
         // binds through it without any registration changes after spawning.
         let pane = uuid::Uuid::new_v4().to_string();
-        let _live = Registration::new(
+        let live = Registration::new(
             &directory(),
             HashMap::from([
                 ("YINZ_PANE_REF".into(), pane.clone()),
@@ -139,16 +190,38 @@ fn reports_reach_the_bound_pane_and_nothing_else() {
         )
         .unwrap();
         let session = uuid::Uuid::new_v4().to_string();
+        let send = |event: &serde_json::Value, refused: bool| {
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST])
+                .env(CHILD_ENV, &fake)
+                .env(REFUSE_ENV, refused.to_string())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(event.to_string().as_bytes())
+                .unwrap();
+            assert!(child.wait().unwrap().success());
+        };
+        let start = serde_json::json!({
+            "hook_event_name": "SessionStart",
+            "session_id": session,
+            "cwd": "/work",
+            "source": "startup",
+        });
+        send(&start, true);
+        assert!(!live.registry.dir.path().join("binding.json").exists());
+        assert!(!delivered.exists());
         // A prompt `agent prompt` accepts, over the broadcast cap: the routed
         // report carries the pruned acknowledgement, not the whole prompt.
         let oversized = "review\n".repeat(100 * 1024);
         for event in [
-            serde_json::json!({
-                "hook_event_name": "SessionStart",
-                "session_id": session,
-                "cwd": "/work",
-                "source": "startup",
-            }),
+            start,
             serde_json::json!({
                 "hook_event_name": "Stop",
                 "session_id": session,
@@ -163,48 +236,15 @@ fn reports_reach_the_bound_pane_and_nothing_else() {
                 "prompt": oversized,
                 "turn_id": "turn_1",
             }),
+            // A stranger's event is dropped, silently and successfully.
+            serde_json::json!({
+                "hook_event_name": "Stop",
+                "session_id": uuid::Uuid::new_v4().to_string(),
+                "cwd": "/work",
+            }),
         ] {
-            let mut child = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", TEST])
-                .env(CHILD_ENV, &fake)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap();
-            child
-                .stdin
-                .as_mut()
-                .unwrap()
-                .write_all(event.to_string().as_bytes())
-                .unwrap();
-            assert!(child.wait().unwrap().success());
+            send(&event, false);
         }
-        // A stranger's event is dropped, silently and successfully: the fake yinz
-        // sees exactly the three bound reports.
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", TEST])
-            .env(CHILD_ENV, &fake)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .as_mut()
-            .unwrap()
-            .write_all(
-                serde_json::json!({
-                    "hook_event_name": "Stop",
-                    "session_id": uuid::Uuid::new_v4().to_string(),
-                    "cwd": "/work",
-                })
-                .to_string()
-                .as_bytes(),
-            )
-            .unwrap();
-        assert!(child.wait().unwrap().success());
         let delivered = std::fs::read_to_string(&delivered).unwrap();
         assert_eq!(
             delivered
@@ -227,7 +267,16 @@ fn reports_reach_the_bound_pane_and_nothing_else() {
         return;
     }
     // The reporting child: stdin carries the hook, the fake yinz takes the report.
-    report(Path::new(&std::env::var(CHILD_ENV).unwrap()), &test_agent()).unwrap();
+    let mut agent = test_agent();
+    if std::env::var(REFUSE_ENV).as_deref() == Ok("true") {
+        agent.ensure_secure_dir = |path| {
+            if path == directory() {
+                bail!("refused");
+            }
+            (test_agent().ensure_secure_dir)(path)
+        };
+    }
+    report(Path::new(&std::env::var(CHILD_ENV).unwrap()), &agent).unwrap();
 }
 
 #[test]

@@ -66,7 +66,9 @@ fn tracking_helpers_need_no_tombstones_and_unknown_threads_cannot_claim_the_pane
         )
         .unwrap();
     assert_eq!(conversations.selected.as_deref(), Some("selected"));
-    assert!(binding_for(root.path(), "selected").unwrap().is_some());
+    assert!(binding_for(&reader(root.path()), "selected")
+        .unwrap()
+        .is_some());
 }
 
 #[test]

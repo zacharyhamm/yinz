@@ -403,31 +403,13 @@ async fn reconnect_replays_a_report_cancelled_before_acknowledgement_in_order() 
     let reporter = root.path().join("reporter");
     yinz_test_support::write_warm_script(
         &stalled,
-        "printf '%s' \"$$\" > \"$YINZ_TEST_REPORT_PID\"\ncat >/dev/null\nprintf x > \"$YINZ_TEST_REPORT_ENTERED\"\nexec sleep 60",
+        "printf '%s' \"$$\" > \"${0%/*}/pid\"\ncat >/dev/null\nprintf x > \"${0%/*}/entered\"\nexec sleep 60",
     );
     yinz_test_support::write_warm_script(
         &reporter,
-        "cat >> \"$YINZ_TEST_REPORT_OUTPUT\"\nprintf '\\n' >> \"$YINZ_TEST_REPORT_OUTPUT\"",
+        "cat >> \"${0%/*}/received\"\nprintf '\\n' >> \"${0%/*}/received\"",
     );
-    let mut registration = Registration::new(
-        root.path(),
-        HashMap::from([
-            (
-                "YINZ_TEST_REPORT_PID".into(),
-                pid_file.to_str().unwrap().into(),
-            ),
-            (
-                "YINZ_TEST_REPORT_ENTERED".into(),
-                entered.to_str().unwrap().into(),
-            ),
-            (
-                "YINZ_TEST_REPORT_OUTPUT".into(),
-                received.to_str().unwrap().into(),
-            ),
-        ]),
-        &crate::tests::test_agent(),
-    )
-    .unwrap();
+    let mut registration = registration(root.path(), "aaaaaaaaaaaa");
     registration.reporter = Some(stalled);
     let hooks = vec![
         json!({"hook_event_name":"StopFailure","session_id":"selected","turn_id":"parent"}),

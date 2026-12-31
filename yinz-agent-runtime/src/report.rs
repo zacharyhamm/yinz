@@ -38,7 +38,11 @@ pub fn forwarding_command(
 ) -> std::process::Command {
     let mut command = std::process::Command::new(yinz);
     for key in ROUTE_ENV {
-        command.env_remove(key);
+        if let Some(value) = env.get(*key) {
+            command.env(key, value);
+        } else {
+            command.env_remove(key);
+        }
     }
     if env
         .get(super::pi::PANE_TOKEN_ENV)
@@ -49,7 +53,6 @@ pub fn forwarding_command(
         command.args(["action", "agent-report", "--hook-json", "--kind", kind]);
     }
     command
-        .envs(env)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null());
     command

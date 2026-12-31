@@ -1339,7 +1339,7 @@ fn registry_and_a_session_named_codex_coexist() {
         return;
     }
     if std::env::var(CHILD_ENV).unwrap() == "lookup" {
-        let binding = binding_for(&directory(), &std::env::var(THREAD_ENV).unwrap())
+        let binding = binding_for(&reader(&directory()), &std::env::var(THREAD_ENV).unwrap())
             .unwrap()
             .expect("the daemon must find the launcher's live binding");
         let sockets = PathBuf::from(std::env::var(SOCKETS_ENV).unwrap());
@@ -1400,6 +1400,15 @@ fn registry_and_a_session_named_codex_coexist() {
     assert!(std::os::unix::net::UnixStream::connect(sockets.join("codex")).is_ok());
 }
 
+fn reader(root: &Path) -> registry::Reader<'_> {
+    registry::Reader::open(
+        root,
+        test_agent().ensure_secure_dir,
+        nix::unistd::geteuid().as_raw(),
+    )
+    .unwrap()
+}
+
 fn registration(root: &Path, pane: &str) -> Registration {
     Registration::new(
         root,
@@ -1429,8 +1438,27 @@ fn loaded_conversations(registration: &Registration, threads: &[&str]) -> Conver
 }
 
 #[test]
+fn selected_conversation_ignores_untrusted_registrations() {
+    let root = tempfile::tempdir().unwrap();
+    let live = registration(root.path(), "aaaaaaaaaaaa");
+    live.select("selected").unwrap();
+    let ensure = test_agent().ensure_secure_dir;
+    let uid = nix::unistd::geteuid().as_raw();
+    let link = root.path().join("link");
+    std::os::unix::fs::symlink(root.path(), &link).unwrap();
+    assert!(registry::Reader::open(&link, ensure, uid).is_err());
+    assert!(registry::Reader::open(root.path(), |_| bail!("refused"), uid).is_err());
+    let foreign = registry::Reader::open(root.path(), ensure, uid ^ 1).unwrap();
+    assert!(binding_for(&foreign, "selected").unwrap().is_none());
+    assert!(binding_for(&reader(root.path()), "selected")
+        .unwrap()
+        .is_some());
+}
+
+#[test]
 fn daemon_conversations_follow_their_uis_not_the_daemons_pane() {
     let root = tempfile::tempdir().unwrap();
+    let registry = reader(root.path());
     let first = registration(root.path(), "aaaaaaaaaaaa");
     let second = registration(root.path(), "bbbbbbbbbbbb");
     let mut connection = Conversations::default();
@@ -1450,7 +1478,7 @@ fn daemon_conversations_follow_their_uis_not_the_daemons_pane() {
             &first,
         )
         .unwrap();
-    assert!(binding_for(root.path(), "worker").unwrap().is_none());
+    assert!(binding_for(&registry, "worker").unwrap().is_none());
     let hooks = connection
         .response(
             &json!({"id":1,"result":{"thread":{"id":"thread-a"}, "model":"gpt-5", "reasoningEffort":"high"}}),
@@ -1461,14 +1489,14 @@ fn daemon_conversations_follow_their_uis_not_the_daemons_pane() {
     assert_eq!(hooks[0]["effort"], "high");
     second.select("thread-b").unwrap();
     assert_eq!(
-        binding_for(root.path(), "thread-a")
+        binding_for(&registry, "thread-a")
             .unwrap()
             .expect("thread/start must bind the first UI")
             .env["YINZ_PANE_REF"],
         "aaaaaaaaaaaa"
     );
     assert_eq!(
-        binding_for(root.path(), "thread-b").unwrap().unwrap().env["YINZ_PANE_REF"],
+        binding_for(&registry, "thread-b").unwrap().unwrap().env["YINZ_PANE_REF"],
         "bbbbbbbbbbbb"
     );
 
@@ -1482,7 +1510,7 @@ fn daemon_conversations_follow_their_uis_not_the_daemons_pane() {
                 &first,
             )
             .unwrap();
-        assert!(binding_for(root.path(), "thread-a").unwrap().is_some());
+        assert!(binding_for(&registry, "thread-a").unwrap().is_some());
         connection
             .request(&json!({"id":"next","method":method}), &first)
             .unwrap();
@@ -1492,8 +1520,8 @@ fn daemon_conversations_follow_their_uis_not_the_daemons_pane() {
                 &first,
             )
             .unwrap();
-        assert!(binding_for(root.path(), "thread-a").unwrap().is_none());
-        assert!(binding_for(root.path(), "selected").unwrap().is_some());
+        assert!(binding_for(&registry, "thread-a").unwrap().is_none());
+        assert!(binding_for(&registry, "selected").unwrap().is_some());
         first.select("thread-a").unwrap();
     }
     connection
@@ -1502,22 +1530,23 @@ fn daemon_conversations_follow_their_uis_not_the_daemons_pane() {
             &first,
         )
         .unwrap();
-    assert!(binding_for(root.path(), "thread-a").unwrap().is_none());
-    assert!(binding_for(root.path(), "selected").unwrap().is_some());
+    assert!(binding_for(&registry, "thread-a").unwrap().is_none());
+    assert!(binding_for(&registry, "selected").unwrap().is_some());
 
     std::fs::rename(first.registry.dir.path(), root.path().join("dead")).unwrap();
     drop(first);
     assert!(
-        binding_for(root.path(), "selected").unwrap().is_none(),
+        binding_for(&registry, "selected").unwrap().is_none(),
         "a crashed UI's files cannot route hooks"
     );
     drop(second);
-    assert!(binding_for(root.path(), "thread-b").unwrap().is_none());
+    assert!(binding_for(&registry, "thread-b").unwrap().is_none());
 }
 
 #[test]
 fn hidden_helper_threads_never_claim_the_pane_or_announce_themselves() {
     let root = tempfile::tempdir().unwrap();
+    let registry = reader(root.path());
     let ui = registration(root.path(), "aaaaaaaaaaaa");
     let mut connection = Conversations::default();
     connection
@@ -1581,8 +1610,8 @@ fn hidden_helper_threads_never_claim_the_pane_or_announce_themselves() {
                 &ui,
             )
             .unwrap();
-        assert!(binding_for(root.path(), &title).unwrap().is_none());
-        assert!(binding_for(root.path(), "real").unwrap().is_some());
+        assert!(binding_for(&registry, &title).unwrap().is_none());
+        assert!(binding_for(&registry, "real").unwrap().is_some());
     }
 
     for (method, source) in [("thread/resume", "resume"), ("thread/fork", "fork")] {
@@ -1599,13 +1628,14 @@ fn hidden_helper_threads_never_claim_the_pane_or_announce_themselves() {
             .unwrap();
         assert_eq!(announced["source"], source);
         assert!(announced.get("cwd").is_none());
-        assert!(binding_for(root.path(), "other").unwrap().is_some());
+        assert!(binding_for(&registry, "other").unwrap().is_some());
     }
 }
 
 #[test]
 fn a_new_thread_replacing_the_selected_one_is_reported_as_a_clear() {
     let root = tempfile::tempdir().unwrap();
+    let registry = reader(root.path());
     let ui = registration(root.path(), "aaaaaaaaaaaa");
     let mut connection = Conversations::default();
     let mut start = |id: &str, thread: Value| {
@@ -1639,8 +1669,8 @@ fn a_new_thread_replacing_the_selected_one_is_reported_as_a_clear() {
             }),
         ]
     );
-    assert!(binding_for(root.path(), "first").unwrap().is_none());
-    assert!(binding_for(root.path(), "second").unwrap().is_some());
+    assert!(binding_for(&registry, "first").unwrap().is_none());
+    assert!(binding_for(&registry, "second").unwrap().is_some());
 }
 
 #[test]
@@ -1699,6 +1729,7 @@ async fn bridge_registers_before_delivering_replies_and_preserves_the_protocol()
         [(true, true), (false, true), (true, false), (false, false)]
     {
         let root = tempfile::tempdir().unwrap();
+        let registry = reader(root.path());
         let registration = registration(root.path(), "aaaaaaaaaaaa");
         let (ui_stream, relay_stream) = tokio::net::UnixStream::pair().unwrap();
         let (backend_stream, server_stream) = tokio::io::duplex(4096);
@@ -1788,8 +1819,8 @@ async fn bridge_registers_before_delivering_replies_and_preserves_the_protocol()
                 ws.send(Message::text(*request)).await.unwrap();
                 assert_eq!(ws.next().await.unwrap().unwrap(), Message::text(reply));
             }
-            assert!(binding_for(root.path(), "thread-a").unwrap().is_some());
-            assert!(binding_for(root.path(), "worker").unwrap().is_none());
+            assert!(binding_for(&registry, "thread-a").unwrap().is_some());
+            assert!(binding_for(&registry, "worker").unwrap().is_none());
             if close_from_ui {
                 ws.close(None).await.unwrap();
                 if !wait_for_ack {
@@ -2027,6 +2058,7 @@ async fn capability_connection_initializes_and_checks_the_selected_thread_and_di
 #[tokio::test]
 async fn announcements_finish_before_later_selections_turns_and_the_selection_reply() {
     let root = tempfile::tempdir().unwrap();
+    let registry = reader(root.path());
     let entered = root.path().join("entered");
     let release = root.path().join("release");
     assert!(Command::new("mkfifo")
@@ -2073,7 +2105,7 @@ async fn announcements_finish_before_later_selections_turns_and_the_selection_re
         let reply = Message::text(r#"{"id":1,"result":{"thread":{"id":"first"}}}"#);
         daemon.send(reply.clone()).await.unwrap();
         assert_eq!(tokio::fs::read(&entered).await.unwrap(), b"x");
-        assert!(binding_for(root.path(), "first").unwrap().is_some());
+        assert!(binding_for(&registry, "first").unwrap().is_some());
         for request in [
             r#"{"id":2,"method":"thread/resume","params":{"threadId":"second"}}"#,
             r#"{"id":3,"method":"turn/start","params":{"threadId":"second"}}"#,
@@ -2090,7 +2122,7 @@ async fn announcements_finish_before_later_selections_turns_and_the_selection_re
                 .await
                 .is_err()
         );
-        assert!(binding_for(root.path(), "first").unwrap().is_some());
+        assert!(binding_for(&registry, "first").unwrap().is_some());
         unblock.write_all(b"done\n").unwrap();
         assert_eq!(ui.next().await.unwrap().unwrap(), reply);
         for id in [2, 3] {
@@ -2099,7 +2131,7 @@ async fn announcements_finish_before_later_selections_turns_and_the_selection_re
                     .unwrap();
             assert_eq!(request["id"], id);
         }
-        assert!(binding_for(root.path(), "first").unwrap().is_some());
+        assert!(binding_for(&registry, "first").unwrap().is_some());
         let hook: Value =
             serde_json::from_slice(&std::fs::read(root.path().join("report.json")).unwrap())
                 .unwrap();
@@ -2108,7 +2140,7 @@ async fn announcements_finish_before_later_selections_turns_and_the_selection_re
         let reply = Message::text(r#"{"id":2,"result":{"thread":{"id":"second"}}}"#);
         daemon.send(reply.clone()).await.unwrap();
         assert_eq!(tokio::fs::read(&entered).await.unwrap(), b"x");
-        assert!(binding_for(root.path(), "second").unwrap().is_some());
+        assert!(binding_for(&registry, "second").unwrap().is_some());
         unblock.write_all(b"done\n").unwrap();
         assert_eq!(ui.next().await.unwrap().unwrap(), reply);
         ui.close(None).await.unwrap();
@@ -2899,13 +2931,19 @@ fn routed_hook_traces_finish_for_success_unbound_and_errors() {
     const CASE_ENV: &str = "YINZ_TEST_CODEX_TRACE_CASE";
     const REPORTER_ENV: &str = "YINZ_TEST_CODEX_TRACE_REPORTER";
     if let Ok(case) = std::env::var(CASE_ENV) {
-        let result = report(
-            Path::new(&std::env::var(REPORTER_ENV).unwrap()),
-            &crate::tests::test_agent(),
-        );
+        let mut agent = test_agent();
+        if case == "refused" {
+            agent.ensure_secure_dir = |path| {
+                if path == directory() {
+                    bail!("refused");
+                }
+                yinz_runtime::shared::ensure_secure_dir(path)
+            };
+        }
+        let result = report(Path::new(&std::env::var(REPORTER_ENV).unwrap()), &agent);
         assert_eq!(
             result.is_ok(),
-            matches!(case.as_str(), "success" | "unbound")
+            matches!(case.as_str(), "success" | "unbound" | "refused")
         );
         return;
     }
@@ -2923,7 +2961,13 @@ fn routed_hook_traces_finish_for_success_unbound_and_errors() {
     )
     .unwrap();
     registration.select(&session).unwrap();
-    for case in ["success", "unbound", "parse_error", "delivery_error"] {
+    for case in [
+        "success",
+        "unbound",
+        "refused",
+        "parse_error",
+        "delivery_error",
+    ] {
         let log_root = tempfile::tempdir().unwrap();
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
@@ -2974,7 +3018,8 @@ fn routed_hook_traces_finish_for_success_unbound_and_errors() {
             .filter(|line| line.contains("stage=total "))
             .collect();
         assert_eq!(totals.len(), 1, "{case}: {log}");
-        let outcome = if matches!(case, "success" | "unbound") {
+        assert_eq!(log.contains("outcome=refused"), case == "refused", "{log}");
+        let outcome = if matches!(case, "success" | "unbound" | "refused") {
             "ok"
         } else {
             "error"

@@ -22,13 +22,9 @@ async fn reconnect_relays_terminal_events_and_new_thread_without_reselection() {
         let reporter = root.path().join("reporter");
         yinz_test_support::write_warm_script(
             &reporter,
-            "cat >> \"$YINZ_TEST_REPORT_OUTPUT\"\nprintf '\\n' >> \"$YINZ_TEST_REPORT_OUTPUT\"",
+            "cat >> \"${0%/*}/reports\"\nprintf '\\n' >> \"${0%/*}/reports\"",
         );
         let mut registration = registration(root.path(), "aaaaaaaaaaaa");
-        registration.registry.env.insert(
-            "YINZ_TEST_REPORT_OUTPUT".into(),
-            reports.to_str().unwrap().into(),
-        );
         registration
             .conversations
             .replace(loaded_conversations(&registration, &["selected"]));
@@ -128,27 +124,13 @@ async fn reconnect_replays_cancelled_selection_reports_before_new_requests() {
     let reporter = root.path().join("reporter");
     yinz_test_support::write_warm_script(
         &stalled,
-        "printf '%s' \"$$\" > \"$YINZ_TEST_REPORT_PID\"\ncat >/dev/null\nprintf x > \"$YINZ_TEST_REPORT_ENTERED\"\nexec sleep 60",
+        "printf '%s' \"$$\" > \"${0%/*}/pid\"\ncat >/dev/null\nprintf x > \"${0%/*}/entered\"\nexec sleep 60",
     );
     yinz_test_support::write_warm_script(
         &reporter,
-        "cat >> \"$YINZ_TEST_REPORT_OUTPUT\"\nprintf '\\n' >> \"$YINZ_TEST_REPORT_OUTPUT\"",
+        "cat >> \"${0%/*}/reports\"\nprintf '\\n' >> \"${0%/*}/reports\"",
     );
     let mut registration = registration(root.path(), "aaaaaaaaaaaa");
-    registration.registry.env.extend([
-        (
-            "YINZ_TEST_REPORT_PID".into(),
-            pid_file.to_str().unwrap().into(),
-        ),
-        (
-            "YINZ_TEST_REPORT_ENTERED".into(),
-            entered.to_str().unwrap().into(),
-        ),
-        (
-            "YINZ_TEST_REPORT_OUTPUT".into(),
-            reports.to_str().unwrap().into(),
-        ),
-    ]);
     registration
         .conversations
         .replace(loaded_conversations(&registration, &["selected"]));

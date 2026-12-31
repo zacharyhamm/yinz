@@ -176,8 +176,9 @@ fn verify_hooks(script: &Path, settings: &Path) -> Result<()> {
 /// Registrations are created and removed concurrently with hooks; entries that fail
 /// to read are skipped rather than failing the report. A dead launcher cannot own a
 /// session, even after an unclean exit, so only leases still held count.
-fn binding_for(root: &Path, session_id: &str) -> Result<Option<Binding>> {
-    registry::latest_binding(root, |binding: &Binding| binding.session_id == session_id)
+fn binding_for(registry: &registry::Reader, session_id: &str) -> Result<Option<Binding>> {
+    registry
+        .latest_binding(|binding: &Binding| binding.session_id == session_id)
         .context("read Muse pane registry")
 }
 
@@ -187,7 +188,7 @@ fn binding_for(root: &Path, session_id: &str) -> Result<Option<Binding>> {
 /// steal the pane's binding. A later start replaces it only when it says the
 /// session itself changed - a resume, a fork, or a clear - rather than began.
 fn bind_session(
-    root: &Path,
+    registry: &registry::Reader,
     ancestors: &HashSet<u32>,
     session_id: &str,
     source: Option<&str>,
@@ -195,27 +196,19 @@ fn bind_session(
     if session_id.is_empty() || session_id.len() > 256 {
         return Err(anyhow!("invalid Muse session id"));
     }
-    let entries = match std::fs::read_dir(root) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e).context("read Muse pane registry"),
-    };
-    for entry in entries {
-        let entry = entry.context("read Muse session registration")?;
-        let dir = entry.path();
+    for dir in registry.live_entries().context("read Muse pane registry")? {
         let matched = (|| -> Result<bool> {
-            if !registry::lease_held(&dir).context("check Muse session lease")? {
-                return Ok(false);
-            }
-            let launcher: u32 = std::fs::read_to_string(dir.join("launcher.pid"))
-                .ok()
-                .and_then(|pid| pid.trim().parse().ok())
-                .unwrap_or(0);
+            let launcher = registry
+                .open_file(&dir.join("launcher.pid"))
+                .context("open Muse launcher pid")?;
+            let pid = std::io::read_to_string(launcher).context("read Muse launcher pid")?;
+            let launcher: u32 = pid.trim().parse().context("parse Muse launcher pid")?;
             if launcher == 0 || !ancestors.contains(&launcher) {
                 return Ok(false);
             }
-            if let Some((binding, _)) =
-                registry::read_binding::<Binding>(&dir).context("read Muse pane binding")?
+            if let Some((binding, _)) = registry
+                .read_binding::<Binding>(&dir)
+                .context("read Muse pane binding")?
             {
                 if binding.session_id == session_id {
                     return Ok(true);
@@ -224,11 +217,10 @@ fn bind_session(
                     return Ok(true);
                 }
             }
-            let env: HashMap<String, String> = serde_json::from_str(
-                &std::fs::read_to_string(dir.join("env.json"))
-                    .context("read Muse pane environment")?,
-            )
-            .context("parse Muse pane environment")?;
+            let env = registry
+                .open_file(&dir.join("env.json"))
+                .context("open Muse pane environment")?;
+            let env = serde_json::from_reader(env).context("parse Muse pane environment")?;
             let binding = Binding {
                 session_id: session_id.into(),
                 env,
@@ -331,15 +323,19 @@ pub fn report(yinz: &Path, agent: &AgentEnvironment) -> Result<()> {
         if session_id.is_empty() || session_id.len() > 256 {
             return Err(anyhow!("invalid Muse session id"));
         }
+        let root = directory();
+        let Some(registry) = registry::Reader::for_hook(&root, agent, trace) else {
+            return Ok(());
+        };
         if event["hook_event_name"].as_str() == Some("SessionStart") {
             bind_session(
-                &directory(),
+                &registry,
                 &ancestor_pids(),
                 session_id,
                 event["source"].as_str(),
             )?;
         }
-        let binding = binding_for(&directory(), session_id)?;
+        let binding = binding_for(&registry, session_id)?;
         let Some(binding) = binding else {
             if let Ok(trace) = trace.lock() {
                 trace.record("muse_route", trace.started.elapsed(), "unbound");
