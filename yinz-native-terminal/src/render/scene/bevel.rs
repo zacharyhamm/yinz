@@ -113,6 +113,8 @@ pub struct RowPlace {
     pub row: usize,
     /// The y of the top of the row's cells, which can be above what shows of them.
     pub cell: i32,
+    /// Shift a whole row's text inside a taller background on the base grid.
+    pub text_offset: i32,
     pub span: Range<i32>,
     /// The pixels before the first cell.
     pub left: u32,
@@ -165,6 +167,7 @@ pub fn row_places(
         .map(|row| RowPlace {
             row,
             cell: first_row + (row - rows.start) as i32 * pitch as i32 - crop as i32,
+            text_offset: 0,
             span: row_span(&rows, row, first_row, pitch as i32, &span),
             left,
             right,
@@ -257,8 +260,11 @@ fn push_edges(
     // column.
     let mut lines: Vec<[Option<usize>; 2]> = Vec::new();
     for col in 0..size.cols {
+        let Some(mark) = button(row, Some(col)) else {
+            continue;
+        };
         let last_is_next = col + 2 == size.cols && face(col + 1).is_some();
-        let Some((mark, face)) = button(row, Some(col)).zip(face(col)) else {
+        let Some(face) = face(col) else {
             continue;
         };
         let (rings, sunken) = edges.rings(mark.pressed, metrics, height);

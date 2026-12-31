@@ -5,7 +5,7 @@ use crate::emulation::pane_surface::PaneSurface;
 use crate::render::bar_rows::{BarPlace, BarRows};
 use crate::render::cursor_trail::{TrailGrid, TrailPane};
 use crate::render::renderer::{PaneLayer, PanePass};
-use crate::render::scene::{margin_places, CellRect, HeldOut};
+use crate::render::scene::{cut_out, CellRect, HeldOut, Rect};
 use crate::text::font::{CellAdjust, CellMetrics};
 use yinz_types::structured_render::{PaneMetrics, PaneMouse, ScaledCells, TextScale};
 
@@ -343,15 +343,21 @@ impl App {
         let transparency = self.effective_transparency();
         let edges = self.button_edges();
         let contrast = self.settings.minimum_contrast_ratio();
+        let frame = self.frame_grid(window, origin, band);
         let mut places: Vec<_> = areas
             .iter()
             .filter_map(|(id, _, held)| {
                 let surface = self.surface(*id)?;
                 let cell = self.pane_glyphs(surface.scale())?.cache.metrics();
                 let size = surface.state().size();
-                let places = match self.bar_rows(surface, held, window, origin, band) {
+                let places = match self.bar_rows(surface, held, frame) {
                     Some(bar) => bar.places(size.cols, cell),
-                    None => margin_places(size, 0, cell, self.left_over(surface, held, cell)),
+                    None => margin_buttons(
+                        surface.state(),
+                        0,
+                        cell,
+                        frame.pane_margins(held.content.pixels(frame.normal), size, cell),
+                    ),
                 };
                 Some((*id, places))
             })
@@ -526,7 +532,8 @@ impl App {
         origin: (i32, i32),
         band: Option<Band>,
     ) -> Option<PanePass<'_>> {
-        let normal = self.cache.metrics();
+        let frame = self.frame_grid(window, origin, band);
+        let normal = frame.normal;
         let layers: Vec<_> = areas
             .iter()
             .filter_map(|(id, held)| {
@@ -540,7 +547,7 @@ impl App {
                 let cell = self.scaled.glyphs[atlas].cache.metrics();
                 let area = held.content.pixels(normal);
                 let size = surface.state().size();
-                if let Some(bar) = self.bar_rows(surface, held, window, origin, band) {
+                if let Some(bar) = self.bar_rows(surface, held, frame) {
                     let mut fill = bar.fill(
                         surface.state(),
                         &self.paints,
@@ -583,7 +590,7 @@ impl App {
                         bar: Some(bar),
                     });
                 }
-                let left_over = self.left_over(surface, held, cell);
+                let left_over = frame.pane_margins(area, size, cell);
                 let mut fill = crate::render::scene::padding_rects(
                     surface.state(),
                     &self.paints,
@@ -597,8 +604,12 @@ impl App {
                         &self.paints,
                         cell,
                         edges,
-                        &margin_places(size, 0, cell, left_over),
+                        &margin_buttons(surface.state(), 0, cell, left_over),
                     ));
+                }
+                let mut regions = held.regions(normal);
+                for region in &mut regions {
+                    frame.extend_pane(region);
                 }
                 Some(PaneLayer {
                     atlas,
@@ -606,7 +617,7 @@ impl App {
                     fill,
                     origin: (area.left, area.top),
                     lines: vec![],
-                    regions: held.regions(normal),
+                    regions,
                     bar: None,
                 })
             })
@@ -622,18 +633,32 @@ impl App {
         })
     }
 
-    /// The pixels right of and below a surface's last whole cell.
-    fn left_over(&self, surface: &PaneSurface, held: &HeldOut, cell: CellMetrics) -> Margins {
-        let area = held.content.pixels(self.cache.metrics());
-        let size = surface.state().size();
-        let left_over = |length: i32, cells: usize, pixels: u32| {
-            (length.max(0) as u32).saturating_sub(cells as u32 * pixels)
-        };
-        Margins {
-            left: 0,
-            top: 0,
-            right: left_over(area.right - area.left, size.cols, cell.width),
-            bottom: left_over(area.bottom - area.top, size.rows, cell.height),
+    /// Leave the window background visible through transparent edges, even
+    /// when the base grid has a different colour under this surface.
+    pub(super) fn cut_out_panes(
+        &self,
+        pass: &PanePass<'_>,
+        margins: &mut Vec<Rect>,
+        origin: (i32, i32),
+    ) {
+        let size = self.state.size();
+        let cell = self.cache.metrics();
+        let right = (size.cols as u32 * cell.width) as i32;
+        let bottom = (size.rows as u32 * cell.height) as i32;
+        for layer in &pass.layers {
+            if let Some(bar) = &layer.bar {
+                bar.cut_out_of(margins, origin);
+            } else {
+                for region in &layer.regions {
+                    if region.left < 0
+                        || region.top < 0
+                        || region.right > right
+                        || region.bottom > bottom
+                    {
+                        cut_out(margins, region);
+                    }
+                }
+            }
         }
     }
 
@@ -642,28 +667,22 @@ impl App {
         &self,
         surface: &PaneSurface,
         held: &HeldOut,
-        window: (u32, u32),
-        origin: (i32, i32),
-        band: Option<Band>,
+        mut frame: FrameGrid,
     ) -> Option<BarRows> {
         if !surface.bar() {
             return None;
         }
         let cache = &self.pane_glyphs(surface.scale())?.cache;
-        let normal = self.cache.metrics();
-        let grid = self.state.size();
+        if surface.title().is_some() {
+            frame.bottom_extra = 0;
+        }
         Some(
             BarPlace {
                 held,
                 rows: surface.state().size().rows,
-                normal,
                 own: cache.metrics(),
                 text: cache.text_span(),
-                grid: (grid.cols, grid.rows),
-                window,
-                origin,
-                band,
-                extend: self.settings.padding_color_mode() == PaddingColor::Extend,
+                frame,
             }
             .rows(),
         )
@@ -688,7 +707,7 @@ impl App {
             }
             let window = self.surfaces.as_ref().map_or((0, 0), Surfaces::size);
             let band = self.padding_layout().band_origin(origin, normal);
-            let bar = self.bar_rows(surface, &held, window, origin, band)?;
+            let bar = self.bar_rows(surface, &held, self.frame_grid(window, origin, band))?;
             let top = f64::from(origin.1) + f64::from(held.content.pixels(normal).top);
             let pixel = bar.pixel(self.pointer.1, row)?;
             let own = self.pane_glyphs(surface.scale())?.cache.metrics();

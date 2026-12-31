@@ -207,7 +207,7 @@ pub struct TerminalConfig {
     pub padding_right: Option<f32>,
     pub padding_bottom: Option<f32>,
     pub padding_left: Option<f32>,
-    /// Centers the grid in the space left after padding; unset means `false`.
+    /// Centers rows vertically inside the padding. Columns are always centered.
     pub padding_balance: Option<bool>,
     /// Padding paint mode; unset means [`PaddingColor::Background`].
     pub padding_color: Option<PaddingColor>,

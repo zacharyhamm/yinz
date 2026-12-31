@@ -4930,7 +4930,7 @@ fn padding_test_metrics(width: u32, height: u32) -> crate::text::font::CellMetri
     }
 }
 
-/// Upstream `fit_grid`, written out independently of `PaddingLayout`.
+/// Expected grid and origin, written out independently of `PaddingLayout`.
 /// `sides` is (left, top, right, bottom) in physical pixels.
 fn padding_expected_fit(
     window: (u32, u32),
@@ -4943,9 +4943,9 @@ fn padding_expected_fit(
     let room_y = window.1.saturating_sub(top + bottom);
     let cols = (room_x / cell.0).clamp(1, 4096);
     let rows = (room_y / cell.1).clamp(1, 4096);
-    let (mut x, mut y) = (left, top);
+    let x = left + room_x.saturating_sub(cols * cell.0) / 2;
+    let mut y = top;
     if balance {
-        x += room_x.saturating_sub(cols * cell.0) / 2;
         y += room_y.saturating_sub(rows * cell.1) / 2;
     }
     (
@@ -5049,11 +5049,10 @@ fn padding_fit_grid_balance() {
                 origin
             );
             let leftover = (window.0 - 8 - 90, window.1 - 8 - 68);
-            let expected = if balance {
-                (6 + leftover.0 / 2, 3 + leftover.1 / 2)
-            } else {
-                (6, 3)
-            };
+            let expected = (
+                6 + leftover.0 / 2,
+                3 + if balance { leftover.1 / 2 } else { 0 },
+            );
             assert_eq!(origin, (expected.0 as i32, expected.1 as i32));
             // Leftover beyond the configured padding on each side of the grid;
             // balancing splits it with the odd pixel on the right/bottom.
@@ -5062,10 +5061,11 @@ fn padding_fit_grid_balance() {
                 window.0 - (origin.0 as u32 + 90) - 2,
                 window.1 - (origin.1 as u32 + 68) - 5,
             );
+            assert_eq!(far.0, near.0 + leftover.0 % 2);
             if balance {
-                assert_eq!(far, (near.0 + leftover.0 % 2, near.1 + leftover.1 % 2));
+                assert_eq!(far.1, near.1 + leftover.1 % 2);
             } else {
-                assert_eq!((near, far), ((0, 0), leftover));
+                assert_eq!((near.1, far.1), (0, leftover.1));
             }
         }
         // A window smaller than its padding keeps a 1x1 grid at a nonnegative origin.
@@ -5323,7 +5323,7 @@ fn padding_app_origin_tracks_reload_scale_and_balance() {
     let window = window_for(&app);
     let (grid, origin) = expected(&app, window, false);
     assert_eq!(app.content_origin(window), origin);
-    assert_eq!(origin, (6, 3));
+    assert_eq!(origin, (8, 3));
     assert_hits(&mut app, window, origin, grid);
     let generation = app.cache.generation();
     let selection = app.selection.range();
@@ -5355,7 +5355,7 @@ fn padding_app_origin_tracks_reload_scale_and_balance() {
     assert!(balanced_geometry.messages(Some(geometry)).is_empty());
     let (balanced_grid, balanced) = expected(&app, window, true);
     assert_eq!(balanced_grid, grid);
-    assert_eq!(balanced, (origin.0 + 5 / 2, origin.1 + 3 / 2));
+    assert_eq!(balanced, (origin.0, origin.1 + 3 / 2));
     assert_eq!(app.content_origin(window), balanced);
     assert_hits(&mut app, window, balanced, grid);
     assert_eq!(app.selection.range(), selection);
@@ -5519,6 +5519,111 @@ fn padding_painted(rects: &[crate::render::scene::Rect], x: i32, y: i32) -> Opti
 
 #[test]
 #[cfg(unix)]
+fn padding_fills_only_the_spare_pixels_inside_configured_padding() {
+    use yinz_types::structured_render::WireColor;
+
+    let mut app = switch_app(CliArgs::default());
+    let size = app.state.size();
+    let cell = app.cache.metrics();
+    let (w, h) = (
+        cell.width * size.cols as u32,
+        cell.height * size.rows as u32,
+    );
+    let (width, height) = (w as i32, h as i32);
+    let window = (w + 5, h + cell.height - 1);
+    let red = [200, 0, 0];
+    let blue = [0, 0, 200];
+    crate::testing::painter::Painter::apply(&mut app.state, |p| {
+        p.styled(1, 0, " ", |cell| cell.bg = WireColor::Rgb(200, 0, 0).pack());
+        p.styled(1, size.cols - 1, " ", |cell| {
+            cell.bg = WireColor::Rgb(0, 0, 200).pack()
+        });
+    });
+    let origin = app.content_origin(window);
+    assert_eq!(origin, (2, 0));
+    let grid = Geometry::calculate(window.0, window.1, app.padding_layout(), cell)
+        .unwrap()
+        .grid;
+    assert_eq!((grid.cols, grid.rows), (size.cols, size.rows));
+    let bottom = window.1 as i32 - 1;
+    let rects = app.padding_margins(window, origin);
+    for y in [height - 1, height, bottom] {
+        assert_eq!(padding_painted(&rects, -2, y), Some(red));
+        assert_eq!(padding_painted(&rects, width + 2, y), Some(blue));
+        assert_eq!(padding_painted(&rects, -3, y), None);
+        assert_eq!(padding_painted(&rects, width + 3, y), None);
+    }
+    assert_eq!(padding_painted(&rects, 0, bottom), Some(red));
+    assert_eq!(padding_painted(&rects, 0, bottom + 1), None);
+    app.pointer = (1.5 + f64::from(cell.width), 0.0);
+    assert_eq!(app.cell_at(window), (0, 0));
+    app.pointer.0 += 1.0;
+    assert_eq!(app.cell_at(window), (0, 1));
+    app.pointer = (f64::from(window.0 - 1), f64::from(window.1 - 1));
+    assert_eq!(app.cell_at(window), (1, size.cols - 1));
+    assert_eq!(app.content_origin((w, h)), (0, 0));
+    assert!(app.padding_margins((w, h), (0, 0)).is_empty());
+
+    app.settings.padding = Some(4.0);
+    app.settings.padding_left = Some(6.0);
+    let padded = (window.0 + 10, window.1 + 8);
+    let origin = app.content_origin(padded);
+    assert_eq!(origin, (8, 4));
+    assert_eq!(app.padding_margins(padded, origin), rects);
+    app.settings.padding_color = Some(PaddingColor::Extend);
+    let (margins, extra) = app.grid_margins(padded, origin);
+    assert_eq!((margins.left, margins.right, margins.top), (8, 7, 4));
+    assert_eq!((margins.bottom, extra), (cell.height + 3, cell.height - 1));
+    app.settings.padding_balance = Some(true);
+    assert_eq!(
+        app.content_origin(padded),
+        (8, 4 + (cell.height as i32 - 1) / 2)
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn padding_centres_normal_status_text_but_keeps_terminal_text_on_its_row() {
+    use yinz_types::input::native_terminal::ButtonDepth;
+    use yinz_types::structured_render::{
+        GeometryRecord, PaneRect, PANE_PLUGIN_UI, PANE_POPUP, PANE_SELECTABLE,
+    };
+
+    let mut app = switch_app(CliArgs::default());
+    app.settings.button_depth = Some(ButtonDepth::Lines(false));
+    let cell = app.cache.metrics();
+    let window = (18 * cell.width, 2 * cell.height + 13);
+    let draw = |app: &mut App, window| {
+        app.refresh_rows(Some(window)).unwrap().unwrap();
+        app.retained.rows()[1].glyphs[0].y
+    };
+    for (flags, shift) in [
+        (PANE_PLUGIN_UI, 6),
+        (PANE_SELECTABLE, 0),
+        (PANE_PLUGIN_UI | PANE_SELECTABLE, 0),
+        (PANE_PLUGIN_UI | PANE_POPUP, 0),
+    ] {
+        crate::testing::painter::Painter::apply_marking(&mut app.state, &mut app.retained, |p| {
+            p.geometry(&GeometryRecord {
+                panes: vec![PaneRect {
+                    cols: 18,
+                    y: 1,
+                    rows: 1,
+                    flags,
+                    ..Default::default()
+                }],
+            });
+            p.text(1, 3, "X");
+        });
+        let exact = (window.0, 2 * cell.height);
+        let y = draw(&mut app, exact);
+        assert_eq!(draw(&mut app, window), y + shift);
+        assert_eq!(draw(&mut app, exact), y);
+    }
+}
+
+#[test]
+#[cfg(unix)]
 fn extended_padding_margins_follow_mode_origin_remainder_and_transparency() {
     use yinz_types::input::native_terminal::PaddingColor;
     use yinz_types::structured_render::{WireColor, ATTR_REVERSE};
@@ -5577,7 +5682,10 @@ fn extended_padding_margins_follow_mode_origin_remainder_and_transparency() {
 
     for mode in [None, Some(PaddingColor::Background)] {
         app.settings.padding_color = mode;
-        assert!(app.padding_margins(window, origin).is_empty(), "{mode:?}");
+        let spare = app.padding_margins(window, origin);
+        assert_eq!(padding_painted(&spare, -2, -1), Some(red), "{mode:?}");
+        assert_eq!(padding_painted(&spare, -3, -1), None, "{mode:?}");
+        assert_eq!(padding_painted(&spare, -2, -2), None, "{mode:?}");
     }
 
     app.settings.padding_color = Some(PaddingColor::Extend);
@@ -14302,7 +14410,7 @@ fn notch_band_geometry_origins_and_pointer() {
             margins: Margins {
                 left: 10,
                 top: 12,
-                right: 10,
+                right: 3,
                 bottom: 4,
             },
             balance,
@@ -14311,8 +14419,9 @@ fn notch_band_geometry_origins_and_pointer() {
         // 1664 high: one band row, then (1664 - 64 - 4) / 30 = 53 rows.
         let geometry = Geometry::calculate(2560, 1664, layout, metrics).unwrap();
         assert_eq!(geometry.grid.rows, 54);
-        assert_eq!(geometry.grid.cols, (2560 - 20) / 20);
+        assert_eq!(geometry.grid.cols, (2560 - 13) / 20);
         let origin = layout.origin(2560, 1664, geometry.grid, metrics);
+        assert_eq!(origin.0, 13, "the band shares the centred columns");
         assert_eq!(origin.1, 64 - 30, "rows are not balanced vertically");
         let first = layout.band_origin(origin, metrics).unwrap();
         assert_eq!(first.origin, (origin.0, 17));

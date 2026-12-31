@@ -104,7 +104,7 @@ pub struct PaneLayer<'a> {
     /// Which of the pass's atlases has this pane's glyphs.
     pub atlas: usize,
     pub rows: &'a [crate::render::scene::RowScene],
-    /// The pane's pixels right of and below its last whole cell.
+    /// Colours that continue past the pane's whole cells.
     pub fill: Vec<crate::render::scene::Rect>,
     /// Where the pane's first cell is, from the base grid's origin.
     pub origin: (i32, i32),

@@ -295,8 +295,7 @@ impl App {
             return false;
         };
         let previous = self.tabs.snapshots.get(&nav.active);
-        let cell = self.cache.metrics();
-        let extend = self.settings.padding_color_mode() == PaddingColor::Extend;
+        let frame = self.frame_grid(size, origin, band);
         let panes = &self.state.geometry().panes;
         let mut bars = vec![];
         for (grid, pane) in grids.panes.iter().zip(panes) {
@@ -319,30 +318,18 @@ impl App {
                     continue;
                 }
             }
-            let top = u32::from(pane.content_y());
-            let bottom = top + u32::from(pane.content_rows());
-            let edge = |row: u32| match band {
-                Some(_) if row == 0 => 0,
-                Some(band) if row < band.rows => band.origin.1 + (row * band.pitch) as i32,
-                Some(band) if row == band.rows => band.height as i32,
-                None if extend && row == 0 => 0,
-                _ if extend && row as usize == self.state.size().rows => size.1 as i32,
-                _ => origin.1 + (row * cell.height) as i32,
-            };
-            let extend_sides = extend || band.is_some_and(|band| top < band.rows);
-            let column = |col: u32| match col {
-                0 if extend_sides => 0,
-                _ if extend_sides && col as usize == self.state.size().cols => size.0 as i32,
-                _ => origin.0 + (col * cell.width) as i32,
-            };
-            let left = u32::from(pane.content_x());
-            let right = left + u32::from(pane.content_cols());
-            if edge(bottom) > edge(top) && column(right) > column(left) {
+            let left = usize::from(pane.content_x());
+            let top = usize::from(pane.content_y());
+            let region = frame.region(
+                left..left + usize::from(pane.content_cols()),
+                top..top + usize::from(pane.content_rows()),
+            );
+            if !region.is_empty() {
                 let area = Rect {
-                    x: column(left),
-                    y: edge(top),
-                    width: (column(right) - column(left)) as u32,
-                    height: (edge(bottom) - edge(top)) as u32,
+                    x: region.left,
+                    y: region.top,
+                    width: (region.right - region.left) as u32,
+                    height: (region.bottom - region.top) as u32,
                     color: self.paints.background,
                 };
                 // While the plugin catches up with a group edit, carry only

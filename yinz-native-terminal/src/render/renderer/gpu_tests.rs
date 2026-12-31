@@ -18,7 +18,7 @@ fn first_usable_device<T>(attempts: impl Iterator<Item = Result<T>>) -> T {
     panic!("No usable EGL device:\n{}", failures.join("\n"));
 }
 
-fn with_renderer(test: impl FnOnce(&mut Renderer)) {
+pub(crate) fn with_renderer(test: impl FnOnce(&mut Renderer)) {
     use anyhow::Context;
     use glutin::api::egl::{device::Device, display::Display};
 
@@ -239,13 +239,17 @@ fn draw_and_read(
 }
 
 fn read_framebuffer(renderer: &Renderer) -> Vec<u8> {
-    let mut pixels = vec![0; 768 * 384 * 4];
+    read_target(renderer, (768, 384))
+}
+
+pub(crate) fn read_target(renderer: &Renderer, (width, height): (u32, u32)) -> Vec<u8> {
+    let mut pixels = vec![0; (width * height * 4) as usize];
     unsafe {
         renderer.gl.read_pixels(
             0,
             0,
-            768,
-            384,
+            width as i32,
+            height as i32,
             glow::RGBA,
             glow::UNSIGNED_BYTE,
             glow::PixelPackData::Slice(Some(&mut pixels)),
@@ -3780,7 +3784,7 @@ fn title_drawn(
     popup: bool,
     lines: Vec<crate::render::scene::Rect>,
 ) -> (Vec<u8>, BarRows) {
-    use crate::render::bar_rows::BarPlace;
+    use crate::render::bar_rows::{BarPlace, FrameGrid};
     use crate::render::scene::{BlinkPhase, CursorOptions, HeldOut, SceneInputs};
     use yinz_types::structured_render::{PaneRect, PANE_POPUP};
     let paints = crate::emulation::color::Paints::default();
@@ -3820,14 +3824,17 @@ fn title_drawn(
     let rows = BarPlace {
         held: &held,
         rows: bar.size().rows,
-        normal: scene.normal.metrics(),
         own: compact,
         text: scene.compact.text_span(),
-        grid: (14, 6),
-        window: (768, 384),
-        origin,
-        band,
-        extend: false,
+        frame: FrameGrid {
+            normal: scene.normal.metrics(),
+            grid: scene.base.size(),
+            window_width: 768,
+            origin,
+            band,
+            margins: Default::default(),
+            bottom_extra: 0,
+        },
     }
     .rows();
     let bevelled = (0..bar.size().rows).any(|row| crate::render::scene::has_buttons(bar, row));

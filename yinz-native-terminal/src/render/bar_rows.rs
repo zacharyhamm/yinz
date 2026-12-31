@@ -3,9 +3,11 @@
 //! The bar is laid out in rows of the frame, which are usually higher than its own. The window centres
 //! the bar's rows in that height. Beside a notch it spaces them by their own height, not by that
 //! of the frame's rows, whose edges would cut through the bar's letters.
+use crate::emulation::screen_buffer::TermSize;
 use crate::render::renderer::Band;
 use crate::render::scene::{
-    band_rects, centred, cut_out, row_places, HeldOut, PixelRect, Rect, RowPlace, Transparency,
+    band_rects, centred, cut_out, row_places, HeldOut, Margins, PixelRect, Rect, RowPlace,
+    Transparency,
 };
 use crate::text::font::{CellMetrics, TextSpan};
 use std::ops::Range;
@@ -16,19 +18,26 @@ pub(crate) struct BarPlace<'a> {
     pub held: &'a HeldOut,
     /// The bar's own number of rows.
     pub rows: usize,
-    pub normal: CellMetrics,
     /// The bar's own cell.
     pub own: CellMetrics,
     /// The rows of the bar's cell that its letters use.
     pub text: TextSpan,
-    /// The frame's columns and rows.
-    pub grid: (usize, usize),
-    pub window: (u32, u32),
+    pub frame: FrameGrid,
+}
+
+/// The grid shared by scaled panes, bars, their hit targets and cached tab previews.
+#[derive(Clone, Copy)]
+pub(crate) struct FrameGrid {
+    pub normal: CellMetrics,
+    pub grid: TermSize,
+    pub window_width: u32,
     /// The frame's origin in the window. Its rows in `band` have their own.
     pub origin: (i32, i32),
     pub band: Option<Band>,
-    /// Whether the window's padding continues the colours beside it.
-    pub extend: bool,
+    /// How far the cells' colours continue past the grid.
+    pub margins: Margins,
+    /// Part of the bottom margin available to centre the last row's text.
+    pub bottom_extra: u32,
 }
 
 /// Bar rows drawn `pitch` apart: those in the notch band, or those outside it.
@@ -62,7 +71,45 @@ pub(crate) struct BarRows {
     pub parts: Vec<BarPart>,
 }
 
-impl BarPlace<'_> {
+impl FrameGrid {
+    /// A scaled pane owns the fill beside its visible edges. Apply this to the
+    /// pieces left after cutting out any panes in front of it, too.
+    pub(crate) fn extend_pane(&self, region: &mut PixelRect) {
+        if region.left == 0 {
+            region.left -= self.margins.left as i32;
+        }
+        if region.right == (self.grid.cols as u32 * self.normal.width) as i32 {
+            region.right += self.margins.right as i32;
+        }
+        if region.top == 0 && self.band.is_none() {
+            region.top -= self.margins.top as i32;
+        }
+        if region.bottom == (self.grid.rows as u32 * self.normal.height) as i32 {
+            region.bottom += self.margins.bottom as i32;
+        }
+    }
+
+    /// Pixels around the surface's own whole cells, including partial cells
+    /// inside the pane on its right and bottom.
+    pub(crate) fn pane_margins(
+        &self,
+        mut area: PixelRect,
+        size: TermSize,
+        cell: CellMetrics,
+    ) -> Margins {
+        let (x, y) = (area.left, area.top);
+        self.extend_pane(&mut area);
+        let left_over = |length: i32, cells: usize, pixels: u32| {
+            (length.max(0) as u32).saturating_sub(cells as u32 * pixels)
+        };
+        Margins {
+            left: (x - area.left) as u32,
+            top: (y - area.top) as u32,
+            right: left_over(area.right - x, size.cols, cell.width),
+            bottom: left_over(area.bottom - y, size.rows, cell.height),
+        }
+    }
+
     /// The window's y where the frame's row `row` starts, or where the rows above it end if
     /// `below` is false. The two differ at the edges of the band and of the grid.
     fn edge(&self, row: usize, below: bool) -> i32 {
@@ -73,29 +120,63 @@ impl BarPlace<'_> {
                 band.origin.1 + (row as u32 * band.pitch) as i32
             },
             Some(band) if row == band.rows as usize => band.height as i32,
-            None if self.extend && below && row == 0 => 0,
-            _ if self.extend && !below && row == self.grid.1 => self.window.1 as i32,
+            None if below && row == 0 => whole - self.margins.top as i32,
+            _ if !below && row == self.grid.rows => whole + self.margins.bottom as i32,
             _ => whole,
         }
     }
 
+    fn column(&self, col: usize) -> i32 {
+        self.origin.0 + (col as u32 * self.normal.width) as i32
+    }
+
+    /// The pixels painted by this part of the bar. A notch band always spans the window.
+    pub(crate) fn region(&self, cols: Range<usize>, rows: Range<usize>) -> PixelRect {
+        let band = self
+            .band
+            .is_some_and(|band| rows.start < band.rows as usize);
+        PixelRect {
+            left: match cols.start {
+                0 if band => 0,
+                0 => self.origin.0 - self.margins.left as i32,
+                col => self.column(col),
+            },
+            right: match cols.end {
+                col if col != self.grid.cols => self.column(col),
+                _ if band => self.window_width as i32,
+                col => self.column(col) + self.margins.right as i32,
+            },
+            top: self.edge(rows.start, true),
+            bottom: self.edge(rows.end, false),
+        }
+    }
+}
+
+impl BarPlace<'_> {
     fn part(&self, base: Range<usize>, rows: Range<usize>) -> Option<BarPart> {
         if base.is_empty() || rows.is_empty() {
             return None;
         }
-        let in_band = self.band.filter(|band| base.end <= band.rows as usize);
-        let span = self.edge(base.start, true)..self.edge(base.end, false);
-        // Rows share the whole band only if the bar has all of it, and never the padding.
+        let frame = self.frame;
+        let in_band = frame.band.filter(|band| base.end <= band.rows as usize);
+        let span = frame.edge(base.start, true)..frame.edge(base.end, false);
+        // Rows share the whole band only if the bar has all of it. A bar
+        // along the bottom shares the spare height, excluding configured padding.
         let (top, bottom) = match in_band {
             Some(band) if base == (0..band.rows as usize) => (0, band.height as i32),
             Some(band) => (
                 band.origin.1 + (base.start as u32 * band.pitch) as i32,
                 band.origin.1 + (base.end as u32 * band.pitch) as i32,
             ),
-            None => (
-                self.origin.1 + (base.start as u32 * self.normal.height) as i32,
-                self.origin.1 + (base.end as u32 * self.normal.height) as i32,
-            ),
+            None => {
+                let y = |row: usize| frame.origin.1 + (row as u32 * frame.normal.height) as i32;
+                let extra = if base.end == frame.grid.rows {
+                    frame.bottom_extra
+                } else {
+                    0
+                };
+                (y(base.start), y(base.end) + extra as i32)
+            },
         };
         let (count, cell) = (rows.len() as u32, self.own.height.max(1));
         let height = (bottom - top).max(0) as u32;
@@ -106,26 +187,14 @@ impl BarPlace<'_> {
             .regions(CellMetrics {
                 width: 1,
                 height: 1,
-                ..self.normal
+                ..frame.normal
             })
             .into_iter()
             .filter_map(|cells| {
                 let start = base.start.max(cells.top as usize);
                 let end = base.end.min(cells.bottom as usize);
-                let column = |col: i32| self.origin.0 + col * self.normal.width as i32;
-                let extend = self.extend || in_band.is_some();
-                (start < end).then(|| PixelRect {
-                    left: match cells.left {
-                        0 if extend => 0,
-                        col => column(col),
-                    },
-                    right: match cells.right {
-                        col if extend && col as usize == self.grid.0 => self.window.0 as i32,
-                        col => column(col),
-                    },
-                    top: self.edge(start, true),
-                    bottom: self.edge(end, false),
-                })
+                (start < end)
+                    .then(|| frame.region(cells.left as usize..cells.right as usize, start..end))
             })
             .filter(|region| !region.is_empty())
             .collect();
@@ -144,11 +213,11 @@ impl BarPlace<'_> {
     pub(crate) fn rows(&self) -> BarRows {
         let content = self.held.content;
         let end = content.y + content.rows;
-        let band = self.band.map_or(0, |band| band.rows as usize);
+        let band = self.frame.band.map_or(0, |band| band.rows as usize);
         let edge = band.clamp(content.y, end);
         let size = |metrics: CellMetrics| (metrics.width as u16, metrics.height as u16);
         let inside = CellDensity {
-            normal: size(self.normal),
+            normal: size(self.frame.normal),
             cell: size(self.own),
         }
         .band_split(content.rows as u16, (edge - content.y) as u16)
@@ -158,11 +227,10 @@ impl BarPlace<'_> {
         .min(self.rows);
         // With nothing of the pane below the band, every row is in it.
         let inside = if edge == end { self.rows } else { inside };
-        let column = |col: usize| self.origin.0 + (col as u32 * self.normal.width) as i32;
         let mut parts: Vec<_> = self.part(content.y..edge, 0..inside).into_iter().collect();
         // Outside a notch each group or tab row has its own frame row. Centring
         // them together puts all spare pixels above the groups and below the tabs.
-        if end - edge == self.rows - inside && self.own.height < self.normal.height {
+        if end - edge == self.rows - inside && self.own.height < self.frame.normal.height {
             parts.extend(
                 (edge..end)
                     .zip(inside..self.rows)
@@ -172,8 +240,8 @@ impl BarPlace<'_> {
             parts.extend(self.part(edge..end, inside..self.rows));
         }
         BarRows {
-            left: column(content.x),
-            right: column(content.x + content.cols),
+            left: self.frame.column(content.x),
+            right: self.frame.column(content.x + content.cols),
             cell: self.own.height.max(1),
             parts,
         }

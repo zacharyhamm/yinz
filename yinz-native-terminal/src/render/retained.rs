@@ -183,9 +183,9 @@ impl RetainedScene {
             self.everything = true;
         }
         if edges.is_none() {
-            // Labels end where a cut row does. Only edges depend on the other places, which change
-            // with every pixel of the window.
-            places.retain(|place| place.slot.is_some() || place.right < 0);
+            // Keep text positioning and clipping even with flat buttons.
+            places
+                .retain(|place| place.slot.is_some() || place.right < 0 || place.text_offset != 0);
         }
         if places == self.places {
             return;

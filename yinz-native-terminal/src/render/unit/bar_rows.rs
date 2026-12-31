@@ -42,17 +42,32 @@ fn place(height: usize, band: Option<Band>, covers: Vec<CellRect>, extend: bool)
     BarPlace {
         held: &held,
         rows: height * 20 / 16,
-        normal: metrics(10, 20),
         own: metrics(8, 16),
         text: TEXT,
-        grid: (COLS, ROWS),
-        window: (650, 420),
-        origin: (
-            5,
-            band.map_or(7, |band| band.height as i32 - band.rows as i32 * 20),
-        ),
-        band,
-        extend,
+        frame: FrameGrid {
+            normal: metrics(10, 20),
+            grid: TermSize {
+                cols: COLS,
+                rows: ROWS,
+            },
+            window_width: 650,
+            origin: (
+                5,
+                band.map_or(7, |band| band.height as i32 - band.rows as i32 * 20),
+            ),
+            band,
+            margins: if extend {
+                Margins {
+                    left: 5,
+                    top: 7,
+                    right: 5,
+                    bottom: 13,
+                }
+            } else {
+                Margins::default()
+            },
+            bottom_extra: 0,
+        },
     }
     .rows()
 }

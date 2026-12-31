@@ -166,6 +166,27 @@ impl Fixture {
         self.app.sync_pane_surfaces();
     }
 
+    fn bottom_bar(&mut self, rows: u16) {
+        self.geometry.panes = vec![
+            PaneRect {
+                cols: 20,
+                rows: 6 - rows,
+                flags: PANE_FOCUSED,
+                ..Default::default()
+            },
+            PaneRect {
+                y: 6 - rows,
+                cols: 20,
+                rows,
+                flags: PANE_PLUGIN_UI,
+                ..Default::default()
+            },
+        ];
+        self.fill(0);
+        self.grids.panes[PANE].bar = true;
+        self.grids.panes[PANE].cursor = None;
+    }
+
     fn move_split_right(&mut self, cols: u16) {
         self.geometry.panes[0].cols += cols;
         self.geometry.panes[PANE].x += cols;
@@ -1334,29 +1355,35 @@ fn a_press_beside_the_tabs_takes_the_line_that_the_window_moved_there() {
 fn compact_tab_bar_at_the_bottom_takes_the_pointer_below_it() {
     let mut fixture = Fixture::new();
     for rows in [1, 2] {
-        fixture.geometry.panes = vec![
-            PaneRect {
-                cols: 20,
-                rows: 6 - rows,
-                flags: PANE_FOCUSED,
-                ..Default::default()
-            },
-            PaneRect {
-                y: 6 - rows,
-                cols: 20,
-                rows,
-                ..Default::default()
-            },
-        ];
-        fixture.fill(0);
-        fixture.grids.panes[PANE].bar = true;
-        fixture.grids.panes[PANE].cursor = None;
+        fixture.bottom_bar(rows);
         fixture.frame();
         let id = fixture.surface();
-        fixture
+        let cell = fixture.app.cache.metrics();
+        let size = (20 * cell.width + 5, 6 * cell.height + 13);
+        let origin = fixture.app.content_origin(size);
+        let areas = fixture
             .app
-            .refresh_pane_surfaces(None, (900, 600), (0, 0), None, Instant::now());
+            .refresh_pane_surfaces(None, size, origin, None, Instant::now());
+        let pass = fixture.app.pane_pass(&areas, size, origin, None).unwrap();
+        let bar = pass.layers[0].bar.as_ref().unwrap();
+        let part = bar.parts.last().unwrap();
+        assert_eq!(bar.left, 2);
+        assert_eq!(part.span, (5 * cell.height) as i32..size.1 as i32);
+        assert_eq!(
+            part.first,
+            part.span.start + (cell.height + 13 - bar.cell) as i32 / 2
+        );
+        let region = &part.regions[0];
+        assert_eq!(
+            (region.left, region.right, region.bottom),
+            (0, size.0 as i32, size.1 as i32)
+        );
         let last = fixture.size().1 - 1;
+        assert_eq!(
+            bar.pixel(f64::from(size.1 - 1), 5),
+            Some(((last + 1) as u32 * bar.cell - 1) as f64)
+        );
+        drop(pass);
         let bottom = i32::from(rows * fixture.grids.metrics.normal.1);
         for y in [bottom - 1, bottom, bottom + 3, bottom + 200] {
             fixture.point(0, y);
@@ -1379,6 +1406,166 @@ fn compact_tab_bar_at_the_bottom_takes_the_pointer_below_it() {
             left_button(&mut fixture.app, ElementState::Released);
         }
     }
+}
+
+#[test]
+fn scaled_pane_fills_its_outer_edges_only_where_a_popup_does_not_cover_it() {
+    use crate::render::scene::Rect;
+
+    let mut fixture = Fixture::new();
+    fixture.geometry.panes[PANE] = PaneRect {
+        x: 10,
+        cols: 10,
+        rows: 6,
+        ..Default::default()
+    };
+    fixture.geometry.panes.push(PaneRect {
+        x: 19,
+        y: 5,
+        cols: 1,
+        rows: 1,
+        flags: PANE_POPUP,
+        ..Default::default()
+    });
+    fixture.grids.panes.push(PaneGrid::default());
+    fixture.fill(0);
+    fixture.grids.panes[PANE].cells.fill(WireCell {
+        bg: WireColor::Rgb(20, 40, 60).pack(),
+        ..WireCell::BLANK
+    });
+    fixture.frame();
+    let app = &mut fixture.app;
+    let cell = app.cache.metrics();
+    let size = (20 * cell.width + 5, 6 * cell.height + 13);
+    let origin = app.content_origin(size);
+    let areas = app.refresh_pane_surfaces(None, size, origin, None, Instant::now());
+    let pass = app.pane_pass(&areas, size, origin, None).unwrap();
+    let layer = &pass.layers[0];
+    let (right, bottom) = (size.0 as i32 - origin.0, size.1 as i32);
+    let x = right - layer.origin.0 - 1;
+    assert_eq!(padding_painted(&layer.fill, x, 0), Some([20, 40, 60]));
+    assert_eq!(
+        padding_painted(&layer.fill, 0, bottom - 1),
+        Some([20, 40, 60])
+    );
+    assert_eq!(padding_painted(&layer.fill, -1, bottom - 1), None);
+    // Only the popup's part of the base grid's right edge should remain.
+    let mut margins = vec![Rect {
+        x: right - 3,
+        y: 0,
+        width: 3,
+        height: size.1,
+        color: [200, 0, 0],
+    }];
+    app.cut_out_panes(&pass, &mut margins, origin);
+    assert_eq!(padding_painted(&margins, right - 1, 0), None);
+    assert_eq!(
+        padding_painted(&margins, right - 1, bottom - 1),
+        Some([200, 0, 0])
+    );
+}
+
+/// The hidden base grid is red beneath a bar whose left half is transparent.
+/// Both its cells and the spare pixels beside and below them must show the image.
+#[test]
+#[cfg(target_os = "linux")]
+fn background_image_continues_through_side_fills_and_the_taller_status_bar() {
+    use crate::render::image_io::Image;
+    use crate::render::renderer::gpu_tests::{read_target, with_renderer};
+    use yinz_types::input::native_terminal::OpacityMode;
+
+    let mut fixture = Fixture::new();
+    fixture.bottom_bar(1);
+    let red = WireCell {
+        bg: WireColor::Rgb(200, 0, 0).pack(),
+        ..WireCell::BLANK
+    };
+    let grid = &mut fixture.grids.panes[PANE];
+    grid.cells.fill(WireCell::BLANK);
+    grid.cells[usize::from(grid.size.0) / 2..].fill(red);
+    fixture.grids.metrics.epoch += 1;
+    let mut builder = FrameBuilder::new(20, 6, fixture.seq + 1);
+    for row in 0..5 {
+        builder.push_row(row, 0, &[WireCell::BLANK; 20]);
+    }
+    builder.push_row(5, 0, &[red; 20]);
+    builder.push_geometry(&fixture.geometry);
+    builder.push_pane_grids(&fixture.grids);
+    fixture.apply(&builder.finish());
+    let app = &mut fixture.app;
+    app.paints.background = [0, 0, 0];
+    app.transparency_available = false;
+    app.set_background_visibility(true);
+    app.settings.opacity = Some(0.5);
+    let cell = app.cache.metrics();
+    let size = (20 * cell.width + 5, 6 * cell.height + 13);
+    let origin = app.content_origin(size);
+    let image = Image {
+        width: 8,
+        height: 8,
+        pixels: (0..64)
+            .flat_map(|at| {
+                if at % 8 < 4 {
+                    [0, 200, 0, 255]
+                } else {
+                    [0, 0, 200, 255]
+                }
+            })
+            .collect(),
+    };
+    with_renderer(|renderer| {
+        renderer.set_background(Some(&image)).unwrap();
+        for mode in [OpacityMode::Background, OpacityMode::Everything] {
+            app.settings.opacity_mode = Some(mode);
+            let refreshed = app.refresh_rows(Some(size)).unwrap().unwrap();
+            let mut margins = app.padding_margins(size, origin);
+            assert_eq!(
+                padding_painted(&margins, -1, size.1 as i32 - 1),
+                Some([200, 0, 0])
+            );
+            let pass = app.pane_pass(&refreshed.panes, size, origin, None).unwrap();
+            app.cut_out_panes(&pass, &mut margins, origin);
+            renderer.draw_retained(
+                &app.retained,
+                app.cache.atlases(),
+                size,
+                Frame {
+                    origin,
+                    margins: &margins,
+                    background: app.background.shown(),
+                    panes: Some(&pass),
+                    ..Default::default()
+                },
+            );
+            let pixels = read_target(renderer, size);
+            let check = |x: u32, y: u32, expected: [u8; 4]| {
+                let start = ((size.1 - 1 - y) * size.0 + x) as usize * 4;
+                let actual = &pixels[start..start + 4];
+                assert!(
+                    actual.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 1),
+                    "{mode:?} ({x}, {y}): {actual:?}, expected {expected:?}"
+                );
+            };
+            let right = match mode {
+                OpacityMode::Background => [200, 0, 0, 255],
+                OpacityMode::Everything => [100, 0, 100, 255],
+            };
+            for y in 0..size.1 {
+                for x in 0..=cell.width {
+                    check(x, y, [0, 100, 0, 255]);
+                    check(
+                        size.0 - 1 - x,
+                        y,
+                        if y < 5 * cell.height {
+                            [0, 0, 100, 255]
+                        } else {
+                            right
+                        },
+                    );
+                }
+            }
+        }
+    });
 }
 
 /// A session keeps a new client's tab bar at its height until the window says whether it has a

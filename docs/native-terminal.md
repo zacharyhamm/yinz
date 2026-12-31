@@ -211,11 +211,16 @@ of a new window, Yinz uses the first available size.
 The compositor may grant a different size. The initial layout must
 fit 120×40 unless you override it with `--cols` and `--rows`.
 
+At any window size, Yinz centers the columns inside the configured padding.
+If the window leaves less than a cell to spare, the panes' edge colors fill
+the sides and the status bar grows to use the remaining height. Without a
+status bar, the last row's background fills the space below it.
+
 | Setting | Effect |
 | --- | --- |
 | `padding` | Set all sides to 0–256 logical pixels (default 0). `padding_top`, `padding_right`, `padding_bottom` and `padding_left` win even over later shorthand. |
-| `padding_balance true` | Center the grid. By default extra pixels go to the right and bottom. |
-| `padding_color` | `"background"` (default) uses the window background. `"extend"` continues edge-cell backgrounds into the padding. |
+| `padding_balance true` | Split extra height between the top and bottom of the grid. By default it all goes to the bottom. |
+| `padding_color` | `"background"` (default) uses the window background for configured padding. `"extend"` continues edge-cell backgrounds into that padding too. |
 | `minimum_contrast` | Adjust displayed text toward black or white for a target ratio of 1–21 (1 disables adjustment). Stored colors stay unchanged. |
 | `opacity` | Window opacity from 0 to 1 (default 1). Session `background_opacity` controls overlays separately. |
 | `opacity_mode` | `"background"` (default) fades the default background. `"everything"` fades the whole scene including text and images. |
@@ -248,7 +253,9 @@ terminal {
 
 Give a full path or one that starts with `~/`, on the window's machine.
 The picture fills the window, keeping its proportions and cutting off
-what doesn't fit. Photos follow the orientation their camera recorded.
+what doesn't fit. The side fills and the extra height of the status bar
+show the picture with the same opacity as the cells they extend.
+Photos follow the orientation their camera recorded.
 Each side can have up to 8192 pixels. A replaced file appears when the
 window next reloads its configuration or reopens. An empty path turns
 off a picture set in an earlier file.

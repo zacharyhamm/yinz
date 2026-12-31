@@ -1409,8 +1409,10 @@ pub(crate) fn text_row(
 fn collect_cells(context: &RowContext<'_>, row: usize, row_paints: &mut Vec<RowCell>) {
     let (state, paints) = (context.state, context.paints);
     row_paints.clear();
-    let faces = context
-        .centred_place(row)
+    let place = context.places.iter().find(|place| place.row == row);
+    let offset = place.map_or(0, |place| place.text_offset);
+    let faces = place
+        .filter(|place| place.slot.is_some())
         .map(|_| context.centering.faces(state, row));
     for col in 0..context.size.cols {
         let composed = context
@@ -1460,7 +1462,7 @@ fn collect_cells(context: &RowContext<'_>, row: usize, row_paints: &mut Vec<RowC
             paint.draw_glyph = false;
         }
 
-        let down = context.centering.at(row, col);
+        let down = offset + context.centering.at(row, col);
         let face = faces.as_ref().map(|faces| {
             let (row, col) = faces[col];
             (state.screen().cell(row, col), state.occupancy(row, col))

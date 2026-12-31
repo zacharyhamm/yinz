@@ -21,6 +21,7 @@ use crate::input::composition::{Composition, Preedit, Reaction};
 use crate::input::{keyboard, links};
 use crate::platform::Platform;
 use crate::render::atlas::GlyphCache;
+use crate::render::bar_rows::FrameGrid;
 use crate::render::cursor_trail::{CursorTrail, TrailMesh};
 use crate::render::pacing::{Decision, Pacer};
 use crate::render::renderer::{Band, Frame, Renderer, SwipeSide};
@@ -2238,9 +2239,8 @@ impl PaddingLayout {
         }
     }
 
-    /// Top-left pixel of the grid inside a `width`×`height` window. Balancing
-    /// adds half of the leftover room on each axis; integer division leaves
-    /// an odd pixel on the right or bottom.
+    /// Centre the columns and leave spare height for the status bar, unless
+    /// vertical balancing is enabled. An odd pixel goes on the right or bottom.
     ///
     /// With a band this is the origin of every row below it: it puts the first
     /// of them at the band's bottom edge, and rows are not balanced
@@ -2253,11 +2253,12 @@ impl PaddingLayout {
         grid: Size,
         metrics: crate::text::font::CellMetrics,
     ) -> (i32, i32) {
-        let (mut x, mut y) = (self.margins.left, self.margins.top);
+        let room_x = width.saturating_sub(self.horizontal());
+        let x = self.margins.left
+            + room_x.saturating_sub((grid.cols as u32).saturating_mul(metrics.width.max(1))) / 2;
+        let mut y = self.margins.top;
         if self.balance {
-            let room_x = width.saturating_sub(self.horizontal());
             let room_y = height.saturating_sub(self.vertical());
-            x += room_x.saturating_sub((grid.cols as u32).saturating_mul(metrics.width.max(1))) / 2;
             y +=
                 room_y.saturating_sub((grid.rows as u32).saturating_mul(metrics.height.max(1))) / 2;
         }
@@ -2324,6 +2325,28 @@ fn padding_layout(settings: &TerminalConfig, scale: f64) -> PaddingLayout {
         balance: settings.padding_balance_enabled(),
         band: None,
     }
+}
+
+/// Side fills only change a button if it touches that edge. Skip ordinary
+/// terminal rows so a few spare pixels don't make each draw scan the whole grid.
+fn margin_buttons(
+    state: &TerminalState,
+    first: usize,
+    cell: crate::text::font::CellMetrics,
+    margins: Margins,
+) -> Vec<crate::render::scene::RowPlace> {
+    let size = state.size();
+    if margins == Margins::default() || size.cols == 0 {
+        return Vec::new();
+    }
+    let mut places = crate::render::scene::margin_places(size, first, cell, margins);
+    places.retain(|place| {
+        let button = |col| state.screen().cell(place.row, col).button().is_some();
+        place.span.len() != cell.height as usize
+            || (place.left > 0 && button(0))
+            || (place.right > 0 && button(size.cols - 1))
+    });
+    places
 }
 
 fn correction_bounds(
@@ -4335,15 +4358,39 @@ impl App {
         origin: (i32, i32),
     ) -> Vec<crate::render::scene::RowPlace> {
         let mut places = band.map_or_else(Vec::new, |band| self.band_places(band, target, origin));
-        if self.settings.padding_color_mode() == PaddingColor::Extend {
-            places.extend(crate::render::scene::margin_places(
-                self.state.size(),
-                band.map_or(0, |band| band.rows as usize),
-                self.cache.metrics(),
-                self.grid_margins(target, origin),
-            ));
+        let (margins, extra) = self.grid_margins(target, origin);
+        let first = band.map_or(0, |band| band.rows as usize);
+        let mut padded = margin_buttons(&self.state, first, self.cache.metrics(), margins);
+        if extra > 0
+            && self.base_bottom_bar()
+            && let Some(last) = padded.last_mut()
+        {
+            last.text_offset = (extra / 2) as i32;
         }
+        places.extend(padded);
         places
+    }
+
+    /// A normal-size bar has no separate grid or bar flag. Only move a whole
+    /// unobscured row of borderless, non-selectable UI along the bottom edge.
+    fn base_bottom_bar(&self) -> bool {
+        let size = self.state.size();
+        self.state
+            .geometry()
+            .panes
+            .iter()
+            .rev()
+            .find(|pane| usize::from(pane.y) + usize::from(pane.rows) == size.rows)
+            .is_some_and(|pane| {
+                pane.plugin_ui()
+                    && !pane.selectable()
+                    && !pane.floating()
+                    && !pane.popup()
+                    && !pane.framed()
+                    && pane.y > 0
+                    && pane.content_x() == 0
+                    && usize::from(pane.content_cols()) == size.cols
+            })
     }
 
     /// The edges of buttons, or `None` if they have none. They grow with the text.
@@ -4387,8 +4434,11 @@ impl App {
         rects
     }
 
-    /// The space around the drawn grid at `origin`.
-    fn grid_margins(&self, target: (u32, u32), origin: (i32, i32)) -> Margins {
+    /// How far the drawn grid's edge colours continue, and how much of the
+    /// bottom margin can enlarge a bar. Partial cells inside the configured
+    /// padding always take the edge colours. Only `extend` fills the padding too.
+    fn grid_margins(&self, target: (u32, u32), origin: (i32, i32)) -> (Margins, u32) {
+        let extend = self.settings.padding_color_mode() == PaddingColor::Extend;
         let grid = self.state.size();
         let metrics = self.cache.metrics();
         let grid_width = metrics.width.saturating_mul(grid.cols as u32);
@@ -4396,41 +4446,71 @@ impl App {
         let (left, top) = (origin.0.max(0) as u32, origin.1.max(0) as u32);
         // The grid can start above the window in notch mode.
         let grid_bottom = i64::from(origin.1) + i64::from(grid_height);
-        Margins {
+        let margins = Margins {
             left,
             top,
             right: target.0.saturating_sub(left.saturating_add(grid_width)),
             bottom: (i64::from(target.1) - grid_bottom).max(0) as u32,
+        };
+        let padding = padding_layout(&self.settings, self.scale).margins;
+        // A frame can still have the previous grid during resize. Don't grow
+        // its edge cells by whole rows or columns while waiting for the server.
+        let spare = |margin: u32, inset: u32, cell: u32| {
+            let pixels = margin.saturating_sub(inset);
+            if pixels < cell {
+                pixels
+            } else {
+                0
+            }
+        };
+        let spare = Margins {
+            left: spare(margins.left, padding.left, metrics.width),
+            right: spare(margins.right, padding.right, metrics.width),
+            top: spare(margins.top, padding.top, metrics.height),
+            bottom: spare(margins.bottom, padding.bottom, metrics.height),
+        };
+        (if extend { margins } else { spare }, spare.bottom)
+    }
+
+    /// Bars and their hit targets share the grid's edges, even while the
+    /// window is borrowed for drawing. Only spare pixels enlarge the last row.
+    fn frame_grid(&self, target: (u32, u32), origin: (i32, i32), band: Option<Band>) -> FrameGrid {
+        let (margins, bottom_extra) = self.grid_margins(target, origin);
+        FrameGrid {
+            normal: self.cache.metrics(),
+            grid: self.state.size(),
+            window_width: target.0,
+            origin,
+            band,
+            margins,
+            bottom_extra,
         }
     }
 
-    /// Padding fill for one frame, from the drawn grid at `origin` inside a
-    /// `target`-sized surface (pinned source `draw.rs`). The right and bottom
-    /// margins include the partial-cell remainder and balancing offset.
-    /// Recomputed every frame, so content, resize and reloads apply at once.
+    /// Continue the current frame's edge colours into partial cells and,
+    /// when configured, the padding beyond them.
     fn padding_margins(
         &self,
         target: (u32, u32),
         origin: (i32, i32),
     ) -> Vec<crate::render::scene::Rect> {
-        match self.settings.padding_color_mode() {
-            PaddingColor::Background => Vec::new(),
-            PaddingColor::Extend => {
-                let metrics = self.cache.metrics();
-                let mut rects = crate::render::scene::padding_rects(
-                    &self.state,
-                    &self.paints,
-                    metrics,
-                    self.effective_transparency(),
-                    self.grid_margins(target, origin),
-                );
-                // The band's rows are not where a whole grid has them. `band_fill` colours it.
-                if let Some(band) = self.padding_layout().band_height(metrics) {
-                    crate::render::scene::keep_below(&mut rects, band as i32 - origin.1);
-                }
-                rects
-            },
+        let (margins, _) = self.grid_margins(target, origin);
+        if margins == Margins::default() {
+            return Vec::new();
         }
+        let metrics = self.cache.metrics();
+        let mut rects = crate::render::scene::padding_rects(
+            &self.state,
+            &self.paints,
+            metrics,
+            self.effective_transparency(),
+            margins,
+        );
+        // The band's rows are not where a whole grid has them. `band_fill` colours it.
+        if let Some(band) = self.padding_layout().band_height(metrics) {
+            crate::render::scene::keep_below(&mut rects, band as i32 - origin.1);
+        }
+        rects
     }
     /// The grid's top-left pixel in a `window`-sized drawable. Drawing, the
     /// IME area, the window observation and pointer conversion all use this,
@@ -5770,9 +5850,8 @@ impl App {
         // The pass borrows the window's state, so the surfaces leave it for the draw.
         let mut surfaces = self.surfaces.take();
         let pane_pass = self.pane_pass(&panes, size, origin, band);
-        let bars = pane_pass.iter().flat_map(|pass| &pass.layers);
-        for bar in bars.filter_map(|layer| layer.bar.as_ref()) {
-            bar.cut_out_of(&mut margins, origin);
+        if let Some(pass) = &pane_pass {
+            self.cut_out_panes(pass, &mut margins, origin);
         }
         if let Some(surfaces) = &mut surfaces {
             self.tabs.retain(&mut surfaces.renderer, size);

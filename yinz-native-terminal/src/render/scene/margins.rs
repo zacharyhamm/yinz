@@ -214,10 +214,8 @@ pub(crate) fn cut_out(rects: &mut Vec<Rect>, cut: &PixelRect) {
         .collect();
 }
 
-/// Paints the window padding around the grid. A caller must pass margins
-/// relative to the drawn grid, not the configured padding: `left`/`top` are the
-/// grid origin (including any `padding_balance` offset) and `right`/`bottom` are
-/// the window pixels left after the grid.
+/// Continue edge colours into `margins`, measured from the drawn grid.
+/// These can include both partial cells and configured padding.
 pub fn padding_rects(
     state: &TerminalState,
     paints: &Paints,

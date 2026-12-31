@@ -1176,8 +1176,7 @@ impl WindowObservation {
         })
     }
 
-    /// The grid and origin the observed extent, cell and padding imply
-    /// (upstream `fit_grid`): balancing adds half the leftover per axis.
+    /// Columns are always centred inside the padding. Balancing centres the rows too.
     fn fit(&self) -> ((u16, u16), (i32, i32)) {
         let room_x = self
             .width
@@ -1187,9 +1186,9 @@ impl WindowObservation {
             .saturating_sub(self.padding_top + self.padding_bottom);
         let cols = (room_x / self.cell_width).clamp(1, 4096);
         let rows = (room_y / self.cell_height).clamp(1, 4096);
-        let (mut x, mut y) = (self.padding_left, self.padding_top);
+        let x = self.padding_left + room_x.saturating_sub(cols * self.cell_width) / 2;
+        let mut y = self.padding_top;
         if self.padding_balance {
-            x += room_x.saturating_sub(cols * self.cell_width) / 2;
             y += room_y.saturating_sub(rows * self.cell_height) / 2;
         }
         ((cols as u16, rows as u16), (x as i32, y as i32))
@@ -1551,7 +1550,7 @@ fn native_graphical_observation_requires_settled_content_and_mode() {
     // Remember: 800 physical at 2x, less left + right, in 16px cells.
     assert_eq!(observed.expected_grid("remember"), ((800 - 20) / 16, 30));
     observed.padding_balance = false;
-    assert_eq!(observed.fit(), ((100, 30), (12, 6)));
+    assert_eq!(observed.fit(), ((100, 30), (14, 6)));
     assert_eq!(observed.physical(3.0), 6);
     observed.padding_balance = true;
     observed.width = 1616;
