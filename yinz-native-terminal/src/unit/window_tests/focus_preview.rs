@@ -542,6 +542,66 @@ fn paste_holds_a_resize_behind_the_click_and_command() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn paste_keeps_a_click_after_a_held_resize_on_the_displayed_grid() {
+    for (cols, rows) in [(32, ROWS), (COLS, ROWS + 4)] {
+        let mut r = pair(true);
+        frame(&mut r, 0, 0);
+        let (release, wakes) = start_gated_paste(&mut r, None);
+        updates::point_at(&mut r.app, 1, 2);
+        let cell = r.app.cache.metrics();
+        let geometry = Geometry::calculate(
+            u32::from(cols) * cell.width,
+            u32::from(rows) * cell.height,
+            uniform(0),
+            cell,
+        )
+        .unwrap();
+        r.app.publish_geometry(geometry).unwrap();
+        updates::point_at(&mut r.app, 1, 19);
+        left_button(&mut r, ElementState::Pressed);
+        left_button(&mut r, ElementState::Released);
+        r.app.type_text("command".into()).unwrap();
+        r.named(NamedKey::Enter);
+        assert!(r.sent().is_empty());
+        deferred_paste::resolve(&mut r.app, release, &wakes);
+        r.app.send(ClientToServerMsg::RequestRepaint).unwrap();
+
+        // The peer focuses only on a press accepted by its current grid.
+        let grids = r.grids.unwrap();
+        let mut focused = grids.panes[0].token;
+        let mut recipients = Vec::new();
+        let mut resized = false;
+        loop {
+            match r.peer.recv_client_msg().msg().unwrap().0 {
+                ClientToServerMsg::RequestRepaint => break,
+                ClientToServerMsg::TerminalResize { new_size } => {
+                    assert_eq!(new_size, geometry.grid);
+                    resized = true;
+                },
+                ClientToServerMsg::TerminalPixelDimensions { .. }
+                | ClientToServerMsg::TopRowCutout { .. } => {},
+                ClientToServerMsg::PaneMouse(m) => {
+                    assert!(!resized && grids.accepts(r.app.state.geometry(), m));
+                    if m.event.event_type == MouseEventType::Press {
+                        focused = m.token;
+                    }
+                },
+                ClientToServerMsg::Text(s) if s == "command" => {
+                    recipients.push((focused, "command"));
+                },
+                ClientToServerMsg::Key { key, .. } if key.bare_key == BareKey::Enter => {
+                    recipients.push((focused, "Enter"));
+                },
+                other => panic!("unexpected message {other:?}"),
+            }
+        }
+        assert_eq!(recipients, [(2, "command"), (2, "Enter")]);
+        assert!(resized);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn paste_holds_pointer_exit_behind_hover_motion() {
     let mut r = pair(true);
     frame(&mut r, 0, 0);

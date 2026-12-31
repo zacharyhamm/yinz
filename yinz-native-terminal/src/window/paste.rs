@@ -234,6 +234,18 @@ impl App {
         {
             self.send_paste(chars, selection)?;
         }
+        // Later mouse reports still use the displayed grid. Move only geometry past
+        // the last such report, keeping pointer exits and user input in arrival order.
+        let held = &mut self.paste_worker.held;
+        if let Some(last_mouse) = held.iter().rposition(|(id, entry)| {
+            *id == self.connection_id
+                && matches!(entry, Held::Input(ClientToServerMsg::PaneMouse(_)))
+        }) {
+            held.make_contiguous()[..=last_mouse].sort_by_key(|(_, entry)| match entry {
+                Held::Window(message) => !matches!(message, ClientToServerMsg::PointerLeft),
+                _ => false,
+            });
+        }
         while let Some((connection, held)) = self.paste_worker.next_held() {
             match held {
                 Held::Window(message) => {
