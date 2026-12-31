@@ -284,7 +284,7 @@ impl Screen {
         // nobody is looking at any more.
         self.menus.on_client_removed(client_id);
         self.palette.on_client_removed(&mut self.core, client_id);
-        self.set_client_dimmed(client_id, false, None);
+        self.set_client_passthrough(client_id, None);
         self.nested
             .on_client_removed(client_id, &self.core.bus.senders);
         if clean_panes {

@@ -308,16 +308,83 @@ fn a_queued_clipboard_read_for_a_closed_pane_is_skipped() {
     assert!(screen.core.clipboard_forward_in_flight_token.is_none());
 }
 
+fn assert_other_guest_keeps_passthrough(teardown: impl FnOnce(&mut Screen, PaneId)) {
+    let size = Size { cols: 80, rows: 20 };
+    let (mut screen, _, server) = create_new_screen_with_capture(size, false, false, false, false);
+    let tab = TabId::new(0);
+    let a = PaneId::Terminal(TerminalId::new(1));
+    let b = PaneId::Terminal(TerminalId::new(2));
+    let staying = ClientId::new(1);
+    let visitor = ClientId::new(2);
+    new_tab(&mut screen, 1, tab);
+    add_pane_to_tab(&mut screen, tab, b, false);
+    screen.add_client(visitor).unwrap();
+    screen.nested.nested_session_handling = NestedSessionHandling::Ask;
+    for pane in [a, b] {
+        screen.handle_nested_session_message_from_pane(pane, guest_announce_message());
+    }
+    let routes = || {
+        server
+            .try_iter()
+            .filter_map(|(instruction, _)| match instruction {
+                ServerInstruction::KeyPassthroughChanged(client, _, pane, route, _, notify) => {
+                    Some((client, pane, route, notify))
+                },
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    for (client, pane) in [(staying, a), (visitor, a), (visitor, b)] {
+        screen
+            .focus_pane_with_id(pane, false, false, client)
+            .unwrap();
+        screen.focus_guest_session(client);
+        assert_eq!(routes().last(), Some(&(client, pane, true, true)));
+    }
+    assert_eq!(screen.active_pane_id(staying), Some(a));
+    assert_eq!(screen.active_pane_id(visitor), Some(b));
+
+    teardown(&mut screen, a);
+
+    assert_eq!(routes(), [(staying, a, false, false)]);
+    assert_eq!(screen.core.mode_info[&staying].session_dimmed, None);
+    assert_eq!(screen.core.mode_info[&visitor].session_dimmed, Some(true));
+    assert_eq!(screen.active_pane_id(visitor), Some(b));
+}
+
+#[test]
+fn suspend_nested_guest_keeps_other_guest_passthrough() {
+    assert_other_guest_keeps_passthrough(Screen::suspend_nested_guest);
+}
+
+#[test]
+fn nested_guest_bye_keeps_other_guest_passthrough() {
+    assert_other_guest_keeps_passthrough(|screen, pane| {
+        screen.handle_nested_session_message_from_pane(
+            pane,
+            yinz_ipc::nested_session::NestedSessionMessage::Bye,
+        );
+    });
+}
+
+#[test]
+fn close_nested_guest_keeps_other_guest_passthrough() {
+    assert_other_guest_keeps_passthrough(|screen, pane| {
+        assert_eq!(screen.close_pane_explicitly(pane, None), None);
+    });
+}
+
 #[test]
 fn clear_nested_guest_does_not_notify_guest_focus_lost_on_teardown() {
     let size = Size { cols: 80, rows: 20 };
     let (mut screen, capture) = create_new_screen_with_forward_capture(size);
     let pane_id = PaneId::Terminal(crate::TerminalId::new(7));
     let client_id = ClientId::new(1);
-    screen.nested.nested_guest_choices.insert(
-        (client_id, pane_id),
-        super::super::NestedGuestChoice::Descend,
-    );
+    new_tab(&mut screen, 7, TabId::new(0));
+    screen.nested.nested_session_handling = NestedSessionHandling::Ask;
+    screen.handle_nested_session_message_from_pane(pane_id, guest_announce_message());
+    screen.focus_guest_session(client_id);
+    assert_eq!(capture.drain_key_passthrough_notify_flags(), [true]);
 
     screen.clear_nested_guest(pane_id);
 

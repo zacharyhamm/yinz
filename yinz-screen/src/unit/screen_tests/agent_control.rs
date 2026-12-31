@@ -18038,7 +18038,7 @@ fn web_agents_move_and_close_restore_nested_key_routing_for_the_affected_client(
         // not reset this client's current route when the stored choice is removed.
         screen.handle_nested_session_message_from_pane(PANE, guest_announce_message());
         screen.handle_guest_modal_choice(CLIENT, PANE, GuestModalOutcome::Descend);
-        assert!(screen.nested.dimmed_clients.contains(&CLIENT));
+        assert!(screen.nested.passthrough_panes.contains_key(&CLIENT));
         let guest_id = if empty_source {
             screen.close_pane_explicitly(PaneId::Terminal(TerminalId::new(1)), None);
             new_tab(&mut screen, 9, TabId::new(2));
@@ -18056,13 +18056,13 @@ fn web_agents_move_and_close_restore_nested_key_routing_for_the_affected_client(
             .unwrap();
         screen.handle_nested_session_message_from_pane(guest, guest_announce_message());
         screen.handle_guest_modal_choice(viewer, guest, GuestModalOutcome::Descend);
-        assert!(screen.nested.dimmed_clients.contains(&viewer));
+        assert!(screen.nested.passthrough_panes.contains_key(&viewer));
         screen
             .focus_pane_with_id(PANE, false, false, viewer)
             .unwrap();
         assert_eq!(screen.active_pane_id(viewer), Some(PANE));
         screen.report_key_passthrough_state(viewer, guest, PANE);
-        assert!(!screen.nested.dimmed_clients.contains(&viewer));
+        assert!(!screen.nested.passthrough_panes.contains_key(&viewer));
         let other_focus = PaneId::Terminal(TerminalId::new(8));
         assert_eq!(screen.active_pane_id(CLIENT), Some(other_focus));
 
@@ -18099,7 +18099,7 @@ fn web_agents_move_and_close_restore_nested_key_routing_for_the_affected_client(
         }
         assert_eq!(routes, [(viewer, PANE, guest, true)]);
         assert_eq!(modes, [(viewer, InputMode::Scroll)]);
-        assert!(screen.nested.dimmed_clients.contains(&viewer));
+        assert!(screen.nested.passthrough_panes.contains_key(&viewer));
     }
 }
 

@@ -54,7 +54,7 @@ impl Screen {
                                 .nested_guest_choices
                                 .insert((client_id, pane_id), NestedGuestChoice::Dismissed);
                             self.sync_guest_choice_indicator(client_id, pane_id);
-                            self.set_client_dimmed(client_id, false, None);
+                            self.set_client_passthrough(client_id, None);
                             let _ = self.core.bus.senders.send_to_server(
                                 ServerInstruction::KeyPassthroughChanged(
                                     client_id, pane_id, pane_id, false, None, true,
@@ -221,24 +221,10 @@ impl Screen {
             .send_to_background_jobs(BackgroundJob::StopNestedGuestPing(pane_id));
         self.unset_nested_fullscreen_if_active(pane_id);
         self.nested.reported_guest_fullscreen.remove(&pane_id);
-        let affected_clients: Vec<ClientId> = self
-            .clients_with_pane_focused(pane_id)
-            .into_iter()
-            .chain(self.nested.dimmed_clients.iter().copied())
-            .collect();
         if let Some(tab) = self.tab_containing_pane_mut(pane_id) {
             tab.clear_all_guest_modals_on_pane(pane_id);
         }
-        for client_id in affected_clients {
-            self.set_client_dimmed(client_id, false, None);
-            let _ = self
-                .core
-                .bus
-                .senders
-                .send_to_server(ServerInstruction::KeyPassthroughChanged(
-                    client_id, pane_id, pane_id, false, None, false,
-                ));
-        }
+        self.revoke_guest_passthrough(pane_id);
     }
 
     fn revive_nested_guest(&mut self, pane_id: PaneId) {
@@ -390,15 +376,6 @@ impl Screen {
             .send_to_background_jobs(BackgroundJob::StopNestedGuestPing(pane_id));
         self.unset_nested_fullscreen_if_active(pane_id);
         self.nested.reported_guest_fullscreen.remove(&pane_id);
-        let mut affected_clients: Vec<ClientId> = self
-            .nested
-            .nested_guest_choices
-            .iter()
-            .filter(|((_, choice_pane_id), choice)| {
-                *choice_pane_id == pane_id && choice.enters_passthrough()
-            })
-            .map(|((choice_client_id, _), _)| *choice_client_id)
-            .collect();
         self.nested
             .nested_guest_choices
             .retain(|(_, choice_pane_id), _| *choice_pane_id != pane_id);
@@ -407,19 +384,22 @@ impl Screen {
             tab.clear_all_guest_modals_on_pane(pane_id);
             tab.clear_all_guest_choice_indicators_on_pane(pane_id);
         }
+        self.revoke_guest_passthrough(pane_id);
+    }
 
-        for client_id in self.clients_with_pane_focused(pane_id) {
-            if !affected_clients.contains(&client_id) {
-                affected_clients.push(client_id);
-            }
-        }
+    fn revoke_guest_passthrough(&mut self, pane_id: PaneId) {
+        let affected_clients: Vec<_> = self
+            .nested
+            .passthrough_panes
+            .iter()
+            .filter_map(|(&client, &pane)| (pane == pane_id).then_some(client))
+            .collect();
         for client_id in affected_clients {
-            // A web close can remove a guest this client visited long before its current
-            // pane. Settlement will publish the route for the pane the client actually sees.
+            // Web mutations publish the route once the destination pane settles.
             if self.core.focus_before_web_mutation.contains_key(&client_id) {
                 continue;
             }
-            self.set_client_dimmed(client_id, false, None);
+            self.set_client_passthrough(client_id, None);
             let _ = self
                 .core
                 .bus
@@ -526,12 +506,7 @@ impl Screen {
             return;
         }
         let should_route = self.should_route_keys_to_pane(client_id, new_pane_id);
-        let guest_pane_id = if should_route {
-            Some(new_pane_id)
-        } else {
-            None
-        };
-        self.set_client_dimmed(client_id, should_route, guest_pane_id);
+        self.set_client_passthrough(client_id, should_route.then_some(new_pane_id));
         let _ = self
             .core
             .bus
@@ -546,31 +521,27 @@ impl Screen {
             ));
     }
 
-    pub(super) fn set_client_dimmed(
+    pub(super) fn set_client_passthrough(
         &mut self,
         client_id: ClientId,
-        dimmed: bool,
         guest_pane_id: Option<PaneId>,
     ) {
-        let changed = if dimmed {
-            self.nested.dimmed_clients.insert(client_id)
-        } else {
-            self.nested.dimmed_clients.remove(&client_id)
-        };
-        let ascend_keys = if dimmed {
-            guest_pane_id
-                .and_then(|pane_id| self.nested.guest_ascend_keys.get(&pane_id).cloned())
-                .unwrap_or_default()
-        } else {
-            vec![]
-        };
+        let was_dimmed = match guest_pane_id {
+            Some(pane_id) => self.nested.passthrough_panes.insert(client_id, pane_id),
+            None => self.nested.passthrough_panes.remove(&client_id),
+        }
+        .is_some();
+        let dimmed = guest_pane_id.is_some();
+        let ascend_keys = guest_pane_id
+            .and_then(|pane_id| self.nested.guest_ascend_keys.get(&pane_id).cloned())
+            .unwrap_or_default();
         let ascend_keys_changed = self
             .core
             .mode_info
             .get(&client_id)
             .map(|mode_info| mode_info.nested_ascend_keys != ascend_keys)
             .unwrap_or_else(|| !ascend_keys.is_empty());
-        if !changed && !ascend_keys_changed {
+        if was_dimmed == dimmed && !ascend_keys_changed {
             return;
         }
         let mode_info = self
@@ -638,9 +609,8 @@ impl Screen {
             .get(&pane_id)
             .cloned()
             .unwrap_or_default();
-        let dimmed_client_ids: Vec<ClientId> = self.nested.dimmed_clients.iter().copied().collect();
         let mut clients_to_update: Vec<(ClientId, ModeInfo)> = vec![];
-        for client_id in dimmed_client_ids {
+        for &client_id in self.nested.passthrough_panes.keys() {
             if self.get_active_pane_id(&client_id) != Some(pane_id) {
                 continue;
             }

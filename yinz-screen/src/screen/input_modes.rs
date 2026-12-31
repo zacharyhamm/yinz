@@ -387,7 +387,7 @@ impl Screen {
         // after the mode update so the original ModeInfo cannot overwrite those hints.
         if browser_owned_input != self.notification_browser_owns_input(client_id)
             && let Some(pane_id) = self.get_active_pane_id(&client_id)
-            && self.nested.dimmed_clients.contains(&client_id)
+            && self.nested.passthrough_panes.contains_key(&client_id)
                 != self.should_route_keys_to_pane(client_id, pane_id)
         {
             self.report_key_passthrough_state(client_id, pane_id, pane_id);

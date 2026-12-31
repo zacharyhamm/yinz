@@ -266,7 +266,7 @@ impl Screen {
             let scroll_changed = was_scrolled != tab.active_pane_is_scrolled(client);
             if let Some(current) = active_pane
                 && (focus_changed
-                    || self.nested.dimmed_clients.contains(&client)
+                    || self.nested.passthrough_panes.contains_key(&client)
                         != self.should_route_keys_to_pane(client, current))
             {
                 self.report_key_passthrough_state(

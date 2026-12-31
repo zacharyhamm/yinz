@@ -608,7 +608,7 @@ struct NestedSessionController {
     own_fullscreen_requested: bool,
     reported_guest_fullscreen: HashMap<PaneId, bool>,
     host_fullscreen: bool,
-    dimmed_clients: HashSet<ClientId>,
+    passthrough_panes: HashMap<ClientId, PaneId>,
     nested_guest_choices: HashMap<(ClientId, PaneId), NestedGuestChoice>,
     guest_ascend_keys: HashMap<PaneId, Vec<KeyWithModifier>>,
     host_descend_keys: Vec<KeyWithModifier>,
@@ -1565,7 +1565,7 @@ impl Screen {
                 own_fullscreen_requested: false,
                 reported_guest_fullscreen: HashMap::new(),
                 host_fullscreen: false,
-                dimmed_clients: HashSet::new(),
+                passthrough_panes: HashMap::new(),
                 nested_guest_choices: HashMap::new(),
                 guest_ascend_keys: HashMap::new(),
                 host_descend_keys: vec![],
@@ -2113,7 +2113,7 @@ impl Screen {
         for client_id in self.core.cutouts_awaited.keys() {
             tab.set_cutout_awaited(*client_id, true);
         }
-        for dimmed_client_id in &self.nested.dimmed_clients {
+        for dimmed_client_id in self.nested.passthrough_panes.keys() {
             tab.set_client_dimmed(*dimmed_client_id, true);
         }
         if let Some(aggregate) = self.kitty_host_support_aggregate() {
