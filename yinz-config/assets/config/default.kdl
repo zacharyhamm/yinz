@@ -676,9 +676,9 @@ background_opacity "85%"
 // Themes to use when the host terminal reports a dark or light color palette.
 // Both must be set for automatic switching to take place, otherwise `theme`
 // remains authoritative. Until the host terminal reports (or if it never does),
-// the dark theme is used. A host report switches only the interface chrome;
-// pane colors and application color answers stay on theme_dark until
-// SetLightTheme, ToggleTheme, explicit_theme_hue or a session-wide change.
+// the dark theme is used. A host report switches the interface chrome and plugin
+// panes; terminal pane colors and application color answers stay on theme_dark
+// until SetLightTheme, ToggleTheme, explicit_theme_hue or a session-wide change.
 //
 // theme_dark "nightfox"
 // theme_light "dayfox"
