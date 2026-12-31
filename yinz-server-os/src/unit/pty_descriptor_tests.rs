@@ -72,6 +72,37 @@ fn local_transport_and_inflight_writes_survive_reader_teardown() {
 }
 
 #[tokio::test]
+async fn one_read_drains_ready_packets_without_waiting_to_fill_the_buffer() {
+    // Packet boundaries force two short reads independently of scheduling.
+    let (socket, peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+    let mut reader = RawFdAsyncReader::new(Arc::new(socket.into())).unwrap();
+    peer.send(b"one").unwrap();
+    peer.send(b"two").unwrap();
+    let mut buf = [0; 16];
+    let n = tokio::time::timeout(Duration::from_secs(5), reader.read(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf[..n], b"onetwo");
+}
+
+#[tokio::test]
+async fn the_last_pty_bytes_arrive_before_eof() {
+    let pty = nix::pty::openpty(None, None).unwrap();
+    let mut reader = RawFdAsyncReader::new(Arc::new(pty.master)).unwrap();
+    unistd::write(&pty.slave, b"end").unwrap();
+    // macOS discards output that is still unread when the last slave closes.
+    #[cfg(target_os = "linux")]
+    drop(pty.slave);
+    let mut buf = [0; 16];
+    let n = reader.read(&mut buf).await.unwrap();
+    assert_eq!(&buf[..n], b"end");
+    #[cfg(not(target_os = "linux"))]
+    drop(pty.slave);
+    assert_eq!(reader.read(&mut buf).await.unwrap(), 0);
+}
+
+#[tokio::test]
 async fn the_reader_keeps_its_descriptor_across_reactor_registration() {
     use std::io::Write;
 

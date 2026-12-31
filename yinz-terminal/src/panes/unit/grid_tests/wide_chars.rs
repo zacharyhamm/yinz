@@ -842,3 +842,19 @@ fn column_lookup_stays_on_the_cell_under_either_half_of_adjacent_wide_characters
         assert_eq!(row.absolute_character_index(column), index);
     }
 }
+
+#[test]
+fn deleting_either_half_of_a_wide_character_blanks_the_other_in_place() {
+    for (column, count, expected) in [(1, 1, " abc"), (2, 1, " abc"), (2, 2, " bc")] {
+        let mut grid = create_grid_with_size_and_raw(1, 8, "你abc".as_bytes());
+        feed_bytes(
+            &mut grid,
+            format!("\x1b[1;{column}H\x1b[{count}P").as_bytes(),
+        );
+        assert_eq!(
+            row_text(&grid.viewport[0]),
+            expected,
+            "column {column}, count {count}"
+        );
+    }
+}

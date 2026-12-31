@@ -354,12 +354,12 @@ impl TerminalPane {
     }
 
     /// Where a visible cursor belonging to `owner` is for `viewer`. Whether `owner`'s own view
-    /// reaches it does not matter. Nobody has a cursor in a shell they do not see.
+    /// reaches it does not matter. Nobody has a cursor in a shell they do not see, and synchronized
+    /// output moves the cursor about before the frame it draws is complete.
     pub(super) fn cursor_cells_of(&self, viewer: ClientId, owner: ClientId) -> FakeCursorCells {
-        let Some((x, y, true)) = self
-            .cursor_coordinates()
-            .filter(|_| !self.frame_only(owner) && !self.frame_only(viewer))
-        else {
+        let Some((x, y, true)) = self.cursor_coordinates().filter(|_| {
+            !self.grid.is_mid_frame() && !self.frame_only(owner) && !self.frame_only(viewer)
+        }) else {
             return FakeCursorCells::default();
         };
         match self.view_of(viewer) {

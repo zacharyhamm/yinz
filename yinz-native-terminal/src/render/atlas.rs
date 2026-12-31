@@ -325,6 +325,7 @@ pub struct GlyphCache {
     mask: GlyphAtlas,
     color: GlyphAtlas,
     entries: HashMap<RasterKey, Option<RenderedGlyph>>,
+    last_sprite: Option<(char, u32, RenderedGlyph)>,
     clusters: HashMap<(FaceStyle, GlyphKey, u32), ClusterLookup>,
     labels: HashMap<LabelKey, Option<RenderedGlyph>>,
     generation: u64,
@@ -350,6 +351,7 @@ impl GlyphCache {
             mask,
             color,
             entries: HashMap::new(),
+            last_sprite: None,
             clusters: HashMap::new(),
             labels: HashMap::new(),
             generation: next_revision(),
@@ -421,6 +423,7 @@ impl GlyphCache {
         self.mask = self.mask.renewed();
         self.color = self.color.renewed();
         self.entries.clear();
+        self.last_sprite = None;
         self.clusters.clear();
         self.labels.clear();
         self.generation = next_revision();
@@ -579,7 +582,17 @@ impl GlyphCache {
         spill: u32,
     ) -> Lookup {
         if sprites::is_sprite(character) {
-            return self.sprite(character, budget);
+            // Box borders and block fills often repeat the same sprite for a whole row.
+            if let Some((last, width, glyph)) = self.last_sprite
+                && (last, width) == (character, budget)
+            {
+                return Lookup::Rendered(glyph);
+            }
+            let lookup = self.sprite(character, budget);
+            if let Lookup::Rendered(glyph) = lookup {
+                self.last_sprite = Some((character, budget, glyph));
+            }
+            return lookup;
         }
         let Some(glyph) = self.fonts.lookup(style, character) else {
             return Lookup::Missing;

@@ -412,6 +412,21 @@ fn a_fake_cursor_is_placed_by_the_viewers_own_offset() {
     assert_eq!(session.cursors(B), []);
 }
 
+/// B keeps seeing A's cursor where the last complete frame had it.
+#[test]
+fn a_fake_cursor_is_not_painted_from_an_unfinished_frame() {
+    let mut session = Session::new();
+    session.focused = vec![A];
+    session.feed("\x1b[2;3H");
+    session.draw();
+    session.feed("\x1b[?2026h\x1b[4;5HZ\x1b[1;1H");
+    session.draw();
+    assert_eq!(session.cursors(B), [(2, 1)]);
+    session.feed("\x1b[3;2H\x1b[?2026l");
+    session.draw();
+    assert_eq!(session.cursors(B), [(1, 2)]);
+}
+
 #[test]
 fn a_watchers_replay_moves_no_view_and_clears_no_fake_cursor() {
     let mut session = Session::new();

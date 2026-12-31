@@ -401,3 +401,18 @@ fn search_does_not_rewrap_a_wide_cell_already_displayed_in_a_one_column_pane() {
     grid.set_search_string("a界");
     assert_eq!(grid.search_results.selections[0].end, Position::new(1, 2));
 }
+
+#[test]
+fn matches_on_every_row_are_highlighted_when_nothing_is_selected() {
+    let mut grid = create_grid_with_size_and_raw(2, 10, b"a hit\r\nhit");
+    grid.set_search_string("hit");
+    let (chunks, ..) = grid.render(0, 0, &Style::default()).unwrap().unwrap();
+    let mut painted = vec![];
+    for chunk in &chunks {
+        for highlight in chunk.selection_and_colors() {
+            let columns = highlight.selection.columns_in_row(chunk.y, 10);
+            painted.extend(columns.map(|columns| (chunk.y, columns)));
+        }
+    }
+    assert_eq!(painted, [(0, 2..5), (1, 0..3)]);
+}

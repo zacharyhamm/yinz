@@ -1,6 +1,6 @@
 use super::*;
 use crate::text::discovery::Discovery;
-use crate::text::font::{DEFAULT_FONT_SIZE, EMOJI_FONT};
+use crate::text::font::{ClusterRaster, DEFAULT_FONT_SIZE, EMOJI_FONT};
 
 /// Inter Regular and Bold: a proportional family with printable ASCII and an ellipsis.
 pub(crate) const PROPORTIONAL: &str = "Inter";
@@ -349,6 +349,53 @@ fn text_is_split_by_script_with_marks_on_their_bases() {
         ("a ", Script::Latin),
         ("\u{25cc}\u{93f}", Script::Devanagari),
     ]);
+}
+
+#[test]
+fn clusters_that_swash_never_finishes_are_shaped_in_cells_and_labels() {
+    // The Noto fonts of both scripts insert a glyph before the base of these.
+    for cluster in ["\u{1019}\u{1039}\u{101a}", "\u{1d9ff}\u{1da00}"] {
+        let mut fonts = stack(None, None);
+        let font = fonts.cluster_font(FaceStyle::Regular, cluster).unwrap();
+        let cell = fonts.shape_cluster(font, cluster);
+        assert!(!cell.is_empty());
+        assert!(cell.iter().all(|glyph| glyph.glyph != 0));
+        let label = fonts.shape_label(font, DEFAULT_FONT_SIZE, &format!("a{cluster}b"));
+        let after = cluster.chars().count() + 1;
+        let middle = label
+            .glyphs
+            .iter()
+            .filter(|g| (1..after).contains(&g.source));
+        assert!(middle.map(|g| g.glyph).eq(cell.iter().map(|g| g.glyph)));
+        assert_eq!(label.glyphs.last().unwrap().source, after);
+    }
+}
+
+#[test]
+fn a_cluster_that_swash_panics_on_is_shaped_anyway() {
+    let mut fonts = stack(None, None);
+    // Two vowels that go before the letter confuse swash after a cluster with more glyphs.
+    for cluster in ["\u{1780}\u{17c1}\u{17be}", "\u{1780}\u{17c1}\u{17c1}"] {
+        let font = fonts.cluster_font(FaceStyle::Regular, cluster).unwrap();
+        let glyphs = fonts.shape_cluster(font, cluster);
+        assert!(glyphs.len() >= 3);
+        assert!(glyphs.iter().all(|glyph| glyph.glyph != 0));
+    }
+    let primary = fonts.primary[0];
+    assert!(!fonts.shape_cluster(primary, "e\u{301}").is_empty());
+}
+
+#[test]
+fn a_myanmar_vowel_apart_from_its_consonant_keeps_its_mark() {
+    // The vowel has a cell of its own, and the mark belongs to that cell.
+    let text = "\u{102c}\u{103a}";
+    let mut fonts = stack(None, None);
+    let font = fonts.cluster_font(FaceStyle::Regular, text).unwrap();
+    assert_eq!(fonts.shape_cluster(font, text).len(), 2);
+    assert!(matches!(
+        fonts.rasterize_cluster(FaceStyle::Regular, text, 1),
+        ClusterRaster::Sprite(_)
+    ));
 }
 
 #[test]

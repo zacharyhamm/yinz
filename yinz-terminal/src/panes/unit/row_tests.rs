@@ -73,6 +73,18 @@ fn reflow_deduplicates_markers_at_joins_and_clamped_line_ends() {
 }
 
 #[test]
+fn appending_padding_does_not_rescan_the_growing_row() {
+    let mut row = row_of("a你");
+    CELLS_MEASURED.set(0);
+    for _ in 0..256 {
+        row.push(EMPTY_TERMINAL_CHARACTER);
+    }
+    assert_eq!(row.width_cached(), 259);
+    assert!(!row.all_single_width());
+    assert!(CELLS_MEASURED.get() <= 2);
+}
+
+#[test]
 fn wrapping_a_long_annotated_line_does_not_rescan_the_text_for_each_marker() {
     const WIDTH: usize = 80;
     const ROWS: usize = 128;

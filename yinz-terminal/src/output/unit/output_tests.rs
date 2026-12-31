@@ -906,8 +906,10 @@ mod character_chunk_props {
             assert_eq!(as_text(&chunk.terminal_characters), suffixes[cut.min(7)]);
 
             let mut chunk = create_character_chunk_from_str(text, 0, 0);
+            let original = chunk.terminal_characters.as_ptr();
             chunk.retain_by_width(cut);
             assert_eq!(as_text(&chunk.terminal_characters), prefixes[cut.min(7)]);
+            assert_eq!(chunk.terminal_characters.as_ptr(), original);
         }
         for (start, prefix) in prefixes.iter().enumerate() {
             for (end, suffix) in suffixes.iter().enumerate().skip(start) {

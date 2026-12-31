@@ -130,6 +130,9 @@ use yinz_types::style::Palette;
 use yinz_types::style::Styling;
 
 const MAX_PENDING_VTE_EVENTS: usize = 7000;
+/// One event can carry many PTY reads, so their number alone bounds neither the memory that a
+/// scrolled-up pane takes nor how long the session waits while its output is parsed in the end.
+const MAX_PENDING_VTE_BYTES: usize = MAX_PENDING_VTE_EVENTS * 4096;
 
 /// The pane holding a suppressed pane's place in the grid.
 ///

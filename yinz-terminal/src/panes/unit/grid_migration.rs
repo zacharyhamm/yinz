@@ -344,6 +344,25 @@ fn a_restored_synchronized_frame_gets_a_fresh_deadline() {
 }
 
 #[test]
+fn a_frame_that_begins_before_the_first_render_does_not_blank_a_restored_grid() {
+    let mut replacement = grid(b"");
+    replacement
+        .restore_migration_state(grid(b"finished frame").migration_state().unwrap())
+        .unwrap();
+    vte::Parser::new().advance(&mut replacement, b"\x1b[?2026h\x1b[H\x1b[2Kpart");
+    let shown: String = replacement
+        .render(0, 0, &Style::default())
+        .unwrap()
+        .unwrap()
+        .0
+        .iter()
+        .flat_map(|chunk| &chunk.terminal_characters)
+        .map(|cell| cell.character)
+        .collect();
+    assert!(shown.contains("finished frame"), "{shown:?}");
+}
+
+#[test]
 fn migration_repaints_the_completed_frame_until_synchronized_output_ends() {
     let mut original = grid(b"\x1b[31mcompleted frame");
     original

@@ -115,6 +115,24 @@ fn synthetic() -> Option<Discovery> {
 }
 
 #[test]
+#[cfg(not(any(target_os = "macos", windows)))]
+fn fontconfig_ranks_covering_faces_by_style_and_rejects_missing_characters() {
+    let Some(discovery) = synthetic() else {
+        return;
+    };
+    let style = FaceStyle::BoldItalic;
+    assert_eq!(
+        discovery.match_codepoint(style, 'A'),
+        Some((embedded_font_dir().join("IosevkaTerm-BoldItalic.ttf"), 0))
+    );
+    assert_eq!(
+        discovery.match_codepoint(style, '你'),
+        Some((embedded_font_dir().join("NotoSansMonoCJK-Regular.otf"), 0))
+    );
+    assert_eq!(discovery.match_codepoint(style, '\u{10ffff}'), None);
+}
+
+#[test]
 fn a_requested_family_resolves_to_a_file_carrying_that_family() {
     let Some(discovery) = synthetic() else {
         return;

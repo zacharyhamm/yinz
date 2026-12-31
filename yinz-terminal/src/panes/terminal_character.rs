@@ -238,7 +238,19 @@ impl RcCharacterStyles {
     pub fn update(&mut self, f: impl FnOnce(&mut CharacterStyles)) {
         let mut styles: CharacterStyles = **self;
         f(&mut styles);
-        *self = styles.into();
+        self.set(styles);
+    }
+
+    pub(super) fn set(&mut self, styles: CharacterStyles) {
+        // Consecutive color commands can reuse the pen until a cell shares its styles.
+        if let Self::Rc(current) = self
+            && let Some(current) = Rc::get_mut(current)
+            && styles != RESET_STYLES
+        {
+            *current = styles;
+        } else {
+            *self = styles.into();
+        }
     }
 }
 

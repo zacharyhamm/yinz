@@ -703,7 +703,7 @@ fn native_layout(chunk: &CharacterChunk, cols: usize, dx: usize) -> NativeLayout
     } else {
         Vec::new()
     };
-    let mut units = Vec::new();
+    let mut units = Vec::with_capacity(cells.len().min(cols));
     let mut fill = None;
     let mut column = chunk.x;
     let mut index = 0;
@@ -810,7 +810,7 @@ impl<'a> CellEncoder<'a> {
             }
             style
         };
-        let mut cells = Vec::new();
+        let mut cells = Vec::with_capacity(layout.units.len());
         for unit in &layout.units {
             let members = &layout.cells[unit.start..unit.end];
             let columns: usize = members.iter().map(|cell| cell.width()).sum();

@@ -7,6 +7,7 @@ use crate::render::scene::RowScene;
 use glow::HasContext;
 use std::ops::Range;
 
+#[derive(Default)]
 pub(super) struct Slot {
     pub(super) offset: usize,
     pub(super) capacity: usize,
@@ -78,7 +79,7 @@ pub(super) fn sync_rows(
     let relaid = everything || buffer.slots.len() != rows.len() || buffer.atlas_size != atlas_size;
     buffer.atlas_size = atlas_size;
     if relaid || rebuilt.len() * WHOLE_BUFFER_DIVISOR > rows.len() {
-        lay_out(buffer, rows, &mut convert);
+        lay_out(buffer, rows, false, &mut convert);
         upload_whole(gl, pass, buffer);
         return;
     }
@@ -91,9 +92,10 @@ pub(super) fn sync_rows(
         scratch.clear();
         convert(&rows[*row], scratch);
         match write_slot(buffer, *row, scratch) {
+            Some((_, 0)) => {},
             Some(range) => ranges.push(range),
             None => {
-                lay_out(buffer, rows, &mut convert);
+                lay_out(buffer, rows, true, &mut convert);
                 upload_whole(gl, pass, buffer);
                 return;
             },
@@ -124,29 +126,27 @@ pub(super) fn sync_rows(
 pub(super) fn lay_out(
     buffer: &mut RowVertices,
     rows: &[RowScene],
+    keep_room: bool,
     convert: &mut impl FnMut(&RowScene, &mut Vec<f32>),
 ) {
-    let held: Vec<usize> = if buffer.slots.len() == rows.len() {
-        buffer.slots.iter().map(|slot| slot.capacity).collect()
-    } else {
-        vec![0; rows.len()]
-    };
-    let mut data = std::mem::take(&mut buffer.data);
-    data.clear();
-    buffer.slots.clear();
+    // Keep room on a single-row overflow, but retire old high-water marks on full redraws.
+    if !keep_room {
+        buffer.slots.clear();
+    }
+    buffer.slots.resize_with(rows.len(), Slot::default);
+    buffer.data.clear();
     for (row, scene) in rows.iter().enumerate() {
-        let offset = data.len();
-        convert(scene, &mut data);
-        let len = data.len() - offset;
-        let capacity = buffer.capacity_for(len).max(held[row]);
-        data.resize(offset + capacity, 0.0);
-        buffer.slots.push(Slot {
+        let offset = buffer.data.len();
+        convert(scene, &mut buffer.data);
+        let len = buffer.data.len() - offset;
+        let capacity = buffer.capacity_for(len).max(buffer.slots[row].capacity);
+        buffer.data.resize(offset + capacity, 0.0);
+        buffer.slots[row] = Slot {
             offset,
             capacity,
             len,
-        });
+        };
     }
-    buffer.data = data;
 }
 
 pub(super) fn write_slot(
@@ -158,11 +158,12 @@ pub(super) fn write_slot(
     if vertices.len() > slot.capacity {
         return None;
     }
-    let (offset, capacity) = (slot.offset, slot.capacity);
+    // Anything past both runs is already zero on the CPU and the GPU.
+    let (offset, changed) = (slot.offset, slot.len.max(vertices.len()));
     slot.len = vertices.len();
     buffer.data[offset..offset + vertices.len()].copy_from_slice(vertices);
-    buffer.data[offset + vertices.len()..offset + capacity].fill(0.0);
-    Some((offset, capacity))
+    buffer.data[offset + vertices.len()..offset + changed].fill(0.0);
+    Some((offset, changed))
 }
 
 pub(super) fn upload_whole(gl: &glow::Context, pass: &Pass, buffer: &mut RowVertices) {

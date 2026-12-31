@@ -1,7 +1,7 @@
 use crate::panes::AnsiCode;
 use std::convert::TryFrom;
 
-pub fn parse_sgr_color(params: &mut dyn Iterator<Item = u16>) -> Option<AnsiCode> {
+pub fn parse_sgr_color(params: &mut (impl Iterator<Item = u16> + ?Sized)) -> Option<AnsiCode> {
     match params.next() {
         Some(2) => Some(AnsiCode::RgbCode((
             u8::try_from(params.next()?).ok()?,

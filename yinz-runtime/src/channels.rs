@@ -87,6 +87,11 @@ impl<T> SenderWithContext<T> {
     pub fn send_required(&self, event: T) -> Result<(), SendError<(T, ErrorContext)>> {
         self.sender.send((event, get_current_ctx()))
     }
+
+    /// Try once without blocking. The caller still owns any undelivered event.
+    pub fn try_send(&self, event: T) -> Result<(), TrySendError<(T, ErrorContext)>> {
+        self.sender.try_send((event, get_current_ctx()))
+    }
 }
 
 #[cfg(test)]

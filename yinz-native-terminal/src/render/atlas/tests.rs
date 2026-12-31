@@ -144,6 +144,19 @@ fn budgets_are_cached_independently() {
 }
 
 #[test]
+fn repeated_sprites_respect_character_width_and_atlas_flushes() {
+    let mut cache = cache();
+    let first = rendered(cache.glyph(FaceStyle::Regular, '┿', 1));
+    assert_eq!(first, rendered(cache.glyph(FaceStyle::Bold, '┿', 1)));
+    let wide = rendered(cache.glyph(FaceStyle::Regular, '┿', 2));
+    assert_eq!(wide.entry.width, first.entry.width * 2);
+    assert_ne!(wide, rendered(cache.glyph(FaceStyle::Regular, '█', 2)));
+    cache.flush();
+    rendered(cache.glyph(FaceStyle::Regular, '█', 2));
+    assert_eq!(cache.entries(), 1);
+}
+
+#[test]
 fn block_and_box_characters_are_drawn_to_fill_the_cell() {
     let mut cache = cache();
     let metrics = cache.metrics();

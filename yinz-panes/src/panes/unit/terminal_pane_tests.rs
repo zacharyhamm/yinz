@@ -6057,3 +6057,34 @@ fn application_cursor_mode_changes_only_the_prefix_of_unmodified_cursor_keys() {
         }
     }
 }
+
+#[test]
+fn a_pane_moved_to_another_session_is_painted_in_the_theme_of_that_session() {
+    use yinz_terminal::panes::terminal_character::AnsiCode;
+    let themed = |selection| {
+        let mut pane = agent_pane();
+        let mut colors = Style::default().colors;
+        colors.text_selected.background = PaletteColor::Rgb(selection);
+        pane.update_theme(colors);
+        pane
+    };
+    let mut source = themed((200, 0, 0));
+    source.handle_pty_bytes(b"hello world".to_vec());
+    let mut moved = themed((0, 0, 200));
+    moved
+        .restore_terminal_state(&source.terminal_state().unwrap())
+        .unwrap();
+    moved.start_selection(&Position::new(0, 0), ClientId::new(1));
+    moved.end_selection(&Position::new(0, 5), ClientId::new(1));
+    let mut painted = |output: &str| {
+        moved.handle_pty_bytes(output.as_bytes().to_vec());
+        let (chunks, ..) = moved.render(None).unwrap()?;
+        let highlights = chunks.iter().flat_map(|chunk| chunk.selection_and_colors());
+        Some(highlights.map(|highlight| highlight.bg).collect::<Vec<_>>())
+    };
+    let own = Some(vec![Some(AnsiCode::RgbCode((0, 0, 200)))]);
+    assert_eq!(painted(""), own);
+    // The render inside the first update is missed, so the next one shows a frame kept for it.
+    assert_eq!(painted("\x1b[?2026h\x1b[1;1Hone"), None);
+    assert_eq!(painted("\x1b[?2026l\x1b[?2026h\x1b[1;1Htwo"), own);
+}

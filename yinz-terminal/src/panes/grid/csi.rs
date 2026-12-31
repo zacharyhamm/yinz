@@ -56,7 +56,7 @@ impl Grid {
         styles.add_style_from_ansi_params(params);
         // Skip complex backgrounds that would evict a simple log style on each color change.
         if !matches!(styles.background, None | Some(AnsiCode::Reset)) {
-            self.cursor.pending_styles = styles.into();
+            self.cursor.pending_styles.set(styles);
             return;
         }
         let index = match styles.foreground {
@@ -64,14 +64,14 @@ impl Grid {
             Some(AnsiCode::ColorIndex(index)) => index as usize,
             Some(AnsiCode::RgbCode((r, g, b))) => (r ^ g ^ b) as usize,
             _ => {
-                self.cursor.pending_styles = styles.into();
+                self.cursor.pending_styles.set(styles);
                 return;
             },
         };
         let saved = &mut self.recent_styles[index % self.recent_styles.len()];
         if **saved != styles || saved.styled_underlines_enabled != styles.styled_underlines_enabled
         {
-            *saved = styles.into();
+            saved.set(styles);
         }
         self.cursor.pending_styles = saved.clone();
     }

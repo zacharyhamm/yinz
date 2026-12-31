@@ -460,6 +460,25 @@ fn assert_queued(tab: &Tab, what: &str) {
     );
 }
 
+/// What a scrolled pane holds back is parsed at once in the end, so its size has to be bounded and
+/// not only the number of reads it came in.
+#[test]
+fn a_scrolled_pane_returns_to_the_bottom_when_it_holds_too_many_bytes() {
+    let mut tab = tab_with_prompt_history();
+    tab.scroll_terminal_up(QUEUE_TERMINAL).unwrap();
+    // Null bytes print nothing.
+    let mut output = vec![0; crate::tab::MAX_PENDING_VTE_BYTES / 2];
+    tab.handle_pty_bytes(QUEUE_TERMINAL, output.clone())
+        .unwrap();
+    assert_queued(&tab, "half of the limit");
+    output.extend(b" newest");
+    tab.handle_pty_bytes(QUEUE_TERMINAL, output).unwrap();
+    assert!(!queue_pane_is_scrolled(&tab));
+    assert!(!tab.terminal_output_paused(QUEUE_PANE));
+    let viewport = tab.get_dump_terminal_screen(QUEUE_PANE, false).unwrap();
+    assert_eq!(viewport.lines().last(), Some("$ needle 29 newest"));
+}
+
 /// Output that arrived while a pane was scrolled is older than anything that arrives after it, so
 /// it has to be on screen as soon as the viewport is back at the bottom, whichever action brought
 /// it there.

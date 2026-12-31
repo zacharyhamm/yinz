@@ -136,7 +136,14 @@ impl ParserBoundary {
     }
 
     pub fn advance(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
+        // An overflowing OSC ignores embedded escapes until BEL or ST.
+        // Only skip ahead if no OSC can overflow before the last escape.
+        let start = if matches!(self.state, State::Osc) || bytes.len() > vte::MAX_OSC_BYTES {
+            0
+        } else {
+            bytes.iter().rposition(|&byte| byte == 0x1b).unwrap_or(0)
+        };
+        for &byte in &bytes[start..] {
             self.byte(byte);
             // Finishing the paused sequence or starting a fresh escape
             // releases its owner, even if this batch ends mid-command too.

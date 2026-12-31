@@ -3,6 +3,7 @@
 use super::BufferedTabInstruction;
 use super::Tab;
 use super::TerminalEvent;
+use super::MAX_PENDING_VTE_BYTES;
 use super::MAX_PENDING_VTE_EVENTS;
 use crate::panes::terminal_pane::{BRACKETED_PASTE_BEGIN, BRACKETED_PASTE_END};
 use crate::panes::PaneId;
@@ -25,6 +26,15 @@ use yinz_types::agent::theme::{DetectedAgentTheme, DETECTED_LAUNCH_PREFIX};
 use yinz_types::data::Event;
 use yinz_types::internal_ids::TerminalId;
 use yinz_types::keys::KeyWithModifier;
+
+/// Whether a scrolled-up pane holds back as much output as it may.
+fn backlog_is_full(pending: &[TerminalEvent]) -> bool {
+    let bytes = pending.iter().map(|event| match event {
+        TerminalEvent::Bytes(bytes) => bytes.len(),
+        TerminalEvent::Detection(_) => 0,
+    });
+    pending.len() >= MAX_PENDING_VTE_EVENTS || bytes.sum::<usize>() >= MAX_PENDING_VTE_BYTES
+}
 
 impl Tab {
     pub fn terminal_output_paused(&self, pane_id: PaneId) -> bool {
@@ -93,7 +103,7 @@ impl Tab {
         if hold || self.pending_vte_events.contains_key(&pid) {
             let pending = self.pending_vte_events.entry(pid).or_default();
             pending.push(event);
-            if scrolled && pending.len() >= MAX_PENDING_VTE_EVENTS {
+            if scrolled && backlog_is_full(pending) {
                 if let Some(term) = self.get_terminal_mut(pane_id) {
                     term.clear_scroll();
                 }

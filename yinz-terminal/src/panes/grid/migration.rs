@@ -747,6 +747,8 @@ impl Grid {
         self.render_lock_deadline = state
             .lock_renders
             .then(|| std::time::Instant::now() + SYNCHRONIZED_OUTPUT_TIMEOUT);
+        // No viewer has seen this grid yet, so the first frame that is complete has to be kept.
+        self.deferred_sync_render = true;
         self.provisional_inherited = state.lock_renders;
         self.ui_component_bytes = state.ui_component_bytes;
         self.nested_frame_bytes = state.nested_frame_bytes;

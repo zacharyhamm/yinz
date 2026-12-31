@@ -7,3 +7,5 @@ With `std`, an OSC string can contain up to 16 MiB between its introducer and te
 While `is_discarding_osc()` is true, input interceptors must leave the first BEL or ST for the parser, even inside a graphics command or theme marker.
 
 After each batch, `take_osc_overflow()` tells web replay to replace its log with a snapshot even if the same batch ended the discarded OSC. This notification is transient. Restoring an oversized OSC sets it again.
+
+For color-heavy output, Yinz handles adjacent escapes directly and keeps `advance_until_terminated` in the CSI parameter loop while checking for termination after each byte. These optimizations preserve the serialized state.

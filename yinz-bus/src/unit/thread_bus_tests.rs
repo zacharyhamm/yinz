@@ -47,7 +47,23 @@ fn reconfigure_queues_plugin_settings_before_screen_mode_updates() {
 }
 
 #[test]
-fn save_session_preserves_delivery_errors_during_shutdown() {
+fn a_screen_queue_with_space_needs_no_blocking_worker() {
+    let (sender, receiver) = yinz_runtime::channels::bounded(1);
+    let senders = ThreadSenders {
+        to_screen: Some(Shutdown::default().sender(sender)),
+        ..Default::default()
+    };
+    // No Tokio runtime here, so spawning a blocking task would fail.
+    futures_lite::future::block_on(senders.send_to_screen_async(ScreenInstruction::Render))
+        .unwrap();
+    assert!(matches!(
+        receiver.try_recv().unwrap().0,
+        ScreenInstruction::Render
+    ));
+}
+
+#[tokio::test]
+async fn save_session_preserves_delivery_errors_during_shutdown() {
     let shutdown = Shutdown::default();
     let (sender, receiver) = unbounded();
     let senders = ThreadSenders {
@@ -70,6 +86,14 @@ fn save_session_preserves_delivery_errors_during_shutdown() {
         .send_to_screen(ScreenInstruction::SaveSession(client_id, None))
         .is_err());
     assert!(senders.send_to_screen(ScreenInstruction::Render).is_ok());
+    assert!(senders
+        .send_to_screen_async(ScreenInstruction::SaveSession(client_id, None))
+        .await
+        .is_err());
+    assert!(senders
+        .send_to_screen_async(ScreenInstruction::Render)
+        .await
+        .is_ok());
 }
 
 #[test]

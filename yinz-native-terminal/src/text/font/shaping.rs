@@ -9,8 +9,10 @@ use crate::text::font::LIGATURE_FEATURES;
 use crate::text::font::MAX_SHAPED_RUNS;
 use crate::text::font::MIN_SHAPED_RUNS;
 use std::collections::HashMap;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::rc::Rc;
-use swash::shape::Direction;
+use swash::shape::cluster::Glyph;
+use swash::shape::{Direction, ShapeContext};
 use swash::tag_from_bytes;
 use swash::text::cluster::{CharCluster, Parser, Token};
 use swash::text::Script;
@@ -96,23 +98,10 @@ impl FontStack {
     }
 
     pub(super) fn shape_cluster_uncached(&mut self, font: FontId, text: &str) -> Vec<ShapedGlyph> {
-        let Some(face) = self.faces.get(font.0).copied() else {
-            return Vec::new();
-        };
-        let coords = &self.coords[font.0];
-        let mut shaper = self
-            .shaping
-            .builder(face)
-            .script(script_of(text))
-            .direction(Direction::LeftToRight)
-            .size(self.size)
-            .normalized_coords(coords.iter())
-            .build();
-        shaper.add_str(text);
         let mut glyphs = Vec::new();
         let mut pen = 0.0f32;
-        shaper.shape_with(|shaped| {
-            for glyph in shaped.glyphs {
+        self.shape_text(font, self.size, text, script_of(text), &[], |_, cluster| {
+            for glyph in cluster {
                 glyphs.push(ShapedGlyph {
                     cell: 0,
                     span: 1,
@@ -125,6 +114,107 @@ impl FontStack {
             }
         });
         glyphs
+    }
+
+    pub(super) fn shape_text(
+        &mut self,
+        font: FontId,
+        size: f32,
+        text: &str,
+        script: Script,
+        features: &[FontFeature],
+        mut emit: impl FnMut(usize, &[Glyph]),
+    ) {
+        let Some(face) = self.faces.get(font.0).copied() else {
+            return;
+        };
+        // Swash 0.2 never finishes some clusters of these scripts: a contextual rule that inserts a
+        // glyph before the base, as Noto's do, meets the same base again.
+        if matches!(script, Script::Myanmar | Script::SignWriting) {
+            return self.shape_with_harfrust(font, size, text, features, emit);
+        }
+        let mut clusters = Vec::new();
+        // It also indexes out of bounds in some malformed clusters, such as a Khmer letter with two
+        // vowels that go before it. Programs choose the text, so that must not take the window down.
+        let finished = catch_unwind(AssertUnwindSafe(|| {
+            let mut shaper = self
+                .shaping
+                .builder(face)
+                .script(script)
+                .direction(Direction::LeftToRight)
+                .size(size)
+                .features(features.iter().map(|f| (tag_from_bytes(&f.tag), f.value)))
+                .normalized_coords(self.coords[font.0].iter())
+                .build();
+            shaper.add_str(text);
+            shaper.shape_with(|cluster| {
+                clusters.push((cluster.source.start as usize, cluster.glyphs.to_vec()));
+            });
+        }));
+        if finished.is_err() {
+            self.shaping = ShapeContext::new();
+            return self.shape_with_harfrust(font, size, text, features, emit);
+        }
+        for (start, glyphs) in &clusters {
+            emit(*start, glyphs);
+        }
+    }
+
+    fn shape_with_harfrust(
+        &self,
+        font: FontId,
+        size: f32,
+        text: &str,
+        features: &[FontFeature],
+        mut emit: impl FnMut(usize, &[Glyph]),
+    ) {
+        use harfrust::{
+            BufferFlags, Feature, NormalizedCoord, ShapeOptions, ShaperData, ShaperInstance, Tag,
+        };
+
+        let index = self
+            .loaded
+            .iter()
+            .find_map(|((_, index, _), id)| (*id == font).then_some(*index))
+            .unwrap_or(0);
+        let Ok(face) = harfrust::FontRef::from_index(self.faces[font.0].data, index) else {
+            return;
+        };
+        let data = ShaperData::new(&face);
+        let coords = self.coords[font.0]
+            .iter()
+            .copied()
+            .map(NormalizedCoord::from_bits);
+        let instance = ShaperInstance::from_coords(&face, coords);
+        let shaper = data.shaper(&face).instance(Some(&instance)).build();
+        let scale = size / shaper.units_per_em().max(1) as f32;
+        let features: Vec<_> = features
+            .iter()
+            .map(|f| Feature::new(Tag::new(&f.tag), f.value.into(), ..))
+            .collect();
+        let mut buffer = harfrust::UnicodeBuffer::new();
+        buffer.push_str(text);
+        buffer.guess_segment_properties();
+        buffer.set_direction(harfrust::Direction::LeftToRight);
+        // A vowel sign with a cell of its own starts a cluster without a consonant. Swash adds no
+        // placeholder for the missing one, and its width would push the marks out of the cell.
+        buffer.set_flags(BufferFlags::DO_NOT_INSERT_DOTTED_CIRCLE);
+        let shaped = shaper.shape(buffer, ShapeOptions::new().features(&features));
+        let mut positions = shaped.glyph_positions().iter();
+        let mut glyphs = Vec::new();
+        for cluster in shaped.glyph_infos().chunk_by(|a, b| a.cluster == b.cluster) {
+            glyphs.clear();
+            for (info, pos) in cluster.iter().zip(&mut positions) {
+                glyphs.push(Glyph {
+                    id: info.glyph_id as u16,
+                    x: pos.x_offset as f32 * scale,
+                    y: pos.y_offset as f32 * scale,
+                    advance: pos.x_advance as f32 * scale,
+                    ..Glyph::default()
+                });
+            }
+            emit(cluster[0].cluster as usize, &glyphs);
+        }
     }
 
     pub(super) fn shaping_text<'a>(

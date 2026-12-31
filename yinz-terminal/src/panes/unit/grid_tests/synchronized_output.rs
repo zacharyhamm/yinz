@@ -40,6 +40,66 @@ fn a_synchronized_frame_is_held_back_until_it_ends() {
 }
 
 #[test]
+fn back_to_back_updates_show_completed_frames_even_if_every_render_lands_mid_frame() {
+    let mut grid = grid_mid_frame();
+    assert_eq!(rendered_text(&mut grid), None);
+    for (end, next) in [("partial frame", "second"), ("second frame", "third")] {
+        feed_bytes(&mut grid, b" frame\x1b[?2026l\x1b[?2026h\x1b[H\x1b[2K");
+        feed_bytes(&mut grid, next.as_bytes());
+        let shown = rendered_text(&mut grid).unwrap();
+        assert!(shown.contains(end), "{shown:?}");
+        assert!(!shown.contains(next), "{shown:?}");
+        assert!(grid.is_mid_frame());
+    }
+    feed_bytes(&mut grid, b" frame\x1b[?2026l");
+    assert!(rendered_text(&mut grid).unwrap().contains("third frame"));
+}
+
+#[test]
+fn recovering_one_client_preserves_the_finished_frame_owed_to_others() {
+    let mut grid = grid_mid_frame();
+    assert_eq!(rendered_text(&mut grid), None);
+    feed_bytes(&mut grid, b" frame\x1b[?2026l");
+
+    let owed = grid.unrendered_changes();
+    grid.render_full_viewport();
+    assert!(rendered_text(&mut grid).unwrap().contains("partial frame"));
+    assert!(!grid.restore_unrendered_changes(owed));
+
+    feed_bytes(&mut grid, b"\x1b[?2026h\x1b[H\x1b[2Knext");
+    assert!(rendered_text(&mut grid).unwrap().contains("partial frame"));
+}
+
+#[test]
+fn a_finished_update_still_reaches_viewers_if_the_next_one_ends_before_the_pass() {
+    let mut grid = grid_mid_frame();
+    assert_eq!(rendered_text(&mut grid), None);
+    feed_bytes(
+        &mut grid,
+        b" frame\x1b[?2026l\x1b[?2026h\x1b[2;1Hnext\x1b[?2026l",
+    );
+    let shown = rendered_text(&mut grid).unwrap();
+    assert!(
+        shown.contains("partial frame") && shown.contains("next"),
+        "{shown:?}"
+    );
+}
+
+#[test]
+fn a_full_reset_passes_the_render_that_viewers_are_owed_on_to_the_next_frame() {
+    // The frame of the missed pass is still being drawn at the reset, or is kept for the next pass.
+    for before in ["", "\x1b[?2026l\x1b[?2026h"] {
+        let mut grid = grid_mid_frame();
+        assert_eq!(rendered_text(&mut grid), None);
+        feed_bytes(&mut grid, before.as_bytes());
+        feed_bytes(&mut grid, b"\x1bcafter reset\x1b[?2026h\x1b[H\x1b[2Knext");
+        let shown = rendered_text(&mut grid).unwrap();
+        assert!(shown.contains("after reset"), "{before:?}: {shown:?}");
+        assert!(!shown.contains("next"), "{before:?}: {shown:?}");
+    }
+}
+
+#[test]
 fn a_full_reset_ends_a_synchronized_frame() {
     let mut grid = grid_mid_frame();
     feed_bytes(&mut grid, b"\x1bcafter reset");

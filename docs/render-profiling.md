@@ -118,18 +118,21 @@ CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
 CARGO_PROFILE_RELEASE_STRIP=none cargo x build --release
 ```
 
-Use `target/release/yinz` with one pane and one demo. Keep terminal size,
-configuration and software versions fixed. Collect three **unprofiled**
-runs before and after the change. Choose a fresh filename for each.
+Start with one pane in `target/release/yinz`. For scaling tests, start one
+demo per pane together and time the run until the last one finishes.
+Keep the size of each pane, configuration and software versions fixed.
+Collect three **unprofiled** runs per layout before and after the change.
 
 ```sh
-results=$(mktemp -d)
-/usr/bin/time -p notcurses-demo -c -J "$results/before-1.json"
+/usr/bin/time -p notcurses-demo -c
 ```
 
 Record Git revision, working tree changes, terminal size and versions,
-completion and elapsed time. If a client disconnects while the demo keeps
-running, record time to disconnect separately.
+exit status and elapsed time. Check that the client displays the final
+prompt in every pane. A demo can finish while the window is frozen.
+Record time to freeze or disconnect separately. Avoid `-J` on notcurses
+3.0.7, where writing the JSON summary can report invalid counts or crash
+the demo at exit.
 
 For a separate profiling run, find the session's server (`--server`) and
 client PIDs with `ps -eo pid,ppid,args | rg yinz`. Substitute them below.

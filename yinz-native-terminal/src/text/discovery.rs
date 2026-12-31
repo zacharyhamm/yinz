@@ -220,6 +220,13 @@ mod fontconfig {
         config_substitute: unsafe extern "C" fn(*mut Config, *mut Pattern, c_int) -> c_int,
         default_substitute: unsafe extern "C" fn(*mut Pattern),
         font_match: unsafe extern "C" fn(*mut Config, *mut Pattern, *mut c_int) -> *mut Pattern,
+        font_set_match: unsafe extern "C" fn(
+            *mut Config,
+            *mut *mut FontSet,
+            c_int,
+            *mut Pattern,
+            *mut c_int,
+        ) -> *mut Pattern,
         object_set_create: unsafe extern "C" fn() -> *mut ObjectSet,
         object_set_add: unsafe extern "C" fn(*mut ObjectSet, *const c_char) -> c_int,
         object_set_destroy: unsafe extern "C" fn(*mut ObjectSet),
@@ -228,9 +235,26 @@ mod fontconfig {
         _library: libloading::Library,
     }
 
+    impl Api {
+        // The charset is borrowed from the pattern. Unknown coverage cannot rule out a face.
+        unsafe fn charset(&self, pattern: *mut Pattern) -> *const CharSet {
+            let mut coverage = std::ptr::null_mut();
+            let result = unsafe {
+                (self.pattern_get_charset)(pattern, CHARSET.as_ptr().cast(), 0, &mut coverage)
+            };
+            if result == FC_RESULT_MATCH {
+                coverage
+            } else {
+                std::ptr::null()
+            }
+        }
+    }
+
     pub(super) struct Fontconfig {
         api: Api,
         config: *mut Config,
+        // Borrowed from the immutable config in match order. Reload replaces them together.
+        fonts: Vec<(*mut Pattern, *const CharSet)>,
     }
 
     unsafe impl Send for Fontconfig {}
@@ -272,14 +296,26 @@ mod fontconfig {
                 return None;
             }
 
-            const FC_SET_SYSTEM: c_int = 0;
-            Self { api, config }.with_fonts(FC_SET_SYSTEM)
+            Self::with_fonts(api, config)
         }
 
-        // Fontconfig can return a valid config even when no directory was readable.
-        fn with_fonts(self, set: c_int) -> Option<Self> {
-            let fonts = unsafe { (self.api.config_get_fonts)(self.config, set) };
-            (!fonts.is_null() && unsafe { (*fonts).nfont > 0 }).then_some(self)
+        fn with_fonts(api: Api, config: *mut Config) -> Option<Self> {
+            const FC_SET_SYSTEM: c_int = 0;
+            const FC_SET_APPLICATION: c_int = 1;
+            let mut fonts = Vec::new();
+            for set in [FC_SET_SYSTEM, FC_SET_APPLICATION] {
+                let Some(set) = (unsafe { (api.config_get_fonts)(config, set).as_ref() }) else {
+                    continue;
+                };
+                for i in 0..set.nfont {
+                    let pattern = unsafe { *set.fonts.add(i as usize) };
+                    if !pattern.is_null() {
+                        fonts.push((pattern, unsafe { api.charset(pattern) }));
+                    }
+                }
+            }
+            // Fontconfig can return a valid config even when no directory was readable.
+            (!fonts.is_empty()).then_some(Self { api, config, fonts })
         }
 
         #[cfg(test)]
@@ -297,10 +333,8 @@ mod fontconfig {
                 return None;
             }
             let added = unsafe { add_font_dir(config, directory.as_ptr().cast::<u8>()) };
-            const FC_SET_APPLICATION: c_int = 1;
-            (added != 0)
-                .then_some(Self { api, config })?
-                .with_fonts(FC_SET_APPLICATION)
+            let backend = Self::with_fonts(api, config)?;
+            (added != 0).then_some(backend)
         }
 
         pub(super) fn match_codepoint(
@@ -310,6 +344,24 @@ mod fontconfig {
         ) -> Option<(PathBuf, u32)> {
             let api = &self.api;
             unsafe {
+                // Only score fonts that might cover the character. Fontconfig still ranks them.
+                let mut candidates: Vec<_> = self
+                    .fonts
+                    .iter()
+                    .filter_map(|&(font, coverage)| {
+                        (coverage.is_null()
+                            || (api.charset_has_char)(coverage, character as u32) != 0)
+                            .then_some(font)
+                    })
+                    .collect();
+                if candidates.is_empty() {
+                    return None;
+                }
+                let mut set = FontSet {
+                    nfont: candidates.len() as c_int,
+                    sfont: candidates.len() as c_int,
+                    fonts: candidates.as_mut_ptr(),
+                };
                 let charset = (api.charset_create)();
                 if charset.is_null() {
                     return None;
@@ -345,7 +397,9 @@ mod fontconfig {
                 (api.default_substitute)(pattern);
 
                 let mut result: c_int = 0;
-                let matched = (api.font_match)(self.config, pattern, &mut result);
+                let mut fonts = &raw mut set;
+                let matched =
+                    (api.font_set_match)(self.config, &mut fonts, 1, pattern, &mut result);
                 let found = if matched.is_null() || result != FC_RESULT_MATCH {
                     None
                 } else {
@@ -528,16 +582,8 @@ mod fontconfig {
             unsafe {
                 let api = &self.api;
 
-                let mut covered: *mut CharSet = std::ptr::null_mut();
-                if (api.pattern_get_charset)(
-                    matched,
-                    CHARSET.as_ptr() as *const c_char,
-                    0,
-                    &mut covered,
-                ) == FC_RESULT_MATCH
-                    && !covered.is_null()
-                    && (api.charset_has_char)(covered, character as u32) == 0
-                {
+                let covered = api.charset(matched);
+                if !covered.is_null() && (api.charset_has_char)(covered, character as u32) == 0 {
                     return None;
                 }
 
@@ -612,6 +658,7 @@ mod fontconfig {
                 config_substitute: symbol!(b"FcConfigSubstitute\0"),
                 default_substitute: symbol!(b"FcDefaultSubstitute\0"),
                 font_match: symbol!(b"FcFontMatch\0"),
+                font_set_match: symbol!(b"FcFontSetMatch\0"),
                 object_set_create: symbol!(b"FcObjectSetCreate\0"),
                 object_set_add: symbol!(b"FcObjectSetAdd\0"),
                 object_set_destroy: symbol!(b"FcObjectSetDestroy\0"),

@@ -1,6 +1,6 @@
 use crate::panes::cluster_table;
 use crate::panes::terminal_character::{
-    RcCharacterStyles, TerminalCharacter, DEFAULT_STYLES, EMPTY_TERMINAL_CHARACTER,
+    RcCharacterStyles, TerminalCharacter, DEFAULT_STYLES, EMPTY_TERMINAL_CHARACTER, RESET_STYLES,
 };
 use crate::panes::AnsiCode;
 
@@ -9,6 +9,21 @@ fn table_cell(width_two: bool) -> TerminalCharacter {
     assert!(cell.attach('\u{0301}'));
     assert!(cell.attach('\u{0302}'));
     cell
+}
+
+#[test]
+fn consecutive_color_changes_reuse_only_unshared_styles() {
+    let mut pen = RcCharacterStyles::from(DEFAULT_STYLES);
+    let first = std::ptr::from_ref(&*pen);
+    pen.update(|s| s.foreground = Some(AnsiCode::ColorIndex(7)));
+    assert_eq!(first, std::ptr::from_ref(&*pen));
+    let printed = pen.clone();
+    pen.update(|s| s.background = Some(AnsiCode::ColorIndex(2)));
+    assert!(!pen.ptr_eq(&printed));
+    assert_eq!(printed.background, DEFAULT_STYLES.background);
+    assert_eq!(pen.foreground, printed.foreground);
+    pen.set(RESET_STYLES);
+    assert!(matches!(pen, RcCharacterStyles::Reset));
 }
 
 #[test]

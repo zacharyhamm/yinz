@@ -2073,23 +2073,38 @@ fn locked_crop_replacement_preserves_completed_pixels_under_quota_pressure() {
         } else {
             session.ok(replacement, &[]);
         }
-        for _ in 0..2 {
-            // Reset alone does not replace the completed frame; another lock protects the same keys.
-            session.feed(b"\x1b[?2026l\x1b[?2026h");
-            session.grid.render_full_viewport();
-            let repaint = session
-                .grid
-                .render(0, 0, &Style::default())
-                .unwrap()
-                .unwrap()
-                .3;
-            assert_eq!(repaint, original);
-            assert_kitty_host_pixels(&session, repaint, 0);
-            assert!(session.store.borrow().total_bytes() <= quota);
-            assert_eq!(session.store.borrow().refcount(id), Some(1));
-        }
+        // Reset alone does not replace the completed frame; another lock protects the same keys.
+        session.feed(b"\x1b[?2026l\x1b[?2026h\x1b[?2026l\x1b[?2026h");
+        session.grid.render_full_viewport();
+        let repaint = session
+            .grid
+            .render(0, 0, &Style::default())
+            .unwrap()
+            .unwrap()
+            .3;
+        assert_eq!(repaint, original);
+        assert_kitty_host_pixels(&session, repaint, 0);
+        assert!(session.store.borrow().total_bytes() <= quota);
+        assert_eq!(session.store.borrow().refcount(id), Some(1));
         session.feed(b"\x1b[?2026l");
         assert!(session.store.borrow().scaled_variant(id, old_key).is_some());
+        // That render fell inside an update, so the next lock keeps the frame finished since.
+        session.feed(b"\x1b[?2026h");
+        session.grid.render_full_viewport();
+        let finished = session
+            .grid
+            .render(0, 0, &Style::default())
+            .unwrap()
+            .unwrap()
+            .3;
+        if quota == 1732 {
+            assert!(session.store.borrow().scaled_variant(id, old_key).is_none());
+            assert_eq!(session.store.borrow().total_bytes(), 832);
+        }
+        assert_kitty_host_pixels(&session, finished, u8::from(quota == 1732));
+        assert!(session.store.borrow().total_bytes() <= quota);
+        assert_eq!(session.store.borrow().refcount(id), Some(1));
+        session.feed(b"\x1b[?2026l");
         let next = session
             .grid
             .render(0, 0, &Style::default())
@@ -2101,8 +2116,6 @@ fn locked_crop_replacement_preserves_completed_pixels_under_quota_pressure() {
             // Failed commands are not queued for the next frame.
             session.ok(replacement, &[]);
         } else {
-            assert!(session.store.borrow().scaled_variant(id, old_key).is_none());
-            assert_eq!(session.store.borrow().total_bytes(), 832);
             assert_kitty_host_pixels(&session, next, 1);
         }
     }
@@ -2449,26 +2462,38 @@ fn animation_revisions_reach_each_host_and_preserve_locked_repaints() {
                         for _ in 0..2 {
                             session.grid.unlock_renders();
                             session.grid.lock_renders();
-                            session.grid.render_full_viewport();
-                            let repaint = session
-                                .grid
-                                .render(0, 0, &Style::default())
-                                .unwrap()
-                                .unwrap()
-                                .3;
-                            assert_eq!(repaint, original);
-                            for index in [first, 1 - first] {
-                                assert_uploaded_kitty_pixels(
-                                    &kitty_host_frame(
-                                        &session,
-                                        repaint.clone(),
-                                        hosts[index].clone(),
-                                        true,
-                                    ),
-                                    original_red,
-                                );
-                            }
                         }
+                        session.grid.render_full_viewport();
+                        let repaint = session
+                            .grid
+                            .render(0, 0, &Style::default())
+                            .unwrap()
+                            .unwrap()
+                            .3;
+                        assert_eq!(repaint, original);
+                        for index in [first, 1 - first] {
+                            assert_uploaded_kitty_pixels(
+                                &kitty_host_frame(
+                                    &session,
+                                    repaint.clone(),
+                                    hosts[index].clone(),
+                                    true,
+                                ),
+                                original_red,
+                            );
+                        }
+                        // That render fell inside an update, so the next lock keeps the frame
+                        // finished since. Neither host sees it here.
+                        session.grid.unlock_renders();
+                        session.grid.lock_renders();
+                        session.grid.render_full_viewport();
+                        let finished = session
+                            .grid
+                            .render(0, 0, &Style::default())
+                            .unwrap()
+                            .unwrap()
+                            .3;
+                        assert_kitty_host_pixels(&session, finished, edited_red);
                         session.grid.unlock_renders();
                     }
                     let updated = session

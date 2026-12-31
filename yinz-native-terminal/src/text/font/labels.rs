@@ -9,8 +9,6 @@ use crate::text::font::{
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
-use swash::shape::Direction;
-use swash::tag_from_bytes;
 use swash::text::{Category, Codepoint, Script};
 use swash::zeno::Vector;
 
@@ -366,45 +364,35 @@ impl FontStack {
     }
 
     fn shape_label_uncached(&mut self, font: FontId, size: f32, text: &str) -> ShapedLabel {
-        let Some(face) = self.faces.get(font.0).copied() else {
-            return ShapedLabel::default();
-        };
         let features = self.label_features(font);
         // The shaper reports bytes.
         let characters: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();
         let mut label = ShapedLabel::default();
         for (run, script) in script_runs(text) {
-            let mut shaper = self
-                .shaping
-                .builder(face)
-                .script(script)
-                .direction(Direction::LeftToRight)
-                .size(size)
-                .features(
-                    features
-                        .iter()
-                        .map(|feature| (tag_from_bytes(&feature.tag), feature.value)),
-                )
-                .normalized_coords(self.coords[font.0].iter())
-                .build();
-            shaper.add_str(&text[run.clone()]);
-            shaper.shape_with(|cluster| {
-                let start = run.start + cluster.source.start as usize;
-                let source = characters.partition_point(|at| *at < start);
-                let end = label.width + cluster.advance();
-                let mut pen = label.width;
-                for glyph in cluster.glyphs {
-                    label.glyphs.push(LabelGlyph {
-                        glyph: glyph.id,
-                        source,
-                        x: pen + glyph.x,
-                        y: glyph.y,
-                        end,
-                    });
-                    pen += glyph.advance;
-                }
-                label.width = end;
-            });
+            self.shape_text(
+                font,
+                size,
+                &text[run.clone()],
+                script,
+                &features,
+                |offset, glyphs| {
+                    let start = run.start + offset;
+                    let source = characters.partition_point(|at| *at < start);
+                    let end = label.width + glyphs.iter().map(|glyph| glyph.advance).sum::<f32>();
+                    let mut pen = label.width;
+                    for glyph in glyphs {
+                        label.glyphs.push(LabelGlyph {
+                            glyph: glyph.id,
+                            source,
+                            x: pen + glyph.x,
+                            y: glyph.y,
+                            end,
+                        });
+                        pen += glyph.advance;
+                    }
+                    label.width = end;
+                },
+            );
         }
         label
     }

@@ -21,7 +21,7 @@ fn row(rects: usize) -> RowScene {
 
 fn solids(rows: &[RowScene]) -> RowVertices {
     let mut buffer = RowVertices::new(SOLID_STRIDE);
-    lay_out(&mut buffer, rows, &mut |row, out| {
+    lay_out(&mut buffer, rows, false, &mut |row, out| {
         push_solid_vertices(out, &row.rects)
     });
     buffer
@@ -48,6 +48,18 @@ fn the_layout_holds_every_row_in_order_with_room_to_grow() {
         buffer.data.len(),
         buffer.slots.iter().map(|slot| slot.capacity).sum::<usize>()
     );
+}
+
+#[test]
+fn a_full_redraw_reclaims_capacity_after_a_dense_frame() {
+    let mut buffer = solids(&[row(100), row(1)]);
+    let rows = [row(1), row(8)];
+    let mut convert = |row: &RowScene, out: &mut Vec<f32>| push_solid_vertices(out, &row.rects);
+    let dense = buffer.slots[0].capacity;
+    lay_out(&mut buffer, &rows, true, &mut convert);
+    assert_eq!(buffer.slots[0].capacity, dense);
+    lay_out(&mut buffer, &rows, false, &mut convert);
+    assert_eq!(buffer.data, solids(&rows).data);
 }
 
 #[test]
@@ -82,9 +94,13 @@ fn a_shrinking_row_leaves_no_vertex_of_the_old_content_behind() {
     let mut buffer = solids(&[row(16)]);
     let mut vertices = Vec::new();
     push_solid_vertices(&mut vertices, &row(2).rects);
-    write_slot(&mut buffer, 0, &vertices).expect("a smaller row must fit");
+    let old = buffer.slots[0].len;
+    assert_eq!(write_slot(&mut buffer, 0, &vertices), Some((0, old)));
     assert_eq!(live(&buffer, 0), vertices);
     assert!(buffer.data[vertices.len()..]
         .iter()
         .all(|value| *value == 0.0));
+    assert_eq!(write_slot(&mut buffer, 0, &[]), Some((0, vertices.len())));
+    assert!(buffer.data.iter().all(|value| *value == 0.0));
+    assert_eq!(write_slot(&mut buffer, 0, &[]), Some((0, 0)));
 }

@@ -2574,8 +2574,7 @@ impl CharacterChunk {
         }
         width
     }
-    pub fn drain_by_width(&mut self, x: usize) -> impl Iterator<Item = TerminalCharacter> + use<> {
-        let mut remaining_width = x;
+    fn prefix_by_width(&self, mut remaining_width: usize) -> (usize, usize) {
         let end = self
             .terminal_characters
             .iter()
@@ -2588,6 +2587,10 @@ impl CharacterChunk {
                 }
             })
             .count();
+        (end, remaining_width)
+    }
+    pub fn drain_by_width(&mut self, x: usize) -> impl Iterator<Item = TerminalCharacter> + use<> {
+        let (end, remaining_width) = self.prefix_by_width(x);
         // Move the suffix once, rather than once per drained character.
         let mut drained_part: Vec<_> = self.terminal_characters.drain(..end).collect();
         if remaining_width > 0
@@ -2643,8 +2646,15 @@ impl CharacterChunk {
     }
 
     pub fn retain_by_width(&mut self, x: usize) {
-        let part_to_retain = self.drain_by_width(x);
-        self.terminal_characters = part_to_retain.collect();
+        let (end, remaining_width) = self.prefix_by_width(x);
+        if end < self.terminal_characters.len() {
+            self.terminal_characters.truncate(end);
+            // If the edge splits a wide character, erase its visible columns.
+            self.terminal_characters.extend(std::iter::repeat_n(
+                EMPTY_TERMINAL_CHARACTER,
+                remaining_width,
+            ));
+        }
     }
     pub fn cut_middle_out(
         &mut self,

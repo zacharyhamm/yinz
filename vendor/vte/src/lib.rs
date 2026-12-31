@@ -45,7 +45,7 @@ const MAX_INTERMEDIATES: usize = 2;
 const MAX_OSC_PARAMS: usize = 16;
 const MAX_OSC_RAW: usize = 1024;
 #[cfg(feature = "std")]
-const MAX_OSC_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_OSC_BYTES: usize = 16 * 1024 * 1024;
 
 /// Shared with Yinz's boundary tracker so both recognize the same terminator.
 #[cfg(feature = "std")]
@@ -249,6 +249,17 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
 
         while i != bytes.len() && !performer.terminated() {
             match self.state {
+                // Avoid dispatching the whole state machine for each digit in a color sequence.
+                State::CsiParam => loop {
+                    self.advance_csi_param(performer, bytes[i]);
+                    i += 1;
+                    if self.state != State::CsiParam {
+                        break;
+                    }
+                    if i == bytes.len() || performer.terminated() {
+                        return i;
+                    }
+                },
                 State::Ground => i += self.advance_ground(performer, &bytes[i..]),
                 _ => {
                     // Inlining it results in worse codegen.
@@ -706,17 +717,15 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
     /// using SIMD search with [`memchr`].
     #[inline]
     fn advance_ground<P: Perform>(&mut self, performer: &mut P, bytes: &[u8]) -> usize {
-        // Find the next escape character.
+        // Consecutive escape sequences need no search for printable text.
         let num_bytes = bytes.len();
-        let plain_chars = memchr::memchr(0x1B, bytes).unwrap_or(num_bytes);
-
-        // If the next character is ESC, just process it and short-circuit.
-        if plain_chars == 0 {
+        if bytes[0] == 0x1B {
             self.state = State::Escape;
             self.reset_params();
             return 1;
         }
 
+        let plain_chars = memchr::memchr(0x1B, bytes).unwrap_or(num_bytes);
         match str::from_utf8(&bytes[..plain_chars]) {
             Ok(parsed) => {
                 Self::ground_dispatch(performer, parsed);

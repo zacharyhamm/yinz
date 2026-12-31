@@ -228,16 +228,41 @@ impl ThreadSenders {
             .ok_or_else(|| anyhow!("thread senders carry no session runtime context"))
     }
 
-    pub fn send_to_screen(&self, instruction: ScreenInstruction) -> Result<()> {
+    fn screen_sender(
+        &self,
+        _instruction: &ScreenInstruction,
+    ) -> Result<&SenderWithContext<ScreenInstruction>> {
         #[cfg(feature = "native-update-test-support")]
         native_update_test_observer::record(
             self,
-            native_update_test_observer::Sent::Screen(&instruction),
+            native_update_test_observer::Sent::Screen(_instruction),
         );
-        let sender = self
-            .to_screen
+        self.to_screen
             .as_ref()
-            .context("failed to get screen sender")?;
+            .context("failed to get screen sender")
+    }
+
+    pub fn send_to_screen(&self, instruction: ScreenInstruction) -> Result<()> {
+        Self::deliver_to_screen(self.screen_sender(&instruction)?, instruction)
+    }
+
+    /// PTY readers only need a blocking worker when the screen queue has filled.
+    pub async fn send_to_screen_async(&self, instruction: ScreenInstruction) -> Result<()> {
+        let sender = self.screen_sender(&instruction)?;
+        let Err(unsent) = sender.try_send(instruction) else {
+            return Ok(());
+        };
+        let sender = sender.clone();
+        let (instruction, _) = unsent.into_inner();
+        tokio::task::spawn_blocking(move || Self::deliver_to_screen(&sender, instruction))
+            .await
+            .context("failed to async-send to screen")?
+    }
+
+    fn deliver_to_screen(
+        sender: &SenderWithContext<ScreenInstruction>,
+        instruction: ScreenInstruction,
+    ) -> Result<()> {
         match instruction.delivery() {
             Delivery::Required => sender.send_required(instruction),
             Delivery::BestEffort => sender.send(instruction),

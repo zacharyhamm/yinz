@@ -103,18 +103,32 @@ impl AsyncReader for RawFdAsyncReader {
         let async_fd = self.get_async_fd()?;
         loop {
             let mut guard = async_fd.readable().await?;
-            match guard.try_io(|inner| {
-                let fd = inner.get_ref().as_raw_fd();
-                let ret =
-                    unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-                if ret < 0 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(ret as usize)
-                }
+            // PTYs can return a few KiB at a time. Drain only what's ready, with no
+            // await after the first byte: migration can cancel a pending read.
+            let mut filled = 0;
+            while let Ok(result) = guard.try_io(|inner| {
+                unistd::read(inner.get_ref(), &mut buf[filled..]).map_err(io::Error::from)
             }) {
-                Ok(result) => return result,
-                Err(_would_block) => continue,
+                match result {
+                    Ok(0) => return Ok(filled),
+                    Ok(n) => filled += n,
+                    // Linux PTY masters report EIO when the last slave closes.
+                    #[cfg(target_os = "linux")]
+                    Err(e) if e.raw_os_error() == Some(libc::EIO) => return Ok(filled),
+                    Err(e) if filled == 0 => return Err(e),
+                    Err(e) => {
+                        Err::<(), _>(e)
+                            .with_context(|| format!("PTY read failed after {filled} bytes"))
+                            .non_fatal();
+                        return Ok(filled);
+                    },
+                }
+                if filled == buf.len() {
+                    return Ok(filled);
+                }
+            }
+            if filled > 0 {
+                return Ok(filled);
             }
         }
     }

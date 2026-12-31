@@ -942,6 +942,7 @@ pub struct UnrenderedChanges {
     painted_over_text: bool,
     should_render: bool,
     repaint_completed_text: bool,
+    deferred_sync_render: bool,
     locked: bool,
     link_refreshes: u64,
 }
@@ -976,6 +977,8 @@ pub struct Grid {
     /// While synchronized output holds renders back, when that lock lapses. Process-local: a
     /// migrated lock is restored with a fresh deadline.
     render_lock_deadline: Option<std::time::Instant>,
+    // A pass fell inside a synchronized update and still needs its finished content.
+    deferred_sync_render: bool,
     // Completed content: synchronized output may mutate the viewport before a forced repaint.
     completed_text: Vec<Vec<CharacterChunk>>,
     provisional_budget: Option<ProvisionalTextBudget>,
@@ -1440,6 +1443,7 @@ impl Grid {
             styled_underlines,
             osc8_hyperlinks,
             render_lock_deadline: None,
+            deferred_sync_render: false,
             completed_text: vec![],
             provisional_budget: None,
             provisional_text: None,
@@ -1511,6 +1515,7 @@ impl Grid {
             painted_over_text: self.painted_over_text,
             should_render: self.should_render,
             repaint_completed_text: self.repaint_completed_text,
+            deferred_sync_render: self.deferred_sync_render,
             locked: self.render_lock_deadline.is_some(),
             link_refreshes: self.link_refreshes,
         }
@@ -1530,6 +1535,7 @@ impl Grid {
         self.painted_over_text = changes.painted_over_text;
         self.should_render = changes.should_render;
         self.repaint_completed_text = changes.repaint_completed_text;
+        self.deferred_sync_render = changes.deferred_sync_render;
         if self.link_refreshes != changes.link_refreshes && !self.relinked_rows.is_empty() {
             // The cells have their new links already, so the next render would not find these.
             for row in &self.relinked_rows {
@@ -2155,7 +2161,7 @@ impl Grid {
                     line.truncate(width.max(width_for_cursors));
                 }
                 // Erasing a whole row leaves it without any cells.
-                for _ in line.width()..width_for_cursors {
+                for _ in line.width_cached()..width_for_cursors {
                     line.push(EMPTY_TERMINAL_CHARACTER);
                 }
 
@@ -2573,6 +2579,7 @@ impl Grid {
     ) -> Result<Option<RenderedGridFrame>> {
         let forced_repaint = std::mem::take(&mut self.repaint_completed_text);
         self.expire_sync_output(std::time::Instant::now());
+        self.deferred_sync_render = self.render_lock_deadline.is_some();
         if self.render_lock_deadline.is_some() {
             if !forced_repaint {
                 return Ok(None);
@@ -2639,6 +2646,18 @@ impl Grid {
             }
             return Ok(Some((chunks, None, sixel, kitty)));
         }
+        Ok(Some(
+            self.render_unlocked(content_x, content_y, style, false),
+        ))
+    }
+
+    fn render_unlocked(
+        &mut self,
+        content_x: usize,
+        content_y: usize,
+        style: &Style,
+        cache_only: bool,
+    ) -> RenderedGridFrame {
         self.kitty.grid.release_completed_frame();
         if let Some(alternate) = self.alternate_screen_state.as_mut() {
             alternate.kitty_grid.release_completed_frame();
@@ -2675,7 +2694,8 @@ impl Grid {
                 self.effective_foreground().map(AnsiCode::RgbCode),
                 self.effective_background().map(AnsiCode::RgbCode),
             );
-            if self.selection.contains_row(character_chunk.y) {
+            // An empty selection still has a row, whose search results must show.
+            if !self.selection.is_empty() && self.selection.contains_row(character_chunk.y) {
                 let background_color = match style.colors.text_selected.background {
                     PaletteColor::Rgb(rgb) => AnsiCode::RgbCode(rgb),
                     PaletteColor::EightBit(col) => AnsiCode::ColorIndex(col),
@@ -2801,27 +2821,32 @@ impl Grid {
             .into_iter()
             .flat_map(|chunk| {
                 let y = chunk.y;
-                let chunks = self.viewport.get(y).map_or_else(
-                    || vec![chunk.clone()],
-                    |row| row.split_palette_chunks(chunk.clone()),
-                );
-                self.completed_text[y] = chunks.clone();
+                let mut chunks = match self.viewport.get(y) {
+                    Some(row) => row.split_palette_chunks(chunk),
+                    None => vec![chunk],
+                };
+                let rendered = if cache_only {
+                    Vec::new()
+                } else {
+                    chunks.clone()
+                };
                 // Viewers have moved their rows by then: a repaint must not do it again.
-                for completed in &mut self.completed_text[y] {
+                for completed in &mut chunks {
                     completed.row_shift = None;
                 }
-                chunks
+                self.completed_text[y] = chunks;
+                rendered
             })
             .collect();
         for chunk in &mut character_chunks {
             chunk.offset(content_x, content_y);
         }
-        Ok(Some((
+        (
             character_chunks,
             Some(raw_vte_output),
             sixel_image_chunks,
             kitty_image_chunks,
-        )))
+        )
     }
     /// Returns the cursor position and whether it is visible.
     /// The position is returned unconditionally (as long as the cursor is within
@@ -3931,11 +3956,11 @@ impl Grid {
                     .styles
                     .update(|styles| styles.background = Some(bg_color));
             }
-            for _ in current_row.width()..position {
-                let column = current_row.width();
+            for _ in current_row.width_cached()..position {
+                let column = current_row.width_cached();
                 let existing = current_row.palettes.at(column).cloned();
                 current_row.write_palette = existing;
-                current_row.push(effective_pad.clone());
+                current_row.add_character_at(effective_pad.clone(), column);
             }
             self.output_buffer.update_line(self.cursor.y);
         }
@@ -4193,19 +4218,18 @@ impl Grid {
                 let mut columns_padding =
                     VecDeque::from(vec![EMPTY_TERMINAL_CHARACTER; padding_count]);
                 current_row.columns.append(&mut columns_padding);
-                // Defensive: the `push` below already resets the caches before anything can read
-                // them (CSI P always erases at least one cell), but `Row::append` trusts the
-                // cached width, so do not leave it describing the unpadded row even briefly.
                 current_row.invalidate_width_cache();
             }
             for _ in 0..count {
+                // The cursor can be on the second half of a wide character, which goes as a whole.
+                let (_, start) = current_row.character_index_and_start_column(self.cursor.x);
                 let deleted_character = current_row.delete_and_return_character(self.cursor.x);
                 let excess_width = deleted_character
                     .map(|terminal_character| terminal_character.width())
                     .unwrap_or(0)
                     .saturating_sub(1);
                 for _ in 0..excess_width {
-                    current_row.insert_character_at(empty_character.clone(), self.cursor.x);
+                    current_row.insert_character_at(empty_character.clone(), start);
                 }
                 current_row.push(empty_character.clone());
             }
@@ -4453,7 +4477,8 @@ impl Grid {
         // A reset ends any frame in progress but keeps the capture budget set by
         // migration for the next synchronized frame.
         self.unlock_renders();
-        self.repaint_completed_text = false;
+        // The reset drops the frame that viewers were owed. They get the next one instead.
+        self.deferred_sync_render |= std::mem::take(&mut self.repaint_completed_text);
         self.completed_text.clear();
         self.clear_completed_sixel();
         self.completed_kitty.clear();
@@ -4625,6 +4650,17 @@ impl Grid {
         if self.is_mid_frame_at(now) {
             return;
         }
+        #[cfg(feature = "native-update-test-support")]
+        let painted = !self.completed_text.is_empty();
+        if self.deferred_sync_render && self.render_lock_deadline.is_none() {
+            // Back-to-back updates can leave no gap for the timer. Cache one finished
+            // frame per missed pass and keep its damage owed until a viewer sees it.
+            self.deferred_sync_render = false;
+            let style = self.style;
+            self.render_unlocked(0, 0, &style, true);
+            self.replay_last_render();
+            self.repaint_completed_text = true;
+        }
         self.provisional_text = None;
         self.provisional_inherited = false;
         if let Some(budget) = self.provisional_budget.clone() {
@@ -4645,7 +4681,7 @@ impl Grid {
             .and_then(|budget| budget.test_sync.as_ref())
         {
             self.render_lock_deadline = Some(now + test.timeout);
-            (test.observe)(true, !self.completed_text.is_empty());
+            (test.observe)(true, painted);
             return;
         }
         self.render_lock_deadline = Some(now + SYNCHRONIZED_OUTPUT_TIMEOUT);

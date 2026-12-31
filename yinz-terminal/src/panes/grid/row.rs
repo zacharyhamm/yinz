@@ -347,24 +347,25 @@ impl Row {
     }
     pub fn add_character_at(&mut self, terminal_character: TerminalCharacter, x: usize) {
         let width = self.width_cached();
-        let (start, end) =
-            if x < width && !(terminal_character.width() == 1 && self.all_single_width()) {
-                let (index, inside) = self.absolute_character_index_and_position_in_char(x);
-                let start = x - inside;
-                let mut end = start + terminal_character.width().max(self.columns[index].width());
-                if terminal_character.width() > self.columns[index].width() {
-                    end = end.max(
-                        start
-                            + self.columns[index].width()
-                            + self.columns.get(index + 1).map_or(0, |c| c.width()),
-                    );
-                }
-                (start, end)
-            } else {
-                (x, x + terminal_character.width())
-            };
+        let single_width_overwrite =
+            x < width && terminal_character.width() == 1 && self.all_single_width();
+        let (start, end) = if x < width && !single_width_overwrite {
+            let (index, inside) = self.absolute_character_index_and_position_in_char(x);
+            let start = x - inside;
+            let mut end = start + terminal_character.width().max(self.columns[index].width());
+            if terminal_character.width() > self.columns[index].width() {
+                end = end.max(
+                    start
+                        + self.columns[index].width()
+                        + self.columns.get(index + 1).map_or(0, |c| c.width()),
+                );
+            }
+            (start, end)
+        } else {
+            (x, x + terminal_character.width())
+        };
         self.palettes.set(start..end, self.write_palette.as_ref());
-        match self.width_cached().cmp(&x) {
+        match width.cmp(&x) {
             Ordering::Equal => {
                 self.width = u32::try_from(x + terminal_character.width()).ok();
                 if terminal_character.width() != 1 {
@@ -398,7 +399,7 @@ impl Row {
                 // neither shift the following characters nor change the row width. That skips the
                 // O(row) index scan below *and* keeps the width cache warm, which matters because
                 // a full-line redraw walks this branch once per column.
-                if terminal_character.width() == 1 && self.all_single_width() {
+                if single_width_overwrite {
                     if self.columns[x].character != ' ' {
                         self.osc133_markers.retain(|marker| marker.column != x);
                     }
@@ -518,13 +519,8 @@ impl Row {
         self.invalidate_width_cache();
     }
     pub fn push(&mut self, terminal_character: TerminalCharacter) {
-        let start = self.width();
-        self.palettes.set(
-            start..start + terminal_character.width(),
-            self.write_palette.as_ref(),
-        );
-        self.columns.push_back(terminal_character);
-        self.invalidate_width_cache();
+        let column = self.width_cached();
+        self.add_character_at(terminal_character, column);
     }
     pub fn truncate(&mut self, x: usize) {
         let (cells, width) = self.cells_within(x);
