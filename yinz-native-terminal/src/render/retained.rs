@@ -184,8 +184,9 @@ impl RetainedScene {
         }
         if edges.is_none() {
             // Keep text positioning and clipping even with flat buttons.
-            places
-                .retain(|place| place.slot.is_some() || place.right < 0 || place.text_offset != 0);
+            places.retain(|place| {
+                place.slot.is_some() || place.right < 0 || place.bottom_bar.is_some()
+            });
         }
         if places == self.places {
             return;

@@ -140,17 +140,25 @@ impl Fixture {
     }
 
     fn frame_with_cursor(&mut self, cursor: CursorState) {
+        self.frame_with_width(20, cursor);
+    }
+
+    fn frame_with_width(&mut self, cols: u16, cursor: CursorState) {
         self.seq += 1;
         // Any change to the entries comes under a new epoch.
         self.grids.metrics.epoch = self.seq;
-        let mut builder = FrameBuilder::new(20, 6, self.seq);
+        let mut builder = FrameBuilder::new(cols, 6, self.seq);
         builder.set_cursor(cursor);
-        builder.set_full_repaint(self.seq == 1);
-        if self.seq == 1 {
-            let row = [WireCell {
-                ch: 'b' as u32,
-                ..WireCell::BLANK
-            }; 20];
+        let repaint = self.seq == 1 || self.app.state.size().cols != usize::from(cols);
+        builder.set_full_repaint(repaint);
+        if repaint {
+            let row = vec![
+                WireCell {
+                    ch: 'b' as u32,
+                    ..WireCell::BLANK
+                };
+                usize::from(cols)
+            ];
             for y in 0..6 {
                 builder.push_row(y, 0, &row);
             }
@@ -166,17 +174,17 @@ impl Fixture {
         self.app.sync_pane_surfaces();
     }
 
-    fn bottom_bar(&mut self, rows: u16) {
+    fn bottom_bar(&mut self, cols: u16, rows: u16) {
         self.geometry.panes = vec![
             PaneRect {
-                cols: 20,
+                cols,
                 rows: 6 - rows,
                 flags: PANE_FOCUSED,
                 ..Default::default()
             },
             PaneRect {
                 y: 6 - rows,
-                cols: 20,
+                cols,
                 rows,
                 flags: PANE_PLUGIN_UI,
                 ..Default::default()
@@ -1355,7 +1363,7 @@ fn a_press_beside_the_tabs_takes_the_line_that_the_window_moved_there() {
 fn compact_tab_bar_at_the_bottom_takes_the_pointer_below_it() {
     let mut fixture = Fixture::new();
     for rows in [1, 2] {
-        fixture.bottom_bar(rows);
+        fixture.bottom_bar(20, rows);
         fixture.frame();
         let id = fixture.surface();
         let cell = fixture.app.cache.metrics();
@@ -1405,6 +1413,86 @@ fn compact_tab_bar_at_the_bottom_takes_the_pointer_below_it() {
             );
             left_button(&mut fixture.app, ElementState::Released);
         }
+    }
+}
+
+#[test]
+fn compact_tab_bar_right_fill_reports_the_last_column_for_hover_and_press() {
+    for (cols, width, last) in [(19, 195, 22), (20, 205, 24)] {
+        let mut fixture = Fixture::new();
+        fixture.app.update_fonts(1.25, 1.0);
+        fixture.measure_again();
+        let metrics = fixture.grids.metrics;
+        assert_eq!((metrics.normal.0, metrics.cell(fixture.scale).0), (10, 8));
+        fixture.bottom_bar(cols, 1);
+        let grid = &mut fixture.grids.panes[PANE];
+        grid.cells.fill(WireCell {
+            attrs: ButtonCell::default().attrs(),
+            ..WireCell::BLANK
+        });
+        let window = (width, 6 * u32::from(metrics.normal.1) + 13);
+        let origin = fixture.app.content_origin(window);
+        assert_eq!(origin, (2, 0));
+        let report = |fixture: &mut Fixture, x, expected| {
+            fixture.app.pointer = (f64::from(x) + 0.5, f64::from(window.1) - 0.5);
+            for kind in [
+                MouseEventType::Motion,
+                MouseEventType::Press,
+                MouseEventType::Release,
+            ] {
+                fixture.app.buttons.0 = kind == MouseEventType::Press;
+                fixture
+                    .app
+                    .mouse_at(kind, (false, false, false, false), window)
+                    .unwrap();
+            }
+            let hits: Vec<_> = sent(fixture)
+                .into_iter()
+                .filter_map(|message| {
+                    let ClientToServerMsg::PaneMouse(mouse) = message else {
+                        return None;
+                    };
+                    Some((
+                        mouse.event.event_type,
+                        mouse.event.left,
+                        fixture.grids.local(&fixture.geometry, mouse),
+                    ))
+                })
+                .collect();
+            assert_eq!(
+                hits,
+                [
+                    (MouseEventType::Motion, false, Some(expected)),
+                    (MouseEventType::Press, true, Some(expected)),
+                    (MouseEventType::Release, false, Some(expected)),
+                ],
+                "width {width}, x {x}"
+            );
+        };
+        fixture.frame_with_width(cols, CursorState::default());
+        fixture
+            .app
+            .refresh_pane_surfaces(None, window, origin, None, Instant::now());
+        // Last whole compact pixel, then all three pixels beyond the normal grid.
+        report(
+            &mut fixture,
+            2 + 8 * (u32::from(last) + 1) - 1,
+            Some((last, 0)),
+        );
+        for x in width - 3..width {
+            report(&mut fixture, x, Some((last, 0)));
+        }
+        fixture.geometry.panes.push(PaneRect {
+            x: cols - 1,
+            y: 5,
+            cols: 1,
+            rows: 1,
+            flags: PANE_POPUP,
+            ..Default::default()
+        });
+        fixture.grids.panes.push(PaneGrid::default());
+        fixture.frame_with_width(cols, CursorState::default());
+        report(&mut fixture, width - 1, None);
     }
 }
 
@@ -1475,7 +1563,7 @@ fn background_image_continues_through_side_fills_and_the_taller_status_bar() {
     use yinz_types::input::native_terminal::OpacityMode;
 
     let mut fixture = Fixture::new();
-    fixture.bottom_bar(1);
+    fixture.bottom_bar(20, 1);
     let red = WireCell {
         bg: WireColor::Rgb(200, 0, 0).pack(),
         ..WireCell::BLANK

@@ -249,6 +249,25 @@ impl BarPlace<'_> {
 }
 
 impl BarRows {
+    /// Only the painted extension past the frame belongs to the last whole bar
+    /// column. The last frame pixel itself can fall beyond the bar's cells.
+    pub(crate) fn pointer_x(&self, (x, y): (f64, f64), cols: usize, own: CellMetrics) -> f64 {
+        if x >= f64::from(self.right)
+            && self
+                .parts
+                .iter()
+                .flat_map(|part| &part.regions)
+                .any(|region| {
+                    x < f64::from(region.right)
+                        && y >= f64::from(region.top)
+                        && y < f64::from(region.bottom)
+                })
+        {
+            return f64::from(self.left) + cols as f64 * f64::from(own.width) - 1.0;
+        }
+        x
+    }
+
     /// The bar's pixel row that shows at the window's `y`, over the frame's row `base`. The rows
     /// at the edges take the space beside them.
     pub(crate) fn pixel(&self, y: f64, base: usize) -> Option<f64> {

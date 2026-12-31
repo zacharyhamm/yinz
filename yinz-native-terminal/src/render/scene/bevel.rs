@@ -4,7 +4,7 @@ use crate::emulation::screen_buffer::TermSize;
 use crate::emulation::terminal::TerminalState;
 use crate::render::scene::centering::faces_of;
 use crate::render::scene::{
-    cut_out, paint_of, row_span, Margins, PixelRect, Rect, RowContext, RowScene,
+    cut_out, paint_of, row_span, HeldOut, Margins, PixelRect, Rect, RowContext, RowScene,
 };
 use crate::text::font::CellMetrics;
 use std::ops::Range;
@@ -113,8 +113,8 @@ pub struct RowPlace {
     pub row: usize,
     /// The y of the top of the row's cells, which can be above what shows of them.
     pub cell: i32,
-    /// Shift a whole row's text inside a taller background on the base grid.
-    pub text_offset: i32,
+    /// Visible cells of the base grid's bottom bar and their vertical text offset.
+    pub bottom_bar: Option<(HeldOut, i32)>,
     pub span: Range<i32>,
     /// The pixels before the first cell.
     pub left: u32,
@@ -167,7 +167,7 @@ pub fn row_places(
         .map(|row| RowPlace {
             row,
             cell: first_row + (row - rows.start) as i32 * pitch as i32 - crop as i32,
-            text_offset: 0,
+            bottom_bar: None,
             span: row_span(&rows, row, first_row, pitch as i32, &span),
             left,
             right,

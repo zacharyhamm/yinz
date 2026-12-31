@@ -688,11 +688,16 @@ impl App {
         )
     }
 
-    /// The y of a pointer over the tab bar as if the bar's rows filled its pane from the top
+    /// The pointer over the tab bar as if the bar's rows filled its pane from the top
     /// without gaps, which is how the session finds the bar's cell. `pointer` is relative to a
     /// grid drawn whole at `origin`. Below that grid it takes the last row, as in [`App::cell`].
     /// `None` over anything else.
-    pub(super) fn bar_pointer(&self, pointer: (f64, f64), origin: (i32, i32)) -> Option<f64> {
+    pub(super) fn bar_pointer(
+        &self,
+        pointer: (f64, f64),
+        origin: (i32, i32),
+        window: (u32, u32),
+    ) -> Option<(f64, f64)> {
         let normal = self.cache.metrics();
         let size = self.state.size();
         if pointer.1 < f64::from(origin.1) {
@@ -705,22 +710,18 @@ impl App {
             if !held.holds(row, col) {
                 return None;
             }
-            let window = self.surfaces.as_ref().map_or((0, 0), Surfaces::size);
             let band = self.padding_layout().band_origin(origin, normal);
             let bar = self.bar_rows(surface, &held, self.frame_grid(window, origin, band))?;
             let top = f64::from(origin.1) + f64::from(held.content.pixels(normal).top);
             let pixel = bar.pixel(self.pointer.1, row)?;
             let own = self.pane_glyphs(surface.scale())?.cache.metrics();
-            let cell = pointer_cell(
-                (pointer.0, pixel),
-                (bar.left, 0),
-                own,
-                surface.state().size(),
-            );
+            let grid = surface.state().size();
+            let x = bar.pointer_x(self.pointer, grid.cols, own);
+            let cell = pointer_cell((x, pixel), (bar.left, 0), own, grid);
             let y = top + pixel + self.to_line(Some(surface.id()), cell, own);
-            // A popup over another row of the bar must not take this one's clicks.
-            let (row, col) = pointer_cell((pointer.0, y), origin, normal, size);
-            held.holds(row, col).then_some(y)
+            // Never redirect the click into a popup over another cell of the bar.
+            let (row, col) = pointer_cell((x, y), origin, normal, size);
+            held.holds(row, col).then_some((x, y))
         })
     }
 
@@ -826,11 +827,19 @@ impl App {
     }
 
     /// A pointer event measured against the grids of the frame on screen.
-    pub(super) fn measured_pointer(&self, event: MouseEvent) -> Option<PaneMouse> {
-        let grids = self.state.pane_grids.as_ref()?;
+    fn measured_pointer(&self, event: MouseEvent) -> Option<PaneMouse> {
         let window = self.surfaces.as_ref().map_or((0, 0), Surfaces::size);
         let origin = self.content_origin(window);
-        let pointer = self.grid_pointer(origin);
+        self.measured_pointer_at(event, origin, self.grid_pointer(window, origin))
+    }
+
+    pub(super) fn measured_pointer_at(
+        &self,
+        event: MouseEvent,
+        origin: (i32, i32),
+        pointer: (f64, f64),
+    ) -> Option<PaneMouse> {
+        let grids = self.state.pane_grids.as_ref()?;
         let cell = self.cache.metrics();
         let (row, col) = (event.position.line() as usize, event.position.column());
         let offset = |v: f64, o: i32, i: usize, w: u32| {

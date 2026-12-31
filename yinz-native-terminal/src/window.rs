@@ -27,8 +27,8 @@ use crate::render::pacing::{Decision, Pacer};
 use crate::render::renderer::{Band, Frame, Renderer, SwipeSide};
 use crate::render::retained::{blink_active, blink_damage, RetainedScene};
 use crate::render::scene::{
-    notice_scene, BlinkPhase, ButtonEdges, ContactNotice, CursorOptions, Margins, NamedSession,
-    Notice, NoticeScroll, RecoveryNotice, RowContext, RowScene, SceneInputs,
+    notice_scene, BlinkPhase, ButtonEdges, ContactNotice, CursorOptions, HeldOut, Margins,
+    NamedSession, Notice, NoticeScroll, RecoveryNotice, RowContext, RowScene, SceneInputs,
 };
 use crate::render::scroll_animation::{ScrollAnimations, ScrollLayer, ScrollSettings};
 use crate::resume;
@@ -4361,36 +4361,32 @@ impl App {
         let (margins, extra) = self.grid_margins(target, origin);
         let first = band.map_or(0, |band| band.rows as usize);
         let mut padded = margin_buttons(&self.state, first, self.cache.metrics(), margins);
-        if extra > 0
-            && self.base_bottom_bar()
+        if extra >= 2
             && let Some(last) = padded.last_mut()
         {
-            last.text_offset = (extra / 2) as i32;
+            last.bottom_bar = self.base_bottom_bar().map(|bar| (bar, (extra / 2) as i32));
         }
         places.extend(padded);
         places
     }
 
-    /// A normal-size bar has no separate grid or bar flag. Only move a whole
-    /// unobscured row of borderless, non-selectable UI along the bottom edge.
-    fn base_bottom_bar(&self) -> bool {
+    /// A normal-size bar has no separate grid or bar flag. Find the full-width
+    /// UI at the bottom and exclude any panes painted over it.
+    fn base_bottom_bar(&self) -> Option<HeldOut> {
         let size = self.state.size();
-        self.state
-            .geometry()
-            .panes
-            .iter()
-            .rev()
-            .find(|pane| usize::from(pane.y) + usize::from(pane.rows) == size.rows)
-            .is_some_and(|pane| {
-                pane.plugin_ui()
-                    && !pane.selectable()
-                    && !pane.floating()
-                    && !pane.popup()
-                    && !pane.framed()
-                    && pane.y > 0
-                    && pane.content_x() == 0
-                    && usize::from(pane.content_cols()) == size.cols
-            })
+        let geometry = self.state.geometry();
+        let index = geometry.panes.iter().rposition(|pane| {
+            usize::from(pane.y) + usize::from(pane.rows) == size.rows
+                && pane.plugin_ui()
+                && !pane.selectable()
+                && !pane.floating()
+                && !pane.popup()
+                && !pane.framed()
+                && pane.y > 0
+                && pane.content_x() == 0
+                && usize::from(pane.content_cols()) == size.cols
+        })?;
+        HeldOut::of(geometry, index)
     }
 
     /// The edges of buttons, or `None` if they have none. They grow with the text.
@@ -4533,19 +4529,18 @@ impl App {
     }
     /// The same, but over the tab bar where the bar's rows have it; see [`App::bar_pointer`] and
     /// [`App::to_line`].
-    fn grid_pointer(&self, origin: (i32, i32)) -> (f64, f64) {
+    fn grid_pointer(&self, window: (u32, u32), origin: (i32, i32)) -> (f64, f64) {
         let (x, y) = self.whole_grid_pointer(origin);
-        let y = self.bar_pointer((x, y), origin).unwrap_or_else(|| {
+        self.bar_pointer((x, y), origin, window).unwrap_or_else(|| {
             let metrics = self.cache.metrics();
             let cell = pointer_cell((x, y), origin, metrics, self.state.size());
-            y + self.to_line(None, cell, metrics)
-        });
-        (x, y)
+            (x, y + self.to_line(None, cell, metrics))
+        })
     }
     fn cell_at(&self, window: (u32, u32)) -> (usize, usize) {
         let origin = self.content_origin(window);
         pointer_cell(
-            self.grid_pointer(origin),
+            self.grid_pointer(window, origin),
             origin,
             self.cache.metrics(),
             self.state.size(),
@@ -4570,7 +4565,18 @@ impl App {
     /// cell, buttons and modifiers is dropped (#467). Held-button motion past the grid is
     /// always sent.
     fn mouse(&mut self, kind: MouseEventType, wheel: (bool, bool, bool, bool)) -> Result<()> {
-        let (row, col) = self.cell();
+        let window = self.surfaces.as_ref().map_or((0, 0), Surfaces::size);
+        self.mouse_at(kind, wheel, window)
+    }
+    fn mouse_at(
+        &mut self,
+        kind: MouseEventType,
+        wheel: (bool, bool, bool, bool),
+        window: (u32, u32),
+    ) -> Result<()> {
+        let origin = self.content_origin(window);
+        let pointer = self.grid_pointer(window, origin);
+        let (row, col) = pointer_cell(pointer, origin, self.cache.metrics(), self.state.size());
         let event = MouseEvent {
             event_type: kind,
             left: self.buttons.0 && !self.local_left_press,
@@ -4594,7 +4600,7 @@ impl App {
                 self.last_mouse = None;
                 return Ok(());
             };
-            let Some(m) = self.measured_pointer(event) else {
+            let Some(m) = self.measured_pointer_at(event, origin, pointer) else {
                 return Ok(());
             };
             // The padding past a pane's last whole cell has no cell to hover, but a press there

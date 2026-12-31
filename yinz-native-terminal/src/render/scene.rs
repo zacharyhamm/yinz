@@ -1410,7 +1410,7 @@ fn collect_cells(context: &RowContext<'_>, row: usize, row_paints: &mut Vec<RowC
     let (state, paints) = (context.state, context.paints);
     row_paints.clear();
     let place = context.places.iter().find(|place| place.row == row);
-    let offset = place.map_or(0, |place| place.text_offset);
+    let bottom_bar = place.and_then(|place| place.bottom_bar.as_ref());
     let faces = place
         .filter(|place| place.slot.is_some())
         .map(|_| context.centering.faces(state, row));
@@ -1462,7 +1462,10 @@ fn collect_cells(context: &RowContext<'_>, row: usize, row_paints: &mut Vec<RowC
             paint.draw_glyph = false;
         }
 
-        let down = offset + context.centering.at(row, col);
+        let down = match bottom_bar {
+            Some((bar, offset)) if bar.holds(row, col) => *offset,
+            _ => context.centering.at(row, col),
+        };
         let face = faces.as_ref().map(|faces| {
             let (row, col) = faces[col];
             (state.screen().cell(row, col), state.occupancy(row, col))

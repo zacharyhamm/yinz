@@ -5624,6 +5624,52 @@ fn padding_centres_normal_status_text_but_keeps_terminal_text_on_its_row() {
 
 #[test]
 #[cfg(unix)]
+fn padding_keeps_visible_status_text_centred_during_a_partial_popup() {
+    use crate::testing::painter::Painter;
+    use yinz_types::input::native_terminal::ButtonDepth;
+    use yinz_types::structured_render::{GeometryRecord, PaneRect, PANE_PLUGIN_UI, PANE_POPUP};
+
+    let mut app = switch_app(CliArgs::default());
+    app.settings.button_depth = Some(ButtonDepth::Lines(false));
+    let cell = app.cache.metrics();
+    let bar = PaneRect {
+        cols: 18,
+        y: 1,
+        rows: 1,
+        flags: PANE_PLUGIN_UI,
+        ..Default::default()
+    };
+    let popup = PaneRect {
+        x: 12,
+        cols: 6,
+        y: 1,
+        rows: 1,
+        flags: PANE_POPUP,
+        ..Default::default()
+    };
+    Painter::apply_marking(&mut app.state, &mut app.retained, |p| {
+        p.text(1, 3, "X");
+        p.text(1, 15, "X");
+    });
+    // Identical glyphs throughout, so only the placement changes on popup entry and exit.
+    let mut draw = |panes, extra| {
+        Painter::apply_marking(&mut app.state, &mut app.retained, |p| {
+            p.geometry(&GeometryRecord { panes });
+        });
+        app.refresh_rows(Some((18 * cell.width, 2 * cell.height + extra)))
+            .unwrap()
+            .unwrap();
+        let glyphs = &app.retained.rows()[1].glyphs;
+        [glyphs[0].y, glyphs[1].y]
+    };
+    let [left, right] = draw(vec![bar], 0);
+    assert_eq!(draw(vec![bar], 13), [left + 6, right + 6]);
+    assert_eq!(draw(vec![bar, popup], 13), [left + 6, right]);
+    assert_eq!(draw(vec![bar], 13), [left + 6, right + 6]);
+}
+
+#[test]
+#[cfg(unix)]
 fn extended_padding_margins_follow_mode_origin_remainder_and_transparency() {
     use yinz_types::input::native_terminal::PaddingColor;
     use yinz_types::structured_render::{WireColor, ATTR_REVERSE};
