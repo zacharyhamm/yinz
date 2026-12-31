@@ -6029,7 +6029,7 @@ fn theme_screen() -> Screen {
         },
     );
     screen.core.theme_name = Some("beta".into());
-    screen.repaint_theme(beta).unwrap();
+    screen.repaint_theme(beta, None).unwrap();
     screen
 }
 

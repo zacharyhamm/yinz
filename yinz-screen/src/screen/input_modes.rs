@@ -372,6 +372,7 @@ impl Screen {
         self.core.style = yinz_types::style::Style {
             agent_theme_mapping: self.core.style.agent_theme_mapping,
             terminal: self.core.style.terminal,
+            plugin_terminal: self.core.style.plugin_terminal,
             application: self.core.style.application,
             ..mode_info.style
         };

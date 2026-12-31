@@ -1,5 +1,6 @@
 //! The file browser. It opens files and terminals, and answers folder and file picks.
 
+use crate::common_ui::theme_changed;
 use std::{
     collections::BTreeMap,
     ops::Range,
@@ -12,6 +13,7 @@ use yinz_plugin_sdk::{
             MessageToPlugin, Mouse, PipeSource,
         },
         pick::{PickCommand, PickKind, PickOptions},
+        style::Styling,
     },
     ui::{
         fuzzy_filter, list_window, serialize_text_with_coordinates,
@@ -67,6 +69,7 @@ pub struct Strider {
     earlier: usize,
     /// Whether the selection and search results may come from an earlier folder's listing.
     stale: bool,
+    theme: Option<Styling>,
 }
 
 #[derive(Clone)]
@@ -112,6 +115,9 @@ impl Plugin for Strider {
     }
 
     fn update(&mut self, event: Event, host: &mut Host<'_>) -> bool {
+        if let Event::ModeUpdate(mode) = &event {
+            return theme_changed(&mut self.theme, mode);
+        }
         if self.answered {
             if !self.structured
                 && !self.error.is_empty()
@@ -201,6 +207,7 @@ impl Strider {
             EventType::FileSystemUpdate,
             EventType::HostFolderChanged,
             EventType::PermissionRequestResult,
+            EventType::ModeUpdate,
         ];
         host.command(PluginCommand::Subscribe(events.into()))?;
         if self.structured {

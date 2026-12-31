@@ -1512,6 +1512,8 @@ impl Screen {
             application_baseline::resolve_application_baseline(&application_theme, None);
         let mut style = client_attributes.style;
         style.application = application;
+        // Plugin panes stay with the theme that supplies the client's chrome colors.
+        style.plugin_terminal = style.terminal;
         style.terminal = application_terminal;
         mode_info.max_agent_width = Some(max_agent_width);
         mode_info.tab_groups = Some(tab_groups);

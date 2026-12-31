@@ -2514,6 +2514,7 @@ fn run_server(
                         size: cli_assets.terminal_window_size,
                         style: Style {
                             application: Default::default(),
+                            plugin_terminal: None,
                             agent_theme_mapping: runtime_config_options
                                 .agent_theme_mapping
                                 .unwrap_or_default(),
@@ -2778,6 +2779,7 @@ fn run_server(
                         size: cli_assets.terminal_window_size,
                         style: Style {
                             application: Default::default(),
+                            plugin_terminal: None,
                             agent_theme_mapping: runtime_config_options
                                 .agent_theme_mapping
                                 .unwrap_or_default(),

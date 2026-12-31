@@ -175,6 +175,10 @@ impl PluginPane {
         environment: &PaneEnvironment,
     ) -> Self {
         let loading_indication = LoadingIndication::new(title.clone()).with_colors(style.colors);
+        let style = Style {
+            terminal: style.plugin_terminal,
+            ..style
+        };
         let mut plugin = PluginPane {
             pid,
             metadata: Default::default(),

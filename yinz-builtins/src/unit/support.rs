@@ -1,7 +1,8 @@
 use yinz_plugin_sdk::{
     palette::{Reply, Scope, View},
     testing::Harness,
-    Actor, Plugin,
+    types::data::{InputMode, ModeInfo, PaletteColor},
+    Actor, Event, Plugin,
 };
 
 pub const UNAVAILABLE: &str = "Palette callback is no longer available";
@@ -80,4 +81,21 @@ pub fn verify_commands<P: Plugin>(harness: &Harness<P>, actor: &Actor, start: us
     for command in &harness.commands()[start..] {
         assert_eq!(command.call.actor, Some(Some(actor.clone())));
     }
+}
+
+/// Deliver mode updates and check that only new theme colors redraw what the plugin shows.
+/// `deliver` returns whether the event redraws.
+pub fn assert_redraws_for_themes(mut deliver: impl FnMut(Event) -> bool) {
+    let mode = |shade, mode| {
+        let mut info = ModeInfo {
+            mode,
+            ..Default::default()
+        };
+        info.style.colors.text_unselected.base = PaletteColor::Rgb((shade, shade, shade));
+        Event::ModeUpdate(info)
+    };
+    assert!(deliver(mode(10, InputMode::Normal)));
+    assert!(!deliver(mode(10, InputMode::Normal)));
+    assert!(!deliver(mode(10, InputMode::Locked)));
+    assert!(deliver(mode(200, InputMode::Locked)));
 }

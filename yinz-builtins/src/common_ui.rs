@@ -5,7 +5,10 @@
 //! binding order and returns an empty list for a missing or empty keymap.
 
 use yinz_plugin_sdk::{
-    types::data::{InputMode, KeyModifier, KeyWithModifier, ModeInfo, PaletteColor},
+    types::{
+        data::{InputMode, KeyModifier, KeyWithModifier, ModeInfo, PaletteColor},
+        style::Styling,
+    },
     ui::{text, Text},
 };
 
@@ -26,6 +29,13 @@ pub(crate) fn update_mode(current: &mut ModeInfo, next: ModeInfo) -> bool {
         current.keybinds = keys;
     }
     changed
+}
+
+/// Whether a mode update brings other theme colors. The host resolves component colors as it
+/// draws a frame, so a plugin that shows components redraws when they change.
+pub(crate) fn theme_changed(current: &mut Option<Styling>, next: &ModeInfo) -> bool {
+    let colors = next.style.colors;
+    current.replace(colors) != Some(colors)
 }
 
 /// The parts of an ordinary bar key group, ready for the caller to style.

@@ -79,6 +79,7 @@ fn subscribe() -> PluginCommand {
             EventType::FileSystemUpdate,
             EventType::HostFolderChanged,
             EventType::PermissionRequestResult,
+            EventType::ModeUpdate,
         ]
         .into(),
     )
@@ -1345,4 +1346,10 @@ fn a_pick_that_cannot_start_returns_the_error_and_opens_nothing() {
             browser.assert_inert();
         }
     }
+}
+
+#[test]
+fn a_theme_change_redraws_the_browser() {
+    let mut browser = Browser::listed();
+    crate::test_support::assert_redraws_for_themes(|event| browser.deliver(event, []));
 }

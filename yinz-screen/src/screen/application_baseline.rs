@@ -8,7 +8,9 @@
 //! terminal block, the rendered pane palette (`style.terminal`) follows it outside a
 //! theme preview, so what an application is told matches what it is painted on.
 //! Without one, panes render the viewer's host defaults while applications are told
-//! the xterm fallback. See `docs/TERMINAL_COLORS.md`.
+//! the xterm fallback. Plugin panes are outside the baseline: they paint with the block
+//! of the theme that supplies the chrome colors (`style.plugin_terminal`).
+//! See `docs/TERMINAL_COLORS.md`.
 
 use super::Screen;
 use crate::panes::PaneId;
@@ -103,11 +105,12 @@ impl Screen {
         }
     }
 
-    /// Render panes with `terminal`, without touching chrome.
+    /// Render terminal panes with `terminal`, without touching chrome or the plugin panes
+    /// that share its theme.
     pub(super) fn set_render_terminal(&mut self, terminal: Option<TerminalTheme>) {
         self.core.style.terminal = terminal;
         for tab in self.core.tabs.values_mut() {
-            tab.update_terminal_theme(terminal);
+            tab.update_terminal_theme(terminal, self.core.style.plugin_terminal);
             tab.set_force_render();
         }
     }

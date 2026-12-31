@@ -33,7 +33,7 @@ fn open(last: bool, notice: Option<&str>) -> Pane {
     let id = PluginId::new(1);
     expect(
         &mut pane,
-        PluginCommand::Subscribe([EventType::Key, EventType::Mouse].into()),
+        PluginCommand::Subscribe([EventType::Key, EventType::Mouse, EventType::ModeUpdate].into()),
     );
     expect(&mut pane, PluginCommand::SetSelectable(true));
     expect(
@@ -268,4 +268,12 @@ fn clipped_button_hit_rectangles() {
             }
         }
     }
+}
+
+#[test]
+fn a_theme_change_redraws_the_dialog() {
+    let mut pane = open(false, None);
+    crate::test_support::assert_redraws_for_themes(|event| {
+        pane.update(actor(1), event).unwrap().render_requested
+    });
 }

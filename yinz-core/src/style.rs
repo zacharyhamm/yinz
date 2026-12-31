@@ -205,6 +205,11 @@ pub struct Style {
     /// Server-owned color-query answers; never part of the plugin contract.
     #[serde(skip)]
     pub application: ApplicationBaseline,
+    /// The terminal block of the theme that supplies `colors`. Plugin panes paint with it, so
+    /// their text and background come from one theme even when `terminal` stays on another.
+    /// Never part of the plugin contract.
+    #[serde(skip)]
+    pub plugin_terminal: Option<TerminalTheme>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(required))]
     pub terminal: Option<TerminalTheme>,

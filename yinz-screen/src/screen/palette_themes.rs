@@ -12,6 +12,8 @@ use yinz_types::style::{HostTerminalThemeMode, Styling};
 pub(crate) struct Preview {
     pub(crate) client: ClientId,
     original: Styling,
+    /// The terminal block that plugin panes had with `original`.
+    original_plugin_terminal: Option<yinz_types::style::TerminalTheme>,
     /// The pane palette to return to: the application baseline's render block, kept
     /// current by `refresh_application_baseline` while the preview is open.
     pub(crate) original_terminal: Option<yinz_types::style::TerminalTheme>,
@@ -76,6 +78,7 @@ impl Screen {
             self.palette.theme_preview = Some(Preview {
                 client,
                 original: self.core.style.colors,
+                original_plugin_terminal: self.core.style.plugin_terminal,
                 original_terminal: self.core.style.terminal,
                 saving: None,
                 cancelled: Arc::new(AtomicBool::new(false)),
@@ -115,27 +118,27 @@ impl Screen {
             Some(Builtin::Theme(name)) => self.core.themes.get(name).copied(),
             _ => None,
         };
-        let normal = if self.core.host_theme_dark_styling.is_some()
-            && self.core.host_theme_light_styling.is_some()
-        {
-            match self.core.host_terminal_theme_mode {
-                Some(HostTerminalThemeMode::Dark) => self.core.host_theme_dark_styling,
-                Some(HostTerminalThemeMode::Light) => self.core.host_theme_light_styling,
-                None => None,
-            }
-        } else {
-            None
-        };
+        let normal = self
+            .core
+            .host_terminal_theme_mode
+            .and_then(|mode| self.core.paired_theme(mode));
         // Entries that are not themes preview the viewer's chrome over the baseline
         // pane palette, which is what panes return to.
         let terminal = match selected {
             Some(Builtin::Theme(name)) => self.core.terminal_themes.get(name).copied(),
             _ => preview.original_terminal,
         };
-        let theme = theme.or(normal).unwrap_or(preview.original);
-        if self.core.style.colors != theme || self.core.style.terminal != terminal {
+        let (theme, plugin_terminal) = theme
+            .map(|theme| (theme, terminal))
+            .or(normal)
+            .unwrap_or((preview.original, preview.original_plugin_terminal));
+        let style = &self.core.style;
+        if style.colors != theme
+            || style.terminal != terminal
+            || style.plugin_terminal != plugin_terminal
+        {
             self.core.style.terminal = terminal;
-            self.repaint_theme(theme).non_fatal();
+            self.repaint_theme(theme, plugin_terminal).non_fatal();
         }
     }
 
@@ -201,8 +204,9 @@ impl Screen {
                 if let Some(preview) = self.palette.theme_preview.as_mut() {
                     preview.saving = None;
                     let original = preview.original;
+                    let plugin_terminal = preview.original_plugin_terminal;
                     self.core.style.terminal = preview.original_terminal;
-                    self.repaint_theme(original).non_fatal();
+                    self.repaint_theme(original, plugin_terminal).non_fatal();
                 }
                 if let Some(state) = self.palette.command_palettes.get_mut(&client) {
                     state.widget.set_busy(false);
@@ -228,7 +232,8 @@ impl crate::screen::CommandPaletteController {
         }
         if let Some(preview) = self.theme_preview.take() {
             core.style.terminal = preview.original_terminal;
-            core.repaint_theme(preview.original).non_fatal();
+            core.repaint_theme(preview.original, preview.original_plugin_terminal)
+                .non_fatal();
             if let Some(mode) = core.host_terminal_theme_mode {
                 core.repaint_theme_mode(mode).non_fatal();
             }

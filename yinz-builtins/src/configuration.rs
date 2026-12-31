@@ -1,7 +1,7 @@
 //! The Configuration pane: keybinding presets, the leader editor and the first-run setup.
 
 use crate::{
-    common_ui::effective_default_mode,
+    common_ui::{effective_default_mode, theme_changed},
     configuration_ownership::{Choice, OwnershipStore, PendingPreset, Record},
     configuration_presets::{generate, Preset},
     configuration_rebind::{
@@ -682,8 +682,10 @@ impl Plugin for Configuration {
         }
         match event {
             Event::ModeUpdate(info) => {
+                let mut theme = self.info.as_ref().map(|info| info.style.colors);
+                let themed = theme_changed(&mut theme, &info);
                 self.mode_changed(info, host);
-                self.project.is_none()
+                self.project.is_none() || themed
             },
             Event::FailedToWriteConfigToDisk { file_path, reason } => {
                 self.write_failed(file_path, reason)

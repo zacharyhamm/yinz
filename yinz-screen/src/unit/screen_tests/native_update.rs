@@ -574,7 +574,7 @@ fn native_update_provisional_frame_preserves_theme_background() {
     let tab = screen.core.tabs.get_mut(&tab_id).unwrap();
     let theme = terminal_block(30);
     let (r, g, b) = theme.background;
-    tab.update_terminal_theme(Some(theme));
+    tab.update_terminal_theme(Some(theme), None);
     let terminal = tab.get_terminal_mut(pane).unwrap();
     terminal.handle_pty_bytes(format!("D\x1b[48;2;{r};{g};{b}mE").into_bytes());
     terminal.set_provisional_text_budget(Some(provisional_test_budget()));
@@ -584,6 +584,7 @@ fn native_update_provisional_frame_preserves_theme_background() {
         tabs: vec![(tab_id, tab_id)],
     };
     let size = Size { cols: 10, rows: 6 };
+    let default_background = WireColor::Rgb(r, g, b);
     let assert_backgrounds = |tab: &Tab| {
         let snapshot = tab.provisional_snapshot(pane, &mapping, size).unwrap();
         let frame = decode(&snapshot).unwrap();
@@ -606,6 +607,32 @@ fn native_update_provisional_frame_preserves_theme_background() {
         .handle_pty_bytes(b"\x1b[?2026h\x1b[HUNFINISHED".to_vec());
     assert!(tab.get_pane_with_id(pane).unwrap().is_mid_frame());
     assert_backgrounds(tab);
+
+    // A plugin pane's blank rows have the color that its own frame will have.
+    let plugin = PaneId::Plugin(crate::PluginId::new(70));
+    let plugin_theme = terminal_block(200);
+    tab.update_terminal_theme(Some(theme), Some(plugin_theme));
+    add_pane_to_tab(&mut screen, tab_id, plugin, false);
+    let tab = &screen.core.tabs[&tab_id];
+    let mapping = SessionMigrationMap {
+        panes: vec![(pane, pane), (plugin, plugin)],
+        tabs: vec![(tab_id, tab_id)],
+    };
+    let size = tab.get_display_area();
+    let snapshot = tab.provisional_snapshot(pane, &mapping, size).unwrap();
+    let mut cells = vec![WireCell::BLANK; size.rows * size.cols];
+    decode(&snapshot)
+        .unwrap()
+        .apply(&mut cells, size.cols, size.rows);
+    let (r, g, b) = plugin_theme.background;
+    for (id, expected) in [
+        (pane, default_background),
+        (plugin, WireColor::Rgb(r, g, b)),
+    ] {
+        let geom = tab.get_pane_with_id(id).unwrap().position_and_size();
+        let cell = cells[(geom.y + 2) * size.cols + geom.x + 2];
+        assert_eq!(WireColor::unpack(cell.bg), expected, "{id:?}");
+    }
 }
 
 #[test]

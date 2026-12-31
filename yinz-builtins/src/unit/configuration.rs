@@ -2254,3 +2254,9 @@ fn lost_records_are_not_fatal() {
     pane.mode(stock());
     pane.shows("Primary: Ctrl Secondary: Alt");
 }
+
+#[test]
+fn a_theme_change_redraws_the_project_form() {
+    let mut pane = Pane::project("/work/repo");
+    crate::test_support::assert_redraws_for_themes(|event| pane.deliver(event));
+}

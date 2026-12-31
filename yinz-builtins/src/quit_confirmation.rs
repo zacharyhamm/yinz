@@ -1,3 +1,4 @@
+use crate::common_ui::theme_changed;
 use std::collections::BTreeMap;
 use yinz_plugin_sdk::{
     types::{
@@ -7,6 +8,7 @@ use yinz_plugin_sdk::{
             PercentOrFixed::{Fixed, Percent},
         },
         internal_ids::PluginId,
+        style::Styling,
     },
     ui::{dialog_event, finish_frame, Button, Dialog, Form, FormEvent, Rect, Text},
     Capabilities, Event, Host, Plugin, PluginCommand,
@@ -15,6 +17,7 @@ use yinz_plugin_sdk::{
 #[derive(Default)]
 pub struct QuitConfirmation {
     dialog: Option<Dialog>,
+    theme: Option<Styling>,
 }
 
 impl Plugin for QuitConfirmation {
@@ -54,7 +57,9 @@ impl Plugin for QuitConfirmation {
         self.dialog = Some(dialog);
         let id = PluginId::new(host.context().plugin.id);
         for command in [
-            PluginCommand::Subscribe([EventType::Key, EventType::Mouse].into()),
+            PluginCommand::Subscribe(
+                [EventType::Key, EventType::Mouse, EventType::ModeUpdate].into(),
+            ),
             PluginCommand::SetSelectable(true),
             PluginCommand::RenamePluginPane(id, "quit confirmation".into()),
             PluginCommand::ChangeOverlayCoordinates {
@@ -72,6 +77,9 @@ impl Plugin for QuitConfirmation {
         let Some(dialog) = &mut self.dialog else {
             return false;
         };
+        if let Event::ModeUpdate(mode) = &event {
+            return theme_changed(&mut self.theme, mode);
+        }
         let quit = match dialog_event(dialog, &event) {
             FormEvent::Cancel => false,
             FormEvent::ButtonPressed(id) if id == "cancel" => false,

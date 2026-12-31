@@ -518,7 +518,7 @@ fn a_loading_pane_tab_message_takes_the_terminal_theme() {
         ansi: [(7, 8, 9); 16],
     };
     for theme in [Some(theme), None] {
-        tab.update_terminal_theme(theme);
+        tab.update_terminal_theme(theme, theme);
         let pane = tab.get_pane_with_id_mut(SHELL).unwrap();
         pane.set_should_render(true);
         let (chunks, ..) = pane.render(Some(CLIENT)).unwrap().unwrap();

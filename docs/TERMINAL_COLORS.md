@@ -36,8 +36,11 @@ foreground and background, and ANSI 0–15 get the theme's colors. A pane moved
 in from another session takes the receiving session's theme. A theme preview
 temporarily changes rendering. Without a block, each viewer's host defaults can
 differ from the reported xterm colors.
-Frames, bars and plugin styling can still respond to host appearance
-changes. Plugins receive `HostTerminalThemeChanged`.
+
+Frames, bars and plugin panes can still respond to host appearance changes. With
+`theme_dark` and `theme_light`, plugin panes use the terminal block of the theme
+that the frames and bars show, while terminal panes keep the session mode.
+Plugins receive `HostTerminalThemeChanged`.
 
 ## Application queries
 

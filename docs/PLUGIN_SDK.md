@@ -357,7 +357,9 @@ the client's frame cell even in a scaled pane.
 
 Text without a color uses the session theme's foreground and background, and
 ANSI 0–15 use its [terminal palette](TERMINAL_COLORS.md). A theme change recolors
-the last frame without another render.
+these in the last frame without another render. Components and explicit colors
+keep the colors they were drawn with. If you use them, subscribe to `ModeUpdate`
+and return `true` from `update` when `style.colors` changes.
 
 - Use `serialize_text`, `serialize_table`, `serialize_ribbon`,
   `serialize_nested_list` or their `_with_coordinates` variants. Buttons

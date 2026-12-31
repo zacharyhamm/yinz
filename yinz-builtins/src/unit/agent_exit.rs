@@ -136,6 +136,7 @@ fn subscribe() -> Scripted {
         EventType::Key,
         EventType::RunCommandResult,
         EventType::Timer,
+        EventType::ModeUpdate,
     ];
     accepted(PluginCommand::Subscribe(events.into()))
 }
@@ -1538,4 +1539,14 @@ fn deletion_needs_room_for_the_ignored_files() {
     view.key("Delete", vec![]);
     view.rows(7, 200);
     view.start_fetch("main");
+}
+
+#[test]
+fn a_theme_change_redraws_the_view() {
+    let mut view = View::confirming();
+    crate::test_support::assert_redraws_for_themes(|event| {
+        let done = view.test.update(CLIENT, event).unwrap();
+        view.test.verify().unwrap();
+        done.render_requested
+    });
 }

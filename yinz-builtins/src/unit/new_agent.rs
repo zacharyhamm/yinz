@@ -86,6 +86,7 @@ impl Modal {
             EventType::PastedText,
             EventType::Visible,
             EventType::PaneUpdate,
+            EventType::ModeUpdate,
         ]));
         if !duplicate {
             if !caller {
@@ -1267,6 +1268,7 @@ fn a_launcher_without_the_project_store_still_offers_the_current_directory() {
         EventType::PastedText,
         EventType::Visible,
         EventType::PaneUpdate,
+        EventType::ModeUpdate,
     ]));
     modal.expect_probes("/work", true);
     modal.unit(PluginCommand::SetSelectable(true));
@@ -1401,4 +1403,12 @@ fn retired_provider_modal_guest_error_preserves_input() {
     modal.expect_closed(Some(12));
     modal.expect_probes_stopped();
     modal.press("create");
+}
+
+#[test]
+fn a_theme_change_redraws_the_dialog() {
+    let mut modal = Modal::open();
+    crate::test_support::assert_redraws_for_themes(|event| modal.event(event));
+    let mut duplicate = Modal::from_caller(DUPLICATE);
+    assert!(!duplicate.event(Event::ModeUpdate(Default::default())));
 }

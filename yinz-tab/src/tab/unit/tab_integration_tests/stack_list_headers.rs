@@ -460,7 +460,7 @@ fn check_header_repaints(theme: Option<TerminalTheme>) {
                 rows: 30,
             };
             let mut tab = stack_tab(size, floating, frames);
-            tab.update_terminal_theme(theme);
+            tab.update_terminal_theme(theme, theme);
             let mut grid = host_grid(size);
             render_into(&mut tab, &mut grid);
             assert_header_cells(&tab, &grid, false);
@@ -533,11 +533,12 @@ fn stack_list_headers_preserve_shared_divider_after_selection_and_resize() {
             None,
         )
         .unwrap();
-        tab.update_terminal_theme(Some(TerminalTheme {
+        let theme = Some(TerminalTheme {
             foreground: (40, 45, 50),
             background: (245, 240, 230),
             ansi: [(0, 0, 0); 16],
-        }));
+        });
+        tab.update_terminal_theme(theme, theme);
         let mut grid = host_grid(size);
         render_into(&mut tab, &mut grid);
         let list = tab.stack_lists.values().next().unwrap();
@@ -580,11 +581,12 @@ fn stack_list_header_padding_stays_below_higher_floating_panes() {
             rows: 30,
         };
         let mut tab = stack_tab(size, floating, PaneFrameStyle::Full);
-        tab.update_terminal_theme(Some(TerminalTheme {
+        let theme = Some(TerminalTheme {
             foreground: (220, 225, 230),
             background: (20, 25, 30),
             ansi: [(0, 0, 0); 16],
-        }));
+        });
+        tab.update_terminal_theme(theme, theme);
         let mut grid = host_grid(size);
         render_into(&mut tab, &mut grid);
         let list = tab.stack_lists.values().next().unwrap();
@@ -646,7 +648,7 @@ fn catppuccin_stack_list_headers_use_ribbons_through_the_tab_caller() {
         };
         let mut tab = stack_tab(size, floating, PaneFrameStyle::Titles);
         tab.update_theme(theme.palette);
-        tab.update_terminal_theme(theme.terminal);
+        tab.update_terminal_theme(theme.terminal, theme.terminal);
         let mut grid = host_grid(size);
         render_into(&mut tab, &mut grid);
         assert_header_cells(&tab, &grid, false);
@@ -758,7 +760,7 @@ fn floating_titles_keep_frame_colors_until_fullscreen() {
     };
     let mut tab = setup_tab_with_focused_floating_pane(size, CLIENT, PaneFrameStyle::Titles);
     tab.update_theme(theme.palette);
-    tab.update_terminal_theme(theme.terminal);
+    tab.update_terminal_theme(theme.terminal, theme.terminal);
     tab.handle_pty_bytes(TerminalId::new(2), b"\x1b]2;color-test-pane\x07".to_vec())
         .unwrap();
     let mut grid = host_grid(size);

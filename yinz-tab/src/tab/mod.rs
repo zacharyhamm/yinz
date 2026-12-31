@@ -4254,9 +4254,14 @@ impl Tab {
     ) {
         self.broadcast_pane_update(PaneUpdate::ApplicationBaseline(baseline));
     }
-    pub fn update_terminal_theme(&mut self, theme: Option<yinz_types::style::TerminalTheme>) {
+    /// Repaint terminal panes with `terminal` and plugin panes with `plugin`.
+    pub fn update_terminal_theme(
+        &mut self,
+        terminal: Option<yinz_types::style::TerminalTheme>,
+        plugin: Option<yinz_types::style::TerminalTheme>,
+    ) {
         self.set_force_render();
-        self.broadcast_pane_update(PaneUpdate::TerminalTheme(theme));
+        self.broadcast_pane_update(PaneUpdate::TerminalTheme { terminal, plugin });
     }
     pub fn update_theme(&mut self, theme: Styling) {
         self.set_force_render();

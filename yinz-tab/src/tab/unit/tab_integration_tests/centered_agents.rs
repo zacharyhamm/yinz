@@ -1488,11 +1488,12 @@ fn pane_surround_sole_pane_theme_fallback_resize_and_disable() {
     render_into(&mut tab, &mut grid);
     assert_surround(&tab, id, &grid);
     for background in [(40, 42, 54), (248, 249, 250)] {
-        tab.update_terminal_theme(Some(yinz_types::style::TerminalTheme {
+        let theme = Some(yinz_types::style::TerminalTheme {
             foreground: (255, 255, 255),
             background,
             ansi: [(0, 0, 0); 16],
-        }));
+        });
+        tab.update_terminal_theme(theme, theme);
         render_into(&mut tab, &mut grid);
         assert_surround(&tab, id, &grid);
     }

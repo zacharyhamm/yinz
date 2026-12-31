@@ -803,9 +803,18 @@ fn plugin_panes_follow_the_session_terminal_theme() {
     for id in 70..=72 {
         assert_eq!(backgrounds(&mut screen, id), [None], "pane {id}");
     }
-    screen
-        .set_application_theme_config(static_application_theme(Some(theme(10))))
-        .unwrap();
+    let set_theme = |screen: &mut Screen, terminal| {
+        // A saved theme reaches the session's baseline first, then every client's chrome.
+        screen
+            .set_application_theme_config(static_application_theme(terminal))
+            .unwrap();
+        let mut config = test_screen_config();
+        config.terminal_theme = terminal;
+        screen
+            .reconfigure(config, Keybinds::default(), CLIENT_1)
+            .unwrap();
+    };
+    set_theme(&mut screen, Some(theme(10)));
     // One opened under the theme.
     add_pane_to_tab(&mut screen, tab, pane_id(73), false);
     for (shade, next) in [(10, Some(theme(20))), (20, None)] {
@@ -816,12 +825,107 @@ fn plugin_panes_follow_the_session_terminal_theme() {
                 "pane {id}"
             );
         }
-        screen
-            .set_application_theme_config(static_application_theme(next))
-            .unwrap();
+        set_theme(&mut screen, next);
     }
     for id in 70..=73 {
         assert_eq!(backgrounds(&mut screen, id), [None], "pane {id}");
+    }
+}
+
+#[test]
+fn plugin_panes_paint_with_the_theme_that_styles_them() {
+    use yinz_terminal::panes::terminal_character::AnsiCode;
+    use yinz_types::keys::{BareKey, KeyWithModifier};
+    use yinz_types::style::{HostTerminalThemeMode as Mode, TerminalTheme};
+    let (mut screen, _capture) =
+        create_new_screen_with_dark_and_light_themes(Size { cols: 80, rows: 24 });
+    let tab = TabId::new(0);
+    new_tab(&mut screen, 1, tab);
+    let (dark, light, preview) = (terminal_block(10), terminal_block(200), terminal_block(90));
+    let shell = PaneId::Terminal(TerminalId::new(1));
+    let plugin = |id| PaneId::Plugin(crate::PluginId::new(id));
+    let assert_background = |screen: &mut Screen, id: PaneId, theme: TerminalTheme| {
+        let tab = screen.core.tabs.get_mut(&tab).unwrap();
+        let pane = tab.get_pane_with_id_mut(id).unwrap();
+        pane.set_should_render(true);
+        let (chunks, ..) = pane.render(Some(CLIENT_1)).unwrap().unwrap();
+        assert!(!chunks.is_empty(), "{id:?}");
+        for chunk in chunks {
+            let expected = Some(AnsiCode::RgbCode(theme.background));
+            assert_eq!(chunk.pane_default_bg, expected, "{id:?}");
+        }
+    };
+    let open_plugin = |screen: &mut Screen, id| {
+        add_pane_to_tab(screen, tab, plugin(id), false);
+        let tab = screen.core.tabs.get_mut(&tab).unwrap();
+        let pane = tab.get_pane_with_id_mut(plugin(id)).unwrap();
+        pane.plugin_control_mut()
+            .unwrap()
+            .handle_plugin_frame(CLIENT_1, b"content".to_vec(), None);
+    };
+    screen.core.theme_dark_name = Some("dark".into());
+    screen.core.theme_light_name = Some("light".into());
+    screen.core.terminal_themes = BTreeMap::from([
+        ("dark".into(), dark),
+        ("light".into(), light),
+        ("preview".into(), preview),
+    ]);
+    screen
+        .core
+        .themes
+        .insert("preview".into(), styling_with_background((90, 90, 90)));
+    screen
+        .set_application_theme_config(paired_application_theme(Some(dark), Some(light)))
+        .unwrap();
+    screen.resolve_default_theme_mode().unwrap();
+    open_plugin(&mut screen, 70);
+    screen
+        .core
+        .tabs
+        .get_mut(&tab)
+        .unwrap()
+        .handle_pty_bytes(TerminalId::new(1), b"content".to_vec())
+        .unwrap();
+    assert_background(&mut screen, plugin(70), dark);
+
+    // A light host moves the chrome, and plugin panes with it. Applications were told dark.
+    screen.update_host_terminal_theme_mode(Mode::Light).unwrap();
+    open_plugin(&mut screen, 71);
+    screen
+        .change_mode(InputMode::Locked, None, CLIENT_1)
+        .unwrap();
+    screen
+        .change_mode(InputMode::Normal, None, CLIENT_1)
+        .unwrap();
+    open_plugin(&mut screen, 72);
+    let assert_light_host = |screen: &mut Screen| {
+        assert_background(screen, shell, dark);
+        for id in 70..=72 {
+            assert_background(screen, plugin(id), light);
+        }
+    };
+    assert_light_host(&mut screen);
+
+    // A preview paints both, and closing it returns each to its own theme.
+    screen.toggle_command_palette(CLIENT_1);
+    screen.command_palette_handles_input(&None, b"Change theme", false, CLIENT_1);
+    let enter = Some(KeyWithModifier::new(BareKey::Enter));
+    screen.command_palette_handles_input(&enter, &[], false, CLIENT_1);
+    screen.command_palette_handles_input(&None, b"preview", false, CLIENT_1);
+    assert_background(&mut screen, shell, preview);
+    assert_background(&mut screen, plugin(70), preview);
+    screen.command_palette_handles_input(&None, b" no such theme", false, CLIENT_1);
+    assert_light_host(&mut screen);
+    screen.close_command_palette(CLIENT_1);
+    assert_light_host(&mut screen);
+
+    // A pin moves the baseline and the chrome together.
+    for (mode, theme) in [(Mode::Light, light), (Mode::Dark, dark)] {
+        screen
+            .apply_manual_host_terminal_theme_mode(mode, &mut None)
+            .unwrap();
+        assert_background(&mut screen, shell, theme);
+        assert_background(&mut screen, plugin(70), theme);
     }
 }
 

@@ -5,6 +5,7 @@
 //! deleted, since that branch cannot prove that its own commits are merged. Files that the
 //! checkout ignores are in no commit and count as clean, so the confirmation names them.
 
+use crate::common_ui::theme_changed;
 use std::{
     collections::BTreeMap,
     time::{Duration, Instant},
@@ -13,6 +14,7 @@ use yinz_plugin_sdk::{
     types::{
         data::{BareKey, EventType, KeyWithModifier},
         internal_ids::TerminalId,
+        style::Styling,
         units::FractionalSeconds,
     },
     ui::{
@@ -201,6 +203,7 @@ pub struct AgentExit {
     closed: bool,
     pending: Option<Pending>,
     last_id: u64,
+    theme: Option<Styling>,
 }
 
 impl Default for AgentExit {
@@ -228,6 +231,7 @@ impl AgentExit {
             closed: false,
             pending: None,
             last_id: 0,
+            theme: None,
         }
     }
 
@@ -789,6 +793,7 @@ impl Plugin for AgentExit {
             EventType::Key,
             EventType::RunCommandResult,
             EventType::Timer,
+            EventType::ModeUpdate,
         ];
         if let Err(error) = host.command(PluginCommand::Subscribe(events.into())) {
             self.status = error_text(error);
@@ -834,6 +839,7 @@ impl Plugin for AgentExit {
                 self.command_finished(code, &stdout, &stderr, &context, host);
             },
             Event::Timer(_) => self.timer_fired(host),
+            Event::ModeUpdate(mode) => return theme_changed(&mut self.theme, &mode),
             _ => {},
         }
         false

@@ -1069,7 +1069,7 @@ pub trait Pane: TiledGridPane {
     }
     fn rename(&mut self, buf: Vec<u8>);
     fn update_theme(&mut self, theme: Styling);
-    /// The session theme's default and ANSI colors, or `None` to show each viewer's own.
+    /// The theme's default and ANSI colors for this pane, or `None` to show each viewer's own.
     fn update_terminal_theme(&mut self, theme: Option<yinz_types::style::TerminalTheme>);
     fn set_selection_options(&mut self, osc133_command_selection: bool, word_separators: &str);
     fn update_arrow_fonts(&mut self, should_support_arrow_fonts: bool);

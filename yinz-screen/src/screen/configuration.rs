@@ -14,6 +14,7 @@ use yinz_types::input::command::TerminalAction;
 use yinz_types::input::keybinds::Keybinds;
 use yinz_types::style::HostTerminalThemeMode;
 use yinz_types::style::Styling;
+use yinz_types::style::TerminalTheme;
 use yinz_types::style::ThemeHue;
 
 impl Screen {
@@ -97,8 +98,9 @@ impl Screen {
             agent_theme_mapping,
             // Per-client configs must not change what shared applications are told
             // or the pane palette they are painted on. The session baseline arrives
-            // through `ScreenInstruction::SetApplicationThemeConfig` instead.
-            terminal_theme: _,
+            // through `ScreenInstruction::SetApplicationThemeConfig` instead. Plugin
+            // panes take `terminal_theme` with the chrome colors it belongs to.
+            terminal_theme,
             application_theme: _,
             terminal_themes,
             theme,
@@ -187,6 +189,7 @@ impl Screen {
         self.core.resolve_plugin_text_sizes();
         // global configuration
         self.core.style.colors = theme;
+        self.core.style.plugin_terminal = terminal_theme;
         self.core.default_mode_info.max_agent_width = Some(max_agent_width);
         self.core.default_mode_info.tab_groups = Some(tab_groups);
         self.core.default_mode_info.update_theme(theme);
@@ -277,7 +280,7 @@ impl Screen {
         // Closing a preview above already returned `style.terminal` to the baseline block.
         for tab in self.core.tabs.values_mut() {
             tab.update_tab_groups(tab_groups)?;
-            tab.update_terminal_theme(self.core.style.terminal);
+            tab.update_terminal_theme(self.core.style.terminal, self.core.style.plugin_terminal);
             tab.update_agent_theme_mapping(self.core.style.agent_theme_mapping);
             tab.update_theme(theme);
             tab.update_rounded_corners(rounded_corners);
@@ -399,7 +402,7 @@ impl Screen {
 
     /// Swap the chrome styling to the `theme_dark` / `theme_light` styling for `mode` and
     /// push it into every tab and client, without announcing a mode change to anyone.
-    /// The pane palette stays on the application baseline.
+    /// Plugin panes follow it. The terminal pane palette stays on the application baseline.
     pub(super) fn repaint_theme_mode(&mut self, mode: HostTerminalThemeMode) -> Result<()> {
         if self.palette.theme_preview.is_some() {
             return Ok(());
@@ -407,8 +410,12 @@ impl Screen {
         self.core.repaint_theme_mode(mode)
     }
 
-    pub(super) fn repaint_theme(&mut self, theme: Styling) -> Result<()> {
-        self.core.repaint_theme(theme)
+    pub(super) fn repaint_theme(
+        &mut self,
+        theme: Styling,
+        terminal: Option<TerminalTheme>,
+    ) -> Result<()> {
+        self.core.repaint_theme(theme, terminal)
     }
 
     /// Apply a manual host-terminal theme mode change requested via the CLI or a
@@ -526,23 +533,43 @@ impl Screen {
 
 impl super::ScreenCore {
     pub(super) fn repaint_theme_mode(&mut self, mode: HostTerminalThemeMode) -> Result<()> {
-        if self.host_theme_dark_styling.is_some() && self.host_theme_light_styling.is_some() {
-            let theme = match mode {
-                HostTerminalThemeMode::Dark => self.host_theme_dark_styling,
-                HostTerminalThemeMode::Light => self.host_theme_light_styling,
-            };
-            if let Some(theme) = theme {
-                self.repaint_theme(theme)?;
-            }
+        if let Some((theme, terminal)) = self.paired_theme(mode) {
+            self.repaint_theme(theme, terminal)?;
         }
         Ok(())
     }
 
-    pub(super) fn repaint_theme(&mut self, theme: Styling) -> Result<()> {
+    /// The `theme_dark` / `theme_light` styling for `mode` and that theme's terminal block,
+    /// when both themes are configured.
+    pub(super) fn paired_theme(
+        &self,
+        mode: HostTerminalThemeMode,
+    ) -> Option<(Styling, Option<TerminalTheme>)> {
+        let (dark, light) = (
+            self.host_theme_dark_styling?,
+            self.host_theme_light_styling?,
+        );
+        let (theme, name) = match mode {
+            HostTerminalThemeMode::Dark => (dark, &self.theme_dark_name),
+            HostTerminalThemeMode::Light => (light, &self.theme_light_name),
+        };
+        let terminal = name
+            .as_ref()
+            .and_then(|name| self.terminal_themes.get(name));
+        Some((theme, terminal.copied()))
+    }
+
+    /// Paint chrome with `theme` and plugin panes with its `terminal` block.
+    pub(super) fn repaint_theme(
+        &mut self,
+        theme: Styling,
+        terminal: Option<TerminalTheme>,
+    ) -> Result<()> {
         self.style.colors = theme;
+        self.style.plugin_terminal = terminal;
         self.default_mode_info.update_theme(theme);
         for tab in self.tabs.values_mut() {
-            tab.update_terminal_theme(self.style.terminal);
+            tab.update_terminal_theme(self.style.terminal, terminal);
             tab.update_agent_theme_mapping(self.style.agent_theme_mapping);
             tab.update_theme(theme);
             tab.set_force_render();

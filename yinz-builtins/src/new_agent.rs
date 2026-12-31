@@ -1,5 +1,6 @@
 //! The agent launcher: a modal that starts or forks an agent, and headless duplication.
 
+use crate::common_ui::theme_changed;
 use project_data::{
     agent_pane::{agent_pane, classify, AgentPane},
     location::Location,
@@ -27,6 +28,7 @@ use yinz_plugin_sdk::{
         data::{EventType, MessageToPlugin, PaneId, PaneManifest, TabInfo, AGENT_PANE_CONTEXT},
         geometry::{FloatingPaneCoordinates, PercentOrFixed::Fixed},
         internal_ids::{PluginId, TerminalId},
+        style::Styling,
     },
     ui::{
         dialog_event, finish_frame, viewport_window, Button, Checkbox, Combo, Dialog, Form,
@@ -71,6 +73,7 @@ impl NewAgent {
             probes: vec![],
             epoch: 0,
             finished: false,
+            theme: None,
         })))
     }
 }
@@ -120,6 +123,7 @@ impl Plugin for NewAgent {
                 state.changed(&id, &self.0, host);
                 true
             },
+            Event::ModeUpdate(mode) if !state.headless() => theme_changed(&mut state.theme, &mode),
             Event::Visible(false) if !state.headless() => {
                 state.finish(None, host);
                 false
@@ -301,6 +305,7 @@ struct State {
     epoch: u64,
     /// Events can still be queued while the host closes the modal.
     finished: bool,
+    theme: Option<Styling>,
 }
 
 impl State {
@@ -366,6 +371,7 @@ impl State {
                 EventType::PastedText,
                 EventType::Visible,
                 EventType::PaneUpdate,
+                EventType::ModeUpdate,
             ]),
         );
         let title = match self.job {

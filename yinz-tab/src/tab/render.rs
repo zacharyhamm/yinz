@@ -1730,13 +1730,17 @@ impl Tab {
             remaining = remaining
                 .checked_sub(clipped.rows * row_charge)
                 .context("provisional pane layers exceed the snapshot budget")?;
+            let theme = match pane {
+                PaneId::Terminal(_) => self.style.terminal,
+                PaneId::Plugin(_) => self.style.plugin_terminal,
+            };
             for row in clipped.y..bottom {
                 let mut blank = CharacterChunk::new(
                     vec![EMPTY_TERMINAL_CHARACTER; clipped.cols],
                     clipped.x - viewport.x,
                     row - viewport.y,
                 );
-                blank.add_terminal_theme(self.style.terminal);
+                blank.add_terminal_theme(theme);
                 chunks.push(blank);
             }
 

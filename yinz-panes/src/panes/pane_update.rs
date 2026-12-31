@@ -9,7 +9,7 @@ use yinz_types::style::{ApplicationBaseline, Style, Styling, TerminalTheme};
 
 use crate::pane::Pane;
 use crate::panes::kitty_graphics::KittyHostSupport;
-use crate::panes::PaneManagerContext;
+use crate::panes::{PaneId, PaneManagerContext};
 use crate::ClientId;
 
 /// An option change that applies to every pane of a tab, and sometimes to the style new panes
@@ -18,7 +18,11 @@ use crate::ClientId;
 pub enum PaneUpdate {
     AgentThemeMapping(AgentThemeMapping),
     ApplicationBaseline(ApplicationBaseline),
-    TerminalTheme(Option<TerminalTheme>),
+    /// Terminal panes follow the application baseline, plugin panes the theme that styles them.
+    TerminalTheme {
+        terminal: Option<TerminalTheme>,
+        plugin: Option<TerminalTheme>,
+    },
     Theme(Styling),
     RoundedCorners(bool),
     ArrowFonts(bool),
@@ -45,7 +49,12 @@ impl PaneUpdate {
                     term.update_application_baseline(baseline);
                 }
             },
-            PaneUpdate::TerminalTheme(theme) => pane.update_terminal_theme(theme),
+            PaneUpdate::TerminalTheme { terminal, plugin } => {
+                pane.update_terminal_theme(match pane.pid() {
+                    PaneId::Terminal(_) => terminal,
+                    PaneId::Plugin(_) => plugin,
+                })
+            },
             PaneUpdate::Theme(theme) => pane.update_theme(theme),
             PaneUpdate::RoundedCorners(rounded_corners) => {
                 pane.update_rounded_corners(rounded_corners)
@@ -77,7 +86,10 @@ impl PaneUpdate {
         match *self {
             PaneUpdate::AgentThemeMapping(mapping) => style.agent_theme_mapping = mapping,
             PaneUpdate::ApplicationBaseline(baseline) => style.application = baseline,
-            PaneUpdate::TerminalTheme(theme) => style.terminal = theme,
+            PaneUpdate::TerminalTheme { terminal, plugin } => {
+                style.terminal = terminal;
+                style.plugin_terminal = plugin;
+            },
             PaneUpdate::Theme(theme) => style.colors = theme,
             PaneUpdate::RoundedCorners(rounded_corners) => style.rounded_corners = rounded_corners,
             PaneUpdate::ArrowFonts(_)
