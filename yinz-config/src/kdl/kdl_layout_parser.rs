@@ -2116,7 +2116,9 @@ impl<'a> KdlLayoutParser<'a> {
                     tab_layout_kdl_node,
                 )?;
             },
-            None if kdl_name!(tab_layout_kdl_node) == "default_tab_template" => {
+            None if should_mark_external_children_index
+                || kdl_name!(tab_layout_kdl_node) == "default_tab_template" =>
+            {
                 Self::fill_default_tab_slot(&mut tab_layout);
             },
             None => {
@@ -2265,7 +2267,7 @@ impl<'a> KdlLayoutParser<'a> {
         ))
     }
     // Without panes from the tab, only a top-level `children` gets a terminal.
-    // A nested slot can stay empty beside a sidebar plugin.
+    // Nested slots stay available for live panes in a swap or empty beside a sidebar plugin.
     fn fill_default_tab_slot(template: &mut TiledPaneLayout) {
         if let Some(index) = template.external_children_index.take() {
             template.children.insert(index, TiledPaneLayout::default());

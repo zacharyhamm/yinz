@@ -2794,6 +2794,33 @@ fn children_keeps_its_place_between_panes_after_a_child_form_property() {
 }
 
 #[test]
+fn named_swap_layout_expands_nested_children_like_an_inline_tab() {
+    let layout = parse_children_layout(
+        r#"layout {
+            tab_template name="rows" {
+                pane split_direction="horizontal" { pane name="main"; children; }
+            }
+            swap_tiled_layout name="named" { rows min_panes=2; }
+            swap_tiled_layout name="inline" {
+                tab min_panes=2 {
+                    pane split_direction="horizontal" { pane name="main"; children; }
+                }
+            }
+        }"#,
+    );
+    let named = first_swap_tiled_layout(&layout);
+    let inline = layout.swap_tiled_layouts[1].0.values().next().unwrap();
+    for pane_count in 2..=3 {
+        let positions = swap_positions(named, pane_count);
+        assert_eq!(positions, swap_positions(inline, pane_count));
+        assert_eq!(positions.len(), pane_count);
+        assert!(positions
+            .iter()
+            .all(|(_, x, _, cols, _)| *x == 0 && *cols == 200));
+    }
+}
+
+#[test]
 fn swap_layout_children_after_child_form_properties_position_every_pane() {
     let layout = parse_children_layout(
         r#"layout {
