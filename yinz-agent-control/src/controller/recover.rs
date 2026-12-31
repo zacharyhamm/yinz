@@ -318,6 +318,31 @@ impl super::AgentController {
                 },
                 // A provider can hide its cursor between chunks of a redraw.
                 // Do not write or count stability until a complete layout returns.
+                (
+                    DraftStage::PluginMarker {
+                        clear_key,
+                        reported,
+                    },
+                    _,
+                ) => {
+                    if *reported {
+                        let key = clear_key.clone();
+                        operation.stage = DraftStage::PluginCleared { reported: false };
+                        self.write_draft_stage(
+                            host,
+                            pane,
+                            &mut operation,
+                            Some(key),
+                            Vec::new(),
+                            now,
+                        );
+                    }
+                },
+                (DraftStage::PluginCleared { reported }, _) => {
+                    if *reported {
+                        return Some((operation.agent, operation.revision, operation.client));
+                    }
+                },
                 (DraftStage::Empty { since }, None) => *since = None,
                 (DraftStage::Marker, None) => {},
                 (DraftStage::Marker, Some(composer))
@@ -374,7 +399,8 @@ impl super::AgentController {
                     );
             }
             if let Some(client) = operation.client.take() {
-                let mut response = self.agent_result(host, pane, *outcome, Some(format!("{message}; partial clearing may have occurred. Inspect the composer before manual recovery.")));
+                let message = operation.failure_message(message);
+                let mut response = self.agent_result(host, pane, *outcome, Some(message));
                 if operation.delivery.is_some() {
                     for status in &mut response.agents {
                         status.ready = false;

@@ -85,6 +85,9 @@ pub struct LifecycleState {
     /// Work that a provider other than Claude reported running and has not reported ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background_work: Option<super::background::BackgroundWork>,
+    /// The last composer report of a plugin's provider in this conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub composer: Option<super::composer::ComposerReport>,
     /// Claude `<task-notification>` turns in flight, by prompt ID. They run beside the
     /// caller's prompt tracking, which they never replace.
     pub claude_notifications: BTreeMap<String, ClaudeNotification>,

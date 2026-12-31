@@ -79,9 +79,10 @@ impl AgentController {
                 "agent report ignored report={:?} reason=ended_turn",
                 report.report_id
             );
-            // Its state is stale, but background work outlives the turn that started it.
+            // Its state is stale, but background work and the composer outlive the turn.
             if let Some(hook) = hook {
                 self.track_background_report(pane_id, &report.kind, hook);
+                self.track_composer_report(pane_id, &report.kind, hook);
                 self.invalidate_event_snapshot();
             }
             return Ok(ReportDecision::Ignore);

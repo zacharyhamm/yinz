@@ -127,9 +127,11 @@ Never guess a revision or refresh and retry automatically.
 yinz agent clear-draft terminal_3 --conversation CONVERSATION_ID --input-revision REV --confirm-discard --json
 ```
 
-This needs a recognized default Claude, Codex or Pi composer and visible
-cursor (Pi needs `PI_HARDWARE_CURSOR=1`). Check for `ok` and `ready: true`.
-Failure can leave partial edits. Clear unsupported editors manually.
+This needs `clear_draft_supported: true` in status: a recognized default
+Claude, Codex or Pi composer and visible cursor (Pi needs
+`PI_HARDWARE_CURSOR=1`), or a plugin agent whose hook reports its composer.
+Check for `ok` and `ready: true`. After any other outcome the draft, Yinz's
+marker or partial edits can remain. Clear unsupported editors manually.
 
 After saving the result, close an idle worker by its latest completed
 submission. This discards unconsumed input and refuses outstanding work.

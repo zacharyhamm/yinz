@@ -7191,6 +7191,10 @@ fn warp_agent_tracking_roundtrip_preserves_provider_evidence() {
                 background_work: Some(yinz_types::agent::background::BackgroundWork {
                     task_ids: vec!["task".into()],
                 }),
+                composer: Some(yinz_types::agent::composer::ComposerReport {
+                    state: yinz_types::agent::composer::ComposerState::Empty,
+                    marker: Some("yz0123abcd".into()),
+                }),
                 claude_notifications: [(
                     "notification".into(),
                     ClaudeNotification {

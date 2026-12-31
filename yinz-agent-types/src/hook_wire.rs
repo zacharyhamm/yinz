@@ -192,6 +192,9 @@ pub(crate) struct HookEvent {
     /// than Claude.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background_work: Option<super::background::BackgroundReport>,
+    /// Whether the composer holds anything, on any root hook of a plugin's provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub composer: Option<super::composer::ComposerReport>,
     /// What the agent said last, on a `Stop` or a `StopFailure`.
     ///
     /// Claude Code's own description of the field is "avoids the need to read and parse the
@@ -413,6 +416,7 @@ impl From<&HookEvent> for AgentHook {
             tool_capture,
             archive_only,
             background_work,
+            composer,
             last_assistant_message,
             message,
             permission_mode,
@@ -445,6 +449,7 @@ impl From<&HookEvent> for AgentHook {
                 agent_type: skipped(agent_type),
                 archive_only: archive_only.then_some(true),
                 background_work: skipped_checked(background_work),
+                composer: skipped_checked(composer),
             },
             tool: present(ToolPayload {
                 tool_use_id: written(tool_use_id),
@@ -563,6 +568,7 @@ impl From<&AgentHook> for HookEvent {
             tool_capture: parsed(&tool.tool_capture),
             archive_only: hook.archive_only(),
             background_work: parsed(&envelope.background_work),
+            composer: parsed(&envelope.composer),
             last_assistant_message: message.last_assistant_message.get().cloned(),
             message: message.message.get().cloned(),
             permission_mode: notification.permission_mode.get().cloned(),

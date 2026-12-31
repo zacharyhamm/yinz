@@ -17,6 +17,7 @@ use yinz_core::pane_id::PaneId;
 pub mod background;
 pub mod claude_notifications;
 pub mod claude_permissions;
+pub mod composer;
 pub mod launch;
 pub use yinz_core::agent_theme as theme;
 pub mod tracking;

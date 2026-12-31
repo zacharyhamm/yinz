@@ -114,10 +114,15 @@ impl super::AgentController {
             if let Some((pending, _, _)) = operation.prompt.take() {
                 self.finish_agent_control(host, &pending, AgentOutcome::TargetChanged, None, None);
             } else if let Some(client) = operation.client.take() {
+                let message = matches!(
+                    operation.stage,
+                    DraftStage::PluginMarker { .. } | DraftStage::PluginCleared { .. }
+                )
+                .then(|| operation.failure_message("the agent moved during clearing"));
                 self.agent_reply(
                     host,
                     &client,
-                    self.agent_result(host, pane, AgentOutcome::TargetChanged, None),
+                    self.agent_result(host, pane, AgentOutcome::TargetChanged, message),
                 );
             }
         }

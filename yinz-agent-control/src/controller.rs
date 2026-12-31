@@ -1,5 +1,6 @@
 mod background;
 mod close_completed;
+mod composer;
 pub mod dispatch;
 mod events;
 mod handoff;
@@ -33,6 +34,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 use yinz_runtime::errors::prelude::*;
 use yinz_types::agent::background::BackgroundWork;
+use yinz_types::agent::composer::{ComposerReport, ComposerState};
 use yinz_types::agent::control::{
     is_claude_task_notification, supports_prompt, validate_submission_id, AgentOutcome,
     AgentReadiness, AgentRequest, AgentResponse, AgentStatus, NotReadyReason, PromptDelivery,
@@ -89,6 +91,9 @@ struct Lifecycle {
     /// Work a provider other than Claude reported running. No timer ends it: closing a pane
     /// that still works loses more than waiting on one that forgot to report the end.
     background_work: Option<BackgroundWork>,
+    /// The last composer report of a plugin's provider. Its hook can be delayed, so this shows
+    /// that the hook reports composers, never what the composer holds now.
+    composer: Option<ComposerReport>,
 }
 
 impl Lifecycle {
@@ -145,6 +150,7 @@ impl Lifecycle {
             agy_confirmation: self.agy.confirmation(),
             claude_background: self.claude.background.clone(),
             background_work: self.background_work.clone(),
+            composer: self.composer.clone(),
             claude_notifications: self.claude.notifications.clone(),
             last_message: self.last_message.clone(),
         }
@@ -161,6 +167,7 @@ impl From<LifecycleState> for Lifecycle {
             closeout_turn: state.closeout_turn,
             last_message: state.last_message,
             background_work: state.background_work,
+            composer: state.composer,
             prompt_id: state.claude_prompt_id,
             previous_prompt_id: state.claude_previous_prompt_id,
             claude: providers::ClaudeLifecycle {
@@ -374,6 +381,17 @@ enum DraftStage {
         since: Option<Instant>,
         /// How often the clearing bytes may be written again while the draft is still visible.
         repeats: u8,
+    },
+    /// The marker was pasted into a plugin agent's composer.
+    PluginMarker {
+        clear_key: KeyWithModifier,
+        /// The hook reported a composer that holds the marker.
+        reported: bool,
+    },
+    /// The clear key was sent to a plugin agent.
+    PluginCleared {
+        /// The hook reported that the composer which held the marker is empty.
+        reported: bool,
     },
 }
 

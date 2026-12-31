@@ -178,6 +178,7 @@ fn idle_codex_tracking() -> yinz_types::agent::tracking::AgentTrackingHandoff {
             agy_confirmation: None,
             claude_background: None,
             background_work: None,
+            composer: None,
             claude_notifications: Default::default(),
             last_message: None,
         }),

@@ -102,7 +102,9 @@ impl super::AgentController {
             readiness: Some(readiness),
             input_revision: Some(host.agent_input_revision(pane_id)),
             clear_draft_supported: prompt_supported
-                && providers::draft_composer(host, pane_id, &agent.kind).is_some(),
+                && (providers::draft_composer(host, pane_id, &agent.kind).is_some()
+                    || (composer::plugin_clear_key(&agent.kind).is_some()
+                        && self.composer_reported(pane_id, &agent))),
             background: lifecycle.is_some_and(Lifecycle::event_background),
             background_tasks: lifecycle
                 .map(Lifecycle::background_tasks)

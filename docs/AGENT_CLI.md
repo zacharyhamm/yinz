@@ -410,13 +410,20 @@ Never guess or refresh a revision to retry. After a conflict, reinspect
 and renew authorization. `--interrupted` has the same safeguards as
 recovery. Active submissions and background work prevent clearing.
 
-`clear_draft_supported` requires a recognized default Claude, Codex or
-Pi editor, visible cursor and live viewport. Pi needs
-`PI_HARDWARE_CURSOR=1`. Clear unsupported editors manually.
+For Claude, Codex and Pi, `clear_draft_supported` requires a recognized
+default editor, visible cursor and live viewport. Pi needs
+`PI_HARDWARE_CURSOR=1`. Yinz pastes and verifies a marker without Enter,
+then sends one Ctrl+C. A visibly empty composer gets no editing input.
 
-For drafts, Yinz pastes and verifies a marker without Enter, then sends
-one Ctrl+C. A visibly empty composer gets no editing input. Check for
-`ok` and `ready: true`. Failure can leave partial edits.
+For a plugin agent, it requires the provider's `input` settings and a
+[composer report](#report-the-composer) from the current conversation.
+Yinz always pastes a marker, even after an empty report. It sends the
+provider's `clear_key` only once the hook reports a composer that holds the
+marker, and succeeds only when the hook then reports that composer empty.
+
+Without support the command is refused and writes nothing. Clear those
+editors manually. Check for `ok` and `ready: true`. Any other outcome doesn't
+prove the composer empty: the draft, the marker or partial edits can remain.
 
 ## Closing completed workers
 
@@ -775,6 +782,43 @@ refuses. `agent status` and completed prompts show `background` and
 close a working pane. It lasts across later turns and live updates until
 another report, a new conversation, agent exit or
 [`agent recover`](#inspect-and-recover).
+
+#### Report the composer
+
+Yinz can't read a plugin agent's composer on the screen. To support
+[`clear-draft`](#explicit-draft-clearing), the agent's hook must report
+whether the composer holds anything. Add `composer` to any root hook JSON.
+
+```json
+{
+  "hook_event_name": "Composer",
+  "session_id": "CONVERSATION_ID",
+  "composer": { "state": "not_empty", "marker": "yz0123abcd" }
+}
+```
+
+- `state` is `empty` or `not_empty`. Count attachments and whitespace as
+  content.
+- `marker` is the last Yinz marker that the hook saw in the composer: exactly
+  `yz` and eight lowercase hex digits. Omit it until the hook has seen one.
+  Keep sending it after the composer empties, because that report confirms
+  the clear.
+- **Never send draft text.** Any other key, state or marker format makes the
+  whole hook invalid.
+
+Report each change between empty and not empty, and each new marker, also when
+the marker is pasted into an existing draft. Send one report when the
+conversation starts, after a hook such as `SessionStart` that set the agent's
+state. Until then `clear_draft_supported` is `false`.
+
+Send these reports on a hook name that Yinz doesn't recognize, such as
+`Composer`, without `background_work`. Yinz then doesn't count them as agent
+activity. A `composer` field on any other hook is also read, but that hook
+still cancels a running clear.
+
+Yinz accepts reports only for the pane's current plugin provider and
+conversation. It ignores them on worker hooks (`agent_id`) and from built-in
+agents. The last report survives a live update.
 
 To register a provider at runtime, load a shared plugin with
 `permissions "RunCommands"` and send `RegisterAgentProvider` or

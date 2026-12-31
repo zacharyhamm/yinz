@@ -77,6 +77,7 @@
 use super::background::BackgroundReport;
 use super::claude_notifications::Evidence as NotificationEvidence;
 use super::claude_permissions::Sample as PermissionSample;
+use super::composer::ComposerReport;
 use super::tool_capture::ToolCapture;
 use super::CapturedMessage;
 use serde::de::DeserializeOwned;
@@ -187,7 +188,7 @@ pub enum HookModelError {
 }
 
 /// The fields every event may carry: identity, the event-wide `archive_only` disposition, and
-/// the provider's report of background work.
+/// the provider's reports of background work and of its composer.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HookEnvelope {
     pub hook_event_name: String,
@@ -204,6 +205,7 @@ pub struct HookEnvelope {
     pub agent_type: HookField<String>,
     pub archive_only: Option<bool>,
     pub background_work: HookField<Checked<BackgroundReport>>,
+    pub composer: HookField<Checked<ComposerReport>>,
 }
 
 /// One tool call: its identity, arguments, result and the archive's capture of it.
@@ -369,6 +371,7 @@ impl AgentHook {
             agent_type: fields.nullable("agent_type")?,
             archive_only: fields.non_null("archive_only")?,
             background_work: fields.nullable_checked("background_work")?,
+            composer: fields.nullable_checked("composer")?,
         };
         let tool = present(ToolPayload {
             tool_use_id: fields.nullable("tool_use_id")?,
@@ -498,6 +501,10 @@ impl AgentHook {
 
     pub fn background_work(&self) -> Option<&BackgroundReport> {
         self.envelope.background_work.get().map(Checked::parsed)
+    }
+
+    pub fn composer(&self) -> Option<&ComposerReport> {
+        self.envelope.composer.get().map(Checked::parsed)
     }
 
     pub fn turn_id(&self) -> Option<&str> {
@@ -740,6 +747,7 @@ impl HookEnvelope {
         put(flat, "agent_type", &self.agent_type);
         put_option(flat, "archive_only", &self.archive_only);
         put_checked(flat, "background_work", &self.background_work);
+        put_checked(flat, "composer", &self.composer);
     }
 }
 

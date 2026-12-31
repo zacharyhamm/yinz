@@ -1,6 +1,7 @@
 use super::*;
 use crate::claude_notifications::{Launch, Source, TaskKind};
 use crate::claude_permissions::Status;
+use crate::composer::ComposerState;
 use crate::hook_wire::{flat::FlatHook, HookEvent};
 use crate::tool_capture::Payload;
 use crate::HOOK_BROADCAST_MAX_BYTES;
@@ -229,6 +230,10 @@ fn every_hookevent_key_has_exactly_one_owner() {
         background_work: Some(BackgroundReport::Running {
             task_ids: vec!["task".into()],
         }),
+        composer: Some(ComposerReport {
+            state: ComposerState::Empty,
+            marker: Some("yz0123abcd".into()),
+        }),
         last_assistant_message: Some("done".into()),
         message: Some("note".into()),
         permission_mode: Some("default".into()),
@@ -250,7 +255,7 @@ fn every_hookevent_key_has_exactly_one_owner() {
         panic!("a hook serializes as an object")
     };
     // Every field is set to a value its skip_serializing_if keeps.
-    assert_eq!(flat.len(), 51);
+    assert_eq!(flat.len(), 52);
     let hook = AgentHook::from_flat(flat.clone()).unwrap();
     assert!(hook.unrecognised.is_empty(), "{:?}", hook.unrecognised);
 
@@ -773,6 +778,50 @@ fn background_reports_round_trip_and_reject_unknown_states() {
         assert_eq!(
             AgentHook::try_from(flat),
             Err(HookModelError::Invalid("background_work"))
+        );
+    }
+}
+
+#[test]
+fn composer_reports_round_trip_and_reject_unknown_states() {
+    let flat = |report: Value| json!({"hook_event_name": "Composer", "session_id": "conversation", "composer": report});
+    for (report, state, marker) in [
+        (json!({"state": "empty"}), ComposerState::Empty, None),
+        (json!({"state": "not_empty"}), ComposerState::NotEmpty, None),
+        (
+            json!({"state": "empty", "marker": "yz0123abcd"}),
+            ComposerState::Empty,
+            Some("yz0123abcd".to_owned()),
+        ),
+    ] {
+        let flat = flat(report);
+        assert_eq!(round_trip(&flat), flat);
+        let hook = AgentHook::from_json(&flat.to_string()).unwrap();
+        let expected = ComposerReport { state, marker };
+        assert_eq!(hook.composer(), Some(&expected));
+        assert_eq!(hook.pruned_to(0).composer(), Some(&expected));
+        let written = serde_json::to_string(&hook).unwrap();
+        assert_eq!(AgentHook::from_json(&written).unwrap(), hook);
+    }
+    assert!(model(&flat(Value::Null)).composer().is_none());
+    for report in [
+        json!({"state": "full"}),
+        json!({"marker": "yz0123abcd"}),
+        json!({"state": "not_empty", "text": "draft"}),
+        json!({"state": "not_empty", "marker": null}),
+        json!({"state": "not_empty", "marker": "draft"}),
+        json!({"state": "not_empty", "marker": "yz0123abc"}),
+        json!({"state": "not_empty", "marker": "yz0123abcde"}),
+        json!({"state": "not_empty", "marker": "yz0123ABCD"}),
+        json!({"state": "not_empty", "marker": "yz0123abcd draft"}),
+        json!("empty"),
+        json!(true),
+    ] {
+        let flat = flat(report);
+        assert!(AgentHook::from_json(&flat.to_string()).is_err(), "{flat}");
+        assert_eq!(
+            AgentHook::try_from(flat),
+            Err(HookModelError::Invalid("composer"))
         );
     }
 }

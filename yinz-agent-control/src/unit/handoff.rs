@@ -41,6 +41,7 @@ fn adoption_remaps_consumption_and_permission_thresholds_independently() {
                     agy_confirmation: None,
                     claude_background: None,
                     background_work: None,
+                    composer: None,
                     claude_notifications: [(
                         String::from("notice"),
                         ClaudeNotification {

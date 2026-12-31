@@ -266,7 +266,7 @@ fn idle_message(screen: &mut Screen) -> Option<String> {
     response.message
 }
 
-fn send_keys(keys: Vec<BareKey>) -> AgentRequest {
+pub(super) fn send_keys(keys: Vec<BareKey>) -> AgentRequest {
     AgentRequest::SendKeys {
         pane_id: PANE,
         expected_session_id: None,
@@ -4592,7 +4592,7 @@ fn recover_after_quiet(screen: &mut Screen, request: AgentRequest) {
     );
 }
 
-fn send_esc(screen: &mut Screen, messages: &CapturedClientMessages) {
+pub(super) fn send_esc(screen: &mut Screen, messages: &CapturedClientMessages) {
     screen.agent_control(
         AgentRequest::SendKeys {
             pane_id: PANE,
@@ -8046,7 +8046,7 @@ fn plugin_agent_delayed_submit_preserves_host_input_and_identity_guards() {
     unregister_owner(owner);
 }
 
-fn draft_request(screen: &Screen) -> AgentRequest {
+pub(super) fn draft_request(screen: &Screen) -> AgentRequest {
     AgentRequest::ClearDraft {
         pane_id: PANE,
         expected_session_id: "conversation".into(),

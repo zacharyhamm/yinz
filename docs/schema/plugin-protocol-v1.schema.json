@@ -6655,6 +6655,31 @@
       ],
       "type": "object"
     },
+    "ComposerReport": {
+      "additionalProperties": false,
+      "properties": {
+        "marker": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/definitions/ComposerState"
+        }
+      },
+      "required": [
+        "state"
+      ],
+      "type": "object"
+    },
+    "ComposerState": {
+      "enum": [
+        "empty",
+        "not_empty"
+      ],
+      "type": "string"
+    },
     "Configuration": {
       "additionalProperties": false,
       "properties": {
@@ -11278,6 +11303,16 @@
           "type": [
             "string",
             "null"
+          ]
+        },
+        "composer": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ComposerReport"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "conversation": {

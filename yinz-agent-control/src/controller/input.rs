@@ -90,15 +90,20 @@ impl super::AgentController {
         else {
             return;
         };
+        let plugin = Provider::for_kind(&status.agent.kind) == Provider::Other;
         let refusal = if !confirm_discard || expected_session_id.is_empty() {
             Some("clearing requires --conversation and --confirm-discard")
         } else if input_revision != host.agent_input_revision(pane) {
             Some("input revision changed; inspect the draft and obtain fresh discard authorization")
         } else if !(1..=MAX_TIMEOUT_MS).contains(&timeout_ms) {
             Some("timeout must be between 1ms and 24h")
+        } else if plugin && composer::plugin_clear_key(&status.agent.kind).is_none() {
+            Some("provider has no input settings, so Yinz knows no key that clears its composer; clear it manually")
         } else if !status.prompt_supported {
             Some("clearing requires a managed live agent with terminal input and bracketed paste enabled")
-        } else if !matches!(status.agent.kind.as_str(), "claude" | "codex" | "pi") {
+        } else if plugin && !self.composer_reported(pane, &status.agent) {
+            Some("the agent's hook has not reported its composer in this conversation, so clearing could not be verified; update the hook, or clear the composer manually and use recover --confirm-empty")
+        } else if !plugin && !matches!(status.agent.kind.as_str(), "claude" | "codex" | "pi") {
             Some("provider does not support clearing; clear the composer manually, then use recover --confirm-empty")
         } else if self.parked_on(pane)
             || self.agent_controls.iter().any(|pending| {
@@ -143,10 +148,10 @@ impl super::AgentController {
             );
             return;
         }
-        let Some(_) = providers::draft_composer(host, pane, &status.agent.kind) else {
+        if !plugin && providers::draft_composer(host, pane, &status.agent.kind).is_none() {
             self.agent_reply(host, &client, self.agent_result(host, pane, AgentOutcome::Rejected, Some("unsupported or hidden composer layout; inspect and clear manually, then use recover --confirm-empty".into())));
             return;
-        };
+        }
         self.begin_draft_clear(
             host,
             pane,
@@ -175,6 +180,15 @@ impl super::AgentController {
                     DraftStage::PromptMarker {
                         clear_key,
                         since: None,
+                    },
+                    true,
+                )
+            } else if let Some(clear_key) = composer::plugin_clear_key(&agent.kind) {
+                (
+                    None,
+                    DraftStage::PluginMarker {
+                        clear_key,
+                        reported: false,
                     },
                     true,
                 )

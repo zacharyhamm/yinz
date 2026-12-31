@@ -215,13 +215,13 @@ pub fn tick(session: &mut impl AgentSession, now: Instant) {
         let (agents, host) = session.agents_and_host();
         if let Some((agent, revision, client)) = agents.advance_draft_clear(host, pane, now) {
             recover(session, pane, &agent, revision);
+            let message = if Provider::for_kind(&agent.kind) == Provider::Other {
+                "The agent's hook reported the composer empty after Yinz's clear key; task completion remains unverified."
+            } else {
+                "Composer verified empty; task completion remains unverified."
+            };
             if let Some(client) = client {
-                reply_ok(
-                    session,
-                    pane,
-                    &client,
-                    Some("Composer verified empty; task completion remains unverified.".into()),
-                );
+                reply_ok(session, pane, &client, Some(message.into()));
             }
         }
     }

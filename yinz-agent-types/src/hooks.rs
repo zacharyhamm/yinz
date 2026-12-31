@@ -851,6 +851,7 @@ impl AgentHook {
                     &self.envelope.background_work,
                     super::background::BackgroundReport::bounded,
                 ),
+                composer: rebuilt(&self.envelope.composer, Clone::clone),
                 ..self.envelope.clone()
             },
             tool: self.tool.as_ref().and_then(|tool| {

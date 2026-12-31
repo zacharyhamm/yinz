@@ -2341,6 +2341,55 @@ fn plugin_background_work_survives_a_live_update() {
     assert!(!destination.agent_status_for_test().background);
 }
 
+#[test]
+fn plugin_composer_report_survives_a_live_update() {
+    use yinz_types::agent::provider::{register, unregister_owner, AgentInput, AgentProvider};
+    let (kind, owner) = ("composer-update-test", 71_220);
+    register(
+        owner,
+        AgentProvider {
+            kind: kind.into(),
+            executable: kind.into(),
+            input: Some(AgentInput::default()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (mut source, _held1, _held2) = setup_tracking(kind);
+    report_kind(&mut source, kind, hook("SessionStart"));
+    report_kind(
+        &mut source,
+        kind,
+        with_fields(
+            &hook("Composer"),
+            json!({"composer": {"state": "not_empty", "marker": "yz0123abcd"}}),
+        ),
+    );
+    assert!(source.agent_status_for_test().clear_draft_supported);
+    let snapshot = release_for_live_update(&mut source, DeferredReport::None, true);
+    let destination = adopt_live_update(&snapshot);
+    assert!(destination.agent_status_for_test().clear_draft_supported);
+
+    // A version without the report saved nothing about the composer.
+    let mut saved = serde_json::to_value(&snapshot).unwrap();
+    fn forget(value: &mut serde_json::Value) -> usize {
+        match value {
+            serde_json::Value::Object(fields) => {
+                usize::from(fields.remove("composer").is_some())
+                    + fields.values_mut().map(forget).sum::<usize>()
+            },
+            serde_json::Value::Array(items) => items.iter_mut().map(forget).sum(),
+            _ => 0,
+        }
+    }
+    assert_eq!(forget(&mut saved), 1);
+    let older = serde_json::from_value(saved).unwrap();
+    let destination = adopt_live_update(&older);
+    assert!(reported_lifecycle(&destination, kind, "conversation"));
+    assert!(!destination.agent_status_for_test().clear_draft_supported);
+    unregister_owner(owner);
+}
+
 /// Take the source's agent reports as the coordinator does once the source gave up its name.
 fn take_agent_reports(source: &mut Screen, operation: &str) -> Result<Vec<AgentReport>, String> {
     use yinz_bus::migration::ScreenRequest;
