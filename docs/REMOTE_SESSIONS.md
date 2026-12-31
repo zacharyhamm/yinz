@@ -229,6 +229,8 @@ The host broker finds surviving supervisors through their control sockets.
 Check that `YINZ_SOCKET_DIR` is writable and short enough if startup fails.
 A broker crash may lose buffered output. After a disconnect, check the
 pane's warning about input that may have been lost before resending.
+If only input is uncertain and a redraw clears the warning, press
+`Ctrl+o`, then `n` to read it in [notification history](features/configuration.md#act-on-notifications-and-return-to-work).
 
 To recover a closed pane, run these commands in the destination session.
 Use the full token from the list. Listing does not extend the 30-minute

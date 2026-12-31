@@ -54,6 +54,51 @@ fn drain_all(peer: &mut UnixStream) -> Vec<Frame> {
 }
 
 #[test]
+fn a_resize_during_redraw_is_sent_after_the_restore() {
+    let (conn, mut peer) = conn_pair();
+    let size = WireWinsize {
+        cols: 80,
+        rows: 24,
+        width_in_pixels: 640,
+        height_in_pixels: 480,
+    };
+    let conn = conn.with_initial_size(Some(size));
+    let latest = WireWinsize { cols: 100, ..size };
+    let blocked = yinz_test_support::Watched::new(None);
+    std::thread::scope(|scope| {
+        conn.send_redraw(|msg| {
+            if matches!(
+                msg,
+                ServerToBrokerMsg::Resize {
+                    temporary: false,
+                    ..
+                }
+            ) {
+                // Stop just before enqueueing the restore until another writer tries the size lock.
+                scope.spawn(|| {
+                    *blocked.lock() = Some(conn.last_size.try_lock().is_err());
+                    conn.resize(latest).unwrap();
+                });
+                assert!(blocked.wait_until(
+                    "a competing resize",
+                    yinz_test_support::default_timeout(),
+                    |blocked| *blocked,
+                ));
+            }
+            conn.send_control(msg).unwrap();
+        });
+    });
+    let sizes: Vec<_> = drain_all(&mut peer)
+        .into_iter()
+        .map(|frame| match frame.decode_control().unwrap() {
+            ServerToBrokerMsg::Resize { size, .. } => size,
+            other => panic!("expected resize, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(sizes, [WireWinsize { cols: 79, ..size }, size, latest]);
+}
+
+#[test]
 fn input_reaches_the_peer_as_an_input_frame() {
     let (conn, mut peer) = conn_pair();
     let written = conn.write_input(b"ls -la\n").expect("write failed");

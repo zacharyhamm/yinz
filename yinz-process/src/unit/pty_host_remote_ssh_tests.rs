@@ -47,7 +47,7 @@ async fn lossless_reconnect_repaints_at_the_unchanged_size() {
     command.kill_on_drop(true).args([
         "-c",
         r#"
-import os, signal
+import os, select, signal
 winch = {signal.SIGWINCH}
 signal.pthread_sigmask(signal.SIG_BLOCK, winch)
 last = None
@@ -57,6 +57,9 @@ while True:
         last = size
         print("paint", size.lines, size.columns, flush=True)
     signal.sigwait(winch)
+    # A status update can precede the next frame's size query.
+    print("working", flush=True)
+    select.select([0], [], [], 0.016)
 "#,
     ]);
     // SAFETY: the slave stays open through spawn and the child claims its own terminal.
@@ -122,7 +125,7 @@ while True:
         "{output:?}"
     );
     assert!(
-        replay.contains("paint 24 79\r\npaint 24 80\r\n"),
+        replay.contains("working\r\npaint 24 79\r\nworking\r\npaint 24 80\r\n"),
         "{replay:?}"
     );
     child.kill().await.unwrap();

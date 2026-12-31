@@ -453,8 +453,14 @@ impl RemoteConn {
     }
 
     /// A resize during the outage was recorded even if it could not be sent.
-    /// Hold the lock through both sends so a newer resize always lands last.
     pub fn nudge_for_redraw(&self) {
+        self.send_redraw(|msg| {
+            let _ = self.send_control(msg);
+        });
+    }
+
+    /// Hold the lock through both sends so a newer resize always lands last.
+    fn send_redraw(&self, mut send: impl FnMut(&ServerToBrokerMsg)) {
         let Ok(last) = self.last_size.lock() else {
             return;
         };
@@ -463,11 +469,11 @@ impl RemoteConn {
             cols: if size.cols > 1 { size.cols - 1 } else { 2 },
             ..size
         };
-        let _ = self.send_control(&ServerToBrokerMsg::Resize {
+        send(&ServerToBrokerMsg::Resize {
             size: temporary,
             temporary: true,
         });
-        let _ = self.send_control(&ServerToBrokerMsg::Resize {
+        send(&ServerToBrokerMsg::Resize {
             size,
             temporary: false,
         });

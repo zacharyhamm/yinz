@@ -647,6 +647,7 @@ async fn injected_notices_do_not_count_as_delivered_output() {
         14,
         "only real output counts: 10 before, 4 after"
     );
+    assert!(!got.contains("\x1b]777;notify;"), "{got:?}");
 }
 
 /// A replay with a hole cannot be spliced into the grid — it would look like
@@ -1200,13 +1201,18 @@ async fn a_reconnect_names_the_input_that_was_lost() {
     send(&mut peer, &written);
     assert_eq!(read_to_string(&mut reader, 6).await, "before");
 
-    answer_next_reconnect(peer_rx, b"after");
+    answer_next_reconnect(peer_rx, b"\x1b[2J\x1b[Hafter");
     drop(peer);
     let shown = read_until(&mut reader, "after").await;
     assert!(
         shown.contains("reconnected; 8 bytes of input may not have arrived"),
         "{shown}"
     );
+    assert!(
+        shown.contains("\x1b]777;notify;Remote pane;8 bytes of input may not have arrived\x07"),
+        "{shown:?}"
+    );
+    assert_eq!(conn.received(), b"before\x1b[2J\x1b[Hafter".len() as u64);
 }
 
 /// A broker that has picked the pane up from a dead one cannot count what went down with it.

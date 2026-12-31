@@ -411,7 +411,14 @@ impl RemoteReader {
     fn on_reconnected(&mut self, dropped: u64, at_least: bool) {
         let input = match self.conn.take_lost_input() {
             0 => String::new(),
-            bytes => format!("; {} of input may not have arrived", count_bytes(bytes)),
+            bytes => {
+                let warning = format!("{} of input may not have arrived", count_bytes(bytes));
+                if dropped == 0 {
+                    // The redraw can erase the line immediately. Keep a copy in notification history.
+                    self.inject(format!("\x1b]777;notify;Remote pane;{warning}\x07").as_bytes());
+                }
+                format!("; {warning}")
+            },
         };
         let notice = if dropped == 0 {
             let color = if input.is_empty() { 32 } else { 33 };

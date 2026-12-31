@@ -205,6 +205,31 @@ fn a_host_configured_to_bell_gets_a_bell_instead_of_a_notification() {
 }
 
 #[test]
+fn remote_input_warning_survives_an_alternate_screen_redraw() {
+    let (mut screen, _receiver) =
+        screen_with_a_client_for_notifications(HostNotificationProtocol::Off, kitty_env());
+    let client = ClientId::new(1);
+    let pane = screen
+        .get_active_tab_mut(client)
+        .unwrap()
+        .get_active_pane_mut(client)
+        .unwrap();
+    let warning = "8 bytes of input may not have arrived";
+    let bytes = format!(
+        "\x1b[?1049h\x1b]777;notify;Remote pane;{warning}\x07\
+         \x1b[33m── reconnected; {warning} ──\x1b[0m\r\n\x1b[2J\x1b[Hdocument"
+    );
+    pane.terminal_mut()
+        .unwrap()
+        .handle_pty_bytes(bytes.into_bytes());
+    assert_eq!(pane.dump_screen(false, Some(client)).trim(), "document");
+    let notifications = pane.terminal_mut().unwrap().drain_desktop_notifications();
+    screen.forward_desktop_notifications(notifications, TerminalId::new(1));
+    let info = &screen.notices.notification_history[0].info;
+    assert!(info.message.contains(warning), "{info:?}");
+}
+
+#[test]
 fn a_host_configured_to_off_is_not_sent_anything() {
     let (mut screen, server_receiver) =
         screen_with_a_client_for_notifications(HostNotificationProtocol::Off, kitty_env());
