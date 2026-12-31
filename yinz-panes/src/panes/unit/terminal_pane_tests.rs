@@ -936,10 +936,12 @@ fn osc_overflow_owns_intercepted_terminators_before_and_after_migration() {
         let first = live.web_terminal_frame(None).unwrap();
         live.handle_pty_bytes(b"before\x1b]52;c;".to_vec());
         let mut cursor = live.web_terminal_frame(Some(&first.cursor)).unwrap().cursor;
-        for _ in 0..256 {
+        for _ in 0..255 {
             live.handle_pty_bytes(vec![b'A'; 65536]);
             cursor = live.web_terminal_frame(Some(&cursor)).unwrap().cursor;
         }
+        live.handle_pty_bytes(vec![b'A'; 65536]);
+        assert!(live.web_terminal_frame(Some(&cursor)).is_none());
         let mut restored = make_pane_for_ingest();
         restored
             .restore_migration_state(live.migration_state().unwrap())
@@ -4918,51 +4920,54 @@ fn web_terminal_modes_and_live_alternate_replays_cells_and_cursor_in_xterm() {
     }));
 }
 
+fn styled_replay_step(
+    pane: &TerminalPane,
+    frame: &yinz_types::agent::control::TerminalFrame,
+) -> serde_json::Value {
+    use crate::panes::terminal_character::AnsiCode::{On, RgbCode};
+
+    let (x, y, visible) = pane.grid.cursor_coordinates().unwrap();
+    let styles: Vec<_> = pane.grid.as_character_lines()[0][..x]
+        .iter()
+        .map(|cell| {
+            let rgb = |color| match color {
+                Some(RgbCode((r, g, b))) => Some(u32::from_be_bytes([0, r, g, b])),
+                _ => None,
+            };
+            (
+                rgb(cell.styles.foreground),
+                rgb(cell.styles.background),
+                cell.styles.bold == Some(On),
+                cell.styles.hidden == Some(On),
+            )
+        })
+        .collect();
+    serde_json::json!({
+        "frame": frame,
+        "text": pane.grid.dump_screen(false),
+        "cursor": [x, y],
+        "visible": visible,
+        "newLineMode": pane.grid.new_line_mode(),
+        "alternate": pane.grid.is_alternate_mode_active(),
+        "styles": styles,
+    })
+}
+
 #[test]
 fn web_terminal_repeat_replays_cells_and_cursor_in_xterm() {
     use serde_json::json;
-    use yinz_types::agent::control::TerminalFrame;
 
     let mut pane = make_web_terminal_pane(8, 4);
     let mut steps = Vec::new();
-    let mut record = |pane: &TerminalPane, frame: &TerminalFrame| {
-        use crate::panes::terminal_character::AnsiCode::{On, RgbCode};
-
-        let (x, y, visible) = pane.grid.cursor_coordinates().unwrap();
-        let styles: Vec<_> = pane.grid.as_character_lines()[0][..x]
-            .iter()
-            .map(|cell| {
-                let rgb = |color| match color {
-                    Some(RgbCode((r, g, b))) => Some(u32::from_be_bytes([0, r, g, b])),
-                    _ => None,
-                };
-                (
-                    rgb(cell.styles.foreground),
-                    rgb(cell.styles.background),
-                    cell.styles.bold == Some(On),
-                )
-            })
-            .collect();
-        steps.push(json!({
-            "frame": frame,
-            "text": pane.grid.dump_screen(false),
-            "cursor": [x, y],
-            "visible": visible,
-            "newLineMode": pane.grid.new_line_mode(),
-            "alternate": pane.grid.is_alternate_mode_active(),
-            "styles": styles,
-        }));
-    };
-
     pane.handle_pty_bytes(b"\x1b[1;38;2;12;34;56;48;2;78;90;123mA\x1b[0;32m".to_vec());
     let first = pane.web_terminal_frame(None).unwrap();
-    record(&pane, &first);
+    steps.push(styled_replay_step(&pane, &first));
 
     pane.handle_pty_bytes(b"\x1b[2".to_vec());
     let partial = pane.web_terminal_frame(Some(&first.cursor)).unwrap();
     assert!(!partial.snapshot);
     assert_eq!(partial.data, b"\x1b[2");
-    record(&pane, &partial);
+    steps.push(styled_replay_step(&pane, &partial));
 
     pane.handle_pty_bytes(b"b\x1b[".to_vec());
     assert_eq!(pane.grid.dump_screen(false).trim_end(), "AAA");
@@ -4971,15 +4976,71 @@ fn web_terminal_repeat_replays_cells_and_cursor_in_xterm() {
     let replacement = pane.web_terminal_frame(Some(&partial.cursor)).unwrap();
     assert!(replacement.snapshot && !replacement.snapshot_continues);
     assert_ne!(replacement.cursor, partial.cursor);
-    record(&pane, &replacement);
+    steps.push(styled_replay_step(&pane, &replacement));
 
     pane.handle_pty_bytes(b"Z".to_vec());
     let delta = pane.web_terminal_frame(Some(&replacement.cursor)).unwrap();
     assert!(!delta.snapshot);
     assert_eq!(delta.data, b"Z");
-    record(&pane, &delta);
+    steps.push(styled_replay_step(&pane, &delta));
 
     run_xterm_replay(json!({ "repeat": { "steps": steps } }));
+}
+
+#[test]
+fn osc_overflow_replays_cells_and_cursor_in_xterm() {
+    use serde_json::json;
+
+    for (terminator, split) in [
+        (b"\x07".as_slice(), false),
+        (b"\x1b\\", false),
+        (b"\x07", true),
+    ] {
+        let mut pane = make_web_terminal_pane(80, 8);
+        let first = pane.web_terminal_frame(None).unwrap();
+        let mut steps = vec![styled_replay_step(&pane, &first)];
+        let mut cursor = first.cursor;
+        // Keep the reader current through exactly 16 MiB, including the OSC fields.
+        let mut write = |bytes| {
+            pane.handle_pty_bytes(bytes);
+            let frame = pane.web_terminal_frame(Some(&cursor)).unwrap();
+            assert!(!frame.snapshot);
+            steps.push(styled_replay_step(&pane, &frame));
+            cursor = frame.cursor;
+        };
+        write(b"Build: \x1b]52;c;".to_vec());
+        for _ in 0..255 {
+            write(vec![b'A'; 65536]);
+        }
+        write(vec![b'A'; 65536 - b"52;c;".len()]);
+
+        if split {
+            pane.handle_pty_bytes(b"A\x1b[2J\x1b[H".to_vec());
+            assert!(!pane.web_terminal_has_update(Some(&cursor)));
+            assert!(pane.web_terminal_frame(Some(&cursor)).is_none());
+        }
+        pane.handle_pty_bytes(
+            [
+                b"A\x1b[32mPASS\x1b[8m".as_slice(),
+                terminator,
+                b"FAILED\x1b[0m\x1b]52;c;bmV3\x07",
+            ]
+            .concat(),
+        );
+        assert_eq!(pane.grid.dump_screen(false).trim_end(), "Build: FAILED");
+        assert_eq!(pane.drain_clipboard_updates(), ["new"]);
+        assert!(pane.web_terminal_has_update(Some(&cursor)));
+        let replacement = pane.web_terminal_frame(Some(&cursor)).unwrap();
+        assert!(replacement.snapshot && !replacement.snapshot_continues);
+        steps.push(styled_replay_step(&pane, &replacement));
+
+        pane.handle_pty_bytes(b".".to_vec());
+        let delta = pane.web_terminal_frame(Some(&replacement.cursor)).unwrap();
+        assert!(!delta.snapshot);
+        assert_eq!(delta.data, b".");
+        steps.push(styled_replay_step(&pane, &delta));
+        run_xterm_replay(json!({ "overflow": { "steps": steps } }));
+    }
 }
 
 fn run_xterm_replay(cases: serde_json::Value) {

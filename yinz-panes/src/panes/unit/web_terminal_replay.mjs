@@ -33,6 +33,7 @@ async function replaySteps(name, { steps }) {
         cell.isFgDefault() ? null : cell.getFgColor(),
         cell.isBgDefault() ? null : cell.getBgColor(),
         Boolean(cell.isBold()),
+        Boolean(cell.isInvisible()),
       ], expected, `${message}, cell ${x}`);
     });
     if (step.frame.snapshot) {

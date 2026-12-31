@@ -5,3 +5,5 @@ If the input is cut inside a character, an ASCII character behind it is no longe
 With `std`, an OSC string can contain up to 16 MiB between its introducer and terminator, including separators. Overflow frees the buffer immediately. The parser ignores all bytes through BEL or ST (ESC followed by `\`), even if the discarded bytes contain another escape sequence. Completed commands release buffers larger than 1 KiB. The byte count and discard state survive migration. After validating a snapshot's indices, call `restore_osc_limit` to account for the bytes and separators retained by older parsers.
 
 While `is_discarding_osc()` is true, input interceptors must leave the first BEL or ST for the parser, even inside a graphics command or theme marker.
+
+After each batch, `take_osc_overflow()` tells web replay to replace its log with a snapshot even if the same batch ended the discarded OSC. This notification is transient. Restoring an oversized OSC sets it again.

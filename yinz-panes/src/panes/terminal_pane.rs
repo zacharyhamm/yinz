@@ -164,10 +164,10 @@ impl WebTerminalLog {
         }
     }
 
-    fn record_pty_batch(log: &mut Option<Self>, grid: &mut Grid, bytes: &[u8]) {
-        if grid.take_character_repeat() {
-            // xterm cannot recover the native saved character and its styles from a
-            // snapshot. Start a new log so the next snapshot carries the repeated cells.
+    fn record_pty_batch(log: &mut Option<Self>, grid: &mut Grid, bytes: &[u8], osc_overflow: bool) {
+        if grid.take_character_repeat() || osc_overflow {
+            // xterm lacks the saved character after a snapshot and can execute escapes
+            // inside an OSC discarded by VTE. Resume both cases from native cells.
             *log = None;
             return;
         }
@@ -1462,6 +1462,9 @@ impl TerminalPaneOps for TerminalPane {
         self.fake_cursor_locations.extend(rows.map(|y| (*y, 0)));
     }
     fn web_terminal_frame(&mut self, after: Option<&str>) -> Option<TerminalFrame> {
+        if self.vte_parser.is_discarding_osc() {
+            return None;
+        }
         let log = self.web_terminal.get_or_insert_with(WebTerminalLog::new);
         log.read_at = Instant::now();
         if let Some(snapshot) = &log.snapshot
@@ -1518,6 +1521,9 @@ impl TerminalPaneOps for TerminalPane {
         }
     }
     fn web_terminal_has_update(&self, after: Option<&str>) -> bool {
+        if self.vte_parser.is_discarding_osc() {
+            return false;
+        }
         let (Some(log), Some(after)) = (&self.web_terminal, after) else {
             // No log or no cursor: the next read starts with a snapshot.
             return true;
@@ -2448,6 +2454,7 @@ impl TerminalPane {
                             &mut self.web_terminal,
                             &mut self.grid,
                             &forwarded[..consumed],
+                            self.vte_parser.take_osc_overflow(),
                         );
                         self.parser_boundary.advance(&forwarded[..consumed]);
                         if self.grid.has_pending_forwarded_queries() {
@@ -2463,8 +2470,6 @@ impl TerminalPane {
                     // The preceding batch may have overflowed an OSC in this same read.
                     if self.vte_parser.is_discarding_osc() {
                         pieces.reset_interceptor();
-                        // Web replay must not start a graphics command inside discarded input.
-                        self.web_terminal = None;
                         forwarded = Cow::Borrowed(b"\x1b_G");
                     }
                 },
@@ -2500,6 +2505,7 @@ impl TerminalPane {
                 &mut self.web_terminal,
                 &mut self.grid,
                 &forwarded[..consumed],
+                self.vte_parser.take_osc_overflow(),
             );
             self.parser_boundary.advance(&forwarded[..consumed]);
             if self.grid.has_pending_forwarded_queries() {

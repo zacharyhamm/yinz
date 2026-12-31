@@ -113,6 +113,9 @@ pub struct Parser<const OSC_RAW_BUF_SIZE: usize = MAX_OSC_RAW> {
     #[cfg(feature = "std")]
     #[cfg_attr(feature = "serde", serde(default))]
     osc_limit: OscLimit,
+    #[cfg(feature = "std")]
+    #[cfg_attr(feature = "serde", serde(skip))]
+    osc_overflowed: bool,
     osc_params: [(usize, usize); MAX_OSC_PARAMS],
     osc_num_params: usize,
     ignoring: bool,
@@ -148,6 +151,12 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
         self.state == State::OscString && self.osc_limit.bytes > MAX_OSC_BYTES
     }
 
+    /// Report and clear an overflow even if its terminator was in the same batch.
+    #[cfg(feature = "std")]
+    pub fn take_osc_overflow(&mut self) -> bool {
+        core::mem::take(&mut self.osc_overflowed)
+    }
+
     /// Apply the OSC limit to an older snapshot after validating its original indices.
     #[cfg(feature = "std")]
     pub fn restore_osc_limit(&mut self) -> OscLimit {
@@ -161,6 +170,7 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
 
     #[cfg(feature = "std")]
     fn discard_osc(&mut self) {
+        self.osc_overflowed = true;
         self.osc_raw = Vec::new();
         self.osc_num_params = 0;
     }
@@ -1071,6 +1081,8 @@ mod tests {
             parser.advance(&mut dispatcher, suffix);
             assert_eq!(parser.osc_raw.capacity(), 0);
             assert!(parser.valid_continuation());
+            assert_eq!(parser.take_osc_overflow(), suffix != b"\x07");
+            assert!(!parser.take_osc_overflow());
             if suffix == b"\x07" {
                 assert!(matches!(&dispatcher.dispatched[..],
                     [Sequence::Osc(params, true)] if params[1] == payload));
