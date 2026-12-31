@@ -95,6 +95,7 @@ fn restart_distinguishes_option_values_from_separators() {
                 strings(&["--", "SETTING=1", "env", "-u", "OLD", kind]),
             ),
             ("env", strings(&["-iu", "OLD", "SETTING=1", kind])),
+            ("env", strings(&["-uOLD", "-iuMENu", "SETTING=1", kind])),
         ];
         if kind == "claude" {
             wrappers.push(("yinz", strings(&["agent", kind, "--command", kind, "--"])));
@@ -850,6 +851,9 @@ fn restart_refuses_unknown_or_ambiguous_commands() {
         ("env", vec!["--split-string", "claude work"]),
         ("env", vec!["-u"]),
         ("env", vec!["-iu"]),
+        // These flags take the rest of the word, so it unsets nothing.
+        ("env", vec!["-C/menu", "claude"]),
+        ("env", vec!["-Sclaude -u", "claude"]),
         ("agy", vec!["update"]),
         ("agy", vec!["one", "two"]),
         ("agy", vec!["--add-dir"]),
@@ -1162,6 +1166,58 @@ fn provider_environment_survives_restart_and_restore_once() {
             restore_command(&mut command, &test_env()).unwrap();
             assert_eq!(command.command, Path::new("env"));
             assert_eq!(command.args, wrapped(&["--session", "saved"]));
+        }
+    });
+}
+
+#[test]
+fn provider_environment_kept_unsets_survive_restart_and_restore() {
+    use yinz_types::{agent::provider::with_snapshot, input::command::RunCommand};
+    with_snapshot(&[crate::provider_fixture::environment_agent()], || {
+        // Only effort `high` sets the budget, so a launch with `low` keeps each unset.
+        for unset in [
+            &["-u", "AGENT_BUDGET"][..],
+            &["--unset=AGENT_BUDGET"],
+            &["-uAGENT_BUDGET"],
+            &["-iu", "AGENT_BUDGET"],
+            &["-iuAGENT_BUDGET"],
+        ] {
+            let (launched, _) = plan(&Spec {
+                kind: Some("env-agent".into()),
+                command: Some("env".into()),
+                args: [strings(unset), strings(&["env-agent"])].concat(),
+                effort: Some("low".into()),
+                ..Default::default()
+            })
+            .unwrap();
+            assert!(
+                launched
+                    .args
+                    .windows(unset.len())
+                    .any(|words| words == unset),
+                "{:?}",
+                launched.args
+            );
+            let with = |rest: &[&str]| [launched.args.clone(), strings(rest)].concat();
+            let restart = |session, prompt| {
+                restart_with_prompt(&launched.path, &launched.args, session, prompt)
+            };
+            assert_eq!(restart(Some("s"), None), Ok(with(&["--session", "s"])));
+            assert_eq!(restart(None, Some("go")), Ok(with(&["--prompt", "go"])));
+
+            let mut command = RunCommand {
+                command: launched.path.clone(),
+                args: launched.args.clone(),
+                resume_agent: Some(
+                    serde_json::from_value(serde_json::json!({
+                        "kind": "env-agent", "state": "Exited", "session_id": "saved"
+                    }))
+                    .unwrap(),
+                ),
+                ..Default::default()
+            };
+            restore_command(&mut command, &test_env()).unwrap();
+            assert_eq!(command.args, with(&["--session", "saved"]));
         }
     });
 }

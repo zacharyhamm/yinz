@@ -168,7 +168,7 @@ fn clean_restart_args(
                     args.get(index).ok_or("incomplete env option")?;
                     index += 1;
                 },
-                _ if arg.starts_with("--unset=") || arg.starts_with("--chdir=") => {},
+                _ if crate::env_unsets_own_name(arg) || arg.starts_with("--chdir=") => {},
                 _ if !arg.starts_with('-') && arg.contains('=') => {},
                 _ if arg.starts_with('-') => {
                     return Err("unsupported env option for restart".into())
