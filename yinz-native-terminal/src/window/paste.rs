@@ -13,7 +13,7 @@ pub(crate) type PasteJob = Box<dyn FnOnce() -> Option<String> + Send>;
 /// Input held while a paste read is pending. The read is bounded by the publisher's settle
 /// deadline and the reader's deadline, so only a few seconds of input can be held; this
 /// bound covers key repeat during that time with room to spare.
-const MAX_HELD_INPUT: usize = 4096;
+pub(super) const MAX_HELD_INPUT: usize = 4096;
 
 #[derive(Default)]
 struct Slot {
@@ -26,6 +26,7 @@ struct Slot {
 /// Input that arrived while a paste read was pending, in arrival order.
 enum Held {
     Input(ClientToServerMsg),
+    Window(ClientToServerMsg),
     Paste {
         target: ClipboardTarget,
         selection: u64,
@@ -170,6 +171,37 @@ impl PasteWorker {
 }
 
 impl App {
+    /// A resize can invalidate the click's grid epoch, and leaving clears the last hover.
+    pub(super) fn send_after_mouse(&mut self, message: ClientToServerMsg) -> Result<()> {
+        let held = &mut self.paste_worker.held;
+        // A second paste can leave a window report queued after its mouse report drains.
+        let waiting = held.iter().rev().any(|(connection, entry)| match entry {
+            Held::Window(_)
+            | Held::Input(ClientToServerMsg::PaneMouse(_))
+            | Held::Input(ClientToServerMsg::Action {
+                action: Action::MouseEvent { .. },
+                ..
+            }) => *connection == self.connection_id,
+            _ => false,
+        });
+        if !waiting {
+            return self.send(message);
+        }
+        // Even a full input queue must deliver the final window state. Beyond the limit
+        // no new input can intervene, so keep only the latest report of each kind.
+        for (connection, entry) in held.iter_mut().skip(MAX_HELD_INPUT) {
+            if *connection == self.connection_id
+                && let Held::Window(old) = entry
+                && std::mem::discriminant(old) == std::mem::discriminant(&message)
+            {
+                *old = message;
+                return Ok(());
+            }
+        }
+        held.push_back((self.connection_id, Held::Window(message)));
+        Ok(())
+    }
+
     /// Send pane input, or hold it behind a pending paste read so it keeps its order.
     pub(super) fn send_input(&mut self, message: ClientToServerMsg) -> Result<()> {
         if self.paste_worker.pending() {
@@ -203,10 +235,13 @@ impl App {
             self.send_paste(chars, selection)?;
         }
         while let Some((connection, held)) = self.paste_worker.next_held() {
-            if !self.accepts_input_for(connection) {
-                continue;
-            }
             match held {
+                Held::Window(message) => {
+                    if connection == self.connection_id {
+                        self.send(message)?;
+                    }
+                },
+                _ if !self.accepts_input_for(connection) => continue,
                 Held::Input(message) => {
                     self.pacer.schedule();
                     self.write_tab_input(message)?;

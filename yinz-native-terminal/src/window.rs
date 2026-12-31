@@ -3970,7 +3970,7 @@ impl App {
                 self.selection
                     .resizing(&self.state, new_size.rows, new_size.cols);
             }
-            self.send(message)?;
+            self.send_after_mouse(message)?;
         }
         if self.connection_geometry.received_frame {
             self.connection_geometry.reported = Some(geometry);
@@ -4031,7 +4031,7 @@ impl App {
             .revision
             .checked_add(1)
             .context("pane metric revision exhausted")?;
-        self.send(ClientToServerMsg::PaneMetrics(m))?;
+        self.send_after_mouse(ClientToServerMsg::PaneMetrics(m))?;
         if self.lost.borrow().is_none() && !self.opening_writes.pending() && self.sender.is_some() {
             self.connection_geometry.pane_metrics = Some(m);
         }
@@ -4053,7 +4053,7 @@ impl App {
             return Ok(());
         }
         let columns = self.top_row_cutout();
-        self.send(ClientToServerMsg::TopRowCutout { columns })?;
+        self.send_after_mouse(ClientToServerMsg::TopRowCutout { columns })?;
         self.connection_geometry.cutout = columns;
         self.connection_geometry.cutout_reported = true;
         Ok(())
@@ -6192,7 +6192,7 @@ impl App {
                     .state
                     .negotiated(yinz_types::render_negotiation::POINTER_LEAVE)
                 {
-                    self.send(ClientToServerMsg::PointerLeft)?;
+                    self.send_after_mouse(ClientToServerMsg::PointerLeft)?;
                 }
             },
             WindowEvent::Ime(event)

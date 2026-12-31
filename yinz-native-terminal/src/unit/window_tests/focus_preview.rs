@@ -418,6 +418,20 @@ fn press(r: &mut Remote) {
 }
 
 #[cfg(target_os = "linux")]
+fn start_gated_paste(
+    r: &mut Remote,
+    result: Option<&str>,
+) -> (mpsc::Sender<()>, mpsc::Receiver<u64>) {
+    r.sent(); // Frame acknowledgement.
+    r.app.mouse_mode = true;
+    let (wake, wakes) = mpsc::channel();
+    r.app.wake_reader = Arc::new(move |id| wake.send(id).is_ok());
+    let (read, release) = deferred_paste::gated(result);
+    r.app.start_paste(read);
+    (release, wakes)
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn paste_and_held_enter_precede_a_click_even_on_timeout() {
     for grid in [false, true] {
@@ -430,12 +444,7 @@ fn paste_and_held_enter_precede_a_click_even_on_timeout() {
                 r.grids = None;
                 r.line("$ ", 0);
             }
-            r.sent(); // Frame acknowledgement.
-            r.app.mouse_mode = true;
-            let (wake, wakes) = mpsc::channel();
-            r.app.wake_reader = Arc::new(move |id| wake.send(id).is_ok());
-            let (read, release) = deferred_paste::gated(result);
-            r.app.start_paste(read);
+            let (release, wakes) = start_gated_paste(&mut r, result);
             r.app.type_text("command".into()).unwrap();
             r.named(NamedKey::Enter);
             point(&mut r);
@@ -467,6 +476,113 @@ fn paste_and_held_enter_precede_a_click_even_on_timeout() {
             assert!(matches!(next(), ClientToServerMsg::RequestRepaint));
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn paste_holds_a_resize_behind_the_click_and_command() {
+    // Shrinking excludes column 12. Growing keeps the column but changes the grid epoch.
+    for (cols, full) in [(12, false), (32, false), (14, true)] {
+        let mut r = pair(true);
+        frame(&mut r, 0, 0);
+        let epoch = r.grids.as_ref().unwrap().metrics.epoch;
+        let (release, wakes) = start_gated_paste(&mut r, None);
+        point(&mut r);
+        left_button(&mut r, ElementState::Pressed);
+        left_button(&mut r, ElementState::Released);
+        r.app.type_text("command".into()).unwrap();
+        r.named(NamedKey::Enter);
+        let cell = r.app.cache.metrics();
+        let geometry = Geometry::calculate(
+            cols * cell.width,
+            u32::from(ROWS) * cell.height,
+            uniform(0),
+            cell,
+        )
+        .unwrap();
+        if full {
+            // The gate holds both mouse reports, text and Enter. Fill the rest with empty pastes.
+            for _ in 4..paste::MAX_HELD_INPUT {
+                r.app.paste().unwrap();
+            }
+            let mut first = geometry;
+            first.grid.cols += 1;
+            r.app.publish_geometry(first).unwrap();
+        }
+        r.app.publish_geometry(geometry).unwrap();
+        assert_eq!(r.app.last_measured_geometry, Some(geometry));
+        r.redraws();
+        assert!(r.sent().is_empty());
+        deferred_paste::resolve(&mut r.app, release, &wakes);
+        r.app.send(ClientToServerMsg::RequestRepaint).unwrap();
+        let mut next = || r.peer.recv_client_msg().msg().unwrap().0;
+        for kind in [MouseEventType::Press, MouseEventType::Release] {
+            let ClientToServerMsg::PaneMouse(m) = next() else {
+                panic!("expected a measured click");
+            };
+            assert_eq!(m.epoch, epoch);
+            assert_eq!(m.event.event_type, kind);
+            assert_eq!(m.event.position.column(), 12);
+        }
+        assert!(matches!(next(), ClientToServerMsg::Text(s) if s == "command"));
+        assert!(
+            matches!(next(), ClientToServerMsg::Key { key, .. } if key.bare_key == BareKey::Enter)
+        );
+        assert!(
+            matches!(next(), ClientToServerMsg::TerminalPixelDimensions { pixel_dimensions }
+            if pixel_dimensions.text_area_grid_size == Some(geometry.grid))
+        );
+        assert!(
+            matches!(next(), ClientToServerMsg::TerminalResize { new_size } if new_size == geometry.grid)
+        );
+        assert_eq!(next(), ClientToServerMsg::TopRowCutout { columns: None });
+        assert!(matches!(next(), ClientToServerMsg::RequestRepaint));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn paste_holds_pointer_exit_behind_hover_motion() {
+    let mut r = pair(true);
+    frame(&mut r, 0, 0);
+    let (release, wakes) = start_gated_paste(&mut r, Some("pasted"));
+    updates::point_at(&mut r.app, 1, 12);
+    let device_id = winit::event::DeviceId::dummy();
+    r.app
+        .event(WindowEvent::CursorLeft { device_id }, || panic!())
+        .unwrap();
+    assert!(r.app.last_mouse.is_none());
+    assert!(r.sent().is_empty());
+    deferred_paste::resolve(&mut r.app, release, &wakes);
+    r.app.send(ClientToServerMsg::RequestRepaint).unwrap();
+    let mut next = || r.peer.recv_client_msg().msg().unwrap().0;
+    assert!(matches!(next(), ClientToServerMsg::Paste(s) if s == "pasted"));
+    assert!(
+        matches!(next(), ClientToServerMsg::PaneMouse(m) if m.event.event_type == MouseEventType::Motion)
+    );
+    assert_eq!(next(), ClientToServerMsg::PointerLeft);
+    assert_eq!(next(), ClientToServerMsg::RequestRepaint);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn paste_drops_held_window_reports_without_delaying_the_new_connection() {
+    let mut r = pair(true);
+    frame(&mut r, 0, 0);
+    let (release, wakes) = start_gated_paste(&mut r, None);
+    updates::point_at(&mut r.app, 1, 12);
+    let device_id = winit::event::DeviceId::dummy();
+    r.app
+        .event(WindowEvent::CursorLeft { device_id }, || panic!())
+        .unwrap();
+    assert!(r.sent().is_empty());
+    r.app.connection_id += 1;
+    r.app
+        .event(WindowEvent::CursorLeft { device_id }, || panic!())
+        .unwrap();
+    assert_eq!(r.sent(), ["PointerLeft"]);
+    deferred_paste::resolve(&mut r.app, release, &wakes);
+    assert!(r.sent().is_empty());
 }
 
 #[test]
