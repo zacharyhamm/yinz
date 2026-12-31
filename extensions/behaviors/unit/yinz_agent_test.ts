@@ -2877,9 +2877,52 @@ Deno.test("a plugin kind without reported prompt support is refused before any s
       message,
     );
     equal(h.calls.length, 0);
+    equal(h.writes, []);
+  }
+});
+
+Deno.test("a refused or unchecked plugin kind leaves the task name free for a corrected run", async () => {
+  const h = harness([
+    spawned,
+    ready("echo-1", "echo-agent"),
+    completed({ agents: [agent("echo-1", "echo-agent")] }),
+  ], { kind: "echo-agnet" });
+  const run = h.dependencies.run;
+  h.dependencies.run = () =>
+    Promise.resolve({ code: 1, stdout: "", stderr: "no session named dev" });
+  await rejects(
+    () => runAgent({ prompt: "Fix it" }, h.context, h.dependencies),
+    "no session named dev",
+  );
+  h.dependencies.run = run;
+  reportKinds(h, ["claude", "echo-agent"]);
+  await rejects(
+    () => runAgent({ prompt: "Fix it" }, h.context, h.dependencies),
+    'Agent kind "echo-agnet" is not registered with prompt support',
+  );
+  equal(h.writes, []);
+  h.context.globalArgs = { ...h.context.globalArgs, kind: "echo-agent" };
+  await runAgent({ prompt: "Fix it" }, h.context, h.dependencies);
+  equal(h.records.get("result")?.kind, "echo-agent");
+});
+
+Deno.test("a lifecycle worker keeps its preflight state when its plugin kind is refused, and resume checks again", async () => {
+  const h = harness([], {
+    kind: "echo-agent",
+    control: { session: "dev", paneId: "terminal_1", paneRef: "control-ref" },
+  });
+  reportKinds(h, ["claude"]);
+  for (
+    const attempt of [
+      () => runAgent({ prompt: "Fix it" }, h.context, h.dependencies),
+      () => resumeAgent(h.context, h.dependencies),
+    ]
+  ) {
+    await rejects(attempt, "is not registered with prompt support");
     const state = AgentStateSchema.parse(h.records.get("state"));
     equal(state.phase, "preflight");
     equal(state.launchId, undefined);
+    equal(h.calls.length, 0);
   }
 });
 

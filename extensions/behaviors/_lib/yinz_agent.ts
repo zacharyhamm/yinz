@@ -1606,6 +1606,17 @@ export async function runAgent(
   }
   const config = AgentConfigSchema.parse(context.globalArgs);
   config.cwd = await dependencies.realPath(config.cwd);
+  // Refuse before the first save, so the behavior name stays free for a corrected
+  // kind. A lifecycle worker (it has a control pane) was checked before its task was
+  // reserved, and its recovery needs the saved state even when the preflight fails.
+  if (!config.control) {
+    await checkWorkerKind(
+      config.kind,
+      config.session,
+      context.signal,
+      dependencies.run,
+    );
+  }
   const timestamp = dependencies.now();
   const state = AgentStateSchema.parse({
     config,
