@@ -126,6 +126,10 @@ impl Replay {
                 // The SDK subscribes to command results while it waits for one.
                 PluginCommand::Subscribe(mut events) => {
                     events.remove(&EventType::RunCommandResult);
+                    // The recordings predate the redraw on theme changes.
+                    if events.contains(&EventType::Key) {
+                        assert!(events.insert(EventType::ModeUpdate));
+                    }
                     self.plugin
                         .expect(PluginCommand::Subscribe(events), TypedReply::Unit(()))
                         .unwrap();
@@ -747,6 +751,7 @@ fn retired_provider_duplicate_canonical_kind() {
                         EventType::PastedText,
                         EventType::Visible,
                         EventType::PaneUpdate,
+                        EventType::ModeUpdate,
                     ]
                     .into(),
                 ),

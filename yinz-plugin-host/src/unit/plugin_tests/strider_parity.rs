@@ -8,7 +8,9 @@ use yinz_plugin_sdk::{
     ui::{serialize_text_with_coordinates, Text},
     v1, Actor, TypedReply,
 };
-use yinz_types::data::{Event, FileMetadata, ModeInfo, Mouse, PipeMessage, PluginCommand};
+use yinz_types::data::{
+    Event, EventType, FileMetadata, ModeInfo, Mouse, PipeMessage, PluginCommand,
+};
 
 const CLIENT: Actor = Actor {
     id: 1,
@@ -49,7 +51,11 @@ impl Replay {
         let commands = self.recording.take_commands();
         for command in &commands {
             if command.get("Subscribe").is_some() {
-                let subscribe: PluginCommand = serde_json::from_value(command.clone()).unwrap();
+                let mut subscribe: PluginCommand = serde_json::from_value(command.clone()).unwrap();
+                // The recordings predate the redraw on theme changes.
+                if let PluginCommand::Subscribe(events) = &mut subscribe {
+                    assert!(events.insert(EventType::ModeUpdate));
+                }
                 self.plugin.expect(subscribe, TypedReply::Unit(())).unwrap();
                 continue;
             }

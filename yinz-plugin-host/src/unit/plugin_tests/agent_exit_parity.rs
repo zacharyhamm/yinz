@@ -81,11 +81,13 @@ impl Replay {
             rechecking: false,
             ignored_after_closing: 0,
         };
-        // The plugin subscribes once. The recordings subscribe again before each command.
+        // The plugin subscribes once. The recordings subscribe again before each command, and
+        // predate the redraw on theme changes.
         let events = [
             EventType::Key,
             EventType::RunCommandResult,
             EventType::Timer,
+            EventType::ModeUpdate,
         ];
         replay
             .plugin
