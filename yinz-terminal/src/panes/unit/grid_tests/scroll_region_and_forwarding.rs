@@ -2,6 +2,27 @@ use super::*;
 use crate::panes::terminal_character::NamedColor;
 
 #[test]
+fn unknown_sgr_codes_leave_later_styles_and_color_arguments_intact() {
+    for (params, bold) in [("53;31", false), ("53;1;31", true)] {
+        let grid = create_grid_with_content(&format!("\x1b[{params}mA"));
+        let style = styled_cells_of(&grid, 'A')[0];
+        assert_eq!(
+            style.foreground,
+            Some(AnsiCode::NamedColor(NamedColor::Red))
+        );
+        assert_eq!(style.bold == Some(AnsiCode::On), bold);
+    }
+
+    let grid = create_grid_with_content("\x1b[53;38;2;1;2;3;53;48;5;31;58;5;4;9mA");
+    let style = styled_cells_of(&grid, 'A')[0];
+    assert_eq!(style.foreground, Some(AnsiCode::RgbCode((1, 2, 3))));
+    assert_eq!(style.background, Some(AnsiCode::ColorIndex(31)));
+    assert_eq!(style.underline_color, Some(AnsiCode::ColorIndex(4)));
+    assert_eq!(style.strike, Some(AnsiCode::On));
+    assert_ne!(style.bold, Some(AnsiCode::On));
+}
+
+#[test]
 fn resetting_intensity_preserves_the_active_underline() {
     use crate::panes::terminal_character::{AnsiCode, DEFAULT_STYLES};
 
@@ -18,6 +39,18 @@ fn resetting_intensity_preserves_the_active_underline() {
         assert_ne!(after.bold, Some(AnsiCode::On));
         assert_ne!(after.dim, Some(AnsiCode::On));
     }
+}
+
+#[test]
+fn private_mode_save_and_restore_leave_cursor_and_scroll_region_alone() {
+    let mut grid = create_grid_with_size_and_raw(10, 20, b"\x1b[3;8r\x1b[5;3H\x1b[s\x1b[8;20H");
+    for sequence in ["?1049s", "?1001s", "?1049r", "?1;7r"] {
+        feed_bytes(&mut grid, format!("\x1b[{sequence}").as_bytes());
+        assert_eq!(grid.scroll_region, (2, 7), "{sequence}");
+        assert_eq!((grid.cursor.x, grid.cursor.y), (19, 7), "{sequence}");
+    }
+    feed_bytes(&mut grid, b"\x1b[u");
+    assert_eq!((grid.cursor.x, grid.cursor.y), (2, 4));
 }
 
 #[test]
@@ -1464,6 +1497,59 @@ fn osc_11_override_short_circuits_only_the_overridden_channel() {
             b"\x1b]11;rgb:1010/2020/3030\x07".to_vec(),
         ]
     );
+}
+
+#[test]
+fn private_mode_queries_report_each_stored_mode_after_set_and_reset() {
+    for mode in [
+        1, 6, 7, 25, 80, 1000, 1002, 1003, 1004, 1005, 1006, 1049, 2004, 2031,
+    ] {
+        let mut grid = new_grid_for_forwarding_test();
+        for (action, value) in [('h', 1), ('l', 2)] {
+            let input = format!("\x1b[?{mode}{action}\x1b[?{mode}$p");
+            feed_bytes(&mut grid, input.as_bytes());
+            assert!(grid.pending_forwarded_queries.is_empty());
+            assert_eq!(
+                grid.pending_messages_to_pty,
+                [format!("\x1b[?{mode};{value}$y").into_bytes()],
+                "{input:?}"
+            );
+            grid.pending_messages_to_pty.clear();
+        }
+    }
+}
+
+#[test]
+fn private_mode_queries_reply_locally_in_parameter_order() {
+    let mut grid = new_grid_for_forwarding_test();
+    feed_bytes(
+        &mut grid,
+        b"\x1b[?3;1002;1006;2026h\x1b[?3;1000;1002;9999;1005;1006;2026$p",
+    );
+    assert!(grid.pending_forwarded_queries.is_empty());
+    assert_eq!(
+        grid.pending_messages_to_pty,
+        [
+            b"\x1b[?3;0$y".to_vec(),
+            b"\x1b[?1000;2$y".to_vec(),
+            b"\x1b[?1002;1$y".to_vec(),
+            b"\x1b[?9999;0$y".to_vec(),
+            b"\x1b[?1005;2$y".to_vec(),
+            b"\x1b[?1006;1$y".to_vec(),
+            b"\x1b[?2026;2$y".to_vec(),
+        ]
+    );
+}
+
+#[test]
+fn only_private_dollar_p_queries_get_mode_replies() {
+    let mut grid = new_grid_for_forwarding_test();
+    feed_bytes(
+        &mut grid,
+        b"\x1b[4$p\x1b[?2031p\x1b[?2026!p\x1b[?25$$p\x1b[?7:1$p",
+    );
+    assert!(grid.pending_messages_to_pty.is_empty());
+    assert!(grid.pending_forwarded_queries.is_empty());
 }
 
 #[test]

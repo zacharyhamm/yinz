@@ -80,7 +80,7 @@ impl Grid {
         &mut self,
         params: &Params,
         intermediates: &[u8],
-        _ignore: bool,
+        ignore: bool,
         c: char,
     ) {
         let mut params_iter = params.iter();
@@ -139,10 +139,15 @@ impl Grid {
             'h' => {
                 self.csi_set_modes(params, intermediates);
             },
-            'p' => {
-                self.csi_request_mode(params, intermediates);
+            'p' if !ignore && intermediates == b"?$" => {
+                for param in params {
+                    let &[mode] = param else { continue };
+                    let value = self.private_mode_status(mode);
+                    let response = format!("\x1b[?{mode};{value}$y");
+                    self.pending_messages_to_pty.push(response.into_bytes());
+                }
             },
-            'r' => {
+            'r' if !ignore && intermediates.is_empty() => {
                 if params.len() > 1 {
                     let top = next_param_or(&mut params_iter, 1).saturating_sub(1);
                     let bottom = params_iter
@@ -214,7 +219,7 @@ impl Grid {
             'S' => {
                 self.csi_scroll_up_or_graphics_query(params, intermediates);
             },
-            's' => {
+            's' if !ignore && intermediates.is_empty() => {
                 self.save_cursor_position();
             },
             'u' if intermediates == b">" || intermediates == b"=" => {
@@ -606,30 +611,30 @@ impl Grid {
         }
     }
 
-    /// DECRQM for DEC private modes: report whether each queried mode is set.
-    fn csi_request_mode(&mut self, params: &Params, intermediates: &[u8]) {
-        let params_iter = params.iter();
-        let first_intermediate_is_questionmark = matches!(intermediates.first(), Some(b'?'));
-        if first_intermediate_is_questionmark {
-            for param in params_iter.map(|param| param[0]) {
-                match param {
-                    2026 => {
-                        let response = "\u{1b}[?2026;2$y";
-                        self.pending_messages_to_pty
-                            .push(response.as_bytes().to_vec());
-                    },
-                    2031 => {
-                        let value = if self.color_palette_notification_enabled {
-                            1
-                        } else {
-                            2
-                        };
-                        let response = format!("\u{1b}[?2031;{}$y", value);
-                        self.pending_messages_to_pty.push(response.into_bytes());
-                    },
-                    _ => {},
-                }
-            }
+    /// DECRQM: 0 for unrecognised modes, 1 for set and 2 for reset.
+    fn private_mode_status(&self, mode: u16) -> u8 {
+        let set = match mode {
+            1 => self.cursor_key_mode,
+            6 => self.origin_mode,
+            7 => !self.disable_linewrap,
+            25 => !self.cursor_is_hidden,
+            80 => self.sixel_scrolling,
+            1000 => self.mouse_tracking == MouseTracking::Normal,
+            1002 => self.mouse_tracking == MouseTracking::ButtonEventTracking,
+            1003 => self.mouse_tracking == MouseTracking::AnyEventTracking,
+            1004 => self.focus_event_tracking,
+            1005 => matches!(self.mouse_mode, MouseMode::Utf8),
+            1006 => matches!(self.mouse_mode, MouseMode::Sgr),
+            1049 => self.alternate_screen_state.is_some(),
+            2004 => self.bracketed_paste_mode,
+            2026 => return 2, // Yinz synchronises its own frames.
+            2031 => self.color_palette_notification_enabled,
+            _ => return 0,
+        };
+        if set {
+            1
+        } else {
+            2
         }
     }
 

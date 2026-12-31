@@ -610,9 +610,7 @@ impl CharacterStyles {
                 [107] => {
                     *self = self.background(Some(AnsiCode::NamedColor(NamedColor::BrightWhite)))
                 },
-                _ => {
-                    return;
-                },
+                _ => {},
             }
         }
     }
