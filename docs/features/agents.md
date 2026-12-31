@@ -26,7 +26,9 @@ Yinz supplies hooks for managed Claude Code and an extension for local Pi.
 See [provider setup](../AGENT_CLI.md#provider-setup) for other launches.
 
 To teach agents to use Yinz, browse `yinz skills list` or install the
-bundle for Codex with `yinz skills install --agent codex`.
+bundle for Codex with `yinz skills install --agent codex`. For a
+[plugin agent](../AGENT_CLI.md#manifest-agent-plugins), pass the path to its
+`plugin.kdl` or directory instead of a name.
 
 ### Launch an agent
 

@@ -7,11 +7,16 @@ use yinz_errors::prelude::*;
 use yinz_types::agent::provider::{AgentHookArtifact, AgentHookBase};
 
 pub fn path(hook: &AgentHookArtifact, home: &Path, config: &Path) -> PathBuf {
-    match hook.base {
+    resolve(hook.base, &hook.path, home, config)
+}
+
+/// Resolve a validated provider path against its declared base.
+pub fn resolve(base: AgentHookBase, path: &str, home: &Path, config: &Path) -> PathBuf {
+    match base {
         AgentHookBase::Config => config,
         AgentHookBase::Home => home,
     }
-    .join(&hook.path)
+    .join(path)
 }
 
 /// Placeholder quoting is explicit: JSON for JavaScript/TypeScript and POSIX for shell.

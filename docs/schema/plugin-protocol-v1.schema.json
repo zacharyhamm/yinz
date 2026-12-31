@@ -4258,6 +4258,26 @@
               "type": "null"
             }
           ]
+        },
+        "skills": {
+          "additionalProperties": false,
+          "properties": {
+            "base": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/AgentHookBase"
+                }
+              ]
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "base",
+            "path"
+          ],
+          "type": "object"
         }
       },
       "required": [

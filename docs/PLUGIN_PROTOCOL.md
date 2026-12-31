@@ -1045,6 +1045,9 @@ interface AgentProvider {
   kind: string; executable: string; aliases: string[]; launch: Wire<"AgentLaunch">;
   restart: Wire<"AgentRestart"> | null; input: Wire<"AgentInput"> | null;
   hooks: Wire<"AgentHookArtifact">[];
+  // Read only from the manifest's provider JSON by `yinz skills install`. The host leaves it out
+  // of every provider list and event.
+  skills?: {base: Wire<"AgentHookBase">; path: string};
 }
 interface ResolvedProject {identity: string; name: string; root: string | null;}
 interface SessionListSnapshot {
@@ -1500,7 +1503,10 @@ launch and restart vectors and maps default to empty, their flags to false,
 and restart `max_positionals` to zero. Input defaults to `Ctrl c`, `Enter`,
 100 milliseconds, an empty paste prefix, `["/"]`, and LF. The supported
 newline strings are LF, CR and CRLF. Hooks require `path`, `content`, and
-`marker`, and default `base` to `config` and `executable` to false. Provider
+`marker`, and default `base` to `config` and `executable` to false. The
+optional `skills` directory requires a relative `path` without `..` and
+defaults `base` to `config`. The host validates and then drops it at
+registration, and its Postcard provider records have no such field. Provider
 `kind` and `executable` are required. The current writer emits the complete
 named entries, including defaults. `CheckPlugin` omits unavailable
 `formatted_source` and `pane` and writes strings when available.

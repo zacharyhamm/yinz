@@ -81,9 +81,7 @@ fn provider_command(command: &Hooks, location: &str, data_dir: &Path) -> Result<
     if provider.hooks.is_empty() {
         return Err(anyhow!("{} declares no hook files", provider.kind));
     }
-    let home = home()?;
-    let config =
-        non_empty(std::env::var_os("XDG_CONFIG_HOME")).unwrap_or_else(|| home.join(".config"));
+    let (home, config) = provider_bases()?;
     let binary = std::env::current_exe().context("find this yinz binary")?;
     for hook in &provider.hooks {
         use yinz_agent_runtime::hook_files;
@@ -762,6 +760,14 @@ fn non_empty(value: Option<OsString>) -> Option<PathBuf> {
 pub(crate) fn home() -> Result<PathBuf> {
     non_empty(std::env::var_os("HOME"))
         .ok_or_else(|| anyhow!("HOME is not set, so there is no agent config to install into"))
+}
+
+/// The home and config directories that provider paths are relative to.
+pub(crate) fn provider_bases() -> Result<(PathBuf, PathBuf)> {
+    let home = home()?;
+    let config =
+        non_empty(std::env::var_os("XDG_CONFIG_HOME")).unwrap_or_else(|| home.join(".config"));
+    Ok((home, config))
 }
 
 pub(crate) fn agent_root(

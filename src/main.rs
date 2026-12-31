@@ -726,7 +726,8 @@ fn main() {
     }
 
     if let Some(Command::Skills(command)) = opts.command.clone() {
-        if let Err(error) = portable_skills::run(command) {
+        let data_dir = opts.data_dir.as_deref().unwrap_or(paths.data_dir());
+        if let Err(error) = portable_skills::run(command, data_dir) {
             eprintln!("{error:#}");
             remote_commands::exit(1);
         }

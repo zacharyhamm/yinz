@@ -243,7 +243,7 @@ view!(AgentProvider<'a> => provider::AgentProvider {
     kind: &'a str, executable: &'a str, aliases: Vec<&'a str>, launch: Launch<'a>,
     restart: Option<Restart<'a>>,
     input: Option<Input<'a>>, hooks: Vec<Artifact<'a>>
-});
+} private { skills });
 
 // Group variants by their Rust shape. Every multi-field payload has a
 // named, frozen record even when the public API uses a tuple.

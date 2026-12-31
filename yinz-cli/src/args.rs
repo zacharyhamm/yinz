@@ -403,12 +403,12 @@ pub enum Skills {
     Show {
         name: String,
     },
+    /// Install bundled skills into agents' skills directories.
     Install {
         names: Vec<String>,
-        /// Install for one agent (default: all agents). --dest overrides its skills directory.
-        #[clap(long, value_enum)]
-        agent: Option<HookAgent>,
-        /// Install directly into this skills directory instead of agent defaults.
+        #[clap(long, value_name = "AGENT_OR_PLUGIN", help = SKILL_AGENT_HELP)]
+        agent: Option<String>,
+        /// Install directly into this skills directory instead of the agent's own.
         #[clap(long)]
         dest: Option<PathBuf>,
         #[clap(long)]
@@ -427,6 +427,10 @@ pub enum HookAgent {
     Pi,
     All,
 }
+
+const SKILL_AGENT_HELP: &str = "Install for one agent: claude, codex, muse, agy, pi, \
+    or the path to a plugin.kdl or plugin directory whose agent provider declares a skills \
+    directory. The default (all) covers only built-in agents. --dest overrides the directory.";
 
 const HOOK_AGENT_HELP: &str = "Choose a built-in agent by name. \
     The user-level default (all) covers only built-in hook targets. \

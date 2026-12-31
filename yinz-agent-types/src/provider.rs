@@ -19,6 +19,11 @@ pub struct AgentProvider {
     /// Absent when lifecycle reporting exists without reliable prompt submission.
     pub input: Option<AgentInput>,
     pub hooks: Vec<AgentHookArtifact>,
+    /// Where `yinz skills install` puts skills for this agent. Only the offline manifest reader
+    /// sees it: [`register`] drops it, because older plugins reject unknown provider fields.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(required))]
+    pub skills: Option<AgentSkillsDirectory>,
 }
 
 /// Argument templates are argv elements, never shell commands. `{value}` is substituted
@@ -107,6 +112,14 @@ pub struct AgentHookArtifact {
     pub content: String,
     pub marker: String,
     pub executable: bool,
+}
+
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentSkillsDirectory {
+    pub base: AgentHookBase,
+    pub path: String,
 }
 
 impl AgentProvider {
@@ -247,13 +260,7 @@ impl AgentProvider {
             return Err("agent provider has too many hook artifacts".into());
         }
         for hook in &self.hooks {
-            if hook.path.is_empty()
-                || hook.path.len() > 4096
-                || Path::new(&hook.path)
-                    .components()
-                    .any(|part| !matches!(part, Component::Normal(_)))
-                || hook.path.contains('\\')
-                || hook.path.chars().any(char::is_control)
+            if !valid_relative_path(&hook.path)
                 || hook.marker.is_empty()
                 || hook.marker.len() > 256
                 || hook.marker.chars().any(char::is_control)
@@ -263,6 +270,11 @@ impl AgentProvider {
             {
                 return Err("agent hook artifacts require a relative path, a marker present in the content, and at most 1 MiB of text".into());
             }
+        }
+        if let Some(skills) = &self.skills
+            && !valid_relative_path(&skills.path)
+        {
+            return Err("agent skills directory must be a relative path without `..`".into());
         }
         if serde_json::to_vec(self)
             .map_err(|error| format!("serialize agent provider: {error}"))?
@@ -279,6 +291,17 @@ impl AgentProvider {
             .chain(std::iter::once(super::program(&self.executable)))
             .chain(self.aliases.iter().map(String::as_str))
     }
+}
+
+/// Whether a declared path stays inside its home or config base.
+fn valid_relative_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 4096
+        && Path::new(path)
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+        && !path.contains('\\')
+        && !path.chars().any(char::is_control)
 }
 
 /// Check the syntax of a provider kind without consulting the registry.
@@ -430,7 +453,9 @@ pub fn register(owner: u64, provider: AgentProvider) -> Result<(), String> {
     insert(&mut registry, owner, provider)
 }
 
-fn insert(registry: &mut Registry, owner: u64, provider: AgentProvider) -> Result<(), String> {
+fn insert(registry: &mut Registry, owner: u64, mut provider: AgentProvider) -> Result<(), String> {
+    // Registered providers are sent to plugins, and older ones reject this field.
+    provider.skills = None;
     if registry.len() >= 128 && !registry.contains_key(&provider.kind) {
         return Err("at most 128 agent providers may be registered".into());
     }

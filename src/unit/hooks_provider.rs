@@ -9,11 +9,19 @@ fn hooks(root: &Path, args: &[&str]) -> Output {
 }
 
 fn hook_command(root: &Path, args: &[&str]) -> Command {
+    cli(root, "hooks", args)
+}
+
+fn skills(root: &Path, args: &[&str]) -> Output {
+    cli(root, "skills", args).output().unwrap()
+}
+
+fn cli(root: &Path, group: &str, args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_yinz"));
     command
         .arg("--data-dir")
         .arg(root.join("data"))
-        .arg("hooks")
+        .arg(group)
         .args(args)
         .current_dir(root)
         .env("HOME", root)
@@ -293,6 +301,181 @@ agent-provider "./provider.json"
     assert!(!hook.exists());
     for name in ["build", "runner", "worker"] {
         assert!(!root.join(format!("{name}.called")).exists(), "{name} ran");
+    }
+}
+
+/// A manifest whose runner and build record any run, with this provider JSON beside it.
+fn skills_provider(root: &Path, skills: serde_json::Value) {
+    for name in ["build", "runner"] {
+        yinz_test_support::write_warm_script(&root.join(name), "touch \"$0.called\"; exit 1");
+    }
+    std::fs::write(
+        root.join("plugin.kdl"),
+        "runner \"exec\"\ncommand \"./runner\"\nbuild \"./build\"\nagent-provider \"./provider.json\"\n",
+    )
+    .unwrap();
+    let mut descriptor = serde_json::json!({"kind": "demo-agent", "executable": "demo-agent"});
+    if !skills.is_null() {
+        descriptor["skills"] = skills;
+    }
+    std::fs::write(root.join("provider.json"), descriptor.to_string()).unwrap();
+}
+
+fn failure(output: Output) -> String {
+    assert!(!output.status.success());
+    String::from_utf8(output.stderr).unwrap()
+}
+
+const SKILL: &str = include_str!("../../assets/skills/yinz-sessions/SKILL.md");
+
+#[test]
+fn skills_provider_installs_into_the_declared_directory_without_running_the_plugin() {
+    for (base, expected) in [(None, "config/demo/skills"), (Some("home"), "demo/skills")] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut declared = serde_json::json!({"path": "demo/skills"});
+        if let Some(base) = base {
+            declared["base"] = base.into();
+        }
+        skills_provider(root, declared);
+        let dir = root.join(expected);
+        let path = dir.join("yinz-sessions/SKILL.md");
+        let other = dir.join("yinz-agents/SKILL.md");
+
+        let dry = success(skills(root, &["install", "--agent", ".", "--dry-run"]));
+        assert_eq!(dry.lines().count(), 4, "{dry}");
+        for path in [&path, &other] {
+            let line = format!("Would install: {}", path.display());
+            assert!(dry.lines().any(|l| l == line), "{dry}");
+        }
+        assert!(!dir.exists());
+
+        // Either spelling of the plugin works.
+        success(skills(root, &["install", "--agent", "./plugin.kdl"]));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), SKILL);
+        let again = success(skills(root, &["install", "--agent", "."]));
+        assert_eq!(again.matches("Already installed").count(), 4, "{again}");
+
+        // A conflict leaves the whole bundle alone until --force.
+        std::fs::write(&path, "mine").unwrap();
+        std::fs::remove_file(&other).unwrap();
+        for args in [
+            &["install", "--agent", "."][..],
+            &["install", "--agent", ".", "--dry-run"],
+        ] {
+            assert!(failure(skills(root, args)).contains("--force"));
+        }
+        assert!(!other.exists());
+        success(skills(
+            root,
+            &["install", "--agent", ".", "--force", "--dry-run"],
+        ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine");
+        success(skills(root, &["install", "--agent", ".", "--force"]));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), SKILL);
+        assert!(other.exists());
+
+        for builtin in ["claude", "codex", "pi", ".claude", ".codex"] {
+            assert!(!root.join(builtin).exists(), "{builtin}");
+        }
+        for name in ["build", "runner"] {
+            assert!(!root.join(format!("{name}.called")).exists(), "{name} ran");
+        }
+    }
+}
+
+#[test]
+fn skills_provider_without_a_directory_needs_dest() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    skills_provider(root, serde_json::Value::Null);
+    let error = failure(skills(root, &["install", "--agent", "."]));
+    assert!(
+        error.contains("demo-agent") && error.contains("--dest"),
+        "{error}"
+    );
+    assert!(!root.join("config").exists());
+    let dest = ["--dest", "chosen"];
+    let install = |agent: &str| {
+        let mut args = vec!["install", "yinz-sessions", "--agent", agent];
+        args.extend(dest);
+        skills(root, &args)
+    };
+    success(install("."));
+    let chosen = root.join("chosen/yinz-sessions/SKILL.md");
+    assert_eq!(std::fs::read_to_string(&chosen).unwrap(), SKILL);
+    std::fs::remove_file(&chosen).unwrap();
+
+    skills_provider(root, serde_json::json!({"path": "demo/skills"}));
+    success(install("."));
+    assert!(chosen.exists());
+    assert!(!root.join("config").exists());
+
+    // --dest does not make an unknown agent valid.
+    std::fs::remove_file(&chosen).unwrap();
+    failure(install("./missing"));
+    failure(install("opencode"));
+    assert!(!chosen.exists());
+}
+
+#[test]
+fn skills_provider_paths_outside_the_base_are_refused() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let absolute = root.join("escaped");
+    for path in [
+        "../escaped",
+        "demo/../../escaped",
+        absolute.to_str().unwrap(),
+        "",
+        ".",
+    ] {
+        for base in ["config", "home"] {
+            skills_provider(root, serde_json::json!({"base": base, "path": path}));
+            for extra in [&[][..], &["--force"], &["--dry-run"]] {
+                let args = [&["install", "--agent", "."][..], extra].concat();
+                let error = failure(skills(root, &args));
+                assert!(error.contains("skills directory"), "{path:?}: {error}");
+            }
+        }
+    }
+    assert!(!absolute.exists());
+    assert!(!root.join("config").exists());
+}
+
+#[test]
+fn skills_provider_support_keeps_builtin_destinations_and_help() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    skills_provider(root, serde_json::json!({"path": "demo/skills"}));
+    let install = |args: &[&str]| {
+        success(skills(
+            root,
+            &[&["install", "yinz-sessions", "--dry-run"][..], args].concat(),
+        ))
+    };
+    let line = |dir: &str| {
+        let path = root.join(dir).join("skills/yinz-sessions/SKILL.md");
+        format!("Would install: {}\n", path.display())
+    };
+    let agents = [
+        ("claude", "claude"),
+        ("codex", "codex"),
+        ("muse", "config/muse"),
+        ("agy", ".gemini"),
+        ("pi", "pi"),
+    ];
+    for (agent, dir) in agents {
+        assert_eq!(install(&["--agent", agent]), line(dir));
+    }
+    let all: String = agents.iter().map(|(_, dir)| line(dir)).collect();
+    assert_eq!(install(&[]), all);
+    assert_eq!(install(&["--agent", "all"]), all);
+
+    let help = success(skills(root, &["install", "--help"]));
+    let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    for text in ["plugin.kdl", "only built-in agents", "--dest", "claude"] {
+        assert!(help.contains(text), "{text}: {help}");
     }
 }
 

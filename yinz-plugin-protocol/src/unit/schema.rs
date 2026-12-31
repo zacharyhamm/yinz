@@ -1556,6 +1556,18 @@ fn plugin_schema_hooks_and_providers() {
     roundtrip(&Event::AgentProvidersChanged(
         vec![AgentProvider::default()],
     ));
+    let declared = roundtrip(&Event::AgentProvidersChanged(vec![AgentProvider {
+        skills: Some(Default::default()),
+        ..Default::default()
+    }]));
+    event(
+        &replace(
+            &declared,
+            "/AgentProvidersChanged/0/skills/base",
+            json!("other"),
+        ),
+        false,
+    );
     let projects = roundtrip(&Event::ProjectProvidersChanged(vec![ProjectProvider {
         id: "test".into(),
         priority: 0,

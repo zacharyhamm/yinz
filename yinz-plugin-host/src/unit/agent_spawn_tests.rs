@@ -271,6 +271,25 @@ fn agent_provider_registration_is_permissioned_owned_and_released() {
         .as_array()
         .unwrap()
         .contains(&serde_json::to_value(&definition).unwrap()));
+    // Plugins built before the field existed reject it, so no provider list carries it.
+    let declared = AgentProvider {
+        skills: Some(yinz_types::agent::provider::AgentSkillsDirectory {
+            path: "demo/skills".into(),
+            ..Default::default()
+        }),
+        ..definition.clone()
+    };
+    for command in [
+        PluginCommand::RegisterAgentProvider(declared),
+        PluginCommand::GetAgentProviders,
+    ] {
+        let reply = run_plugin_command(&mut first, command)
+            .unwrap()
+            .expect_json();
+        let list = reply.as_array().unwrap();
+        assert!(list.contains(&serde_json::to_value(&definition).unwrap()));
+        assert!(list.iter().all(|provider| provider.get("skills").is_none()));
+    }
     let response = run_plugin_command(
         &mut second,
         PluginCommand::RegisterAgentProvider(definition.clone()),

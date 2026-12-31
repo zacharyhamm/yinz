@@ -33,6 +33,16 @@ fn inspection_reads_manifest_without_a_configured_runner() {
         r#"{"kind":"offline","executable":"offline"}"#,
     )
     .unwrap();
+    assert_eq!(inspect(&path).unwrap().skills, None);
+    let declare = |skills: &str| {
+        let json = format!(r#"{{"kind":"offline","executable":"offline","skills":{skills}}}"#);
+        fs::write(dir.join("provider.data"), json).unwrap();
+    };
+    declare(r#"{"path":"../skills"}"#);
+    let error = inspect(&path).unwrap_err().to_string();
+    assert!(error.contains("skills directory"), "{error}");
+    declare(r#"{"base":"home","path":"demo/skills"}"#);
+    assert_eq!(inspect(&path).unwrap().skills.unwrap().path, "demo/skills");
     let alias = root.join("alias");
     symlink(&dir, &alias).unwrap();
     for selection in [&path, &dir, &alias] {

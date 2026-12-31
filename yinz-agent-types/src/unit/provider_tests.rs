@@ -123,6 +123,68 @@ fn descriptors_reject_shadowing_unknown_fields_unsafe_artifacts_and_unbounded_in
 }
 
 #[test]
+fn provider_skills_directory_follows_hook_path_rules_and_is_omitted_when_absent() {
+    let mut descriptor = fixture("provider-skills-paths");
+    assert!(serde_json::to_value(&descriptor)
+        .unwrap()
+        .get("skills")
+        .is_none());
+    for path in [
+        "",
+        ".",
+        "..",
+        "/abs/skills",
+        "../skills",
+        "demo/../../skills",
+        "demo\\skills",
+        "demo\nskills",
+        "x".repeat(4097).as_str(),
+    ] {
+        descriptor.skills = Some(AgentSkillsDirectory {
+            path: path.into(),
+            ..Default::default()
+        });
+        let error = descriptor.validate().unwrap_err();
+        assert!(error.contains("skills directory"), "{path:?}: {error}");
+    }
+    for (json, base) in [
+        (r#"{"path":"demo/skills"}"#, AgentHookBase::Config),
+        (
+            r#"{"base":"home","path":"demo/skills"}"#,
+            AgentHookBase::Home,
+        ),
+    ] {
+        let skills: AgentSkillsDirectory = serde_json::from_str(json).unwrap();
+        assert_eq!((skills.base, skills.path.as_str()), (base, "demo/skills"));
+        descriptor.skills = Some(skills);
+        descriptor.validate().unwrap();
+        let encoded = serde_json::to_string(&descriptor).unwrap();
+        assert_eq!(
+            serde_json::from_str::<AgentProvider>(&encoded).unwrap(),
+            descriptor
+        );
+    }
+    assert!(serde_json::from_str::<AgentSkillsDirectory>(r#"{"path":"a","mode":1}"#).is_err());
+}
+
+#[test]
+fn provider_registration_validates_then_drops_the_skills_directory() {
+    let owner = 802_403;
+    let mut descriptor = fixture("provider-skills-registered");
+    descriptor.skills = Some(AgentSkillsDirectory {
+        path: "../skills".into(),
+        ..Default::default()
+    });
+    assert!(register(owner, descriptor.clone()).is_err());
+    descriptor.skills.as_mut().unwrap().path = "demo/skills".into();
+    register(owner, descriptor.clone()).unwrap();
+    descriptor.skills = None;
+    assert_eq!(provider(&descriptor.kind).unwrap().as_ref(), &descriptor);
+    assert!(providers().contains(&descriptor));
+    unregister_owner(owner);
+}
+
+#[test]
 fn snapshot_validation_is_atomic_and_templates_preserve_argument_boundaries() {
     let owner = 802_402;
     let descriptor = fixture("provider-test-snapshot");

@@ -505,6 +505,8 @@ Pass `--agent ./plugin.kdl` or its directory to each `yinz hooks install`,
 `status` and `uninstall`. The default `all` covers only builtins. These
 commands validate up to 65,536 bytes of `AgentProvider` JSON at the
 relative `agent-provider` path without building or launching the plugin.
+`yinz skills install --agent` takes the same path and installs into the
+directory that the provider's `skills` declares.
 See the [repository example](AGENT_CLI.md#manifest-agent-plugins).
 
 At runtime a shared plugin with `RunCommands` can send `RegisterAgentProvider`

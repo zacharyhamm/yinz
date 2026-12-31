@@ -1,5 +1,11 @@
 //! The portable skill is part of the binary; installation is explicit.
-use std::{fs, io::Write, path::Path};
+use clap::ValueEnum;
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
+use yinz_cli::args::HookAgent;
 use yinz_runtime::errors::prelude::*;
 
 fn install_content(path: &Path, content: &str, dry_run: bool, force: bool) -> Result<()> {
@@ -59,8 +65,60 @@ const BUNDLE: &[(&str, &str)] = &[
     ),
 ];
 
-pub(crate) fn run(command: yinz_cli::args::Skills) -> Result<()> {
-    use crate::agent_hooks::{agent_root, home, selected_agents};
+/// The skills directories to install into. `agent` is a built-in name or a plugin path; a plugin's
+/// provider is read from its manifest and never started.
+fn skill_roots(
+    agent: Option<&str>,
+    dest: Option<PathBuf>,
+    data_dir: &Path,
+) -> Result<Vec<PathBuf>> {
+    use crate::agent_hooks::{agent_root, home, provider_bases, selected_agents};
+    let builtin = match agent {
+        None => None,
+        Some(name) => match HookAgent::from_str(name, true) {
+            Ok(agent) => Some(agent),
+            Err(_) => {
+                let provider = yinz_server::inspect_agent_provider(name, data_dir)
+                    .with_context(|| format!("cannot read agent provider {name}"))?;
+                if let Some(dest) = dest {
+                    return Ok(vec![dest]);
+                }
+                let skills = provider.skills.ok_or_else(|| {
+                    anyhow!(
+                        "{} declares no skills directory; use --dest to choose one",
+                        provider.kind
+                    )
+                })?;
+                let (home, config) = provider_bases()?;
+                return Ok(vec![yinz_agent_runtime::hook_files::resolve(
+                    skills.base,
+                    &skills.path,
+                    &home,
+                    &config,
+                )]);
+            },
+        },
+    };
+    if let Some(dest) = dest {
+        return Ok(vec![dest]);
+    }
+    selected_agents(builtin, false)?
+        .into_iter()
+        .map(|agent| {
+            agent_root(
+                agent,
+                std::env::var_os("CLAUDE_CONFIG_DIR"),
+                std::env::var_os("CODEX_HOME"),
+                std::env::var_os("PI_CODING_AGENT_DIR"),
+                std::env::var_os("XDG_CONFIG_HOME"),
+                home,
+            )
+            .map(|root| root.join("skills"))
+        })
+        .collect()
+}
+
+pub(crate) fn run(command: yinz_cli::args::Skills, data_dir: &Path) -> Result<()> {
     use yinz_cli::args::Skills;
     match command {
         Skills::List => println!(
@@ -86,23 +144,7 @@ pub(crate) fn run(command: yinz_cli::args::Skills) -> Result<()> {
                     return Err(anyhow!("unknown skill {name}; use yinz skills list"));
                 }
             }
-            let roots = match dest {
-                Some(dest) => vec![dest],
-                None => selected_agents(agent, false)?
-                    .into_iter()
-                    .map(|agent| {
-                        agent_root(
-                            agent,
-                            std::env::var_os("CLAUDE_CONFIG_DIR"),
-                            std::env::var_os("CODEX_HOME"),
-                            std::env::var_os("PI_CODING_AGENT_DIR"),
-                            std::env::var_os("XDG_CONFIG_HOME"),
-                            home,
-                        )
-                        .map(|root| root.join("skills"))
-                    })
-                    .collect::<Result<Vec<_>>>()?,
-            };
+            let roots = skill_roots(agent.as_deref(), dest, data_dir)?;
             // Preflight every destination, so a conflict does not leave half a bundle installed.
             let selected: Vec<_> = roots
                 .iter()

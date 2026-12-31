@@ -608,7 +608,8 @@ for updates and removal.
     "path": "demo/hook.sh",
     "marker": "demo-hook",
     "content": "# demo-hook\n__YINZ_SHELL__ --version\n"
-  }]
+  }],
+  "skills": {"base": "config", "path": "demo/skills"}
 }
 ```
 
@@ -617,11 +618,19 @@ yinz hooks install --agent ./plugin.kdl --dry-run
 yinz hooks install --agent ./plugin.kdl
 yinz hooks status --agent .
 yinz hooks uninstall --agent .
+yinz skills install --agent . --dry-run
+yinz skills install --agent .
 ```
 
 Pass the manifest or its directory each time. Yinz reads the JSON
 (up to 65,536 bytes) without building or launching the runner. Installing
 hooks grants no permissions and leaves session registration separate.
+
+The optional `skills` object names the agent's skills directory. Like hook
+files, its `path` is relative without `..`, and its `base` is `config`
+(default, `$XDG_CONFIG_HOME` or `~/.config`) or `home`. Without it, pass
+`--dest DIR` to `yinz skills install`. `--dest` also overrides a declared
+directory. The default and `--agent all` install only for built-in agents.
 
 To register a provider at runtime, load a shared plugin with
 `permissions "RunCommands"` and send `RegisterAgentProvider` or
