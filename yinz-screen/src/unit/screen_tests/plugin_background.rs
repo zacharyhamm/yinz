@@ -273,6 +273,50 @@ fn plugin_background_work_survives_later_turns_and_still_takes_prompts() {
     assert!(!completed.background);
 }
 
+/// The order docs/AGENT_CLI.md asks for when the agent starts a turn with the work's result.
+#[test]
+fn plugin_background_end_on_the_follow_up_turn_keeps_the_final_answer() {
+    let provider = Provider::new(
+        "background-follow-up-test",
+        71_113,
+        Some(AgentInput::default()),
+    );
+    let kind = provider.kind;
+    let says = |report: AgentHook, turn: &str, message: &str| {
+        with_fields(
+            &report,
+            json!({"turn_id": turn, "last_assistant_message": message}),
+        )
+    };
+    for end_on_stop in [false, true] {
+        let (mut screen, messages, writes) = setup(kind);
+        let stop = says(running("Stop", &["task"]), "turn", "INTERIM");
+        let completed = complete(&mut screen, &messages, &writes, kind, stop);
+        assert_eq!(completed.message.as_deref(), Some("INTERIM"));
+        let submission = completed.submission_id.unwrap();
+        idle_wait_is_pending(&mut screen, &messages);
+        close_completed(&mut screen, &submission);
+        assert_eq!(reply(&messages).outcome, AgentOutcome::Rejected);
+
+        let (submit, stop) = if end_on_stop {
+            (hook("UserPromptSubmit"), ended("Stop"))
+        } else {
+            (ended("UserPromptSubmit"), hook("Stop"))
+        };
+        let submit = with_fields(&submit, json!({"turn_id": "follow-up"}));
+        report_kind(&mut screen, kind, submit);
+        assert!(replies(&messages, CLIENT).is_empty());
+        close_completed(&mut screen, &submission);
+        assert_eq!(reply(&messages).outcome, AgentOutcome::Rejected);
+
+        report_kind(&mut screen, kind, says(stop, "follow-up", "FINAL"));
+        let idle = reply(&messages);
+        assert_eq!(idle.outcome, AgentOutcome::Ok);
+        assert_eq!(idle.message.as_deref(), Some("FINAL"));
+        assert!(!idle.background);
+    }
+}
+
 #[test]
 fn plugin_background_report_on_a_late_hook_of_an_interrupted_turn_counts() {
     let provider = Provider::new("background-late-test", 71_108, Some(AgentInput::default()));

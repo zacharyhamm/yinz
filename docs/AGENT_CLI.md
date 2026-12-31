@@ -662,11 +662,17 @@ as a subagent. Add `background_work` to any root hook JSON that you send to
 - `{ "state": "ended" }` reports that all of the work ended.
 - Any other state makes the whole hook invalid.
 
-Report `running` on or before `Stop` to leave no idle gap. To report a
-change between turns, send a hook with a name that Yinz doesn't recognize,
-such as `BackgroundWork`. It leaves the agent's state alone and needs an
-earlier hook, such as `SessionStart`, that set one. Hooks without
-`background_work` leave the last report in place.
+Report `running` on or before `Stop` to leave no idle gap. If the agent will
+start another turn to use the result, keep the work `running` until then and
+send `ended` on that turn's `UserPromptSubmit` or a later hook in the turn.
+An earlier `ended` releases idle waits with the previous turn's message and
+allows `close-completed` before the final answer.
+
+To report work that ends without another turn, or a changed task list between
+turns, send a hook with a name that Yinz doesn't recognize, such as
+`BackgroundWork`. It leaves the agent's state alone and needs an earlier
+hook, such as `SessionStart`, that set one. Hooks without `background_work`
+leave the last report in place.
 
 Yinz accepts reports only for the pane's current provider and conversation.
 It ignores them on worker hooks (`agent_id`) and from Claude, which has its
