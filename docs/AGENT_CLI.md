@@ -418,7 +418,9 @@ yinz agent clear-draft terminal_7 --conversation CONVERSATION_ID \
 
 Never guess or refresh a revision to retry. After a conflict, reinspect
 and renew authorization. `--interrupted` has the same safeguards as
-recovery. Active submissions and background work prevent clearing.
+recovery. Active submissions and background work prevent clearing. So does a
+plugin agent that reports idle but [still counts as busy](#input-during-a-turn),
+unless you verify that work stopped and add `--interrupted`.
 
 For Claude, Codex and Pi, `clear_draft_supported` requires a recognized
 default editor, visible cursor and live viewport. Pi needs
@@ -864,7 +866,8 @@ It delivers a prompt only when no draft can be in the composer. After a
 turn that a person started by typing, it cannot know that, so it refuses
 prompts as `unconsumed_input` until the agent is idle. Prompts that Yinz
 submitted and dialog answers it sent do not count as a draft. Text whose
-delivery ended before `submit_key`, as after a timeout, does.
+delivery ended before `submit_key`, as after a timeout, does. So does a
+slash command sent from the web app, because it may leave a menu open.
 
 An agent that reports idle before it takes up a submitted prompt still
 counts as busy here until three seconds after its last report, as for an
@@ -904,6 +907,9 @@ unless `input` declares how the agent takes them. Both fields are optional.
 Neither uses `paste_prefix`. `yinz agent prompt` accepts the exact reset
 command at idle and still refuses other text that starts with a command
 prefix. Sending the reset from the web app also needs `slash_commands`.
+A reset never runs beside a turn, even if the agent declares
+[`mid_turn`](#input-during-a-turn). Yinz refuses it as long as such an agent
+counts as busy.
 
 From the CLI, a reset returns `target_changed` when the agent reports a new
 conversation or the end of the old one. Without such a report it returns

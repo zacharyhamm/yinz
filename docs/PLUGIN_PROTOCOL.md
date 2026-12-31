@@ -2363,8 +2363,8 @@ Prompt delivery reuses `wait:false`, a 30000 ms timeout and the existing retry
 state machine. Keep the same submission ID after uncertain delivery; there is
 no automatic resubmission. A retained rejection remains a rejection on retry.
 The read-only `submission_status` operation looks up the ID on the guarded local or peer agent. An acknowledged receipt carries the turn ID when available. An unknown or expired ID returns `status_unavailable`, which leaves delivery uncertain.
-Prompts to a working built-in agent return `steered` once the text and submit key are
-written. `acknowledged` remains false; the agent takes the text up later, and
+Prompts to a working agent that accepts input during a turn return `steered`
+once the text and submit key are written. `acknowledged` remains false; the agent takes the text up later, and
 `submission_status` then reports `submitted` or the turn's outcome if the agent
 acknowledges it. Retrying the ID returns `steered`, or `submitted` once
 acknowledged, without another write. A prompt sent

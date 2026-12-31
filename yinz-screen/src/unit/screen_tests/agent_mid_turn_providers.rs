@@ -647,3 +647,183 @@ fn a_web_prompt_to_a_busy_plugin_agent_is_answered_as_steered() {
         assert!(agent.replies(EARLIER).is_empty());
     }
 }
+
+fn with_reset(mode: MidTurnInput) -> AgentProvider {
+    let mut provider = declare(Some(mode), false);
+    let input = provider.input.as_mut().unwrap();
+    input.slash_commands = true;
+    input.reset_command = Some("/new".into());
+    provider
+}
+
+fn in_next(name: &str, turn: &str, text: Option<&str>) -> AgentHook {
+    let mut fields = json!({"turn_id": turn, "session_id": "next-conversation"});
+    if let Some(text) = text {
+        fields["prompt"] = text.into();
+    }
+    with_fields(&hook(name), fields)
+}
+
+#[test]
+fn a_reset_is_refused_beside_a_turn_even_if_text_is_accepted() {
+    for mode in MODES {
+        for web in [false, true] {
+            for behind_idle in [false, true] {
+                let why = format!("{mode:?} web {web} behind idle {behind_idle}");
+                let mut agent = Agent::working(with_reset(mode));
+                if behind_idle {
+                    agent.send(EARLIER, text_prompt("queued", "second", false));
+                    agent.report("Stop", "one");
+                    assert_eq!(pane_state(&agent.screen), AgentState::Idle);
+                }
+                agent.replies(EARLIER);
+                let written = agent.send(
+                    CLIENT,
+                    if web {
+                        web_prompt(KIND, "reset", "/new")
+                    } else {
+                        text_prompt("reset", "/new", true)
+                    },
+                );
+                assert!(written.is_empty(), "{why}: {written:?}");
+                assert_eq!(agent.reply(CLIENT).outcome, AgentOutcome::Rejected, "{why}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_reset_is_not_sent_when_a_turn_starts_during_its_preparation() {
+    for web in [false, true] {
+        let mut agent = Agent::idle(with_reset(MidTurnInput::Queued));
+        let now = Instant::now();
+        let request = if web {
+            web_prompt(KIND, "reset", "/new")
+        } else {
+            text_prompt("reset", "/new", true)
+        };
+        agent.begin(CLIENT, request, now);
+        agent.submitted("started elsewhere", "one");
+        assert_eq!(finish_paste(&agent.writes), PROMPT_CLEAR_SPACE);
+        assert!(agent.advance(now).is_empty(), "web {web}");
+        assert_eq!(agent.reply(CLIENT).outcome, AgentOutcome::Interrupted);
+    }
+}
+
+#[test]
+fn mid_turn_prompts_work_in_the_conversation_that_a_reset_started() {
+    for mode in MODES {
+        for web in [false, true] {
+            let mut agent = Agent::idle(with_reset(mode));
+            let mut now = Instant::now();
+            let request = if web {
+                web_prompt(KIND, "reset", "/new")
+            } else {
+                text_prompt("reset", "/new", true)
+            };
+            agent.begin(EARLIER, request, now);
+            let written = agent.advance(now);
+            assert!(written.ends_with(b"/new\r"), "{written:?}");
+            now += Duration::from_secs(5);
+            agent.screen.refresh_agent_controls_at(now);
+            assert_eq!(agent.reply(EARLIER).outcome, AgentOutcome::CommandSent);
+            // The agent reports its new conversation only with this prompt.
+            agent.begin(EARLIER, text_prompt("first", "first", true), now);
+            assert!(agent.advance(now).ends_with(&pasted("first")));
+            let screen = &mut agent.screen;
+            report_kind(
+                screen,
+                KIND,
+                in_next("UserPromptSubmit", "one", Some("first")),
+            );
+            assert!(agent.replies(EARLIER).is_empty());
+            let written = agent.send(CLIENT, text_prompt("next", "second", true));
+            assert_eq!(written, pasted("second"), "{mode:?} web {web}");
+            let screen = &mut agent.screen;
+            let turn = if mode == MidTurnInput::Joins {
+                report_kind(
+                    screen,
+                    KIND,
+                    in_next("UserPromptSubmit", "one", Some("second")),
+                );
+                "one"
+            } else {
+                "two"
+            };
+            report_kind(screen, KIND, in_next("Stop", "one", None));
+            completed(&agent.reply(EARLIER), "one");
+            if mode == MidTurnInput::Queued {
+                assert!(agent.replies(CLIENT).is_empty());
+                let screen = &mut agent.screen;
+                report_kind(
+                    screen,
+                    KIND,
+                    in_next("UserPromptSubmit", turn, Some("second")),
+                );
+                report_kind(screen, KIND, in_next("Stop", turn, None));
+            }
+            completed(&agent.reply(CLIENT), turn);
+        }
+    }
+}
+
+#[test]
+fn a_queued_prompt_that_follows_a_reset_may_reuse_the_old_turn_id() {
+    let mut provider = with_reset(MidTurnInput::Queued);
+    // Without a safe clear key, what the reset may have left behind refuses the prompt.
+    provider.input.as_mut().unwrap().clear_key_mid_turn = true;
+    let mut agent = Agent::idle(provider);
+    agent.submitted("typed", "one");
+    agent.report("Stop", "one");
+    let mut now = Instant::now();
+    agent.begin(EARLIER, text_prompt("reset", "/new", true), now);
+    assert!(agent.advance(now).ends_with(b"/new\r"));
+    now += Duration::from_secs(5);
+    agent.screen.refresh_agent_controls_at(now);
+    assert_eq!(agent.reply(EARLIER).outcome, AgentOutcome::CommandSent);
+    // The old conversation still reports work, so the prompt is sent beside a turn.
+    agent.begin(CLIENT, text_prompt("next", "second", true), now);
+    agent.report("PreToolUse", "one");
+    assert_eq!(pane_state(&agent.screen), AgentState::Busy);
+    let written = agent.advance(now);
+    assert_eq!(
+        written,
+        [PROMPT_CLEAR_SPACE, CLEAR, &pasted("second")].concat()
+    );
+    let screen = &mut agent.screen;
+    report_kind(
+        screen,
+        KIND,
+        in_next("UserPromptSubmit", "one", Some("second")),
+    );
+    report_kind(screen, KIND, in_next("Stop", "one", None));
+    completed(&agent.reply(CLIENT), "one");
+}
+
+#[test]
+fn clear_draft_never_presses_the_clear_key_into_a_turn_behind_an_idle_report() {
+    let mut agent = Agent::working(declare(Some(MidTurnInput::Queued), false));
+    let composer = with_fields(
+        &hook("Composer"),
+        json!({"composer": {"state": "not_empty"}}),
+    );
+    let mut queued = text_prompt("queued", "second", true);
+    if let AgentRequest::Prompt { timeout_ms, .. } = &mut queued {
+        *timeout_ms = 1_000;
+    }
+    agent.send(CLIENT, queued);
+    assert_eq!(agent.reply(CLIENT).outcome, AgentOutcome::TimedOut);
+    agent.submitted("second", "two");
+    agent.report("Stop", "one");
+    agent.replies(EARLIER);
+    assert_eq!(pane_state(&agent.screen), AgentState::Idle);
+    report_kind(&mut agent.screen, KIND, composer);
+    let request = draft_request(&agent.screen);
+    let now = Instant::now() + Duration::from_secs(5);
+    agent.begin(CLIENT, request, now);
+    assert!(agent.advance(now).is_empty());
+    let refused = agent.reply(CLIENT);
+    assert_eq!(refused.outcome, AgentOutcome::Rejected);
+    let message = refused.message.unwrap();
+    assert!(message.contains("may still run a turn"), "{message}");
+}

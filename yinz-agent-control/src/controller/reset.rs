@@ -59,6 +59,8 @@ impl Pending {
 
     fn move_to(&mut self, conversation: &str) {
         self.after_reset = false;
+        // Turn IDs may start over in each conversation.
+        self.beside_turn = None;
         self.conversation = Some(conversation.to_owned());
         if let Some(prompt) = &mut self.prompt {
             prompt.move_to_conversation(conversation);

@@ -115,6 +115,9 @@ impl super::AgentController {
             Some("a submission or paste write is still in flight")
         } else if status.background || self.background_pending(pane) {
             Some("background work is still running")
+        } else if plugin && !interrupted && self.turn_behind_idle(pane, now) {
+            // Its clear key could interrupt that turn.
+            Some("the agent reports idle but may still run a turn or take up a prompt; wait for it, or add --interrupted after verifying that work stopped")
         } else if host
             .agent_input_at(pane)
             .is_some_and(|at| now.saturating_duration_since(at) < RECOVER_QUIET)
@@ -533,7 +536,22 @@ impl super::AgentController {
                 input,
                 &Provider::for_kind(&status.agent.kind).normalize(prompt.clone()),
             );
-        let mid_turn = MidTurn::new(&status.agent.kind, input);
+        let declared_reset = input
+            .is_some_and(|input| input.is_reset(if web_command { prompt.trim() } else { &prompt }));
+        let command_resets = web_command
+            && (declared_reset
+                || command_input
+                    .as_ref()
+                    .is_some_and(|(command, _)| super::parked::resets_conversation(command)));
+        let accepts = MidTurn::new(&status.agent.kind, input);
+        // A plugin agent's reset needs an idle agent, whatever its other text may do: prompts
+        // around a reset that joins or waits behind a turn could not be told apart.
+        let resets_plugin = accepts.declared() && (conversation_reset || command_resets);
+        let mid_turn = if resets_plugin {
+            MidTurn::Refused
+        } else {
+            accepts
+        };
         let admission = match self.prompt_gate(
             host,
             now,
@@ -651,21 +669,15 @@ impl super::AgentController {
                 input,
                 &prompt,
             );
-        let declared_reset = input
-            .is_some_and(|input| input.is_reset(if web_command { prompt.trim() } else { &prompt }));
-        let command_resets = web_command
-            && (declared_reset
-                || command_input
-                    .as_ref()
-                    .is_some_and(|(command, _)| super::parked::resets_conversation(command)));
-        if reset
+        if (reset
             && (status.agent.state != AgentState::Idle
                 || self.background_pending(pane)
                 || self.parked_on(pane)
                 || self
                     .agent_controls
                     .iter()
-                    .any(|pending| pending.pane == pane && pending.prompt.is_some()))
+                    .any(|pending| pending.pane == pane && pending.prompt.is_some())))
+            || (resets_plugin && self.turn_behind_idle(pane, now))
         {
             // Offer the unconfirmed claim only when discarding it would remove the obstacle.
             let only_unconfirmed = status.agent.state == AgentState::Idle
