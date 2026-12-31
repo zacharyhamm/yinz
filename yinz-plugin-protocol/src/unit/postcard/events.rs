@@ -452,7 +452,6 @@ fn postcard_inventory_events_for_both_roles() -> Result<()> {
 #[test]
 fn postcard_provider_layout_has_no_skills_directory() -> Result<()> {
     use yinz_types::agent::provider::{AgentProvider, AgentSkillsDirectory};
-    let codec = Codec::Postcard(negotiate_revision(20, 6));
     let changed = |skills| {
         let provider = AgentProvider {
             kind: "demo".into(),
@@ -461,12 +460,15 @@ fn postcard_provider_layout_has_no_skills_directory() -> Result<()> {
         };
         delivery(Event::AgentProvidersChanged(vec![provider]), true)
     };
-    let declared = codec.encode_host(&changed(Some(AgentSkillsDirectory {
-        path: "demo/skills".into(),
-        ..Default::default()
-    })))?;
-    assert_eq!(declared, codec.encode_host(&changed(None))?);
-    assert_eq!(codec.decode_host(&declared[4..])?, changed(None));
+    for revision in [6, 7] {
+        let codec = Codec::Postcard(negotiate_revision(20, revision));
+        let declared = codec.encode_host(&changed(Some(AgentSkillsDirectory {
+            path: "demo/skills".into(),
+            ..Default::default()
+        })))?;
+        assert_eq!(declared, codec.encode_host(&changed(None))?);
+        assert_eq!(codec.decode_host(&declared[4..])?, changed(None));
+    }
     Ok(())
 }
 

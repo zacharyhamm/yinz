@@ -16,7 +16,7 @@ view!(AgentProviderV2<'a> => provider::AgentProvider {
     kind: &'a str, executable: &'a str, aliases: Vec<&'a str>, launch: LaunchV2<'a>,
     restart: Option<Restart<'a>>,
     input: Option<Input<'a>>, hooks: Vec<Artifact<'a>>
-});
+} private { skills });
 pub type ProvidersV2<'a> = Vec<AgentProviderV2<'a>>;
 
 record!(CallV5 {
