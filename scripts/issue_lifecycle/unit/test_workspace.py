@@ -294,6 +294,54 @@ else:
         self.assertEqual(driven[2]["drive"]["agent"], {"kind": "codex"})
         self.assertEqual(json.loads(result.stdout)["presentation"], "Fixture handoff")
 
+    def stub_kinds(self, kinds):
+        """A session `dev` whose launch-support reports these prompt kinds; None for an older server."""
+        support = {"outcome": "ok", **({} if kinds is None else {"prompt_kinds": kinds})}
+        stub = self.bin / "yinz"
+        stub.write_text(f"""#!{sys.executable}
+import sys
+if sys.argv[1:] != ["--session", "dev", "agent", "launch-support", "--json"]:
+    sys.exit(f"unexpected {{sys.argv[1:]}}")
+print({json.dumps(support)!r})
+""")
+        stub.chmod(0o755)
+        self.env.update(YINZ_SESSION_NAME="dev", YINZ_PANE_ID="3")
+
+    def test_adopt_checks_a_plugin_kind_before_creating_an_item(self):
+        self.commit_feature()
+        items = self.stub_agenda()
+        record = {**self.RECORD, "agent": {"kind": "echo-agent", "model": "echo-large"}}
+        for kinds, message in ((["claude"], "available kinds: claude"), ([], "available kinds: none"),
+                               (None, "update Yinz and restart the session")):
+            with self.subTest(kinds=kinds):
+                self.stub_kinds(kinds)
+                result = self.adopt(record, "--no-drive", cwd=self.origin)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(message, result.stderr)
+                self.assertEqual((items(), self.runs()), ([], []))
+        self.env.pop("YINZ_SESSION_NAME")
+        result = self.adopt(record, "--no-drive", cwd=self.origin)
+        self.assertIn("a running Yinz session must confirm it", result.stderr)
+        self.assertEqual((items(), self.runs()), ([], []))
+        self.stub_kinds(["claude", "echo-agent"])
+        result = self.adopt(record, "--no-drive", cwd=self.origin)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(items()), 1)
+        [(_, _, inputs)] = self.runs()
+        self.assertEqual(inputs["agent"], record["agent"])
+        self.assertEqual(inputs["control"], {"session": "dev", "paneId": "terminal_3"})
+
+    def test_start_passes_the_control_pane_only_for_a_plugin_kind(self):
+        self.env.update(YINZ_SESSION_NAME="dev", YINZ_PANE_ID="3")
+        inputs = self.root / "start.json"
+        for kind, control in (("echo-agent", {"session": "dev", "paneId": "terminal_3"}), ("codex", None)):
+            with self.subTest(kind=kind):
+                inputs.write_text(json.dumps({"agent": {"kind": kind}}))
+                result = self.launch("start", "--input-file", str(inputs))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.start_input()["agent"], {"kind": kind})
+                self.assertEqual(self.start_input().get("control"), control)
+
     def test_adopt_accepts_a_title_and_note_that_start_with_a_hyphen(self):
         self.commit_feature()
         items = self.stub_agenda()
@@ -461,7 +509,7 @@ else:
 
     def test_start_rejects_invalid_config_and_inputs_before_dispatch(self):
         for config in ([], None, {"agents": {}}, {"agent": None}, {"agent": {}},
-                       {"agent": {"kind": "unknown"}}, {"agent": {"kind": ["codex"]}},
+                       {"agent": {"kind": "Not a kind"}}, {"agent": {"kind": ["codex"]}},
                        {"agent": {"kind": "codex", "session": "dev"}},
                        {"agent": {"kind": "codex", "model": 1}},
                        {"agent": {"kind": "codex", "effort": " "}},

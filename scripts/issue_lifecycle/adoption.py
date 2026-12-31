@@ -92,13 +92,17 @@ def create_item(workspace, work, record, run=agenda):
     return item["id"]
 
 
-def select_item(workspace, work, record, item=None):
-    """The Agenda item for this work: the user's, a retry's, or a new one."""
+def select_item(workspace, work, record, item=None, before_create=lambda: None):
+    """The Agenda item for this work: the user's, a retry's, or a new one.
+
+    `before_create` can still refuse the work while no item exists.
+    """
     reused = None
     if item is None:
         item = reused = unfinished_item(workspace, work)
     require_unowned(work, f"{workspace}/{item}" if item else None)
     if item is None:
+        before_create()
         item = create_item(workspace, work, record)
         print(f"issue-lifecycle: created Agenda issue {item}; if a later step fails, correct it and "
               "rerun the same adopt command", file=sys.stderr)

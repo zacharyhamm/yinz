@@ -419,6 +419,7 @@ impl super::AgentController {
                     .iter()
                     .map(|feature| (*feature).to_owned())
                     .collect();
+                response.prompt_kinds = Some(yinz_types::agent::control::prompt_kinds());
                 self.agent_reply(host, &client, response);
                 return None;
             },

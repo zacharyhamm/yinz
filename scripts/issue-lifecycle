@@ -13,7 +13,7 @@ import sys
 
 from issue_lifecycle import adoption, attention
 from issue_lifecycle.workspace import agenda_workspace, local_environment
-from issue_lifecycle.agent import resolve_agent
+from issue_lifecycle.agent import is_plugin_kind, require_prompt_kind, resolve_agent
 from issue_lifecycle.decisions import (
     CHAINED, InputError, auto_merge_allowed, build_inputs, check_chain_flags, continue_to_gate,
 )
@@ -259,8 +259,13 @@ def main():
     if args.command == "start":
         agent = resolve_agent(control, inputs)
         inputs = {"agent": agent} if agent else {}
-    drives = args.command == "drive" or (args.command in CHAINED and not args.no_drive)
     reference = os.environ.get("YINZ_PANE_REF")
+    if args.command in ("start", "adopt") and is_plugin_kind(agent):
+        # Only the controlling pane's session can confirm a plugin kind.
+        control_pane = attention.capture(reference)[0] if reference else legacy_control_identity()
+        if control_pane:
+            inputs["control"] = control_pane
+    drives = args.command == "drive" or (args.command in CHAINED and not args.no_drive)
     if args.command in ("closeout", "resume-closeout"):
         inputs.pop("paneRef", None)
         if args.command == "closeout" and reference:
@@ -293,7 +298,8 @@ def main():
     if args.workspace and workspace != args.workspace:
         parser.error("Configured workspace differs from --workspace")
     if work:
-        args.item = adoption.select_item(workspace, work, record, args.item)
+        args.item = adoption.select_item(workspace, work, record, args.item,
+                                         lambda: require_prompt_kind(agent, inputs.get("control")))
     name = issue_name(workspace, args.item)
     # A shell configured for a remote Swamp server must not redirect local Git.
     env = local_environment()

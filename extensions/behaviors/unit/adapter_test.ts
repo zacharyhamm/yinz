@@ -1439,6 +1439,72 @@ Deno.test("direct worker preparation marks a newly blocked claimed issue waiting
   }
 });
 
+Deno.test("start accepts a plugin kind from the control session and refuses others without a trace", async () => {
+  const repo = await tempRepo();
+  const previousPath = Deno.env.get("PATH");
+  try {
+    const bin = await stubAgenda(repo);
+    const calls = join(bin, "yinz-calls");
+    await Deno.writeTextFile(
+      join(bin, "yinz"),
+      `#!/usr/bin/env python3
+import json, pathlib, sys
+with pathlib.Path(${JSON.stringify(calls)}).open("a") as log:
+    log.write(json.dumps(sys.argv[1:]) + "\\n")
+assert sys.argv[1:] == ["--session", "dev", "agent", "launch-support", "--json"], sys.argv
+print(json.dumps({"outcome": "ok", "prompt_kinds": ["claude", "echo-agent"]}))
+`,
+      { mode: 0o755 },
+    );
+    Deno.env.set("PATH", `${bin}:${previousPath ?? ""}`);
+    const owners = join(repo, ".git", "yinz-lifecycle", "worktree-owners.json");
+    const control = { session: "dev", paneId: "terminal_0" };
+    const fixture = fakeContext(repo);
+    for (
+      const [args, message] of [
+        [
+          { agent: { kind: "reports-only" }, control },
+          "not registered with prompt support in session dev",
+        ],
+        [
+          { agent: { kind: "echo-agent" }, control: {} },
+          "a running Yinz session must confirm it",
+        ],
+      ] as const
+    ) {
+      await rejects(
+        () =>
+          behavior.methods.start.execute(
+            { newWorktree: true, ...args },
+            fixture.context,
+          ),
+        message,
+      );
+      equal(fixture.writes, []);
+      assert(!await exists(owners));
+      assert(!await exists(join(repo, ".worktrees")));
+    }
+    const agent = { kind: "echo-agent", model: "echo-large", effort: "deep" };
+    await behavior.methods.start.execute(
+      { newWorktree: true, agent, control },
+      fixture.context,
+    );
+    equal((await loadState(fixture.context)).workerAgent, agent);
+    // A repeated start returns the issue without asking the session again.
+    const asked = await Deno.readTextFile(calls);
+    await behavior.methods.start.execute(
+      { newWorktree: true, agent: { kind: "reports-only" }, control: {} },
+      fixture.context,
+    );
+    equal((await loadState(fixture.context)).workerAgent, agent);
+    equal(await Deno.readTextFile(calls), asked);
+  } finally {
+    if (previousPath === undefined) Deno.env.delete("PATH");
+    else Deno.env.set("PATH", previousPath);
+    await Deno.remove(repo, { recursive: true });
+  }
+});
+
 Deno.test("start rejects both or neither of workerWorktree/newWorktree before any claim or state write", async () => {
   const repo = await tempRepo();
   const previousPath = Deno.env.get("PATH");

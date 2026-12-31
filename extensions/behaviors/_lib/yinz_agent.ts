@@ -4,11 +4,17 @@ import {
   ensurePrivateDirectory,
   publishReadOnlyFile,
 } from "./private_files.ts";
-import { AgentKindSchema } from "./worker_selection.ts";
+import {
+  AgentKindSchema,
+  isBuiltinKind,
+  requirePromptKind,
+} from "./worker_selection.ts";
 
 const Text = z.string().trim().min(1);
 const Pane = z.string().regex(/^terminal_[0-9]+$/);
-const bindsOnFirstPrompt = (kind: string) => kind === "muse" || kind === "agy";
+// Only for tasks and servers that predate the reported decision.
+const legacyBindsOnFirstPrompt = (kind: string) =>
+  kind === "muse" || kind === "agy";
 export const ControlIdentitySchema = z.object({
   session: Text,
   paneId: Pane,
@@ -125,6 +131,8 @@ const AgentStatusSchema = z.object({
   ready: z.boolean(),
   status_available: z.boolean(),
   prompt_supported: z.boolean(),
+  readiness: z.object({ provisional_lifecycle: z.boolean() }).nullable()
+    .optional(),
   not_ready_reason: z.string().nullable().optional(),
   background: z.boolean().default(false),
   background_tasks: z.array(z.string()).default([]),
@@ -175,6 +183,8 @@ export const AgentResponseSchema = z.object({
   output: z.string().nullable().optional(),
   server_instance: Text.optional(),
   launch_features: z.array(z.string()).default([]),
+  // Absent from servers that predate the report, unlike an empty list.
+  prompt_kinds: z.array(z.string()).nullable().optional(),
   agents: z.array(AgentStatusSchema).default([]),
   spawned: z.object({
     pane_id: Pane,
@@ -247,6 +257,8 @@ export const AgentStateSchema = z.object({
   paneId: Pane.optional(),
   tabId: z.number().int().optional(),
   conversationId: Text.optional(),
+  // Whether Yinz reported that the first prompt starts the conversation.
+  bindsOnFirstPrompt: z.boolean().optional(),
   submissionId: Text.optional(),
   gitProbe: z.object({ submissionId: Text, passed: z.boolean() }).strict()
     .optional(),
@@ -872,7 +884,8 @@ async function response(
     const conversation = parsed.agents[0].agent.session_id;
     if (
       !state.conversationId && conversation &&
-      bindsOnFirstPrompt(state.config.kind) &&
+      (state.bindsOnFirstPrompt ??
+        legacyBindsOnFirstPrompt(state.config.kind)) &&
       [
         "needs_input",
         "timed_out",
@@ -1154,8 +1167,15 @@ async function submit(
       "Agent lacks reporting or guarded-prompt readiness; inspect its visible pane",
     );
   }
-  if (!conversation && !bindsOnFirstPrompt(state.config.kind)) {
-    throw new Error("Agent has no provider conversation to guard");
+  if (!conversation) {
+    const binds = agent.readiness?.provisional_lifecycle ??
+      legacyBindsOnFirstPrompt(state.config.kind);
+    if (!binds) {
+      throw new Error(
+        "Agent has no provider conversation to guard; it must report one at startup",
+      );
+    }
+    state.bindsOnFirstPrompt = binds;
   }
   if (
     agent.cwd && await dependencies.realPath(agent.cwd) !== state.config.cwd
@@ -1281,6 +1301,41 @@ function preflightJson(
   }
 }
 
+/**
+ * Check a worker kind before anything is created for it. Read-only. Built-in
+ * kinds pass without asking, so they need neither a session nor a new server.
+ */
+export async function checkWorkerKind(
+  kind: string,
+  session: string | undefined,
+  signal?: AbortSignal,
+  run: YinzRunner = yinzCommand,
+): Promise<void> {
+  if (isBuiltinKind(kind)) return;
+  if (!session) {
+    throw new Error(
+      `Agent kind "${kind}" is not built in, so a running Yinz session must confirm it; run from a Yinz pane or supply the control session`,
+    );
+  }
+  const result = await run(
+    ["--session", session, "agent", "launch-support", "--json"],
+    undefined,
+    signal,
+  );
+  let support: AgentResponse | undefined;
+  try {
+    support = AgentResponseSchema.parse(JSON.parse(result.stdout));
+  } catch { /* Reported below with the CLI's own output. */ }
+  if (result.code !== 0 || support?.outcome !== "ok") {
+    throw new Error(
+      `Cannot check agent kind "${kind}" in session ${session} (exit ${result.code}): ${
+        result.stderr || result.stdout
+      }`,
+    );
+  }
+  requirePromptKind(kind, session, support.prompt_kinds);
+}
+
 async function launch(
   context: AgentContext,
   state: AgentState,
@@ -1402,6 +1457,11 @@ async function launch(
       "agent-launch-transaction-v2 is required; launch was not sent",
     );
   }
+  requirePromptKind(
+    state.config.kind,
+    state.config.session,
+    support.prompt_kinds,
+  );
   if (
     state.config.control?.paneRef &&
     !support.launch_features.includes("controller-ref")
@@ -1473,11 +1533,14 @@ async function acceptLaunch(
   state.launchRequestDigest ??= receipt.request_digest;
   state.launchReceipt = receipt;
   await save(context, state, dependencies);
+  // launch-status omits the message, so a resumed launch uses the saved one.
+  const message = value.message ?? state.message;
+  const detail = message ? `: ${message}` : "";
   if (isRejectedLaunch(state)) {
     state.phase = "launch_rejected";
     await save(context, state, dependencies);
     throw new Error(
-      `Agent launch ${receipt.outcome}: ${receipt.reason}; process ${receipt.process}; use discard-agent deliberately for this original task`,
+      `Agent launch ${receipt.outcome}: ${receipt.reason}${detail}; process ${receipt.process}; use discard-agent deliberately for this original task`,
     );
   }
   if (
@@ -1486,7 +1549,7 @@ async function acceptLaunch(
     value.outcome !== "ok" || !value.spawned?.cwd
   ) {
     throw new Error(
-      `Launch ${receipt.outcome} (${receipt.phase}, ${receipt.reason}); observe launch-status ${state.launchId}; do not spawn again`,
+      `Launch ${receipt.outcome} (${receipt.phase}, ${receipt.reason})${detail}; observe launch-status ${state.launchId}; do not spawn again`,
     );
   }
   state.paneId = value.spawned.pane_id;

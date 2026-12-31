@@ -1,6 +1,7 @@
 import { dirname, join } from "node:path";
 import { parse } from "npm:yaml@2.9.1";
 import { z } from "npm:zod@4.6.7";
+import { AgentKindSchema } from "../behaviors/_lib/worker_selection.ts";
 
 const root = dirname(import.meta.dirname!);
 const files = z.array(z.string().min(1)).default([]);
@@ -51,6 +52,38 @@ for (const file of Deno.readDirSync(root)) {
       }
     } finally {
       await Deno.remove(stage, { recursive: true });
+    }
+  });
+}
+
+// Every workflow that takes an agent kind must accept what the behaviors accept.
+for (
+  const [name, path] of [
+    ["workflow-yinz-issue-start.yaml", ["agent"]],
+    ["workflow-yinz-issue-adopt.yaml", ["agent"]],
+    ["workflow-yinz-issue-drive.yaml", ["drive", "agent"]],
+    ["workflow-yinz-agent-task.yaml", ["agent"]],
+  ] as const
+) {
+  Deno.test(`${name} accepts any valid agent kind`, async () => {
+    let schema = parse(
+      await Deno.readTextFile(join(root, "../workflows", name)),
+    ).inputs;
+    for (const key of [...path, "kind"]) schema = schema.properties[key];
+    if (schema.type !== "string" || schema.enum) {
+      throw new Error(JSON.stringify(schema));
+    }
+    const pattern = new RegExp(schema.pattern);
+    for (
+      const kind of [
+        ...["claude", "codex", "muse", "pi", "agy", "my_agent-2"],
+        ...["", "Echo", "a b", "a".repeat(33)],
+      ]
+    ) {
+      const accepted = AgentKindSchema.safeParse(kind).success;
+      if (pattern.test(kind) !== accepted) {
+        throw new Error(`${name} and the behaviors disagree on "${kind}"`);
+      }
     }
   });
 }

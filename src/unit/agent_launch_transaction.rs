@@ -28,6 +28,10 @@ fn support(session: &Session) -> String {
     for required in ["pane-metadata", "controller-ref"] {
         assert!(features.contains(&json!(required)), "{value}");
     }
+    let kinds = value["prompt_kinds"].as_array().unwrap();
+    for builtin in ["agy", "claude", "codex", "muse", "pi"] {
+        assert!(kinds.contains(&json!(builtin)), "{value}");
+    }
     value["server_instance"].as_str().unwrap().to_owned()
 }
 fn spawn(session: &Session, launch_id: &str, file: &std::path::Path, extra: &[&str]) -> Value {
@@ -82,6 +86,24 @@ fn launch_transaction_real_capacity_rejection_has_zero_execs_and_no_checkout() {
     let repeated = spawn(&session, &id, &file, &["--branch", "must-not-be-created"]);
     assert_eq!(repeated["launch"]["outcome"], "rejected");
     assert!(!marker.exists());
+}
+
+#[test]
+fn launch_transaction_real_unsupported_effort_rejection_names_the_option() {
+    let session = session(None);
+    let (file, marker) = provider(&session);
+    let id = format!("{}.effort", support(&session));
+    let before = session.list_panes().unwrap();
+    let result = spawn(&session, &id, &file, &["--effort", "impossible"]);
+    assert_eq!(result["launch"]["outcome"], "rejected", "{result}");
+    assert_eq!(result["launch"]["process"], "not_started", "{result}");
+    let message = result["message"].as_str().unwrap();
+    assert!(
+        message.contains("does not support effort \"impossible\""),
+        "{result}"
+    );
+    assert!(!marker.exists());
+    assert_eq!(session.list_panes().unwrap(), before);
 }
 
 #[test]

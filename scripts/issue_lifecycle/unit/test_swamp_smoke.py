@@ -186,7 +186,7 @@ assert args[:2] == ["--session", "smoke"], args
 assert args[-1] == "--json", args
 operation = args[3]
 if operation == "launch-support":
-    print(json.dumps({"outcome":"ok", "output":"agent-launch-transaction-v2", "server_instance":"smoke-server", "launch_features":["pane-metadata"]}))
+    print(json.dumps({"outcome":"ok", "output":"agent-launch-transaction-v2", "server_instance":"smoke-server", "launch_features":["pane-metadata"], "prompt_kinds":["claude", "echo-agent"]}))
     sys.exit(0)
 stdin = sys.stdin.read() if operation == "prompt" else None
 with pathlib.Path(os.environ["YINZ_SMOKE_AGENT_LOG"]).open("a") as log:
@@ -202,7 +202,8 @@ if operation == "list-panes":
 assert args[2] == "agent", args
 response = {"outcome":"ok","agents":[],"spawned":None,"output":None,"message":None,"acknowledged":False,"turn_id":None}
 if operation == "spawn":
-    assert args[args.index("--kind")+1] == "claude"
+    kind = args[args.index("--kind")+1]
+    assert kind in ("claude", "echo-agent"), kind
     assert "--allow-outside-worktree" in args
     assert args[args.index("--stack-for")+1] == "terminal_0"
     assert "--tab" not in args
@@ -211,7 +212,7 @@ if operation == "spawn":
     assert key == "yinz.lifecycle.worker", key
     assert marker["controller"] == {"session":"smoke","paneId":"terminal_0"}, marker
     assert marker["issue"]["itemId"] == int(os.environ.get("YINZ_SMOKE_ITEM", "1")) and marker["taskId"] and marker["behavior"].startswith("issue-agent-"), marker
-    state = {"cwd":args[args.index("--cwd")+1]}
+    state = {"cwd":args[args.index("--cwd")+1], "kind":kind}
     state_file.write_text(json.dumps(state))
     response["spawned"] = {"pane_id":"terminal_17","tab_id":3,"branch":None,"cwd":state["cwd"]}
     response["launch"] = {"version":2,"launch_id":args[args.index("--launch-id")+1], "request_digest":"a"*64,
@@ -219,7 +220,7 @@ if operation == "spawn":
                           "process":"running", "resources":{"cleanup_pending":False}, "disposition":"available"}
 else:
     state = json.loads(state_file.read_text())
-    response["agents"] = [{"pane_id":"terminal_17","session":"smoke","host_id":"smoke-host","tab_id":3,"is_suppressed":False,"target":"Local","agent":{"kind":"claude","session_id":"smoke-conversation","state":"Idle","source":"Reported"},"cwd":state["cwd"],"branch":"main","ready":True,"status_available":True,"prompt_supported":True,"not_ready_reason":None,"readiness":None,"input_revision":None,"clear_draft_supported":False,"background":False}]
+    response["agents"] = [{"pane_id":"terminal_17","session":"smoke","host_id":"smoke-host","tab_id":3,"is_suppressed":False,"target":"Local","agent":{"kind":state["kind"],"session_id":"smoke-conversation","state":"Idle","source":"Reported"},"cwd":state["cwd"],"branch":"main","ready":True,"status_available":True,"prompt_supported":True,"not_ready_reason":None,"readiness":None,"input_revision":None,"clear_draft_supported":False,"background":False}]
     assert args[4] == "terminal_17", args
     if operation == "close-completed":
         assert args[args.index("--conversation")+1] == "smoke-conversation"
@@ -527,6 +528,23 @@ class InstalledSwampSmokeTest(SwampFixture):
             self.assertNotIn("--effort", args)
         self.assertEqual(json.loads(self.lifecycle("drive"))["id"], handoff["id"])
         self.assertEqual(self.yinz_log.read_text(), calls)
+
+    def test_installed_plugin_kind_plans_and_unregistered_kind_leaves_nothing(self):
+        launcher = [sys.executable, str(self.repo / "scripts/issue-lifecycle"), "--control", str(self.repo),
+                    "--item", str(self.item_id), "start", "--input-file", "-"]
+        refused = self.run_command(launcher, stdin=json.dumps({"agent": {"kind": "reports-only"}}))
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("not registered with prompt support", refused.stdout + refused.stderr)
+        self.assertFalse((self.repo / ".worktrees").exists())
+        self.assertFalse((self.repo / ".git/yinz-lifecycle/worktree-owners.json").exists())
+        self.lifecycle("start", {"agent": {"kind": "echo-agent", "model": "echo-large"}})
+        self.assertEqual(self.state()["workerAgent"], {"kind": "echo-agent", "model": "echo-large"})
+        handoff = json.loads(self.lifecycle("drive"))
+        self.assertEqual(handoff["decision"], "approve_plan", handoff)
+        spawns = [args for args in (json.loads(line)["args"] for line in self.yinz_log.read_text().splitlines())
+                  if args[3] == "spawn"]
+        self.assertEqual({args[args.index("--kind") + 1] for args in spawns}, {"echo-agent"})
+        self.assertEqual({args[args.index("--model") + 1] for args in spawns}, {"echo-large"})
 
     def start_submission_fixture(self):
         worktree = self.root / "typed-worker"

@@ -3,6 +3,7 @@ import {
   AgentConfigSchema,
   type AgentContext,
   AgentStateSchema,
+  checkWorkerKind,
   cleanupAgent,
   CLOSE_COMPLETED_CORRELATION_REFUSALS,
   CLOSE_COMPLETED_TRANSIENT_REFUSALS,
@@ -2822,4 +2823,215 @@ Deno.test("discard predicates match the shared fixture", async () => {
     equal(rejectedLaunchProblems(state).length === 0, actual.rejectedLaunch);
     equal(terminalFailureProblems(state).length === 0, actual.terminalFailure);
   }
+});
+
+/** Answer launch-support with this report instead of the shared fixture. */
+function reportKinds(
+  h: ReturnType<typeof harness>,
+  prompt_kinds: string[] | null | undefined,
+) {
+  const run = h.dependencies.run;
+  h.dependencies.run = (args, stdin, signal) =>
+    args[3] === "launch-support"
+      ? Promise.resolve({
+        code: 0,
+        stdout: JSON.stringify({ ...launchSupport, prompt_kinds }),
+        stderr: "",
+      })
+      : run(args, stdin, signal);
+}
+
+Deno.test("a registered plugin agent completes a task with its model and effort", async () => {
+  const h = harness([
+    spawned,
+    ready("echo-1", "echo-agent"),
+    completed({ agents: [agent("echo-1", "echo-agent")] }),
+  ], { kind: "echo-agent", model: "echo-large", effort: "deep" });
+  reportKinds(h, ["claude", "echo-agent"]);
+  await runAgent({ prompt: "Fix it" }, h.context, h.dependencies);
+  const launch = h.calls[0].args;
+  for (
+    const [flag, value] of [
+      ["--kind", "echo-agent"],
+      ["--model", "echo-large"],
+      ["--effort", "deep"],
+    ]
+  ) equal(launch[launch.indexOf(flag) + 1], value);
+  equal(h.records.get("result")?.kind, "echo-agent");
+  equal(h.records.get("result")?.conversationId, "echo-1");
+});
+
+Deno.test("a plugin kind without reported prompt support is refused before any spawn", async () => {
+  for (
+    const [kinds, message] of [
+      [["claude", "other"], "available kinds: claude, other"],
+      [[], "available kinds: none"],
+      [undefined, "update Yinz and restart the session"],
+      [null, "update Yinz and restart the session"],
+    ] as const
+  ) {
+    const h = harness([], { kind: "echo-agent" });
+    reportKinds(h, kinds && [...kinds]);
+    await rejects(
+      () => runAgent({ prompt: "Fix it" }, h.context, h.dependencies),
+      message,
+    );
+    equal(h.calls.length, 0);
+    const state = AgentStateSchema.parse(h.records.get("state"));
+    equal(state.phase, "preflight");
+    equal(state.launchId, undefined);
+  }
+});
+
+Deno.test("agent kinds follow Yinz's syntax and keep every built-in selection", () => {
+  const parse = (kind: string) =>
+    AgentConfigSchema.safeParse({ session: "dev", kind, cwd: "/work" }).success;
+  for (
+    const kind of ["claude", "codex", "muse", "pi", "agy", "a", "my_agent-2"]
+  ) assert(parse(kind), kind);
+  for (const kind of ["", "Echo", "a b", "echo\n", "é", "a".repeat(33)]) {
+    assert(!parse(kind), kind);
+  }
+});
+
+Deno.test("checking a worker kind is read-only and leaves built-in kinds alone", async () => {
+  const calls: string[][] = [];
+  const answer = (value: Partial<CommandResult>) => (args: string[]) => {
+    calls.push(args);
+    return Promise.resolve({ code: 0, stdout: "", stderr: "", ...value });
+  };
+  const kinds = answer({
+    stdout: JSON.stringify({ ...launchSupport, prompt_kinds: ["echo"] }),
+  });
+  for (const kind of ["claude", "codex", "muse", "pi", "agy"]) {
+    await checkWorkerKind(kind, undefined, undefined, kinds);
+    await checkWorkerKind(kind, "dev", undefined, kinds);
+  }
+  equal(calls, []);
+  await checkWorkerKind("echo", "dev", undefined, kinds);
+  equal(calls, [["--session", "dev", "agent", "launch-support", "--json"]]);
+  await rejects(
+    () => checkWorkerKind("absent", "dev", undefined, kinds),
+    'Agent kind "absent" is not registered with prompt support in session dev',
+  );
+  await rejects(
+    () => checkWorkerKind("echo", undefined, undefined, kinds),
+    "a running Yinz session must confirm it",
+  );
+  await rejects(
+    () =>
+      checkWorkerKind(
+        "echo",
+        "dev",
+        undefined,
+        answer({ code: 1, stderr: "no session named dev" }),
+      ),
+    "no session named dev",
+  );
+  await rejects(
+    () =>
+      checkWorkerKind(
+        "echo",
+        "dev",
+        undefined,
+        answer({ stdout: JSON.stringify(launchSupport) }),
+      ),
+    "does not report which agent kinds accept prompts",
+  );
+});
+
+Deno.test("Yinz's provisional readiness, not the kind, decides whether the first prompt starts the conversation", async () => {
+  const waiting = (kind: string, provisional: boolean) => ({
+    outcome: "ok",
+    agents: [{
+      ...agent("", kind),
+      readiness: { provisional_lifecycle: provisional },
+    }],
+  });
+  const agents = [agent("echo-1", "echo-agent")];
+  const h = harness([
+    spawned,
+    waiting("echo-agent", true),
+    completed({
+      agents,
+      outcome: "needs_input",
+      acknowledged: true,
+      turn_id: "1",
+    }),
+    completed({ agents, acknowledged: true, turn_id: "1" }),
+  ], { kind: "echo-agent" });
+  reportKinds(h, ["echo-agent"]);
+  await rejects(
+    () => runAgent({ prompt: "Fix it" }, h.context, h.dependencies),
+    "needs_input",
+  );
+  // Saved with the submission intent, before the prompt is sent.
+  equal(h.calls[2].state?.phase, "submitting");
+  equal(h.calls[2].state?.bindsOnFirstPrompt, true);
+  equal(h.records.get("state")?.conversationId, "echo-1");
+  await resumeAgent(h.context, h.dependencies);
+  equal(h.records.get("result")?.conversationId, "echo-1");
+
+  const muse = harness([hooks, spawned, waiting("muse", false)], {
+    kind: "muse",
+  });
+  await rejects(
+    () => runAgent({ prompt: "Fix it" }, muse.context, muse.dependencies),
+    "conversation to guard",
+  );
+  equal(muse.calls.length, 3);
+});
+
+Deno.test("a saved submission without a first-prompt decision keeps the Muse and AGY behavior", async () => {
+  for (const [kind, binds] of [["muse", true], ["agy", true], ["pi", false]]) {
+    const agents = [agent("first", kind as string)];
+    const h = harness([
+      completed({
+        agents,
+        outcome: "needs_input",
+        acknowledged: true,
+        turn_id: "1",
+      }),
+    ], { kind });
+    h.records.set("state", {
+      config: h.context.globalArgs,
+      prompt: "Fix it",
+      promptDigest: await promptDigest("Fix it"),
+      phase: "submitting",
+      paneId: "terminal_7",
+      submissionId: "submission-1",
+      backgroundTasks: [],
+      createdAt: "2026-11-03T12:00:00.000Z",
+      updatedAt: "2026-11-03T12:00:00.000Z",
+    });
+    await rejects(
+      () => resumeAgent(h.context, h.dependencies),
+      "needs_input",
+    );
+    equal(h.records.get("state")?.conversationId, binds ? "first" : undefined);
+  }
+});
+
+Deno.test("a rejected launch shows Yinz's message, also after a lost response", async () => {
+  const message = 'echo-agent does not support effort "deep"; accepted: low';
+  const h = harness([{ outcome: "rejected", message }], {
+    kind: "echo-agent",
+    effort: "deep",
+  });
+  reportKinds(h, ["echo-agent"]);
+  await rejects(
+    () => runAgent({ prompt: "Fix it" }, h.context, h.dependencies),
+    `Agent launch rejected: invalid_request: ${message}; process not_started`,
+  );
+  equal(h.records.get("state")?.phase, "launch_rejected");
+  assert(String(h.records.get("state")?.lastError).includes(message));
+  // launch-status repeats the receipt without the message.
+  const state = AgentStateSchema.parse(h.records.get("state"));
+  h.records.set("state", {
+    ...state,
+    phase: "launching",
+    launchReceipt: undefined,
+  });
+  h.replies.push({ outcome: "rejected", launch: state.launchReceipt });
+  await rejects(() => resumeAgent(h.context, h.dependencies), message);
 });

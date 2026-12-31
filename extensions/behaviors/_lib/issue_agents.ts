@@ -86,6 +86,7 @@ import {
   AgentResultSchema,
   AgentStateSchema,
   assertContinuationEligible,
+  checkWorkerKind,
   completedWorkerProblems,
   ControlIdentitySchema,
   promptDigest,
@@ -360,6 +361,8 @@ export interface IssueAgentDependencies extends CompletionDependencies {
   id: () => string;
   now: () => string;
   submissionPreflight: typeof submissionPreflight;
+  /** Refuse a worker kind that its session cannot prompt. */
+  checkWorkerKind: typeof checkWorkerKind;
   /** The control checkout's baseline checks and rebase-probe switch. */
   verificationSettings: (context: Context) => Promise<VerificationSettings>;
   /** Publish a contract-3 assignment and return any cleanup for the worker wait. */
@@ -402,6 +405,7 @@ export const defaultDependencies: IssueAgentDependencies = {
   id: () => crypto.randomUUID(),
   now: () => new Date().toISOString(),
   submissionPreflight,
+  checkWorkerKind,
   verificationSettings: (context) =>
     loadVerificationSettings(context, gitOperation),
   publishAssignment: async (task, diffs, context) => {
@@ -1381,6 +1385,7 @@ export async function prepareTask(
     "issue-lifecycle",
     "references",
   );
+  await dependencies.checkWorkerKind(args.kind, args.session, context.signal);
   await dependencies.submissionPreflight(context);
   const { role: _role, request: _request, ...options } = args;
   const taskId = dependencies.id();

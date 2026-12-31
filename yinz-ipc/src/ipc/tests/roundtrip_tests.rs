@@ -5477,6 +5477,7 @@ fn test_server_messages() {
             launch: None,
             server_instance: None,
             launch_features: vec!["pane-metadata".into()],
+            prompt_kinds: Some(vec!["echo".into()]),
             retained_submission: None,
             closeout_target: None,
             controller_location: None,
@@ -7355,6 +7356,17 @@ fn agent_launch_transaction_v2_contract_roundtrip() {
                 disposition: WorkerDisposition::Unknown,
             }),
             server_instance: Some("instance".into()),
+            ..Default::default()
+        }));
+    }
+    // An older server's missing report is distinct from an empty one.
+    for prompt_kinds in [
+        None,
+        Some(vec![]),
+        Some(vec!["claude".into(), "echo".into()]),
+    ] {
+        test_server_roundtrip!(ServerToClientMsg::AgentControl(AgentResponse {
+            prompt_kinds,
             ..Default::default()
         }));
     }

@@ -76,6 +76,7 @@ import {
   runVerification,
 } from "./_lib/verification.ts";
 import { WorkerSelectionSchema } from "./_lib/worker_selection.ts";
+import { checkWorkerKind, ControlIdentitySchema } from "./_lib/yinz_agent.ts";
 
 // Swamp delivers globals alongside method arguments. Strip them here; the
 // pure transitions still validate their own inputs with strict schemas.
@@ -87,6 +88,11 @@ const StartArgs = z.object({
   // The workflow supplies {} when no default was selected.
   agent: z.union([
     WorkerSelectionSchema,
+    z.object({}).strict().transform(() => undefined),
+  ]).optional(),
+  // The pane whose session must know a plugin agent kind; {} without one.
+  control: z.union([
+    ControlIdentitySchema,
     z.object({}).strict().transform(() => undefined),
   ]).optional(),
 })
@@ -523,6 +529,13 @@ export const behavior = {
           );
           // Parsed after Agenda, so a non-pending item never creates a worktree.
           const parsed = StartOrigin.parse(args);
+          if (parsed.agent) {
+            await checkWorkerKind(
+              parsed.agent.kind,
+              parsed.control?.session,
+              context.signal,
+            );
+          }
           // Claim the origin before saving state, so a worktree serves one issue.
           // The claim stays reclaimable until the saved state confirms it.
           const origin = ClaimSchema.parse(

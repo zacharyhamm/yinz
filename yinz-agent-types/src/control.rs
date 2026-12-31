@@ -669,6 +669,10 @@ pub struct AgentResponse {
     /// Optional launch extensions, reported by `LaunchSupport`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub launch_features: Vec<String>,
+    /// Agent kinds that accept prompts, reported by `LaunchSupport`. Absent when the server
+    /// predates the report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_kinds: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retained_submission: Option<RetainedSubmission>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1391,6 +1395,23 @@ pub fn supports_prompt(kind: &str) -> bool {
     builtin_prompt_supported(kind)
         || super::provider::registered_provider(kind)
             .is_some_and(|provider| provider.input.is_some())
+}
+
+/// Every builtin and registered kind that [`supports_prompt`] accepts, sorted.
+pub fn prompt_kinds() -> Vec<String> {
+    let mut kinds: Vec<String> = super::KINDS
+        .iter()
+        .filter(|kind| builtin_prompt_supported(kind))
+        .map(|kind| (*kind).to_owned())
+        .chain(
+            super::provider::providers()
+                .into_iter()
+                .filter(|provider| provider.input.is_some())
+                .map(|provider| provider.kind),
+        )
+        .collect();
+    kinds.sort_unstable();
+    kinds
 }
 
 fn builtin_prompt_supported(kind: &str) -> bool {

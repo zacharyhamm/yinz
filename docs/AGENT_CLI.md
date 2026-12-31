@@ -170,6 +170,9 @@ yinz agent spawn --kind codex --branch review --launch-id SERVER_INSTANCE.review
 yinz agent launch-status SERVER_INSTANCE.review --json
 ```
 
+`launch-support` also lists in `prompt_kinds` the builtin and plugin agent
+kinds that accept prompts. Older servers omit the field.
+
 After disconnect, query `launch-status`. An identical launch request
 observes the same operation. Changing inputs, including metadata or
 environment, can produce `conflict`. Receipts omit environment values.

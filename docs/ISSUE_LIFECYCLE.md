@@ -98,9 +98,21 @@ Optionally create `.yinz/issue-lifecycle.json` in the canonical control checkout
 }
 ```
 
-`start` reads `agent` from the control checkout. Choose `claude`, `codex`,
-`muse`, `pi` or `agy`. Omit model and effort for provider defaults.
-Unknown fields, empty strings and malformed configuration fail.
+`start` reads `agent` from the control checkout. Omit model and effort for
+provider defaults. Unknown fields, empty strings and malformed configuration fail.
+
+`agent.kind` accepts:
+
+- A built-in agent: `claude`, `codex`, `muse`, `pi` or `agy`.
+- An agent that a [plugin](AGENT_CLI.md#manifest-agent-plugins) registered with
+  an `input` contract in the control pane's session. It must report its
+  conversation at startup, before the first prompt.
+
+A plugin kind needs a running session. `start` and `adopt` check it before they
+create a worktree or Agenda item. Each worker launch checks it again. To list
+the available kinds, read `prompt_kinds` from `yinz agent launch-support --json`.
+A server that omits the field is too old for plugin workers. If the provider
+rejects the model or effort, the task error includes Yinz's message.
 
 The Git helper reads `verification` from the same file before fresh technical
 review, conflict repair, verification and a new locked merge attempt.

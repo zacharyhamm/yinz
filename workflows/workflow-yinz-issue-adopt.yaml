@@ -23,13 +23,24 @@ inputs:
       properties:
         kind:
           type: string
-          enum: [claude, codex, muse, pi, agy]
+          pattern: "^[a-z0-9_-]{1,32}$"
         model:
           type: string
           minLength: 1
         effort:
           type: string
           minLength: 1
+    control:
+      type: object
+      default: {}
+      additionalProperties: false
+      properties:
+        session:
+          type: string
+          minLength: 1
+        paneId:
+          type: string
+          pattern: "^terminal_[0-9]+$"
     adoption:
       type: object
       required: [request, worktree, branch, commit, plan, focusedChecks]
@@ -64,6 +75,7 @@ jobs:
             workerWorktree: ${{ inputs.workerWorktree }}
             newWorktree: false
             agent: ${{ inputs.agent }}
+            control: ${{ inputs.control }}
         dependsOn: []
         weight: 0
         allowFailure: false

@@ -1488,6 +1488,39 @@ fn terminal_waits_hold_until_output_deadline_or_target_change() {
 }
 
 #[test]
+fn launch_support_reports_the_kinds_that_accept_prompts() {
+    let owner = 70202;
+    for (kind, input) in [
+        ("support-input", Some(provider::AgentInput::default())),
+        ("support-reports", None),
+    ] {
+        provider::register(
+            owner,
+            AgentProvider {
+                kind: kind.into(),
+                executable: kind.into(),
+                input,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    let mut host = RecordingHost::new();
+    AgentController::default().handle(
+        &mut host,
+        AgentRequest::LaunchSupport,
+        Reply::Client(ClientId::new(1)),
+        Instant::now(),
+    );
+    provider::unregister_owner(owner);
+    let kinds = host.replies.borrow().last().unwrap().prompt_kinds.clone();
+    let kinds = kinds.expect("launch-support reports the prompt kinds");
+    assert!(kinds.contains(&"claude".to_owned()), "{kinds:?}");
+    assert!(kinds.contains(&"support-input".to_owned()), "{kinds:?}");
+    assert!(!kinds.contains(&"support-reports".to_owned()), "{kinds:?}");
+}
+
+#[test]
 fn prompt_preparation_pins_the_provider_before_command_detection() {
     use std::time::Duration;
     let kind = "prepare-snapshot";

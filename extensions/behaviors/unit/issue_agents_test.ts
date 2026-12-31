@@ -80,6 +80,7 @@ import {
   AgentConfigSchema,
   type AgentContext,
   AgentStateSchema,
+  checkWorkerKind,
   confirmFailureAgent,
   confirmStoppedAgent,
   continueAgent,
@@ -351,6 +352,7 @@ function harness(
     verificationLogReads: [] as string[],
     // Every Git helper action, in call order.
     gitActions: [] as string[],
+    kindChecks: [] as string[][],
     // A repair may follow an exact, clean replay onto a new main.
     replays: new Map<string, ReturnType<typeof cleanReplayFixture>>(),
     deltaPaths: undefined as string[] | undefined,
@@ -775,6 +777,18 @@ function harness(
     id: () => `a6da10b0-c980-4b82-b920-${String(++serial).padStart(12, "0")}`,
     now: () => timestamp,
     submissionPreflight: () => Promise.resolve(),
+    checkWorkerKind: (kind, session, signal) =>
+      checkWorkerKind(kind, session, signal, (args) => {
+        controls.kindChecks.push(args);
+        return Promise.resolve({
+          code: 0,
+          stdout: JSON.stringify({
+            ...launchSupport,
+            prompt_kinds: ["claude", "echo-agent"],
+          }),
+          stderr: "",
+        });
+      }),
     verificationSettings: () => {
       controls.settingsReads++;
       return controls.verificationSettings();
@@ -8434,6 +8448,33 @@ Deno.test("every provider completes lifecycle work through the same typed Swamp 
     await h.methods.resume_agent.execute({}, h.context);
     equal(h.calls.length, 1);
   }
+});
+
+Deno.test("a registered plugin kind is a lifecycle worker; any other is refused before a task is reserved", async () => {
+  const h = harness();
+  await h.methods.run_agent.execute(
+    { ...options, kind: "echo-agent", role: "triage" },
+    h.context,
+  );
+  const task = AgentTaskSchema.parse(h.resources.get("agent-task"));
+  equal(task.config.kind, "echo-agent");
+  equal(task.status, "completed");
+  equal(h.controls.kindChecks, [
+    ["--session", options.session, "agent", "launch-support", "--json"],
+  ]);
+
+  const refused = harness();
+  await rejects(
+    () =>
+      refused.methods.run_agent.execute(
+        { ...options, kind: "reports-only", role: "triage" },
+        refused.context,
+      ),
+    'Agent kind "reports-only" is not registered with prompt support',
+  );
+  assert(!refused.resources.has("agent-task"));
+  assert(!refused.resources.has("rounds"));
+  equal(refused.calls, []);
 });
 
 async function pendingLegacyProjection(

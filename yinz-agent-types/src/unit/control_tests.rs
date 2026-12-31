@@ -1600,6 +1600,36 @@ fn pi_requires_matching_prompt_conversation_and_turn() {
 }
 
 #[test]
+fn prompt_kinds_report_builtin_and_registered_kinds_with_input() {
+    use crate::provider::{register, unregister_owner, AgentInput, AgentProvider};
+    let owner = 70_002;
+    for (kind, input) in [
+        ("prompt-kinds-input", Some(AgentInput::default())),
+        ("prompt-kinds-reports", None),
+    ] {
+        register(
+            owner,
+            AgentProvider {
+                kind: kind.into(),
+                executable: kind.into(),
+                input,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    let kinds = prompt_kinds();
+    unregister_owner(owner);
+    for kind in ["agy", "claude", "codex", "muse", "pi", "prompt-kinds-input"] {
+        assert!(kinds.iter().any(|name| name == kind), "{kind}: {kinds:?}");
+    }
+    for kind in ["cursor", "prompt-kinds-reports"] {
+        assert!(!kinds.iter().any(|name| name == kind), "{kind}: {kinds:?}");
+    }
+    assert!(!prompt_kinds().contains(&"prompt-kinds-input".to_owned()));
+}
+
+#[test]
 fn plugin_prompt_observation_requires_the_acknowledged_turn_and_matches_input_quirks() {
     use crate::provider::{register, unregister_owner, AgentInput, AgentProvider};
     let kind = "control-observation-test";

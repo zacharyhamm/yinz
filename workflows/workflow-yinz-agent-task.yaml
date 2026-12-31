@@ -19,7 +19,7 @@ inputs:
           type: string
         kind:
           type: string
-          enum: [claude, codex, muse, pi, agy]
+          pattern: "^[a-z0-9_-]{1,32}$"
         cwd:
           type: string
         model:
