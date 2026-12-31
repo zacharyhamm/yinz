@@ -904,7 +904,7 @@ fn migration_resumes_a_legacy_osc_and_preserves_discard_after_overflow() {
     snapshot["parser"]
         .as_object_mut()
         .unwrap()
-        .remove("osc_bytes");
+        .remove("osc_limit");
     let mut target = make_terminal_pane_for_bell();
     target.restore_migration_state(snapshot).unwrap();
     target.handle_pty_bytes(b"YQ==\x07".to_vec());
@@ -914,8 +914,11 @@ fn migration_resumes_a_legacy_osc_and_preserves_discard_after_overflow() {
     let snapshot = source.migration_state().unwrap();
     assert_eq!(snapshot["parser"]["osc_raw"], serde_json::json!([]));
     target.restore_migration_state(snapshot).unwrap();
+    target.handle_pty_bytes(b"\x1b[0m".to_vec());
+    assert!(target.terminal_state().is_err());
     target.handle_pty_bytes(b"52;c;Yg==\x1b\\ok\x1b]52;c;Yw==\x07".to_vec());
     assert_eq!(target.drain_clipboard_updates(), ["c"]);
+    target.terminal_state().unwrap();
     assert!(target.dump_screen(true, None).contains("ok"));
 }
 

@@ -131,12 +131,13 @@ impl TerminalPane {
         if !parser.valid_continuation() {
             return Err("invalid terminal parser continuation".into());
         }
-        parser.restore_osc_limit();
         if !theme_input::valid_partial(&state.partial_theme_marker) {
             return Err("invalid agent theme marker continuation".into());
         }
-        let boundary = serde_json::from_value(state.parser_boundary)
-            .map_err(|e| format!("decode parser boundary: {e}"))?;
+        let mut boundary: yinz_terminal::panes::parser_boundary::ParserBoundary =
+            serde_json::from_value(state.parser_boundary)
+                .map_err(|e| format!("decode parser boundary: {e}"))?;
+        boundary.restore_osc_limit(&mut parser);
         let interceptor = serde_json::from_value(state.interceptor)
             .map_err(|e| format!("decode APC continuation: {e}"))?;
         // A callback belongs to the source plugin's interpreter generation. Recreated plugins

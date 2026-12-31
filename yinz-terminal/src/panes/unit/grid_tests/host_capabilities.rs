@@ -91,7 +91,7 @@ fn oversized_osc_52_is_dropped_whole_and_parsing_resumes_after_bel_or_st() {
         let mut parser = vte::Parser::new();
         parser.advance(&mut grid, b"\x1b]52;c;");
         parser.advance(&mut grid, &payload);
-        parser.advance(&mut grid, b";52;c;YQ==");
+        parser.advance(&mut grid, b";\x1b]52;c;YQ==");
         parser.advance(&mut grid, terminator);
         assert!(grid.pending_clipboard_updates.is_empty());
         parser.advance(&mut grid, b"text\x1b]52;c;Yg==\x07");

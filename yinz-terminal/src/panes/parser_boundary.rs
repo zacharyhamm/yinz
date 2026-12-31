@@ -15,6 +15,9 @@ pub struct ParserBoundary {
     // Reuse the short command prefix buffer for CSI reports and OSC colors.
     #[serde(rename = "osc_prefix", default, skip_serializing_if = "Vec::is_empty")]
     command_prefix: Vec<u8>,
+    // Restore the count from the parser so legacy snapshots get the same limit.
+    #[serde(skip)]
+    osc_limit: vte::OscLimit,
 }
 
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -35,6 +38,10 @@ enum State {
 }
 
 impl ParserBoundary {
+    pub fn restore_osc_limit(&mut self, parser: &mut vte::Parser) {
+        self.osc_limit = parser.restore_osc_limit();
+    }
+
     pub fn is_ground(&self) -> bool {
         matches!(self.state, State::Ground) && self.utf8.is_empty()
     }
@@ -154,6 +161,17 @@ impl ParserBoundary {
                 },
             }
             return;
+        }
+        if matches!(self.state, State::Osc) {
+            match self.osc_limit.advance(byte) {
+                vte::OscAction::Parse => {},
+                vte::OscAction::Overflow | vte::OscAction::Ignore => return,
+                vte::OscAction::EndDiscard => {
+                    self.command_prefix.clear();
+                    self.state = State::Ground;
+                    return;
+                },
+            }
         }
         if byte == 0x1b {
             self.command_prefix.clear();

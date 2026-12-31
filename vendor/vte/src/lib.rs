@@ -47,6 +47,48 @@ const MAX_OSC_RAW: usize = 1024;
 #[cfg(feature = "std")]
 const MAX_OSC_BYTES: usize = 16 * 1024 * 1024;
 
+/// Shared with Yinz's boundary tracker so both recognize the same terminator.
+#[cfg(feature = "std")]
+#[derive(Clone, Copy, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct OscLimit {
+    bytes: usize,
+    escaped: bool,
+}
+
+#[cfg(feature = "std")]
+pub enum OscAction {
+    Parse,
+    Overflow,
+    Ignore,
+    EndDiscard,
+}
+
+#[cfg(feature = "std")]
+impl OscLimit {
+    pub fn advance(&mut self, byte: u8) -> OscAction {
+        if self.bytes > MAX_OSC_BYTES {
+            // An embedded escape must not start another command before BEL or ST.
+            if byte == 0x07 || (self.escaped && byte == b'\\') {
+                *self = Self::default();
+                return OscAction::EndDiscard;
+            }
+            self.escaped = byte == 0x1B;
+            return OscAction::Ignore;
+        }
+        if matches!(byte, 0x07 | 0x18 | 0x1A | 0x1B) {
+            *self = Self::default();
+        } else {
+            // Include separators and ignored control bytes.
+            self.bytes += 1;
+            if self.bytes > MAX_OSC_BYTES {
+                return OscAction::Overflow;
+            }
+        }
+        OscAction::Parse
+    }
+}
+
 /// Parser for raw _VTE_ protocol which delegates actions to a [`Perform`]
 ///
 /// [`Perform`]: trait.Perform.html
@@ -68,10 +110,9 @@ pub struct Parser<const OSC_RAW_BUF_SIZE: usize = MAX_OSC_RAW> {
     osc_raw: ArrayVec<u8, OSC_RAW_BUF_SIZE>,
     #[cfg(feature = "std")]
     osc_raw: Vec<u8>,
-    /// Includes separators. A count above the limit means discard until termination.
     #[cfg(feature = "std")]
     #[cfg_attr(feature = "serde", serde(default))]
-    osc_bytes: usize,
+    osc_limit: OscLimit,
     osc_params: [(usize, usize); MAX_OSC_PARAMS],
     osc_num_params: usize,
     ignoring: bool,
@@ -103,18 +144,19 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
 
     /// Apply the OSC limit to an older snapshot after validating its original indices.
     #[cfg(feature = "std")]
-    pub fn restore_osc_limit(&mut self) {
-        self.osc_bytes = self.osc_bytes.max(self.osc_raw.len() + self.osc_num_params);
-        if self.osc_bytes > MAX_OSC_BYTES {
+    pub fn restore_osc_limit(&mut self) -> OscLimit {
+        let retained = self.osc_raw.len() + self.osc_num_params;
+        self.osc_limit.bytes = self.osc_limit.bytes.max(retained);
+        if self.osc_limit.bytes > MAX_OSC_BYTES {
             self.discard_osc();
         }
+        self.osc_limit
     }
 
     #[cfg(feature = "std")]
     fn discard_osc(&mut self) {
         self.osc_raw = Vec::new();
         self.osc_num_params = 0;
-        self.osc_bytes = MAX_OSC_BYTES + 1;
     }
 
     /// Create a new Parser with a custom size for the Operating System Command
@@ -445,6 +487,16 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
 
     #[inline(always)]
     fn advance_osc_string<P: Perform>(&mut self, performer: &mut P, byte: u8) {
+        #[cfg(feature = "std")]
+        match self.osc_limit.advance(byte) {
+            OscAction::Parse => (),
+            OscAction::Overflow => return self.discard_osc(),
+            OscAction::Ignore => return,
+            OscAction::EndDiscard => {
+                self.state = State::Ground;
+                return;
+            },
+        }
         match byte {
             0x07 => {
                 self.osc_end(performer, byte);
@@ -461,16 +513,6 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
                 self.state = State::Escape
             },
             _ => {
-                #[cfg(feature = "std")]
-                {
-                    if self.osc_bytes == MAX_OSC_BYTES {
-                        self.discard_osc();
-                    }
-                    if self.osc_bytes > MAX_OSC_BYTES {
-                        return;
-                    }
-                    self.osc_bytes += 1;
-                }
                 #[cfg(not(feature = "std"))]
                 if self.osc_raw.is_full() {
                     return;
@@ -601,10 +643,6 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
     }
 
     fn osc_end<P: Perform>(&mut self, performer: &mut P, byte: u8) {
-        #[cfg(feature = "std")]
-        if core::mem::take(&mut self.osc_bytes) > MAX_OSC_BYTES {
-            return;
-        }
         self.action_osc_put_param();
         self.osc_dispatch(performer, byte);
         self.osc_raw.clear();
@@ -1032,7 +1070,8 @@ mod tests {
                     [Sequence::Osc(params, true)] if params[1] == payload));
                 dispatcher.dispatched.clear();
             } else {
-                parser.advance(&mut dispatcher, b"2;ignored\x07");
+                parser.advance(&mut dispatcher, b"\x1b]52;c;YQ==\x1b");
+                parser.advance(&mut dispatcher, b"\\");
                 assert!(dispatcher.dispatched.is_empty());
             }
         }
@@ -1044,7 +1083,7 @@ mod tests {
         let mut parser = Parser::new();
         let mut dispatcher = Dispatcher::default();
         parser.advance(&mut dispatcher, b"\x1b]2;");
-        parser.osc_bytes = 0;
+        parser.osc_limit = OscLimit::default();
         parser.osc_raw.resize(MAX_OSC_BYTES + 1, b'x');
         parser.osc_params[0].1 = MAX_OSC_BYTES + 2;
         assert!(!parser.valid_continuation());
