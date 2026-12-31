@@ -2951,7 +2951,7 @@ fn routed_hook_traces_finish_for_success_unbound_and_errors() {
     let reporter = root.path().join("reporter");
     yinz_test_support::write_warm_script(
         &reporter,
-        "cat >/dev/null\n[ \"$YINZ_TEST_CODEX_TRACE_CASE\" != delivery_error ]",
+        "cat > \"$TMPDIR/delivered\" && [ \"$YINZ_TEST_CODEX_TRACE_CASE\" != delivery_error ]",
     );
     let session = uuid::Uuid::new_v4().to_string();
     let registration = Registration::new(
@@ -3005,6 +3005,11 @@ fn routed_hook_traces_finish_for_success_unbound_and_errors() {
             "{case}: {}\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            log_root.path().join("delivered").is_file(),
+            matches!(case, "success" | "delivery_error"),
+            "{case}: unexpected reporter invocation status"
         );
         let log = std::fs::read_to_string(
             log_root

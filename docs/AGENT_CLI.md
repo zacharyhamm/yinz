@@ -238,6 +238,13 @@ host. Set `YINZ_HOOK_TRACE=1` for the reporter and match report IDs in
 `yinz-log/yinz.log`. Recheck status after updates or pane transfers.
 A restart loses live tracking.
 
+For Muse and Codex, `stage=registry` with `outcome=refused` means the hook
+skipped forwarding the report. The hook still exits successfully, so
+`stage=total` can show `outcome=ok`. The registries are always at
+`/tmp/yinz-<uid>/muse` and `/tmp/yinz-<uid>/codex`, regardless of `TMPDIR`.
+Before retrying, ask the host administrator to check that you own the
+registry directory and that it isn't a symlink.
+
 ### Steering a busy agent
 
 A busy builtin agent can be ready. `agent prompt` sends text without
