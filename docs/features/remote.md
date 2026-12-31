@@ -116,6 +116,8 @@ to UDP ports 60000–61000. Keep SSH for jump-only hosts. See
 Hover over 🌐 beside the host in the tab or compact bar to see whether
 the window is using QUIC or SSH. On QUIC, the [connection details](../REMOTE_SESSIONS.md#the-ssh-mark)
 also show round-trip latency and outgoing packet loss as they change.
+For live readings, open an interactive window without `--record` or
+`--duration-secs`.
 
 ## Show keystrokes sooner
 

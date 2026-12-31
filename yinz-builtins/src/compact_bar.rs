@@ -959,12 +959,14 @@ impl View {
     /// What the SSH mark stands for, drawn over the parts of the bar beside it.
     fn tooltip(&self, viewer: &Viewer, cols: usize) -> Option<String> {
         let mark = self.hovered_mark(viewer)?;
+        let connection = self.connections.get(viewer)?;
+        let within = connection.tooltip_columns(mark, cols)?;
         let colors = self.mode.style.colors.ribbon_unselected;
-        let text = self.connections.get(viewer)?.tooltip(cols);
-        let text = clip(&text, cols);
+        let text = connection.tooltip(within.len());
+        let text = clip(&text, within.len());
         let attrs = if dimmed(&self.mode) { [3] } else { [1] };
         let text = paint(&text, Some(colors.base), colors.emphasis_1, &attrs);
-        let start = tooltip_start(mark, text.width, &(0..cols));
+        let start = tooltip_start(mark, text.width, &within);
         Some(move_to(0, start) + &text.text)
     }
 

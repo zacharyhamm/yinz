@@ -1049,17 +1049,23 @@ impl TabBar {
         self.groups_enabled() && rows > 1 && self.groups.len() > 1
     }
 
+    fn cutout(&self, viewer: &Viewer) -> Option<CutoutColumns> {
+        self.connections
+            .get(viewer)
+            .map_or(self.mode.top_cutout, |connection| connection.top_cutout)
+    }
+
     fn mode_changed(&mut self, viewer: Viewer, mut mode: ModeInfo) -> bool {
+        let lost_cutout = mode.top_cutout.is_none() && self.cutout(&viewer).is_some();
         let reconnected = Connection::update(&mut self.connections, viewer, &mut mode);
         let regroup = self.mode.tab_groups != mode.tab_groups;
-        let lost_cutout = mode.top_cutout.is_none() && self.mode.top_cutout.is_some();
         let changed = if std::mem::take(&mut self.clear_keybinds) {
             std::mem::replace(&mut self.mode, mode) != self.mode
         } else {
             crate::common_ui::update_mode(&mut self.mode, mode)
         };
-        if !changed {
-            return reconnected;
+        if !changed && !reconnected {
+            return false;
         }
         if lost_cutout
             && let Some(hint) = &mut self.hint
@@ -1084,8 +1090,9 @@ impl TabBar {
             .filter_map(|tab| Some((tab.focus_history_rank.take()?, tab.position)))
             .collect();
         history.sort_unstable();
+        let has_cutout = self.cutout(&viewer).is_some();
         let previous = self.focus_history.entry(viewer).or_default();
-        let moved = *previous != history && self.mode.top_cutout.is_some();
+        let moved = *previous != history && has_cutout;
         *previous = history;
         if self.all_tabs == tabs {
             return moved;
@@ -1248,7 +1255,7 @@ impl TabBar {
         // The last column stays free.
         let cols = columns.saturating_sub(1);
         let mut frame = Frame::default();
-        let gap = self.mode.top_cutout.and_then(|gap| gap.within(0, cols));
+        let gap = self.cutout(viewer).and_then(|gap| gap.within(0, cols));
         let cutout_rows = gap.map_or(0, |gap| gap.rows.min(rows));
         let connection = self.connections.get(viewer);
         let over_ssh = connection.is_some();
@@ -1289,7 +1296,7 @@ impl TabBar {
             && let Some((row, column)) = self.pointers.get(viewer)
             && target_in(&frame.regions, *row, *column) == Some(Target::Connection)
         {
-            self.draw_tooltip(&mut frame, *connection, gap, cutout_rows, cols);
+            self.draw_tooltip(&mut frame, *connection, cutout_rows, cols);
         }
         frame
     }
@@ -1300,7 +1307,6 @@ impl TabBar {
         &self,
         frame: &mut Frame,
         connection: Connection,
-        gap: Option<CutoutColumns>,
         cutout_rows: usize,
         cols: usize,
     ) {
@@ -1308,10 +1314,8 @@ impl TabBar {
         let Some(mark) = regions.find(|region| region.target == Target::Connection) else {
             return;
         };
-        let within = match gap.filter(|gap| !gap.hides_nothing()) {
-            Some(gap) if mark.columns.start < gap.start => 0..gap.start,
-            Some(gap) => gap.end..cols,
-            None => 0..cols,
+        let Some(within) = connection.tooltip_columns(&mark.columns, cols) else {
+            return;
         };
         let colors = self.mode.style.colors.ribbon_unselected;
         frame.connection_tooltip = true;

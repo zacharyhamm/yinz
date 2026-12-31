@@ -95,6 +95,9 @@ Narrow bars and older builds may omit details. Hover requires
 `mouse_hover_bars` or, for the compact bar, `mouse_hover_plugins`.
 
 On QUIC, keep the pointer on 🌐 to see live measurements for your window.
+These readings require an interactive window opened without `--record` or
+`--duration-secs`.
+
 **RTT** is the smoothed round-trip time from the local helper to the remote
 relay. **Min** is the shortest round trip seen on this path. **Loss** is
 the percentage of outgoing QUIC packets declared lost, with the cumulative

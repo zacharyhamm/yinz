@@ -839,6 +839,9 @@ fn predictive_echo_asks_nothing_in_a_window_that_records_or_ends_by_itself() {
     app.args.duration_secs = None;
     app.args.record = Some("frames".into());
     assert!(!asks(&app, &forwarded()));
+    app.args.record = None;
+    app.args.duration_secs = Some(120);
+    assert!(!asks(&app, &forwarded()));
 }
 
 #[test]

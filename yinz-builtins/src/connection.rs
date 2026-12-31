@@ -4,7 +4,7 @@
 use std::{collections::BTreeMap, ops::Range};
 
 use yinz_plugin_sdk::types::{
-    data::ModeInfo,
+    data::{CutoutColumns, ModeInfo},
     tab_bar::{cell_width, QuicStats},
 };
 
@@ -19,6 +19,7 @@ pub(crate) const MARK_COLS: usize = ICON_COLS + 1;
 /// How a client over SSH is connected. A part that the client did not report is `None`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Connection {
+    pub(crate) top_cutout: Option<CutoutColumns>,
     over_quic: Option<bool>,
     predictive_echo: Option<bool>,
     showing_stats: bool,
@@ -26,8 +27,8 @@ pub(crate) struct Connection {
 }
 
 impl Connection {
-    /// A shared bar keeps one mode for all its clients. Keep the transport and any live
-    /// measurements with the viewer instead, including across mode and prediction changes.
+    /// A shared bar keeps one mode for all its clients. Keep the viewer's cutout with
+    /// the connection and preserve live measurements across mode and prediction changes.
     pub(crate) fn update(
         connections: &mut BTreeMap<Viewer, Self>,
         viewer: Viewer,
@@ -40,6 +41,7 @@ impl Connection {
         }
         let live = connections.get(&viewer).filter(|_| over_quic == Some(true));
         let next = Self {
+            top_cutout: mode.top_cutout,
             over_quic,
             predictive_echo,
             showing_stats: live.is_some_and(|c| c.showing_stats),
@@ -67,6 +69,17 @@ impl Connection {
         self.stats.replace(stats) != Some(stats)
     }
 
+    /// The uninterrupted columns on the mark's side of this viewer's cutout.
+    pub(crate) fn tooltip_columns(&self, mark: &Range<usize>, cols: usize) -> Option<Range<usize>> {
+        let gap = self.top_cutout.and_then(|gap| gap.within(0, cols));
+        match gap.filter(|gap| !gap.hides_nothing()) {
+            Some(gap) if mark.start < gap.start => Some(0..gap.start),
+            Some(gap) if mark.end > gap.end => Some(gap.end..cols),
+            Some(_) => None,
+            None => Some(0..cols),
+        }
+    }
+
     /// The text of the tooltip, with a blank on both sides.
     pub(crate) fn tooltip(self, cols: usize) -> String {
         let transport = match self.over_quic {
@@ -82,21 +95,32 @@ impl Connection {
         let Some(stats) = self.stats else {
             return format!(" {transport}{echo} ");
         };
-        let rtt = format!(" QUIC · RTT {} ms", millis(stats.rtt_us));
+        let ms = millis(stats.rtt_us);
+        let rtt = format!(" QUIC · RTT {ms} ms");
         let minimum = format!(" (min {} ms)", millis(stats.min_rtt_us));
         let (loss, counts) = packet_loss(stats);
         // Keep the RTT and prediction status together. Omit whole details as space runs out.
-        for (min, rate, packets, prediction) in [
-            (minimum.as_str(), loss.as_str(), counts.as_str(), echo),
-            (&minimum, &loss, "", echo),
-            ("", &loss, "", echo),
-            ("", &loss, "", brief),
-            ("", "", "", echo),
-            ("", "", "", brief),
+        for (min, rate, packets) in [
+            (minimum.as_str(), loss.as_str(), counts.as_str()),
+            (&minimum, &loss, ""),
+            ("", &loss, ""),
+            ("", "", ""),
         ] {
-            let text = format!("{rtt}{min}{rate}{packets}{prediction} ");
-            if cell_width(&text) <= cols {
-                return text;
+            for prediction in [echo, brief] {
+                let text = format!("{rtt}{min}{rate}{packets}{prediction} ");
+                if cell_width(&text) <= cols {
+                    return text;
+                }
+            }
+        }
+        if self.predictive_echo.is_some() {
+            let compact = format!(" QUIC RTT {ms} ms{brief} ");
+            if cell_width(&compact) <= cols {
+                return compact;
+            }
+            let status = format!(" QUIC{echo} ");
+            if cell_width(&status) <= cols {
+                return status;
             }
         }
         format!("{rtt} ")

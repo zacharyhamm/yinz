@@ -712,9 +712,24 @@ fn compact_ssh_mark_tooltip_follows_the_connection_of_its_own_client() {
     }
 }
 
+fn sample(rtt_us: u64, lost_packets: u64) -> Event {
+    use yinz_plugin_sdk::types::tab_bar::QuicStats;
+
+    let stats = QuicStats {
+        rtt_us,
+        min_rtt_us: 500,
+        sent_packets: 3000,
+        lost_packets,
+    };
+    Event::CustomMessage(
+        QuicStats::MESSAGE.into(),
+        serde_json::to_string(&stats).unwrap(),
+    )
+}
+
 #[test]
 fn quic_stats_belong_to_each_viewer_of_a_shared_compact_bar() {
-    use yinz_plugin_sdk::types::tab_bar::{BarLayout, QuicStats};
+    use yinz_plugin_sdk::types::tab_bar::BarLayout;
 
     let mut bar = Bar::start("mbp", &[("shared", "true")], CompactBar::bundled());
     let mode = ModeInfo {
@@ -729,18 +744,6 @@ fn quic_stats_belong_to_each_viewer_of_a_shared_compact_bar() {
         let mut bytes = bar.draw(viewer, cols).into_bytes();
         let layout = BarLayout::take(&mut bytes).unwrap();
         (layout.quic_tooltip, String::from_utf8(bytes).unwrap())
-    };
-    let sample = |rtt_us, lost_packets| {
-        let stats = QuicStats {
-            rtt_us,
-            min_rtt_us: 500,
-            sent_packets: 3000,
-            lost_packets,
-        };
-        Event::CustomMessage(
-            QuicStats::MESSAGE.into(),
-            serde_json::to_string(&stats).unwrap(),
-        )
     };
     for viewer in [&LOCAL, &SSH] {
         bar.send(viewer, Event::ModeUpdate(mode.clone()));
@@ -779,6 +782,76 @@ fn quic_stats_belong_to_each_viewer_of_a_shared_compact_bar() {
     let (requested, waiting) = draw(&mut bar, &SSH, 100);
     assert!(requested);
     assert!(sanitize(&waiting).ends_with(" QUIC · echo prediction on "));
+}
+
+#[test]
+fn quic_stats_fit_the_viewers_side_of_a_shared_compact_bar() {
+    use yinz_plugin_sdk::types::data::CutoutColumns;
+
+    let mut bar = Bar::start("mbp", &[("shared", "true")], CompactBar::bundled());
+    let mode = |top_cutout| {
+        Event::ModeUpdate(ModeInfo {
+            over_ssh: Some(true),
+            over_quic: Some(true),
+            predictive_echo: Some(true),
+            top_cutout,
+            ..session(InputMode::Normal, false)
+        })
+    };
+    let notch = Some(CutoutColumns {
+        start: 45,
+        end: 55,
+        rows: 1,
+    });
+    bar.send(&SSH, mode(notch));
+    bar.send(&SSH, Event::TabUpdate(tabs(&["a"], 0)));
+    bar.send(&LOCAL, mode(None));
+    let plain = bar.draw(&SSH, 100);
+    assert!(bar.send(&SSH, Event::Mouse(Mouse::Hover(0, 5))));
+    let waiting = bar.draw(&SSH, 100);
+    assert_eq!(
+        tooltip(&waiting, &plain),
+        Some((8, " QUIC · echo prediction on ".into()))
+    );
+    assert!(bar.send(&SSH, sample(101_800, 1)));
+    let (start, text) = tooltip(&bar.draw(&SSH, 100), &plain).unwrap();
+    assert_eq!(text, " QUIC · RTT 102 ms · loss <0.1% · echo on ");
+    assert_eq!(start + cell_width(&text), 45);
+
+    // Even the shortest reading must be clipped before the cutout.
+    bar.send(
+        &SSH,
+        mode(Some(CutoutColumns {
+            start: 10,
+            end: 20,
+            rows: 1,
+        })),
+    );
+    let (start, text) = tooltip(&bar.draw(&SSH, 100), &plain).unwrap();
+    assert!(text.ends_with('…'));
+    assert_eq!(start + cell_width(&text), 10);
+
+    assert!(bar.send(&SSH, mode(None)));
+    bar.send(&LOCAL, mode(notch));
+    for (cols, expected) in [
+        (27, " QUIC RTT 102 ms · echo on "),
+        (28, " QUIC RTT 102 ms · echo on "),
+        (29, " QUIC · RTT 102 ms · echo on "),
+        (42, " QUIC · RTT 102 ms · loss <0.1% · echo on "),
+        (53, " QUIC · RTT 102 ms · loss <0.1% · echo prediction on "),
+        (54, " QUIC · RTT 102 ms (min <1 ms) · loss <0.1% · echo on "),
+        (62, " QUIC · RTT 102 ms (min <1 ms) · loss <0.1% · echo on "),
+        (
+            63,
+            " QUIC · RTT 102 ms (min <1 ms) · loss <0.1% (1/3000) · echo on ",
+        ),
+    ] {
+        let shown = sanitize(&bar.draw(&SSH, cols));
+        assert!(shown.ends_with(expected), "{cols}: {shown}");
+    }
+    // A longer RTT can leave room only for the original prediction status.
+    assert!(bar.send(&SSH, sample(1_234_000, 1)));
+    assert!(sanitize(&bar.draw(&SSH, 27)).ends_with(" QUIC · echo prediction on "));
 }
 
 /// The mark is only in the first row, and the pointer can be above or below it.

@@ -1382,6 +1382,67 @@ fn quic_stats_follow_a_hover_without_moving_the_tabs() {
 }
 
 #[test]
+fn quic_stats_fit_the_viewers_side_of_a_shared_tab_bar() {
+    let mut bar = Bar::with_plugin("mbp", TabBar::bundled());
+    let plain = connected(Some(true), Some(true), session(InputMode::Normal));
+    let mut notched = plain.clone();
+    notched.top_cutout = Some(CutoutColumns {
+        start: 45,
+        end: 55,
+        rows: 1,
+    });
+    bar.mode(&notched);
+    bar.tabs(&[tab(0, "a", true)]);
+    let below = bar.raw(1, 100);
+    bar.0
+        .update(OTHER, Event::ModeUpdate(plain.clone()))
+        .unwrap();
+    assert!(bar.hover((0, 5)));
+    let waiting = bar.raw(1, 100);
+    assert_eq!(
+        split_tooltip(&waiting).1[0].2,
+        " QUIC · echo prediction on "
+    );
+    let stats = QuicStats {
+        rtt_us: 101_800,
+        min_rtt_us: 500,
+        sent_packets: 3000,
+        lost_packets: 1,
+    };
+    assert!(bar.event(Event::CustomMessage(
+        QuicStats::MESSAGE.into(),
+        serde_json::to_string(&stats).unwrap(),
+    )));
+    let frame = bar.raw(1, 100);
+    let (base, tooltip) = split_tooltip(&frame);
+    assert_eq!(base, below);
+    assert_eq!(
+        tooltip,
+        [(0, 3, " QUIC · RTT 102 ms · loss <0.1% · echo on ".into())]
+    );
+
+    assert!(bar.mode(&plain));
+    bar.0.update(OTHER, Event::ModeUpdate(notched)).unwrap();
+    // The tab bar reserves the last column.
+    for (cols, expected) in [
+        (28, " QUIC RTT 102 ms · echo on "),
+        (29, " QUIC RTT 102 ms · echo on "),
+        (30, " QUIC · RTT 102 ms · echo on "),
+        (
+            64,
+            " QUIC · RTT 102 ms (min <1 ms) · loss <0.1% (1/3000) · echo on ",
+        ),
+        (
+            100,
+            " QUIC · RTT 102 ms (min <1 ms) · loss <0.1% (1/3000) · echo prediction on ",
+        ),
+    ] {
+        let frame = bar.raw(1, cols);
+        assert_eq!(split_tooltip(&frame).1[0].2, expected, "{cols}");
+    }
+}
+
+#[test]
 fn ssh_mark_says_how_the_client_is_connected_under_the_pointer() {
     for (over_quic, predictive_echo, said) in [
         (Some(false), Some(false), " SSH only · echo prediction off "),
