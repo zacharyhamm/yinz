@@ -152,7 +152,7 @@ pub(super) fn hook(name: &str) -> AgentHook {
     }))
 }
 
-fn permission_wait(kind: &str) -> AgentHook {
+pub(super) fn permission_wait(kind: &str) -> AgentHook {
     if kind == "claude" {
         with_fields(
             &(hook("Notification")),
@@ -211,7 +211,7 @@ fn queue_report(
     .unwrap();
 }
 
-fn reported_lifecycle(screen: &Screen, kind: &str, conversation: &str) -> bool {
+pub(super) fn reported_lifecycle(screen: &Screen, kind: &str, conversation: &str) -> bool {
     screen
         .agent_status(PANE, None)
         .and_then(|status| status.readiness)
@@ -253,7 +253,7 @@ pub(super) fn wait(until: AgentState) -> AgentRequest {
     }
 }
 
-fn idle_message(screen: &mut Screen) -> Option<String> {
+pub(super) fn idle_message(screen: &mut Screen) -> Option<String> {
     let (sender, receiver) = std::sync::mpsc::channel();
     screen.agent_control_with_reply(
         wait(AgentState::Idle),
@@ -3621,7 +3621,7 @@ fn enter_is_cancelled_on_input_failure_early_acknowledgement_or_replacement() {
 }
 
 impl Screen {
-    fn agent_write_for_test(&mut self) {
+    pub(super) fn agent_write_for_test(&mut self) {
         self.tab_containing_pane_mut(PANE)
             .unwrap()
             .write_key_to_pane_id(PANE, KeyWithModifier::new(BareKey::Char('x')), None)
@@ -3757,7 +3757,7 @@ fn claude_permission_notification_waits_even_in_auto_mode() {
     }
 }
 
-fn claude_permission_prompt() -> AgentHook {
+pub(super) fn claude_permission_prompt() -> AgentHook {
     with_fields(
         &(hook("Notification")),
         json!({
@@ -3767,7 +3767,7 @@ fn claude_permission_prompt() -> AgentHook {
     )
 }
 
-fn permission_key(screen: &mut Screen, key: KeyWithModifier, cli: bool) {
+pub(super) fn permission_key(screen: &mut Screen, key: KeyWithModifier, cli: bool) {
     if cli {
         screen.agent_control(
             AgentRequest::SendKeys {
@@ -5599,7 +5599,7 @@ fn lost_or_exited_targets_never_recommend_recovery() {
     }
 }
 
-fn task_notification(prompt_id: &str, tasks: &[&str]) -> AgentHook {
+pub(super) fn task_notification(prompt_id: &str, tasks: &[&str]) -> AgentHook {
     let prompt = tasks
         .iter()
         .map(|task| {
@@ -5619,7 +5619,7 @@ fn task_notification(prompt_id: &str, tasks: &[&str]) -> AgentHook {
 }
 
 /// A turn confirmation, with whether Claude's registry still showed background work.
-fn claude_stop(prompt_id: &str, message: &str, background: bool) -> AgentHook {
+pub(super) fn claude_stop(prompt_id: &str, message: &str, background: bool) -> AgentHook {
     with_fields(
         &(hook("Stop")),
         json!({
@@ -5631,7 +5631,7 @@ fn claude_stop(prompt_id: &str, message: &str, background: bool) -> AgentHook {
 }
 
 /// The background watch of `prompt_id`'s turn reporting Claude's registry idle.
-fn background_idle(prompt_id: &str) -> AgentHook {
+pub(super) fn background_idle(prompt_id: &str) -> AgentHook {
     with_fields(
         &(hook(yinz_types::agent::CLAUDE_BACKGROUND_IDLE)),
         json!({
@@ -5642,7 +5642,7 @@ fn background_idle(prompt_id: &str) -> AgentHook {
 }
 
 /// Prompt Claude and confirm a turn, possibly leaving background work running.
-fn complete_with_background(
+pub(super) fn complete_with_background(
     screen: &mut Screen,
     messages: &CapturedClientMessages,
     writes: &Receiver<(PtyWriteInstruction, ErrorContext)>,
@@ -6147,7 +6147,7 @@ fn a_failed_notification_confirmation_ends_only_that_turn() {
     assert!(recovered.agents[0].ready);
 }
 
-fn muse_bootstrap(ready: bool) -> AgentHook {
+pub(super) fn muse_bootstrap(ready: bool) -> AgentHook {
     with_fields(
         &(hook("SessionStart")),
         json!({
@@ -6450,7 +6450,7 @@ fn muse_bootstrap_cannot_overwrite_provider_state() {
 
 // Terminal sequences match Muse 1.4.2: full-width rules, prompt at column 1,
 // and cursor at column 3 (or after pasted text). The fixture pane is 80 columns.
-fn muse_composer_frame(text: &str) -> String {
+pub(super) fn muse_composer_frame(text: &str) -> String {
     let rule = "─".repeat(80);
     format!(
         "\x1b[?25l\x1b[2J\x1b[H{rule}\r\n❯ {text}\r\n{rule}\x1b[2;{}H\x1b[?25h",
@@ -6458,7 +6458,7 @@ fn muse_composer_frame(text: &str) -> String {
     )
 }
 
-fn muse_output(screen: &mut Screen, bytes: &str) {
+pub(super) fn muse_output(screen: &mut Screen, bytes: &str) {
     screen
         .handle_pty_bytes(
             TerminalId::new(7),
@@ -8057,7 +8057,13 @@ pub(super) fn draft_request(screen: &Screen) -> AgentRequest {
     }
 }
 
-fn draft_frame(screen: &mut Screen, kind: &str, text: &str, cursor: usize, now: Instant) {
+pub(super) fn draft_frame(
+    screen: &mut Screen,
+    kind: &str,
+    text: &str,
+    cursor: usize,
+    now: Instant,
+) {
     let pane = screen.core.tabs[&TabId::new(0)]
         .get_pane_with_id(PANE)
         .unwrap();
@@ -11092,7 +11098,7 @@ fn hook_flash_idle_hooks_restart_title_deadline_without_arming_palette() {
     }
 }
 
-fn claude_worker(name: &str, id: &str) -> AgentHook {
+pub(super) fn claude_worker(name: &str, id: &str) -> AgentHook {
     with_fields(
         &(hook(name)),
         json!({
@@ -11102,7 +11108,7 @@ fn claude_worker(name: &str, id: &str) -> AgentHook {
     )
 }
 
-fn claude_worker_input(name: &str, task: &str, tool: Option<&str>) -> AgentHook {
+pub(super) fn claude_worker_input(name: &str, task: &str, tool: Option<&str>) -> AgentHook {
     with_fields(
         &(claude_worker(name, task)),
         json!({
@@ -11337,7 +11343,7 @@ fn steering_prompt(id: &str) -> AgentRequest {
     }
 }
 
-fn steering_ack(id: &str) -> AgentHook {
+pub(super) fn steering_ack(id: &str) -> AgentHook {
     with_fields(
         &(hook("UserPromptSubmit")),
         json!({
@@ -12307,7 +12313,7 @@ fn notification_permission_wait_clears_only_after_delivered_enter() {
     }
 }
 
-fn claude_background_permission_request(name: &str) -> AgentHook {
+pub(super) fn claude_background_permission_request(name: &str) -> AgentHook {
     with_fields(
         &(claude_worker(name, "worker")),
         json!({
@@ -12317,7 +12323,7 @@ fn claude_background_permission_request(name: &str) -> AgentHook {
     )
 }
 
-fn claude_background_permission_wait(screen: &mut Screen, caller_id: bool) {
+pub(super) fn claude_background_permission_wait(screen: &mut Screen, caller_id: bool) {
     report_kind(
         screen,
         "claude",
@@ -13069,9 +13075,6 @@ fn claude_steering_attempts_replacement_for_full_and_hidden_composers() {
         );
     }
 }
-
-#[path = "agent_tracking_handoff.rs"]
-mod tracking_handoff;
 
 #[test]
 fn canonical_binding_during_preparation_is_pinned_for_later_checks() {
@@ -15032,14 +15035,14 @@ fn launch_transaction_changed_group_or_tab_incarnation_cannot_authorize_start() 
     }
 }
 
-fn notification_source() -> yinz_types::agent::claude_notifications::Source {
+pub(super) fn notification_source() -> yinz_types::agent::claude_notifications::Source {
     yinz_types::agent::claude_notifications::Source {
         pid: 123,
         started: 456,
     }
 }
 
-fn sourced_stop(prompt: &str, text: &str) -> AgentHook {
+pub(super) fn sourced_stop(prompt: &str, text: &str) -> AgentHook {
     with_fields(
         &(claude_stop(prompt, text, false)),
         json!({
@@ -15051,7 +15054,7 @@ fn sourced_stop(prompt: &str, text: &str) -> AgentHook {
     )
 }
 
-fn lose_notification_observation(screen: &mut Screen, loss: &str) {
+pub(super) fn lose_notification_observation(screen: &mut Screen, loss: &str) {
     match loss {
         "budget" => {
             screen.refresh_agent_controls_at(
@@ -15268,7 +15271,7 @@ fn unavailable_identified_notification_releases_only_its_processing_lifetime() {
                 let lease = Duration::from_millis(yinz_types::agent::control::MAX_TIMEOUT_MS);
                 screen.refresh_agent_controls_at(Instant::now() + (lease - remaining));
                 let (mut destination, destination_messages, _held) = setup("claude");
-                tracking_handoff::transfer_into(&mut screen, &mut destination);
+                agent_tracking_handoff::transfer_into(&mut screen, &mut destination);
                 screen = destination;
                 messages = destination_messages;
             }
@@ -15616,7 +15619,7 @@ fn identified_capacity_loss_does_not_orphan_an_accepted_notification() {
     assert_eq!(screen.agent_status_for_test().agent.state, AgentState::Idle);
 }
 
-fn native_background_launch(task: &str, tool: &str, kind: &str) -> AgentHook {
+pub(super) fn native_background_launch(task: &str, tool: &str, kind: &str) -> AgentHook {
     let raw = serde_json::json!({"hook_event_name":"PostToolUse", "session_id":"conversation", "prompt_id":"prompt",
         "tool_name":kind,"tool_use_id":tool,"tool_response":if kind == "Bash" {
             serde_json::json!({"backgroundTaskId":task})
@@ -15629,7 +15632,7 @@ fn native_background_launch(task: &str, tool: &str, kind: &str) -> AgentHook {
     event
 }
 
-fn identified_notice(prompt: &str, task: &str, tool: &str, run: &str) -> AgentHook {
+pub(super) fn identified_notice(prompt: &str, task: &str, tool: &str, run: &str) -> AgentHook {
     use yinz_types::agent::claude_notifications::{Evidence, Notice};
     flat_hook(json!({
         "hook_event_name": "NotificationAccepted",
@@ -15894,7 +15897,7 @@ fn unsupported_cancellation_degrades_only_unbound_observation_without_settling()
     }
 }
 
-fn with_notification_source(
+pub(super) fn with_notification_source(
     mut event: AgentHook,
     source: yinz_types::agent::claude_notifications::Source,
 ) -> AgentHook {
@@ -15904,14 +15907,16 @@ fn with_notification_source(
     event
 }
 
-fn replacement_source() -> yinz_types::agent::claude_notifications::Source {
+pub(super) fn replacement_source() -> yinz_types::agent::claude_notifications::Source {
     yinz_types::agent::claude_notifications::Source {
         pid: 124,
         started: 457,
     }
 }
 
-fn provider_resume(source: yinz_types::agent::claude_notifications::Source) -> AgentHook {
+pub(super) fn provider_resume(
+    source: yinz_types::agent::claude_notifications::Source,
+) -> AgentHook {
     let (event, _) = yinz_agent_runtime::hooks::parse_hook_event(
         "claude",
         serde_json::json!({
@@ -16310,7 +16315,7 @@ fn claude_same_source_resume_does_not_answer_the_current_parent_turn_or_permissi
     }
 }
 
-fn permission_sample(
+pub(super) fn permission_sample(
     status: yinz_types::agent::claude_permissions::Status,
     updated_ms: u64,
 ) -> AgentHook {
@@ -16329,7 +16334,7 @@ fn permission_sample(
     )
 }
 
-fn permission_setup() -> Screen {
+pub(super) fn permission_setup() -> Screen {
     let (mut screen, _messages, writes) = setup("claude");
     // The screen outlives this function and still writes the keys a test sends to the pane.
     keep_draining(writes);
@@ -16762,7 +16767,7 @@ fn claude_permission_registry_rejects_unowned_sources_and_fences_cancel_and_tran
         "claude",
         permission_sample(Status::Active, 500_000),
     );
-    let mut screen = tracking_handoff::transfer(&mut screen, "claude");
+    let mut screen = agent_tracking_handoff::transfer(&mut screen, "claude");
     assert_eq!(
         screen.agent_status_for_test().agent.state,
         AgentState::Waiting
@@ -22598,7 +22603,7 @@ fn time_out_unacknowledged(
     assert!(!timeout.acknowledged);
 }
 
-fn submit_hook(text: &str, prompt_id: &str) -> AgentHook {
+pub(super) fn submit_hook(text: &str, prompt_id: &str) -> AgentHook {
     with_fields(
         &(hook("UserPromptSubmit")),
         json!({
@@ -23335,10 +23340,10 @@ fn a_prompt_behind_a_pending_reset_is_refused_at_once() {
     );
 }
 
-const PROBE: &str = "screen-probe";
-const PROBE_COMMAND: &str = "screen-runner";
+pub(super) const PROBE: &str = "screen-probe";
+pub(super) const PROBE_COMMAND: &str = "screen-runner";
 
-fn probe_registry(mode: &str) -> Vec<yinz_types::agent::provider::AgentProvider> {
+pub(super) fn probe_registry(mode: &str) -> Vec<yinz_types::agent::provider::AgentProvider> {
     use yinz_types::agent::provider::{AgentInput, AgentProvider};
     let mut provider = AgentProvider {
         kind: PROBE.into(),
@@ -23372,7 +23377,7 @@ fn probe_registry(mode: &str) -> Vec<yinz_types::agent::provider::AgentProvider>
     vec![provider]
 }
 
-fn check_probe(screen: &Screen, mode: &str) {
+pub(super) fn check_probe(screen: &Screen, mode: &str) {
     let status = screen.agent_status_for_test();
     assert_eq!(status.agent.kind, PROBE);
     assert_eq!(status.agent.state, AgentState::Idle);
@@ -23395,7 +23400,7 @@ fn check_probe(screen: &Screen, mode: &str) {
     assert_eq!(status.ready, mode == "exact");
 }
 
-fn finish_probe(
+pub(super) fn finish_probe(
     screen: &mut Screen,
     writes: &Receiver<(PtyWriteInstruction, ErrorContext)>,
     text: &str,

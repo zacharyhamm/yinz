@@ -2236,6 +2236,7 @@ fn notification_history_keeps_dismissed_toasts() {
 mod agent_control;
 mod agent_placement;
 mod agent_resume;
+mod agent_tracking_handoff;
 mod animation_clock;
 mod application_baseline;
 mod arrange_panes;

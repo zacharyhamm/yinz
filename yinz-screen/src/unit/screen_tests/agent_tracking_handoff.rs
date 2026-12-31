@@ -1,7 +1,14 @@
+use super::agent_control::*;
 use super::*;
 use crate::hook_fixtures::with_fields;
+use crate::screen::thread_main::{process_instruction, EventLoopState};
 use serde_json::json;
+use std::time::{Duration, Instant};
+use yinz_types::agent::control::{AgentOutcome, AgentRequest};
+use yinz_types::agent::report::{AgentReport, AgentReportState};
+use yinz_types::agent::{hook_outcome, AgentEvent, AgentState, HookOutcome};
 use yinz_types::input::hooks::HookPoint;
+use yinz_types::keys::{BareKey, KeyWithModifier};
 
 /// Drive the screen side of adoption, including the layout reply and held-state replay.
 fn adopt_tracking(
@@ -602,7 +609,7 @@ fn setup_tracking(
 pub(super) fn transfer(source: &mut Screen, kind: &str) -> Screen {
     let (mut destination, _messages, writes) = setup_tracking(kind);
     // The destination outlives this function and may still write to its pane.
-    super::super::keep_draining(writes);
+    keep_draining(writes);
     transfer_into(source, &mut destination);
     destination
 }
@@ -2251,7 +2258,7 @@ fn adopt_live_update(snapshot: &yinz_types::session_migration::SessionMigrationS
     let pane = migrated_pane(snapshot).clone();
     let kind = pane.agent.as_ref().unwrap().kind.clone();
     let (mut destination, _messages, writes) = setup_tracking(&kind);
-    super::super::keep_draining(writes);
+    keep_draining(writes);
     destination.agents.stage_transfer_identity(
         PANE,
         (pane.agent, pane.agent_tracking, pane.launch_settings),
