@@ -14,7 +14,7 @@ use std::{
     process::{Child, ChildStdin, ExitStatus},
     sync::atomic::{AtomicUsize, Ordering},
 };
-use yinz_test_support::{copy_executable, default_timeout, Watched};
+use yinz_test_support::{copy_executable, default_timeout, SyncedFixture, Watched};
 use yinz_types::session_update::ServerIdentity;
 
 const EOF: &str = "<eof>";
@@ -55,7 +55,7 @@ fn private_dir(path: &Path) -> PathBuf {
 }
 
 struct Harness {
-    root: tempfile::TempDir,
+    root: SyncedFixture,
     forward: PathBuf,
     rollback: PathBuf,
     launcher: PathBuf,
@@ -65,10 +65,9 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
-        let root = tempfile::Builder::new()
-            .prefix("yni-")
-            .tempdir_in("/tmp")
-            .unwrap();
+        // Three debug executables per test can fill a shared /tmp. These are not small, but the
+        // runner offers its memory directory only where there is room for them.
+        let root = SyncedFixture::with_prefix("yni-").unwrap();
         let built = fixture_binary();
         let copy = |name: &str| {
             let directory = private_dir(&root.path().join(format!("bin-{name}")));

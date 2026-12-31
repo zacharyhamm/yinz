@@ -368,8 +368,11 @@ fn local_session_remote_pane_update_and_rollback_keep_pid_and_output() {
 fn ssh_client_remote_session_update_keeps_terminal_and_reconnects() {
     use std::os::unix::fs::MetadataExt;
     let mut session = Session::new(true);
-    let binary = session.root.path().join("client-yinz");
-    std::fs::copy(repo_root().join("target/debug/yinz"), &binary).unwrap();
+    // Debug images can fill a shared /tmp. Keep them on this worktree's build filesystem.
+    let built = repo_root().join("target/debug/yinz");
+    let images = tempfile::tempdir_in(built.parent().unwrap()).unwrap();
+    let binary = images.path().join("client-yinz");
+    std::fs::copy(built, &binary).unwrap();
     let mut client = super::remote_client_ssh::Client::start_update(HOST, &session.name, &binary);
     client.see_screen("MIGRATION_SSH_READY");
     let client_pid = client.pid();
@@ -393,7 +396,7 @@ fn ssh_client_remote_session_update_keeps_terminal_and_reconnects() {
         installation.data_dir,
         client.data_dir().canonicalize().unwrap()
     );
-    let candidate = session.root.path().join("client-release");
+    let candidate = images.path().join("client-release");
     std::fs::create_dir(&candidate).unwrap();
     std::fs::copy(&binary, candidate.join("yinz")).unwrap();
     yinz_runtime::builtin_generation::install(&candidate).unwrap();
