@@ -127,6 +127,13 @@ impl Marker<'_> {
         interceptor: &mut KittyApcInterceptor,
         boundary: &mut ParserBoundary,
     ) -> bool {
+        if parser.is_discarding_osc() {
+            // The frame's ST ends the oversized OSC, including any pending APC prefix.
+            interceptor.reset();
+            parser.advance(grid, self.frame);
+            boundary.advance(self.frame);
+            return true;
+        }
         let Some(encoded) = self.frame.strip_prefix(START_OR_END) else {
             let active = grid.agent_theme.launch.is_some();
             vte::Parser::new().advance(grid, self.frame);

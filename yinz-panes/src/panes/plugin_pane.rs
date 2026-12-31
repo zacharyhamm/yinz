@@ -349,7 +349,8 @@ impl PluginPaneControl for PluginPane {
         if let Some(arrows) = ribbon_arrows {
             grid.update_arrow_fonts(arrows);
         }
-        for piece in interceptor.split(&vte_bytes) {
+        let mut pieces = interceptor.split(&vte_bytes);
+        while let Some(piece) = pieces.next() {
             match piece {
                 Piece::Run(run) if forwarded.is_empty() => forwarded = Cow::Borrowed(run),
                 Piece::Run(run) => forwarded.to_mut().extend_from_slice(run),
@@ -360,6 +361,10 @@ impl PluginPaneControl for PluginPane {
                     if !forwarded.is_empty() {
                         vte_parser.advance(grid, &forwarded);
                         forwarded = Cow::Borrowed(&[]);
+                    }
+                    if vte_parser.is_discarding_osc() {
+                        pieces.reset_interceptor();
+                        forwarded = Cow::Borrowed(b"\x1b_G");
                     }
                 },
                 Piece::Captured(command) => {

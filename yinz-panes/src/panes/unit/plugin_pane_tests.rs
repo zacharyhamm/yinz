@@ -100,6 +100,19 @@ fn plugin_frames_discard_osc52_clipboard_payloads_for_each_client() {
 }
 
 #[test]
+fn osc_overflow_skips_embedded_kitty_commands_in_plugin_frames() {
+    let mut pane = test_plugin_pane(5, 40, Offset::default());
+    let client = ClientId::new(1);
+    pane.add_client(client);
+    pane.handle_plugin_bytes(client, b"\x1b]52;c;".to_vec());
+    let mut frame = vec![b'A'; 16 * 1024 * 1024];
+    frame.extend_from_slice(b"\x1b_G\x07visible\x1b_Ga=d,d=A,q=2\x1b\\");
+    pane.handle_plugin_bytes(client, frame);
+    assert_eq!(screen_of(&pane, client), "visible");
+    assert_eq!(pane.grids[&client].kitty_commands_handled(), 1);
+}
+
+#[test]
 fn initial_contents_seed_each_plugin_client_until_its_first_frame() {
     let mut pane = test_plugin_pane(5, 40, Offset::frame(1));
     let first = ClientId::new(1);

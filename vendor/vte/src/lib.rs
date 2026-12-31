@@ -142,6 +142,12 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
             && self.params.valid_continuation()
     }
 
+    /// During overflow discard, input interceptors must leave BEL and ST to the parser.
+    #[cfg(feature = "std")]
+    pub fn is_discarding_osc(&self) -> bool {
+        self.state == State::OscString && self.osc_limit.bytes > MAX_OSC_BYTES
+    }
+
     /// Apply the OSC limit to an older snapshot after validating its original indices.
     #[cfg(feature = "std")]
     pub fn restore_osc_limit(&mut self) -> OscLimit {

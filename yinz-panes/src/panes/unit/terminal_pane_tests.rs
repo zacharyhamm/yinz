@@ -923,6 +923,76 @@ fn migration_resumes_a_legacy_osc_and_preserves_discard_after_overflow() {
 }
 
 #[test]
+fn osc_overflow_owns_intercepted_terminators_before_and_after_migration() {
+    let kitty = b"\x1b_Ga=d,d=A,q=2\x1b\\";
+    let theme = theme_marker("job", JobMarker::Start);
+    for tail in [
+        b"\x1b_G\x07".as_slice(),
+        kitty,
+        b"\x1b]777;yinz-agent-theme;YQ==\x1b\\",
+        &theme,
+    ] {
+        let mut live = make_pane_for_ingest();
+        let first = live.web_terminal_frame(None).unwrap();
+        live.handle_pty_bytes(b"before\x1b]52;c;".to_vec());
+        let mut cursor = live.web_terminal_frame(Some(&first.cursor)).unwrap().cursor;
+        for _ in 0..256 {
+            live.handle_pty_bytes(vec![b'A'; 65536]);
+            cursor = live.web_terminal_frame(Some(&cursor)).unwrap().cursor;
+        }
+        let mut restored = make_pane_for_ingest();
+        restored
+            .restore_migration_state(live.migration_state().unwrap())
+            .unwrap();
+
+        let suffix = [b"DONE\x1b]52;c;bmV3\x07".as_slice(), kitty, &theme].concat();
+        let ahead = live.full_dump(&[[tail, &suffix].concat()], false);
+        live.handle_pty_bytes([tail, &suffix].concat());
+        assert!(live.web_terminal_frame(Some(&cursor)).unwrap().snapshot);
+        for &byte in tail {
+            restored.handle_pty_bytes(vec![byte]);
+        }
+        restored.terminal_state().unwrap();
+        assert!(restored.drain_clipboard_updates().is_empty());
+        assert!(restored.drain_agent_theme_updates().is_empty());
+        assert_eq!(restored.grid.kitty_commands_handled(), 0);
+        restored.handle_pty_bytes(suffix);
+
+        for pane in [&mut live, &mut restored] {
+            assert_eq!(pane.dump_screen(true, None).trim(), "beforeDONE");
+            assert_eq!(pane.full_dump(&[], false), ahead);
+            assert_eq!(pane.drain_clipboard_updates(), ["new"]);
+            assert_eq!(pane.grid.kitty_commands_handled(), 1);
+            assert_eq!(pane.drain_agent_theme_updates().len(), 1);
+            pane.handle_pty_bytes(b"\x1b]52;c;b2s=\x1b\\".to_vec());
+            assert_eq!(pane.drain_clipboard_updates(), ["ok"]);
+            pane.terminal_state().unwrap();
+        }
+    }
+}
+
+#[test]
+fn osc_overflow_restore_releases_an_already_captured_kitty_prefix() {
+    let mut source = make_pane_for_ingest();
+    source.handle_pty_bytes(b"\x1b]52;c;".to_vec());
+    source.handle_pty_bytes(vec![b'A'; 16 * 1024 * 1024]);
+    // Older panes started capturing graphics even inside an oversized OSC.
+    for (bytes, end) in [(b"\x1b_G".as_slice(), b'\x07'), (b"a=d,d=A,q=2\x1b", b'\\')] {
+        for &byte in bytes {
+            source.kitty_interceptor.advance(byte);
+        }
+        let mut target = make_pane_for_ingest();
+        target
+            .restore_migration_state(source.migration_state().unwrap())
+            .unwrap();
+        target.handle_pty_bytes(vec![end, b'x']);
+        assert_eq!(target.dump_screen(true, None).trim(), "x");
+        assert_eq!(target.grid.kitty_commands_handled(), 0);
+        target.terminal_state().unwrap();
+    }
+}
+
+#[test]
 fn migration_rejects_invalid_parser_indices_before_mutating_the_grid() {
     let mut source = make_terminal_pane_for_bell();
     source.handle_pty_bytes(b"source\x1b[31".to_vec());

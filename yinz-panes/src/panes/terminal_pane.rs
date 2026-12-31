@@ -2460,6 +2460,13 @@ impl TerminalPane {
                         }
                         forwarded = Cow::Borrowed(&[]);
                     }
+                    // The preceding batch may have overflowed an OSC in this same read.
+                    if self.vte_parser.is_discarding_osc() {
+                        pieces.reset_interceptor();
+                        // Web replay must not start a graphics command inside discarded input.
+                        self.web_terminal = None;
+                        forwarded = Cow::Borrowed(b"\x1b_G");
+                    }
                 },
                 Piece::Captured(cmd) => {
                     self.parser_boundary.finish_kitty_command();

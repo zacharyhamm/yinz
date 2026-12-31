@@ -98,7 +98,8 @@ impl Grid {
         let (bytes, _) = self.prepare_application_input(parser, interceptor, boundary, bytes);
         // A query stops a pane until its answer comes, but the answer goes
         // to the program and changes nothing here.
-        for piece in interceptor.split(&bytes) {
+        let mut pieces = interceptor.split(&bytes);
+        while let Some(piece) = pieces.next() {
             match piece {
                 Piece::Run(run) => {
                     parser.advance(self, run);
@@ -108,7 +109,13 @@ impl Grid {
                     parser.advance(self, bytes.as_slice());
                     boundary.advance(bytes.as_slice());
                 },
-                Piece::CaptureStarted => {},
+                Piece::CaptureStarted => {
+                    if parser.is_discarding_osc() {
+                        pieces.reset_interceptor();
+                        parser.advance(self, b"\x1b_G");
+                        boundary.advance(b"\x1b_G");
+                    }
+                },
                 Piece::Captured(command) => {
                     boundary.finish_kitty_command();
                     self.handle_kitty_apc(&command);

@@ -138,8 +138,16 @@ impl TerminalPane {
             serde_json::from_value(state.parser_boundary)
                 .map_err(|e| format!("decode parser boundary: {e}"))?;
         boundary.restore_osc_limit(&mut parser);
-        let interceptor = serde_json::from_value(state.interceptor)
+        let mut interceptor: KittyApcInterceptor = serde_json::from_value(state.interceptor)
             .map_err(|e| format!("decode APC continuation: {e}"))?;
+        if parser.is_discarding_osc() && interceptor.partial_capture().is_some() {
+            // An older pane may already be capturing. Keep only the ESC of a split ST.
+            let pending = interceptor.pending_prefix();
+            interceptor = KittyApcInterceptor::new();
+            if pending == b"\x1b" {
+                interceptor.advance(0x1b);
+            }
+        }
         // A callback belongs to the source plugin's interpreter generation. Recreated plugins
         // have no corresponding pending invocation, even if their numeric IDs happen to match.
         if let Some((_, _, command)) = &mut state.is_held {
