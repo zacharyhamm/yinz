@@ -489,7 +489,12 @@ The [original registry](../yinz-plugin-protocol/src/postcard.rs) and
 individual message registry produce the dispatcher and inventories.
 An individual identity expands only the selected branch at each
 message tag and the complete layouts of nested fields and adapters.
-Each Entry exposes the expanded layout.
+The host caches its inventories across launches. A runner discards the
+inventory after negotiation and keeps the selected IDs and revisions. For
+inspection, `REGISTRY`, `MESSAGES` and `Negotiated::entries()` expose the full
+layout on each `Entry`. Accessing a registry keeps its expanded layouts in
+memory for the rest of the process.
+
 The identity hashes the following UTF-8 string without a newline. Substitute
 decimal numbers, the exact registry name and layout, with no added spaces.
 `@Data` and `@Tree` refer back to their enclosing recursive declarations.

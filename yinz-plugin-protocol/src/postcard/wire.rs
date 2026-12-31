@@ -2,6 +2,7 @@
 //! In particular no untrusted sequence length reaches Serde's Vec visitor.
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize, Serializer};
+use std::fmt::Write;
 
 use crate::v1::MAX_FRAME;
 
@@ -123,7 +124,14 @@ impl<'a> Reader<'a> {
 pub(super) trait Wire<'a>: Serialize + Sized {
     fn read(input: &mut Reader<'a>, depth: usize) -> Result<Self>;
     fn check(&self, budget: &mut Budget, depth: usize) -> Result<()>;
-    fn layout() -> String;
+    // Write nested types into the enclosing layout. Building and joining a
+    // String per field and variant leaves many small allocations in each runner.
+    fn write_layout(out: &mut String);
+    fn layout() -> String {
+        let mut out = String::new();
+        Self::write_layout(&mut out);
+        out
+    }
 }
 
 macro_rules! scalar {
@@ -135,8 +143,8 @@ macro_rules! scalar {
             fn check(&self, _: &mut Budget, _: usize) -> Result<()> {
                 Ok(())
             }
-            fn layout() -> String {
-                $name.into()
+            fn write_layout(out: &mut String) {
+                out.push_str($name);
             }
         }
     };
@@ -156,8 +164,8 @@ impl<'a> Wire<'a> for &'a str {
     fn check(&self, b: &mut Budget, _: usize) -> Result<()> {
         b.bytes(self.len())
     }
-    fn layout() -> String {
-        "len+utf8".into()
+    fn write_layout(out: &mut String) {
+        out.push_str("len+utf8");
     }
 }
 
@@ -178,8 +186,8 @@ impl<'a> Wire<'a> for Bytes<'a> {
     fn check(&self, b: &mut Budget, _: usize) -> Result<()> {
         b.bytes(self.0.len())
     }
-    fn layout() -> String {
-        "len+raw-bytes".into()
+    fn write_layout(out: &mut String) {
+        out.push_str("len+raw-bytes");
     }
 }
 
@@ -196,8 +204,8 @@ impl<'a> Wire<'a> for Json<'a> {
     fn check(&self, b: &mut Budget, depth: usize) -> Result<()> {
         b.json(self.0, depth)
     }
-    fn layout() -> String {
-        format!("len+opaque-json-utf8(raw,max={MAX_JSON})")
+    fn write_layout(out: &mut String) {
+        write!(out, "len+opaque-json-utf8(raw,max={MAX_JSON})").expect("write to string");
     }
 }
 
@@ -214,8 +222,10 @@ impl<'a, T: Wire<'a>> Wire<'a> for Option<T> {
         }
         Ok(())
     }
-    fn layout() -> String {
-        format!("option(0:none,1:{})", T::layout())
+    fn write_layout(out: &mut String) {
+        out.push_str("option(0:none,1:");
+        T::write_layout(out);
+        out.push(')');
     }
 }
 
@@ -258,9 +268,23 @@ impl<'a, T: Wire<'a> + SequenceItem> Wire<'a> for Vec<T> {
         }
         Ok(())
     }
-    fn layout() -> String {
-        format!("len*[{}]", T::layout())
+    fn write_layout(out: &mut String) {
+        out.push_str("len*[");
+        T::write_layout(out);
+        out.push(']');
     }
+}
+
+macro_rules! record_layout {
+    ($out:ident, $name:ident { $first:ident : $head:ty $(, $field:ident : $ty:ty)* }) => {{
+        $out.push_str(concat!(stringify!($name), "{", stringify!($first), ":"));
+        <$head>::write_layout($out);
+        $(
+            $out.push_str(concat!(",", stringify!($field), ":"));
+            <$ty>::write_layout($out);
+        )*
+        $out.push('}');
+    }};
 }
 
 macro_rules! record {
@@ -279,9 +303,8 @@ macro_rules! record {
                 $(self.$field.check(b, depth)?;)+
                 Ok(())
             }
-            fn layout() -> String {
-                let fields = [$(format!("{}:{}", stringify!($field), <$ty>::layout())),+];
-                format!("{}{{{}}}", stringify!($name), fields.join(","))
+            fn write_layout(out: &mut String) {
+                record_layout!(out, $name { $($field: $ty),+ });
             }
         }
     };
@@ -289,12 +312,28 @@ macro_rules! record {
 
 mod tags;
 
+type VariantLayout = (u32, fn(&mut String));
+
+fn variant_layout(out: &mut String, name: &str, variants: &mut [VariantLayout]) {
+    variants.sort_unstable_by_key(|(tag, _)| *tag);
+    out.push_str(name);
+    out.push('<');
+    for (i, (tag, write_body)) in variants.iter().enumerate() {
+        if i != 0 {
+            out.push(',');
+        }
+        write!(out, "{tag}=").expect("write to string");
+        write_body(out);
+    }
+    out.push('>');
+}
+
 // Individual messages commit to the selected branch alone. Nested sums
 // still include every possible branch, ordered by their fixed tag numbers.
 pub(super) trait Cases {
     fn case(&self) -> &'static str;
-    fn branch(name: &str) -> String;
-    fn enclosing(name: &str, body: String) -> String;
+    fn branch(name: &str, out: &mut String);
+    fn enclosing(name: &str, out: &mut String, body: impl FnOnce(&mut String));
 }
 macro_rules! variants {
     ($name:ident $(<$life:lifetime>)? { $($variant:ident($ty:ty)),+ $(,)? }) => {
@@ -312,18 +351,21 @@ macro_rules! variants {
             fn case(&self) -> &'static str {
                 match self { $(Self::$variant(_) => stringify!($variant)),+ }
             }
-            fn enclosing(name: &str, body: String) -> String {
-                match name {
-                    $(stringify!($variant) => format!("{}<{}={}:{}>", stringify!($name),
-                        tags::$name::$variant as u32, name, body),)+
+            fn enclosing(name: &str, out: &mut String, body: impl FnOnce(&mut String)) {
+                let tag = match name {
+                    $(stringify!($variant) => tags::$name::$variant as u32,)+
                     _ => panic!("unknown {} branch {name}", stringify!($name)),
-                }
+                };
+                write!(out, "{}<{tag}={name}:", stringify!($name)).expect("write to string");
+                body(out);
+                out.push('>');
             }
-            fn branch(name: &str) -> String {
-                match name {
-                    $(stringify!($variant) => Self::enclosing(name, <$ty>::layout()),)+
+            fn branch(name: &str, out: &mut String) {
+                let write: fn(&mut String) = match name {
+                    $(stringify!($variant) => <$ty>::write_layout,)+
                     _ => panic!("unknown {} branch {name}", stringify!($name)),
-                }
+                };
+                Self::enclosing(name, out, write);
             }
         }
 
@@ -338,12 +380,13 @@ macro_rules! variants {
             fn check(&self, b: &mut Budget, depth: usize) -> Result<()> {
                 match self { $(Self::$variant(v) => v.check(b, depth)),+ }
             }
-            fn layout() -> String {
-                let mut tags = [$( (tags::$name::$variant as u32,
-                    format!("{}:{}", stringify!($variant), <$ty>::layout())) ),+];
-                tags.sort_unstable_by_key(|(tag, _)| *tag);
-                format!("{}<{}>", stringify!($name), tags.into_iter()
-                    .map(|(i,t)| format!("{i}={t}")).collect::<Vec<_>>().join(","))
+            fn write_layout(out: &mut String) {
+                variant_layout(out, stringify!($name), &mut [$(
+                    (tags::$name::$variant as u32, |out| {
+                        out.push_str(concat!(stringify!($variant), ":"));
+                        <$ty>::write_layout(out);
+                    }),
+                )+]);
             }
         }
     };
@@ -359,8 +402,8 @@ impl<'a> Wire<'a> for Child<'a> {
     fn check(&self, b: &mut Budget, depth: usize) -> Result<()> {
         self.0.check(b, depth)
     }
-    fn layout() -> String {
-        "@Data".into()
+    fn write_layout(out: &mut String) {
+        out.push_str("@Data");
     }
 }
 record!(Field { name: &'a str, value: Child<'a> });

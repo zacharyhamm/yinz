@@ -100,6 +100,10 @@ impl<T: Transport> Wire<T> {
             Startup::Initialize(init) => (Codec::Json, init),
             Startup::Response(frame, selection) => {
                 send(&mut io, &frame)?;
+                // A runner negotiates once. Release the temporary layouts and inventories
+                // before the plugin starts allocating long-lived state.
+                drop(frame);
+                T::reclaim_memory();
                 if let Some(negotiated) = &selection {
                     negotiated.restrict_capabilities(&mut session);
                 }

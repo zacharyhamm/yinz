@@ -562,6 +562,59 @@ fn wrapped(action: Action) -> Action {
 }
 
 #[test]
+fn initial_keybinds_preserve_action_sequences_without_spare_action_slots() -> Result<()> {
+    use crate::postcard::wire::Project;
+    use yinz_types::data::InputMode;
+
+    // Each bar keeps hundreds of these vectors. Even a single action is large
+    // enough to contain a whole tab layout.
+    let bindings = vec![
+        (InputMode::Locked, vec![]),
+        (
+            InputMode::Normal,
+            vec![
+                ("Alt x".parse().unwrap(), vec![]),
+                ("Alt y".parse().unwrap(), vec![Action::NextSwapLayout]),
+                (
+                    "Alt z".parse().unwrap(),
+                    vec![Action::Copy, wrapped(Action::Quit)],
+                ),
+            ],
+        ),
+    ];
+    let projected = BindingsV1::project(&bindings)?;
+    for (_, actions) in &projected[1].1 {
+        assert_eq!(actions.capacity(), actions.len());
+    }
+    for codec in [
+        messages(|_, _| true)?,
+        Codec::Postcard(negotiate_revision(6, 5)),
+    ] {
+        for worker in [false, true] {
+            let input = delivery(Event::InitialKeybinds(bindings.clone()), worker);
+            let frame = codec.encode_host(&input)?;
+            let decoded = codec.decode_host(&frame[HEADER_LEN..])?;
+            assert_eq!(decoded, input);
+            let HostMessage::Call(call) = decoded else {
+                panic!()
+            };
+            let (Operation::ParentUpdate { event } | Operation::WorkerEvent { event }) =
+                call.operation
+            else {
+                panic!("expected typed event")
+            };
+            let Event::InitialKeybinds(keys) = *event else {
+                panic!()
+            };
+            for (_, actions) in &keys[1].1 {
+                assert_eq!(actions.capacity(), actions.len());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn postcard_inventory_nested_actions_follow_sdk_visibility_and_each_delivery_revision() -> Result<()>
 {
     use yinz_types::data::{InputMode, ModeInfo};

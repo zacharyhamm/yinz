@@ -10,11 +10,12 @@ fn handshake() -> Handshake {
 
 // Model a peer that supports only this revision of the message under test.
 pub(in crate::postcard) fn negotiate_revision(id: u16, revision: u16) -> Negotiated {
-    let mut peer = Inventory::local();
+    let host = handshake();
+    let mut peer = host.host_offer().inventory().clone();
     peer.revisions
         .retain(|r| r.id != id || r.revision == revision);
     let offer = Control::Offer(peer).frame().unwrap();
-    handshake().respond(&offer).unwrap().1.unwrap()
+    host.respond(&offer).unwrap().1.unwrap()
 }
 
 fn extra(inventory: &mut Inventory, id: u16, revision: u16) {

@@ -901,9 +901,21 @@ impl Plugin for TabBar {
         let changed = match event {
             Event::TabUpdate(tabs) => self.tabs_changed(viewer(host.actor()), tabs),
             Event::ModeUpdate(mode) => self.mode_changed(viewer(host.actor()), mode),
-            Event::InitialKeybinds(keybinds) => {
+            Event::InitialKeybinds(mut keybinds) => {
                 self.clear_keybinds = keybinds.is_empty();
                 if !self.clear_keybinds {
+                    // Only swap_keys uses the keymap. Keep every mode, even an empty
+                    // one, and the binding order within it. An empty replacement
+                    // has different timing from a map with no swap shortcuts.
+                    for (_, bindings) in &mut keybinds {
+                        bindings.retain(|(_, actions)| {
+                            matches!(
+                                actions.as_slice(),
+                                [Action::PreviousSwapLayout | Action::NextSwapLayout]
+                            )
+                        });
+                        bindings.shrink_to_fit();
+                    }
                     self.mode.keybinds = keybinds;
                 }
                 true

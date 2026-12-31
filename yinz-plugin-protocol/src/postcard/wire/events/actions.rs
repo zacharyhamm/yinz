@@ -75,8 +75,9 @@ macro_rules! guest_json {
             fn check(&self, b: &mut Budget, depth: usize) -> Result<()> {
                 b.json(&self.0, depth)
             }
-            fn layout() -> String {
-                format!("{}-v1:{}", stringify!($name), Json::layout())
+            fn write_layout(out: &mut String) {
+                out.push_str(concat!(stringify!($name), "-v1:"));
+                Json::write_layout(out);
             }
         }
         impl Project<'_, $domain> for $name<'_> {
@@ -189,17 +190,17 @@ macro_rules! actions {
                 }
                 Ok(())
             }
-            fn layout() -> String {
-                let mut tags = vec![
-                    ($skip, format!("SkipConfirm:@ActionV1(max={MAX_ACTION_WRAPPERS})")),
-                    $(($unit_tag, stringify!($unit).to_owned()),)+
-                    $(($one_tag, format!("{}:{}", stringify!($one), <$ty>::layout())),)+
-                    $(($tag, format!("{}{{{}}}", stringify!($name), [
-                        $(format!("{}:{}", stringify!($field), <$ft>::layout())),+
-                    ].join(","))),)+
-                ];
-                tags.sort_unstable_by_key(|(tag,_)| *tag);
-                format!("ActionV1<{}>", tags.into_iter().map(|(tag, body)| format!("{tag}={body}")).collect::<Vec<_>>().join(","))
+            fn write_layout(out: &mut String) {
+                variant_layout(out, "ActionV1", &mut [
+                    ($skip, |out| write!(out, "SkipConfirm:@ActionV1(max={MAX_ACTION_WRAPPERS})")
+                        .expect("write to string")),
+                    $(($unit_tag, |out| out.push_str(stringify!($unit))),)+
+                    $(($one_tag, |out| {
+                        out.push_str(concat!(stringify!($one), ":"));
+                        <$ty>::write_layout(out);
+                    }),)+
+                    $(($tag, |out| record_layout!(out, $name { $($field: $ft),+ })),)+
+                ]);
             }
         }
     };

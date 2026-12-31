@@ -14,8 +14,11 @@ macro_rules! events {
         pub(super) fn subscription(id: u16) -> Result<EventType> {
             match id { $($id => Ok(EventType::$name),)+ _ => anyhow::bail!("unknown subscription") }
         }
-        const EVENTS: &[(EventType, &str, &str, &str)] = &[$((
-            EventType::$name, stringify!($name),
+        fn event_name(kind: EventType) -> &'static str {
+            match kind { $(EventType::$name => stringify!($name),)+ }
+        }
+        const EVENTS: &[(EventType, &str, &str)] = &[$((
+            EventType::$name,
             concat!("Update.", stringify!($name)), concat!("Event.", stringify!($name)),
         )),+];
     }
@@ -422,7 +425,7 @@ pub(super) enum Route {
     Raw,
     RawSuccess,
     RawError,
-    Event(bool, &'static str),
+    Event(bool, EventType),
     Command(CommandType),
     Success(CommandType),
     Error(CommandType),
@@ -480,83 +483,127 @@ fn model(kind: CommandType) -> &'static str {
     }
 }
 
-fn command_layout(kind: CommandType, name: &str) -> (String, String) {
+fn command_layout(kind: CommandType, out: &mut String) {
     let family = family(kind);
-    let model = model(kind);
-    let (command, success) = match family {
-        "Control" => (Control::branch(name), ControlValue::branch(model)),
-        "Configuration" => (ConfigCommand::branch(name), ConfigSuccess::branch(model)),
-        "Service" => (ServiceCommand::branch(name), ServiceSuccess::branch(model)),
-        _ => (Direct::branch(name), DirectValue::branch(model)),
-    };
-    let success = match crate::reply_model(&kind) {
-        crate::ReplyModel::Configuration => format!("{success};{RANGE_ADAPTER}"),
-        crate::ReplyModel::SessionList => format!("{success};{DURATION_ADAPTER}"),
-        _ => success,
-    };
-    let adapter = match kind {
-        CommandType::Subscribe | CommandType::Unsubscribe => "set:unique-update-ids",
+    let name = command_name(kind);
+    RequestHeader::write_layout(out);
+    out.push(';');
+    RequestBody::enclosing(family, out, |out| match family {
+        "Control" => Control::branch(name, out),
+        "Configuration" => ConfigCommand::branch(name, out),
+        "Service" => ServiceCommand::branch(name, out),
+        _ => Direct::branch(name, out),
+    });
+    match kind {
+        CommandType::Subscribe | CommandType::Unsubscribe => out.push_str(";set:unique-update-ids"),
         CommandType::Write | CommandType::WriteToPaneId => {
-            &format!("bytes:max={}", yinz_types::compact_bytes::MAX_BYTES)
+            use std::fmt::Write;
+            write!(out, ";bytes:max={}", yinz_types::compact_bytes::MAX_BYTES)
+                .expect("write to string");
         },
-        _ => "native",
-    };
-    (
-        format!(
-            "{};{};{adapter}",
-            RequestHeader::layout(),
-            RequestBody::enclosing(family, command)
-        ),
-        format!(
-            "{};{}",
-            ReplyHeader::layout(),
-            SuccessBody::enclosing(family, success)
-        ),
-    )
+        _ => out.push_str(";native"),
+    }
 }
 
-fn event_layout(kind: EventType, name: &str) -> String {
+fn success_layout(kind: CommandType, out: &mut String) {
+    let family = family(kind);
+    let model = model(kind);
+    ReplyHeader::write_layout(out);
+    out.push(';');
+    SuccessBody::enclosing(family, out, |out| {
+        match family {
+            "Control" => ControlValue::branch(model, out),
+            "Configuration" => ConfigSuccess::branch(model, out),
+            "Service" => ServiceSuccess::branch(model, out),
+            _ => DirectValue::branch(model, out),
+        }
+        let adapter = match crate::reply_model(&kind) {
+            crate::ReplyModel::Configuration => RANGE_ADAPTER,
+            crate::ReplyModel::SessionList => DURATION_ADAPTER,
+            _ => return,
+        };
+        out.push(';');
+        out.push_str(adapter);
+    });
+}
+
+fn event_layout(kind: EventType, out: &mut String) {
     use EventType::*;
-    let event = match kind {
-        PluginDataChanged => EventV6::branch(name),
-        _ => {
-            let branch = match kind {
-                PaneUpdate | ModeUpdate | InitialKeybinds | UserAction | ActionComplete => {
-                    EventV5::branch(name)
-                },
-                Timer => EventV5::enclosing(
-                    "Report",
-                    format!("{};finite-f64-bits", Report::branch(name)),
-                ),
-                SessionUpdate => EventV5::enclosing(
-                    "Report",
-                    format!("{};{DURATION_ADAPTER}", Report::branch(name)),
-                ),
-                _ => EventV5::enclosing("Report", Report::branch(name)),
-            };
-            EventV6::enclosing("Previous", branch)
-        },
-    };
-    format!("{};{event}", Call::layout())
+    let name = event_name(kind);
+    Call::write_layout(out);
+    out.push(';');
+    match kind {
+        PluginDataChanged => EventV6::branch(name, out),
+        _ => EventV6::enclosing("Previous", out, |out| match kind {
+            PaneUpdate | ModeUpdate | InitialKeybinds | UserAction | ActionComplete => {
+                EventV5::branch(name, out);
+            },
+            _ => EventV5::enclosing("Report", out, |out| {
+                Report::branch(name, out);
+                match kind {
+                    Timer => out.push_str(";finite-f64-bits"),
+                    SessionUpdate => {
+                        out.push(';');
+                        out.push_str(DURATION_ADAPTER);
+                    },
+                    _ => (),
+                }
+            }),
+        }),
+    }
+}
+
+fn pair_layout<'a, A: Wire<'a>, B: Wire<'a>>(out: &mut String) {
+    A::write_layout(out);
+    out.push(';');
+    B::write_layout(out);
 }
 
 /// Only the selected leaf contributes to a message identity. Shared record
 /// and nested enum layouts are expanded by the same code as the wire reader.
-pub static MESSAGES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
+fn layout(entry: &Definition, out: &mut String) {
+    match entry.route.expect("individual message route") {
+        Route::Finished(outcome) => {
+            let mut branch = String::new();
+            Outcome::branch(outcome, &mut branch);
+            out.push_str(&Terminal::layout().replace(&Outcome::layout(), &branch));
+        },
+        Route::Raw => pair_layout::<RequestHeader, Json>(out),
+        Route::RawSuccess => pair_layout::<ReplyHeader, Json>(out),
+        Route::RawError | Route::Error(_) => pair_layout::<ReplyHeader, &str>(out),
+        Route::Event(_, EventType::PaneUpdate) if entry.revision == 1 => {
+            pair_layout::<Call, ManifestV1>(out);
+        },
+        Route::Event(_, EventType::AgentProvidersChanged) if entry.revision == 2 => {
+            pair_layout::<Call, ProvidersV2>(out);
+        },
+        Route::Command(CommandType::RegisterAgentProvider) if entry.revision == 2 => {
+            pair_layout::<RequestHeader, AgentProviderV2>(out);
+        },
+        Route::Success(_) if entry.revision == 2 => pair_layout::<ReplyHeader, ProvidersV2>(out),
+        Route::Event(_, kind) => event_layout(kind, out),
+        Route::Command(kind) => command_layout(kind, out),
+        Route::Success(kind) => success_layout(kind, out),
+    }
+}
+
+pub static MESSAGES: LazyLock<Vec<Entry>> =
+    LazyLock::new(|| DEFINITIONS.iter().map(Definition::expand).collect());
+
+pub(super) static DEFINITIONS: LazyLock<Vec<Definition>> = LazyLock::new(|| {
     let mut entries = Vec::new();
-    let mut add = |id, name, revision, route, layout: String, required| {
+    let mut add = |id, name, revision, route, required| {
         let direction = match route {
             Route::Raw | Route::Command(_) | Route::Finished(_) => RunnerToHost,
             _ => HostToRunner,
         };
-        entries.push(Entry {
+        entries.push(Definition {
             id,
             name,
             revision,
             direction,
             required,
             route: Some(route),
-            identity: identity(id, name, direction, revision, &layout),
             layout,
             decode: |entry, r| Individual::read(entry, r),
         });
@@ -570,122 +617,51 @@ pub static MESSAGES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
         (35, "Finished.Names", "Names", false),
         (36, "Finished.Error", "Error", true),
     ] {
-        add(
-            id,
-            name,
-            1,
-            Route::Finished(outcome),
-            Terminal::layout().replace(&Outcome::layout(), &Outcome::branch(outcome)),
-            required,
-        );
+        add(id, name, 1, Route::Finished(outcome), required);
     }
-    add(
-        40,
-        "Raw",
-        1,
-        Route::Raw,
-        format!("{};{}", RequestHeader::layout(), Json::layout()),
-        false,
-    );
-    add(
-        41,
-        "Success.Raw",
-        1,
-        Route::RawSuccess,
-        format!("{};{}", ReplyHeader::layout(), Json::layout()),
-        false,
-    );
-    add(
-        42,
-        "Error.Raw",
-        1,
-        Route::RawError,
-        format!("{};{}", ReplyHeader::layout(), <&str>::layout()),
-        false,
-    );
+    add(40, "Raw", 1, Route::Raw, false);
+    add(41, "Success.Raw", 1, Route::RawSuccess, false);
+    add(42, "Error.Raw", 1, Route::RawError, false);
     for worker in [false, true] {
-        for &(kind, name, parent, child) in EVENTS {
+        for &(kind, parent, child) in EVENTS {
             let id = event_id(kind, worker);
             let title = if worker { child } else { parent };
-            let route = Route::Event(worker, name);
-            let pane = kind == EventType::PaneUpdate;
-            if pane {
-                add(
-                    id,
-                    title,
-                    1,
-                    route,
-                    format!("{};{}", Call::layout(), ManifestV1::layout()),
-                    false,
-                );
-            }
-            add(
-                id,
-                title,
-                if pane { 2 } else { 1 },
-                route,
-                event_layout(kind, name),
-                false,
-            );
-            if kind == EventType::AgentProvidersChanged {
-                add(
-                    id,
-                    title,
-                    2,
-                    route,
-                    format!("{};{}", Call::layout(), ProvidersV2::layout()),
-                    false,
-                );
+            let route = Route::Event(worker, kind);
+            add(id, title, 1, route, false);
+            if matches!(
+                kind,
+                EventType::PaneUpdate | EventType::AgentProvidersChanged
+            ) {
+                add(id, title, 2, route, false);
             }
         }
     }
     for &(kind, name, success, error) in COMMANDS {
         let id = command_id(kind);
-        let (request, reply) = command_layout(kind, name);
-        add(id, name, 1, Route::Command(kind), request, false);
-        add(id + SUCCESS, success, 1, Route::Success(kind), reply, false);
+        add(id, name, 1, Route::Command(kind), false);
+        add(id + SUCCESS, success, 1, Route::Success(kind), false);
         if kind == CommandType::RegisterAgentProvider {
-            add(
-                id,
-                name,
-                2,
-                Route::Command(kind),
-                format!("{};{}", RequestHeader::layout(), AgentProviderV2::layout()),
-                false,
-            );
+            add(id, name, 2, Route::Command(kind), false);
         }
         if crate::reply_model(&kind) == crate::ReplyModel::AgentProviders {
-            add(
-                id + SUCCESS,
-                success,
-                2,
-                Route::Success(kind),
-                format!("{};{}", ReplyHeader::layout(), ProvidersV2::layout()),
-                false,
-            );
+            add(id + SUCCESS, success, 2, Route::Success(kind), false);
         }
-        add(
-            id + ERROR,
-            error,
-            1,
-            Route::Error(kind),
-            format!("{};{}", ReplyHeader::layout(), <&str>::layout()),
-            false,
-        );
+        add(id + ERROR, error, 1, Route::Error(kind), false);
     }
     entries.sort_unstable_by_key(|e| (e.id, e.revision));
-    let ids = REGISTRY
+    let ids = super::DEFINITIONS
         .iter()
         .chain(&entries)
         .filter(|e| e.revision == 1)
         .map(|e| e.id)
         .collect::<Vec<_>>();
     check_ids(&ids).expect("unique message IDs");
+    entries.shrink_to_fit();
     entries
 });
 
 impl<'a> Individual<'a> {
-    fn read(entry: &Entry, r: &mut Reader<'a>) -> Result<Packet<'a>> {
+    fn read(entry: &Definition, r: &mut Reader<'a>) -> Result<Packet<'a>> {
         let body = match entry.route.context("missing message route")? {
             Route::Raw => Body::Raw(RequestHeader::read(r, 0)?, Json::read(r, 0)?),
             Route::RawSuccess => Body::RawSuccess(ReplyHeader::read(r, 0)?, Json::read(r, 0)?),
@@ -696,7 +672,7 @@ impl<'a> Individual<'a> {
             Route::Success(kind) if entry.revision == 2 => {
                 Body::Providers(kind, ReplyHeader::read(r, 0)?, Vec::read(r, 0)?)
             },
-            Route::Event(worker, "AgentProvidersChanged") if entry.revision == 2 => {
+            Route::Event(worker, EventType::AgentProvidersChanged) if entry.revision == 2 => {
                 Body::ProvidersChanged(worker, Call::read(r, 0)?, Vec::read(r, 0)?)
             },
             Route::Command(kind) => {
@@ -707,7 +683,7 @@ impl<'a> Individual<'a> {
             },
             Route::Error(kind) => Body::Error(kind, ReplyHeader::read(r, 0)?, <&str>::read(r, 0)?),
             Route::Finished(_) => Body::Finished(Terminal::read(r, 0)?),
-            Route::Event(worker, "PaneUpdate") if entry.revision == 1 => {
+            Route::Event(worker, EventType::PaneUpdate) if entry.revision == 1 => {
                 Body::Panes(worker, Call::read(r, 0)?, ManifestV1::read(r, 0)?)
             },
             Route::Event(worker, _) => Body::Event(worker, DeliveryV6::read(r, 0)?),
@@ -720,7 +696,7 @@ impl<'a> Individual<'a> {
         Ok(Packet::Individual(Box::new(message)))
     }
 
-    fn validate(&self, entry: &Entry) -> Result<()> {
+    fn validate(&self, entry: &Definition) -> Result<()> {
         let valid = match (&self.body, entry.route) {
             (Body::Raw(h, _), Some(Route::Raw)) => {
                 h.success == (41, 1) && h.error == (42, 1) && h.completions.is_empty()
@@ -738,7 +714,7 @@ impl<'a> Individual<'a> {
             },
             (
                 Body::ProvidersChanged(worker, ..),
-                Some(Route::Event(role, "AgentProvidersChanged")),
+                Some(Route::Event(role, EventType::AgentProvidersChanged)),
             ) => *worker == role && entry.revision == 2,
             (Body::Command(kind, _, body), Some(Route::Command(expected))) => {
                 let name = match body {
@@ -769,10 +745,10 @@ impl<'a> Individual<'a> {
                 *kind == expected && h.command == command_id(expected)
             },
             (Body::Finished(f), Some(Route::Finished(name))) => f.value.case() == name,
-            (Body::Panes(worker, ..), Some(Route::Event(role, "PaneUpdate"))) => {
+            (Body::Panes(worker, ..), Some(Route::Event(role, EventType::PaneUpdate))) => {
                 *worker == role && entry.revision == 1
             },
-            (Body::Event(worker, d), Some(Route::Event(role, name))) => {
+            (Body::Event(worker, d), Some(Route::Event(role, kind))) => {
                 let branch = match &d.event {
                     EventV6::Previous(EventV5::Report(r)) => r.case(),
                     EventV6::Previous(EventV5::PluginDataChanged(_)) => {
@@ -782,8 +758,8 @@ impl<'a> Individual<'a> {
                     EventV6::PluginDataChanged(_) => "PluginDataChanged",
                 };
                 *worker == role
-                    && name == branch
-                    && entry.revision == if name == "PaneUpdate" { 2 } else { 1 }
+                    && event_name(kind) == branch
+                    && entry.revision == if kind == EventType::PaneUpdate { 2 } else { 1 }
             },
             _ => false,
         };
@@ -791,7 +767,7 @@ impl<'a> Individual<'a> {
         Ok(())
     }
 
-    pub(super) fn encode(&self, entry: &Entry) -> Result<Vec<u8>> {
+    pub(super) fn encode(&self, entry: &Definition) -> Result<Vec<u8>> {
         self.validate(entry)?;
         match &self.body {
             Body::Raw(h, j) => encode_pair(entry, (h, j)),
@@ -810,7 +786,10 @@ impl<'a> Individual<'a> {
     }
 }
 
-fn encode_pair<'a, A: Wire<'a>, B: Wire<'a>>(entry: &Entry, pair: (&A, &B)) -> Result<Vec<u8>> {
+fn encode_pair<'a, A: Wire<'a>, B: Wire<'a>>(
+    entry: &Definition,
+    pair: (&A, &B),
+) -> Result<Vec<u8>> {
     let mut budget = Budget::for_message(entry.id);
     pair.0.check(&mut budget, 0)?;
     pair.1.check(&mut budget, 0)?;

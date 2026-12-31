@@ -24,8 +24,8 @@ impl<'a> Wire<'a> for Finite {
     fn check(&self, _: &mut Budget, _: usize) -> Result<()> {
         Ok(())
     }
-    fn layout() -> String {
-        "finite-f64-bits:var-u64".into()
+    fn write_layout(out: &mut String) {
+        out.push_str("finite-f64-bits:var-u64");
     }
 }
 impl Project<'_, units::FractionalSeconds> for Finite {
@@ -59,8 +59,12 @@ impl<'a, const CELL: bool> Wire<'a> for Binary<'a, CELL> {
         }
         self.0.check(b, depth)
     }
-    fn layout() -> String {
-        format!("len+raw-bytes(max={MAX_BYTES},aggregate-reply-event={CELL})")
+    fn write_layout(out: &mut String) {
+        write!(
+            out,
+            "len+raw-bytes(max={MAX_BYTES},aggregate-reply-event={CELL})"
+        )
+        .expect("write to string");
     }
 }
 impl<'a, const CELL: bool> Project<'a, Vec<u8>> for Binary<'a, CELL> {
@@ -145,8 +149,8 @@ impl<'a> Wire<'a> for Negated<'a> {
         b.sequence::<Predicate>(1, depth)?;
         self.0.check(b, depth + 1)
     }
-    fn layout() -> String {
-        "@Predicate(box)".into()
+    fn write_layout(out: &mut String) {
+        out.push_str("@Predicate(box)");
     }
 }
 recursive_child!(Branch, Predicate, db::Pred);

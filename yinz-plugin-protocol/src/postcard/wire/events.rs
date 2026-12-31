@@ -131,8 +131,8 @@ impl<'a> Wire<'a> for GuestPath<'a> {
     fn check(&self, b: &mut Budget, _: usize) -> Result<()> {
         b.bytes(self.0.len())
     }
-    fn layout() -> String {
-        "len+lossy-utf8-path".into()
+    fn write_layout(out: &mut String) {
+        out.push_str("len+lossy-utf8-path");
     }
 }
 impl<'a> Project<'a, PathBuf> for GuestPath<'a> {
@@ -168,8 +168,8 @@ impl<'a> Wire<'a> for EventBytes<'a> {
         b.event_bytes += n;
         b.bytes(n)
     }
-    fn layout() -> String {
-        format!("len+raw-bytes(event-total={MAX_BYTES})")
+    fn write_layout(out: &mut String) {
+        write!(out, "len+raw-bytes(event-total={MAX_BYTES})").expect("write to string");
     }
 }
 impl<'a> Project<'a, Vec<u8>> for EventBytes<'a> {
@@ -204,8 +204,8 @@ impl<'a, T: Wire<'a>> Wire<'a> for Box<T> {
     fn check(&self, b: &mut Budget, depth: usize) -> Result<()> {
         (**self).check(b, depth)
     }
-    fn layout() -> String {
-        T::layout()
+    fn write_layout(out: &mut String) {
+        T::write_layout(out);
     }
 }
 impl<'a, A: Wire<'a>, B: Wire<'a>> Wire<'a> for (A, B) {
@@ -216,8 +216,12 @@ impl<'a, A: Wire<'a>, B: Wire<'a>> Wire<'a> for (A, B) {
         self.0.check(b, depth)?;
         self.1.check(b, depth)
     }
-    fn layout() -> String {
-        format!("({},{})", A::layout(), B::layout())
+    fn write_layout(out: &mut String) {
+        out.push('(');
+        A::write_layout(out);
+        out.push(',');
+        B::write_layout(out);
+        out.push(')');
     }
 }
 impl<'a, A, B, X: Project<'a, A>, Y: Project<'a, B>> Project<'a, (A, B)> for (X, Y) {
@@ -231,14 +235,35 @@ impl<'a, A, B, X: Project<'a, A>, Y: Project<'a, B>> Project<'a, (A, B)> for (X,
 
 fn project_list<W>(items: impl ExactSizeIterator<Item = Result<W>>) -> Result<Vec<W>> {
     Budget::default().sequence::<W>(items.len(), 0)?;
-    items.collect()
+    collect_list(items)
 }
+
+// Collecting Result<Vec<_>> loses the lower size hint. For a keymap that can
+// reserve four large actions for each single-action binding. Both directions
+// know the count and have checked the wire sequence budget before reserving.
+fn collect_list<T>(items: impl ExactSizeIterator<Item = Result<T>>) -> Result<Vec<T>> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(items.len())
+        .context("reserve projected sequence")?;
+    for item in items {
+        values.push(item?);
+    }
+    Ok(values)
+}
+
 impl<'a, T, W: Project<'a, T>> Project<'a, Vec<T>> for Vec<W> {
     fn project(v: &'a Vec<T>) -> Result<Self> {
         project_list(v.iter().map(W::project))
     }
     fn guest(self) -> Result<Vec<T>> {
-        self.into_iter().map(W::guest).collect()
+        let items = self.into_iter().map(W::guest);
+        if size_of::<T>() > size_of::<W>() {
+            collect_list(items)
+        } else {
+            // The iterator can reuse the wire vector's allocation in place.
+            items.collect()
+        }
     }
 }
 impl<'a, T: Ord, W: Project<'a, T>> Project<'a, BTreeSet<T>> for Vec<W> {
@@ -371,8 +396,9 @@ impl<'a> Wire<'a> for Metadata<'a> {
     fn check(&self, b: &mut Budget, depth: usize) -> Result<()> {
         b.json(&self.0, depth)
     }
-    fn layout() -> String {
-        format!("metadata:{}", Json::layout())
+    fn write_layout(out: &mut String) {
+        out.push_str("metadata:");
+        Json::write_layout(out);
     }
 }
 impl Project<'_, serde_json::Value> for Metadata<'_> {
@@ -475,8 +501,8 @@ macro_rules! recursive_child {
             fn check(&self, b: &mut Budget, depth: usize) -> Result<()> {
                 self.0.check(b, depth)
             }
-            fn layout() -> String {
-                concat!("@", stringify!($record)).into()
+            fn write_layout(out: &mut String) {
+                out.push_str(concat!("@", stringify!($record)));
             }
         }
         impl<'a> Project<'a, $domain> for $child<'a> {

@@ -120,8 +120,8 @@ impl<'a> Wire<'a> for Branch {
     fn check(&self, b: &mut Budget, depth: usize) -> Result<()> {
         self.0.check(b, depth)
     }
-    fn layout() -> String {
-        "@Tree".into()
+    fn write_layout(out: &mut String) {
+        out.push_str("@Tree");
     }
 }
 impl Tree {

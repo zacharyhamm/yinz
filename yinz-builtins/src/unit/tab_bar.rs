@@ -1108,6 +1108,57 @@ fn tab_bar_colors_other_clients_by_their_slot_or_by_id_from_an_older_host() {
 }
 
 #[test]
+fn tab_bar_keeps_the_same_swap_keys_as_the_full_keymap() {
+    let bind = |key: &str, actions| (key.parse::<KeyWithModifier>().unwrap(), actions);
+    let unrelated = vec![bind("Alt x", vec![Action::Quit])];
+    let keys = vec![
+        (InputMode::Locked, unrelated.clone()),
+        (
+            InputMode::Normal,
+            vec![
+                bind("Alt a", vec![Action::NextSwapLayout]),
+                bind("Alt b", vec![Action::PreviousSwapLayout, Action::Quit]),
+                bind("Alt c", vec![Action::NextSwapLayout]),
+                bind("Alt d", vec![]),
+                bind("Alt e", vec![Action::PreviousSwapLayout]),
+            ],
+        ),
+        (InputMode::Tmux, swap_keybinds().pop().unwrap().1),
+    ];
+    let mut full = Bar::new();
+    let mut cached = Bar::new();
+    let mut active = tab(0, "main", true);
+    active.active_swap_layout_name = Some("stacked".into());
+    for bar in [&mut full, &mut cached] {
+        bar.tabs(std::slice::from_ref(&active));
+    }
+    cached.event(Event::InitialKeybinds(keys.clone()));
+    for mode in [InputMode::Normal, InputMode::Tmux, InputMode::Locked] {
+        let info = ModeInfo {
+            mode,
+            base_mode: Some(InputMode::Tmux),
+            tab_groups: Some(false),
+            ..Default::default()
+        };
+        cached.mode(&info);
+        full.mode(&ModeInfo {
+            keybinds: keys.clone(),
+            ..info
+        });
+        assert_eq!(
+            cached.0.plugin().swap_keys(mode),
+            full.0.plugin().swap_keys(mode)
+        );
+        assert_eq!(cached.render(1, 120), full.render(1, 120));
+    }
+    assert_eq!(cached.0.plugin().mode.keybinds[1].1.len(), 3);
+    // A nonempty keymap without swap bindings replaces the displayed keys immediately.
+    cached.event(Event::InitialKeybinds(vec![(InputMode::Normal, unrelated)]));
+    assert!(cached.0.plugin().swap_keys(InputMode::Normal).is_empty());
+    assert!(cached.0.plugin().swap_keys(InputMode::Tmux).is_empty());
+}
+
+#[test]
 fn tab_bar_reuses_keys_until_explicitly_cleared() {
     let mut bar = Bar::new();
     bar.tabs(&[tab(0, "main", true)]);

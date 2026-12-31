@@ -1,8 +1,9 @@
-use super::{payload, Entry, ENVELOPE, REGISTRY};
+use super::{messages, payload, Definition, Entry, DEFINITIONS, ENVELOPE, REGISTRY};
 use crate::{frame::FrameCodec, v1};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{de, Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
 
 pub const CAPABILITY: &str = "yinz-postcard/1";
 pub const MESSAGE_CAPABILITY: &str = "yinz-postcard-messages/1";
@@ -35,35 +36,33 @@ struct Inventory {
 
 impl Inventory {
     fn local() -> Self {
+        Self::from_definitions(DEFINITIONS.iter())
+    }
+
+    fn messages() -> Self {
+        Self::from_definitions(
+            DEFINITIONS
+                .iter()
+                .filter(|e| !matches!(e.id, 2 | 3 | 4 | 6 | 20 | 21 | 22))
+                .chain(messages::DEFINITIONS.iter()),
+        )
+    }
+
+    fn from_definitions(definitions: impl Iterator<Item = &'static Definition>) -> Self {
+        // Each identity commits to its complete layout, but we need only one at a time.
+        let mut layout = String::new();
         Self {
             exchange_id: GRANT,
             envelope: ENVELOPE,
-            revisions: REGISTRY
-                .iter()
+            revisions: definitions
                 .map(|e| Revision {
                     id: e.id,
                     revision: e.revision,
                     required: e.required,
-                    identity: e.identity.clone(),
+                    identity: e.identity(&mut layout),
                 })
                 .collect(),
         }
-    }
-
-    fn messages() -> Self {
-        let mut inventory = Self::local();
-        inventory
-            .revisions
-            .retain(|r| !matches!(r.id, 2 | 3 | 4 | 6 | 20 | 21 | 22));
-        inventory
-            .revisions
-            .extend(super::MESSAGES.iter().map(|e| Revision {
-                id: e.id,
-                revision: e.revision,
-                required: e.required,
-                identity: e.identity.clone(),
-            }));
-        inventory
     }
 
     fn validate(&self) -> Result<()> {
@@ -124,6 +123,14 @@ enum Control {
 }
 
 impl Control {
+    fn inventory(&self) -> &Inventory {
+        match self {
+            Self::Messages(host) | Self::Offer(host) => host,
+            Self::Selection(selection) => &selection.runner,
+            Self::Decline(runner) => runner,
+        }
+    }
+
     fn read(frame: &[u8]) -> Result<Self> {
         // Bound even malformed strings, lists and unknown fields before Serde.
         let bytes = payload(FrameCodec::new(MESSAGE_CONTROL), frame)?;
@@ -241,23 +248,44 @@ impl Handshake {
         }
     }
 
-    pub fn offer(&self) -> Result<Vec<u8>> {
+    // Only the host negotiates with many peers. A runner needs the inventory
+    // once, then keeps just the selected IDs and revisions for dispatch.
+    fn host_offer(&self) -> &'static LazyLock<Control> {
+        static FAMILIES: LazyLock<Control> = LazyLock::new(|| Control::Offer(Inventory::local()));
+        static MESSAGES: LazyLock<Control> =
+            LazyLock::new(|| Control::Messages(Inventory::messages()));
         if self.messages {
-            let host = Inventory::messages();
-            host.validate()
-                .context("check individual message inventory")?;
-            return Control::Messages(host).frame();
+            &MESSAGES
+        } else {
+            &FAMILIES
         }
-        let host = Inventory::local();
-        host.validate().context("check local inventory")?;
-        Control::Offer(host).frame()
+    }
+
+    fn runner_inventory(&self) -> Inventory {
+        // In-process peers can reuse a host's existing identities. Never
+        // initialize the process-wide cache just to answer an offer.
+        match LazyLock::get(self.host_offer()) {
+            Some(offer) => offer.inventory().clone(),
+            None if self.messages => Inventory::messages(),
+            None => Inventory::local(),
+        }
+    }
+
+    pub fn offer(&self) -> Result<Vec<u8>> {
+        let offer = self.host_offer();
+        offer.inventory().validate().context(if self.messages {
+            "check individual message inventory"
+        } else {
+            "check local inventory"
+        })?;
+        offer.frame()
     }
 
     /// Runner side. Switch only after writing the entire response.
     pub fn respond(&self, frame: &[u8]) -> Result<(Vec<u8>, Option<Negotiated>)> {
         payload(FrameCodec::new(self.limit()), frame)?;
         let (host, runner) = match Control::read(frame)? {
-            Control::Messages(host) if self.messages => (host, Inventory::messages()),
+            Control::Messages(host) if self.messages => (host, self.runner_inventory()),
             // An older host knows only the first Ready capability. Never
             // answer its offer with the expanded inventory.
             Control::Offer(host) => {
@@ -266,7 +294,7 @@ impl Handshake {
                     host.revisions.len() <= MAX_REVISIONS,
                     "legacy inventory limit"
                 );
-                (host, Inventory::local())
+                (host, Self { messages: false }.runner_inventory())
             },
             _ => bail!("expected Postcard offer"),
         };
@@ -300,16 +328,13 @@ impl Handshake {
                 Control::Decline(runner) => (runner, None),
                 Control::Messages(_) | Control::Offer(_) => bail!("unexpected Postcard offer"),
             };
-        let host = if self.messages {
-            Inventory::messages()
-        } else {
+        if !self.messages {
             ensure!(
                 runner.revisions.len() <= MAX_REVISIONS,
                 "legacy inventory limit"
             );
-            Inventory::local()
-        };
-        let expected = select(&host, &runner)?;
+        }
+        let expected = select(self.host_offer().inventory(), &runner)?;
         ensure!(choice == expected, "invalid Postcard selection or decline");
         Ok(expected.map(Negotiated))
     }

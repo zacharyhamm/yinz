@@ -39,6 +39,8 @@ pub enum Direction {
     RunnerToHost = 2,
 }
 
+/// Expanded registry entry for inspection, including the full transitive layout.
+#[non_exhaustive]
 pub struct Entry {
     pub id: u16,
     pub name: &'static str,
@@ -47,18 +49,54 @@ pub struct Entry {
     pub revision: u16,
     pub layout: String,
     pub identity: String,
-    decode: for<'a> fn(&Entry, &mut Reader<'a>) -> Result<Packet<'a>>,
+}
+
+// A runner needs the identities during negotiation and the routes during dispatch.
+// Keep the multi-megabyte layout strings out of both tables. In particular, the
+// individual message offer never needs to expand the old family revisions.
+struct Definition {
+    id: u16,
+    name: &'static str,
+    direction: Direction,
+    required: bool,
+    revision: u16,
+    layout: fn(&Self, &mut String),
+    decode: for<'a> fn(&Self, &mut Reader<'a>) -> Result<Packet<'a>>,
     route: Option<messages::Route>,
 }
 
+impl Definition {
+    fn identity(&self, layout: &mut String) -> String {
+        layout.clear();
+        (self.layout)(self, layout);
+        identity(self.id, self.name, self.direction, self.revision, layout)
+    }
+
+    fn expand(&self) -> Entry {
+        let mut layout = String::new();
+        Entry {
+            id: self.id,
+            name: self.name,
+            direction: self.direction,
+            required: self.required,
+            revision: self.revision,
+            identity: self.identity(&mut layout),
+            layout,
+        }
+    }
+}
+
 fn identity(id: u16, name: &str, direction: Direction, revision: u16, layout: &str) -> String {
-    let contract = format!(
-        "postcard/1;dir={};id={id};name={name};revision={revision};len=var-u32;tag=var-u32;items={MAX_ITEMS};depth={MAX_DEPTH};allocation={MAX_ALLOCATION};{layout}",
+    let prefix = format!(
+        "postcard/1;dir={};id={id};name={name};revision={revision};len=var-u32;tag=var-u32;items={MAX_ITEMS};depth={MAX_DEPTH};allocation={MAX_ALLOCATION};",
         direction as u8
     );
+    let mut digest = Sha256::new();
+    digest.update(prefix);
+    digest.update(layout);
     use std::fmt::Write;
     let mut hex = String::with_capacity(64);
-    for byte in Sha256::digest(contract) {
+    for byte in digest.finalize() {
         write!(hex, "{byte:02x}").expect("format into string");
     }
     hex
@@ -82,20 +120,17 @@ macro_rules! registry {
             $($($variant($ty<'a>)),+,)+
         }
 
-        pub static REGISTRY: LazyLock<Vec<Entry>> = LazyLock::new(|| {
+        static DEFINITIONS: LazyLock<Vec<Definition>> = LazyLock::new(|| {
             let mut entries = Vec::new();
             check_ids(&[$($id),+]).expect("unique Postcard IDs");
             $(
                 let mut revisions = std::collections::BTreeSet::new();
                 $(
                     assert!($revision != 0 && revisions.insert($revision), "reused revision");
-                    let layout = $ty::layout();
-                    let direction = Direction::$dir;
-                    entries.push(Entry {
-                        id: $id, name: stringify!($name), direction, required: $required,
+                    entries.push(Definition {
+                        id: $id, name: stringify!($name), direction: Direction::$dir, required: $required,
                         revision: $revision,
-                        identity: identity($id, stringify!($name), direction, $revision, &layout),
-                        layout,
+                        layout: |_, out| $ty::write_layout(out),
                         route: None, decode: |_, r| Ok(Packet::$variant($ty::read(r, 0)?)),
                     });
                 )+
@@ -108,12 +143,15 @@ macro_rules! registry {
             pub fn key(&self) -> (u16, u16) {
                 match self { Self::Individual(m) => m.key, $($(Self::$variant(_) => ($id, $revision)),+,)+ }
             }
-            fn encode(&self, entry: &Entry) -> Result<Vec<u8>> {
+            fn encode(&self, entry: &Definition) -> Result<Vec<u8>> {
                 match self { Self::Individual(m) => m.encode(entry), $($(Self::$variant(body) => encode_body(entry, body)),+,)+ }
             }
         }
     }
 }
+
+pub static REGISTRY: LazyLock<Vec<Entry>> =
+    LazyLock::new(|| DEFINITIONS.iter().map(Definition::expand).collect());
 
 registry! {
     1 HostToRunner true Initialize { 1 => Initialize(Initialize) }
@@ -144,13 +182,13 @@ registry! {
     22 HostToRunner false ControlSuccess { 1 => ControlSuccess(ControlSuccess) }
 }
 
-fn encode_body<'a>(entry: &Entry, body: &impl Wire<'a>) -> Result<Vec<u8>> {
+fn encode_body<'a>(entry: &Definition, body: &impl Wire<'a>) -> Result<Vec<u8>> {
     body.check(&mut Budget::for_message(entry.id), 0)
         .context("check Postcard value")?;
     encode_checked(entry, body)
 }
 
-fn encode_checked(entry: &Entry, body: &impl serde::Serialize) -> Result<Vec<u8>> {
+fn encode_checked(entry: &Definition, body: &impl serde::Serialize) -> Result<Vec<u8>> {
     let n = ::postcard::experimental::serialized_size(body).context("measure Postcard body")?;
     let size = CODEC
         .checked_size(ENVELOPE_LEN + n)
@@ -181,9 +219,13 @@ fn payload(codec: FrameCodec, frame: &[u8]) -> Result<&[u8]> {
 }
 
 impl Negotiated {
-    fn entry(&self, direction: Direction, key: (u16, u16)) -> Result<&'static Entry> {
+    fn entry(&self, direction: Direction, key: (u16, u16)) -> Result<&'static Definition> {
         ensure!(self.has(key.0, key.1), "unnegotiated message or revision");
-        let entries = if key.0 < 30 { &REGISTRY } else { &MESSAGES };
+        let entries = if key.0 < 30 {
+            &DEFINITIONS
+        } else {
+            &messages::DEFINITIONS
+        };
         let index = entries
             .binary_search_by_key(&key, |e| (e.id, e.revision))
             .ok()
