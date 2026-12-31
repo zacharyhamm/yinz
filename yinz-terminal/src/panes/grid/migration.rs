@@ -109,8 +109,18 @@ struct AlternateState {
     lines_above: Vec<RowState>,
     viewport: Vec<RowState>,
     cursor: Cursor,
+    #[serde(default)]
+    tabstops: Option<ScreenTabStops>,
     supports_kitty_keyboard_protocol: bool,
 }
+
+#[derive(Serialize, Deserialize)]
+struct ScreenTabStops {
+    normal_width: usize,
+    normal_stops: BTreeSet<usize>,
+    widest_alternate_width: usize,
+}
+
 type PlaceholderState = (usize, Option<u16>, Option<u16>, Option<u16>);
 
 // Completed chunks can differ from the live viewport during synchronized output.
@@ -506,6 +516,11 @@ impl Grid {
                 lines_above: hidden_rows(&alternate.lines_above, &mut palettes, &links),
                 viewport: hidden_rows(&alternate.viewport, &mut palettes, &links),
                 cursor: alternate.cursor.clone(),
+                tabstops: Some(ScreenTabStops {
+                    normal_width: alternate.horizontal_tabstops.columns,
+                    normal_stops: alternate.horizontal_tabstops.iter().collect(),
+                    widest_alternate_width: self.horizontal_tabstops.columns,
+                }),
                 supports_kitty_keyboard_protocol: alternate.supports_kitty_keyboard_protocol,
             });
         let lock_renders = self.is_mid_frame();
@@ -665,10 +680,26 @@ impl Grid {
         let lines_above = empty_scrollback.restore(lines_above, state.width);
         let viewport = restore_rows(state.viewport, &palettes, &links)?;
         let lines_below = restore_rows(state.lines_below, &palettes, &links)?;
+        let mut tabstop_width = state.width;
         let alternate = state
             .alternate
             .map(|mut alternate| -> Result<AlternateScreenState> {
                 remap_styles(&mut alternate.cursor.pending_styles, &links)?;
+                let normal_stops = if let Some(stops) = alternate.tabstops {
+                    anyhow::ensure!(
+                        stops.normal_width > 0
+                            && stops.widest_alternate_width >= stops.normal_width.max(state.width),
+                        "invalid terminal tab stop widths"
+                    );
+                    tabstop_width = stops.widest_alternate_width;
+                    TabStops::restore(stops.normal_width, stops.normal_stops)
+                } else {
+                    // Older snapshots only saved the active stops and reset to defaults on exit.
+                    if let Some(&last) = state.horizontal_tabstops.last() {
+                        tabstop_width = tabstop_width.max(last);
+                    }
+                    TabStops::new(state.width)
+                };
                 let (sixel_grid, kitty_grid) = self.new_image_grids();
                 Ok(AlternateScreenState::new(
                     empty_scrollback.restore(
@@ -677,6 +708,7 @@ impl Grid {
                     ),
                     restore_rows(alternate.viewport, &palettes, &links)?,
                     alternate.cursor,
+                    normal_stops,
                     sixel_grid,
                     kitty_grid,
                     alternate.supports_kitty_keyboard_protocol,
@@ -724,15 +756,7 @@ impl Grid {
         self.changed_colors = changed_colors;
         self.agent_theme.active = active;
         self.agent_theme.palettes = palettes.iter().map(Rc::downgrade).collect();
-        // A resize on the alternate screen keeps the stops made for the earlier width. The snapshot
-        // does not say if there was one, so leaving that screen sets the default stops.
-        let made_for = if self.alternate_screen_state.is_some() {
-            0
-        } else {
-            state.width
-        };
-        self.horizontal_tabstops =
-            TabStops::restore(made_for, state.width, state.horizontal_tabstops);
+        self.horizontal_tabstops = TabStops::restore(tabstop_width, state.horizontal_tabstops);
         self.cursor = state.cursor;
         self.cursor_is_hidden = state.cursor_is_hidden;
         self.saved_cursor_position = state.saved_cursor_position;

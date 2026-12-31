@@ -166,6 +166,7 @@ impl Grid {
                     lines_above: primary.lines_above.clone(),
                     viewport: primary.viewport.clone(),
                     cursor: primary.cursor.clone(),
+                    horizontal_tabstops: primary.horizontal_tabstops.clone(),
                     sixel_grid: primary.sixel_grid.read_ahead(cell.clone()),
                     kitty_grid: primary.kitty_grid.read_ahead(cell, kitty_images),
                     supports_kitty_keyboard_protocol: primary.supports_kitty_keyboard_protocol,

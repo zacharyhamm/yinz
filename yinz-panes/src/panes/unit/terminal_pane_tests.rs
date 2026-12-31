@@ -4455,7 +4455,7 @@ fn warp_snapshot_refuses_out_of_bounds_cursor_after_fullscreen_shrink() {
 fn assert_same_size_warp_preserves_margins_and_tab_stops(alternate_screen: bool) {
     let mut source = agent_pane();
     if alternate_screen {
-        source.handle_pty_bytes(b"\x1b[?1049h".to_vec());
+        source.handle_pty_bytes(b"\x1b[3g\x1b[4G\x1bH\r\x1b[?1049h".to_vec());
     }
     for row in 1..=20 {
         source.handle_pty_bytes(format!("\x1b[{row};1Hrow {row}").into_bytes());
@@ -4480,6 +4480,12 @@ fn assert_same_size_warp_preserves_margins_and_tab_stops(alternate_screen: bool)
     assert_eq!(lines[2].trim_end(), "row 4");
     assert_eq!(lines[9].trim_end(), "");
     assert_eq!(lines[10].trim_end(), "row 11");
+    if alternate_screen {
+        for pane in [&mut source, &mut destination] {
+            pane.handle_pty_bytes(b"\x1b[?1049l\r\tX\r\n\tY".to_vec());
+            assert_eq!(pane.grid.dump_screen(false), "   X\n   Y");
+        }
+    }
 }
 
 #[test]
@@ -4706,8 +4712,8 @@ fn web_terminal_snapshot_replays_cells_and_cursor_in_xterm() {
 fn web_terminal_modes_and_live_alternate_replays_cells_and_cursor_in_xterm() {
     use serde_json::json;
 
-    let replay = |writes: &[(&[u8], bool)]| {
-        let mut pane = make_web_terminal_pane(8, 4);
+    let replay = |cols, writes: &[(&[u8], bool)]| {
+        let mut pane = make_web_terminal_pane(cols, 4);
         let mut cursor = None;
         let mut steps = Vec::new();
         for &(bytes, snapshot) in writes {
@@ -4730,19 +4736,37 @@ fn web_terminal_modes_and_live_alternate_replays_cells_and_cursor_in_xterm() {
         json!({"steps": steps})
     };
     run_xterm_replay(json!({
-        "replacement_modes": replay(&[
+        "replacement_modes": replay(8, &[
             (b"top\r\nxyz\x1b[?25l\x1b[20h", true),
             (b"\x1b[?25h\x1b[20l", true),
             (b"\nX", false),
             (b"\x1b[?25l\x1b[20h", true),
         ]),
-        "live_alternate": replay(&[
+        "live_alternate": replay(8, &[
             (b"stay\r\nsecond\x1b[3;5H", true),
             (b"\x1b[?10", false),
             (b"49hA\x1b7B", false),
             (b"\x1b[?1049hC", false),
             (b"\x1b8D", false),
             (b"\x1b[?1049l", false),
+        ]),
+        "live_alternate_tabs": replay(20, &[
+            (b"", true),
+            (b"\x1b[?1049h\x1b[3g\x1b[4G\x1bH\r\x1b[?1049l\r\tX\r\n\tY", false),
+            (b"", true),
+        ]),
+        "cleared_alternate_tabs": replay(20, &[
+            (b"", true),
+            (b"\x1b[?1049h\x1b[3g\x1b[?1049l\r\tX\r\n\tY", false),
+            (b"", true),
+        ]),
+        "snapshot_alternate_tabs": replay(20, &[
+            (b"\x1b[3g\x1b[4G\x1bH\r", true),
+            (b"\x1b[?1049h\tA", false),
+            (b"\x1b[3g\x1b[6G\x1bH\r", true),
+            (b"\tB", false),
+            (b"\x1b[?1049l\r\tX\r\n\tY", false),
+            (b"", true),
         ]),
     }));
 }

@@ -784,6 +784,55 @@ fn custom_tab_stops_survive_migration_and_web_replay() {
 }
 
 #[test]
+fn migration_keeps_cleared_alternate_tab_stops_and_custom_normal_stops() {
+    for width in [20, 28] {
+        let mut original = grid(b"\x1b[3g\x1b[4G\x1bH\r\x1b[?1049h");
+        original.change_size(5, width);
+        vte::Parser::new().advance(&mut original, b"\x1b[3g");
+        original.change_size(5, 10);
+        let mut restored = grid(b"");
+        restored
+            .restore_migration_state(original.migration_state().unwrap())
+            .unwrap();
+        for mut candidate in [original, restored] {
+            candidate.change_size(5, width);
+            let mut parser = vte::Parser::new();
+            parser.advance(&mut candidate, b"\r\tX\r\n\tY");
+            let gap = " ".repeat(width - 1);
+            assert_eq!(candidate.dump_screen(false), format!("{gap}X\n{gap}Y"));
+            candidate.change_size(5, 20);
+            parser.advance(&mut candidate, b"\x1b[?1049l\r\tX\r\n\tY");
+            assert_eq!(candidate.dump_screen(false), "   X\n   Y");
+        }
+    }
+}
+
+#[test]
+fn legacy_alternate_tab_stops_restore_active_edits_and_default_on_exit() {
+    let original = grid(b"\x1b[?1049h\x1b[3g\x1b[4G\x1bH");
+    let mut saved = original.migration_state().unwrap();
+    saved["alternate"]
+        .as_object_mut()
+        .unwrap()
+        .remove("tabstops");
+    let mut restored = grid(b"");
+    restored.restore_migration_state(saved).unwrap();
+    let mut parser = vte::Parser::new();
+    parser.advance(&mut restored, b"\r\t");
+    assert_eq!(restored.cursor.x, 3);
+    parser.advance(&mut restored, b"\x1b[?1049l\r\t");
+    assert_eq!(restored.cursor.x, 8);
+
+    // A previous alternate-screen resize could leave offscreen stops in the normal buffer.
+    let mut saved = restored.migration_state().unwrap();
+    saved["horizontal_tabstops"] = serde_json::json!([3, 24]);
+    restored.restore_migration_state(saved).unwrap();
+    restored.force_change_size(5, 20);
+    parser.advance(&mut restored, b"\r\t");
+    assert_eq!(restored.cursor.x, 3);
+}
+
+#[test]
 fn alternate_screen_resize_retains_offscreen_tab_stops_on_migration() {
     let mut original = grid(b"\x1b[?1049h");
     original.change_size(5, 8);
@@ -814,13 +863,17 @@ fn leaving_a_migrated_alternate_screen_gives_a_new_width_its_tab_stops() {
     for columns in [7, 12] {
         let mut original = grid(b"");
         original.change_size(5, columns);
+        if columns == 12 {
+            parser.advance(&mut original, b"\x1b[3g\x1b[4G\x1bH\r");
+        }
         parser.advance(&mut original, b"\x1b[?1049h");
         original.change_size(5, 20);
+        let web = grid(original.web_terminal_snapshot().unwrap().as_bytes());
         let mut restored = grid(b"");
         restored
             .restore_migration_state(original.migration_state().unwrap())
             .unwrap();
-        for mut candidate in [original, restored] {
+        for mut candidate in [original, restored, web] {
             parser.advance(&mut candidate, b"\x1b[?1049l");
             let stops: Vec<_> = candidate.horizontal_tabstops.iter().collect();
             assert_eq!(stops, [8, 16], "entered with {columns} columns");

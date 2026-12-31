@@ -591,10 +591,7 @@ fn default_tabstops(columns: usize) -> impl Iterator<Item = usize> {
 /// On the first edit, keep the actual columns in sorted order.
 #[derive(Clone)]
 struct TabStops {
-    /// The width they were made for, or 0 if a snapshot could not tell. A resize on the
-    /// alternate screen changes the pane's width and not this.
-    made_for: usize,
-    /// The widest that the screen has been with them. A narrower one keeps the stops beyond it.
+    /// Normal screen width, or the widest width visited on the alternate screen.
     columns: usize,
     custom: Option<Vec<usize>>,
 }
@@ -602,17 +599,14 @@ struct TabStops {
 impl TabStops {
     fn new(columns: usize) -> Self {
         Self {
-            made_for: columns,
             columns,
             custom: None,
         }
     }
 
-    fn restore(made_for: usize, width: usize, stops: BTreeSet<usize>) -> Self {
-        let columns = stops.last().map_or(width, |&stop| stop.max(width));
+    fn restore(columns: usize, stops: BTreeSet<usize>) -> Self {
         let regular = stops.iter().copied().eq(default_tabstops(columns));
         Self {
-            made_for,
             columns,
             custom: (!regular).then(|| stops.into_iter().collect()),
         }
@@ -2065,8 +2059,8 @@ impl Grid {
         self.kitty_ensure_anchors();
         let unused_rows = self.unused_rows_at_bottom();
         let cursors = if new_columns != self.width || wrap_again {
-            // Not `self.width`, which the alternate screen changes without making new stops.
-            if self.horizontal_tabstops.made_for != new_columns {
+            // The alternate screen may have changed the pane width while these stops were saved.
+            if self.horizontal_tabstops.columns != new_columns {
                 self.horizontal_tabstops = TabStops::new(new_columns);
             }
             // Erasing scrollback can leave the viewport starting in a wrapped line. Its
@@ -5103,15 +5097,17 @@ pub struct AlternateScreenState {
     lines_above: LinesAbove,
     viewport: VecDeque<Row>,
     cursor: Cursor,
+    horizontal_tabstops: TabStops,
     sixel_grid: SixelGrid,
     kitty_grid: KittyGrid,
     supports_kitty_keyboard_protocol: bool,
 }
 impl AlternateScreenState {
-    pub fn new(
+    fn new(
         lines_above: LinesAbove,
         viewport: VecDeque<Row>,
         cursor: Cursor,
+        horizontal_tabstops: TabStops,
         sixel_grid: SixelGrid,
         kitty_grid: KittyGrid,
         supports_kitty_keyboard_protocol: bool,
@@ -5120,6 +5116,7 @@ impl AlternateScreenState {
             lines_above,
             viewport,
             cursor,
+            horizontal_tabstops,
             sixel_grid,
             kitty_grid,
             supports_kitty_keyboard_protocol,

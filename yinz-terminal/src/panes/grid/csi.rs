@@ -419,6 +419,7 @@ impl Grid {
                                 &mut self.kitty.grid,
                                 &mut self.supports_kitty_keyboard_protocol,
                             );
+                            self.horizontal_tabstops = alternate_screen_state.horizontal_tabstops;
                         }
                         self.alternate_screen_state = None;
                         self.invalidate_scroll_offset();
@@ -537,6 +538,10 @@ impl Grid {
                             current_lines_above,
                             current_viewport,
                             current_cursor,
+                            std::mem::replace(
+                                &mut self.horizontal_tabstops,
+                                super::TabStops::new(self.width),
+                            ),
                             alternate_sixelgrid,
                             alternate_kittygrid,
                             current_supports_kitty_keyboard_protocol,

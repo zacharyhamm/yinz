@@ -291,7 +291,8 @@ fn widening_the_alternate_screen_gives_only_the_new_columns_default_tab_stops() 
     }
 
     // The program moved its stops. Column 16 is new, and 8 is not.
-    let mut grid = create_grid_with_size_and_raw(4, 16, b"\x1b[3g\x1b[4G\x1bH\x1b[?1049h");
+    let mut grid = create_grid_with_size_and_raw(4, 16, b"\x1b[3g\x1b[6G\x1bH\x1b[?1049h");
+    feed_bytes(&mut grid, b"\x1b[3g\x1b[4G\x1bH");
     grid.force_change_size(4, 24);
     assert!(grid.horizontal_tabstops.iter().eq([3, 16, 24]));
     // A stop cleared there stays cleared when the pane is narrow for a while.
@@ -302,7 +303,7 @@ fn widening_the_alternate_screen_gives_only_the_new_columns_default_tab_stops() 
     // Back at the first width, as after a zoom, the shell still has its own stops.
     grid.force_change_size(4, 16);
     feed_bytes(&mut grid, b"\x1b[?1049l\r\t");
-    assert_eq!(grid.cursor.x, 3);
+    assert_eq!(grid.cursor.x, 5);
     feed_bytes(&mut grid, b"\t");
     assert_eq!(grid.cursor.x, 15);
 }

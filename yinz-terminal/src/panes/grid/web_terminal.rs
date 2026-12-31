@@ -1,6 +1,6 @@
 use super::{
     calculate_row_display_height, rgb_to_hex_string, CharsetIndex, Cursor, Grid, MouseMode,
-    MouseTracking, Row, StandardCharset,
+    MouseTracking, Row, StandardCharset, TabStops,
 };
 use std::{collections::VecDeque, fmt::Write};
 
@@ -83,20 +83,19 @@ impl Grid {
             vt.push_str(text.strip_prefix("\n\r").unwrap_or(&text));
             Some(())
         };
-        let restore_tabstops = |vt: &mut String| -> Option<()> {
+        let restore_tabstops = |vt: &mut String, stops: &TabStops| -> Option<()> {
             vt.push_str("\x1b[3g");
-            for stop in self
-                .horizontal_tabstops
-                .iter()
-                .take_while(|&x| x < self.width)
-            {
+            for stop in stops.iter().take_while(|&x| x < self.width) {
                 write!(vt, "\x1b[{}G\x1bH", stop + 1).ok()?;
             }
             Some(())
         };
         if let Some(normal) = &self.alternate_screen_state {
             buffer(&mut vt, &normal.lines_above, &normal.viewport, None)?;
-            restore_tabstops(&mut vt)?;
+            // Match the normal screen's reflow on exit at a different width.
+            if normal.horizontal_tabstops.columns == self.width {
+                restore_tabstops(&mut vt, &normal.horizontal_tabstops)?;
+            }
             restore_charsets(&mut vt, &normal.cursor, self.active_charset);
             write!(
                 vt,
@@ -113,7 +112,7 @@ impl Grid {
             &self.viewport,
             Some(&self.lines_below),
         )?;
-        restore_tabstops(&mut vt)?;
+        restore_tabstops(&mut vt, &self.horizontal_tabstops)?;
         let (top, bottom) = self.scroll_region;
         write!(vt, "\x1b[{};{}r", top + 1, bottom + 1).ok()?;
         let origin = if self.origin_mode {
