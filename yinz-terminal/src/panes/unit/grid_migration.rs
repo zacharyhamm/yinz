@@ -363,6 +363,27 @@ fn a_frame_that_begins_before_the_first_render_does_not_blank_a_restored_grid() 
 }
 
 #[test]
+fn migration_keeps_the_completed_frame_cursor_with_its_cell() {
+    let mut original = grid(b"old");
+    let mut parser = vte::Parser::new();
+    original.render(0, 0, &Style::default()).unwrap();
+    parser.advance(&mut original, b"\x1b[?2026h\x1b[3;2HX\x08\x1b[6 q");
+    assert!(original.render(0, 0, &Style::default()).unwrap().is_none());
+    parser.advance(&mut original, b"\x1b[?2026l\x1b[?2026hY\x1b[H\x1b[?25l");
+    let mut restored = grid(b"");
+    restored
+        .restore_migration_state(original.migration_state().unwrap())
+        .unwrap();
+    let cursor = restored.frame_cursor().unwrap();
+    assert_eq!((cursor.x, cursor.y, cursor.visible), (1, 2, Some(true)));
+    assert_eq!(cursor.shape.get_csi_str(), "\x1b[6 q");
+    assert_eq!(
+        restored.frame_cell(cursor.x, cursor.y).unwrap().1.character,
+        'X'
+    );
+}
+
+#[test]
 fn migration_repaints_the_completed_frame_until_synchronized_output_ends() {
     let mut original = grid(b"\x1b[31mcompleted frame");
     original

@@ -1406,7 +1406,8 @@ impl TerminalPaneOps for TerminalPane {
             // one under the pty cursor (a keyboard selection moves the cursor to its live end)
             let mut character_under_cursor = self
                 .grid
-                .get_character_at(cursor_x, cursor_y)
+                .frame_cell(cursor_x, cursor_y)
+                .map(|(_, cell)| cell.clone())
                 .unwrap_or(EMPTY_TERMINAL_CHARACTER);
             character_under_cursor.styles.update(|styles| {
                 styles.background = Some(cursor_color.into());
@@ -1975,7 +1976,10 @@ impl Pane for TerminalPane {
         self.active_at = time;
     }
     fn cursor_shape_csi(&self) -> String {
-        self.grid.cursor_shape().get_csi_str().to_string()
+        self.grid
+            .frame_cursor()
+            .map(|cursor| cursor.shape.get_csi_str().to_string())
+            .unwrap_or_default()
     }
     fn set_selection_options(&mut self, osc133_command_selection: bool, word_separators: &str) {
         self.grid
@@ -2834,7 +2838,8 @@ impl TerminalPane {
             // do not render cursor if there's no room for it
             return None;
         }
-        self.grid.cursor_coordinates()
+        let cursor = self.grid.frame_cursor()?;
+        Some((cursor.x, cursor.y, cursor.visible?))
     }
     /// Keep how the command's run ended for whoever waits for this pane, and let them go if that
     /// is what they wait for. A run ended by a signal has no exit status: it has exited, and not

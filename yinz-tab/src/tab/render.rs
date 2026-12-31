@@ -490,9 +490,7 @@ impl Tab {
                 continue;
             };
             let z_index = self.active_pane_z_index(client);
-            if !self.active_terminal_is_mid_frame(client).unwrap_or(false)
-                && output.cursor_is_visible(x, y, z_index, client)
-            {
+            if output.cursor_is_visible(x, y, z_index, client) {
                 output.protect_translucent_cursor_cell(client, x, y, z_index);
             }
         }
@@ -1141,17 +1139,7 @@ impl Tab {
                         active_pane_z_index,
                         client_id,
                     );
-                    let active_terminal_is_mid_frame = self
-                        .active_terminal_is_mid_frame(client_id)
-                        .unwrap_or(false);
-
-                    if active_terminal_is_mid_frame {
-                        // The active terminal is part-way through drawing a frame, so its cursor
-                        // is jumping around and must not be shown. On a host that presents frames
-                        // atomically nothing hid it earlier, so say so here. The next frame
-                        // must restore its position and shape from scratch.
-                        self.hide_host_cursor(output, client_id, memo_key);
-                    } else if not_occluded && is_cursor_visible {
+                    if not_occluded && is_cursor_visible {
                         let desired_cursor_shape = self
                             .get_active_pane(client_id)
                             .map(|ap| ap.cursor_shape_csi())
@@ -1248,9 +1236,6 @@ impl Tab {
     /// Give the output the focused pane's cursor in its own grid. Whether the frame's cursor is
     /// visible, or covered, does not matter here: the window clips this one itself.
     fn submit_pane_grid_cursor(&self, output: &mut Output, client: ClientId) {
-        if self.active_terminal_is_mid_frame(client).unwrap_or(false) {
-            return;
-        }
         if let Some(id) = self.get_active_pane_id(client)
             && let Some(pane) = self.rendered_pane(id)
             && let Some(cursor) = pane.client_grid_cursor(client)

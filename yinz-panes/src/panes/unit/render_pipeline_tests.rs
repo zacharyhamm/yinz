@@ -1002,6 +1002,38 @@ fn an_enlarged_shell_sends_each_image_once() {
 }
 
 #[test]
+fn partial_sixel_does_not_block_completed_frames() {
+    for (first_image, terminator, count) in [("", "", 0), ("\x1b[2;1H\x1bPq~", "\x1b\\", 1)] {
+        let mut surface = Surface::new(&[geom(0, 0, 20, 8)]);
+        let pane = &mut surface.panes[0];
+        pane.handle_pty_bytes(b"old".to_vec());
+        pane.render(None).unwrap().unwrap();
+        pane.handle_pty_bytes(format!("\x1b[?2026h\x1b[HA{first_image}").into_bytes());
+        assert!(pane.render(None).unwrap().is_none());
+        for (end_image, finished, next, expected) in [
+            (terminator, 'A', "B\x1b[3;1H", count),
+            ("\x1b\\", 'B', "C\x1b[4;1H", count + 1),
+        ] {
+            pane.handle_pty_bytes(
+                format!("{end_image}\x1b[?2026l\x1b[?2026h\x1b[H{next}\x1bPq~").into_bytes(),
+            );
+            let (text, _, images, _) = pane.render(None).unwrap().unwrap();
+            assert_eq!(text[0].terminal_characters[0].character, finished);
+            assert_eq!(images.len(), expected);
+            assert!(pane.render(None).unwrap().is_none());
+        }
+        pane.handle_pty_bytes(b"\x1b\\\x1b[?2026l".to_vec());
+        let (text, ..) = pane.render(None).unwrap().unwrap();
+        assert_eq!(text[0].terminal_characters[0].character, 'C');
+
+        pane.handle_pty_bytes(b"\x1b[5;1H\x1bPq~".to_vec());
+        assert!(pane.render(None).unwrap().is_none());
+        pane.handle_pty_bytes(b"\x1b\\".to_vec());
+        assert!(!pane.render(None).unwrap().unwrap().2.is_empty());
+    }
+}
+
+#[test]
 fn a_repaint_during_synchronized_output_keeps_an_enlarged_shells_images() {
     let mut surface = Surface::new(&[geom(0, 0, 40, 20)]);
     let pane = &mut surface.panes[0];

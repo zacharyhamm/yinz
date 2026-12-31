@@ -142,22 +142,11 @@ impl TerminalPane {
     /// even while the application hides the cursor, and a cursor waiting to wrap is on the last
     /// column.
     fn cursor_cells(&self) -> Option<(Span<usize>, Span<usize>)> {
-        let (x, y) = match self.grid.cursor_coordinates() {
-            Some((x, y, _)) => (x, y),
-            None => {
-                let (x, y) = self.grid.selection_cursor_coordinates()?;
-                (x.min(self.grid.width().checked_sub(1)?), y)
-            },
-        };
-        let index = |x| self.grid.get_absolute_character_index(x, y);
-        let wide = self
-            .grid
-            .get_character_at(x, y)
-            .is_some_and(|character| character.width() > 1);
-        let columns = match wide {
-            true if x > 0 && index(x - 1) == index(x) => x - 1..x + 1,
-            true => x..x + 2,
-            false => x..x + 1,
+        let cursor = self.grid.frame_cursor()?;
+        let (x, y) = (cursor.x, cursor.y);
+        let columns = match self.grid.frame_cell(x, y) {
+            Some((start, cell)) => start..start + cell.width(),
+            None => x..x + 1,
         };
         Some((columns, y..y + 1))
     }
@@ -215,6 +204,9 @@ impl TerminalPane {
     /// The cells a client's view follows: the moving end of a keyboard selection, else the last
     /// jump unless the client left it, else the cursor.
     fn followed_cells(&self, client: ClientId) -> Option<(Span<usize>, Span<usize>)> {
+        if self.grid.is_mid_frame() && self.grid.frame_cursor().is_none() {
+            return None;
+        }
         let left = self.views.get(&client).map_or(0, |view| view.left_jump);
         let jump = self
             .jump
@@ -246,10 +238,7 @@ impl TerminalPane {
         {
             return;
         }
-        // Synchronized output moves the cursor about before the frame it draws is complete.
-        let cursor = (!self.grid.is_mid_frame())
-            .then(|| self.followed_cells(client))
-            .flatten();
+        let cursor = self.followed_cells(client);
         let view = self.views.entry(client).or_default();
         let size = view.own_grid.unwrap_or(frame_size);
         if let Some((columns, rows)) = cursor.as_ref().filter(|_| !view.manual) {
@@ -354,12 +343,12 @@ impl TerminalPane {
     }
 
     /// Where a visible cursor belonging to `owner` is for `viewer`. Whether `owner`'s own view
-    /// reaches it does not matter. Nobody has a cursor in a shell they do not see, and synchronized
-    /// output moves the cursor about before the frame it draws is complete.
+    /// reaches it does not matter. Nobody has a cursor in a shell they do not see.
     pub(super) fn cursor_cells_of(&self, viewer: ClientId, owner: ClientId) -> FakeCursorCells {
-        let Some((x, y, true)) = self.cursor_coordinates().filter(|_| {
-            !self.grid.is_mid_frame() && !self.frame_only(owner) && !self.frame_only(viewer)
-        }) else {
+        let Some((x, y, true)) = self
+            .cursor_coordinates()
+            .filter(|_| !self.frame_only(owner) && !self.frame_only(viewer))
+        else {
             return FakeCursorCells::default();
         };
         match self.view_of(viewer) {

@@ -20,6 +20,8 @@ struct Snapshot {
     lock_renders: bool,
     #[serde(default)]
     completed_text: Option<Vec<Vec<ChunkState>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    completed_cursor: Option<FrameCursor>,
     #[serde(default)]
     ui_component_bytes: Option<Vec<u8>>,
     #[serde(default)]
@@ -542,6 +544,7 @@ impl Grid {
             applicable_program_status: self.applicable_program_status.snapshot(),
             lock_renders,
             completed_text,
+            completed_cursor: self.completed_cursor.filter(|_| lock_renders),
             ui_component_bytes: self.ui_component_bytes.clone(),
             nested_frame_bytes: self.nested_frame_bytes.clone(),
             xtgettcap_bytes: self.xtgettcap_bytes.clone(),
@@ -832,6 +835,7 @@ impl Grid {
         self.output_buffer = Default::default();
         self.completed_text = completed_text;
         self.repaint_completed_text_colors();
+        self.completed_cursor = state.completed_cursor.filter(|_| state.lock_renders);
         self.completed_sixel.clear();
         self.completed_kitty.clear();
         self.clear_viewport_before_rendering = true;

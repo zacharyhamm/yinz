@@ -116,9 +116,9 @@ impl Perform for Grid {
     fn put(&mut self, byte: u8) {
         if self.sixel_grid.is_parsing() {
             self.sixel_grid.handle_byte(byte);
-            // we explicitly set this to false here because in the context of Sixel, we only render the
-            // image when it's done, i.e. in the unhook method
-            self.should_render = false;
+            // A locked draw records a missed pass or replays completed output. The new
+            // image stays private to the decoder until unhook.
+            self.should_render = self.render_lock_deadline.is_some();
         } else if self.ui_component_bytes.is_some() {
             append_dcs_payload(&mut self.ui_component_bytes, byte);
         } else if self.nested_frame_bytes.is_some() {

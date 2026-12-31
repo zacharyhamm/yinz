@@ -428,6 +428,57 @@ fn a_fake_cursor_is_not_painted_from_an_unfinished_frame() {
 }
 
 #[test]
+fn a_completed_frame_moves_followers_and_paints_the_finished_cursor() {
+    let mut session = Session::new();
+    session.focused = vec![A];
+    session.draw();
+    session.feed("\x1b[?2026h");
+    session.draw();
+    session.feed("\x1b[8;11HX\x1b[6 q\x1b[?2026l\x1b[?2026h\x1b[8;12HZ\x1b[H\x1b[2 q\x1b[?25l");
+    session.draw();
+    assert_eq!(session.frame(B), (6, 4));
+    assert_eq!(session.shown(B)[3], "ghijXl");
+    assert_eq!(session.cursors(B), [(5, 3)]);
+    assert_eq!(session.pane.cursor_coordinates(Some(A)), Some((5, 3, true)));
+    assert_eq!(session.pane.cursor_shape_csi(), "\x1b[6 q");
+
+    assert!(session.pane.pan_client_view(B, Left));
+    session.draw();
+    assert_eq!(session.frame(B), (3, 4));
+    assert_eq!(session.cursors(B), []);
+    assert!(session.pane.follow_cursor_for_client(B));
+    session.draw();
+    assert_eq!(session.cursors(B), [(5, 3)]);
+
+    session.feed("\x1b[?2026l\x1b[?2026h\x1b[?25h\x1b[8;12H");
+    session.draw();
+    session.assert_shows(B, (0, 0));
+    assert_eq!(session.cursors(B), []);
+    assert_eq!(
+        session.pane.cursor_coordinates(Some(A)),
+        Some((0, 0, false))
+    );
+}
+
+#[test]
+fn a_completed_frame_follows_the_whole_glyph_and_replaces_an_in_view_cursor() {
+    let mut session = Session::new();
+    session.focused = vec![A];
+    session.draw();
+    session.feed("\x1b[?2026h");
+    session.draw();
+    session.feed("\x1b[3;2H\x1b[?2026l\x1b[?2026h\x1b[3;2HZ\x1b[H");
+    session.draw();
+    session.assert_shows(B, (0, 0));
+    assert_eq!(session.cursors(B), [(1, 2)]);
+    session.feed("\x1b[1;6H界\x1b[1;6H\x1b[?2026l\x1b[?2026h\x1b[2J\x1b[H");
+    session.draw();
+    assert_eq!(session.frame(B), (1, 0));
+    assert_eq!(session.shown(B)[0], "bcde界");
+    assert_eq!(session.cursors(B), [(4, 0)]);
+}
+
+#[test]
 fn a_watchers_replay_moves_no_view_and_clears_no_fake_cursor() {
     let mut session = Session::new();
     session.focused = vec![A];

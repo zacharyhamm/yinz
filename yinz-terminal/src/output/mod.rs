@@ -2574,7 +2574,7 @@ impl CharacterChunk {
         }
         width
     }
-    fn prefix_by_width(&self, mut remaining_width: usize) -> (usize, usize) {
+    pub(crate) fn prefix_by_width(&self, mut remaining_width: usize) -> (usize, usize) {
         let end = self
             .terminal_characters
             .iter()

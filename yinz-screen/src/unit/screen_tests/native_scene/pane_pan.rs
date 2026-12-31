@@ -738,6 +738,27 @@ fn a_watcher_sees_what_the_client_it_follows_panned_to() {
 }
 
 #[test]
+fn a_completed_frame_positions_the_native_grid_and_watcher_cursors() {
+    let mut rig = Rig::compact();
+    rig.watch();
+    rig.output("\x1b[?2026h\x1b[40;78H\x1b[6 q");
+    assert_eq!(rig.frame_cursor(WATCHER), None);
+    rig.output("\x1b[?2026l\x1b[?2026h\x1b[H\x1b[2 q\x1b[?25l");
+    for client in [NATIVE, WATCHER] {
+        assert_eq!(rig.frame_cursor(client), Some((38, 19)));
+    }
+    let cursor = rig.entry(NATIVE).1.cursor.unwrap();
+    assert_eq!((cursor.x, cursor.y, cursor.visible), (77, 39, true));
+    assert_eq!(
+        cursor.shape_kind(),
+        yinz_types::structured_render::CURSOR_SHAPE_BEAM
+    );
+    rig.output("\x1b[?2026l");
+    assert_eq!(rig.frame_cursor(WATCHER), None);
+    assert_eq!(rig.entry(NATIVE).1.cursor, None);
+}
+
+#[test]
 fn a_pan_during_synchronized_output_reaches_only_its_client() {
     let mut rig = Rig::compact();
     rig.attach(ANSI);

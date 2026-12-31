@@ -947,6 +947,15 @@ pub struct UnrenderedChanges {
     link_refreshes: u64,
 }
 
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct FrameCursor {
+    pub x: usize,
+    pub y: usize,
+    // A pending wrap follows the last column without positioning the host cursor.
+    pub visible: Option<bool>,
+    pub shape: CursorShape,
+}
+
 pub struct Grid {
     lines_above: LinesAbove,
     pub(crate) viewport: VecDeque<Row>,
@@ -981,6 +990,7 @@ pub struct Grid {
     deferred_sync_render: bool,
     // Completed content: synchronized output may mutate the viewport before a forced repaint.
     completed_text: Vec<Vec<CharacterChunk>>,
+    completed_cursor: Option<FrameCursor>,
     provisional_budget: Option<ProvisionalTextBudget>,
     provisional_text: Option<ProvisionalText>,
     provisional_inherited: bool,
@@ -1445,6 +1455,7 @@ impl Grid {
             render_lock_deadline: None,
             deferred_sync_render: false,
             completed_text: vec![],
+            completed_cursor: None,
             provisional_budget: None,
             provisional_text: None,
             provisional_inherited: false,
@@ -2815,6 +2826,12 @@ impl Grid {
                 chunk
             })
             .collect();
+        // Only a finished update owed to viewers supplies a cursor during the next lock.
+        self.completed_cursor = if cache_only {
+            self.frame_cursor()
+        } else {
+            None
+        };
         // OutputBuffer emits complete rows. Cache all palette spans of each changed row.
         self.completed_text.resize_with(self.height, Vec::new);
         character_chunks = character_chunks
@@ -2847,6 +2864,43 @@ impl Grid {
             sixel_image_chunks,
             kitty_image_chunks,
         )
+    }
+    /// The cursor for the rows a pane can present, never the one drawing an unfinished update.
+    pub fn frame_cursor(&self) -> Option<FrameCursor> {
+        if self.render_lock_deadline.is_some() {
+            return self
+                .completed_cursor
+                .filter(|c| c.x < self.width && c.y < self.height);
+        }
+        let (x, y, visible) = match self.cursor_coordinates() {
+            Some((x, y, visible)) => (x, y, Some(visible)),
+            None => {
+                let (x, y) = self.selection_cursor_coordinates()?;
+                (x.min(self.width.checked_sub(1)?), y, None)
+            },
+        };
+        Some(FrameCursor {
+            x,
+            y,
+            visible,
+            shape: self.cursor_shape(),
+        })
+    }
+    /// First column and glyph at a cell of the same frame as the cursor.
+    pub fn frame_cell(&self, x: usize, y: usize) -> Option<(usize, &TerminalCharacter)> {
+        if self.render_lock_deadline.is_some() {
+            let chunk = self
+                .completed_text
+                .get(y)?
+                .iter()
+                .rev()
+                .find(|chunk| chunk.x <= x)?;
+            let (index, inside) = chunk.prefix_by_width(x - chunk.x);
+            return Some((x - inside, chunk.terminal_characters.get(index)?));
+        }
+        let row = self.viewport.get(y)?;
+        let (index, start) = row.character_index_and_start_column(x);
+        Some((start, row.columns.get(index)?))
     }
     /// Returns the cursor position and whether it is visible.
     /// The position is returned unconditionally (as long as the cursor is within
@@ -4480,6 +4534,7 @@ impl Grid {
         // The reset drops the frame that viewers were owed. They get the next one instead.
         self.deferred_sync_render |= std::mem::take(&mut self.repaint_completed_text);
         self.completed_text.clear();
+        self.completed_cursor = None;
         self.clear_completed_sixel();
         self.completed_kitty.clear();
     }
