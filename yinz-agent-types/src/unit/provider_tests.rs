@@ -339,7 +339,7 @@ fn command_declarations_are_optional_validated_and_omitted_when_unset() {
         .unwrap();
         descriptor
     };
-    for command in ["/new", ":session new", &"n".repeat(128)] {
+    for command in ["/new", "/session new", &format!("/{}", "n".repeat(127))] {
         let mut descriptor = declare(command);
         descriptor.validate().unwrap();
         let json = serde_json::to_string(&descriptor).unwrap();
@@ -351,7 +351,19 @@ fn command_declarations_are_optional_validated_and_omitted_when_unset() {
         descriptor.clear_negotiated_fields();
         assert_eq!(descriptor, plain);
     }
-    for command in ["", " /new", "/new ", "/new\n", "/a\tb", &"n".repeat(129)] {
+    // The web app recognizes a command by its slash, so a reset without one would bypass it.
+    for command in [
+        "",
+        "/",
+        "/ new",
+        "new",
+        ":new",
+        " /new",
+        "/new ",
+        "/new\n",
+        "/a\tb",
+        &format!("/{}", "n".repeat(128)),
+    ] {
         let error = declare(command).validate().unwrap_err();
         assert!(error.contains("reset command"), "{command:?}: {error}");
     }

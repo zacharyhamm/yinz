@@ -198,7 +198,8 @@ pub struct AgentInput {
     /// Left out of JSON when unset, because released readers reject unknown fields.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub slash_commands: bool,
-    /// The exact text that starts a new conversation in place. Left out of JSON when unset.
+    /// The exact slash command that starts a new conversation in place. The web app recognizes
+    /// commands by their slash. Left out of JSON when unset.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(required))]
     pub reset_command: Option<String>,
@@ -414,12 +415,14 @@ impl AgentProvider {
             .input
             .as_ref()
             .and_then(|input| input.reset_command.as_deref())
-            && (command.is_empty()
+            && (command
+                .strip_prefix('/')
+                .is_none_or(|name| name.is_empty() || name.starts_with(char::is_whitespace))
                 || command.len() > 128
-                || command.trim() != command
+                || command.trim_end() != command
                 || command.chars().any(char::is_control))
         {
-            return Err("agent reset command must be 1 to 128 bytes on one line without surrounding whitespace".into());
+            return Err("agent reset command must be a slash command of at most 128 bytes on one line without surrounding whitespace".into());
         }
         if self.hooks.len() > 16 {
             return Err("agent provider has too many hook artifacts".into());

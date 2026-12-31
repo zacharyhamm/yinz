@@ -103,7 +103,9 @@ yinz agent wait terminal_3 --submission SUBMISSION_ID --conversation CONVERSATIO
 - To reset an idle conversation, prompt exactly `/clear` for Claude or
   `/new` for Codex or Pi, or a plugin agent's declared reset command. After
   `target_changed`, wait for idle and bind the new ID. After `command_sent` the
-  agent reported nothing. Send the next prompt with the old ID.
+  agent reported nothing. Send the next prompt with the old ID. If a later wait
+  for it returns `target_changed`, never resend. Wait again with the new ID from
+  `agents[0]` in the reply or from `agent status`.
 
 ## Recovery and cleanup
 

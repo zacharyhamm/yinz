@@ -305,7 +305,7 @@ yinz agent wait terminal_7 --submission review-1 \
 | `timed_out` | Observation ended. Wait again by ID. |
 | `steered` | Sent mid-turn without confirmed acceptance. |
 | `command_sent` | A plugin agent's reset command was typed, but no new conversation was reported. Acceptance is unknown. |
-| `target_changed`, `target_closed` | The original identity or pane is gone. |
+| `target_changed`, `target_closed` | The original identity or pane is gone. After a plugin agent's reset, the prompt may have [followed it](#slash-commands-and-resets). |
 | `target_not_found`, `not_agent`, `target_exited` | Lookup failed, the pane lacks an agent record or the process exited. |
 | `status_unavailable` | Evidence or history is missing. |
 | `rejected` | A precondition or validation failed. Inspect `message`. |
@@ -835,7 +835,7 @@ unless `input` declares how the agent takes them. Both fields are optional.
 | Field | Meaning |
 |---|---|
 | `slash_commands` | `true` lets the [web app](WEB.md#slash-commands) send `/command arguments`. Yinz types the name, then pastes the arguments with the declared `newline`. |
-| `reset_command` | The exact text that starts a new conversation in place, such as `/new`. Up to 128 bytes on one line, without surrounding spaces. |
+| `reset_command` | The exact slash command that starts a new conversation in place, such as `/new`. It starts with `/` and a name, and takes up to 128 bytes on one line, without surrounding spaces. |
 
 ```json
 {
@@ -858,6 +858,13 @@ Some agents report a new conversation only with its first prompt. After
 `command_sent`, send the next prompt with the old conversation ID. It follows
 the agent into the new conversation once, and only a report of that prompt's
 own text acknowledges it. Nothing queues behind a reset.
+
+A later `agent wait --submission` for that prompt needs the conversation that
+the agent is in now. If it returns `target_changed` for the old ID, do not send
+the prompt again. Take the new ID from `agents[0].agent.session_id` in the reply
+or from `agent status`, and repeat the wait with it. If `agents` is empty, the
+agent has not reported its new conversation yet. If the wait with the new ID also
+returns `target_changed`, the prompt did not follow the agent. Inspect the pane.
 
 #### Options in the environment
 

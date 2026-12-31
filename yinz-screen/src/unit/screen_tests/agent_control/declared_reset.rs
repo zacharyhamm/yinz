@@ -394,6 +394,42 @@ fn a_wait_for_the_prompt_after_a_reset_follows_it() {
 }
 
 #[test]
+fn a_later_wait_for_the_prompt_after_a_reset_needs_the_new_conversation() {
+    with_snapshot(&declared(false, Some("/new")), || {
+        let mut fixture = Fixture::new();
+        fixture.reset(false);
+        fixture.send(timed_prompt("next", "work", 1_000));
+        fixture.advance(1_100);
+        assert_eq!(fixture.outcome(), Some(AgentOutcome::TimedOut));
+        fixture.start(NEXT);
+        fixture.report(submit("work", NEXT));
+        // The old ID is refused, and the refusal names the conversation to wait with.
+        fixture.send(wait_submission("next"));
+        let reply = fixture.reply().unwrap();
+        assert_eq!(reply.outcome, AgentOutcome::TargetChanged);
+        assert_eq!(reply.submission_id.as_deref(), Some("next"));
+        let current = reply.agents[0].agent.session_id.clone();
+        assert_eq!(current.as_deref(), Some(NEXT));
+        let mut wait = wait_submission("next");
+        if let AgentRequest::WaitTurn {
+            expected_session_id,
+            ..
+        } = &mut wait
+        {
+            *expected_session_id = current;
+        }
+        fixture.send(wait);
+        fixture.advance(50);
+        assert_eq!(fixture.outcome(), None);
+        fixture.report(in_conversation(hook("Stop"), NEXT));
+        fixture.advance(50);
+        let reply = fixture.reply().unwrap();
+        assert_eq!(reply.outcome, AgentOutcome::Completed);
+        assert!(reply.acknowledged);
+    });
+}
+
+#[test]
 fn nothing_queues_behind_a_declared_reset() {
     // A name other than the common ones shows that the declaration decides.
     with_snapshot(&declared(true, Some("/fresh")), || {
