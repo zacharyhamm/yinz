@@ -145,9 +145,10 @@ yinz --session work action reconfigure --write --kdl 'terminal { ligatures false
 yinz --session work action reconfigure --write --kdl 'terminal { ligatures true; }'
 ```
 
-Later drop-ins can override the managed file. The session watches its
-own configuration. When notified of a file change, each window reloads
-its own files. Reopen a remote window after editing only its local files.
+Later drop-ins can override the managed file. Each window watches its own
+configuration, even when connected to a remote session. Save changes in
+the window machine's `config.kdl` or `config.d/*.kdl` to apply them live.
+The session also watches its files and can trigger a window reload.
 
 #### Broken theme and layout files
 
@@ -272,8 +273,8 @@ clear it.
 You can also edit **Window look → Remote background images** in the
 configuration palette of a local session. Enter one `host=path` per line,
 such as `mimir=~/Pictures/mimir.png`. The palette saves on the session
-host. If you're connected remotely, edit the local file directly and
-reopen the window.
+host. For a remote session, edit the file on the window's
+machine. Saving a new image path updates the open fullscreen window.
 
 Give a full path or one that starts with `~/`, on the window's machine.
 The picture fills the window, keeping its proportions and cutting off
@@ -449,8 +450,9 @@ may differ. Selection, copy and input still use the live session.
 
 ### Predictive echo
 
-Set `predictive_echo true` locally and reopen an interactive remote window
-to preview typing and Backspace on slow links. This requires a visible
+Set `predictive_echo true` locally to preview typing and Backspace on slow
+links in interactive remote windows. Turning it off takes effect immediately.
+Turning it on takes effect on the next connection. This requires a visible
 cursor and a server with input acknowledgements. It stays off for local,
 recorded and timed windows.
 

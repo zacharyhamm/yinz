@@ -2557,8 +2557,16 @@ impl ConfigWatchDirs {
         F: Fn(DiskConfigChange) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = DiskConfigDelivery> + Send,
     {
-        watch_config_file_changes_inner(path, self, Some(previous), callback, || {}, || {}, |_| {})
-            .await;
+        watch_config_file_changes_inner(
+            WatchMain::Session(path),
+            self,
+            Some(previous),
+            callback,
+            || {},
+            || {},
+            |_| {},
+        )
+        .await;
     }
 
     /// The `layouts` folder of the session's config dir. See [`session_layout_dir`].
@@ -2658,9 +2666,78 @@ impl OverlayWatches {
     }
 }
 
+enum WatchMain {
+    Session(PathBuf),
+    Window {
+        explicit: Option<PathBuf>,
+        wake: Box<dyn Fn() -> bool + Send + Sync>,
+    },
+}
+
+impl WatchMain {
+    fn read(&self, dirs: &ConfigWatchDirs) -> io::Result<MainConfig> {
+        match self {
+            Self::Session(path) => read_main(path),
+            Self::Window {
+                explicit: Some(path),
+                ..
+            } => read_main(path),
+            Self::Window { explicit: None, .. } => {
+                if let Some(dir) = dirs.layers() {
+                    match read_main(&dir.join(DEFAULT_CONFIG_FILE_NAME)) {
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {},
+                        result => return result,
+                    }
+                }
+                // Native loading still applies drop-ins over defaults without a main file.
+                Ok(MainConfig {
+                    text: String::new(),
+                    modified: None,
+                })
+            },
+        }
+    }
+}
+
+/// Drop the returned sender to stop watching when the window loop exits.
+pub fn watch_window_config(
+    explicit: Option<PathBuf>,
+    config_dir: Option<PathBuf>,
+    search: ConfigSearch,
+    wake: impl Fn() -> bool + Send + Sync + 'static,
+) -> io::Result<impl Drop> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()?;
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    std::thread::Builder::new()
+        .name("native-config".into())
+        .spawn(move || {
+            runtime.block_on(async move {
+                let watch = watch_config_file_changes_inner(
+                    WatchMain::Window {
+                        explicit,
+                        wake: Box::new(wake),
+                    },
+                    ConfigWatchDirs::Session { config_dir, search },
+                    None,
+                    |_| std::future::ready(DiskConfigDelivery::Stop),
+                    || {},
+                    || {},
+                    |_| {},
+                );
+                tokio::select! {
+                    _ = stopped => {},
+                    _ = watch => {},
+                }
+            });
+        })?;
+    Ok(stop)
+}
+
 // Tests can observe registration, main-file loss and reads through the production loop.
 async fn watch_config_file_changes_inner<F, Fut>(
-    config_file_path: PathBuf,
+    source: WatchMain,
     dirs: ConfigWatchDirs,
     seed: Option<Option<DiskConfigObservation>>,
     on_config_change: F,
@@ -2683,8 +2760,13 @@ async fn watch_config_file_changes_inner<F, Fut>(
             .is_some_and(|theme_dir| event.paths.iter().any(|path| path.starts_with(theme_dir)))
     }
 
-    fn log_main_read_error(path: &Path, error: &io::Error) {
-        log::error!("Failed to reload config from {}: {error}", path.display());
+    fn log_main_read_error(source: &WatchMain, error: &io::Error) {
+        match source {
+            WatchMain::Session(path) => {
+                log::error!("Failed to reload config from {}: {error}", path.display())
+            },
+            WatchMain::Window { .. } => log::error!("Failed to read native configuration: {error}"),
+        }
     }
 
     let mut seeded = seed.is_some();
@@ -2705,7 +2787,7 @@ async fn watch_config_file_changes_inner<F, Fut>(
         // Wait on the main path alone when it is missing. An unusable path still
         // gets a probe and directory watches so an in-place repair is observed.
         let initial_main = loop {
-            match read_main(&config_file_path) {
+            match source.read(&dirs) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     tokio::time::sleep(Duration::from_secs(3)).await;
                 },
@@ -2739,7 +2821,13 @@ async fn watch_config_file_changes_inner<F, Fut>(
             on_main_read(&main.text);
         }
         let watched_theme_dir = initial_main.as_ref().ok().and_then(|main| {
-            match load_config_and_theme_dir(&config_file_path, &dirs, &main.text) {
+            let WatchMain::Session(config_file_path) = &source else {
+                // Reconcile the startup read after registration. Only the window loader
+                // knows its CLI overrides and it does not load a session layout.
+                recover_on_registration = true;
+                return None;
+            };
+            match load_config_and_theme_dir(config_file_path, &dirs, &main.text) {
                 Ok((observation, theme_dir)) => {
                     awaited_layouts = AwaitedLayouts::of(&observation.resolved, dirs.layout_dir());
                     if seeded || disk_history.previous.is_some() {
@@ -2769,7 +2857,7 @@ async fn watch_config_file_changes_inner<F, Fut>(
         });
         if last_main.is_none() {
             if let Err(error) = &initial_main {
-                log_main_read_error(&config_file_path, error);
+                log_main_read_error(&source, error);
             }
             last_main = Some(initial_main);
         }
@@ -2838,7 +2926,7 @@ async fn watch_config_file_changes_inner<F, Fut>(
                 }
             };
             let read_started = std::time::Instant::now();
-            let current = read_main(&config_file_path);
+            let current = source.read(&dirs);
             if let Ok(main) = &current {
                 on_main_read(&main.text);
             }
@@ -2853,7 +2941,7 @@ async fn watch_config_file_changes_inner<F, Fut>(
                 Err(error) => {
                     settle_at = None;
                     if changed {
-                        log_main_read_error(&config_file_path, error);
+                        log_main_read_error(&source, error);
                     }
                     continue;
                 },
@@ -2869,12 +2957,21 @@ async fn watch_config_file_changes_inner<F, Fut>(
             // The read after the deadline still matches the candidate.
             settle_at = None;
 
+            let config_file_path = match &source {
+                WatchMain::Window { wake, .. } => {
+                    if !wake() {
+                        return;
+                    }
+                    continue;
+                },
+                WatchMain::Session(path) => path,
+            };
             let (config, theme_dir) =
-                match load_config_and_theme_dir(&config_file_path, &dirs, &main.text) {
+                match load_config_and_theme_dir(config_file_path, &dirs, &main.text) {
                     Ok(loaded) => loaded,
                     Err(error) => {
                         dependency_retry_pending |= error.retries_dependency();
-                        let diagnostic = error.diagnostic(&config_file_path);
+                        let diagnostic = error.diagnostic(config_file_path);
                         if last_retry_diagnostic.as_ref() != Some(&diagnostic) {
                             log::error!("{diagnostic}");
                             if dependency_retry_pending {

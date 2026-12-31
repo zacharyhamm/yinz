@@ -74,7 +74,7 @@ impl Watching {
         let watched = main.clone();
         let task = runtime.spawn(async move {
             watch_config_file_changes_inner(
-                watched,
+                WatchMain::Session(watched),
                 dirs,
                 seed,
                 move |config| {
@@ -1435,7 +1435,7 @@ fn plugin_runners_watcher_retry_settles_and_reclassifies() {
         let received = deliveries.clone();
         let rewrite = main.clone();
         let watch = watch_config_file_changes_inner(
-            main.clone(),
+            WatchMain::Session(main.clone()),
             dirs,
             Some(Some(seed)),
             move |change| {

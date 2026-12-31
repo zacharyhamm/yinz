@@ -11,6 +11,11 @@
 //!
 //! The `sequential_ssh` module name routes the tests to the root binary's remote suite.
 
+#[cfg(target_os = "linux")]
+#[path = "native_terminal/desktop_fixture.rs"]
+#[expect(dead_code, reason = "the SSH window only needs the Wayland desktop")]
+mod desktop_fixture;
+
 #[path = "continuous_typing_metrics.rs"]
 mod continuous_typing_metrics;
 
@@ -743,6 +748,116 @@ os.write(1, b"IMAGES-DONE\n")
 while True:
     time.sleep(1)
 "#;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires the Docker SSH fixture, sway, grim and ImageMagick"]
+    fn local_config_reload() {
+        use super::desktop_fixture::{bounded_output, Desktop};
+        let _lease = fixture();
+        let desktop = Desktop::sway("config");
+        let guest = Far::new();
+        let local = Local::new();
+        let name = unique("ynt-config");
+        guest.create(&name, "sh", &["-c", "echo READY; exec sleep 600"]);
+        let picture = |color: &str| {
+            let path = local.root().join(format!("{color}.png"));
+            assert!(Command::new("convert")
+                .args(["-size", "8x8", &format!("xc:{color}")])
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success());
+            format!("background_image {path:?}")
+        };
+        let red = picture("red");
+        let blue = picture("blue");
+        let main = |image: &str| {
+            local.configure_terminal(&format!(
+                "remote_transport \"ssh\"\n    opacity 0.1\n    {image}"
+            ));
+        };
+        main(&red);
+        let capture = local.root().join("config.frames");
+        let (mut command, stderr) = local.terminal(
+            Mode::Pass,
+            &[
+                &name,
+                "--record",
+                capture.to_str().unwrap(),
+                "--startup-mode",
+                "fullscreen",
+            ],
+            "reload",
+        );
+        let mut child = command
+            .env_remove("DISPLAY")
+            .env("XDG_RUNTIME_DIR", &desktop.runtime)
+            .env("WAYLAND_DISPLAY", &desktop.socket_name)
+            .env("LIBGL_ALWAYS_SOFTWARE", "1")
+            .spawn()
+            .unwrap();
+        watch(
+            &mut child,
+            &capture,
+            &mut Replay::new(),
+            "remote shell",
+            |r| r.shows("READY"),
+        );
+        let mut visible = |color: &str, channel: usize| {
+            wait_until(color, || {
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "{}",
+                    std::fs::read_to_string(&stderr).unwrap()
+                );
+                let shot = bounded_output(
+                    desktop.wayland_client("grim").args(["-t", "ppm", "-"]),
+                    Duration::from_secs(5),
+                );
+                assert!(
+                    shot.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&shot.stderr)
+                );
+                let rgb = shot.stdout.splitn(4, |b| *b == b'\n').nth(3).unwrap();
+                // A majority of the private screen must show the requested solid image.
+                rgb.chunks_exact(3)
+                    .filter(|p| p[channel] > 180 && p[(channel + 1) % 3] < 90)
+                    .count()
+                    > rgb.len() / 6
+            });
+        };
+        visible("initial red", 0);
+        main(&blue);
+        visible("blue main", 2);
+        let dir = local.root().join("config/config.d");
+        std::fs::create_dir_all(&dir).unwrap();
+        let layer = dir.join("wallpaper.kdl");
+        let write = |path: &Path, image: &str| {
+            std::fs::write(path, format!("terminal {{ {image}; }}")).unwrap()
+        };
+        write(&layer, &red);
+        visible("red drop-in", 0);
+        let next = dir.join("next");
+        write(&next, &picture("lime"));
+        std::fs::rename(next, &layer).unwrap();
+        visible("green replacement", 1);
+        std::fs::remove_file(layer).unwrap();
+        visible("blue main after deletion", 2);
+        far(
+            &format!(
+                "printf 'show_startup_tips false\\n' | cmp - {}/config.kdl",
+                guest.root
+            ),
+            None,
+        );
+        local.run(
+            &["--session", &name, "--remote", HOST, "action", "detach"],
+            "detach",
+        );
+        assert!(wait_exit(&mut child, "window detach").success());
+    }
 
     #[test]
     #[ignore = "requires the Docker SSH fixture and a graphical desktop"]

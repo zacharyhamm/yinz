@@ -2766,3 +2766,124 @@ fn a_url_from_the_server_opens_even_if_clicks_on_links_do_not() {
     assert_eq!(opened.len(), 1);
     assert_eq!(opened[0].1, "https://example.com/a");
 }
+
+#[test]
+fn local_config_reload_survives_update_and_switch() {
+    let (helper, mut app, mut peer) = Helper::new();
+    let main = helper.path("custom.kdl");
+    app.opts.config = Some(main.clone());
+    app.opts.config_dir = Some(helper.path("layers"));
+    let write = |padding| {
+        fs::write(
+            &main,
+            format!("terminal {{ system_fonts false; padding {padding}; }}"),
+        )
+        .unwrap()
+    };
+    // This write precedes watcher registration, after the startup configuration was read.
+    write(3);
+    let (tx, wakes) = mpsc::channel();
+    app.wake_reader = Arc::new(move |id| tx.send(id).is_ok());
+    let _watch = app.watch_config().unwrap();
+    let wait = |app: &mut App, padding| {
+        pump_wakes(app, &wakes, "local padding", |app| {
+            app.settings.padding == Some(padding)
+        })
+    };
+    wait(&mut app, 3.0);
+    peer.message(&mut app, ServerToClientMsg::ConfigFileUpdated);
+    assert!(app.last_reload.is_none());
+
+    peer.start(&mut app, "publish", publish());
+    assert_eq!(peer.complete(&mut app, "publish"), value("publish"));
+    write(5);
+    wait(&mut app, 5.0);
+    let mut next = stage(&mut app);
+    next.message(&mut app, ServerToClientMsg::ConfigFileUpdated);
+    write(7);
+    next.promote(&mut app);
+    assert_eq!(app.settings.padding, Some(7.0));
+    pump_wakes(&mut app, &wakes, "coalesced local notification", |app| {
+        app.last_reload.is_none()
+    });
+
+    fs::write(&main, "terminal {").unwrap();
+    assert_eq!(
+        wakes
+            .recv_timeout(yinz_test_support::default_timeout())
+            .unwrap(),
+        CONFIG_WAKE
+    );
+    deliver_wake(&mut app, CONFIG_WAKE);
+    assert_eq!(app.settings.padding, Some(7.0));
+    write(9);
+    wait(&mut app, 9.0);
+}
+
+#[test]
+fn local_config_reload_drop_ins_without_main() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = switch_app(CliArgs {
+        config_dir: Some(dir.path().to_owned()),
+        ..Default::default()
+    });
+    let (tx, wakes) = mpsc::channel();
+    app.wake_reader = Arc::new(move |id| tx.send(id).is_ok());
+    let _watch = app.watch_config().unwrap();
+    let wait = |app: &mut App, expected| {
+        pump_wakes(app, &wakes, "background path", |app| {
+            app.settings.background_image.as_deref() == expected
+        })
+    };
+    let overlays = dir.path().join("config.d");
+    let layer = overlays.join("image.kdl");
+    let write = |path: &Path, image| {
+        fs::write(
+            path,
+            format!("terminal {{ system_fonts false; background_image \"/{image}.png\"; }}"),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        wakes
+            .recv_timeout(yinz_test_support::default_timeout())
+            .unwrap(),
+        CONFIG_WAKE
+    );
+    deliver_wake(&mut app, CONFIG_WAKE);
+    fs::create_dir(&overlays).unwrap();
+    write(&layer, "one");
+    wait(&mut app, Some("/one.png"));
+    let replacement = overlays.join("next");
+    write(&replacement, "two");
+    fs::rename(replacement, &layer).unwrap();
+    wait(&mut app, Some("/two.png"));
+    write(&dir.path().join("config.kdl"), "main");
+    fs::remove_file(layer).unwrap();
+    wait(&mut app, Some("/main.png"));
+}
+
+#[test]
+fn local_config_reload_keeps_pending_fonts() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("config.kdl"), "terminal { padding 11; }").unwrap();
+    let mut app = switch_app(CliArgs {
+        config_dir: Some(dir.path().to_owned()),
+        ..Default::default()
+    });
+    let (tx, wakes) = mpsc::channel();
+    app.wake_reader = Arc::new(move |id| tx.send(id).is_ok());
+    let (release, blocked) = mpsc::channel();
+    app.reload_with(ReloadSource::Local, move || {
+        blocked
+            .recv_timeout(yinz_test_support::default_timeout())
+            .is_ok()
+    })
+    .unwrap();
+    assert!(app.font_reload.is_some());
+    app.reload().unwrap();
+    release.send(()).unwrap();
+    pump_wakes(&mut app, &wakes, "original font refresh", |app| {
+        app.settings.padding == Some(11.0)
+    });
+}

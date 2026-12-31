@@ -1449,3 +1449,23 @@ fn navigation_metadata_is_requested_only_on_forwarded_graphical_attachments() {
 mod focus_preview;
 #[path = "tab_preview.rs"]
 mod tab_preview;
+
+#[test]
+fn local_config_reload_after_reconnect() {
+    let mut configured = Configured::new("padding 3;");
+    let (tx, wakes) = mpsc::channel();
+    configured.remote.app.wake_reader = Arc::new(move |id| tx.send(id).is_ok());
+    let _watch = configured.remote.app.watch_config().unwrap();
+    configured.reconnect();
+    std::fs::write(
+        configured.root.path().join("config.kdl"),
+        "terminal { system_fonts false; padding 8; }",
+    )
+    .unwrap();
+    pump_wakes(
+        &mut configured.remote.app,
+        &wakes,
+        "padding after reconnect",
+        |app| app.settings.padding == Some(8.0),
+    );
+}

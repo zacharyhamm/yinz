@@ -14881,7 +14881,7 @@ fn check_font_reload(scanner: bool) {
     fs::write(&file, "terminal { padding 8; }").unwrap();
     let wakes = wake_channel(app);
     let (release, blocked) = mpsc::channel();
-    app.reload_with(move || {
+    app.reload_with(ReloadSource::Server, move || {
         blocked.recv_timeout(timeout).unwrap();
         Discovery::refresh()
     })
@@ -14903,8 +14903,10 @@ fn check_font_reload(scanner: bool) {
         let wakes = wake_channel(app);
         if scanner {
             let directory = fonts.clone();
-            app.reload_with(move || Discovery::refresh_scanner(&directory))
-                .unwrap();
+            app.reload_with(ReloadSource::Server, move || {
+                Discovery::refresh_scanner(&directory)
+            })
+            .unwrap();
         } else {
             app.reload().unwrap();
         }

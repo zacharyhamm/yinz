@@ -171,7 +171,14 @@ const INVENTORY_WAKE: u64 = u64::MAX - 1;
 /// The wake a finished off-thread paste read posts, see [`paste::PasteWorker`].
 const PASTE_WAKE: u64 = u64::MAX - 2;
 
+#[derive(Clone, Copy, PartialEq)]
+enum ReloadSource {
+    Local,
+    Server,
+}
+
 struct App {
+    last_reload: Option<ReloadSource>,
     /// A window reopened from a native record, until its promoted attachment renders.
     reopen: Option<reopen::Reopen>,
     normal_bounds: Option<crate::resume::Bounds>,
@@ -414,7 +421,8 @@ const REMOTE_WAKE: u64 = u64::MAX;
 /// Wakes reserved above every connection id. `dispatch_user_event` routes each to its own
 /// handler before treating an id as a connection, so two equal entries would leave one
 /// handler unreachable.
-const RESERVED_WAKES: [u64; 6] = [
+const RESERVED_WAKES: [u64; 7] = [
+    CONFIG_WAKE,
     REMOTE_WAKE,
     INVENTORY_WAKE,
     PASTE_WAKE,
@@ -1136,6 +1144,13 @@ impl Runner {
         host: Host,
         start: impl FnOnce(&mut App, Host) -> Result<()>,
     ) -> Result<()> {
+        let _watch = if app.startup_error.is_none() {
+            app.watch_config()
+                .map_err(|error| log::error!("Cannot watch native configuration: {error}"))
+                .ok()
+        } else {
+            None
+        };
         match self {
             Self::Desktop(event_loop) => {
                 start(app, host)?;
@@ -1720,6 +1735,7 @@ pub(crate) fn apply_settings(
     *paints = next_paints;
 }
 
+const CONFIG_WAKE: u64 = u64::MAX - 6;
 const FONT_WAKE: u64 = u64::MAX - 5;
 
 enum FontRefresh {
@@ -2687,6 +2703,7 @@ impl App {
         let mut retained = RetainedScene::new();
         retained.set_contrast(config.terminal.minimum_contrast_ratio());
         Ok(Self {
+            last_reload: None,
             requests: Default::default(),
             inventory_source: session_requests::Source::new(
                 yinz_types::session_destination::Destination::Local,
@@ -4653,20 +4670,59 @@ impl App {
         };
         Ok(())
     }
-    fn reload(&mut self) -> Result<()> {
-        self.reload_with(crate::text::discovery::Discovery::refresh)
+    fn watch_config(&self) -> std::io::Result<impl Drop + use<>> {
+        let wake = self.wake_reader.clone();
+        yinz_config::config::watch_window_config(
+            self.opts.config.clone(),
+            self.opts.config_dir.clone(),
+            self.paths.config().clone(),
+            move || wake(CONFIG_WAKE),
+        )
     }
 
-    fn reload_with(&mut self, refresh: impl FnOnce() -> bool + Send + 'static) -> Result<()> {
-        // Dropping the old receiver makes even an already queued wake harmless.
-        self.font_reload = None;
+    fn reload(&mut self) -> Result<()> {
+        self.reload_with(
+            ReloadSource::Server,
+            crate::text::discovery::Discovery::refresh,
+        )
+    }
+
+    fn reload_with(
+        &mut self,
+        source: ReloadSource,
+        refresh: impl FnOnce() -> bool + Send + 'static,
+    ) -> Result<()> {
         let (config, options) = match load_native_config(&self.opts, &self.paths) {
             Ok(loaded) => loaded,
             Err(error) => {
+                self.font_reload = None;
                 log::error!("retaining working native configuration: {error:#}");
                 return Ok(());
             },
         };
+        // Pair the two notifications in either order. A later server-only reload
+        // can still retry font discovery or reread an image at the same path.
+        let duplicate = self
+            .last_reload
+            .take()
+            .map_or(source == ReloadSource::Local, |previous| previous != source);
+        if self
+            .font_reload
+            .as_ref()
+            .is_some_and(|pending| pending.config == config && pending.options == options)
+        {
+            return Ok(());
+        }
+        self.font_reload = None;
+        if duplicate
+            && self.settings == config.terminal
+            && *self.inventory_env == config.env
+            && self.middle_click_target == middle_click_target(&options)
+            && self.paints == paints_for(&config, &options)
+        {
+            return Ok(());
+        }
+        self.last_reload = Some(source);
         let requested = font_options(&config.terminal, 1.0);
         if !needs_font_refresh(&self.active_fonts, &requested, &self.cache) {
             return self.apply_reload(config, options, FontRefresh::Skipped);
@@ -6990,6 +7046,15 @@ impl App {
             self.take_write_loss(Instant::now());
             if self.exit_requested {
                 exit();
+            }
+            return;
+        }
+        if id == CONFIG_WAKE {
+            if let Err(error) = self.reload_with(
+                ReloadSource::Local,
+                crate::text::discovery::Discovery::refresh,
+            ) {
+                self.fail_with(error, exit);
             }
             return;
         }
