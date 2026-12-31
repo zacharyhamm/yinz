@@ -762,6 +762,70 @@ fn terminal_background_reply(screen: &mut Screen, tab: TabId, id: u32) -> Vec<Ve
 }
 
 #[test]
+fn plugin_panes_follow_the_session_terminal_theme() {
+    use yinz_terminal::panes::terminal_character::AnsiCode;
+    use yinz_types::style::TerminalTheme;
+    let (mut screen, _capture) = create_new_screen_with_theme_capture(Size { cols: 80, rows: 24 });
+    let tab = TabId::new(0);
+    new_tab(&mut screen, 1, tab);
+    let theme = |shade: u8| TerminalTheme {
+        foreground: (shade, 2, 3),
+        background: (shade, 5, 6),
+        ansi: [(shade, 8, 9); 16],
+    };
+    let pane_id = |id| PaneId::Plugin(crate::PluginId::new(id));
+    let backgrounds = |screen: &mut Screen, id: u32| {
+        let pane = screen
+            .core
+            .tabs
+            .get_mut(&tab)
+            .unwrap()
+            .get_pane_with_id_mut(pane_id(id))
+            .unwrap();
+        pane.plugin_control_mut()
+            .unwrap()
+            .handle_plugin_frame(CLIENT_1, b"content".to_vec(), None);
+        let (chunks, ..) = pane.render(Some(CLIENT_1)).unwrap().unwrap();
+        let mut backgrounds: Vec<_> = chunks.iter().map(|chunk| chunk.pane_default_bg).collect();
+        backgrounds.dedup();
+        backgrounds
+    };
+    // Tiled, floating and hidden panes that are open when the theme changes.
+    for (id, floating) in [(70, false), (71, true), (72, false)] {
+        add_pane_to_tab(&mut screen, tab, pane_id(id), floating);
+    }
+    screen
+        .core
+        .tabs
+        .get_mut(&tab)
+        .unwrap()
+        .suppress_pane(pane_id(72), Some(CLIENT_1));
+    for id in 70..=72 {
+        assert_eq!(backgrounds(&mut screen, id), [None], "pane {id}");
+    }
+    screen
+        .set_application_theme_config(static_application_theme(Some(theme(10))))
+        .unwrap();
+    // One opened under the theme.
+    add_pane_to_tab(&mut screen, tab, pane_id(73), false);
+    for (shade, next) in [(10, Some(theme(20))), (20, None)] {
+        for id in 70..=73 {
+            assert_eq!(
+                backgrounds(&mut screen, id),
+                [Some(AnsiCode::RgbCode(theme(shade).background))],
+                "pane {id}"
+            );
+        }
+        screen
+            .set_application_theme_config(static_application_theme(next))
+            .unwrap();
+    }
+    for id in 70..=73 {
+        assert_eq!(backgrounds(&mut screen, id), [None], "pane {id}");
+    }
+}
+
+#[test]
 fn terminal_themes_follow_reload_switching_new_floating_and_hidden_panes() {
     use yinz_types::style::{HostTerminalThemeMode, TerminalTheme};
     let (mut screen, _capture) = create_new_screen_with_theme_capture(Size { cols: 80, rows: 24 });

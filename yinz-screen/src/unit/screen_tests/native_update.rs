@@ -595,6 +595,10 @@ fn native_update_provisional_frame_preserves_theme_background() {
         assert_eq!(explicit.bg, default.bg);
         assert_ne!(default.attrs & ATTR_THEME_BACKGROUND, 0);
         assert_eq!(explicit.attrs & ATTR_THEME_BACKGROUND, 0);
+        // The pane's frame and any region without saved text have the theme's color too.
+        assert!(cells
+            .iter()
+            .all(|cell| WireColor::unpack(cell.bg) == WireColor::Rgb(r, g, b)));
     };
     assert_backgrounds(tab);
     tab.get_terminal_mut(pane)

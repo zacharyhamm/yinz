@@ -535,7 +535,6 @@ pub trait TerminalPaneOps: TerminalPaneIo {
         ansi: bool,
     ) -> FullDump;
     fn update_agent_theme_mapping(&mut self, mapping: yinz_types::agent::theme::AgentThemeMapping);
-    fn update_terminal_theme(&mut self, theme: Option<yinz_types::style::TerminalTheme>);
     /// The server-owned colors shared applications are told about (OSC 10/11/4).
     fn update_application_baseline(&mut self, baseline: yinz_types::style::ApplicationBaseline);
     fn set_pane_default_colors(&mut self, fg: Option<String>, bg: Option<String>);
@@ -1070,6 +1069,8 @@ pub trait Pane: TiledGridPane {
     }
     fn rename(&mut self, buf: Vec<u8>);
     fn update_theme(&mut self, theme: Styling);
+    /// The session theme's default and ANSI colors, or `None` to show each viewer's own.
+    fn update_terminal_theme(&mut self, theme: Option<yinz_types::style::TerminalTheme>);
     fn set_selection_options(&mut self, osc133_command_selection: bool, word_separators: &str);
     fn update_arrow_fonts(&mut self, should_support_arrow_fonts: bool);
     fn update_render_options(&mut self, styled_underlines: bool, osc8_hyperlinks: bool);

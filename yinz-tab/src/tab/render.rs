@@ -1731,11 +1731,13 @@ impl Tab {
                 .checked_sub(clipped.rows * row_charge)
                 .context("provisional pane layers exceed the snapshot budget")?;
             for row in clipped.y..bottom {
-                chunks.push(CharacterChunk::new(
+                let mut blank = CharacterChunk::new(
                     vec![EMPTY_TERMINAL_CHARACTER; clipped.cols],
                     clipped.x - viewport.x,
                     row - viewport.y,
-                ));
+                );
+                blank.add_terminal_theme(self.style.terminal);
+                chunks.push(blank);
             }
 
             let depth = index + 1;

@@ -54,10 +54,7 @@ macro_rules! get_or_create_grid {
                 $self.character_cell_size.clone(),
                 $self.sixel_image_store.clone(),
                 $self.kitty_image_store.clone(),
-                Style {
-                    terminal: None,
-                    ..$self.style
-                },
+                $self.style,
                 $self.debug,
                 $self.arrow_fonts,
                 $self.styled_underlines,
@@ -828,7 +825,7 @@ impl Pane for PluginPane {
             }
         } else {
             for row in 0..rows {
-                rendered.0.push(CharacterChunk::new(
+                rendered.0.push(self.own_chunk(
                     vec![EMPTY_TERMINAL_CHARACTER; columns],
                     content_x,
                     content_y + row,
@@ -859,15 +856,17 @@ impl Pane for PluginPane {
                     },
                     _ => "Closed (r: reopen)".to_owned(),
                 };
-                rendered.0.push(CharacterChunk::new(
-                    yinz_types::text::clean_string_from_control_and_linebreak(&text)
-                        .chars()
-                        .take(columns)
-                        .map(crate::panes::TerminalCharacter::new)
-                        .collect(),
-                    content_x,
-                    content_y,
-                ));
+                rendered.0.push(
+                    self.own_chunk(
+                        yinz_types::text::clean_string_from_control_and_linebreak(&text)
+                            .chars()
+                            .take(columns)
+                            .map(crate::panes::TerminalCharacter::new)
+                            .collect(),
+                        content_x,
+                        content_y,
+                    ),
+                );
             }
         }
         self.should_render.insert(client_id, false);
@@ -1238,6 +1237,14 @@ impl Pane for PluginPane {
         for grid in self.grids.values_mut() {
             grid.update_theme(theme);
         }
+        self.recolor_loading_indications(theme);
+    }
+    fn update_terminal_theme(&mut self, theme: Option<yinz_types::style::TerminalTheme>) {
+        self.style.terminal = theme;
+        for grid in self.grids.values_mut() {
+            grid.update_terminal_theme(theme);
+        }
+        self.set_should_render(true);
     }
     fn update_kitty_host_support(&mut self, supported: KittyHostSupport) {
         self.kitty_host_support = supported;
@@ -1323,6 +1330,17 @@ impl PluginPane {
             .copied()
             .unwrap_or_else(|| (self.get_content_columns(), self.get_content_rows()))
     }
+    /// Content that Yinz draws in place of the plugin's, in the colors the plugin's grid has.
+    fn own_chunk(
+        &self,
+        characters: Vec<crate::panes::TerminalCharacter>,
+        x: usize,
+        y: usize,
+    ) -> CharacterChunk {
+        let mut chunk = CharacterChunk::new(characters, x, y);
+        chunk.add_terminal_theme(self.style.terminal);
+        chunk
+    }
     /// The hint a failed pane tab shows on the last row of its content.
     fn retry_hint(&self, columns: usize, rows: usize) -> Option<CharacterChunk> {
         let tabs = self
@@ -1345,11 +1363,7 @@ impl PluginPane {
             .map(crate::panes::TerminalCharacter::new)
             .collect();
         hint.resize(columns, EMPTY_TERMINAL_CHARACTER);
-        Some(CharacterChunk::new(
-            hint,
-            self.get_content_x(),
-            self.get_content_y() + rows - 1,
-        ))
+        Some(self.own_chunk(hint, self.get_content_x(), self.get_content_y() + rows - 1))
     }
     fn resize_grids(&mut self) {
         let content_rows = self.get_content_rows();
@@ -1367,6 +1381,23 @@ impl PluginPane {
     }
     fn set_client_should_render(&mut self, client_id: ClientId, should_render: bool) {
         self.should_render.insert(client_id, should_render);
+    }
+    /// Draw the pane's own loading and error text in the new theme. A plugin redraws its own
+    /// frames, but nothing else redraws these.
+    fn recolor_loading_indications(&mut self, theme: Styling) {
+        self.loading_indication.set_colors(theme);
+        for load in self.client_loads.values_mut() {
+            load.indication.set_colors(theme);
+        }
+        let shown = !self.loading_indication.ended || self.loading_indication.is_error();
+        for client_id in self.own_text.clone() {
+            let text = match self.client_loads.get_mut(&client_id) {
+                Some(load) => load.render(),
+                None if shown => self.loading_indication.to_string(),
+                None => continue,
+            };
+            self.handle_plugin_bytes(client_id, text.into_bytes());
+        }
     }
     fn clear_client_loading_indications(&mut self) {
         self.client_loads.clear();

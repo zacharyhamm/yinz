@@ -209,26 +209,94 @@ fn runs_and_reconstructed_prefixes_preserve_plugin_output() {
     }
 }
 
+fn terminal_theme(shade: u8) -> yinz_types::style::TerminalTheme {
+    yinz_types::style::TerminalTheme {
+        foreground: (shade, 2, 3),
+        background: (shade, 5, 6),
+        ansi: [(shade, 8, 9); 16],
+    }
+}
+
+/// The default foreground and background and the red that a client's content has now.
+fn painted_colors(
+    pane: &mut super::PluginPane,
+    client: ClientId,
+) -> Vec<[Option<crate::panes::terminal_character::AnsiCode>; 3]> {
+    let (chunks, ..) = pane.render(Some(client)).unwrap().unwrap();
+    assert!(!chunks.is_empty());
+    let mut colors: Vec<_> = chunks
+        .iter()
+        .map(|chunk| {
+            assert_eq!(chunk.theme_background, chunk.pane_default_bg.is_some());
+            [
+                chunk.pane_default_fg,
+                chunk.pane_default_bg,
+                chunk.changed_colors.and_then(|colors| colors[1]),
+            ]
+        })
+        .collect();
+    colors.dedup();
+    colors
+}
+
 #[test]
-fn terminal_palette_does_not_remap_plugin_output() {
+fn plugin_output_takes_the_session_terminal_theme() {
+    use crate::panes::terminal_character::AnsiCode::RgbCode;
+    let expected = |theme: yinz_types::style::TerminalTheme| {
+        vec![[theme.foreground, theme.background, theme.ansi[1]].map(|rgb| Some(RgbCode(rgb)))]
+    };
     let client = ClientId::new(1);
     let mut pane = test_plugin_pane(5, 60, Offset::default());
-    pane.style.terminal = Some(yinz_types::style::TerminalTheme {
-        foreground: (1, 2, 3),
-        background: (4, 5, 6),
-        ansi: [(7, 8, 9); 16],
-    });
-    pane.handle_plugin_bytes(client, b"\x1b[31mplugin".to_vec());
-    let (chunks, _, _, _) = pane
-        .grids
-        .get_mut(&client)
-        .unwrap()
-        .render(0, 0, &pane.style)
-        .unwrap()
+    pane.style.terminal = Some(terminal_theme(10));
+    pane.handle_plugin_frame(client, b"\x1b[31mplugin".to_vec(), None);
+    assert_eq!(
+        painted_colors(&mut pane, client),
+        expected(terminal_theme(10))
+    );
+
+    // A changed theme recolors what the plugin already drew, without another frame from it.
+    pane.update_terminal_theme(Some(terminal_theme(20)));
+    assert_eq!(
+        painted_colors(&mut pane, client),
+        expected(terminal_theme(20))
+    );
+    let later = ClientId::new(2);
+    pane.handle_plugin_frame(later, b"\x1b[31mplugin".to_vec(), None);
+    assert_eq!(
+        painted_colors(&mut pane, later),
+        expected(terminal_theme(20))
+    );
+
+    // Without a terminal block each viewer's own colors show.
+    pane.update_terminal_theme(None);
+    for client in [client, later] {
+        assert_eq!(painted_colors(&mut pane, client), vec![[None; 3]]);
+    }
+}
+
+#[test]
+fn a_theme_change_recolors_loading_errors_but_not_plugin_frames() {
+    use crate::panes::terminal_character::AnsiCode;
+    use yinz_types::data::PaletteColor;
+    let (failed, drawn) = (ClientId::new(1), ClientId::new(2));
+    let mut pane = test_plugin_pane(5, 60, Offset::default());
+    pane.add_client(failed);
+    let mut loading = crate::ui::loading_indication::LoadingIndication::default();
+    loading.indicate_loading_error("broken".into());
+    pane.update_loading_indication(loading);
+    pane.handle_plugin_frame(drawn, b"frame".to_vec(), None);
+
+    let mut theme = pane.style.colors;
+    theme.exit_code_error.base = PaletteColor::Rgb((9, 8, 7));
+    pane.update_theme(theme);
+    let (chunks, ..) = pane.render(Some(failed)).unwrap().unwrap();
+    let error = chunks
+        .iter()
+        .flat_map(|chunk| &chunk.terminal_characters)
+        .find(|character| character.character == 'E')
         .unwrap();
-    assert!(chunks.iter().all(|chunk| chunk.pane_default_fg.is_none()
-        && chunk.pane_default_bg.is_none()
-        && chunk.changed_colors.is_none()));
+    assert_eq!(error.styles.foreground, Some(AnsiCode::RgbCode((9, 8, 7))));
+    assert_eq!(pane.dump_screen(false, Some(drawn)).trim(), "frame");
 }
 
 #[test]

@@ -493,6 +493,49 @@ fn a_loading_pane_tab_withdraws_the_own_grid() {
     assert_eq!(pane.client_view(CLIENT), held);
 }
 
+#[test]
+fn a_loading_pane_tab_message_takes_the_terminal_theme() {
+    use yinz_terminal::panes::terminal_character::AnsiCode;
+    use yinz_types::pane_tabs::*;
+    let (mut tab, _writes) = shell(&["text"]);
+    let layout = PaneTabsLayout {
+        active: 0,
+        tabs: ["Conversation", "Overview"]
+            .map(|label| PaneTabDescriptor {
+                metadata: Default::default(),
+                label: label.into(),
+                location: "yinz:fixture-plugin-for-tests".into(),
+                initial_cwd: None,
+                configuration: BTreeMap::new(),
+            })
+            .to_vec(),
+    };
+    let info = tab.mount_pane_tabs(SHELL, layout, 0, CLIENT).unwrap();
+    tab.select_pane_tab(info.id, 1, CLIENT).unwrap();
+    let theme = yinz_types::style::TerminalTheme {
+        foreground: (1, 2, 3),
+        background: (4, 5, 6),
+        ansi: [(7, 8, 9); 16],
+    };
+    for theme in [Some(theme), None] {
+        tab.update_terminal_theme(theme);
+        let pane = tab.get_pane_with_id_mut(SHELL).unwrap();
+        pane.set_should_render(true);
+        let (chunks, ..) = pane.render(Some(CLIENT)).unwrap().unwrap();
+        assert_eq!(chunks.len(), pane.get_content_rows());
+        for chunk in chunks {
+            assert_eq!(
+                (chunk.pane_default_fg, chunk.pane_default_bg),
+                (
+                    theme.map(|theme| AnsiCode::RgbCode(theme.foreground)),
+                    theme.map(|theme| AnsiCode::RgbCode(theme.background)),
+                )
+            );
+            assert_eq!(chunk.theme_background, theme.is_some());
+        }
+    }
+}
+
 /// Text twice the normal size: the shell ends inside its pane.
 const ENLARGED: CellDensity = CellDensity {
     normal: (8, 16),

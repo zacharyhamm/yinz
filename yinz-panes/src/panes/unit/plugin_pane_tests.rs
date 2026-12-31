@@ -1279,6 +1279,18 @@ fn compact_pane_keyboard_selection_starts_on_its_last_row() {
 fn compact_pane_tab_states_fill_the_logical_size() {
     use yinz_types::pane_tabs::*;
     let mut pane = compact_pane(Offset::default());
+    let theme = yinz_types::style::TerminalTheme {
+        foreground: (1, 2, 3),
+        background: (4, 5, 6),
+        ansi: [(7, 8, 9); 16],
+    };
+    pane.update_terminal_theme(Some(theme));
+    let is_themed = |chunk: &CharacterChunk| {
+        use crate::panes::terminal_character::AnsiCode::RgbCode;
+        chunk.theme_background
+            && chunk.pane_default_fg == Some(RgbCode(theme.foreground))
+            && chunk.pane_default_bg == Some(RgbCode(theme.background))
+    };
     let client = ClientId::new(1);
     let pid = PluginId::new(1);
     let tabs = |active: usize, state: PaneTabLoadState| {
@@ -1314,6 +1326,7 @@ fn compact_pane_tab_states_fill_the_logical_size() {
             .into_iter()
             .filter(|chunk| chunk.y >= content.1)
             .map(|chunk| {
+                assert!(is_themed(&chunk), "row {}", chunk.y - content.1);
                 let text: String = chunk
                     .terminal_characters
                     .iter()
@@ -1331,6 +1344,7 @@ fn compact_pane_tab_states_fill_the_logical_size() {
     // The frame shows fewer rows, and gets its own copy of the hint on the last of them.
     let overlay = pane.cropped_content_overlay(client);
     assert_eq!(overlay.len(), 1);
+    assert!(is_themed(&overlay[0]));
     assert_eq!(
         overlay[0].y,
         pane.get_content_y() + pane.get_content_rows() - 1

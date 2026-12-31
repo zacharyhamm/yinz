@@ -45,11 +45,7 @@ impl PaneUpdate {
                     term.update_application_baseline(baseline);
                 }
             },
-            PaneUpdate::TerminalTheme(theme) => {
-                if let Some(term) = pane.terminal_mut() {
-                    term.update_terminal_theme(theme);
-                }
-            },
+            PaneUpdate::TerminalTheme(theme) => pane.update_terminal_theme(theme),
             PaneUpdate::Theme(theme) => pane.update_theme(theme),
             PaneUpdate::RoundedCorners(rounded_corners) => {
                 pane.update_rounded_corners(rounded_corners)

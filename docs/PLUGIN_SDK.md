@@ -355,6 +355,10 @@ A viewport takes columns then rows. Shared viewers can have different
 by full actor and clear them in `retire_client`. `GetCellPixelSize` reports
 the client's frame cell even in a scaled pane.
 
+Text without a color uses the session theme's foreground and background, and
+ANSI 0–15 use its [terminal palette](TERMINAL_COLORS.md). A theme change recolors
+the last frame without another render.
+
 - Use `serialize_text`, `serialize_table`, `serialize_ribbon`,
   `serialize_nested_list` or their `_with_coordinates` variants. Buttons
   and labels have `serialize` methods.

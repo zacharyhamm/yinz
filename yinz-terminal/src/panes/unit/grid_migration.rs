@@ -223,6 +223,55 @@ fn migration_preserves_incomplete_frame_but_waits_for_host_reply() {
 }
 
 #[test]
+fn restore_paints_with_the_receiving_grids_theme() {
+    use crate::panes::terminal_character::AnsiCode;
+    use yinz_types::agent::theme::AgentThemeMapping;
+    use yinz_types::style::TerminalTheme;
+    let theme = |shade: u8| TerminalTheme {
+        foreground: (shade, 2, 3),
+        background: (shade, 5, 6),
+        ansi: [(shade, 8, 9); 16],
+    };
+    // Synchronized output keeps the completed frame, which carries the source's colors.
+    for synchronized in [false, true] {
+        for receiving in [Some(theme(20)), None] {
+            let mut original = grid(b"content");
+            original.update_terminal_theme(Some(theme(10)));
+            if synchronized {
+                original.render(0, 0, &Style::default()).unwrap();
+                vte::Parser::new().advance(&mut original, b"\x1b[?2026h");
+            }
+            let mut destination = grid(b"old");
+            destination.update_terminal_theme(receiving);
+            destination.set_agent_theme_mapping(AgentThemeMapping::Off);
+            let style = destination.style;
+            destination
+                .restore_migration_state(original.migration_state().unwrap())
+                .unwrap();
+            assert_eq!(destination.style, style);
+            let (chunks, ..) = destination.render(0, 0, &style).unwrap().unwrap();
+            let text: String = chunks
+                .iter()
+                .flat_map(|chunk| &chunk.terminal_characters)
+                .map(|character| character.character)
+                .collect();
+            assert!(text.contains("content"), "{text:?}");
+            for chunk in &chunks {
+                assert_eq!(
+                    chunk.pane_default_bg,
+                    receiving.map(|theme| AnsiCode::RgbCode(theme.background)),
+                    "synchronized: {synchronized}"
+                );
+                assert_eq!(
+                    chunk.changed_colors.and_then(|colors| colors[1]),
+                    receiving.map(|theme| AnsiCode::RgbCode(theme.ansi[1]))
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn restore_keeps_the_receiving_grids_application_baseline() {
     let mut original = grid(b"content\x1b]11;#102030\x07");
     original.set_application_baseline(yinz_types::style::ApplicationBaseline::fallback(

@@ -2556,6 +2556,14 @@ impl CharacterChunk {
         self.pane_default_fg = fg;
         self.pane_default_bg = bg;
     }
+    /// Paint pane content that no grid holds as a grid with this session theme would.
+    pub fn add_terminal_theme(&mut self, theme: Option<yinz_types::style::TerminalTheme>) {
+        self.theme_background = theme.is_some();
+        self.add_pane_defaults(
+            theme.map(|theme| AnsiCode::RgbCode(theme.foreground)),
+            theme.map(|theme| AnsiCode::RgbCode(theme.background)),
+        );
+    }
     pub fn changed_colors(&self) -> Option<[Option<AnsiCode>; 256]> {
         self.changed_colors
     }

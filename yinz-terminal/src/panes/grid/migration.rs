@@ -632,7 +632,7 @@ impl Grid {
         let palettes: Vec<_> = state
             .palettes
             .into_iter()
-            .map(|snapshot| Rc::new(SourcePalette::new(snapshot, state.style)))
+            .map(|snapshot| Rc::new(SourcePalette::new(snapshot, self.style)))
             .collect();
         let active = palettes
             .get(state.active_palette)
@@ -807,12 +807,7 @@ impl Grid {
         self.color_palette_notification_enabled = state.color_palette_notification_enabled;
         self.search_results = state.search_results;
         self.notification_tracker = state.notification_tracker;
-        // The serialized style never carries the server's application baseline;
-        // keep the receiving session's.
-        self.style = yinz_types::style::Style {
-            application: self.style.application,
-            ..state.style
-        };
+        // `style` stays the receiving session's: its theme paints the pane from here on.
         self.debug = state.debug;
         self.arrow_fonts = state.arrow_fonts;
         // `styled_underlines` stays the receiving session's: its output renders the pane, and
@@ -834,6 +829,7 @@ impl Grid {
         self.osc7_payload = state.osc7_payload;
         self.output_buffer = Default::default();
         self.completed_text = completed_text;
+        self.repaint_completed_text_colors();
         self.completed_sixel.clear();
         self.completed_kitty.clear();
         self.clear_viewport_before_rendering = true;

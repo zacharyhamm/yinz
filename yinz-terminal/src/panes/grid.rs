@@ -1166,6 +1166,13 @@ impl Grid {
         }
         self.style.terminal = theme;
         self.recompile_agent_theme();
+        self.repaint_completed_text_colors();
+        self.output_buffer.update_all_lines();
+        self.repaint_completed_text = true;
+        self.should_render = true;
+    }
+    /// Recolor the frame shown while the application holds its synchronized output.
+    fn repaint_completed_text_colors(&mut self) {
         let colors = self.effective_colors();
         let fg = self.effective_foreground().map(AnsiCode::RgbCode);
         let bg = self.effective_background().map(AnsiCode::RgbCode);
@@ -1175,9 +1182,6 @@ impl Grid {
             chunk.add_changed_colors(colors);
             chunk.add_pane_defaults(fg, bg);
         }
-        self.output_buffer.update_all_lines();
-        self.repaint_completed_text = true;
-        self.should_render = true;
     }
     /// Set pane defaults and report whether they changed the web snapshot colors.
     pub fn set_pane_default_colors(&mut self, fg: Option<String>, bg: Option<String>) -> bool {

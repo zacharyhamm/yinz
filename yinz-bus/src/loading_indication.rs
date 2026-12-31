@@ -55,8 +55,11 @@ impl LoadingIndication {
         self.plugin_name = plugin_name;
     }
     pub fn with_colors(mut self, terminal_emulator_colors: Styling) -> Self {
-        self.terminal_emulator_colors = Some(terminal_emulator_colors);
+        self.set_colors(terminal_emulator_colors);
         self
+    }
+    pub fn set_colors(&mut self, terminal_emulator_colors: Styling) {
+        self.terminal_emulator_colors = Some(terminal_emulator_colors);
     }
     pub fn merge(&mut self, other: LoadingIndication) {
         // `started_at` is what the dots are derived from, so carrying it across is what stops them

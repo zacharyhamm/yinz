@@ -30,9 +30,12 @@ edits, theme previews and host color reports cannot change the answers.
   mode. The default theme counts as dark. Registers 16–255 always use
   xterm's color cube and grayscale ramp.
 
-With a terminal block, panes, captures and web renders use the session
-palette. A theme preview temporarily changes rendering. Without a block,
-each viewer's host defaults can differ from the reported xterm colors.
+With a terminal block, terminal and plugin panes, captures and web renders
+use the session palette. Plugin output that names no color gets the theme's
+foreground and background, and ANSI 0–15 get the theme's colors. A pane moved
+in from another session takes the receiving session's theme. A theme preview
+temporarily changes rendering. Without a block, each viewer's host defaults can
+differ from the reported xterm colors.
 Frames, bars and plugin styling can still respond to host appearance
 changes. Plugins receive `HostTerminalThemeChanged`.
 

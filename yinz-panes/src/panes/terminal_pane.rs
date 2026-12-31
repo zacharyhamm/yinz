@@ -1569,10 +1569,6 @@ impl TerminalPaneOps for TerminalPane {
         self.style.agent_theme_mapping = mapping;
         self.grid.set_agent_theme_mapping(mapping);
     }
-    fn update_terminal_theme(&mut self, theme: Option<yinz_types::style::TerminalTheme>) {
-        self.style.terminal = theme;
-        self.grid.update_terminal_theme(theme);
-    }
     fn update_application_baseline(&mut self, baseline: yinz_types::style::ApplicationBaseline) {
         self.style.application = baseline;
         if self.grid.set_application_baseline(baseline) {
@@ -1823,11 +1819,10 @@ impl Pane for TerminalPane {
                                 vec![]
                             };
                             characters.resize(columns, EMPTY_TERMINAL_CHARACTER);
-                            chunks.push(CharacterChunk::new(
-                                characters,
-                                content_x,
-                                content_y + row,
-                            ));
+                            let mut chunk =
+                                CharacterChunk::new(characters, content_x, content_y + row);
+                            chunk.add_terminal_theme(self.style.terminal);
+                            chunks.push(chunk);
                         }
                     }
                     self.set_should_render(false);
@@ -2300,6 +2295,10 @@ impl Pane for TerminalPane {
             // we do this so that the banner will be updated with the new theme colors
             self.render_first_run_banner();
         }
+    }
+    fn update_terminal_theme(&mut self, theme: Option<yinz_types::style::TerminalTheme>) {
+        self.style.terminal = theme;
+        self.grid.update_terminal_theme(theme);
     }
     fn update_arrow_fonts(&mut self, should_support_arrow_fonts: bool) {
         self.grid.update_arrow_fonts(should_support_arrow_fonts);

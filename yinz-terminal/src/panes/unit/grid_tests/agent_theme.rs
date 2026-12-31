@@ -1807,6 +1807,7 @@ fn queued_managed_end_releases_new_direct_theme_even_if_already_resolved() {
         if resolve_early {
             let state = grid.migration_state().unwrap();
             let mut restored = create_grid_with_content("");
+            restored.update_theme(style().colors);
             restored.restore_migration_state(state).unwrap();
             grid = restored;
         }
