@@ -2116,6 +2116,9 @@ impl<'a> KdlLayoutParser<'a> {
                     tab_layout_kdl_node,
                 )?;
             },
+            None if kdl_name!(tab_layout_kdl_node) == "default_tab_template" => {
+                Self::fill_default_tab_slot(&mut tab_layout);
+            },
             None => {
                 tab_layout.insert_children_layout(&mut TiledPaneLayout::default());
             },
@@ -2261,6 +2264,13 @@ impl<'a> KdlLayoutParser<'a> {
             tab_floating_children,
         ))
     }
+    // Without panes from the tab, only a top-level `children` gets a terminal.
+    // A nested slot can stay empty beside a sidebar plugin.
+    fn fill_default_tab_slot(template: &mut TiledPaneLayout) {
+        if let Some(index) = template.external_children_index.take() {
+            template.children.insert(index, TiledPaneLayout::default());
+        }
+    }
     fn default_template(
         &self,
     ) -> Result<Option<(TiledPaneLayout, Vec<FloatingPaneLayout>)>, ConfigError> {
@@ -2269,7 +2279,7 @@ impl<'a> KdlLayoutParser<'a> {
         };
         let mut floating = floating.clone();
         let mut template = template.clone();
-        template.insert_children_layout(&mut TiledPaneLayout::default());
+        Self::fill_default_tab_slot(&mut template);
         if let Some(cwd) = self.cwd_prefix(self.parse_path(node, "cwd")?.as_ref())? {
             template.add_cwd_to_layout(&cwd);
             for pane in &mut floating {

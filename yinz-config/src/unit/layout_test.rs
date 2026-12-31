@@ -4957,6 +4957,42 @@ fn startup_floating_commands_do_not_leak_into_subsequent_tabs() {
 }
 
 #[test]
+fn default_tab_template_leaves_nested_children_empty_until_supplied() {
+    let parse = |tabs: &str| {
+        let source = format!(
+            r#"layout {{
+                default_tab_template {{
+                    pane split_direction="vertical" {{
+                        pane size=30 {{ plugin location="yinz:strider"; }}
+                        children
+                    }}
+                }}
+                {tabs}
+            }}"#
+        );
+        crate::kdl::layout::from_kdl(&source, None, None, None).unwrap()
+    };
+    let layout = parse(r#"tab; tab { pane command="pwd"; }"#);
+    for tiled in [
+        &parse("").new_tab().0,
+        &layout.tabs[0].1,
+        &layout.new_tab().0,
+    ] {
+        assert!(matches!(
+            tiled.extract_run_instructions().as_slice(),
+            [Some(Run::Plugin(_))]
+        ));
+        assert_eq!(tiled.children[0].external_children_index, Some(1));
+    }
+    let supplied = &layout.tabs[1].1;
+    assert!(matches!(
+        supplied.extract_run_instructions().as_slice(),
+        [Some(Run::Plugin(_)), Some(Run::Command(command))] if command.command == Path::new("pwd")
+    ));
+    assert_eq!(supplied.children[0].external_children_index, None);
+}
+
+#[test]
 fn tab_templates_fill_nested_slots_and_keep_explicit_tab_properties() {
     let source = r#"layout {
         tab_template name="custom" hide_floating_panes=true {
