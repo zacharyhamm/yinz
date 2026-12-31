@@ -1,5 +1,6 @@
 //! Slash commands and conversation resets that a plugin provider declares.
 use super::*;
+use yinz_bus::command_palette::AgentAction;
 use yinz_types::agent::provider::{with_snapshot, AgentInput, AgentProvider};
 
 const KIND: &str = "reset-agent";
@@ -516,6 +517,172 @@ fn a_background_report_cancels_a_reset_that_is_being_prepared() {
                     Some(AgentOutcome::Interrupted),
                     "{web} {state}"
                 );
+            }
+        }
+    });
+}
+
+/// Open the palette's agent view, send `/new` and return the prompt action it requests.
+fn palette_reset(
+    screen: &mut Screen,
+    requests: &Receiver<(PluginInstruction, ErrorContext)>,
+) -> yinz_bus::command_palette::AgentRequest {
+    let key = |screen: &mut Screen, key| {
+        let key = Some(KeyWithModifier::new(key));
+        assert!(screen.command_palette_handles_input(&key, &[], false, CLIENT));
+    };
+    screen.toggle_command_palette(CLIENT);
+    let query = format!("provider:{KIND}");
+    assert!(screen.command_palette_handles_input(&None, query.as_bytes(), false, CLIENT));
+    key(screen, BareKey::Enter);
+    key(screen, BareKey::Char('p'));
+    assert!(screen.command_palette_handles_input(&None, b"/new", false, CLIENT));
+    key(screen, BareKey::Enter);
+    requests
+        .try_iter()
+        .find_map(|(instruction, _)| match instruction {
+            PluginInstruction::PaletteAgent(request)
+                if matches!(request.action, AgentAction::Prompt { .. }) =>
+            {
+                Some(*request)
+            },
+            _ => None,
+        })
+        .expect("the palette sends the prompt")
+}
+
+#[test]
+fn the_palette_shows_a_reported_reset_as_sent_only_if_it_was_delivered() {
+    use yinz_bus::command_palette::{AgentReply, Instruction};
+    with_snapshot(&declared(false, Some("/new")), || {
+        for (report, stage, delivered) in [
+            ("SessionStart", "settling", true),
+            ("SessionEnd", "settling", true),
+            // The report arrives before any pass has read the submit key's receipt.
+            ("SessionStart", "receipt", true),
+            ("SessionEnd", "receipt", true),
+            ("SessionStart", "failed", false),
+            // The command is in the composer, but the submit key is not sent.
+            ("SessionStart", "typed", false),
+            ("SessionEnd", "typed", false),
+            ("SessionStart", "preparing", false),
+        ] {
+            let case = format!("{report} {stage}");
+            let mut fixture = Fixture::new();
+            let (to_plugin, requests) = channels::unbounded();
+            fixture.screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(to_plugin));
+            let request = palette_reset(&mut fixture.screen, &requests);
+            let AgentAction::Prompt {
+                pane_id,
+                session_id,
+                submission_id,
+                ..
+            } = &request.action
+            else {
+                unreachable!()
+            };
+            // The request that the plugin thread makes of the controller.
+            fixture.send(AgentRequest::Prompt {
+                pane_id: *pane_id,
+                expected_session_id: session_id.clone(),
+                submission_id: Some(submission_id.clone()),
+                preserve_draft: false,
+                prompt: request.values[0].clone(),
+                wait: false,
+                timeout_ms: 30_000,
+                accept_steered: true,
+            });
+            let mut written = Vec::new();
+            let reached: &[u8] = match stage {
+                "settling" => b"/new\n",
+                "preparing" => b"",
+                _ => b"/new",
+            };
+            for _ in 0..40 {
+                if written.ends_with(reached) {
+                    break;
+                }
+                written.extend(fixture.advance(50));
+            }
+            assert!(written.ends_with(reached), "{case}: {written:?}");
+            match stage {
+                // Read the receipt that the last step completed.
+                "settling" => assert!(fixture.advance(50).is_empty(), "{case}"),
+                "receipt" | "failed" => {
+                    let mut completion = (0..40)
+                        .find_map(|_| {
+                            fixture.now += Duration::from_millis(50);
+                            fixture.screen.refresh_agent_controls_at(fixture.now);
+                            fixture
+                                .writes
+                                .try_iter()
+                                .find_map(|(write, _)| match write {
+                                    PtyWriteInstruction::Write(bytes, _, completion)
+                                        if bytes == b"\n" =>
+                                    {
+                                        completion
+                                    },
+                                    _ => None,
+                                })
+                        })
+                        .expect("the submit key requests a receipt");
+                    if stage == "failed" {
+                        completion.set_error_message("write failed".into());
+                    }
+                    drop(completion);
+                },
+                _ => {},
+            }
+            assert_eq!(fixture.outcome(), None, "{case}");
+            if report == "SessionStart" {
+                fixture.start(NEXT);
+            } else {
+                fixture.report(hook(report));
+            }
+            fixture.advance(50);
+            let reply = fixture.reply().expect("the report ends the wait");
+            let expected = if stage == "failed" {
+                AgentOutcome::Failed
+            } else {
+                AgentOutcome::TargetChanged
+            };
+            assert_eq!(reply.outcome, expected, "{case}");
+
+            let (to_screen, actions) = channels::unbounded();
+            fixture.screen.core.bus.senders.to_screen = Some(SenderWithContext::new(to_screen));
+            fixture
+                .screen
+                .plugin_palette_instruction(Instruction::AgentReply {
+                    client: CLIENT,
+                    opening: request.opening,
+                    step: request.step,
+                    reply: Ok(AgentReply::Prompted(reply)),
+                });
+            let notices: Vec<_> = actions
+                .try_iter()
+                .filter_map(|(instruction, _)| match instruction {
+                    ScreenInstruction::Notify(message, ..) => Some(message),
+                    _ => None,
+                })
+                .collect();
+            let text = fixture.screen.palette.command_palettes[&CLIENT]
+                .widget()
+                .agent_prompt_text();
+            let server = screen_wired_to_server(&mut fixture.screen);
+            let mut grid = grid_for_render_snapshot(Size { cols: 80, rows: 24 });
+            let frame = render_frame_into(&mut fixture.screen, &server, CLIENT, &mut grid);
+            if delivered {
+                assert_eq!(
+                    notices,
+                    ["Reset command sent. The old conversation is no longer open in this pane."],
+                    "{case}"
+                );
+                assert_eq!(text.unwrap_or_default(), "", "{case}");
+                assert!(!frame.contains("TargetChanged"), "{case}: {frame}");
+            } else {
+                assert!(notices.is_empty(), "{case}: {notices:?}");
+                assert_eq!(text.as_deref(), Some("/new"), "{case}");
+                assert!(!frame.contains("Reset command sent"), "{case}: {frame}");
             }
         }
     });

@@ -443,6 +443,9 @@ impl super::AgentController {
         self.remove_agent_lifecycle(host, pane, reason);
         self.agent_dialog_inputs.remove(&pane);
         self.agent_clear_inputs.remove(&pane);
+        if host.pane_was_destroyed(pane) {
+            self.reported_resets.remove(&pane);
+        }
         self.agent_worker_waits.remove(&pane);
         self.claude.permission_waits.remove(&pane);
         let mut keep = Vec::new();

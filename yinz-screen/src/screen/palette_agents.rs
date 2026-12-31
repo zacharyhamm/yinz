@@ -734,13 +734,29 @@ impl Screen {
         state.widget.set_busy(false);
         match reply {
             Ok(AgentReply::Prompted(response)) => {
-                if matches!(
-                    response.outcome,
-                    AgentOutcome::Ok
-                        | AgentOutcome::Submitted
-                        | AgentOutcome::Steered
-                        | AgentOutcome::CommandSent
-                ) {
+                // `target_changed` also answers a prompt that was never sent. Only the
+                // controller knows whether this one was a delivered reset. A peer answers a
+                // delivered reset with `command_sent`.
+                let reset = match &action {
+                    AgentAction::Prompt {
+                        pane_id,
+                        peer: None,
+                        submission_id,
+                        ..
+                    } if response.outcome == AgentOutcome::TargetChanged => {
+                        self.agents.take_reported_reset(*pane_id, submission_id)
+                    },
+                    _ => None,
+                };
+                if reset.is_some()
+                    || matches!(
+                        response.outcome,
+                        AgentOutcome::Ok
+                            | AgentOutcome::Submitted
+                            | AgentOutcome::Steered
+                            | AgentOutcome::CommandSent
+                    )
+                {
                     if let Some(browser) = state.agents.browsers.get_mut(&state.widget.view()) {
                         browser.clear_prompt();
                     }
@@ -751,6 +767,7 @@ impl Screen {
                     let notice = response
                         .message
                         .filter(|_| response.outcome == AgentOutcome::CommandSent)
+                        .or_else(|| reset.map(Into::into))
                         .unwrap_or_else(|| "Prompt sent".into());
                     super::notify(&self.core.bus.senders, notice);
                     self.refresh_palette_history(client, false);

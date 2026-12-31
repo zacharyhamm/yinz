@@ -544,6 +544,9 @@ impl AgentController {
         message: Option<String>,
         pending_claim: Option<NotReadyReason>,
     ) {
+        if outcome == AgentOutcome::TargetChanged {
+            self.note_reported_reset(pending);
+        }
         let reported_interrupt = pending
             .submission_id
             .as_deref()
@@ -853,6 +856,9 @@ pub struct AgentController {
     agent_clear_inputs: HashMap<PaneId, ClearInput>,
     /// Declared resets sent to a conversation that the agent has not left yet.
     declared_resets: HashMap<PaneId, reset::DeclaredReset>,
+    /// The latest submission in each pane whose delivered declared reset was answered with
+    /// `target_changed`.
+    reported_resets: HashMap<PaneId, String>,
     /// The pane whose current report may move prompts sent after a declared reset.
     reset_move: Option<PaneId>,
     agent_worker_waits: HashMap<PaneId, WorkerWaits>,

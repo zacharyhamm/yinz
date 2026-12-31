@@ -9,6 +9,9 @@ use super::*;
 pub(super) const SETTLE: Duration = Duration::from_secs(2);
 pub(super) const SENT_MESSAGE: &str = "Reset command sent. The agent reported no new conversation yet, so acceptance is not verified. The next prompt can still start one.";
 
+const REPORTED_MESSAGE: &str =
+    "Reset command sent. The old conversation is no longer open in this pane.";
+
 /// A delivered reset whose conversation the agent has not left.
 pub(super) struct DeclaredReset {
     kind: String,
@@ -98,6 +101,30 @@ impl super::AgentController {
                 conversation,
             },
         );
+    }
+
+    /// Remember that a reset answered with `target_changed` was delivered. The same outcome
+    /// answers a reset that never left the composer.
+    pub(super) fn note_reported_reset(&mut self, pending: &Pending) {
+        if pending.settle_at.is_some()
+            && let Some(id) = &pending.submission_id
+        {
+            self.reported_resets.insert(pending.pane, id.clone());
+        }
+    }
+
+    /// The notice for a `target_changed` reply to this submission if it was a declared reset
+    /// whose delivery is certain. Answers once.
+    pub fn take_reported_reset(
+        &mut self,
+        pane: PaneId,
+        submission_id: &str,
+    ) -> Option<&'static str> {
+        if self.reported_resets.get(&pane)? != submission_id {
+            return None;
+        }
+        self.reported_resets.remove(&pane);
+        Some(REPORTED_MESSAGE)
     }
 
     /// Release a reset whose submit key was delivered after its observation ended.
