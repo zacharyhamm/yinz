@@ -2818,6 +2818,10 @@ fn local_config_reload_survives_update_and_switch() {
     assert_eq!(app.settings.padding, Some(7.0));
     write(9);
     wait(&mut app, 9.0);
+    // An independent server notification still reapplies equal settings.
+    app.last_reload.as_mut().unwrap().1 -= Duration::from_secs(3);
+    app.reload().unwrap();
+    assert!(matches!(app.last_reload, Some((ReloadSource::Server, _))));
 }
 
 #[test]
@@ -2854,6 +2858,23 @@ fn local_config_reload_drop_ins_without_main() {
     fs::create_dir(&overlays).unwrap();
     write(&layer, "one");
     wait(&mut app, Some("/one.png"));
+    fs::write(&layer, "terminal {").unwrap();
+    assert_eq!(
+        wakes
+            .recv_timeout(yinz_test_support::default_timeout())
+            .unwrap(),
+        CONFIG_WAKE
+    );
+    deliver_wake(&mut app, CONFIG_WAKE);
+    assert_eq!(app.settings.background_image.as_deref(), Some("/one.png"));
+    app.reload().unwrap();
+    assert_eq!(app.settings.background_image.as_deref(), Some("/one.png"));
+    assert!(load_native_config(&app.opts, &app.paths)
+        .unwrap()
+        .0
+        .terminal
+        .background_image
+        .is_none());
     let replacement = overlays.join("next");
     write(&replacement, "two");
     fs::rename(replacement, &layer).unwrap();

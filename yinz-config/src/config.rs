@@ -971,6 +971,25 @@ impl Config {
         Self::load_with(config_path, config_dir, clean, ConfigRead::Checked, search)
     }
 
+    /// A live window must retain its working settings if a drop-in fails to parse.
+    pub fn reload_window(
+        config_path: Option<&Path>,
+        config_dir: Option<&Path>,
+        clean: bool,
+        search: &ConfigSearch,
+    ) -> ConfigResult {
+        if clean {
+            return Config::from_default_assets();
+        }
+        let config_dir = resolve_config_dir(config_dir, search);
+        Self::load_layers(
+            config_path,
+            config_dir.as_deref(),
+            ConfigRead::Checked,
+            true,
+        )
+    }
+
     /// Resolve paths once while reading the main file selected for named native startup.
     pub fn select_named_config(
         main: Option<&Path>,
@@ -1068,6 +1087,7 @@ impl Config {
             mode,
             mode.reader(),
             None,
+            false,
         )?
         .0
         .resolve_repositories_in(choice.main.as_deref(), choice.layers.as_deref())?;
@@ -1085,7 +1105,7 @@ impl Config {
             return Config::from_default_assets();
         }
         let config_dir = resolve_config_dir(config_dir, search);
-        Self::load_layers(config_path, config_dir.as_deref(), mode)
+        Self::load_layers(config_path, config_dir.as_deref(), mode, false)
     }
 
     /// Read the saved layers using regular files. I/O errors that could affect the
@@ -1097,13 +1117,14 @@ impl Config {
     ) -> ConfigResult {
         let mode = ConfigRead::Saved;
         let config_dir = resolve_config_dir(config_dir, search);
-        Self::load_layers(config_path, config_dir.as_deref(), mode)
+        Self::load_layers(config_path, config_dir.as_deref(), mode, false)
     }
 
     fn load_layers(
         config_path: Option<&Path>,
         config_dir: Option<&Path>,
         mode: ConfigRead,
+        strict_overlays: bool,
     ) -> ConfigResult {
         let default_path;
         let main = match (config_path, config_dir) {
@@ -1115,9 +1136,17 @@ impl Config {
             },
             (None, None) => None,
         };
-        Self::read_selected_layers(main, config_dir, None, mode, mode.reader(), None)?
-            .0
-            .resolve_repositories_in(config_path, config_dir)
+        Self::read_selected_layers(
+            main,
+            config_dir,
+            None,
+            mode,
+            mode.reader(),
+            None,
+            strict_overlays,
+        )?
+        .0
+        .resolve_repositories_in(config_path, config_dir)
     }
 
     pub(crate) fn read_primary(
@@ -1147,6 +1176,7 @@ impl Config {
         mode: ConfigRead,
         read_main: impl FnOnce(&Path) -> io::Result<String>,
         managed_file: Option<&mut Option<ManagedConfigRevision>>,
+        strict_overlays: bool,
     ) -> Result<(Config, Option<&'a Path>), ConfigError> {
         // The config *directory*, whichever file is read: the drop-ins hang off it, so a
         // one-off `--config /somewhere/else.kdl` still gets the user's `config.d`, and never
@@ -1155,16 +1185,18 @@ impl Config {
 
         let mut config = Self::read_primary(main, config_dir, mode, read_main)?;
         let Some(site) = site_dir else {
-            config.load_overlay_dir(overlay_dir.as_deref(), mode, managed_file)?;
+            config.load_overlay_dir(overlay_dir.as_deref(), mode, managed_file, strict_overlays)?;
             return Ok((config, config_dir));
         };
 
         // Keep relative repositories anchored to the layer that supplied them.
         config = config.resolve_repositories_in(main, config_dir)?;
         let site_overlay = home::get_config_overlay_dir(Some(site.to_owned()));
-        let site_layout = config.load_overlay_dir(site_overlay.as_deref(), mode, None)?;
+        let site_layout =
+            config.load_overlay_dir(site_overlay.as_deref(), mode, None, strict_overlays)?;
         config = config.resolve_repositories_in(main, Some(site))?;
-        let user_layout = config.load_overlay_dir(overlay_dir.as_deref(), mode, managed_file)?;
+        let user_layout =
+            config.load_overlay_dir(overlay_dir.as_deref(), mode, managed_file, strict_overlays)?;
 
         let layout_name = config.options.default_layout.as_deref();
         let site_supplies_layout = if config.options.layout_dir.is_some()
@@ -1336,7 +1368,7 @@ impl Config {
     /// rather than failing the whole config: a bad managed write must not brick the session.
     /// `None`, or a folder that is not there, is no overlay.
     pub fn with_overlay_dir(mut self, overlay_dir: Option<&Path>) -> Config {
-        if let Err(error) = self.load_overlay_dir(overlay_dir, ConfigRead::Ordinary, None) {
+        if let Err(error) = self.load_overlay_dir(overlay_dir, ConfigRead::Ordinary, None, false) {
             log::error!(
                 "Failed to load config drop-ins: {}",
                 error.diagnostic_message()
@@ -1350,13 +1382,15 @@ impl Config {
         overlay_dir: Option<&Path>,
         mode: ConfigRead,
         mut managed_file: Option<&mut Option<ManagedConfigRevision>>,
+        strict_overlays: bool,
     ) -> Result<LayoutSelections, ConfigError> {
         let Some(overlay_dir) = overlay_dir else {
             return Ok(LayoutSelections::default());
         };
+        let require_read = strict_overlays || mode == ConfigRead::Saved;
         let entries = match std::fs::read_dir(overlay_dir) {
             Ok(entries) => entries,
-            Err(error) if mode == ConfigRead::Saved && error.kind() != io::ErrorKind::NotFound => {
+            Err(error) if require_read && error.kind() != io::ErrorKind::NotFound => {
                 return Err(ConfigError::IoPath(error, overlay_dir.into()));
             },
             Err(_) => return Ok(LayoutSelections::default()),
@@ -1365,7 +1399,7 @@ impl Config {
         for entry in entries {
             let path = match entry {
                 Ok(entry) => entry.path(),
-                Err(error) if mode == ConfigRead::Saved => {
+                Err(error) if require_read => {
                     return Err(ConfigError::IoPath(error, overlay_dir.into()));
                 },
                 Err(_) => continue,
@@ -1375,7 +1409,7 @@ impl Config {
             }
             match path.metadata() {
                 Ok(metadata) if metadata.is_file() => paths.push(path),
-                Err(error) if mode == ConfigRead::Saved => {
+                Err(error) if require_read => {
                     return Err(ConfigError::IoPath(error, path));
                 },
                 _ => {},
@@ -1387,7 +1421,7 @@ impl Config {
         for path in paths {
             let text = match read(&path) {
                 Ok(text) => text,
-                Err(error) if mode == ConfigRead::Saved => {
+                Err(error) if require_read => {
                     return Err(ConfigError::IoPath(error, path));
                 },
                 Err(e) => {
@@ -1407,11 +1441,12 @@ impl Config {
                     mode,
                 )
             {
-                if mode == ConfigRead::Saved
-                    && matches!(
-                        error,
-                        ConfigError::IoPath(..) | ConfigError::ThemeDirectory(..)
-                    )
+                if strict_overlays
+                    || require_read
+                        && matches!(
+                            error,
+                            ConfigError::IoPath(..) | ConfigError::ThemeDirectory(..)
+                        )
                 {
                     return Err(error);
                 }
@@ -1449,7 +1484,8 @@ impl Config {
                         **observed = Some(revision);
                     }
                 },
-                Err(error @ ConfigError::IoPath(..)) if mode == ConfigRead::Saved => {
+                Err(error) if strict_overlays => return Err(error),
+                Err(error @ ConfigError::IoPath(..)) if require_read => {
                     return Err(error);
                 },
                 Err(error) => log::error!(
@@ -2321,6 +2357,7 @@ fn load_config_and_theme_dir(
         mode,
         |_| Ok(main_text.to_owned()),
         Some(&mut managed_revision),
+        false,
     )
     .map_err(ReloadError::Config)?;
     let config = config

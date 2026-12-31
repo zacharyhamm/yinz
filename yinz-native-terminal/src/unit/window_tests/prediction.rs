@@ -1456,6 +1456,10 @@ fn local_config_reload_after_reconnect() {
     let (tx, wakes) = mpsc::channel();
     configured.remote.app.wake_reader = Arc::new(move |id| tx.send(id).is_ok());
     let _watch = configured.remote.app.watch_config().unwrap();
+    pump_wakes(&mut configured.remote.app, &wakes, "registration", |app| {
+        app.config_registered
+    });
+    assert_eq!(configured.remote.app.settings.padding, Some(3.0));
     configured.reconnect();
     std::fs::write(
         configured.root.path().join("config.kdl"),
@@ -1468,4 +1472,7 @@ fn local_config_reload_after_reconnect() {
         "padding after reconnect",
         |app| app.settings.padding == Some(8.0),
     );
+    let app = &mut configured.remote.app;
+    app.reload().unwrap();
+    assert!(matches!(app.last_reload, Some((ReloadSource::Server, _))));
 }

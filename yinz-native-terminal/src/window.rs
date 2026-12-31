@@ -178,7 +178,8 @@ enum ReloadSource {
 }
 
 struct App {
-    last_reload: Option<ReloadSource>,
+    config_registered: bool,
+    last_reload: Option<(ReloadSource, Instant)>,
     /// A window reopened from a native record, until its promoted attachment renders.
     reopen: Option<reopen::Reopen>,
     normal_bounds: Option<crate::resume::Bounds>,
@@ -1000,14 +1001,16 @@ fn load_native_config(
     opts: &CliArgs,
     paths: &yinz_runtime::RuntimePaths,
 ) -> Result<(Config, Options)> {
-    yinz_cli::setup::Setup::native_window_config(opts, paths).map_err(|error| {
-        let detail = error.diagnostic_message();
-        if matches!(error, yinz_config::config::ConfigError::IoPath(..)) {
-            anyhow!("{detail}. Restore a readable regular file at the reported path.")
-        } else {
-            anyhow!("{detail}")
-        }
-    })
+    yinz_cli::setup::Setup::native_window_config(opts, paths).map_err(native_config_error)
+}
+
+fn native_config_error(error: yinz_config::config::ConfigError) -> anyhow::Error {
+    let detail = error.diagnostic_message();
+    if matches!(error, yinz_config::config::ConfigError::IoPath(..)) {
+        anyhow!("{detail}. Restore a readable regular file at the reported path.")
+    } else {
+        anyhow!("{detail}")
+    }
 }
 
 /// Whether a graphical run shows its startup failures in a window: only an interactive one whose
@@ -2703,6 +2706,7 @@ impl App {
         let mut retained = RetainedScene::new();
         retained.set_contrast(config.terminal.minimum_contrast_ratio());
         Ok(Self {
+            config_registered: false,
             last_reload: None,
             requests: Default::default(),
             inventory_source: session_requests::Source::new(
@@ -4692,20 +4696,27 @@ impl App {
         source: ReloadSource,
         refresh: impl FnOnce() -> bool + Send + 'static,
     ) -> Result<()> {
-        let (config, options) = match load_native_config(&self.opts, &self.paths) {
-            Ok(loaded) => loaded,
-            Err(error) => {
-                self.font_reload = None;
-                log::error!("retaining working native configuration: {error:#}");
-                return Ok(());
-            },
-        };
-        // Pair the two notifications in either order. A later server-only reload
-        // can still retry font discovery or reread an image at the same path.
-        let duplicate = self
-            .last_reload
-            .take()
-            .map_or(source == ReloadSource::Local, |previous| previous != source);
+        let registration =
+            source == ReloadSource::Local && !std::mem::replace(&mut self.config_registered, true);
+        let (config, options) =
+            match yinz_cli::setup::Setup::reload_native_window_config(&self.opts, &self.paths) {
+                Ok(loaded) => loaded,
+                Err(error) => {
+                    self.font_reload = None;
+                    self.last_reload = None;
+                    log::error!(
+                        "retaining working native configuration: {:#}",
+                        native_config_error(error)
+                    );
+                    return Ok(());
+                },
+            };
+        // Only local servers watch the same files. Allow two one-second polls for delivery.
+        let duplicate = self.last_reload.take().is_some_and(|(previous, at)| {
+            matches!(self.endpoint, session::Endpoint::Local)
+                && previous != source
+                && at.elapsed() <= Duration::from_secs(2)
+        });
         if self
             .font_reload
             .as_ref()
@@ -4714,7 +4725,7 @@ impl App {
             return Ok(());
         }
         self.font_reload = None;
-        if duplicate
+        if (duplicate || registration)
             && self.settings == config.terminal
             && *self.inventory_env == config.env
             && self.middle_click_target == middle_click_target(&options)
@@ -4722,7 +4733,7 @@ impl App {
         {
             return Ok(());
         }
-        self.last_reload = Some(source);
+        self.last_reload = Some((source, Instant::now()));
         let requested = font_options(&config.terminal, 1.0);
         if !needs_font_refresh(&self.active_fonts, &requested, &self.cache) {
             return self.apply_reload(config, options, FontRefresh::Skipped);
@@ -4825,6 +4836,7 @@ impl App {
         ) {
             Ok(reload) => reload,
             Err(error) => {
+                self.last_reload = None;
                 log::error!("retaining working native configuration: {error:#}");
                 return Ok(());
             },

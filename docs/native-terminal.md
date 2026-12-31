@@ -132,9 +132,9 @@ terminal {
 ### Saving and reloading
 
 Files in `config.d/*.kdl` override individual fields in filename order.
-Yinz skips invalid drop-ins. An invalid main file prevents startup or
-leaves the running configuration in place. Within a block, use each key
-once, including aliases.
+At startup, Yinz skips invalid drop-ins and rejects an invalid main file.
+An open window keeps its current settings until you fix or remove the
+invalid file. Within a block, use each key once, including aliases.
 
 Save changes to window settings. An unsaved `action reconfigure` that
 changes a file-only setting rejects the whole fragment. For example,

@@ -14903,7 +14903,7 @@ fn check_font_reload(scanner: bool) {
         let wakes = wake_channel(app);
         if scanner {
             let directory = fonts.clone();
-            app.reload_with(ReloadSource::Server, move || {
+            app.reload_with(ReloadSource::Local, move || {
                 Discovery::refresh_scanner(&directory)
             })
             .unwrap();
@@ -14963,6 +14963,7 @@ fn check_font_reload(scanner: bool) {
     finish(&mut windows[0]);
     assert_eq!(warnings(), 3);
     install("test-fonts/Inter-Regular.otf", "added.otf");
+    fs::write(&file, "terminal { button_font \"Inter\"; }").unwrap();
     for app in &mut windows {
         reload(app);
         app.update_fonts(1.5, 2.0);

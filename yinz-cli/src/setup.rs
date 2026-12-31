@@ -190,7 +190,7 @@ impl Setup {
         cli_args: &CliArgs,
         paths: &RuntimePaths,
     ) -> Result<(Config, Options), ConfigError> {
-        Self::config_without_layout_with(cli_args, false, paths)
+        Self::config_without_layout_with(cli_args, false, paths, Config::load)
     }
 
     /// Load native window settings through checked file reads without applying a session layout.
@@ -198,19 +198,28 @@ impl Setup {
         cli_args: &CliArgs,
         paths: &RuntimePaths,
     ) -> Result<(Config, Options), ConfigError> {
-        Self::config_without_layout_with(cli_args, true, paths)
+        Self::config_without_layout_with(cli_args, true, paths, Config::load_checked)
+    }
+
+    /// Reload a running window without silently dropping invalid layers.
+    pub fn reload_native_window_config(
+        cli_args: &CliArgs,
+        paths: &RuntimePaths,
+    ) -> Result<(Config, Options), ConfigError> {
+        Self::config_without_layout_with(cli_args, true, paths, Config::reload_window)
     }
 
     fn config_without_layout_with(
         cli_args: &CliArgs,
         checked: bool,
         paths: &RuntimePaths,
+        load: impl FnOnce(
+            Option<&Path>,
+            Option<&Path>,
+            bool,
+            &ConfigSearch,
+        ) -> Result<Config, ConfigError>,
     ) -> Result<(Config, Options), ConfigError> {
-        let load = if checked {
-            Config::load_checked
-        } else {
-            Config::load
-        };
         let mut config = load_config_with(cli_args, load, paths.config())?;
         let options = theme_loader(checked)(
             &mut config,
