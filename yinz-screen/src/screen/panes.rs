@@ -5,7 +5,7 @@ use yinz_types::internal_ids::TabId;
 use yinz_types::internal_ids::TerminalId;
 
 use super::agent_placement::is_agent_spawn;
-use super::thread_main::{replay_pending_pane_event, PendingEvents};
+use super::thread_main::PendingEvents;
 use super::{Screen, ScreenInstruction};
 use crate::panes::PaneId;
 use crate::pty::{ClientTabIndexOrPaneId, PtyInstruction};
@@ -14,8 +14,7 @@ use crate::tab::Tab;
 use crate::{ClientId, ServerInstruction};
 use std::time::Instant;
 use yinz_bus::pty::VteBytes;
-use yinz_bus::screen::NewPaneRequest;
-use yinz_bus::screen::{HoldForCommand, InitialTitle};
+use yinz_bus::screen::{DumpScreenRequest, InitialTitle, NewPaneRequest};
 use yinz_types::agent::launch::LaunchReason;
 use yinz_types::data::{Event, NewPanePlacement};
 use yinz_types::geometry::Direction;
@@ -220,16 +219,16 @@ impl Screen {
     /// Writes a pane's screen (the named one, or the client's active one) to `file`, or sends it
     /// back to the CLI client as log output when no file is named. A named pane that does not exist
     /// is an error: an empty dump would pass for an empty screen.
-    pub(super) fn dump_screen(
-        &mut self,
-        file: Option<String>,
-        client_id: ClientId,
-        full: bool,
-        pane_id: Option<PaneId>,
-        mut completion_tx: Option<NotificationEnd>,
-        cli_client_id: Option<ClientId>,
-        ansi: bool,
-    ) -> Result<()> {
+    pub(super) fn dump_screen(&mut self, request: DumpScreenRequest) -> Result<()> {
+        let DumpScreenRequest {
+            file,
+            client_id,
+            full,
+            pane_id,
+            mut completion_tx,
+            cli_client_id,
+            ansi,
+        } = request;
         let viewer = self.client_to_act_for(client_id);
         let (tab, id) = match pane_id {
             Some(id) => {
@@ -278,23 +277,17 @@ impl Screen {
     /// pane - holding it for its command if asked, then replay what was waiting for the pane.
     pub(super) fn place_new_pane(
         &mut self,
-        pid: PaneId,
-        initial_pane_title: Option<InitialTitle>,
-        hold_for_command: HoldForCommand,
-        invoked_with: Option<Run>,
-        new_pane_placement: NewPanePlacement,
-        start_suppressed: bool,
-        client_or_tab_index: ClientTabIndexOrPaneId,
-        mut completion_tx: Option<NotificationEnd>,
-        set_blocking: bool,
+        mut request: NewPaneRequest,
         pending: &mut PendingEvents,
     ) -> Result<()> {
+        let pid = request.pane_id;
+        let completion_tx = &mut request.completion_tx;
         self.warp.pane_arrived(pid);
         if let Some(c) = completion_tx.as_mut() {
             c.set_affected_pane_id(pid)
         }
 
-        let original_target = client_or_tab_index;
+        let original_target = request.client_or_tab_index;
         // Taken from the request itself. A target without a client does not say this, and neither
         // does the client that stands in for a plugin's missing pane.
         let leaves_focus_alone = matches!(
@@ -307,19 +300,19 @@ impl Screen {
         let captured_source = completion_tx.as_ref().and_then(|c| c.agent_source.as_ref());
         let agent = captured_source.is_some()
             || managed_gate.is_some()
-            || (is_agent_spawn(invoked_with.as_ref())
+            || (is_agent_spawn(request.invoked_with.as_ref())
                 && !self.agents.staged_transfers().any(|pane| pane == pid));
         let mut client_or_tab_index = self.resolve_pane_placement(original_target);
         // A strict pane target follows the source even if it moved after launch began.
         let source = captured_source.map(|source| source.pane_id()).or(
-            match (original_target, &new_pane_placement) {
+            match (original_target, &request.new_pane_placement) {
                 (
                     ClientTabIndexOrPaneId::PaneId(source @ PaneId::Terminal(_))
                     | ClientTabIndexOrPaneId::PaneIdNoFocus(source @ PaneId::Terminal(_)),
                     NewPanePlacement::Tiled {
                         direction: None, ..
                     },
-                ) if agent && !start_suppressed => Some(source),
+                ) if agent && !request.start_suppressed => Some(source),
                 _ => None,
             },
         );
@@ -347,26 +340,14 @@ impl Screen {
                 return Ok(());
             };
             if self.core.tabs[&destination].is_pending() {
-                pending
-                    .waiting_for_tab
-                    .push(ScreenInstruction::NewPane(Box::new(NewPaneRequest {
-                        pane_id: pid,
-                        initial_pane_title,
-                        hold_for_command,
-                        invoked_with,
-                        new_pane_placement,
-                        start_suppressed,
-                        client_or_tab_index: original_target,
-                        completion_tx,
-                        set_blocking,
-                    })));
+                pending.defer_pane_placement(request);
                 return Ok(());
             }
             client_or_tab_index = ClientTabIndexOrPaneId::TabIndexNoFocus(destination);
         }
 
         let mut resolved_controller = None;
-        if let Some(c) = completion_tx.as_mut().filter(|_| !set_blocking) {
+        if let Some(c) = completion_tx.as_mut().filter(|_| !request.set_blocking) {
             c.wait_for_placement();
             if let Some(reason) = c.launch.as_ref().and_then(|gate| gate.snapshot().revoked) {
                 let message = format!("agent reservation revoked: {reason:?}");
@@ -446,19 +427,8 @@ impl Screen {
             )
             && completion_tx.as_ref().is_none_or(|c| c.agent_tab.is_none())
         {
-            pending
-                .waiting_for_tab
-                .push(ScreenInstruction::NewPane(Box::new(NewPaneRequest {
-                    pane_id: pid,
-                    initial_pane_title,
-                    hold_for_command,
-                    invoked_with,
-                    new_pane_placement,
-                    start_suppressed,
-                    client_or_tab_index,
-                    completion_tx,
-                    set_blocking,
-                })));
+            request.client_or_tab_index = client_or_tab_index;
+            pending.defer_pane_placement(request);
             return Ok(());
         }
 
@@ -489,7 +459,7 @@ impl Screen {
             _ => None,
         };
 
-        let mut blocking_notification = if set_blocking {
+        let mut blocking_notification = if request.set_blocking {
             completion_tx.take()
         } else {
             None
@@ -538,22 +508,21 @@ impl Screen {
                 .get(&destination.tab_id)
                 .is_some_and(|tab| tab.is_pending())
             {
-                pending
-                    .waiting_for_tab
-                    .push(ScreenInstruction::NewPane(Box::new(NewPaneRequest {
-                        pane_id: pid,
-                        initial_pane_title,
-                        hold_for_command,
-                        invoked_with,
-                        new_pane_placement,
-                        start_suppressed,
-                        client_or_tab_index,
-                        completion_tx,
-                        set_blocking,
-                    })));
+                request.client_or_tab_index = client_or_tab_index;
+                pending.defer_pane_placement(request);
                 return Ok(());
             }
         }
+
+        let NewPaneRequest {
+            initial_pane_title,
+            hold_for_command,
+            invoked_with,
+            new_pane_placement,
+            start_suppressed,
+            mut completion_tx,
+            ..
+        } = request;
         if let Some(completion) = &completion_tx
             && let (Some(gate), Some(destination)) = (&completion.launch, &completion.agent_tab)
         {
@@ -843,11 +812,7 @@ impl Screen {
         self.refresh_agent_worktrees();
         self.sync_nested_guest_fullscreen_state();
         self.fire_agent_start_for_new_pane(pid);
-        if let Some(pending_events) = pending.waiting_for_pane.remove(&pid) {
-            for event in pending_events {
-                replay_pending_pane_event(self, event, pending).non_fatal();
-            }
-        }
+        pending.replay_for_pane(self, pid);
         Ok(())
     }
 

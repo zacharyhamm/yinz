@@ -2,9 +2,7 @@ use crate::{
     pane::{PaneGeometry, MIN_TERMINAL_HEIGHT},
     panes::PaneId,
 };
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::geometry::SplitDirection;
 use yinz_types::pane_size::{Dimension, PaneGeom};
@@ -31,6 +29,30 @@ pub fn stack_member_geoms(
         }
         region.y += geom.rows.as_usize();
         geom
+    })
+}
+
+/// A percentage on the expanded member sizes the entire stack. A fixed
+/// stack keeps the height it spans, including its title rows.
+fn stack_bounds(members: &[(PaneId, PaneGeom)]) -> Option<PaneGeom> {
+    let (_, first) = members.first()?;
+    let (_, last) = members.last()?;
+    let height = last.y - first.y + last.rows.as_usize();
+    let mut rows = members
+        .iter()
+        .find(|(_, geom)| geom.is_expanded_in_stack())
+        .map(|(_, geom)| geom.rows)
+        .filter(|rows| rows.is_percent())
+        .unwrap_or_else(|| Dimension::fixed(height));
+    rows.set_inner(height);
+    Some(PaneGeom {
+        x: first.x,
+        y: first.y,
+        cols: first.cols,
+        rows,
+        // The resizer treats the whole stack as a single rectangle.
+        stacked: None,
+        ..Default::default()
     })
 }
 
@@ -89,162 +111,130 @@ fn combined_region(
     Ok(region)
 }
 
+/// Frame and boundary positions, relative to the expanded member and to the stack.
+#[derive(Default)]
+pub(super) struct StackPositions {
+    pub(super) above: HashSet<PaneId>,
+    pub(super) below: HashSet<PaneId>,
+    pub(super) top: HashSet<PaneId>,
+    pub(super) bottom: HashSet<PaneId>,
+}
+
+enum StackEnd {
+    Top,
+    Bottom,
+}
+
 pub struct StackedPanes<'a, G: PaneGeometry + ?Sized> {
-    panes: Rc<RefCell<HashMap<PaneId, &'a mut G>>>,
+    panes: super::PaneRefs<'a, G>,
 }
 
 impl<'a, G: PaneGeometry + ?Sized> StackedPanes<'a, G> {
-    pub fn new(panes: Rc<RefCell<HashMap<PaneId, &'a mut G>>>) -> Self {
+    pub fn new(panes: super::PaneRefs<'a, G>) -> Self {
         StackedPanes { panes }
     }
+
     pub fn new_from_btreemap(
         panes: impl IntoIterator<Item = (&'a PaneId, &'a mut Box<G>)>,
         panes_to_hide: &HashSet<PaneId>,
     ) -> Self {
-        let panes: HashMap<_, _> = panes
-            .into_iter()
-            .filter(|(p_id, _)| !panes_to_hide.contains(p_id))
-            .map(|(p_id, p)| (*p_id, p.as_mut()))
-            .collect();
-        let panes = Rc::new(RefCell::new(panes));
-        StackedPanes { panes }
+        Self::new(super::visible_pane_refs(panes, panes_to_hide))
     }
-    pub fn move_down(
+
+    pub fn move_down(&mut self, source: &PaneId, destination: &PaneId) -> Result<()> {
+        self.move_focus(source, destination, StackEnd::Bottom)
+    }
+
+    pub fn move_up(&mut self, source: &PaneId, destination: &PaneId) -> Result<()> {
+        self.move_focus(source, destination, StackEnd::Top)
+    }
+
+    fn move_focus(
         &mut self,
-        source_pane_id: &PaneId,
-        destination_pane_id: &PaneId,
+        source: &PaneId,
+        destination: &PaneId,
+        towards: StackEnd,
     ) -> Result<()> {
-        let err_context = || "Failed to move stacked pane focus down".to_string();
-        let source_pane_stack_id = self
-            .panes
-            .borrow()
-            .get(source_pane_id)
-            .with_context(err_context)?
-            .position_and_size()
-            .stacked;
-        let destination_pane_stack_id = self
-            .panes
-            .borrow()
-            .get(destination_pane_id)
-            .with_context(err_context)?
-            .position_and_size()
-            .stacked;
-        if source_pane_stack_id == destination_pane_stack_id {
+        // Moving up enters a different stack from below, and vice versa.
+        let (context, entry) = match towards {
+            StackEnd::Top => ("Failed to move stacked pane focus up", StackEnd::Bottom),
+            StackEnd::Bottom => ("Failed to move stacked pane focus down", StackEnd::Top),
+        };
+        let (mut from, destination_stack) = {
+            let panes = self.panes.borrow();
+            (
+                panes.get(source).context(context)?.position_and_size(),
+                panes
+                    .get(destination)
+                    .context(context)?
+                    .position_and_size()
+                    .stacked,
+            )
+        };
+        if from.stacked == destination_stack {
             let mut panes = self.panes.borrow_mut();
-            let source_pane = panes.get_mut(source_pane_id).with_context(err_context)?;
-            let mut source_pane_geom = source_pane.position_and_size();
-            let mut destination_pane_geom = source_pane_geom;
-            destination_pane_geom.y = source_pane_geom.y + 1;
-            source_pane_geom.rows = Dimension::fixed(1);
-            source_pane.set_geom(source_pane_geom);
-            let destination_pane = panes
-                .get_mut(destination_pane_id)
-                .with_context(err_context)?;
-            destination_pane_geom.logical_position =
-                destination_pane.position_and_size().logical_position;
-            destination_pane.set_geom(destination_pane_geom);
-        } else if destination_pane_stack_id.is_some() {
-            // we're moving down to the highest pane in the stack, we need to expand it and shrink the
-            // expanded stack pane
-            self.make_highest_pane_in_stack_flexible(destination_pane_id)?;
+            let mut to = from;
+            match towards {
+                StackEnd::Top => {
+                    from.y = from.y + from.rows.as_usize() - 1;
+                    to.y -= 1;
+                },
+                StackEnd::Bottom => to.y += 1,
+            }
+            from.rows = Dimension::fixed(1);
+            panes.get_mut(source).context(context)?.set_geom(from);
+            let pane = panes.get_mut(destination).context(context)?;
+            to.logical_position = pane.position_and_size().logical_position;
+            pane.set_geom(to);
+        } else if destination_stack.is_some() {
+            self.expand_stack_end(destination, entry)?;
         }
         Ok(())
     }
-    pub fn move_up(&mut self, source_pane_id: &PaneId, destination_pane_id: &PaneId) -> Result<()> {
-        let err_context = || "Failed to move stacked pane focus up".to_string();
-        let source_pane_stack_id = self
-            .panes
-            .borrow()
-            .get(source_pane_id)
-            .with_context(err_context)?
-            .position_and_size()
-            .stacked;
-        let destination_pane_stack_id = self
-            .panes
-            .borrow()
-            .get(destination_pane_id)
-            .with_context(err_context)?
-            .position_and_size()
-            .stacked;
-        if source_pane_stack_id == destination_pane_stack_id {
-            let mut panes = self.panes.borrow_mut();
-            let source_pane = panes.get_mut(source_pane_id).with_context(err_context)?;
-            let mut source_pane_geom = source_pane.position_and_size();
-            let mut destination_pane_geom = source_pane_geom;
-            source_pane_geom.y = (source_pane_geom.y + source_pane_geom.rows.as_usize()) - 1; // -1 because we want to be at the last line of the source pane, not the next line over
-            source_pane_geom.rows = Dimension::fixed(1);
-            source_pane.set_geom(source_pane_geom);
-            destination_pane_geom.y -= 1;
-            let destination_pane = panes
-                .get_mut(destination_pane_id)
-                .with_context(err_context)?;
-            destination_pane_geom.logical_position =
-                destination_pane.position_and_size().logical_position;
-            destination_pane.set_geom(destination_pane_geom);
-        } else if destination_pane_stack_id.is_some() {
-            // we're moving up to the lowest pane in the stack, we need to expand it and shrink the
-            // expanded stack pane
-            self.make_lowest_pane_in_stack_flexible(destination_pane_id)?;
-        }
+
+    /// Transfer the expanded member's height before the caller shifts the affected titles.
+    fn transfer_height(
+        &self,
+        (from_id, mut from): (PaneId, PaneGeom),
+        (to_id, mut to): (PaneId, PaneGeom),
+        context: &'static str,
+    ) -> Result<()> {
+        let mut panes = self.panes.borrow_mut();
+        to.rows = from.rows;
+        panes.get_mut(&to_id).context(context)?.set_geom(to);
+        from.rows = Dimension::fixed(1);
+        panes.get_mut(&from_id).context(context)?.set_geom(from);
         Ok(())
     }
+
     pub fn expand_pane(&mut self, pane_id: &PaneId) -> Result<Vec<PaneId>> {
-        // returns all the pane ids in the stack
-        let err_context = || "Failed to focus stacked pane".to_string();
-        let all_stacked_pane_positions =
-            self.positions_in_stack(pane_id).with_context(err_context)?;
-
-        let position_of_flexible_pane = self
-            .position_of_flexible_pane(&all_stacked_pane_positions)
-            .with_context(err_context)?;
-        let (flexible_pane_id, mut flexible_pane) = *all_stacked_pane_positions
-            .get(position_of_flexible_pane)
-            .with_context(err_context)?;
-        if flexible_pane_id != *pane_id {
+        let context = "Failed to focus stacked pane";
+        let stack = self.positions_in_stack(pane_id).context(context)?;
+        let expanded = self.position_of_flexible_pane(&stack).context(context)?;
+        let target = stack
+            .iter()
+            .position(|(id, _)| id == pane_id)
+            .context(context)?;
+        if target != expanded {
+            self.transfer_height(stack[expanded], stack[target], context)?;
             let mut panes = self.panes.borrow_mut();
-            let height_of_flexible_pane = all_stacked_pane_positions
-                .get(position_of_flexible_pane)
-                .map(|(_pid, p)| p.rows)
-                .with_context(err_context)?;
-            let position_of_pane_to_focus = all_stacked_pane_positions
-                .iter()
-                .position(|(pid, _p)| pid == pane_id)
-                .with_context(err_context)?;
-            let (_, mut pane_to_focus) = *all_stacked_pane_positions
-                .get(position_of_pane_to_focus)
-                .with_context(err_context)?;
-            pane_to_focus.rows = height_of_flexible_pane;
-            panes
-                .get_mut(pane_id)
-                .with_context(err_context)?
-                .set_geom(pane_to_focus);
-            flexible_pane.rows = Dimension::fixed(1);
-            panes
-                .get_mut(&flexible_pane_id)
-                .with_context(err_context)?
-                .set_geom(flexible_pane);
-
-            for (i, (pid, _position)) in all_stacked_pane_positions.iter().enumerate() {
-                if i > position_of_pane_to_focus && i <= position_of_flexible_pane {
-                    // the flexible pane has moved up the stack, we need to push this pane down
-                    let pane = panes.get_mut(pid).with_context(err_context)?;
-                    let mut pane_position_and_size = pane.position_and_size();
-                    pane_position_and_size.y += height_of_flexible_pane.as_usize() - 1;
-                    pane.set_geom(pane_position_and_size);
-                } else if i > position_of_flexible_pane && i <= position_of_pane_to_focus {
-                    // the flexible pane has moved down the stack, we need to pull this pane up
-                    let pane = panes.get_mut(pid).with_context(err_context)?;
-                    let mut pane_position_and_size = pane.position_and_size();
-                    pane_position_and_size.y -= height_of_flexible_pane.as_usize() - 1;
-                    pane.set_geom(pane_position_and_size);
+            // Only members between the two positions, including the lower one, move.
+            let moving = &stack[expanded.min(target) + 1..=expanded.max(target)];
+            let shift = stack[expanded].1.rows.as_usize() - 1;
+            for (id, _) in moving {
+                let pane = panes.get_mut(id).context(context)?;
+                let mut geom = pane.position_and_size();
+                if target < expanded {
+                    geom.y += shift;
+                } else {
+                    geom.y -= shift;
                 }
+                pane.set_geom(geom);
             }
         }
-        Ok(all_stacked_pane_positions
-            .iter()
-            .map(|(pane_id, _pane_position)| *pane_id)
-            .collect())
+        Ok(stack.into_iter().map(|(id, _)| id).collect())
     }
+
     pub fn flexible_pane_id_in_stack(&self, pane_id_in_stack: &PaneId) -> Option<PaneId> {
         let all_stacked_pane_positions = self.positions_in_stack(pane_id_in_stack).ok()?;
         all_stacked_pane_positions
@@ -258,89 +248,33 @@ impl<'a, G: PaneGeometry + ?Sized> StackedPanes<'a, G> {
 
     /// The whole stack and the minimum number of rows it needs, one per member.
     pub(super) fn stack_geometry(&self, id: &PaneId) -> Option<(PaneGeom, usize)> {
-        let all_stacked_pane_positions = self.positions_in_stack(id).ok()?;
-        let (_, first_pane_in_stack) = all_stacked_pane_positions.first()?;
-        let (_, last_pane_in_stack) = all_stacked_pane_positions.last()?;
-        let full_stack_height =
-            (last_pane_in_stack.y - first_pane_in_stack.y) + last_pane_in_stack.rows.as_usize();
-        // The expanded member's constraint is the whole stack's. A fixed-height stack is pinned to
-        // the rows it spans, so the pane resizer keeps it at that height.
-        let mut rows = match self.position_of_flexible_pane(&all_stacked_pane_positions) {
-            Ok(position) => match all_stacked_pane_positions.get(position)?.1.rows {
-                rows if rows.is_percent() => rows,
-                _ => Dimension::fixed(full_stack_height),
-            },
-            Err(_) => Dimension::fixed(full_stack_height),
-        };
-        rows.set_inner(full_stack_height);
-        let geom = PaneGeom {
-            y: first_pane_in_stack.y,
-            x: first_pane_in_stack.x,
-            cols: first_pane_in_stack.cols,
-            rows,
-            stacked: None, // important because otherwise the minimum stack size will not be
-            // respected
-            ..Default::default()
-        };
-        Some((geom, all_stacked_pane_positions.len()))
+        let members = self.positions_in_stack(id).ok()?;
+        Some((stack_bounds(&members)?, members.len()))
     }
-    pub fn min_stack_height(&mut self, id: &PaneId) -> Result<usize> {
-        let err_context = || "Failed to increase_stack_height".to_string();
-        let all_stacked_pane_positions = self.positions_in_stack(id).with_context(err_context)?;
-        Ok(all_stacked_pane_positions.len())
-    }
-    pub fn resize_panes_in_stack(
-        &mut self,
-        id: &PaneId,
-        new_full_stack_geom: PaneGeom,
-    ) -> Result<()> {
-        let err_context = || "Failed to resize panes in stack".to_string();
-        let all_stacked_pane_positions = self.positions_in_stack(id).with_context(err_context)?;
-        let position_of_flexible_pane =
-            self.position_of_flexible_pane(&all_stacked_pane_positions)?;
-        let (_flexible_pane_id, flexible_pane) = all_stacked_pane_positions
-            .get(position_of_flexible_pane)
-            .with_context(err_context)?;
-        let new_rows = new_full_stack_geom.rows.as_usize();
 
-        let adjust_stack_geoms = |new_flexible_pane_geom: PaneGeom| -> Result<()> {
-            let new_flexible_pane_geom_rows = new_flexible_pane_geom.rows.as_usize();
-            for (i, (pane_id, pane_geom)) in all_stacked_pane_positions.iter().enumerate() {
-                let mut new_pane_geom = if i == position_of_flexible_pane {
-                    new_flexible_pane_geom
-                } else {
-                    *pane_geom
-                };
-                new_pane_geom.x = new_full_stack_geom.x;
-                new_pane_geom.cols = new_full_stack_geom.cols;
-                if i <= position_of_flexible_pane {
-                    new_pane_geom.y = new_full_stack_geom.y + i;
-                } else {
-                    new_pane_geom.y = new_full_stack_geom.y + i + (new_flexible_pane_geom_rows - 1);
-                }
-                self.panes
-                    .borrow_mut()
-                    .get_mut(pane_id)
-                    .with_context(err_context)?
-                    .set_geom(new_pane_geom);
+    pub fn resize_panes_in_stack(&mut self, id: &PaneId, region: PaneGeom) -> Result<()> {
+        let context = "Failed to resize panes in stack";
+        let members = self.positions_in_stack(id).context(context)?;
+        let open = self.position_of_flexible_pane(&members)?;
+        let stack_id = members[open].1.stacked.context(context)?;
+        // Check the expanded member has at least one row before moving any title.
+        if region.rows.as_usize() < members.len() {
+            return Err(anyhow!("fewer rows than stack members"));
+        }
+        let geoms = stack_member_geoms(region, stack_id, members.len(), open);
+        let mut panes = self.panes.borrow_mut();
+        for (index, ((id, previous), mut geom)) in members.iter().zip(geoms).enumerate() {
+            // Only the expanded member adopts the region's row constraint.
+            if index != open {
+                geom.rows = previous.rows;
+                geom.is_pinned = previous.is_pinned;
             }
-            Ok(())
-        };
-        // Refuse before moving any title. The expanded pane must keep
-        // at least one row even when a terminal shrinks below its minimum.
-        let new_rows_for_flexible_pane = new_rows
-            .checked_sub(all_stacked_pane_positions.len())
-            .context("fewer rows than stack members")?
-            + 1;
-        let mut new_flexible_pane_geom = new_full_stack_geom;
-        new_flexible_pane_geom.stacked = flexible_pane.stacked;
-        new_flexible_pane_geom.logical_position = flexible_pane.logical_position;
-        new_flexible_pane_geom
-            .rows
-            .set_inner(new_rows_for_flexible_pane);
-        adjust_stack_geoms(new_flexible_pane_geom)?;
+            geom.logical_position = previous.logical_position;
+            panes.get_mut(id).context(context)?.set_geom(geom);
+        }
         Ok(())
     }
+
     fn pane_is_one_liner(&self, id: &PaneId) -> Result<bool> {
         let err_context = || "Cannot determine if pane is one liner or not".to_string();
         let panes = self.panes.borrow();
@@ -348,40 +282,26 @@ impl<'a, G: PaneGeometry + ?Sized> StackedPanes<'a, G> {
         Ok(pane_to_close.position_and_size().is_collapsed_in_stack())
     }
     fn positions_in_stack(&self, id: &PaneId) -> Result<Vec<(PaneId, PaneGeom)>> {
-        // find the full stack of panes around the given id, sorted by pane location top to bottom
-        let err_context = || "Failed to find stacked panes".to_string();
         let panes = self.panes.borrow();
-        let pane_in_stack = panes.get(id).with_context(err_context)?;
-        let stack_id = pane_in_stack.position_and_size().stacked;
-        let mut all_stacked_pane_positions: Vec<(PaneId, PaneGeom)> = panes
+        let target = panes
+            .get(id)
+            .context("Failed to find stacked panes")?
+            .position_and_size();
+        let mut members: Vec<_> = panes
             .iter()
-            .filter(|(_pid, p)| {
-                p.position_and_size().is_stacked() && p.position_and_size().stacked == stack_id
+            .filter_map(|(id, pane)| {
+                let geom = pane.position_and_size();
+                (geom.is_stacked()
+                    && geom.stacked == target.stacked
+                    && geom.x == target.x
+                    && geom.cols == target.cols)
+                    .then_some((*id, geom))
             })
-            .filter(|(_pid, p)| {
-                p.position_and_size().x == pane_in_stack.position_and_size().x
-                    && p.position_and_size().cols == pane_in_stack.position_and_size().cols
-            })
-            .map(|(pid, p)| (*pid, p.position_and_size()))
             .collect();
-        all_stacked_pane_positions.sort_by_key(|(_a_pid, a)| a.y);
-        Ok(all_stacked_pane_positions)
+        members.sort_by_key(|(_, geom)| geom.y);
+        Ok(members)
     }
-    fn position_of_current_and_flexible_pane(
-        &self,
-        current_pane_id: &PaneId,
-    ) -> Result<(usize, usize)> {
-        // (current_pane, flexible_pane)
-        let err_context = || "Failed to position_of_current_and_flexible_pane".to_string();
-        let all_stacked_pane_positions = self.positions_in_stack(current_pane_id)?;
-        let panes = self.panes.borrow();
-        let pane_to_close = panes.get(current_pane_id).with_context(err_context)?;
-        let position_of_current_pane =
-            self.position_of_current_pane(&all_stacked_pane_positions, pane_to_close)?;
-        let position_of_flexible_pane =
-            self.position_of_flexible_pane(&all_stacked_pane_positions)?;
-        Ok((position_of_current_pane, position_of_flexible_pane))
-    }
+
     fn position_of_current_pane(
         &self,
         all_stacked_pane_positions: &[(PaneId, PaneGeom)],
@@ -410,141 +330,94 @@ impl<'a, G: PaneGeometry + ?Sized> StackedPanes<'a, G> {
             self.fill_space_over_visible_stacked_pane(id)
         }
     }
-    pub fn stacked_pane_ids_under_and_over_flexible_panes(
-        &self,
-    ) -> Result<(HashSet<PaneId>, HashSet<PaneId>)> {
-        let mut stacked_pane_ids_under_flexible_panes = HashSet::new();
-        let mut stacked_pane_ids_over_flexible_panes = HashSet::new();
+    /// Walk each stack once for both the title rows and its outside borders.
+    pub(super) fn stack_positions(&self) -> Result<StackPositions> {
+        let mut positions = StackPositions::default();
         let mut seen = HashSet::new();
-        let pane_ids_in_stacks: Vec<PaneId> = {
-            self.panes
-                .borrow()
-                .iter()
-                .filter(|(_p_id, p)| p.position_and_size().is_stacked())
-                .map(|(p_id, _p)| *p_id)
-                .collect()
-        };
-        for pane_id in pane_ids_in_stacks {
-            if !seen.contains(&pane_id) {
-                let mut current_pane_is_above_stack = true;
-                let positions_in_stack = self.positions_in_stack(&pane_id)?;
-                for (pane_id, pane_geom) in positions_in_stack {
-                    seen.insert(pane_id);
-                    if pane_geom.is_expanded_in_stack() {
-                        // this is the flexible pane
-                        current_pane_is_above_stack = false;
-                        continue;
-                    }
-                    if current_pane_is_above_stack {
-                        stacked_pane_ids_over_flexible_panes.insert(pane_id);
-                    } else {
-                        stacked_pane_ids_under_flexible_panes.insert(pane_id);
-                    }
+        for (id, pane) in self.panes.borrow().iter() {
+            if !pane.position_and_size().is_stacked() || seen.contains(id) {
+                continue;
+            }
+            let members = self.positions_in_stack(id)?;
+            let mut expanded = false;
+            for (id, geom) in &members {
+                seen.insert(*id);
+                if geom.is_expanded_in_stack() {
+                    expanded = true;
+                } else if expanded {
+                    positions.below.insert(*id);
+                } else {
+                    positions.above.insert(*id);
                 }
-                seen.insert(pane_id);
+            }
+            // With only titles visible there is no expanded pane to draw a border around.
+            if expanded {
+                positions.top.insert(members[0].0);
+                positions.bottom.insert(members[members.len() - 1].0);
             }
         }
-        Ok((
-            stacked_pane_ids_under_flexible_panes,
-            stacked_pane_ids_over_flexible_panes,
-        ))
+        Ok(positions)
     }
-    pub fn stacked_pane_ids_on_top_and_bottom_of_stacks(
-        &self,
-    ) -> Result<(HashSet<PaneId>, HashSet<PaneId>)> {
-        let mut stacked_pane_ids_on_top_of_stacks = HashSet::new();
-        let mut stacked_pane_ids_on_bottom_of_stacks = HashSet::new();
-        let all_stacks = self.get_all_stacks()?;
-        for stack in all_stacks {
-            if let Some((first_pane_id, _pane)) = stack.first() {
-                stacked_pane_ids_on_top_of_stacks.insert(*first_pane_id);
-            }
-            if let Some((last_pane_id, _pane)) = stack.iter().last() {
-                stacked_pane_ids_on_bottom_of_stacks.insert(*last_pane_id);
-            }
-        }
-        Ok((
-            stacked_pane_ids_on_top_of_stacks,
-            stacked_pane_ids_on_bottom_of_stacks,
-        ))
-    }
-    pub fn make_room_for_new_pane(&mut self) -> Result<PaneGeom> {
-        let err_context = || "Failed to add pane to stack".to_string();
-        let all_stacks = self.get_all_stacks()?;
-        for stack in all_stacks {
-            if let Some((id_of_flexible_pane_in_stack, _flexible_pane_in_stack)) =
-                stack.iter().find(|(_p_id, p)| {
-                    p.is_expanded_in_stack() && p.rows.as_usize() > MIN_TERMINAL_HEIGHT
-                })
-            {
-                self.make_lowest_pane_in_stack_flexible(id_of_flexible_pane_in_stack)?;
-                let all_stacked_pane_positions =
-                    self.positions_in_stack(id_of_flexible_pane_in_stack)?;
-                let position_of_flexible_pane =
-                    self.position_of_flexible_pane(&all_stacked_pane_positions)?;
-                let (flexible_pane_id, mut flexible_pane_geom) = *all_stacked_pane_positions
-                    .get(position_of_flexible_pane)
-                    .with_context(err_context)?;
-                let mut position_for_new_pane = flexible_pane_geom;
-                position_for_new_pane
-                    .rows
-                    .set_inner(position_for_new_pane.rows.as_usize() - 1);
-                position_for_new_pane.y += 1;
-                flexible_pane_geom.rows = Dimension::fixed(1);
-                self.panes
-                    .borrow_mut()
-                    .get_mut(&flexible_pane_id)
-                    .with_context(err_context)?
-                    .set_geom(flexible_pane_geom);
-                return Ok(position_for_new_pane);
-            }
-        }
-        Err(anyhow!("Not enough room for another pane!"))
-    }
-    pub fn make_room_for_new_pane_in_stack(&mut self, pane_id: &PaneId) -> Result<PaneGeom> {
-        let err_context = || "Failed to add pane to stack".to_string();
 
-        let stack = self.positions_in_stack(pane_id).with_context(err_context)?;
-        if let Some((id_of_flexible_pane_in_stack, _flexible_pane_in_stack)) = stack
-            .iter()
-            .find(|(_p_id, p)| p.is_expanded_in_stack() && p.rows.as_usize() > MIN_TERMINAL_HEIGHT)
-        {
-            self.make_lowest_pane_in_stack_flexible(id_of_flexible_pane_in_stack)?;
-            let all_stacked_pane_positions =
-                self.positions_in_stack(id_of_flexible_pane_in_stack)?;
-            let position_of_flexible_pane =
-                self.position_of_flexible_pane(&all_stacked_pane_positions)?;
-            let (flexible_pane_id, mut flexible_pane_geom) = *all_stacked_pane_positions
-                .get(position_of_flexible_pane)
-                .with_context(err_context)?;
-            let mut position_for_new_pane = flexible_pane_geom;
-            position_for_new_pane
-                .rows
-                .set_inner(position_for_new_pane.rows.as_usize() - 1);
-            position_for_new_pane.y += 1;
-            flexible_pane_geom.rows = Dimension::fixed(1);
-            self.panes
-                .borrow_mut()
-                .get_mut(&flexible_pane_id)
-                .with_context(err_context)?
-                .set_geom(flexible_pane_geom);
-            return Ok(position_for_new_pane);
+    pub fn make_room_for_new_pane(&mut self) -> Result<PaneGeom> {
+        let id = {
+            let panes = self.panes.borrow();
+            let candidates = panes.iter().filter_map(|(id, pane)| {
+                pane.position_and_size()
+                    .is_expanded_in_stack()
+                    .then_some(*id)
+            });
+            self.stack_with_room(candidates, "Failed to get positions in stack")?
+        };
+        self.make_room_at_bottom(id)
+    }
+
+    pub fn make_room_for_new_pane_in_stack(&mut self, pane_id: &PaneId) -> Result<PaneGeom> {
+        let id = self.stack_with_room([*pane_id], "Failed to add pane to stack")?;
+        self.make_room_at_bottom(id)
+    }
+
+    /// Visit stacks in candidate order and members from top to bottom.
+    fn stack_with_room(
+        &self,
+        candidates: impl IntoIterator<Item = PaneId>,
+        context: &'static str,
+    ) -> Result<PaneId> {
+        for candidate in candidates {
+            let members = self.positions_in_stack(&candidate).context(context)?;
+            if let Some((id, _)) = members.into_iter().find(|(_, geom)| {
+                geom.is_expanded_in_stack() && geom.rows.as_usize() > MIN_TERMINAL_HEIGHT
+            }) {
+                return Ok(id);
+            }
         }
         Err(anyhow!("Not enough room for another pane!"))
+    }
+
+    /// Collapse the last member. The new pane takes the rest of its rows
+    /// and inherits the stack's constraint.
+    fn make_room_at_bottom(&mut self, id: PaneId) -> Result<PaneGeom> {
+        self.expand_stack_end(&id, StackEnd::Bottom)?;
+        let stack = self.positions_in_stack(&id)?;
+        let expanded = self.position_of_flexible_pane(&stack)?;
+        let (last, mut title) = stack[expanded];
+        let mut new_pane = title;
+        new_pane.rows.decrease_inner(1);
+        new_pane.y += 1;
+        title.rows = Dimension::fixed(1);
+        self.panes
+            .borrow_mut()
+            .get_mut(&last)
+            .context("Failed to add pane to stack")?
+            .set_geom(title);
+        Ok(new_pane)
     }
     pub fn room_left_in_stack_of_pane_id(&self, pane_id: &PaneId) -> Option<usize> {
-        // if the pane is stacked, returns the number of panes possible to add to this stack
-        let Ok(stack) = self.positions_in_stack(pane_id) else {
-            return None;
-        };
-        stack.iter().find_map(|(_p_id, p)| {
-            if p.is_expanded_in_stack() {
-                // this is the flexible pane
-                Some(p.rows.as_usize().saturating_sub(MIN_TERMINAL_HEIGHT))
-            } else {
-                None
-            }
-        })
+        let members = self.positions_in_stack(pane_id).ok()?;
+        let (_, open) = members
+            .iter()
+            .find(|(_, geom)| geom.is_expanded_in_stack())?;
+        Some(open.rows.as_usize().saturating_sub(MIN_TERMINAL_HEIGHT))
     }
     pub fn new_stack(&self, root_pane_id: PaneId, pane_count_in_stack: usize) -> Vec<PaneGeom> {
         let panes = self.panes.borrow();
@@ -577,9 +450,7 @@ impl<'a, G: PaneGeometry + ?Sized> StackedPanes<'a, G> {
         }
         let members = self.positions_in_stack(pane_id)?;
         Ok(PaneUnit {
-            geom: self
-                .position_and_size_of_stack(pane_id)
-                .with_context(|| format!("no stack around {pane_id:?}"))?,
+            geom: stack_bounds(&members).with_context(|| format!("no stack around {pane_id:?}"))?,
             pane_ids: members.into_iter().map(|(id, _)| id).collect(),
         })
     }
@@ -618,34 +489,12 @@ impl<'a, G: PaneGeometry + ?Sized> StackedPanes<'a, G> {
             .set_geom(geom);
         Ok(())
     }
-    pub fn combine_vertically_aligned_panes_to_stack(
-        &mut self,
-        root_pane_id: &PaneId,
-        neighboring_pane_ids: Vec<PaneId>,
-    ) -> Result<()> {
-        self.combine_to_stack(
-            root_pane_id,
-            &neighboring_pane_ids,
-            SplitDirection::Vertical,
-        )
-    }
-    pub fn combine_horizontally_aligned_panes_to_stack(
-        &mut self,
-        root_pane_id: &PaneId,
-        neighboring_pane_ids: Vec<PaneId>,
-    ) -> Result<()> {
-        self.combine_to_stack(
-            root_pane_id,
-            &neighboring_pane_ids,
-            SplitDirection::Horizontal,
-        )
-    }
     /// Make one stack of the root pane, the panes next to it along `direction`, and the panes both
     /// are stacked with. It takes the root's rectangle and, on the side of the neighbors, as much
     /// as one of them is deep, along the whole side of the root. The root is the open member.
     ///
     /// Nothing changes on an error.
-    fn combine_to_stack(
+    pub(super) fn combine_to_stack(
         &mut self,
         root_pane_id: &PaneId,
         neighboring_pane_ids: &[PaneId],
@@ -677,74 +526,61 @@ impl<'a, G: PaneGeometry + ?Sized> StackedPanes<'a, G> {
             .iter()
             .position(|(id, _)| id == root_pane_id)
             .context("the root pane is not in its own stack")?;
-        let geoms = stack_member_geoms(region, self.next_stack_id(), members.len(), open);
+        self.apply_stack_geoms(region, self.next_stack_id(), &members, open);
+        Ok(())
+    }
+
+    fn apply_stack_geoms(
+        &self,
+        region: PaneGeom,
+        stack_id: usize,
+        members: &[(PaneId, PaneGeom)],
+        open: usize,
+    ) {
+        let geoms = stack_member_geoms(region, stack_id, members.len(), open);
         let mut panes = self.panes.borrow_mut();
-        for ((pane_id, old_geom), mut geom) in members.into_iter().zip(geoms) {
+        for ((pane_id, old_geom), mut geom) in members.iter().zip(geoms) {
             geom.logical_position = old_geom.logical_position;
-            if let Some(pane) = panes.get_mut(&pane_id) {
+            if let Some(pane) = panes.get_mut(pane_id) {
                 pane.set_geom(geom);
             }
         }
-        Ok(())
     }
+
     pub fn break_pane_out_of_stack(&mut self, pane_id: &PaneId) -> Option<Vec<PaneId>> {
-        let err_context = || "Failed to break pane out of stack";
-        let mut pane_ids_that_were_resized = vec![];
-        let Some(position_and_size_of_stack) = self.position_and_size_of_stack(pane_id) else {
+        let members = self.positions_in_stack(pane_id).unwrap_or_default();
+        let Some(mut remaining) = stack_bounds(&members) else {
             log::error!("Could not find stack size for pane id: {:?}", pane_id);
             return None;
         };
-        let mut all_stacked_pane_positions = self
-            .positions_in_stack(pane_id)
-            .with_context(err_context)
-            .ok()?;
-        if all_stacked_pane_positions.is_empty() {
-            return None;
-        }
-        let flexible_pane_id_is_on_the_bottom = all_stacked_pane_positions
-            .iter()
-            .last()
-            .map(|(_, last_pane_geom_in_stack)| last_pane_geom_in_stack.is_expanded_in_stack())
-            .unwrap_or(false);
-        let (
-            mut new_position_and_size_of_stack,
-            position_and_size_of_broken_out_pane,
-            pane_id_to_break_out,
-        ) = if flexible_pane_id_is_on_the_bottom {
-            self.break_out_stack_geom_upwards(
-                position_and_size_of_stack,
-                &mut all_stacked_pane_positions,
-            )?
+        // Keep the expanded member in the stack. Take the top pane only
+        // when the bottom pane is expanded.
+        let mut detached = remaining;
+        detached.rows = remaining.rows.split_out(members.len() as f64);
+        let ((detached_id, _), members) = if members.last()?.1.is_expanded_in_stack() {
+            remaining.y += detached.rows.as_usize();
+            members.split_first()?
         } else {
-            self.break_out_stack_geom_downwards(
-                position_and_size_of_stack,
-                &mut all_stacked_pane_positions,
-            )?
+            detached.y += remaining.rows.as_usize();
+            members.split_last()?
         };
-        // Too small a stack to give the broken-out pane a row and keep one per remaining member:
-        // leave it whole rather than lay out empty panes.
-        if position_and_size_of_broken_out_pane.rows.as_usize() == 0
-            || new_position_and_size_of_stack.rows.as_usize() < all_stacked_pane_positions.len()
-        {
+        // Check both rectangles before moving any pane.
+        if detached.rows.as_usize() == 0 || remaining.rows.as_usize() < members.len() {
             return None;
         }
-        let stack_id = all_stacked_pane_positions
-            .first()
-            .and_then(|(_, first_geom)| first_geom.stacked)?;
-        let flexible_pane_id = self.get_flexible_pane_id(&all_stacked_pane_positions)?;
-        self.set_geom_of_broken_out_pane(
-            pane_id_to_break_out,
-            position_and_size_of_broken_out_pane,
-        );
-        pane_ids_that_were_resized.push(pane_id_to_break_out);
-        new_position_and_size_of_stack.stacked = Some(stack_id);
-        self.reset_stack_size(
-            &new_position_and_size_of_stack,
-            &all_stacked_pane_positions,
-            flexible_pane_id,
-            &mut pane_ids_that_were_resized,
-        );
-        Some(pane_ids_that_were_resized)
+        let stack_id = members.first()?.1.stacked?;
+        let open = self.position_of_flexible_pane(members).ok()?;
+        self.set_geom_of_broken_out_pane(*detached_id, detached);
+        if let [(last, _)] = members {
+            self.set_geom_of_broken_out_pane(*last, remaining);
+        } else {
+            self.apply_stack_geoms(remaining, stack_id, members, open);
+        }
+        Some(
+            std::iter::once(*detached_id)
+                .chain(members.iter().map(|(id, _)| *id))
+                .collect(),
+        )
     }
     pub fn next_stack_id(&self) -> usize {
         let mut highest_stack_id = 0;
@@ -779,42 +615,6 @@ impl<'a, G: PaneGeometry + ?Sized> StackedPanes<'a, G> {
         }
         pane_ids_in_stack
     }
-    fn reset_stack_size(
-        &self,
-        new_position_and_size_of_stack: &PaneGeom,
-        all_stacked_pane_positions: &[(PaneId, PaneGeom)],
-        flexible_pane_id: PaneId,
-        pane_ids_that_were_resized: &mut Vec<PaneId>,
-    ) {
-        let mut running_pane_geom = *new_position_and_size_of_stack;
-        let only_one_pane_left_in_stack = all_stacked_pane_positions.len() == 1;
-        let count_of_one_liners_in_stack =
-            all_stacked_pane_positions.iter().len().saturating_sub(1);
-        let flexible_pane_row_count = running_pane_geom
-            .rows
-            .as_usize()
-            .saturating_sub(count_of_one_liners_in_stack);
-        for (pane_id_in_stack, pane_geom_in_stack) in all_stacked_pane_positions.iter() {
-            let logical_position = pane_geom_in_stack.logical_position;
-            if only_one_pane_left_in_stack {
-                self.set_geom_of_broken_out_pane(*pane_id_in_stack, running_pane_geom);
-            } else if pane_id_in_stack == &flexible_pane_id {
-                self.set_geom_of_flexible_pane(
-                    *pane_id_in_stack,
-                    &mut running_pane_geom,
-                    flexible_pane_row_count,
-                    logical_position,
-                );
-            } else {
-                self.set_geom_of_one_liner_pane(
-                    *pane_id_in_stack,
-                    &mut running_pane_geom,
-                    logical_position,
-                );
-            }
-            pane_ids_that_were_resized.push(*pane_id_in_stack);
-        }
-    }
     fn set_geom_of_broken_out_pane(
         &self,
         pane_id_to_break_out: PaneId,
@@ -828,313 +628,96 @@ impl<'a, G: PaneGeometry + ?Sized> StackedPanes<'a, G> {
             pane_to_break_out.set_geom(position_and_size);
         }
     }
-    fn set_geom_of_flexible_pane(
-        &self,
-        pane_id_of_flexible_pane: PaneId,
-        running_pane_geom: &mut PaneGeom,
-        row_count: usize,
-        logical_position: Option<usize>,
-    ) {
-        let mut flexible_pane_geom = *running_pane_geom;
-        let mut panes = self.panes.borrow_mut();
-        if let Some(pane_in_stack) = panes.get_mut(&pane_id_of_flexible_pane) {
-            flexible_pane_geom.rows.set_inner(row_count);
-            running_pane_geom.y += flexible_pane_geom.rows.as_usize();
-            running_pane_geom
-                .rows
-                .decrease_inner(flexible_pane_geom.rows.as_usize());
-            flexible_pane_geom.logical_position = logical_position;
-            pane_in_stack.set_geom(flexible_pane_geom);
-        }
-    }
-    fn set_geom_of_one_liner_pane(
-        &self,
-        pane_id_of_one_liner_pane: PaneId,
-        running_pane_geom: &mut PaneGeom,
-        logical_position: Option<usize>,
-    ) {
-        let mut one_liner_geom = *running_pane_geom;
-        let mut panes = self.panes.borrow_mut();
-        if let Some(pane_in_stack) = panes.get_mut(&pane_id_of_one_liner_pane) {
-            one_liner_geom.rows = Dimension::fixed(1);
-            running_pane_geom.y += 1;
-            running_pane_geom.rows.decrease_inner(1);
-            one_liner_geom.logical_position = logical_position;
-            pane_in_stack.set_geom(one_liner_geom);
-        }
-    }
-    fn break_out_stack_geom_upwards(
-        &self,
-        position_and_size_of_stack: PaneGeom,
-        all_stacked_pane_positions: &mut Vec<(PaneId, PaneGeom)>,
-    ) -> Option<(PaneGeom, PaneGeom, PaneId)> {
-        let mut new_position_and_size_of_stack = position_and_size_of_stack;
-        let rows_for_broken_out_pane = new_position_and_size_of_stack
-            .rows
-            .split_out(all_stacked_pane_positions.len() as f64);
-        let mut position_and_size_of_broken_out_pane = position_and_size_of_stack;
-        position_and_size_of_broken_out_pane.stacked = None;
-        position_and_size_of_broken_out_pane.rows = rows_for_broken_out_pane;
-        new_position_and_size_of_stack.y = position_and_size_of_broken_out_pane.y
-            + position_and_size_of_broken_out_pane.rows.as_usize();
-        let pane_id_to_break_out = all_stacked_pane_positions.remove(0).0;
-        Some((
-            new_position_and_size_of_stack,
-            position_and_size_of_broken_out_pane,
-            pane_id_to_break_out,
-        ))
-    }
-    fn break_out_stack_geom_downwards(
-        &self,
-        position_and_size_of_stack: PaneGeom,
-        all_stacked_pane_positions: &mut Vec<(PaneId, PaneGeom)>,
-    ) -> Option<(PaneGeom, PaneGeom, PaneId)> {
-        let mut new_position_and_size_of_stack = position_and_size_of_stack;
-        let rows_for_broken_out_pane = new_position_and_size_of_stack
-            .rows
-            .split_out(all_stacked_pane_positions.len() as f64);
-        let mut position_and_size_of_broken_out_pane = position_and_size_of_stack;
-        position_and_size_of_broken_out_pane.stacked = None;
-        position_and_size_of_broken_out_pane.y =
-            new_position_and_size_of_stack.y + new_position_and_size_of_stack.rows.as_usize();
-        position_and_size_of_broken_out_pane.rows = rows_for_broken_out_pane;
-        let pane_id_to_break_out = all_stacked_pane_positions.pop()?.0;
-        Some((
-            new_position_and_size_of_stack,
-            position_and_size_of_broken_out_pane,
-            pane_id_to_break_out,
-        ))
-    }
-    fn get_flexible_pane_id(
-        &self,
-        all_stacked_pane_positions: &[(PaneId, PaneGeom)],
-    ) -> Option<PaneId> {
-        let err_context = || "Failed to get flexible pane id";
-        let position_of_flexible_pane = self
-            .position_of_flexible_pane(all_stacked_pane_positions)
-            .with_context(err_context)
-            .ok()?;
-        let (flexible_pane_id, _flexible_pane_geom) = all_stacked_pane_positions
-            .get(position_of_flexible_pane)
-            .copied()
-            .with_context(err_context)
-            .ok()?;
-        Some(flexible_pane_id)
-    }
-    fn get_all_stacks(&self) -> Result<Vec<Vec<(PaneId, PaneGeom)>>> {
-        let err_context = || "Failed to get positions in stack";
-        let panes = self.panes.borrow();
-        let all_flexible_panes_in_stack: Vec<PaneId> = panes
-            .iter()
-            .filter(|(_pid, p)| p.position_and_size().is_expanded_in_stack())
-            .map(|(pid, _p)| *pid)
-            .collect();
-        let mut stacks = vec![];
-        for pane_id in all_flexible_panes_in_stack {
-            stacks.push(
-                self.positions_in_stack(&pane_id)
-                    .with_context(err_context)?,
-            );
-        }
-        Ok(stacks)
-    }
     fn fill_space_over_one_liner_pane(&mut self, id: &PaneId) -> Result<bool> {
-        let (position_of_current_pane, position_of_flexible_pane) =
-            self.position_of_current_and_flexible_pane(id)?;
-        if position_of_current_pane > position_of_flexible_pane {
-            self.fill_space_over_one_liner_pane_above_flexible_pane(id)
+        let stack = self.positions_in_stack(id)?;
+        let mut panes = self.panes.borrow_mut();
+        let closing = panes
+            .get(id)
+            .context("Failed to position_of_current_and_flexible_pane")?;
+        let index = self.position_of_current_pane(&stack, closing)?;
+        let expanded = self.position_of_flexible_pane(&stack)?;
+        let err_context = if index > expanded {
+            "Failed to fill_space_over_one_liner_pane_above_flexible_pane"
         } else {
-            self.fill_space_over_one_liner_pane_below_flexible_pane(id)
+            "Failed to fill_space_over_one_liner_pane_below_flexible_pane"
+        };
+        let pane = panes.get_mut(&stack[expanded].0).context(err_context)?;
+        let mut geom = pane.position_and_size();
+        geom.rows.increase_inner(1);
+        pane.set_geom(geom);
+
+        // Below the expanded pane only the intervening titles move down.
+        // Above it, the expanded pane itself must move up as well.
+        let moving = if index > expanded {
+            &stack[expanded + 1..index]
+        } else {
+            &stack[index + 1..=expanded]
+        };
+        for (pid, _) in moving {
+            let pane = panes.get_mut(pid).context(err_context)?;
+            let mut geom = pane.position_and_size();
+            geom.y = if index > expanded {
+                geom.y + 1
+            } else {
+                geom.y.saturating_sub(1)
+            };
+            pane.set_geom(geom);
         }
+        Ok(true)
     }
+
     fn fill_space_over_visible_stacked_pane(&mut self, id: &PaneId) -> Result<bool> {
-        let err_context = || "Failed to fill_space_over_visible_stacked_pane".to_string();
-        let all_stacked_pane_positions = self.positions_in_stack(id)?;
+        let err_context = "Failed to fill_space_over_visible_stacked_pane";
+        let stack = self.positions_in_stack(id)?;
         let mut panes = self.panes.borrow_mut();
-        let pane_to_close = panes.get(id).with_context(err_context)?;
-        let position_of_current_pane =
-            self.position_of_current_pane(&all_stacked_pane_positions, pane_to_close)?;
-        let only_one_pane_remaining_in_stack_after_close = all_stacked_pane_positions.len() == 2;
-        if all_stacked_pane_positions.len() > position_of_current_pane + 1 {
-            let mut pane_to_close_position_and_size = pane_to_close.position_and_size();
-            pane_to_close_position_and_size
-                .rows
-                .set_inner(pane_to_close_position_and_size.rows.as_usize() + 1);
-            let pane_id_below = all_stacked_pane_positions
-                .get(position_of_current_pane + 1)
-                .map(|(pid, _)| *pid)
-                .with_context(err_context)?;
-            if only_one_pane_remaining_in_stack_after_close {
-                pane_to_close_position_and_size.stacked = None;
-            }
-            let pane_below = panes.get_mut(&pane_id_below).with_context(err_context)?;
-            pane_to_close_position_and_size.logical_position =
-                pane_below.position_and_size().logical_position;
-            pane_below.set_geom(pane_to_close_position_and_size);
-            Ok(true)
-        } else if position_of_current_pane > 0 {
-            let mut pane_to_close_position_and_size = pane_to_close.position_and_size();
-            pane_to_close_position_and_size
-                .rows
-                .set_inner(pane_to_close_position_and_size.rows.as_usize() + 1);
-            pane_to_close_position_and_size.y -= 1;
-            let pane_id_above = all_stacked_pane_positions
-                .get(position_of_current_pane - 1)
-                .map(|(pid, _)| *pid)
-                .with_context(err_context)?;
-            if only_one_pane_remaining_in_stack_after_close {
-                pane_to_close_position_and_size.stacked = None;
-            }
-            let pane_above = panes.get_mut(&pane_id_above).with_context(err_context)?;
-            pane_to_close_position_and_size.logical_position =
-                pane_above.position_and_size().logical_position;
-            pane_above.set_geom(pane_to_close_position_and_size);
-            Ok(true)
+        let closing = panes.get(id).context(err_context)?;
+        let index = self.position_of_current_pane(&stack, closing)?;
+        let mut geom = closing.position_and_size();
+        // Prefer the member below. If the last pane closed, include the
+        // title row immediately above it in the replacement's rectangle.
+        let replacement = if let Some((below, _)) = stack.get(index + 1) {
+            below
+        } else if index > 0 {
+            geom.y -= 1;
+            &stack[index - 1].0
         } else {
-            Ok(false)
+            return Ok(false);
+        };
+        geom.rows.increase_inner(1);
+        if stack.len() == 2 {
+            geom.stacked = None;
         }
-    }
-    fn fill_space_over_one_liner_pane_above_flexible_pane(&mut self, id: &PaneId) -> Result<bool> {
-        let err_context =
-            || "Failed to fill_space_over_one_liner_pane_above_flexible_pane".to_string();
-        let all_stacked_pane_positions = self.positions_in_stack(id)?;
-        let mut panes = self.panes.borrow_mut();
-        let pane_to_close = panes.get(id).with_context(err_context)?;
-        let position_of_current_pane =
-            self.position_of_current_pane(&all_stacked_pane_positions, pane_to_close)?;
-        let position_of_flexible_pane =
-            self.position_of_flexible_pane(&all_stacked_pane_positions)?;
-        let id_of_flexible_pane = all_stacked_pane_positions
-            .get(position_of_flexible_pane)
-            .map(|(pid, _p)| *pid)
-            .with_context(err_context)?;
-        let flexible_pane = panes
-            .get_mut(&id_of_flexible_pane)
-            .with_context(err_context)?;
-        let mut flexible_pane_position_and_size = flexible_pane.position_and_size();
-        flexible_pane_position_and_size
-            .rows
-            .set_inner(flexible_pane_position_and_size.rows.as_usize() + 1);
-        flexible_pane.set_geom(flexible_pane_position_and_size);
-        for (i, (pid, _position)) in all_stacked_pane_positions.iter().enumerate() {
-            if i > position_of_flexible_pane && i < position_of_current_pane {
-                let pane = panes.get_mut(pid).with_context(err_context)?;
-                let mut pane_position_and_size = pane.position_and_size();
-                pane_position_and_size.y += 1;
-                pane.set_geom(pane_position_and_size);
-            }
-        }
+        let pane = panes.get_mut(replacement).context(err_context)?;
+        geom.logical_position = pane.position_and_size().logical_position;
+        pane.set_geom(geom);
         Ok(true)
     }
-    fn fill_space_over_one_liner_pane_below_flexible_pane(&mut self, id: &PaneId) -> Result<bool> {
-        let err_context =
-            || "Failed to fill_space_over_one_liner_pane_below_flexible_pane".to_string();
-        let all_stacked_pane_positions = self.positions_in_stack(id)?;
+
+    fn expand_stack_end(&mut self, id: &PaneId, end: StackEnd) -> Result<()> {
+        let context = "Failed to make_lowest_pane_flexible";
+        let stack = self.positions_in_stack(id)?;
+        let expanded = self.position_of_flexible_pane(&stack)?;
+        let target = match end {
+            StackEnd::Top => 0,
+            StackEnd::Bottom => stack.len() - 1,
+        };
+        if expanded == target {
+            return Ok(());
+        }
+
+        self.transfer_height(stack[expanded], stack[target], context)?;
+        let height = stack[expanded].1.rows.as_usize();
         let mut panes = self.panes.borrow_mut();
-        let pane_to_close = panes.get(id).with_context(err_context)?;
-        let position_of_current_pane =
-            self.position_of_current_pane(&all_stacked_pane_positions, pane_to_close)?;
-        let position_of_flexible_pane =
-            self.position_of_flexible_pane(&all_stacked_pane_positions)?;
-        let id_of_flexible_pane = all_stacked_pane_positions
-            .get(position_of_flexible_pane)
-            .map(|(pid, _p)| *pid)
-            .with_context(err_context)?;
-        let flexible_pane = panes
-            .get_mut(&id_of_flexible_pane)
-            .with_context(err_context)?;
-        let mut flexible_pane_position_and_size = flexible_pane.position_and_size();
-        flexible_pane_position_and_size
-            .rows
-            .set_inner(flexible_pane_position_and_size.rows.as_usize() + 1);
-        flexible_pane.set_geom(flexible_pane_position_and_size);
-        for (i, (pid, _position)) in all_stacked_pane_positions.iter().enumerate() {
-            if i > position_of_current_pane && i <= position_of_flexible_pane {
-                let pane = panes.get_mut(pid).with_context(err_context)?;
-                let mut pane_position_and_size = pane.position_and_size();
-                pane_position_and_size.y = pane_position_and_size.y.saturating_sub(1);
-                pane.set_geom(pane_position_and_size);
-            }
-        }
-        Ok(true)
-    }
-    fn make_lowest_pane_in_stack_flexible(&mut self, destination_pane_id: &PaneId) -> Result<()> {
-        let err_context = || "Failed to make_lowest_pane_flexible".to_string();
-        let mut all_stacked_pane_positions = self.positions_in_stack(destination_pane_id)?;
-        let position_of_flexible_pane =
-            self.position_of_flexible_pane(&all_stacked_pane_positions)?;
-        if position_of_flexible_pane != all_stacked_pane_positions.len().saturating_sub(1) {
-            let mut panes = self.panes.borrow_mut();
-            let height_of_flexible_pane = all_stacked_pane_positions
-                .get(position_of_flexible_pane)
-                .map(|(_pid, p)| p.rows)
-                .with_context(err_context)?;
-            let &mut (ref mut lowest_pane_id, mut lowest_pane_geom) = all_stacked_pane_positions
-                .last_mut()
-                .with_context(err_context)?;
-            lowest_pane_geom.rows = height_of_flexible_pane;
-            panes
-                .get_mut(lowest_pane_id)
-                .with_context(err_context)?
-                .set_geom(lowest_pane_geom);
-            let &(ref flexible_pane_id, mut flexible_pane_geom) = all_stacked_pane_positions
-                .get(position_of_flexible_pane)
-                .with_context(err_context)?;
-            flexible_pane_geom.rows = Dimension::fixed(1);
-            panes
-                .get_mut(flexible_pane_id)
-                .with_context(err_context)?
-                .set_geom(flexible_pane_geom);
-            for (i, (pid, _position)) in all_stacked_pane_positions.iter().enumerate() {
-                if i > position_of_flexible_pane {
-                    let pane = panes.get_mut(pid).with_context(err_context)?;
-                    let mut pane_position_and_size = pane.position_and_size();
-                    pane_position_and_size.y = pane_position_and_size
-                        .y
-                        .saturating_sub(height_of_flexible_pane.as_usize() - 1);
-                    pane.set_geom(pane_position_and_size);
-                }
-            }
-        }
-        Ok(())
-    }
-    fn make_highest_pane_in_stack_flexible(&mut self, destination_pane_id: &PaneId) -> Result<()> {
-        let err_context = || "Failed to make_lowest_pane_flexible".to_string();
-        let mut all_stacked_pane_positions = self.positions_in_stack(destination_pane_id)?;
-        let position_of_flexible_pane =
-            self.position_of_flexible_pane(&all_stacked_pane_positions)?;
-        if position_of_flexible_pane != 0 {
-            let mut panes = self.panes.borrow_mut();
-            let height_of_flexible_pane = all_stacked_pane_positions
-                .get(position_of_flexible_pane)
-                .map(|(_pid, p)| p.rows)
-                .with_context(err_context)?;
-            let &mut (ref mut highest_pane_id, mut highest_pane_geom) = all_stacked_pane_positions
-                .first_mut()
-                .with_context(err_context)?;
-            let y_of_whole_stack = highest_pane_geom.y;
-            highest_pane_geom.rows = height_of_flexible_pane;
-            panes
-                .get_mut(highest_pane_id)
-                .with_context(err_context)?
-                .set_geom(highest_pane_geom);
-            let &(ref flexible_pane_id, mut flexible_pane_geom) = all_stacked_pane_positions
-                .get(position_of_flexible_pane)
-                .with_context(err_context)?;
-            flexible_pane_geom.rows = Dimension::fixed(1);
-            panes
-                .get_mut(flexible_pane_id)
-                .with_context(err_context)?
-                .set_geom(flexible_pane_geom);
-            for (i, (pid, _position)) in all_stacked_pane_positions.iter().enumerate() {
-                if i > 0 {
-                    let pane = panes.get_mut(pid).with_context(err_context)?;
-                    let mut pane_position_and_size = pane.position_and_size();
-                    pane_position_and_size.y =
-                        y_of_whole_stack + height_of_flexible_pane.as_usize() + (i - 1);
-                    pane.set_geom(pane_position_and_size);
-                }
-            }
+        // Expanding the top rebuilds every row below it. Expanding the bottom
+        // only pulls up the titles below the previously expanded member.
+        for (index, (id, _)) in stack.iter().enumerate().skip(target.min(expanded) + 1) {
+            let pane = panes.get_mut(id).context(context)?;
+            let mut geom = pane.position_and_size();
+            geom.y = match end {
+                StackEnd::Top => stack[0].1.y + height + (index - 1),
+                StackEnd::Bottom => geom.y.saturating_sub(height - 1),
+            };
+            pane.set_geom(geom);
         }
         Ok(())
     }

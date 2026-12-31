@@ -4283,22 +4283,21 @@ fn agent_spawn_placement_works_before_keyboard_input_and_without_clients() {
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         screen
             .place_new_pane(
-                pane,
-                None,
-                None,
-                Some(Run::Command(RunCommand {
-                    command: "env".into(),
-                    args: vec![
-                        format!("{}=1", yinz_types::agent::AGENT_PANE_ENV),
-                        "codex".into(),
-                    ],
-                    ..Default::default()
-                })),
-                NewPanePlacement::default(),
-                false,
-                crate::pty::ClientTabIndexOrPaneId::ClientId(ClientId::new(99)),
-                Some(crate::route::NotificationEnd::new(tx)),
-                false,
+                NewPaneRequest {
+                    invoked_with: Some(Run::Command(RunCommand {
+                        command: "env".into(),
+                        args: vec![
+                            format!("{}=1", yinz_types::agent::AGENT_PANE_ENV),
+                            "codex".into(),
+                        ],
+                        ..Default::default()
+                    })),
+                    completion_tx: Some(crate::route::NotificationEnd::new(tx)),
+                    ..new_pane_request(
+                        pane,
+                        crate::pty::ClientTabIndexOrPaneId::ClientId(ClientId::new(99)),
+                    )
+                },
                 &mut Default::default(),
             )
             .unwrap();
@@ -13183,15 +13182,13 @@ fn controller_worker_stack_shares_region_and_survives_root_close() {
         completion.agent_tab = Some(destination);
         screen
             .place_new_pane(
-                pane,
-                None,
-                None,
-                None,
-                NewPanePlacement::default(),
-                false,
-                crate::pty::ClientTabIndexOrPaneId::TabIndexNoFocus(tab_id),
-                Some(completion),
-                false,
+                NewPaneRequest {
+                    completion_tx: Some(completion),
+                    ..new_pane_request(
+                        pane,
+                        crate::pty::ClientTabIndexOrPaneId::TabIndexNoFocus(tab_id),
+                    )
+                },
                 &mut Default::default(),
             )
             .unwrap();
@@ -13409,18 +13406,16 @@ fn controller_worker_stack_avoids_unrelated_stack() {
     let unrelated = PaneId::Terminal(TerminalId::new(87));
     screen
         .place_new_pane(
-            unrelated,
-            None,
-            None,
-            None,
-            NewPanePlacement::Stacked {
-                pane_id_to_stack_under: Some(owner),
-                borderless: None,
+            NewPaneRequest {
+                new_pane_placement: NewPanePlacement::Stacked {
+                    pane_id_to_stack_under: Some(owner),
+                    borderless: None,
+                },
+                ..new_pane_request(
+                    unrelated,
+                    crate::pty::ClientTabIndexOrPaneId::TabIndexNoFocus(tab_id),
+                )
             },
-            false,
-            crate::pty::ClientTabIndexOrPaneId::TabIndexNoFocus(tab_id),
-            None,
-            false,
             &mut Default::default(),
         )
         .unwrap();
@@ -13435,15 +13430,13 @@ fn controller_worker_stack_avoids_unrelated_stack() {
         completion.agent_tab = Some(destination);
         screen
             .place_new_pane(
-                pane,
-                None,
-                None,
-                None,
-                NewPanePlacement::default(),
-                false,
-                crate::pty::ClientTabIndexOrPaneId::TabIndexNoFocus(tab_id),
-                Some(completion),
-                false,
+                NewPaneRequest {
+                    completion_tx: Some(completion),
+                    ..new_pane_request(
+                        pane,
+                        crate::pty::ClientTabIndexOrPaneId::TabIndexNoFocus(tab_id),
+                    )
+                },
                 &mut Default::default(),
             )
             .unwrap();
@@ -13495,18 +13488,16 @@ fn controller_worker_stack_rejects_only_stack_space() {
     let unrelated = PaneId::Terminal(TerminalId::new(87));
     screen
         .place_new_pane(
-            unrelated,
-            None,
-            None,
-            None,
-            NewPanePlacement::Stacked {
-                pane_id_to_stack_under: Some(owner),
-                borderless: None,
+            NewPaneRequest {
+                new_pane_placement: NewPanePlacement::Stacked {
+                    pane_id_to_stack_under: Some(owner),
+                    borderless: None,
+                },
+                ..new_pane_request(
+                    unrelated,
+                    crate::pty::ClientTabIndexOrPaneId::TabIndexNoFocus(tab_id),
+                )
             },
-            false,
-            crate::pty::ClientTabIndexOrPaneId::TabIndexNoFocus(tab_id),
-            None,
-            false,
             &mut Default::default(),
         )
         .unwrap();
@@ -13520,15 +13511,13 @@ fn controller_worker_stack_rejects_only_stack_space() {
     completion.agent_tab = Some(destination);
     screen
         .place_new_pane(
-            pane,
-            None,
-            None,
-            None,
-            NewPanePlacement::default(),
-            false,
-            crate::pty::ClientTabIndexOrPaneId::TabIndexNoFocus(tab_id),
-            Some(completion),
-            false,
+            NewPaneRequest {
+                completion_tx: Some(completion),
+                ..new_pane_request(
+                    pane,
+                    crate::pty::ClientTabIndexOrPaneId::TabIndexNoFocus(tab_id),
+                )
+            },
             &mut Default::default(),
         )
         .unwrap_err();
@@ -13650,15 +13639,13 @@ fn controller_worker_stack_skips_hidden_workers() {
                 completion.agent_tab = Some(destination);
                 screen
                     .place_new_pane(
-                        PaneId::Terminal(TerminalId::new(id)),
-                        None,
-                        None,
-                        None,
-                        NewPanePlacement::default(),
-                        false,
-                        crate::pty::ClientTabIndexOrPaneId::TabIndexNoFocus(tab_id),
-                        Some(completion),
-                        false,
+                        NewPaneRequest {
+                            completion_tx: Some(completion),
+                            ..new_pane_request(
+                                PaneId::Terminal(TerminalId::new(id)),
+                                crate::pty::ClientTabIndexOrPaneId::TabIndexNoFocus(tab_id),
+                            )
+                        },
                         &mut Default::default(),
                     )
                     .unwrap();
@@ -13749,15 +13736,13 @@ fn controller_worker_stack_preserves_focused_member() {
                 completion.agent_tab = Some(destination);
                 screen
                     .place_new_pane(
-                        PaneId::Terminal(TerminalId::new(id)),
-                        None,
-                        None,
-                        None,
-                        NewPanePlacement::default(),
-                        false,
-                        crate::pty::ClientTabIndexOrPaneId::TabIndexNoFocus(tab_id),
-                        Some(completion),
-                        false,
+                        NewPaneRequest {
+                            completion_tx: Some(completion),
+                            ..new_pane_request(
+                                PaneId::Terminal(TerminalId::new(id)),
+                                crate::pty::ClientTabIndexOrPaneId::TabIndexNoFocus(tab_id),
+                            )
+                        },
                         &mut Default::default(),
                     )
                     .unwrap();
@@ -13803,15 +13788,13 @@ fn controller_worker_stack_respects_first_worker_pane_limit() {
         let mut completion = crate::route::NotificationEnd::new(tx);
         completion.agent_tab = Some(destination);
         let result = screen.place_new_pane(
-            worker,
-            None,
-            None,
-            None,
-            NewPanePlacement::default(),
-            false,
-            crate::pty::ClientTabIndexOrPaneId::TabIndexNoFocus(tab_id),
-            Some(completion),
-            false,
+            NewPaneRequest {
+                completion_tx: Some(completion),
+                ..new_pane_request(
+                    worker,
+                    crate::pty::ClientTabIndexOrPaneId::TabIndexNoFocus(tab_id),
+                )
+            },
             &mut Default::default(),
         );
         assert_eq!(result.is_err(), limit == 1);
@@ -13864,15 +13847,13 @@ fn controller_worker_stack_respects_subsequent_worker_pane_limit() {
             let mut completion = crate::route::NotificationEnd::new(tx);
             completion.agent_tab = Some(destination);
             let result = screen.place_new_pane(
-                worker,
-                None,
-                None,
-                None,
-                NewPanePlacement::default(),
-                false,
-                crate::pty::ClientTabIndexOrPaneId::TabIndexNoFocus(tab_id),
-                Some(completion),
-                false,
+                NewPaneRequest {
+                    completion_tx: Some(completion),
+                    ..new_pane_request(
+                        worker,
+                        crate::pty::ClientTabIndexOrPaneId::TabIndexNoFocus(tab_id),
+                    )
+                },
                 &mut Default::default(),
             );
             let at_capacity = index == limit - 1;
@@ -14317,15 +14298,13 @@ fn launch_transaction_tagged_worker(
     completion.launch = Some(gate.clone());
     completion.pane_metadata = pane_metadata;
     let _ = screen.place_new_pane(
-        PaneId::Terminal(terminal),
-        None,
-        None,
-        None,
-        NewPanePlacement::default(),
-        false,
-        crate::pty::ClientTabIndexOrPaneId::TabIndexNoFocus(tab),
-        Some(completion),
-        false,
+        NewPaneRequest {
+            completion_tx: Some(completion),
+            ..new_pane_request(
+                PaneId::Terminal(terminal),
+                crate::pty::ClientTabIndexOrPaneId::TabIndexNoFocus(tab),
+            )
+        },
         &mut Default::default(),
     );
     (gate, rx.try_recv().unwrap())

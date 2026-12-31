@@ -119,48 +119,8 @@ impl Screen {
         let mut tab_infos_for_screen_state = BTreeMap::new();
         let tab_labels = self.tab_labels();
         for tab in self.core.tabs.values() {
-            let all_focused_clients: Vec<ClientId> = self
-                .core
-                .active_tab_ids
-                .iter()
-                .filter(|(_c_id, tab_position)| **tab_position == tab.id())
-                .map(|(c_id, _)| c_id)
-                .copied()
-                .collect();
-            let (active_swap_layout_name, is_swap_layout_dirty) = tab.swap_layout_info();
-            let tab_viewport = tab.get_viewport();
-            let tab_display_area = tab.get_display_area();
-            let selectable_tiled_panes_count = tab.get_selectable_tiled_panes_count();
-            let selectable_floating_panes_count = tab.get_selectable_floating_panes_count();
-            let tab_info_for_screen = TabInfo {
-                group: self.tab_group_info(tab.id()),
-                position: tab.position(),
-                name: tab_labels[&tab.id()].name.clone(),
-                title: None,
-                active: self.core.active_tab_ids.values().any(|i| i == &tab.id()),
-                focus_history_rank: None,
-                panes_to_hide: tab.panes_to_hide_count(),
-                is_fullscreen_active: tab.is_fullscreen_active(),
-                is_sync_panes_active: tab.is_sync_panes_active(),
-                are_floating_panes_visible: tab.are_floating_panes_visible(),
-                other_focused_client_slots: self.color_slots(&all_focused_clients),
-                other_focused_clients: all_focused_clients,
-                active_swap_layout_name,
-                is_swap_layout_dirty,
-                viewport_rows: yinz_types::position::RowCount::new(tab_viewport.rows),
-                viewport_columns: yinz_types::position::ColumnCount::new(tab_viewport.cols),
-                display_area_rows: yinz_types::position::RowCount::new(tab_display_area.rows),
-                display_area_columns: yinz_types::position::ColumnCount::new(tab_display_area.cols),
-                selectable_tiled_panes_count,
-                selectable_floating_panes_count,
-                tab_id: tab.id(),
-                incarnation: Some(tab.agent_tab_incarnation().to_owned()),
-                has_bell_notification: tab.has_pending_bell()
-                    && !self.core.active_tab_ids.values().any(|i| i == &tab.id()),
-                is_flashing_bell: tab.bell_flashing()
-                    && !self.core.active_tab_ids.values().any(|i| i == &tab.id()),
-            };
-            tab_infos_for_screen_state.insert(tab.position(), tab_info_for_screen);
+            let info = self.tab_info(tab, &tab_labels[&tab.id()], None);
+            tab_infos_for_screen_state.insert(tab.position(), info);
         }
         for (client_id, active_tab_index) in self.core.active_tab_ids.iter() {
             let mut plugin_tab_updates = vec![];
@@ -175,53 +135,9 @@ impl Screen {
                 .map(|(rank, id)| (*id, rank))
                 .collect();
             for tab in self.core.tabs.values() {
-                let other_focused_clients: Vec<ClientId> = if self.core.session_is_mirrored {
-                    vec![]
-                } else {
-                    self.core
-                        .active_tab_ids
-                        .iter()
-                        .filter(|(c_id, tab_position)| {
-                            **tab_position == tab.id() && *c_id != client_id
-                        })
-                        .map(|(c_id, _)| c_id)
-                        .copied()
-                        .collect()
-                };
-                let (active_swap_layout_name, is_swap_layout_dirty) = tab.swap_layout_info();
-                let tab_viewport = tab.get_viewport();
-                let tab_display_area = tab.get_display_area();
-                let selectable_tiled_panes_count = tab.get_selectable_tiled_panes_count();
-                let selectable_floating_panes_count = tab.get_selectable_floating_panes_count();
-                let tab_info_for_plugins = TabInfo {
-                    group: self.tab_group_info(tab.id()),
-                    position: tab.position(),
-                    name: tab_labels[&tab.id()].name.clone(),
-                    title: Some(tab_labels[&tab.id()].title.clone()),
-                    active: *active_tab_index == tab.id(),
-                    focus_history_rank: focus_ranks.get(&tab.id()).copied(),
-                    panes_to_hide: tab.panes_to_hide_count(),
-                    is_fullscreen_active: tab.is_fullscreen_active(),
-                    is_sync_panes_active: tab.is_sync_panes_active(),
-                    are_floating_panes_visible: tab.are_floating_panes_visible(),
-                    other_focused_client_slots: self.color_slots(&other_focused_clients),
-                    other_focused_clients,
-                    active_swap_layout_name,
-                    is_swap_layout_dirty,
-                    viewport_rows: yinz_types::position::RowCount::new(tab_viewport.rows),
-                    viewport_columns: yinz_types::position::ColumnCount::new(tab_viewport.cols),
-                    display_area_rows: yinz_types::position::RowCount::new(tab_display_area.rows),
-                    display_area_columns: yinz_types::position::ColumnCount::new(
-                        tab_display_area.cols,
-                    ),
-                    selectable_tiled_panes_count,
-                    selectable_floating_panes_count,
-                    tab_id: tab.id(),
-                    incarnation: Some(tab.agent_tab_incarnation().to_owned()),
-                    has_bell_notification: tab.has_pending_bell() && *active_tab_index != tab.id(),
-                    is_flashing_bell: tab.bell_flashing() && *active_tab_index != tab.id(),
-                };
-                plugin_tab_updates.push(tab_info_for_plugins);
+                let mut info = self.tab_info(tab, &tab_labels[&tab.id()], Some(*client_id));
+                info.focus_history_rank = focus_ranks.get(&tab.id()).copied();
+                plugin_tab_updates.push(info);
             }
             plugin_tab_updates.sort_by_key(|a| a.position);
             let target_plugin_ids = self.targeted_plugin_ids(*client_id, EventType::TabUpdate);
@@ -388,27 +304,82 @@ impl Screen {
         Ok(pane_entries)
     }
 
-    pub(super) fn collect_tab_list(&self, _client_id: ClientId) -> Result<ListTabsResponse> {
-        let mut tab_infos = Vec::new();
-        let tab_names = self.plugin_tab_names();
-
-        for tab in self.core.tabs.values() {
-            if let Some(tab_info) = self.get_tab_info(tab.id(), &tab_names) {
-                tab_infos.push(tab_info);
-            }
+    /// Session reports include everyone focused on the tab. A plugin update
+    /// describes one viewer's focus and only names the other independent clients.
+    fn tab_info(&self, tab: &Tab, label: &TabLabel, viewer: Option<ClientId>) -> TabInfo {
+        let tab_id = tab.id();
+        let other_focused_clients: Vec<_> = if viewer.is_some() && self.core.session_is_mirrored {
+            vec![]
+        } else {
+            self.core
+                .active_tab_ids
+                .iter()
+                .filter_map(|(&client, &active)| {
+                    (active == tab_id && Some(client) != viewer).then_some(client)
+                })
+                .collect()
+        };
+        let other_focused_client_slots = {
+            let attached = self.core.connected_clients.borrow();
+            other_focused_clients
+                .iter()
+                .map(|client| attached.color_slot(client))
+                .collect()
+        };
+        let active = match viewer {
+            Some(client) => self.core.active_tab_ids.get(&client) == Some(&tab_id),
+            None => !other_focused_clients.is_empty(),
+        };
+        let (active_swap_layout_name, is_swap_layout_dirty) = tab.swap_layout_info();
+        let viewport = tab.get_viewport();
+        let display = tab.get_display_area();
+        TabInfo {
+            group: self.tab_group_info(tab_id),
+            position: tab.position(),
+            name: label.name.clone(),
+            title: viewer.map(|_| label.title.clone()),
+            active,
+            focus_history_rank: None,
+            panes_to_hide: tab.panes_to_hide_count(),
+            is_fullscreen_active: tab.is_fullscreen_active(),
+            is_sync_panes_active: tab.is_sync_panes_active(),
+            are_floating_panes_visible: tab.are_floating_panes_visible(),
+            other_focused_client_slots,
+            other_focused_clients,
+            active_swap_layout_name,
+            is_swap_layout_dirty,
+            viewport_rows: yinz_types::position::RowCount::new(viewport.rows),
+            viewport_columns: yinz_types::position::ColumnCount::new(viewport.cols),
+            display_area_rows: yinz_types::position::RowCount::new(display.rows),
+            display_area_columns: yinz_types::position::ColumnCount::new(display.cols),
+            selectable_tiled_panes_count: tab.get_selectable_tiled_panes_count(),
+            selectable_floating_panes_count: tab.get_selectable_floating_panes_count(),
+            tab_id,
+            incarnation: Some(tab.agent_tab_incarnation().to_owned()),
+            has_bell_notification: tab.has_pending_bell() && !active,
+            is_flashing_bell: tab.bell_flashing() && !active,
         }
-
-        // Sort by position (display order)
-        tab_infos.sort_by_key(|t| t.position);
-
-        Ok(tab_infos)
     }
 
-    pub(super) fn get_current_tab_info(&self, client_id: ClientId) -> Result<Option<TabInfo>> {
-        match self.core.active_tab_ids.get(&client_id) {
-            Some(active_tab_id) => Ok(self.get_tab_info(*active_tab_id, &self.plugin_tab_names())),
-            None => Ok(None),
-        }
+    pub(super) fn collect_tab_list(&self) -> ListTabsResponse {
+        let labels = self.tab_labels();
+        let mut tabs: Vec<_> = self
+            .core
+            .tabs
+            .values()
+            .map(|tab| self.tab_info(tab, &labels[&tab.id()], None))
+            .collect();
+        tabs.sort_by_key(|tab| tab.position);
+        tabs
+    }
+
+    pub(super) fn get_tab_info(&self, id: TabId) -> Option<TabInfo> {
+        let tab = self.core.tabs.get(&id)?;
+        Some(self.tab_info(tab, &self.tab_labels()[&tab.id()], None))
+    }
+
+    pub(super) fn get_current_tab_info(&self, client_id: ClientId) -> Option<TabInfo> {
+        self.get_tab_info(*self.core.active_tab_ids.get(&client_id)?)
     }
 
     /// The name each tab shows a plugin, which is not always the name it holds.

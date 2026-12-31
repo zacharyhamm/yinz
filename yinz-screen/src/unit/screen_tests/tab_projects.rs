@@ -14,7 +14,7 @@ fn set_projects(screen: &mut Screen, projects: &[(usize, &str)]) {
 fn name_of(screen: &Screen, tab_id: TabId) -> String {
     let name = screen.plugin_tab_names().remove(&tab_id).expect("TEST");
     let client = ClientId::new(1);
-    let tabs = screen.collect_tab_list(client).unwrap();
+    let tabs = screen.collect_tab_list();
     assert_eq!(
         tabs.iter().find(|tab| tab.tab_id == tab_id).unwrap().name,
         name
@@ -28,10 +28,7 @@ fn name_of(screen: &Screen, tab_id: TabId) -> String {
         assert_eq!(pane.tab_name, name);
     }
     if screen.core.active_tab_ids.get(&client) == Some(&tab_id) {
-        assert_eq!(
-            screen.get_current_tab_info(client).unwrap().unwrap().name,
-            name
-        );
+        assert_eq!(screen.get_current_tab_info(client).unwrap().name, name);
     }
     name
 }

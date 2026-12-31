@@ -1,10 +1,9 @@
 use super::*;
 use yinz_bus::screen::{
-    AddPluginRequest, ApplyLayoutRequest, DumpScreenRequest, InitialTabOrigin,
-    LaunchOrFocusPluginRequest, LaunchPluginRequest, NewFloatingPluginPaneRequest,
-    NewInPlacePluginPaneRequest, NewPaneRequest, NewTabRequest, NewTiledPluginPaneRequest,
-    OverrideLayoutCompleteRequest, OverrideLayoutRequest, PaneMovement, PaneTarget,
-    ReplacePaneRequest, ScrollMotion, SwapDirection, TabTarget,
+    AddPluginRequest, ApplyLayoutRequest, InitialTabOrigin, LaunchOrFocusPluginRequest,
+    LaunchPluginRequest, NewFloatingPluginPaneRequest, NewInPlacePluginPaneRequest, NewTabRequest,
+    NewTiledPluginPaneRequest, OverrideLayoutCompleteRequest, OverrideLayoutRequest, PaneMovement,
+    PaneTarget, ReplacePaneRequest, ScrollMotion, SwapDirection, TabTarget,
 };
 use yinz_types::geometry::Direction;
 
@@ -78,32 +77,7 @@ pub(super) fn dispatch(
         ScreenInstruction::ConfirmTerminalPlacement(terminal_id, generation) => {
             state.terminal_placements.insert(terminal_id, generation);
         },
-        ScreenInstruction::NewPane(request) => {
-            let NewPaneRequest {
-                pane_id: pid,
-                initial_pane_title,
-                hold_for_command,
-                invoked_with,
-                new_pane_placement,
-                start_suppressed,
-                client_or_tab_index,
-                completion_tx,
-                set_blocking,
-            } = *request;
-            panes::new_pane(
-                state,
-                screen,
-                pid,
-                initial_pane_title,
-                hold_for_command,
-                invoked_with,
-                new_pane_placement,
-                start_suppressed,
-                client_or_tab_index,
-                completion_tx,
-                set_blocking,
-            )?
-        },
+        ScreenInstruction::NewPane(request) => panes::new_pane(state, screen, *request)?,
         ScreenInstruction::OpenInPlaceEditor(pid, client_tab_index_or_pane_id) => {
             panes::open_in_place_editor(state, screen, pid, client_tab_index_or_pane_id)?
         },
@@ -506,29 +480,29 @@ pub(super) fn dispatch(
             client_id,
             tab_id,
             completion,
-        } => {
-            screen.show_floating_panes_in_tab(client_id, tab_id, completion)?;
-            screen.sync_scroll_mode_on_focus(client_id)?;
-            screen.log_and_report_session_state()?;
-            screen.render()?;
-        },
+        } => panes::change_floating_panes(
+            screen,
+            client_id,
+            tab_id,
+            completion,
+            Tab::show_floating_panes_atomic,
+        )?,
         ScreenInstruction::HideFloatingPanes {
             client_id,
             tab_id,
             completion,
-        } => {
-            screen.hide_floating_panes_in_tab(client_id, tab_id, completion)?;
-            screen.sync_scroll_mode_on_focus(client_id)?;
-            screen.log_and_report_session_state()?;
-            screen.render()?;
-        },
+        } => panes::change_floating_panes(
+            screen,
+            client_id,
+            tab_id,
+            completion,
+            Tab::hide_floating_panes_atomic,
+        )?,
         ScreenInstruction::AreFloatingPanesVisible {
             client_id,
             tab_id,
             completion,
-        } => {
-            screen.are_floating_panes_visible_in_tab(client_id, tab_id, completion)?;
-        },
+        } => panes::report_floating_panes_visible(screen, client_id, tab_id, completion),
         ScreenInstruction::ContextMenuHandleKeyIfOpen {
             key,
             intercept_as,
@@ -639,27 +613,7 @@ pub(super) fn dispatch(
         ScreenInstruction::MoveFocusUp(client_id, _completion_tx) => {
             input::move_focus(screen, client_id, Direction::Up, false, _completion_tx)?
         },
-        ScreenInstruction::DumpScreen(request) => {
-            let DumpScreenRequest {
-                file,
-                client_id,
-                full,
-                pane_id,
-                completion_tx,
-                cli_client_id,
-                ansi,
-            } = *request;
-            panes::dump_screen(
-                screen,
-                file,
-                client_id,
-                full,
-                pane_id,
-                completion_tx,
-                cli_client_id,
-                ansi,
-            )?
-        },
+        ScreenInstruction::DumpScreen(request) => screen.dump_screen(*request)?,
         ScreenInstruction::DumpLayout(default_shell, client_id, completion_tx) => {
             layout::dump_layout(screen, default_shell, client_id, completion_tx)?
         },
@@ -680,14 +634,9 @@ pub(super) fn dispatch(
             notifications::list_notifications(screen, response_channel)?
         },
         ScreenInstruction::ListTabs {
-            client_id,
-            response_channel,
+            response_channel, ..
         } => {
-            let err_context = || "Failed to list tabs";
-            let tab_infos = screen
-                .collect_tab_list(client_id)
-                .with_context(err_context)?;
-            let _ = response_channel.send(tab_infos);
+            let _ = response_channel.send(screen.collect_tab_list());
         },
         ScreenInstruction::CompactToggle {
             actor,
@@ -725,11 +674,7 @@ pub(super) fn dispatch(
             client_id,
             response_channel,
         } => {
-            let err_context = || "Failed to get current tab info";
-            let tab_info = screen
-                .get_current_tab_info(client_id)
-                .with_context(err_context)?;
-            let _ = response_channel.send(tab_info);
+            let _ = response_channel.send(screen.get_current_tab_info(client_id));
         },
         ScreenInstruction::DumpLayoutToPlugin {
             plugin_id,
@@ -792,7 +737,7 @@ pub(super) fn dispatch(
             tab_id,
             response_channel,
         } => {
-            let tab_info = screen.get_tab_info(tab_id, &screen.plugin_tab_names());
+            let tab_info = screen.get_tab_info(tab_id);
             let _ = response_channel.send(tab_info);
         },
         ScreenInstruction::ListClientsToPlugin(plugin_id, client_id, generation) => {

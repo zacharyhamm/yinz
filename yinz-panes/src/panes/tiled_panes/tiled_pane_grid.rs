@@ -12,14 +12,18 @@ use yinz_types::{
     pane_size::{Dimension, PaneGeom, Size, Viewport},
 };
 
-use std::cell::RefCell;
 use std::ops::Range;
-use std::rc::Rc;
 
 pub const RESIZE_PERCENT: f64 = 5.0;
 const DEFAULT_CURSOR_HEIGHT_WIDTH_RATIO: usize = 4;
 
-type BorderAndPaneIds = (usize, Vec<PaneId>);
+/// Panes that share a resize border. The aligned panes move with the target,
+/// those across the border give up or receive the space.
+struct ResizeNeighbors {
+    before: Vec<PaneId>,
+    after: Vec<PaneId>,
+    opposite: Vec<PaneId>,
+}
 
 // For error reporting
 fn no_pane_id(pane_id: &PaneId) -> String {
@@ -48,16 +52,20 @@ fn lines_across(geom: &PaneGeom, direction: SplitDirection) -> Range<usize> {
     }
 }
 
+fn edge(geom: &PaneGeom, direction: Direction) -> usize {
+    match direction {
+        Direction::Up => geom.y,
+        Direction::Down => geom.y + geom.rows.as_usize(),
+        Direction::Left => geom.x,
+        Direction::Right => geom.x + geom.cols.as_usize(),
+    }
+}
+
 /// Whether the units fill a side of the root from end to end, without a gap or an overlap, and all
 /// touch it.
 fn units_line_side(root: &PaneGeom, units: &[PaneUnit], direction: Direction) -> bool {
     let along = SplitDirection::from(direction);
-    let touches = |unit: &PaneGeom| match direction {
-        Direction::Up => unit.y + unit.rows.as_usize() == root.y,
-        Direction::Down => root.y + root.rows.as_usize() == unit.y,
-        Direction::Left => unit.x + unit.cols.as_usize() == root.x,
-        Direction::Right => root.x + root.cols.as_usize() == unit.x,
-    };
+    let touches = |unit: &PaneGeom| edge(unit, direction.invert()) == edge(root, direction);
     let mut lines: Vec<Range<usize>> = units
         .iter()
         .map(|unit| lines_across(&unit.geom, along))
@@ -88,9 +96,9 @@ pub(super) enum Navigation {
 }
 
 pub struct TiledPaneGrid<'a, G: TiledGridPane + ?Sized> {
-    panes: Rc<RefCell<HashMap<PaneId, &'a mut G>>>,
-    display_area: Viewport, // includes all panes (including eg. the status bar and tab bar in the default layout); a tab fills the screen, so its x/y is always (0, 0)
-    viewport: Viewport,     // includes all non-UI panes
+    panes: super::PaneRefs<'a, G>,
+    display_area: Size, // Includes the tab and status bars. Only the inner viewport has an offset.
+    viewport: Viewport, // includes all non-UI panes
 }
 
 impl<'a, G: TiledGridPane + ?Sized> TiledPaneGrid<'a, G> {
@@ -100,14 +108,12 @@ impl<'a, G: TiledGridPane + ?Sized> TiledPaneGrid<'a, G> {
         display_area: Viewport,
         viewport: Viewport,
     ) -> Self {
-        let panes: HashMap<_, _> = panes
-            .into_iter()
-            .filter(|(p_id, _)| !panes_to_hide.contains(p_id))
-            .map(|(p_id, p)| (*p_id, p.as_mut()))
-            .collect();
         TiledPaneGrid {
-            panes: Rc::new(RefCell::new(panes)),
-            display_area,
+            panes: super::visible_pane_refs(panes, panes_to_hide),
+            display_area: Size {
+                cols: display_area.cols,
+                rows: display_area.rows,
+            },
             viewport,
         }
     }
@@ -122,27 +128,23 @@ impl<'a, G: TiledGridPane + ?Sized> TiledPaneGrid<'a, G> {
         let mut pane_resizer = PaneResizer::new(self.panes.clone());
         if super::only_bars(self.panes.borrow().values().map(|pane| &**pane)) {
             // No pane takes the area between them, until a content pane is placed there.
-            pane_resizer.keep_gaps(match direction {
-                SplitDirection::Horizontal => self.display_area.cols,
-                SplitDirection::Vertical => self.display_area.rows,
-            });
+            pane_resizer.keep_gaps(space_along(self.display_area, direction));
         }
         pane_resizer.layout(direction, space)
     }
     pub fn get_pane_geom(&self, pane_id: &PaneId) -> Option<PaneGeom> {
-        let panes = self.panes.borrow();
-        let pane_to_check = panes.get(pane_id)?;
-        let pane_geom = pane_to_check.current_geom();
-        if pane_geom.is_stacked() {
-            let mut stack_geom =
-                StackedPanes::new(self.panes.clone()).position_and_size_of_stack(pane_id);
-            if let Some(stack_geom) = stack_geom.as_mut() {
-                stack_geom.stacked = pane_geom.stacked; // to get the stack id
-            }
-            stack_geom
-        } else {
-            Some(pane_geom)
+        self.geom_and_min_height(pane_id).map(|(geom, _)| geom)
+    }
+
+    fn geom_and_min_height(&self, pane_id: &PaneId) -> Option<(PaneGeom, usize)> {
+        let pane = self.panes.borrow().get(pane_id)?.current_geom();
+        if !pane.is_stacked() {
+            return Some((pane, MIN_TERMINAL_HEIGHT));
         }
+        let (mut bounds, members) =
+            StackedPanes::new(self.panes.clone()).stack_geometry(pane_id)?;
+        bounds.stacked = pane.stacked;
+        Some((bounds, members))
     }
 
     fn pane_is_flexible(&self, direction: SplitDirection, pane_id: &PaneId) -> Result<bool> {
@@ -153,395 +155,262 @@ impl<'a, G: TiledGridPane + ?Sized> TiledPaneGrid<'a, G> {
             .get_pane_geom(pane_id)
             .with_context(|| no_pane_id(pane_id))
             .with_context(err_context)?;
-        Ok(!match direction {
-            SplitDirection::Vertical => pane_geom.rows,
-            SplitDirection::Horizontal => pane_geom.cols,
-        }
-        .is_fixed())
+        Ok(!size_along(&pane_geom, direction).is_fixed())
     }
-    fn neighbor_pane_ids(&self, pane_id: &PaneId, direction: Direction) -> Result<Vec<PaneId>> {
-        let err_context = || "Failed to get neighboring panes".to_string();
-        // Shorthand
-        use Direction as Dir;
-        let mut neighbor_terminals = self
-            .pane_ids_directly_next_to(pane_id, &direction)
-            .with_context(err_context)?;
 
-        let neighbor_terminal_borders: HashSet<_> = if direction.is_horizontal() {
-            neighbor_terminals
-                .iter()
-                .filter_map(|t| self.get_pane_geom(t).map(|p| p.y))
-                .collect()
+    fn resize_neighbors(&self, pane_id: &PaneId, direction: Direction) -> Result<ResizeNeighbors> {
+        let mut opposite = self.pane_ids_directly_next_to(pane_id, &direction)?;
+        let (start, end) = if direction.is_horizontal() {
+            (Direction::Up, Direction::Down)
         } else {
-            neighbor_terminals
-                .iter()
-                .filter_map(|t| self.get_pane_geom(t).map(|p| p.x))
-                .collect()
+            (Direction::Left, Direction::Right)
         };
-
-        // Only return those neighbors that are aligned and between pane borders
-        let (some_direction, other_direction) = match direction {
-            Dir::Left | Dir::Right => (Dir::Up, Dir::Down),
-            Dir::Down | Dir::Up => (Dir::Left, Dir::Right),
-        };
-        let (some_borders, _some_terminals) = self
-            .contiguous_panes_with_alignment(
-                pane_id,
-                &neighbor_terminal_borders,
-                &direction,
-                &some_direction,
-            )
-            .with_context(err_context)?;
-        let (other_borders, _other_terminals) = self
-            .contiguous_panes_with_alignment(
-                pane_id,
-                &neighbor_terminal_borders,
-                &direction,
-                &other_direction,
-            )
-            .with_context(err_context)?;
-        neighbor_terminals.retain(|t| {
-            if direction.is_horizontal() {
-                self.pane_is_between_horizontal_borders(t, some_borders, other_borders)
-            } else {
-                self.pane_is_between_vertical_borders(t, some_borders, other_borders)
-            }
-        });
-        Ok(neighbor_terminals)
+        let borders = opposite
+            .iter()
+            .filter_map(|id| self.get_pane_geom(id).map(|geom| edge(&geom, start)))
+            .collect();
+        let (from, before) =
+            self.contiguous_panes_with_alignment(pane_id, &borders, direction, start)?;
+        let (to, after) =
+            self.contiguous_panes_with_alignment(pane_id, &borders, direction, end)?;
+        opposite.retain(|id| self.pane_is_between_borders(id, direction.into(), from..to));
+        Ok(ResizeNeighbors {
+            before,
+            after,
+            opposite,
+        })
     }
 
-    // Check if panes in the desired direction can be resized. Returns the maximum resize that's
-    // possible (at most `change_by`).
-    pub fn can_change_pane_size(
+    /// Find the whole moving border once, including the panes on the far side
+    /// whose minimum size and fixed constraints can block the resize.
+    fn resizable_neighbors(
         &self,
         pane_id: &PaneId,
-        strategy: &ResizeStrategy,
+        direction: Direction,
+        resize: Resize,
         change_by: (f64, f64),
-    ) -> Result<bool> {
-        let err_context = || format!("failed to determine if pane {pane_id:?} can {strategy}");
+    ) -> Result<Option<ResizeNeighbors>> {
+        let err_context = || {
+            let strategy = ResizeStrategy::new(resize, Some(direction));
+            format!("failed to determine if pane {pane_id:?} can {strategy}")
+        };
+        let along = direction.into();
+        if !self
+            .pane_is_flexible(along, pane_id)
+            .with_context(err_context)?
+        {
+            let pane_ids = vec![*pane_id];
+            return Err(YinzError::CantResizeFixedPanes { pane_ids }).with_context(err_context);
+        }
+        let neighbors = self
+            .resize_neighbors(pane_id, direction)
+            .context("Failed to get neighboring panes")
+            .with_context(err_context)?;
+        if neighbors.opposite.is_empty() {
+            return Ok(None);
+        }
+        let pane_ids: Vec<_> = neighbors
+            .opposite
+            .iter()
+            .filter(|p| !self.pane_is_flexible(along, p).unwrap_or(false))
+            .copied()
+            .collect();
+        if !pane_ids.is_empty() {
+            return Err(YinzError::CantResizeFixedPanes { pane_ids }).with_context(err_context);
+        }
 
-        if let Some(direction) = strategy.direction {
+        let shrinking = match resize {
+            Resize::Increase => neighbors.opposite.as_slice(),
+            Resize::Decrease => std::slice::from_ref(pane_id),
+        };
+        let by = if direction.is_horizontal() {
+            change_by.0
+        } else {
+            change_by.1
+        };
+        for id in shrinking {
             if !self
-                .pane_is_flexible(direction.into(), pane_id)
+                .can_reduce_pane(id, along, by)
                 .with_context(err_context)?
             {
-                let pane_ids = vec![*pane_id];
-                return Err(YinzError::CantResizeFixedPanes { pane_ids }).with_context(err_context);
+                return Ok(None);
             }
-            let pane_ids = self
-                .neighbor_pane_ids(pane_id, direction)
-                .with_context(err_context)?;
+        }
+        Ok(Some(neighbors))
+    }
 
-            let fixed_panes: Vec<PaneId> = pane_ids
-                .iter()
-                .filter(|p| !self.pane_is_flexible(direction.into(), p).unwrap_or(false))
-                .copied()
-                .collect();
-            if !fixed_panes.is_empty() {
-                let pane_ids = fixed_panes;
-                return Err(YinzError::CantResizeFixedPanes { pane_ids }).with_context(err_context);
-            }
-            if pane_ids.is_empty() {
-                // A pane at the viewport boundary has no neighbor to resize against.
-                return Ok(false);
-            }
-
-            if direction.is_horizontal() {
-                match strategy.resize {
-                    Resize::Increase => {
-                        for id in pane_ids {
-                            if !self
-                                .can_reduce_pane_width(&id, change_by.0)
-                                .with_context(err_context)?
-                            {
-                                return Ok(false);
-                            }
-                        }
-                        Ok(true)
-                    },
-                    Resize::Decrease => self
-                        .can_reduce_pane_width(pane_id, change_by.0)
-                        .with_context(err_context),
-                }
-            } else {
-                match strategy.resize {
-                    Resize::Increase => {
-                        for id in pane_ids {
-                            if !self
-                                .can_reduce_pane_height(&id, change_by.1)
-                                .with_context(err_context)?
-                            {
-                                return Ok(false);
-                            }
-                        }
-                        Ok(true)
-                    },
-                    Resize::Decrease => self
-                        .can_reduce_pane_height(pane_id, change_by.1)
-                        .with_context(err_context),
-                }
-            }
+    fn resize_border(
+        &mut self,
+        pane_id: &PaneId,
+        strategy: ResizeStrategy,
+        change_by: (f64, f64),
+        neighbors: ResizeNeighbors,
+    ) -> Result<bool> {
+        let resizing: Vec<_> = std::iter::once(*pane_id)
+            .chain(neighbors.before)
+            .chain(neighbors.after)
+            .collect();
+        let opposite = &neighbors.opposite;
+        if strategy.direction_horizontal() {
+            self.resize_horizontal(pane_id, &strategy, change_by.0, &resizing, opposite)
         } else {
-            // Undirected resize, this is checked elsewhere
-            Ok(true)
+            self.resize_vertical(&strategy, change_by.1, &resizing, opposite)
         }
     }
 
-    /// Change a tiled panes size based on the given strategy.
-    ///
-    /// Returns true upon successful resize, false otherwise.
+    /// Resize a tiled pane. Returns whether the pane changed size.
     pub fn change_pane_size(
         &mut self,
         pane_id: &PaneId,
         strategy: &ResizeStrategy,
         change_by: (f64, f64),
     ) -> Result<bool> {
-        let err_context = || format!("failed to {strategy} by {change_by:?} for pane {pane_id:?}");
-        // Shorthand
         use Direction as Dir;
+        let error_for = |strategy: ResizeStrategy| {
+            format!("failed to {strategy} by {change_by:?} for pane {pane_id:?}")
+        };
+        let err_context = || error_for(*strategy);
         let mut fixed_panes_blocking_resize = vec![];
 
-        // Default behavior is to only increase pane size, unless the direction being resized to is
-        // a boundary. In this case, decrease size from the other side (invert strategy)!
-        let can_invert_strategy_if_needed = strategy.resize_increase()  // Only invert when increasing
-            && strategy.invert_on_boundaries          // Only invert if configured to do so
-            && strategy.direction.is_some(); // Only invert if there's a direction
-
-        let mut can_change = |strategy: &ResizeStrategy| match self
-            .can_change_pane_size(pane_id, strategy, change_by)
-        {
-            Ok(can_change) => Ok(can_change),
-            Err(err) => match err.downcast_ref::<YinzError>() {
-                Some(YinzError::CantResizeFixedPanes { pane_ids }) => {
-                    fixed_panes_blocking_resize.extend_from_slice(pane_ids);
-                    Ok(false)
-                },
-                _ => Err(err),
-            },
-        };
-        let can_change_pane_size_in_main_direction = can_change(strategy)?;
-        let can_change_pane_size_in_inverted_direction = if can_invert_strategy_if_needed {
-            can_change(&strategy.invert())?
-        } else {
-            false
-        };
-        if strategy.direction.is_some()
-            && !can_change_pane_size_in_main_direction
-            && !can_change_pane_size_in_inverted_direction
-        {
-            // we can't resize in any direction, not playing the blame game, but I'm looking at
-            // you: fixed_panes_blocking_resize
-            return Err(YinzError::CantResizeFixedPanes {
-                pane_ids: fixed_panes_blocking_resize,
-            })
-            .with_context(err_context);
-        }
-        let strategy = if can_change_pane_size_in_main_direction {
-            *strategy
-        } else {
-            strategy.invert()
-        };
-
         if let Some(direction) = strategy.direction {
-            let mut neighbor_terminals = self
-                .pane_ids_directly_next_to(pane_id, &direction)
-                .with_context(err_context)?;
-            if neighbor_terminals.is_empty() {
-                // Nothing to do.
-                return Ok(false);
-            }
-
-            let neighbor_terminal_borders: HashSet<_> = if direction.is_horizontal() {
-                neighbor_terminals
-                    .iter()
-                    .filter_map(|p| self.get_pane_geom(p).map(|p| p.y))
-                    .collect()
-            } else {
-                neighbor_terminals
-                    .iter()
-                    .filter_map(|p| self.get_pane_geom(p).map(|p| p.x))
-                    .collect()
-            };
-
-            // Only resize those neighbors that are aligned and between pane borders
-            let (some_direction, other_direction) = match direction {
-                Dir::Left | Dir::Right => (Dir::Up, Dir::Down),
-                Dir::Down | Dir::Up => (Dir::Left, Dir::Right),
-            };
-            let (some_borders, some_terminals) = self
-                .contiguous_panes_with_alignment(
-                    pane_id,
-                    &neighbor_terminal_borders,
-                    &direction,
-                    &some_direction,
-                )
-                .with_context(err_context)?;
-            let (other_borders, other_terminals) = self
-                .contiguous_panes_with_alignment(
-                    pane_id,
-                    &neighbor_terminal_borders,
-                    &direction,
-                    &other_direction,
-                )
-                .with_context(err_context)?;
-            neighbor_terminals.retain(|t| {
-                if direction.is_horizontal() {
-                    self.pane_is_between_horizontal_borders(t, some_borders, other_borders)
-                } else {
-                    self.pane_is_between_vertical_borders(t, some_borders, other_borders)
-                }
-            });
-
-            let resizing: Vec<_> = [*pane_id]
-                .into_iter()
-                .chain(some_terminals)
-                .chain(other_terminals)
-                .collect();
-            if direction.is_horizontal() {
-                self.resize_horizontal(
-                    pane_id,
-                    &strategy,
-                    change_by.0,
-                    &resizing,
-                    &neighbor_terminals,
-                )
-            } else {
-                self.resize_vertical(&strategy, change_by.1, &resizing, &neighbor_terminals)
-            }
-            .with_context(err_context)
-        } else {
-            // Get panes aligned at corners, so we can change their sizes manually afterwards
-            let mut aligned_panes = [
-                None, // right, below
-                None, // left, below
-                None, // right, above
-                None, // left, above
-            ];
-            // For the borrow checker
+            let mut check = |direction, resize| match self
+                .resizable_neighbors(pane_id, direction, resize, change_by)
             {
-                // let panes = self.panes.borrow();
-                let active_pane = self
-                    .get_pane_geom(pane_id)
-                    .with_context(|| no_pane_id(pane_id))
-                    .with_context(err_context)?;
+                Err(err) => match err.downcast_ref::<YinzError>() {
+                    Some(YinzError::CantResizeFixedPanes { pane_ids }) => {
+                        fixed_panes_blocking_resize.extend_from_slice(pane_ids);
+                        Ok(None)
+                    },
+                    _ => Err(err),
+                },
+                ok => ok,
+            };
 
-                for p_id in self.viewport_pane_ids_directly_below(pane_id) {
+            // At a boundary, growing in one direction can shrink the opposite
+            // side instead. Check both so a blocked resize reports all fixed panes.
+            let primary = check(direction, strategy.resize)?;
+            let inverted = if strategy.resize_increase() && strategy.invert_on_boundaries {
+                check(direction.invert(), strategy.resize.invert())?
+            } else {
+                None
+            };
+            let (strategy, neighbors) = match (primary, inverted) {
+                (Some(neighbors), _) => (*strategy, neighbors),
+                (None, Some(neighbors)) => (strategy.invert(), neighbors),
+                (None, None) => {
+                    return Err(YinzError::CantResizeFixedPanes {
+                        pane_ids: fixed_panes_blocking_resize,
+                    })
+                    .with_context(err_context);
+                },
+            };
+            self.resize_border(pane_id, strategy, change_by, neighbors)
+                .with_context(err_context)
+        } else {
+            // A compound resize may need to adjust the pane touching the same corner.
+            let active = self
+                .get_pane_geom(pane_id)
+                .with_context(|| no_pane_id(pane_id))
+                .with_context(err_context)?;
+            let corners = |direction| -> Result<_> {
+                let (mut left, mut right) = (None, None);
+                let ids = self
+                    .pane_ids_directly_next_to(pane_id, &direction)
+                    .unwrap_or_default();
+                for id in ids.into_iter().filter(|id| self.is_inside_viewport(id)) {
                     let pane = self
-                        .get_pane_geom(&p_id)
-                        .with_context(|| no_pane_id(&p_id))
+                        .get_pane_geom(&id)
+                        .with_context(|| no_pane_id(&id))
                         .with_context(err_context)?;
-                    if active_pane.x + active_pane.cols.as_usize() == pane.x {
-                        // right aligned
-                        aligned_panes[0] = Some(p_id);
-                    } else if active_pane.x == pane.x + pane.cols.as_usize() {
-                        // left aligned
-                        aligned_panes[1] = Some(p_id);
+                    if edge(&active, Dir::Right) == pane.x {
+                        right = Some(id);
+                    } else if active.x == edge(&pane, Dir::Right) {
+                        left = Some(id);
                     }
                 }
-                for p_id in self.viewport_pane_ids_directly_above(pane_id) {
-                    let pane = self
-                        .get_pane_geom(&p_id)
-                        .with_context(|| no_pane_id(&p_id))
-                        .with_context(err_context)?;
-                    if active_pane.x + active_pane.cols.as_usize() == pane.x {
-                        // right aligned
-                        aligned_panes[2] = Some(p_id);
-                    } else if active_pane.x == pane.x + pane.cols.as_usize() {
-                        // left aligned
-                        aligned_panes[3] = Some(p_id);
-                    }
-                }
-            }
+                Ok((left, right))
+            };
+            let (below_left, below_right) = corners(Dir::Down)?;
+            let (above_left, above_right) = corners(Dir::Up)?;
+            let directional = |direction| ResizeStrategy {
+                direction: Some(direction),
+                invert_on_boundaries: false,
+                ..*strategy
+            };
 
-            // Resize pane in every direction that fits
-            let options = [
-                (Dir::Right, Some(Dir::Down), Some(Dir::Left), 0),
-                (Dir::Left, Some(Dir::Down), Some(Dir::Right), 1),
-                (Dir::Right, Some(Dir::Up), Some(Dir::Left), 2),
-                (Dir::Left, Some(Dir::Up), Some(Dir::Right), 3),
-                (Dir::Right, None, None, 0),
-                (Dir::Down, None, None, 0),
-                (Dir::Left, None, None, 0),
-                (Dir::Up, None, None, 0),
-            ];
-
+            // Try compound resizes first. Their vertical move may require a
+            // compensating resize on the opposite edge of the corner pane.
             let mut rounding_error = None;
-            for (main_dir, sub_dir, adjust_dir, adjust_pane) in options {
-                if let Some(sub_dir) = sub_dir {
-                    let main_strategy = ResizeStrategy {
-                        direction: Some(main_dir),
-                        invert_on_boundaries: false,
-                        ..strategy
-                    };
-                    let sub_strategy = ResizeStrategy {
-                        direction: Some(sub_dir),
-                        invert_on_boundaries: false,
-                        ..strategy
-                    };
-
-                    // Try compound resizes first. The single-direction attempts below collect
-                    // blockers only if no direction succeeds.
-                    if self
-                        .can_change_pane_size(pane_id, &main_strategy, change_by)
-                        .unwrap_or(false)
-                        && self
-                            .can_change_pane_size(pane_id, &sub_strategy, change_by)
-                            .unwrap_or(false)
-                    {
-                        match self.change_pane_size(pane_id, &main_strategy, change_by) {
-                            Ok(true) => {},
-                            Ok(false) => continue,
-                            Err(err) => match err.downcast_ref::<YinzError>() {
-                                Some(YinzError::PaneSizeUnchanged) => {
-                                    rounding_error.get_or_insert(err);
-                                    continue;
-                                },
-                                _ => return Err(err).with_context(err_context),
-                            },
-                        }
-                        if self
-                            .change_pane_size(pane_id, &sub_strategy, change_by)
-                            .with_context(err_context)?
-                            && let Some(aligned_pane) = aligned_panes[adjust_pane]
-                        {
-                            match self.change_pane_size(
-                                &aligned_pane,
-                                &ResizeStrategy {
-                                    direction: adjust_dir,
-                                    invert_on_boundaries: false,
-                                    resize: strategy.resize.invert(),
-                                },
-                                change_by,
-                            ) {
-                                Ok(_) => {},
-                                Err(err) => match err.downcast_ref::<YinzError>() {
-                                    Some(YinzError::PaneSizeUnchanged) => {},
-                                    _ => return Err(err).with_context(err_context),
-                                },
-                            }
-                        }
-                        // The main resize succeeded even if subsequent adjustments were blocked.
-                        return Ok(true);
-                    }
-                } else {
-                    let new_strategy = ResizeStrategy {
-                        direction: Some(main_dir),
-                        invert_on_boundaries: false,
-                        ..strategy
-                    };
-                    match self.change_pane_size(pane_id, &new_strategy, change_by) {
-                        Ok(true) => return Ok(true),
-                        Ok(false) => {},
+            for (main_dir, sub_dir, aligned) in [
+                (Dir::Right, Dir::Down, below_right),
+                (Dir::Left, Dir::Down, below_left),
+                (Dir::Right, Dir::Up, above_right),
+                (Dir::Left, Dir::Up, above_left),
+            ] {
+                let Ok(Some(neighbors)) =
+                    self.resizable_neighbors(pane_id, main_dir, strategy.resize, change_by)
+                else {
+                    continue;
+                };
+                let Ok(Some(_)) =
+                    self.resizable_neighbors(pane_id, sub_dir, strategy.resize, change_by)
+                else {
+                    continue;
+                };
+                let main_strategy = directional(main_dir);
+                match self
+                    .resize_border(pane_id, main_strategy, change_by, neighbors)
+                    .with_context(|| error_for(main_strategy))
+                {
+                    Ok(true) => {},
+                    Ok(false) => continue,
+                    Err(err) => match err.downcast_ref::<YinzError>() {
+                        Some(YinzError::PaneSizeUnchanged) => {
+                            rounding_error.get_or_insert(err);
+                            continue;
+                        },
+                        _ => return Err(err).with_context(err_context),
+                    },
+                }
+                // The first move can change which panes share the second border.
+                if self
+                    .change_pane_size(pane_id, &directional(sub_dir), change_by)
+                    .with_context(err_context)?
+                    && let Some(aligned_pane) = aligned
+                {
+                    match self.change_pane_size(
+                        &aligned_pane,
+                        &ResizeStrategy {
+                            resize: strategy.resize.invert(),
+                            ..directional(main_dir.invert())
+                        },
+                        change_by,
+                    ) {
+                        Ok(_) => {},
                         Err(err) => match err.downcast_ref::<YinzError>() {
-                            Some(YinzError::CantResizeFixedPanes { pane_ids }) => {
-                                fixed_panes_blocking_resize.extend_from_slice(pane_ids);
-                            },
-                            Some(YinzError::PaneSizeUnchanged) => {
-                                rounding_error.get_or_insert(err);
-                            },
+                            Some(YinzError::PaneSizeUnchanged) => {},
                             _ => return Err(err).with_context(err_context),
                         },
                     }
+                }
+                // The main resize succeeded even if subsequent adjustments were blocked.
+                return Ok(true);
+            }
+
+            // Only the single-direction attempts contribute fixed-pane blockers.
+            for main_dir in [Dir::Right, Dir::Down, Dir::Left, Dir::Up] {
+                match self.change_pane_size(pane_id, &directional(main_dir), change_by) {
+                    Ok(true) => return Ok(true),
+                    Ok(false) => {},
+                    Err(err) => match err.downcast_ref::<YinzError>() {
+                        Some(YinzError::CantResizeFixedPanes { pane_ids }) => {
+                            fixed_panes_blocking_resize.extend_from_slice(pane_ids);
+                        },
+                        Some(YinzError::PaneSizeUnchanged) => {
+                            rounding_error.get_or_insert(err);
+                        },
+                        _ => return Err(err).with_context(err_context),
+                    },
                 }
             }
             // A larger retry can succeed even when other directions have fixed-pane blockers.
@@ -578,7 +447,7 @@ impl<'a, G: TiledGridPane + ?Sized> TiledPaneGrid<'a, G> {
         let mut sizes = RequestedSizes::new();
         for (ids, delta) in [(shrinking, -change_by), (growing, change_by)] {
             for id in ids {
-                if delta < 0.0 && !self.can_reduce_pane_height(id, change_by)? {
+                if delta < 0.0 && !self.can_reduce_pane(id, SplitDirection::Vertical, change_by)? {
                     return Ok(false);
                 }
                 let geom = self.get_pane_geom(id).with_context(|| no_pane_id(id))?;
@@ -808,281 +677,143 @@ impl<'a, G: TiledGridPane + ?Sized> TiledPaneGrid<'a, G> {
         }
     }
 
-    fn can_reduce_pane_width(&self, pane_id: &PaneId, reduce_by: f64) -> Result<bool> {
-        let err_context =
-            || format!("failed to determine if pane {pane_id:?} can reduce width by {reduce_by} %");
-
-        let pane = self
-            .get_pane_geom(pane_id)
+    fn can_reduce_pane(
+        &self,
+        pane_id: &PaneId,
+        along: SplitDirection,
+        reduce_by: f64,
+    ) -> Result<bool> {
+        let (pane, min_height) = self
+            .geom_and_min_height(pane_id)
             .with_context(|| no_pane_id(pane_id))
-            .with_context(err_context)?;
-        let current_fixed_cols = pane.cols.as_usize();
-        let will_reduce_by = ((self.display_area.cols as f64 / 100.0) * reduce_by) as usize;
-        if current_fixed_cols.saturating_sub(will_reduce_by) < MIN_TERMINAL_WIDTH {
-            Ok(false)
-        } else if let Some(cols) = pane.cols.as_percent() {
-            Ok(cols - reduce_by >= RESIZE_PERCENT)
-        } else {
-            Ok(false)
-        }
-    }
-    fn can_reduce_pane_height(&self, pane_id: &PaneId, reduce_by: f64) -> Result<bool> {
-        let err_context = || {
-            format!("failed to determine if pane {pane_id:?} can reduce height by {reduce_by} %")
+            .with_context(|| {
+                let axis = match along {
+                    SplitDirection::Horizontal => "width",
+                    SplitDirection::Vertical => "height",
+                };
+                format!(
+                    "failed to determine if pane {pane_id:?} can reduce {axis} by {reduce_by} %"
+                )
+            })?;
+        let minimum = match along {
+            SplitDirection::Horizontal => MIN_TERMINAL_WIDTH,
+            SplitDirection::Vertical => min_height,
         };
-
-        let pane = self
-            .get_pane_geom(pane_id)
-            .with_context(|| no_pane_id(pane_id))
-            .with_context(err_context)?;
-        let min_terminal_height = if pane.is_stacked() {
-            StackedPanes::new(self.panes.clone()).min_stack_height(pane_id)?
-        } else {
-            MIN_TERMINAL_HEIGHT
-        };
-        let current_fixed_rows = pane.rows.as_usize();
-        let will_reduce_by = ((self.display_area.rows as f64 / 100.0) * reduce_by) as usize;
-        if current_fixed_rows.saturating_sub(will_reduce_by) < min_terminal_height {
-            Ok(false)
-        } else if let Some(rows) = pane.rows.as_percent() {
-            Ok(rows - reduce_by >= RESIZE_PERCENT)
-        } else {
-            Ok(false)
-        }
+        let current = size_along(&pane, along);
+        let cells = ((space_along(self.display_area, along) as f64 / 100.0) * reduce_by) as usize;
+        Ok(current.as_usize().saturating_sub(cells) >= minimum
+            && current
+                .as_percent()
+                .is_some_and(|percent| percent - reduce_by >= RESIZE_PERCENT))
     }
 
-    /// Return a vector of [`PaneId`]s directly adjacent to the given [`PaneId`], if any.
-    ///
-    /// The vector is empty for example if the given pane (`id`) is at the boundary of the viewport
-    /// already.
     fn pane_ids_directly_next_to(&self, id: &PaneId, direction: &Direction) -> Result<Vec<PaneId>> {
-        let err_context = || format!("failed to find panes {direction} from pane {id:?}");
+        self.pane_ids_on_border(id, *direction, direction.invert())
+            .with_context(|| format!("failed to find panes {direction} from pane {id:?}"))
+    }
 
+    /// Compare the target's border with the facing edge of its neighbors or
+    /// the same edge of aligned panes. Count a whole stack once.
+    fn pane_ids_on_border(
+        &self,
+        id: &PaneId,
+        direction: Direction,
+        candidate_edge: Direction,
+    ) -> Result<Vec<PaneId>> {
+        let target = self.get_pane_geom(id).with_context(|| no_pane_id(id))?;
         let mut ids = vec![];
-        let pane_geom_to_check = self
-            .get_pane_geom(id)
-            .with_context(|| no_pane_id(id))
-            .with_context(err_context)?;
-
-        let panes = self.panes.borrow();
         let mut seen = HashSet::new();
-        for pid in panes.keys() {
-            let pane = self
-                .get_pane_geom(pid)
-                .with_context(|| no_pane_id(pid))
-                .with_context(err_context)?;
-            if seen.contains(&pane) {
+        for pid in self.panes.borrow().keys() {
+            let pane = self.get_pane_geom(pid).with_context(|| no_pane_id(pid))?;
+            if (candidate_edge == direction && pid == id) || !seen.insert(pane) {
                 continue;
-            } else {
-                seen.insert(pane);
             }
-            if match direction {
-                Direction::Left => (pane.x + pane.cols.as_usize()) == pane_geom_to_check.x,
-                Direction::Down => {
-                    pane.y == (pane_geom_to_check.y + pane_geom_to_check.rows.as_usize())
-                },
-                Direction::Up => (pane.y + pane.rows.as_usize()) == pane_geom_to_check.y,
-                Direction::Right => {
-                    pane.x == (pane_geom_to_check.x + pane_geom_to_check.cols.as_usize())
-                },
-            } {
+            if edge(&pane, candidate_edge) == edge(&target, direction) {
                 ids.push(*pid);
             }
         }
-
         Ok(ids)
     }
 
-    /// Return a vector of [`PaneId`]s aligned with the given [`PaneId`] on the `direction` border.
-    fn pane_ids_aligned_with(
-        &self,
-        pane_id: &PaneId,
-        direction: &Direction,
-    ) -> Result<Vec<PaneId>> {
-        let err_context = || format!("failed to find panes aligned {direction} with {pane_id:?}");
-
-        let pane_to_check = self
-            .get_pane_geom(pane_id)
-            .with_context(|| no_pane_id(pane_id))
-            .with_context(err_context)?;
-        let mut result = vec![];
-
-        let panes = self.panes.borrow();
-        let mut seen = HashSet::new();
-        for pid in panes.keys() {
-            let pane = self
-                .get_pane_geom(pid)
-                .with_context(|| no_pane_id(pid))
-                .with_context(err_context)?;
-            if seen.contains(&pane) || pid == pane_id {
-                continue;
-            } else {
-                seen.insert(pane);
-            }
-
-            if match direction {
-                Direction::Left => pane.x == pane_to_check.x,
-                Direction::Down => {
-                    (pane.y + pane.rows.as_usize())
-                        == (pane_to_check.y + pane_to_check.rows.as_usize())
-                },
-                Direction::Up => pane.y == pane_to_check.y,
-                Direction::Right => {
-                    (pane.x + pane.cols.as_usize())
-                        == (pane_to_check.x + pane_to_check.cols.as_usize())
-                },
-            } {
-                result.push(*pid)
-            }
-        }
-        Ok(result)
-    }
-
-    /// Searches for contiguous panes
+    /// Follow the aligned panes in one direction up to the nearest shared border.
     fn contiguous_panes_with_alignment(
         &self,
         id: &PaneId,
-        border: &HashSet<usize>,
-        alignment: &Direction,
-        direction: &Direction,
-    ) -> Result<BorderAndPaneIds> {
+        borders: &HashSet<usize>,
+        alignment: Direction,
+        direction: Direction,
+    ) -> Result<(usize, Vec<PaneId>)> {
+        debug_assert_ne!(alignment.is_horizontal(), direction.is_horizontal());
         let err_context = || {
             format!("failed to find contiguous panes {direction} from pane {id:?} with {alignment} alignment")
         };
-        let input_error =
-            anyhow!("Invalid combination of alignment ({alignment}) and direction ({direction})");
-
-        let pane_to_check = self
+        let target = self
             .get_pane_geom(id)
             .with_context(|| no_pane_id(id))
             .with_context(err_context)?;
-        let mut result = vec![];
-        let mut aligned_panes: Vec<_> = self
-            .pane_ids_aligned_with(id, alignment)
-            .map(|pane_ids| {
-                pane_ids
-                    .iter()
-                    .filter_map(|p_id| self.get_pane_geom(p_id).map(|pane_geom| (*p_id, pane_geom)))
-                    .collect()
-            })
-            .with_context(err_context)?;
-
-        use Direction::Down as D;
-        use Direction::Left as L;
-        use Direction::Right as R;
-        use Direction::Up as U;
-
-        match (alignment, direction) {
-            (&R, &U) | (&L, &U) => aligned_panes.sort_by_key(|(_, a)| Reverse(a.y)),
-            (&R, &D) | (&L, &D) => aligned_panes.sort_by_key(|(_, a)| a.y),
-            (&D, &L) | (&U, &L) => aligned_panes.sort_by_key(|(_, a)| Reverse(a.x)),
-            (&D, &R) | (&U, &R) => aligned_panes.sort_by_key(|(_, a)| a.x),
-            _ => return Err(input_error).with_context(err_context),
-        };
-
-        for (pid, pane) in aligned_panes {
-            let pane_to_check = result
-                .last()
-                .map(|(_pid, pane)| pane)
-                .unwrap_or(&pane_to_check);
-            if match (alignment, direction) {
-                (&R, &U) | (&L, &U) => (pane.y + pane.rows.as_usize()) == pane_to_check.y,
-                (&R, &D) | (&L, &D) => pane.y == (pane_to_check.y + pane_to_check.rows.as_usize()),
-                (&D, &L) | (&U, &L) => (pane.x + pane.cols.as_usize()) == pane_to_check.x,
-                (&D, &R) | (&U, &R) => pane.x == (pane_to_check.x + pane_to_check.cols.as_usize()),
-                _ => return Err(input_error).with_context(err_context),
-            } {
-                result.push((pid, pane));
-            }
+        let mut aligned: Vec<_> = self
+            .pane_ids_on_border(id, alignment, alignment)
+            .with_context(|| format!("failed to find panes aligned {alignment} with {id:?}"))
+            .with_context(err_context)?
+            .into_iter()
+            .filter_map(|pid| self.get_pane_geom(&pid).map(|geom| (pid, geom)))
+            .collect();
+        match direction {
+            Direction::Up => aligned.sort_by_key(|(_, pane)| Reverse(pane.y)),
+            Direction::Down => aligned.sort_by_key(|(_, pane)| pane.y),
+            Direction::Left => aligned.sort_by_key(|(_, pane)| Reverse(pane.x)),
+            Direction::Right => aligned.sort_by_key(|(_, pane)| pane.x),
         }
 
-        let mut resize_border = match *direction {
-            L => 0,
-            D => self.viewport.y + self.viewport.rows,
-            U => 0,
-            R => self.viewport.x + self.viewport.cols,
-        };
-
-        for (_, pane) in &result {
-            let pane_boundary = match *direction {
-                L => pane.x + pane.cols.as_usize(),
-                D => pane.y,
-                U => pane.y + pane.rows.as_usize(),
-                R => pane.x,
-            };
-            if border.get(&pane_boundary).is_some() {
-                match direction {
-                    &R | &D => {
-                        if pane_boundary < resize_border {
-                            resize_border = pane_boundary
-                        }
-                    },
-                    &L | &U => {
-                        if pane_boundary > resize_border {
-                            resize_border = pane_boundary
-                        }
-                    },
-                }
+        let mut next = edge(&target, direction);
+        aligned.retain(|(_, pane)| {
+            if edge(pane, direction.invert()) != next {
+                return false;
             }
-        }
-        result.retain(|(_pid, pane)| match *direction {
-            L => pane.x >= resize_border,
-            D => (pane.y + pane.rows.as_usize()) <= resize_border,
-            U => pane.y >= resize_border,
-            R => (pane.x + pane.cols.as_usize()) <= resize_border,
+            next = edge(pane, direction);
+            true
         });
 
-        let resize_border = if result.is_empty() {
-            match *direction {
-                L => pane_to_check.x,
-                D => pane_to_check.y + pane_to_check.rows.as_usize(),
-                U => pane_to_check.y,
-                R => pane_to_check.x + pane_to_check.cols.as_usize(),
-            }
-        } else {
-            resize_border
+        let mut limit = match direction {
+            Direction::Up | Direction::Left => 0,
+            Direction::Down => self.viewport.y + self.viewport.rows,
+            Direction::Right => self.viewport.x + self.viewport.cols,
         };
-        let pane_ids: Vec<PaneId> = result.iter().map(|(pid, _t)| *pid).collect();
-
-        Ok((resize_border, pane_ids))
+        let forward = matches!(direction, Direction::Down | Direction::Right);
+        for (_, pane) in &aligned {
+            let boundary = edge(pane, direction.invert());
+            if borders.contains(&boundary) {
+                limit = if forward {
+                    limit.min(boundary)
+                } else {
+                    limit.max(boundary)
+                };
+            }
+        }
+        aligned.retain(|(_, pane)| {
+            let far = edge(pane, direction);
+            if forward {
+                far <= limit
+            } else {
+                far >= limit
+            }
+        });
+        if aligned.is_empty() {
+            limit = edge(&target, direction);
+        }
+        Ok((limit, aligned.into_iter().map(|(id, _)| id).collect()))
     }
 
-    fn pane_is_between_vertical_borders(
+    fn pane_is_between_borders(
         &self,
         id: &PaneId,
-        left_border_x: usize,
-        right_border_x: usize,
+        along: SplitDirection,
+        side: Range<usize>,
     ) -> bool {
-        self.get_pane_geom(id).is_some_and(|pane| {
-            pane.x >= left_border_x && pane.x + pane.cols.as_usize() <= right_border_x
+        self.get_pane_geom(id).is_some_and(|geom| {
+            let span = lines_across(&geom, along);
+            span.start >= side.start && span.end <= side.end
         })
-    }
-
-    fn pane_is_between_horizontal_borders(
-        &self,
-        id: &PaneId,
-        top_border_y: usize,
-        bottom_border_y: usize,
-    ) -> bool {
-        self.get_pane_geom(id).is_some_and(|pane| {
-            pane.y >= top_border_y && pane.y + pane.rows.as_usize() <= bottom_border_y
-        })
-    }
-
-    fn viewport_pane_ids_directly_above(&self, pane_id: &PaneId) -> Vec<PaneId> {
-        self.pane_ids_directly_next_to(pane_id, &Direction::Up)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|id| self.is_inside_viewport(id))
-            .collect()
-    }
-
-    fn viewport_pane_ids_directly_below(&self, pane_id: &PaneId) -> Vec<PaneId> {
-        self.pane_ids_directly_next_to(pane_id, &Direction::Down)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|id| self.is_inside_viewport(id))
-            .collect()
     }
 
     fn is_inside_viewport(&self, pane_id: &PaneId) -> bool {
@@ -1205,131 +936,37 @@ impl<'a, G: TiledGridPane + ?Sized> TiledPaneGrid<'a, G> {
             borders
         })
     }
-    fn panes_to_the_left_between_aligning_borders(
-        &self,
-        id: PaneId,
-    ) -> Result<Option<Vec<PaneId>>> {
-        let panes = self.panes.borrow();
-        if let Some(pane) = panes.get(&id) {
-            let upper_close_border = pane.y();
-            let lower_close_border = pane.y() + pane.rows();
-
-            let panes_to_the_left = self.pane_ids_directly_next_to(&id, &Direction::Left)?;
-            let mut selectable_panes: Vec<_> = panes_to_the_left
-                .into_iter()
-                .filter(|pid| panes.get(pid).is_some_and(|p| p.selectable()))
-                .collect();
-            let pane_borders_to_the_left = self.horizontal_borders(&selectable_panes);
-            if pane_borders_to_the_left.contains(&upper_close_border)
-                && pane_borders_to_the_left.contains(&lower_close_border)
-            {
-                selectable_panes.retain(|t| {
-                    self.pane_is_between_horizontal_borders(
-                        t,
-                        upper_close_border,
-                        lower_close_border,
-                    )
-                });
-                return Ok(Some(selectable_panes));
-            }
-        }
-        Ok(None)
-    }
-    fn panes_to_the_right_between_aligning_borders(
-        &self,
-        id: PaneId,
-    ) -> Result<Option<Vec<PaneId>>> {
-        let panes = self.panes.borrow();
-        if let Some(pane) = panes.get(&id) {
-            let upper_close_border = pane.y();
-            let lower_close_border = pane.y() + pane.rows();
-
-            let panes_to_the_right = self.pane_ids_directly_next_to(&id, &Direction::Right)?;
-            let mut selectable_panes: Vec<_> = panes_to_the_right
-                .into_iter()
-                .filter(|pid| panes.get(pid).is_some_and(|p| p.selectable()))
-                .collect();
-            let pane_borders_to_the_right = self.horizontal_borders(&selectable_panes);
-            if pane_borders_to_the_right.contains(&upper_close_border)
-                && pane_borders_to_the_right.contains(&lower_close_border)
-            {
-                selectable_panes.retain(|t| {
-                    self.pane_is_between_horizontal_borders(
-                        t,
-                        upper_close_border,
-                        lower_close_border,
-                    )
-                });
-                return Ok(Some(selectable_panes));
-            }
-        }
-        Ok(None)
-    }
-    fn panes_above_between_aligning_borders(&self, id: PaneId) -> Result<Option<Vec<PaneId>>> {
-        let panes = self.panes.borrow();
-        if let Some(pane) = panes.get(&id) {
-            let left_close_border = pane.x();
-            let right_close_border = pane.x() + pane.cols();
-
-            let panes_above = self.pane_ids_directly_next_to(&id, &Direction::Up)?;
-            let mut selectable_panes: Vec<_> = panes_above
-                .into_iter()
-                .filter(|pid| panes.get(pid).is_some_and(|p| p.selectable()))
-                .collect();
-            let pane_borders_above = self.vertical_borders(&selectable_panes);
-            if pane_borders_above.contains(&left_close_border)
-                && pane_borders_above.contains(&right_close_border)
-            {
-                selectable_panes.retain(|t| {
-                    self.pane_is_between_vertical_borders(t, left_close_border, right_close_border)
-                });
-                return Ok(Some(selectable_panes));
-            }
-        }
-        Ok(None)
-    }
-    fn panes_below_between_aligning_borders(&self, id: PaneId) -> Result<Option<Vec<PaneId>>> {
-        let panes = self.panes.borrow();
-        if let Some(pane) = panes.get(&id) {
-            let left_close_border = pane.x();
-            let right_close_border = pane.x() + pane.cols();
-
-            let panes_below = self.pane_ids_directly_next_to(&id, &Direction::Down)?;
-            let mut selectable_panes: Vec<_> = panes_below
-                .into_iter()
-                .filter(|pid| panes.get(pid).map(|p| p.selectable()).unwrap_or(false))
-                .collect();
-            let pane_borders_below = self.vertical_borders(&selectable_panes);
-            if pane_borders_below.contains(&left_close_border)
-                && pane_borders_below.contains(&right_close_border)
-            {
-                selectable_panes.retain(|t| {
-                    self.pane_is_between_vertical_borders(t, left_close_border, right_close_border)
-                });
-                return Ok(Some(selectable_panes));
-            }
-        }
-        Ok(None)
-    }
     /// The panes on each side of `id` that span exactly its side, and the direction in which they
     /// would grow over it, in order of preference.
     fn find_panes_to_grow(&self, id: PaneId) -> Result<Vec<(Vec<PaneId>, SplitDirection)>> {
-        use SplitDirection::{Horizontal, Vertical};
-        Ok([
-            (
-                self.panes_to_the_left_between_aligning_borders(id)?,
-                Horizontal,
-            ),
-            (
-                self.panes_to_the_right_between_aligning_borders(id)?,
-                Horizontal,
-            ),
-            (self.panes_above_between_aligning_borders(id)?, Vertical),
-            (self.panes_below_between_aligning_borders(id)?, Vertical),
-        ]
-        .into_iter()
-        .filter_map(|(panes, direction)| Some((panes?, direction)))
-        .collect())
+        let panes = self.panes.borrow();
+        let Some(closing) = panes.get(&id) else {
+            return Ok(vec![]);
+        };
+        let mut candidates = vec![];
+        for direction in [
+            Direction::Left,
+            Direction::Right,
+            Direction::Up,
+            Direction::Down,
+        ] {
+            let along = direction.into();
+            let side = lines_across(&closing.current_geom(), along);
+            let mut neighbors = self.pane_ids_directly_next_to(&id, &direction)?;
+            neighbors.retain(|pid| panes.get(pid).is_some_and(|pane| pane.selectable()));
+            // Check the ends before filtering to this span. For a stack, the
+            // horizontal borders are those of the whole stack.
+            let borders = if direction.is_horizontal() {
+                self.horizontal_borders(&neighbors)
+            } else {
+                self.vertical_borders(&neighbors)
+            };
+            if borders.contains(&side.start) && borders.contains(&side.end) {
+                neighbors.retain(|pid| self.pane_is_between_borders(pid, along, side.clone()));
+                candidates.push((neighbors, along));
+            }
+        }
+        Ok(candidates)
     }
     /// The space the panes take up. An axis differs from the display area if the display is too
     /// small for the panes there: they then keep the geometry they had.
@@ -1678,10 +1315,7 @@ impl<'a, G: TiledGridPane + ?Sized> TiledPaneGrid<'a, G> {
         let filled = ways
             .iter()
             .any(|(direction, sizes)| self.lay_out_to_fill(area, *direction, sizes));
-        let display = Size {
-            cols: self.display_area.cols,
-            rows: self.display_area.rows,
-        };
+        let display = self.display_area;
         let covered = filled || {
             log::warn!("No pane could fill the space of {:?}", id);
             // It still has to go to a pane, which gets its share once the display has room for it.
@@ -1760,13 +1394,12 @@ impl<'a, G: TiledGridPane + ?Sized> TiledPaneGrid<'a, G> {
         {
             return true;
         }
-        let flexible_pane_in_stack: Vec<(&PaneId, &&mut G)> = panes
-            .iter()
-            .filter(|(_, p)| p.selectable() && p.current_geom().is_expanded_in_stack())
-            .collect();
-        flexible_pane_in_stack
-            .iter()
-            .any(|(_p_id, p)| p.current_geom().rows.as_usize() > MIN_TERMINAL_HEIGHT)
+        panes.values().any(|pane| {
+            let geom = pane.current_geom();
+            pane.selectable()
+                && geom.is_expanded_in_stack()
+                && geom.rows.as_usize() > MIN_TERMINAL_HEIGHT
+        })
     }
     /// Whether the stack that a stack list unfolds into has room for another member. `folded_stacks`
     /// has the header rows above the open pane of each list, one more than the list has members.
@@ -1795,70 +1428,45 @@ impl<'a, G: TiledGridPane + ?Sized> TiledPaneGrid<'a, G> {
         root_pane_id: &PaneId,
         direction: Direction,
     ) -> Vec<PaneId> {
-        match direction {
-            Direction::Up => self.direct_neighboring_pane_ids_above(root_pane_id),
-            Direction::Down => self.direct_neighboring_pane_ids_below(root_pane_id),
-            Direction::Left => self.direct_neighboring_pane_ids_to_the_left(root_pane_id),
-            Direction::Right => self.direct_neighboring_pane_ids_to_the_right(root_pane_id),
-        }
-    }
-    pub fn direct_neighboring_pane_ids_above(&self, root_pane_id: &PaneId) -> Vec<PaneId> {
-        // here we look for panes that are directly above the provided root pane but that do not
-        // exceed its vertical borders (x and x + cols)
-        let Some(root_pane_geom) = self.get_pane_geom(root_pane_id) else {
+        let Some(root) = self.get_pane_geom(root_pane_id) else {
             log::error!("Could nto find root pane geom");
             return vec![];
         };
-        let Some(neighbor_pane_ids) = self.neighbor_pane_ids(root_pane_id, Direction::Up).ok()
+        let Ok(ResizeNeighbors {
+            opposite: mut neighbors,
+            ..
+        }) = self.resize_neighbors(root_pane_id, direction)
         else {
-            log::error!("Could not find neighbor pane ids above");
+            match direction {
+                Direction::Up | Direction::Down => {
+                    log::error!("Could not find neighbor pane ids above")
+                },
+                Direction::Left => log::error!("Could not find neighbor pane ids to the left"),
+                Direction::Right => log::error!("Could not find neighbor pane ids to the right"),
+            }
             return vec![];
         };
-        let neighbor_pane_ids = neighbor_pane_ids
-            .iter()
-            .filter(|pane_id| {
-                self.pane_is_between_vertical_borders(
-                    pane_id,
-                    root_pane_geom.x,
-                    root_pane_geom.x + root_pane_geom.cols.as_usize(),
-                )
-            })
-            .copied()
-            .collect::<Vec<_>>();
-        // we only want to return these if they cover the entire vertical surface of the root pane id
-        // (as in - one of the panes contains its x and one of the panes contains its x + cols)
-        let mut boundaries_of_pane_ids = vec![];
-        for p_id in &neighbor_pane_ids {
-            let mut vertical_boundaries_of_pane = self.get_vertical_boundaries_of_pane(p_id);
-            boundaries_of_pane_ids.append(&mut vertical_boundaries_of_pane);
-        }
-        if boundaries_of_pane_ids.contains(&root_pane_geom.x)
-            && boundaries_of_pane_ids.contains(&(root_pane_geom.x + root_pane_geom.cols.as_usize()))
-        {
-            neighbor_pane_ids
+        let along = direction.into();
+        let side = lines_across(&root, along);
+        let mut reaches_start = false;
+        let mut reaches_end = false;
+        neighbors.retain(|id| {
+            let Some(geom) = self.get_pane_geom(id) else {
+                return false;
+            };
+            let span = lines_across(&geom, along);
+            if span.start < side.start || span.end > side.end {
+                return false;
+            }
+            reaches_start |= span.start == side.start;
+            reaches_end |= span.end == side.end;
+            true
+        });
+        if reaches_start && reaches_end {
+            neighbors
         } else {
             vec![]
         }
-    }
-    fn get_vertical_boundaries_of_pane(&self, pane_id: &PaneId) -> Vec<usize> {
-        let Some(geom_of_pane) = self.get_pane_geom(pane_id) else {
-            log::error!("Could not find geom of pawne");
-            return vec![];
-        };
-        vec![
-            geom_of_pane.x,
-            geom_of_pane.x + geom_of_pane.cols.as_usize(),
-        ]
-    }
-    fn get_horizontal_boundaries_of_pane(&self, pane_id: &PaneId) -> Vec<usize> {
-        let Some(geom_of_pane) = self.get_pane_geom(pane_id) else {
-            log::error!("Could not find geom of pawne");
-            return vec![];
-        };
-        vec![
-            geom_of_pane.y,
-            geom_of_pane.y + geom_of_pane.rows.as_usize(),
-        ]
     }
     /// Let `pane_id` take a strip along its whole side in `direction`, as deep as the shallowest
     /// of its neighbors there, by stacking it with the neighbors of that depth. The deeper ones
@@ -1952,18 +1560,11 @@ impl<'a, G: TiledGridPane + ?Sized> TiledPaneGrid<'a, G> {
             }
             stacked_panes.set_unit_geom(unit, geom)?;
         }
-        let shallowest = shallowest
+        let shallowest: Vec<_> = shallowest
             .iter()
             .filter_map(|unit| unit.pane_ids.first().copied())
             .collect();
-        match along {
-            SplitDirection::Horizontal => {
-                stacked_panes.combine_horizontally_aligned_panes_to_stack(pane_id, shallowest)
-            },
-            SplitDirection::Vertical => {
-                stacked_panes.combine_vertically_aligned_panes_to_stack(pane_id, shallowest)
-            },
-        }
+        stacked_panes.combine_to_stack(pane_id, &shallowest, along)
     }
     pub fn unstack_pane_up(&mut self, pane_id: &PaneId) -> Option<Vec<PaneId>> {
         let pane_is_stacked = self
@@ -1974,120 +1575,6 @@ impl<'a, G: TiledGridPane + ?Sized> TiledPaneGrid<'a, G> {
             StackedPanes::new(self.panes.clone()).break_pane_out_of_stack(pane_id)
         } else {
             None
-        }
-    }
-    pub fn direct_neighboring_pane_ids_below(&self, root_pane_id: &PaneId) -> Vec<PaneId> {
-        // here we look for panes that are directly below the provided root pane but that do not
-        // exceed its vertical borders (x and x + cols)
-        let Some(root_pane_geom) = self.get_pane_geom(root_pane_id) else {
-            log::error!("Could nto find root pane geom");
-            return vec![];
-        };
-        let Some(neighbor_pane_ids) = self.neighbor_pane_ids(root_pane_id, Direction::Down).ok()
-        else {
-            log::error!("Could not find neighbor pane ids above");
-            return vec![];
-        };
-        let neighbor_pane_ids = neighbor_pane_ids
-            .iter()
-            .filter(|pane_id| {
-                self.pane_is_between_vertical_borders(
-                    pane_id,
-                    root_pane_geom.x,
-                    root_pane_geom.x + root_pane_geom.cols.as_usize(),
-                )
-            })
-            .copied()
-            .collect::<Vec<_>>();
-        // we only want to return these if they cover the entire vertical surface of the root pane id
-        // (as in - one of the panes contains its x and one of the panes contains its x + cols)
-        let mut boundaries_of_pane_ids = vec![];
-        for p_id in &neighbor_pane_ids {
-            let mut vertical_boundaries_of_pane = self.get_vertical_boundaries_of_pane(p_id);
-            boundaries_of_pane_ids.append(&mut vertical_boundaries_of_pane);
-        }
-        if boundaries_of_pane_ids.contains(&root_pane_geom.x)
-            && boundaries_of_pane_ids.contains(&(root_pane_geom.x + root_pane_geom.cols.as_usize()))
-        {
-            neighbor_pane_ids
-        } else {
-            vec![]
-        }
-    }
-    pub fn direct_neighboring_pane_ids_to_the_left(&self, root_pane_id: &PaneId) -> Vec<PaneId> {
-        // here we look for panes that are directly to the left the provided root pane but that do not
-        // exceed its horizontal borders (y and y + rows)
-        let Some(root_pane_geom) = self.get_pane_geom(root_pane_id) else {
-            log::error!("Could nto find root pane geom");
-            return vec![];
-        };
-        let Some(neighbor_pane_ids) = self.neighbor_pane_ids(root_pane_id, Direction::Left).ok()
-        else {
-            log::error!("Could not find neighbor pane ids to the left");
-            return vec![];
-        };
-        let neighbor_pane_ids = neighbor_pane_ids
-            .iter()
-            .filter(|pane_id| {
-                self.pane_is_between_horizontal_borders(
-                    pane_id,
-                    root_pane_geom.y,
-                    root_pane_geom.y + root_pane_geom.rows.as_usize(),
-                )
-            })
-            .copied()
-            .collect::<Vec<_>>();
-        // we only want to return these if they cover the entire horizontal surface of the root pane id
-        // (as in - one of the panes contains its y and one of the panes contains its y + rows)
-        let mut boundaries_of_pane_ids = vec![];
-        for p_id in &neighbor_pane_ids {
-            let mut horizontal_boundaries_of_pane = self.get_horizontal_boundaries_of_pane(p_id);
-            boundaries_of_pane_ids.append(&mut horizontal_boundaries_of_pane);
-        }
-        if boundaries_of_pane_ids.contains(&root_pane_geom.y)
-            && boundaries_of_pane_ids.contains(&(root_pane_geom.y + root_pane_geom.rows.as_usize()))
-        {
-            neighbor_pane_ids
-        } else {
-            vec![]
-        }
-    }
-    pub fn direct_neighboring_pane_ids_to_the_right(&self, root_pane_id: &PaneId) -> Vec<PaneId> {
-        // here we look for panes that are directly to the right the provided root pane but that do not
-        // exceed its horizontal borders (y and y + rows)
-        let Some(root_pane_geom) = self.get_pane_geom(root_pane_id) else {
-            log::error!("Could nto find root pane geom");
-            return vec![];
-        };
-        let Some(neighbor_pane_ids) = self.neighbor_pane_ids(root_pane_id, Direction::Right).ok()
-        else {
-            log::error!("Could not find neighbor pane ids to the right");
-            return vec![];
-        };
-        let neighbor_pane_ids = neighbor_pane_ids
-            .iter()
-            .filter(|pane_id| {
-                self.pane_is_between_horizontal_borders(
-                    pane_id,
-                    root_pane_geom.y,
-                    root_pane_geom.y + root_pane_geom.rows.as_usize(),
-                )
-            })
-            .copied()
-            .collect::<Vec<_>>();
-        // we only want to return these if they cover the entire horizontal surface of the root pane id
-        // (as in - one of the panes contains its y and one of the panes contains its y + rows)
-        let mut boundaries_of_pane_ids = vec![];
-        for p_id in &neighbor_pane_ids {
-            let mut horizontal_boundaries_of_pane = self.get_horizontal_boundaries_of_pane(p_id);
-            boundaries_of_pane_ids.append(&mut horizontal_boundaries_of_pane);
-        }
-        if boundaries_of_pane_ids.contains(&root_pane_geom.y)
-            && boundaries_of_pane_ids.contains(&(root_pane_geom.y + root_pane_geom.rows.as_usize()))
-        {
-            neighbor_pane_ids
-        } else {
-            vec![]
         }
     }
     fn pane_ids_are_all_selectable(&self, pane_ids: &[PaneId]) -> bool {

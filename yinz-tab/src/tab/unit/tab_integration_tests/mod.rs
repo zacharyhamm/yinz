@@ -529,36 +529,13 @@ use insta::assert_snapshot;
 use vte;
 
 fn take_snapshot(ansi_instructions: &str, rows: usize, columns: usize, palette: Palette) -> String {
-    let sixel_image_store = Rc::new(RefCell::new(SixelImageStore::default()));
-    let terminal_emulator_color_codes = Rc::new(RefCell::new(HashMap::new()));
-    let character_cell_size = Rc::new(RefCell::new(Some(SizeInPixels {
-        width: 8,
-        height: 21,
-    })));
-    let debug = false;
-    let arrow_fonts = true;
-    let styled_underlines = true;
-    let osc8_hyperlinks = true;
-    let explicitly_disable_kitty_keyboard_protocol = false;
-    let mut grid = Grid::new(
+    take_snapshot_with_sixel(
+        ansi_instructions,
         rows,
         columns,
-        Rc::new(RefCell::new(palette)),
-        terminal_emulator_color_codes,
-        Rc::new(RefCell::new(LinkHandler::new())),
-        character_cell_size,
-        sixel_image_store,
-        Rc::new(RefCell::new(KittyImageStore::default())),
-        Style::default(),
-        debug,
-        arrow_fonts,
-        styled_underlines,
-        osc8_hyperlinks,
-        explicitly_disable_kitty_keyboard_protocol,
-    );
-    let mut vte_parser = vte::Parser::new();
-    vte_parser.advance(&mut grid, ansi_instructions.as_bytes());
-    format!("{:?}", grid)
+        palette,
+        Rc::new(RefCell::new(SixelImageStore::default())),
+    )
 }
 
 fn take_snapshot_with_sixel(
@@ -568,11 +545,31 @@ fn take_snapshot_with_sixel(
     palette: Palette,
     sixel_image_store: Rc<RefCell<SixelImageStore>>,
 ) -> String {
-    let terminal_emulator_color_codes = Rc::new(RefCell::new(HashMap::new()));
-    let character_cell_size = Rc::new(RefCell::new(Some(SizeInPixels {
+    let cell_size = Some(SizeInPixels {
         width: 8,
         height: 21,
-    })));
+    });
+    let grid = snapshot_grid(
+        ansi_instructions,
+        rows,
+        columns,
+        palette,
+        cell_size,
+        sixel_image_store,
+    );
+    format!("{grid:?}")
+}
+
+fn snapshot_grid(
+    ansi_instructions: &str,
+    rows: usize,
+    columns: usize,
+    palette: Palette,
+    cell_size: Option<SizeInPixels>,
+    sixel_image_store: Rc<RefCell<SixelImageStore>>,
+) -> Grid {
+    let terminal_emulator_color_codes = Rc::new(RefCell::new(HashMap::new()));
+    let character_cell_size = Rc::new(RefCell::new(cell_size));
     let debug = false;
     let arrow_fonts = true;
     let styled_underlines = true;
@@ -596,7 +593,7 @@ fn take_snapshot_with_sixel(
     );
     let mut vte_parser = vte::Parser::new();
     vte_parser.advance(&mut grid, ansi_instructions.as_bytes());
-    format!("{:?}", grid)
+    grid
 }
 
 fn take_snapshot_and_cursor_position(
@@ -605,36 +602,57 @@ fn take_snapshot_and_cursor_position(
     columns: usize,
     palette: Palette,
 ) -> (String, Option<(usize, usize)>) {
-    // snapshot, x_coordinates, y_coordinates
-    let sixel_image_store = Rc::new(RefCell::new(SixelImageStore::default()));
-    let terminal_emulator_color_codes = Rc::new(RefCell::new(HashMap::new()));
-    let debug = false;
-    let arrow_fonts = true;
-    let styled_underlines = true;
-    let osc8_hyperlinks = true;
-    let explicitly_disable_kitty_keyboard_protocol = false;
-    let mut grid = Grid::new(
+    let grid = snapshot_grid(
+        ansi_instructions,
         rows,
         columns,
-        Rc::new(RefCell::new(palette)),
-        terminal_emulator_color_codes,
-        Rc::new(RefCell::new(LinkHandler::new())),
-        Rc::new(RefCell::new(None)),
-        sixel_image_store,
-        Rc::new(RefCell::new(KittyImageStore::default())),
-        Style::default(),
-        debug,
-        arrow_fonts,
-        styled_underlines,
-        osc8_hyperlinks,
-        explicitly_disable_kitty_keyboard_protocol,
+        palette,
+        None,
+        Rc::new(RefCell::new(SixelImageStore::default())),
     );
-    let mut vte_parser = vte::Parser::new();
-    vte_parser.advance(&mut grid, ansi_instructions.as_bytes());
     let coords = grid
         .cursor_coordinates()
         .and_then(|(x, y, visible)| if visible { Some((x, y)) } else { None });
     (format!("{:?}", grid), coords)
+}
+
+const TEST_TAB_SIZE: Size = Size {
+    cols: 121,
+    rows: 20,
+};
+
+fn open_terminals(tab: &mut Tab, ids: impl IntoIterator<Item = u32>) {
+    for id in ids {
+        tab.new_pane(
+            PaneId::Terminal(TerminalId::new(id)),
+            None,
+            None,
+            false,
+            true,
+            NewPanePlacement::default(),
+            Some(TEST_TAB_CLIENT),
+            None,
+        )
+        .unwrap();
+    }
+}
+
+fn render_tab(tab: &mut Tab) -> String {
+    let mut output = Output::default();
+    tab.render(&mut output, None).unwrap();
+    output
+        .serialize()
+        .unwrap()
+        .remove(&TEST_TAB_CLIENT)
+        .unwrap()
+}
+
+fn tab_snapshot(tab: &mut Tab, size: Size) -> String {
+    take_snapshot(&render_tab(tab), size.rows, size.cols, Palette::default())
+}
+
+fn tab_snapshot_with_cursor(tab: &mut Tab, size: Size) -> (String, Option<(usize, usize)>) {
+    take_snapshot_and_cursor_position(&render_tab(tab), size.rows, size.cols, Palette::default())
 }
 
 fn setup_tab_with_focused_floating_pane(

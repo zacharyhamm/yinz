@@ -77,7 +77,7 @@ use {
     yinz_types::data::EventType, yinz_types::data::LayoutInfo, yinz_types::data::LayoutWithError,
     yinz_types::data::NotificationInfo, yinz_types::data::OverlayPlacement,
     yinz_types::data::PaneInfo, yinz_types::data::PaneTree, yinz_types::data::PluginTag,
-    yinz_types::data::RemotePaneHandoff, yinz_types::data::SessionInfo, yinz_types::data::TabInfo,
+    yinz_types::data::RemotePaneHandoff, yinz_types::data::SessionInfo,
 };
 use {yinz_types::input::command::RunCommand, yinz_types::input::command::TerminalAction};
 use {
@@ -2017,87 +2017,6 @@ impl Screen {
         }
     }
 
-    pub fn show_floating_panes_in_tab(
-        &mut self,
-        client_id: ClientId,
-        tab_id: Option<TabId>,
-        completion: Option<NotificationEnd>,
-    ) -> Result<()> {
-        let tab = match tab_id {
-            Some(id) => self.core.tabs.get_mut(&id),
-            None => self.get_active_tab_mut(client_id).ok(),
-        };
-        match tab {
-            None => {
-                let mut completion = completion;
-                if let Some(c) = completion.as_mut() {
-                    c.set_exit_status(1);
-                    c.set_error_message("Tab not found".to_string());
-                }
-                drop(completion);
-            },
-            Some(tab) => tab.show_floating_panes_atomic(completion),
-        }
-        Ok(())
-    }
-
-    pub fn hide_floating_panes_in_tab(
-        &mut self,
-        client_id: ClientId,
-        tab_id: Option<TabId>,
-        completion: Option<NotificationEnd>,
-    ) -> Result<()> {
-        let tab = match tab_id {
-            Some(id) => self.core.tabs.get_mut(&id),
-            None => self.get_active_tab_mut(client_id).ok(),
-        };
-        match tab {
-            None => {
-                let mut completion = completion;
-                if let Some(c) = completion.as_mut() {
-                    c.set_exit_status(1);
-                    c.set_error_message("Tab not found".to_string());
-                }
-                drop(completion);
-            },
-            Some(tab) => tab.hide_floating_panes_atomic(completion),
-        }
-        Ok(())
-    }
-
-    pub fn are_floating_panes_visible_in_tab(
-        &self,
-        client_id: ClientId,
-        tab_id: Option<TabId>,
-        completion: Option<NotificationEnd>,
-    ) -> Result<()> {
-        let tab = match tab_id {
-            Some(id) => self.core.tabs.get(&id),
-            None => self.get_active_tab(client_id).ok(),
-        };
-        let mut completion = completion;
-        match tab {
-            None => {
-                if let Some(c) = completion.as_mut() {
-                    c.set_error_message("Tab not found".to_string());
-                }
-            },
-            Some(tab) => {
-                if tab.are_floating_panes_visible() {
-                    if let Some(c) = completion.as_mut() {
-                        c.set_stdout_message("true".to_string());
-                    }
-                } else {
-                    if let Some(c) = completion.as_mut() {
-                        c.set_error_message("false".to_string());
-                    }
-                }
-            },
-        }
-        drop(completion);
-        Ok(())
-    }
-
     /// Creates a new [`Tab`] in this [`Screen`]
     pub fn new_tab(
         &mut self,
@@ -3283,6 +3202,23 @@ impl Screen {
             return Ok(None);
         }
         Ok(closing)
+    }
+
+    /// Resolve a close against the current pane, both on arrival and when replaying a
+    /// buffered event. Only a process exit can turn into a held replacement command.
+    fn resolve_close_instruction(&self, event: ScreenInstruction) -> ScreenInstruction {
+        match event {
+            ScreenInstruction::CloseSelf(plugin, client) => {
+                self.close_self_instruction(plugin, client)
+            },
+            ScreenInstruction::ClosePane(id, None, None, status) => {
+                match self.replacement_exit_command(id) {
+                    Some(command) => ScreenInstruction::HoldPane(id, status, command),
+                    None => ScreenInstruction::ClosePane(id, None, None, status),
+                }
+            },
+            event => event,
+        }
     }
 
     fn close_self_instruction(&self, plugin: PluginId, client: ClientId) -> ScreenInstruction {
@@ -5164,66 +5100,6 @@ impl Screen {
         self.core.get_pane_info(pane_id)
     }
 
-    /// Each client's multiplayer color slot, for `TabInfo::other_focused_client_slots`.
-    pub(crate) fn color_slots(
-        &self,
-        clients: &[ClientId],
-    ) -> Vec<Option<yinz_types::multiplayer::ColorSlot>> {
-        let attached = self.core.connected_clients.borrow();
-        clients
-            .iter()
-            .map(|client| attached.color_slot(client))
-            .collect()
-    }
-
-    fn get_tab_info(&self, tab_id: TabId, tab_names: &HashMap<TabId, String>) -> Option<TabInfo> {
-        // Look up tab by its stable ID
-        self.core.tabs.get(&tab_id).map(|tab| {
-            let all_focused_clients: Vec<ClientId> = self
-                .core
-                .active_tab_ids
-                .iter()
-                .filter(|(_c_id, active_tab_id)| **active_tab_id == tab.id())
-                .map(|(c_id, _)| c_id)
-                .copied()
-                .collect();
-            let (active_swap_layout_name, is_swap_layout_dirty) = tab.swap_layout_info();
-            let tab_viewport = tab.get_viewport();
-            let tab_display_area = tab.get_display_area();
-            let selectable_tiled_panes_count = tab.get_selectable_tiled_panes_count();
-            let selectable_floating_panes_count = tab.get_selectable_floating_panes_count();
-
-            TabInfo {
-                group: self.tab_group_info(tab.id()),
-                position: tab.position(),
-                name: tab_names[&tab.id()].clone(),
-                title: None,
-                active: self.core.active_tab_ids.values().any(|i| i == &tab.id()),
-                focus_history_rank: None,
-                panes_to_hide: tab.panes_to_hide_count(),
-                is_fullscreen_active: tab.is_fullscreen_active(),
-                is_sync_panes_active: tab.is_sync_panes_active(),
-                are_floating_panes_visible: tab.are_floating_panes_visible(),
-                other_focused_client_slots: self.color_slots(&all_focused_clients),
-                other_focused_clients: all_focused_clients,
-                active_swap_layout_name,
-                is_swap_layout_dirty,
-                viewport_rows: yinz_types::position::RowCount::new(tab_viewport.rows),
-                viewport_columns: yinz_types::position::ColumnCount::new(tab_viewport.cols),
-                display_area_rows: yinz_types::position::RowCount::new(tab_display_area.rows),
-                display_area_columns: yinz_types::position::ColumnCount::new(tab_display_area.cols),
-                selectable_tiled_panes_count,
-                selectable_floating_panes_count,
-                tab_id: tab.id(),
-                incarnation: Some(tab.agent_tab_incarnation().to_owned()),
-                has_bell_notification: tab.has_pending_bell()
-                    && !self.core.active_tab_ids.values().any(|i| i == &tab.id()),
-                is_flashing_bell: tab.bell_flashing()
-                    && !self.core.active_tab_ids.values().any(|i| i == &tab.id()),
-            }
-        })
-    }
-
     fn group_and_ungroup_panes(
         &mut self,
         pane_ids_to_group: Vec<PaneId>,
@@ -5481,22 +5357,7 @@ fn replay_pending_plugin_events(
 }
 
 fn replay_pending_plugin_event(screen: &mut Screen, event: ScreenInstruction) -> Result<()> {
-    let event = match event {
-        ScreenInstruction::CloseSelf(plugin, client) => {
-            screen.close_self_instruction(plugin, client)
-        },
-        ScreenInstruction::ClosePane(id, None, None, status) => {
-            match screen.replacement_exit_command(id) {
-                Some(command) => ScreenInstruction::HoldPane(id, status, command),
-                None => ScreenInstruction::ClosePane(id, None, None, status),
-            }
-        },
-        event => event,
-    };
-    match event {
-        event @ ScreenInstruction::RequestPluginPermissions(..) => {
-            screen.core.bus.senders.send_to_screen(event)?;
-        },
+    match screen.resolve_close_instruction(event) {
         ScreenInstruction::AgentReport(report, accepted_at) => {
             thread_main::apply_queued_agent_report(screen, &report, accepted_at)?;
         },
@@ -5530,52 +5391,6 @@ fn replay_pending_plugin_event(screen: &mut Screen, event: ScreenInstruction) ->
                 );
             }
             screen.render()?;
-        },
-        ScreenInstruction::PaneTabs {
-            command,
-            client_id,
-            response,
-        } => {
-            let result = screen
-                .pane_tabs_command(command, client_id)
-                .map_err(|error| error.to_string());
-            let _ = response.send(result);
-            screen.render()?;
-        },
-        ScreenInstruction::OverlayTabCwd {
-            id,
-            cwd,
-            caller_cwd,
-            caller_terminal_pane_id,
-            caller_terminal_pane_ref,
-        } => {
-            screen.overlay_tab_cwd(
-                id,
-                cwd,
-                caller_cwd,
-                caller_terminal_pane_id,
-                caller_terminal_pane_ref,
-            )?;
-        },
-        ScreenInstruction::PaneTabLoaded {
-            id,
-            index,
-            generation,
-            result,
-            client_id: _,
-        } => {
-            screen.pane_tab_loaded(id, index, generation, result)?;
-            screen.render()?;
-        },
-        ScreenInstruction::Multipane {
-            operation,
-            client_id,
-            response,
-        } => {
-            let result = screen
-                .multipane_command(operation, client_id)
-                .map_err(|error| error.to_string());
-            let _ = response.send(result);
         },
         ScreenInstruction::ChangeOverlayCoordinates(coordinates, override_user_placement, _) => {
             screen.change_overlay_coordinates(coordinates, override_user_placement);
@@ -5613,14 +5428,10 @@ fn replay_pending_plugin_event(screen: &mut Screen, event: ScreenInstruction) ->
             }
             screen.render()?;
         },
-        ScreenInstruction::ClosePane(pane_id, client_id, completion_tx, exit_status) => {
-            // Buffered only by the pty's "the child exited" road, which is the one that
-            // means a command pane's exit; the guard is the same as the live handler's.
-            if client_id.is_none()
-                && completion_tx.is_none()
-                && let Some(run_command) = screen
-                    .tab_containing_pane(pane_id)
-                    .and_then(|tab| tab.pane_run_command(pane_id))
+        ScreenInstruction::ClosePane(pane_id, None, None, exit_status) => {
+            if let Some(run_command) = screen
+                .tab_containing_pane(pane_id)
+                .and_then(|tab| tab.pane_run_command(pane_id))
             {
                 screen.fire_pane_exit_hook(pane_id, exit_status, &run_command, false);
             }

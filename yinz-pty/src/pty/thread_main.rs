@@ -532,7 +532,7 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                 pty.bus
                     .senders
                     .send_to_server(ServerInstruction::Log(
-                        vec![session_layout_metadata.list_clients_metadata().to_string()],
+                        vec![session_layout_metadata.list_clients_metadata()],
                         client_id,
                         completion_tx,
                     ))

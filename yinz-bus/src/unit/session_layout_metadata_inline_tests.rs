@@ -339,6 +339,42 @@ fn does_not_cross_match_vim_with_emacs() {
 }
 
 #[test]
+fn list_clients_uses_the_focused_pane_on_the_visible_layer_of_each_tab() {
+    let pane = |id, client, command| {
+        let mut pane = make_command_pane(TerminalId::new(id), command, vec![]);
+        pane.focused_clients.push(ClientId::new(client));
+        pane
+    };
+    let mut session = SessionLayoutMetadata::default();
+    session.add_tab(
+        "first".into(),
+        true,
+        true,
+        false,
+        vec![pane(1, 2, "htop")],
+        vec![pane(2, 2, "hidden")],
+    );
+    session.add_tab(
+        "second".into(),
+        false,
+        false,
+        false,
+        vec![pane(3, 1, "covered")],
+        vec![pane(4, 1, "vim")],
+    );
+    let rendered = session.list_clients_metadata();
+    let rows: Vec<Vec<_>> = rendered
+        .lines()
+        .skip(1)
+        .map(|line| line.split_whitespace().collect())
+        .collect();
+    assert_eq!(
+        rows,
+        [["1", "terminal_4", "vim"], ["2", "terminal_1", "htop"]]
+    );
+}
+
+#[test]
 fn list_clients_header_lines_up_with_its_rows() {
     let clients = BTreeMap::from([(
         ClientId::new(1),

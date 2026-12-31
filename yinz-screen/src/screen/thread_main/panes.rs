@@ -5,52 +5,30 @@ use yinz_bus::plugins::PluginId;
 use yinz_bus::pty::ClientTabIndexOrPaneId;
 use yinz_bus::pty::ReplacedPane;
 use yinz_bus::route::NotificationEnd;
-use yinz_bus::screen::{HoldForCommand, InitialTitle, PaneTarget};
+use yinz_bus::screen::{HoldForCommand, InitialTitle, NewPaneRequest, PaneTarget};
 use yinz_bus::ClientId;
 use yinz_bus::PaneId;
-use yinz_types::data::NewPanePlacement;
 use yinz_types::geometry::Direction;
 use yinz_types::geometry::FloatingPaneCoordinates;
 use yinz_types::input::command::RunCommand;
 use yinz_types::input::command::TerminalAction;
 use yinz_types::input::layout::Run;
 use yinz_types::input::options::PaneFrameStyle;
-use yinz_types::internal_ids::TerminalId;
+use yinz_types::internal_ids::{TabId, TerminalId};
 
 pub(super) fn new_pane(
     state: &mut EventLoopState,
     screen: &mut Screen,
-    pid: PaneId,
-    initial_pane_title: Option<InitialTitle>,
-    hold_for_command: HoldForCommand,
-    invoked_with: Option<Run>,
-    new_pane_placement: NewPanePlacement,
-    start_suppressed: bool,
-    client_or_tab_index: ClientTabIndexOrPaneId,
-    completion_tx: Option<NotificationEnd>,
-    set_blocking: bool,
+    request: NewPaneRequest,
 ) -> Result<()> {
     // A placement that fails has already been reported on its completion and
     // the pane forgotten; an in-place target without a slot is one such
     // request, and must not take the screen thread down with it.
     screen
-        .place_new_pane(
-            pid,
-            initial_pane_title,
-            hold_for_command,
-            invoked_with,
-            new_pane_placement,
-            start_suppressed,
-            client_or_tab_index,
-            completion_tx,
-            set_blocking,
-            &mut state.pending,
-        )
+        .place_new_pane(request, &mut state.pending)
         .non_fatal();
     screen.log_and_report_session_state()?;
-
-    screen.render()?;
-    Ok(())
+    screen.render()
 }
 
 pub(super) fn open_in_place_editor(
@@ -94,11 +72,7 @@ pub(super) fn open_in_place_editor(
         },
     }
 
-    if let Some(pending_events) = state.pending.waiting_for_pane.remove(&pid) {
-        for event in pending_events {
-            replay_pending_pane_event(screen, event, &mut state.pending).non_fatal();
-        }
-    }
+    state.pending.replay_for_pane(screen, pid);
 
     screen.log_and_report_session_state()?;
     screen.render()?;
@@ -121,6 +95,50 @@ pub(super) fn toggle_floating_panes(
     Ok(())
 }
 
+pub(super) fn change_floating_panes(
+    screen: &mut Screen,
+    client_id: ClientId,
+    tab_id: Option<TabId>,
+    completion: Option<NotificationEnd>,
+    change: fn(&mut Tab, Option<NotificationEnd>),
+) -> Result<()> {
+    let tab = match tab_id {
+        Some(id) => screen.core.tabs.get_mut(&id),
+        None => screen.get_active_tab_mut(client_id).ok(),
+    };
+    if let Some(tab) = tab {
+        change(tab, completion);
+    } else if let Some(mut completion) = completion {
+        completion.set_exit_status(1);
+        completion.set_error_message("Tab not found".into());
+    }
+    screen.sync_scroll_mode_on_focus(client_id)?;
+    screen.log_and_report_session_state()?;
+    screen.render()
+}
+
+pub(super) fn report_floating_panes_visible(
+    screen: &Screen,
+    client_id: ClientId,
+    tab_id: Option<TabId>,
+    completion: Option<NotificationEnd>,
+) {
+    let Some(mut completion) = completion else {
+        return;
+    };
+    let tab = match tab_id {
+        Some(id) => screen.core.tabs.get(&id),
+        None => screen.get_active_tab(client_id).ok(),
+    };
+    match tab {
+        None => completion.set_error_message("Tab not found".into()),
+        Some(tab) if tab.are_floating_panes_visible() => {
+            completion.set_stdout_message("true".into())
+        },
+        Some(_) => completion.set_error_message("false".into()),
+    }
+}
+
 pub(super) fn clear_screen(screen: &mut Screen, client_id: ClientId) -> Result<()> {
     active_tab_and_connected_client_id!(
         screen,
@@ -130,28 +148,6 @@ pub(super) fn clear_screen(screen: &mut Screen, client_id: ClientId) -> Result<(
         ),
         ?
     );
-    Ok(())
-}
-
-pub(super) fn dump_screen(
-    screen: &mut Screen,
-    file: Option<String>,
-    client_id: ClientId,
-    full: bool,
-    pane_id: Option<PaneId>,
-    completion_tx: Option<NotificationEnd>,
-    cli_client_id: Option<ClientId>,
-    ansi: bool,
-) -> Result<()> {
-    screen.dump_screen(
-        file,
-        client_id,
-        full,
-        pane_id,
-        completion_tx,
-        cli_client_id,
-        ansi,
-    )?;
     Ok(())
 }
 

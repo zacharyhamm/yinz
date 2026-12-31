@@ -3,13 +3,7 @@ use yinz_types::input::layout::Run;
 
 #[test]
 fn a_refused_modal_expansion_invalidates_the_previous_overlay_area() {
-    let mut tab = create_new_tab(
-        Size {
-            cols: 121,
-            rows: 20,
-        },
-        ModeInfo::default(),
-    );
+    let mut tab = create_new_tab(TEST_TAB_SIZE, ModeInfo::default());
     let popup = PaneId::Terminal(crate::TerminalId::new(2));
     let modal = PaneId::Terminal(crate::TerminalId::new(3));
     for (id, placement) in [
@@ -43,50 +37,36 @@ fn a_refused_modal_expansion_invalidates_the_previous_overlay_area() {
     }
 }
 
+const SCRATCH_CONTENT: &[u8] = b"\n\n\n                   I am scratch terminal";
+
+fn add_floating_panes(tab: &mut Tab, count: u32) {
+    tab.toggle_floating_panes(Some(TEST_TAB_CLIENT), None, None)
+        .unwrap();
+    open_terminals(tab, 2..=count + 1);
+    tab.handle_pty_bytes(TerminalId::new(2), SCRATCH_CONTENT.to_vec())
+        .unwrap();
+    for id in 3..=count + 1 {
+        tab.handle_pty_bytes(TerminalId::new(id), b"\x1b#8".to_vec())
+            .unwrap();
+    }
+}
+
+fn tab_with_floating_panes(count: u32) -> Tab {
+    let mut tab = create_new_tab(TEST_TAB_SIZE, ModeInfo::default());
+    add_floating_panes(&mut tab, count);
+    tab
+}
+
 #[test]
 fn new_floating_pane() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut tab = create_new_tab(size, ModeInfo::default());
-    let new_pane_id = PaneId::Terminal(crate::TerminalId::new(2));
-    let mut output = Output::default();
-    tab.toggle_floating_panes(Some(client_id), None, None)
-        .unwrap();
-    tab.new_pane(
-        new_pane_id,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.handle_pty_bytes(
-        crate::TerminalId::new(2),
-        Vec::from("\n\n\n                   I am scratch terminal".as_bytes()),
-    )
-    .unwrap();
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let mut tab = tab_with_floating_panes(1);
+    let snapshot = tab_snapshot(&mut tab, TEST_TAB_SIZE);
     assert_snapshot!(snapshot);
 }
 
 #[test]
 fn overlay_does_not_show_hidden_floating_panes() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
+    let size = TEST_TAB_SIZE;
     let client_id = ClientId::new(1);
     let other_client_id = ClientId::new(2);
     let mut tab = create_new_tab(size, ModeInfo::default());
@@ -246,10 +226,7 @@ fn overlay_does_not_show_hidden_floating_panes() {
 /// for, which is that the new pane is visible rather than stranded on a layer that is down.
 #[test]
 fn default_new_pane_from_overlay_is_tiled_and_visible() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
+    let size = TEST_TAB_SIZE;
     let client_id = ClientId::new(1);
     let mut tab = create_new_tab(size, ModeInfo::default());
     let overlay_pane_id = PaneId::Terminal(crate::TerminalId::new(2));
@@ -306,10 +283,7 @@ fn default_new_pane_from_overlay_is_tiled_and_visible() {
 /// could not be seen. An overlay now outranks fullscreen, as it outranks a pinned pane.
 #[test]
 fn an_overlay_outranks_a_ui_covering_fullscreen_tiled_pane() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
+    let size = TEST_TAB_SIZE;
     let client_id = ClientId::new(1);
     let mut tab = create_new_tab(size, ModeInfo::default());
     let overlay_pane_id = PaneId::Terminal(crate::TerminalId::new(2));
@@ -351,10 +325,7 @@ fn an_overlay_outranks_a_ui_covering_fullscreen_tiled_pane() {
 /// keystroke was never about, is untouched throughout.
 #[test]
 fn an_overlay_is_expanded_over_the_screen_by_id() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
+    let size = TEST_TAB_SIZE;
     let client_id = ClientId::new(1);
     let mut tab = create_new_tab(size, ModeInfo::default());
     let overlay_pane_id = PaneId::Terminal(crate::TerminalId::new(2));
@@ -427,10 +398,7 @@ fn an_overlay_is_expanded_over_the_screen_by_id() {
 /// keystroke fullscreened the tiled pane *behind* it - a pane the user was not looking at.
 #[test]
 fn a_fullscreen_keystroke_on_an_overlay_leaves_the_pane_behind_it_alone() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
+    let size = TEST_TAB_SIZE;
     let client_id = ClientId::new(1);
     let mut tab = create_new_tab(size, ModeInfo::default());
     let overlay_pane_id = PaneId::Terminal(crate::TerminalId::new(2));
@@ -465,10 +433,7 @@ fn a_fullscreen_keystroke_on_an_overlay_leaves_the_pane_behind_it_alone() {
 /// whether a fullscreen keystroke is routed to the floating layer.
 #[test]
 fn a_suppressed_modal_coming_back_out_leaves_no_phantom_in_the_floating_collection() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
+    let size = TEST_TAB_SIZE;
     let client_id = ClientId::new(1);
     let mut tab = create_new_tab(size, ModeInfo::default());
     // a plugin pane needs somewhere to send to before it can be built
@@ -549,14 +514,10 @@ fn a_suppressed_modal_coming_back_out_leaves_no_phantom_in_the_floating_collecti
 
 #[test]
 fn new_stacked_pane() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
+    let size = TEST_TAB_SIZE;
     let client_id = ClientId::new(1);
     let mut tab = create_new_tab(size, ModeInfo::default());
     let new_pane_id = PaneId::Terminal(crate::TerminalId::new(2));
-    let mut output = Output::default();
     tab.new_pane(
         new_pane_id,
         None,
@@ -571,580 +532,128 @@ fn new_stacked_pane() {
         None,
     )
     .unwrap();
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let snapshot = tab_snapshot(&mut tab, size);
     assert_snapshot!(snapshot);
 }
 
 #[test]
 fn floating_panes_persist_across_toggles() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
+    let size = TEST_TAB_SIZE;
     let client_id = ClientId::new(1);
     let mut tab = create_new_tab(size, ModeInfo::default());
-    let new_pane_id = PaneId::Terminal(crate::TerminalId::new(2));
-    let mut output = Output::default();
     tab.toggle_floating_panes(Some(client_id), None, None)
         .unwrap();
-    tab.new_pane(
-        new_pane_id,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
+    open_terminals(&mut tab, [2]);
     tab.toggle_floating_panes(Some(client_id), None, None)
         .unwrap();
     // here we send bytes to the pane when it's not visible to make sure they're still handled and
     // we see them once we toggle the panes back
-    tab.handle_pty_bytes(
-        crate::TerminalId::new(2),
-        Vec::from("\n\n\n                   I am scratch terminal".as_bytes()),
-    )
-    .unwrap();
+    tab.handle_pty_bytes(crate::TerminalId::new(2), SCRATCH_CONTENT.to_vec())
+        .unwrap();
     tab.toggle_floating_panes(Some(client_id), None, None)
         .unwrap();
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let snapshot = tab_snapshot(&mut tab, size);
     assert_snapshot!(snapshot);
 }
 
 #[test]
 fn toggle_floating_panes_off() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut tab = create_new_tab(size, ModeInfo::default());
-    let new_pane_id = PaneId::Terminal(crate::TerminalId::new(2));
-    let mut output = Output::default();
-    tab.toggle_floating_panes(Some(client_id), None, None)
+    let mut tab = tab_with_floating_panes(1);
+    tab.toggle_floating_panes(Some(TEST_TAB_CLIENT), None, None)
         .unwrap();
-    tab.new_pane(
-        new_pane_id,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.handle_pty_bytes(
-        crate::TerminalId::new(2),
-        Vec::from("\n\n\n                   I am scratch terminal".as_bytes()),
-    )
-    .unwrap();
-    tab.toggle_floating_panes(Some(client_id), None, None)
-        .unwrap();
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let snapshot = tab_snapshot(&mut tab, TEST_TAB_SIZE);
     assert_snapshot!(snapshot);
 }
 
 #[test]
 fn toggle_floating_panes_on() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut tab = create_new_tab(size, ModeInfo::default());
-    let new_pane_id = PaneId::Terminal(crate::TerminalId::new(2));
-    let mut output = Output::default();
-    tab.toggle_floating_panes(Some(client_id), None, None)
+    let mut tab = tab_with_floating_panes(1);
+    tab.toggle_floating_panes(Some(TEST_TAB_CLIENT), None, None)
         .unwrap();
-    tab.new_pane(
-        new_pane_id,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.handle_pty_bytes(
-        crate::TerminalId::new(2),
-        Vec::from("\n\n\n                   I am scratch terminal".as_bytes()),
-    )
-    .unwrap();
-    tab.toggle_floating_panes(Some(client_id), None, None)
+    tab.toggle_floating_panes(Some(TEST_TAB_CLIENT), None, None)
         .unwrap();
-    tab.toggle_floating_panes(Some(client_id), None, None)
-        .unwrap();
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let snapshot = tab_snapshot(&mut tab, TEST_TAB_SIZE);
     assert_snapshot!(snapshot);
 }
 
 #[test]
 fn five_new_floating_panes() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut tab = create_new_tab(size, ModeInfo::default());
-    let new_pane_id_1 = PaneId::Terminal(crate::TerminalId::new(2));
-    let new_pane_id_2 = PaneId::Terminal(crate::TerminalId::new(3));
-    let new_pane_id_3 = PaneId::Terminal(crate::TerminalId::new(4));
-    let new_pane_id_4 = PaneId::Terminal(crate::TerminalId::new(5));
-    let new_pane_id_5 = PaneId::Terminal(crate::TerminalId::new(6));
-    let mut output = Output::default();
-    tab.toggle_floating_panes(Some(client_id), None, None)
-        .unwrap();
-    tab.new_pane(
-        new_pane_id_1,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_2,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_3,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_4,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_5,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.handle_pty_bytes(
-        crate::TerminalId::new(2),
-        Vec::from("\n\n\n                   I am scratch terminal".as_bytes()),
-    )
-    .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(3), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(4), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(5), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(6), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let mut tab = tab_with_floating_panes(5);
+    let snapshot = tab_snapshot(&mut tab, TEST_TAB_SIZE);
     assert_snapshot!(snapshot);
 }
 
 #[test]
 fn increase_floating_pane_size() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut tab = create_new_tab(size, ModeInfo::default());
-    let new_pane_id_1 = PaneId::Terminal(crate::TerminalId::new(2));
-    let mut output = Output::default();
-    tab.toggle_floating_panes(Some(client_id), None, None)
+    let mut tab = tab_with_floating_panes(1);
+    tab.resize(TEST_TAB_CLIENT, ResizeStrategy::new(Resize::Increase, None))
         .unwrap();
-    tab.new_pane(
-        new_pane_id_1,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.handle_pty_bytes(
-        crate::TerminalId::new(2),
-        Vec::from("\n\n\n                   I am scratch terminal".as_bytes()),
-    )
-    .unwrap();
-    tab.resize(client_id, ResizeStrategy::new(Resize::Increase, None))
-        .unwrap();
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let snapshot = tab_snapshot(&mut tab, TEST_TAB_SIZE);
     assert_snapshot!(snapshot);
 }
 
 #[test]
 fn decrease_floating_pane_size() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut tab = create_new_tab(size, ModeInfo::default());
-    let new_pane_id_1 = PaneId::Terminal(crate::TerminalId::new(2));
-    let mut output = Output::default();
-    tab.toggle_floating_panes(Some(client_id), None, None)
+    let mut tab = tab_with_floating_panes(1);
+    tab.resize(TEST_TAB_CLIENT, ResizeStrategy::new(Resize::Decrease, None))
         .unwrap();
-    tab.new_pane(
-        new_pane_id_1,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.handle_pty_bytes(
-        crate::TerminalId::new(2),
-        Vec::from("\n\n\n                   I am scratch terminal".as_bytes()),
-    )
-    .unwrap();
-    tab.resize(client_id, ResizeStrategy::new(Resize::Decrease, None))
-        .unwrap();
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let snapshot = tab_snapshot(&mut tab, TEST_TAB_SIZE);
     assert_snapshot!(snapshot);
 }
 
 #[test]
 fn resize_floating_pane_left() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut tab = create_new_tab(size, ModeInfo::default());
-    let new_pane_id_1 = PaneId::Terminal(crate::TerminalId::new(2));
-    let mut output = Output::default();
-    tab.toggle_floating_panes(Some(client_id), None, None)
-        .unwrap();
-    tab.new_pane(
-        new_pane_id_1,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.handle_pty_bytes(
-        crate::TerminalId::new(2),
-        Vec::from("\n\n\n                   I am scratch terminal".as_bytes()),
-    )
-    .unwrap();
+    let mut tab = tab_with_floating_panes(1);
     tab.resize(
-        client_id,
+        TEST_TAB_CLIENT,
         ResizeStrategy::new(Resize::Increase, Some(Direction::Left)),
     )
     .unwrap();
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let snapshot = tab_snapshot(&mut tab, TEST_TAB_SIZE);
     assert_snapshot!(snapshot);
 }
 
 #[test]
 fn resize_floating_pane_right() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut tab = create_new_tab(size, ModeInfo::default());
-    let new_pane_id_1 = PaneId::Terminal(crate::TerminalId::new(2));
-    let mut output = Output::default();
-    tab.toggle_floating_panes(Some(client_id), None, None)
-        .unwrap();
-    tab.new_pane(
-        new_pane_id_1,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.handle_pty_bytes(
-        crate::TerminalId::new(2),
-        Vec::from("\n\n\n                   I am scratch terminal".as_bytes()),
-    )
-    .unwrap();
+    let mut tab = tab_with_floating_panes(1);
     tab.resize(
-        client_id,
+        TEST_TAB_CLIENT,
         ResizeStrategy::new(Resize::Increase, Some(Direction::Right)),
     )
     .unwrap();
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let snapshot = tab_snapshot(&mut tab, TEST_TAB_SIZE);
     assert_snapshot!(snapshot);
 }
 
 #[test]
 fn resize_floating_pane_up() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut tab = create_new_tab(size, ModeInfo::default());
-    let new_pane_id_1 = PaneId::Terminal(crate::TerminalId::new(2));
-    let mut output = Output::default();
-    tab.toggle_floating_panes(Some(client_id), None, None)
-        .unwrap();
-    tab.new_pane(
-        new_pane_id_1,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.handle_pty_bytes(
-        crate::TerminalId::new(2),
-        Vec::from("\n\n\n                   I am scratch terminal".as_bytes()),
-    )
-    .unwrap();
+    let mut tab = tab_with_floating_panes(1);
     tab.resize(
-        client_id,
+        TEST_TAB_CLIENT,
         ResizeStrategy::new(Resize::Increase, Some(Direction::Up)),
     )
     .unwrap();
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let snapshot = tab_snapshot(&mut tab, TEST_TAB_SIZE);
     assert_snapshot!(snapshot);
 }
 
 #[test]
 fn resize_floating_pane_down() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut tab = create_new_tab(size, ModeInfo::default());
-    let new_pane_id_1 = PaneId::Terminal(crate::TerminalId::new(2));
-    let mut output = Output::default();
-    tab.toggle_floating_panes(Some(client_id), None, None)
-        .unwrap();
-    tab.new_pane(
-        new_pane_id_1,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.handle_pty_bytes(
-        crate::TerminalId::new(2),
-        Vec::from("\n\n\n                   I am scratch terminal".as_bytes()),
-    )
-    .unwrap();
+    let mut tab = tab_with_floating_panes(1);
     tab.resize(
-        client_id,
+        TEST_TAB_CLIENT,
         ResizeStrategy::new(Resize::Increase, Some(Direction::Down)),
     )
     .unwrap();
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let snapshot = tab_snapshot(&mut tab, TEST_TAB_SIZE);
     assert_snapshot!(snapshot);
 }
 
 #[test]
 fn move_floating_pane_focus_left() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut tab = create_new_tab(size, ModeInfo::default());
-    let new_pane_id_1 = PaneId::Terminal(crate::TerminalId::new(2));
-    let new_pane_id_2 = PaneId::Terminal(crate::TerminalId::new(3));
-    let new_pane_id_3 = PaneId::Terminal(crate::TerminalId::new(4));
-    let new_pane_id_4 = PaneId::Terminal(crate::TerminalId::new(5));
-    let new_pane_id_5 = PaneId::Terminal(crate::TerminalId::new(6));
-    let mut output = Output::default();
-    tab.toggle_floating_panes(Some(client_id), None, None)
-        .unwrap();
-    tab.new_pane(
-        new_pane_id_1,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_2,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_3,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_4,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_5,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.handle_pty_bytes(
-        crate::TerminalId::new(2),
-        Vec::from("\n\n\n                   I am scratch terminal".as_bytes()),
-    )
-    .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(3), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(4), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(5), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(6), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
-    tab.move_focus_left(client_id).unwrap();
-    tab.render(&mut output, None).unwrap();
-    let (snapshot, cursor_coordinates) = take_snapshot_and_cursor_position(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let mut tab = tab_with_floating_panes(5);
+    tab.move_focus_left(TEST_TAB_CLIENT).unwrap();
+    let (snapshot, cursor_coordinates) = tab_snapshot_with_cursor(&mut tab, TEST_TAB_SIZE);
     assert_eq!(
         cursor_coordinates,
         Some((3, 3)),
@@ -1156,97 +665,10 @@ fn move_floating_pane_focus_left() {
 
 #[test]
 fn move_floating_pane_focus_right() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut tab = create_new_tab(size, ModeInfo::default());
-    let new_pane_id_1 = PaneId::Terminal(crate::TerminalId::new(2));
-    let new_pane_id_2 = PaneId::Terminal(crate::TerminalId::new(3));
-    let new_pane_id_3 = PaneId::Terminal(crate::TerminalId::new(4));
-    let new_pane_id_4 = PaneId::Terminal(crate::TerminalId::new(5));
-    let new_pane_id_5 = PaneId::Terminal(crate::TerminalId::new(6));
-    let mut output = Output::default();
-    tab.toggle_floating_panes(Some(client_id), None, None)
-        .unwrap();
-    tab.new_pane(
-        new_pane_id_1,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_2,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_3,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_4,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_5,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.handle_pty_bytes(
-        crate::TerminalId::new(2),
-        Vec::from("\n\n\n                   I am scratch terminal".as_bytes()),
-    )
-    .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(3), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(4), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(5), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(6), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
-    tab.move_focus_left(client_id).unwrap();
-    tab.move_focus_right(client_id).unwrap();
-    tab.render(&mut output, None).unwrap();
-    let (snapshot, cursor_coordinates) = take_snapshot_and_cursor_position(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let mut tab = tab_with_floating_panes(5);
+    tab.move_focus_left(TEST_TAB_CLIENT).unwrap();
+    tab.move_focus_right(TEST_TAB_CLIENT).unwrap();
+    let (snapshot, cursor_coordinates) = tab_snapshot_with_cursor(&mut tab, TEST_TAB_SIZE);
     assert_eq!(
         cursor_coordinates,
         Some((5, 5)),
@@ -1258,96 +680,9 @@ fn move_floating_pane_focus_right() {
 
 #[test]
 fn move_floating_pane_focus_up() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut tab = create_new_tab(size, ModeInfo::default());
-    let new_pane_id_1 = PaneId::Terminal(crate::TerminalId::new(2));
-    let new_pane_id_2 = PaneId::Terminal(crate::TerminalId::new(3));
-    let new_pane_id_3 = PaneId::Terminal(crate::TerminalId::new(4));
-    let new_pane_id_4 = PaneId::Terminal(crate::TerminalId::new(5));
-    let new_pane_id_5 = PaneId::Terminal(crate::TerminalId::new(6));
-    let mut output = Output::default();
-    tab.toggle_floating_panes(Some(client_id), None, None)
-        .unwrap();
-    tab.new_pane(
-        new_pane_id_1,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_2,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_3,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_4,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_5,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.handle_pty_bytes(
-        crate::TerminalId::new(2),
-        Vec::from("\n\n\n                   I am scratch terminal".as_bytes()),
-    )
-    .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(3), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(4), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(5), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(6), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
-    tab.move_focus_up(client_id).unwrap();
-    tab.render(&mut output, None).unwrap();
-    let (snapshot, cursor_coordinates) = take_snapshot_and_cursor_position(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let mut tab = tab_with_floating_panes(5);
+    tab.move_focus_up(TEST_TAB_CLIENT).unwrap();
+    let (snapshot, cursor_coordinates) = tab_snapshot_with_cursor(&mut tab, TEST_TAB_SIZE);
     assert_eq!(
         cursor_coordinates,
         Some((3, 3)),
@@ -1359,97 +694,10 @@ fn move_floating_pane_focus_up() {
 
 #[test]
 fn move_floating_pane_focus_down() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut tab = create_new_tab(size, ModeInfo::default());
-    let new_pane_id_1 = PaneId::Terminal(crate::TerminalId::new(2));
-    let new_pane_id_2 = PaneId::Terminal(crate::TerminalId::new(3));
-    let new_pane_id_3 = PaneId::Terminal(crate::TerminalId::new(4));
-    let new_pane_id_4 = PaneId::Terminal(crate::TerminalId::new(5));
-    let new_pane_id_5 = PaneId::Terminal(crate::TerminalId::new(6));
-    let mut output = Output::default();
-    tab.toggle_floating_panes(Some(client_id), None, None)
-        .unwrap();
-    tab.new_pane(
-        new_pane_id_1,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_2,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_3,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_4,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_5,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.handle_pty_bytes(
-        crate::TerminalId::new(2),
-        Vec::from("\n\n\n                   I am scratch terminal".as_bytes()),
-    )
-    .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(3), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(4), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(5), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(6), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
-    tab.move_focus_up(client_id).unwrap();
-    tab.move_focus_down(client_id).unwrap();
-    tab.render(&mut output, None).unwrap();
-    let (snapshot, cursor_coordinates) = take_snapshot_and_cursor_position(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let mut tab = tab_with_floating_panes(5);
+    tab.move_focus_up(TEST_TAB_CLIENT).unwrap();
+    tab.move_focus_down(TEST_TAB_CLIENT).unwrap();
+    let (snapshot, cursor_coordinates) = tab_snapshot_with_cursor(&mut tab, TEST_TAB_SIZE);
     assert_eq!(
         cursor_coordinates,
         Some((5, 5)),
@@ -1461,105 +709,18 @@ fn move_floating_pane_focus_down() {
 
 #[test]
 fn move_floating_pane_focus_with_mouse() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut tab = create_new_tab(size, ModeInfo::default());
-    let new_pane_id_1 = PaneId::Terminal(crate::TerminalId::new(2));
-    let new_pane_id_2 = PaneId::Terminal(crate::TerminalId::new(3));
-    let new_pane_id_3 = PaneId::Terminal(crate::TerminalId::new(4));
-    let new_pane_id_4 = PaneId::Terminal(crate::TerminalId::new(5));
-    let new_pane_id_5 = PaneId::Terminal(crate::TerminalId::new(6));
-    let mut output = Output::default();
-    tab.toggle_floating_panes(Some(client_id), None, None)
-        .unwrap();
-    tab.new_pane(
-        new_pane_id_1,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_2,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_3,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_4,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_5,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.handle_pty_bytes(
-        crate::TerminalId::new(2),
-        Vec::from("\n\n\n                   I am scratch terminal".as_bytes()),
-    )
-    .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(3), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(4), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(5), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(6), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
+    let mut tab = tab_with_floating_panes(5);
     tab.handle_mouse_event(
         &MouseEvent::new_left_press_event(Position::new(9, 71)),
-        client_id,
+        TEST_TAB_CLIENT,
     )
     .unwrap();
     tab.handle_mouse_event(
         &MouseEvent::new_left_release_event(Position::new(9, 71)),
-        client_id,
+        TEST_TAB_CLIENT,
     )
     .unwrap();
-    tab.render(&mut output, None).unwrap();
-    let (snapshot, cursor_coordinates) = take_snapshot_and_cursor_position(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let (snapshot, cursor_coordinates) = tab_snapshot_with_cursor(&mut tab, TEST_TAB_SIZE);
     assert_eq!(
         cursor_coordinates,
         Some((35, 10)),
@@ -1571,97 +732,10 @@ fn move_floating_pane_focus_with_mouse() {
 
 #[test]
 fn move_floating_pane_focus_to_last_pane() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut tab = create_new_tab(size, ModeInfo::default());
-    let new_pane_id_1 = PaneId::Terminal(crate::TerminalId::new(2));
-    let new_pane_id_2 = PaneId::Terminal(crate::TerminalId::new(3));
-    let new_pane_id_3 = PaneId::Terminal(crate::TerminalId::new(4));
-    let new_pane_id_4 = PaneId::Terminal(crate::TerminalId::new(5));
-    let new_pane_id_5 = PaneId::Terminal(crate::TerminalId::new(6));
-    let mut output = Output::default();
-    tab.toggle_floating_panes(Some(client_id), None, None)
-        .unwrap();
-    tab.new_pane(
-        new_pane_id_1,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_2,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_3,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_4,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_5,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.handle_pty_bytes(
-        crate::TerminalId::new(2),
-        Vec::from("\n\n\n                   I am scratch terminal".as_bytes()),
-    )
-    .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(3), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(4), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(5), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(6), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
-    tab.move_focus_up(client_id).unwrap();
-    tab.focus_last_pane(client_id);
-    tab.render(&mut output, None).unwrap();
-    let (snapshot, cursor_coordinates) = take_snapshot_and_cursor_position(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let mut tab = tab_with_floating_panes(5);
+    tab.move_focus_up(TEST_TAB_CLIENT).unwrap();
+    tab.focus_last_pane(TEST_TAB_CLIENT);
+    let (snapshot, cursor_coordinates) = tab_snapshot_with_cursor(&mut tab, TEST_TAB_SIZE);
     assert_eq!(
         cursor_coordinates,
         Some((5, 5)),
@@ -1673,105 +747,18 @@ fn move_floating_pane_focus_to_last_pane() {
 
 #[test]
 fn move_pane_focus_with_mouse_to_non_floating_pane() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut tab = create_new_tab(size, ModeInfo::default());
-    let new_pane_id_1 = PaneId::Terminal(crate::TerminalId::new(2));
-    let new_pane_id_2 = PaneId::Terminal(crate::TerminalId::new(3));
-    let new_pane_id_3 = PaneId::Terminal(crate::TerminalId::new(4));
-    let new_pane_id_4 = PaneId::Terminal(crate::TerminalId::new(5));
-    let new_pane_id_5 = PaneId::Terminal(crate::TerminalId::new(6));
-    let mut output = Output::default();
-    tab.toggle_floating_panes(Some(client_id), None, None)
-        .unwrap();
-    tab.new_pane(
-        new_pane_id_1,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_2,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_3,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_4,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_5,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.handle_pty_bytes(
-        crate::TerminalId::new(2),
-        Vec::from("\n\n\n                   I am scratch terminal".as_bytes()),
-    )
-    .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(3), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(4), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(5), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(6), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
+    let mut tab = tab_with_floating_panes(5);
     tab.handle_mouse_event(
         &MouseEvent::new_left_press_event(Position::new(4, 71)),
-        client_id,
+        TEST_TAB_CLIENT,
     )
     .unwrap();
     tab.handle_mouse_event(
         &MouseEvent::new_left_release_event(Position::new(4, 71)),
-        client_id,
+        TEST_TAB_CLIENT,
     )
     .unwrap();
-    tab.render(&mut output, None).unwrap();
-    let (snapshot, cursor_coordinates) = take_snapshot_and_cursor_position(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let (snapshot, cursor_coordinates) = tab_snapshot_with_cursor(&mut tab, TEST_TAB_SIZE);
     assert_eq!(
         cursor_coordinates,
         Some((1, 1)),
@@ -1783,223 +770,50 @@ fn move_pane_focus_with_mouse_to_non_floating_pane() {
 
 #[test]
 fn drag_pane_with_mouse() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut tab = create_new_tab(size, ModeInfo::default());
-    let new_pane_id_1 = PaneId::Terminal(crate::TerminalId::new(2));
-    let new_pane_id_2 = PaneId::Terminal(crate::TerminalId::new(3));
-    let new_pane_id_3 = PaneId::Terminal(crate::TerminalId::new(4));
-    let new_pane_id_4 = PaneId::Terminal(crate::TerminalId::new(5));
-    let new_pane_id_5 = PaneId::Terminal(crate::TerminalId::new(6));
-    let mut output = Output::default();
-    tab.toggle_floating_panes(Some(client_id), None, None)
-        .unwrap();
-    tab.new_pane(
-        new_pane_id_1,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_2,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_3,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_4,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_5,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.handle_pty_bytes(
-        crate::TerminalId::new(2),
-        Vec::from("\n\n\n                   I am scratch terminal".as_bytes()),
-    )
-    .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(3), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(4), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(5), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(6), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
+    let mut tab = tab_with_floating_panes(5);
     tab.handle_mouse_event(
         &MouseEvent::new_left_press_event(Position::new(5, 71)),
-        client_id,
+        TEST_TAB_CLIENT,
     )
     .unwrap();
     tab.handle_mouse_event(
         &MouseEvent::new_left_motion_event(Position::new(7, 75)),
-        client_id,
+        TEST_TAB_CLIENT,
     )
     .unwrap();
     tab.handle_mouse_event(
         &MouseEvent::new_left_release_event(Position::new(7, 75)),
-        client_id,
+        TEST_TAB_CLIENT,
     )
     .unwrap();
-    tab.render(&mut output, None).unwrap();
-    let (snapshot, _cursor_coordinates) = take_snapshot_and_cursor_position(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let (snapshot, _cursor_coordinates) = tab_snapshot_with_cursor(&mut tab, TEST_TAB_SIZE);
 
     assert_snapshot!(snapshot);
 }
 
 #[test]
 fn mark_text_inside_floating_pane() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut tab = create_new_tab(size, ModeInfo::default());
-    let new_pane_id_1 = PaneId::Terminal(crate::TerminalId::new(2));
-    let new_pane_id_2 = PaneId::Terminal(crate::TerminalId::new(3));
-    let new_pane_id_3 = PaneId::Terminal(crate::TerminalId::new(4));
-    let new_pane_id_4 = PaneId::Terminal(crate::TerminalId::new(5));
-    let new_pane_id_5 = PaneId::Terminal(crate::TerminalId::new(6));
-    let mut output = Output::default();
-    tab.toggle_floating_panes(Some(client_id), None, None)
-        .unwrap();
-    tab.new_pane(
-        new_pane_id_1,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_2,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_3,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_4,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_5,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.handle_pty_bytes(
-        crate::TerminalId::new(2),
-        Vec::from("\n\n\n                   I am scratch terminal".as_bytes()),
-    )
-    .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(3), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(4), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(5), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(6), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
+    let mut tab = tab_with_floating_panes(5);
     tab.handle_mouse_event(
         &MouseEvent::new_left_press_event(Position::new(6, 30)),
-        client_id,
+        TEST_TAB_CLIENT,
     )
     .unwrap();
     assert!(
-        tab.selecting_with_mouse_in_pane.contains_key(&client_id),
+        tab.selecting_with_mouse_in_pane
+            .contains_key(&TEST_TAB_CLIENT),
         "started selecting with mouse on click"
     );
     tab.handle_mouse_event(
         &MouseEvent::new_left_release_event(Position::new(5, 15)),
-        client_id,
+        TEST_TAB_CLIENT,
     )
     .unwrap();
     assert!(
         tab.selecting_with_mouse_in_pane.is_empty(),
         "stopped selecting with mouse on release"
     );
-    tab.render(&mut output, None).unwrap();
-    let (snapshot, cursor_coordinates) = take_snapshot_and_cursor_position(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let (snapshot, cursor_coordinates) = tab_snapshot_with_cursor(&mut tab, TEST_TAB_SIZE);
     assert_eq!(
         cursor_coordinates,
         Some((5, 5)),
@@ -2011,461 +825,91 @@ fn mark_text_inside_floating_pane() {
 
 #[test]
 fn resize_tab_with_floating_panes() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut tab = create_new_tab(size, ModeInfo::default());
-    let new_pane_id_1 = PaneId::Terminal(crate::TerminalId::new(2));
-    let new_pane_id_2 = PaneId::Terminal(crate::TerminalId::new(3));
-    let new_pane_id_3 = PaneId::Terminal(crate::TerminalId::new(4));
-    let new_pane_id_4 = PaneId::Terminal(crate::TerminalId::new(5));
-    let new_pane_id_5 = PaneId::Terminal(crate::TerminalId::new(6));
-    let mut output = Output::default();
-    tab.toggle_floating_panes(Some(client_id), None, None)
-        .unwrap();
-    tab.new_pane(
-        new_pane_id_1,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_2,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_3,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_4,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_5,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.handle_pty_bytes(
-        crate::TerminalId::new(2),
-        Vec::from("\n\n\n                   I am scratch terminal".as_bytes()),
-    )
-    .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(3), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(4), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(5), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(6), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
+    let mut tab = tab_with_floating_panes(5);
     tab.resize_whole_tab(Size {
         cols: 100,
         rows: 10,
     })
     .unwrap();
-    tab.render(&mut output, None).unwrap();
-    let (snapshot, _cursor_coordinates) = take_snapshot_and_cursor_position(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let (snapshot, _cursor_coordinates) = tab_snapshot_with_cursor(&mut tab, TEST_TAB_SIZE);
 
     assert_snapshot!(snapshot);
 }
 
 #[test]
 fn shrink_whole_tab_with_floating_panes_horizontally_and_vertically() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut tab = create_new_tab(size, ModeInfo::default());
-    let new_pane_id_1 = PaneId::Terminal(crate::TerminalId::new(2));
-    let new_pane_id_2 = PaneId::Terminal(crate::TerminalId::new(3));
-    let new_pane_id_3 = PaneId::Terminal(crate::TerminalId::new(4));
-    let new_pane_id_4 = PaneId::Terminal(crate::TerminalId::new(5));
-    let new_pane_id_5 = PaneId::Terminal(crate::TerminalId::new(6));
-    let mut output = Output::default();
-    tab.toggle_floating_panes(Some(client_id), None, None)
-        .unwrap();
-    tab.new_pane(
-        new_pane_id_1,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_2,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_3,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_4,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_5,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.handle_pty_bytes(
-        crate::TerminalId::new(2),
-        Vec::from("\n\n\n                   I am scratch terminal".as_bytes()),
-    )
-    .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(3), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(4), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(5), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(6), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
+    let mut tab = tab_with_floating_panes(5);
     tab.resize_whole_tab(Size { cols: 50, rows: 10 }).unwrap();
-    tab.render(&mut output, None).unwrap();
-    let (snapshot, _cursor_coordinates) = take_snapshot_and_cursor_position(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let (snapshot, _cursor_coordinates) = tab_snapshot_with_cursor(&mut tab, TEST_TAB_SIZE);
 
     assert_snapshot!(snapshot);
 }
 
 #[test]
 fn shrink_whole_tab_with_floating_panes_horizontally_and_vertically_and_expand_back() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut tab = create_new_tab(size, ModeInfo::default());
-    let new_pane_id_1 = PaneId::Terminal(crate::TerminalId::new(2));
-    let new_pane_id_2 = PaneId::Terminal(crate::TerminalId::new(3));
-    let new_pane_id_3 = PaneId::Terminal(crate::TerminalId::new(4));
-    let new_pane_id_4 = PaneId::Terminal(crate::TerminalId::new(5));
-    let new_pane_id_5 = PaneId::Terminal(crate::TerminalId::new(6));
-    let mut output = Output::default();
-    tab.toggle_floating_panes(Some(client_id), None, None)
-        .unwrap();
-    tab.new_pane(
-        new_pane_id_1,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_2,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_3,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_4,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_5,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.handle_pty_bytes(
-        crate::TerminalId::new(2),
-        Vec::from("\n\n\n                   I am scratch terminal".as_bytes()),
-    )
-    .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(3), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(4), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(5), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
-    tab.handle_pty_bytes(crate::TerminalId::new(6), Vec::from("\u{1b}#8".as_bytes()))
-        .unwrap();
+    let mut tab = tab_with_floating_panes(5);
     tab.resize_whole_tab(Size { cols: 50, rows: 10 }).unwrap();
-    tab.resize_whole_tab(Size {
-        cols: 121,
-        rows: 20,
-    })
-    .unwrap();
-    tab.render(&mut output, None).unwrap();
-    let (snapshot, _cursor_coordinates) = take_snapshot_and_cursor_position(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    tab.resize_whole_tab(TEST_TAB_SIZE).unwrap();
+    let (snapshot, _cursor_coordinates) = tab_snapshot_with_cursor(&mut tab, TEST_TAB_SIZE);
 
     assert_snapshot!(snapshot);
 }
 
 #[test]
 fn embed_floating_pane() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut tab = create_new_tab(size, ModeInfo::default());
-    let new_pane_id = PaneId::Terminal(crate::TerminalId::new(2));
-    let mut output = Output::default();
-    tab.toggle_floating_panes(Some(client_id), None, None)
-        .unwrap();
-    tab.new_pane(
-        new_pane_id,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.handle_pty_bytes(
-        crate::TerminalId::new(2),
-        Vec::from("\n\n\n                   I am scratch terminal".as_bytes()),
-    )
-    .unwrap();
-    tab.toggle_pane_embed_or_floating(client_id).unwrap();
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let mut tab = tab_with_floating_panes(1);
+    tab.toggle_pane_embed_or_floating(TEST_TAB_CLIENT).unwrap();
+    let snapshot = tab_snapshot(&mut tab, TEST_TAB_SIZE);
     assert_snapshot!(snapshot);
 }
 
 #[test]
 fn float_embedded_pane() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
+    let size = TEST_TAB_SIZE;
     let client_id = ClientId::new(1);
     let mut tab = create_new_tab(size, ModeInfo::default());
-    let new_pane_id = PaneId::Terminal(crate::TerminalId::new(2));
-    let mut output = Output::default();
-    tab.new_pane(
-        new_pane_id,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
+    open_terminals(&mut tab, [2]);
     tab.handle_pty_bytes(
         crate::TerminalId::new(2),
         Vec::from("\n\n\n                   I am an embedded pane".as_bytes()),
     )
     .unwrap();
     tab.toggle_pane_embed_or_floating(client_id).unwrap();
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let snapshot = tab_snapshot(&mut tab, size);
     assert_snapshot!(snapshot);
 }
 
 #[test]
 fn embed_floating_pane_without_pane_frames() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
+    let size = TEST_TAB_SIZE;
     let mut tab = create_new_tab(size, ModeInfo::default());
-    let new_pane_id = PaneId::Terminal(crate::TerminalId::new(2));
-    let mut output = Output::default();
     tab.set_pane_frames(PaneFrameStyle::None);
-    tab.toggle_floating_panes(Some(client_id), None, None)
-        .unwrap();
-    tab.new_pane(
-        new_pane_id,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.handle_pty_bytes(
-        crate::TerminalId::new(2),
-        Vec::from("\n\n\n                   I am scratch terminal".as_bytes()),
-    )
-    .unwrap();
-    tab.toggle_pane_embed_or_floating(client_id).unwrap();
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    add_floating_panes(&mut tab, 1);
+    tab.toggle_pane_embed_or_floating(TEST_TAB_CLIENT).unwrap();
+    let snapshot = tab_snapshot(&mut tab, size);
     assert_snapshot!(snapshot);
 }
 
 #[test]
 fn float_embedded_pane_without_pane_frames() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
+    let size = TEST_TAB_SIZE;
     let client_id = ClientId::new(1);
     let mut tab = create_new_tab(size, ModeInfo::default());
-    let new_pane_id = PaneId::Terminal(crate::TerminalId::new(2));
-    let mut output = Output::default();
     tab.set_pane_frames(PaneFrameStyle::None);
-    tab.new_pane(
-        new_pane_id,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
+    open_terminals(&mut tab, [2]);
     tab.handle_pty_bytes(
         crate::TerminalId::new(2),
         Vec::from("\n\n\n                   I am an embedded pane".as_bytes()),
     )
     .unwrap();
     tab.toggle_pane_embed_or_floating(client_id).unwrap();
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let snapshot = tab_snapshot(&mut tab, size);
     assert_snapshot!(snapshot);
 }
 
 #[test]
 fn floating_fullscreen_full_frame_style() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
+    let size = TEST_TAB_SIZE;
     let client_id = ClientId::new(1);
     let mut tab = setup_tab_with_focused_floating_pane(size, client_id, PaneFrameStyle::Full);
     let mut output = Output::default();
@@ -2482,10 +926,7 @@ fn floating_fullscreen_full_frame_style() {
 
 #[test]
 fn floating_fullscreen_titles_frame_style() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
+    let size = TEST_TAB_SIZE;
     let client_id = ClientId::new(1);
     let mut tab = setup_tab_with_focused_floating_pane(size, client_id, PaneFrameStyle::Titles);
     let mut output = Output::default();
@@ -2502,10 +943,7 @@ fn floating_fullscreen_titles_frame_style() {
 
 #[test]
 fn floating_fullscreen_none_frame_style() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
+    let size = TEST_TAB_SIZE;
     let client_id = ClientId::new(1);
     let mut tab = setup_tab_with_focused_floating_pane(size, client_id, PaneFrameStyle::None);
     let mut output = Output::default();
@@ -2522,10 +960,7 @@ fn floating_fullscreen_none_frame_style() {
 
 #[test]
 fn changing_frame_style_while_floating_fullscreen_reflows_content() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
+    let size = TEST_TAB_SIZE;
     let client_id = ClientId::new(1);
     let mut tab = setup_tab_with_focused_floating_pane(size, client_id, PaneFrameStyle::Full);
     let mut output = Output::default();
@@ -2543,10 +978,7 @@ fn changing_frame_style_while_floating_fullscreen_reflows_content() {
 
 #[test]
 fn exiting_floating_fullscreen_clears_background() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
+    let size = TEST_TAB_SIZE;
     let client_id = ClientId::new(1);
     let mut tab = create_new_tab(size, ModeInfo::default());
     tab.handle_pty_bytes(crate::TerminalId::new(1), Vec::from("\u{1b}#8".as_bytes()))
@@ -2586,10 +1018,7 @@ fn exiting_floating_fullscreen_clears_background() {
 
 #[test]
 fn floating_no_ui_fullscreen_covers_tab_and_status_bar() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
+    let size = TEST_TAB_SIZE;
     let client_id = ClientId::new(1);
     let mut tab = setup_tab_with_focused_floating_pane(size, client_id, PaneFrameStyle::Full);
     let mut output = Output::default();
@@ -2606,10 +1035,7 @@ fn floating_no_ui_fullscreen_covers_tab_and_status_bar() {
 
 #[test]
 fn floating_fullscreen_hides_other_floating_and_pinned_panes() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
+    let size = TEST_TAB_SIZE;
     let client_id = ClientId::new(1);
     let mut tab = create_new_tab(size, ModeInfo::default());
     tab.toggle_floating_panes(Some(client_id), None, None)
@@ -2675,10 +1101,7 @@ fn floating_fullscreen_hides_other_floating_and_pinned_panes() {
 /// was 1 and a relayout ran over a layer that had nothing on it.
 #[test]
 fn an_overlay_is_not_counted_by_the_floating_collection() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
+    let size = TEST_TAB_SIZE;
     let mut tab = create_new_tab(size, ModeInfo::default());
     let overlay_pane_id = PaneId::Terminal(crate::TerminalId::new(2));
 
@@ -2720,10 +1143,7 @@ fn an_overlay_is_not_counted_by_the_floating_collection() {
 /// them - kept that false.
 #[test]
 fn closing_the_last_floating_pane_under_an_overlay_takes_the_layer_down() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
+    let size = TEST_TAB_SIZE;
     let mut tab = create_new_tab(size, ModeInfo::default());
     let floating_pane_id = PaneId::Terminal(crate::TerminalId::new(2));
     let overlay_pane_id = PaneId::Terminal(crate::TerminalId::new(3));
@@ -2763,10 +1183,7 @@ fn closing_the_last_floating_pane_under_an_overlay_takes_the_layer_down() {
 /// to split a tiled layout that was still collapsed to one pane.
 #[test]
 fn unset_fullscreen_puts_back_the_overlay_and_the_pane_underneath_it() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
+    let size = TEST_TAB_SIZE;
     let client_id = ClientId::new(1);
     let mut tab = create_new_tab(size, ModeInfo::default());
     let overlay_pane_id = PaneId::Terminal(crate::TerminalId::new(2));
@@ -2800,10 +1217,7 @@ fn unset_fullscreen_puts_back_the_overlay_and_the_pane_underneath_it() {
 /// nested guest's own fullscreen is a different question and gets a different answer.
 #[test]
 fn an_expanded_overlay_is_not_the_tiled_or_floating_fullscreen() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
+    let size = TEST_TAB_SIZE;
     let client_id = ClientId::new(1);
     let mut tab = create_new_tab(size, ModeInfo::default());
     let tiled_pane_id = PaneId::Terminal(crate::TerminalId::new(1));

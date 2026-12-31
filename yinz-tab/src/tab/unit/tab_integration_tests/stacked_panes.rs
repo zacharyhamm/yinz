@@ -72,12 +72,7 @@ fn returning_to_a_tab_expands_the_remembered_stack_member() {
 
 #[test]
 fn can_swap_tiled_layout_at_runtime() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut output = Output::default();
+    let size = TEST_TAB_SIZE;
     let swap_layouts = r#"
         layout {
             swap_tiled_layout {
@@ -94,52 +89,16 @@ fn can_swap_tiled_layout_at_runtime() {
             }
         }
     "#;
-    let layout =
-        yinz_config::kdl::layout::from_kdl(swap_layouts, Some("file_name.kdl".into()), None, None)
-            .unwrap();
-    let swap_tiled_layouts = layout.swap_tiled_layouts.clone();
-    let swap_floating_layouts = layout.swap_floating_layouts.clone();
-    let stacked_resize = true;
-    let mut tab = create_new_tab_with_swap_layouts(
-        size,
-        ModeInfo::default(),
-        (swap_tiled_layouts, swap_floating_layouts),
-        None,
-        true,
-        stacked_resize,
-    );
-    let new_pane_id_1 = PaneId::Terminal(crate::TerminalId::new(2));
-
-    tab.new_pane(
-        new_pane_id_1,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
+    let mut tab = tab_with_swap_layouts(size, swap_layouts);
+    open_terminals(&mut tab, [2]);
     tab.next_swap_layout().unwrap();
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let snapshot = tab_snapshot(&mut tab, size);
     assert_snapshot!(snapshot);
 }
 
 #[test]
 fn can_swap_floating_layout_at_runtime() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut output = Output::default();
+    let size = TEST_TAB_SIZE;
     let swap_layouts = r#"
         layout {
             swap_floating_layout {
@@ -160,66 +119,18 @@ fn can_swap_floating_layout_at_runtime() {
             }
         }
     "#;
-    let layout =
-        yinz_config::kdl::layout::from_kdl(swap_layouts, Some("file_name.kdl".into()), None, None)
-            .unwrap();
-    let swap_floating_layouts = layout.swap_floating_layouts.clone();
-    let swap_tiled_layouts = layout.swap_tiled_layouts.clone();
-    let stacked_resize = true;
-    let mut tab = create_new_tab_with_swap_layouts(
-        size,
-        ModeInfo::default(),
-        (swap_tiled_layouts, swap_floating_layouts),
-        None,
-        true,
-        stacked_resize,
-    );
-    let new_pane_id_1 = PaneId::Terminal(crate::TerminalId::new(2));
-    let new_pane_id_2 = PaneId::Terminal(crate::TerminalId::new(3));
-
-    tab.toggle_floating_panes(Some(client_id), None, None)
+    let mut tab = tab_with_swap_layouts(size, swap_layouts);
+    tab.toggle_floating_panes(Some(TEST_TAB_CLIENT), None, None)
         .unwrap();
-    tab.new_pane(
-        new_pane_id_1,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_2,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
+    open_terminals(&mut tab, 2..=3);
     tab.next_swap_layout().unwrap();
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let snapshot = tab_snapshot(&mut tab, size);
     assert_snapshot!(snapshot);
 }
 
 #[test]
 fn swapping_layouts_after_resize_snaps_to_current_layout() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut output = Output::default();
+    let size = TEST_TAB_SIZE;
     let swap_layouts = r#"
         layout {
             swap_tiled_layout {
@@ -238,451 +149,194 @@ fn swapping_layouts_after_resize_snaps_to_current_layout() {
             }
         }
     "#;
-    let layout =
-        yinz_config::kdl::layout::from_kdl(swap_layouts, Some("file_name.kdl".into()), None, None)
-            .unwrap();
-    let swap_tiled_layouts = layout.swap_tiled_layouts.clone();
-    let swap_floating_layouts = layout.swap_floating_layouts.clone();
-    let stacked_resize = true;
-    let mut tab = create_new_tab_with_swap_layouts(
-        size,
-        ModeInfo::default(),
-        (swap_tiled_layouts, swap_floating_layouts),
-        None,
-        true,
-        stacked_resize,
-    );
-    let new_pane_id_1 = PaneId::Terminal(crate::TerminalId::new(2));
-
-    tab.new_pane(
-        new_pane_id_1,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
+    let mut tab = tab_with_swap_layouts(size, swap_layouts);
+    open_terminals(&mut tab, [2]);
     tab.next_swap_layout().unwrap();
-    tab.resize(client_id, ResizeStrategy::new(Resize::Increase, None))
+    tab.resize(TEST_TAB_CLIENT, ResizeStrategy::new(Resize::Increase, None))
         .unwrap();
     tab.next_swap_layout().unwrap();
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let snapshot = tab_snapshot(&mut tab, size);
     assert_snapshot!(snapshot);
 }
 
-#[test]
-fn swap_tiled_layout_with_stacked_children() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut output = Output::default();
-    let swap_layouts = r#"
-        layout {
-            swap_tiled_layout {
-                tab {
-                    pane split_direction="vertical" {
-                        pane focus=true
-                        pane stacked=true { children; }
-                    }
+fn parse_swap_layouts(kdl: &str) -> (Vec<SwapTiledLayout>, Vec<SwapFloatingLayout>) {
+    let layout =
+        yinz_config::kdl::layout::from_kdl(kdl, Some("file_name.kdl".into()), None, None).unwrap();
+    (layout.swap_tiled_layouts, layout.swap_floating_layouts)
+}
+
+fn tab_with_swap_layouts(size: Size, kdl: &str) -> Tab {
+    create_new_tab_with_swap_layouts(
+        size,
+        ModeInfo::default(),
+        parse_swap_layouts(kdl),
+        None,
+        true,
+        true,
+    )
+}
+
+const STACK_RIGHT_FOCUS_LEFT: &str = r#"
+    layout {
+        swap_tiled_layout {
+            tab {
+                pane split_direction="vertical" {
+                    pane focus=true
+                    pane stacked=true { children; }
                 }
             }
         }
-    "#;
-    let layout =
-        yinz_config::kdl::layout::from_kdl(swap_layouts, Some("file_name.kdl".into()), None, None)
-            .unwrap();
-    let swap_tiled_layouts = layout.swap_tiled_layouts.clone();
-    let swap_floating_layouts = layout.swap_floating_layouts.clone();
-    let stacked_resize = true;
-    let mut tab = create_new_tab_with_swap_layouts(
-        size,
-        ModeInfo::default(),
-        (swap_tiled_layouts, swap_floating_layouts),
-        None,
-        true,
-        stacked_resize,
-    );
-    let new_pane_id_1 = PaneId::Terminal(crate::TerminalId::new(2));
-    let new_pane_id_2 = PaneId::Terminal(crate::TerminalId::new(3));
-    let new_pane_id_3 = PaneId::Terminal(crate::TerminalId::new(4));
+    }
+"#;
 
-    tab.new_pane(
-        new_pane_id_1,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_2,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_3,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+const ONLY_STACK: &str = r#"
+    layout {
+        swap_tiled_layout {
+            tab {
+                pane stacked=true { children; }
+            }
+        }
+    }
+"#;
+
+const STACK_RIGHT: &str = r#"
+    layout {
+        swap_tiled_layout {
+            tab {
+                pane split_direction="vertical" {
+                    pane
+                    pane stacked=true { children; }
+                }
+            }
+        }
+    }
+"#;
+
+const STACK_LEFT_FOCUS_RIGHT: &str = r#"
+    layout {
+        swap_tiled_layout {
+            tab {
+                pane split_direction="vertical" {
+                    pane stacked=true { children; }
+                    pane focus=true
+                }
+            }
+        }
+    }
+"#;
+
+const MIDDLE_ROW_FOCUS_LEFT: &str = r#"
+    layout {
+        swap_tiled_layout {
+            tab {
+                pane
+                pane split_direction="vertical" {
+                    pane focus=true
+                    pane stacked=true { children; }
+                }
+                pane
+            }
+        }
+    }
+"#;
+
+const MIDDLE_ROW: &str = r#"
+    layout {
+        swap_tiled_layout {
+            tab {
+                pane
+                pane split_direction="vertical" {
+                    pane
+                    pane stacked=true { children; }
+                }
+                pane
+            }
+        }
+    }
+"#;
+
+const TOP_ROW_FOCUS_LEFT: &str = r#"
+    layout {
+        swap_tiled_layout {
+            tab {
+                pane split_direction="vertical" {
+                    pane focus=true
+                    pane stacked=true { children; }
+                }
+                pane
+            }
+        }
+    }
+"#;
+
+const TOP_ROW: &str = r#"
+    layout {
+        swap_tiled_layout {
+            tab {
+                pane split_direction="vertical" {
+                    pane
+                    pane stacked=true { children; }
+                }
+                pane
+            }
+        }
+    }
+"#;
+
+#[test]
+fn swap_tiled_layout_with_stacked_children() {
+    let size = TEST_TAB_SIZE;
+    let mut tab = tab_with_swap_layouts(size, STACK_RIGHT_FOCUS_LEFT);
+    open_terminals(&mut tab, 2..=4);
+    let snapshot = tab_snapshot(&mut tab, size);
     assert_snapshot!(snapshot);
 }
 
 #[test]
 fn swap_tiled_layout_with_only_stacked_children() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut output = Output::default();
-    let swap_layouts = r#"
-        layout {
-            swap_tiled_layout {
-                tab {
-                    pane stacked=true { children; }
-                }
-            }
-        }
-    "#;
-    let layout =
-        yinz_config::kdl::layout::from_kdl(swap_layouts, Some("file_name.kdl".into()), None, None)
-            .unwrap();
-    let swap_tiled_layouts = layout.swap_tiled_layouts.clone();
-    let swap_floating_layouts = layout.swap_floating_layouts.clone();
-    let stacked_resize = true;
-    let mut tab = create_new_tab_with_swap_layouts(
-        size,
-        ModeInfo::default(),
-        (swap_tiled_layouts, swap_floating_layouts),
-        None,
-        true,
-        stacked_resize,
-    );
-    let new_pane_id_1 = PaneId::Terminal(crate::TerminalId::new(2));
-    let new_pane_id_2 = PaneId::Terminal(crate::TerminalId::new(3));
-    let new_pane_id_3 = PaneId::Terminal(crate::TerminalId::new(4));
-
-    tab.new_pane(
-        new_pane_id_1,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_2,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_3,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let size = TEST_TAB_SIZE;
+    let mut tab = tab_with_swap_layouts(size, ONLY_STACK);
+    open_terminals(&mut tab, 2..=4);
+    let snapshot = tab_snapshot(&mut tab, size);
     assert_snapshot!(snapshot);
 }
 
 #[test]
 fn swap_tiled_layout_with_stacked_children_and_no_pane_frames() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut output = Output::default();
-    let swap_layouts = r#"
-        layout {
-            swap_tiled_layout {
-                tab {
-                    pane split_direction="vertical" {
-                        pane focus=true
-                        pane stacked=true { children; }
-                    }
-                }
-            }
-        }
-    "#;
-    let layout =
-        yinz_config::kdl::layout::from_kdl(swap_layouts, Some("file_name.kdl".into()), None, None)
-            .unwrap();
-    let swap_tiled_layouts = layout.swap_tiled_layouts.clone();
-    let swap_floating_layouts = layout.swap_floating_layouts.clone();
-    let stacked_resize = true;
+    let size = TEST_TAB_SIZE;
     let mut tab = create_new_tab_with_swap_layouts(
         size,
         ModeInfo::default(),
-        (swap_tiled_layouts, swap_floating_layouts),
+        parse_swap_layouts(STACK_RIGHT_FOCUS_LEFT),
         None,
         false,
-        stacked_resize,
+        true,
     );
-    let new_pane_id_1 = PaneId::Terminal(crate::TerminalId::new(2));
-    let new_pane_id_2 = PaneId::Terminal(crate::TerminalId::new(3));
-    let new_pane_id_3 = PaneId::Terminal(crate::TerminalId::new(4));
-
-    tab.new_pane(
-        new_pane_id_1,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_2,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_3,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    open_terminals(&mut tab, 2..=4);
+    let snapshot = tab_snapshot(&mut tab, size);
     assert_snapshot!(snapshot);
 }
 
 #[test]
 fn move_focus_up_with_stacked_panes() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut output = Output::default();
-    let swap_layouts = r#"
-        layout {
-            swap_tiled_layout {
-                tab {
-                    pane split_direction="vertical" {
-                        pane focus=true
-                        pane stacked=true { children; }
-                    }
-                }
-            }
-        }
-    "#;
-    let layout =
-        yinz_config::kdl::layout::from_kdl(swap_layouts, Some("file_name.kdl".into()), None, None)
-            .unwrap();
-    let swap_tiled_layouts = layout.swap_tiled_layouts.clone();
-    let swap_floating_layouts = layout.swap_floating_layouts.clone();
-    let stacked_resize = true;
-    let mut tab = create_new_tab_with_swap_layouts(
-        size,
-        ModeInfo::default(),
-        (swap_tiled_layouts, swap_floating_layouts),
-        None,
-        true,
-        stacked_resize,
-    );
-    let new_pane_id_1 = PaneId::Terminal(crate::TerminalId::new(2));
-    let new_pane_id_2 = PaneId::Terminal(crate::TerminalId::new(3));
-    let new_pane_id_3 = PaneId::Terminal(crate::TerminalId::new(4));
-
-    tab.new_pane(
-        new_pane_id_1,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_2,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_3,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    let _ = tab.move_focus_right(client_id);
-    let _ = tab.move_focus_up(client_id);
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let size = TEST_TAB_SIZE;
+    let mut tab = tab_with_swap_layouts(size, STACK_RIGHT_FOCUS_LEFT);
+    open_terminals(&mut tab, 2..=4);
+    let _ = tab.move_focus_right(TEST_TAB_CLIENT);
+    let _ = tab.move_focus_up(TEST_TAB_CLIENT);
+    let snapshot = tab_snapshot(&mut tab, size);
     assert_snapshot!(snapshot);
 }
 
 #[test]
 fn move_focus_down_with_stacked_panes() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut output = Output::default();
-    let swap_layouts = r#"
-        layout {
-            swap_tiled_layout {
-                tab {
-                    pane split_direction="vertical" {
-                        pane focus=true
-                        pane stacked=true { children; }
-                    }
-                }
-            }
-        }
-    "#;
-    let layout =
-        yinz_config::kdl::layout::from_kdl(swap_layouts, Some("file_name.kdl".into()), None, None)
-            .unwrap();
-    let swap_tiled_layouts = layout.swap_tiled_layouts.clone();
-    let swap_floating_layouts = layout.swap_floating_layouts.clone();
-    let stacked_resize = true;
-    let mut tab = create_new_tab_with_swap_layouts(
-        size,
-        ModeInfo::default(),
-        (swap_tiled_layouts, swap_floating_layouts),
-        None,
-        true,
-        stacked_resize,
-    );
-    let new_pane_id_1 = PaneId::Terminal(crate::TerminalId::new(2));
-    let new_pane_id_2 = PaneId::Terminal(crate::TerminalId::new(3));
-    let new_pane_id_3 = PaneId::Terminal(crate::TerminalId::new(4));
-
-    tab.new_pane(
-        new_pane_id_1,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_2,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_3,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    let _ = tab.move_focus_right(client_id);
-    let _ = tab.move_focus_up(client_id);
-    let _ = tab.move_focus_down(client_id);
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let size = TEST_TAB_SIZE;
+    let mut tab = tab_with_swap_layouts(size, STACK_RIGHT_FOCUS_LEFT);
+    open_terminals(&mut tab, 2..=4);
+    let _ = tab.move_focus_right(TEST_TAB_CLIENT);
+    let _ = tab.move_focus_up(TEST_TAB_CLIENT);
+    let _ = tab.move_focus_down(TEST_TAB_CLIENT);
+    let snapshot = tab_snapshot(&mut tab, size);
     assert_snapshot!(snapshot);
 }
 
@@ -691,73 +345,23 @@ fn move_focus_right_into_stacked_panes() {
     // here we make sure that when we focus right into a stack,
     // we will always focus on the "main" pane of the stack
     // and not on one of its folds
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut output = Output::default();
-    let swap_layouts = r#"
-        layout {
-            swap_tiled_layout {
-                tab {
-                    pane split_direction="vertical" {
-                        pane
-                        pane stacked=true { children; }
-                    }
-                }
-            }
-        }
-    "#;
-    let layout =
-        yinz_config::kdl::layout::from_kdl(swap_layouts, Some("file_name.kdl".into()), None, None)
-            .unwrap();
-    let swap_tiled_layouts = layout.swap_tiled_layouts.clone();
-    let swap_floating_layouts = layout.swap_floating_layouts.clone();
-    let stacked_resize = true;
-    let mut tab = create_new_tab_with_swap_layouts(
-        size,
-        ModeInfo::default(),
-        (swap_tiled_layouts, swap_floating_layouts),
-        None,
-        true,
-        stacked_resize,
-    );
-    for i in 0..12 {
-        let new_pane_id = i + 2;
-        tab.new_pane(
-            PaneId::Terminal(crate::TerminalId::new(new_pane_id)),
-            None,
-            None,
-            false,
-            true,
-            NewPanePlacement::default(),
-            Some(client_id),
-            None,
-        )
-        .unwrap();
-    }
-    let _ = tab.move_focus_left(client_id);
+    let size = TEST_TAB_SIZE;
+    let mut tab = tab_with_swap_layouts(size, STACK_RIGHT);
+    open_terminals(&mut tab, 2..=13);
+    let _ = tab.move_focus_left(TEST_TAB_CLIENT);
     tab.horizontal_split(
         PaneId::Terminal(crate::TerminalId::new(16)),
         None,
         None,
-        client_id,
+        TEST_TAB_CLIENT,
         None,
         None,
     )
     .unwrap();
 
-    let _ = tab.move_focus_up(client_id);
-    let _ = tab.move_focus_right(client_id);
-    tab.render(&mut output, None).unwrap();
-
-    let (snapshot, cursor_coordinates) = take_snapshot_and_cursor_position(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let _ = tab.move_focus_up(TEST_TAB_CLIENT);
+    let _ = tab.move_focus_right(TEST_TAB_CLIENT);
+    let (snapshot, cursor_coordinates) = tab_snapshot_with_cursor(&mut tab, size);
     assert_eq!(
         cursor_coordinates,
         Some((62, 12)),
@@ -772,73 +376,23 @@ fn move_focus_left_into_stacked_panes() {
     // here we make sure that when we focus left into a stack,
     // we will always focus on the "main" pane of the stack
     // and not on one of its folds
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut output = Output::default();
-    let swap_layouts = r#"
-        layout {
-            swap_tiled_layout {
-                tab {
-                    pane split_direction="vertical" {
-                        pane stacked=true { children; }
-                        pane focus=true
-                    }
-                }
-            }
-        }
-    "#;
-    let layout =
-        yinz_config::kdl::layout::from_kdl(swap_layouts, Some("file_name.kdl".into()), None, None)
-            .unwrap();
-    let swap_tiled_layouts = layout.swap_tiled_layouts.clone();
-    let swap_floating_layouts = layout.swap_floating_layouts.clone();
-    let stacked_resize = true;
-    let mut tab = create_new_tab_with_swap_layouts(
-        size,
-        ModeInfo::default(),
-        (swap_tiled_layouts, swap_floating_layouts),
-        None,
-        true,
-        stacked_resize,
-    );
-    for i in 0..13 {
-        let new_pane_id = i + 2;
-        tab.new_pane(
-            PaneId::Terminal(crate::TerminalId::new(new_pane_id)),
-            None,
-            None,
-            false,
-            true,
-            NewPanePlacement::default(),
-            Some(client_id),
-            None,
-        )
-        .unwrap();
-    }
-    let _ = tab.move_focus_right(client_id);
+    let size = TEST_TAB_SIZE;
+    let mut tab = tab_with_swap_layouts(size, STACK_LEFT_FOCUS_RIGHT);
+    open_terminals(&mut tab, 2..=14);
+    let _ = tab.move_focus_right(TEST_TAB_CLIENT);
     tab.horizontal_split(
         PaneId::Terminal(crate::TerminalId::new(1)),
         None,
         None,
-        client_id,
+        TEST_TAB_CLIENT,
         None,
         None,
     )
     .unwrap();
 
-    let _ = tab.move_focus_up(client_id);
-    let _ = tab.move_focus_left(client_id);
-    tab.render(&mut output, None).unwrap();
-
-    let (snapshot, cursor_coordinates) = take_snapshot_and_cursor_position(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let _ = tab.move_focus_up(TEST_TAB_CLIENT);
+    let _ = tab.move_focus_left(TEST_TAB_CLIENT);
+    let (snapshot, cursor_coordinates) = tab_snapshot_with_cursor(&mut tab, size);
     assert_eq!(
         cursor_coordinates,
         Some((1, 12)),
@@ -853,77 +407,25 @@ fn move_focus_up_into_stacked_panes() {
     // here we make sure that when we focus up into a stack,
     // the main pane will become the lowest pane and the sizes
     // in the stack will be adjusted accordingly
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut output = Output::default();
-    let swap_layouts = r#"
-        layout {
-            swap_tiled_layout {
-                tab {
-                    pane
-                    pane split_direction="vertical" {
-                        pane focus=true
-                        pane stacked=true { children; }
-                    }
-                    pane
-                }
-            }
-        }
-    "#;
-    let layout =
-        yinz_config::kdl::layout::from_kdl(swap_layouts, Some("file_name.kdl".into()), None, None)
-            .unwrap();
-    let swap_tiled_layouts = layout.swap_tiled_layouts.clone();
-    let swap_floating_layouts = layout.swap_floating_layouts.clone();
-    let stacked_resize = true;
-    let mut tab = create_new_tab_with_swap_layouts(
-        size,
-        ModeInfo::default(),
-        (swap_tiled_layouts, swap_floating_layouts),
-        None,
-        true,
-        stacked_resize,
-    );
-    for i in 0..4 {
-        let new_pane_id = i + 3;
-        tab.new_pane(
-            PaneId::Terminal(crate::TerminalId::new(new_pane_id)),
-            None,
-            None,
-            false,
-            true,
-            NewPanePlacement::default(),
-            Some(client_id),
-            None,
-        )
-        .unwrap();
-    }
-    let _ = tab.move_focus_right(client_id);
-    let _ = tab.move_focus_up(client_id);
-    let _ = tab.move_focus_left(client_id);
-    let _ = tab.move_focus_down(client_id);
+    let size = TEST_TAB_SIZE;
+    let mut tab = tab_with_swap_layouts(size, MIDDLE_ROW_FOCUS_LEFT);
+    open_terminals(&mut tab, 3..=6);
+    let _ = tab.move_focus_right(TEST_TAB_CLIENT);
+    let _ = tab.move_focus_up(TEST_TAB_CLIENT);
+    let _ = tab.move_focus_left(TEST_TAB_CLIENT);
+    let _ = tab.move_focus_down(TEST_TAB_CLIENT);
     tab.vertical_split(
         PaneId::Terminal(crate::TerminalId::new(7)),
         None,
         None,
-        client_id,
+        TEST_TAB_CLIENT,
         None,
         None,
     )
     .unwrap();
 
-    let _ = tab.move_focus_up(client_id);
-    tab.render(&mut output, None).unwrap();
-
-    let (snapshot, cursor_coordinates) = take_snapshot_and_cursor_position(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let _ = tab.move_focus_up(TEST_TAB_CLIENT);
+    let (snapshot, cursor_coordinates) = tab_snapshot_with_cursor(&mut tab, size);
     assert_eq!(
         cursor_coordinates,
         Some((62, 9)),
@@ -937,75 +439,23 @@ fn move_focus_down_into_stacked_panes() {
     // here we make sure that when we focus down into a stack,
     // the main pane will become the highest pane and the sizes
     // in the stack will be adjusted accordingly
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut output = Output::default();
-    let swap_layouts = r#"
-        layout {
-            swap_tiled_layout {
-                tab {
-                    pane
-                    pane split_direction="vertical" {
-                        pane
-                        pane stacked=true { children; }
-                    }
-                    pane
-                }
-            }
-        }
-    "#;
-    let layout =
-        yinz_config::kdl::layout::from_kdl(swap_layouts, Some("file_name.kdl".into()), None, None)
-            .unwrap();
-    let swap_tiled_layouts = layout.swap_tiled_layouts.clone();
-    let swap_floating_layouts = layout.swap_floating_layouts.clone();
-    let stacked_resize = true;
-    let mut tab = create_new_tab_with_swap_layouts(
-        size,
-        ModeInfo::default(),
-        (swap_tiled_layouts, swap_floating_layouts),
-        None,
-        true,
-        stacked_resize,
-    );
-    for i in 0..4 {
-        let new_pane_id = i + 3;
-        tab.new_pane(
-            PaneId::Terminal(crate::TerminalId::new(new_pane_id)),
-            None,
-            None,
-            false,
-            true,
-            NewPanePlacement::default(),
-            Some(client_id),
-            None,
-        )
-        .unwrap();
-    }
-    let _ = tab.move_focus_left(client_id);
-    let _ = tab.move_focus_up(client_id);
+    let size = TEST_TAB_SIZE;
+    let mut tab = tab_with_swap_layouts(size, MIDDLE_ROW);
+    open_terminals(&mut tab, 3..=6);
+    let _ = tab.move_focus_left(TEST_TAB_CLIENT);
+    let _ = tab.move_focus_up(TEST_TAB_CLIENT);
     tab.vertical_split(
         PaneId::Terminal(crate::TerminalId::new(7)),
         None,
         None,
-        client_id,
+        TEST_TAB_CLIENT,
         None,
         None,
     )
     .unwrap();
 
-    let _ = tab.move_focus_down(client_id);
-    tab.render(&mut output, None).unwrap();
-
-    let (snapshot, cursor_coordinates) = take_snapshot_and_cursor_position(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let _ = tab.move_focus_down(TEST_TAB_CLIENT);
+    let (snapshot, cursor_coordinates) = tab_snapshot_with_cursor(&mut tab, size);
     assert_eq!(
         cursor_coordinates,
         Some((62, 8)),
@@ -1017,607 +467,79 @@ fn move_focus_down_into_stacked_panes() {
 
 #[test]
 fn focus_last_stacked_pane() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut output = Output::default();
-    let swap_layouts = r#"
-        layout {
-            swap_tiled_layout {
-                tab {
-                    pane split_direction="vertical" {
-                        pane focus=true
-                        pane stacked=true { children; }
-                    }
-                }
-            }
-        }
-    "#;
-    let layout =
-        yinz_config::kdl::layout::from_kdl(swap_layouts, Some("file_name.kdl".into()), None, None)
-            .unwrap();
-    let swap_tiled_layouts = layout.swap_tiled_layouts.clone();
-    let swap_floating_layouts = layout.swap_floating_layouts.clone();
-    let stacked_resize = true;
-    let mut tab = create_new_tab_with_swap_layouts(
-        size,
-        ModeInfo::default(),
-        (swap_tiled_layouts, swap_floating_layouts),
-        None,
-        true,
-        stacked_resize,
-    );
-    let new_pane_id_1 = PaneId::Terminal(crate::TerminalId::new(2));
-    let new_pane_id_2 = PaneId::Terminal(crate::TerminalId::new(3));
-    let new_pane_id_3 = PaneId::Terminal(crate::TerminalId::new(4));
-
-    tab.new_pane(
-        new_pane_id_1,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_2,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_3,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.move_focus_right(client_id).unwrap();
-    tab.move_focus_up(client_id).unwrap();
-    tab.move_focus_up(client_id).unwrap();
-    tab.focus_last_pane(client_id);
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let size = TEST_TAB_SIZE;
+    let mut tab = tab_with_swap_layouts(size, STACK_RIGHT_FOCUS_LEFT);
+    open_terminals(&mut tab, 2..=4);
+    tab.move_focus_right(TEST_TAB_CLIENT).unwrap();
+    tab.move_focus_up(TEST_TAB_CLIENT).unwrap();
+    tab.move_focus_up(TEST_TAB_CLIENT).unwrap();
+    tab.focus_last_pane(TEST_TAB_CLIENT);
+    let snapshot = tab_snapshot(&mut tab, size);
     assert_snapshot!(snapshot);
 }
 
 #[test]
 fn close_main_stacked_pane() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut output = Output::default();
-    let swap_layouts = r#"
-        layout {
-            swap_tiled_layout {
-                tab {
-                    pane split_direction="vertical" {
-                        pane focus=true
-                        pane stacked=true { children; }
-                    }
-                }
-            }
-        }
-    "#;
-    let layout =
-        yinz_config::kdl::layout::from_kdl(swap_layouts, Some("file_name.kdl".into()), None, None)
-            .unwrap();
-    let swap_tiled_layouts = layout.swap_tiled_layouts.clone();
-    let swap_floating_layouts = layout.swap_floating_layouts.clone();
-    let stacked_resize = true;
-    let mut tab = create_new_tab_with_swap_layouts(
-        size,
-        ModeInfo::default(),
-        (swap_tiled_layouts, swap_floating_layouts),
-        None,
-        true,
-        stacked_resize,
-    );
-    let new_pane_id_1 = PaneId::Terminal(crate::TerminalId::new(2));
-    let new_pane_id_2 = PaneId::Terminal(crate::TerminalId::new(3));
-    let new_pane_id_3 = PaneId::Terminal(crate::TerminalId::new(4));
-
-    tab.new_pane(
-        new_pane_id_1,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_2,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_3,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.close_pane(new_pane_id_2, false, None);
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let size = TEST_TAB_SIZE;
+    let mut tab = tab_with_swap_layouts(size, STACK_RIGHT_FOCUS_LEFT);
+    open_terminals(&mut tab, 2..=4);
+    tab.close_pane(PaneId::Terminal(TerminalId::new(3)), false, None);
+    let snapshot = tab_snapshot(&mut tab, size);
     assert_snapshot!(snapshot);
 }
 
 #[test]
 fn close_main_stacked_pane_in_mid_stack() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut output = Output::default();
-    let swap_layouts = r#"
-        layout {
-            swap_tiled_layout {
-                tab {
-                    pane split_direction="vertical" {
-                        pane
-                        pane stacked=true { children; }
-                    }
-                }
-            }
-        }
-    "#;
-    let layout =
-        yinz_config::kdl::layout::from_kdl(swap_layouts, Some("file_name.kdl".into()), None, None)
-            .unwrap();
-    let swap_tiled_layouts = layout.swap_tiled_layouts.clone();
-    let swap_floating_layouts = layout.swap_floating_layouts.clone();
-    let stacked_resize = true;
-    let mut tab = create_new_tab_with_swap_layouts(
-        size,
-        ModeInfo::default(),
-        (swap_tiled_layouts, swap_floating_layouts),
-        None,
-        true,
-        stacked_resize,
-    );
-    let new_pane_id_1 = PaneId::Terminal(crate::TerminalId::new(2));
-    let new_pane_id_2 = PaneId::Terminal(crate::TerminalId::new(3));
-    let new_pane_id_3 = PaneId::Terminal(crate::TerminalId::new(4));
-    let new_pane_id_4 = PaneId::Terminal(crate::TerminalId::new(5));
-    let new_pane_id_5 = PaneId::Terminal(crate::TerminalId::new(6));
-
-    tab.new_pane(
-        new_pane_id_1,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_2,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_3,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_4,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_5,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    let _ = tab.move_focus_right(client_id);
-    let _ = tab.move_focus_up(client_id);
-    let _ = tab.move_focus_up(client_id);
-    tab.close_pane(new_pane_id_3, false, None);
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let size = TEST_TAB_SIZE;
+    let mut tab = tab_with_swap_layouts(size, STACK_RIGHT);
+    open_terminals(&mut tab, 2..=6);
+    let _ = tab.move_focus_right(TEST_TAB_CLIENT);
+    let _ = tab.move_focus_up(TEST_TAB_CLIENT);
+    let _ = tab.move_focus_up(TEST_TAB_CLIENT);
+    tab.close_pane(PaneId::Terminal(TerminalId::new(4)), false, None);
+    let snapshot = tab_snapshot(&mut tab, size);
     assert_snapshot!(snapshot);
 }
 
 #[test]
 fn close_one_liner_stacked_pane_below_main_pane() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut output = Output::default();
-    let swap_layouts = r#"
-        layout {
-            swap_tiled_layout {
-                tab {
-                    pane split_direction="vertical" {
-                        pane
-                        pane stacked=true { children; }
-                    }
-                }
-            }
-        }
-    "#;
-    let layout =
-        yinz_config::kdl::layout::from_kdl(swap_layouts, Some("file_name.kdl".into()), None, None)
-            .unwrap();
-    let swap_tiled_layouts = layout.swap_tiled_layouts.clone();
-    let swap_floating_layouts = layout.swap_floating_layouts.clone();
-    let stacked_resize = true;
-    let mut tab = create_new_tab_with_swap_layouts(
-        size,
-        ModeInfo::default(),
-        (swap_tiled_layouts, swap_floating_layouts),
-        None,
-        true,
-        stacked_resize,
-    );
-    let new_pane_id_1 = PaneId::Terminal(crate::TerminalId::new(2));
-    let new_pane_id_2 = PaneId::Terminal(crate::TerminalId::new(3));
-    let new_pane_id_3 = PaneId::Terminal(crate::TerminalId::new(4));
-    let new_pane_id_4 = PaneId::Terminal(crate::TerminalId::new(5));
-    let new_pane_id_5 = PaneId::Terminal(crate::TerminalId::new(6));
-
-    tab.new_pane(
-        new_pane_id_1,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_2,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_3,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_4,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_5,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    let _ = tab.move_focus_left(client_id);
-    let _ = tab.move_focus_right(client_id);
-    let _ = tab.move_focus_up(client_id);
-    let _ = tab.move_focus_up(client_id);
-    tab.close_pane(new_pane_id_2, false, None);
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let size = TEST_TAB_SIZE;
+    let mut tab = tab_with_swap_layouts(size, STACK_RIGHT);
+    open_terminals(&mut tab, 2..=6);
+    let _ = tab.move_focus_left(TEST_TAB_CLIENT);
+    let _ = tab.move_focus_right(TEST_TAB_CLIENT);
+    let _ = tab.move_focus_up(TEST_TAB_CLIENT);
+    let _ = tab.move_focus_up(TEST_TAB_CLIENT);
+    tab.close_pane(PaneId::Terminal(TerminalId::new(3)), false, None);
+    let snapshot = tab_snapshot(&mut tab, size);
     assert_snapshot!(snapshot);
 }
 
 #[test]
 fn close_one_liner_stacked_pane_above_main_pane() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut output = Output::default();
-    let swap_layouts = r#"
-        layout {
-            swap_tiled_layout {
-                tab {
-                    pane split_direction="vertical" {
-                        pane
-                        pane stacked=true { children; }
-                    }
-                }
-            }
-        }
-    "#;
-    let layout =
-        yinz_config::kdl::layout::from_kdl(swap_layouts, Some("file_name.kdl".into()), None, None)
-            .unwrap();
-    let swap_tiled_layouts = layout.swap_tiled_layouts.clone();
-    let swap_floating_layouts = layout.swap_floating_layouts.clone();
-    let stacked_resize = true;
-    let mut tab = create_new_tab_with_swap_layouts(
-        size,
-        ModeInfo::default(),
-        (swap_tiled_layouts, swap_floating_layouts),
-        None,
-        true,
-        stacked_resize,
-    );
-    let new_pane_id_1 = PaneId::Terminal(crate::TerminalId::new(2));
-    let new_pane_id_2 = PaneId::Terminal(crate::TerminalId::new(3));
-    let new_pane_id_3 = PaneId::Terminal(crate::TerminalId::new(4));
-    let new_pane_id_4 = PaneId::Terminal(crate::TerminalId::new(5));
-    let new_pane_id_5 = PaneId::Terminal(crate::TerminalId::new(6));
-
-    tab.new_pane(
-        new_pane_id_1,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_2,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_3,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_4,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_5,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    let _ = tab.move_focus_right(client_id);
-    let _ = tab.move_focus_up(client_id);
-    let _ = tab.move_focus_up(client_id);
-    tab.close_pane(new_pane_id_2, false, None);
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let size = TEST_TAB_SIZE;
+    let mut tab = tab_with_swap_layouts(size, STACK_RIGHT);
+    open_terminals(&mut tab, 2..=6);
+    let _ = tab.move_focus_right(TEST_TAB_CLIENT);
+    let _ = tab.move_focus_up(TEST_TAB_CLIENT);
+    let _ = tab.move_focus_up(TEST_TAB_CLIENT);
+    tab.close_pane(PaneId::Terminal(TerminalId::new(3)), false, None);
+    let snapshot = tab_snapshot(&mut tab, size);
     assert_snapshot!(snapshot);
 }
 
 #[test]
 fn can_increase_size_of_main_pane_in_stack_horizontally() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut output = Output::default();
-    let swap_layouts = r#"
-        layout {
-            swap_tiled_layout {
-                tab {
-                    pane split_direction="vertical" {
-                        pane focus=true
-                        pane stacked=true { children; }
-                    }
-                }
-            }
-        }
-    "#;
-    let layout =
-        yinz_config::kdl::layout::from_kdl(swap_layouts, Some("file_name.kdl".into()), None, None)
-            .unwrap();
-    let swap_tiled_layouts = layout.swap_tiled_layouts.clone();
-    let swap_floating_layouts = layout.swap_floating_layouts.clone();
-    let stacked_resize = true;
-    let mut tab = create_new_tab_with_swap_layouts(
-        size,
-        ModeInfo::default(),
-        (swap_tiled_layouts, swap_floating_layouts),
-        None,
-        true,
-        stacked_resize,
-    );
-    let new_pane_id_1 = PaneId::Terminal(crate::TerminalId::new(2));
-    let new_pane_id_2 = PaneId::Terminal(crate::TerminalId::new(3));
-    let new_pane_id_3 = PaneId::Terminal(crate::TerminalId::new(4));
-    let new_pane_id_4 = PaneId::Terminal(crate::TerminalId::new(5));
-    let new_pane_id_5 = PaneId::Terminal(crate::TerminalId::new(6));
-
-    tab.new_pane(
-        new_pane_id_1,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_2,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_3,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_4,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_5,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    let _ = tab.move_focus_right(client_id);
+    let size = TEST_TAB_SIZE;
+    let mut tab = tab_with_swap_layouts(size, STACK_RIGHT_FOCUS_LEFT);
+    open_terminals(&mut tab, 2..=6);
+    let _ = tab.move_focus_right(TEST_TAB_CLIENT);
     tab.resize(
-        client_id,
+        TEST_TAB_CLIENT,
         ResizeStrategy::new(Resize::Increase, Some(Direction::Left)),
     )
     .unwrap();
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let snapshot = tab_snapshot(&mut tab, size);
     assert_snapshot!(snapshot);
 }
 
@@ -1627,110 +549,15 @@ fn can_increase_size_of_main_pane_in_stack_vertically() {
         cols: 121,
         rows: 40,
     };
-    let client_id = ClientId::new(1);
-    let mut output = Output::default();
-    let swap_layouts = r#"
-        layout {
-            swap_tiled_layout {
-                tab {
-                    pane
-                    pane split_direction="vertical" {
-                        pane focus=true
-                        pane stacked=true { children; }
-                    }
-                    pane
-                }
-            }
-        }
-    "#;
-    let layout =
-        yinz_config::kdl::layout::from_kdl(swap_layouts, Some("file_name.kdl".into()), None, None)
-            .unwrap();
-    let swap_tiled_layouts = layout.swap_tiled_layouts.clone();
-    let swap_floating_layouts = layout.swap_floating_layouts.clone();
-    let stacked_resize = true;
-    let mut tab = create_new_tab_with_swap_layouts(
-        size,
-        ModeInfo::default(),
-        (swap_tiled_layouts, swap_floating_layouts),
-        None,
-        true,
-        stacked_resize,
-    );
-    let new_pane_id_1 = PaneId::Terminal(crate::TerminalId::new(2));
-    let new_pane_id_2 = PaneId::Terminal(crate::TerminalId::new(3));
-    let new_pane_id_3 = PaneId::Terminal(crate::TerminalId::new(4));
-    let new_pane_id_4 = PaneId::Terminal(crate::TerminalId::new(5));
-    let new_pane_id_5 = PaneId::Terminal(crate::TerminalId::new(6));
-
-    tab.new_pane(
-        new_pane_id_1,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_2,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_3,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_4,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_5,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    let _ = tab.move_focus_right(client_id);
+    let mut tab = tab_with_swap_layouts(size, MIDDLE_ROW_FOCUS_LEFT);
+    open_terminals(&mut tab, 2..=6);
+    let _ = tab.move_focus_right(TEST_TAB_CLIENT);
     tab.resize(
-        client_id,
+        TEST_TAB_CLIENT,
         ResizeStrategy::new(Resize::Increase, Some(Direction::Down)),
     )
     .unwrap();
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let snapshot = tab_snapshot(&mut tab, size);
     assert_snapshot!(snapshot);
 }
 
@@ -1740,217 +567,33 @@ fn can_increase_size_of_main_pane_in_stack_non_directionally() {
         cols: 121,
         rows: 40,
     };
-    let client_id = ClientId::new(1);
-    let mut output = Output::default();
-    let swap_layouts = r#"
-        layout {
-            swap_tiled_layout {
-                tab {
-                    pane
-                    pane split_direction="vertical" {
-                        pane focus=true
-                        pane stacked=true { children; }
-                    }
-                    pane
-                }
-            }
-        }
-    "#;
-    let layout =
-        yinz_config::kdl::layout::from_kdl(swap_layouts, Some("file_name.kdl".into()), None, None)
-            .unwrap();
-    let swap_tiled_layouts = layout.swap_tiled_layouts.clone();
-    let swap_floating_layouts = layout.swap_floating_layouts.clone();
-    let stacked_resize = false;
     let mut tab = create_new_tab_with_swap_layouts(
         size,
         ModeInfo::default(),
-        (swap_tiled_layouts, swap_floating_layouts),
+        parse_swap_layouts(MIDDLE_ROW_FOCUS_LEFT),
         None,
         true,
-        stacked_resize,
+        false,
     );
-    let new_pane_id_1 = PaneId::Terminal(crate::TerminalId::new(2));
-    let new_pane_id_2 = PaneId::Terminal(crate::TerminalId::new(3));
-    let new_pane_id_3 = PaneId::Terminal(crate::TerminalId::new(4));
-    let new_pane_id_4 = PaneId::Terminal(crate::TerminalId::new(5));
-    let new_pane_id_5 = PaneId::Terminal(crate::TerminalId::new(6));
-
-    tab.new_pane(
-        new_pane_id_1,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_2,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_3,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_4,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_5,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    let _ = tab.move_focus_right(client_id);
-    tab.resize(client_id, ResizeStrategy::new(Resize::Increase, None))
+    open_terminals(&mut tab, 2..=6);
+    let _ = tab.move_focus_right(TEST_TAB_CLIENT);
+    tab.resize(TEST_TAB_CLIENT, ResizeStrategy::new(Resize::Increase, None))
         .unwrap();
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let snapshot = tab_snapshot(&mut tab, size);
     assert_snapshot!(snapshot);
 }
 
 #[test]
 fn can_increase_size_into_pane_stack_horizontally() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut output = Output::default();
-    let swap_layouts = r#"
-        layout {
-            swap_tiled_layout {
-                tab {
-                    pane split_direction="vertical" {
-                        pane focus=true
-                        pane stacked=true { children; }
-                    }
-                }
-            }
-        }
-    "#;
-    let layout =
-        yinz_config::kdl::layout::from_kdl(swap_layouts, Some("file_name.kdl".into()), None, None)
-            .unwrap();
-    let swap_tiled_layouts = layout.swap_tiled_layouts.clone();
-    let swap_floating_layouts = layout.swap_floating_layouts.clone();
-    let stacked_resize = true;
-    let mut tab = create_new_tab_with_swap_layouts(
-        size,
-        ModeInfo::default(),
-        (swap_tiled_layouts, swap_floating_layouts),
-        None,
-        true,
-        stacked_resize,
-    );
-    let new_pane_id_1 = PaneId::Terminal(crate::TerminalId::new(2));
-    let new_pane_id_2 = PaneId::Terminal(crate::TerminalId::new(3));
-    let new_pane_id_3 = PaneId::Terminal(crate::TerminalId::new(4));
-    let new_pane_id_4 = PaneId::Terminal(crate::TerminalId::new(5));
-    let new_pane_id_5 = PaneId::Terminal(crate::TerminalId::new(6));
-
-    tab.new_pane(
-        new_pane_id_1,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_2,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_3,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_4,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_5,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
+    let size = TEST_TAB_SIZE;
+    let mut tab = tab_with_swap_layouts(size, STACK_RIGHT_FOCUS_LEFT);
+    open_terminals(&mut tab, 2..=6);
     tab.resize(
-        client_id,
+        TEST_TAB_CLIENT,
         ResizeStrategy::new(Resize::Increase, Some(Direction::Right)),
     )
     .unwrap();
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let snapshot = tab_snapshot(&mut tab, size);
     assert_snapshot!(snapshot);
 }
 
@@ -1960,111 +603,16 @@ fn can_increase_size_into_pane_stack_vertically() {
         cols: 121,
         rows: 40,
     };
-    let client_id = ClientId::new(1);
-    let mut output = Output::default();
-    let swap_layouts = r#"
-        layout {
-            swap_tiled_layout {
-                tab {
-                    pane
-                    pane split_direction="vertical" {
-                        pane focus=true
-                        pane stacked=true { children; }
-                    }
-                    pane
-                }
-            }
-        }
-    "#;
-    let layout =
-        yinz_config::kdl::layout::from_kdl(swap_layouts, Some("file_name.kdl".into()), None, None)
-            .unwrap();
-    let swap_tiled_layouts = layout.swap_tiled_layouts.clone();
-    let swap_floating_layouts = layout.swap_floating_layouts.clone();
-    let stacked_resize = true;
-    let mut tab = create_new_tab_with_swap_layouts(
-        size,
-        ModeInfo::default(),
-        (swap_tiled_layouts, swap_floating_layouts),
-        None,
-        true,
-        stacked_resize,
-    );
-    let new_pane_id_1 = PaneId::Terminal(crate::TerminalId::new(2));
-    let new_pane_id_2 = PaneId::Terminal(crate::TerminalId::new(3));
-    let new_pane_id_3 = PaneId::Terminal(crate::TerminalId::new(4));
-    let new_pane_id_4 = PaneId::Terminal(crate::TerminalId::new(5));
-    let new_pane_id_5 = PaneId::Terminal(crate::TerminalId::new(6));
-
-    tab.new_pane(
-        new_pane_id_1,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_2,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_3,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_4,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_5,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    let _ = tab.move_focus_right(client_id);
-    let _ = tab.move_focus_down(client_id);
+    let mut tab = tab_with_swap_layouts(size, MIDDLE_ROW_FOCUS_LEFT);
+    open_terminals(&mut tab, 2..=6);
+    let _ = tab.move_focus_right(TEST_TAB_CLIENT);
+    let _ = tab.move_focus_down(TEST_TAB_CLIENT);
     tab.resize(
-        client_id,
+        TEST_TAB_CLIENT,
         ResizeStrategy::new(Resize::Increase, Some(Direction::Up)),
     )
     .unwrap();
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let snapshot = tab_snapshot(&mut tab, size);
     assert_snapshot!(snapshot);
 }
 
@@ -2075,801 +623,130 @@ fn can_increase_size_into_pane_stack_non_directionally() {
         cols: 121,
         rows: 40,
     };
-    let client_id = ClientId::new(1);
-    let mut output = Output::default();
-    let swap_layouts = r#"
-        layout {
-            swap_tiled_layout {
-                tab {
-                    pane
-                    pane split_direction="vertical" {
-                        pane focus=true
-                        pane stacked=true { children; }
-                    }
-                    pane
-                }
-            }
-        }
-    "#;
-    let layout =
-        yinz_config::kdl::layout::from_kdl(swap_layouts, Some("file_name.kdl".into()), None, None)
-            .unwrap();
-    let swap_tiled_layouts = layout.swap_tiled_layouts.clone();
-    let swap_floating_layouts = layout.swap_floating_layouts.clone();
-    let stacked_resize = false;
     let mut tab = create_new_tab_with_swap_layouts(
         size,
         ModeInfo::default(),
-        (swap_tiled_layouts, swap_floating_layouts),
+        parse_swap_layouts(MIDDLE_ROW_FOCUS_LEFT),
         None,
         true,
-        stacked_resize,
+        false,
     );
-    let new_pane_id_1 = PaneId::Terminal(crate::TerminalId::new(2));
-    let new_pane_id_2 = PaneId::Terminal(crate::TerminalId::new(3));
-    let new_pane_id_3 = PaneId::Terminal(crate::TerminalId::new(4));
-    let new_pane_id_4 = PaneId::Terminal(crate::TerminalId::new(5));
-    let new_pane_id_5 = PaneId::Terminal(crate::TerminalId::new(6));
-
-    tab.new_pane(
-        new_pane_id_1,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_2,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_3,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_4,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_5,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.resize(client_id, ResizeStrategy::new(Resize::Increase, None))
+    open_terminals(&mut tab, 2..=6);
+    tab.resize(TEST_TAB_CLIENT, ResizeStrategy::new(Resize::Increase, None))
         .unwrap();
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let snapshot = tab_snapshot(&mut tab, size);
     assert_snapshot!(snapshot);
 }
 
 #[test]
 fn decreasing_size_of_whole_tab_treats_stacked_panes_properly() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut output = Output::default();
-    let swap_layouts = r#"
-        layout {
-            swap_tiled_layout {
-                tab {
-                    pane split_direction="vertical" {
-                        pane focus=true
-                        pane stacked=true { children; }
-                    }
-                }
-            }
-        }
-    "#;
-    let layout =
-        yinz_config::kdl::layout::from_kdl(swap_layouts, Some("file_name.kdl".into()), None, None)
-            .unwrap();
-    let swap_tiled_layouts = layout.swap_tiled_layouts.clone();
-    let swap_floating_layouts = layout.swap_floating_layouts.clone();
-    let stacked_resize = true;
-    let mut tab = create_new_tab_with_swap_layouts(
-        size,
-        ModeInfo::default(),
-        (swap_tiled_layouts, swap_floating_layouts),
-        None,
-        true,
-        stacked_resize,
-    );
-    let new_pane_id_1 = PaneId::Terminal(crate::TerminalId::new(2));
-    let new_pane_id_2 = PaneId::Terminal(crate::TerminalId::new(3));
-    let new_pane_id_3 = PaneId::Terminal(crate::TerminalId::new(4));
-    let new_pane_id_4 = PaneId::Terminal(crate::TerminalId::new(5));
-    let new_pane_id_5 = PaneId::Terminal(crate::TerminalId::new(6));
-
-    tab.new_pane(
-        new_pane_id_1,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_2,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_3,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_4,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_5,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
+    let size = TEST_TAB_SIZE;
+    let mut tab = tab_with_swap_layouts(size, STACK_RIGHT_FOCUS_LEFT);
+    open_terminals(&mut tab, 2..=6);
     let _ = tab.resize_whole_tab(Size {
         cols: 100,
         rows: 10,
     });
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let snapshot = tab_snapshot(&mut tab, size);
     assert_snapshot!(snapshot);
 }
 
 #[test]
 fn increasing_size_of_whole_tab_treats_stacked_panes_properly() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut output = Output::default();
-    let swap_layouts = r#"
-        layout {
-            swap_tiled_layout {
-                tab {
-                    pane split_direction="vertical" {
-                        pane focus=true
-                        pane stacked=true { children; }
-                    }
-                }
-            }
-        }
-    "#;
-    let layout =
-        yinz_config::kdl::layout::from_kdl(swap_layouts, Some("file_name.kdl".into()), None, None)
-            .unwrap();
-    let swap_tiled_layouts = layout.swap_tiled_layouts.clone();
-    let swap_floating_layouts = layout.swap_floating_layouts.clone();
-    let stacked_resize = true;
-    let mut tab = create_new_tab_with_swap_layouts(
-        size,
-        ModeInfo::default(),
-        (swap_tiled_layouts, swap_floating_layouts),
-        None,
-        true,
-        stacked_resize,
-    );
-    let new_pane_id_1 = PaneId::Terminal(crate::TerminalId::new(2));
-    let new_pane_id_2 = PaneId::Terminal(crate::TerminalId::new(3));
-    let new_pane_id_3 = PaneId::Terminal(crate::TerminalId::new(4));
-    let new_pane_id_4 = PaneId::Terminal(crate::TerminalId::new(5));
-    let new_pane_id_5 = PaneId::Terminal(crate::TerminalId::new(6));
-
-    tab.new_pane(
-        new_pane_id_1,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_2,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_3,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_4,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_5,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
+    let size = TEST_TAB_SIZE;
+    let mut tab = tab_with_swap_layouts(size, STACK_RIGHT_FOCUS_LEFT);
+    open_terminals(&mut tab, 2..=6);
     let _ = tab.resize_whole_tab(Size {
         cols: 100,
         rows: 10,
     });
-    let _ = tab.resize_whole_tab(Size {
-        cols: 121,
-        rows: 20,
-    });
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let _ = tab.resize_whole_tab(TEST_TAB_SIZE);
+    let snapshot = tab_snapshot(&mut tab, size);
     assert_snapshot!(snapshot);
 }
 
 #[test]
 fn cannot_decrease_stack_size_beyond_minimum_height() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut output = Output::default();
-    let swap_layouts = r#"
-        layout {
-            swap_tiled_layout {
-                tab {
-                    pane split_direction="vertical" {
-                        pane focus=true
-                        pane stacked=true { children; }
-                    }
-                    pane
-                }
-            }
-        }
-    "#;
-    let layout =
-        yinz_config::kdl::layout::from_kdl(swap_layouts, Some("file_name.kdl".into()), None, None)
-            .unwrap();
-    let swap_tiled_layouts = layout.swap_tiled_layouts.clone();
-    let swap_floating_layouts = layout.swap_floating_layouts.clone();
-    let stacked_resize = true;
-    let mut tab = create_new_tab_with_swap_layouts(
-        size,
-        ModeInfo::default(),
-        (swap_tiled_layouts, swap_floating_layouts),
-        None,
-        true,
-        stacked_resize,
-    );
-    let new_pane_id_1 = PaneId::Terminal(crate::TerminalId::new(2));
-    let new_pane_id_2 = PaneId::Terminal(crate::TerminalId::new(3));
-    let new_pane_id_3 = PaneId::Terminal(crate::TerminalId::new(4));
-    let new_pane_id_4 = PaneId::Terminal(crate::TerminalId::new(5));
-    let new_pane_id_5 = PaneId::Terminal(crate::TerminalId::new(6));
-
-    tab.new_pane(
-        new_pane_id_1,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_2,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_3,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_4,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_5,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    let _ = tab.move_focus_down(client_id);
+    let size = TEST_TAB_SIZE;
+    let mut tab = tab_with_swap_layouts(size, TOP_ROW_FOCUS_LEFT);
+    open_terminals(&mut tab, 2..=6);
+    let _ = tab.move_focus_down(TEST_TAB_CLIENT);
     for _ in 0..6 {
         tab.resize(
-            client_id,
+            TEST_TAB_CLIENT,
             ResizeStrategy::new(Resize::Increase, Some(Direction::Up)),
         )
         .unwrap();
     }
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let snapshot = tab_snapshot(&mut tab, size);
     assert_snapshot!(snapshot);
 }
 
 #[test]
 fn focus_stacked_pane_over_flexible_pane_with_the_mouse() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut output = Output::default();
-    let swap_layouts = r#"
-        layout {
-            swap_tiled_layout {
-                tab {
-                    pane split_direction="vertical" {
-                        pane focus=true
-                        pane stacked=true { children; }
-                    }
-                    pane
-                }
-            }
-        }
-    "#;
-    let layout =
-        yinz_config::kdl::layout::from_kdl(swap_layouts, Some("file_name.kdl".into()), None, None)
-            .unwrap();
-    let swap_tiled_layouts = layout.swap_tiled_layouts.clone();
-    let swap_floating_layouts = layout.swap_floating_layouts.clone();
-    let stacked_resize = true;
-    let mut tab = create_new_tab_with_swap_layouts(
-        size,
-        ModeInfo::default(),
-        (swap_tiled_layouts, swap_floating_layouts),
-        None,
-        true,
-        stacked_resize,
-    );
-    let new_pane_id_1 = PaneId::Terminal(crate::TerminalId::new(2));
-    let new_pane_id_2 = PaneId::Terminal(crate::TerminalId::new(3));
-    let new_pane_id_3 = PaneId::Terminal(crate::TerminalId::new(4));
-    let new_pane_id_4 = PaneId::Terminal(crate::TerminalId::new(5));
-    let new_pane_id_5 = PaneId::Terminal(crate::TerminalId::new(6));
-
-    tab.new_pane(
-        new_pane_id_1,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_2,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_3,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_4,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_5,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
+    let size = TEST_TAB_SIZE;
+    let mut tab = tab_with_swap_layouts(size, TOP_ROW_FOCUS_LEFT);
+    open_terminals(&mut tab, 2..=6);
     tab.handle_mouse_event(
         &MouseEvent::new_left_press_event(Position::new(1, 71)),
-        client_id,
+        TEST_TAB_CLIENT,
     )
     .unwrap();
     tab.handle_mouse_event(
         &MouseEvent::new_left_release_event(Position::new(1, 71)),
-        client_id,
+        TEST_TAB_CLIENT,
     )
     .unwrap();
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let snapshot = tab_snapshot(&mut tab, size);
     assert_snapshot!(snapshot);
 }
 
 #[test]
 fn focus_stacked_pane_under_flexible_pane_with_the_mouse() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut output = Output::default();
-    let swap_layouts = r#"
-        layout {
-            swap_tiled_layout {
-                tab {
-                    pane split_direction="vertical" {
-                        pane focus=true
-                        pane stacked=true { children; }
-                    }
-                    pane
-                }
-            }
-        }
-    "#;
-    let layout =
-        yinz_config::kdl::layout::from_kdl(swap_layouts, Some("file_name.kdl".into()), None, None)
-            .unwrap();
-    let swap_tiled_layouts = layout.swap_tiled_layouts.clone();
-    let swap_floating_layouts = layout.swap_floating_layouts.clone();
-    let stacked_resize = true;
-    let mut tab = create_new_tab_with_swap_layouts(
-        size,
-        ModeInfo::default(),
-        (swap_tiled_layouts, swap_floating_layouts),
-        None,
-        true,
-        stacked_resize,
-    );
-    let new_pane_id_1 = PaneId::Terminal(crate::TerminalId::new(2));
-    let new_pane_id_2 = PaneId::Terminal(crate::TerminalId::new(3));
-    let new_pane_id_3 = PaneId::Terminal(crate::TerminalId::new(4));
-    let new_pane_id_4 = PaneId::Terminal(crate::TerminalId::new(5));
-    let new_pane_id_5 = PaneId::Terminal(crate::TerminalId::new(6));
-
-    tab.new_pane(
-        new_pane_id_1,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_2,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_3,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_4,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_5,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
+    let size = TEST_TAB_SIZE;
+    let mut tab = tab_with_swap_layouts(size, TOP_ROW_FOCUS_LEFT);
+    open_terminals(&mut tab, 2..=6);
     tab.handle_mouse_event(
         &MouseEvent::new_left_press_event(Position::new(1, 71)),
-        client_id,
+        TEST_TAB_CLIENT,
     )
     .unwrap();
     tab.handle_mouse_event(
         &MouseEvent::new_left_press_event(Position::new(9, 71)),
-        client_id,
+        TEST_TAB_CLIENT,
     )
     .unwrap();
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let snapshot = tab_snapshot(&mut tab, size);
     assert_snapshot!(snapshot);
 }
 
 #[test]
 fn close_stacked_pane_with_previously_focused_other_pane() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut output = Output::default();
-    let swap_layouts = r#"
-        layout {
-            swap_tiled_layout {
-                tab {
-                    pane split_direction="vertical" {
-                        pane
-                        pane stacked=true { children; }
-                    }
-                    pane
-                }
-            }
-        }
-    "#;
-    let layout =
-        yinz_config::kdl::layout::from_kdl(swap_layouts, Some("file_name.kdl".into()), None, None)
-            .unwrap();
-    let swap_tiled_layouts = layout.swap_tiled_layouts.clone();
-    let swap_floating_layouts = layout.swap_floating_layouts.clone();
-    let stacked_resize = true;
-    let mut tab = create_new_tab_with_swap_layouts(
-        size,
-        ModeInfo::default(),
-        (swap_tiled_layouts, swap_floating_layouts),
-        None,
-        true,
-        stacked_resize,
-    );
-    let new_pane_id_1 = PaneId::Terminal(crate::TerminalId::new(2));
-    let new_pane_id_2 = PaneId::Terminal(crate::TerminalId::new(3));
-    let new_pane_id_3 = PaneId::Terminal(crate::TerminalId::new(4));
-    let new_pane_id_4 = PaneId::Terminal(crate::TerminalId::new(5));
-    let new_pane_id_5 = PaneId::Terminal(crate::TerminalId::new(6));
-
-    tab.new_pane(
-        new_pane_id_1,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_2,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_3,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_4,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_5,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
+    let size = TEST_TAB_SIZE;
+    let mut tab = tab_with_swap_layouts(size, TOP_ROW);
+    open_terminals(&mut tab, 2..=6);
     tab.handle_mouse_event(
         &MouseEvent::new_left_press_event(Position::new(2, 71)),
-        client_id,
+        TEST_TAB_CLIENT,
     )
     .unwrap();
     tab.handle_mouse_event(
         &MouseEvent::new_left_release_event(Position::new(2, 71)),
-        client_id,
+        TEST_TAB_CLIENT,
     )
     .unwrap();
     tab.handle_mouse_event(
         &MouseEvent::new_left_press_event(Position::new(1, 71)),
-        client_id,
+        TEST_TAB_CLIENT,
     )
     .unwrap();
     tab.handle_mouse_event(
         &MouseEvent::new_left_release_event(Position::new(1, 71)),
-        client_id,
+        TEST_TAB_CLIENT,
     )
     .unwrap();
     tab.close_pane(PaneId::Terminal(crate::TerminalId::new(4)), false, None);
-    tab.render(&mut output, None).unwrap();
-    let (snapshot, cursor_coordinates) = take_snapshot_and_cursor_position(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let (snapshot, cursor_coordinates) = tab_snapshot_with_cursor(&mut tab, size);
     assert_eq!(
         cursor_coordinates,
         Some((62, 3)),
@@ -2881,107 +758,11 @@ fn close_stacked_pane_with_previously_focused_other_pane() {
 
 #[test]
 fn close_pane_near_stacked_panes() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut output = Output::default();
-    let swap_layouts = r#"
-        layout {
-            swap_tiled_layout {
-                tab {
-                    pane split_direction="vertical" {
-                        pane
-                        pane stacked=true { children; }
-                    }
-                }
-            }
-        }
-    "#;
-    let layout =
-        yinz_config::kdl::layout::from_kdl(swap_layouts, Some("file_name.kdl".into()), None, None)
-            .unwrap();
-    let swap_tiled_layouts = layout.swap_tiled_layouts.clone();
-    let swap_floating_layouts = layout.swap_floating_layouts.clone();
-    let stacked_resize = true;
-    let mut tab = create_new_tab_with_swap_layouts(
-        size,
-        ModeInfo::default(),
-        (swap_tiled_layouts, swap_floating_layouts),
-        None,
-        true,
-        stacked_resize,
-    );
-    let new_pane_id_1 = PaneId::Terminal(crate::TerminalId::new(2));
-    let new_pane_id_2 = PaneId::Terminal(crate::TerminalId::new(3));
-    let new_pane_id_3 = PaneId::Terminal(crate::TerminalId::new(4));
-    let new_pane_id_4 = PaneId::Terminal(crate::TerminalId::new(5));
-    let new_pane_id_5 = PaneId::Terminal(crate::TerminalId::new(6));
-
-    tab.new_pane(
-        new_pane_id_1,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_2,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_3,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_4,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_5,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
+    let size = TEST_TAB_SIZE;
+    let mut tab = tab_with_swap_layouts(size, STACK_RIGHT);
+    open_terminals(&mut tab, 2..=6);
     tab.close_pane(PaneId::Terminal(crate::TerminalId::new(6)), false, None);
-    tab.render(&mut output, None).unwrap();
-    let (snapshot, cursor_coordinates) = take_snapshot_and_cursor_position(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let (snapshot, cursor_coordinates) = tab_snapshot_with_cursor(&mut tab, size);
     assert_eq!(
         cursor_coordinates,
         Some((62, 4)),
@@ -2993,218 +774,24 @@ fn close_pane_near_stacked_panes() {
 
 #[test]
 fn focus_next_pane_expands_stacked_panes() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut output = Output::default();
-    let swap_layouts = r#"
-        layout {
-            swap_tiled_layout {
-                tab {
-                    pane split_direction="vertical" {
-                        pane focus=true
-                        pane stacked=true { children; }
-                    }
-                    pane
-                }
-            }
-        }
-    "#;
-    let layout =
-        yinz_config::kdl::layout::from_kdl(swap_layouts, Some("file_name.kdl".into()), None, None)
-            .unwrap();
-    let swap_tiled_layouts = layout.swap_tiled_layouts.clone();
-    let swap_floating_layouts = layout.swap_floating_layouts.clone();
-    let stacked_resize = true;
-    let mut tab = create_new_tab_with_swap_layouts(
-        size,
-        ModeInfo::default(),
-        (swap_tiled_layouts, swap_floating_layouts),
-        None,
-        true,
-        stacked_resize,
-    );
-    let new_pane_id_1 = PaneId::Terminal(crate::TerminalId::new(2));
-    let new_pane_id_2 = PaneId::Terminal(crate::TerminalId::new(3));
-    let new_pane_id_3 = PaneId::Terminal(crate::TerminalId::new(4));
-    let new_pane_id_4 = PaneId::Terminal(crate::TerminalId::new(5));
-    let new_pane_id_5 = PaneId::Terminal(crate::TerminalId::new(6));
-
-    tab.new_pane(
-        new_pane_id_1,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_2,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_3,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_4,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_5,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    let _ = tab.move_focus_left(client_id);
-    tab.focus_next_pane(client_id);
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let size = TEST_TAB_SIZE;
+    let mut tab = tab_with_swap_layouts(size, TOP_ROW_FOCUS_LEFT);
+    open_terminals(&mut tab, 2..=6);
+    let _ = tab.move_focus_left(TEST_TAB_CLIENT);
+    tab.focus_next_pane(TEST_TAB_CLIENT);
+    let snapshot = tab_snapshot(&mut tab, size);
 
     assert_snapshot!(snapshot);
 }
 
 #[test]
 fn stacked_panes_can_become_fullscreen() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut output = Output::default();
-    let swap_layouts = r#"
-        layout {
-            swap_tiled_layout {
-                tab {
-                    pane split_direction="vertical" {
-                        pane focus=true
-                        pane stacked=true { children; }
-                    }
-                    pane
-                }
-            }
-        }
-    "#;
-    let layout =
-        yinz_config::kdl::layout::from_kdl(swap_layouts, Some("file_name.kdl".into()), None, None)
-            .unwrap();
-    let swap_tiled_layouts = layout.swap_tiled_layouts.clone();
-    let swap_floating_layouts = layout.swap_floating_layouts.clone();
-    let stacked_resize = true;
-    let mut tab = create_new_tab_with_swap_layouts(
-        size,
-        ModeInfo::default(),
-        (swap_tiled_layouts, swap_floating_layouts),
-        None,
-        true,
-        stacked_resize,
-    );
-    let new_pane_id_1 = PaneId::Terminal(crate::TerminalId::new(2));
-    let new_pane_id_2 = PaneId::Terminal(crate::TerminalId::new(3));
-    let new_pane_id_3 = PaneId::Terminal(crate::TerminalId::new(4));
-    let new_pane_id_4 = PaneId::Terminal(crate::TerminalId::new(5));
-    let new_pane_id_5 = PaneId::Terminal(crate::TerminalId::new(6));
-
-    tab.new_pane(
-        new_pane_id_1,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_2,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_3,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_4,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    tab.new_pane(
-        new_pane_id_5,
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(client_id),
-        None,
-    )
-    .unwrap();
-    let _ = tab.move_focus_up(client_id);
-    tab.toggle_active_pane_fullscreen(client_id);
-    tab.render(&mut output, None).unwrap();
-    let snapshot = take_snapshot(
-        output.serialize().unwrap().get(&client_id).unwrap(),
-        size.rows,
-        size.cols,
-        Palette::default(),
-    );
+    let size = TEST_TAB_SIZE;
+    let mut tab = tab_with_swap_layouts(size, TOP_ROW_FOCUS_LEFT);
+    open_terminals(&mut tab, 2..=6);
+    let _ = tab.move_focus_up(TEST_TAB_CLIENT);
+    tab.toggle_active_pane_fullscreen(TEST_TAB_CLIENT);
+    let snapshot = tab_snapshot(&mut tab, size);
 
     assert_snapshot!(snapshot);
 }
@@ -3217,10 +804,7 @@ fn sorted_kitty_visible_pane_ids(tab: &Tab) -> Vec<PaneId> {
 
 #[test]
 fn kitty_visible_panes_exclude_collapsed_stack_members() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
+    let size = TEST_TAB_SIZE;
     let client_id = ClientId::new(1);
     let mut tab = create_new_tab(size, ModeInfo::default());
     for i in 2..4 {

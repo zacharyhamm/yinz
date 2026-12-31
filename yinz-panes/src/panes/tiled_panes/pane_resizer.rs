@@ -4,9 +4,7 @@ use kasuari::{
     Expression, Solver, Strength, Variable,
     WeightedRelation::{EQ, GE},
 };
-use std::cell::RefCell;
 use std::collections::HashMap;
-use std::rc::Rc;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::{
     geometry::SplitDirection,
@@ -14,7 +12,7 @@ use yinz_types::{
 };
 
 pub struct PaneResizer<'a, G: PaneGeometry + ?Sized> {
-    panes: Rc<RefCell<HashMap<PaneId, &'a mut G>>>,
+    panes: super::PaneRefs<'a, G>,
     vars: HashMap<PaneId, Variable>,
     solver: Solver,
     /// Set if the panes leave some of the space to none of them: the space they were last laid out
@@ -42,7 +40,7 @@ pub(super) struct Span {
 type Grid = Vec<Vec<Span>>;
 
 impl<'a, G: PaneGeometry + ?Sized> PaneResizer<'a, G> {
-    pub fn new(panes: Rc<RefCell<HashMap<PaneId, &'a mut G>>>) -> Self {
+    pub fn new(panes: super::PaneRefs<'a, G>) -> Self {
         let mut vars = HashMap::new();
         for &pane_id in panes.borrow().keys() {
             vars.insert(pane_id, Variable::new());

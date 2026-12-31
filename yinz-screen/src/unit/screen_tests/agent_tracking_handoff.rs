@@ -97,15 +97,16 @@ fn adopt_payload(
                     } = *request;
                     destination
                         .place_new_pane(
-                            id,
-                            title,
-                            hold,
-                            run,
-                            placement,
-                            suppressed,
-                            target,
-                            completion,
-                            first,
+                            NewPaneRequest {
+                                initial_pane_title: title,
+                                hold_for_command: hold,
+                                invoked_with: run,
+                                new_pane_placement: placement,
+                                start_suppressed: suppressed,
+                                completion_tx: completion,
+                                set_blocking: first,
+                                ..new_pane_request(id, target)
+                            },
                             &mut pending,
                         )
                         .unwrap();
@@ -1454,15 +1455,13 @@ fn warp_tracking_restores_before_a_completion_queued_before_creation() {
         );
         destination
             .place_new_pane(
-                PANE,
-                None,
-                None,
-                Some(Run::Command(command)),
-                NewPanePlacement::default(),
-                false,
-                crate::pty::ClientTabIndexOrPaneId::TabIndex(TabId::new(0)),
-                None,
-                false,
+                NewPaneRequest {
+                    invoked_with: Some(Run::Command(command)),
+                    ..new_pane_request(
+                        PANE,
+                        crate::pty::ClientTabIndexOrPaneId::TabIndex(TabId::new(0)),
+                    )
+                },
                 &mut pending,
             )
             .unwrap();

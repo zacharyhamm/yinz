@@ -171,15 +171,11 @@ fn startup_placement(stage: u8) {
     let (tx, mut rx) = tokio::sync::oneshot::channel();
     screen
         .place_new_pane(
-            pane,
-            Some("immediate CLI pane".into()),
-            None,
-            None,
-            NewPanePlacement::default(),
-            false,
-            ClientTabIndexOrPaneId::ClientId(client),
-            Some(crate::route::NotificationEnd::new(tx)),
-            false,
+            NewPaneRequest {
+                initial_pane_title: Some("immediate CLI pane".into()),
+                completion_tx: Some(crate::route::NotificationEnd::new(tx)),
+                ..new_pane_request(pane, ClientTabIndexOrPaneId::ClientId(client))
+            },
             &mut pending,
         )
         .unwrap();
@@ -277,15 +273,10 @@ fn deferred_startup_pane_is_closed_if_initial_destination_closes_or_fails() {
         completion.launch = gate.clone();
         screen
             .place_new_pane(
-                pane,
-                None,
-                None,
-                None,
-                NewPanePlacement::default(),
-                false,
-                ClientTabIndexOrPaneId::ClientId(client),
-                Some(completion),
-                false,
+                NewPaneRequest {
+                    completion_tx: Some(completion),
+                    ..new_pane_request(pane, ClientTabIndexOrPaneId::ClientId(client))
+                },
                 &mut pending,
             )
             .unwrap();
@@ -331,15 +322,13 @@ fn cancelling_startup_before_any_layout_cannot_report_successful_placement() {
     let (tx, mut rx) = tokio::sync::oneshot::channel();
     screen
         .place_new_pane(
-            PaneId::Terminal(TerminalId::new(9)),
-            None,
-            None,
-            None,
-            NewPanePlacement::default(),
-            false,
-            ClientTabIndexOrPaneId::ClientId(ClientId::new(1)),
-            Some(crate::route::NotificationEnd::new(tx)),
-            false,
+            NewPaneRequest {
+                completion_tx: Some(crate::route::NotificationEnd::new(tx)),
+                ..new_pane_request(
+                    PaneId::Terminal(TerminalId::new(9)),
+                    ClientTabIndexOrPaneId::ClientId(ClientId::new(1)),
+                )
+            },
             &mut pending,
         )
         .unwrap();
@@ -360,15 +349,10 @@ fn terminal_placement_rejects_destroyed_startup_panes_and_unqueued_missing_panes
     let queued = TerminalId::new(9);
     screen
         .place_new_pane(
-            PaneId::Terminal(queued),
-            None,
-            None,
-            None,
-            NewPanePlacement::default(),
-            false,
-            ClientTabIndexOrPaneId::ClientId(ClientId::new(1)),
-            None,
-            false,
+            new_pane_request(
+                PaneId::Terminal(queued),
+                ClientTabIndexOrPaneId::ClientId(ClientId::new(1)),
+            ),
             &mut pending,
         )
         .unwrap();
@@ -542,15 +526,10 @@ fn a_new_pane_arrives_closed_in_the_stack_in_use_only_if_the_focus_is_to_be_left
                 let mut screen = screen_with_only_a_stack(lists);
                 screen
                     .place_new_pane(
-                        NEW,
-                        None,
-                        None,
-                        None,
-                        placement,
-                        false,
-                        target,
-                        None,
-                        false,
+                        NewPaneRequest {
+                            new_pane_placement: placement,
+                            ..new_pane_request(NEW, target)
+                        },
                         &mut crate::screen::thread_main::PendingEvents::default(),
                     )
                     .unwrap();
@@ -670,15 +649,10 @@ fn a_pane_opened_by_one_of_two_users_takes_the_place_that_both_are_in() {
                 };
                 screen
                     .place_new_pane(
-                        NEW,
-                        None,
-                        None,
-                        None,
-                        placement,
-                        false,
-                        ClientTabIndexOrPaneId::ClientId(opener),
-                        None,
-                        false,
+                        NewPaneRequest {
+                            new_pane_placement: placement,
+                            ..new_pane_request(NEW, ClientTabIndexOrPaneId::ClientId(opener))
+                        },
                         &mut crate::screen::thread_main::PendingEvents::default(),
                     )
                     .unwrap();

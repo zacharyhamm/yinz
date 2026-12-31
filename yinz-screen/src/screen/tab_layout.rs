@@ -565,11 +565,7 @@ impl Screen {
         self.go_on_after_landing(switched);
 
         for pane_id in new_terminal_pane_ids {
-            if let Some(pending_events) = pending.waiting_for_pane.remove(&pane_id) {
-                for event in pending_events {
-                    replay_pending_pane_event(self, event, pending).non_fatal();
-                }
-            }
+            pending.replay_for_pane(self, pane_id);
         }
 
         let mut removed_plugin_panes = false;

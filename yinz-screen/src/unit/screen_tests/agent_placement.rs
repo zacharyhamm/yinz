@@ -140,15 +140,15 @@ fn place_reserved_agent(
     completion.agent_tab = Some(destination);
     screen
         .place_new_pane(
-            PaneId::Terminal(crate::TerminalId::new(pid)),
-            None,
-            None,
-            Some(run("claude")),
-            tiled(),
-            false,
-            ClientTabIndexOrPaneId::TabIndexNoFocus(tab_id),
-            Some(completion),
-            false,
+            NewPaneRequest {
+                invoked_with: Some(run("claude")),
+                new_pane_placement: tiled(),
+                completion_tx: Some(completion),
+                ..new_pane_request(
+                    PaneId::Terminal(crate::TerminalId::new(pid)),
+                    ClientTabIndexOrPaneId::TabIndexNoFocus(tab_id),
+                )
+            },
             &mut Default::default(),
         )
         .unwrap();
@@ -724,15 +724,13 @@ fn suppressed_agent_launch_completes_in_the_reserved_tab_without_layout_or_focus
         completion.agent_tab = Some(destination);
         screen
             .place_new_pane(
-                pane,
-                None,
-                None,
-                Some(run("claude")),
-                tiled(),
-                true,
-                ClientTabIndexOrPaneId::TabIndexNoFocus(tab_id),
-                Some(completion),
-                false,
+                NewPaneRequest {
+                    invoked_with: Some(run("claude")),
+                    new_pane_placement: tiled(),
+                    start_suppressed: true,
+                    completion_tx: Some(completion),
+                    ..new_pane_request(pane, ClientTabIndexOrPaneId::TabIndexNoFocus(tab_id))
+                },
                 &mut Default::default(),
             )
             .unwrap();
@@ -888,15 +886,12 @@ fn place_managed_agent(
     completion.launch = Some(gate.clone());
     screen
         .place_new_pane(
-            PaneId::Terminal(crate::TerminalId::new(pid)),
-            None,
-            None,
-            Some(run("claude")),
-            tiled(),
-            false,
-            target,
-            Some(completion),
-            false,
+            NewPaneRequest {
+                invoked_with: Some(run("claude")),
+                new_pane_placement: tiled(),
+                completion_tx: Some(completion),
+                ..new_pane_request(PaneId::Terminal(crate::TerminalId::new(pid)), target)
+            },
             pending,
         )
         .unwrap();
@@ -1100,15 +1095,11 @@ fn a_pane_warped_to_a_new_tab_fills_the_content_slot_in_either_order() {
         let place = |screen: &mut Screen, pending: &mut PendingEvents| {
             screen
                 .place_new_pane(
-                    pane,
-                    None,
-                    None,
-                    invoked_with,
-                    placement,
-                    false,
-                    target,
-                    None,
-                    false,
+                    NewPaneRequest {
+                        invoked_with,
+                        new_pane_placement: placement,
+                        ..new_pane_request(pane, target)
+                    },
                     pending,
                 )
                 .unwrap();
@@ -1201,15 +1192,11 @@ fn a_new_tab_without_bars_waits_for_its_warped_pane_and_no_longer() {
             target
         };
         let placed = screen.place_new_pane(
-            pane,
-            None,
-            None,
-            invoked_with,
-            placement,
-            false,
-            target,
-            None,
-            false,
+            NewPaneRequest {
+                invoked_with,
+                new_pane_placement: placement,
+                ..new_pane_request(pane, target)
+            },
             &mut pending,
         );
         assert_eq!(placed.is_err(), refused);
@@ -1407,15 +1394,14 @@ fn managed_and_direct_agents_restore_the_selected_three_columns_after_resize() {
     let direct_agent = PaneId::Terminal(crate::TerminalId::new(23));
     screen
         .place_new_pane(
-            direct_agent,
-            None,
-            None,
-            Some(marked_run("env")),
-            tiled(),
-            false,
-            ClientTabIndexOrPaneId::PaneId(PaneId::Terminal(crate::TerminalId::new(20))),
-            None,
-            false,
+            NewPaneRequest {
+                invoked_with: Some(marked_run("env")),
+                new_pane_placement: tiled(),
+                ..new_pane_request(
+                    direct_agent,
+                    ClientTabIndexOrPaneId::PaneId(PaneId::Terminal(crate::TerminalId::new(20))),
+                )
+            },
             &mut pending,
         )
         .unwrap();
@@ -1621,15 +1607,12 @@ fn source_based_launches_follow_the_source_and_clean_up_if_it_disappears() {
             }
             screen
                 .place_new_pane(
-                    newcomer,
-                    None,
-                    None,
-                    Some(marked_run("env")),
-                    tiled(),
-                    false,
-                    target,
-                    Some(completion),
-                    false,
+                    NewPaneRequest {
+                        invoked_with: Some(marked_run("env")),
+                        new_pane_placement: tiled(),
+                        completion_tx: Some(completion),
+                        ..new_pane_request(newcomer, target)
+                    },
                     &mut pending,
                 )
                 .unwrap();
@@ -1703,15 +1686,12 @@ fn managed_launch_claim_requires_the_admitted_source_reference() {
         let placeholder = marked_run("env");
         screen
             .place_new_pane(
-                worker,
-                None,
-                None,
-                Some(placeholder.clone()),
-                tiled(),
-                false,
-                ClientTabIndexOrPaneId::PaneId(source.pane_id()),
-                Some(completion),
-                false,
+                NewPaneRequest {
+                    invoked_with: Some(placeholder.clone()),
+                    new_pane_placement: tiled(),
+                    completion_tx: Some(completion),
+                    ..new_pane_request(worker, ClientTabIndexOrPaneId::PaneId(source.pane_id()))
+                },
                 &mut PendingEvents::default(),
             )
             .unwrap();
@@ -1769,15 +1749,14 @@ fn rejected_blocking_held_agent_reports_the_error_and_closes_its_reservation() {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let error = screen
         .place_new_pane(
-            pid,
-            None,
-            Some(command.clone()),
-            Some(Run::Command(command)),
-            tiled(),
-            false,
-            ClientTabIndexOrPaneId::ClientId(CLIENT),
-            Some(NotificationEnd::new(tx)),
-            true,
+            NewPaneRequest {
+                hold_for_command: Some(command.clone()),
+                invoked_with: Some(Run::Command(command)),
+                new_pane_placement: tiled(),
+                completion_tx: Some(NotificationEnd::new(tx)),
+                set_blocking: true,
+                ..new_pane_request(pid, ClientTabIndexOrPaneId::ClientId(CLIENT))
+            },
             &mut pending,
         )
         .unwrap_err();
@@ -1811,15 +1790,12 @@ fn direct_agent_replaces_a_pane_at_the_limit_in_the_requested_tab() {
     let (tx, rx) = tokio::sync::oneshot::channel();
     screen
         .place_new_pane(
-            pid,
-            None,
-            None,
-            Some(run("claude")),
-            tiled(),
-            false,
-            ClientTabIndexOrPaneId::TabIndexNoFocus(target),
-            Some(NotificationEnd::new(tx)),
-            false,
+            NewPaneRequest {
+                invoked_with: Some(run("claude")),
+                new_pane_placement: tiled(),
+                completion_tx: Some(NotificationEnd::new(tx)),
+                ..new_pane_request(pid, ClientTabIndexOrPaneId::TabIndexNoFocus(target))
+            },
             &mut PendingEvents::default(),
         )
         .unwrap();

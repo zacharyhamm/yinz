@@ -522,8 +522,6 @@ fn create_new_screen_with_kitty_graphics(
     screen
 }
 
-/// Like `create_new_screen_with_kitty_graphics`, but also hands back what the screen writes to
-/// each pane's stdin and what it sends to the server thread.
 /// The screen configuration the direct constructors use: the config defaults, with no pane
 /// frames (the snapshots are drawn without them), no configured shell, the stacked pane list
 /// off.
@@ -534,6 +532,21 @@ fn test_screen_config() -> ScreenConfig {
     screen_config
 }
 
+fn test_screen_bus(input: FakeInputOutput) -> Bus<ScreenInstruction> {
+    let mut bus = Bus::empty();
+    let context = test_context();
+    bus.senders.session_checkpoint =
+        std::sync::Arc::new(yinz_bus::background_jobs::SessionCheckpointWriter::new(
+            context.paths.session_info_dir().to_path_buf(),
+        ));
+    bus.senders.context = Some(context);
+    bus.senders.session = yinz_runtime::envs::SessionState::new("yinz-test".into());
+    bus.os_input = Some(Box::new(input));
+    bus
+}
+
+/// Like `create_new_screen_with_kitty_graphics`, but also hands back what the screen writes to
+/// each pane's stdin and what it sends to the server thread.
 fn create_new_screen_with_capture(
     size: Size,
     advanced_mouse_actions: bool,
@@ -541,29 +554,11 @@ fn create_new_screen_with_capture(
     support_kitty_graphics_protocol: bool,
     session_is_mirrored: bool,
 ) -> (Screen, TtyStdinBytes, ServerReceiver) {
-    let mut bus: Bus<ScreenInstruction> = Bus::empty();
-    bus.senders.context = Some(test_context());
-    bus.senders.session_checkpoint =
-        std::sync::Arc::new(yinz_bus::background_jobs::SessionCheckpointWriter::new(
-            test_context().paths.session_info_dir().to_path_buf(),
-        ));
-    let fake_os_input = FakeInputOutput::default();
-    let tty_stdin_bytes = fake_os_input.tty_stdin_bytes.clone();
-    bus.os_input = Some(Box::new(fake_os_input));
-    let (to_server, server_receiver): ChannelWithContext<ServerInstruction> = channels::unbounded();
+    let input = FakeInputOutput::default();
+    let tty_stdin_bytes = input.tty_stdin_bytes.clone();
+    let mut bus = test_screen_bus(input);
+    let (to_server, server_receiver) = channels::unbounded();
     bus.senders.to_server = Some(SenderWithContext::new(to_server));
-    let client_attributes = ClientAttributes {
-        size,
-        ..Default::default()
-    };
-    let max_panes = None;
-    let mode_info = ModeInfo {
-        session_name: Some("yinz-test".into()),
-        ..Default::default()
-    };
-    let default_layout = Box::new(Layout::default());
-
-    let debug = false;
     let mut screen_config = test_screen_config();
     screen_config.advanced_mouse_actions = advanced_mouse_actions;
     screen_config.mouse_hover_effects = yinz_types::input::options::MouseHoverEffects {
@@ -574,24 +569,31 @@ fn create_new_screen_with_capture(
     };
     screen_config.support_kitty_graphics_protocol = support_kitty_graphics_protocol;
     screen_config.session_is_mirrored = session_is_mirrored;
-    bus.senders.session = yinz_runtime::envs::SessionState::new("yinz-test".into());
-    let screen = Screen::new(
-        bus,
-        &client_attributes,
-        max_panes,
-        mode_info,
-        debug,
-        default_layout,
-        screen_config,
-    );
     (
-        seed_first_client_size(screen, size),
+        screen_with_bus(size, bus, screen_config),
         tty_stdin_bytes,
         server_receiver,
     )
 }
 
-fn seed_first_client_size(mut screen: Screen, size: Size) -> Screen {
+fn screen_with_bus(size: Size, bus: Bus<ScreenInstruction>, config: ScreenConfig) -> Screen {
+    let client_attributes = ClientAttributes {
+        size,
+        ..Default::default()
+    };
+    let mode_info = ModeInfo {
+        session_name: Some("yinz-test".into()),
+        ..Default::default()
+    };
+    let mut screen = Screen::new(
+        bus,
+        &client_attributes,
+        None,
+        mode_info,
+        false,
+        Box::default(),
+        config,
+    );
     screen
         .set_client_size(crate::ClientId::new(1), size)
         .unwrap();
@@ -1302,39 +1304,14 @@ fn provisional_test_budget() -> yinz_terminal::panes::grid::ProvisionalTextBudge
 }
 
 fn create_new_screen_with_message_capture(size: Size) -> (Screen, CapturedClientMessages) {
-    let mut bus: Bus<ScreenInstruction> = Bus::empty();
-    bus.senders.context = Some(test_context());
-    bus.senders.session_checkpoint =
-        std::sync::Arc::new(yinz_bus::background_jobs::SessionCheckpointWriter::new(
-            test_context().paths.session_info_dir().to_path_buf(),
-        ));
-    let fake_os_input = FakeInputOutput::default();
-    let messages = fake_os_input.server_to_client_messages.clone();
-    bus.os_input = Some(Box::new(fake_os_input));
-    let client_attributes = ClientAttributes {
-        size,
-        ..Default::default()
-    };
-    let max_panes = None;
-    let mode_info = ModeInfo {
-        session_name: Some("yinz-test".into()),
-        ..Default::default()
-    };
-    let default_layout = Box::new(Layout::default());
-    let debug = false;
-    let mut screen_config = test_screen_config();
-    screen_config.session_is_mirrored = true;
-    bus.senders.session = yinz_runtime::envs::SessionState::new("yinz-test".into());
-    let screen = Screen::new(
-        bus,
-        &client_attributes,
-        max_panes,
-        mode_info,
-        debug,
-        default_layout,
-        screen_config,
-    );
-    (seed_first_client_size(screen, size), messages)
+    let input = FakeInputOutput::default();
+    let messages = input.server_to_client_messages.clone();
+    let mut config = test_screen_config();
+    config.session_is_mirrored = true;
+    (
+        screen_with_bus(size, test_screen_bus(input), config),
+        messages,
+    )
 }
 
 // =====================================================================
@@ -1407,42 +1384,13 @@ fn create_new_screen_with_forward_capture(size: Size) -> (Screen, ForwardCapture
     let (pty_writer_tx, pty_writer_rx) =
         channels::unbounded::<(PtyWriteInstruction, ErrorContext)>();
 
-    let mut bus: Bus<ScreenInstruction> = Bus::empty();
-    bus.senders.context = Some(test_context());
-    bus.senders.session_checkpoint =
-        std::sync::Arc::new(yinz_bus::background_jobs::SessionCheckpointWriter::new(
-            test_context().paths.session_info_dir().to_path_buf(),
-        ));
+    let mut bus = test_screen_bus(FakeInputOutput::default());
     bus.senders.to_server = Some(SenderWithContext::new(server_tx));
     bus.senders.to_pty_writer = Some(SenderWithContext::new(pty_writer_tx));
-    let fake_os_input = FakeInputOutput::default();
-    bus.os_input = Some(Box::new(fake_os_input));
-
-    let client_attributes = ClientAttributes {
-        size,
-        ..Default::default()
-    };
-    let max_panes = None;
-    let mode_info = ModeInfo {
-        session_name: Some("yinz-test".into()),
-        ..Default::default()
-    };
-    let default_layout = Box::new(Layout::default());
-    let debug = false;
-    let mut screen_config = test_screen_config();
-    screen_config.session_is_mirrored = true;
-    bus.senders.session = yinz_runtime::envs::SessionState::new("yinz-test".into());
-    let screen = Screen::new(
-        bus,
-        &client_attributes,
-        max_panes,
-        mode_info,
-        debug,
-        default_layout,
-        screen_config,
-    );
+    let mut config = test_screen_config();
+    config.session_is_mirrored = true;
     (
-        seed_first_client_size(screen, size),
+        screen_with_bus(size, bus, config),
         ForwardCapture {
             server_rx,
             pty_writer_rx,
@@ -1572,40 +1520,13 @@ fn create_new_screen_with_theme_capture(size: Size) -> (Screen, ThemeCapture) {
     let (pty_writer_tx, pty_writer_rx) =
         channels::unbounded::<(PtyWriteInstruction, ErrorContext)>();
 
-    let mut bus: Bus<ScreenInstruction> = Bus::empty();
-    bus.senders.context = Some(test_context());
-    bus.senders.session_checkpoint =
-        std::sync::Arc::new(yinz_bus::background_jobs::SessionCheckpointWriter::new(
-            test_context().paths.session_info_dir().to_path_buf(),
-        ));
+    let mut bus = test_screen_bus(FakeInputOutput::default());
     bus.senders.to_plugin = Some(SenderWithContext::new(plugin_tx));
     bus.senders.to_pty_writer = Some(SenderWithContext::new(pty_writer_tx));
-    let fake_os_input = FakeInputOutput::default();
-    bus.os_input = Some(Box::new(fake_os_input));
-
-    let client_attributes = ClientAttributes {
-        size,
-        ..Default::default()
-    };
-    let mode_info = ModeInfo {
-        session_name: Some("yinz-test".into()),
-        ..Default::default()
-    };
-    let default_layout = Box::new(Layout::default());
-    let mut screen_config = test_screen_config();
-    screen_config.session_is_mirrored = true;
-    bus.senders.session = yinz_runtime::envs::SessionState::new("yinz-test".into());
-    let screen = Screen::new(
-        bus,
-        &client_attributes,
-        None,
-        mode_info,
-        false,
-        default_layout,
-        screen_config,
-    );
+    let mut config = test_screen_config();
+    config.session_is_mirrored = true;
     (
-        seed_first_client_size(screen, size),
+        screen_with_bus(size, bus, config),
         ThemeCapture {
             plugin_rx,
             pty_writer_rx,
@@ -1679,34 +1600,11 @@ fn drain_background_jobs(receiver: &Receiver<(BackgroundJob, ErrorContext)>) -> 
 }
 
 fn create_non_mirrored_screen(size: Size) -> Screen {
-    let mut bus: Bus<ScreenInstruction> = Bus::empty();
-    bus.senders.context = Some(test_context());
-    bus.senders.session_checkpoint =
-        std::sync::Arc::new(yinz_bus::background_jobs::SessionCheckpointWriter::new(
-            test_context().paths.session_info_dir().to_path_buf(),
-        ));
-    let fake_os_input = FakeInputOutput::default();
-    bus.os_input = Some(Box::new(fake_os_input));
-    let client_attributes = ClientAttributes {
+    screen_with_bus(
         size,
-        ..Default::default()
-    };
-    let mode_info = ModeInfo {
-        session_name: Some("yinz-test".into()),
-        ..Default::default()
-    };
-    let screen_config = test_screen_config();
-    bus.senders.session = yinz_runtime::envs::SessionState::new("yinz-test".into());
-    let screen = Screen::new(
-        bus,
-        &client_attributes,
-        None,
-        mode_info,
-        false,
-        Box::default(),
-        screen_config,
-    );
-    seed_first_client_size(screen, size)
+        test_screen_bus(FakeInputOutput::default()),
+        test_screen_config(),
+    )
 }
 
 fn decode_nested_frame(bytes: &[u8]) -> Option<yinz_ipc::nested_session::NestedSessionMessage> {
@@ -2235,6 +2133,23 @@ fn screen_with_diverged_tab_ids() -> Screen {
         "Pre-condition: tab id 3 sits at position 1"
     );
     screen
+}
+
+fn new_pane_request(
+    pane_id: PaneId,
+    client_or_tab_index: ClientTabIndexOrPaneId,
+) -> NewPaneRequest {
+    NewPaneRequest {
+        pane_id,
+        initial_pane_title: None,
+        hold_for_command: None,
+        invoked_with: None,
+        new_pane_placement: NewPanePlacement::default(),
+        start_suppressed: false,
+        client_or_tab_index,
+        completion_tx: None,
+        set_blocking: false,
+    }
 }
 
 /// Adds a pane to a tab by id, so a test does not depend on which tab is focused.

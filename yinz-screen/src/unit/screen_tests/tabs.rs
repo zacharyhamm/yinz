@@ -1996,7 +1996,7 @@ fn tab_info_incarnation_changes_when_a_tab_id_is_reused() {
     let client = crate::ClientId::new(1);
     let mut screen = create_new_screen(size, true, true);
     let seen = |screen: &Screen, id| {
-        let tabs = screen.collect_tab_list(client).unwrap();
+        let tabs = screen.collect_tab_list();
         let tab = tabs.into_iter().find(|tab| tab.tab_id == id).unwrap();
         let listed = serde_json::to_value(screen.collect_pane_list(true).unwrap()).unwrap();
         let pane = listed

@@ -41,6 +41,68 @@ fn tabs_by_position(screen: &Screen) -> Vec<TabId> {
     tabs.into_iter().map(|tab| tab.id()).collect()
 }
 
+#[test]
+fn floating_pane_visibility_distinguishes_missing_tabs_from_repeated_requests() {
+    let mut harness = Harness::new();
+    let show = |tab_id, completion| ScreenInstruction::ShowFloatingPanes {
+        client_id: CLIENT,
+        tab_id,
+        completion,
+    };
+    let hide = |tab_id, completion| ScreenInstruction::HideFloatingPanes {
+        client_id: CLIENT,
+        tab_id,
+        completion,
+    };
+    let visible = |tab_id, completion| ScreenInstruction::AreFloatingPanesVisible {
+        client_id: CLIENT,
+        tab_id,
+        completion,
+    };
+    let missing = request(&mut harness, |c| visible(Some(MISSING), c));
+    assert_eq!(missing.error_message.as_deref(), Some("Tab not found"));
+    assert_eq!(missing.exit_status, None);
+    for change in [show, hide] {
+        let result = request(&mut harness, |c| change(Some(MISSING), c));
+        assert_eq!(result.exit_status, Some(1));
+        assert_eq!(result.error_message.as_deref(), Some("Tab not found"));
+    }
+    // There is no selectable floating pane yet.
+    assert_eq!(
+        request(&mut harness, |c| show(None, c)).exit_status,
+        Some(1)
+    );
+    add_pane_to_tab(
+        &mut harness.screen,
+        FIRST,
+        PaneId::Terminal(TerminalId::new(2)),
+        true,
+    );
+    harness
+        .screen
+        .core
+        .tabs
+        .get_mut(&FIRST)
+        .unwrap()
+        .hide_floating_panes();
+    for (change, expected) in [show, hide].into_iter().zip([true, false]) {
+        assert_eq!(
+            request(&mut harness, |c| change(None, c)).exit_status,
+            Some(0)
+        );
+        assert_eq!(
+            request(&mut harness, |c| change(Some(FIRST), c)).exit_status,
+            Some(2)
+        );
+        let result = request(&mut harness, |c| visible(None, c));
+        assert_eq!(result.stdout_message.as_deref(), expected.then_some("true"));
+        assert_eq!(
+            result.error_message.as_deref(),
+            (!expected).then_some("false")
+        );
+    }
+}
+
 fn into_second_group(screen: &mut Screen, tab: TabId) {
     screen.restore_tab_group(
         tab,
@@ -237,34 +299,33 @@ fn an_error_during_an_adoption_fails_it() {
 /// lose the rest.
 #[test]
 fn an_event_that_fails_when_replayed_does_not_lose_those_after_it() {
+    use super::paneless_plugins::mount_compact_tooltip;
+
     let mut harness = Harness::new();
-    harness.screen.core.bus.senders.to_screen = None;
-    let (response, answered) = crossbeam::channel::unbounded();
+    mount_compact_tooltip(&mut harness, 0, 1);
+    let plugin = PluginId::new(8);
+    let pane = PaneId::Plugin(plugin);
+    add_pane_to_tab(&mut harness.screen, FIRST, pane, false);
+    assert!(harness.has_pane(plugin));
+    // The cursor update schedules a render. Fail the pane tab report during
+    // that render. Closing a separate pane needs no further pane tab report.
+    harness.screen.core.reported_pane_tabs.clear();
+    harness.screen.core.bus.senders.to_plugin = None;
+    let (close, answered) = completion();
     let replayed = crate::screen::replay_pending_plugin_events(
         &mut harness.screen,
         vec![
-            ScreenInstruction::RequestPluginPermissions(
-                PluginId::new(1),
-                yinz_types::data::PluginPermission::new("plugin".into(), vec![]),
-            ),
-            ScreenInstruction::Multipane {
-                operation: yinz_types::multipane::MultipaneOperation::Create {
-                    children: [PaneId::Plugin(PluginId::new(1)); 2],
-                    split: yinz_types::multipane::MultipaneSplit {
-                        direction: yinz_types::multipane::MultipaneDirection::LeftRight,
-                        ratio: 5000,
-                    },
-                    placement: OverlayPlacement::default(),
-                    focus: None,
-                    min_cells: 0,
-                },
-                client_id: CLIENT,
-                response,
-            },
+            ScreenInstruction::ShowPluginCursor(plugin, CLIENT, Some((0, 0))),
+            ScreenInstruction::ClosePane(pane, Some(CLIENT), Some(close), None),
         ],
     );
-    assert!(replayed.is_err());
-    assert!(answered.try_recv().is_ok());
+    assert_eq!(
+        replayed.unwrap_err().to_string(),
+        "failed to report pane tabs"
+    );
+    assert!(!harness.has_pane(plugin));
+    let result = answer(answered);
+    assert!(result.error_message.is_none(), "{result:?}");
 }
 
 #[test]
@@ -428,7 +489,15 @@ fn plugin_dumps_use_the_attached_viewers_grid() {
                 assert!(captured.contains("visible"));
                 harness
                     .screen
-                    .dump_screen(None, CLIENT, full, pane_id, None, Some(UNREGISTERED), ansi)
+                    .dump_screen(yinz_bus::screen::DumpScreenRequest {
+                        file: None,
+                        client_id: CLIENT,
+                        full,
+                        pane_id,
+                        completion_tx: None,
+                        cli_client_id: Some(UNREGISTERED),
+                        ansi,
+                    })
                     .unwrap();
                 let output = server
                     .try_iter()

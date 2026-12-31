@@ -5927,15 +5927,14 @@ fn modal_overlay_placement_keeps_its_tab_and_only_focuses_its_requester() {
         let editor = PaneId::Terminal(TerminalId::new(9));
         screen
             .place_new_pane(
-                editor,
-                Some("Editor".into()),
-                None,
-                None,
-                NewPanePlacement::Overlay(OverlayPlacement::modal(None)),
-                false,
-                ClientTabIndexOrPaneId::TabIndexForClient(destination, CLIENT),
-                None,
-                false,
+                NewPaneRequest {
+                    initial_pane_title: Some("Editor".into()),
+                    new_pane_placement: NewPanePlacement::Overlay(OverlayPlacement::modal(None)),
+                    ..new_pane_request(
+                        editor,
+                        ClientTabIndexOrPaneId::TabIndexForClient(destination, CLIENT),
+                    )
+                },
                 &mut super::super::thread_main::PendingEvents::default(),
             )
             .unwrap();

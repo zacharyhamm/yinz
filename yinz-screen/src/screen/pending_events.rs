@@ -39,30 +39,8 @@ fn replay_event(
             screen.handle_move_tab(tab, direction, completion, pending)?;
         },
         ScreenInstruction::NewPane(request) => {
-            let NewPaneRequest {
-                pane_id: pid,
-                initial_pane_title: title,
-                hold_for_command: hold,
-                invoked_with,
-                new_pane_placement: placement,
-                start_suppressed: suppressed,
-                client_or_tab_index: target,
-                completion_tx: completion,
-                set_blocking: blocking,
-            } = *request;
             screen
-                .place_new_pane(
-                    pid,
-                    title,
-                    hold,
-                    invoked_with,
-                    placement,
-                    suppressed,
-                    target,
-                    completion,
-                    blocking,
-                    pending,
-                )
+                .place_new_pane(*request, pending)
                 .context("failed to replay pending pane placement")?;
         },
         ScreenInstruction::AgentReport(report, accepted_at) => {
@@ -203,6 +181,19 @@ pub(super) struct PendingEvents {
 }
 
 impl PendingEvents {
+    pub(super) fn defer_pane_placement(&mut self, request: NewPaneRequest) {
+        self.waiting_for_tab
+            .push(ScreenInstruction::NewPane(Box::new(request)));
+    }
+
+    pub(super) fn replay_for_pane(&mut self, screen: &mut Screen, id: PaneId) {
+        if let Some(events) = self.waiting_for_pane.remove(&id) {
+            for event in events {
+                replay_pending_pane_event(screen, event, self).non_fatal();
+            }
+        }
+    }
+
     pub(super) fn remove_client_plugin_output(&mut self, client_id: ClientId) {
         self.waiting_for_pane.retain(|_, events| {
             events.retain_mut(|event| match event {

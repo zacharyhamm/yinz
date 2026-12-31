@@ -539,15 +539,13 @@ fn a_new_floating_terminal_without_room_is_rejected_once() {
     short
         .screen
         .place_new_pane(
-            PaneId::Terminal(terminal),
-            None,
-            None,
-            None,
-            NewPanePlacement::Floating(None),
-            false,
-            ClientTabIndexOrPaneId::ClientId(SHORT_TAB_CLIENT),
-            None,
-            false,
+            NewPaneRequest {
+                new_pane_placement: NewPanePlacement::Floating(None),
+                ..new_pane_request(
+                    PaneId::Terminal(terminal),
+                    ClientTabIndexOrPaneId::ClientId(SHORT_TAB_CLIENT),
+                )
+            },
             &mut Default::default(),
         )
         .unwrap();

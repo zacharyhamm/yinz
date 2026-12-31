@@ -4,22 +4,17 @@
 //! of what is asserted here was ever about it.
 
 use super::*;
+use yinz_types::data::TabInfo;
 use yinz_types::internal_ids::PluginId;
 use yinz_types::internal_ids::TabId;
 use yinz_types::internal_ids::TabNumber;
 
-#[test]
-fn tab_updates_rank_previous_focus_for_each_client_only() {
-    let mut screen = create_non_mirrored_screen(Size { cols: 80, rows: 24 });
-    for (pid, id) in [(1, 7), (2, 4), (3, 9)] {
-        new_tab(&mut screen, pid, TabId::new(id));
-    }
-    let first = ClientId::new(1);
-    let other = ClientId::new(2);
-    screen.add_client(other).unwrap();
-    screen.go_to_tab(TabNumber::new(1), other).unwrap();
+fn tab_updates(
+    screen: &mut Screen,
+    clients: &[ClientId],
+) -> (Vec<TabInfo>, HashMap<ClientId, Vec<TabInfo>>) {
     let plugin = PluginId::new(99);
-    for client in [first, other] {
+    for &client in clients {
         screen
             .core
             .background_plugin_subscriptions
@@ -32,26 +27,79 @@ fn tab_updates_rank_previous_focus_for_each_client_only() {
         .senders
         .replace_to_plugin(SenderWithContext::new(sender));
     let session = screen.generate_and_report_tab_state().unwrap();
-    assert!(session.iter().all(|tab| tab.focus_history_rank.is_none()));
     let (PluginInstruction::Update(updates), _) = receiver.try_recv().unwrap() else {
         panic!("expected tab updates");
     };
+    let by_client = updates
+        .into_iter()
+        .filter_map(|(pid, cid, event)| match event {
+            Event::TabUpdate(tabs) if pid == Some(plugin) => Some((cid.unwrap(), tabs)),
+            _ => None,
+        })
+        .collect();
+    (session, by_client)
+}
+
+#[test]
+fn tab_updates_rank_previous_focus_for_each_client_only() {
+    let mut screen = create_non_mirrored_screen(Size { cols: 80, rows: 24 });
+    for (pid, id) in [(1, 7), (2, 4), (3, 9)] {
+        new_tab(&mut screen, pid, TabId::new(id));
+    }
+    let first = ClientId::new(1);
+    let other = ClientId::new(2);
+    screen.add_client(other).unwrap();
+    screen.go_to_tab(TabNumber::new(1), other).unwrap();
+    screen
+        .core
+        .tabs
+        .get_mut(&TabId::new(7))
+        .unwrap()
+        .set_bell_flashing(true);
+    let (session, by_client) = tab_updates(&mut screen, &[first, other]);
+    assert_eq!(session, screen.collect_tab_list());
+    assert!(session.iter().all(|tab| tab.title.is_none()));
+    assert!(session.iter().all(|tab| tab.focus_history_rank.is_none()));
+    assert!(session[0].active && !session[0].is_flashing_bell);
+    assert_eq!(session[0].other_focused_clients, [other]);
     let ranks = |client| {
-        let tabs = updates
+        by_client[&client]
             .iter()
-            .find_map(|(pid, cid, event)| match event {
-                Event::TabUpdate(tabs) if *pid == Some(plugin) && *cid == Some(client) => {
-                    Some(tabs)
-                },
-                _ => None,
-            })
-            .unwrap();
-        tabs.iter()
             .map(|tab| tab.focus_history_rank)
             .collect::<Vec<_>>()
     };
     assert_eq!(ranks(first), [Some(0), Some(1), None]);
     assert_eq!(ranks(other), [None, Some(0), Some(1)]);
+    let viewed = &by_client[&first][0];
+    assert!(!viewed.active && viewed.is_flashing_bell);
+    assert!(viewed.title.is_some());
+    assert_eq!(viewed.other_focused_clients, [other]);
+    assert_eq!(
+        viewed.other_focused_client_slots,
+        session[0].other_focused_client_slots
+    );
+    let focused = &by_client[&other][0];
+    assert!(focused.active && !focused.is_flashing_bell);
+    assert!(focused.other_focused_clients.is_empty());
+    assert!(focused.other_focused_client_slots.is_empty());
+}
+
+#[test]
+fn mirrored_tab_updates_keep_both_viewers_in_the_session_only() {
+    let mut screen = create_new_screen(Size { cols: 80, rows: 24 }, false, false);
+    new_tab(&mut screen, 1, TabId::new(0));
+    let clients = [ClientId::new(1), ClientId::new(2)];
+    screen.add_client(clients[1]).unwrap();
+    let (session, by_client) = tab_updates(&mut screen, &clients);
+    assert_eq!(session, screen.collect_tab_list());
+    assert_eq!(session[0].other_focused_client_slots.len(), clients.len());
+    for client in clients {
+        assert!(session[0].other_focused_clients.contains(&client));
+        let tab = &by_client[&client][0];
+        assert!(tab.active);
+        assert!(tab.other_focused_clients.is_empty());
+        assert!(tab.other_focused_client_slots.is_empty());
+    }
 }
 
 #[test]

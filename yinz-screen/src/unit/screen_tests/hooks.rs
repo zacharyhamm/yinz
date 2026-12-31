@@ -882,15 +882,15 @@ fn claiming_an_agent_launch_fires_start_only_when_installation_adds_identity() {
         }));
         screen
             .place_new_pane(
-                PaneId::Terminal(TERMINAL_2),
-                None,
-                (!identified).then(RunCommand::default),
-                placeholder.clone(),
-                NewPanePlacement::default(),
-                false,
-                ClientTabIndexOrPaneId::TabIndexNoFocus(TabId::new(0)),
-                Some(completion),
-                false,
+                NewPaneRequest {
+                    hold_for_command: (!identified).then(RunCommand::default),
+                    invoked_with: placeholder.clone(),
+                    completion_tx: Some(completion),
+                    ..new_pane_request(
+                        PaneId::Terminal(TERMINAL_2),
+                        ClientTabIndexOrPaneId::TabIndexNoFocus(TabId::new(0)),
+                    )
+                },
                 &mut Default::default(),
             )
             .unwrap();

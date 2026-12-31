@@ -2550,22 +2550,13 @@ impl Tab {
     pub fn is_fullscreen_active(&self) -> bool {
         self.tiled_panes.fullscreen_is_active() || self.floating_panes.fullscreen_is_active()
     }
-    /// Whether *something* is drawn over the tab bar and the status bar.
-    ///
-    /// The overlays are in here, unlike in `is_fullscreen_active` above: this is a question about
-    /// what is painted, which an expanded overlay is as much a part of as a fullscreen tiled pane.
-    /// The readers that mean "the tiled layout is collapsed" ask `tiled_panes` directly, and the
-    /// one that means "this guest pane's own fullscreen" asks `tiled_or_floating_fullscreen`
-    /// below - which is why this pair is at present read only by the tests that assert it.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Whether any layer, including an expanded overlay, covers the tab and status bars.
     pub fn fullscreen_covers_ui(&self) -> bool {
         self.tiled_panes.fullscreen_covers_ui()
             || self.floating_panes.fullscreen_covers_ui()
             || self.overlay_panes.fullscreen_covers_ui()
     }
-    /// The pane a fullscreen is drawn for, whichever collection holds it - the tab-wide question,
-    /// as `fullscreen_covers_ui` above is. See its note on who reads them.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// The fullscreen pane across all layers, including overlays.
     pub fn fullscreen_pane_id(&self) -> Option<PaneId> {
         self.overlay_panes
             .fullscreen_pane_id()

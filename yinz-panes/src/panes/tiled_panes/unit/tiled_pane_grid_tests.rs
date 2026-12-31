@@ -112,6 +112,66 @@ fn grid_of(panes: &mut Panes) -> TiledPaneGrid<'_, MockPane<GridState>> {
     TiledPaneGrid::new(panes, &HashSet::new(), AREA, AREA)
 }
 
+#[test]
+fn direct_neighbors_must_fit_and_reach_both_ends_of_the_side() {
+    for direction in DIRECTIONS {
+        // Two neighbors meet at 30. Vary the far edge of the second one.
+        for end in [45, 50, 55] {
+            let regions = if direction.is_horizontal() {
+                [
+                    region(&[1], (0, 10), (50, 40)),
+                    region(&[2], (50, 10), (50, 20)),
+                    region(&[3], (50, 30), (50, end - 30)),
+                ]
+            } else {
+                [
+                    region(&[1], (10, 0), (40, 30)),
+                    region(&[2], (10, 30), (20, 30)),
+                    region(&[3], (30, 30), (end - 30, 30)),
+                ]
+            };
+            let mut panes = panes_in(&regions.map(|region| region.facing(direction)));
+            let grid = grid_of(&mut panes);
+            let mut neighbors = grid.direct_neighboring_pane_ids(&terminal(1), direction);
+            neighbors.sort_unstable();
+            if end == 50 {
+                assert_eq!(neighbors, [terminal(2), terminal(3)], "{direction:?}");
+            } else {
+                assert!(neighbors.is_empty(), "{direction:?}, end {end}");
+            }
+        }
+    }
+}
+
+#[test]
+fn closing_prefers_selectable_neighbors_in_left_right_up_down_order() {
+    let mut panes = panes_in(&[
+        region(&[1], (30, 20), (40, 20)),
+        region(&[2], (0, 20), (30, 20)),
+        region(&[3], (70, 20), (30, 20)),
+        region(&[4], (30, 0), (40, 20)),
+        region(&[5], (30, 40), (40, 20)),
+    ]);
+    let mut expected = vec![
+        (vec![terminal(2)], SplitDirection::Horizontal),
+        (vec![terminal(3)], SplitDirection::Horizontal),
+        (vec![terminal(4)], SplitDirection::Vertical),
+        (vec![terminal(5)], SplitDirection::Vertical),
+    ];
+    for id in 2..=5 {
+        assert_eq!(
+            grid_of(&mut panes).find_panes_to_grow(terminal(1)).unwrap(),
+            expected
+        );
+        panes.get_mut(&terminal(id)).unwrap().set_selectable(false);
+        expected.remove(0);
+    }
+    assert!(grid_of(&mut panes)
+        .find_panes_to_grow(terminal(1))
+        .unwrap()
+        .is_empty());
+}
+
 /// Every cell of the area belongs to exactly one pane.
 fn assert_tiled(panes: &Panes, area: Size, what: &str) {
     let mut owners: HashMap<(usize, usize), PaneId> = HashMap::new();
@@ -512,8 +572,8 @@ fn stack_without_flexible_member_uses_complete_height_for_borders() {
         grid.horizontal_borders(&[first.id, last.id]),
         HashSet::from([3, 6])
     );
-    assert!(grid.pane_is_between_horizontal_borders(&last.id, 3, 6));
-    assert!(!grid.pane_is_between_horizontal_borders(&last.id, 4, 6));
+    assert!(grid.pane_is_between_borders(&last.id, SplitDirection::Horizontal, 3..6));
+    assert!(!grid.pane_is_between_borders(&last.id, SplitDirection::Horizontal, 4..6));
 }
 
 #[test]
@@ -647,8 +707,9 @@ fn missing_geometry_is_ignored_by_resize_and_border_checks() {
         Viewport::default(),
     );
     let missing = PaneId::Terminal(crate::TerminalId::new(99));
-    assert!(grid.can_reduce_pane_width(&missing, 5.0).is_err());
-    assert!(grid.can_reduce_pane_height(&missing, 5.0).is_err());
+    for along in [SplitDirection::Horizontal, SplitDirection::Vertical] {
+        assert!(grid.can_reduce_pane(&missing, along, 5.0).is_err());
+    }
     for resize in [Resize::Increase, Resize::Decrease] {
         let strategy = ResizeStrategy::new(resize, Some(Direction::Down));
         assert!(grid
@@ -657,8 +718,8 @@ fn missing_geometry_is_ignored_by_resize_and_border_checks() {
     }
     assert!(!grid.is_inside_viewport(&missing));
     assert!(grid.vertical_borders(&[missing]).is_empty());
-    assert!(!grid.pane_is_between_horizontal_borders(&missing, 0, 20));
-    assert!(!grid.pane_is_between_vertical_borders(&missing, 0, 80));
+    assert!(!grid.pane_is_between_borders(&missing, SplitDirection::Horizontal, 0..20));
+    assert!(!grid.pane_is_between_borders(&missing, SplitDirection::Vertical, 0..80));
     assert!(grid.horizontal_borders(&[missing]).is_empty());
     assert!(grid.find_panes_to_grow(missing).unwrap().is_empty());
     assert!(!grid.fill_space_over_pane(missing));

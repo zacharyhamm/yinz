@@ -50,6 +50,21 @@ use std::{
     time::Instant,
 };
 
+/// The grid, stacks and resizer share references to the same visible panes.
+type PaneRefs<'a, G> = Rc<RefCell<HashMap<PaneId, &'a mut G>>>;
+
+fn visible_pane_refs<'a, G: ?Sized>(
+    panes: impl IntoIterator<Item = (&'a PaneId, &'a mut Box<G>)>,
+    hidden: &HashSet<PaneId>,
+) -> PaneRefs<'a, G> {
+    let panes = panes
+        .into_iter()
+        .filter(|(id, _)| !hidden.contains(id))
+        .map(|(id, pane)| (*id, pane.as_mut()))
+        .collect();
+    Rc::new(RefCell::new(panes))
+}
+
 /// Where the tiled panes are: each rectangle with the panes in it, from top to bottom. A stack is
 /// one rectangle, whatever its ID and whichever of its members is open, because dissolving the
 /// stack lists and forming them again changes those.
@@ -1146,13 +1161,14 @@ impl TiledPanes {
         let mut region = self.panes.get(&anchor)?.position_and_size();
         let mut titles = 0;
         if region.is_stacked() {
-            let mut stack = StackedPanes::new_from_btreemap(&mut self.panes, &self.panes_to_hide);
-            region = stack.position_and_size_of_stack(&anchor)?;
+            let stack = StackedPanes::new_from_btreemap(&mut self.panes, &self.panes_to_hide);
+            let (bounds, members) = stack.stack_geometry(&anchor)?;
+            region = bounds;
             // A fixed-height stack stays pinned to the rows it spans.
             if region.rows.is_fixed() {
                 return None;
             }
-            titles = stack.min_stack_height(&anchor).ok()?.checked_sub(1)?;
+            titles = members.checked_sub(1)?;
         }
         let (old, new) = split(direction, &region)?;
         let fits = match direction {
@@ -1485,16 +1501,9 @@ impl TiledPanes {
                 .map(|(client_id, pane_id)| (*client_id, *pane_id))
                 .collect()
         };
-        let (stacked_pane_ids_under_flexible_pane, stacked_pane_ids_over_flexible_pane) = {
-            StackedPanes::new_from_btreemap(&mut self.panes, &self.panes_to_hide)
-                .stacked_pane_ids_under_and_over_flexible_panes()
-                .with_context(err_context)?
-        };
-        let (stacked_pane_ids_on_top_of_stacks, stacked_pane_ids_on_bottom_of_stacks) = {
-            StackedPanes::new_from_btreemap(&mut self.panes, &self.panes_to_hide)
-                .stacked_pane_ids_on_top_and_bottom_of_stacks()
-                .with_context(err_context)?
-        };
+        let stack_positions = StackedPanes::new_from_btreemap(&mut self.panes, &self.panes_to_hide)
+            .stack_positions()
+            .with_context(err_context)?;
         let selectable_pane_count = self.panes.iter().filter(|(_, p)| p.selectable()).count();
         for (kind, pane) in self.panes.iter_mut() {
             match kind {
@@ -1513,14 +1522,10 @@ impl TiledPanes {
             }
 
             if !self.panes_to_hide.contains(&pane.pid()) {
-                let pane_is_stacked_under =
-                    stacked_pane_ids_under_flexible_pane.contains(&pane.pid());
-                let pane_is_stacked_over =
-                    stacked_pane_ids_over_flexible_pane.contains(&pane.pid());
-                let pane_is_on_top_of_stack =
-                    stacked_pane_ids_on_top_of_stacks.contains(&pane.pid());
-                let pane_is_on_bottom_of_stack =
-                    stacked_pane_ids_on_bottom_of_stacks.contains(&pane.pid());
+                let pane_is_stacked_under = stack_positions.below.contains(&pane.pid());
+                let pane_is_stacked_over = stack_positions.above.contains(&pane.pid());
+                let pane_is_on_top_of_stack = stack_positions.top.contains(&pane.pid());
+                let pane_is_on_bottom_of_stack = stack_positions.bottom.contains(&pane.pid());
                 let pane_is_no_ui_fullscreen = self.fullscreen_covers_ui.get()
                     && self.fullscreen_is_active == Some(pane.pid());
                 let should_draw_pane_frames =
@@ -2780,8 +2785,9 @@ impl TiledPanes {
     pub fn stacked_pane_ids_under_and_over_flexible_panes(
         &mut self,
     ) -> Result<(HashSet<PaneId>, HashSet<PaneId>)> {
-        StackedPanes::new_from_btreemap(&mut self.panes, &self.panes_to_hide)
-            .stacked_pane_ids_under_and_over_flexible_panes()
+        let positions = StackedPanes::new_from_btreemap(&mut self.panes, &self.panes_to_hide)
+            .stack_positions()?;
+        Ok((positions.below, positions.above))
     }
 }
 

@@ -37,15 +37,7 @@ fn place_terminal(harness: &mut Harness, pane: PaneId) {
     harness
         .screen
         .place_new_pane(
-            pane,
-            None,
-            None,
-            None,
-            NewPanePlacement::default(),
-            false,
-            ClientTabIndexOrPaneId::ClientId(ClientId::new(1)),
-            None,
-            false,
+            new_pane_request(pane, ClientTabIndexOrPaneId::ClientId(ClientId::new(1))),
             &mut harness.pending,
         )
         .unwrap();

@@ -326,19 +326,7 @@ pub(super) fn process_instruction(
         }
     }
 
-    // The same conversion applies to exits replayed after layout application.
-    let event = match event {
-        ScreenInstruction::CloseSelf(plugin, client) => {
-            screen.close_self_instruction(plugin, client)
-        },
-        ScreenInstruction::ClosePane(id, None, None, status) => {
-            match screen.replacement_exit_command(id) {
-                Some(command) => ScreenInstruction::HoldPane(id, status, command),
-                None => ScreenInstruction::ClosePane(id, None, None, status),
-            }
-        },
-        event => event,
-    };
+    let event = screen.resolve_close_instruction(event);
     'instruction: {
         // An instruction naming a headless plugin's pane is answered here: it has none.
         let Some(event) = screen.settle_headless_target(event) else {
