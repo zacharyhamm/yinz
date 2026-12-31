@@ -32,10 +32,8 @@ impl Grid {
                         .iter()
                         .flat_map(|x| str::from_utf8(x))
                         .collect::<Vec<&str>>()
-                        .join(";")
-                        .trim()
-                        .to_owned();
-                    self.set_title(title);
+                        .join(";");
+                    self.set_title(title.trim());
                 }
             },
 

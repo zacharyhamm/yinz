@@ -77,7 +77,12 @@ use yinz_types::input::options::DEFAULT_WORD_SEPARATORS;
 /// The ECMA-48 default; HTS/TBC (`set_horizontal_tabstop`, `clear_tabstop`)
 /// let an application move them.
 const TABSTOP_WIDTH: usize = 8;
-pub const MAX_TITLE_STACK_SIZE: usize = 1000;
+pub const MAX_TITLE_STACK_SIZE: usize = 64;
+const MAX_TITLE_BYTES: usize = 4 * 1024;
+
+fn bounded_title(title: &str) -> String {
+    title[..title.floor_char_boundary(MAX_TITLE_BYTES)].to_owned()
+}
 
 const BASE64_DECODER: GeneralPurpose = GeneralPurpose::new(
     &BASE64_STANDARD_ALPHABET,
@@ -4552,6 +4557,7 @@ impl Grid {
         self.set_scroll_region_to_viewport_size();
         self.application_fg = None;
         self.application_bg = None;
+        self.title_stack.clear();
         self.osc133_markers_seen = false;
         self.osc7_payload = None;
         self.kitty.parser.abort_pending();
@@ -4618,14 +4624,14 @@ impl Grid {
         self.preceding_char = Some(terminal_character);
     }
 
-    fn set_title(&mut self, title: String) {
-        self.title = Some(title);
+    fn set_title(&mut self, title: &str) {
+        self.title = Some(bounded_title(title));
     }
     fn push_current_title_to_stack(&mut self) {
-        if self.title_stack.len() > MAX_TITLE_STACK_SIZE {
-            self.title_stack.remove(0);
-        }
         if let Some(title) = &self.title {
+            if self.title_stack.len() == MAX_TITLE_STACK_SIZE {
+                self.title_stack.remove(0);
+            }
             self.title_stack.push(title.clone());
         }
     }

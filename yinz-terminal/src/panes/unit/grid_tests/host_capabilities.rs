@@ -84,6 +84,34 @@ fn osc_52_write_is_not_forwarded() {
 }
 
 #[test]
+fn oversized_osc_52_is_dropped_whole_and_parsing_resumes_after_bel_or_st() {
+    let payload = vec![b'A'; 16 * 1024 * 1024];
+    for terminator in [b"\x07".as_slice(), b"\x1b\\"] {
+        let mut grid = new_grid_for_forwarding_test();
+        let mut parser = vte::Parser::new();
+        parser.advance(&mut grid, b"\x1b]52;c;");
+        parser.advance(&mut grid, &payload);
+        parser.advance(&mut grid, b";52;c;YQ==");
+        parser.advance(&mut grid, terminator);
+        assert!(grid.pending_clipboard_updates.is_empty());
+        parser.advance(&mut grid, b"text\x1b]52;c;Yg==\x07");
+        assert_eq!(row_text(&grid.viewport[0]).trim_end(), "text");
+        assert_eq!(grid.pending_clipboard_updates, ["b"]);
+    }
+}
+
+#[test]
+fn osc_52_delivers_a_six_mib_copy_intact() {
+    let copy = "abc".repeat(2 * 1024 * 1024);
+    let mut grid = new_grid_for_forwarding_test();
+    let mut parser = vte::Parser::new();
+    parser.advance(&mut grid, b"\x1b]52;c;");
+    parser.advance(&mut grid, BASE64_ENCODER.encode(&copy).as_bytes());
+    parser.advance(&mut grid, b"\x07");
+    assert_eq!(grid.pending_clipboard_updates, [copy]);
+}
+
+#[test]
 fn osc_52_writes_queue_every_value_including_empty_and_repeated_content() {
     let mut grid = new_grid_for_forwarding_test();
     let mut parser = vte::Parser::new();

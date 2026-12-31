@@ -22,6 +22,49 @@ fn grid(content: &[u8]) -> Grid {
 }
 
 #[test]
+fn restore_bounds_legacy_titles_and_keeps_the_newest_stack_entries() {
+    let mut snapshot = grid(b"").migration_state().unwrap();
+    let title = "界".repeat(5000);
+    snapshot["title"] = serde_json::json!(title);
+    let stack: Vec<_> = (0..100).map(|n| format!("{n:02}{title}")).collect();
+    snapshot["title_stack"] = serde_json::json!(stack);
+
+    let mut restored = grid(b"");
+    restored.restore_migration_state(snapshot).unwrap();
+    assert_eq!(restored.title(), Some(&title[..4095]));
+    assert!(restored.title.as_ref().unwrap().capacity() <= 4096);
+    assert_eq!(restored.title_stack.len(), 64);
+    for (saved, original) in restored.title_stack.iter().zip(&stack[36..]) {
+        assert_eq!(saved, &original[..4094]);
+        assert!(saved.capacity() <= 4096);
+    }
+}
+
+#[test]
+fn restore_replays_legacy_prompt_markers_in_column_order() {
+    use Osc133MarkerKind::{Input, Prompt};
+    let mut original = grid(b"\x1b]133;A\x07");
+    let prompt = Osc133Marker {
+        column: 0,
+        kind: Prompt,
+    };
+    let input = Osc133Marker {
+        column: 0,
+        kind: Input,
+    };
+    let later = Osc133Marker {
+        column: 2,
+        kind: Input,
+    };
+    original.viewport[0].osc133_markers = vec![later, prompt, input, prompt];
+    let mut restored = grid(b"");
+    restored
+        .restore_migration_state(original.migration_state().unwrap())
+        .unwrap();
+    assert_eq!(restored.viewport[0].osc133_markers, [input, prompt, later]);
+}
+
+#[test]
 fn origin_relative_addressing_survives_snapshot_and_web_replay() {
     let original = grid(b"\x1b[2;4r\x1b[?6h\x1b[2;7H");
     let snapshot = original.migration_state().unwrap();

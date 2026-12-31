@@ -44,6 +44,8 @@ pub use params::{Params, ParamsIter};
 const MAX_INTERMEDIATES: usize = 2;
 const MAX_OSC_PARAMS: usize = 16;
 const MAX_OSC_RAW: usize = 1024;
+#[cfg(feature = "std")]
+const MAX_OSC_BYTES: usize = 16 * 1024 * 1024;
 
 /// Parser for raw _VTE_ protocol which delegates actions to a [`Perform`]
 ///
@@ -66,6 +68,10 @@ pub struct Parser<const OSC_RAW_BUF_SIZE: usize = MAX_OSC_RAW> {
     osc_raw: ArrayVec<u8, OSC_RAW_BUF_SIZE>,
     #[cfg(feature = "std")]
     osc_raw: Vec<u8>,
+    /// Includes separators. A count above the limit means discard until termination.
+    #[cfg(feature = "std")]
+    #[cfg_attr(feature = "serde", serde(default))]
+    osc_bytes: usize,
     osc_params: [(usize, usize); MAX_OSC_PARAMS],
     osc_num_params: usize,
     ignoring: bool,
@@ -93,6 +99,22 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
                 || matches!(str::from_utf8(&self.partial_utf8[..self.partial_utf8_len]),
                     Err(error) if error.valid_up_to() == 0 && error.error_len().is_none()))
             && self.params.valid_continuation()
+    }
+
+    /// Apply the OSC limit to an older snapshot after validating its original indices.
+    #[cfg(feature = "std")]
+    pub fn restore_osc_limit(&mut self) {
+        self.osc_bytes = self.osc_bytes.max(self.osc_raw.len() + self.osc_num_params);
+        if self.osc_bytes > MAX_OSC_BYTES {
+            self.discard_osc();
+        }
+    }
+
+    #[cfg(feature = "std")]
+    fn discard_osc(&mut self) {
+        self.osc_raw = Vec::new();
+        self.osc_num_params = 0;
+        self.osc_bytes = MAX_OSC_BYTES + 1;
     }
 
     /// Create a new Parser with a custom size for the Operating System Command
@@ -424,7 +446,6 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
     #[inline(always)]
     fn advance_osc_string<P: Perform>(&mut self, performer: &mut P, byte: u8) {
         match byte {
-            0x00..=0x06 | 0x08..=0x17 | 0x19 | 0x1C..=0x1F => (),
             0x07 => {
                 self.osc_end(performer, byte);
                 self.state = State::Ground
@@ -439,16 +460,27 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
                 self.reset_params();
                 self.state = State::Escape
             },
-            0x3B => {
-                #[cfg(not(feature = "std"))]
+            _ => {
+                #[cfg(feature = "std")]
                 {
-                    if self.osc_raw.is_full() {
+                    if self.osc_bytes == MAX_OSC_BYTES {
+                        self.discard_osc();
+                    }
+                    if self.osc_bytes > MAX_OSC_BYTES {
                         return;
                     }
+                    self.osc_bytes += 1;
                 }
-                self.action_osc_put_param()
+                #[cfg(not(feature = "std"))]
+                if self.osc_raw.is_full() {
+                    return;
+                }
+                match byte {
+                    0x00..=0x1F => (),
+                    0x3B => self.action_osc_put_param(),
+                    _ => self.osc_raw.push(byte),
+                }
             },
-            _ => self.action_osc_put(byte),
         }
     }
 
@@ -568,21 +600,18 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
         self.osc_num_params += 1;
     }
 
-    #[inline(always)]
-    fn action_osc_put(&mut self, byte: u8) {
-        #[cfg(not(feature = "std"))]
-        {
-            if self.osc_raw.is_full() {
-                return;
-            }
-        }
-        self.osc_raw.push(byte);
-    }
-
     fn osc_end<P: Perform>(&mut self, performer: &mut P, byte: u8) {
+        #[cfg(feature = "std")]
+        if core::mem::take(&mut self.osc_bytes) > MAX_OSC_BYTES {
+            return;
+        }
         self.action_osc_put_param();
         self.osc_dispatch(performer, byte);
         self.osc_raw.clear();
+        #[cfg(feature = "std")]
+        if self.osc_raw.capacity() > MAX_OSC_RAW {
+            self.osc_raw = Vec::new();
+        }
         self.osc_num_params = 0;
     }
 
@@ -983,6 +1012,48 @@ mod tests {
             },
             _ => panic!("expected osc sequence"),
         }
+    }
+
+    #[test]
+    #[cfg(feature = "std")]
+    fn osc_releases_large_buffers_at_termination_or_immediately_on_overflow() {
+        let mut parser = Parser::new();
+        let mut dispatcher = Dispatcher::default();
+        let payload = vec![b'x'; MAX_OSC_BYTES - 2];
+        for suffix in [b"\x07".as_slice(), b";", b"x"] {
+            parser.advance(&mut dispatcher, b"\x1b]2;");
+            parser.advance(&mut dispatcher, &payload);
+            assert_eq!(parser.osc_raw.len(), MAX_OSC_BYTES - 1);
+            parser.advance(&mut dispatcher, suffix);
+            assert_eq!(parser.osc_raw.capacity(), 0);
+            assert!(parser.valid_continuation());
+            if suffix == b"\x07" {
+                assert!(matches!(&dispatcher.dispatched[..],
+                    [Sequence::Osc(params, true)] if params[1] == payload));
+                dispatcher.dispatched.clear();
+            } else {
+                parser.advance(&mut dispatcher, b"2;ignored\x07");
+                assert!(dispatcher.dispatched.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "std")]
+    fn oversized_legacy_osc_is_validated_before_discarding() {
+        let mut parser = Parser::new();
+        let mut dispatcher = Dispatcher::default();
+        parser.advance(&mut dispatcher, b"\x1b]2;");
+        parser.osc_bytes = 0;
+        parser.osc_raw.resize(MAX_OSC_BYTES + 1, b'x');
+        parser.osc_params[0].1 = MAX_OSC_BYTES + 2;
+        assert!(!parser.valid_continuation());
+        parser.osc_params[0].1 = 1;
+        assert!(parser.valid_continuation());
+        parser.restore_osc_limit();
+        assert_eq!(parser.osc_raw.capacity(), 0);
+        parser.advance(&mut dispatcher, b"\x07");
+        assert!(dispatcher.dispatched.is_empty());
     }
 
     #[test]

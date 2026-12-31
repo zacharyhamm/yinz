@@ -299,7 +299,9 @@ impl RowState {
             row.edge = row::RowEdge::GoesOn;
         }
         row.bg_color = self.bg_color;
-        row.osc133_markers = self.markers;
+        for marker in self.markers {
+            row.add_osc133_marker(marker.column, marker.kind);
+        }
         row.placeholder_marks = self
             .placeholders
             .into_iter()
@@ -763,7 +765,11 @@ impl Grid {
         self.scroll_region = state.scroll_region;
         self.active_charset = state.active_charset;
         self.preceding_char = state.preceding_char;
-        self.title_stack = state.title_stack;
+        let first = state.title_stack.len().saturating_sub(MAX_TITLE_STACK_SIZE);
+        self.title_stack = state.title_stack[first..]
+            .iter()
+            .map(|title| bounded_title(title))
+            .collect();
         self.cursor_key_mode = state.cursor_key_mode;
         self.bracketed_paste_mode = state.bracketed_paste_mode;
         self.origin_mode = state.origin_mode;
@@ -790,7 +796,7 @@ impl Grid {
             )
             .map_err(|e| anyhow!(e))?;
         self.advance_program_status_revision();
-        self.title = state.title;
+        self.title = state.title.as_deref().map(bounded_title);
         self.is_scrolled = state.is_scrolled;
         self.ring_bell = state.ring_bell;
         // The snapshot counts rows that are left out here if they are too many.

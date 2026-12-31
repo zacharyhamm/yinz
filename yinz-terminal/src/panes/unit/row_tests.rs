@@ -35,6 +35,44 @@ pub(super) fn record_width_scan(cells: usize) {
 }
 
 #[test]
+fn repeated_markers_move_to_the_end_of_their_column_only() {
+    use Osc133MarkerKind::{Input, Output, Prompt};
+    let mut row = row_of("abc");
+    row.add_osc133_marker(2, Output);
+    row.add_osc133_marker(1, Prompt);
+    row.add_osc133_marker(0, Prompt);
+    row.add_osc133_marker(1, Input);
+    for _ in 0..10_000 {
+        row.add_osc133_marker(1, Prompt);
+    }
+    assert_eq!(
+        row.osc133_markers
+            .iter()
+            .map(|m| (m.column, m.kind))
+            .collect::<Vec<_>>(),
+        [(0, Prompt), (1, Input), (1, Prompt), (2, Output)]
+    );
+}
+
+#[test]
+fn reflow_deduplicates_markers_at_joins_and_clamped_line_ends() {
+    use Osc133MarkerKind::{Input, Prompt};
+    let mut row = row_of("a");
+    row.add_osc133_marker(1, Prompt);
+    row.add_osc133_marker(1, Input);
+    let mut next = row_of("b");
+    next.add_osc133_marker(0, Prompt);
+    next.add_osc133_marker(1, Input);
+    next.add_osc133_marker(2, Input);
+    row.append(&mut next);
+    assert_eq!(row.osc133_markers.len(), 4);
+    let parts = row.split_to_rows_of_length(1);
+    assert_eq!(parts[0].osc133_markers[0].kind, Input);
+    assert_eq!(parts[0].osc133_markers[1].kind, Prompt);
+    assert_eq!(parts[1].osc133_markers.len(), 1);
+}
+
+#[test]
 fn wrapping_a_long_annotated_line_does_not_rescan_the_text_for_each_marker() {
     const WIDTH: usize = 80;
     const ROWS: usize = 128;

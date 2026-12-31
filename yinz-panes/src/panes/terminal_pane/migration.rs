@@ -126,11 +126,12 @@ impl TerminalPane {
         if state.version != 2 {
             return Err("unsupported pane migration snapshot version".into());
         }
-        let parser: vte::Parser = serde_json::from_value(state.parser)
+        let mut parser: vte::Parser = serde_json::from_value(state.parser)
             .map_err(|e| format!("decode parser continuation: {e}"))?;
         if !parser.valid_continuation() {
             return Err("invalid terminal parser continuation".into());
         }
+        parser.restore_osc_limit();
         if !theme_input::valid_partial(&state.partial_theme_marker) {
             return Err("invalid agent theme marker continuation".into());
         }

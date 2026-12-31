@@ -1524,6 +1524,28 @@ fn csi_2031_dollar_p_when_enabled_replies_set() {
 }
 
 #[test]
+fn title_stack_keeps_the_newest_64_bounded_titles_until_reset() {
+    let mut parser = vte::Parser::new();
+    let mut grid = new_grid_for_forwarding_test();
+    let prefix = "x".repeat(4095);
+    let title = format!("{prefix}界{}", "y".repeat(64 * 1024));
+    parser.advance(&mut grid, format!("\x1b]2;{title}\x07\x1b[22t").as_bytes());
+    assert_eq!(grid.title(), Some(prefix.as_str()));
+    assert!(grid.title.as_ref().unwrap().capacity() <= 4096);
+    assert_eq!(grid.title_stack, [prefix]);
+
+    for n in 0..100 {
+        parser.advance(&mut grid, format!("\x1b]0;{n}\x07\x1b[22t").as_bytes());
+    }
+    assert_eq!(grid.title_stack.len(), 64);
+    assert_eq!(grid.title_stack[0], "36");
+    assert_eq!(grid.title_stack[63], "99");
+    parser.advance(&mut grid, b"\x1bc\x1b]2;new\x07\x1b[23t");
+    assert!(grid.title_stack.is_empty());
+    assert_eq!(grid.title(), Some("new"));
+}
+
+#[test]
 fn csi_22t_and_23t_stay_local() {
     // CSI 22t / 23t manipulate the pane's title stack — Yinz owns
     // that state, so forwarding would route an app's push/pop to the
@@ -1531,7 +1553,7 @@ fn csi_22t_and_23t_stay_local() {
     // They produce no reply; both queues must stay empty after each.
     let mut parser = vte::Parser::new();
     let mut grid = new_grid_for_forwarding_test();
-    grid.set_title("hello".to_string());
+    grid.set_title("hello");
 
     parser.advance(&mut grid, b"\x1b[22;0t");
     assert!(
@@ -1544,7 +1566,7 @@ fn csi_22t_and_23t_stay_local() {
     );
 
     // The push actually landed on Yinz's per-pane stack: restore it.
-    grid.set_title("different".to_string());
+    grid.set_title("different");
     parser.advance(&mut grid, b"\x1b[23;0t");
     assert!(
         grid.pending_forwarded_queries.is_empty(),

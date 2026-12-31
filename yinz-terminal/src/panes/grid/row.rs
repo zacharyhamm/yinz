@@ -633,11 +633,9 @@ impl Row {
         };
         self.palettes.append(&to_append.palettes, column_offset);
         self.columns.append(&mut to_append.columns);
-        self.osc133_markers
-            .extend(to_append.osc133_markers.drain(..).map(|mut marker| {
-                marker.column += column_offset;
-                marker
-            }));
+        for marker in to_append.osc133_markers.drain(..) {
+            self.add_osc133_marker(column_offset + marker.column, marker.kind);
+        }
         self.placeholder_marks
             .extend(to_append.placeholder_marks.drain(..).map(|mut mark| {
                 mark.column += column_offset;
@@ -817,10 +815,10 @@ impl Row {
         let start = |index: usize| if index == 0 { 0 } else { ends[index - 1] };
         // OSC 133 marks a position between cells, including the position
         // immediately after the last cell of a row.
-        for mut marker in markers {
+        for marker in markers {
             let index = ends.partition_point(|&end| end < marker.column).min(last);
-            marker.column = marker.column.min(ends[index]) - start(index);
-            parts[index].osc133_markers.push(marker);
+            let column = marker.column.min(ends[index]) - start(index);
+            parts[index].add_osc133_marker(column, marker.kind);
         }
         // Kitty marks must travel with the cell they annotate.
         for mut mark in marks {
@@ -877,8 +875,24 @@ impl Row {
             .copied()
     }
     pub(super) fn add_osc133_marker(&mut self, column: usize, kind: Osc133MarkerKind) {
-        self.osc133_markers.push(Osc133Marker { column, kind });
-        self.osc133_markers.sort_by_key(|marker| marker.column);
+        let markers = &mut self.osc133_markers;
+        let marker = Osc133Marker { column, kind };
+        if markers.last().is_none_or(|last| last.column < column) {
+            markers.push(marker);
+            return;
+        }
+        let end = markers.partition_point(|m| m.column <= column);
+        // Reverse scans must see the most recently emitted kind first.
+        for index in (0..end).rev() {
+            if markers[index].column != column {
+                break;
+            }
+            if markers[index].kind == kind {
+                markers[index..end].rotate_left(1);
+                return;
+            }
+        }
+        markers.insert(end, marker);
     }
     pub fn word_indices_around_character_index(
         &self,

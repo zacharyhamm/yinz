@@ -41,6 +41,21 @@ fn top_viewport_line(grid: &Grid) -> String {
 }
 
 #[test]
+fn redrawing_a_prompt_500_times_keeps_one_input_marker() {
+    use crate::panes::grid::Osc133MarkerKind;
+
+    for osc in [133, 633] {
+        let redraw = format!("\r\x1b]{osc};A\x07$ \x1b]{osc};B\x07");
+        let grid = six_row_grid_with(&redraw.repeat(500));
+        let markers = &grid.viewport[0].osc133_markers;
+        // Overwriting the old '$' clears its marker, but the input column is untouched.
+        assert_eq!(markers.len(), 1);
+        assert_eq!(markers[0].column, 2);
+        assert_eq!(markers[0].kind, Osc133MarkerKind::Input);
+    }
+}
+
+#[test]
 fn scrolling_to_the_previous_prompt_puts_it_at_the_top_of_the_viewport() {
     let mut grid = six_row_grid_with(&marked_commands(12));
     assert_eq!(
