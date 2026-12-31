@@ -13566,7 +13566,7 @@ mod deferred_paste {
         (read, release)
     }
 
-    fn resolve(app: &mut App, release: mpsc::Sender<()>, wakes: &mpsc::Receiver<u64>) {
+    pub(super) fn resolve(app: &mut App, release: mpsc::Sender<()>, wakes: &mpsc::Receiver<u64>) {
         release.send(()).unwrap();
         assert_eq!(
             wakes.recv_timeout(yinz_test_support::default_timeout()),
@@ -13609,6 +13609,8 @@ mod deferred_paste {
         assert!(app.clipboard.try_lock().is_ok());
         app.write_clipboard(Primary, "primary".into());
         app.paste_from(Primary).unwrap();
+        app.write_clipboard(Primary, "replacement".into());
+        app.paste_from(Primary).unwrap();
         app.type_text("last".into()).unwrap();
         assert!(wakes.try_recv().is_err(), "stalled read already returned");
         finish(&mut app);
@@ -13616,9 +13618,12 @@ mod deferred_paste {
         assert!(
             matches!(peer.recv_client_msg().msg(), Some((ClientToServerMsg::Text(s), _)) if s == "after")
         );
-        finish(&mut app);
         assert!(
             matches!(peer.recv_client_msg().msg(), Some((ClientToServerMsg::Paste(s), _)) if s == "primary")
+        );
+        finish(&mut app);
+        assert!(
+            matches!(peer.recv_client_msg().msg(), Some((ClientToServerMsg::Paste(s), _)) if s == "replacement")
         );
         assert!(
             matches!(peer.recv_client_msg().msg(), Some((ClientToServerMsg::Text(s), _)) if s == "last")
@@ -13632,13 +13637,30 @@ mod deferred_paste {
                 matches!(peer.recv_client_msg().msg(), Some((ClientToServerMsg::Paste(s), _)) if s == text)
             );
         }
-        check_paste_limit(&app);
+        // A displaced regular copy belongs to its gesture. A later gesture still
+        // reads the desktop if another provider has since taken ownership.
+        let (read, release) = gated(None);
+        app.start_paste(read);
+        app.set_clipboard("first".into());
+        app.paste().unwrap();
+        app.set_clipboard("second".into());
+        let mut other = arboard::Clipboard::new().unwrap();
+        other.set_text("external").unwrap();
+        app.paste().unwrap();
+        resolve(&mut app, release, &wakes);
+        finish(&mut app);
+        for expected in ["first", "external"] {
+            assert!(
+                matches!(peer.recv_client_msg().msg(), Some((ClientToServerMsg::Paste(s), _)) if s == expected)
+            );
+        }
+        check_paste_limit(&mut app);
     }
 
-    fn check_paste_limit(app: &App) {
+    fn check_paste_limit(app: &mut App) {
         use crate::input::clipboard::PasteRead;
         // Run the job on this test thread to capture its warning before any IPC encoding.
-        let paste = |text: &str| {
+        let mut paste = |text: &str| {
             app.set_clipboard(text.into());
             let read = app
                 .clipboard
@@ -13660,6 +13682,37 @@ mod deferred_paste {
                 .any(|line| line.contains("4 MiB paste limit")),
             "{warnings:?}"
         );
+    }
+
+    #[test]
+    fn paste_preserves_a_new_drag_and_its_finalized_text() {
+        for dragging in [true, false] {
+            let (mut app, _peer, wakes) = deferred_app();
+            let (read, release) = gated(Some("pasted"));
+            app.start_paste(read);
+            app.set_clipboard("queued".into());
+            app.paste().unwrap();
+            let (x, y) = app.content_origin((0, 0));
+            let width = f64::from(app.cache.metrics().width);
+            app.pointer = (f64::from(x) + 0.5 * width, f64::from(y) + 1.);
+            app.start_selection();
+            app.pointer.0 += 5. * width;
+            app.extend_selection();
+            if !dragging {
+                app.finish_selection();
+            }
+            resolve(&mut app, release, &wakes);
+            assert_eq!(app.selection_dragging(), dragging);
+            assert_eq!(app.selected_text().as_deref(), Some("source"));
+            if dragging {
+                app.pointer.0 += 8. * width;
+                app.extend_selection();
+                app.finish_selection();
+                assert_eq!(app.selected_text().as_deref(), Some("source content"));
+            }
+            app.paste().unwrap();
+            assert!(!app.has_selection());
+        }
     }
 
     #[test]

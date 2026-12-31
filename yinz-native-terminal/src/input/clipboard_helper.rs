@@ -58,6 +58,10 @@ pub(crate) enum Mode {
     Primary,
     WaylandSeat,
     #[cfg(target_os = "linux")]
+    PasteRegular,
+    #[cfg(target_os = "linux")]
+    PastePrimary,
+    #[cfg(target_os = "linux")]
     ArboardRegular,
     #[cfg(target_os = "linux")]
     ArboardPrimary,
@@ -70,6 +74,10 @@ impl Mode {
             Self::Primary => "primary",
             Self::WaylandSeat => "wayland-seat",
             #[cfg(target_os = "linux")]
+            Self::PasteRegular => "paste-regular",
+            #[cfg(target_os = "linux")]
+            Self::PastePrimary => "paste-primary",
+            #[cfg(target_os = "linux")]
             Self::ArboardRegular => "arboard-regular",
             #[cfg(target_os = "linux")]
             Self::ArboardPrimary => "arboard-primary",
@@ -81,6 +89,10 @@ impl Mode {
             Self::Regular,
             Self::Primary,
             Self::WaylandSeat,
+            #[cfg(target_os = "linux")]
+            Self::PasteRegular,
+            #[cfg(target_os = "linux")]
+            Self::PastePrimary,
             #[cfg(target_os = "linux")]
             Self::ArboardRegular,
             #[cfg(target_os = "linux")]
@@ -117,10 +129,13 @@ pub fn parse_reader_args(args: &[OsString]) -> Result<ReaderArgs> {
     };
     let mode = Mode::parse(mode).context("invalid clipboard reader selection")?;
     #[cfg(target_os = "linux")]
-    if matches!(mode, Mode::ArboardRegular | Mode::ArboardPrimary) {
+    if matches!(
+        mode,
+        Mode::PasteRegular | Mode::PastePrimary | Mode::ArboardRegular | Mode::ArboardPrimary
+    ) {
         anyhow::ensure!(
             protocol == Protocol::Correlated,
-            "arboard requires a correlated request"
+            "paste requires a correlated request"
         );
     }
     Ok(ReaderArgs { mode, protocol })
@@ -262,7 +277,7 @@ fn decode_reply(payload: &[u8]) -> Result<ReaderReply, Rejection> {
 }
 
 /// Re-check decoded text against the record's per-selection limit.
-fn bounded(text: ClipboardText) -> ClipboardText {
+pub(crate) fn bounded(text: ClipboardText) -> ClipboardText {
     match text {
         ClipboardText::Text(text) if text.len() > MAX_RESUME_BYTES => ClipboardText::TooLarge,
         text => text,
@@ -696,12 +711,15 @@ pub(crate) fn read_selection(
     context: Option<&super::clipboard_context::DesktopContext>,
     executable: &std::path::Path,
     primary: bool,
+    publisher: bool,
     deadline: Instant,
 ) -> ClipboardText {
     let program = ReaderProgram::new(executable);
     // The reader inherits display names but never the window's WAYLAND_SOCKET.
     let source = context.map_or_else(|| Source::from_env(None), |ctx| ctx.source());
     let mode = match (context, primary) {
+        (Some(_), false) if !publisher => Mode::PasteRegular,
+        (Some(_), true) if !publisher => Mode::PastePrimary,
         (Some(_), false) => Mode::Regular,
         (Some(_), true) => Mode::Primary,
         (None, false) => Mode::ArboardRegular,
@@ -1103,12 +1121,9 @@ impl ReaderHost for DesktopHost {
     fn read(&self, mode: Mode, seat: Option<&WaylandSeat>, deadline: Instant) -> Body {
         match mode {
             Mode::WaylandSeat => Body::Seat(selection::only_wayland_seat()),
-            Mode::Regular | Mode::Primary => Body::Text(selection::capture(
-                self.source.clone(),
-                seat,
-                mode == Mode::Primary,
-                deadline,
-            )),
+            Mode::Regular | Mode::Primary | Mode::PasteRegular | Mode::PastePrimary => Body::Text(
+                selection::capture(self.source.clone(), seat, mode, deadline),
+            ),
             Mode::ArboardRegular | Mode::ArboardPrimary => {
                 use arboard::{GetExtLinux, LinuxClipboardKind};
                 let kind = if mode == Mode::ArboardPrimary {

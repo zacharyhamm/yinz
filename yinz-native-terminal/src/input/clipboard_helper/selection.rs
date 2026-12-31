@@ -1,6 +1,6 @@
 //! Bounded clipboard reads for the isolated capture process. The ownership helper never
 //! waits on a different application's selection transfer.
-use super::{remaining, Source, WaylandSeat, MAX_RESUME_BYTES};
+use super::{remaining, Mode, Source, WaylandSeat, MAX_RESUME_BYTES};
 use crate::resume::ClipboardText;
 use std::{
     io::Read,
@@ -37,9 +37,11 @@ fn wait_readable(stream: &impl AsFd, duration: Duration) -> Result<bool> {
 pub(super) fn capture(
     source: Source,
     seat: Option<&WaylandSeat>,
-    primary: bool,
+    mode: Mode,
     deadline: Instant,
 ) -> ClipboardText {
+    let primary = matches!(mode, Mode::Primary | Mode::PastePrimary);
+    let paste = matches!(mode, Mode::PasteRegular | Mode::PastePrimary);
     match source {
         Source::X11(_) => X11::connect()
             .and_then(|reader| {
@@ -49,6 +51,7 @@ pub(super) fn capture(
                     } else {
                         reader.regular
                     },
+                    paste,
                     deadline,
                 )
             })
@@ -64,6 +67,7 @@ pub(super) fn capture(
                 } else {
                     ClipboardType::Regular
                 },
+                paste,
                 deadline,
             )
         },
@@ -134,16 +138,22 @@ fn unique_seat<T>(mut seats: impl Iterator<Item = T>) -> Option<T> {
     seats.next().is_none().then_some(first)
 }
 
-fn wayland(seat: &WaylandSeat, selection: ClipboardType, deadline: Instant) -> ClipboardText {
+fn wayland(
+    seat: &WaylandSeat,
+    selection: ClipboardType,
+    paste: bool,
+    deadline: Instant,
+) -> ClipboardText {
     // Request the pinned name on the offer connection and verify that its registry
     // global still identifies the sole seat, even if a hotplug reused the name.
     let pinned = Seat::Specific(&seat.name);
     let transfer = read_wayland_offer(
+        paste,
         deadline,
         || get_mime_types_ordered(selection, pinned),
         |mime| {
             get_contents(selection, pinned, MimeType::Specific(mime))
-                .map(|(pipe, mime)| wayland_text(pipe, &mime, deadline))
+                .map(|(pipe, mime)| wayland_text(pipe, &mime, paste, deadline))
         },
     );
     let result = match transfer {
@@ -160,13 +170,14 @@ fn wayland(seat: &WaylandSeat, selection: ClipboardType, deadline: Instant) -> C
 }
 
 fn read_wayland_offer(
+    paste: bool,
     deadline: Instant,
     mut list: impl FnMut() -> Result<Vec<String>, WaylandError>,
     mut receive: impl FnMut(&str) -> Result<ClipboardText, WaylandError>,
 ) -> Result<ClipboardText, WaylandError> {
     while Instant::now() < deadline {
         let offers = list()?;
-        let mime = wayland_text_offer(&offers).ok_or(WaylandError::NoMimeType)?;
+        let mime = wayland_text_offer(&offers, paste).ok_or(WaylandError::NoMimeType)?;
         if Instant::now() >= deadline {
             break;
         }
@@ -180,13 +191,13 @@ fn read_wayland_offer(
     Ok(ClipboardText::Indeterminate)
 }
 
-fn wayland_text_offer(offers: &[String]) -> Option<&str> {
+fn wayland_text_offer(offers: &[String], paste: bool) -> Option<&str> {
     // Keep wl-clipboard's preferred text types, then the provider's order among
     // the remaining encodings we can actually decode.
     offers
         .iter()
         .map(String::as_str)
-        .filter(|mime| wayland_utf8(mime))
+        .filter(|mime| wayland_utf8(mime, paste))
         .min_by_key(|mime| match *mime {
             "text/plain;charset=utf-8" => 0,
             "UTF8_STRING" => 1,
@@ -194,27 +205,35 @@ fn wayland_text_offer(offers: &[String]) -> Option<&str> {
         })
 }
 
-fn wayland_text(pipe: impl Read + AsFd, mime: &str, deadline: Instant) -> ClipboardText {
-    if wayland_utf8(mime) {
+fn wayland_text(
+    pipe: impl Read + AsFd,
+    mime: &str,
+    paste: bool,
+    deadline: Instant,
+) -> ClipboardText {
+    if wayland_utf8(mime, paste) {
         read_pipe(pipe, deadline, MAX_RESUME_BYTES).unwrap_or(ClipboardText::Indeterminate)
     } else {
         ClipboardText::Indeterminate
     }
 }
 
-fn wayland_utf8(mime: &str) -> bool {
-    if mime == "UTF8_STRING" {
+fn wayland_utf8(mime: &str, paste: bool) -> bool {
+    if mime == "UTF8_STRING" || paste && matches!(mime, "TEXT" | "STRING") {
         return true;
     }
     let Ok(offer) = mime.parse::<mime::Mime>() else {
         return false;
     };
+    let fallback = paste && wl_clipboard_rs::utils::is_text(mime);
     let mut charsets = offer.params().filter(|(key, _)| *key == mime::CHARSET);
     match charsets.next() {
         Some((_, encoding)) => {
-            offer.type_() == mime::TEXT && encoding == mime::UTF_8 && charsets.next().is_none()
+            (offer.type_() == mime::TEXT || fallback)
+                && encoding == mime::UTF_8
+                && charsets.next().is_none()
         },
-        None => offer == mime::TEXT_PLAIN,
+        None => offer == mime::TEXT_PLAIN || fallback,
     }
 }
 
@@ -319,7 +338,7 @@ impl X11 {
         })
     }
 
-    fn read(&self, selection: Atom, deadline: Instant) -> Result<ClipboardText> {
+    fn read(&self, selection: Atom, paste: bool, deadline: Instant) -> Result<ClipboardText> {
         let owner = self
             .connection
             .get_selection_owner(selection)
@@ -330,11 +349,17 @@ impl X11 {
             return Ok(ClipboardText::Absent);
         }
         read_targets(self.targets, |target| {
-            self.convert(selection, target, deadline)
+            self.convert(selection, target, paste, deadline)
         })
     }
 
-    fn convert(&self, selection: Atom, target: Atom, deadline: Instant) -> Result<Conversion> {
+    fn convert(
+        &self,
+        selection: Atom,
+        target: Atom,
+        paste: bool,
+        deadline: Instant,
+    ) -> Result<Conversion> {
         self.connection
             .delete_property(self.window, self.property)
             .context("clear X11 clipboard request property")?;
@@ -350,6 +375,14 @@ impl X11 {
         self.connection
             .flush()
             .context("flush X11 clipboard request")?;
+        // Default paste also accepts matching TEXT and text/plain replies as strict UTF-8.
+        let [utf8, lower, upper, ..] = self.targets;
+        let encodings = [utf8, lower, upper, target];
+        let utf8 = if paste {
+            &encodings[..]
+        } else {
+            &encodings[..3]
+        };
         let mut transfer = PropertyText::default();
         loop {
             let remaining = remaining(deadline)?;
@@ -372,7 +405,7 @@ impl X11 {
                         "unexpected X11 clipboard property"
                     );
                     let reply = self.property(MAX_RESUME_BYTES)?;
-                    if let Some(outcome) = transfer.start(reply, self.incr, &self.targets[..3]) {
+                    if let Some(outcome) = transfer.start(reply, self.incr, utf8) {
                         return Ok(outcome);
                     }
                 },
@@ -387,7 +420,7 @@ impl X11 {
                     let finished = reply.value.is_empty();
                     // Once INCR began, the shared property may still receive this
                     // owner's chunks, so no other target is requested.
-                    if let Some(text) = transfer.accept(reply, &self.targets[..3], finished) {
+                    if let Some(text) = transfer.accept(reply, utf8, finished) {
                         return Ok(Conversion::Done(text));
                     }
                 },

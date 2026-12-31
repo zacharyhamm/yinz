@@ -421,6 +421,19 @@ impl Clipboard {
         }
     }
 
+    /// Only a successful in-process system write can supply a queued paste.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn write_window_copy(&mut self, target: ClipboardTarget, text: &str) -> bool {
+        let Backend::System(clipboard) = &mut self.backend else {
+            self.write(target, text);
+            return false;
+        };
+        match target {
+            ClipboardTarget::Regular => set_text(clipboard, text),
+            ClipboardTarget::Primary => set_primary_text(clipboard, text),
+        }
+    }
+
     /// Prepare Linux desktop reads under the lock, leaving all I/O to the paste worker.
     pub(crate) fn paste(&mut self, target: ClipboardTarget) -> PasteRead {
         #[cfg(target_os = "linux")]
@@ -474,9 +487,7 @@ impl Clipboard {
     pub fn set(&mut self, text: &str) {
         match &mut self.backend {
             Backend::System(clipboard) => {
-                if let Err(e) = clipboard.set_text(text) {
-                    report!("failed to write the clipboard: {}", e);
-                }
+                set_text(clipboard, text);
             },
             Backend::Memory { clipboard, .. } => {
                 clipboard.clear();
@@ -511,7 +522,9 @@ impl Clipboard {
 
     pub fn set_primary(&mut self, text: &str) {
         match &mut self.backend {
-            Backend::System(clipboard) => set_primary_text(clipboard, text),
+            Backend::System(clipboard) => {
+                set_primary_text(clipboard, text);
+            },
             Backend::Memory { primary, .. } => {
                 primary.clear();
                 primary.push_str(text);
@@ -564,7 +577,6 @@ fn desktop_paste(
     executable: &std::path::Path,
     waiter: Option<super::clipboard_publisher::WriteWaiter>,
 ) -> PasteRead {
-    use crate::resume::ClipboardText;
     if target == ClipboardTarget::Primary && context.is_some_and(|ctx| !ctx.primary_supported()) {
         report!("this desktop has no PRIMARY selection; nothing was pasted");
         return PasteRead::Now(None);
@@ -572,6 +584,7 @@ fn desktop_paste(
     let context = context.cloned();
     let executable = executable.to_owned();
     PasteRead::Later(Box::new(move || {
+        let publisher = waiter.is_some();
         if let Some(waiter) = waiter
             && !waiter
                 .wait(std::time::Instant::now() + super::clipboard_publisher::PASTE_SETTLE_DEADLINE)
@@ -580,31 +593,38 @@ fn desktop_paste(
             return None;
         }
         let deadline = std::time::Instant::now() + super::clipboard_helper::TIMEOUT;
-        match super::clipboard_helper::read_selection(
+        paste_text(super::clipboard_helper::read_selection(
             context.as_ref(),
             &executable,
             target == ClipboardTarget::Primary,
+            publisher,
             deadline,
-        ) {
-            ClipboardText::Text(text) if !text.is_empty() => Some(text),
-            ClipboardText::Text(_) | ClipboardText::Absent => {
-                report!("the clipboard holds no text; nothing to paste");
-                None
-            },
-            ClipboardText::TooLarge => {
-                report!("the clipboard text exceeds the 4 MiB paste limit; nothing was pasted");
-                None
-            },
-            ClipboardText::Unsupported => {
-                report!("this desktop has no such selection; nothing was pasted");
-                None
-            },
-            ClipboardText::Indeterminate => {
-                report!("could not read the clipboard; nothing was pasted");
-                None
-            },
-        }
+        ))
     }))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn paste_text(text: crate::resume::ClipboardText) -> Option<String> {
+    use crate::resume::ClipboardText;
+    match text {
+        ClipboardText::Text(text) if !text.is_empty() => Some(text),
+        ClipboardText::Text(_) | ClipboardText::Absent => {
+            report!("the clipboard holds no text; nothing to paste");
+            None
+        },
+        ClipboardText::TooLarge => {
+            report!("the clipboard text exceeds the 4 MiB paste limit; nothing was pasted");
+            None
+        },
+        ClipboardText::Unsupported => {
+            report!("this desktop has no such selection; nothing was pasted");
+            None
+        },
+        ClipboardText::Indeterminate => {
+            report!("could not read the clipboard; nothing was pasted");
+            None
+        },
+    }
 }
 
 #[cfg(freedesktop)]
@@ -619,8 +639,16 @@ fn primary_text(clipboard: &mut arboard::Clipboard) -> Option<String> {
     )
 }
 
+fn set_text(clipboard: &mut arboard::Clipboard, text: &str) -> bool {
+    if let Err(e) = clipboard.set_text(text) {
+        report!("failed to write the clipboard: {}", e);
+        return false;
+    }
+    true
+}
+
 #[cfg(freedesktop)]
-fn set_primary_text(clipboard: &mut arboard::Clipboard, text: &str) {
+fn set_primary_text(clipboard: &mut arboard::Clipboard, text: &str) -> bool {
     use arboard::{LinuxClipboardKind, SetExtLinux};
     if let Err(e) = clipboard
         .set()
@@ -628,7 +656,9 @@ fn set_primary_text(clipboard: &mut arboard::Clipboard, text: &str) {
         .text(text.to_owned())
     {
         report!("failed to write the primary selection: {}", e);
+        return false;
     }
+    true
 }
 
 #[cfg(not(freedesktop))]

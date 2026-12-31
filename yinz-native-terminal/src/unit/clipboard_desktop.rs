@@ -320,6 +320,7 @@ fn block_forever() -> ! {
 enum Answer {
     /// UTF8_STRING text; every other target is refused.
     Text(Vec<u8>),
+    Plain(Vec<u8>),
     /// Refuse every text target, as an image-only owner does.
     Refuse,
     /// Answer UTF8_STRING with a complete image/png property, then
@@ -378,6 +379,7 @@ fn own_x11(display: &str, selection: &[u8], answer: Answer) -> Arc<Mutex<Vec<Str
         utf8: atom(b"UTF8_STRING"),
         plain_utf8: atom(b"text/plain;charset=utf-8"),
         png: atom(b"image/png"),
+        plain: atom(b"text/plain"),
         incr: atom(b"INCR"),
     };
     let requested = Arc::new(Mutex::new(Vec::new()));
@@ -392,6 +394,7 @@ fn own_x11(display: &str, selection: &[u8], answer: Answer) -> Arc<Mutex<Vec<Str
 struct Atoms {
     utf8: u32,
     plain_utf8: u32,
+    plain: u32,
     png: u32,
     incr: u32,
 }
@@ -432,6 +435,9 @@ fn serve_x11(
                 match answer {
                     Answer::Text(text) if request.target == atoms.utf8 => {
                         reply(atoms.utf8, 8, text)?
+                    },
+                    Answer::Plain(text) if request.target == atoms.plain => {
+                        reply(atoms.plain, 8, text)?
                     },
                     Answer::WrongTypeFirst(_) if request.target == atoms.utf8 => {
                         reply(atoms.png, 8, b"\x89PNG")?
@@ -691,4 +697,55 @@ fn native_paste_desktop_refused_binding_stalled_owner() {
     let desktop = Fixture::start();
     let _stalled = desktop.stall_wayland();
     desktop.paste(None);
+}
+
+#[test]
+#[ignore = "requires headless sway and Xwayland"]
+fn native_paste_desktop_single_format_text_fallbacks_are_paste_only() {
+    let desktop = Fixture::start();
+    let program = PathBuf::from(std::env::var_os("YINZ_TEST_WORKER_BINARY").unwrap());
+    let read = |context: &DesktopContext, primary, publisher| {
+        read_selection(
+            Some(context),
+            &program,
+            primary,
+            publisher,
+            Instant::now() + TIMEOUT,
+        )
+    };
+    let x11 = DesktopContext::X11 {
+        display: desktop.display.clone(),
+    };
+    own_x11(
+        &desktop.display,
+        b"CLIPBOARD",
+        Answer::Plain(b"plain".to_vec()),
+    );
+    assert_eq!(text(&read(&x11, false, false)), Some("plain"));
+    assert!(matches!(
+        read(&x11, false, true),
+        ClipboardText::Indeterminate
+    ));
+    own_x11(&desktop.display, b"CLIPBOARD", Answer::Plain(vec![0xff]));
+    assert!(matches!(
+        read(&x11, false, false),
+        ClipboardText::Indeterminate
+    ));
+
+    let source = Source::Wayland(desktop.wayland.clone());
+    let Ok(Body::Seat(Some(seat))) = desktop.read(&source, Mode::WaylandSeat, None) else {
+        panic!("the isolated compositor has one seat");
+    };
+    let wayland = DesktopContext::Wayland {
+        socket: desktop.wayland.clone(),
+        seat,
+        primary: true,
+    };
+    let uri = "file:///tmp/café";
+    let _owner = desktop.own_wayland(true, "text/uri-list", OwnerData::Text(uri));
+    assert_eq!(text(&read(&wayland, true, false)), Some(uri));
+    assert!(matches!(
+        read(&wayland, true, true),
+        ClipboardText::Indeterminate
+    ));
 }

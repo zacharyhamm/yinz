@@ -3349,8 +3349,8 @@ impl App {
         self.input_written(written, navigation || tab_navigation);
         Ok(true)
     }
-    fn action(&self, action: Action) -> Result<()> {
-        self.send(ClientToServerMsg::Action {
+    fn action(&mut self, action: Action) -> Result<()> {
+        self.send_input(ClientToServerMsg::Action {
             action,
             terminal_id: None,
             client_id: None,
@@ -4651,7 +4651,7 @@ impl App {
         }
         if let Some(m) = precise {
             let previewing = self.focus_expiry().is_some();
-            self.write_tab_input(ClientToServerMsg::PaneMouse(m))?;
+            self.send_input(ClientToServerMsg::PaneMouse(m))?;
             if previewing || self.focus_expiry().is_some() {
                 self.pacer.schedule();
             }
@@ -6686,26 +6686,33 @@ impl App {
             return Ok(());
         }
         if self.paste_worker.pending() {
-            self.paste_worker
-                .hold(self.connection_id, paste::Held::Paste(target));
+            self.paste_worker.hold_paste(self.connection_id, target);
             return Ok(());
         }
+        self.read_paste(target, self.paste_worker.selection)
+    }
+    fn read_paste(&mut self, target: ClipboardTarget, selection: u64) -> Result<()> {
         let read = match self.clipboard.lock() {
             Ok(mut clipboard) => clipboard.paste(target),
             Err(_) => return Ok(()),
         };
         match read {
-            crate::input::clipboard::PasteRead::Now(Some(chars)) => self.send_paste(chars),
+            crate::input::clipboard::PasteRead::Now(Some(chars)) => {
+                self.send_paste(chars, selection)
+            },
             crate::input::clipboard::PasteRead::Now(None) => Ok(()),
             #[cfg(target_os = "linux")]
             crate::input::clipboard::PasteRead::Later(read) => {
-                self.start_paste(read);
+                self.paste_worker
+                    .start(self.connection_id, read, &self.wake_reader, selection);
                 Ok(())
             },
         }
     }
-    fn send_paste(&mut self, chars: String) -> Result<()> {
-        self.clear_selection();
+    fn send_paste(&mut self, chars: String, selection: u64) -> Result<()> {
+        if self.paste_worker.selection == selection {
+            self.clear_selection();
+        }
         self.pacer.schedule();
         self.write_tab_input(ClientToServerMsg::Paste(chars))
     }
@@ -6716,11 +6723,18 @@ impl App {
             .ok()
             .and_then(|mut clipboard| clipboard.get())
     }
-    fn set_clipboard(&self, text: String) {
+    fn set_clipboard(&mut self, text: String) {
         self.write_clipboard(ClipboardTarget::Regular, text);
     }
-    fn write_clipboard(&self, target: ClipboardTarget, text: String) {
+    fn write_clipboard(&mut self, target: ClipboardTarget, text: String) {
         if let Ok(mut clipboard) = self.clipboard.lock() {
+            #[cfg(target_os = "linux")]
+            if self.paste_worker.pending() {
+                let written = clipboard.write_window_copy(target, &text);
+                self.paste_worker
+                    .copied(self.connection_id, target, written.then_some(text));
+                return;
+            }
             clipboard.write(target, &text);
         }
     }

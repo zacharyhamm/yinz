@@ -417,6 +417,58 @@ fn press(r: &mut Remote) {
         .unwrap();
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn paste_and_held_enter_precede_a_click_even_on_timeout() {
+    for grid in [false, true] {
+        for result in [Some("pasted"), None] {
+            let mut r = pair(true);
+            if grid {
+                frame(&mut r, 0, 0);
+            } else {
+                r.app.handshake = session::Handshake::Selected(Default::default(), None);
+                r.grids = None;
+                r.line("$ ", 0);
+            }
+            r.sent(); // Frame acknowledgement.
+            r.app.mouse_mode = true;
+            let (wake, wakes) = mpsc::channel();
+            r.app.wake_reader = Arc::new(move |id| wake.send(id).is_ok());
+            let (read, release) = deferred_paste::gated(result);
+            r.app.start_paste(read);
+            r.app.type_text("command".into()).unwrap();
+            r.named(NamedKey::Enter);
+            point(&mut r);
+            left_button(&mut r, ElementState::Pressed);
+            left_button(&mut r, ElementState::Released);
+            assert!(r.sent().is_empty());
+            deferred_paste::resolve(&mut r.app, release, &wakes);
+            r.app.send(ClientToServerMsg::RequestRepaint).unwrap();
+            let mut next = || r.peer.recv_client_msg().msg().unwrap().0;
+            if result.is_some() {
+                assert!(matches!(next(), ClientToServerMsg::Paste(s) if s == "pasted"));
+            }
+            assert!(matches!(next(), ClientToServerMsg::Text(s) if s == "command"));
+            assert!(
+                matches!(next(), ClientToServerMsg::Key { key, .. } if key.bare_key == BareKey::Enter)
+            );
+            for kind in [MouseEventType::Press, MouseEventType::Release] {
+                let event = match next() {
+                    ClientToServerMsg::PaneMouse(m) if grid => m.event,
+                    ClientToServerMsg::Action {
+                        action: Action::MouseEvent { event },
+                        ..
+                    } if !grid => event,
+                    other => panic!("unexpected mouse report {other:?}"),
+                };
+                assert_eq!(event.event_type, kind);
+                assert_eq!(event.position.column(), 12);
+            }
+            assert!(matches!(next(), ClientToServerMsg::RequestRepaint));
+        }
+    }
+}
+
 #[test]
 fn scaled_click_is_uncounted_even_when_a_key_is_acknowledged() {
     let mut r = pair(true);

@@ -103,7 +103,7 @@ fn native_capture_wayland_text_respects_the_offer_encoding() {
         let (reader, mut writer) = UnixStream::pair().unwrap();
         writer.write_all(bytes).unwrap();
         drop(writer);
-        wayland_text(reader, mime, Instant::now() + Duration::from_secs(1))
+        wayland_text(reader, mime, false, Instant::now() + Duration::from_secs(1))
     };
     for mime in [
         "text/plain",
@@ -128,13 +128,37 @@ fn native_capture_wayland_text_respects_the_offer_encoding() {
 }
 
 #[test]
+fn native_paste_wayland_fallback_still_requires_utf8_text() {
+    let offers = [
+        "image/png",
+        "text/uri-list;charset=utf-16le",
+        "text/uri-list",
+    ]
+    .map(String::from);
+    assert_eq!(wayland_text_offer(&offers, false), None);
+    assert_eq!(wayland_text_offer(&offers, true), Some("text/uri-list"));
+    let (reader, mut writer) = UnixStream::pair().unwrap();
+    writer.write_all(&[0xff]).unwrap();
+    drop(writer);
+    assert!(matches!(
+        wayland_text(
+            reader,
+            "text/uri-list",
+            true,
+            Instant::now() + Duration::from_secs(1)
+        ),
+        ClipboardText::Indeterminate
+    ));
+}
+
+#[test]
 fn native_capture_wayland_selects_a_decodable_alternative() {
     let select = |offers: &[&str]| {
         let offers = offers
             .iter()
             .map(|mime| (*mime).to_owned())
             .collect::<Vec<_>>();
-        wayland_text_offer(&offers).map(str::to_owned)
+        wayland_text_offer(&offers, false).map(str::to_owned)
     };
     for offers in [
         ["STRING", "text/plain"],
@@ -165,6 +189,7 @@ fn native_capture_wayland_reads_text_after_offer_replacement() {
     .into_iter();
     let mut requests = Vec::new();
     let text = read_wayland_offer(
+        false,
         deadline,
         || Ok(offers.next().expect("unexpected offer lookup")),
         |requested| {
@@ -178,7 +203,7 @@ fn native_capture_wayland_reads_text_after_offer_replacement() {
             let (reader, mut writer) = UnixStream::pair().unwrap();
             writer.write_all("café".as_bytes()).unwrap();
             drop(writer);
-            Ok(wayland_text(reader, &mime, deadline))
+            Ok(wayland_text(reader, &mime, false, deadline))
         },
     )
     .unwrap();

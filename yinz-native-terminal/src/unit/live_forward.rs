@@ -526,7 +526,7 @@ impl ForwardedWindow {
         self.app.get_clipboard()
     }
 
-    pub fn set_clipboard(&self, text: &str) {
+    pub fn set_clipboard(&mut self, text: &str) {
         self.app.set_clipboard(text.into());
     }
 

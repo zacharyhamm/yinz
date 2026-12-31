@@ -938,6 +938,7 @@ impl App {
 
     /// Start a local selection in the surface under the pointer, clearing any other.
     pub(super) fn start_selection(&mut self) {
+        self.paste_worker.selection += 1;
         let target = self.text_target();
         self.clear_selection();
         match target {

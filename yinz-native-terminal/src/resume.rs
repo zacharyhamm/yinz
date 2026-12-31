@@ -415,7 +415,7 @@ pub(crate) struct ClipboardState {
     pub primary: ClipboardText,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ClipboardText {
     Text(String),

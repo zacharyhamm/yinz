@@ -1,9 +1,9 @@
 //! Linux system pastes run on a worker and post [`PASTE_WAKE`] with the result.
 //! In publisher mode the worker first waits for the window's own earlier copies.
 //!
-//! A paste keeps its place among the user's input. While a read is pending, keys, typed
-//! text and further paste gestures are held in order and released once it resolves, so a
-//! paste followed by Enter submits the pasted line, as a synchronous paste would.
+//! A paste keeps its place among the user's input. While a read is pending, keys, mouse
+//! reports, typed text and further pastes wait in order. A paste followed by Enter
+//! submits the pasted line, as a synchronous paste would.
 use super::*;
 use std::collections::VecDeque;
 
@@ -24,17 +24,27 @@ struct Slot {
 }
 
 /// Input that arrived while a paste read was pending, in arrival order.
-pub(super) enum Held {
+enum Held {
     Input(ClientToServerMsg),
-    Paste(ClipboardTarget),
+    Paste {
+        target: ClipboardTarget,
+        selection: u64,
+        #[cfg(target_os = "linux")]
+        copy: Option<Arc<resume::ClipboardText>>,
+    },
 }
 
 /// At most one paste read in flight. Input that follows a pending read waits behind it.
 #[derive(Default)]
 pub(super) struct PasteWorker {
     slot: Arc<Mutex<Slot>>,
-    /// A read started and its outcome not yet taken by the window thread.
-    pending: bool,
+    /// Selection generation at the pending gesture, until its outcome is taken.
+    pending: Option<u64>,
+    /// A paste may clear only the selection that existed at its gesture.
+    pub(super) selection: u64,
+    /// Successful system writes during this wait, scoped to the originating attachment.
+    #[cfg(target_os = "linux")]
+    copies: HashMap<ClipboardTarget, (u64, Arc<resume::ClipboardText>)>,
     /// Each held entry with the connection it was meant for.
     held: VecDeque<(u64, Held)>,
     /// Whether input was discarded because [`MAX_HELD_INPUT`] was reached for this read.
@@ -46,14 +56,20 @@ impl PasteWorker {
         not(target_os = "linux"),
         expect(dead_code, reason = "only Linux defers system paste reads")
     )]
-    pub(super) fn start(&mut self, connection: u64, read: PasteJob, wake: &ReaderWake) {
+    pub(super) fn start(
+        &mut self,
+        connection: u64,
+        read: PasteJob,
+        wake: &ReaderWake,
+        selection: u64,
+    ) {
         let Ok(mut slot) = self.slot.lock() else {
             return;
         };
         slot.busy = true;
         slot.done = None;
         drop(slot);
-        self.pending = true;
+        self.pending = Some(selection);
         self.overflowed = false;
         let shared = self.slot.clone();
         let wake = wake.clone();
@@ -72,18 +88,55 @@ impl PasteWorker {
             if let Ok(mut slot) = self.slot.lock() {
                 slot.busy = false;
             }
-            self.pending = false;
+            self.pending = None;
         }
     }
 
     /// Whether input must wait behind a paste read.
     pub(super) fn pending(&self) -> bool {
-        self.pending
+        self.pending.is_some()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn copied(
+        &mut self,
+        connection: u64,
+        target: ClipboardTarget,
+        text: Option<String>,
+    ) {
+        self.copies.remove(&target);
+        if let Some(text) = text {
+            let text = crate::input::clipboard_helper::bounded(resume::ClipboardText::Text(text));
+            self.copies.insert(target, (connection, Arc::new(text)));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn displaced(&self, target: ClipboardTarget, copy: &Arc<resume::ClipboardText>) -> bool {
+        self.copies
+            .get(&target)
+            .is_none_or(|(_, latest)| !Arc::ptr_eq(copy, latest))
+    }
+
+    pub(super) fn hold_paste(&mut self, connection: u64, target: ClipboardTarget) {
+        self.hold(
+            connection,
+            Held::Paste {
+                target,
+                selection: self.selection,
+                #[cfg(target_os = "linux")]
+                copy: self
+                    .copies
+                    .get(&target)
+                    .filter(|(id, _)| *id == connection)
+                    .map(|(_, text)| text.clone()),
+            },
+        );
     }
 
     /// Keep `held` until the pending read resolves. Past the bound it is dropped, with one
     /// report per read.
-    pub(super) fn hold(&mut self, connection: u64, held: Held) {
+    fn hold(&mut self, connection: u64, held: Held) {
         if self.held.len() >= MAX_HELD_INPUT {
             if !self.overflowed {
                 self.overflowed = true;
@@ -97,15 +150,14 @@ impl PasteWorker {
     }
 
     /// The finished read's connection and text. Once taken, input is no longer held.
-    pub(super) fn take(&mut self) -> Option<(u64, Option<String>)> {
-        let done = self.slot.lock().ok()?.done.take()?;
-        self.pending = false;
-        Some(done)
+    fn take(&mut self) -> Option<(u64, Option<String>, u64)> {
+        let (connection, text) = self.slot.lock().ok()?.done.take()?;
+        Some((connection, text, self.pending.take()?))
     }
 
     /// The next held entry, while no read is pending.
-    pub(super) fn next_held(&mut self) -> Option<(u64, Held)> {
-        if self.pending {
+    fn next_held(&mut self) -> Option<(u64, Held)> {
+        if self.pending() {
             return None;
         }
         self.held.pop_front()
@@ -128,27 +180,27 @@ impl App {
         self.write_tab_input(message)
     }
 
-    /// Start a read off the window thread. Input that follows waits for it.
-    #[cfg_attr(
-        not(target_os = "linux"),
-        expect(dead_code, reason = "only Linux defers system paste reads")
-    )]
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn start_paste(&mut self, read: PasteJob) {
-        self.paste_worker
-            .start(self.connection_id, read, &self.wake_reader);
+        self.paste_worker.start(
+            self.connection_id,
+            read,
+            &self.wake_reader,
+            self.paste_worker.selection,
+        );
     }
 
     /// A paste read off the window thread: only the attachment that asked receives it, and
     /// only while input is accepted. Input held behind it follows under the same rule, up
     /// to the next paste gesture that must itself be read off the window thread.
     pub(super) fn finish_paste(&mut self) -> Result<()> {
-        let Some((connection, chars)) = self.paste_worker.take() else {
+        let Some((connection, chars, selection)) = self.paste_worker.take() else {
             return Ok(());
         };
         if let Some(chars) = chars
             && self.accepts_input_for(connection)
         {
-            self.send_paste(chars)?;
+            self.send_paste(chars, selection)?;
         }
         while let Some((connection, held)) = self.paste_worker.next_held() {
             if !self.accepts_input_for(connection) {
@@ -159,8 +211,27 @@ impl App {
                     self.pacer.schedule();
                     self.write_tab_input(message)?;
                 },
-                Held::Paste(target) => self.paste_from(target)?,
+                #[cfg(target_os = "linux")]
+                Held::Paste {
+                    target,
+                    selection,
+                    copy: Some(copy),
+                } if self.paste_worker.displaced(target, &copy) => {
+                    // A later local write displaced this gesture's copy. Never republish it.
+                    if let Some(chars) =
+                        crate::input::clipboard::paste_text(Arc::unwrap_or_clone(copy))
+                    {
+                        self.send_paste(chars, selection)?;
+                    }
+                },
+                Held::Paste {
+                    target, selection, ..
+                } => self.read_paste(target, selection)?,
             }
+        }
+        #[cfg(target_os = "linux")]
+        if !self.paste_worker.pending() {
+            self.paste_worker.copies.clear();
         }
         Ok(())
     }
