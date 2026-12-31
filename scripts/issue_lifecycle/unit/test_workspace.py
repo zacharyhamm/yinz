@@ -331,6 +331,49 @@ print({json.dumps(support)!r})
         self.assertEqual(inputs["agent"], record["agent"])
         self.assertEqual(inputs["control"], {"session": "dev", "paneId": "terminal_3"})
 
+    def test_adopt_checks_only_an_explicit_plugin_kind_for_an_existing_issue(self):
+        self.commit_feature()
+        items = self.stub_agenda()
+        self.env["TEST_EXIT"] = json.dumps({"workflow:yinz-issue-adopt": 3})
+        self.assertEqual(self.adopt(self.RECORD, cwd=self.origin).returncode, 3)
+        del self.env["TEST_EXIT"]
+        self.assertEqual(len(items()), 1, "the interrupted adopt left an issue to reuse")
+        self.stub_kinds(["claude"])
+        self.write_agent_config({"agent": {"kind": "echo-agent"}})
+        existing = {"plan": self.RECORD["plan"]}
+        for name, record, item in (("item", existing, 7), ("reused", self.RECORD, None)):
+            with self.subTest(issue=name):
+                self.log.unlink(missing_ok=True)
+                result = self.adopt({**record, "agent": {"kind": "echo-agent"}}, "--no-drive",
+                                    item=item, cwd=self.origin)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("available kinds: claude", result.stderr)
+                self.assertEqual(self.runs(), [])
+                # The configured default does not block it, nor does an override without a kind.
+                for extra in ({}, {"agent": {"model": "echo-large"}}):
+                    self.log.unlink(missing_ok=True)
+                    result = self.adopt({**record, **extra}, "--no-drive", item=item, cwd=self.origin)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual([run[1] for run in self.runs()], ["yinz-issue-adopt"])
+        self.assertEqual(len(items()), 1)
+
+    def test_start_outside_a_pane_refuses_a_plugin_kind_only_without_saved_state(self):
+        inputs = self.root / "start.json"
+        inputs.write_text(json.dumps({"agent": {"kind": "echo-agent"}}))
+        self.env["TEST_DATA_JSON"] = json.dumps({"results": []})
+        result = self.launch("start", "--input-file", str(inputs))
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("run this command from a Yinz pane", result.stderr)
+        self.assertNotIn("control", result.stderr)
+        self.assertEqual((result.stdout, self.runs()), ("", []))
+        self.env["TEST_DATA_JSON"] = json.dumps({"results": [
+            {"issue": {}, "phase": "planning", "workerWorktree": str(self.origin)}]})
+        result = self.launch("start", "--input-file", str(inputs))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["phase"], "planning")
+        self.assertEqual([run[1] for run in self.runs()], ["yinz-issue-start"])
+        self.assertNotIn("control", self.start_input())
+
     def test_start_passes_the_control_pane_only_for_a_plugin_kind(self):
         self.env.update(YINZ_SESSION_NAME="dev", YINZ_PANE_ID="3")
         inputs = self.root / "start.json"

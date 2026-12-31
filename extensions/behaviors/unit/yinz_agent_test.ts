@@ -2959,7 +2959,7 @@ Deno.test("checking a worker kind is read-only and leaves built-in kinds alone",
   );
   await rejects(
     () => checkWorkerKind("echo", undefined, undefined, kinds),
-    "a running Yinz session must confirm it",
+    "a running Yinz session must confirm it; run from a Yinz pane or supply the control session",
   );
   await rejects(
     () =>
@@ -2981,6 +2981,45 @@ Deno.test("checking a worker kind is read-only and leaves built-in kinds alone",
       ),
     "does not report which agent kinds accept prompts",
   );
+});
+
+Deno.test("only a plugin agent without a conversation gets the startup reporting hint", async () => {
+  const hint =
+    ". A plugin agent must report a conversation at startup, before its first prompt";
+  for (
+    const [kind, outcome, conversationId, hinted] of [
+      ["echo-agent", "status_unavailable", undefined, true],
+      ["echo-agent", "status_unavailable", "echo-1", false],
+      ["echo-agent", "timed_out", undefined, false],
+      ["claude", "status_unavailable", undefined, false],
+      ["muse", "status_unavailable", undefined, false],
+    ] as const
+  ) {
+    const h = harness([{ outcome }], { kind });
+    h.records.set("state", {
+      config: h.context.globalArgs,
+      prompt: "Fix it",
+      promptDigest: await promptDigest("Fix it"),
+      phase: "spawned",
+      paneId: "terminal_7",
+      conversationId,
+      backgroundTasks: [],
+      createdAt: "2026-11-03T12:00:00.000Z",
+      updatedAt: "2026-11-03T12:00:00.000Z",
+    });
+    let message = "";
+    try {
+      await resumeAgent(h.context, h.dependencies);
+    } catch (error) {
+      message = (error as Error).message;
+    }
+    equal(
+      message,
+      `Agent startup is not ready: ${outcome}${hinted ? hint : ""}`,
+    );
+    equal(h.records.get("state")?.outcome, outcome);
+    assert(!h.calls.some((call) => call.args.includes("prompt")));
+  }
 });
 
 Deno.test("Yinz's provisional readiness, not the kind, decides whether the first prompt starts the conversation", async () => {

@@ -298,8 +298,15 @@ def main():
     if args.workspace and workspace != args.workspace:
         parser.error("Configured workspace differs from --workspace")
     if work:
+        def check_kind():
+            require_prompt_kind(agent, inputs.get("control"))
+
+        # An existing issue may keep its saved selection, so only an explicit kind is checked for it.
+        explicit_kind = "kind" in record.get("agent", {})
+        if explicit_kind:
+            check_kind()
         args.item = adoption.select_item(workspace, work, record, args.item,
-                                         lambda: require_prompt_kind(agent, inputs.get("control")))
+                                         (lambda: None) if explicit_kind else check_kind)
     name = issue_name(workspace, args.item)
     # A shell configured for a remote Swamp server must not redirect local Git.
     env = local_environment()
@@ -448,6 +455,11 @@ def main():
 
     later = {"control": owner} if owner else {}
     if args.command == "start":
+        if (is_plugin_kind(agent) and "control" not in inputs
+                and query_resource(name, "state", tail, control, env) is None):
+            # The workflow would suggest supplying control, which start does not accept.
+            # Saved state resumes without a kind check.
+            require_prompt_kind(agent, None)
         # Workflow progress belongs on stderr; stdout is exactly the recorded origin.
         code = run_workflow("start", {"workspace": workspace, "itemId": args.item, "issueName": name,
                                       "workerWorktree": worker_worktree or "", "newWorktree": new_worktree,

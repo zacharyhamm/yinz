@@ -1154,6 +1154,9 @@ async function submit(
         (state.config.kind === "agy" &&
             ["status_unavailable", "timed_out"].includes(value.outcome)
           ? ". Check the AGY --agy-status command in the worker pane and run yinz hooks status --agent agy on the worker host"
+          : !isBuiltinKind(state.config.kind) && !state.conversationId &&
+              value.outcome === "status_unavailable"
+          ? ". A plugin agent must report a conversation at startup, before its first prompt"
           : ""),
       value.outcome,
     );
