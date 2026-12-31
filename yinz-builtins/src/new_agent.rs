@@ -920,7 +920,7 @@ impl State {
             ("claude", "manual") => "Requests manual permission approvals",
             ("cursor", "skip" | "force") => "Allows commands without approval",
             ("muse", "untrusted") => "Asks before untrusted tool calls",
-            ("muse", "skip") => "No approvals/sandbox. Trusts workspace this run",
+            ("muse", "skip") => "No approvals/sandbox. Trusts dir 1 run",
             _ => "Uses the agent's permission settings",
         }
         .into()

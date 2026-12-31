@@ -10,6 +10,7 @@ use yinz_plugin_sdk::{
         plugin_data::{DataRows, DataSchemaInfo, DataValue},
         position::{ColumnCount, RowCount},
     },
+    ui::take_columns,
     v1::Value as Reply,
     Actor, Json,
 };
@@ -547,6 +548,7 @@ fn every_picker_opens_and_chooses_from_the_keyboard() {
 
 #[test]
 fn every_builtin_permission_mode_explains_what_it_allows() {
+    let columns = 80 / 2 - 2; // Half the tab, less the frame.
     for (index, &kind) in OFFERED.iter().enumerate() {
         let mut modal = Modal::open();
         modal.choose("agent", index);
@@ -560,14 +562,19 @@ fn every_builtin_permission_mode_explains_what_it_allows() {
             assert_eq!(modal.text("permission_mode"), mode);
             let help = modal.state().help();
             assert_ne!(help, default_help, "{kind} {mode}");
-            assert!(modal.shows(&help), "{kind} {mode}");
+            let frame = modal.draw_at(SIZE.0, columns);
+            assert!(
+                frame.iter().any(|(_, _, text)| text == &help),
+                "{kind} {mode}"
+            );
+            assert_eq!(take_columns(&help, columns), help, "{kind} {mode}");
             let warning = match (kind, mode.as_str()) {
                 ("codex", "skip") => "Bypasses approvals AND sandbox",
                 ("claude", "skip" | "bypassPermissions") | ("agy", "skip") => {
                     "Bypasses all permission checks"
                 },
                 ("cursor", "skip" | "force") => "Allows commands without approval",
-                ("muse", "skip") => "No approvals/sandbox. Trusts workspace this run",
+                ("muse", "skip") => "No approvals/sandbox. Trusts dir 1 run",
                 _ => continue,
             };
             assert_eq!(help, warning, "{kind} {mode}");
