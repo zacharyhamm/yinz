@@ -1308,6 +1308,12 @@ pub(crate) fn route_thread_main(
                                         {
                                             continue;
                                         }
+                                        // Still route an empty override so Screen can report the refusal.
+                                        if let Action::OverrideLayout { tabs, .. } = &action
+                                            && tabs.is_empty()
+                                        {
+                                            layout_refused = true;
+                                        }
                                         let unresolved_layout = action.unresolved_layout().map(|layout| {
                                             (layout.to_owned(), action.unresolved_layout_dir().map(std::path::Path::to_path_buf))
                                         });

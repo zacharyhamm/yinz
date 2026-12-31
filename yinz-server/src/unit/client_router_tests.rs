@@ -3525,6 +3525,7 @@ enum Dev {
     Never,
     /// Since the binding was read.
     Later,
+    MultiTabDefault,
 }
 
 /// Press Alt d, bound to `actions`, in a session with `dev.kdl` or not. Returns the notices, the
@@ -3535,8 +3536,14 @@ fn press_layout_binding(actions: &str, dev: Dev) -> (Vec<String>, Vec<&'static s
     if dev == Dev::Always {
         write();
     }
+    let default_layout = if dev == Dev::MultiTabDefault {
+        std::fs::write(dir.path().join("dev.kdl"), "layout { tab; tab; }").unwrap();
+        r#"default_layout "dev";"#
+    } else {
+        ""
+    };
     let mut config = yinz_config::config::Config::from_kdl_in(
-        &format!(r#"keybinds {{ pane {{ bind "Alt d" {{ {actions}; }}; }}; }}"#),
+        &format!(r#"{default_layout} keybinds {{ pane {{ bind "Alt d" {{ {actions}; }}; }}; }}"#),
         None,
         Some(dir.path()),
     )
@@ -3593,6 +3600,27 @@ fn press_layout_binding(actions: &str, dev: Dev) -> (Vec<String>, Vec<&'static s
         })
         .collect();
     (notices, names, heard)
+}
+
+#[test]
+fn an_empty_override_skips_follow_up_writes_but_changes_mode() {
+    for action in ["OverrideLayout {}", "OverrideLayout"] {
+        let binding = format!(r#"{action}; WriteChars "x"; SwitchToMode "Normal""#);
+        let (_, names, heard) = press_layout_binding(&binding, Dev::MultiTabDefault);
+        assert!(names.contains(&"OverrideLayout"), "{names:?}");
+        assert!(!names.contains(&"WriteCharacter"), "{names:?}");
+        assert!(names.contains(&"ChangeMode"), "{names:?}");
+        assert!(
+            matches!(
+                heard.as_slice(),
+                [
+                    Action::OverrideLayout { tabs, unresolved_layout: None, .. },
+                    Action::SwitchToMode { input_mode: InputMode::Normal },
+                ] if tabs.is_empty()
+            ),
+            "{heard:?}"
+        );
+    }
 }
 
 #[test]

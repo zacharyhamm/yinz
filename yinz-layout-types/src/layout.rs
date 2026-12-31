@@ -1355,7 +1355,12 @@ impl TiledPaneLayout {
     /// Return the actual invocation so aliases can be resolved with the slot's directory.
     pub fn insert_in_empty_slot(&mut self, run: Run) -> Option<&mut Run> {
         let slot = self.next_empty_slot()?;
-        slot.run = Run::merge(&slot.run, &Some(run));
+        // A vacant slot's directory is local. An omitted SSH cwd selects the remote home.
+        slot.run = if run.is_remote() {
+            Some(run)
+        } else {
+            Run::merge(&slot.run, &Some(run))
+        };
         slot.run.as_mut()
     }
 

@@ -1985,6 +1985,60 @@ fn a_failing_layout_closes_the_panes_it_already_spawned() {
     assert_eq!(unloaded, vec![PluginId::new(100), PluginId::new(101)]);
 }
 
+#[test]
+fn initial_ssh_commands_keep_their_remote_directory_in_a_local_slot() {
+    use yinz_types::data::CommandOrPlugin;
+    use yinz_types::input::command::RunCommandAction;
+
+    let ssh = PaneTarget::ssh("builder").unwrap();
+    for (target, program, cwd, expected) in [
+        (ssh.clone(), "pwd", None, None),
+        (ssh.clone(), "", None, None),
+        (ssh, "pwd", Some("remote-src"), Some("remote-src")),
+        (PaneTarget::Local, "pwd", None, Some("/local/repo")),
+        (PaneTarget::Local, "pwd", Some("/other"), Some("/other")),
+    ] {
+        let (mut pty, _plugins, screen) = make_pty_with_screen_receiver(MockOsApi::new());
+        let mut layout = TiledPaneLayout::with_one_pane();
+        layout.children[0].run = Some(Run::Cwd("/local/repo".into()));
+        let command = RunCommandAction {
+            command: program.into(),
+            target: target.clone(),
+            remote_default_shell: program.is_empty(),
+            cwd: cwd.map(PathBuf::from),
+            originating_plugin: Some(step_origin("new-tab")),
+            ..Default::default()
+        };
+        pty.spawn_terminals_for_layout(
+            None,
+            layout,
+            vec![],
+            Some(TerminalAction::RunCommand(RunCommand::default())),
+            HashMap::new(),
+            Some(vec![CommandOrPlugin::Command(command)]),
+            TabId::new(0),
+            false,
+            true,
+            CLIENT_1,
+            None,
+        )
+        .unwrap();
+        let applied = drain_screen(&screen)
+            .into_iter()
+            .find_map(|instruction| match instruction {
+                ScreenInstruction::ApplyLayout(request) => Some(request),
+                _ => None,
+            })
+            .unwrap();
+        let Some(Run::Command(placed)) = &applied.layout.children[0].run else {
+            panic!("expected a command in the empty slot");
+        };
+        assert_eq!(placed.target, target);
+        assert_eq!(placed.remote_default_shell, program.is_empty());
+        assert_eq!(placed.cwd.as_deref(), expected.map(Path::new));
+    }
+}
+
 /// A blocking new tab waits for the command it was given. The command goes to the first empty slot
 /// that the layout has, wherever that is among its panes.
 #[test]

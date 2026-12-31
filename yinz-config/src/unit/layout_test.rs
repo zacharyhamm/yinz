@@ -4898,6 +4898,32 @@ fn a_plugin_inherits_the_panes_directory_unless_it_has_its_own() {
 }
 
 #[test]
+fn startup_tab_properties_do_not_change_the_new_tab_template() {
+    for name in ["", r#"name="first""#] {
+        let source = format!(
+            r#"layout {name} split_direction="horizontal" hide_floating_panes=false {{
+                new_tab_template split_direction="vertical" hide_floating_panes=true {{
+                    pane
+                    pane
+                    floating_panes {{ pane name="monitor"; }}
+                }}
+            }}"#
+        );
+        let layout = crate::kdl::layout::from_kdl(&source, None, None, None).unwrap();
+        let (_, first, startup_floats) = &layout.tabs[0];
+        assert_eq!(first.children_split_direction, SplitDirection::Horizontal);
+        assert!(!first.hide_floating_panes);
+        let (next, next_floats) = layout.new_tab();
+        assert_eq!(next.children_split_direction, SplitDirection::Vertical);
+        assert!(next.hide_floating_panes);
+        assert_eq!(first.children.len(), 2);
+        assert_eq!(first.children, next.children);
+        assert_eq!(startup_floats[0].name.as_deref(), Some("monitor"));
+        assert_eq!(startup_floats, &next_floats);
+    }
+}
+
+#[test]
 fn startup_floating_commands_do_not_leak_into_subsequent_tabs() {
     for declaration in ["default_tab_template", "new_tab_template"] {
         for tiled in ["pane;", ""] {

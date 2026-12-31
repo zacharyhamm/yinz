@@ -2749,7 +2749,13 @@ impl<'a> KdlLayoutParser<'a> {
         // subsequent tabs. With no startup content the template itself opens first.
         let default = self.default_template()?;
         let (initial, template) = if child_floating_panes.is_empty() {
-            (self.new_tab_template.clone().or(default), None)
+            // Even horizontal and false can override the declared template on the first tab.
+            let template = if split_direction.is_some() || hide_floating_panes.is_some() {
+                self.new_tab_template.clone()
+            } else {
+                None
+            };
+            (self.new_tab_template.clone().or(default), template)
         } else {
             let template = self.new_tab_template.clone().or_else(|| default.clone());
             (default, template)
