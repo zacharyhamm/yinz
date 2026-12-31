@@ -3631,16 +3631,9 @@ fn recovered_codex_palette_follows_themes_without_repeating_queries() {
     assert!(adopted.drain_forwarded_queries().is_empty());
 }
 
-#[test]
-fn agent_exit_notification_preserves_palette_for_pending_pty_output() {
-    use yinz_terminal::panes::terminal_character::AnsiCode;
+fn green_agent_snapshot() -> yinz_types::agent::theme::AgentThemeSnapshot {
     use yinz_types::agent::theme::*;
-
-    let mut pane = agent_pane();
-    let mut style = Style::default();
-    style.colors.exit_code_success.base = PaletteColor::Rgb((11, 22, 33));
-    pane.grid.update_theme(style.colors);
-    let snapshot = AgentThemeSnapshot {
+    AgentThemeSnapshot {
         version: SNAPSHOT_VERSION,
         provider: "claude".into(),
         provider_version: "fixture".into(),
@@ -3655,7 +3648,65 @@ fn agent_exit_notification_preserves_palette_for_pending_pty_output() {
             pair: None,
             target: Some(Role::Success.into()),
         }],
-    };
+    }
+}
+
+#[test]
+fn osc_overflow_releases_agent_colors_only_on_matching_pause_or_end() {
+    use yinz_terminal::panes::terminal_character::{AnsiCode, NamedColor};
+    use yinz_types::agent::theme::{AgentThemeEvent, EVENT_VERSION};
+    use JobMarker::*;
+
+    let mut style = Style::default();
+    style.colors.exit_code_success.base = PaletteColor::Rgb((11, 22, 33));
+    let mapped = Some(AnsiCode::RgbCode((11, 22, 33)));
+    let green = Some(AnsiCode::NamedColor(NamedColor::Green));
+    for (mut tail, expected, paused) in [
+        (theme_marker("job", Pause), green, 1),
+        (theme_marker("job", End), green, 0),
+        (theme_marker("other", Pause), mapped, 0),
+        (theme_marker("other", End), mapped, 0),
+        (theme_marker("other", Start), mapped, 0),
+    ] {
+        let mut pane = agent_pane();
+        pane.grid.update_theme(style.colors);
+        pane.handle_pty_bytes(theme_marker("job", Start));
+        pane.grid.apply_agent_theme_event(AgentThemeEvent {
+            version: EVENT_VERSION,
+            launch_id: "job".into(),
+            snapshot: Some(green_agent_snapshot()),
+        });
+        pane.handle_pty_bytes(b"\x1b[32mA\x1b]52;c;".to_vec());
+        pane.handle_pty_bytes(vec![b'A'; 16 * 1024 * 1024]);
+        tail.extend_from_slice(b"\x1b[32mS\x1b]52;c;bmV3\x07");
+        pane.handle_pty_bytes(tail);
+        assert_eq!(pane.drain_clipboard_updates(), ["new"]);
+        let chunks = pane.grid.render(0, 0, &style).unwrap().unwrap().0;
+        let mut colors = Vec::new();
+        for chunk in chunks {
+            for cell in &chunk.terminal_characters {
+                if matches!(cell.character, 'A' | 'S') {
+                    let color = chunk.application_styles(*cell.styles).foreground;
+                    colors.push((cell.character, color));
+                }
+            }
+        }
+        assert_eq!(colors, [('A', mapped), ('S', expected)]);
+        let (_, metadata) = pane.serialize_handoff(None, usize::MAX).unwrap();
+        assert_eq!(metadata.unwrap().paused.len(), paused);
+    }
+}
+
+#[test]
+fn agent_exit_notification_preserves_palette_for_pending_pty_output() {
+    use yinz_terminal::panes::terminal_character::AnsiCode;
+    use yinz_types::agent::theme::*;
+
+    let mut pane = agent_pane();
+    let mut style = Style::default();
+    style.colors.exit_code_success.base = PaletteColor::Rgb((11, 22, 33));
+    pane.grid.update_theme(style.colors);
+    let snapshot = green_agent_snapshot();
     pane.grid.apply_agent_theme_event(AgentThemeEvent {
         version: EVENT_VERSION,
         launch_id: "exiting".into(),

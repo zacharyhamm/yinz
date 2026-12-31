@@ -132,6 +132,19 @@ impl Marker<'_> {
             interceptor.reset();
             parser.advance(grid, self.frame);
             boundary.advance(self.frame);
+            // Only the foreground launch can hand control back to the shell here.
+            let pause = self.frame.strip_prefix(PAUSE);
+            if let Some(active) = &grid.agent_theme.launch
+                && let Some(encoded) = pause.or_else(|| self.frame.strip_prefix(START_OR_END))
+                && let Some(event) = encoded.strip_suffix(ST).and_then(decode_event)
+                && event.launch_id == active.launch_id
+            {
+                if pause.is_some() {
+                    grid.agent_theme.pause(&event.launch_id, grid.style);
+                } else if event.snapshot.is_none() {
+                    grid.apply_agent_theme_event(event);
+                }
+            }
             return true;
         }
         let Some(encoded) = self.frame.strip_prefix(START_OR_END) else {
