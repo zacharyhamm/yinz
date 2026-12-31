@@ -188,7 +188,7 @@ fn cases() -> Vec<Case> {
             "One entry on each line. Leave empty for the default.",
             "zeus=\n\nmimir=~/a, b=1.jpg",
             json!({"mimir": "~/a, b=1.jpg", "zeus": ""}),
-            r#"mimir=~/a, b=1.jpg, zeus="""#,
+            r#"mimir="~/a, b=1.jpg", zeus="""#,
         ),
     ]
 }
@@ -405,6 +405,29 @@ fn invalid_values_keep_the_form() {
             }
         }
         assert!(editor.writes.is_empty() && editor.previews.is_empty());
+    }
+}
+
+#[test]
+fn mapping_summaries_distinguish_a_path_from_two_hosts() {
+    for (typed, summary) in [
+        ("mimir=/a.png\nzeus=/b.jpg", "mimir=/a.png, zeus=/b.jpg"),
+        (
+            "mimir=/a.png, zeus=/b.jpg",
+            r#"mimir="/a.png, zeus=/b.jpg""#,
+        ),
+    ] {
+        let mut editor = Editor::open(unset("mapping", "None", &[]), "mouse_mode");
+        editor.write(PERMANENT, json!({"value": typed}));
+        assert_eq!(
+            editor.returned(),
+            format::notice(&format!("Mouse support: {summary} (saved)"))
+        );
+        let reopened = Editor::open(editor.state, "mouse_mode");
+        assert!(reopened
+            .description()
+            .contains(&format!("Saved: {summary}")));
+        assert_eq!(reopened.field("value")["initialValue"], typed);
     }
 }
 

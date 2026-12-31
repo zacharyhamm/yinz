@@ -263,7 +263,7 @@ pub(crate) fn from_path_or_default_with(
 /// `layout_dir` is where layouts named by the layout's own actions resolve.
 fn parse_layout_and_config(
     (path_to_raw_layout, raw_layout, raw_swap_layouts): StringifiedLayout,
-    config: Config,
+    mut config: Config,
     mode: ConfigRead,
     layout_dir: Option<&Path>,
 ) -> Result<(Layout, Config), ConfigError> {
@@ -276,7 +276,10 @@ fn parse_layout_and_config(
         None,
         mode,
     )?;
-    let config = if mode != ConfigRead::Ordinary {
+    // The window reads the main file and drop-ins without a layout. Keep that same
+    // host map for both palette previews and the watcher's view of a saved edit.
+    let remote_background_images = config.terminal.remote_background_images.take();
+    let mut config = if mode != ConfigRead::Ordinary {
         Config::from_file_text(
             Path::new(&path_to_raw_layout),
             raw_layout,
@@ -287,6 +290,7 @@ fn parse_layout_and_config(
     } else {
         Config::from_kdl_in(&raw_layout, Some(config), layout_dir)?
     };
+    config.terminal.remote_background_images = remote_background_images;
     Ok((layout, config))
 }
 

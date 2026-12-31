@@ -60,7 +60,17 @@ pub fn value_text(kind: &str, node: &Node) -> String {
         return node
             .children
             .iter()
-            .map(|child| format!("{}={}", child.name, value_text("text", child)))
+            .map(|child| {
+                let value = match child.arguments.as_slice() {
+                    [value @ Value::String(text)]
+                        if text.contains(", ") || text.starts_with('"') =>
+                    {
+                        value.to_string()
+                    },
+                    _ => value_text("text", child),
+                };
+                format!("{}={value}", child.name)
+            })
             .collect::<Vec<_>>()
             .join(", ");
     }

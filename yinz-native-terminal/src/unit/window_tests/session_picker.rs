@@ -40,12 +40,16 @@ fn picker_app() -> App {
     app.connection_geometry.received_frame = false;
     app.attachment = Some(Arc::new(crate::remote::Attachment::default()));
     app.hooks = Some(HOOKS);
+    app.settings.opacity = Some(0.8);
+    app.settings.background_image = Some("/local.png".into());
+    app.settings.remote_background_images = Some([("box".into(), "/box.png".into())].into());
     app
 }
 
 #[test]
 fn remote_choices_filter_resize_and_cancel_without_connecting() {
     let mut app = picker_app();
+    app.opts.remote = Some("box".into());
     let (tx, results) = mpsc::channel();
     let mut blocked = row("box", "stuck");
     blocked.listing = SessionListing::Unresponsive;
@@ -61,7 +65,9 @@ fn remote_choices_filter_resize_and_cancel_without_connecting() {
         results,
         deadline: Instant::now(),
     });
+    assert_eq!(app.background_image(), Some("/box.png"));
     app.remote_wake(|| panic!("expected a picker"));
+    assert_eq!(app.background_image(), Some("/box.png"));
     assert!(!app.first_frame_overdue(Instant::now() + Duration::from_secs(120)));
     for size in [(768, 384), (240, 90)] {
         assert!(!app.switch_overlay(size, (0, 0)).unwrap().rects.is_empty());
@@ -201,6 +207,7 @@ fn mixed_discovery_keeps_the_selected_local_session_and_enter_attaches() {
     .unwrap();
     rx.recv_timeout(Duration::from_secs(10)).unwrap();
     app.remote_wake(|| panic!("unexpected exit"));
+    assert_eq!(app.background_image(), Some("/local.png"));
     let Some(Picker::Choosing { state, .. }) = &app.picker else {
         panic!("missing picker")
     };
@@ -218,6 +225,7 @@ fn mixed_discovery_keeps_the_selected_local_session_and_enter_attaches() {
     };
     enter(&mut app, ElementState::Pressed, false);
     assert!(matches!(app.picker, Some(Picker::ConnectingLocal(_))));
+    assert_eq!(app.background_image(), Some("/local.png"));
     assert!(app.sender.is_none());
     app.event(WindowEvent::Focused(false), || panic!()).unwrap();
     assert_eq!(

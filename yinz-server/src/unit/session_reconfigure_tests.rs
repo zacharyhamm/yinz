@@ -10894,6 +10894,16 @@ mod padding_reconfigure {
     use super::ligature_reconfigure::Fixture;
     use super::*;
 
+    fn with_saved(clients: &[ClientId], current: &str) -> Fixture {
+        let fixture = with_current(clients, current);
+        std::fs::write(
+            fixture.dir.path().join("config.kdl"),
+            format!("terminal {{ {current} }}"),
+        )
+        .unwrap();
+        fixture
+    }
+
     fn with_current(clients: &[ClientId], current: &str) -> Fixture {
         let fixture = Fixture::new(clients, None);
         fixture.with(|session| {
@@ -10948,7 +10958,7 @@ mod padding_reconfigure {
                 "remote_background_images",
             ),
         ] {
-            let fixture = with_current(&[CLIENT], current);
+            let fixture = with_saved(&[CLIENT], current);
             let before = fixture.snapshot();
             let drop_ins = fixture.dir.path().join("config.d");
             std::fs::write(&drop_ins, "blocked").unwrap();
@@ -10961,13 +10971,20 @@ mod padding_reconfigure {
             assert_eq!(fixture.snapshot(), before);
 
             let retry = format!("{fragment}\nmouse_mode false");
+            if name == "remote_background_images" {
+                let error = fixture.all(&retry, false).error_message.unwrap();
+                assert!(
+                    error.contains("cannot compare terminal remote_background_images"),
+                    "{error}"
+                );
+            }
+            std::fs::remove_file(drop_ins).unwrap();
             let refused_retry = fixture.all(&retry, false);
             assert_eq!(refused_retry.exit_status, Some(1));
             assert_eq!(
                 refused(refused_retry.error_message.as_deref().unwrap()),
                 [name]
             );
-            std::fs::remove_file(drop_ins).unwrap();
             fixture.assert_no_propagation();
             assert_eq!(fixture.snapshot(), before);
 
@@ -10983,6 +11000,91 @@ mod padding_reconfigure {
                 Config::from_kdl(&fragment, None).unwrap().terminal
             );
             assert_eq!(fixture.all(&retry, false).exit_status, None);
+        }
+    }
+
+    #[test]
+    fn remote_picture_reconfigure_uses_winning_files_at_both_entry_points() {
+        use yinz_types::data::LayoutInfo;
+
+        let saved =
+            r#"background_image "/default.png"; remote_background_images { mimir "/a.png"; };"#;
+        let masked = r#"terminal { remote_background_images { mimir "/b.png"; }; }"#;
+        for all in [false, true] {
+            let fixture = with_saved(&[CLIENT], saved);
+            let layout = LayoutInfo::Stringified(
+                r#"layout { pane; }
+terminal { background_image "/session.png"; remote_background_images { mimir "/b.png"; }; }"#
+                    .into(),
+            );
+            let (_, runtime) = yinz_config::layout::from_layout_info_with_config(
+                &None,
+                &layout,
+                Some(Config::from_kdl(&format!("terminal {{ {saved} }}"), None).unwrap()),
+            )
+            .unwrap();
+            assert_eq!(
+                runtime.terminal.background_image_for(Some("mimir")),
+                Some("/b.png")
+            );
+            fixture.with(|session| {
+                session
+                    .session_configuration
+                    .set_client_runtime_configuration(CLIENT, runtime);
+            });
+            let request = |fragment: &str| {
+                let fragment = format!("{fragment}\nmouse_mode false");
+                if all {
+                    fixture.all(&fragment, false).error_message
+                } else {
+                    reconfigure_client(CLIENT, fragment, false, &fixture.state, &fixture.data)
+                        .err()
+                        .map(|error| format!("{error:#}"))
+                }
+            };
+            let before = fixture.snapshot();
+            for fragment in [
+                masked,
+                "terminal { remote_background_images {}; }",
+                r#"configuration_edits { remove "terminal" "remote_background_images"; }"#,
+            ] {
+                assert_eq!(
+                    refused(&request(fragment).unwrap()),
+                    ["remote_background_images"]
+                );
+                assert_eq!(fixture.snapshot(), before);
+                fixture.assert_no_instructions();
+            }
+            // The same mismatch can last until the watcher sees a later drop-in.
+            let overlays = fixture.dir.path().join("config.d");
+            std::fs::create_dir(&overlays).unwrap();
+            std::fs::write(
+                overlays.join("zz-winning.kdl"),
+                format!("terminal {{ {saved} }}"),
+            )
+            .unwrap();
+            assert_eq!(fixture.all(masked, true).exit_status, None);
+            fixture.drain_instructions();
+            let before = fixture.snapshot();
+            assert_eq!(
+                refused(&request(masked).unwrap()),
+                ["remote_background_images"]
+            );
+            assert_eq!(fixture.snapshot(), before);
+            fixture.assert_no_instructions();
+            // The additional host repeats the file default, so the sibling can apply.
+            assert_eq!(
+                request(
+                    r#"terminal { remote_background_images { mimir "/a.png"; zeus "/default.png"; }; }"#
+                ),
+                None
+            );
+            fixture.with(|session| {
+                let runtime = session
+                    .session_configuration
+                    .get_client_configuration(&CLIENT);
+                assert_eq!(runtime.options.mouse_mode, Some(false));
+            });
         }
     }
 
@@ -11101,7 +11203,7 @@ mod padding_reconfigure {
                     vec!["padding", "notch_mode", "notch_height", "opacity"],
                 ),
             ] {
-                let fixture = with_current(&clients, current);
+                let fixture = with_saved(&clients, current);
                 let before = fixture.snapshot();
                 let fragment = format!("terminal {{ {settings} }}\nmouse_mode false\nkeybinds {{ normal {{ bind \"Ctrl y\" {{ NewPane; }}; }}; }}");
                 let result = fixture.all(&fragment, false);
@@ -11177,7 +11279,7 @@ mod padding_reconfigure {
                 ),
             ] {
                 for all in [true, false] {
-                    let fixture = with_current(&clients, current);
+                    let fixture = with_saved(&clients, current);
                     let fragment = format!("terminal {{ {requested} }}\nmouse_mode false");
                     if all {
                         let result = fixture.all(&fragment, false);

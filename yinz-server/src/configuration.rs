@@ -24,9 +24,13 @@ pub(crate) use configuration_editor::saves_window_settings;
 fn validate_unsaved_native_settings(
     current: &Config,
     requested: &Config,
-    saved_terminal_changes: &[&str],
+    saved_terminal: &SavedTerminalReconfigure,
 ) -> Result<()> {
-    let mut changed = saved_terminal_changes.to_vec();
+    let mut changed = saved_terminal
+        .saved_changes
+        .as_ref()
+        .map_err(|error| anyhow!("{error:#}"))?
+        .clone();
     if current.terminal.ligatures_enabled() != requested.terminal.ligatures_enabled() {
         changed.push("ligatures/font_ligatures");
     }
@@ -80,7 +84,13 @@ fn validate_unsaved_native_settings(
     if current.terminal.background_image() != requested.terminal.background_image() {
         changed.push("background_image");
     }
-    if changed_remote_background_images(&current.terminal, &requested.terminal) {
+    // The saved comparison covers a directly supplied map. A configuration_edits
+    // block can also change the map while staging the fragment.
+    let explicit = &saved_terminal.requested.remote_background_images;
+    if (explicit.is_none() || *explicit != requested.terminal.remote_background_images)
+        && changed_remote_background_images(&current.terminal, &requested.terminal)
+        && !changed.contains(&"remote_background_images")
+    {
         changed.push("remote_background_images");
     }
     if !changed.is_empty() {
@@ -94,8 +104,8 @@ fn validate_unsaved_native_settings(
     Ok(())
 }
 
-/// A window can visit any configured host. Compare both sets of names so removing an
-/// override counts, while an empty block and a redundant override are harmless.
+/// An explicit map replaces all overrides. Resolve omitted hosts against the
+/// same file default on both sides, even if the session has a different default.
 fn changed_remote_background_images(current: &TerminalConfig, requested: &TerminalConfig) -> bool {
     let before = &current.remote_background_images;
     let after = &requested.remote_background_images;
@@ -105,8 +115,15 @@ fn changed_remote_background_images(current: &TerminalConfig, requested: &Termin
             .chain(after)
             .flat_map(|images| images.keys())
             .any(|host| {
-                current.background_image_for(Some(host))
-                    != requested.background_image_for(Some(host))
+                let next = if after
+                    .as_ref()
+                    .is_some_and(|images| images.contains_key(host))
+                {
+                    requested.background_image_for(Some(host))
+                } else {
+                    current.background_image()
+                };
+                current.background_image_for(Some(host)) != next
             })
 }
 
@@ -232,6 +249,11 @@ fn changed_saved_terminal_settings(
     .chain(button_pressed_depth)
     .chain(button_edge)
     .chain(changed_button_fonts(requested, current))
+    .chain(
+        (requested.remote_background_images.is_some()
+            && changed_remote_background_images(current, requested))
+        .then_some("remote_background_images"),
+    )
 }
 
 /// The requested button and title font settings whose effect differs from the saved ones.
@@ -321,6 +343,10 @@ impl SavedTerminalReconfigure {
             requested.title_font_weight.map(|_| "title_font_weight"),
             requested.title_font_italic.map(|_| "title_font_italic"),
             requested.title_font_size.map(|_| "title_font_size"),
+            requested
+                .remote_background_images
+                .as_ref()
+                .map(|_| "remote_background_images"),
         ];
         let saved_changes = if names.iter().any(Option::is_some) {
             let (file, dir, search) = with_session(session_data, |session| {
@@ -2895,7 +2921,7 @@ fn reconfigure_target(
             validate_unsaved_native_settings(
                 &current,
                 &staged.get_client_configuration(&target.client_id),
-                &saved_terminal.saved_changes?,
+                &saved_terminal,
             )?;
             // With nobody attached the change is session-wide, so it is the session's
             // theme too. A saved change reaches the source once it is written.
@@ -3005,10 +3031,7 @@ pub(super) fn reconfigure_all_clients(
                             .session_configuration
                             .get_client_configuration(&client_id),
                         &staged.get_client_configuration(&client_id),
-                        saved_terminal
-                            .saved_changes
-                            .as_deref()
-                            .map_err(|error| anyhow!("{error:#}"))?,
+                        &saved_terminal,
                     )?;
                     if let Some(new_config) = new_config
                         && session

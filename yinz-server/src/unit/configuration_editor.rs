@@ -1100,6 +1100,57 @@ fn permanent_binding_reconciliation_keeps_both_modes() {
 }
 
 #[test]
+fn remote_picture_preview_and_save_use_files_before_the_default_layout() {
+    let dir = yinz_test_support::SyncedFixture::new().unwrap();
+    std::fs::create_dir(dir.path().join("layouts")).unwrap();
+    std::fs::write(
+        dir.path().join("config.kdl"),
+        r#"default_layout "conflict"
+terminal { opacity 0.8; remote_background_images { mimir "/a.png"; }; }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("layouts/conflict.kdl"),
+        r#"layout { pane; }
+pane_frames false
+terminal { remote_background_images { mimir "/b.png"; }; }"#,
+    )
+    .unwrap();
+    let (mut session, _screen) = with_clients(dir.path());
+    let field = path(&["terminal", "remote_background_images"]);
+    let picture = |snapshot: &ConfigurationSnapshot| {
+        let map = find_node(&snapshot.saved, &field).unwrap();
+        find_node(&map.children, &path(&["mimir"]))
+            .unwrap()
+            .arguments[0]
+            .clone()
+    };
+    let before = session.configuration_editor(None).unwrap();
+    assert_eq!(picture(&before), json!("/a.png"));
+    assert_eq!(saved_value(&before, "pane_frames"), Some(json!(false)));
+    let patch = Patch {
+        reset: false,
+        path: field.clone(),
+        node: Some(node(
+            "remote_background_images",
+            &[],
+            vec![node("mimir", &[json!("/c.png")], vec![])],
+        )),
+    };
+    let written = save(&mut session, vec![patch], vec![]);
+    assert_eq!(picture(&written), json!("/c.png"));
+    assert!(!written.notice.contains("overrides"));
+    assert_eq!(
+        load_saved(dir.path())
+            .terminal
+            .background_image_for(Some("mimir")),
+        Some("/c.png")
+    );
+    let reset = save(&mut session, vec![], vec![field.clone()]);
+    assert_eq!(picture(&reset), json!("/a.png"));
+}
+
+#[test]
 fn permanent_preview_matches_watcher_layout_precedence_and_preserves_client_values() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("layouts")).unwrap();
