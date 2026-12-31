@@ -4140,36 +4140,30 @@ impl Screen {
         let &[root_pane_id, .., last_pane_id] = pane_ids_to_stack.as_slice() else {
             return Err(anyhow!("A stack needs at least two panes"));
         };
-        let root_tab_id = self
-            .tab_id_containing_pane(root_pane_id)
+        let root_tab = self
+            .tab_containing_pane_mut(root_pane_id)
             .with_context(|| format!("Stack root pane {root_pane_id} not found"))?;
-        let root_pane_id_is_floating = self
-            .core
-            .tabs
-            .get(&root_tab_id)
-            .map(|t| t.pane_id_is_floating(&root_pane_id))
-            .unwrap_or(false);
+        let root_tab_id = root_tab.id();
+        if pane_ids_to_stack[1..]
+            .iter()
+            .any(|&id| root_tab.pane_owner_for_extraction(id) == root_pane_id)
+        {
+            return Err(anyhow!(
+                "Cannot stack {root_pane_id} with itself or one of its pane tabs"
+            ));
+        }
 
-        if root_pane_id_is_floating && let Some(tab) = self.core.tabs.get_mut(&root_tab_id) {
-            let _ = tab.toggle_pane_embed_or_floating_for_pane_id(root_pane_id, None);
+        if root_tab.pane_id_is_floating(&root_pane_id) {
+            let _ = root_tab.toggle_pane_embed_or_floating_for_pane_id(root_pane_id, None);
+        }
+        if let Err(error) = root_tab.ensure_room_for_stack(root_pane_id, stack_size) {
+            // Embedding a floating root can clear fullscreen even when the stack won't fit.
+            self.sync_nested_guest_fullscreen_state();
+            return Err(error);
         }
 
         let mut panes_to_stack = vec![];
         let mut pending_respawns_to_restore: Vec<(PaneId, (RunCommand, bool))> = vec![];
-        let target_tab_has_room_for_stack = self
-            .core
-            .tabs
-            .get_mut(&root_tab_id)
-            .map(|t| t.has_room_for_stack(root_pane_id, stack_size))
-            .unwrap_or(false);
-        if !target_tab_has_room_for_stack {
-            // Embedding a floating root can clear fullscreen even when the stack won't fit.
-            self.sync_nested_guest_fullscreen_state();
-            return Err(anyhow!(
-                "No room for a stack of {stack_size} panes at {root_pane_id}"
-            ));
-        }
-
         let mut moved_between_tabs = false;
         for (tab_id, tab) in self.core.tabs.iter_mut() {
             if tab_id == &root_tab_id {

@@ -2541,8 +2541,8 @@ fn an_overlay_that_named_no_size_keeps_the_pinned_flag_it_was_given() {
 /// An overlay is not in the tiled grid, so it cannot be the root of a stack - and saying so has to
 /// happen *before* `Screen::stack_panes` extracts the members.
 ///
-/// `has_room_for_stack` used to reject only a floating or suppressed root, and it measures the root
-/// through `get_pane_with_id`, which resolves overlays: a tall enough overlay answered "yes, there
+/// The space check used to reject only a floating or suppressed root, measuring the root
+/// through `get_pane_with_id`, which resolves overlays. A tall enough overlay answered "yes, there
 /// is room". Screen then pulled every member out of its tab, `TiledPanes::stack_panes` could not
 /// find the root, and `Tab::stack_panes` returned - dropping the vec that was by then the only
 /// thing holding those panes, while their processes went on running.
@@ -2573,9 +2573,7 @@ fn an_overlay_cannot_be_the_root_of_a_stack_and_no_pane_is_lost_refusing() {
     let overlay = PaneId::Terminal(crate::TerminalId::new(4));
     open_overlay_with(&mut screen, 4, FloatingPaneCoordinates::default());
 
-    // the size gate is not what refuses this: the overlay's default geometry is half the 20-row
-    // surface, comfortably more than the `stack_size + MIN_TERMINAL_HEIGHT` the root is measured
-    // against. Without the overlay arm in `has_room_for_stack` this stack would be accepted.
+    // The overlay is tall enough to fit the stack if it were a tile.
     assert!(
         screen.core.tabs[&TabId::new(0)]
             .get_pane_with_id(overlay)

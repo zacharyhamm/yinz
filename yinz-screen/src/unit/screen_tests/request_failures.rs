@@ -537,6 +537,28 @@ fn rerun_needs_a_held_terminal() {
 }
 
 #[test]
+fn rerun_reports_the_held_agents_restart_error() {
+    let mut harness = Harness::new();
+    let id = TerminalId::new(1);
+    let pane = PaneId::Terminal(id);
+    let tab = harness.screen.core.tabs.get_mut(&FIRST).unwrap();
+    let agent =
+        serde_json::from_value(serde_json::json!({"kind": "codex", "state": "Busy"})).unwrap();
+    tab.set_pane_agent(pane, Some(agent));
+    let command = RunCommand {
+        command: "codex".into(),
+        args: vec!["--unknown".into(), "prompt".into()],
+        ..Default::default()
+    };
+    tab.hold_pane(pane, Some(7), false, command);
+    let result = request(&mut harness, |c| ScreenInstruction::RerunCommandPane(id, c));
+    assert_refused(result, "--unknown");
+    let terminal = harness.screen.core.tabs[&FIRST].get_terminal(pane).unwrap();
+    assert!(terminal.is_held());
+    assert_eq!(terminal.exit_status(), Some(7));
+}
+
+#[test]
 fn targeted_scroll_reports_errors_replaying_queued_output() {
     let id = TerminalId::new(1);
     let pane = PaneId::Terminal(id);
@@ -644,7 +666,7 @@ fn stack_refusal_preserves_missing_pane_errors() {
     let terminal = PaneId::Terminal(TerminalId::new(1));
     let overlay = PaneId::Terminal(TerminalId::new(2));
     for (panes, reason) in [
-        (vec![overlay, terminal], "No room for a stack"),
+        (vec![overlay, terminal], "must be tiled"),
         (vec![PaneId::Terminal(TerminalId::new(99))], "not found"),
         (vec![], "at least two panes"),
     ] {
@@ -652,6 +674,79 @@ fn stack_refusal_preserves_missing_pane_errors() {
             ScreenInstruction::StackPanes(panes, CLIENT, c)
         });
         assert_refused(result, reason);
+    }
+}
+
+#[test]
+fn stack_reports_insufficient_height_for_a_tiled_root() {
+    let mut harness = Harness::new();
+    let root = PaneId::Terminal(TerminalId::new(1));
+    let other = PaneId::Terminal(TerminalId::new(2));
+    add_pane_to_tab(&mut harness.screen, FIRST, other, false);
+    let tab = harness.screen.core.tabs.get_mut(&FIRST).unwrap();
+    tab.resize_whole_tab(Size {
+        cols: 100,
+        rows: crate::tab::MIN_TERMINAL_HEIGHT + 1,
+    })
+    .unwrap();
+    let result = request(&mut harness, |c| {
+        ScreenInstruction::StackPanes(vec![root, other], CLIENT, c)
+    });
+    assert_refused(result, "No room for a stack");
+}
+
+#[test]
+fn stack_rejects_a_repeated_root_before_embedding_it() {
+    let mut harness = Harness::new();
+    let root = PaneId::Terminal(TerminalId::new(2));
+    add_pane_to_tab(&mut harness.screen, FIRST, root, true);
+    let result = request(&mut harness, |c| {
+        ScreenInstruction::StackPanes(vec![root, root], CLIENT, c)
+    });
+    assert_refused(result, "with itself");
+    assert!(harness.screen.core.tabs[&FIRST].pane_id_is_floating(&root));
+}
+
+#[test]
+fn stack_rejects_members_that_would_extract_the_root_before_moving_any_pane() {
+    use super::pane_tab_layouts::{plugin_run, requested_slot, strip};
+    use super::paneless_plugins::PLUGIN;
+    let mut harness = Harness::new();
+    let root = PaneId::Terminal(TerminalId::new(1));
+    let other = PaneId::Terminal(TerminalId::new(2));
+    add_pane_to_tab(&mut harness.screen, FIRST, other, false);
+    let tab = harness.screen.core.tabs.get_mut(&FIRST).unwrap();
+    let (tx, loads) = channels::unbounded();
+    tab.senders_mut().to_plugin = Some(SenderWithContext::new(tx));
+    let info = tab.mount_pane_tabs(root, strip(0), 1, CLIENT).unwrap();
+    let (slot, generation) = requested_slot(&loads, info.id);
+    tab.pane_tab_loaded(info.id, 0, generation, Ok((PLUGIN, plugin_run(&slot))))
+        .unwrap();
+    tab.select_pane_tab(info.id, 1, CLIENT).unwrap();
+    let hidden = PaneId::Plugin(PLUGIN);
+    assert_eq!(tab.pane_owner_for_extraction(hidden), root);
+    let tiles = tab.get_tiled_pane_ids();
+    assert!(tiles.contains(&root) && tiles.contains(&other));
+    let groups = harness.screen.core.current_pane_group.clone();
+    groups
+        .borrow_mut()
+        .restore_client_group(CLIENT, tiles.clone());
+    for (panes, reason) in [
+        (vec![root, other, hidden], "with itself"),
+        (vec![root, root], "with itself"),
+        (vec![hidden, other], "must be tiled"),
+    ] {
+        let result = request(&mut harness, |c| {
+            ScreenInstruction::StackPanes(panes, CLIENT, c)
+        });
+        assert_refused(result, reason);
+        let tab = &harness.screen.core.tabs[&FIRST];
+        assert_eq!(tab.get_tiled_pane_ids(), tiles);
+        assert_eq!(tab.pane_tabs_info(info.id).unwrap().pane_id, root);
+        assert_eq!(
+            groups.borrow().get_client_pane_group(&CLIENT),
+            HashSet::from([root, other])
+        );
     }
 }
 

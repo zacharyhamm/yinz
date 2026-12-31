@@ -1735,11 +1735,18 @@ impl Tab {
     ) -> bool {
         let pane_id = PaneId::Terminal(terminal_pane_id);
         yinz_bus::route::answer_after(|| {
-            let command = self
+            let terminal = self
                 .get_terminal_mut(pane_id)
-                .with_context(|| format!("Terminal pane {terminal_pane_id} not found"))?
-                .rerun()
-                .with_context(|| format!("Terminal pane {terminal_pane_id} is still running"))?;
+                .with_context(|| format!("Terminal pane {terminal_pane_id} not found"))?;
+            let command = terminal.rerun().with_context(|| {
+                if terminal.is_held() {
+                    terminal.restart_error().unwrap_or_else(|| {
+                        format!("Cannot rerun held terminal pane {terminal_pane_id}")
+                    })
+                } else {
+                    format!("Terminal pane {terminal_pane_id} is still running")
+                }
+            })?;
             self.pids_waiting_resize.insert(terminal_pane_id);
             // Queued by the run whose screen this erased. Its queries must not be
             // answered to the next one either.

@@ -4378,31 +4378,31 @@ impl Tab {
             self.set_force_render();
         }
     }
-    pub fn has_room_for_stack(&mut self, root_pane_id: PaneId, stack_size: usize) -> bool {
-        if self.floating_panes.panes_contain(&root_pane_id)
-            || self.overlay_panes.panes_contain(&root_pane_id)
-            || self.suppressed_panes.contains_key(&root_pane_id)
-        {
-            log::error!("Root pane of stack cannot be floating, an overlay or suppressed");
-            return false;
+    pub fn ensure_room_for_stack(&mut self, root_pane_id: PaneId, stack_size: usize) -> Result<()> {
+        // Check grid membership before extracting any members. Even a tall overlay has no tile.
+        if !self.tiled_panes.panes_contain(&root_pane_id) {
+            return Err(anyhow!(
+                "The first pane in a stack ({root_pane_id}) must be tiled"
+            ));
         }
         self.dissolve_stack_lists_for_classic_mutation();
-        // the overlay arm above is load-bearing rather than tidiness: the size check below
-        // measures through `get_pane_with_id`, which resolves overlays, so a tall enough overlay
-        // would answer `true` for a pane that is not in the tiled grid at all. `Screen::stack_panes`
-        // consults this *before* extracting the members, and by the time the tiled stacking found
-        // no root the extracted panes would already be out of their tabs with nowhere to go.
-        if self.pane_is_stacked(root_pane_id) {
+        let has_room = if self.pane_is_stacked(root_pane_id) {
             let room_left_in_stack = self
                 .tiled_panes
                 .room_left_in_stack_of_pane_id(&root_pane_id)
                 .unwrap_or(0);
             stack_size <= room_left_in_stack
         } else {
-            self.get_pane_with_id(root_pane_id)
-                .map(|p| p.position_and_size().rows.as_usize() >= stack_size + MIN_TERMINAL_HEIGHT)
-                .unwrap_or(false)
+            self.tiled_panes.get_pane(root_pane_id).is_some_and(|p| {
+                p.position_and_size().rows.as_usize() >= stack_size + MIN_TERMINAL_HEIGHT
+            })
+        };
+        if !has_room {
+            return Err(anyhow!(
+                "No room for a stack of {stack_size} panes at {root_pane_id}"
+            ));
         }
+        Ok(())
     }
     pub fn set_tiled_panes_damaged(&mut self) {
         self.swap_layouts.set_is_tiled_damaged();
