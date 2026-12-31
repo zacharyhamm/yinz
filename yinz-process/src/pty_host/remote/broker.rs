@@ -36,11 +36,13 @@ use super::protocol::{
     self, BrokerToServerMsg, ChildSignal, Frame, HolderCheck, ResumeRefusal, ServerToBrokerMsg,
     MAX_STREAM_PAYLOAD, REMOTE_PROTOCOL_VERSION,
 };
+use super::questions::wait_for_end;
 use super::recovery::{Missing, Recovery};
 use super::session::{orphan_timeout, PaneRegistry, PaneSession, ResumeStep};
 use crate::pty_host::client::{self as pty_host_client, SpawnParams};
 use crate::pty_host::protocol::{check_socket_path_length, SpawnFailureKind, WireWinsize};
 use crate::pty_host::secure_socket;
+use crate::questions::{deliver, peer_runs_in, HookQuestion, OpenReply, NOT_IN_PANE};
 
 /// A socket shared by the several things that need to write to it: the output
 /// pump, the child-exit callback, and the control pump.
@@ -199,7 +201,10 @@ pub(super) fn serve_connection(
         .context("failed to clone a broker connection")?;
     let wire: Wire = Arc::new(Mutex::new(socket));
 
-    let windowed = handshake(&mut reader, &wire)?;
+    let ServerFeatures {
+        windows_input: windowed,
+        questions,
+    } = handshake(&mut reader, &wire)?;
 
     let request = read_control(&mut reader)?
         .ok_or_else(|| anyhow!("peer closed before asking for a pane"))?;
@@ -256,8 +261,20 @@ pub(super) fn serve_connection(
             send(&wire, &BrokerToServerMsg::AgentReported { delivered })?;
             return Ok(());
         },
+        // Also from a hook, which waits on this connection until somebody answers.
+        ServerToBrokerMsg::OpenQuestion {
+            pane_token,
+            question,
+        } => return serve_question(&mut reader, &wire, registry, &pane_token, question),
         other => return Err(anyhow!("expected a spawn or a resume, got {other:?}")),
     };
+
+    if questions {
+        session.accept_questions(generation);
+        if resumed_from.is_none() && session.offer_questions(generation).is_err() {
+            session.detach_if(generation);
+        }
+    }
 
     thread::scope(|scope| {
         if let Some(received) = &resumed_from {
@@ -280,6 +297,43 @@ pub(super) fn serve_connection(
         }
         serve_pane(&mut reader, &session, generation, &wire, registry, windowed)
     })
+}
+
+/// Keep a hook's question open until it is answered or withdrawn, or the hook goes away.
+fn serve_question(
+    hook: &mut UnixStream,
+    wire: &Wire,
+    registry: &Arc<PaneRegistry>,
+    pane_token: &str,
+    question: HookQuestion,
+) -> Result<()> {
+    let token = question.token.clone();
+    let opened = match registry.get(pane_token) {
+        None => Err("this machine's broker does not have the pane".to_owned()),
+        Some(session) if !peer_runs_in(hook, session.child_pid) => Err(NOT_IN_PANE.to_owned()),
+        Some(session) => session
+            .open_question(question)
+            .map(|asked| (session, asked)),
+    };
+    let (session, asked) = match opened {
+        Ok(opened) => opened,
+        Err(reason) => {
+            let refused = Some(reason);
+            return send(wire, &BrokerToServerMsg::QuestionReply { refused });
+        },
+    };
+    let ended = send(wire, &BrokerToServerMsg::QuestionReply { refused: None })
+        .and_then(|()| wait_for_end(hook, &asked));
+    if session.close_question(&token) {
+        return ended;
+    }
+    // Without an answer the connection just ends, which tells the hook that it was withdrawn.
+    if let Ok(answer) = asked.answer.try_recv() {
+        let delivered = ended.and_then(|()| deliver(hook, &answer));
+        session.report_answer(token, delivered.is_ok());
+        delivered?;
+    }
+    Ok(())
 }
 
 fn send_pane_list(wire: &Wire, registry: &Arc<PaneRegistry>) -> Result<()> {
@@ -374,13 +428,21 @@ fn terminate_session_with_drain_timeout(
     )
 }
 
-/// Returns whether the server keeps to a window for its input.
-fn handshake(reader: &mut UnixStream, wire: &Wire) -> Result<bool> {
+/// What a server said that it can do beyond its protocol version.
+struct ServerFeatures {
+    /// It keeps to a window for its input.
+    windows_input: bool,
+    /// It can be offered questions.
+    questions: bool,
+}
+
+fn handshake(reader: &mut UnixStream, wire: &Wire) -> Result<ServerFeatures> {
     let hello = read_control(reader)?.ok_or_else(|| anyhow!("peer closed before saying hello"))?;
     let ServerToBrokerMsg::Hello {
         protocol_version,
         yinz_version,
         windows_input,
+        questions,
     } = hello
     else {
         return Err(anyhow!("expected a hello, got {hello:?}"));
@@ -398,6 +460,7 @@ fn handshake(reader: &mut UnixStream, wire: &Wire) -> Result<bool> {
             yinz_version: VERSION.to_owned(),
             checks_holders: true,
             windows_input: true,
+            questions: true,
         },
     )?;
 
@@ -411,7 +474,10 @@ fn handshake(reader: &mut UnixStream, wire: &Wire) -> Result<bool> {
              {yinz_version}). Install matching yinz versions on both machines."
         ));
     }
-    Ok(windows_input)
+    Ok(ServerFeatures {
+        windows_input,
+        questions,
+    })
 }
 
 /// What the quit callback talks to, before and after the session exists.
@@ -906,7 +972,7 @@ fn catch_up_and_attach(
     if let Some((git, refresh_token)) = session.git_probe() {
         send(wire, &git_report(&git, refresh_token))?;
     }
-    Ok(())
+    session.offer_questions(generation)
 }
 
 /// Send output to a connection for as long as it holds the pane, and return whether it still does.
@@ -1311,6 +1377,9 @@ fn pump_frames(
                     ServerToBrokerMsg::SignalChild(signal) => {
                         signal_child(child_pid, signal);
                     },
+                    ServerToBrokerMsg::AnswerQuestion { token, answer } => {
+                        session.answer_question(token, answer);
+                    },
                     ServerToBrokerMsg::Terminate => return Ok(Outcome::Terminated),
                     ServerToBrokerMsg::Release => return Ok(Outcome::Released),
                     ServerToBrokerMsg::ListPanes => {
@@ -1512,24 +1581,9 @@ fn report_agent_hook_to_traced(
         .context("invalid agent hook JSON")?;
     let json = event.broadcast_json(json);
     trace.enter("connect");
-    let mut stream = UnixStream::connect(socket)
-        .with_context(|| format!("no remote pane broker at {}", socket.display()))?;
-    // Set before the clone below, which shares this socket and so inherits both.
-    stream
-        .set_read_timeout(Some(AGENT_REPORT_TIMEOUT))
-        .context("failed to bound an agent report")?;
-    stream
-        .set_write_timeout(Some(AGENT_REPORT_TIMEOUT))
-        .context("failed to bound an agent report")?;
+    let mut stream = connect_from_hook(socket)?;
     trace.enter("handshake_write");
-    protocol::write_control(
-        &mut stream,
-        &ServerToBrokerMsg::Hello {
-            protocol_version: REMOTE_PROTOCOL_VERSION,
-            yinz_version: VERSION.to_owned(),
-            windows_input: false,
-        },
-    )?;
+    protocol::write_control(&mut stream, &hook_hello())?;
     let mut reader = stream
         .try_clone()
         .context("failed to clone the broker connection")?;
@@ -1556,6 +1610,68 @@ fn report_agent_hook_to_traced(
             "no session is attached to this pane, so the report had nowhere to go"
         )),
         other => Err(anyhow!("unexpected answer to an agent report: {other:?}")),
+    }
+}
+
+/// A connection from a hook to this machine's broker, with every step bounded.
+fn connect_from_hook(socket: &std::path::Path) -> Result<UnixStream> {
+    let stream = UnixStream::connect(socket)
+        .with_context(|| format!("no remote pane broker at {}", socket.display()))?;
+    stream
+        .set_read_timeout(Some(AGENT_REPORT_TIMEOUT))
+        .context("failed to bound a hook's connection")?;
+    stream
+        .set_write_timeout(Some(AGENT_REPORT_TIMEOUT))
+        .context("failed to bound a hook's connection")?;
+    Ok(stream)
+}
+
+fn hook_hello() -> ServerToBrokerMsg {
+    ServerToBrokerMsg::Hello {
+        protocol_version: REMOTE_PROTOCOL_VERSION,
+        yinz_version: VERSION.to_owned(),
+        windows_input: false,
+        questions: false,
+    }
+}
+
+/// Ask from a hook inside the pane named by `pane_token`, over a broker of this machine whose
+/// sockets are under `sockets`. The answer arrives on the returned connection.
+pub(crate) fn open_question(
+    sockets: &std::path::Path,
+    pane_token: &str,
+    question: HookQuestion,
+) -> Result<(UnixStream, OpenReply)> {
+    let mut stream = connect_from_hook(&broker_socket_path(sockets))?;
+    protocol::write_control(&mut stream, &hook_hello())?;
+    match read_broker_control(&mut stream)? {
+        Some(BrokerToServerMsg::HelloAck {
+            protocol_version,
+            questions: true,
+            ..
+        }) if protocol_version == REMOTE_PROTOCOL_VERSION => {},
+        Some(BrokerToServerMsg::HelloAck { .. }) => {
+            return Err(anyhow!(
+                "the broker of this pane runs a Yinz that cannot take questions"
+            ));
+        },
+        other => return Err(anyhow!("unexpected broker handshake: {other:?}")),
+    }
+    protocol::write_control(
+        &mut stream,
+        &ServerToBrokerMsg::OpenQuestion {
+            pane_token: pane_token.to_owned(),
+            question,
+        },
+    )?;
+    match read_broker_control(&mut stream)? {
+        Some(BrokerToServerMsg::QuestionReply { refused: None }) => {
+            Ok((stream, OpenReply::Registered))
+        },
+        Some(BrokerToServerMsg::QuestionReply {
+            refused: Some(reason),
+        }) => Ok((stream, OpenReply::Refused(reason))),
+        other => Err(anyhow!("unexpected answer to a question: {other:?}")),
     }
 }
 

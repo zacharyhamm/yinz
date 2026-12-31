@@ -523,3 +523,23 @@ fn closeout_commands_require_explicit_fence_and_terminal_target() {
         Agent::CloseoutClose { json: true, .. }
     ));
 }
+
+#[test]
+fn question_hook_names_its_agent_and_conversation() {
+    use clap::Parser;
+    let complete = [
+        "agent",
+        "question",
+        "--kind",
+        "my-agent",
+        "--conversation",
+        "c",
+    ];
+    let parsed = AgentCli::try_parse_from(complete).unwrap().command;
+    assert!(parsed.json());
+    assert!(matches!(
+        parsed,
+        Agent::Question { kind, conversation } if kind == "my-agent" && conversation == "c"
+    ));
+    assert!(AgentCli::try_parse_from(&complete[..4]).is_err());
+}

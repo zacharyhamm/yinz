@@ -44,6 +44,18 @@ pub(crate) fn run(
             )?;
             return Ok(0);
         },
+        Agent::Question { kind, conversation } => {
+            use yinz_process::questions::{ask_from_hook, HookOutcome, HookRoute};
+            let outcome = ask_from_hook(
+                paths.socket_dir(),
+                HookRoute::from_env(),
+                kind,
+                conversation,
+                std::io::stdin().lock(),
+                std::io::stdout().lock(),
+            )?;
+            return Ok(i32::from(!matches!(outcome, HookOutcome::Answered { .. })));
+        },
         _ => {},
     }
     if let Agent::Watch { filters, json } = command {
@@ -260,6 +272,7 @@ fn request(mut command: Agent, stdin: &mut impl Read) -> Result<(AgentRequest, b
         | Agent::Muse { .. }
         | Agent::MuseReport
         | Agent::Watch { .. }
+        | Agent::Question { .. }
         | Agent::Archive(_)
         | Agent::Register { .. } => {
             bail!("archive and registration use background services")

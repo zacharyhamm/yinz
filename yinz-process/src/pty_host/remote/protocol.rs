@@ -26,6 +26,7 @@ use yinz_runtime::errors::prelude::*;
 use yinz_types::input::command::RunCommand;
 
 use crate::pty_host::protocol::{SpawnFailureKind, WireWinsize};
+use crate::questions::HookQuestion;
 
 /// Bumped whenever the message set changes incompatibly. Both ends check it
 /// during the handshake and refuse with a message naming both versions — a
@@ -70,6 +71,9 @@ use crate::pty_host::protocol::{SpawnFailureKind, WireWinsize};
 ///   * A `Resumed` can say that its loss is a lower bound. An older server ignores that.
 ///   * Both ends say in the handshake whether they know [`INPUT_WINDOW`]. Only if both do, the
 ///     broker reports [`BrokerToServerMsg::InputWritten`] and the server keeps to the window.
+///   * Both ends say in the handshake whether they know `questions`. The broker offers a hook's
+///     question only to a server that does, and that server answers only what it was offered. A
+///     hook sends [`ServerToBrokerMsg::OpenQuestion`] only to a broker that does.
 pub const REMOTE_PROTOCOL_VERSION: u32 = 9;
 
 /// Frame kind tags. The tag is what lets pty bytes stay raw while everything
@@ -156,6 +160,9 @@ pub enum ServerToBrokerMsg {
         /// Whether this server keeps to [`INPUT_WINDOW`] and knows `InputWritten`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         windows_input: bool,
+        /// Whether this server can be offered the questions of hooks in the pane.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        questions: bool,
     },
     /// Start the pane's process.
     ///
@@ -261,6 +268,19 @@ pub enum ServerToBrokerMsg {
     },
     /// The answer to a `Ping`.
     Pong,
+    /// A question from a hook running inside the pane named by `pane_token`, on a connection of
+    /// its own. Answered with `QuestionReply`. The connection then stays open for as long as the
+    /// question does, and takes the answer as `crate::questions::deliver` sends it.
+    OpenQuestion {
+        pane_token: String,
+        question: HookQuestion,
+    },
+    /// The answer to a question that this broker offered, encoded for the hook. Answered with
+    /// `QuestionAnswered`.
+    AnswerQuestion {
+        token: String,
+        answer: serde_json::Value,
+    },
 }
 
 /// What a broker found out about the session attached to a pane.
@@ -285,6 +305,9 @@ pub enum BrokerToServerMsg {
         /// Whether this broker reports `InputWritten` to a server that asked for it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         windows_input: bool,
+        /// Whether this broker takes `OpenQuestion`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        questions: bool,
     },
     /// The child is running.
     ///
@@ -404,6 +427,26 @@ pub enum BrokerToServerMsg {
     Ping,
     HolderChecked {
         holder: HolderCheck,
+    },
+    /// The answer to a hook's `OpenQuestion`: why it was refused, if it was.
+    QuestionReply {
+        refused: Option<String>,
+    },
+    /// A hook in the pane asks this. Sent once to each connection that has the pane.
+    QuestionOffered {
+        question: HookQuestion,
+    },
+    /// Every question that was open when this connection got the pane has been offered. Until
+    /// then the server cannot say that there is none.
+    QuestionsCurrent,
+    /// The hook has gone, or its question was withdrawn.
+    QuestionClosed {
+        token: String,
+    },
+    /// Whether the hook has confirmed the answer. The question is closed either way.
+    QuestionAnswered {
+        token: String,
+        delivered: bool,
     },
 }
 

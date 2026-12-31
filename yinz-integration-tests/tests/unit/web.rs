@@ -4261,3 +4261,285 @@ fn web_section_action_routes_matching_ids_and_drafts_only_the_selected_reply() {
     session.quit();
     records.empty();
 }
+
+/// Hooks of a provider that Yinz does not know, in one pane.
+struct QuestionHooks {
+    dir: PathBuf,
+    requests: std::fs::File,
+}
+
+impl QuestionHooks {
+    fn new(root: &Path, name: &str) -> Self {
+        let dir = root.join(name);
+        std::fs::create_dir(&dir).unwrap();
+        let requests = dir.join("requests");
+        nix::unistd::mkfifo(&requests, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        // Open for reading as well, so that opening it waits for nobody.
+        let requests = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(requests)
+            .unwrap();
+        Self { dir, requests }
+    }
+
+    /// The pane's process. It starts `yinz agent question` for each conversation in `requests`.
+    /// `environment` is for the panes of the broker fixture, which is not where a real one is.
+    fn script(&self, environment: &str) -> String {
+        format!(
+            r#"cd '{dir}' || exit 1
+{environment}
+exec 3<> requests
+echo "$YINZ_PANE_ID" > id.new && mv id.new id
+while read -r name conversation <&3; do
+  (
+    '{yinz}' agent question --kind my-agent --conversation "$conversation" \
+      < "$name.json" > "$name.out" 3<&- &
+    echo $! > "$name.pid"
+    wait $!
+    echo $? > "$name.status"
+    mv "$name.status" "$name.done"
+  ) &
+done"#,
+            dir = self.dir.display(),
+            yinz = std::env::var("YINZ_TEST_WORKER_BINARY").unwrap(),
+        )
+    }
+
+    fn wait_for(&self, file: &str) -> String {
+        let deadline = std::time::Instant::now() + default_timeout();
+        let path = self.dir.join(file);
+        while !path.exists() {
+            assert!(std::time::Instant::now() < deadline, "no {path:?}");
+            std::thread::park_timeout(Duration::from_millis(20));
+        }
+        std::fs::read_to_string(path).unwrap().trim().to_owned()
+    }
+
+    fn terminal_id(&self) -> TerminalId {
+        TerminalId::new(self.wait_for("id").parse().unwrap())
+    }
+
+    fn ask(&mut self, name: &str, conversation: &str) {
+        let group = serde_json::json!({"questions":[{
+            "id":"color","header":"Color","question":format!("Which color for {name}?"),
+            "options":[{"label":"Red"},{"label":"Blue","description":"cool"}],
+            "custom":true
+        }]});
+        std::fs::write(self.dir.join(format!("{name}.json")), group.to_string()).unwrap();
+        writeln!(self.requests, "{name} {conversation}").unwrap();
+    }
+
+    fn outcome(&self, name: &str) -> (String, serde_json::Value) {
+        let status = self.wait_for(&format!("{name}.done"));
+        let output = std::fs::read(self.dir.join(format!("{name}.out"))).unwrap();
+        (status, serde_json::from_slice(&output).unwrap_or_default())
+    }
+
+    fn kill(&self, name: &str) {
+        let pid = self.wait_for(&format!("{name}.pid"));
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(pid.parse().unwrap()),
+            nix::sys::signal::Signal::SIGTERM,
+        )
+        .unwrap();
+    }
+}
+
+#[expect(dead_code, reason = "only the broker's own tests check its cleanup")]
+#[path = "../../../yinz-process/src/unit/broker_fixture.rs"]
+mod broker_fixture;
+use yinz_server::pty_host::{client, remote::session::ORPHAN_TIMEOUT_ENV};
+
+/// The server, its web app, the panes, the broker of the other machine and the hook command are the
+/// real ones. Only `ssh` is not: it leads to a broker on this machine.
+#[test]
+fn web_question_of_a_plugin_agent_is_answered_locally_and_over_the_remote_broker() {
+    use serde_json::json;
+    use yinz_server::pty_host::remote::{
+        broker::broker_socket_path, protocol::REMOTE_PROTOCOL_VERSION,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let mut local = QuestionHooks::new(root.path(), "local");
+    let mut remote = QuestionHooks::new(root.path(), "remote");
+    let dir = private_data();
+    set(dir.path());
+    let records = Records::new(dir.path().to_owned());
+    let mut session = TestRunner::new(TERMINAL_SIZE)
+        .with_data_dir(dir.path().to_owned())
+        .with_config("web { enabled true; port 0; }")
+        .start_with_plugin_server(&local.script(""));
+    local.terminal_id();
+
+    // The session's end waits for every other child of this process, so this one must end first,
+    // also when the test fails.
+    let mut machine = broker_fixture::Fixture::new();
+    machine.request("600");
+    let broker = broker_socket_path(
+        &machine
+            .path()
+            .join(&*yinz_runtime::consts::CLIENT_SERVER_CONTRACT_DIR),
+    );
+    let endpoint = json!({
+        "socket": broker, "protocol_version": REMOTE_PROTOCOL_VERSION, "yinz_version": "test",
+    });
+    let providers = yinz_integration_tests::test_env::init().join("provider-bin");
+    yinz_test_support::write_warm_script(
+        &providers.join("ssh"),
+        &format!(
+            r#"previous=
+for arg; do
+  [ "$arg" = --pty-broker ] && echo '{endpoint}' && exit
+  [ "$previous" = -L ] && ln -s '{broker}' "${{arg%%:*}}" && exec sleep 600
+  previous=$arg
+done"#,
+            broker = broker.display()
+        ),
+    );
+
+    let pane = Action::NewTiledPane {
+        direction: None,
+        command: Some(yinz_types::input::command::RunCommandAction {
+            command: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                remote.script(&format!(
+                    "export YINZ_SOCKET_DIR='{}'",
+                    machine.path().display()
+                )),
+            ],
+            target: yinz_types::command::PaneTarget::ssh("build-box").unwrap(),
+            ..Default::default()
+        }),
+        pane_name: None,
+        near_current_pane: false,
+        no_focus: true,
+        borderless: None,
+        tab_id: None,
+    };
+    let (exit, output) = session.run_actions_reporting(vec![pane]);
+    assert_eq!(exit, 0, "{output}");
+
+    let addr = records.serving(session.session_name());
+    wait_public(addr, "/", r#"<div id="app"></div>"#);
+    let token = login(addr);
+    let find = |conversation: &str| {
+        let rows = call_ok(addr, "GET", "/api/agents", &token, "");
+        let row = rows["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["ref"]["session_id"] == conversation)
+            .unwrap_or_else(|| panic!("{rows}"));
+        (
+            row["ref"].clone(),
+            row["run"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{row}"))
+                .to_owned(),
+        )
+    };
+    // What the timeline shows for the live agent.
+    let live = |(agent, run): &(serde_json::Value, String)| {
+        let id = agent["id"].as_str().unwrap();
+        let path = query("/api/history", &[("run", run), ("agent", id)]);
+        call_ok(addr, "GET", &path, &token, "")["live"].clone()
+    };
+    // A conversation gets a run of its own only after its first report, so look again each time.
+    let opened = |conversation: &str, name: &str| {
+        let text = format!("Which color for {name}?");
+        let deadline = std::time::Instant::now() + default_timeout();
+        loop {
+            let target = find(conversation);
+            let live = live(&target);
+            let question = live["pending_question"].clone();
+            if question["questions"][0]["question"] == text.as_str() {
+                return (target, question);
+            }
+            assert!(std::time::Instant::now() < deadline, "{name}: {live}");
+            std::thread::park_timeout(Duration::from_millis(20));
+        }
+    };
+    let closed = |target: &(serde_json::Value, String)| {
+        let deadline = std::time::Instant::now() + default_timeout();
+        loop {
+            let live = live(target);
+            if live["pending_question"].is_null() && live["question_unavailable"] != true {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "still open: {live}");
+            std::thread::park_timeout(Duration::from_millis(20));
+        }
+    };
+    let answer = |(agent, run): &(serde_json::Value, String),
+                  question: &serde_json::Value,
+                  choices: serde_json::Value| {
+        let body = json!({"agent":agent,"run":run,"submission":{
+            "token":question["token"],
+            "answers":[{"id":"color","choices":choices}]
+        }});
+        call(
+            addr,
+            "POST",
+            "/api/agent/question/answer",
+            Some(&token),
+            &body.to_string(),
+        )
+    };
+
+    for (hooks, name) in [(&mut local, "local"), (&mut remote, "remote")] {
+        let terminal = hooks.terminal_id();
+        let conversation = format!("{name}-first");
+        report_session_start(&session, terminal, "my-agent", &conversation);
+        hooks.ask("answered", &conversation);
+        let (target, question) = opened(&conversation, "answered");
+        answer(&target, &question, json!([0, 1])).error_code(400);
+        let reply = answer(&target, &question, json!([1]));
+        assert_eq!(reply.json(), json!({"submitted":true}), "{name}: {reply}");
+        assert_eq!(
+            hooks.outcome("answered"),
+            (
+                "0".into(),
+                json!({"outcome":"answered","answers":{"color":{"choices":["Blue"],"text":null}}})
+            )
+        );
+        assert_eq!(
+            answer(&target, &question, json!([1])).error_code(409),
+            "question_closed"
+        );
+        closed(&target);
+
+        // Answered in the terminal: the hook stops its command.
+        hooks.ask("stopped", &conversation);
+        let (target, question) = opened(&conversation, "stopped");
+        hooks.kill("stopped");
+        closed(&target);
+        assert_eq!(
+            answer(&target, &question, json!([1])).error_code(409),
+            "question_closed"
+        );
+
+        // The conversation in the pane decides which question is shown and can be answered.
+        hooks.ask("replaced", &conversation);
+        let (target, question) = opened(&conversation, "replaced");
+        let replacement = format!("{name}-second");
+        report_session_start(&session, terminal, "my-agent", &replacement);
+        hooks.ask("new", &replacement);
+        let (new_target, new_question) = opened(&replacement, "new");
+        assert_eq!(
+            answer(&target, &question, json!([1])).error_code(409),
+            "target_changed"
+        );
+        assert_eq!(
+            answer(&new_target, &question, json!([1])).error_code(409),
+            "question_closed"
+        );
+        let reply = answer(&new_target, &new_question, json!([0]));
+        assert_eq!(reply.json(), json!({"submitted":true}), "{name}: {reply}");
+        assert_eq!(hooks.outcome("new").0, "0");
+    }
+    drop(machine);
+    session.quit();
+    records.empty();
+}

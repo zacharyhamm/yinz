@@ -22,6 +22,7 @@ use super::protocol::{
     self, BrokerToServerMsg, ChildSignal, Frame, ResumeRefusal, ServerToBrokerMsg,
     FRAME_HEADER_LEN, INPUT_WINDOW, MAX_STREAM_PAYLOAD,
 };
+use super::questions::OfferedQuestions;
 use crate::pty_host::protocol::WireWinsize;
 
 /// How many bytes of un-sent input we will hold before telling the caller to
@@ -208,6 +209,8 @@ pub struct RemoteConn {
     /// full-screen application redraw.
     last_size: Mutex<Option<WireWinsize>>,
     reconnector: Option<Arc<dyn Reconnector>>,
+    /// What hooks in the pane ask. See `super::questions`.
+    questions: Mutex<OfferedQuestions>,
 }
 
 impl RemoteConn {
@@ -253,7 +256,48 @@ impl RemoteConn {
             received: AtomicU64::new(0),
             last_size: Mutex::new(None),
             reconnector,
+            questions: Mutex::default(),
         })
+    }
+
+    pub(super) fn questions(&self) -> MutexGuard<'_, OfferedQuestions> {
+        // Every change is complete in itself, so a panic elsewhere cannot spoil it.
+        self.questions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Where another process on this machine can look up what hooks in this pane ask, as
+    /// `crate::questions::request_prompt` takes it. `None` while this session cannot say: the link
+    /// is down, or the broker is an older one.
+    pub fn question_endpoint(self: &Arc<Self>, sockets: &std::path::Path) -> Option<String> {
+        let endpoint = self.questions().endpoint(sockets, self);
+        endpoint
+            .context("open a remote question endpoint")
+            .to_log()
+            .ok()
+            .flatten()
+    }
+
+    /// Send an accepted answer to the broker. Whoever submitted it hears of the result.
+    pub(super) fn answer_question(&self, token: String, answer: serde_json::Value) -> Result<()> {
+        let sent = self.send_control(&ServerToBrokerMsg::AnswerQuestion {
+            token: token.clone(),
+            answer,
+        });
+        if sent.is_err() {
+            drop(self.questions().finish(&token));
+        }
+        sent
+    }
+
+    pub(super) fn question_answered(&self, token: &str, delivered: bool) -> Result<()> {
+        let submitted = self.questions().finish(token);
+        match submitted.filter(|_| delivered) {
+            Some(mut client) => crate::pty_host::protocol::write_msg(&mut client, &true)
+                .context("acknowledge a remote question submission"),
+            None => Ok(()),
+        }
     }
 
     /// Say whether the broker reports written input, before any is sent.
@@ -880,6 +924,7 @@ impl RemoteConn {
         {
             *slot = Some(status);
         }
+        self.questions().disconnect();
     }
 
     pub fn child_exit(&self) -> Option<Option<i32>> {
@@ -939,6 +984,7 @@ impl RemoteConn {
 
     pub fn mark_transport_lost(&self) {
         self.transport_lost.store(true, Ordering::SeqCst);
+        self.questions().disconnect();
         if let Ok(mut out) = self.outbound.lock() {
             out.broken = true;
             out.clear();

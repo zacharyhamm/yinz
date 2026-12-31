@@ -468,11 +468,6 @@ fn decode(
                     ));
                 },
                 PromptSubmission::Question(submission) => {
-                    if !matches!(agent.kind.as_str(), "claude" | "codex") {
-                        return Err(invalid_response(
-                            "Only Claude and Codex support question responses.",
-                        ));
-                    }
                     if submission.answers.iter().any(|answer| {
                         answer
                             .text

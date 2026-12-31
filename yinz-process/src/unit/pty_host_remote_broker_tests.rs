@@ -271,6 +271,7 @@ fn say_hello(peer: &mut UnixStream, version: u32) {
         peer,
         &ServerToBrokerMsg::Hello {
             windows_input: false,
+            questions: false,
             protocol_version: version,
             yinz_version: "0.0.0-test".to_owned(),
         },

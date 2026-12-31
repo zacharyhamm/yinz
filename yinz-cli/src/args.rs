@@ -830,6 +830,7 @@ impl Agent {
             | Agent::Muse { .. }
             | Agent::MuseReport => false,
             Agent::Archive(archive) => archive.json(),
+            Agent::Question { .. } => true,
             Agent::Watch { json, .. }
             | Agent::Register { json, .. }
             | Agent::List { json, .. }
@@ -1291,6 +1292,17 @@ pub enum Agent {
         interrupted: bool,
         #[clap(long)]
         json: bool,
+    },
+    /// For a hook of the agent in this pane: offer a question in the web app and wait for the
+    /// answer. Reads the question group as JSON from stdin, prints one JSON outcome, and exits 0
+    /// only if it was answered. Stop the command to withdraw the question.
+    Question {
+        /// The agent's kind, as its reports to the session name it.
+        #[clap(long)]
+        kind: String,
+        /// The conversation that asks, as the agent's reports name it.
+        #[clap(long)]
+        conversation: String,
     },
     /// Deliberately send keys to an agent's terminal UI.
     SendKeys {

@@ -593,6 +593,60 @@ under `$XDG_CONFIG_HOME` (default `~/.config`). Inspect `yinz.js` for the
 `yinz-opencode-plugin` marker and legacy `hocus.js` for `hocus-opencode-plugin`.
 Remove only verified, unmodified generated files. Keep custom hooks and settings.
 
+### Ask a question from a hook
+
+A hook of any agent can offer its question in the
+[web timeline](features/web.md#answer-a-question-or-approval-request).
+Run this command from the hook and write the question group to its input:
+
+```sh
+yinz agent question --kind demo-agent --conversation "$session_id" <<'JSON'
+{"questions": [{
+  "id": "color",
+  "header": "Color",
+  "question": "Which color?",
+  "options": [{"label": "Red"}, {"label": "Blue", "description": "Cooler"}],
+  "multiple": false,
+  "custom": true
+}]}
+JSON
+```
+
+Use the kind and conversation ID that the agent's hooks report to Yinz. The web
+app shows a question only while the pane runs that agent and conversation.
+
+| Field | Meaning |
+| --- | --- |
+| `id`, `question` | Required. Each `id` must be unique in the group. |
+| `header` | Short title. |
+| `options` | Choices with a `label` and an optional `description`. |
+| `multiple` | Accept several choices. The default is `false`. |
+| `custom` | Accept typed text. The default is `true` without options and `false` with them. |
+| `secret` | Hide the typed text in the form. The default is `false`. |
+
+The command waits and then prints one JSON line. It exits with 0 only for an answer:
+
+| Output | Exit status | Meaning |
+| --- | --- | --- |
+| `{"outcome":"answered","answers":{"color":{"choices":["Blue"],"text":null}}}` | 0 | `choices` holds the chosen labels and `text` the typed answer. |
+| `{"outcome":"withdrawn"}` | 1 | The question closed without an answer. |
+| `{"outcome":"unavailable","message":"..."}` | 1 | The question was never offered. Ask in the terminal only. |
+
+Incorrect arguments exit with 2. To withdraw a question, for example after an
+answer in the terminal, stop the command with any signal. A stopped command
+prints nothing. The question also closes when the hook or the pane's process exits.
+
+- Only a process running in the pane can ask, including one inside Bubblewrap.
+- A group and its answers can take up to 64 KiB each.
+- A pane can have 32 open questions.
+- Each question takes one answer. Later ones are refused, as are answers for a
+  conversation that the pane has left.
+
+In an SSH pane, the question stays open while the connection is down and can be
+answered once it is back. If an older Yinz session has the pane, the command
+reports `withdrawn` or `unavailable`. Panes started by an older Yinz report
+`unavailable`.
+
 ### Manifest agent plugins
 
 Declare an offline provider in [plugin.kdl](PLUGIN_RUNNERS.md#manifest).

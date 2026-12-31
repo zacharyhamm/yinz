@@ -2441,7 +2441,6 @@ fn execute(
                 && let Some(id) = agent
                 && let Some(live) = live.as_ref()
                 && let Some(info) = live.pane.process.agent.as_ref()
-                && matches!(info.kind.as_str(), "codex" | "claude")
                 && let Some(session_id) =
                     info.session_id.as_ref().filter(|id| valid_web_identity(id))
             {

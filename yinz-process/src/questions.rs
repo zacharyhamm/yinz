@@ -1,5 +1,9 @@
-//! Ephemeral question endpoints owned by native provider requests. Nothing is replayed
-//! from history. The owning screen supplies the supervisor identity for web callers.
+//! Ephemeral question endpoints owned by live provider requests. Nothing is replayed
+//! from history. The owning screen supplies the endpoint reference for web callers.
+//!
+//! A local request registers with its pane's supervisor. A hook on an SSH host registers with
+//! that machine's broker, which offers the question to the session that has the pane. See
+//! `pty_host::remote::questions`.
 use crate::pty_host::protocol::{self, read_msg, write_msg, ServerToHostMsg};
 use anyhow::ensure;
 use serde::{Deserialize, Serialize};
@@ -8,33 +12,95 @@ use std::{
     collections::HashSet,
     io::{Read, Write},
     os::unix::net::UnixStream,
-    path::Path,
+    path::{Path, PathBuf},
     time::Duration,
 };
 use tokio::{io::AsyncReadExt, net::UnixStream as AsyncStream};
 use yinz_runtime::errors::prelude::*;
-use yinz_types::internal_ids::SupervisorId;
+use yinz_types::agent::provider::valid_kind;
+use yinz_types::internal_ids::{ProcessId, SupervisorId};
 
-const MAX_REGISTRATIONS: usize = 32;
-const LIMIT: usize = 64 * 1024;
+pub(crate) const MAX_REGISTRATIONS: usize = 32;
+pub(crate) const LIMIT: usize = 64 * 1024;
 // A native answer can include labels from the group and text from the submission.
 const ANSWER_LIMIT: usize = LIMIT * 2;
 const TIMEOUT: Duration = Duration::from_secs(3);
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Choice {
     pub label: String,
+    #[serde(default)]
     pub description: String,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Question {
     pub id: String,
+    #[serde(default)]
     pub header: String,
     pub question: String,
+    #[serde(default)]
     pub options: Vec<Choice>,
+    #[serde(default)]
     pub multiple: bool,
+    #[serde(default)]
     pub custom: bool,
+    #[serde(default)]
     pub secret: bool,
+}
+
+/// One question group that a hook offers for its own pane and conversation.
+///
+/// `kind` and `conversation` are the hook's claim. A lookup names the identity that the owning
+/// session has for the pane, so a group with any other claim is never shown or answered.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HookQuestion {
+    pub kind: String,
+    pub conversation: String,
+    pub token: String,
+    pub questions: Vec<Question>,
+}
+
+impl HookQuestion {
+    pub(crate) fn new(kind: &str, conversation: &str, questions: Vec<Question>) -> Self {
+        Self {
+            kind: kind.into(),
+            conversation: conversation.into(),
+            token: uuid::Uuid::new_v4().simple().to_string(),
+            questions,
+        }
+    }
+
+    /// Everything that can be judged without knowing the pane. The error is meant for the hook.
+    pub(crate) fn check(&self) -> std::result::Result<(), &'static str> {
+        let mut ids = HashSet::new();
+        if !valid_kind(&self.kind) {
+            return Err("the agent kind is invalid");
+        }
+        if self.conversation.trim().is_empty() || self.conversation.chars().any(char::is_control) {
+            return Err("the conversation ID is invalid");
+        }
+        if uuid::Uuid::parse_str(&self.token).is_err() {
+            return Err("the question token is invalid");
+        }
+        if self.questions.is_empty() {
+            return Err("the question group is empty");
+        }
+        for question in &self.questions {
+            if question.id.is_empty() || !ids.insert(&question.id) {
+                return Err("each question needs an ID of its own");
+            }
+            if question.question.trim().is_empty() {
+                return Err("each question needs text");
+            }
+            if question.options.is_empty() && !question.custom {
+                return Err("each question needs options or a custom answer");
+            }
+        }
+        if !serde_json::to_vec(self).is_ok_and(|bytes| bytes.len() < LIMIT) {
+            return Err("the question group exceeds 64 KiB");
+        }
+        Ok(())
+    }
 }
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -143,7 +209,13 @@ pub fn parse(kind: &str, raw: &Value) -> Option<Vec<Question>> {
         .then_some(questions)
 }
 
-fn encode_answers(kind: &str, questions: &[Question], answers: &[Answer]) -> Option<Value> {
+/// `native` names the provider whose own request is being answered. A hook that asked through
+/// `yinz agent question` gets the choices and the typed text apart, whatever its kind.
+fn encode_answers(
+    native: Option<&str>,
+    questions: &[Question],
+    answers: &[Answer],
+) -> Option<Value> {
     if answers.len() != questions.len() {
         return None;
     }
@@ -156,6 +228,15 @@ fn encode_answers(kind: &str, questions: &[Question], answers: &[Answer]) -> Opt
         for i in &a.choices {
             labels.push(q.options.get(*i)?.label.clone());
         }
+        let Some(kind) = native else {
+            if (a.text.is_some() && !q.custom)
+                || (!q.multiple && labels.len() + usize::from(a.text.is_some()) != 1)
+            {
+                return None;
+            }
+            encoded.insert(q.id.clone(), json!({"choices":labels,"text":a.text}));
+            continue;
+        };
         if let Some(text) = &a.text {
             if !q.custom {
                 return None;
@@ -192,6 +273,9 @@ pub enum QuestionRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         permission: Option<PermissionPrompt>,
     },
+    /// From `yinz agent question`. Always answered, unlike `Register`. An older supervisor
+    /// hangs up instead, which tells the hook that it cannot take the question.
+    Open(HookQuestion),
     Query {
         kind: String,
         conversation: String,
@@ -201,26 +285,56 @@ pub enum QuestionRequest {
     },
 }
 
-struct Registration {
+/// What a supervisor or broker says to an `Open`. The answer follows on the same connection. If
+/// that ends without one, the question has been withdrawn.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum OpenReply {
+    Registered,
+    Refused(String),
+}
+
+struct Registration<P> {
     kind: String,
     conversation: String,
     token: String,
     questions: Vec<Question>,
     permission: Option<PermissionPrompt>,
-    provider: UnixStream,
+    /// The provider's own request, answered in the provider's own encoding.
+    native: bool,
+    provider: P,
 }
 
-#[derive(Default)]
-pub(crate) struct QuestionRegistry {
-    registrations: Vec<Registration>,
+/// What became of a lookup or a submission.
+pub(crate) enum Routed<P> {
+    Reply(Value),
+    /// The submission was accepted, and its registration is gone.
+    Accepted {
+        token: String,
+        provider: P,
+        answer: Value,
+    },
 }
 
-impl QuestionRegistry {
+/// The open prompts of one pane. `P` is what delivers an answer.
+pub(crate) struct QuestionRegistry<P = UnixStream> {
+    registrations: Vec<Registration<P>>,
+}
+
+impl<P> Default for QuestionRegistry<P> {
+    fn default() -> Self {
+        Self {
+            registrations: Vec::new(),
+        }
+    }
+}
+
+impl<P> QuestionRegistry<P> {
     pub(crate) fn len(&self) -> usize {
         self.registrations.len()
     }
 
-    pub(crate) fn provider(&self, index: usize) -> &UnixStream {
+    pub(crate) fn provider(&self, index: usize) -> &P {
         &self.registrations[index].provider
     }
 
@@ -228,12 +342,108 @@ impl QuestionRegistry {
         self.registrations.remove(index);
     }
 
+    pub(crate) fn withdraw(&mut self, token: &str) {
+        self.registrations.retain(|r| r.token != token);
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.registrations.clear();
+    }
+
+    /// Add a hook's question. Returns why not, for the hook, together with its provider.
+    pub(crate) fn open(
+        &mut self,
+        question: HookQuestion,
+        provider: P,
+    ) -> std::result::Result<&P, (&'static str, P)> {
+        let checked = if self.len() >= MAX_REGISTRATIONS {
+            Err("the pane already has 32 open questions")
+        } else {
+            question.check()
+        };
+        if let Err(reason) = checked {
+            return Err((reason, provider));
+        }
+        let index = self.registrations.len();
+        self.registrations.push(Registration {
+            kind: question.kind,
+            conversation: question.conversation,
+            token: question.token,
+            questions: question.questions,
+            permission: None,
+            native: false,
+            provider,
+        });
+        Ok(&self.registrations[index].provider)
+    }
+
+    /// Look up the open prompt of a conversation, or answer the one that the submission names.
+    pub(crate) fn route(
+        &mut self,
+        kind: &str,
+        conversation: &str,
+        submission: Option<PromptSubmission>,
+        include_permissions: bool,
+    ) -> Result<Routed<P>> {
+        let index = self.registrations.iter().position(|r| {
+            r.kind == kind
+                && r.conversation == conversation
+                && (include_permissions || r.permission.is_none())
+                && submission.as_ref().is_none_or(|s| s.token() == r.token)
+        });
+        let Some(index) = index else {
+            return Ok(Routed::Reply(if submission.is_some() {
+                json!({"error":"This prompt has closed."})
+            } else {
+                Value::Null
+            }));
+        };
+        let registration = &self.registrations[index];
+        let Some(submission) = submission else {
+            return Ok(Routed::Reply(match &registration.permission {
+                Some(permission) => json!({"token":registration.token,"permission":permission}),
+                None => json!({"token":registration.token,"questions":registration.questions}),
+            }));
+        };
+        let answer = if !submission.fits()? {
+            None
+        } else {
+            match (submission, &registration.permission) {
+                (PromptSubmission::Question(submission), None) => encode_answers(
+                    registration.native.then_some(kind),
+                    &registration.questions,
+                    &submission.answers,
+                ),
+                (PromptSubmission::Permission(submission), Some(_)) => {
+                    Some(json!(submission.decision))
+                },
+                _ => None,
+            }
+        };
+        let Some(answer) = answer else {
+            return Ok(Routed::Reply(json!({"invalid":true})));
+        };
+        let Registration {
+            token, provider, ..
+        } = self.registrations.remove(index);
+        Ok(Routed::Accepted {
+            token,
+            provider,
+            answer,
+        })
+    }
+}
+
+impl QuestionRegistry {
     /// The supervisor owns the register/query ordering. An accepted submission
     /// takes its provider stream out of the registry before waiting for its ack.
+    ///
+    /// `pane` is the root process of the pane while it is running.
     pub(crate) fn handle(
         &mut self,
         request: QuestionRequest,
         mut client: UnixStream,
+        pane: Option<ProcessId>,
     ) -> Result<()> {
         match request {
             QuestionRequest::Register {
@@ -243,9 +453,13 @@ impl QuestionRegistry {
                 questions,
                 permission,
             } => {
+                ensure!(
+                    pane.is_some_and(|pane| peer_runs_in(&client, pane)),
+                    "question registration came from outside the pane"
+                );
                 ensure!(self.len() < MAX_REGISTRATIONS, "question registry is full");
                 ensure!(
-                    matches!(kind.as_str(), "claude" | "codex")
+                    valid_kind(&kind)
                         && !conversation.is_empty()
                         && uuid::Uuid::parse_str(&token).is_ok()
                         && match &permission {
@@ -266,80 +480,118 @@ impl QuestionRegistry {
                     token,
                     questions,
                     permission,
+                    native: true,
                     provider: client,
                 });
                 Ok(())
+            },
+            QuestionRequest::Open(question) => {
+                let token = question.token.clone();
+                let refused = match pane {
+                    None => Err(("the pane's process has exited", client)),
+                    Some(pane) if !peer_runs_in(&client, pane) => Err((NOT_IN_PANE, client)),
+                    Some(_) => self.open(question, client).map(|mut client| {
+                        write_msg(&mut client, &OpenReply::Registered)
+                            .context("confirm question registration")
+                    }),
+                };
+                match refused {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(error)) => {
+                        self.withdraw(&token);
+                        Err(error)
+                    },
+                    Err((reason, mut client)) => {
+                        write_msg(&mut client, &OpenReply::Refused(reason.into()))
+                            .context("refuse question registration")
+                    },
+                }
             },
             QuestionRequest::Query {
                 kind,
                 conversation,
                 submission,
                 include_permissions,
-            } => {
-                let index = self.registrations.iter().position(|r| {
-                    r.kind == kind
-                        && r.conversation == conversation
-                        && (include_permissions || r.permission.is_none())
-                        && submission.as_ref().is_none_or(|s| s.token() == r.token)
-                });
-                let Some(index) = index else {
-                    let absent = if submission.is_some() {
-                        json!({"error":"This prompt has closed."})
-                    } else {
-                        Value::Null
-                    };
-                    return write_msg(&mut client, &absent).context("report closed question");
-                };
-                let registration = &self.registrations[index];
-                let Some(submission) = submission else {
-                    let prompt = match &registration.permission {
-                        Some(permission) => {
-                            json!({"token":registration.token,"permission":permission})
-                        },
-                        None => {
-                            json!({"token":registration.token,"questions":registration.questions})
-                        },
-                    };
-                    return write_msg(&mut client, &prompt).context("send prompt");
-                };
-                if !submission.fits()? {
-                    return write_msg(&mut client, &json!({"invalid":true}))
-                        .context("reject oversized answer");
-                }
-                let answer = match (submission, &registration.permission) {
-                    (PromptSubmission::Question(submission), None) => {
-                        encode_answers(&kind, &registration.questions, &submission.answers)
-                    },
-                    (PromptSubmission::Permission(submission), Some(_)) => {
-                        Some(json!(submission.decision))
-                    },
-                    _ => None,
-                };
-                let Some(answer) = answer else {
-                    return write_msg(&mut client, &json!({"invalid":true}))
-                        .context("reject invalid answer");
-                };
-                let registration = self.registrations.remove(index);
-                std::thread::Builder::new()
-                    .name("question-answer".into())
-                    .spawn(move || {
-                        relay_answer(registration.provider, answer, client).non_fatal();
-                    })
-                    .context("start question answer relay")?;
-                Ok(())
+            } => match self.route(&kind, &conversation, submission, include_permissions)? {
+                Routed::Reply(reply) => {
+                    write_msg(&mut client, &reply).context("answer question lookup")
+                },
+                Routed::Accepted {
+                    mut provider,
+                    answer,
+                    ..
+                } => {
+                    std::thread::Builder::new()
+                        .name("question-answer".into())
+                        .spawn(move || {
+                            deliver(&mut provider, &answer)
+                                .and_then(|()| {
+                                    write_msg(&mut client, &true)
+                                        .context("acknowledge question submission")
+                                })
+                                .non_fatal();
+                        })
+                        .context("start question answer relay")?;
+                    Ok(())
+                },
             },
         }
     }
 }
 
-fn relay_answer(mut provider: UnixStream, answer: Value, mut client: UnixStream) -> Result<()> {
+pub(crate) const NOT_IN_PANE: &str = "only a process running in the pane can ask for it";
+
+/// Whether the process at the other end of `stream` is `root` or descends from it.
+///
+/// The kernel names the process, translated out of any sandbox's PID namespace. Yinz's Codex relay
+/// passes as well: it launches the agent, but from inside the pane. This process itself never
+/// connects to its own socket except when a test hosts both ends.
+pub(crate) fn peer_runs_in(stream: &UnixStream, root: ProcessId) -> bool {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    let Some(peer) = peer_pid(stream) else {
+        return false;
+    };
+    if peer == std::process::id() {
+        return true;
+    }
+    let root = Pid::from_u32(root.get());
+    let mut pid = Pid::from_u32(peer);
+    let mut system = System::new();
+    for _ in 0..64 {
+        if pid == root {
+            return true;
+        }
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[pid]),
+            true,
+            ProcessRefreshKind::nothing(),
+        );
+        let Some(parent) = system.process(pid).and_then(|process| process.parent()) else {
+            return false;
+        };
+        pid = parent;
+    }
+    false
+}
+
+fn peer_pid(stream: &UnixStream) -> Option<u32> {
+    use nix::sys::socket::{getsockopt, sockopt};
+    #[cfg(target_vendor = "apple")]
+    let pid = getsockopt(stream, sockopt::LocalPeerPid).ok()?;
+    #[cfg(not(target_vendor = "apple"))]
+    let pid = getsockopt(stream, sockopt::PeerCredentials).ok()?.pid();
+    u32::try_from(pid).ok().filter(|pid| *pid > 0)
+}
+
+/// Send an answer to the hook that asked, and wait until it says that it has used it.
+pub(crate) fn deliver(provider: &mut UnixStream, answer: &Value) -> Result<()> {
     provider
         .set_write_timeout(Some(TIMEOUT))
         .context("bound provider write")?;
     provider
         .set_read_timeout(Some(TIMEOUT))
         .context("bound provider acknowledgement")?;
-    let bytes = serde_json::to_vec(&answer).context("encode provider answer")?;
+    let bytes = serde_json::to_vec(answer).context("encode provider answer")?;
     provider.write_all(&bytes).context("send provider answer")?;
     provider
         .shutdown(std::net::Shutdown::Write)
@@ -349,15 +601,29 @@ fn relay_answer(mut provider: UnixStream, answer: Value, mut client: UnixStream)
         .read_exact(&mut ack)
         .context("read provider acknowledgement")?;
     ensure!(&ack == b"true", "unexpected provider acknowledgement");
-    write_msg(&mut client, &true).context("acknowledge question submission")
+    Ok(())
+}
+
+/// The socket behind an endpoint reference: a supervisor's 12 digits, or those of a remote pane's
+/// endpoint in its owning session.
+fn endpoint_path(sockets: &Path, reference: &str) -> Result<PathBuf> {
+    let (remote, id) = match reference.strip_prefix('q') {
+        Some(id) => (true, id),
+        None => (false, reference),
+    };
+    ensure!(
+        id.len() == 12 && id.bytes().all(|c| c.is_ascii_hexdigit()),
+        "invalid question owner"
+    );
+    Ok(if remote {
+        crate::pty_host::remote::questions::endpoint_path(sockets, reference)
+    } else {
+        protocol::socket_path(sockets, &SupervisorId::new(id))
+    })
 }
 
 fn connect(sockets: &Path, reference: &str) -> Result<UnixStream> {
-    ensure!(
-        reference.len() == 12 && reference.bytes().all(|c| c.is_ascii_hexdigit()),
-        "invalid question owner"
-    );
-    let path = protocol::socket_path(sockets, &SupervisorId::new(reference));
+    let path = endpoint_path(sockets, reference)?;
     let stream =
         yinz_ipc::consts::ipc_connect_unix(&path).context("connect to question supervisor")?;
     stream
@@ -492,6 +758,195 @@ fn query(
     read_msg(&mut stream)
         .context("read question reply")?
         .context("supervisor closed question connection")
+}
+
+/// How `yinz agent question` ended, as it is printed for the hook.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum HookOutcome {
+    Answered {
+        answers: Value,
+    },
+    /// The question was registered, and closed without an answer.
+    Withdrawn,
+    /// The question was never registered.
+    Unavailable {
+        message: String,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HookInput {
+    questions: Vec<HookInputQuestion>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HookInputQuestion {
+    id: String,
+    #[serde(default)]
+    header: String,
+    question: String,
+    #[serde(default)]
+    options: Vec<Choice>,
+    #[serde(default)]
+    multiple: bool,
+    /// Defaults to true for a question without options.
+    custom: Option<bool>,
+    #[serde(default)]
+    secret: bool,
+}
+
+fn hook_questions(input: impl Read) -> Result<Vec<Question>> {
+    let mut bytes = Vec::new();
+    input
+        .take(LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)
+        .context("read the question group")?;
+    ensure!(bytes.len() <= LIMIT, "the question group exceeds 64 KiB");
+    let input: HookInput = serde_json::from_slice(&bytes).context("invalid question group")?;
+    Ok(input
+        .questions
+        .into_iter()
+        .map(|q| Question {
+            id: q.id,
+            header: q.header,
+            question: q.question,
+            custom: q.custom.unwrap_or(q.options.is_empty()),
+            options: q.options,
+            multiple: q.multiple,
+            secret: q.secret,
+        })
+        .collect())
+}
+
+/// Where a hook registers: this machine's broker in a pane of an SSH session, and otherwise the
+/// supervisor of its pane.
+#[derive(Debug, Clone)]
+pub enum HookRoute {
+    Broker { token: String },
+    Supervisor { reference: String },
+}
+
+impl HookRoute {
+    /// A remote pane has a supervisor as well, but no web server can ask that one.
+    pub fn from_env() -> Option<Self> {
+        let var = |name| std::env::var(name).ok().filter(|value| !value.is_empty());
+        var(crate::pty_host::remote::broker::PANE_TOKEN_ENV)
+            .map(|token| Self::Broker { token })
+            .or_else(|| {
+                var(crate::pty_host::PANE_REF_ENV_KEY)
+                    .map(|reference| Self::Supervisor { reference })
+            })
+    }
+
+    fn open(&self, sockets: &Path, question: HookQuestion) -> Result<UnixStream> {
+        let (stream, reply) = match self {
+            Self::Broker { token } => {
+                crate::pty_host::remote::broker::open_question(sockets, token, question)?
+            },
+            Self::Supervisor { reference } => {
+                let mut stream = connect(sockets, reference)?;
+                write_msg(
+                    &mut stream,
+                    &ServerToHostMsg::Question(QuestionRequest::Open(question)),
+                )
+                .context("register the question")?;
+                let reply = read_msg(&mut stream)
+                    .ok()
+                    .flatten()
+                    .context("this pane was started by a Yinz that cannot take questions")?;
+                (stream, reply)
+            },
+        };
+        match reply {
+            OpenReply::Registered => Ok(stream),
+            OpenReply::Refused(reason) => Err(anyhow!(reason)),
+        }
+    }
+}
+
+/// `yinz agent question`: offer the group on `input` until it is answered or withdrawn, and
+/// print the outcome. Whoever answered hears of it only after it has been printed.
+pub fn ask_from_hook(
+    sockets: &Path,
+    route: Option<HookRoute>,
+    kind: &str,
+    conversation: &str,
+    input: impl Read,
+    mut output: impl Write,
+) -> Result<HookOutcome> {
+    // A hook that is killed leaves this process behind, with another parent.
+    let hook = nix::unistd::getppid();
+    let opened = route
+        .context("this process does not run in a Yinz pane")
+        .and_then(|route| {
+            let question = HookQuestion::new(kind, conversation, hook_questions(input)?);
+            question.check().map_err(|reason| anyhow!(reason))?;
+            route.open(sockets, question)
+        });
+    let (outcome, stream) = match opened {
+        Ok(mut stream) => {
+            let answer = wait_for_answer(&mut stream, || nix::unistd::getppid() == hook)?;
+            match answer {
+                Some(answers) => (HookOutcome::Answered { answers }, Some(stream)),
+                None => (HookOutcome::Withdrawn, None),
+            }
+        },
+        Err(error) => {
+            let message = format!("{error:#}");
+            (HookOutcome::Unavailable { message }, None)
+        },
+    };
+    let mut line = serde_json::to_vec(&outcome).context("encode the question outcome")?;
+    line.push(b'\n');
+    output
+        .write_all(&line)
+        .and_then(|()| output.flush())
+        .context("print the question outcome")?;
+    if let Some(mut stream) = stream {
+        stream
+            .write_all(b"true")
+            .context("confirm the answer")
+            .non_fatal();
+    }
+    Ok(outcome)
+}
+
+/// How often a waiting hook command looks whether its hook is still there.
+const HOOK_CHECK_MS: u16 = 250;
+
+fn wait_for_answer(
+    stream: &mut UnixStream,
+    hook_is_alive: impl Fn() -> bool,
+) -> Result<Option<Value>> {
+    use nix::{
+        errno::Errno,
+        poll::{poll, PollFd, PollFlags},
+    };
+    use std::os::fd::AsFd;
+    loop {
+        if !hook_is_alive() {
+            return Ok(None);
+        }
+        let mut ready = [PollFd::new(stream.as_fd(), PollFlags::POLLIN)];
+        match poll(&mut ready, HOOK_CHECK_MS) {
+            Ok(0) | Err(Errno::EINTR) => continue,
+            Ok(_) => break,
+            Err(error) => return Err(error).context("wait for the answer"),
+        }
+    }
+    let mut bytes = Vec::new();
+    // Part of an answer, from a peer that went away, is no answer.
+    let read = stream
+        .take(ANSWER_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)
+        .is_ok_and(|read| read <= ANSWER_LIMIT);
+    Ok(read
+        .then(|| serde_json::from_slice(&bytes).ok())
+        .flatten()
+        .filter(|_| hook_is_alive()))
 }
 
 #[cfg(test)]

@@ -19,10 +19,30 @@ use crate::pty_host::tests::sample_run_command;
 use hegel::generators;
 use std::io::Cursor;
 
+fn sample_question() -> crate::questions::HookQuestion {
+    crate::questions::HookQuestion::new(
+        "my-agent",
+        "conversation",
+        vec![crate::questions::Question {
+            id: "q".into(),
+            header: String::new(),
+            question: "Which?".into(),
+            options: vec![crate::questions::Choice {
+                label: "Blue".into(),
+                description: String::new(),
+            }],
+            multiple: false,
+            custom: false,
+            secret: false,
+        }],
+    )
+}
+
 fn server_messages() -> Vec<ServerToBrokerMsg> {
     vec![
         ServerToBrokerMsg::Hello {
             windows_input: false,
+            questions: false,
             protocol_version: REMOTE_PROTOCOL_VERSION,
             yinz_version: yinz_runtime::consts::VERSION.to_owned(),
         },
@@ -62,6 +82,14 @@ fn server_messages() -> Vec<ServerToBrokerMsg> {
             pane_token: "abc123".to_owned(),
         },
         ServerToBrokerMsg::Pong,
+        ServerToBrokerMsg::OpenQuestion {
+            pane_token: "abc123".to_owned(),
+            question: sample_question(),
+        },
+        ServerToBrokerMsg::AnswerQuestion {
+            token: "question".to_owned(),
+            answer: serde_json::json!({"q":{"choices":["Blue"],"text":null}}),
+        },
         ServerToBrokerMsg::Release,
         ServerToBrokerMsg::ListPanes,
     ]
@@ -71,6 +99,7 @@ fn broker_messages() -> Vec<BrokerToServerMsg> {
     vec![
         BrokerToServerMsg::HelloAck {
             windows_input: false,
+            questions: false,
             protocol_version: REMOTE_PROTOCOL_VERSION,
             yinz_version: yinz_runtime::consts::VERSION.to_owned(),
             checks_holders: true,
@@ -78,6 +107,18 @@ fn broker_messages() -> Vec<BrokerToServerMsg> {
         BrokerToServerMsg::Ping,
         BrokerToServerMsg::HolderChecked {
             holder: HolderCheck::CannotAsk,
+        },
+        BrokerToServerMsg::QuestionReply { refused: None },
+        BrokerToServerMsg::QuestionOffered {
+            question: sample_question(),
+        },
+        BrokerToServerMsg::QuestionsCurrent,
+        BrokerToServerMsg::QuestionClosed {
+            token: "question".to_owned(),
+        },
+        BrokerToServerMsg::QuestionAnswered {
+            token: "question".to_owned(),
+            delivered: true,
         },
         BrokerToServerMsg::Spawned {
             pane_token: "abc123".to_owned(),
@@ -635,6 +676,7 @@ mod first_v9_release {
             cross::<BrokerToServerMsg>(&old),
             BrokerToServerMsg::HelloAck {
                 windows_input: false,
+                questions: false,
                 protocol_version: 9,
                 yinz_version: "old".to_owned(),
                 checks_holders: false,
@@ -642,6 +684,7 @@ mod first_v9_release {
         );
         let new = BrokerToServerMsg::HelloAck {
             windows_input: false,
+            questions: false,
             protocol_version: 9,
             yinz_version: "old".to_owned(),
             checks_holders: true,
@@ -663,16 +706,19 @@ fn what_is_new_is_left_out_unless_it_says_something() {
             protocol_version: REMOTE_PROTOCOL_VERSION,
             yinz_version: "0.1.3".to_owned(),
             windows_input,
+            questions: windows_input,
         })
         .unwrap()
     };
     assert_eq!(hello(true)["Hello"]["windows_input"], true);
     let old = hello(false);
     assert!(old["Hello"].get("windows_input").is_none(), "{old}");
+    assert!(old["Hello"].get("questions").is_none(), "{old}");
     assert!(matches!(
         serde_json::from_value(old).unwrap(),
         ServerToBrokerMsg::Hello {
             windows_input: false,
+            questions: false,
             ..
         }
     ));

@@ -77,7 +77,7 @@ pub struct BrokerEndpoint {
 }
 
 /// Control and forward sockets under `sockets`, this machine's local socket dir.
-fn local_socket_dir(sockets: &Path) -> PathBuf {
+pub(super) fn local_socket_dir(sockets: &Path) -> PathBuf {
     sockets.join("r")
 }
 
@@ -847,6 +847,7 @@ fn say_hello(
             protocol_version: REMOTE_PROTOCOL_VERSION,
             yinz_version: yinz_runtime::consts::VERSION.to_owned(),
             windows_input: true,
+            questions: true,
         },
     )?;
     match read_broker_msg(read_half)? {

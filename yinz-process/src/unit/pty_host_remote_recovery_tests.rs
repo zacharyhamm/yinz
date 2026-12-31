@@ -163,6 +163,7 @@ impl Peer {
             protocol_version: REMOTE_PROTOCOL_VERSION,
             yinz_version: "0.0.0-test".to_owned(),
             windows_input: false,
+            questions: false,
         };
         write_control(&mut socket, &hello).unwrap();
         let mut peer = Self {

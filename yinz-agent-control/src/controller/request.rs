@@ -271,8 +271,7 @@ impl super::AgentController {
                 let lowered = match action {
                     WebAgentAction::QuestionOwner { run } => {
                         let mut response = AgentResponse::new(AgentOutcome::TargetChanged);
-                        if matches!(expected_kind.as_str(), "claude" | "codex")
-                            && status.agent.history_run().as_ref() == Some(&run)
+                        if status.agent.history_run().as_ref() == Some(&run)
                             && host
                                 .pane_info(pane_id)
                                 .is_some_and(|pane| !pane.process.exited && !pane.process.is_held)

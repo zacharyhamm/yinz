@@ -1257,3 +1257,126 @@ async fn a_loss_that_cannot_be_counted_is_not_called_exact() {
         "{shown}"
     );
 }
+
+/// A session knows of a hook's question only while its broker keeps it up to date, and confirms an
+/// answer only once the hook has.
+#[tokio::test]
+async fn an_offered_question_is_answered_through_the_sessions_endpoint() {
+    use crate::questions::{request, Answer, HookQuestion, Question, Submission};
+    use serde_json::json;
+
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let sockets = dir.path().to_owned();
+    let (mut reader, conn, mut peer) = reader_pair();
+    let question = |id: &str| {
+        HookQuestion::new(
+            "my-agent",
+            "conversation",
+            vec![Question {
+                id: id.into(),
+                header: String::new(),
+                question: "Why?".into(),
+                options: vec![],
+                multiple: false,
+                custom: true,
+                secret: false,
+            }],
+        )
+    };
+    let [first, second] = ["first", "second"].map(question);
+    let submission = |question: &HookQuestion| Submission {
+        token: question.token.clone(),
+        answers: vec![Answer {
+            id: question.questions[0].id.clone(),
+            choices: vec![],
+            text: Some("Because".into()),
+        }],
+    };
+    // Every step ends in output, so once that is read the reader has handled what came before.
+    async fn step(reader: &mut RemoteReader, peer: &mut UnixStream, msgs: &[BrokerToServerMsg]) {
+        let mut framed = Vec::new();
+        for msg in msgs {
+            write_control(&mut framed, msg).unwrap();
+        }
+        write_output(&mut framed, b".").unwrap();
+        send(peer, &framed);
+        assert_eq!(read_to_string(reader, 1).await, ".");
+    }
+    let offered = |question: &HookQuestion| BrokerToServerMsg::QuestionOffered {
+        question: question.clone(),
+    };
+
+    step(&mut reader, &mut peer, &[offered(&first)]).await;
+    assert_eq!(conn.question_endpoint(&sockets), None);
+    step(
+        &mut reader,
+        &mut peer,
+        &[BrokerToServerMsg::QuestionsCurrent, offered(&second)],
+    )
+    .await;
+    let endpoint = conn.question_endpoint(&sockets).unwrap();
+    assert_eq!(conn.question_endpoint(&sockets).unwrap(), endpoint);
+    let ask = |conversation: &str, submission: Option<&Submission>| {
+        request(&sockets, &endpoint, "my-agent", conversation, submission)
+    };
+    assert_eq!(ask("conversation", None).unwrap()["token"], first.token);
+    assert!(ask("replacement", None).unwrap().is_null());
+    assert!(ask("replacement", Some(&submission(&first))).unwrap()["error"].is_string());
+
+    peer.set_read_timeout(Some(yinz_test_support::default_timeout()))
+        .unwrap();
+    for (question, delivered) in [(&first, true), (&second, false)] {
+        let result = std::thread::scope(|scope| {
+            let submitted = submission(question);
+            let (sockets, endpoint) = (&sockets, &endpoint);
+            let submit = scope.spawn(move || {
+                request(
+                    sockets,
+                    endpoint,
+                    "my-agent",
+                    "conversation",
+                    Some(&submitted),
+                )
+            });
+            assert_eq!(
+                protocol::read_frame(&mut peer)
+                    .unwrap()
+                    .unwrap()
+                    .decode_control::<ServerToBrokerMsg>()
+                    .unwrap(),
+                ServerToBrokerMsg::AnswerQuestion {
+                    token: question.token.clone(),
+                    answer: json!({(question.questions[0].id.as_str()):{"choices":[],"text":"Because"}}),
+                }
+            );
+            assert!(!submit.is_finished(), "confirmed before the hook did");
+            conn.question_answered(&question.token, delivered).unwrap();
+            submit.join().unwrap()
+        });
+        assert_eq!(result.is_ok_and(|reply| reply == true), delivered);
+        assert!(ask("conversation", Some(&submission(question))).unwrap()["error"].is_string());
+    }
+
+    let third = question("third");
+    step(&mut reader, &mut peer, &[offered(&third)]).await;
+    assert_eq!(ask("conversation", None).unwrap()["token"], third.token);
+    let token = third.token.clone();
+    step(
+        &mut reader,
+        &mut peer,
+        &[BrokerToServerMsg::QuestionClosed { token }],
+    )
+    .await;
+    assert!(ask("conversation", None).unwrap().is_null());
+
+    // Unknown is not the same as none.
+    conn.mark_transport_lost();
+    assert_eq!(conn.question_endpoint(&sockets), None);
+    assert!(ask("conversation", None).is_err());
+    // The endpoint's thread may still be finishing the last request, and then drops it.
+    drop((reader, conn));
+    crate::pty_host::tests::wait_until(
+        || std::fs::read_dir(sockets.join("r")).unwrap().count() == 0,
+        "the endpoint's socket to be removed",
+    );
+}

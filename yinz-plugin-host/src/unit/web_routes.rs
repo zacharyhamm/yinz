@@ -1065,12 +1065,13 @@ fn question_admission_checks_token_variant_and_typed_size() {
         "Only Claude supports permission responses.",
     );
     let submission = json!({"token":TOKEN,"answers":[{"id":"color","choices":[0]}]});
-    routes.invalid(
+    // The registered request decides, whichever agent it belongs to.
+    routes.accepted(
         &answer(
-            json!({"id":"a","kind":"pi","session_id":"s"}),
+            json!({"id":"a","kind":"my-agent","session_id":"s"}),
             submission.clone(),
         ),
-        "Only Claude and Codex support question responses.",
+        "answer_question",
     );
     routes.accepted(&answer(claude.clone(), submission), "answer_question");
 

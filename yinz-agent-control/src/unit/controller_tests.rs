@@ -151,6 +151,9 @@ impl AgentHost for RecordingHost {
             ..Default::default()
         })
     }
+    fn question_supervisor(&self, pane: PaneId) -> Option<String> {
+        (pane == self.pane).then(|| "endpoint".to_owned())
+    }
     fn session_name(&self) -> &str {
         "test"
     }
@@ -1612,5 +1615,39 @@ fn a_prompt_whose_submit_key_cannot_be_written_is_not_queued() {
         assert!(!agents.agent_controls[0].queued);
         assert!(agents.agent_controls[0].unconfirmed());
         assert!(!agents.submission(pane, "work").unwrap().steered);
+    }
+}
+
+#[test]
+fn question_owner_follows_the_run_of_any_agent_kind() {
+    use yinz_types::agent::control::WebAgentAction;
+    let mut agents = AgentController::default();
+    let mut host = RecordingHost::new();
+    host.live_input = true;
+    for kind in ["claude", "my-agent"] {
+        host.current.kind = kind.into();
+        let run = host.current.history_run().unwrap();
+        for (session, run, outcome) in [
+            ("old", run.as_str(), AgentOutcome::Ok),
+            ("old", "another-run", AgentOutcome::TargetChanged),
+            ("replaced", run.as_str(), AgentOutcome::TargetChanged),
+        ] {
+            let request = AgentRequest::WebGuarded {
+                pane_id: host.pane,
+                expected_kind: kind.into(),
+                expected_session_id: session.into(),
+                action: WebAgentAction::QuestionOwner { run: run.into() },
+            };
+            let client = Reply::Client(ClientId::from(2));
+            assert!(agents
+                .handle(&mut host, request, client, Instant::now())
+                .is_none());
+            let response = host.replies.borrow_mut().pop().unwrap();
+            assert_eq!(response.outcome, outcome, "{kind} {session} {run}");
+            assert_eq!(
+                response.output.as_deref(),
+                (outcome == AgentOutcome::Ok).then_some("endpoint")
+            );
+        }
     }
 }

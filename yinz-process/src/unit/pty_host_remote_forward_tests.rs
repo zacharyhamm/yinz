@@ -134,6 +134,7 @@ fn serve_empty_broker(listener: UnixListener) {
                     let reply = match frame.decode_control().unwrap() {
                         ServerToBrokerMsg::Hello { .. } => BrokerToServerMsg::HelloAck {
                             windows_input: false,
+                            questions: false,
                             protocol_version: REMOTE_PROTOCOL_VERSION,
                             yinz_version: "0.0.0-test".to_owned(),
                             checks_holders: true,

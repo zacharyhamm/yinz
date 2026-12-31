@@ -32,6 +32,7 @@ pub mod conn;
 pub mod env;
 mod input;
 pub mod protocol;
+pub(crate) mod questions;
 pub mod reader;
 mod recovery;
 pub mod session;

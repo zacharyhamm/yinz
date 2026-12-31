@@ -661,7 +661,7 @@ fn event_loop(
     // `None` once the server has gone away: that is the Attached -> Detached
     // transition, and it is the only thing that lets us start reading the master.
     let mut attached_control = Some(control);
-    let mut questions = crate::questions::QuestionRegistry::default();
+    let mut questions: crate::questions::QuestionRegistry = Default::default();
 
     loop {
         // Rebuilt each pass: which descriptors are interesting depends on state,
@@ -1169,14 +1169,12 @@ fn serve_cli_connection(
     let _ = stream.set_write_timeout(Some(CLI_CONNECTION_TIMEOUT));
     match read_msg::<ServerToHostMsg, _>(&mut stream) {
         Ok(Some(ServerToHostMsg::Question(request))) => {
-            if matches!(request, crate::questions::QuestionRequest::Query { .. })
-                || ctx
-                    .session
-                    .as_ref()
-                    .is_some_and(|s| s.exit_status.is_none())
-            {
-                questions.handle(request, stream).non_fatal();
-            }
+            let pane = ctx
+                .session
+                .as_ref()
+                .filter(|session| session.exit_status.is_none())
+                .map(|session| session.child_pid);
+            questions.handle(request, stream, pane).non_fatal();
             CliOutcome::Done
         },
         Ok(Some(ServerToHostMsg::PauseAgentTheme(id))) => {

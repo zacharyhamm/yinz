@@ -55,7 +55,7 @@ impl AgentHost for ScreenCore {
         let PaneId::Terminal(id) = pane else {
             return None;
         };
-        self.bus.os_input.as_ref()?.question_supervisor(id)
+        self.bus.os_input.as_ref()?.question_endpoint(id)
     }
     fn restore_terminal_state(&mut self, pane: PaneId, state: &str) {
         for tab in self.tabs.values_mut() {

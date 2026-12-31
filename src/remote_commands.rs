@@ -63,7 +63,8 @@ fn route(command: Option<&Command>) -> Route {
             | Agent::CodexUntracked { .. }
             | Agent::Muse { .. }
             | Agent::CodexReport
-            | Agent::MuseReport => Route::Local,
+            | Agent::MuseReport
+            | Agent::Question { .. } => Route::Local,
             Agent::CaptureController { .. }
             | Agent::NotifyIfYielded { .. }
             | Agent::Watch { .. }

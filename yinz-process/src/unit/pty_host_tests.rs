@@ -4268,3 +4268,118 @@ fn json_without_token(message: &impl serde::Serialize) -> serde_json::Value {
     assert!(!value.to_string().contains("broker_pane"), "{value}");
     value
 }
+
+/// The kernel says who asks. The processes here are this test, re-executed inside the pane and
+/// beside it.
+#[test]
+fn hook_question_is_taken_only_from_a_process_in_the_pane() {
+    use crate::questions::{ask_from_hook, request, Answer, HookOutcome, HookRoute, Submission};
+    use serde_json::json;
+
+    const SOCKETS: &str = "YINZ_TEST_HOOK_QUESTION_SOCKETS";
+    const OUTCOME: &str = "YINZ_TEST_HOOK_QUESTION_OUTCOME";
+    const NAME: &str =
+        "pty_host::host::pty_host_tests::hook_question_is_taken_only_from_a_process_in_the_pane";
+    if let Some(sockets) = std::env::var_os(SOCKETS) {
+        let path = PathBuf::from(std::env::var_os(OUTCOME).unwrap());
+        let partial = path.with_extension("partial");
+        let outcome = ask_from_hook(
+            Path::new(&sockets),
+            HookRoute::from_env(),
+            "my-agent",
+            "conversation",
+            &br#"{"questions":[{"id":"q","question":"Which?","options":[{"label":"Blue"}]}]}"#[..],
+            std::fs::File::create(&partial).unwrap(),
+        )
+        .unwrap();
+        std::fs::rename(partial, path).unwrap();
+        assert!(!matches!(outcome, HookOutcome::Unavailable { .. }));
+        return;
+    }
+
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let (mut host, host_id, _) = TestHost::start_in(dir.path().to_owned());
+    let test = std::env::current_exe().unwrap();
+    let outcome = |name: &str| dir.path().join(name);
+    // The shell stays, so the hook is a descendant of the pane's process and not that itself.
+    let script = |name: &str| {
+        format!(
+            "{SOCKETS}='{}' {OUTCOME}='{}' '{}' --exact {NAME}; ",
+            dir.path().display(),
+            outcome(name).display(),
+            test.display()
+        )
+    };
+    let (pid, _master) = host.spawn(sh(&format!(
+        "{}{}read -r _",
+        script("answered"),
+        script("withdrawn")
+    )));
+    let query = |submission: Option<&Submission>| {
+        request(
+            dir.path(),
+            host_id.as_str(),
+            "my-agent",
+            "conversation",
+            submission,
+        )
+        .unwrap()
+    };
+    let opened = || {
+        let mut token = None;
+        wait_until(
+            || {
+                token = query(None)["token"].as_str().map(str::to_owned);
+                token.is_some()
+            },
+            "the hook's question to open",
+        );
+        token.unwrap()
+    };
+    let submission = Submission {
+        token: opened(),
+        answers: vec![Answer {
+            id: "q".into(),
+            choices: vec![0],
+            text: None,
+        }],
+    };
+
+    let foreign = Command::new(&test)
+        .args(["--exact", NAME])
+        .env(SOCKETS, dir.path())
+        .env(OUTCOME, outcome("foreign"))
+        .env(crate::pty_host::PANE_REF_ENV_KEY, host_id.as_str())
+        .env_remove(crate::pty_host::remote::broker::PANE_TOKEN_ENV)
+        .output()
+        .unwrap();
+    assert!(!foreign.status.success());
+    let read = |name: &str| -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(outcome(name)).unwrap()).unwrap()
+    };
+    assert_eq!(read("foreign")["outcome"], "unavailable");
+    assert!(read("foreign")["message"]
+        .as_str()
+        .unwrap()
+        .contains("running in the pane"));
+    assert_eq!(query(None)["token"], submission.token);
+
+    assert_eq!(query(Some(&submission)), true);
+    wait_until(|| outcome("answered").exists(), "the answer to be printed");
+    assert_eq!(
+        read("answered"),
+        json!({"outcome":"answered","answers":{"q":{"choices":["Blue"],"text":null}}})
+    );
+
+    // The hook ends with the pane, and its question with both.
+    assert_ne!(opened(), submission.token);
+    assert!(query(Some(&submission))["error"].is_string());
+    nix::sys::signal::killpg(
+        crate::pty_host::kernel_pid(pid),
+        nix::sys::signal::Signal::SIGKILL,
+    )
+    .unwrap();
+    wait_until(|| query(None).is_null(), "the question to close");
+    host.send(&ServerToHostMsg::Terminate);
+    host.join();
+}

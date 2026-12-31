@@ -1734,6 +1734,12 @@ impl TerminalSupervision for ServerOsInputOutput {
     fn question_supervisor(&self, id: TerminalId) -> Option<String> {
         self.pty_backend.question_supervisor(id)
     }
+    fn question_endpoint(&self, id: TerminalId) -> Option<String> {
+        match self.pty_backend.remote_conn(id) {
+            Some(conn) => conn.question_endpoint(self.runtime().ok()?.context.paths.socket_dir()),
+            None => self.pty_backend.question_supervisor(id),
+        }
+    }
     fn set_session_state(&mut self, state: yinz_runtime::envs::SessionState) {
         self.pty_backend.set_session_state(state);
     }

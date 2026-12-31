@@ -74,14 +74,22 @@ the page.
 
 ### Answer a question or approval request
 
-Use **Timeline** for Claude Code and Codex question forms, Claude
-tool permissions and Claude plan approval. Review the tool and its
-arguments before choosing **Allow once**. Forms require a provider
-that reports the request and a supervised pane on the web server's
-machine, including peer sessions and Bubblewrap panes.
+Use **Timeline** for question forms, Claude tool permissions and
+Claude plan approval. Review the tool and its arguments before choosing
+**Allow once**.
 
-For SSH panes or dialogs without a form, use **Term**. **Send keys**
-previews up to eight keys. **Interrupt** asks before sending Esc.
+Claude Code and Codex questions have forms in supervised panes on the web
+server's machine, including peer sessions and Bubblewrap panes. Any other
+agent, including one from a plugin, has them where its hooks run
+[`yinz agent question`](../AGENT_CLI.md#ask-a-question-from-a-hook).
+
+Those forms also work in SSH panes. While the connection is down the form is
+unavailable. An open question comes back when the pane reconnects or another
+session takes it over. Both machines need a Yinz version with this command.
+
+For Claude Code and Codex in SSH panes, or dialogs without a form,
+use **Term**. **Send keys** previews up to eight keys. **Interrupt** asks
+before sending Esc.
 **Focus on desktop** selects the pane even in another local session.
 
 If desktop scrollback pauses input, return that pane to the bottom.

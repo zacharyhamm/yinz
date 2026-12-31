@@ -563,6 +563,22 @@ impl RemoteReader {
                     .non_fatal();
                 false
             },
+            BrokerToServerMsg::QuestionOffered { question } => {
+                self.conn.questions().offer(question);
+                false
+            },
+            BrokerToServerMsg::QuestionsCurrent => {
+                self.conn.questions().set_current();
+                false
+            },
+            BrokerToServerMsg::QuestionClosed { token } => {
+                self.conn.questions().withdraw(&token);
+                false
+            },
+            BrokerToServerMsg::QuestionAnswered { token, delivered } => {
+                self.conn.question_answered(&token, delivered).non_fatal();
+                false
+            },
             // Handshake and spawn results are consumed before the pane is handed
             // a reader; seeing one here means the broker is confused, but it is
             // not worth killing a working pane over.

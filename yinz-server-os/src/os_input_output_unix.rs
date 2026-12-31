@@ -545,6 +545,15 @@ impl UnixPtyBackend {
         )
     }
 
+    pub fn remote_conn(&self, id: TerminalId) -> Option<Arc<RemoteConn>> {
+        self.terminal_id_to_transport
+            .lock()
+            .ok()?
+            .get(&id)?
+            .remote()
+            .cloned()
+    }
+
     pub fn terminal_source_ref(&self, id: TerminalId) -> Option<TerminalSourceRef> {
         self.terminal_id_to_transport
             .lock()

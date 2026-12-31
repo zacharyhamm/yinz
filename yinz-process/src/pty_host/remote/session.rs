@@ -24,6 +24,8 @@ use crate::pty_host::client::PtyHostHandle;
 use crate::pty_host::remote::protocol::{
     BrokerToServerMsg, HolderCheck, RemotePaneEntry, ResumeRefusal,
 };
+use crate::pty_host::remote::questions::{Asked, HookQuestions};
+use crate::questions::HookQuestion;
 
 /// How much output to keep for a pane whose server is not currently connected.
 ///
@@ -196,6 +198,8 @@ struct Holder {
     generation: u64,
     /// See `ServerToBrokerMsg::Resume::owner`.
     owner: Option<String>,
+    /// Whether the session can be offered questions.
+    questions: bool,
     /// The wire's socket, to end the connection without waiting for the wire: a write that a dead
     /// peer has stalled keeps that locked for seconds.
     socket: Option<UnixStream>,
@@ -206,6 +210,7 @@ impl Holder {
         Self {
             generation,
             owner,
+            questions: false,
             socket: wire.lock().ok().and_then(|socket| socket.try_clone().ok()),
         }
     }
@@ -328,6 +333,9 @@ pub struct PaneSession {
     terminated: AtomicBool,
     /// Held for every write to the pty, and while the pane changes hands.
     input: Mutex<()>,
+    /// Locked before `wire`, and while a change is sent, so that a session hears of every change
+    /// in order.
+    questions: Mutex<HookQuestions>,
 }
 
 impl PaneSession {
@@ -406,6 +414,7 @@ impl PaneSession {
             git_probe_target: Mutex::new(None),
             terminated: AtomicBool::new(false),
             input: Mutex::new(()),
+            questions: Mutex::default(),
         }
     }
 
@@ -755,6 +764,107 @@ impl PaneSession {
         {
             *slot = Some(status);
         }
+        self.questions().clear();
+    }
+
+    fn questions(&self) -> std::sync::MutexGuard<'_, HookQuestions> {
+        // Every change to the list is complete in itself, so a panic elsewhere cannot spoil it.
+        self.questions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Record that the session behind a connection can be offered questions.
+    pub(super) fn accept_questions(&self, generation: u64) {
+        if let Ok(mut slot) = self.wire.lock()
+            && let WireState::Attaching(holder) | WireState::Attached(_, holder) = &mut *slot
+            && holder.generation == generation
+        {
+            holder.questions = true;
+        }
+    }
+
+    /// Send a change to the attached session, if that has been told of what was open before.
+    fn announce(&self, questions: &HookQuestions, msg: &BrokerToServerMsg) {
+        if let Some((wire, generation)) = self.wire_and_generation()
+            && questions.offered_to == Some(generation)
+        {
+            // A failure ends the connection, whose control pump then detaches the pane.
+            let _ = super::broker::send(&wire, msg);
+        }
+    }
+
+    /// Open a hook's question. The error is meant for the hook.
+    pub(super) fn open_question(&self, question: HookQuestion) -> Result<Asked, String> {
+        let mut questions = self.questions();
+        // Both are set before the list is cleared.
+        if self.child_exit().is_some() || self.is_terminated() {
+            return Err("the pane's process has exited".to_owned());
+        }
+        if self
+            .wire
+            .lock()
+            .is_ok_and(|slot| matches!(&*slot, WireState::Attached(_, holder) if !holder.questions))
+        {
+            return Err("the session attached to this pane cannot show questions".to_owned());
+        }
+        let asked = questions.add(question.clone())?;
+        self.announce(&questions, &BrokerToServerMsg::QuestionOffered { question });
+        Ok(asked)
+    }
+
+    /// Tell a connection that has just been attached of every open question. If its session cannot
+    /// show them, they are withdrawn, so that no hook waits for it.
+    pub(super) fn offer_questions(
+        &self,
+        generation: u64,
+    ) -> yinz_runtime::errors::prelude::Result<()> {
+        let mut questions = self.questions();
+        let wire = match self.wire.lock().as_deref() {
+            Ok(WireState::Attached(wire, holder))
+                if holder.generation == generation && holder.questions =>
+            {
+                wire.clone()
+            },
+            Ok(WireState::Attached(_, holder)) if holder.generation == generation => {
+                questions.clear();
+                return Ok(());
+            },
+            _ => return Ok(()),
+        };
+        questions.offered_to = Some(generation);
+        for question in questions.all() {
+            let question = question.clone();
+            super::broker::send(&wire, &BrokerToServerMsg::QuestionOffered { question })?;
+        }
+        super::broker::send(&wire, &BrokerToServerMsg::QuestionsCurrent)
+    }
+
+    /// Withdraw a question. Returns whether it was still open.
+    pub(super) fn close_question(&self, token: &str) -> bool {
+        let mut questions = self.questions();
+        let open = questions.remove(token);
+        if open {
+            let token = token.to_owned();
+            self.announce(&questions, &BrokerToServerMsg::QuestionClosed { token });
+        }
+        open
+    }
+
+    /// Pass the attached session's answer on to the hook's thread, which reports the result.
+    pub(super) fn answer_question(&self, token: String, answer: serde_json::Value) {
+        let known = self.questions().answer(&token, answer);
+        if !known {
+            self.report_answer(token, false);
+        }
+    }
+
+    pub(super) fn report_answer(&self, token: String, delivered: bool) {
+        let questions = self.questions();
+        self.announce(
+            &questions,
+            &BrokerToServerMsg::QuestionAnswered { token, delivered },
+        );
     }
 
     pub fn child_exit(&self) -> Option<Option<i32>> {
@@ -849,6 +959,7 @@ impl PaneSession {
         if self.terminated.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.questions().clear();
         if let Ok(mut handle) = self.handle.lock() {
             handle.terminate();
         }
@@ -859,6 +970,7 @@ impl PaneSession {
         if self.terminated.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.questions().clear();
         if let Ok(mut handle) = self.handle.lock() {
             handle.let_go();
         }

@@ -258,6 +258,11 @@ pub trait TerminalSupervision: Send + Sync {
     fn question_supervisor(&self, _id: TerminalId) -> Option<String> {
         None
     }
+    /// Where the open questions of this pane can be looked up and answered. That is its local
+    /// supervisor, or for a pane on another machine an endpoint of this server.
+    fn question_endpoint(&self, id: TerminalId) -> Option<String> {
+        self.question_supervisor(id)
+    }
     /// Whether new panes get a detachable pty-host supervisor. Config only
     /// arrives with the first client, long after the backend is built, so this is
     /// set once at session init. Defaulted so mock implementations are unaffected.
