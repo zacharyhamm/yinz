@@ -1,6 +1,6 @@
 use kdl::{KdlDocument, KdlEntry, KdlNode, KdlValue};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use yinz_types::command::PaneTarget;
 
 use yinz_types::{
@@ -245,6 +245,17 @@ fn serialize_pane_metadata(metadata: &yinz_types::data::PaneMetadataMap, node: &
     }
 }
 
+/// Only path fields parsed by `expand_path` need quoting. Arguments, plugin
+/// configuration and plugin cwd are literal in the reader.
+fn literal_path(path: &str) -> String {
+    let escaped = path.replace('$', "$$");
+    if escaped == "~" || escaped.starts_with("~/") {
+        format!("./{escaped}")
+    } else {
+        escaped
+    }
+}
+
 fn serialize_target_attributes(layout_run: &Option<Run>, kdl_node: &mut KdlNode) {
     let Some(Run::Command(run_command)) = layout_run else {
         return;
@@ -253,7 +264,7 @@ fn serialize_target_attributes(layout_run: &Option<Run>, kdl_node: &mut KdlNode)
         PaneTarget::Local => return,
         PaneTarget::Ssh { host } => KdlEntry::new_prop("ssh", host.clone()),
         PaneTarget::Bubblewrap { root } => {
-            KdlEntry::new_prop("bubblewrap", root.display().to_string())
+            KdlEntry::new_prop("bubblewrap", literal_path(&root.to_string_lossy()))
         },
     };
     kdl_node.entries_mut().push(entry);
@@ -323,11 +334,13 @@ fn serialize_pane_title_and_attributes(
     match (&command, &edit) {
         (Some(command), _) => kdl_node
             .entries_mut()
-            .push(KdlEntry::new_prop("command", command.to_owned())),
+            .push(KdlEntry::new_prop("command", literal_path(command))),
         (None, Some(edit)) => {
-            kdl_node
-                .entries_mut()
-                .push(KdlEntry::new_prop("edit", edit.to_owned()));
+            let argument = Run::edit_argument(Path::new(edit), cwd.as_deref());
+            kdl_node.entries_mut().push(KdlEntry::new_prop(
+                "edit",
+                literal_path(&argument.to_string_lossy()),
+            ));
             // KDL integers are signed. An out-of-range editor position must not make the
             // entire session layout unreadable.
             if let Some(line_number) = line_number.and_then(|line| i64::try_from(line).ok()) {
@@ -348,7 +361,7 @@ fn serialize_pane_title_and_attributes(
         if !path.is_empty() && !has_children {
             kdl_node
                 .entries_mut()
-                .push(KdlEntry::new_prop("cwd", path.to_owned()));
+                .push(KdlEntry::new_prop("cwd", literal_path(&path)));
         }
     }
     if focus.unwrap_or(false) {
@@ -517,6 +530,11 @@ fn serialize_floating_layout_attributes(
         },
         None => {},
     }
+    if layout.borderless == Some(true) {
+        let mut node = KdlNode::new("borderless");
+        node.push(true);
+        pane_node_children.nodes_mut().push(node);
+    }
     if let Some(true) = layout.pinned {
         let mut node = KdlNode::new("pinned");
         node.entries_mut().push(KdlEntry::new(KdlValue::Bool(true)));
@@ -537,7 +555,7 @@ fn serialize_start_suspended(command: &Option<String>, pane_node_children: &mut 
 fn serialize_global_cwd(global_cwd: &Option<PathBuf>) -> Option<KdlNode> {
     global_cwd.as_ref().map(|cwd| {
         let mut node = KdlNode::new("cwd");
-        node.push(cwd.display().to_string());
+        node.push(literal_path(&cwd.to_string_lossy()));
         node
     })
 }
@@ -548,8 +566,11 @@ fn serialize_new_tab_template(
     layout_children_node: &mut KdlDocument,
 ) {
     if let Some((tiled_panes, floating_panes)) = new_tab_template {
-        let tiled_panes = tiled_panes_to_serialize(tiled_panes);
         let mut new_tab_template_node = KdlNode::new("new_tab_template");
+        if tiled_panes.hide_floating_panes {
+            new_tab_template_node.push(KdlEntry::new_prop("hide_floating_panes", true));
+        }
+        let tiled_panes = tiled_panes_to_serialize(tiled_panes);
         let mut new_tab_template_children = KdlDocument::new();
 
         serialize_tiled_and_floating_panes(

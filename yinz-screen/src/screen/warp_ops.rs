@@ -51,6 +51,13 @@ pub(super) const TAB_WARP_SCREEN_RESERVE: std::time::Duration =
 pub(super) const PANE_WARP_SCREEN_RESERVE: std::time::Duration =
     std::time::Duration::from_millis(500);
 
+pub(super) struct PendingTabClaim {
+    claim: String,
+    terminals: Vec<(TerminalId, bool)>,
+    placed: crossbeam::channel::Sender<Result<()>>,
+    hold: Option<yinz_bus::warp::PaneWarpHold>,
+}
+
 pub(super) struct GroupPlacement {
     placement: WarpPlacement,
     target: Option<TabId>,
@@ -210,6 +217,36 @@ impl super::WarpController {
 }
 
 impl Screen {
+    /// A transfer can be cancelled before PTY receives NewTab, or while ApplyLayout
+    /// is already on its way back. In both cases only PTY can safely release the
+    /// supervisors and tell the source that it may take them back.
+    pub(super) fn cancel_pending_adoption(&mut self, id: TabId) {
+        let Some(claim) = self.warp.pending_tab_claims.remove(&id) else {
+            return;
+        };
+        self.warp.pending_tab_adoptions.remove(&id);
+        self.warp.take_group_placement(id);
+        self.warp.pending_warp_relationships.remove(&id);
+        for &(terminal_id, _) in &claim.terminals {
+            let pane = PaneId::Terminal(terminal_id);
+            self.agents.discard_staged_transfer(pane);
+            // Discard replay bytes already queued behind a cancelled ApplyLayout.
+            self.core.destroyed_panes.insert(pane);
+        }
+        self.core
+            .bus
+            .senders
+            .send_to_pty(PtyInstruction::GiveBackAdoptedTab {
+                claim: Some(claim.claim),
+                terminals: claim.terminals,
+                reason: "the adopted tab closed or failed before placement".into(),
+                placed: claim.placed,
+                hold: claim.hold,
+            })
+            .context("return cancelled tab adoption")
+            .non_fatal();
+    }
+
     pub(super) fn restore_held_pane(
         &mut self,
         id: PaneId,
@@ -2120,6 +2157,7 @@ impl Screen {
                     .bus
                     .senders
                     .send_to_pty(PtyInstruction::GiveBackAdoptedTab {
+                        claim: None,
                         terminals,
                         reason: error.to_string(),
                         placed,
@@ -2199,25 +2237,47 @@ impl Screen {
                 .pending_warp_relationships
                 .insert(tab_index, relationships);
         }
-        // Set the terminals aside for this tab *before* asking for it. The
-        // request goes out through the plugin thread and comes back to the pty
-        // thread, so anything the user opens in the meantime arrives on that
-        // same channel — and would otherwise be the tab that got these panes.
-        // Sending this first is what rules that out: it is enqueued before the
-        // plugin thread has even been asked, so it cannot arrive late.
+        // Claim before dispatch. A previous NewTab for the same numeric ID can
+        // still be on its way through the plugin host, so only the matching tab
+        // incarnation may collect these terminals.
+        let tab = self
+            .core
+            .tabs
+            .get(&tab_index)
+            .context("missing adopted tab")?;
+        let claim = tab.agent_tab_incarnation().to_owned();
+        let mut completion = crate::route::NotificationEnd::detached();
+        completion.layout_tab = Some(Box::new(yinz_bus::route::LayoutReservation {
+            lifetime: tab.agent_tab_lifetime(),
+            adoption: Some(claim.clone()),
+        }));
         let terminals = (
             self.adopted_terminals(payload.tiled_panes, adopted.tiled),
             self.adopted_terminals(payload.floating_panes, adopted.floating),
         );
+        // Session migration has its own handback protocol. A regular warp
+        // must release the claim before the source receives a failed receipt.
+        let pending = response_channel.as_ref().map(|placed| PendingTabClaim {
+            claim: claim.clone(),
+            terminals: terminals
+                .0
+                .iter()
+                .chain(&terminals.1)
+                .map(|terminal| (terminal.terminal_id, terminal.held.is_some()))
+                .collect(),
+            placed: placed.clone(),
+            hold: hold.clone(),
+        });
         self.core
             .bus
             .senders
-            .send_to_pty(PtyInstruction::ClaimAdoptedTab {
-                tab_index,
-                terminals,
-            })
+            .send_to_pty(PtyInstruction::ClaimAdoptedTab { claim, terminals })
             .with_context(err_context)?;
-        self.core
+        if let Some(pending) = pending {
+            self.warp.pending_tab_claims.insert(tab_index, pending);
+        }
+        let dispatched = self
+            .core
             .bus
             .senders
             .send_to_plugin(PluginInstruction::NewTab(
@@ -2230,9 +2290,17 @@ impl Screen {
                 false,
                 true,
                 client_id,
-                None,
+                Some(completion),
             ))
-            .with_context(err_context)?;
+            .with_context(err_context);
+        if let Err(error) = dispatched {
+            self.recover_pending_tab(tab_index, None).non_fatal();
+            if response_channel.is_some() {
+                // GiveBackAdoptedTab owns the response.
+                return Ok(());
+            }
+            return Err(error);
+        }
 
         if let Some(placement) = placement {
             self.warp.queue_group_placement(

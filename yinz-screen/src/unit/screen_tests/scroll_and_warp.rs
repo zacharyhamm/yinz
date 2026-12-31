@@ -6307,3 +6307,136 @@ fn mouse_wheel_updates_the_viewer_of_the_target_pane() {
     assert!(!screen.active_pane_is_scrolled(viewer));
     assert_eq!(take_mode_changes(&server), [(other, InputMode::Scroll)]);
 }
+
+#[test]
+fn a_cancelled_tab_transfer_releases_its_claim_before_rollback_and_ignores_late_layouts() {
+    use crate::screen::thread_main::{process_instruction, EventLoopState};
+    use yinz_types::data::{WarpPlacement, WarpedTab};
+
+    for placement in [None, Some(WarpPlacement::NewTab)] {
+        for failed in [false, true] {
+            let mut screen = create_new_screen(Size { cols: 80, rows: 24 }, false, false);
+            let client = ClientId::new(1);
+            new_tab(&mut screen, 1, TAB_0);
+            let (to_pty, pty) = channels::unbounded();
+            let (to_plugin, plugin) = channels::unbounded();
+            screen.core.bus.senders.to_pty = Some(SenderWithContext::new(to_pty));
+            screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(to_plugin));
+            let (response, receipt) = crossbeam::channel::bounded(1);
+            let payload = WarpedTab {
+                tiled_panes: vec![WarpedPane::default()],
+                ..Default::default()
+            };
+            let adopted = yinz_bus::pty::AdoptedTabPanes {
+                tiled: vec![yinz_bus::pty::AdoptedPane {
+                    terminal_id: TERMINAL_50,
+                    cmd: RunCommand::default(),
+                    buffered: vec![],
+                    child_exit_status: None,
+                }],
+                floating: vec![],
+            };
+            screen
+                .place_adopted_tab(
+                    payload,
+                    adopted,
+                    client,
+                    false,
+                    placement,
+                    Some(response),
+                    None,
+                )
+                .unwrap();
+            let claim = pty
+                .try_iter()
+                .find_map(|(instruction, _)| match instruction {
+                    PtyInstruction::ClaimAdoptedTab { claim, .. } => Some(claim),
+                    _ => None,
+                })
+                .unwrap();
+            let (tab, completion) = plugin
+                .try_iter()
+                .find_map(|(instruction, _)| match instruction {
+                    PluginInstruction::NewTab(_, _, _, _, tab, _, _, _, _, Some(tx)) => {
+                        Some((tab, tx))
+                    },
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(
+                completion.layout_tab.as_ref().unwrap().adoption.as_ref(),
+                Some(&claim)
+            );
+            assert_eq!(screen.core.tabs[&tab].agent_tab_incarnation(), claim);
+
+            if failed {
+                // Rejection in the plugin host occurs before PTY sees the request.
+                assert!(process_instruction(
+                    &mut screen,
+                    &mut EventLoopState::default(),
+                    ScreenInstruction::LayoutSpawnFailed(
+                        tab,
+                        completion.layout_lifetime().cloned()
+                    ),
+                )
+                .unwrap()
+                .is_continue());
+            } else {
+                // Screen can close a tab while ApplyLayout is already in flight.
+                screen.close_tab_by_id(tab).unwrap();
+            }
+            assert!(screen.warp.pending_tab_claims.is_empty());
+            assert!(screen.warp.pending_group_placements.is_empty());
+            assert!(screen.warp.pending_tab_adoptions.is_empty());
+            assert_eq!(
+                receipt.try_recv().unwrap_err(),
+                crossbeam::channel::TryRecvError::Empty
+            );
+            let (cancelled, terminals, placed) = pty
+                .try_iter()
+                .find_map(|(instruction, _)| match instruction {
+                    PtyInstruction::GiveBackAdoptedTab {
+                        claim,
+                        terminals,
+                        placed,
+                        ..
+                    } => Some((claim, terminals, placed)),
+                    _ => None,
+                })
+                .expect(
+                    "the PTY must return the transferred terminal before the source rolls back",
+                );
+            assert_eq!(cancelled, Some(claim));
+            assert_eq!(terminals, vec![(TERMINAL_50, false)]);
+            placed.send(Err(anyhow::anyhow!("returned"))).unwrap();
+            assert!(receipt.try_recv().unwrap().is_err());
+            if !failed {
+                assert_eq!(screen.get_new_tab_id(), tab);
+                screen
+                    .new_tab(tab, (vec![], vec![]), None, Some(client))
+                    .unwrap();
+                screen
+                    .land_layout(
+                        TiledPaneLayout::default(),
+                        vec![],
+                        vec![(TERMINAL_50, None)],
+                        vec![],
+                        vec![(TERMINAL_50, RunCommand::default(), None)],
+                        HashMap::new(),
+                        tab,
+                        true,
+                        client,
+                        Some(completion),
+                        None,
+                        &mut Default::default(),
+                    )
+                    .unwrap();
+                assert!(screen.core.tabs[&tab].is_pending());
+                assert!(!pty.try_iter().any(|(instruction, _)| matches!(
+                    instruction,
+                    PtyInstruction::ClosePane(PaneId::Terminal(TERMINAL_50), _)
+                )));
+            }
+        }
+    }
+}

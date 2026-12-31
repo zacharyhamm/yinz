@@ -571,7 +571,7 @@ pub struct Pty {
         HashMap<TerminalId, Option<yinz_types::agent::theme::DetectedAgentTheme>>,
     terminal_reported_commands: HashMap<TerminalId, (Vec<String>, Vec<String>)>,
     /// Terminals adopted for a tab that is about to be built, waiting for the
-    /// `NewTab` that will place them, keyed by the tab they belong to.
+    /// `NewTab` that will place them, keyed by the tab incarnation.
     ///
     /// Keyed rather than kept as a single slot because the `NewTab` this is
     /// waiting for goes out through the plugin thread and comes back, and any
@@ -582,7 +582,7 @@ pub struct Pty {
     /// Screen claims an entry before sending that `NewTab`, so it is always here
     /// by the time the tab comes round: the claim is enqueued first, and the
     /// plugin thread cannot forward a `NewTab` it has not yet been sent.
-    adopted_tabs: HashMap<TabId, AdoptedTabTerminals>,
+    adopted_tabs: HashMap<String, AdoptedTabTerminals>,
     /// Workers resolve targets without blocking other panes, then wait for placement.
     /// Reaped as new launches start; closing a pane cancels its placement wait.
     spawn_workers: Vec<std::thread::JoinHandle<()>>,
@@ -1605,7 +1605,11 @@ impl Pty {
                 None,
             ),
             Some(Run::EditFile(path, line, cwd)) => (
-                TerminalAction::OpenFile(OpenFilePayload::new(path, line, cwd)),
+                TerminalAction::OpenFile(OpenFilePayload::new(
+                    Run::edit_argument(&path, cwd.as_deref()).to_path_buf(),
+                    line,
+                    cwd,
+                )),
                 None,
             ),
             None => (default_shell, None),

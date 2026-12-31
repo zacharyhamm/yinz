@@ -856,3 +856,127 @@ fn new_tab_prefixes_floating_template_plugin_cwd() {
         assert!(expected.join("hi-from-plugin.txt").is_file());
     }
 }
+
+#[test]
+fn new_tab_initial_plugin_resolves_slot_and_alias_directories_once() {
+    use std::path::Path;
+    use yinz_types::data::CommandOrPlugin;
+    use yinz_types::input::layout::{Run, TiledPaneLayout};
+
+    let mut aliases = PluginAliases::default();
+    aliases.aliases.insert(
+        "files".into(),
+        RunPlugin {
+            location: RunPluginLocation::Yinz(yinz_types::data::PluginTag::new("strider")),
+            initial_cwd: Some("/alias".into()),
+            ..Default::default()
+        },
+    );
+    for (root, slot, own, expected) in [
+        (None, None, None, "/alias"),
+        (Some("/project"), None, None, "/project"),
+        (Some("/project"), Some("src"), None, "/project/src"),
+        (Some("relative"), Some("src"), None, "relative/src"),
+        (
+            Some("/project"),
+            Some("src"),
+            Some("other"),
+            "/project/other",
+        ),
+        (Some("/project"), Some("src"), Some("/abs"), "/abs"),
+    ] {
+        let mut tiled = TiledPaneLayout {
+            run: slot.map(|s| Run::Cwd(PathBuf::from(s))),
+            ..Default::default()
+        };
+        let plugin =
+            RunPluginOrAlias::Alias(PluginAlias::new("files", &None, own.map(PathBuf::from)));
+        crate::prepare_tab_plugins(
+            &mut tiled,
+            &mut [],
+            &[CommandOrPlugin::Plugin(plugin)],
+            &aliases,
+            root.map(Path::new),
+        )
+        .unwrap();
+        let Some(Run::Plugin(placed)) = tiled.run else {
+            panic!("missing initial plugin");
+        };
+        assert_eq!(
+            placed.get_initial_cwd().as_deref(),
+            Some(Path::new(expected))
+        );
+        assert_eq!(
+            placed.get_run_plugin().unwrap().initial_cwd.as_deref(),
+            Some(Path::new(expected))
+        );
+    }
+}
+
+#[test]
+#[serial(plugin_tests)]
+fn a_closed_new_tab_reservation_stops_before_loading_plugins_or_starting_commands() {
+    use std::sync::{Arc, Weak};
+    use yinz_bus::route::{LayoutReservation, NotificationEnd};
+
+    let directory = tempdir().unwrap();
+    let fixture = external_fixture(directory.path(), &[]);
+    let layout = yinz_config::kdl::layout::from_kdl(
+        &format!(
+            r#"layout {{ new_tab_template {{ pane {{ plugin location="file:{}"; }}; }}; }}"#,
+            fixture.display()
+        ),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let (sender, pty_receiver, screen_receiver, teardown) =
+        owned_pty_and_layout(None, None, None, Box::new(layout));
+    teardown.screen_log(screen_receiver);
+    let pty = teardown.pty_log(pty_receiver);
+    let client = ClientId::new(1);
+    sender.send(PluginInstruction::AddClient(client)).unwrap();
+    let live = Arc::new(());
+    let (tx, mut result) = tokio::sync::oneshot::channel();
+    for (id, lifetime, mut completion) in [
+        (1, Weak::new(), NotificationEnd::new(tx)),
+        (2, Arc::downgrade(&live), NotificationEnd::detached()),
+    ] {
+        completion.layout_tab = Some(Box::new(LayoutReservation {
+            lifetime,
+            adoption: None,
+        }));
+        sender
+            .send(PluginInstruction::NewTab(
+                None,
+                None,
+                None,
+                None,
+                TabId::new(id),
+                None,
+                false,
+                false,
+                client,
+                Some(completion),
+            ))
+            .unwrap();
+    }
+    // The same plugin thread dispatches both requests on one PTY channel.
+    // The live request therefore marks the end of the cancelled request.
+    observed!(
+        teardown,
+        pty.wait("live tab", |log| {
+            log.iter().any(|instruction|
+        matches!(instruction, PtyInstruction::NewTab(tab) if tab.tab_id == TabId::new(2))
+    ).then_some(())
+        })
+    );
+    assert!(!pty.lock().iter().any(|instruction|
+        matches!(instruction, PtyInstruction::NewTab(tab) if tab.tab_id == TabId::new(1))
+    ));
+    let result = result.try_recv().unwrap();
+    assert_eq!(result.exit_status, Some(1));
+    assert!(result.error_message.unwrap().contains("closed"));
+    teardown.finish();
+}

@@ -21,11 +21,16 @@ pub(super) fn send_keys(keys: Vec<String>, pane_id: Option<String>) -> Result<Ve
             target = pane_id.as_deref().map(parse_pane_id).transpose()?;
         }
         let bytes = yinz_key_codec::keys::serialize_kitty(&key)
-            .map(|s| s.into_bytes())
-            .unwrap_or_default();
+            .filter(|encoded| !encoded.is_empty())
+            .ok_or_else(|| format!("Cannot encode key at position {}: {key_str:?}", index + 1))?
+            .into_bytes();
 
         actions.push(match target {
-            Some(pane_id) => Action::WriteToPaneId { bytes, pane_id },
+            Some(pane_id) => Action::WriteToPaneId {
+                key_with_modifier: Some(key),
+                bytes,
+                pane_id,
+            },
             None => Action::Write {
                 key_with_modifier: Some(key),
                 bytes,

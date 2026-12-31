@@ -185,7 +185,12 @@ fn test_send_keys_with_pane_id() {
         pane_id: Some("terminal_1".to_string()),
     };
     match &local_action(cli_action) {
-        Action::WriteToPaneId { pane_id, bytes } => {
+        Action::WriteToPaneId {
+            pane_id,
+            bytes,
+            key_with_modifier: Some(key),
+        } => {
+            assert_eq!(key.bare_key, BareKey::Char('a'));
             assert_eq!(
                 *pane_id,
                 PaneId::Terminal(yinz_types::internal_ids::TerminalId::new(1))
@@ -682,15 +687,18 @@ fn plugin_aliases_keep_their_own_cwd_unless_overridden_by_a_pane_or_tab() {
             &["new-pane", "--plugin", "files", "--cwd", "src"][..],
             Some("/tmp/src"),
         ),
-        (&["new-tab", "--initial-plugin", "files"][..], Some("/tmp")),
+        (&["new-tab", "--initial-plugin", "files"][..], None),
     ] {
         let action = local_action(parse_action(args));
         let plugin = match &action {
             Action::NewTiledPluginPane { plugin, .. } => plugin,
             Action::NewTab {
                 initial_panes: Some(panes),
+                cwd,
                 ..
             } => {
+                // Only the server knows whether this template has a per-pane cwd.
+                assert_eq!(cwd.as_deref(), Some(std::path::Path::new("/tmp")));
                 let [CommandOrPlugin::Plugin(plugin)] = panes.as_slice() else {
                     panic!("expected a single plugin, got {panes:?}");
                 };
@@ -2528,4 +2536,78 @@ fn a_missing_explicit_tab_layout_fails_instead_of_opening_the_default() {
     let action = parse_action(&["new-tab", "--layout", layout.to_str().unwrap()]);
     let error = actions_from_cli(action, local_paths(), None).unwrap_err();
     assert!(error.contains(&layout.display().to_string()), "{error}");
+}
+
+#[test]
+fn new_tab_requires_room_for_the_initial_pane_in_every_tab() {
+    for layout in [
+        r#"layout { tab { pane command="server"; }; tab; }"#,
+        r#"layout { tab; tab { pane command="server"; }; }"#,
+    ] {
+        for extra in [
+            &["--", "requested"][..],
+            &["--block-until-exit", "--", "requested"][..],
+            &["--initial-plugin", "strider"][..],
+        ] {
+            let mut args = vec!["new-tab", "--layout-string", layout];
+            args.extend_from_slice(extra);
+            let err = actions_from_cli(parse_action(&args), local_paths(), None).unwrap_err();
+            assert!(err.contains("no empty pane"), "{err}");
+        }
+    }
+}
+
+#[test]
+fn explicit_plugin_replacement_and_targeted_keys_survive_the_client_wire() {
+    use yinz_ipc::client_server_contract::client_server_contract::Action as IpcAction;
+    use yinz_types::internal_ids::TerminalId;
+    let target = PaneId::Terminal(TerminalId::new(5));
+    for args in [
+        &[
+            "new-pane",
+            "--plugin",
+            "strider",
+            "--in-place",
+            "--pane-id",
+            "terminal_5",
+            "--close-replaced-pane",
+        ][..],
+        &["send-keys", "--pane-id", "terminal_5", "Esc"],
+    ] {
+        let action = local_action(parse_action(args));
+        let wire = IpcAction::try_from(action.clone()).unwrap();
+        let decoded = Action::try_from(wire).unwrap();
+        assert_eq!(decoded, action);
+        match decoded {
+            Action::NewInPlacePluginPane {
+                pane_id_to_replace: Some(id),
+                close_replaced_pane: true,
+                ..
+            } => assert_eq!(id, target),
+            Action::WriteToPaneId {
+                key_with_modifier: Some(key),
+                pane_id,
+                ..
+            } => {
+                assert_eq!(pane_id, target);
+                assert_eq!(key.bare_key, BareKey::Esc);
+            },
+            other => panic!("lost explicit target or key: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn send_keys_refuses_an_unencodable_key_before_writing_the_prefix() {
+    for pane_id in [None, Some("terminal_3".to_owned())] {
+        let action = CliAction::SendKeys {
+            keys: vec!["a".into(), "F36".into(), "Enter".into()],
+            pane_id,
+        };
+        let error = actions_from_cli(action, local_paths(), None).unwrap_err();
+        assert!(
+            error.contains("position 2") && error.contains("F36"),
+            "{error}"
+        );
+    }
 }

@@ -74,6 +74,7 @@ pub(super) fn new_pane(
             }
         } else if in_place {
             Action::NewInPlacePluginPane {
+                pane_id_to_replace,
                 plugin,
                 pane_name: name,
                 skip_cache: skip_plugin_cache,
@@ -94,20 +95,31 @@ pub(super) fn new_pane(
         });
     }
 
-    // A relative or omitted remote cwd belongs to the remote shell.
-    let cwd = if target.is_remote() {
-        cwd
+    let command = if command.is_empty() && target.is_local() {
+        // Omitted cwd still inherits from the pane. The server picks the configured
+        // shell, including its arguments, even when the CLI runs on another host.
+        cwd.map(|dir| super::RunCommandAction {
+            use_default_shell: true,
+            cwd: Some(paths.join(dir)),
+            direction,
+            ..Default::default()
+        })
     } else {
-        paths.cwd(cwd)
+        // A relative or omitted remote cwd belongs to the remote shell.
+        let cwd = if target.is_remote() {
+            cwd
+        } else {
+            paths.cwd(cwd)
+        };
+        pane_command(
+            command,
+            target,
+            cwd,
+            direction,
+            close_on_exit,
+            start_suspended,
+        )
     };
-    let command = pane_command(
-        command,
-        target,
-        cwd,
-        direction,
-        close_on_exit,
-        start_suspended,
-    );
     Ok(if blocking {
         let placement = if floating {
             floating_placement()

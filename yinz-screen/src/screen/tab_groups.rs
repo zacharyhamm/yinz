@@ -467,7 +467,7 @@ impl Screen {
                         false,
                         true,
                         client,
-                        completion.take(),
+                        Some(self.layout_completion(tab, completion.take())?),
                     ))
                 {
                     self.close_tab_by_id(tab)

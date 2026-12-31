@@ -789,10 +789,9 @@ fn failed_override_preserves_a_populated_pending_tab() {
         .complete_override_layout(
             vec![],
             vec![tab_id],
-            OverrideTabCleanup {
-                reserved: vec![tab_id],
-                ..Default::default()
-            },
+            screen
+                .override_tab_cleanup([tab_id], vec![tab_id], vec![])
+                .unwrap(),
             false,
             false,
             ClientId::new(1),
@@ -1285,10 +1284,9 @@ fn override_metadata_uses_live_survivors_and_releases_surplus_tab_capacity() {
                 let result = screen.complete_override_layout(
                     results,
                     vec![],
-                    OverrideTabCleanup {
-                        surplus: vec![surplus],
-                        ..Default::default()
-                    },
+                    screen
+                        .override_tab_cleanup([tab_id], vec![], vec![surplus])
+                        .unwrap(),
                     retain_terminals,
                     retain_plugins,
                     ClientId::new(1),
@@ -1896,4 +1894,227 @@ fn deferred_move_uses_restored_group_membership_of_reserved_tabs() {
         screen.get_tab_id_at_position(TabPosition::new(1)),
         Some(middle)
     );
+}
+
+#[test]
+fn empty_override_or_duplicate_target_cannot_schedule_tab_closures() {
+    for (focused_only, layouts) in [
+        (false, vec![]),
+        (true, vec![]),
+        (false, vec![layout_at(0, 1), layout_at(0, 1)]),
+    ] {
+        let mut screen = create_fixed_size_screen();
+        new_tab(&mut screen, 1, TabId::new(0));
+        let (tx, requests) = channels::unbounded();
+        screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(tx));
+        let (tx, result) = tokio::sync::oneshot::channel();
+        screen
+            .override_layout(
+                None,
+                None,
+                layouts,
+                false,
+                false,
+                focused_only,
+                ClientId::new(1),
+                Some(crate::route::NotificationEnd::new(tx)),
+            )
+            .unwrap();
+        assert!(!requests
+            .try_iter()
+            .any(|(op, _)| matches!(op, PluginInstruction::OverrideLayout(..))));
+        assert_eq!(result.blocking_recv().unwrap().exit_status, Some(1));
+        assert_eq!(screen.core.tabs.len(), 1);
+    }
+}
+
+#[test]
+fn override_does_not_replace_or_close_a_tab_that_reused_an_id() {
+    for target_reused in [true, false] {
+        let mut screen = create_fixed_size_screen();
+        let first = TabId::new(0);
+        let last = TabId::new(1);
+        new_tab(&mut screen, 1, first);
+        new_tab(&mut screen, 2, last);
+        let (layouts, cleanup, _plugins) =
+            dispatch_override(&mut screen, vec![layout_at(0, 1)], target_reused);
+        let results = override_results(&screen, layouts);
+        screen.close_tab_by_id(last).unwrap();
+        assert_eq!(screen.get_new_tab_id(), last);
+        new_tab(&mut screen, 3, last);
+        let replacement = PaneId::Terminal(TerminalId::new(3));
+        let result = screen.complete_override_layout(
+            results,
+            vec![],
+            cleanup,
+            true,
+            true,
+            ClientId::new(1),
+            &mut Default::default(),
+        );
+        assert!(screen
+            .core
+            .tabs
+            .get(&last)
+            .is_some_and(|tab| tab.has_pane_with_pid(&replacement) && tab.name() != "layout-0"));
+        if target_reused {
+            assert!(result.unwrap_err().to_string().contains("closed"));
+        } else {
+            result.unwrap();
+        }
+    }
+}
+
+#[test]
+fn late_new_tab_layout_cannot_take_over_a_replacement_tab() {
+    use crate::screen::thread_main::{process_instruction, EventLoopState};
+
+    for blocking in [false, true] {
+        let mut screen = create_fixed_size_screen();
+        let client = ClientId::new(1);
+        new_tab(&mut screen, 1, TabId::new(0));
+        let (tx, requests) = channels::unbounded();
+        screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(tx));
+        let (tx, result) = tokio::sync::oneshot::channel();
+        screen
+            .open_new_tab(
+                None,
+                None,
+                None,
+                vec![],
+                None,
+                None,
+                None,
+                None,
+                blocking,
+                true,
+                client,
+                Some(crate::route::NotificationEnd::new(tx)),
+                &mut Default::default(),
+            )
+            .unwrap();
+        let (id, completion) = requests
+            .try_iter()
+            .find_map(|(op, _)| match op {
+                PluginInstruction::NewTab(_, _, _, _, id, _, _, _, _, end) => Some((id, end)),
+                _ => None,
+            })
+            .unwrap();
+        screen.close_tab_by_id(id).unwrap();
+        assert_eq!(screen.get_new_tab_id(), id);
+        screen
+            .new_tab(id, (vec![], vec![]), None, Some(client))
+            .unwrap();
+        let (tx, closed) = channels::unbounded();
+        screen.core.bus.senders.to_pty = Some(SenderWithContext::new(tx));
+        let lifetime = completion.as_ref().unwrap().layout_lifetime().cloned();
+        assert!(process_instruction(
+            &mut screen,
+            &mut EventLoopState::default(),
+            ScreenInstruction::LayoutSpawnFailed(id, lifetime)
+        )
+        .unwrap()
+        .is_continue());
+        assert!(screen.core.tabs[&id].is_pending());
+        let (direct, waiting) = if blocking {
+            (None, completion.map(|tx| (TerminalId::new(2), tx)))
+        } else {
+            (completion, None)
+        };
+        screen
+            .land_layout(
+                TiledPaneLayout::default(),
+                vec![],
+                vec![(TerminalId::new(2), None)],
+                vec![],
+                vec![],
+                HashMap::new(),
+                id,
+                true,
+                client,
+                direct,
+                waiting,
+                &mut Default::default(),
+            )
+            .unwrap();
+        assert!(screen.core.tabs[&id].is_pending());
+        assert_eq!(result.blocking_recv().unwrap().exit_status, Some(1));
+        assert!(closed.try_iter().any(|(op, _)| matches!(op,
+            PtyInstruction::ClosePane(PaneId::Terminal(pid), _) if pid == TerminalId::new(2)
+        )));
+    }
+}
+
+#[test]
+fn failed_override_does_not_roll_back_an_unrelated_pending_tab() {
+    let mut screen = create_fixed_size_screen();
+    new_tab(&mut screen, 1, TabId::new(0));
+    let (layouts, cleanup, _plugins) =
+        dispatch_override(&mut screen, vec![layout_at(0, 1), layout_at(1, 1)], false);
+    let reserved = layouts[1].0;
+    screen.close_tab_by_id(reserved).unwrap();
+    assert_eq!(screen.get_new_tab_id(), reserved);
+    screen
+        .new_tab(reserved, (vec![], vec![]), None, None)
+        .unwrap();
+    screen
+        .complete_override_layout(
+            vec![],
+            vec![reserved],
+            cleanup,
+            true,
+            true,
+            ClientId::new(1),
+            &mut Default::default(),
+        )
+        .unwrap_err();
+    assert!(screen.core.tabs[&reserved].is_pending());
+}
+
+#[test]
+fn incomplete_or_duplicate_override_results_preserve_all_live_tabs() {
+    for results in [vec![], vec![0], vec![0, 0], vec![0, 2]] {
+        let mut screen = create_fixed_size_screen();
+        for id in 0..3 {
+            new_tab(&mut screen, id as u32 + 1, TabId::new(id));
+        }
+        let (layouts, cleanup, _plugins) =
+            dispatch_override(&mut screen, vec![layout_at(0, 1), layout_at(1, 1)], false);
+        let expected: Vec<_> = screen
+            .core
+            .tabs
+            .values()
+            .map(|t| (t.id(), t.name().to_owned(), t.get_all_pane_ids()))
+            .collect();
+        let replies = results
+            .into_iter()
+            .map(|i| {
+                if i == 2 {
+                    // This is the surplus tab. It was never a replacement target.
+                    (TabId::new(2), layout_at(2, 1))
+                } else {
+                    layouts[i].clone()
+                }
+            })
+            .collect();
+        let replies = override_results(&screen, replies);
+        screen
+            .complete_override_layout(
+                replies,
+                vec![],
+                cleanup,
+                true,
+                true,
+                ClientId::new(1),
+                &mut Default::default(),
+            )
+            .unwrap_err();
+        let after: Vec<_> = screen
+            .core
+            .tabs
+            .values()
+            .map(|t| (t.id(), t.name().to_owned(), t.get_all_pane_ids()))
+            .collect();
+        assert_eq!(after, expected);
+    }
 }

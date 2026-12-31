@@ -1,7 +1,7 @@
 use super::pending_events::{
     replay_pending_pane_event, DeferredNavigation, DeferredTabSwitches, PendingEvents,
 };
-use yinz_bus::screen::{ScreenInstruction, TabTarget};
+use yinz_bus::screen::{OverrideTabCleanup, ScreenInstruction, TabTarget};
 use yinz_runtime::errors::prelude::*;
 use yinz_types::internal_ids::TabId;
 use yinz_types::internal_ids::TabNumber;
@@ -222,6 +222,18 @@ impl Screen {
             self.report_layout_error(error.to_string(), client_id, &mut completion_tx);
             return Ok(());
         }
+        if let Some(initial) = &initial_panes {
+            let tiled = layout
+                .as_ref()
+                .or_else(|| default.template.as_ref().map(|t| &t.0));
+            if let Err(error) = yinz_types::input::actions::validate_initial_panes(
+                tiled.unwrap_or(&TiledPaneLayout::default()),
+                initial,
+            ) {
+                self.report_layout_error(error.into(), client_id, &mut completion_tx);
+                return Ok(());
+            }
+        }
         let bytes = match self
             .new_tab_metadata_bytes(layout.as_ref(), &floating_panes_layout)
             .and_then(|bytes| {
@@ -274,7 +286,7 @@ impl Screen {
                 block_on_first_terminal,
                 should_change_focus_to_new_tab,
                 client_id,
-                completion_tx,
+                Some(self.layout_completion(tab_index, completion_tx)?),
             ))?;
         if should_change_focus_to_new_tab {
             tab_switches.reserve_layout_focus(tab_index);
@@ -302,15 +314,16 @@ impl Screen {
                 return Ok(());
             }
         }
+        // Otherwise an empty session-wide override would mark every live tab as surplus.
+        if tab_layouts.is_empty() {
+            self.report_layout_error(
+                "No tab layouts found, cannot override.".into(),
+                client_id,
+                &mut completion_tx,
+            );
+            return Ok(());
+        }
         let focused_tab_id = if apply_only_to_focused_tab {
-            if tab_layouts.is_empty() {
-                self.report_layout_error(
-                    "No tab layouts found, cannot override.".into(),
-                    client_id,
-                    &mut completion_tx,
-                );
-                return Ok(());
-            }
             tab_layouts.truncate(1);
             match self.get_active_tab(client_id) {
                 Ok(tab) => Some(tab.id()),
@@ -327,6 +340,18 @@ impl Screen {
             None
         };
 
+        let mut positions = HashSet::new();
+        if tab_layouts
+            .iter()
+            .any(|tab| !positions.insert(tab.tab_index))
+        {
+            self.report_layout_error(
+                "Cannot replace the same tab twice.".into(),
+                client_id,
+                &mut completion_tx,
+            );
+            return Ok(());
+        }
         // Resolve all positions before creating or closing tabs changes their positions.
         let tab_layouts: Vec<_> = tab_layouts
             .into_iter()
@@ -381,14 +406,15 @@ impl Screen {
             .send_to_plugin(PluginInstruction::OverrideLayout(
                 cwd,
                 default_shell,
-                yinz_bus::screen::OverrideTabCleanup {
+                self.override_tab_cleanup(
+                    processed_tab_layouts.iter().map(|(id, _)| *id),
                     reserved,
-                    surplus: if apply_only_to_focused_tab {
+                    if apply_only_to_focused_tab {
                         vec![]
                     } else {
                         tabs_to_close.into_iter().collect()
                     },
-                },
+                )?,
                 processed_tab_layouts,
                 retain_existing_terminal_panes,
                 retain_existing_plugin_panes,
@@ -396,6 +422,47 @@ impl Screen {
                 completion_tx,
             ))?;
         Ok(())
+    }
+
+    pub(super) fn override_tab_cleanup(
+        &self,
+        targets: impl IntoIterator<Item = TabId>,
+        reserved: Vec<TabId>,
+        surplus: Vec<TabId>,
+    ) -> Result<OverrideTabCleanup> {
+        let lifetimes = targets
+            .into_iter()
+            .chain(surplus.iter().copied())
+            .map(|id| {
+                let tab = self.core.tabs.get(&id).context("missing override tab")?;
+                Ok((id, tab.agent_tab_lifetime()))
+            })
+            .collect::<Result<_>>()?;
+        Ok(OverrideTabCleanup {
+            lifetimes,
+            reserved,
+            surplus,
+        })
+    }
+
+    /// Attach the reservation to the work that crosses the plugin and PTY threads.
+    /// Its completion may move to the blocking terminal before Screen sees it again.
+    pub(super) fn layout_completion(
+        &self,
+        tab_id: TabId,
+        completion: Option<NotificationEnd>,
+    ) -> Result<NotificationEnd> {
+        let tab = self
+            .core
+            .tabs
+            .get(&tab_id)
+            .context("missing reserved layout tab")?;
+        let mut completion = completion.unwrap_or_else(NotificationEnd::detached);
+        completion.layout_tab = Some(Box::new(yinz_bus::route::LayoutReservation {
+            lifetime: tab.agent_tab_lifetime(),
+            adoption: None,
+        }));
+        Ok(completion)
     }
 
     pub(super) fn get_new_tab_id(&self) -> TabId {
@@ -1532,7 +1599,7 @@ impl Screen {
                 false,
                 false, // settlement moves clients only if this replacement is still needed
                 client_id,
-                None,
+                Some(self.layout_completion(tab_id, None)?),
             ))
             .with_context(err_context)
     }
@@ -1730,6 +1797,7 @@ impl Screen {
             }
         }
         self.core.deferred_tab_closes.remove(&tab_id);
+        self.cancel_pending_adoption(tab_id);
         self.warp.cancel_tab(tab_id);
         // Overlays keep their placement through the existing overlay relocation path.
         for id in self.guarded_panes(preserve_guards) {

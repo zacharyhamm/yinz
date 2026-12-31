@@ -19,6 +19,7 @@ use {
     yinz_types::input::layout::Run,
     yinz_types::input::layout::RunPlugin,
     yinz_types::input::layout::RunPluginOrAlias,
+    yinz_types::input::layout::TiledPaneLayout,
     yinz_types::input::plugins::PluginAliases,
     yinz_types::session_manifest::GlobalLayoutManifest,
     yinz_types::session_manifest::PaneLayoutManifest,
@@ -69,7 +70,7 @@ impl SessionLayoutMetadata {
                     Run::Plugin(plugin) => plugin.get_initial_cwd(),
                     other => other.get_cwd(),
                 };
-                if cwd.is_some_and(|path| path.is_relative()) {
+                if !run.is_remote() && cwd.is_some_and(|path| path.is_relative()) {
                     run.add_cwd(base);
                 }
             }
@@ -283,9 +284,31 @@ impl SessionLayoutMetadata {
     pub fn update_terminal_cwds(&mut self, mut terminal_ids_to_cwds: HashMap<TerminalId, PathBuf>) {
         // A global cwd in KDL also prefixes SSH panes. Local process discovery
         // has no directory for those panes, so keep local paths on their panes.
-        let has_remote = self.panes().any(
-            |pane| matches!(&pane.run, Some(Run::Command(command)) if command.target.is_remote()),
-        );
+        fn remote_tile(tile: &TiledPaneLayout) -> bool {
+            tile.run.as_ref().is_some_and(Run::is_remote) || tile.children.iter().any(remote_tile)
+        }
+        // A tab or swap template can contain the only SSH command in the session.
+        // Saving a local prefix would also rewrite that command on the next load.
+        let layout = &self.default_layout;
+        let has_remote = self
+            .panes()
+            .any(|pane| pane.run.as_ref().is_some_and(Run::is_remote))
+            || layout.template.as_ref().is_some_and(|(tile, floats)| {
+                remote_tile(tile)
+                    || floats
+                        .iter()
+                        .any(|pane| pane.run.as_ref().is_some_and(Run::is_remote))
+            })
+            || layout
+                .swap_tiled_layouts
+                .iter()
+                .any(|(steps, _)| steps.values().any(remote_tile))
+            || layout.swap_floating_layouts.iter().any(|(steps, _)| {
+                steps
+                    .values()
+                    .flatten()
+                    .any(|pane| pane.run.as_ref().is_some_and(Run::is_remote))
+            });
         self.global_cwd = if has_remote {
             None
         } else {
@@ -365,12 +388,19 @@ impl SessionLayoutMetadata {
                 let args = &run_command.args;
                 let binary = &command_binary_name;
 
+                // An option or a Vim startup instruction is not an editor filename.
+                // Keep the command intact so restore does not open a spurious file.
+                if args
+                    .iter()
+                    .any(|arg| arg.is_empty() || arg.starts_with('-'))
+                    || ((is_vim_family(binary) || is_vi_vim(binary))
+                        && args.last().is_some_and(|arg| arg.starts_with('+')))
+                {
+                    return;
+                }
                 let edit_file: Option<(PathBuf, Option<usize>)> = if is_vim_family(binary) {
                     match args.len() {
-                        1 => args
-                            .first()
-                            .filter(|f| !f.starts_with('-'))
-                            .map(|f| (PathBuf::from(f), None)),
+                        1 => args.first().map(|f| (PathBuf::from(f), None)),
                         2 => match (args.first(), args.get(1)) {
                             (Some(line_arg), Some(file)) => line_arg
                                 .strip_prefix('+')
@@ -399,9 +429,7 @@ impl SessionLayoutMetadata {
                     }
                 } else {
                     if args.len() == 1 {
-                        args.first()
-                            .filter(|f| !f.starts_with('-'))
-                            .map(|f| (PathBuf::from(f), None))
+                        args.first().map(|f| (PathBuf::from(f), None))
                     } else {
                         None
                     }

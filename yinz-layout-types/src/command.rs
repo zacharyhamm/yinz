@@ -203,6 +203,10 @@ impl std::fmt::Display for RunCommand {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Deserialize, Default, Serialize, PartialEq, Eq)]
 pub struct RunCommandAction {
+    /// Only a CLI shell request with an explicit directory sets this. An empty
+    /// executable by itself is still an ordinary (invalid) command.
+    #[serde(skip)]
+    pub use_default_shell: bool,
     #[serde(rename = "cmd")]
     pub command: PathBuf,
     #[serde(default)]
@@ -250,6 +254,7 @@ impl From<RunCommandAction> for RunCommand {
 impl From<RunCommand> for RunCommandAction {
     fn from(run_command: RunCommand) -> Self {
         RunCommandAction {
+            use_default_shell: false,
             command: run_command.command,
             args: run_command.args,
             cwd: run_command.cwd,

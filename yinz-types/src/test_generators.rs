@@ -378,6 +378,7 @@ fn optional_originating_plugins(tc: &hegel::TestCase) -> Option<OriginatingPlugi
 
 fn run_command_actions(tc: &hegel::TestCase) -> RunCommandAction {
     RunCommandAction {
+        use_default_shell: false,
         command: paths(tc),
         args: up_to(tc, 3, strings),
         cwd: optional_paths(tc),
@@ -724,6 +725,7 @@ pub fn action_of_kind(tc: &hegel::TestCase, kind: ActionKind) -> Action {
         },
         ActionKind::WriteChars => Action::WriteChars { chars: strings(tc) },
         ActionKind::WriteToPaneId => Action::WriteToPaneId {
+            key_with_modifier: None,
             bytes: bytes(tc),
             pane_id: pane_id(tc),
         },
@@ -1077,6 +1079,7 @@ pub fn action_of_kind(tc: &hegel::TestCase, kind: ActionKind) -> Action {
             tab_id: optional_usize_as_u32(tc).map(TabId::new),
         },
         ActionKind::NewInPlacePluginPane => Action::NewInPlacePluginPane {
+            pane_id_to_replace: None,
             plugin: run_plugins_or_aliases(tc),
             pane_name: optional_strings(tc),
             skip_cache: booleans(tc),

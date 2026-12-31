@@ -613,7 +613,7 @@ fn override_reuses_three_mib_of_saved_plugin_annotations() {
         .complete_override_layout(
             vec![result.clone()],
             vec![],
-            Default::default(),
+            screen.override_tab_cleanup([TAB], vec![], vec![]).unwrap(),
             false,
             false,
             CLIENT,
@@ -634,10 +634,9 @@ fn override_reuses_three_mib_of_saved_plugin_annotations() {
         .complete_override_layout(
             vec![invalid],
             vec![],
-            yinz_bus::screen::OverrideTabCleanup {
-                surplus: vec![TabId::new(0)],
-                ..Default::default()
-            },
+            screen
+                .override_tab_cleanup([TAB], vec![], vec![TabId::new(0)])
+                .unwrap(),
             false,
             false,
             CLIENT,
@@ -661,7 +660,7 @@ fn override_reuses_three_mib_of_saved_plugin_annotations() {
         .complete_override_layout(
             vec![replacement],
             vec![],
-            Default::default(),
+            screen.override_tab_cleanup([TAB], vec![], vec![]).unwrap(),
             false,
             false,
             CLIENT,

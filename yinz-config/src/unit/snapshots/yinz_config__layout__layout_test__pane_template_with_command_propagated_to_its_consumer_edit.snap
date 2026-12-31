@@ -22,7 +22,7 @@ Layout {
                                 "/tmp/foo/bar",
                                 None,
                                 Some(
-                                    "/tmp/foo/",
+                                    "/tmp/foo",
                                 ),
                             ),
                         ),
@@ -87,7 +87,7 @@ Layout {
                                 "/tmp/foo/bar",
                                 None,
                                 Some(
-                                    "/tmp/foo/",
+                                    "/tmp/foo",
                                 ),
                             ),
                         ),

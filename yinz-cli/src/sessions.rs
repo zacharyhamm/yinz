@@ -7,9 +7,10 @@ use yinz_session::sessions::*;
 use yinz_types::internal_ids::SessionName;
 /// What to tell a user who named a session whose server is not answering.
 pub fn unresponsive_session_message(name: &str) -> String {
+    let target = session_target_argument(name);
     format!(
-        "Session {name:?} exists but its server is not responding. It may be wedged; \
-         use `yinz kill-session {name}` or `yinz delete-session --force {name}` \
+        "Session {name:?} exists but its server is not responding. \
+         Use `yinz kill-session {target}` or `yinz delete-session --force {target}` \
          before reusing the name."
     )
 }
@@ -81,6 +82,10 @@ pub fn format_session_line(
 }
 
 pub(crate) fn kill_session_command(name: &str) -> String {
+    format!("yinz kill-session {}", session_target_argument(name))
+}
+
+fn session_target_argument(name: &str) -> String {
     let separator = if name.starts_with('-') { "-- " } else { "" };
     let argument = if name.contains(['\r', '\n', '\t']) {
         // The picker must keep the command on one line without changing its shell argument.
@@ -94,7 +99,7 @@ pub(crate) fn kill_session_command(name: &str) -> String {
     } else {
         yinz_runtime::session_checkpoint::shell_argument(name)
     };
-    format!("yinz kill-session {separator}{argument}")
+    format!("{separator}{argument}")
 }
 
 pub(crate) fn format_listed_session_line(
@@ -254,11 +259,13 @@ pub fn undeliverable_kill_message(name: &str) -> String {
 }
 /// The one thing left to do about a server that cannot be told to stop.
 fn kill_from_outside_remedy(name: &str) -> String {
+    // Interpolating the session into a pgrep pattern also matched similarly
+    // named servers, and put user-supplied text into a shell command.
+    let target = session_target_argument(name);
     format!(
-        "It has to be stopped from outside. Find it with:\n  \
-         pgrep -af 'yinz --server .*{name}'\n\
-         and kill that process id, then `yinz delete-session --force {name}` \
-         to clear the name."
+        "List the servers with `pgrep -af 'yinz --server '`. \
+         Verify the complete socket path for session {name:?} before stopping its process. \
+         Once it has stopped, run `yinz delete-session --force {target}` to clear the name."
     )
 }
 /// Every session `list-sessions` would show: the live sockets, plus the

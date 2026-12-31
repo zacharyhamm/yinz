@@ -2256,6 +2256,7 @@ fn run_command_to_protobuf(
     cmd: &yinz_types::input::command::RunCommand,
 ) -> crate::client_server_contract::client_server_contract::RunCommandAction {
     crate::client_server_contract::client_server_contract::RunCommandAction {
+        use_default_shell: false,
         resume_agent_json: cmd
             .resume_agent
             .as_ref()
@@ -2275,9 +2276,23 @@ fn run_command_to_protobuf(
     }
 }
 
+impl wire::RunCommandAction {
+    /// Only the new-pane actions consult the server's shell. Everywhere else this
+    /// message represents a concrete command, including saved layouts and handoffs.
+    fn require_explicit_command(self) -> Result<Self> {
+        if self.use_default_shell {
+            return Err(anyhow!(
+                "A default shell request requires a new pane action"
+            ));
+        }
+        Ok(self)
+    }
+}
+
 fn run_command_from_protobuf(
     cmd: crate::client_server_contract::client_server_contract::RunCommandAction,
 ) -> Option<yinz_types::input::command::RunCommand> {
+    let cmd = cmd.require_explicit_command().ok()?;
     Some(yinz_types::input::command::RunCommand {
         resume_agent: cmd
             .resume_agent_json
@@ -2536,8 +2551,13 @@ impl TryFrom<yinz_types::input::actions::Action>
             yinz_types::input::actions::Action::WriteChars { chars } => {
                 ActionType::WriteChars(WriteCharsAction { chars })
             },
-            yinz_types::input::actions::Action::WriteToPaneId { bytes, pane_id } => {
+            yinz_types::input::actions::Action::WriteToPaneId {
+                bytes,
+                pane_id,
+                key_with_modifier,
+            } => {
                 ActionType::WriteToPaneId(WriteToPaneIdAction {
+                    key_with_modifier: key_with_modifier.map(Into::into),
                     pane_id: Some(pane_id.into()),
                     bytes: bytes.into_iter().map(|b| b as u32).collect(),
                 })
@@ -3225,18 +3245,27 @@ impl TryFrom<yinz_types::input::actions::Action>
                 close_replaced_pane,
                 no_focus,
                 tab_id,
-                ..
-            } => ActionType::NewInPlacePluginPane(NewInPlacePluginPaneAction {
-                plugin: Some(plugin.into()),
-                pane_name,
-                skip_cache,
-                close_replaced_pane,
-                tab_id: tab_id
-                    .map(|t| u32::try_from(t.get()))
-                    .transpose()
-                    .context("tab_id is outside u32 range")?,
-                no_focus,
-            }),
+                pane_id_to_replace,
+            } => {
+                let launch = NewInPlacePluginPaneAction {
+                    pane_id_to_replace: pane_id_to_replace.map(Into::into),
+                    plugin: Some(plugin.into()),
+                    pane_name,
+                    skip_cache,
+                    close_replaced_pane,
+                    tab_id: tab_id
+                        .map(|t| u32::try_from(t.get()))
+                        .transpose()
+                        .context("tab_id is outside u32 range")?,
+                    no_focus,
+                };
+                // A legacy server must reject an explicit target instead of replacing the caller.
+                if launch.pane_id_to_replace.is_some() {
+                    ActionType::TargetedInPlacePluginPane(launch)
+                } else {
+                    ActionType::NewInPlacePluginPane(launch)
+                }
+            },
             yinz_types::input::actions::Action::StartOrReloadPlugin { plugin } => {
                 ActionType::StartOrReloadPlugin(StartOrReloadPluginAction {
                     plugin: Some(plugin.into()),
@@ -3725,6 +3754,11 @@ impl TryFrom<crate::client_server_contract::client_server_contract::Action>
             },
             ActionType::WriteToPaneId(write_to_pane_id_action) => {
                 Ok(yinz_types::input::actions::Action::WriteToPaneId {
+                    key_with_modifier: write_to_pane_id_action
+                        .key_with_modifier
+                        .map(TryInto::try_into)
+                        .transpose()
+                        .context("invalid targeted key")?,
                     bytes: write_to_pane_id_action
                         .bytes
                         .into_iter()
@@ -3988,7 +4022,9 @@ impl TryFrom<crate::client_server_contract::client_server_contract::Action>
                     no_focus: new_in_place_action.no_focus,
                     pane_id_to_replace: new_in_place_action
                         .pane_id_to_replace
-                        .and_then(|p| p.try_into().ok()),
+                        .map(TryInto::try_into)
+                        .transpose()
+                        .context("invalid terminal replacement target")?,
                     close_replaced_pane: new_in_place_action.close_replaced_pane,
                     tab_id: new_in_place_action.tab_id.map(|t| TabId::new(t as usize)),
                 })
@@ -4130,6 +4166,7 @@ impl TryFrom<crate::client_server_contract::client_server_contract::Action>
                 command: run_action
                     .command
                     .ok_or_else(|| anyhow!("Run missing command"))?
+                    .require_explicit_command()?
                     .try_into()?,
                 near_current_pane: run_action.near_current_pane,
                 no_focus: run_action.no_focus,
@@ -4370,8 +4407,21 @@ impl TryFrom<crate::client_server_contract::client_server_contract::Action>
                         .map(|t| TabId::new(t as usize)),
                 })
             },
-            ActionType::NewInPlacePluginPane(new_in_place_plugin_action) => {
+            ActionType::TargetedInPlacePluginPane(launch)
+                if launch.pane_id_to_replace.is_none() =>
+            {
+                Err(anyhow!(
+                    "TargetedInPlacePluginPane missing pane_id_to_replace"
+                ))
+            },
+            ActionType::TargetedInPlacePluginPane(new_in_place_plugin_action)
+            | ActionType::NewInPlacePluginPane(new_in_place_plugin_action) => {
                 Ok(yinz_types::input::actions::Action::NewInPlacePluginPane {
+                    pane_id_to_replace: new_in_place_plugin_action
+                        .pane_id_to_replace
+                        .map(TryInto::try_into)
+                        .transpose()
+                        .context("invalid plugin replacement target")?,
                     plugin: new_in_place_plugin_action
                         .plugin
                         .ok_or_else(|| anyhow!("NewInPlacePluginPane missing plugin"))?
@@ -5917,6 +5967,7 @@ impl From<yinz_types::input::command::RunCommandAction>
     fn from(action: yinz_types::input::command::RunCommandAction) -> Self {
         Self {
             resume_agent_json: None,
+            use_default_shell: action.use_default_shell,
             command: action.command.to_string_lossy().to_string(),
             args: action.args,
             cwd: action.cwd.map(|p| p.to_string_lossy().to_string()),
@@ -6022,6 +6073,7 @@ impl From<yinz_types::input::layout::Run>
             yinz_types::input::layout::Run::Command(cmd) => Self {
                 run_type: Some(RunType::Command(
                     crate::client_server_contract::client_server_contract::RunCommandAction {
+                        use_default_shell: false,
                         resume_agent_json: cmd
                             .resume_agent
                             .as_ref()
@@ -6401,9 +6453,9 @@ impl TryFrom<crate::client_server_contract::client_server_contract::CommandOrPlu
             .command_or_plugin_type
             .ok_or_else(|| anyhow!("CommandOrPlugin missing command_or_plugin_type"))?;
         match cmd_or_plugin_type {
-            CommandOrPluginType::Command(cmd) => {
-                Ok(yinz_types::data::CommandOrPlugin::Command(cmd.try_into()?))
-            },
+            CommandOrPluginType::Command(cmd) => Ok(yinz_types::data::CommandOrPlugin::Command(
+                cmd.require_explicit_command()?.try_into()?,
+            )),
             CommandOrPluginType::Plugin(plugin) => Ok(yinz_types::data::CommandOrPlugin::Plugin(
                 plugin.try_into()?,
             )),
@@ -6431,31 +6483,34 @@ impl TryFrom<crate::client_server_contract::client_server_contract::Run>
             .run_type
             .ok_or_else(|| anyhow!("Run missing run_type"))?;
         match run_type {
-            RunType::Command(cmd) => Ok(yinz_types::input::layout::Run::Command(
-                yinz_types::input::command::RunCommand {
-                    resume_agent: cmd
-                        .resume_agent_json
-                        .as_deref()
-                        .map(serde_json::from_str)
-                        .transpose()
-                        .context("decode saved agent")?,
-                    agent_theme: None,
-                    command: std::path::PathBuf::from(cmd.command),
-                    args: cmd.args,
-                    cwd: cmd.cwd.map(std::path::PathBuf::from),
-                    hold_on_close: cmd.hold_on_close,
-                    hold_on_start: cmd.hold_on_start,
-                    originating_plugin: cmd
-                        .originating_plugin
-                        .map(|op| op.try_into())
-                        .transpose()?,
-                    use_terminal_title: cmd.use_terminal_title,
-                    remote_default_shell: cmd.remote_default_shell,
-                    target: pane_target_from_protobuf(cmd.target)?,
-                    require_cwd: false,
-                    project_directory: None,
-                },
-            )),
+            RunType::Command(cmd) => {
+                let cmd = cmd.require_explicit_command()?;
+                Ok(yinz_types::input::layout::Run::Command(
+                    yinz_types::input::command::RunCommand {
+                        resume_agent: cmd
+                            .resume_agent_json
+                            .as_deref()
+                            .map(serde_json::from_str)
+                            .transpose()
+                            .context("decode saved agent")?,
+                        agent_theme: None,
+                        command: std::path::PathBuf::from(cmd.command),
+                        args: cmd.args,
+                        cwd: cmd.cwd.map(std::path::PathBuf::from),
+                        hold_on_close: cmd.hold_on_close,
+                        hold_on_start: cmd.hold_on_start,
+                        originating_plugin: cmd
+                            .originating_plugin
+                            .map(|op| op.try_into())
+                            .transpose()?,
+                        use_terminal_title: cmd.use_terminal_title,
+                        remote_default_shell: cmd.remote_default_shell,
+                        target: pane_target_from_protobuf(cmd.target)?,
+                        require_cwd: false,
+                        project_directory: None,
+                    },
+                ))
+            },
             RunType::EditFile(edit) => Ok(yinz_types::input::layout::Run::EditFile(
                 std::path::PathBuf::from(edit.file_path),
                 edit.line_number.map(|n| n as usize),
@@ -6551,7 +6606,20 @@ impl TryFrom<crate::client_server_contract::client_server_contract::RunCommandAc
     fn try_from(
         action: crate::client_server_contract::client_server_contract::RunCommandAction,
     ) -> Result<Self> {
+        let target = pane_target_from_protobuf(action.target)?;
+        if action.use_default_shell
+            && (!target.is_local()
+                || action.remote_default_shell
+                || action.cwd.is_none()
+                || !action.command.is_empty()
+                || !action.args.is_empty()
+                || action.originating_plugin.is_some()
+                || action.resume_agent_json.is_some())
+        {
+            return Err(anyhow!("Invalid default shell request"));
+        }
         Ok(yinz_types::input::command::RunCommandAction {
+            use_default_shell: action.use_default_shell,
             command: std::path::PathBuf::from(action.command),
             args: action.args,
             cwd: action.cwd.map(std::path::PathBuf::from),
@@ -6564,7 +6632,7 @@ impl TryFrom<crate::client_server_contract::client_server_contract::RunCommandAc
                 .transpose()?,
             use_terminal_title: action.use_terminal_title,
             remote_default_shell: action.remote_default_shell,
-            target: pane_target_from_protobuf(action.target)?,
+            target,
         })
     }
 }

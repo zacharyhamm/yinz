@@ -260,6 +260,12 @@ impl Run {
                     merged.args = base_run_command.args.clone();
                 }
                 merged.target.merge_from(&base_run_command.target);
+                // The parser reapplies any explicit flags on the consumer after the merge.
+                // A remote login shell has no command policy to inherit.
+                if merged.resume_agent.is_none() && !base_run_command.remote_default_shell {
+                    merged.hold_on_start = base_run_command.hold_on_start;
+                    merged.hold_on_close = base_run_command.hold_on_close;
+                }
                 if merged.resume_agent.is_none() && base_run_command.resume_agent.is_some() {
                     merged.resume_agent = base_run_command.resume_agent.clone();
                     merged.hold_on_start = false;
@@ -272,7 +278,6 @@ impl Run {
                 {
                     merged.command = base_run_command.command.clone();
                     merged.remote_default_shell = false;
-                    merged.hold_on_close = base_run_command.hold_on_close;
                 }
                 Some(Run::Command(merged))
             },
@@ -288,28 +293,21 @@ impl Run {
                 }
                 Some(Run::Command(merged))
             },
-            (
-                Some(Run::Command(base_run_command)),
-                Some(Run::EditFile(file_to_edit, line_number, edit_cwd)),
-            ) => match &base_run_command.cwd {
-                Some(cwd) => Some(Run::EditFile(
-                    cwd.join(file_to_edit),
-                    *line_number,
-                    Some(cwd.join(edit_cwd.clone().unwrap_or_default())),
-                )),
-                None => Some(Run::EditFile(
-                    file_to_edit.clone(),
-                    *line_number,
-                    edit_cwd.clone(),
-                )),
+            // An explicit edit cwd has already been joined to the file by the parser.
+            (Some(Run::Command(_) | Run::Cwd(_)), Some(edit @ Run::EditFile(_, _, Some(_)))) => {
+                Some(edit.clone())
             },
-            (Some(Run::Cwd(cwd)), Some(Run::EditFile(file_to_edit, line_number, edit_cwd))) => {
-                let cwd = edit_cwd.clone().unwrap_or(cwd.clone());
-                Some(Run::EditFile(
-                    cwd.join(file_to_edit),
-                    *line_number,
-                    Some(cwd),
-                ))
+            (Some(Run::Command(command)), Some(edit @ Run::EditFile(_, _, None))) => {
+                let mut edit = edit.clone();
+                if let Some(cwd) = &command.cwd {
+                    edit.add_cwd(cwd);
+                }
+                Some(edit)
+            },
+            (Some(Run::Cwd(cwd)), Some(edit @ Run::EditFile(_, _, None))) => {
+                let mut edit = edit.clone();
+                edit.add_cwd(cwd);
+                Some(edit)
             },
             (Some(Run::Plugin(base_plugin)), Some(Run::Cwd(other_cwd))) => {
                 let mut merged = base_plugin.clone();
@@ -356,6 +354,18 @@ impl Run {
             (None, None) => None,
         }
     }
+    /// Layouts store edit paths with the pane directory already joined. Both
+    /// the KDL reader and the editor launcher join a relative argument again.
+    pub fn edit_argument<'a>(path: &'a Path, cwd: Option<&Path>) -> &'a Path {
+        if path.is_relative()
+            && let Some(cwd) = cwd
+            && let Ok(relative) = path.strip_prefix(cwd)
+        {
+            return relative;
+        }
+        path
+    }
+
     /// Prefix a layout, tab or template `cwd` onto this pane's own.
     ///
     pub fn add_cwd(&mut self, cwd: &Path) {
@@ -432,6 +442,9 @@ impl Run {
             run,
             Some(Run::Command(..)) | Some(Run::EditFile(..)) | Some(Run::Cwd(..)) | None
         )
+    }
+    pub fn is_remote(&self) -> bool {
+        matches!(self, Run::Command(command) if command.target.is_remote())
     }
     pub fn get_cwd(&self) -> Option<PathBuf> {
         match self {
@@ -964,29 +977,45 @@ impl FloatingPaneLayout {
         }
     }
     pub fn add_cwd_to_layout(&mut self, cwd: &Path) {
-        if let Some(tabs) = &mut self.pane_tabs {
-            for tab in &mut tabs.tabs {
-                tab.add_cwd(cwd);
-            }
-        }
-        match self.run.as_mut() {
-            Some(run) => run.add_cwd(cwd),
-            None => {
-                self.run = Some(Run::Cwd(cwd.to_path_buf()));
-            },
-        }
-        if let (Some(tabs), Some(Run::Plugin(plugin))) = (&self.pane_tabs, &mut self.run)
-            && let Some(selected) = tabs.tabs.get(tabs.active)
-        {
-            *plugin = plugin
-                .clone()
-                .with_initial_cwd(selected.initial_cwd.clone());
+        add_pane_cwd(&mut self.run, &mut self.pane_tabs, cwd);
+    }
+
+    /// A caller's local directory never names a directory on an SSH host.
+    pub fn add_local_cwd(&mut self, cwd: &Path) {
+        if !self.run.as_ref().is_some_and(Run::is_remote) {
+            self.add_cwd_to_layout(cwd);
         }
     }
+
     pub fn add_start_suspended(&mut self, start_suspended: Option<bool>) {
         if let Some(run) = self.run.as_mut() {
             run.add_start_suspended(start_suspended);
         }
+    }
+}
+
+fn add_pane_cwd(
+    run: &mut Option<Run>,
+    pane_tabs: &mut Option<crate::pane_tabs::PaneTabsLayout>,
+    cwd: &Path,
+) {
+    if let Some(tabs) = pane_tabs.as_mut() {
+        for tab in &mut tabs.tabs {
+            tab.add_cwd(cwd);
+        }
+    }
+    match run.as_mut() {
+        Some(run) => run.add_cwd(cwd),
+        None => {
+            *run = Some(Run::Cwd(cwd.to_path_buf()));
+        },
+    }
+    if let (Some(tabs), Some(Run::Plugin(plugin))) = (pane_tabs.as_ref(), run.as_mut())
+        && let Some(selected) = tabs.tabs.get(tabs.active)
+    {
+        *plugin = plugin
+            .clone()
+            .with_initial_cwd(selected.initial_cwd.clone());
     }
 }
 
@@ -1309,43 +1338,29 @@ impl TiledPaneLayout {
         reserved
     }
 
-    pub fn replace_next_empty_slot_with_run(&mut self, run_to_insert: Run) -> bool {
-        // Replaces the first empty slot (None or Run::Cwd) with the given Run instruction.
-        // Returns true if a replacement was made, false if no empty slot was found.
-        // Prefer a direct child to a nested slot. Spawn order can differ (see filled_terminal_index).
-
+    fn next_empty_slot(&mut self) -> Option<&mut Self> {
+        let vacant =
+            |pane: &Self| pane.children.is_empty() && matches!(pane.run, None | Some(Run::Cwd(_)));
         if self.children.is_empty() {
-            // This is a leaf node - check if it's an empty slot
-            match &self.run {
-                None | Some(Run::Cwd(_)) => {
-                    self.run = Some(run_to_insert);
-                    return true;
-                },
-                _ => return false,
-            }
+            return vacant(self).then_some(self);
         }
-
-        // Check first child of each child (breadth-first first level)
-        for child in self.children.iter_mut() {
-            if child.children.is_empty() {
-                match &child.run {
-                    None | Some(Run::Cwd(_)) => {
-                        child.run = Some(run_to_insert);
-                        return true;
-                    },
-                    _ => {},
-                }
-            }
+        // Prefer a direct child to a nested slot. Spawn order can differ
+        // (see filled_terminal_index).
+        if let Some(index) = self.children.iter().position(vacant) {
+            return self.children.get_mut(index);
         }
+        self.children.iter_mut().find_map(Self::next_empty_slot)
+    }
 
-        // Recursively check deeper levels (breadth-first continuation)
-        for child in self.children.iter_mut() {
-            if child.replace_next_empty_slot_with_run(run_to_insert.clone()) {
-                return true;
-            }
-        }
+    /// Return the actual invocation so aliases can be resolved with the slot's directory.
+    pub fn insert_in_empty_slot(&mut self, run: Run) -> Option<&mut Run> {
+        let slot = self.next_empty_slot()?;
+        slot.run = Run::merge(&slot.run, &Some(run));
+        slot.run.as_mut()
+    }
 
-        false
+    pub fn replace_next_empty_slot_with_run(&mut self, run: Run) -> bool {
+        self.insert_in_empty_slot(run).is_some()
     }
     pub fn ignore_run_instruction(&mut self, run_instruction: Option<Run>) {
         self.run_instructions_to_ignore.push(run_instruction);
@@ -1357,26 +1372,19 @@ impl TiledPaneLayout {
         }
     }
     pub fn add_cwd_to_layout(&mut self, cwd: &Path) {
-        if let Some(tabs) = &mut self.pane_tabs {
-            for tab in &mut tabs.tabs {
-                tab.add_cwd(cwd);
-            }
-        }
-        match self.run.as_mut() {
-            Some(run) => run.add_cwd(cwd),
-            None => {
-                self.run = Some(Run::Cwd(cwd.to_path_buf()));
-            },
-        }
-        if let (Some(tabs), Some(Run::Plugin(plugin))) = (&self.pane_tabs, &mut self.run)
-            && let Some(selected) = tabs.tabs.get(tabs.active)
-        {
-            *plugin = plugin
-                .clone()
-                .with_initial_cwd(selected.initial_cwd.clone());
-        }
-        for child in self.children.iter_mut() {
+        add_pane_cwd(&mut self.run, &mut self.pane_tabs, cwd);
+        for child in &mut self.children {
             child.add_cwd_to_layout(cwd);
+        }
+    }
+
+    /// Apply a local caller's cwd to the local parts of a mixed layout.
+    pub fn add_local_cwd(&mut self, cwd: &Path) {
+        if !self.run.as_ref().is_some_and(Run::is_remote) {
+            add_pane_cwd(&mut self.run, &mut self.pane_tabs, cwd);
+        }
+        for child in &mut self.children {
+            child.add_local_cwd(cwd);
         }
     }
     pub fn populate_plugin_aliases_in_layout(&mut self, plugin_aliases: &PluginAliases) {
@@ -1501,6 +1509,35 @@ impl Default for LayoutParts {
 impl Layout {
     pub fn new_tab(&self) -> (TiledPaneLayout, Vec<FloatingPaneLayout>) {
         self.template.clone().unwrap_or_default()
+    }
+
+    /// Resolve a local caller's directory after parsing, so an explicit layout
+    /// root still wins and SSH commands keep their remote paths.
+    pub fn add_local_cwd(&mut self, cwd: &Path) {
+        let tabs = self
+            .tabs
+            .iter_mut()
+            .map(|(_, tiled, floats)| (tiled, floats));
+        let template = self
+            .template
+            .iter_mut()
+            .map(|(tiled, floats)| (tiled, floats));
+        for (tiled, floats) in tabs.chain(template) {
+            tiled.add_local_cwd(cwd);
+            for pane in floats {
+                pane.add_local_cwd(cwd);
+            }
+        }
+        for (layouts, _) in &mut self.swap_tiled_layouts {
+            for tiled in layouts.values_mut() {
+                tiled.add_local_cwd(cwd);
+            }
+        }
+        for (layouts, _) in &mut self.swap_floating_layouts {
+            for pane in layouts.values_mut().flatten() {
+                pane.add_local_cwd(cwd);
+            }
+        }
     }
 
     pub fn has_tabs(&self) -> bool {

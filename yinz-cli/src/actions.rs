@@ -200,7 +200,11 @@ pub fn actions_from_cli(
 ) -> Result<Vec<Action>, String> {
     let action = match cli_action {
         CliAction::Write { bytes, pane_id } => match optional_pane_id(pane_id)? {
-            Some(pane_id) => Action::WriteToPaneId { bytes, pane_id },
+            Some(pane_id) => Action::WriteToPaneId {
+                key_with_modifier: None,
+                bytes,
+                pane_id,
+            },
             None => Action::Write {
                 key_with_modifier: None,
                 bytes,

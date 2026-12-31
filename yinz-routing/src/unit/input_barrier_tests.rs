@@ -33,6 +33,7 @@ fn only_client_writes_require_an_input_barrier() {
             },
             Action::WriteChars { chars: "x".into() },
             Action::WriteToPaneId {
+                key_with_modifier: None,
                 bytes: b"x".to_vec(),
                 pane_id,
             },

@@ -194,8 +194,15 @@ impl Pty {
         block_on_first_terminal: bool,
         should_change_focus_to_new_tab: bool,
         client_id: ClientId,
-        completion_tx: Option<NotificationEnd>,
+        mut completion_tx: Option<NotificationEnd>,
     ) -> Result<()> {
+        if completion_tx
+            .as_mut()
+            .is_some_and(|tx| tx.cancel_if_layout_closed(tab_index))
+        {
+            self.discard_layout_plugins(plugin_ids.values().flatten().map(|(id, _)| *id));
+            return Ok(());
+        }
         log::info!("startup: PTY NewTab tab={tab_index:?} client={client_id} begin");
         let mut default_shell =
             default_shell.unwrap_or_else(|| self.get_default_terminal(cwd, None));
@@ -210,22 +217,22 @@ impl Pty {
             let run = match initial_pane {
                 CommandOrPlugin::Command(command) => Run::Command(command.clone().into()),
                 CommandOrPlugin::File(file) => {
-                    Run::EditFile(file.path.clone(), file.line_number, file.cwd.clone())
+                    // Like a parsed layout, store the file anchored to its own directory.
+                    let path = file
+                        .cwd
+                        .as_ref()
+                        .map_or_else(|| file.path.clone(), |cwd| cwd.join(&file.path));
+                    Run::EditFile(path, file.line_number, file.cwd.clone())
                 },
                 // Already handled by the plugin thread
                 CommandOrPlugin::Plugin(_) => continue,
             };
             let slots = (!wait_is_placed).then(|| layout.extract_run_instructions());
             if !layout.replace_next_empty_slot_with_run(run) {
-                if !wait_is_placed {
-                    // The caller waits for a command that would never run.
-                    let error = anyhow!("the layout has no empty pane for the command");
-                    self.discard_layout_plugins(plugin_ids.values().flatten().map(|(id, _)| *id));
-                    self.report_layout_spawn_failure(tab_index, client_id, completion_tx, &error);
-                    return Err(error);
-                }
-                log::warn!("More initial_panes provided than empty slots available");
-                break;
+                let error = anyhow!("the layout has no empty pane for the command");
+                self.discard_layout_plugins(plugin_ids.values().flatten().map(|(id, _)| *id));
+                self.report_layout_spawn_failure(tab_index, client_id, completion_tx, &error);
+                return Err(error);
             }
             if let Some(slots) = slots {
                 blocking_terminal_index = Some(filled_terminal_index(
@@ -245,7 +252,21 @@ impl Pty {
         // into `plugin_ids` by the plugin thread on the way here, exactly as they
         // are for any other new tab — which is how a warped tab gets its plugin
         // panes back.
-        let adopted_panes = self.adopted_tabs.remove(&tab_index);
+        let adopted_panes = if let Some(claim) = completion_tx
+            .as_ref()
+            .and_then(|tx| tx.layout_tab.as_ref())
+            .and_then(|tab| tab.adoption.as_ref())
+        {
+            let Some(panes) = self.adopted_tabs.remove(claim) else {
+                // Cancellation gave the supervisors back before the plugin host
+                // finished. Never re-run the transferred programs as a new layout.
+                self.discard_layout_plugins(plugin_ids.values().flatten().map(|(id, _)| *id));
+                return Ok(());
+            };
+            Some(panes)
+        } else {
+            None
+        };
 
         let extracted_run_instructions = match &adopted_panes {
             Some(_) => vec![],
@@ -299,7 +320,10 @@ impl Pty {
             .senders
             .send_to_screen(ScreenInstruction::LayoutSpawnFailed(
                 tab_index,
-                completion_tx.as_ref().and_then(|c| c.agent_tab.clone()),
+                completion_tx
+                    .as_ref()
+                    .and_then(|tx| tx.layout_lifetime())
+                    .cloned(),
             ))
             .context("failed to recover a tab whose layout could not spawn")
             .non_fatal();

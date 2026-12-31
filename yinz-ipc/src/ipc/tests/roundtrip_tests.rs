@@ -2602,6 +2602,7 @@ fn test_client_messages() {
                 use_terminal_title: false,
                 target: Default::default(),
                 remote_default_shell: false,
+                use_default_shell: false,
             }),
             pane_name: Some("my_pane_name".to_owned()),
             placement: NewPanePlacement::Floating(FloatingPaneCoordinates::new(
@@ -2638,6 +2639,7 @@ fn test_client_messages() {
                 use_terminal_title: false,
                 target: Default::default(),
                 remote_default_shell: false,
+                use_default_shell: false,
             }),
             pane_name: Some("my_pane_name".to_owned()),
             placement: NewPanePlacement::Floating(FloatingPaneCoordinates::new(
@@ -2688,6 +2690,7 @@ fn test_client_messages() {
                 use_terminal_title: false,
                 target: Default::default(),
                 remote_default_shell: false,
+                use_default_shell: false,
             }),
             direction: Some(Direction::Right),
             pane_name: Some("my_pane_name".to_owned()),
@@ -2718,6 +2721,7 @@ fn test_client_messages() {
                 use_terminal_title: false,
                 target: Default::default(),
                 remote_default_shell: false,
+                use_default_shell: false,
             }),
             pane_name: Some("my_pane_name".to_owned()),
             near_current_pane: false,
@@ -2762,6 +2766,7 @@ fn test_client_messages() {
                 use_terminal_title: false,
                 target: Default::default(),
                 remote_default_shell: false,
+                use_default_shell: false,
             }),
             pane_name: Some("my_pane_name".to_owned()),
             near_current_pane: false,
@@ -3523,6 +3528,7 @@ fn test_client_messages() {
                     use_terminal_title: false,
                     target: Default::default(),
                     remote_default_shell: false,
+                    use_default_shell: false,
                 }),
                 CommandOrPlugin::Plugin(RunPluginOrAlias::RunPlugin(RunPlugin::default())),
             ]),
@@ -3635,6 +3641,7 @@ fn test_client_messages() {
                 use_terminal_title: false,
                 target: Default::default(),
                 remote_default_shell: false,
+                use_default_shell: false,
             },
             near_current_pane: false,
             no_focus: false,
@@ -3936,6 +3943,7 @@ fn test_client_messages() {
     });
     test_client_roundtrip!(ClientToServerMsg::Action {
         action: Action::NewInPlacePluginPane {
+            pane_id_to_replace: None,
             plugin: RunPluginOrAlias::Alias(PluginAlias::default()),
             pane_name: Some("my_pane_name".to_owned()),
             skip_cache: true,
@@ -4114,6 +4122,7 @@ fn test_client_messages() {
     });
     test_client_roundtrip!(ClientToServerMsg::Action {
         action: Action::NewInPlacePluginPane {
+            pane_id_to_replace: Some(PaneId::Plugin(yinz_types::internal_ids::PluginId::new(7))),
             plugin: RunPluginOrAlias::RunPlugin(RunPlugin::default()),
             pane_name: None,
             skip_cache: false,
@@ -7951,4 +7960,95 @@ fn pane_grid_reports_and_mouse_roundtrip() {
             yinz_types::position::Position::new(1, 2)
         )
     }));
+}
+
+#[test]
+fn an_explicit_plugin_target_cannot_be_downgraded_to_the_callers_pane() {
+    use crate::client_server_contract::client_server_contract::{
+        action::ActionType, Action as IpcAction,
+    };
+    let action = Action::NewInPlacePluginPane {
+        pane_id_to_replace: Some(PaneId::Terminal(yinz_types::internal_ids::TerminalId::new(
+            17,
+        ))),
+        plugin: RunPluginOrAlias::Alias(PluginAlias::default()),
+        pane_name: None,
+        skip_cache: false,
+        close_replaced_pane: true,
+        no_focus: false,
+        tab_id: None,
+    };
+    let mut wire = IpcAction::try_from(action).unwrap();
+    let Some(ActionType::TargetedInPlacePluginPane(launch)) = &mut wire.action_type else {
+        panic!("legacy servers would replace the caller");
+    };
+    launch.pane_id_to_replace = None;
+    assert!(Action::try_from(wire).is_err());
+}
+
+#[test]
+fn a_malformed_in_place_target_cannot_fall_back_to_the_caller() {
+    use crate::client_server_contract::client_server_contract as wire;
+    let request = wire::Action {
+        action_type: Some(wire::action::ActionType::NewInPlacePane(
+            wire::NewInPlacePaneAction {
+                pane_id_to_replace: Some(wire::PaneId::default()),
+                close_replaced_pane: true,
+                ..Default::default()
+            },
+        )),
+    };
+    assert!(Action::try_from(request).is_err());
+}
+
+#[test]
+fn explicit_default_shell_rejects_ambiguous_programs_and_targets() {
+    use crate::client_server_contract::client_server_contract as wire;
+    let valid = wire::RunCommandAction {
+        cwd: Some("/project".into()),
+        target: Some(wire::PaneTarget {
+            kind: Some(wire::pane_target::Kind::Local(true)),
+            ..Default::default()
+        }),
+        use_default_shell: true,
+        ..Default::default()
+    };
+    let decoded = RunCommandAction::try_from(valid.clone()).unwrap();
+    assert!(decoded.use_default_shell);
+    assert_eq!(wire::RunCommandAction::from(decoded), valid);
+    for request in [
+        wire::RunCommandAction {
+            command: "job".into(),
+            ..valid.clone()
+        },
+        wire::RunCommandAction {
+            args: vec!["arg".into()],
+            ..valid.clone()
+        },
+        wire::RunCommandAction {
+            cwd: None,
+            ..valid.clone()
+        },
+        wire::RunCommandAction {
+            remote_default_shell: true,
+            ..valid.clone()
+        },
+        wire::RunCommandAction {
+            target: Some(wire::PaneTarget {
+                kind: Some(wire::pane_target::Kind::SshHost("remote".into())),
+                ..Default::default()
+            }),
+            ..valid.clone()
+        },
+    ] {
+        assert!(RunCommandAction::try_from(request).is_err());
+    }
+    let layout_run = wire::Run {
+        run_type: Some(wire::run::RunType::Command(valid.clone())),
+    };
+    assert!(Run::try_from(layout_run).is_err());
+    let slot = wire::CommandOrPlugin {
+        command_or_plugin_type: Some(wire::command_or_plugin::CommandOrPluginType::Command(valid)),
+    };
+    assert!(CommandOrPlugin::try_from(slot).is_err());
 }

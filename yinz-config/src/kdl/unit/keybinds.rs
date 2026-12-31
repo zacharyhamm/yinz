@@ -1281,3 +1281,94 @@ fn tab_group_actions_round_trip_kdl_and_default_bindings() {
         }
     }
 }
+
+#[test]
+fn layout_actions_reject_malformed_options_before_loading_a_default() {
+    let parse = |text: &str| {
+        let node: KdlNode = text.parse().unwrap();
+        crate::kdl::action::from_kdl((&node, &Options::default()))
+    };
+    for action in ["OverrideLayout", "NewTab"] {
+        for fields in [
+            "layout 3;",
+            "layout;",
+            r#"layout "one"; layout "two";"#,
+            "cwd true;",
+            r#"layuot "missing";"#,
+        ] {
+            assert!(
+                parse(&format!("{action} {{ {fields} }}")).is_err(),
+                "{action} {fields}"
+            );
+        }
+    }
+    for field in [
+        "retain_existing_terminal_panes",
+        "retain_existing_plugin_panes",
+        "apply_only_to_active_tab",
+    ] {
+        for invalid in [r#""true""#, "false true", "1", ""] {
+            let line = format!(r#"OverrideLayout {{ layout "default"; {field} {invalid}; }}"#);
+            assert!(parse(&line).is_err(), "{line}");
+        }
+    }
+    assert!(
+        parse(r#"OverrideLayout layout="default" { apply_only_to_active_tab true; }"#).is_err()
+    );
+    assert!(
+        matches!(parse("OverrideLayout {}").unwrap(), Action::OverrideLayout { tabs, .. } if tabs.is_empty())
+    );
+    assert!(matches!(
+        parse(r#"OverrideLayout { layout "default"; apply_only_to_active_tab true; retain_existing_terminal_panes true; }"#).unwrap(),
+        Action::OverrideLayout { apply_only_to_active_tab: true, retain_existing_terminal_panes: true, .. }
+    ));
+}
+
+#[test]
+fn run_does_not_fall_back_to_immediate_or_local_execution() {
+    for suffix in [
+        r#"{ start_suspended "true"; }"#,
+        "{ start_suspended; }",
+        "{ start_suspended false; start_suspended true; }",
+        "{ start_suspeded true; }",
+        r#"{ ssh "work"; }"#,
+        r#"ssh="work""#,
+        r#"{ bubblewrap "/work"; }"#,
+        r#"{ cwd 123; }"#,
+        r#"{ direction "out"; }"#,
+        "{ in_place true; stacked true; }",
+        "{ close_replaced_pane true; }",
+    ] {
+        let node: KdlNode = format!(r#"Run "echo" {suffix}"#).parse().unwrap();
+        assert!(
+            crate::kdl::action::from_kdl((&node, &Options::default())).is_err(),
+            "{suffix}"
+        );
+    }
+    let node: KdlNode = r#"Run "echo" { start_suspended true; borderless true; }"#
+        .parse()
+        .unwrap();
+    let action = crate::kdl::action::from_kdl((&node, &Options::default())).unwrap();
+    assert!(
+        matches!(&action, Action::NewTiledPane { borderless: Some(true), command: Some(command), .. } if command.hold_on_start)
+    );
+    let saved = crate::kdl::action::to_kdl(&action).unwrap();
+    assert_eq!(
+        crate::kdl::action::from_kdl((&saved, &Options::default())).unwrap(),
+        action
+    );
+}
+
+#[test]
+fn a_message_to_a_plugin_id_requires_one_explicit_recipient() {
+    for args in ["", "1 2", "unrelated=1"] {
+        let node: KdlNode =
+            format!(r#"MessagePluginId {args} {{ name "work"; payload "hello"; }}"#)
+                .parse()
+                .unwrap();
+        assert!(
+            crate::kdl::action::from_kdl((&node, &Options::default())).is_err(),
+            "{args}"
+        );
+    }
+}

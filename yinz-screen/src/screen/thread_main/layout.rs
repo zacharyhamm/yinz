@@ -103,14 +103,14 @@ pub(super) fn layout_spawn_failed(
     state: &mut EventLoopState,
     screen: &mut Screen,
     tab_id: TabId,
-    destination: Option<yinz_bus::route::AgentTabPlacement>,
+    destination: Option<std::sync::Weak<()>>,
 ) -> Result<()> {
     if destination.is_some_and(|target| {
         !screen
             .core
             .tabs
             .get(&tab_id)
-            .is_some_and(|tab| tab.owns_agent_tab_lifetime(&target.lifetime))
+            .is_some_and(|tab| tab.owns_agent_tab_lifetime(&target))
     }) {
         return Ok(());
     }

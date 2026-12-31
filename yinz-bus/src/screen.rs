@@ -460,7 +460,7 @@ pub enum ScreenInstruction {
     /// The tab ID parameter (TabId) is a stable identifier (not position) from the
     /// NewTab → ApplyLayout async flow that passes IDs between threads.
     ApplyLayout(Box<ApplyLayoutRequest>),
-    LayoutSpawnFailed(TabId, Option<crate::route::AgentTabPlacement>),
+    LayoutSpawnFailed(TabId, Option<std::sync::Weak<()>>),
     SwitchTabNext(ClientId, Option<NotificationEnd>),
     SwitchTabPrev(ClientId, Option<NotificationEnd>),
     TabGroup(
@@ -1397,6 +1397,8 @@ pub type HoldForCommand = Option<RunCommand>;
 /// Tabs owned by an asynchronous layout override's commit and rollback.
 #[derive(Debug, Clone, Default)]
 pub struct OverrideTabCleanup {
+    /// The tabs observed at dispatch. A numeric ID can be reused while plugins load.
+    pub lifetimes: HashMap<TabId, std::sync::Weak<()>>,
     pub surplus: Vec<TabId>,
     pub reserved: Vec<TabId>,
 }

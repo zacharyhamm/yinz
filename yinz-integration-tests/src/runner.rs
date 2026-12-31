@@ -270,7 +270,8 @@ fn in_process_server_spawner(
     })
 }
 
-fn new_pane_cli_action(
+/// A local CLI pane request with default placement and no overrides.
+pub fn new_pane_cli_action(
     command: &[&str],
     floating: bool,
     close_on_exit: bool,

@@ -210,3 +210,171 @@ fn empty_local_cwd_keeps_layout_references_local() {
         matches!(&actions[0], Action::SwitchSession { layout: Some(yinz_types::data::LayoutInfo::Stringified(text)), .. } if text == source)
     );
 }
+
+#[test]
+fn explicit_default_shell_directory_survives_each_pane_placement_and_ipc() {
+    use yinz_ipc::client_server_contract::client_server_contract::Action as IpcAction;
+
+    for placement in ["", "--in-place", "--stacked", "--floating", "--blocking"] {
+        let mut args = vec!["new-pane", "--cwd", "sub"];
+        if !placement.is_empty() {
+            args.push(placement);
+        }
+        for (paths, expected) in [
+            (local("/caller"), "/caller/sub"),
+            (PathResolution::Session, "sub"),
+        ] {
+            let mut actions = translate(&args, paths);
+            let wire = IpcAction::try_from(actions.remove(0)).unwrap();
+            let action = Action::try_from(wire).unwrap();
+            let command = match &action {
+                Action::NewTiledPane { command, .. }
+                | Action::NewInPlacePane { command, .. }
+                | Action::NewStackedPane { command, .. }
+                | Action::NewFloatingPane { command, .. }
+                | Action::NewBlockingPane { command, .. } => command.as_ref().unwrap(),
+                other => panic!("wrong action {other:?}"),
+            };
+            assert!(command.use_default_shell);
+            assert_eq!(command.cwd, Some(expected.into()));
+        }
+    }
+    assert!(matches!(
+        translate(&["new-pane"], local("/caller"))[0],
+        Action::NewTiledPane { command: None, .. }
+    ));
+    assert!(
+        matches!(&translate(&["new-pane", "--cwd", "/there", "--", ""], local("/caller"))[0],
+        Action::NewTiledPane { command: Some(command), .. } if !command.use_default_shell)
+    );
+}
+
+#[test]
+fn new_tab_layout_resolves_local_directories_without_changing_ssh_paths() {
+    use yinz_types::input::layout::Run;
+    for (base, command, override_dir, expected) in [
+        ("", "", None, "/caller"),
+        (r#"cwd="/declared""#, "", None, "/declared"),
+        (
+            r#"cwd="declared""#,
+            r#"cwd="src""#,
+            None,
+            "/caller/declared/src",
+        ),
+        (
+            r#"cwd="/declared""#,
+            r#"cwd="src""#,
+            Some("explicit"),
+            "/caller/explicit/src",
+        ),
+    ] {
+        let source = format!(r#"layout {base} {{ pane command="git" {command}; }}"#);
+        let mut args = vec!["new-tab", "--layout-string", &source];
+        if let Some(dir) = override_dir {
+            args.extend(["--cwd", dir]);
+        }
+        let actions = translate(&args, local("/caller"));
+        let Action::NewTab {
+            tiled_layout: Some(tiled),
+            ..
+        } = &actions[0]
+        else {
+            panic!("expected a tab")
+        };
+        assert_eq!(
+            tiled.children[0].run.as_ref().unwrap().get_cwd(),
+            Some(expected.into()),
+            "{source}"
+        );
+    }
+    let source = r#"layout {
+        pane command="pwd"
+        pane command="pwd" ssh="box"
+        floating_panes { pane command="ls" ssh="box" cwd="remote"; }
+    }"#;
+    let actions = translate(&["new-tab", "--layout-string", source], local("/caller"));
+    let Action::NewTab {
+        tiled_layout: Some(tiled),
+        floating_layouts,
+        ..
+    } = &actions[0]
+    else {
+        panic!("expected a tab")
+    };
+    assert_eq!(
+        tiled.children[0].run.as_ref().unwrap().get_cwd(),
+        Some("/caller".into())
+    );
+    assert!(
+        matches!(&tiled.children[1].run, Some(Run::Command(cmd)) if cmd.target.is_remote() && cmd.cwd.is_none())
+    );
+    assert_eq!(
+        floating_layouts[0].run.as_ref().unwrap().get_cwd(),
+        Some("remote".into())
+    );
+}
+
+#[test]
+fn new_tab_file_and_inline_layouts_respect_tab_focus_and_no_focus() {
+    let source = r#"layout { tab name="one"; tab name="two" focus=true; }"#;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("tabs.kdl");
+    std::fs::write(&file, source).unwrap();
+    for (flag, value) in [
+        ("--layout", file.to_str().unwrap()),
+        ("--layout-string", source),
+    ] {
+        for no_focus in [false, true] {
+            let mut args = vec!["new-tab", flag, value];
+            if no_focus {
+                args.push("--no-focus");
+            }
+            let actions = translate(&args, local("/caller"));
+            let focus = actions
+                .iter()
+                .map(|action| {
+                    let Action::NewTab {
+                        should_change_focus_to_new_tab,
+                        ..
+                    } = action
+                    else {
+                        panic!("expected a tab")
+                    };
+                    *should_change_focus_to_new_tab
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(focus, [false, !no_focus]);
+        }
+    }
+}
+
+#[test]
+fn initial_commands_and_plugins_inherit_the_actual_layout_slot() {
+    use yinz_types::data::CommandOrPlugin;
+    use yinz_types::input::layout::Run;
+
+    for launch in [["--", "pwd"], ["--initial-plugin", "files"]] {
+        let source = r#"layout cwd="/project" { pane { pane cwd="src"; }; }"#;
+        let args = ["new-tab", "--layout-string", source, launch[0], launch[1]];
+        let mut actions = translate(&args, local("/caller"));
+        let Action::NewTab {
+            tiled_layout: Some(mut tiled),
+            initial_panes: Some(mut panes),
+            ..
+        } = actions.remove(0)
+        else {
+            panic!("missing tab");
+        };
+        let initial = match panes.remove(0) {
+            CommandOrPlugin::Plugin(plugin) => Run::Plugin(plugin),
+            CommandOrPlugin::Command(command) => Run::Command(command.into()),
+            _ => unreachable!(),
+        };
+        assert!(tiled.replace_next_empty_slot_with_run(initial));
+        let cwd = match tiled.children[0].children[0].run.as_ref().unwrap() {
+            Run::Plugin(plugin) => plugin.get_initial_cwd(),
+            run => run.get_cwd(),
+        };
+        assert_eq!(cwd, Some("/project/src".into()), "{args:?}");
+    }
+}

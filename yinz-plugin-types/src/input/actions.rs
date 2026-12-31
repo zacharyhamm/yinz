@@ -30,6 +30,27 @@ use std::str::FromStr;
 
 use crate::position::Position;
 
+/// Check every requested pane before starting any of the programs in this layout.
+pub fn validate_initial_panes(
+    layout: &TiledPaneLayout,
+    initial_panes: &[CommandOrPlugin],
+) -> Result<(), &'static str> {
+    if initial_panes.is_empty() {
+        return Ok(());
+    }
+    let slots = layout
+        .extract_run_instructions()
+        .into_iter()
+        .filter(|slot| matches!(slot, None | Some(super::layout::Run::Cwd(_))))
+        .count();
+    match initial_panes.get(slots) {
+        None => Ok(()),
+        Some(CommandOrPlugin::Plugin(_)) => Err("the layout has no empty pane for the plugin"),
+        Some(CommandOrPlugin::File(_)) => Err("the layout has no empty pane for the file"),
+        Some(CommandOrPlugin::Command(_)) => Err("the layout has no empty pane for the command"),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub enum ResizeDirection {
     Left,
@@ -159,6 +180,9 @@ pub enum Action {
     },
     /// Write to a specific pane by ID.
     WriteToPaneId {
+        /// For CLI send-keys, the key represented by the Kitty bytes. Raw writes omit it.
+        #[serde(skip)]
+        key_with_modifier: Option<KeyWithModifier>,
         bytes: Vec<u8>,
         pane_id: PaneId,
     },
@@ -652,6 +676,9 @@ pub enum Action {
     },
     /// Returns: Created pane ID (format: plugin_<id>)
     NewInPlacePluginPane {
+        /// Explicit CLI target. Protocol v1 plugins replace their own pane.
+        #[serde(skip)]
+        pane_id_to_replace: Option<PaneId>,
         plugin: RunPluginOrAlias,
         pane_name: Option<String>,
         skip_cache: bool,

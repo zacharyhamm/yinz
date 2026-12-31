@@ -1922,12 +1922,17 @@ pub fn send_cli_new_tab_action_default_params() {
         no_focus: false,
     };
     send_cli_action_to_server(&session_metadata, new_tab_action, client_id);
-    std::thread::sleep(std::time::Duration::from_millis(100));
+    let new_tab_action = received_plugin_instructions.wait_until(
+        "the CLI client's new tab, after the mock's startup tab",
+        yinz_test_support::default_timeout(),
+        |instructions| {
+            instructions
+                .iter()
+                .find(|op| matches!(op, PluginInstruction::NewTab(.., target, _) if *target == client_id))
+                .cloned()
+        },
+    );
     mock_screen.teardown(vec![plugin_thread, screen_thread]);
-    let received_plugin_instructions = received_plugin_instructions.lock();
-    let new_tab_action = received_plugin_instructions
-        .iter()
-        .find(|instruction| matches!(instruction, PluginInstruction::NewTab(..)));
     assert_snapshot!(format!("{:#?}", new_tab_action));
 }
 

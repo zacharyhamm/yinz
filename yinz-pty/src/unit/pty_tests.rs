@@ -1360,6 +1360,7 @@ fn layout_override_completion_reports_failed_tabs_alongside_successes() {
             tab_cleanup: yinz_bus::screen::OverrideTabCleanup {
                 surplus: vec![TabId::new(9)],
                 reserved: vec![TabId::new(10)],
+                ..Default::default()
             },
             tabs: (0..2)
                 .map(|id| {
@@ -4320,7 +4321,7 @@ fn a_layout_marks_all_adopted_terminals_even_without_agent_records() {
             caption: None,
         };
         pty.adopted_tabs.insert(
-            TabId::new(7),
+            "incoming".into(),
             (
                 vec![adopted(TERMINAL_3, tiled_command.clone())],
                 vec![adopted(TERMINAL_41, floating_command.clone())],
@@ -4338,7 +4339,7 @@ fn a_layout_marks_all_adopted_terminals_even_without_agent_records() {
             false,
             true,
             CLIENT_1,
-            None,
+            Some(layout_reservation(&Arc::new(()), Some("incoming"))),
         )
         .unwrap();
 
@@ -7551,4 +7552,125 @@ fn remote_process_metadata_treats_an_empty_directory_as_unknown() {
     let metadata = pty.get_panes_metadata(&[id]);
     assert_eq!(metadata[&id].cwd, None);
     assert_eq!(metadata[&id].running_command, Some(vec!["sh".to_owned()]));
+}
+
+#[test]
+fn layout_edit_passes_the_file_relative_to_its_directory_once() {
+    let (mut pty, _plugin_rx, _screen_rx) = make_pty_with_screen_receiver(MockOsApi::new());
+    for (input, expected) in [
+        ("sub/note", "note"),
+        ("sub/sub/note", "sub/note"),
+        ("/elsewhere/note", "/elsewhere/note"),
+        ("note", "note"),
+    ] {
+        let mut deferred = vec![];
+        pty.apply_run_instruction(
+            Some(Run::EditFile(input.into(), Some(3), Some("sub".into()))),
+            TerminalAction::RunCommand(RunCommand::default()),
+            &mut deferred,
+        )
+        .unwrap()
+        .unwrap();
+        let TerminalAction::OpenFile(payload) = &deferred[0].terminal_action else {
+            panic!("expected an editor launch")
+        };
+        assert_eq!(payload.path, Path::new(expected));
+        assert_eq!(payload.cwd.as_deref(), Some(Path::new("sub")));
+        assert_eq!(payload.line_number, Some(3));
+    }
+}
+
+fn layout_reservation(tab: &Arc<()>, adoption: Option<&str>) -> NotificationEnd {
+    let mut tx = NotificationEnd::detached();
+    tx.layout_tab = Some(Box::new(yinz_bus::route::LayoutReservation {
+        lifetime: Arc::downgrade(tab),
+        adoption: adoption.map(str::to_owned),
+    }));
+    tx
+}
+
+#[test]
+fn an_ordinary_new_tab_cannot_consume_a_warp_claim_after_tab_id_reuse() {
+    let os = MockOsApi::new();
+    let (mut pty, _plugin_rx, screen_rx) = make_pty_with_screen_receiver(os);
+    let tab = TabId::new(7);
+    let expired = layout_reservation(&Arc::new(()), None);
+    let active = Arc::new(());
+    // The claim takes the direct route to PTY. The previous NewTab, delayed by
+    // plugin loading, can still arrive on that same channel afterwards.
+    pty.adopted_tabs.insert(
+        "incoming".into(),
+        (
+            vec![AdoptedTabTerminal {
+                terminal_id: TERMINAL_41,
+                cmd: RunCommand::default(),
+                held: None,
+                agent: None,
+                agent_input: None,
+                child_exit_status: None,
+                replay: vec![],
+                caption: None,
+            }],
+            vec![],
+        ),
+    );
+    for reservation in [expired, layout_reservation(&active, None)] {
+        let closed = reservation.layout_lifetime().unwrap().upgrade().is_none();
+        pty.spawn_terminals_for_layout(
+            None,
+            TiledPaneLayout::default(),
+            vec![],
+            Some(TerminalAction::RunCommand(RunCommand::default())),
+            HashMap::new(),
+            None,
+            tab,
+            false,
+            true,
+            CLIENT_1,
+            Some(reservation),
+        )
+        .unwrap();
+        assert_eq!(
+            pty.adopted_tabs.len(),
+            1,
+            "the incoming tab must keep its claim"
+        );
+        let received = drain_screen(&screen_rx);
+        if closed {
+            assert!(received.is_empty());
+            assert!(pty.pending_terminal_spawns.is_empty());
+        } else {
+            assert!(received.iter().any(|instruction| matches!(
+                instruction, ScreenInstruction::ApplyLayout(request)
+                    if request.adopted_terminals.is_empty()
+            )));
+        }
+    }
+}
+
+#[test]
+fn a_cancelled_warp_claim_cannot_relaunch_the_transferred_command() {
+    let (mut pty, _plugin_rx, screen_rx) = make_pty_with_screen_receiver(MockOsApi::new());
+    pty.adopted_tabs
+        .insert("replacement".into(), (vec![], vec![]));
+    pty.spawn_terminals_for_layout(
+        None,
+        TiledPaneLayout {
+            run: Some(Run::Command(RunCommand::new("job".into()))),
+            ..Default::default()
+        },
+        vec![],
+        Some(TerminalAction::RunCommand(RunCommand::default())),
+        HashMap::new(),
+        None,
+        TabId::new(7),
+        false,
+        true,
+        CLIENT_1,
+        Some(layout_reservation(&Arc::new(()), Some("cancelled"))),
+    )
+    .unwrap();
+    assert!(pty.adopted_tabs.contains_key("replacement"));
+    assert!(drain_screen(&screen_rx).is_empty());
+    assert!(pty.pending_terminal_spawns.is_empty());
 }

@@ -387,6 +387,8 @@ pub enum PtyInstruction {
     },
     /// Release an unplaced tab before the source gets permission to reclaim it.
     GiveBackAdoptedTab {
+        /// Pending claim to revoke, if the tab made it past initial validation.
+        claim: Option<String>,
         terminals: Vec<(TerminalId, bool)>,
         reason: String,
         placed: crossbeam::channel::Sender<Result<()>>,
@@ -436,9 +438,10 @@ pub enum PtyInstruction {
     /// Sent by Screen immediately before that `NewTab` goes out through the
     /// plugin thread, which is what makes the pairing safe: this is enqueued
     /// first, so it is always here by the time the tab comes back round, and it
-    /// is keyed so that a tab the user opens in the meantime cannot take it.
+    /// uses the tab incarnation so even a delayed request for a recycled tab ID
+    /// cannot take it.
     ClaimAdoptedTab {
-        tab_index: TabId,
+        claim: String,
         terminals: AdoptedTabTerminals,
     },
     ReRunCommandInPane(PaneId, RunCommand, Option<NotificationEnd>),

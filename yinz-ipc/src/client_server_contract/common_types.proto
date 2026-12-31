@@ -357,6 +357,8 @@ message Action {
     PanPaneAction pan_pane = 192;
     FollowPaneCursorAction follow_pane_cursor = 193;
     OpenSessionsAction open_sessions = 194;
+    // A server predating explicit targets must never fall back to replacing the caller.
+    NewInPlacePluginPaneAction targeted_in_place_plugin_pane = 195;
   }
 }
 
@@ -512,6 +514,7 @@ message WriteCharsAction {
 message WriteToPaneIdAction {
   PaneId pane_id = 1;
   repeated uint32 bytes = 2;
+  optional KeyWithModifier key_with_modifier = 3;
 }
 
 message WriteCharsToPaneIdAction {
@@ -752,6 +755,8 @@ message NewInPlacePluginPaneAction {
   bool close_replaced_pane = 4;
   optional uint32 tab_id = 5;
   bool no_focus = 6;
+  // Required for targeted_in_place_plugin_pane.
+  optional PaneId pane_id_to_replace = 7;
 }
 
 message StartOrReloadPluginAction {
@@ -1328,6 +1333,8 @@ message FloatingCoordinate {
 
 message RunCommandAction {
   optional string resume_agent_json = 15;
+  // A pane with an explicit cwd and no program uses the session's configured shell.
+  bool use_default_shell = 16;
   string command = 1;
   repeated string args = 2;
   optional string cwd = 3;

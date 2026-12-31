@@ -256,6 +256,11 @@ fn a_layout_landing_after_the_plugin_went_paneless_drops_its_slot() {
 fn an_override_layout_drops_the_slot_of_a_paneless_plugin() {
     let mut harness = Harness::new();
     harness.paneless(PLUGIN);
+    // Override dispatch reserves the tab before loading its plugins.
+    harness
+        .screen
+        .new_tab(LAYOUT_TAB, (vec![], vec![]), None, None)
+        .unwrap();
 
     harness
         .screen
@@ -272,7 +277,10 @@ fn an_override_layout_drops_the_slot_of_a_paneless_plugin() {
                 plugin_ids: HashMap::from([(headless_run(), vec![PLUGIN])]),
             }],
             vec![],
-            Default::default(),
+            harness
+                .screen
+                .override_tab_cleanup([LAYOUT_TAB], vec![LAYOUT_TAB], vec![])
+                .unwrap(),
             true,
             true,
             CLIENT,

@@ -57,7 +57,7 @@ view!(Shell<'a> => command::RunCommandAction {
     command: &'a str, args: Vec<&'a str>, cwd: Option<&'a str>, direction: Option<Side>,
     hold_on_close: bool, hold_on_start: bool, originating_plugin: Option<Originator<'a>>,
     use_terminal_title: bool, target: ActionTarget<'a>, remote_default_shell: bool
-});
+} private { use_default_shell });
 view!(Unresolved<'a> => actions::UnresolvedLayout {
     layout: &'a str, name: Option<&'a str>, cwd: Option<&'a str>
 } private { layout_dir });
@@ -460,7 +460,7 @@ actions! {
             close_replaced_pane: bool,
             no_focus: bool,
             tab_id: Option<u64>
-        },
+        } private { pane_id_to_replace },
         84 NewNamedTabGroup { name: Option<&'a str> },
         85 NewPane { direction: Option<Side>, pane_name: Option<&'a str>, start_suppressed: bool },
         86 NewStackedPane {
@@ -570,7 +570,7 @@ actions! {
         },
         188 WriteChars { chars: &'a str },
         189 WriteCharsToPaneId { chars: &'a str, pane_id: Pane },
-        190 WriteToPaneId { bytes: EventBytes<'a>, pane_id: Pane },
+        190 WriteToPaneId { bytes: EventBytes<'a>, pane_id: Pane } private { key_with_modifier },
     }
 }
 

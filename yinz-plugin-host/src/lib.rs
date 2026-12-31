@@ -908,8 +908,14 @@ pub fn plugin_thread_main(
                 block_on_first_terminal,
                 should_change_focus_to_new_tab,
                 client_id,
-                completion_tx,
+                mut completion_tx,
             ) => {
+                if completion_tx
+                    .as_mut()
+                    .is_some_and(|tx| tx.cancel_if_layout_closed(tab_id))
+                {
+                    continue;
+                }
                 let startup_started = std::time::Instant::now();
                 log::info!("startup: plugin NewTab tab={tab_id:?} client={client_id} begin");
                 // prefer connected clients so as to avoid opening plugins in the background for
@@ -924,76 +930,37 @@ pub fn plugin_thread_main(
                 };
 
                 let mut plugin_ids = yinz_bus::plugins::LayoutPlugins::new();
-                tab_layout = tab_layout.or_else(|| Some(layout.new_tab().0));
+                let tiled = tab_layout.get_or_insert_with(|| layout.new_tab().0);
                 let mut floating_panes_layout =
                     floating_panes_layout.unwrap_or_else(|| layout.new_tab().1);
 
-                let validation = yinz_runtime::plugin_location::validate_layout_plugins(
-                    tab_layout.as_ref(),
-                    &floating_panes_layout,
+                if let Err(error) = prepare_tab_plugins(
+                    tiled,
+                    &mut floating_panes_layout,
+                    initial_panes.as_deref().unwrap_or_default(),
                     &plugin_aliases,
-                )
-                .and_then(|()| {
-                    for pane in initial_panes.iter().flatten() {
-                        if let CommandOrPlugin::Plugin(plugin) = pane {
-                            yinz_runtime::plugin_location::validate_binding(
-                                plugin,
-                                &plugin_aliases,
-                            )?;
-                        }
-                    }
-                    Ok(())
-                });
-                if let Err(error) = validation {
+                    cwd.as_deref(),
+                ) {
+                    let error = format!("{error:#}");
                     log::error!("{error}");
-                    let mut completion_tx = completion_tx;
                     if let Some(tx) = &mut completion_tx {
                         tx.set_exit_status(1);
-                        tx.set_error_message(error.to_string());
+                        tx.set_error_message(error);
                     }
                     bus.senders
                         .send_to_screen(ScreenInstruction::LayoutSpawnFailed(
                             tab_id,
-                            completion_tx.as_ref().and_then(|tx| tx.agent_tab.clone()),
+                            completion_tx
+                                .as_ref()
+                                .and_then(|tx| tx.layout_lifetime())
+                                .cloned(),
                         ))
                         .context("release rejected layout")
                         .non_fatal();
                     continue;
                 }
 
-                // Match initial_panes plugins to empty slots in the layout
-                if let Some(ref initial_panes_vec) = initial_panes
-                    && let Some(ref mut tiled_layout) = tab_layout
-                {
-                    for initial_pane in initial_panes_vec.iter() {
-                        if let CommandOrPlugin::Plugin(run_plugin_or_alias) = initial_pane
-                            && !tiled_layout.replace_next_empty_slot_with_run(Run::Plugin(
-                                run_plugin_or_alias.clone(),
-                            ))
-                        {
-                            log::warn!("More initial_panes provided than empty slots available");
-                            break;
-                        }
-                        // Skip CommandOrPlugin::Command entries (handled by pty thread)
-                    }
-                }
-
-                if let Some(t) = tab_layout.as_mut() {
-                    t.populate_plugin_aliases_in_layout(&plugin_aliases);
-                    if let Some(cwd) = cwd.as_ref() {
-                        t.add_cwd_to_layout(cwd);
-                    }
-                }
-                for pane in &mut floating_panes_layout {
-                    pane.populate_plugin_aliases(&plugin_aliases);
-                    if let Some(cwd) = cwd.as_ref() {
-                        pane.add_cwd_to_layout(cwd);
-                    }
-                }
-                let extracted_run_instructions = tab_layout
-                    .clone()
-                    .unwrap_or_else(|| layout.new_tab().0)
-                    .extract_run_instructions();
+                let extracted_run_instructions = tiled.extract_run_instructions();
                 let size = Size::default();
                 let mut extracted_floating_plugins: Vec<Option<Run>> = floating_panes_layout
                     .iter()
@@ -2319,6 +2286,47 @@ pub fn plugin_thread_main(
     #[cfg(test)]
     reply_verifier::returning("plugin cleanup");
 
+    Ok(())
+}
+
+/// Resolve every launch before the first plugin is started. The PTY thread
+/// places commands and files in the empty slots that remain.
+fn prepare_tab_plugins(
+    tiled: &mut yinz_types::input::layout::TiledPaneLayout,
+    floating: &mut [yinz_types::input::layout::FloatingPaneLayout],
+    initial: &[CommandOrPlugin],
+    aliases: &PluginAliases,
+    cwd: Option<&std::path::Path>,
+) -> Result<()> {
+    yinz_runtime::plugin_location::validate_layout_plugins(Some(tiled), floating, aliases)
+        .context("invalid layout plugin")?;
+    tiled.populate_plugin_aliases_in_layout(aliases);
+    if let Some(cwd) = cwd {
+        tiled.add_local_cwd(cwd);
+    }
+    for pane in floating {
+        pane.populate_plugin_aliases(aliases);
+        if let Some(cwd) = cwd {
+            pane.add_local_cwd(cwd);
+        }
+    }
+    // Resolve the slot before the alias. A tab or slot directory overrides an
+    // alias default. An explicit plugin directory still wins.
+    for pane in initial {
+        let CommandOrPlugin::Plugin(plugin) = pane else {
+            continue;
+        };
+        yinz_runtime::plugin_location::validate_binding(plugin, aliases)
+            .context("invalid initial plugin")?;
+        let mut plugin = plugin.clone();
+        if let (Some(root), Some(dir)) = (cwd, plugin.get_initial_cwd()) {
+            plugin.add_initial_cwd(&root.join(dir));
+        }
+        let run = tiled
+            .insert_in_empty_slot(Run::Plugin(plugin))
+            .context("the layout has no empty pane for the plugin")?;
+        run.populate_run_plugin_if_needed(aliases);
+    }
     Ok(())
 }
 

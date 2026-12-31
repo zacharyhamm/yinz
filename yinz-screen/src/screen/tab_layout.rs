@@ -29,31 +29,43 @@ impl Screen {
         client_id: ClientId,
         pending: &mut PendingEvents,
     ) -> Result<()> {
+        // Only the original instances can be replaced, closed, or rolled back. A surplus
+        // tab that the user already closed needs no work, even if its ID is in use again.
+        let mut expected = cleanup.lifetimes;
+        let original = |id: &TabId, lifetime: &std::sync::Weak<()>| {
+            self.core
+                .tabs
+                .get(id)
+                .is_some_and(|tab| tab.owns_agent_tab_lifetime(lifetime))
+        };
+        cleanup.surplus.retain(|id| {
+            expected
+                .remove(id)
+                .is_some_and(|lifetime| original(id, &lifetime))
+        });
+        cleanup.reserved.retain(|id| {
+            expected
+                .get(id)
+                .is_some_and(|lifetime| original(id, lifetime))
+        });
         let mut result = (|| {
             let mut projected = HashMap::new();
             anyhow::ensure!(
                 failed_tabs.is_empty(),
                 "Failed to spawn layout for tabs {failed_tabs:?}"
             );
+            anyhow::ensure!(!tab_results.is_empty(), "No tab layouts to apply");
             for tab_result in &tab_results {
                 let id = tab_result.tab_index;
-                if !self.core.tabs.contains_key(&id) {
-                    self.new_tab(
-                        id,
-                        (
-                            tab_result.swap_tiled_layouts.clone().unwrap_or_default(),
-                            tab_result.swap_floating_layouts.clone().unwrap_or_default(),
-                        ),
-                        tab_result.tab_name.clone(),
-                        None,
-                    )?;
-                    cleanup.reserved.push(id);
-                }
+                let lifetime = expected
+                    .remove(&id)
+                    .with_context(|| format!("Unexpected or duplicate layout for tab {id}"))?;
                 let bytes = self
                     .core
                     .tabs
                     .get_mut(&id)
-                    .context("override tab is missing")?
+                    .filter(|tab| tab.owns_agent_tab_lifetime(&lifetime))
+                    .with_context(|| format!("Tab {id} closed while the layout was loading"))?
                     .validate_override_layout(
                         &tab_result.tiled_layout,
                         &tab_result.floating_layouts,
@@ -67,6 +79,7 @@ impl Screen {
                     .with_context(|| format!("Failed to override layout for tab {id}"))?;
                 projected.insert(id, bytes);
             }
+            anyhow::ensure!(expected.is_empty(), "Incomplete set of replacement tabs");
             let mut bytes = projected.values().sum();
             for id in &cleanup.surplus {
                 if let Some(tab) = self.core.tabs.get(id) {
@@ -198,6 +211,7 @@ impl Screen {
         tab_id: TabId,
         layout_failure: Option<(ClientId, &str)>,
     ) -> Result<()> {
+        self.cancel_pending_adoption(tab_id);
         if let Some(tab) = self
             .core
             .tabs
@@ -349,7 +363,7 @@ impl Screen {
         should_change_focus_to_new_tab: bool,
         client_id: ClientId,
         mut completion_tx: Option<NotificationEnd>,
-        blocking_terminal: Option<(TerminalId, NotificationEnd)>,
+        mut blocking_terminal: Option<(TerminalId, NotificationEnd)>,
         pending: &mut PendingEvents,
     ) -> Result<()> {
         log::info!(
@@ -360,20 +374,26 @@ impl Screen {
             .iter()
             .map(|(run, plugins)| (run.clone(), plugins.iter().map(|(id, _)| *id).collect()))
             .collect();
-        if completion_tx
-            .as_ref()
-            .and_then(|c| c.agent_tab.as_ref())
-            .is_some_and(|target| {
-                !self
-                    .core
-                    .tabs
-                    .get(&tab_id)
-                    .is_some_and(|tab| tab.owns_agent_tab_lifetime(&target.lifetime))
-            })
+        let completion = completion_tx
+            .as_mut()
+            .or_else(|| blocking_terminal.as_mut().map(|(_, tx)| tx));
+        if let Some(completion) = completion
+            && let Some(lifetime) = completion.layout_lifetime()
+            && !self
+                .core
+                .tabs
+                .get(&tab_id)
+                .is_some_and(|tab| tab.owns_agent_tab_lifetime(lifetime))
         {
+            completion.set_exit_status(1);
+            completion
+                .set_error_message(format!("Tab {tab_id} closed while the layout was loading"));
+            // A cancelled adoption is handed back by PTY. Closing those IDs
+            // here would terminate the very processes being returned.
             let panes = new_pane_pids
                 .iter()
                 .chain(&new_floating_pane_pids)
+                .filter(|(id, _)| !adopted_terminals.iter().any(|(adopted, ..)| id == adopted))
                 .map(|(id, _)| PaneId::Terminal(*id))
                 .chain(
                     new_plugin_ids
@@ -386,7 +406,9 @@ impl Screen {
             self.discard_spawned_layout_panes(panes, pending);
             return Ok(());
         }
-        // tab_id is a stable identifier from NewTab instruction
+        // From this point the layout owns the adopted terminals. On rejection
+        // the existing fallback below keeps them in the destination.
+        self.warp.pending_tab_claims.remove(&tab_id);
         if let Some(first_terminal_pane) = new_pane_pids.first() {
             if let Some(c) = completion_tx.as_mut() {
                 c.set_affected_pane_id(PaneId::Terminal(first_terminal_pane.0))

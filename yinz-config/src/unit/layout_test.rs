@@ -4764,3 +4764,219 @@ fn tiled_pane_percentages_must_be_positive_and_at_most_one_hundred() {
         );
     }
 }
+
+#[test]
+fn template_launch_flags_survive_a_change_of_host_or_command() {
+    for floating in [false, true] {
+        for (template, change) in [
+            (r#"command="example""#, r#"ssh="work""#),
+            (r#"command="example""#, r#"command="replacement""#),
+            (r#"bubblewrap="/root""#, r#"command="replacement""#),
+        ] {
+            for (flags, suspend, hold) in [
+                ("", true, false),
+                ("start_suspended=false close_on_exit=false", false, true),
+            ] {
+                let mut use_site = format!("job {change} {flags};");
+                if floating {
+                    use_site = format!("floating_panes {{ {use_site} }};");
+                }
+                let source = format!(
+                    r#"layout {{
+                    pane_template name="job" {template} start_suspended=true close_on_exit=true
+                    tab {{ {use_site} }}
+                }}"#
+                );
+                let layout = crate::kdl::layout::from_kdl(&source, None, None, None).unwrap();
+                let (_, tiled, floats) = &layout.tabs[0];
+                let actual = if floating {
+                    &floats[0].run
+                } else {
+                    &tiled.children[0].run
+                };
+                let Some(Run::Command(run)) = actual else {
+                    panic!("{source}")
+                };
+                assert_eq!(run.hold_on_start, suspend, "{source}");
+                assert_eq!(run.hold_on_close, hold, "{source}");
+                assert_eq!(run.target.is_remote(), change.starts_with("ssh"));
+            }
+        }
+    }
+}
+
+#[test]
+fn templates_do_not_discard_a_target_or_launch_a_command_on_a_split() {
+    for body in [
+        r#"pane ssh="  ";"#,
+        r#"pane_template name="t" ssh="host"; t edit="file";"#,
+        r#"pane_template name="t" ssh="host"; floating_panes { t { plugin location="strider"; }; }"#,
+        r#"pane_template name="t" { pane; }; t command="ls";"#,
+    ] {
+        let source = format!("layout {{ {body}\n}}");
+        source.parse::<::kdl::KdlDocument>().unwrap();
+        assert!(
+            crate::kdl::layout::from_kdl(&source, None, None, None).is_err(),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn pane_arguments_and_launch_options_cannot_be_silently_dropped() {
+    for body in [
+        r#"pane command="job" args="--dry-run";"#,
+        r#"pane command="job" command="other";"#,
+        r#"pane command="job" start_suspended=true start_suspended=false;"#,
+        r#"pane_template name="t" cwd="work"; t { args "--dry-run"; }"#,
+        r#"pane_template name="t" command="job"; floating_panes { t { plugin location="strider"; start_suspended true; }; }"#,
+        r#"pane_template name="t" ssh="work"; t { args "--dry-run"; }"#,
+        r#"pane { command "job" "--dry-run"; }"#,
+        r#"pane command="job" { command "other"; }"#,
+        r#"pane command="job" { start_suspended false true; }"#,
+        r#"pane command="job" { start_suspended false; start_suspended true; }"#,
+        r#"pane command="job" ssh="a" { ssh "b"; }"#,
+        r#"pane "start_suspended" command="job";"#,
+        r#"pane plugin="strider";"#,
+        r#"pane { plugin location="strider"; plugin location="tab-bar"; }"#,
+        r#"pane_template name="t" command="job" { start_suspeded true; }; t;"#,
+        r#"pane command="job" { args "-v"; args "--dry-run"; }"#,
+        r#"pane command="job" { args mode="--dry-run"; }"#,
+        r#"floating_panes { pane command="job" { start_suspeded true; }; }"#,
+        r#"pane_template name="t" command="job"; t start_suspeded=true;"#,
+        r#"pane_template name="t" command="job"; floating_panes { t start_suspeded=true; }"#,
+    ] {
+        let source = format!("layout {{ {body}\n}}");
+        source.parse::<::kdl::KdlDocument>().unwrap();
+        assert!(
+            crate::kdl::layout::from_kdl(&source, None, None, None).is_err(),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn template_edit_with_its_own_directory_uses_that_anchor_once() {
+    for base in ["", r#"command="base_cmd""#] {
+        let source = format!(
+            r#"layout cwd="/root" {{
+            pane_template name="t" cwd="base" {base}
+            t edit="file" cwd="sub" line_number=9
+        }}"#
+        );
+        let layout = crate::kdl::layout::from_kdl(&source, None, None, None).unwrap();
+        assert_eq!(
+            layout.tabs[0].1.children[0].run,
+            Some(Run::EditFile(
+                "/root/sub/file".into(),
+                Some(9),
+                Some("/root/sub".into())
+            ))
+        );
+    }
+}
+
+#[test]
+fn a_plugin_inherits_the_panes_directory_unless_it_has_its_own() {
+    for (cwd, expected) in [("", "/root/pane"), (r#"cwd="plugin""#, "/root/plugin")] {
+        let source = format!(
+            r#"layout cwd="/root" {{
+            pane_template name="t" cwd="pane" {{ plugin location="strider" {cwd}; }}
+            pane cwd="pane" {{ plugin location="strider" {cwd}; }}
+            floating_panes {{ t; }}
+        }}"#
+        );
+        let layout = crate::kdl::layout::from_kdl(&source, None, None, None).unwrap();
+        let (_, tiled, floating) = &layout.tabs[0];
+        for run in [&tiled.children[0].run, &floating[0].run] {
+            let Some(Run::Plugin(plugin)) = run else {
+                panic!("{source}")
+            };
+            assert_eq!(plugin.get_initial_cwd(), Some(expected.into()));
+        }
+    }
+}
+
+#[test]
+fn startup_floating_commands_do_not_leak_into_subsequent_tabs() {
+    for declaration in ["default_tab_template", "new_tab_template"] {
+        for tiled in ["pane;", ""] {
+            let source = format!(
+                r#"layout cwd="/repo" {{
+                {declaration} {{
+                    pane name="extra"
+                    floating_panes {{ pane name="repeat"; }}
+                }}
+                {tiled}
+                floating_panes {{ pane command="once"; }}
+            }}"#
+            );
+            let layout = crate::kdl::layout::from_kdl(&source, None, None, None).unwrap();
+            let (_, _, initial) = &layout.tabs[0];
+            let (_, next) = layout.template.as_ref().unwrap();
+            let commands = initial
+                .iter()
+                .filter_map(|pane| match &pane.run {
+                    Some(Run::Command(command)) => Some(command),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(commands.len(), 1, "{source}");
+            assert_eq!(commands[0].command, PathBuf::from("once"));
+            assert_eq!(commands[0].cwd, Some("/repo".into()));
+            assert_eq!(next.len(), 1, "{source}");
+            assert_eq!(next[0].name.as_deref(), Some("repeat"));
+        }
+    }
+}
+
+#[test]
+fn tab_templates_fill_nested_slots_and_keep_explicit_tab_properties() {
+    let source = r#"layout {
+        tab_template name="custom" hide_floating_panes=true {
+            pane {
+                pane
+                children
+            }
+        }
+        custom
+        custom name="mine" user_named=true hide_floating_panes=false
+    }"#;
+    let layout = crate::kdl::layout::from_kdl(source, None, None, None).unwrap();
+    assert!(layout.tabs[0].1.hide_floating_panes);
+    assert!(!layout.tabs[1].1.hide_floating_panes);
+    assert!(layout.tabs[1].1.user_named);
+    for (_, tiled, _) in &layout.tabs {
+        let split = &tiled.children[0];
+        assert_eq!(split.children.len(), 2);
+        assert_eq!(split.external_children_index, None);
+    }
+    let layout = crate::kdl::layout::from_kdl(
+        r#"layout {
+        default_tab_template split_direction="vertical" { pane; children; }
+    }"#,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        layout.template.unwrap().0.children_split_direction,
+        SplitDirection::Vertical
+    );
+}
+
+#[test]
+fn mixing_top_level_floating_panes_with_named_tabs_fails_in_either_order() {
+    for body in [
+        "custom; floating_panes { pane; };",
+        "floating_panes { pane; }; custom;",
+    ] {
+        let source = format!(r#"layout {{ tab_template name="custom" {{ children; }}; {body} }}"#);
+        source.parse::<::kdl::KdlDocument>().unwrap();
+        assert!(
+            crate::kdl::layout::from_kdl(&source, None, None, None).is_err(),
+            "{source}"
+        );
+    }
+}

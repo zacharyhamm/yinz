@@ -292,6 +292,9 @@ fn run_command_is_writable(run_command_action: &RunCommandAction) -> Result<(), 
     if run_command_action.use_terminal_title {
         return Err("`use_terminal_title` has no config spelling");
     }
+    if run_command_action.use_default_shell {
+        return Err("a Run line needs an explicit program");
+    }
     if run_command_action.remote_default_shell {
         return Err("`remote_default_shell` has no config spelling");
     }
@@ -747,7 +750,7 @@ fn spell(value: &Action) -> Result<KdlNode, NotWritable> {
             pane_name,
             near_current_pane: false,
             no_focus: false,
-            borderless: None,
+            borderless,
             tab_id: None,
         } => {
             if run_command_action.direction != *direction {
@@ -758,6 +761,9 @@ fn spell(value: &Action) -> Result<KdlNode, NotWritable> {
             }
             let (node, mut children) = run_command_to_kdl(value, run_command_action)?;
             push_name(&mut children, pane_name);
+            if let Some(borderless) = borderless {
+                children.nodes_mut().push(child("borderless", *borderless));
+            }
             Ok(with_children(node, children))
         },
         Action::NewTiledPane { command: None, .. } => {
@@ -765,7 +771,7 @@ fn spell(value: &Action) -> Result<KdlNode, NotWritable> {
         },
         Action::NewTiledPane { .. } => Err(shape(
             value,
-            "`near_current_pane`, `no_focus`, `borderless` and a tab id have no config spelling",
+            "`near_current_pane`, `no_focus` and a tab id have no config spelling",
         )),
         Action::NewFloatingPane {
             command: Some(run_command_action),
@@ -1229,6 +1235,62 @@ pub fn from_kdl((kdl_action, config_options): (&KdlNode, &Options)) -> Result<Ac
     from_kdl_with(kdl_action, config_options, ConfigRead::Ordinary)
 }
 
+/// An absent option can have a destructive default. Check the whole line before
+/// reading defaults, including duplicated children and misspelled option names.
+fn check_action_options(
+    action: &KdlNode,
+    strings: &[&str],
+    flags: &[&str],
+) -> Result<(), ConfigError> {
+    let name = action.name().value();
+    for entry in action.entries() {
+        if name != "Run" || entry.name().is_some() {
+            return Err(kdl_parsing_error!(
+                format!("Put {name} options in the child block"),
+                entry
+            ));
+        }
+    }
+    let Some(children) = action.children() else {
+        return Ok(());
+    };
+    let mut seen = std::collections::HashSet::new();
+    for child in children.nodes() {
+        let field = child.name().value();
+        if !seen.insert(field) {
+            return Err(kdl_parsing_error!(
+                format!("Duplicate {name} option '{field}'"),
+                child
+            ));
+        }
+        let entry = match child.entries() {
+            [entry] if entry.name().is_none() && child.children().is_none() => Some(entry.value()),
+            _ => None,
+        };
+        let expected = if strings.contains(&field) {
+            if entry.and_then(KdlValue::as_string).is_some() {
+                continue;
+            }
+            "a string"
+        } else if flags.contains(&field) {
+            if entry.and_then(KdlValue::as_bool).is_some() {
+                continue;
+            }
+            "a boolean"
+        } else {
+            return Err(kdl_parsing_error!(
+                format!("Unsupported {name} option '{field}'"),
+                child
+            ));
+        };
+        return Err(kdl_parsing_error!(
+            format!("{name} option '{field}' requires {expected}"),
+            child
+        ));
+    }
+    Ok(())
+}
+
 fn line_cwd(line: &KdlDocument) -> Option<PathBuf> {
     let cwd = kdl_child_string_value_for_entry(line, "cwd")?;
     let current_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -1465,6 +1527,11 @@ pub(crate) fn from_kdl_with(
             parse_kdl_action_u8_arguments!(action_name, action_arguments, kdl_action)
         },
         "NewTab" => {
+            check_action_options(
+                kdl_action,
+                &["layout", "layout_dir", "name", "cwd"],
+                &["layout_unresolved", "should_change_focus_to_new_tab"],
+            )?;
             let Some(line) = action_children.first() else {
                 return Ok(Action::NewTab {
                     layout_source: None,
@@ -1533,7 +1600,20 @@ pub(crate) fn from_kdl_with(
             })
         },
         "OverrideLayout" => {
-            let Some(line) = action_children.first() else {
+            check_action_options(
+                kdl_action,
+                &["layout", "layout_dir", "name", "cwd"],
+                &[
+                    "layout_unresolved",
+                    "retain_existing_terminal_panes",
+                    "retain_existing_plugin_panes",
+                    "apply_only_to_active_tab",
+                ],
+            )?;
+            let Some(line) = action_children
+                .first()
+                .filter(|line| !line.nodes().is_empty())
+            else {
                 return Ok(Action::OverrideLayout {
                     tabs: vec![],
                     retain_existing_terminal_panes: false,
@@ -1664,6 +1744,20 @@ pub(crate) fn from_kdl_with(
                     }
                 }
             }
+            check_action_options(
+                kdl_action,
+                &["name", "cwd", "direction", "x", "y", "width", "height"],
+                &[
+                    "close_on_exit",
+                    "start_suspended",
+                    "floating",
+                    "in_place",
+                    "stacked",
+                    "close_replaced_pane",
+                    "pinned",
+                    "borderless",
+                ],
+            )?;
             let arguments = action_arguments.iter().copied();
             let mut args = kdl_arguments_that_are_strings(arguments)?;
             if args.is_empty() {
@@ -1683,7 +1777,12 @@ pub(crate) fn from_kdl_with(
                 .map(|name_string| name_string.to_string());
             let direction = command_metadata
                 .and_then(|c_m| kdl_child_string_value_for_entry(c_m, "direction"))
-                .and_then(|direction_string| Direction::from_str(direction_string).ok());
+                .map(|value| {
+                    Direction::from_str(value).map_err(|_| {
+                        kdl_parsing_error!(format!("Invalid Run direction '{value}'"), kdl_action)
+                    })
+                })
+                .transpose()?;
             let hold_on_close = command_metadata
                 .and_then(|c_m| kdl_child_bool_value_for_entry(c_m, "close_on_exit"))
                 .map(|close_on_exit| !close_on_exit)
@@ -1703,6 +1802,23 @@ pub(crate) fn from_kdl_with(
             let stacked = command_metadata
                 .and_then(|c_m| kdl_child_bool_value_for_entry(c_m, "stacked"))
                 .unwrap_or(false);
+            if [floating, in_place, stacked]
+                .into_iter()
+                .filter(|flag| *flag)
+                .count()
+                > 1
+            {
+                return Err(kdl_parsing_error!(
+                    "Run can specify only one placement".into(),
+                    kdl_action
+                ));
+            }
+            if close_replaced_pane && !in_place {
+                return Err(kdl_parsing_error!(
+                    "close_replaced_pane requires in_place".into(),
+                    kdl_action
+                ));
+            }
             let run_command_action = RunCommandAction {
                 command: PathBuf::from(command),
                 args,
@@ -1764,7 +1880,7 @@ pub(crate) fn from_kdl_with(
                     pane_name: name,
                     near_current_pane: false,
                     no_focus: false,
-                    borderless: None,
+                    borderless,
                     tab_id: None,
                 })
             }
@@ -1957,21 +2073,20 @@ pub(crate) fn from_kdl_with(
             })
         },
         "MessagePluginId" => {
-            let arguments = action_arguments.iter().copied();
-            let mut args = kdl_arguments_that_are_digits(arguments)?;
-            let plugin_id = if args.is_empty() {
-                None
-            } else {
-                Some(
-                    yinz_types::internal_ids::PluginId::try_from(args.remove(0)).map_err(|_| {
-                        ConfigError::new_kdl_error(
-                            "Plugin id is out of range".to_owned(),
-                            kdl_action.span().offset(),
-                            kdl_action.span().len(),
-                        )
-                    })?,
-                )
+            // A missing id would turn a directed message into a broadcast.
+            let [id] = action_arguments.as_slice() else {
+                return Err(kdl_parsing_error!(
+                    "MessagePluginId requires one plugin id".into(),
+                    kdl_action
+                ));
             };
+            let plugin_id = id
+                .value()
+                .as_i64()
+                .filter(|_| id.name().is_none())
+                .and_then(|id| yinz_types::internal_ids::PluginId::try_from(id).ok())
+                .ok_or_else(|| kdl_parsing_error!("Expected one plugin id in range".into(), id))?;
+            let plugin_id = Some(plugin_id);
 
             let command_metadata = action_children.first();
             let launch_new = false;

@@ -280,7 +280,7 @@ impl Screen {
                 false, // block_on_first_terminal
                 should_change_focus_to_new_tab,
                 client_id,
-                None,
+                Some(self.layout_completion(tab_index, None)?),
             ))?;
         Ok(())
     }
@@ -407,7 +407,7 @@ impl Screen {
                 false, // block_on_first_terminal
                 should_change_focus_to_new_tab,
                 client_id,
-                None,
+                Some(self.layout_completion(tab_index, None)?),
             ))?;
         Ok(tab_index)
     }

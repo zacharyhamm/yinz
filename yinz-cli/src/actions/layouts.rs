@@ -23,18 +23,19 @@ pub(super) fn new_tab(
     config: Option<Config>,
 ) -> Result<Vec<Action>, String> {
     let paths = path_resolution.resolve();
-    let cwd = paths.cwd(cwd);
+    let explicit_cwd = cwd.map(|path| paths.join(path));
+    let cwd = explicit_cwd.clone().or_else(|| paths.default_dir());
+    // The tab owns the root directory. A layout (including the server's
+    // new-tab template) can give the chosen slot its own subdirectory.
     let initial_pane = if let Some(url) = initial_plugin {
-        Some(CommandOrPlugin::Plugin(paths.pane_plugin(
-            &url,
-            None,
-            cwd.clone(),
-        )?))
+        // Resolve file URLs now. The host fills the launch cwd from the slot.
+        let plugin = paths.pane_plugin(&url, None, cwd.clone())?;
+        Some(CommandOrPlugin::Plugin(plugin.with_initial_cwd(None)))
     } else {
         pane_command(
             initial_command,
             Default::default(),
-            cwd.clone(),
+            None,
             None,
             close_on_exit,
             start_suspended,
@@ -42,9 +43,14 @@ pub(super) fn new_tab(
         .map(CommandOrPlugin::Command)
     };
     let initial_panes = initial_pane.map(|pane| vec![pane]);
-    let layout = if let Some(raw_layout) = layout_string {
-        yinz_config::layout::from_str(&raw_layout, "layout-string".to_owned(), None, cwd)
-            .map_err(|e| layout_error_report(e, None))?
+    let mut layout = if let Some(raw_layout) = layout_string {
+        yinz_config::layout::from_str(
+            &raw_layout,
+            "layout-string".to_owned(),
+            None,
+            explicit_cwd.clone(),
+        )
+        .map_err(|e| layout_error_report(e, None))?
     } else if let Some(layout_path) = layout {
         let layout_dir = layout_dir
             // The caller fills in the discovered layout dir; see `actions_from_cli`.
@@ -63,7 +69,7 @@ pub(super) fn new_tab(
             &raw_layout,
             path_to_raw_layout,
             swap_layouts.as_ref().map(|(f, p)| (f.as_str(), p.as_str())),
-            cwd,
+            explicit_cwd.clone(),
         )
         .map_err(|e| layout_error_report(e, Some((&parsed_as, layout_source_name))))?
     } else {
@@ -82,7 +88,15 @@ pub(super) fn new_tab(
             first_pane_unblock_condition,
         }]);
     };
+    // Only --cwd overrides the layout's own root. Resolve relative paths against
+    // the caller once, after parsing, without leaking a local directory to SSH.
+    if explicit_cwd.is_none()
+        && let Some(caller) = &cwd
+    {
+        layout.add_local_cwd(caller);
+    }
     let explicit_tabs = layout.has_tabs();
+    let focused_tab = layout.focused_tab_index;
     let tabs = layout.into_tab_layouts();
     // Respect explicit focus flags. Otherwise, focus the first eligible tab.
     // A template opens as a single tab regardless of its pane's focus setting.
@@ -91,11 +105,20 @@ pub(super) fn new_tab(
     let initial_panes = std::iter::repeat_n(initial_panes, tabs.len());
     for (tab, initial_panes) in tabs.into_iter().zip(initial_panes) {
         let mut tiled = tab.tiled_layout;
+        // Validate all explicit tabs before the client dispatches the first one.
+        if let Some(initial) = &initial_panes {
+            yinz_types::input::actions::validate_initial_panes(&tiled, initial)?;
+        }
         tiled.user_named |= tab.tab_name.is_none() && name.is_some();
-        let focused = !explicit_tabs
-            || tiled
-                .focus
-                .unwrap_or_else(|| std::mem::take(&mut needs_focus));
+        let focused = match focused_tab {
+            Some(position) => tab.tab_index == position,
+            None => {
+                !explicit_tabs
+                    || tiled
+                        .focus
+                        .unwrap_or_else(|| std::mem::take(&mut needs_focus))
+            },
+        };
         actions.push(Action::NewTab {
             layout_source: None,
             unresolved_layout_dir: None,

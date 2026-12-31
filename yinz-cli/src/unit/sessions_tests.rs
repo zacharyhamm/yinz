@@ -150,3 +150,28 @@ fn ansi_index_diagnostic_distinguishes_edge_whitespace() {
         r#"2: " dev" (current)"#
     );
 }
+
+#[test]
+fn session_recovery_commands_keep_the_exact_target_and_do_not_guess_a_pid() {
+    for (name, argument) in [
+        ("dev", "dev"),
+        ("dev tools", "'dev tools'"),
+        ("-work", "-- -work"),
+        ("owner's.test", r#"'owner'\''s.test'"#),
+        ("build\npreview", r#"$'build\npreview'"#),
+    ] {
+        let unresponsive = unresponsive_session_message(name);
+        assert!(
+            unresponsive.contains(&format!("yinz kill-session {argument}`")),
+            "{unresponsive}"
+        );
+        let failed = undeliverable_kill_message(name);
+        assert!(failed.contains("pgrep -af 'yinz --server '`"), "{failed}");
+        for message in [&failed, &unresponsive] {
+            assert!(
+                message.contains(&format!("yinz delete-session --force {argument}`")),
+                "{message}"
+            );
+        }
+    }
+}

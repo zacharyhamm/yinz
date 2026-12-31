@@ -2155,3 +2155,113 @@ fn plugin_directories_survive_session_restore_under_a_global_cwd() {
         }
     }
 }
+
+#[test]
+fn saved_edit_paths_restore_the_same_file_under_a_per_pane_directory() {
+    let pane = PaneLayoutManifest {
+        run: Some(Run::EditFile("file.txt".into(), Some(42), None)),
+        cwd: Some("sub".into()),
+        geom: PaneGeom {
+            rows: Dimension::fixed(20),
+            cols: Dimension::fixed(80),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let manifest = GlobalLayoutManifest {
+        global_cwd: Some("/repo".into()),
+        tabs: vec![(
+            "files".into(),
+            TabLayoutManifest {
+                tiled_panes: vec![pane.clone()],
+                floating_panes: vec![PaneLayoutManifest {
+                    is_borderless: true,
+                    ..pane
+                }],
+                ..Default::default()
+            },
+        )],
+        ..Default::default()
+    };
+    let (raw, _) = serialize_session_layout(manifest).unwrap();
+    let layout = yinz_config::kdl::layout::from_kdl(&raw, None, None, None).unwrap();
+    let (_, tiled, floating) = &layout.tabs[0];
+    let expected = Some(Run::EditFile(
+        "/repo/sub/file.txt".into(),
+        Some(42),
+        Some("/repo/sub".into()),
+    ));
+    assert_eq!(tiled.children[0].run, expected, "{raw}");
+    assert_eq!(floating[0].run, expected, "{raw}");
+    assert_eq!(floating[0].borderless, Some(true));
+}
+
+#[test]
+fn saved_layout_paths_are_literal_even_when_they_look_like_variables() {
+    use yinz_types::input::command::RunCommand;
+    let pane = PaneLayoutManifest {
+        run: Some(Run::Command(RunCommand {
+            command: "/bin/$HOME".into(),
+            args: vec!["$HOME".into()],
+            ..Default::default()
+        })),
+        cwd: Some("$$data".into()),
+        geom: PaneGeom {
+            rows: Dimension::fixed(20),
+            cols: Dimension::fixed(80),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let manifest = GlobalLayoutManifest {
+        global_cwd: Some("/repo/$YINZ_LITERAL_DIR_TEST".into()),
+        tabs: vec![(
+            "files".into(),
+            TabLayoutManifest {
+                tiled_panes: vec![pane.clone()],
+                floating_panes: vec![PaneLayoutManifest {
+                    run: Some(Run::EditFile("$HOME.txt".into(), None, None)),
+                    ..pane
+                }],
+                ..Default::default()
+            },
+        )],
+        ..Default::default()
+    };
+    let (raw, _) = serialize_session_layout(manifest).unwrap();
+    let layout = yinz_config::kdl::layout::from_kdl(&raw, None, None, None).unwrap();
+    let (_, tiled, floating) = &layout.tabs[0];
+    let Some(Run::Command(command)) = &tiled.children[0].run else {
+        panic!("{raw}")
+    };
+    assert_eq!(command.command, PathBuf::from("/bin/$HOME"));
+    assert_eq!(command.args, ["$HOME"]);
+    let cwd = PathBuf::from("/repo/$YINZ_LITERAL_DIR_TEST/$$data");
+    assert_eq!(command.cwd, Some(cwd.clone()));
+    assert_eq!(
+        floating[0].run,
+        Some(Run::EditFile(cwd.join("$HOME.txt"), None, Some(cwd)))
+    );
+}
+
+#[test]
+fn saved_new_tab_template_keeps_floating_panes_hidden() {
+    let source = r#"layout {
+        new_tab_template hide_floating_panes=true {
+            pane
+            floating_panes { pane name="monitor"; }
+        }
+    }"#;
+    let layout = yinz_config::kdl::layout::from_kdl(source, None, None, None).unwrap();
+    assert!(layout.template.as_ref().unwrap().0.hide_floating_panes);
+    let (saved, _) = serialize_session_layout(GlobalLayoutManifest {
+        default_layout: Box::new(layout),
+        ..Default::default()
+    })
+    .unwrap();
+    let restored = yinz_config::kdl::layout::from_kdl(&saved, None, None, None).unwrap();
+    assert!(
+        restored.template.as_ref().unwrap().0.hide_floating_panes,
+        "{saved}"
+    );
+}

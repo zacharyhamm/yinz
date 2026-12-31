@@ -324,16 +324,23 @@ fn dispatch_action(
                 ))
                 .with_context(err_context)?;
         },
-        Action::WriteToPaneId { bytes, pane_id } => {
+        Action::WriteToPaneId {
+            bytes,
+            pane_id,
+            key_with_modifier,
+        } => {
             senders
                 .send_to_screen(ScreenInstruction::ClearScroll(Some(pane_id), client_id))
                 .with_context(err_context)?;
+            let completion = Some(NotificationEnd::new(completion_tx));
+            let instruction = match key_with_modifier {
+                Some(key) => {
+                    ScreenInstruction::WriteKeyToPaneId(Some(key), bytes, true, pane_id, completion)
+                },
+                None => ScreenInstruction::WriteToPaneId(bytes, pane_id, completion),
+            };
             senders
-                .send_to_screen(ScreenInstruction::WriteToPaneId(
-                    bytes,
-                    pane_id,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(instruction)
                 .with_context(err_context)?;
         },
         Action::WriteCharsToPaneId { chars, pane_id } => {
@@ -1637,6 +1644,7 @@ fn dispatch_action(
                 .with_context(err_context)?;
         },
         Action::NewInPlacePluginPane {
+            pane_id_to_replace,
             plugin: run_plugin,
             pane_name: name,
             skip_cache,
@@ -1644,7 +1652,7 @@ fn dispatch_action(
             no_focus,
             tab_id,
         } => {
-            if let Some(pane_id) = pane_id {
+            if let Some(pane_id) = pane_id_to_replace.or(pane_id) {
                 senders
                     .send_to_screen(ScreenInstruction::NewInPlacePluginPane(Box::new(
                         NewInPlacePluginPaneRequest {

@@ -778,3 +778,112 @@ fn saved_agent_command_keeps_the_provider_environment_it_was_launched_with() {
         assert_eq!(saved(&["env-agent"], &running), running);
     });
 }
+
+#[test]
+fn editor_commands_with_flags_are_not_rewritten_as_filenames() {
+    for (editor, args) in [
+        ("hx", vec!["--health"]),
+        ("nvim", vec!["+terminal"]),
+        ("vim", vec!["+4", "-R"]),
+        ("helix", vec!["-"]),
+    ] {
+        let pane = make_command_pane(crate::TerminalId::new(1), editor, args.clone());
+        let mut session = session_with_editor(editor, vec![pane]);
+        session.detect_editor_panes();
+        assert!(
+            matches!(get_first_tiled_run(&session), Some(Run::Command(command)) if command.args == args)
+        );
+    }
+}
+
+#[test]
+fn saved_ssh_templates_do_not_pick_up_a_local_directory_before_their_first_launch() {
+    let id = TerminalId::new(1);
+    let source = r#"layout {
+        new_tab_template {
+            pane ssh="host"
+            pane command="local" cwd="src"
+            floating_panes { pane command="git" ssh="host" cwd="work"; }
+        }
+        tab { pane; }
+    }"#;
+    let layout = yinz_config::kdl::layout::from_kdl(source, None, None, None).unwrap();
+    let mut session = SessionLayoutMetadata::new(Box::new(layout));
+    session.add_tab(
+        "local".into(),
+        true,
+        false,
+        false,
+        vec![make_command_pane(id, "sh", vec![])],
+        vec![],
+    );
+    session.set_layout_dirs(Path::new("/server"), Some(Path::new("startup")));
+    session.update_terminal_cwds(HashMap::from([(id, "/local/repo".into())]));
+    let (saved, _) =
+        yinz_session::session_serialization::serialize_session_layout(session.into()).unwrap();
+    let restored = yinz_config::kdl::layout::from_kdl(&saved, None, None, None).unwrap();
+    let (tiled, floating) = restored.template.unwrap();
+    assert_eq!(
+        tiled.children[0].run.as_ref().unwrap().get_cwd(),
+        None,
+        "{saved}"
+    );
+    assert_eq!(
+        tiled.children[1].run.as_ref().unwrap().get_cwd(),
+        Some("/server/startup/src".into()),
+        "{saved}"
+    );
+    assert_eq!(
+        floating[0].run.as_ref().unwrap().get_cwd(),
+        Some("work".into()),
+        "{saved}"
+    );
+    assert!(saved.contains("/local/repo"), "{saved}");
+}
+
+#[test]
+fn ssh_swap_steps_are_independent_of_live_local_directories() {
+    for step in [
+        r#"swap_tiled_layout { tab { pane { pane ssh="host"; }; }; }"#,
+        r#"swap_floating_layout { floating_panes { pane ssh="host"; }; }"#,
+    ] {
+        let source = format!("layout {{ {step}; tab {{ pane; }}; }}");
+        let layout = yinz_config::kdl::layout::from_kdl(&source, None, None, None).unwrap();
+        let mut session = SessionLayoutMetadata::new(Box::new(layout));
+        let id = TerminalId::new(1);
+        session.add_tab(
+            "local".into(),
+            true,
+            false,
+            false,
+            vec![make_command_pane(id, "sh", vec![])],
+            vec![],
+        );
+        session.update_terminal_cwds(HashMap::from([(id, "/local".into())]));
+        assert_eq!(session.global_cwd, None);
+        let (saved, _) =
+            yinz_session::session_serialization::serialize_session_layout(session.into()).unwrap();
+        let restored = yinz_config::kdl::layout::from_kdl(&saved, None, None, None).unwrap();
+        let mut runs = restored
+            .swap_tiled_layouts
+            .iter()
+            .flat_map(|(steps, _)| {
+                steps
+                    .values()
+                    .flat_map(TiledPaneLayout::extract_run_instructions)
+            })
+            .flatten()
+            .collect::<Vec<_>>();
+        runs.extend(
+            restored
+                .swap_floating_layouts
+                .iter()
+                .flat_map(|(steps, _)| {
+                    steps.values().flatten().filter_map(|pane| pane.run.clone())
+                }),
+        );
+        assert_eq!(runs.len(), 1, "{saved}");
+        assert!(runs[0].is_remote());
+        assert_eq!(runs[0].get_cwd(), None, "{saved}");
+    }
+}

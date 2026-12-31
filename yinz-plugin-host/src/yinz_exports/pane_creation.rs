@@ -122,6 +122,7 @@ fn command_action_with_resolved_cwd(
         return None;
     }
     Some(RunCommandAction {
+        use_default_shell: false,
         command: command_to_run.path,
         args: command_to_run.args,
         cwd: command_to_run.cwd,

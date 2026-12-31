@@ -3,7 +3,8 @@
 use insta::assert_snapshot;
 use yinz_cli::args::CliAction;
 use yinz_integration_tests::{
-    claim_first_terminal_and_wait_for_prompt, col, keys, normalized, runner::CliClientHandle,
+    claim_first_terminal_and_wait_for_prompt, col, keys, normalized,
+    runner::{new_pane_cli_action, CliClientHandle},
     split_right_and_wait_for_prompt, start_yinz, tab_bar_shows_no_lone_pane_id, Size, TestRunner,
     TestSession, PROMPT, TERMINAL_SIZE,
 };
@@ -47,7 +48,13 @@ fn cli_pipe(plugin: Option<&str>, payload: Option<&str>) -> CliAction {
     }
 }
 
-fn pipe_recipient_session() -> (yinz_integration_tests::TestSession, String) {
+fn pipe_recipient_session() -> (TestSession, String) {
+    let (session, url, _) = pipe_recipient_session_with_terminal();
+    (session, url)
+}
+
+fn pipe_recipient_session_with_terminal(
+) -> (TestSession, String, yinz_integration_tests::FakePtyHandle) {
     let root = tempfile::tempdir_in(yinz_integration_tests::test_env::init())
         .unwrap()
         .into_path();
@@ -71,7 +78,7 @@ permissions "ReadCliPipes" "ChangeApplicationState""#,
     yinz.wait_until("pipe session ready", |grid| {
         grid.contains("PIPE SESSION READY")
     });
-    (yinz, url)
+    (yinz, url, terminal)
 }
 
 #[test]
@@ -633,20 +640,34 @@ fn a_blocking_new_tab_waits_for_its_command_and_not_for_another_pane_of_the_layo
 
 #[test]
 fn a_blocking_new_tab_without_room_for_its_command_is_refused() {
-    let mut yinz = start_yinz();
-    claim_first_terminal_and_wait_for_prompt(&yinz);
-    let (status, printed) = yinz.run_cli_action_reporting(new_tab(
-        Some(r#"layout { tab { pane command="server"; }; tab; }"#),
-        &["blocking-command"],
-        false,
-    ));
-    assert_eq!(status, 2, "{printed}");
-    assert!(
-        printed.contains("the layout has no empty pane for the command"),
-        "{printed}"
-    );
-    yinz.assert_no_pty_spawn();
-    assert_eq!(tab_count(&yinz), 1);
+    // Explicit layouts are now rejected by the CLI. Only the server knows this template.
+    let mut yinz = TestRunner::new(TERMINAL_SIZE)
+        .with_layout(yinz_types::data::LayoutInfo::Stringified(
+            r#"layout { new_tab_template { pane command="server"; }; tab { pane; }; }"#.into(),
+        ))
+        .start();
+    yinz.expect_pty_spawn().output(b"INITIAL TAB READY\r\n");
+    yinz.wait_until("initial tab loaded", |grid| {
+        grid.contains("INITIAL TAB READY")
+    });
+    for blocking in [false, true] {
+        let mut action = new_tab(None, &["requested"], false);
+        let CliAction::NewTab {
+            block_until_exit, ..
+        } = &mut action
+        else {
+            unreachable!()
+        };
+        *block_until_exit = blocking;
+        let (status, printed) = yinz.run_cli_action_reporting(action);
+        assert_eq!(status, 2, "{printed}");
+        assert!(
+            printed.contains("the layout has no empty pane for the command"),
+            "{printed}"
+        );
+        yinz.assert_no_pty_spawn();
+        assert_eq!(tab_count(&yinz), 1);
+    }
     yinz.quit();
 }
 
@@ -1316,40 +1337,11 @@ fn list_panes_json_reports_each_panes_command_and_cwd() {
     for index in 1..=3 {
         let command = format!("listed-{index}");
         let cwd = format!("/work/listed-{index}");
-        yinz.run_cli_action(CliAction::NewPane {
-            direction: None,
-            command: vec![command.clone()],
-            remote_host: None,
-            plugin: None,
-            cwd: Some(cwd.clone().into()),
-            floating: false,
-            in_place: false,
-            close_replaced_pane: false,
-            pane_id: None,
-            name: None,
-            close_on_exit: false,
-            start_suspended: false,
-            configuration: None,
-            configuration_json: None,
-            skip_plugin_cache: false,
-            x: None,
-            y: None,
-            width: None,
-            height: None,
-            pinned: None,
-            overlay: None,
-            modal: None,
-            stacked: false,
-            blocking: false,
-            block_until_exit: false,
-            block_until_exit_success: false,
-            block_until_exit_failure: false,
-            unblock_condition: None,
-            near_current_pane: false,
-            no_focus: false,
-            borderless: None,
-            tab_id: None,
-        });
+        let mut request = new_pane_cli_action(&[&command], false, false, false, false);
+        if let CliAction::NewPane { cwd: dir, .. } = &mut request {
+            *dir = Some(cwd.clone().into());
+        }
+        assert_eq!(yinz.run_cli_action(request), 0);
         let pane = yinz.expect_pty_spawn();
         expected.push((pane.terminal_id().get(), command, cwd));
     }
@@ -1572,4 +1564,161 @@ fn legacy_scheme_pipe_refused_without_loading_or_modifying_source() {
         grid.contains("STILL LIVE")
     });
     session.quit();
+}
+
+#[test]
+fn send_keys_translates_escape_for_a_targeted_legacy_terminal_and_keeps_raw_bytes() {
+    let mut yinz = start_yinz();
+    let terminal = claim_first_terminal_and_wait_for_prompt(&yinz);
+    let pane_id = Some(format!("terminal_{}", terminal.terminal_id()));
+    let sent = yinz.run_cli_action_reporting(CliAction::SendKeys {
+        keys: vec!["Esc".into(), "x".into()],
+        pane_id: pane_id.clone(),
+    });
+    assert_eq!(sent.0, 0, "{sent:?}");
+    terminal.wait_for_stdin("legacy Escape then x", |stdin| stdin == b"\x1bx");
+    let sent = yinz.run_cli_action_reporting(CliAction::Write {
+        bytes: b"\x1b[27;1u".to_vec(),
+        pane_id,
+    });
+    assert_eq!(sent.0, 0, "{sent:?}");
+    terminal.wait_for_stdin("the literal CSI sequence", |stdin| {
+        stdin == b"\x1bx\x1b[27;1u"
+    });
+    yinz.quit();
+}
+
+#[test]
+fn send_keys_translates_escape_for_a_targeted_kitty_terminal() {
+    let mut yinz = start_yinz();
+    let terminal = claim_first_terminal_and_wait_for_prompt(&yinz);
+    terminal.disable_echo();
+    terminal.output(b"\x1b[>1u\x1b[?u");
+    let before =
+        terminal.wait_for_stdin("Kitty mode enabled", |bytes| bytes.ends_with(b"\x1b[?1u"));
+    let sent = yinz.run_cli_action_reporting(CliAction::SendKeys {
+        keys: vec!["Esc".into()],
+        pane_id: Some(format!("terminal_{}", terminal.terminal_id())),
+    });
+    assert_eq!(sent.0, 0, "{sent:?}");
+    let received = terminal.wait_for_stdin("the Escape key", |bytes| bytes.len() > before.len());
+    assert_eq!(&received[before.len()..], b"\x1b[27;1u");
+    yinz.quit();
+}
+
+#[test]
+fn new_pane_with_just_a_directory_uses_the_servers_shell() {
+    let mut yinz = TestRunner::new(TERMINAL_SIZE)
+        .with_config(r#"default_shell "/custom/shell""#)
+        .start();
+    claim_first_terminal_and_wait_for_prompt(&yinz);
+    let mut request = new_pane_cli_action(&[], false, false, false, false);
+    if let CliAction::NewPane { cwd, .. } = &mut request {
+        *cwd = Some("/requested/path".into());
+    }
+    assert_eq!(yinz.run_cli_action(request), 0);
+    let shell = yinz.expect_pty_spawn().run_command();
+    assert_eq!(shell.command, std::path::Path::new("/custom/shell"));
+    assert_eq!(shell.cwd, Some("/requested/path".into()));
+    yinz.quit();
+}
+
+#[test]
+fn an_in_place_plugin_closes_only_the_explicitly_requested_terminal() {
+    let (mut yinz, _, target) = pipe_recipient_session_with_terminal();
+    assert_eq!(
+        yinz.run_cli_action(new_pane_cli_action(&["caller"], false, false, false, false)),
+        0
+    );
+    let caller = yinz.expect_pty_spawn();
+    let mut request = new_pane_cli_action(&[], false, false, false, false);
+    if let CliAction::NewPane {
+        plugin,
+        in_place,
+        close_replaced_pane,
+        pane_id,
+        ..
+    } = &mut request
+    {
+        *plugin = Some("recipient".into());
+        *in_place = true;
+        *close_replaced_pane = true;
+        *pane_id = Some(format!("terminal_{}", target.terminal_id()));
+    }
+    let mut missing = request.clone();
+    if let CliAction::NewPane { pane_id, .. } = &mut missing {
+        *pane_id = Some("terminal_999999".into());
+    }
+    assert_ne!(yinz.run_cli_action_in_pane(missing, &caller), 0);
+    let panes = pipe_panes(&yinz);
+    assert_eq!(panes.len(), 2);
+    assert!(panes.iter().all(|p| !p.pane_info.is_plugin()));
+
+    assert_eq!(yinz.run_cli_action_in_pane(request, &caller), 0);
+    target.wait_for_exit();
+    yinz.wait_until("recipient replaces the requested pane", |_| {
+        let panes = pipe_panes(&yinz);
+        panes.len() == 2 && panes.iter().any(|p| p.pane_info.is_plugin())
+    });
+    let remaining = pipe_panes(&yinz)
+        .into_iter()
+        .find(|p| !p.pane_info.is_plugin())
+        .unwrap();
+    assert_eq!(
+        remaining.pane_info.id.legacy_parts(),
+        (caller.terminal_id().get(), false)
+    );
+    yinz.quit();
+}
+
+#[test]
+fn a_new_tabs_initial_command_runs_in_its_layout_directory() {
+    let mut yinz = start_yinz();
+    claim_first_terminal_and_wait_for_prompt(&yinz);
+    let mut action = new_tab(
+        Some(r#"layout cwd="/project" { pane cwd="source"; }"#),
+        &["pwd"],
+        false,
+    );
+    let CliAction::NewTab {
+        block_until_exit, ..
+    } = &mut action
+    else {
+        unreachable!()
+    };
+    *block_until_exit = false;
+    assert_eq!(yinz.run_cli_action(action), 0);
+    let command = yinz.expect_pty_spawn().run_command();
+    assert_eq!(command.command, std::path::Path::new("pwd"));
+    assert_eq!(command.cwd, Some("/project/source".into()));
+    yinz.quit();
+}
+
+#[test]
+fn a_new_tabs_initial_command_uses_the_server_templates_subdirectory() {
+    let mut yinz = TestRunner::new(TERMINAL_SIZE)
+        .with_layout(yinz_types::data::LayoutInfo::Stringified(
+            r#"layout { new_tab_template { pane cwd="source"; }; tab { pane; }; }"#.into(),
+        ))
+        .start();
+    yinz.expect_pty_spawn().output(b"INITIAL TAB READY\r\n");
+    yinz.wait_until("initial tab loaded", |grid| {
+        grid.contains("INITIAL TAB READY")
+    });
+    let mut action = new_tab(None, &["pwd"], false);
+    let CliAction::NewTab {
+        cwd,
+        block_until_exit,
+        ..
+    } = &mut action
+    else {
+        unreachable!()
+    };
+    *cwd = Some("/project".into());
+    *block_until_exit = false;
+    assert_eq!(yinz.run_cli_action(action), 0);
+    let command = yinz.expect_pty_spawn().run_command();
+    assert_eq!(command.command, std::path::Path::new("pwd"));
+    assert_eq!(command.cwd, Some("/project/source".into()));
+    yinz.quit();
 }

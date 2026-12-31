@@ -364,11 +364,15 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                 }
             },
             PtyInstruction::GiveBackAdoptedTab {
+                claim,
                 terminals,
                 reason,
                 placed,
                 hold: _hold,
             } => {
+                if let Some(claim) = claim {
+                    pty.adopted_tabs.remove(&claim);
+                }
                 let error = pty.return_failed_adoption(terminals, anyhow!(reason));
                 let _ = placed.send(Err(error));
             },
@@ -435,11 +439,8 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                     let _ = response_channel.send(Err(error));
                 }
             },
-            PtyInstruction::ClaimAdoptedTab {
-                tab_index,
-                terminals,
-            } => {
-                pty.adopted_tabs.insert(tab_index, terminals);
+            PtyInstruction::ClaimAdoptedTab { claim, terminals } => {
+                pty.adopted_tabs.insert(claim, terminals);
             },
             PtyInstruction::ReRunCommandInPane(pane_id, run_command, completion_tx) => {
                 if let Some((run_command, _completion_tx)) =

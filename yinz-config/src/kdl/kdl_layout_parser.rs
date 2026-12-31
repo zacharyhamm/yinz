@@ -516,8 +516,36 @@ impl<'a> KdlLayoutParser<'a> {
         Ok(PluginUserConfiguration::new(configuration))
     }
     fn parse_args(&self, pane_node: &KdlNode) -> Result<Option<Vec<String>>, ConfigError> {
-        match kdl_get_child!(pane_node, "args") {
+        if let Some(property) = pane_node.get("args") {
+            return Err(kdl_parsing_error!(
+                r#"Use a child block for command arguments, e.g. { args "-h" "-v"; }"#.into(),
+                property
+            ));
+        }
+        let mut args = pane_node
+            .children()
+            .into_iter()
+            .flat_map(|doc| doc.nodes())
+            .filter(|child| kdl_name!(child) == "args");
+        match args.next() {
             Some(kdl_args) => {
+                if let Some(duplicate) = args.next() {
+                    return Err(kdl_parsing_error!(
+                        "Put all arguments in a single args node".into(),
+                        duplicate
+                    ));
+                }
+                if kdl_args.children().is_some()
+                    || kdl_args
+                        .entries()
+                        .iter()
+                        .any(|entry| entry.name().is_some())
+                {
+                    return Err(kdl_parsing_error!(
+                        "args requires positional strings".into(),
+                        kdl_args
+                    ));
+                }
                 if kdl_args.entries().is_empty() {
                     return Err(kdl_parsing_error!("args cannot be empty and should contain one or more command arguments (eg. args \"-h\" \"-v\")".to_string(), kdl_args));
                 }
@@ -562,9 +590,9 @@ impl<'a> KdlLayoutParser<'a> {
                     pane_node
                 ));
             }
-            return Ok(Some(PaneTarget::Ssh {
-                host: host.to_owned(),
-            }));
+            return PaneTarget::ssh(host)
+                .map(Some)
+                .map_err(|error| kdl_parsing_error!(error, pane_node));
         }
         if let Some(root) = bubblewrap {
             return PaneTarget::bubblewrap(&root)
@@ -623,12 +651,39 @@ impl<'a> KdlLayoutParser<'a> {
         let sandboxed = [base, other].iter().any(
             |run| matches!(run, Some(Run::Command(command)) if command.target.is_bubblewrap()),
         );
-        let merged = Run::merge(base, other);
+        let mut merged = Run::merge(base, other);
+        if matches!(base, Some(Run::Command(command)) if command.target.is_remote())
+            && !matches!(merged, Some(Run::Command(_)))
+        {
+            return Err(kdl_parsing_error!(
+                "An SSH pane template cannot launch a local editor or plugin".into(),
+                node
+            ));
+        }
         if sandboxed && !matches!(merged, Some(Run::Command(_))) {
             return Err(kdl_parsing_error!(
                 "a bubblewrap pane must run a command".to_owned(),
                 node
             ));
+        }
+        self.apply_line_number(node, &mut merged)?;
+        // A consumer can specify launch flags or arguments without repeating
+        // the template's program. Validate against the final run in either pane kind.
+        let args = self.parse_args(node)?;
+        let close_on_exit = kdl_get_bool_property_or_child_value_with_error!(node, "close_on_exit");
+        let start_suspended =
+            kdl_get_bool_property_or_child_value_with_error!(node, "start_suspended");
+        self.assert_no_bare_attributes_in_pane_node(
+            matches!(&merged, Some(Run::Command(cmd)) if !cmd.command.as_os_str().is_empty()),
+            &args,
+            &close_on_exit,
+            &start_suspended,
+            node,
+        )?;
+        if let Some(run) = merged.as_mut() {
+            run.add_args(args);
+            run.add_close_on_exit(close_on_exit);
+            run.add_start_suspended(start_suspended);
         }
         Ok(merged)
     }
@@ -678,11 +733,86 @@ impl<'a> KdlLayoutParser<'a> {
         Ok(())
     }
 
+    /// A launch field in the title line and a child of the same name are two
+    /// separate KDL nodes. Never silently take just one command, host or policy.
+    fn check_launch_fields(&self, pane: &KdlNode) -> Result<(), ConfigError> {
+        let is_launch_field = |name: &str| {
+            matches!(
+                name,
+                "command"
+                    | "edit"
+                    | "line_number"
+                    | "agent"
+                    | "start_suspended"
+                    | "close_on_exit"
+                    | "ssh"
+                    | "bubblewrap"
+                    | "cwd"
+                    | "plugin"
+            )
+        };
+        let mut seen = HashSet::new();
+        for entry in pane.entries() {
+            let Some(name) = entry.name() else {
+                return Err(kdl_parsing_error!(
+                    "Pane properties require a name".into(),
+                    entry
+                ));
+            };
+            if is_launch_field(name.value()) && !seen.insert(name.value()) {
+                return Err(kdl_parsing_error!(
+                    format!("Duplicate pane option '{name}'"),
+                    entry
+                ));
+            }
+            if name.value() == "plugin" {
+                return Err(kdl_parsing_error!(
+                    "Use a plugin child with a location".into(),
+                    entry
+                ));
+            }
+        }
+        for node in pane
+            .children()
+            .into_iter()
+            .flat_map(|children| children.nodes())
+        {
+            let name = kdl_name!(node);
+            if self.pane_templates.contains_key(name) {
+                continue;
+            }
+            if !self.is_a_valid_pane_property(name) && !self.is_a_valid_floating_pane_property(name)
+            {
+                return Err(kdl_parsing_error!(
+                    format!("Unknown pane property: {name}"),
+                    node
+                ));
+            }
+            if !is_launch_field(name) {
+                continue;
+            }
+            if !seen.insert(name) {
+                return Err(kdl_parsing_error!(
+                    format!("Duplicate pane option '{name}'"),
+                    node
+                ));
+            }
+            if name != "plugin" && (node.entries().len() > 1 || node.children().is_some()) {
+                return Err(kdl_parsing_error!(
+                    format!("Pane option '{name}' takes a single value"),
+                    node
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn parse_pane_command(
         &self,
         pane_node: &KdlNode,
         is_template: bool,
     ) -> Result<Option<Run>, ConfigError> {
+        self.check_launch_fields(pane_node)?;
         let resume_agent = kdl_get_string_property_or_child_value_with_error!(pane_node, "agent")
             .map(|value| {
                 serde_json::from_str::<yinz_types::input::command::ResumableAgent>(value).map_err(
@@ -714,7 +844,7 @@ impl<'a> KdlLayoutParser<'a> {
             kdl_get_bool_property_or_child_value_with_error!(pane_node, "start_suspended");
         if !is_template && !target.as_ref().is_some_and(PaneTarget::is_bubblewrap) {
             self.assert_no_bare_attributes_in_pane_node(
-                &command,
+                command.is_some(),
                 &args,
                 &close_on_exit,
                 &start_suspended,
@@ -734,7 +864,9 @@ impl<'a> KdlLayoutParser<'a> {
                 cwd,
                 args: args.unwrap_or_default(),
                 hold_on_start,
-                hold_on_close: close_on_exit.map(|c| !c).unwrap_or(false),
+                // Bubblewrap requires a command after template expansion, so it
+                // has the usual command policy even before the program is known.
+                hold_on_close: target.is_bubblewrap() && hold_on_close,
                 remote_default_shell: target.is_remote(),
                 target,
                 ..Default::default()
@@ -766,37 +898,33 @@ impl<'a> KdlLayoutParser<'a> {
         &self,
         kdl_node: &KdlNode,
     ) -> Result<Option<Run>, ConfigError> {
-        let mut run = self.parse_pane_command(kdl_node, false)?;
-        if let Some(plugin_block) = kdl_get_child!(kdl_node, "plugin") {
-            let has_non_cwd_run_prop = run.map(|r| !matches!(r, Run::Cwd(_))).unwrap_or(false);
-            if has_non_cwd_run_prop {
-                return Err(ConfigError::new_layout_kdl_error(
-                    "Cannot have both a command/edit and a plugin block for a single pane".into(),
-                    plugin_block.span().offset(),
-                    plugin_block.span().len(),
-                ));
-            }
-            run = self.parse_plugin_block(plugin_block)?;
-        }
-        Ok(run)
+        self.parse_pane_run(kdl_node, false)
     }
     fn parse_command_plugin_or_edit_block_for_template(
         &self,
         kdl_node: &KdlNode,
     ) -> Result<Option<Run>, ConfigError> {
-        let mut run = self.parse_pane_command(kdl_node, true)?;
-        if let Some(plugin_block) = kdl_get_child!(kdl_node, "plugin") {
-            let has_non_cwd_run_prop = run.map(|r| !matches!(r, Run::Cwd(_))).unwrap_or(false);
-            if has_non_cwd_run_prop {
-                return Err(ConfigError::new_layout_kdl_error(
-                    "Cannot have both a command/edit and a plugin block for a single pane".into(),
-                    plugin_block.span().offset(),
-                    plugin_block.span().len(),
-                ));
-            }
-            run = self.parse_plugin_block(plugin_block)?;
+        self.parse_pane_run(kdl_node, true)
+    }
+
+    fn parse_pane_run(
+        &self,
+        kdl_node: &KdlNode,
+        is_template: bool,
+    ) -> Result<Option<Run>, ConfigError> {
+        let run = self.parse_pane_command(kdl_node, is_template)?;
+        let Some(plugin_block) = kdl_get_child!(kdl_node, "plugin") else {
+            return Ok(run);
+        };
+        if !matches!(run, None | Some(Run::Cwd(_))) {
+            return Err(ConfigError::new_layout_kdl_error(
+                "Cannot have both a command/edit and a plugin block for a single pane".into(),
+                plugin_block.span().offset(),
+                plugin_block.span().len(),
+            ));
         }
-        Ok(run)
+        // As with a cwd-only template, the plugin's own directory takes precedence.
+        Ok(Run::merge(&run, &self.parse_plugin_block(plugin_block)?))
     }
     fn parse_pane_tabs(
         &self,
@@ -1129,6 +1257,7 @@ impl<'a> KdlLayoutParser<'a> {
         match pane_template {
             PaneOrFloatingPane::Pane(mut pane_template)
             | PaneOrFloatingPane::Either(mut pane_template) => {
+                self.assert_valid_pane_properties(kdl_node)?;
                 let borderless =
                     kdl_get_bool_property_or_child_value_with_error!(kdl_node, "borderless");
                 let focus = kdl_get_bool_property_or_child_value_with_error!(kdl_node, "focus");
@@ -1138,11 +1267,6 @@ impl<'a> KdlLayoutParser<'a> {
                     kdl_get_bool_property_or_child_value_with_error!(kdl_node, "stacked");
                 let is_expanded_in_stack =
                     kdl_get_bool_property_or_child_value_with_error!(kdl_node, "expanded");
-                let args = self.parse_args(kdl_node)?;
-                let close_on_exit =
-                    kdl_get_bool_property_or_child_value_with_error!(kdl_node, "close_on_exit");
-                let start_suspended =
-                    kdl_get_bool_property_or_child_value_with_error!(kdl_node, "start_suspended");
                 let split_size = self.parse_split_size(kdl_node)?;
                 let run = self.parse_command_plugin_or_edit_block_for_template(kdl_node)?;
                 let exclude_from_sync =
@@ -1150,14 +1274,6 @@ impl<'a> KdlLayoutParser<'a> {
 
                 // Read before the consumer's panes take the place of the `children` node.
                 let template_slot = pane_template.external_children_index;
-                self.assert_no_bare_attributes_in_pane_node_with_template(
-                    &run,
-                    &pane_template.run,
-                    &args,
-                    &close_on_exit,
-                    &start_suspended,
-                    kdl_node,
-                )?;
                 let children_node = self.insert_children_to_pane_template(
                     kdl_node,
                     &mut pane_template,
@@ -1165,14 +1281,12 @@ impl<'a> KdlLayoutParser<'a> {
                 )?;
                 self.merge_pane_metadata(kdl_node, &mut pane_template.metadata)?;
                 pane_template.run = self.merge_run(&pane_template.run, &run, kdl_node)?;
-                self.apply_line_number(kdl_node, &mut pane_template.run)?;
-                if let Some(pane_template_run_command) = pane_template.run.as_mut() {
-                    // we need to do this because panes consuming a pane_template
-                    // can have bare args without a command
-                    pane_template_run_command.add_args(args);
-                    pane_template_run_command.add_close_on_exit(close_on_exit);
-                    pane_template_run_command.add_start_suspended(start_suspended);
-                };
+                if !pane_template.children.is_empty() && pane_template.run.is_some() {
+                    return Err(kdl_parsing_error!(
+                        "A pane with nested panes cannot also have a command, editor, plugin or cwd".into(),
+                        kdl_node
+                    ));
+                }
                 if let Some(borderless) = borderless {
                     pane_template.borderless = Some(borderless);
                 }
@@ -1239,6 +1353,7 @@ impl<'a> KdlLayoutParser<'a> {
         pane_template_kdl_node: &KdlNode,
     ) -> Result<FloatingPaneLayout, ConfigError> {
         // Floating template consumers do not insert child panes.
+        self.assert_valid_floating_pane_properties(kdl_node)?;
         Self::reject_metadata_child(kdl_node)?;
         let exclude_from_sync =
             kdl_get_bool_property_or_child_value_with_error!(kdl_node, "exclude_from_sync");
@@ -1261,29 +1376,9 @@ impl<'a> KdlLayoutParser<'a> {
         let focus = kdl_get_bool_property_or_child_value_with_error!(kdl_node, "focus");
         let name = kdl_get_string_property_or_child_value_with_error!(kdl_node, "name")
             .map(|name| name.to_string());
-        let args = self.parse_args(kdl_node)?;
-        let close_on_exit =
-            kdl_get_bool_property_or_child_value_with_error!(kdl_node, "close_on_exit");
-        let start_suspended =
-            kdl_get_bool_property_or_child_value_with_error!(kdl_node, "start_suspended");
         let run = self.parse_command_plugin_or_edit_block_for_template(kdl_node)?;
-        self.assert_no_bare_attributes_in_pane_node_with_template(
-            &run,
-            &pane_template.run,
-            &args,
-            &close_on_exit,
-            &start_suspended,
-            kdl_node,
-        )?;
         self.merge_pane_metadata(kdl_node, &mut pane_template.metadata)?;
         pane_template.run = self.merge_run(&pane_template.run, &run, kdl_node)?;
-        self.apply_line_number(kdl_node, &mut pane_template.run)?;
-        if let Some(pane_template_run_command) = pane_template.run.as_mut() {
-            // A template consumer can supply args without repeating the command.
-            pane_template_run_command.add_args(args);
-            pane_template_run_command.add_close_on_exit(close_on_exit);
-            pane_template_run_command.add_start_suspended(start_suspended);
-        }
         pane_template.focus = focus.or(pane_template.focus);
         pane_template.name = name.or(pane_template.name);
         pane_template.height = self
@@ -1766,44 +1861,15 @@ impl<'a> KdlLayoutParser<'a> {
         }
         false
     }
-    fn assert_no_bare_attributes_in_pane_node_with_template(
-        &self,
-        pane_run: &Option<Run>,
-        pane_template_run: &Option<Run>,
-        args: &Option<Vec<String>>,
-        close_on_exit: &Option<bool>,
-        start_suspended: &Option<bool>,
-        pane_node: &KdlNode,
-    ) -> Result<(), ConfigError> {
-        if let (None, None, true) = (pane_run, pane_template_run, args.is_some()) {
-            return Err(kdl_parsing_error!(
-                "args can only be specified if a command was specified either in the pane_template or in the pane".to_string(),
-                pane_node
-            ));
-        }
-        if let (None, None, true) = (pane_run, pane_template_run, close_on_exit.is_some()) {
-            return Err(kdl_parsing_error!(
-                "close_on_exit can only be specified if a command was specified either in the pane_template or in the pane".to_string(),
-                pane_node
-            ));
-        }
-        if let (None, None, true) = (pane_run, pane_template_run, start_suspended.is_some()) {
-            return Err(kdl_parsing_error!(
-                "start_suspended can only be specified if a command was specified either in the pane_template or in the pane".to_string(),
-                pane_node
-            ));
-        }
-        Ok(())
-    }
     fn assert_no_bare_attributes_in_pane_node(
         &self,
-        command: &Option<PathBuf>,
+        has_command: bool,
         args: &Option<Vec<String>>,
         close_on_exit: &Option<bool>,
         start_suspended: &Option<bool>,
         pane_node: &KdlNode,
     ) -> Result<(), ConfigError> {
-        if command.is_none() {
+        if !has_command {
             if close_on_exit.is_some() {
                 return Err(ConfigError::new_layout_kdl_error(
                     "close_on_exit can only be set if a command was specified".into(),
@@ -1870,6 +1936,18 @@ impl<'a> KdlLayoutParser<'a> {
         &self,
         pane_node: &KdlNode,
     ) -> Result<(), ConfigError> {
+        for child in pane_node.children().into_iter().flat_map(|doc| doc.nodes()) {
+            let name = kdl_name!(child);
+            if name != "children"
+                && !self.is_a_valid_floating_pane_property(name)
+                && !self.pane_templates.contains_key(name)
+            {
+                return Err(kdl_parsing_error!(
+                    format!("Unknown floating pane property: {name}"),
+                    child
+                ));
+            }
+        }
         for entry in pane_node.entries() {
             match entry
                 .name()
@@ -2039,11 +2117,7 @@ impl<'a> KdlLayoutParser<'a> {
                 )?;
             },
             None => {
-                if let Some(index_of_children) = tab_layout.external_children_index {
-                    tab_layout
-                        .children
-                        .insert(index_of_children, TiledPaneLayout::default());
-                }
+                tab_layout.insert_children_layout(&mut TiledPaneLayout::default());
             },
         }
         if let Some(cwd_prefix) = self.cwd_prefix(tab_cwd.as_ref())? {
@@ -2053,6 +2127,12 @@ impl<'a> KdlLayoutParser<'a> {
             }
         }
         (tab_layout.tab_group, tab_layout.group_focused) = self.parse_tab_group(kdl_node)?;
+        tab_layout.hide_floating_panes =
+            kdl_get_bool_property_or_child_value_with_error!(kdl_node, "hide_floating_panes")
+                .unwrap_or(tab_layout.hide_floating_panes);
+        tab_layout.user_named =
+            kdl_get_bool_property_or_child_value_with_error!(kdl_node, "user_named")
+                .unwrap_or(tab_layout.user_named);
         tab_layout.external_children_index = None;
         Ok((
             is_focused,
@@ -2166,6 +2246,16 @@ impl<'a> KdlLayoutParser<'a> {
                 children_split_direction,
                 children: tab_children,
                 external_children_index,
+                hide_floating_panes: kdl_get_bool_property_or_child_value_with_error!(
+                    kdl_node,
+                    "hide_floating_panes"
+                )
+                .unwrap_or_default(),
+                user_named: kdl_get_bool_property_or_child_value_with_error!(
+                    kdl_node,
+                    "user_named"
+                )
+                .unwrap_or_default(),
                 ..Default::default()
             },
             tab_floating_children,
@@ -2179,9 +2269,7 @@ impl<'a> KdlLayoutParser<'a> {
         };
         let mut floating = floating.clone();
         let mut template = template.clone();
-        if let Some(index) = template.external_children_index.take() {
-            template.children.insert(index, TiledPaneLayout::default());
-        }
+        template.insert_children_layout(&mut TiledPaneLayout::default());
         if let Some(cwd) = self.cwd_prefix(self.parse_path(node, "cwd")?.as_ref())? {
             template.add_cwd_to_layout(&cwd);
             for pane in &mut floating {
@@ -2631,9 +2719,9 @@ impl<'a> KdlLayoutParser<'a> {
         };
         let template = if let Some(new_tab) = &self.new_tab_template {
             new_tab.clone()
-        } else if let Some((tiled, mut floating)) = self.default_template()? {
-            floating.extend(floating_panes);
-            (tiled, floating)
+        } else if let Some(default) = self.default_template()? {
+            // Top-level floating commands belong to the initial tab.
+            default
         } else {
             (main_tab_layout, floating_panes)
         };
@@ -2653,50 +2741,52 @@ impl<'a> KdlLayoutParser<'a> {
         swap_tiled_layouts: Vec<SwapTiledLayout>,
         swap_floating_layouts: Vec<SwapFloatingLayout>,
         tab_name: Option<String>,
-        split_direction: SplitDirection,
-        hide_floating_panes: bool,
+        split_direction: Option<SplitDirection>,
+        hide_floating_panes: Option<bool>,
         has_layout_cwd: bool,
     ) -> Result<Layout, ConfigError> {
-        let mut child_floating_panes = child_floating_panes;
-        let template = if let Some(new_tab_template) = &self.new_tab_template {
-            Some(new_tab_template.clone())
+        // Keep the startup panes separate when the author provided a template for
+        // subsequent tabs. With no startup content the template itself opens first.
+        let default = self.default_template()?;
+        let (initial, template) = if child_floating_panes.is_empty() {
+            (self.new_tab_template.clone().or(default), None)
         } else {
-            let (mut default_tab_tiled_panes_template, mut floating) =
-                self.default_template()?.unwrap_or_default();
-
-            default_tab_tiled_panes_template.children_split_direction = split_direction;
-            default_tab_tiled_panes_template.hide_floating_panes = hide_floating_panes;
-
-            if let Some(cwd_prefix) = &self.global_cwd {
-                if self.default_tab_template.is_none() {
-                    default_tab_tiled_panes_template.add_cwd_to_layout(cwd_prefix);
-                }
-                for floating_pane in child_floating_panes.iter_mut() {
-                    floating_pane.add_cwd_to_layout(cwd_prefix);
-                }
-            }
-
-            floating.extend(child_floating_panes);
-            Some((default_tab_tiled_panes_template, floating))
+            let template = self.new_tab_template.clone().or_else(|| default.clone());
+            (default, template)
         };
-        // Check if any tab properties are specified that would require creating an explicit tab
-        let has_tab_properties = tab_name.is_some()
-            || split_direction != SplitDirection::default()
-            || hide_floating_panes
-            || has_layout_cwd;
-        let tabs = if has_tab_properties {
-            // If we have tab properties, we need to create a tab with those properties
-            if let Some((ref tiled_layout, ref floating_panes)) = template {
-                vec![(tab_name, tiled_layout.clone(), floating_panes.clone())]
-            } else {
-                vec![]
+        let mut child_floating_panes = child_floating_panes;
+        let inherits_cwd = initial.is_none();
+        let (mut tiled, mut floating) = initial.unwrap_or_default();
+        if let Some(direction) = split_direction {
+            tiled.children_split_direction = direction;
+        }
+        if let Some(hidden) = hide_floating_panes {
+            tiled.hide_floating_panes = hidden;
+        }
+        if let Some(cwd) = &self.global_cwd {
+            // Parsed templates already carry their own resolved directory.
+            if inherits_cwd {
+                tiled.add_cwd_to_layout(cwd);
             }
+            for pane in &mut child_floating_panes {
+                pane.add_cwd_to_layout(cwd);
+            }
+        }
+        floating.extend(child_floating_panes);
+        let explicit = template.is_some()
+            || tab_name.is_some()
+            || split_direction.unwrap_or_default() != SplitDirection::default()
+            || hide_floating_panes.unwrap_or(false)
+            || has_layout_cwd;
+        let (tabs, template) = if explicit {
+            let template = template.unwrap_or_else(|| (tiled.clone(), floating.clone()));
+            (vec![(tab_name, tiled, floating)], template)
         } else {
-            vec![]
+            (vec![], (tiled, floating))
         };
         Ok(Layout {
             tabs,
-            template,
+            template: Some(template),
             swap_tiled_layouts,
             swap_floating_layouts,
             ..Default::default()
@@ -2758,7 +2848,7 @@ impl<'a> KdlLayoutParser<'a> {
         } else if let Some((tab_template, tab_template_floating_panes, tab_template_kdl_node)) =
             self.tab_templates.get(child_name).cloned()
         {
-            if !child_panes.is_empty() {
+            if !child_panes.is_empty() || !child_floating_panes.is_empty() {
                 return Err(ConfigError::new_layout_kdl_error(
                     "Cannot have both tabs and panes in the same node".into(),
                     child.span().offset(),
@@ -3025,10 +3115,14 @@ impl<'a> KdlLayoutParser<'a> {
             // Extract tab properties for layout_with_one_pane case
             let tab_name =
                 kdl_get_string_property_or_child_value!(layout_node, "name").map(|s| s.to_string());
-            let split_direction = self.parse_split_direction(layout_node)?;
-            let hide_floating_panes =
-                kdl_get_bool_property_or_child_value!(layout_node, "hide_floating_panes")
-                    .unwrap_or(false);
+            let split_direction =
+                kdl_get_string_property_or_child_value_with_error!(layout_node, "split_direction")
+                    .map(|_| self.parse_split_direction(layout_node))
+                    .transpose()?;
+            let hide_floating_panes = kdl_get_bool_property_or_child_value_with_error!(
+                layout_node,
+                "hide_floating_panes"
+            );
             let tab_cwd = self.parse_path(layout_node, "cwd")?;
 
             self.layout_with_one_pane(

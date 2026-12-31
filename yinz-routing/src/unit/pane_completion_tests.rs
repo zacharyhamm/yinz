@@ -101,6 +101,7 @@ fn creation_actions() -> Vec<Action> {
             tab_id: None,
         },
         Action::NewInPlacePluginPane {
+            pane_id_to_replace: None,
             plugin: Default::default(),
             pane_name: None,
             skip_cache: false,
@@ -347,4 +348,111 @@ fn cli_plugin_launches_wait_for_the_plugin_past_the_action_timeout() {
         }
         route.join().unwrap();
     }
+}
+
+#[test]
+fn in_place_plugin_uses_the_explicit_pane_even_with_a_different_caller() {
+    let caller = PaneId::Terminal(TerminalId::new(1));
+    let target = PaneId::Plugin(PluginId::new(2));
+    for (requested, origin, expected) in [
+        (Some(target), Some(caller), target),
+        (Some(target), None, target),
+        (None, Some(caller), caller),
+    ] {
+        let (screen_tx, screen_rx) = unbounded();
+        let route = std::thread::spawn(move || {
+            create_pane(
+                Action::NewInPlacePluginPane {
+                    pane_id_to_replace: requested,
+                    plugin: Default::default(),
+                    pane_name: None,
+                    skip_cache: false,
+                    close_replaced_pane: true,
+                    no_focus: false,
+                    tab_id: None,
+                },
+                origin,
+                ThreadSenders {
+                    to_screen: Some(SenderWithContext::new(screen_tx)),
+                    ..Default::default()
+                }
+                .or_sink(),
+            )
+        });
+        let (instruction, _) = screen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let ScreenInstruction::NewInPlacePluginPane(mut request) = instruction else {
+            panic!("expected replacement request")
+        };
+        assert_eq!(request.pane_id_to_replace, expected);
+        assert!(request.close_replaced_pane);
+        request
+            .completion_tx
+            .take()
+            .unwrap()
+            .set_affected_pane_id(target);
+        assert_eq!(route.join().unwrap().affected_pane_id, Some(target));
+    }
+}
+
+#[test]
+fn explicit_default_shell_directory_keeps_the_server_program_and_arguments() {
+    use yinz_types::input::command::{RunCommand, RunCommandAction, TerminalAction};
+    let shell = RunCommand {
+        command: "/custom/shell".into(),
+        args: vec!["-l".into()],
+        cwd: Some("/server".into()),
+        ..Default::default()
+    };
+    let action = Action::NewTiledPane {
+        command: Some(RunCommandAction {
+            use_default_shell: true,
+            cwd: Some("/requested".into()),
+            ..Default::default()
+        }),
+        direction: None,
+        pane_name: None,
+        near_current_pane: false,
+        no_focus: false,
+        borderless: None,
+        tab_id: None,
+    };
+    let (pty_tx, pty_rx) = unbounded();
+    let senders = ThreadSenders {
+        to_pty: Some(SenderWithContext::new(pty_tx)),
+        ..Default::default()
+    }
+    .or_sink();
+    let expected = shell.clone().with_cwd("/requested".into());
+    let route = std::thread::spawn(move || {
+        route_action(
+            action,
+            ClientId::new(1),
+            None,
+            None,
+            senders,
+            Some(TerminalAction::RunCommand(shell)),
+            None,
+            None,
+            false,
+            ActionCaller::Cli,
+        )
+        .unwrap()
+    });
+    let (instruction, _) = pty_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let PtyInstruction::SpawnTerminal(
+        Some(TerminalAction::RunCommand(command)),
+        _,
+        _,
+        _,
+        _,
+        Some(mut done),
+        _,
+    ) = instruction
+    else {
+        panic!("expected a terminal");
+    };
+    assert_eq!(command, expected);
+    done.set_affected_pane_id(PaneId::Terminal(TerminalId::new(23)));
+    drop(done);
+    assert!(route.join().unwrap().1.unwrap().error_message.is_none());
 }

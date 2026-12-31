@@ -10,6 +10,26 @@ use yinz_types::geometry::Direction;
 use yinz_types::input::command::{OpenFilePayload, RunCommandAction, TerminalAction};
 use yinz_types::internal_ids::TabId;
 
+fn terminal_action(
+    command: Option<RunCommandAction>,
+    default_shell: &Option<TerminalAction>,
+) -> Option<TerminalAction> {
+    match command {
+        None => default_shell.clone(),
+        Some(command) if command.use_default_shell => {
+            let mut shell = match default_shell {
+                Some(TerminalAction::RunCommand(shell)) => shell.clone(),
+                _ => {
+                    yinz_types::input::command::RunCommand::new(yinz_bus::pty::get_default_shell())
+                },
+            };
+            shell.cwd = command.cwd;
+            Some(TerminalAction::RunCommand(shell))
+        },
+        Some(command) => Some(TerminalAction::RunCommand(command.into())),
+    }
+}
+
 pub(super) fn new_pane_routing(
     no_focus: bool,
     near_current_pane: bool,
@@ -81,9 +101,7 @@ pub(super) fn new_blocking_pane(
     completion_tx: oneshot::Sender<ActionCompletionResult>,
 ) -> Result<()> {
     let err_context = || format!("failed to route action for client {client_id}");
-    let command = command
-        .map(|cmd| TerminalAction::RunCommand(cmd.into()))
-        .or_else(|| default_shell.clone());
+    let command = terminal_action(command, default_shell);
     let set_pane_blocking = true;
 
     let notification_end = if let Some(condition) = unblock_condition {
@@ -200,9 +218,7 @@ pub(super) fn new_floating_pane(
     completion_tx: oneshot::Sender<ActionCompletionResult>,
 ) -> Result<()> {
     let err_context = || format!("failed to route action for client {client_id}");
-    let run_cmd = run_command
-        .map(|cmd| TerminalAction::RunCommand(cmd.into()))
-        .or_else(|| default_shell.clone());
+    let run_cmd = terminal_action(run_command, default_shell);
     let client_tab_index_or_paneid =
         new_pane_routing(no_focus, near_current_pane, tab_id, pane_id, client_id);
     senders
@@ -234,9 +250,7 @@ pub(super) fn new_in_place_pane(
     completion_tx: oneshot::Sender<ActionCompletionResult>,
 ) -> Result<()> {
     let err_context = || format!("failed to route action for client {client_id}");
-    let run_cmd = run_command
-        .map(|cmd| TerminalAction::RunCommand(cmd.into()))
-        .or_else(|| default_shell.clone());
+    let run_cmd = terminal_action(run_command, default_shell);
     let client_tab_index_or_paneid = new_pane_routing(
         no_focus,
         near_current_pane || pane_id_to_replace.is_some(),
@@ -269,9 +283,7 @@ pub(super) fn new_stacked_pane(
     completion_tx: oneshot::Sender<ActionCompletionResult>,
 ) -> Result<()> {
     let err_context = || format!("failed to route action for client {client_id}");
-    let run_cmd = run_command
-        .map(|cmd| TerminalAction::RunCommand(cmd.into()))
-        .or_else(|| default_shell.clone());
+    let run_cmd = terminal_action(run_command, default_shell);
 
     let client_tab_index_or_paneid =
         new_pane_routing(no_focus, near_current_pane, tab_id, pane_id, client_id);
@@ -313,9 +325,7 @@ pub(super) fn new_tiled_pane(
     completion_tx: oneshot::Sender<ActionCompletionResult>,
 ) -> Result<()> {
     let err_context = || format!("failed to route action for client {client_id}");
-    let run_cmd = run_command
-        .map(|cmd| TerminalAction::RunCommand(cmd.into()))
-        .or_else(|| default_shell.clone());
+    let run_cmd = terminal_action(run_command, default_shell);
     let client_tab_index_or_paneid =
         new_pane_routing(no_focus, near_current_pane, tab_id, pane_id, client_id);
     senders

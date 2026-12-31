@@ -18,6 +18,14 @@ pub enum ManagedPlacementDecision {
     },
 }
 
+/// A NewTab reservation follows its work through the plugin host and PTY.
+/// Only an adoption has a claim for terminals that already exist.
+#[derive(Debug, Clone)]
+pub struct LayoutReservation {
+    pub lifetime: std::sync::Weak<()>,
+    pub adoption: Option<String>,
+}
+
 /// A weak reference pins a tab incarnation without keeping a closed tab alive.
 #[derive(Debug, Clone)]
 pub struct AgentTabPlacement {
@@ -60,6 +68,8 @@ pub struct NotificationEnd {
     pub agent_source: Option<crate::os_input_output::TerminalSource>,
     /// Focus at launch, before a manifest build releases the action barrier.
     pub plugin_build_target: Option<PaneId>,
+    /// The tab reserved for a NewTab request, even for a detached caller.
+    pub layout_tab: Option<Box<LayoutReservation>>,
     placement_pending: bool,
     /// Reported as the error when the handle drops before an owner confirms: see
     /// `require_confirmation`.
@@ -111,6 +121,7 @@ impl Clone for NotificationEnd {
             pane_metadata: self.pane_metadata.clone(),
             agent_source: self.agent_source.clone(),
             plugin_build_target: self.plugin_build_target,
+            layout_tab: self.layout_tab.clone(),
             placement_pending: self.placement_pending,
             unconfirmed_failure: self.unconfirmed_failure.clone(),
             done: self.done,
@@ -139,6 +150,7 @@ impl NotificationEnd {
             pane_metadata: Default::default(),
             agent_source: None,
             plugin_build_target: None,
+            layout_tab: None,
             placement_pending: false,
             unconfirmed_failure: None,
             done: false,
@@ -162,6 +174,27 @@ impl NotificationEnd {
         let mut notification = Self::new(sender);
         notification.channel = None;
         notification
+    }
+
+    pub fn layout_lifetime(&self) -> Option<&std::sync::Weak<()>> {
+        self.layout_tab
+            .as_ref()
+            .map(|tab| &tab.lifetime)
+            .or_else(|| self.agent_tab.as_ref().map(|tab| &tab.lifetime))
+    }
+
+    /// Avoid starting more work for a cancelled layout. Screen still verifies
+    /// the reservation when applying a result, since the tab can close in flight.
+    pub fn cancel_if_layout_closed(&mut self, tab_id: TabId) -> bool {
+        if self
+            .layout_lifetime()
+            .is_some_and(|tab| tab.strong_count() == 0)
+        {
+            self.set_exit_status(1);
+            self.set_error_message(format!("Tab {tab_id} closed while the layout was loading"));
+            return true;
+        }
+        false
     }
 
     pub fn for_agent_layout(placement: AgentTabPlacement) -> Self {
@@ -292,6 +325,7 @@ impl NotificationEnd {
             pane_metadata: Default::default(),
             agent_source: None,
             plugin_build_target: None,
+            layout_tab: None,
             placement_pending: false,
             unconfirmed_failure: None,
             done: false,
