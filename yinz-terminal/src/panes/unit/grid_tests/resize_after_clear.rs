@@ -465,6 +465,28 @@ fn both_cursors_follow_wide_text_through_a_one_column_pane() {
     assert_eq!(screen(&grid).0, ["界X"]);
 }
 
+#[test]
+fn widening_on_the_alternate_screen_keeps_both_cursors_after_wide_text() {
+    for (columns, text, end) in [(1, "界", 2), (8, "界界", 4)] {
+        for restore in [false, true] {
+            let mut grid = create_grid_with_size_and_raw(6, columns, text.as_bytes());
+            if restore {
+                feed_bytes(&mut grid, b"\x1b7\r");
+            }
+            grid.change_size(6, 1);
+            feed_bytes(&mut grid, b"\x1b[?1049h");
+            grid.change_size(6, 8);
+            feed_bytes(&mut grid, b"\x1b[?1049l");
+            if restore {
+                feed_bytes(&mut grid, b"\x1b8");
+            }
+            assert_eq!((grid.cursor.x, grid.cursor.y), (end, 0));
+            feed_bytes(&mut grid, b"X");
+            assert_eq!(screen(&grid).0, [format!("{text}X")]);
+        }
+    }
+}
+
 /// Everything the grid holds, from the oldest line on, and the part before the cursor.
 fn text_and_text_before_cursor(grid: &Grid) -> (String, String) {
     let cells = |rows: &mut dyn Iterator<Item = &Row>| -> String {

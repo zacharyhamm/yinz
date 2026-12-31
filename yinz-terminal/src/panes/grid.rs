@@ -1628,7 +1628,7 @@ impl Grid {
         self.active_charset = index;
     }
     /// The logical line in the viewport and the cursor's column in the joined text.
-    fn cursor_in_canonical_line(&self, cursor: &Cursor) -> (usize, usize) {
+    fn cursor_in_canonical_line(&self, cursor: &Cursor, old_columns: usize) -> (usize, usize) {
         let mut line = 0;
         let mut start = 0;
         for (y, row) in self.viewport.iter().enumerate().take(cursor.y + 1).skip(1) {
@@ -1649,7 +1649,7 @@ impl Grid {
             offset += self.lines_above.back().map_or(0, Row::width);
         }
         // In a one-column pane a pending wrap can follow a two-column character.
-        let x = if self.width == 1 && cursor.x == 1 && row.columns.len() == 1 {
+        let x = if old_columns == 1 && cursor.x == 1 && row.columns.len() == 1 {
             row.width().max(cursor.x)
         } else {
             cursor.x
@@ -2078,10 +2078,6 @@ impl Grid {
         let rewrap = new_columns != self.width || wrap_again;
         let mut rows_from_above = 0;
         if rewrap {
-            // The alternate screen may have changed the pane width while these stops were saved.
-            if self.horizontal_tabstops.columns != new_columns {
-                self.horizontal_tabstops = TabStops::new(new_columns);
-            }
             // Erasing scrollback can leave the viewport starting in a wrapped line. Its
             // visible remainder is now a new line, including for cursor bookkeeping.
             if self.lines_above.is_empty()
@@ -2090,11 +2086,16 @@ impl Grid {
                 first_row.writing(&self.agent_theme.active);
                 first_row.is_canonical = true;
             }
-            let position = self.cursor_in_canonical_line(&self.cursor);
+            // On alternate screen exit only the restored tab stops still have the primary width.
+            let old_columns = self.horizontal_tabstops.columns;
+            let position = self.cursor_in_canonical_line(&self.cursor, old_columns);
             let saved_position = self
                 .saved_cursor_position
                 .as_ref()
-                .map(|cursor| self.cursor_in_canonical_line(cursor));
+                .map(|cursor| self.cursor_in_canonical_line(cursor, old_columns));
+            if old_columns != new_columns {
+                self.horizontal_tabstops = TabStops::new(new_columns);
+            }
             let mut viewport_canonical_lines = vec![];
             let mut cells_from_above = 0;
             for mut row in self.viewport.drain(..) {
