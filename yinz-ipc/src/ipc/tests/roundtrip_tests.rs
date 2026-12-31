@@ -7188,6 +7188,9 @@ fn warp_agent_tracking_roundtrip_preserves_provider_evidence() {
                 claude_previous_prompt_id: Some("previous".into()),
                 agy_confirmation: Some(true),
                 claude_background: Some("prompt".into()),
+                background_work: Some(yinz_types::agent::background::BackgroundWork {
+                    task_ids: vec!["task".into()],
+                }),
                 claude_notifications: [(
                     "notification".into(),
                     ClaudeNotification {

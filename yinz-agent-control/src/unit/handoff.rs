@@ -40,6 +40,7 @@ fn adoption_remaps_consumption_and_permission_thresholds_independently() {
                     claude_previous_prompt_id: None,
                     agy_confirmation: None,
                     claude_background: None,
+                    background_work: None,
                     claude_notifications: [(
                         String::from("notice"),
                         ClaudeNotification {

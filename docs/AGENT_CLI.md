@@ -333,6 +333,10 @@ Claude can complete a prompt while background work continues. Check
 reports work. Wait for idle in the same conversation to get a follow-up
 answer. A background server can keep the wait pending.
 
+A plugin agent stays `Idle` and can take prompts while
+[reported background work](#report-background-work) runs. Idle waits
+for that work to end.
+
 Check both parent and worker dialogs. A registry permission wait can
 omit worker identity. Lost observation can't establish completion.
 
@@ -383,6 +387,9 @@ Use `--conversation ""` only when the pane reports no conversation.
 Recovery requires no active or held submission or in-flight paste.
 It sends no input, marks the current revision consumed and ends abandoned
 submissions as `interrupted` without verifying work.
+
+Recovery also clears background work whose end was never reported, even
+for a provider without prompt input. Verify that the work stopped.
 
 If the stopped agent still reports `Busy` or `Waiting`, add `--interrupted`
 to reset it to idle. This requires pane input after the latest lifecycle
@@ -466,6 +473,7 @@ Resubscribe after external database changes.
 | `needs_input` | Check `wait_reason` for `permission`, `question` or `other`. |
 | `controller_question` | Save `question_token`. |
 | `submission_acknowledged` | Track the accepted turn. |
+| `background_changed` | Check `background`. Idle alone doesn't mean the work ended. |
 | `turn_completed`, `turn_failed`, `turn_interrupted` | Check the submission outcome. |
 | `observation_uncertain` | Inspect `reason` and `observed_event_type` before acting. |
 | `pane_closed`, `pane_replaced`, `conversation_replaced` | Recheck the target. |
@@ -631,6 +639,45 @@ files, its `path` is relative without `..`, and its `base` is `config`
 (default, `$XDG_CONFIG_HOME` or `~/.config`) or `home`. Without it, pass
 `--dest DIR` to `yinz skills install`. `--dest` also overrides a declared
 directory. The default and `--agent all` install only for built-in agents.
+
+#### Report background work
+
+A plugin agent's hook can report work that continues after its turn, such
+as a subagent. Add `background_work` to any root hook JSON that you send to
+`yinz action agent-report --hook-json --kind KIND`.
+
+```json
+{
+  "hook_event_name": "Stop",
+  "session_id": "CONVERSATION_ID",
+  "turn_id": "TURN_ID",
+  "background_work": { "state": "running", "task_ids": ["task-1"] }
+}
+```
+
+- `running` replaces the previous report. List every task that still runs,
+  or omit `task_ids` if you can't identify them. Yinz keeps up to 64 unique
+  IDs of at most 256 bytes without control characters. It drops other IDs
+  but still counts the work as running.
+- `{ "state": "ended" }` reports that all of the work ended.
+- Any other state makes the whole hook invalid.
+
+Report `running` on or before `Stop` to leave no idle gap. To report a
+change between turns, send a hook with a name that Yinz doesn't recognize,
+such as `BackgroundWork`. It leaves the agent's state alone and needs an
+earlier hook, such as `SessionStart`, that set one. Hooks without
+`background_work` leave the last report in place.
+
+Yinz accepts reports only for the pane's current provider and conversation.
+It ignores them on worker hooks (`agent_id`) and from Claude, which has its
+own tracking. While work runs, idle waits stay pending and `close-completed`
+refuses. `agent status` and completed prompts show `background` and
+`background_tasks`. The event stream sends `background_changed`.
+
+**Always report the end.** Yinz never expires the work, because that could
+close a working pane. It lasts across later turns and live updates until
+another report, a new conversation, agent exit or
+[`agent recover`](#inspect-and-recover).
 
 To register a provider at runtime, load a shared plugin with
 `permissions "RunCommands"` and send `RegisterAgentProvider` or

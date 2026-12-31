@@ -59,7 +59,7 @@ impl super::AgentController {
             && !self.agent_controls.iter().any(|other| {
                 other.pane == pane && (other.delivery.is_some() || other.enter_at.is_some())
             })
-            && !self.claude_background_pending(pane)
+            && !self.background_pending(pane)
             && self.agent_status(host, pane, None).is_some_and(|status| {
                 status.status_available
                     && status.agent.kind == pending.kind

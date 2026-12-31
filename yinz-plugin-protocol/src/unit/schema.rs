@@ -1455,6 +1455,7 @@ fn tracking_omissions() {
         claude_previous_prompt_id: None,
         agy_confirmation: None,
         claude_background: None,
+        background_work: None,
         claude_notifications: Default::default(),
         last_message: None,
     });

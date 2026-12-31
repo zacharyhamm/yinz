@@ -74,6 +74,7 @@
 //! Rejections name the field and never quote its value: hook values are attacker-influenced
 //! and may hold secrets.
 
+use super::background::BackgroundReport;
 use super::claude_notifications::Evidence as NotificationEvidence;
 use super::claude_permissions::Sample as PermissionSample;
 use super::tool_capture::ToolCapture;
@@ -185,7 +186,8 @@ pub enum HookModelError {
     Invalid(&'static str),
 }
 
-/// The fields every event may carry: identity, and the event-wide `archive_only` disposition.
+/// The fields every event may carry: identity, the event-wide `archive_only` disposition, and
+/// the provider's report of background work.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HookEnvelope {
     pub hook_event_name: String,
@@ -201,6 +203,7 @@ pub struct HookEnvelope {
     pub agent_id: HookField<String>,
     pub agent_type: HookField<String>,
     pub archive_only: Option<bool>,
+    pub background_work: HookField<Checked<BackgroundReport>>,
 }
 
 /// One tool call: its identity, arguments, result and the archive's capture of it.
@@ -365,6 +368,7 @@ impl AgentHook {
             agent_id: fields.nullable("agent_id")?,
             agent_type: fields.nullable("agent_type")?,
             archive_only: fields.non_null("archive_only")?,
+            background_work: fields.nullable_checked("background_work")?,
         };
         let tool = present(ToolPayload {
             tool_use_id: fields.nullable("tool_use_id")?,
@@ -490,6 +494,10 @@ impl AgentHook {
 
     pub fn archive_only(&self) -> bool {
         self.envelope.archive_only == Some(true)
+    }
+
+    pub fn background_work(&self) -> Option<&BackgroundReport> {
+        self.envelope.background_work.get().map(Checked::parsed)
     }
 
     pub fn turn_id(&self) -> Option<&str> {
@@ -731,6 +739,7 @@ impl HookEnvelope {
         put(flat, "agent_id", &self.agent_id);
         put(flat, "agent_type", &self.agent_type);
         put_option(flat, "archive_only", &self.archive_only);
+        put_checked(flat, "background_work", &self.background_work);
     }
 }
 

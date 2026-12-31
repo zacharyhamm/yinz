@@ -72,7 +72,7 @@ impl super::AgentController {
                 || providers::draft_composer(host, pane_id, &agent.kind)
                     .is_none_or(|composer| agent.kind == "claude" && !composer.empty)
                 || self.claude_steering(pane_id, &agent)
-                || self.claude_background_pending(pane_id)
+                || self.background_pending(pane_id)
         });
         let lifecycle = self.agent_lifecycle.get(&pane_id).filter(|lifecycle| {
             lifecycle.kind == agent.kind
@@ -105,7 +105,7 @@ impl super::AgentController {
                 && providers::draft_composer(host, pane_id, &agent.kind).is_some(),
             background: lifecycle.is_some_and(Lifecycle::event_background),
             background_tasks: lifecycle
-                .map(|lifecycle| lifecycle.claude.activity.obligations.unresolved_tasks())
+                .map(Lifecycle::background_tasks)
                 .unwrap_or_default(),
             agent,
         })

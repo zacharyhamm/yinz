@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use strum_macros::{Display, EnumString};
 use yinz_core::pane_id::PaneId;
 
+pub mod background;
 pub mod claude_notifications;
 pub mod claude_permissions;
 pub mod launch;

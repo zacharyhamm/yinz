@@ -2367,6 +2367,7 @@ mod pane_state;
 mod pane_tab_layouts;
 mod paneless_plugins;
 mod paste;
+mod plugin_background;
 mod plugin_broadcasts;
 mod plugin_closes;
 mod plugin_launch;

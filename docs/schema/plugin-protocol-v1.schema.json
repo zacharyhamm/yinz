@@ -4933,6 +4933,21 @@
         }
       ]
     },
+    "BackgroundWork": {
+      "additionalProperties": false,
+      "properties": {
+        "task_ids": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "task_ids"
+      ],
+      "type": "object"
+    },
     "BareKey": {
       "oneOf": [
         {
@@ -11190,6 +11205,16 @@
           "type": [
             "boolean",
             "null"
+          ]
+        },
+        "background_work": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/BackgroundWork"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "claude": {

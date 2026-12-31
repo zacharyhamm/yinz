@@ -701,12 +701,12 @@ pub struct AgentResponse {
     /// offer to discard it; no message matching is needed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unconfirmed_submission: Option<String>,
-    /// Claude was still working in the background when the completed turn ended. Its final
-    /// answer arrives in a later turn; `agent wait --until idle` returns it.
+    /// Background work was still running when the completed turn ended. The agent's final
+    /// answer can arrive in a later turn; `agent wait --until idle` returns it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub background: bool,
-    /// Identified Claude background task IDs still unresolved when the response was built.
-    /// Set only with `background`; empty when the work is known only from the registry.
+    /// Identified background task IDs still unresolved when the response was built. Set only
+    /// with `background`; empty when the work has no known identity.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub background_tasks: Vec<String>,
 }
@@ -897,12 +897,13 @@ pub struct AgentStatus {
     pub input_revision: Option<u64>,
     #[serde(default)]
     pub clear_draft_supported: bool,
-    /// Claude reported work still running in the background after its last turn ended.
+    /// The agent reported work that runs in the background after its turn ended.
     #[serde(default)]
     pub background: bool,
-    /// IDs of identified Claude background tasks (asynchronous Bash and Agent launches)
-    /// whose completion Yinz has not yet observed. Empty when none are pending, including
-    /// when `background` rests only on Claude's session registry.
+    /// IDs of identified background tasks whose completion Yinz has not yet observed: Claude's
+    /// asynchronous Bash and Agent launches, or those another provider's hook reported. Empty
+    /// when none are pending, including when `background` rests only on Claude's session
+    /// registry or on a report that named no tasks.
     #[serde(default)]
     pub background_tasks: Vec<String>,
 }

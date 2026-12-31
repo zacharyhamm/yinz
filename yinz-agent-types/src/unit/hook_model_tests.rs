@@ -226,6 +226,9 @@ fn every_hookevent_key_has_exactly_one_owner() {
             payload_omitted: false,
         }),
         archive_only: true,
+        background_work: Some(BackgroundReport::Running {
+            task_ids: vec!["task".into()],
+        }),
         last_assistant_message: Some("done".into()),
         message: Some("note".into()),
         permission_mode: Some("default".into()),
@@ -247,7 +250,7 @@ fn every_hookevent_key_has_exactly_one_owner() {
         panic!("a hook serializes as an object")
     };
     // Every field is set to a value its skip_serializing_if keeps.
-    assert_eq!(flat.len(), 50);
+    assert_eq!(flat.len(), 51);
     let hook = AgentHook::from_flat(flat.clone()).unwrap();
     assert!(hook.unrecognised.is_empty(), "{:?}", hook.unrecognised);
 
@@ -735,4 +738,41 @@ fn readers_treat_absent_and_null_alike() {
         model(&json!({"hook_event_name": "Stop", "session_id": "", "archive_only": false}));
     assert_eq!(explicit.session_id(), "");
     assert!(!explicit.archive_only());
+}
+
+#[test]
+fn background_reports_round_trip_and_reject_unknown_states() {
+    let flat = |report: Value| json!({"hook_event_name": "Stop", "session_id": "conversation", "background_work": report});
+    let running = |task_ids: &[&str]| BackgroundReport::Running {
+        task_ids: task_ids.iter().map(|id| (*id).to_owned()).collect(),
+    };
+    for (report, expected) in [
+        (
+            json!({"state": "running", "task_ids": ["one", "two"]}),
+            running(&["one", "two"]),
+        ),
+        (json!({"state": "running"}), running(&[])),
+        (json!({"state": "ended"}), BackgroundReport::Ended),
+    ] {
+        let flat = flat(report);
+        assert_eq!(round_trip(&flat), flat);
+        let hook = AgentHook::from_json(&flat.to_string()).unwrap();
+        assert_eq!(hook.background_work(), Some(&expected));
+        assert_eq!(hook.pruned_to(0).background_work(), Some(&expected));
+        let written = serde_json::to_string(&hook).unwrap();
+        assert_eq!(AgentHook::from_json(&written).unwrap(), hook);
+    }
+    assert!(model(&flat(Value::Null)).background_work().is_none());
+    for report in [
+        json!({"state": "paused"}),
+        json!({"task_ids": []}),
+        json!(true),
+    ] {
+        let flat = flat(report);
+        assert!(AgentHook::from_json(&flat.to_string()).is_err());
+        assert_eq!(
+            AgentHook::try_from(flat),
+            Err(HookModelError::Invalid("background_work"))
+        );
+    }
 }

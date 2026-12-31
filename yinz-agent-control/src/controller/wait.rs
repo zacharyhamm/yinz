@@ -169,15 +169,19 @@ impl super::AgentController {
                         && status.status_available
                         && status.agent.state == pending.until
                         && (pending.until != AgentState::Idle
-                            || !supports_prompt(&status.agent.kind)
-                            // A prompt replaces unconsumed input, so it must not hold
-                            // an idle wait that precedes automatic submission.
-                            || ((status.ready
-                                || (status.not_ready_reason
-                                    == Some(NotReadyReason::UnconsumedInput)
-                                    && self.prompt_replaces_input(host, pending.pane, status)))
-                                && !self.claude_background_pending(pending.pane)
-                                && !taking_up.contains(&pending.pane))) =>
+                            || (!self.background_pending(pending.pane)
+                                && (!supports_prompt(&status.agent.kind)
+                                    // A prompt replaces unconsumed input, so it must not hold
+                                    // an idle wait that precedes automatic submission.
+                                    || ((status.ready
+                                        || (status.not_ready_reason
+                                            == Some(NotReadyReason::UnconsumedInput)
+                                            && self.prompt_replaces_input(
+                                                host,
+                                                pending.pane,
+                                                status,
+                                            )))
+                                        && !taking_up.contains(&pending.pane))))) =>
                 {
                     // The reply's message is the final text of the turn that made it idle.
                     if pending.until == AgentState::Idle {

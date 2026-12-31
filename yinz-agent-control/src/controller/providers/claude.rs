@@ -199,18 +199,6 @@ impl super::super::AgentController {
 }
 
 impl super::super::AgentController {
-    /// Claude background work an idle wait must still see finish.
-    pub(in crate::controller) fn claude_background_pending(&self, pane: PaneId) -> bool {
-        self.agent_lifecycle.get(&pane).is_some_and(|lifecycle| {
-            lifecycle.kind == "claude"
-                && (lifecycle.claude.background.is_some()
-                    || lifecycle.claude.activity.obligations.active()
-                    || !lifecycle.claude.notifications.is_empty())
-        })
-    }
-}
-
-impl super::super::AgentController {
     /// Record Claude's registry background status before a confirmation's state is applied,
     /// so the confirmed parent's Idle is aggregated with it. A turn confirmation replaces the
     /// status of every older turn; only that turn's own background watch can report it idle.
@@ -299,7 +287,7 @@ impl super::super::AgentController {
                 .session_id
                 .as_deref()
                 .is_some_and(|conversation| self.has_agent_lifecycle(pane, "claude", conversation))
-            && self.claude_background_pending(pane)
+            && self.background_pending(pane)
         {
             agent.state = AgentState::Busy;
         }

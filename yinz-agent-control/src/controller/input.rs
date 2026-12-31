@@ -108,7 +108,7 @@ impl super::AgentController {
             })
         {
             Some("a submission or paste write is still in flight")
-        } else if status.background || self.claude_background_pending(pane) {
+        } else if status.background || self.background_pending(pane) {
             Some("background work is still running")
         } else if host
             .agent_input_at(pane)
@@ -624,7 +624,7 @@ impl super::AgentController {
             && yinz_types::agent::control::is_conversation_reset(&status.agent.kind, &prompt);
         if reset
             && (status.agent.state != AgentState::Idle
-                || self.claude_background_pending(pane)
+                || self.background_pending(pane)
                 || self.parked_on(pane)
                 || self
                     .agent_controls
@@ -633,7 +633,7 @@ impl super::AgentController {
         {
             // Offer the unconfirmed claim only when discarding it would remove the obstacle.
             let only_unconfirmed = status.agent.state == AgentState::Idle
-                && !self.claude_background_pending(pane)
+                && !self.background_pending(pane)
                 && !self.parked_on(pane)
                 && self
                     .agent_controls

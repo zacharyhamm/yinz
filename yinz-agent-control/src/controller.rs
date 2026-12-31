@@ -1,3 +1,4 @@
+mod background;
 mod close_completed;
 pub mod dispatch;
 mod events;
@@ -31,6 +32,7 @@ use parked::{ParkedPrompt, PromptGate, PromptOrigin, PromptRequest};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 use yinz_runtime::errors::prelude::*;
+use yinz_types::agent::background::BackgroundWork;
 use yinz_types::agent::control::{
     is_claude_task_notification, supports_prompt, validate_submission_id, AgentOutcome,
     AgentReadiness, AgentRequest, AgentResponse, AgentStatus, NotReadyReason, PromptDelivery,
@@ -84,11 +86,24 @@ struct Lifecycle {
     closeout_turn: Option<String>,
     /// The final assistant text of the last completed turn, until the next caller prompt.
     last_message: Option<String>,
+    /// Work a provider other than Claude reported running. No timer ends it: closing a pane
+    /// that still works loses more than waiting on one that forgot to report the end.
+    background_work: Option<BackgroundWork>,
 }
 
 impl Lifecycle {
     fn event_background(&self) -> bool {
-        self.claude.background.is_some() || self.claude.activity.obligations.active()
+        self.background_work.is_some()
+            || self.claude.background.is_some()
+            || self.claude.activity.obligations.active()
+    }
+
+    /// IDs of the identified background tasks that are still pending.
+    fn background_tasks(&self) -> Vec<String> {
+        self.background_work.as_ref().map_or_else(
+            || self.claude.activity.obligations.unresolved_tasks(),
+            |work| work.task_ids.clone(),
+        )
     }
 
     /// The notification turn a Claude hook belongs to, by its prompt ID.
@@ -129,6 +144,7 @@ impl Lifecycle {
             claude_previous_prompt_id: self.previous_prompt_id.clone(),
             agy_confirmation: self.agy.confirmation(),
             claude_background: self.claude.background.clone(),
+            background_work: self.background_work.clone(),
             claude_notifications: self.claude.notifications.clone(),
             last_message: self.last_message.clone(),
         }
@@ -144,6 +160,7 @@ impl From<LifecycleState> for Lifecycle {
             ended_turn: state.ended_turn,
             closeout_turn: state.closeout_turn,
             last_message: state.last_message,
+            background_work: state.background_work,
             prompt_id: state.claude_prompt_id,
             previous_prompt_id: state.claude_previous_prompt_id,
             claude: providers::ClaudeLifecycle {
@@ -491,7 +508,11 @@ impl AgentController {
                 self.agent_status(host, pending.pane, pending_claim)
                     .is_some_and(|status| status.background)
             },
-            PromptObservation::background,
+            |prompt| {
+                prompt.background()
+                    || (outcome == AgentOutcome::Completed
+                        && self.reported_background(pending.pane))
+            },
         );
         self.record_submission(
             pending,

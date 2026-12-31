@@ -59,7 +59,7 @@ impl super::AgentController {
             .filter(|request| request.pane == pane)
             .peekable();
         let work = OutstandingWork {
-            background: self.claude_background_pending(pane),
+            background: self.background_pending(pane),
             control_pending: self.agent_draft_clears.contains_key(&pane)
                 || self.parked_on(pane)
                 || pending.peek().is_some(),

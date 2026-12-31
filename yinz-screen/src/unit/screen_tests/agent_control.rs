@@ -244,7 +244,7 @@ fn unheld_prompt(wait: bool) -> AgentRequest {
     request
 }
 
-fn wait(until: AgentState) -> AgentRequest {
+pub(super) fn wait(until: AgentState) -> AgentRequest {
     AgentRequest::Wait {
         pane_id: PANE,
         expected_session_id: None,
@@ -3027,7 +3027,7 @@ impl Screen {
     }
 }
 
-fn recover() -> AgentRequest {
+pub(super) fn recover() -> AgentRequest {
     AgentRequest::Recover {
         pane_id: PANE,
         expected_session_id: "conversation".into(),

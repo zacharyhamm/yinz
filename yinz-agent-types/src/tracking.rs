@@ -82,6 +82,9 @@ pub struct LifecycleState {
     /// session registry reports idle or a later turn's confirmation replaces it.
     #[serde(default)]
     pub claude_background: Option<String>,
+    /// Work that a provider other than Claude reported running and has not reported ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_work: Option<super::background::BackgroundWork>,
     /// Claude `<task-notification>` turns in flight, by prompt ID. They run beside the
     /// caller's prompt tracking, which they never replace.
     pub claude_notifications: BTreeMap<String, ClaudeNotification>,

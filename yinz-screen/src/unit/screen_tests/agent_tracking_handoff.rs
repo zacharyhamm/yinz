@@ -2250,7 +2250,8 @@ fn tracked_pane(
 
 fn adopt_live_update(snapshot: &yinz_types::session_migration::SessionMigrationSnapshot) -> Screen {
     let pane = migrated_pane(snapshot).clone();
-    let (mut destination, _messages, writes) = setup_tracking("codex");
+    let kind = pane.agent.as_ref().unwrap().kind.clone();
+    let (mut destination, _messages, writes) = setup_tracking(&kind);
     super::super::keep_draining(writes);
     destination.agents.stage_transfer_identity(
         PANE,
@@ -2293,6 +2294,52 @@ fn live_update_carries_idle_lifecycle_so_the_agent_stays_promptable() {
     assert!(status.prompt_supported, "{status:?}");
     assert!(status.readiness.unwrap().failures().is_empty());
     assert!(status.ready);
+}
+
+#[test]
+fn plugin_background_work_survives_a_live_update() {
+    let kind = "samplebot";
+    let background = |name: &str, report: serde_json::Value| {
+        with_fields(&hook(name), json!({ "background_work": report }))
+    };
+    let (mut source, _held1, _held2) = setup_tracking(kind);
+    report_kind(
+        &mut source,
+        kind,
+        background(
+            "SessionStart",
+            json!({"state": "running", "task_ids": ["task"]}),
+        ),
+    );
+    let snapshot = release_for_live_update(&mut source, DeferredReport::None, true);
+    let mut destination = adopt_live_update(&snapshot);
+    let status = destination.agent_status_for_test();
+    assert!(status.background);
+    assert_eq!(status.background_tasks, ["task"]);
+    report_kind(
+        &mut destination,
+        kind,
+        background("BackgroundWork", json!({"state": "ended"})),
+    );
+    assert!(!destination.agent_status_for_test().background);
+
+    // A version without the report saved no background state.
+    let mut saved = serde_json::to_value(&snapshot).unwrap();
+    fn forget(value: &mut serde_json::Value) -> usize {
+        match value {
+            serde_json::Value::Object(fields) => {
+                usize::from(fields.remove("background_work").is_some())
+                    + fields.values_mut().map(forget).sum::<usize>()
+            },
+            serde_json::Value::Array(items) => items.iter_mut().map(forget).sum(),
+            _ => 0,
+        }
+    }
+    assert_eq!(forget(&mut saved), 1);
+    let older = serde_json::from_value(saved).unwrap();
+    let destination = adopt_live_update(&older);
+    assert!(reported_lifecycle(&destination, kind, "conversation"));
+    assert!(!destination.agent_status_for_test().background);
 }
 
 /// Take the source's agent reports as the coordinator does once the source gave up its name.

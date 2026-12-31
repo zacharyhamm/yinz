@@ -240,6 +240,8 @@ impl super::AgentController {
                             previous.and_then(|previous| previous.closeout_turn.clone())
                         },
                         last_message: previous.and_then(|previous| previous.last_message.clone()),
+                        background_work: previous
+                            .and_then(|previous| previous.background_work.clone()),
                         prompt_id: if event.hook == "UserPromptSubmit" && !notification {
                             hook.and_then(|hook| hook.prompt_id().map(str::to_owned))
                         } else {
@@ -264,6 +266,10 @@ impl super::AgentController {
                         ),
                     },
                 );
+            }
+            // Before any completion is answered, so work reported with a turn's end is seen.
+            if let Some(hook) = hook {
+                self.track_background_report(pane, &event.kind, hook);
             }
             // An adopted pane has no lifecycle until its first stateful hook. Register a
             // notification after creating that lifecycle so its confirmation can be matched.

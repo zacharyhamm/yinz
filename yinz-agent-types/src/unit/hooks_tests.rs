@@ -1,4 +1,5 @@
 use super::*;
+use crate::background::BackgroundReport;
 use crate::hook_wire::{flat::FlatHook, HookEvent};
 
 #[test]
@@ -1213,6 +1214,9 @@ fn hook_json_boundaries_and_full_prompt_identity() {
             prompt_id: Some("prompt-1".into()),
             claude_turn_complete: Some(true),
             claude_background: Some(true),
+            background_work: Some(BackgroundReport::Running {
+                task_ids: vec!["task".into(), "task".into(), String::new()],
+            }),
             agy_turn_complete: Some(true),
             message: Some(prompt.clone()),
             last_assistant_message: Some(prompt.clone()),
@@ -1226,6 +1230,12 @@ fn hook_json_boundaries_and_full_prompt_identity() {
         assert_eq!(bounded.prompt_id, hook.prompt_id);
         assert_eq!(bounded.claude_turn_complete, hook.claude_turn_complete);
         assert_eq!(bounded.claude_background, hook.claude_background);
+        assert_eq!(
+            bounded.background_work,
+            Some(BackgroundReport::Running {
+                task_ids: vec!["task".into()],
+            })
+        );
         assert_eq!(bounded.agy_turn_complete, hook.agy_turn_complete);
         assert_eq!(
             bounded.prompt_sha256,

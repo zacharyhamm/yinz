@@ -28,7 +28,10 @@ impl super::AgentController {
                 "agent already has a conversation; pass its session_id as --conversation"
                     .to_owned(),
             )
-        } else if !status.prompt_supported {
+        } else if !status.prompt_supported
+            // Only recovery can clear reported work whose end was never reported.
+            && !(status.status_available && self.reported_background(pane))
+        {
             Some("recovery requires an agent that accepts prompts".to_owned())
         } else if in_flight {
             Some("a submission or paste write is still in flight".to_owned())
@@ -80,6 +83,7 @@ impl super::AgentController {
         self.release_claude_permission(pane);
         if let Some(lifecycle) = self.agent_lifecycle.get_mut(&pane) {
             lifecycle.input_revision = Some(revision);
+            lifecycle.background_work = None;
             lifecycle.claude.background = None;
             for obligation in &mut lifecycle.claude.activity.obligations.launches {
                 if !obligation.settled {
@@ -109,6 +113,8 @@ impl super::AgentController {
         if interrupted {
             self.agent_worker_waits.remove(&pane);
         }
+        // An idle agent's record does not change, but its background work may have.
+        self.invalidate_event_snapshot();
     }
     pub(in crate::controller) fn finish_recovery(&mut self, host: &impl AgentHost, pane: PaneId) {
         self.cancel_parked(
@@ -191,6 +197,12 @@ impl super::AgentController {
         {
             operation.agent.run_id = Some(derived);
         }
+        // A prompt may start a turn beside background work; discarding a draft or resetting
+        // the conversation may not.
+        let refuses_background = operation
+            .prompt
+            .as_ref()
+            .is_none_or(|(pending, _, _)| pending.clear);
         let failure = if host.pane_info(pane).is_none() {
             Some((AgentOutcome::TargetClosed, "pane closed"))
         } else if status.is_none() {
@@ -214,9 +226,9 @@ impl super::AgentController {
         } else if status.as_ref().is_none_or(|status| {
             !status.prompt_supported
                 || (!steering
-                    && (self.claude_background_pending(pane)
-                        || status.agent.state != operation.agent.state
-                        || status.background))
+                    && ((refuses_background
+                        && (self.background_pending(pane) || status.background))
+                        || status.agent.state != operation.agent.state))
                 || matches!(status.agent.state, AgentState::Waiting | AgentState::Exited)
         }) || (!steering
             && self

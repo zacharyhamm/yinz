@@ -188,6 +188,10 @@ pub(crate) struct HookEvent {
     pub tool_capture: Option<super::tool_capture::ToolCapture>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub archive_only: bool,
+    /// Work that runs on after the turn, or its end, on any root hook of a provider other
+    /// than Claude.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_work: Option<super::background::BackgroundReport>,
     /// What the agent said last, on a `Stop` or a `StopFailure`.
     ///
     /// Claude Code's own description of the field is "avoids the need to read and parse the
@@ -408,6 +412,7 @@ impl From<&HookEvent> for AgentHook {
             parent_tool_use_id,
             tool_capture,
             archive_only,
+            background_work,
             last_assistant_message,
             message,
             permission_mode,
@@ -439,6 +444,7 @@ impl From<&HookEvent> for AgentHook {
                 agent_id: written(agent_id),
                 agent_type: skipped(agent_type),
                 archive_only: archive_only.then_some(true),
+                background_work: skipped_checked(background_work),
             },
             tool: present(ToolPayload {
                 tool_use_id: written(tool_use_id),
@@ -556,6 +562,7 @@ impl From<&AgentHook> for HookEvent {
             parent_tool_use_id: tool.parent_tool_use_id.get().cloned(),
             tool_capture: parsed(&tool.tool_capture),
             archive_only: hook.archive_only(),
+            background_work: parsed(&envelope.background_work),
             last_assistant_message: message.last_assistant_message.get().cloned(),
             message: message.message.get().cloned(),
             permission_mode: notification.permission_mode.get().cloned(),

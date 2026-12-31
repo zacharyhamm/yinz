@@ -846,7 +846,13 @@ impl AgentHook {
             permission: rebuilt(&claude.permission, Clone::clone),
         });
         AgentHook {
-            envelope: self.envelope.clone(),
+            envelope: super::hook_model::HookEnvelope {
+                background_work: rebuilt(
+                    &self.envelope.background_work,
+                    super::background::BackgroundReport::bounded,
+                ),
+                ..self.envelope.clone()
+            },
             tool: self.tool.as_ref().and_then(|tool| {
                 present(ToolPayload {
                     tool_use_id: tool.tool_use_id.clone(),

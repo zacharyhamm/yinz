@@ -79,6 +79,11 @@ impl AgentController {
                 "agent report ignored report={:?} reason=ended_turn",
                 report.report_id
             );
+            // Its state is stale, but background work outlives the turn that started it.
+            if let Some(hook) = hook {
+                self.track_background_report(pane_id, &report.kind, hook);
+                self.invalidate_event_snapshot();
+            }
             return Ok(ReportDecision::Ignore);
         }
         Ok(ReportDecision::Apply)
