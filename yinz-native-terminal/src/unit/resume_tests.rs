@@ -623,6 +623,24 @@ fn remote() -> NativeResume {
 }
 
 #[test]
+fn native_resume_keeps_and_validates_remote_background_images() {
+    let mut state = remote();
+    state.settings.remote_background_images =
+        Some([("box.example".into(), "~/Pictures/box.png".into())].into());
+    let encoded = serde_json::to_string(&state).unwrap();
+    let mut decoded: NativeResume = serde_json::from_str(&encoded).unwrap();
+    decoded.validate().unwrap();
+    let host = decoded.remote.as_ref().map(|remote| remote.host.as_str());
+    assert_eq!(
+        decoded.settings.background_image_for(host),
+        Some("~/Pictures/box.png")
+    );
+    decoded.settings.remote_background_images =
+        Some([("invalid host".into(), "/ignored.jpg".into())].into());
+    assert!(decoded.validate().is_err());
+}
+
+#[test]
 fn native_resume_remote_target_validates_its_host_name_and_revision() {
     let state = remote();
     state.validate().unwrap();

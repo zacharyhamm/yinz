@@ -1298,6 +1298,7 @@ fn configuration_settings_are_saved_as_submitted_or_refused() {
                     let [low, high] = setting.range.unwrap();
                     [low, high, ((low + high) / 2.0).trunc()][round].to_string()
                 },
+                "mapping" => ["zeus=/b.jpg\nmimir=~/a b.png", "mimir=", ""][round].into(),
                 "list" if setting.name == "terminal.font_features" => {
                     ["calt\n-ss01", "calt", ""][round].into()
                 },

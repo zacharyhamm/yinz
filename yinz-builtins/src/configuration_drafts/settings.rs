@@ -1,5 +1,5 @@
-//! Catalog settings: their input, and the edit that writes one. A setting is one node without
-//! entries, so it needs none of the comparisons that a section does.
+//! Catalog settings: their input, and the edit that writes one. A setting is written as
+//! one node, so it needs none of the comparisons that a section does.
 
 use super::{inspection::Records, *};
 use crate::file_finder::{check_listing, check_openers};
@@ -189,15 +189,46 @@ pub fn theme_names(snapshot: &ConfigurationSnapshot, client: &str) -> Vec<String
         .collect()
 }
 
+/// Keep each value on one line. Quoting lets the field preserve paths that contain a
+/// newline or have significant spaces at the ends.
+fn mapping_children(input: &str) -> Result<Vec<DraftNode>> {
+    let mut entries = BTreeMap::new();
+    for line in input.lines().filter(|line| !line.trim().is_empty()) {
+        let (name, value) = line
+            .split_once('=')
+            .filter(|(name, _)| !name.trim().is_empty())
+            .context("Use name=value on each line")?;
+        let name = name.trim();
+        let value = value.trim();
+        let text = if value.starts_with('"') {
+            serde_json::from_str::<String>(value)
+                .with_context(|| format!("Check the quoted value for {name:?}"))?
+        } else {
+            value.to_owned()
+        };
+        let mut entry = empty_node(name);
+        entry.arguments.push(text.into());
+        if entries.insert(name, DraftNode::new(entry)).is_some() {
+            bail!("Use {name:?} only once");
+        }
+    }
+    Ok(entries.into_values().collect())
+}
+
 impl Draft {
-    /// Set a catalog setting from the text of its form field. A list has one entry on each line.
-    /// Commas separate entries too, as no entry of any list can have one.
+    /// Set a catalog setting from the text of its form field. Lists also accept commas
+    /// between entries. Mappings use whole lines since a value can contain commas.
     pub fn set_scalar(&mut self, input: &str) -> Result<()> {
         let setting = self.setting().context("Select a catalog setting")?;
         let current = self.live.fields.arguments.first().and_then(Value::as_str);
         // These have a text field, which keeps the spaces around a number.
         let number = input.trim();
         let value = match setting.kind.as_str() {
+            "mapping" => {
+                self.live.children = mapping_children(input)?;
+                self.set_arguments(vec![]);
+                return Ok(());
+            },
             "list" => {
                 let entries = input.split(['\n', ',']).map(str::trim);
                 let entries: Vec<_> = entries.filter(|entry| !entry.is_empty()).collect();

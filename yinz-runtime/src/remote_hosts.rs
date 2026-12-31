@@ -2,6 +2,31 @@
 use crate::errors::prelude::*;
 use std::path::Path;
 
+/// Reject options and shell syntax before passing a destination to OpenSSH.
+pub fn validate_ssh_host(host: &str) -> Result<()> {
+    if host.is_empty() {
+        return Err(anyhow!("refusing to ssh: the remote host is empty"));
+    }
+    if host.starts_with('-') {
+        return Err(anyhow!(
+            "refusing remote host {host:?}: a host beginning with '-' would be \
+             interpreted as an ssh option, not a destination"
+        ));
+    }
+    if let Some(bad) = host.chars().find(|c| c.is_whitespace() || c.is_control()) {
+        return Err(anyhow!(
+            "refusing remote host {host:?}: it contains {bad:?}, which is not valid \
+             in a remote host"
+        ));
+    }
+    anyhow::ensure!(
+        host.chars()
+            .all(|c| c.is_alphanumeric() || "-._@:/[]%+".contains(c)),
+        "refusing remote host {host:?}: shell metacharacters are not allowed in a destination"
+    );
+    Ok(())
+}
+
 pub fn load(cache: &Path) -> Result<Vec<String>> {
     let bytes = match std::fs::read(cache.join("remote-hosts.json")) {
         Ok(bytes) => bytes,

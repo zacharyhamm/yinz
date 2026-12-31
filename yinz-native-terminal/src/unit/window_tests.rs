@@ -8475,6 +8475,17 @@ fn remote_success_installs_the_forwarded_attachment_at_the_measured_grid() {
             Ok(prepared)
         }),
     );
+    // The connecting notice names "box". This fixture then supplies a prepared
+    // attachment on "host", which owns the window once it is installed.
+    app.settings.opacity = Some(0.8);
+    app.settings.remote_background_images = Some(
+        [
+            ("box".into(), "/connecting.png".into()),
+            ("host".into(), "/attached.png".into()),
+        ]
+        .into(),
+    );
+    assert_eq!(app.background_image(), Some("/connecting.png"));
     // The window measured a grid other than its seed before the preparation finished.
     let measured = Size { rows: 7, cols: 33 };
     *app.connecting.as_ref().unwrap().grid.lock().unwrap() = measured;
@@ -8493,6 +8504,7 @@ fn remote_success_installs_the_forwarded_attachment_at_the_measured_grid() {
         session::Endpoint::Forwarded(Some(host)) if host == "host"
     ));
     assert_eq!(app.args.session_name.as_deref(), Some("work"));
+    assert_eq!(app.background_image(), Some("/attached.png"));
     assert!(app.connection_geometry.first_frame_deadline >= attached_at + FIRST_FRAME_TIMEOUT);
     assert!(!attachment.attach(), "the window already attached");
     // Releasing the attachment detaches before the forward goes away, leaving nothing behind.

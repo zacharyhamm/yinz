@@ -18,20 +18,21 @@ pub(crate) fn from_kdl(block: &KdlNode) -> Result<TerminalConfig, ConfigError> {
         .into_iter()
         .flat_map(|children| children.nodes())
     {
-        if node.name().value() == "font_features" {
-            let features = font_features_from_kdl(node)?;
-            if object
-                .insert("font_features".to_owned(), features.into())
-                .is_some()
-            {
+        let name = node.name().value();
+        let special = match name {
+            "font_features" => Some(font_features_from_kdl(node)?.into()),
+            "remote_background_images" => Some(remote_background_images_from_kdl(node)?),
+            _ => None,
+        };
+        if let Some(value) = special {
+            if object.insert(name.to_owned(), value).is_some() {
                 return Err(kdl_parsing_error!(
-                    "duplicate terminal setting font_features".to_owned(),
+                    format!("duplicate terminal setting {name}"),
                     node
                 ));
             }
             continue;
         }
-        let name = node.name().value();
         let plain_positional = node.children().is_none()
             && node.entries().len() == 1
             && node.entries()[0].name().is_none();
@@ -408,6 +409,56 @@ pub(crate) fn from_kdl(block: &KdlNode) -> Result<TerminalConfig, ConfigError> {
     Ok(config)
 }
 
+/// Each SSH destination names one local path. An empty block resets the entire setting.
+fn remote_background_images_from_kdl(node: &KdlNode) -> Result<serde_json::Value, ConfigError> {
+    let Some(children) = node
+        .children()
+        .filter(|_| node.ty().is_none() && node.entries().is_empty())
+    else {
+        return Err(kdl_parsing_error!(
+            "terminal remote_background_images takes a block of SSH hosts and image paths"
+                .to_owned(),
+            node
+        ));
+    };
+    let mut images = serde_json::Map::new();
+    for child in children.nodes() {
+        let host = child.name().value();
+        yinz_runtime::remote_hosts::validate_ssh_host(host).map_err(|error| {
+            kdl_parsing_error!(
+                format!("terminal remote_background_images: {error}"),
+                child.name()
+            )
+        })?;
+        let path = match child.entries() {
+            [entry]
+                if entry.name().is_none()
+                    && entry.ty().is_none()
+                    && child.ty().is_none()
+                    && child.children().is_none() =>
+            {
+                entry.value().as_string()
+            },
+            _ => None,
+        };
+        let Some(path) = path else {
+            return Err(kdl_parsing_error!(
+                format!(
+                    "terminal remote_background_images: {host:?} takes one plain PNG or JPEG path"
+                ),
+                child
+            ));
+        };
+        if images.insert(host.to_owned(), path.into()).is_some() {
+            return Err(kdl_parsing_error!(
+                format!("duplicate host {host:?} in terminal remote_background_images"),
+                child
+            ));
+        }
+    }
+    Ok(images.into())
+}
+
 /// What a button setting takes, if `node` does not have that. The node has one positional entry.
 fn button_setting_error(name: &str, node: &KdlNode) -> Option<String> {
     let entry = node.entries().first()?;
@@ -505,6 +556,19 @@ pub(crate) fn to_kdl(config: &TerminalConfig) -> Option<KdlNode> {
     let object = serde_json::to_value(config).ok()?;
     let mut children = KdlDocument::new();
     for (name, value) in object.as_object()? {
+        if name == "remote_background_images" {
+            let mut hosts = KdlDocument::new();
+            for (host, path) in value.as_object()? {
+                let mut entry = KdlNode::new(host.as_str());
+                entry.push(path.as_str()?);
+                hosts.nodes_mut().push(entry);
+            }
+            crate::editor::quote_names(&mut hosts);
+            let mut node = KdlNode::new(name.as_str());
+            node.set_children(hosts);
+            children.nodes_mut().push(node);
+            continue;
+        }
         if let serde_json::Value::Array(features) = value {
             // A bare node keeps an explicitly empty list distinct from omission.
             let mut node = KdlNode::new(name.as_str());

@@ -155,6 +155,7 @@ pub(super) const SYNONYMS: &[(&str, &[&str])] = &[
     ("terminal.opacity_mode", &["transparency"]),
     ("terminal.blur", &["transparency", "frosted glass"]),
     ("terminal.background_image", &["wallpaper", "picture"]),
+    ("terminal.remote_background_images", &["wallpaper", "picture", "server"]),
     ("terminal.padding", &["margin"]),
     ("terminal.cursor_style", &["caret"]),
     ("terminal.minimum_contrast", &["accessibility", "readable"]),

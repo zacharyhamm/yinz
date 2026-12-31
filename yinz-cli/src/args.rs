@@ -2701,12 +2701,12 @@ pub enum CliAction {
     /// _weight, _italic and _size), ligatures/font_ligatures, font_features, padding
     /// (padding, padding_top, padding_right, padding_bottom, padding_left), padding_balance,
     /// padding_color, notch_mode, notch_width, notch_height, tall_tabs, minimum_contrast, opacity,
-    /// opacity_mode, blur or background_image requires --write or editing the saved
-    /// configuration/drop-in for file reload. An unsupported unsaved change refuses the entire
-    /// fragment, including sibling settings. Omissions and equivalent values remain valid
-    /// runtime requests. Underline values are compared with the session's effective saved files.
-    /// Invalid fragments and write failures are errors. Native windows apply a saved change
-    /// when their file reload succeeds and the edited layer wins.
+    /// opacity_mode, blur, background_image or remote_background_images requires --write or
+    /// editing the saved configuration/drop-in for file reload. An unsupported unsaved change
+    /// refuses the entire fragment, including sibling settings. Omissions and equivalent values
+    /// remain valid runtime requests. Underline values are compared with the session's effective
+    /// saved files. Invalid fragments and write failures are errors. Native windows apply a
+    /// saved change when their file reload succeeds and the edited layer wins.
     Reconfigure {
         /// The fragment itself, eg. 'keybinds { normal { bind "Ctrl y" { NewPane; } } }'
         #[clap(long, value_parser, conflicts_with = "file")]
@@ -2723,9 +2723,10 @@ pub enum CliAction {
         /// _weight, _italic and _size), ligatures/font_ligatures, font_features, padding (padding,
         /// padding_top, padding_right, padding_bottom, padding_left), padding_balance,
         /// padding_color, notch_mode, notch_width, notch_height, tall_tabs, minimum_contrast,
-        /// opacity, opacity_mode, blur or background_image changes. Writes the session's managed
-        /// drop-in. Settings and keybindings saved there before stay, except those that the
-        /// fragment names. A saved binding of a mode also stays when a shared block names its key.
+        /// opacity, opacity_mode, blur, background_image or remote_background_images changes.
+        /// Writes the session's managed drop-in. Settings and keybindings saved there before stay,
+        /// except those that the fragment names. A saved binding of a mode also stays when a
+        /// shared block names its key.
         /// A keybinds or mode block with clear-defaults=true replaces the saved one whole.
         /// Native windows apply the live change when file reload succeeds and the edited layer
         /// wins. Startup dimensions apply to new windows.

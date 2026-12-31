@@ -306,9 +306,24 @@ fn a_commit_moves_the_window_and_its_input_to_the_prepared_session() {
         for name in ["old", "work"] {
             let replacements = Replacements::default();
             let mut source = to.source(TEST, name, &replacements);
+            source.app.settings.opacity = Some(0.8);
+            source.app.settings.background_image = Some("/local.png".into());
+            source.app.settings.remote_background_images = Some(
+                [
+                    ("host".into(), "/host.png".into()),
+                    ("other".into(), "/other.png".into()),
+                ]
+                .into(),
+            );
             let settings = source.app.remote_settings();
             let teardown = Teardown::hold(&mut source.app);
             let mut next = Next::prepare(&mut source, to, TEST);
+            let before = if to == Move::LocalToSsh {
+                "/local.png"
+            } else {
+                "/host.png"
+            };
+            assert_eq!(source.app.background_image(), Some(before));
             let left = source.app.connection_id;
             // Something the old session sent before it read the answer.
             let late = frame(25);
@@ -321,6 +336,12 @@ fn a_commit_moves_the_window_and_its_input_to_the_prepared_session() {
             assert_eq!(source.app.connection_id, next.id);
             assert_eq!(first_cell(&source.app), 'D', "{to:?}");
             assert_machine(&source, to, &next, &settings);
+            let after = if to.to_ssh() {
+                "/other.png"
+            } else {
+                "/local.png"
+            };
+            assert_eq!(source.app.background_image(), Some(after));
             // The answer came first, then the detach, and no input or geometry between them.
             assert_detached_silently(&teardown, &mut source.peer);
 
@@ -1143,6 +1164,9 @@ fn bookmarks_keep_local_and_ssh_readers_live_for_shortcuts_and_the_palette() {
     }
     let replacements = Replacements::default();
     let mut source = Move::SshToLocal.source(TEST, "work", &replacements);
+    source.app.settings.opacity = Some(0.8);
+    source.app.settings.remote_background_images =
+        Some([("host".into(), "/host.png".into())].into());
     let remote_id = source.app.connection_id;
     bookmark_key(&mut source, "b");
     let mut next = Next::prepare(&mut source, Move::SshToLocal, TEST);
@@ -1173,9 +1197,11 @@ fn bookmarks_keep_local_and_ssh_readers_live_for_shortcuts_and_the_palette() {
     ));
     assert_eq!(first_cell(&source.app), 'D');
     source.assert_live();
+    assert_eq!(source.app.background_image(), None);
 
     bookmark_key(&mut source, "2");
     assert_eq!(source.app.connection_id, remote_id);
+    assert_eq!(source.app.background_image(), Some("/host.png"));
     // The number of the session that is left is the lower one, so the other comes from the right.
     let swipe = source
         .app
@@ -1216,6 +1242,7 @@ fn bookmarks_keep_local_and_ssh_readers_live_for_shortcuts_and_the_palette() {
     }
     assert_eq!(commit(&mut source, "return"), Ok(ClientReply::Complete));
     assert_eq!(source.app.connection_id, next.id);
+    assert_eq!(source.app.background_image(), None);
     assert!(source.app.swipe.is_none(), "the palette does not swipe");
     source.app.settings.bookmark_swipe = Some(false);
     bookmark_key(&mut source, "2");

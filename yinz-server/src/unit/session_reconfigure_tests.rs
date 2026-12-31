@@ -10930,12 +10930,29 @@ mod padding_reconfigure {
 
     #[test]
     fn failed_background_image_save_refuses_unsaved_retry_until_saved() {
-        for (current, path) in [("", "/a.png"), (r#"background_image "/a.png";"#, "")] {
+        for (current, setting, name) in [
+            ("", r#"background_image "/a.png";"#, "background_image"),
+            (
+                r#"background_image "/a.png";"#,
+                r#"background_image "";"#,
+                "background_image",
+            ),
+            (
+                "",
+                r#"remote_background_images { mimir "/a.png"; };"#,
+                "remote_background_images",
+            ),
+            (
+                r#"remote_background_images { mimir "/a.png"; };"#,
+                "remote_background_images {};",
+                "remote_background_images",
+            ),
+        ] {
             let fixture = with_current(&[CLIENT], current);
             let before = fixture.snapshot();
             let drop_ins = fixture.dir.path().join("config.d");
             std::fs::write(&drop_ins, "blocked").unwrap();
-            let fragment = format!("terminal {{ background_image \"{path}\"; }}");
+            let fragment = format!("terminal {{ {setting} }}");
             let failed = fixture.all(&fragment, true);
             assert_eq!(failed.exit_status, Some(1));
             let error = failed.error_message.unwrap();
@@ -10948,7 +10965,7 @@ mod padding_reconfigure {
             assert_eq!(refused_retry.exit_status, Some(1));
             assert_eq!(
                 refused(refused_retry.error_message.as_deref().unwrap()),
-                ["background_image"]
+                [name]
             );
             std::fs::remove_file(drop_ins).unwrap();
             fixture.assert_no_propagation();
@@ -10961,7 +10978,10 @@ mod padding_reconfigure {
                 &yinz_runtime::ConfigSearch::empty(),
             )
             .unwrap();
-            assert_eq!(saved.terminal.background_image.as_deref(), Some(path));
+            assert_eq!(
+                saved.terminal,
+                Config::from_kdl(&fragment, None).unwrap().terminal
+            );
             assert_eq!(fixture.all(&retry, false).exit_status, None);
         }
     }
@@ -11055,6 +11075,16 @@ mod padding_reconfigure {
                     "background_image \"\";",
                     vec!["background_image"],
                 ),
+                (
+                    r#"background_image "/a.png";"#,
+                    r#"remote_background_images { mimir ""; };"#,
+                    vec!["remote_background_images"],
+                ),
+                (
+                    r#"remote_background_images { mimir "/a.png"; };"#,
+                    r#"remote_background_images { zeus "/b.png"; };"#,
+                    vec!["remote_background_images"],
+                ),
                 ("", "notch_mode true;", vec!["notch_mode"]),
                 ("notch_mode true;", "notch_mode false;", vec!["notch_mode"]),
                 ("", "tall_tabs true;", vec!["tall_tabs"]),
@@ -11136,6 +11166,15 @@ mod padding_reconfigure {
                     "background_image \"/a.png\";",
                 ),
                 ("background_image \"/a.png\";", "padding 0;"),
+                ("", "remote_background_images {};"),
+                (
+                    r#"background_image "/a.png";"#,
+                    r#"remote_background_images { mimir "/a.png"; };"#,
+                ),
+                (
+                    r#"remote_background_images { zeus "/b.png"; };"#,
+                    "padding 0;",
+                ),
             ] {
                 for all in [true, false] {
                     let fixture = with_current(&clients, current);

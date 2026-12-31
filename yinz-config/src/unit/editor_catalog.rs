@@ -136,6 +136,7 @@ fn editor_catalog_offers_every_native_terminal_field() {
         title_font_italic,
         title_font_size,
         background_image,
+        remote_background_images,
     });
     let stored = fields
         .into_iter()
@@ -281,8 +282,23 @@ fn editor_catalog_covers_every_input_mode() {
     }
 }
 
-/// Values that a form can submit for `setting`, each as the arguments of its node.
-fn samples(setting: &Setting) -> Vec<Vec<Value>> {
+/// Values that a form can submit for `setting`.
+fn samples(setting: &Setting) -> Vec<Patch> {
+    let path = setting.full_path();
+    if setting.kind == "mapping" {
+        let empty = edit(&path, vec![]);
+        let mut images = empty.clone();
+        let children = &mut images.node.as_mut().unwrap().children;
+        for (host, file) in [
+            ("192.0.2.1", "~/a b.png"),
+            ("mimir", "/night.jpg"),
+            ("zeus", ""),
+        ] {
+            let entry = edit(&[host.into()], vec![json!(file)]);
+            children.push(entry.node.unwrap());
+        }
+        return vec![empty, images];
+    }
     let one = |values: Vec<Value>| values.into_iter().map(|value| vec![value]).collect();
     let texts = |values: &[&str]| one(values.iter().map(|value| json!(value)).collect());
     let range = setting.range.unwrap_or_default();
@@ -330,6 +346,9 @@ fn samples(setting: &Setting) -> Vec<Vec<Value>> {
         (_, "multiline") => texts(&["one", "one\n\ttwo\n"]),
         (name, kind) => panic!("{name} has unknown kind {kind}"),
     }
+    .into_iter()
+    .map(|arguments| edit(&path, arguments))
+    .collect()
 }
 
 /// A permanent save compares the saved node with the submitted one, so both must be equal after
@@ -339,9 +358,8 @@ fn editor_catalog_edits_of_every_kind_round_trip_through_the_managed_file() {
     let base = base();
     for setting in catalog() {
         let path = setting.full_path();
-        for arguments in samples(&setting) {
-            let name = format!("{} {arguments:?}", setting.name);
-            let patch = edit(&path, arguments);
+        for patch in samples(&setting) {
+            let name = format!("{} {:?}", setting.name, patch.node);
             let applied = apply(&base, std::slice::from_ref(&patch))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let saved = document(&applied).unwrap();

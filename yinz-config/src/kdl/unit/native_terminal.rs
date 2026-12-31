@@ -174,17 +174,28 @@ fn documented_native_terminal_example_loads() {
         config.terminal.font_bold_italic,
         config.terminal.font_family
     );
-    let features_example = docs
-        .split("```kdl\n")
-        .skip(1)
-        .filter_map(|block| block.split("```").next())
-        .find(|block| block.contains("font_features"))
-        .unwrap();
-    let config = Config::from_kdl(features_example, None).unwrap();
+    let example_with = |setting: &str| {
+        let example = docs
+            .split("```kdl\n")
+            .skip(1)
+            .filter_map(|block| block.split("```").next())
+            .find(|block| block.contains(setting))
+            .unwrap();
+        Config::from_kdl(example, None).unwrap().terminal
+    };
     assert_eq!(
-        config.terminal.font_features,
+        example_with("font_features").font_features,
         features(&["ss01", "zero", "-calt", "+dlig"])
     );
+    let terminal = example_with("remote_background_images");
+    assert!(terminal.opacity_value() < 1.0);
+    for (host, image) in [
+        (None, "~/Pictures/terminal.png"),
+        (Some("mimir"), "~/Pictures/mimir.png"),
+        (Some("zeus"), "~/Pictures/zeus.jpg"),
+    ] {
+        assert_eq!(terminal.background_image_for(host), Some(image));
+    }
 }
 
 #[test]
@@ -1958,6 +1969,102 @@ fn quic_keep_alive_requires_one_plain_integer_in_range() {
         None
     )
     .is_err());
+}
+
+#[test]
+fn remote_background_images_round_trip_and_replace_only_the_host_overrides() {
+    let configured = Config::from_kdl(
+        r#"terminal {
+            background_image "~/default.png"
+            remote_background_images {
+                mimir "~/Pictures/night sky.png"
+                zeus ""
+                "alice@mimir" "/images/alice.png"
+                "192.0.2.1" "/images/lab.png"
+                "ssh://user@[::1]:2222" "/images/a=b.jpg"
+                "true" "/true.png"
+            }
+        }"#,
+        None,
+    )
+    .unwrap();
+    let inherited = Config::from_kdl("terminal { opacity 0.7; }", Some(configured)).unwrap();
+    let terminal = &inherited.terminal;
+    assert_eq!(terminal.background_image_for(None), Some("~/default.png"));
+    assert_eq!(
+        terminal.background_image_for(Some("mimir")),
+        Some("~/Pictures/night sky.png")
+    );
+    assert_eq!(terminal.background_image_for(Some("zeus")), None);
+    assert_eq!(
+        terminal.background_image_for(Some("ssh://user@[::1]:2222")),
+        Some("/images/a=b.jpg")
+    );
+    let text = inherited.to_string(false).unwrap();
+    assert_eq!(
+        Config::from_kdl(&text, None).unwrap().terminal,
+        *terminal,
+        "{text}"
+    );
+
+    let replaced = Config::from_kdl(
+        r#"terminal { remote_background_images { zeus "/only.jpg"; }; }"#,
+        Some(inherited),
+    )
+    .unwrap();
+    assert_eq!(
+        replaced.terminal.background_image_for(Some("mimir")),
+        Some("~/default.png")
+    );
+    assert_eq!(
+        replaced.terminal.background_image_for(Some("zeus")),
+        Some("/only.jpg")
+    );
+    let cleared =
+        Config::from_kdl("terminal { remote_background_images {}; }", Some(replaced)).unwrap();
+    assert_eq!(
+        cleared.terminal.remote_background_images,
+        Some(Default::default())
+    );
+    assert_eq!(
+        cleared.terminal.background_image_for(Some("zeus")),
+        Some("~/default.png")
+    );
+    assert_eq!(cleared.terminal.opacity, Some(0.7));
+    let text = cleared.to_string(false).unwrap();
+    assert_eq!(
+        Config::from_kdl(&text, None).unwrap().terminal,
+        cleared.terminal
+    );
+}
+
+#[test]
+fn remote_background_images_reject_invalid_hosts_paths_and_duplicates() {
+    for bad in [
+        r#"remote_background_images "a.png""#,
+        r#"remote_background_images key="a.png" {}"#,
+        "(list)remote_background_images {}",
+        "remote_background_images {}; remote_background_images {}",
+        r#"remote_background_images { mimir "/a"; "mimir" "/b"; }"#,
+        r#"remote_background_images { "" "/a"; }"#,
+        r#"remote_background_images { "bad host" "/a"; }"#,
+        r#"remote_background_images { "-option" "/a"; }"#,
+        r#"remote_background_images { "*" "/a"; }"#,
+        "remote_background_images { mimir; }",
+        "remote_background_images { mimir 1; }",
+        "remote_background_images { mimir true; }",
+        "remote_background_images { mimir null; }",
+        r#"remote_background_images { mimir "/a" "/b"; }"#,
+        r#"remote_background_images { mimir path="/a"; }"#,
+        r#"remote_background_images { mimir (path)"/a"; }"#,
+        r#"remote_background_images { (host)mimir "/a"; }"#,
+        r#"remote_background_images { mimir "/a" {}; }"#,
+    ] {
+        let input = format!("terminal {{ padding 2; {bad}; }}");
+        let error = Config::from_kdl(&input, None).unwrap_err();
+        let error = crate::editor::validation_error(error);
+        assert!(error.contains("remote_background_images"), "{bad}: {error}");
+    }
 }
 
 #[test]

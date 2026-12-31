@@ -1328,7 +1328,7 @@ fn reconfigure_help_explains_saved_native_settings_and_atomic_refusal() {
         "ligatures/font_ligatures",
         "font_features",
         "padding_balance, padding_color, notch_mode, notch_width, notch_height, tall_tabs",
-        "minimum_contrast, opacity, opacity_mode, blur or background_image",
+        "minimum_contrast, opacity, opacity_mode, blur, background_image or remote_background_images",
         "requires --write",
         "saved configuration/drop-in",
         "entire fragment",

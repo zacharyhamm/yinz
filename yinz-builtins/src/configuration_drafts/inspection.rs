@@ -53,6 +53,17 @@ impl State<'_> {
 
 /// A value of a setting of this kind as text for users.
 pub fn value_text(kind: &str, node: &Node) -> String {
+    if kind == "mapping" {
+        if node.children.is_empty() {
+            return "None".into();
+        }
+        return node
+            .children
+            .iter()
+            .map(|child| format!("{}={}", child.name, value_text("text", child)))
+            .collect::<Vec<_>>()
+            .join(", ");
+    }
     if kind == "list" && node.arguments.is_empty() {
         return "None".into();
     }

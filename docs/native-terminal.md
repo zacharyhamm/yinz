@@ -225,6 +225,7 @@ status bar, the last row's background fills the space below it.
 | `opacity` | Window opacity from 0 to 1 (default 1). Session `background_opacity` controls overlays separately. |
 | `opacity_mode` | `"background"` (default) fades the default background. `"everything"` fades the whole scene including text and images. |
 | `background_image` | PNG or JPEG file to show behind a fullscreen window while `opacity` is below 1. See [background image](#background-image). |
+| `remote_background_images` | [Choose a picture by SSH host](#background-image) for remote sessions in this window. |
 | `blur true` | Request compositor blur on macOS or Wayland with KDE blur support. X11 and Xwayland lack support. Blur is visible only through transparent areas. |
 
 `notch_mode true` places fullscreen tabs around a known camera notch.
@@ -239,17 +240,40 @@ Set `notch_width` on unrecognized models. Both `notch_width` and
 
 #### Background image
 
-Desktops rarely show anything behind a fullscreen window. Set
-`background_image` to put a picture there. It needs `opacity` below 1
-and works with either `opacity_mode`, even without a compositor. A lower
+Set `background_image` for a default picture or add `remote_background_images`
+to pick one for each remote host. Both work in fullscreen with `opacity`
+below 1 and either `opacity_mode`, even without a compositor. A lower
 opacity makes the picture stronger.
 
 ```kdl
 terminal {
     opacity 0.8
     background_image "~/Pictures/terminal.png"
+    remote_background_images {
+        mimir "~/Pictures/mimir.png"
+        zeus "~/Pictures/zeus.jpg"
+    }
 }
 ```
+
+Use the exact SSH destination you pass to `--remote` or choose in the
+session picker, including any `user@` prefix. Quote addresses such as
+`"192.0.2.1"` in KDL. With the settings above,
+`yinz terminal --remote mimir` uses `mimir.png`. The picture follows the
+active session when you switch hosts or return to a bookmark. Running
+SSH inside a pane leaves the window's picture alone.
+
+Local sessions and unlisted hosts use `background_image`. Omit it to
+show pictures only on the listed hosts. An empty path such as `zeus ""`
+turns off the picture for that host. A later `remote_background_images`
+block replaces the whole list. Use `remote_background_images {}` to
+clear it.
+
+You can also edit **Window look → Remote background images** in the
+configuration palette of a local session. Enter one `host=path` per line,
+such as `mimir=~/Pictures/mimir.png`. The palette saves on the session
+host. If you're connected remotely, edit the local file directly and
+reopen the window.
 
 Give a full path or one that starts with `~/`, on the window's machine.
 The picture fills the window, keeping its proportions and cutting off
@@ -257,8 +281,8 @@ what doesn't fit. The side fills and the extra height of the status bar
 show the picture with the same opacity as the cells they extend.
 Photos follow the orientation their camera recorded.
 Each side can have up to 8192 pixels. A replaced file appears when the
-window next reloads its configuration or reopens. An empty path turns
-off a picture set in an earlier file.
+window next reloads its configuration or reopens. Set `background_image ""`
+to clear a default picture from an earlier file.
 
 If the picture doesn't appear, check the [log](#diagnostics). Windows
 that aren't fullscreen still show the desktop.

@@ -1712,6 +1712,7 @@ pub(crate) fn apply_settings(
     comparison.blur = next_settings.blur;
     // Drawn apart from the rows, which only change if it changes the effective transparency.
     comparison.background_image = next_settings.background_image.clone();
+    comparison.remote_background_images = next_settings.remote_background_images.clone();
     if comparison != next_settings || *paints != next_paints {
         retained.mark_everything();
     }
@@ -3862,7 +3863,7 @@ impl App {
     /// Whether anything in the window depends on whether it is fullscreen.
     #[cfg(target_os = "linux")]
     fn depends_on_fullscreen(&self) -> bool {
-        self.has_fullscreen_band() || self.has_background_image()
+        self.has_fullscreen_band() || self.background_image().is_some()
     }
 
     /// Before every layout, and while anything else depends on the state.

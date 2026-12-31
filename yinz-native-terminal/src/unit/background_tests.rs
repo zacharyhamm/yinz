@@ -39,6 +39,7 @@ fn app(terminal: TerminalConfig) -> (App, Receiver<u64>) {
 
 /// Load the configured image as a fullscreen window does.
 fn load_and_finish(app: &mut App, wakes: &Receiver<u64>) {
+    app.sync_background_path();
     app.load_background();
     let id = wakes
         .recv_timeout(yinz_test_support::default_timeout())
@@ -46,6 +47,12 @@ fn load_and_finish(app: &mut App, wakes: &Receiver<u64>) {
     assert_eq!(id, BACKGROUND_WAKE);
     app.dispatch_user_event(id, || panic!("an image ended the window"));
     assert!(app.background.loading.is_none());
+}
+
+fn loaded(app: &App) -> Option<PathBuf> {
+    app.background
+        .loaded
+        .then(|| PathBuf::from(app.background.path.as_ref().unwrap()))
 }
 
 #[test]
@@ -142,13 +149,17 @@ fn an_image_needs_a_path_and_an_opacity_below_one() {
         (Some("/a.png"), Some(0.0), true),
     ] {
         for opacity_mode in [OpacityMode::Background, OpacityMode::Everything] {
-            let (app, _wakes) = app(TerminalConfig {
+            let (mut app, _wakes) = app(TerminalConfig {
                 background_image: image.map(str::to_owned),
                 opacity,
                 opacity_mode: Some(opacity_mode),
                 ..Default::default()
             });
-            assert_eq!(app.has_background_image(), wanted, "{image:?} {opacity:?}");
+            assert_eq!(
+                app.background_image().is_some(),
+                wanted,
+                "{image:?} {opacity:?}"
+            );
             // Only a fullscreen window needs it, and this one has no window at all.
             assert!(!app.needs_background());
         }
@@ -184,8 +195,6 @@ fn a_window_loads_replaces_and_drops_its_image() {
         opacity: Some(0.5),
         ..Default::default()
     });
-    let loaded = |app: &App| app.background.loaded.as_ref().map(PathBuf::from);
-
     // No window needs it yet.
     app.follow_background();
     assert!(app.background.loading.is_none() && !app.background.checked);
@@ -244,11 +253,11 @@ fn superseded_windowed_reads_discard_success_and_failure_before_reentry() {
         // Both accepting an image and handling a failure would schedule a redraw.
         assert_eq!(app.pacer.decide(Instant::now()), Decision::Idle);
         app.follow_background();
-        assert!(app.background.loaded.is_none());
+        assert!(!app.background.loaded);
         assert!(app.background.loading.is_none());
         assert!(!app.background.checked);
         load_and_finish(&mut app, &wakes);
-        assert_eq!(app.background.loaded, app.settings.background_image);
+        assert_eq!(loaded(&app), Some(path));
     }
 }
 
@@ -268,7 +277,7 @@ fn repeated_reloads_share_one_reader_slot_until_the_stale_read_finishes() {
     for next in [Some("/a.png"), None, Some("/b.png"), path.to_str()] {
         app.settings.background_image = next.map(str::to_owned);
         app.reload_background();
-        if app.has_background_image() {
+        if app.background_image().is_some() {
             app.load_background();
         }
         assert!(!app.background.checked);
@@ -276,7 +285,97 @@ fn repeated_reloads_share_one_reader_slot_until_the_stale_read_finishes() {
     }
     send.send(Ok(picture([0; 4]))).unwrap();
     app.finish_background();
-    assert!(app.background.loaded.is_none());
+    assert!(!app.background.loaded);
     load_and_finish(&mut app, &wakes);
-    assert_eq!(app.background.loaded, app.settings.background_image);
+    assert_eq!(loaded(&app), Some(path));
+}
+
+#[test]
+fn a_window_follows_the_active_host_even_when_a_draw_precedes_the_next_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+    for (name, color) in [("default.png", 1), ("mimir.png", 2), ("zeus.png", 3)] {
+        write(&dir.path().join(name), &picture([color, 0, 0, 255])).unwrap();
+    }
+    let (mut app, wakes) = app(TerminalConfig {
+        background_image: Some(path("default.png")),
+        remote_background_images: Some(
+            [
+                ("mimir".into(), path("mimir.png")),
+                ("zeus".into(), path("zeus.png")),
+                ("quiet".into(), String::new()),
+            ]
+            .into(),
+        ),
+        opacity: Some(0.6),
+        ..Default::default()
+    });
+    app.args.session_name = Some("mimir".into());
+    load_and_finish(&mut app, &wakes);
+    assert_eq!(loaded(&app), Some(dir.path().join("default.png")));
+    for (host, name) in [
+        ("mimir", "mimir.png"),
+        ("zeus", "zeus.png"),
+        ("other", "default.png"),
+    ] {
+        app.endpoint = session::Endpoint::Forwarded(Some(host.into()));
+        app.background.shown = true;
+        app.place_background();
+        assert!(!app.background.shown());
+        assert_eq!(loaded(&app), None);
+        load_and_finish(&mut app, &wakes);
+        assert_eq!(loaded(&app), Some(dir.path().join(name)));
+    }
+    // Another connection with the same effective path keeps the existing texture.
+    for endpoint in [session::Endpoint::Forwarded(None), session::Endpoint::Local] {
+        app.endpoint = endpoint;
+        app.follow_background();
+        assert!(app.background.checked);
+        assert_eq!(loaded(&app), Some(dir.path().join("default.png")));
+    }
+    app.endpoint = session::Endpoint::Forwarded(Some("quiet".into()));
+    app.follow_background();
+    assert!(app.background_image().is_none());
+    assert_eq!(loaded(&app), None);
+}
+
+#[test]
+fn a_host_switch_supersedes_an_in_flight_read_without_a_config_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("zeus.png");
+    write(&path, &picture([3, 2, 1, 255])).unwrap();
+    for outcome in [Ok(picture([0; 4])), Err(anyhow!("old server image failed"))] {
+        let (mut app, wakes) = app(TerminalConfig {
+            remote_background_images: Some(
+                [
+                    ("mimir".into(), "/old.png".into()),
+                    ("zeus".into(), path.to_str().unwrap().into()),
+                ]
+                .into(),
+            ),
+            opacity: Some(0.8),
+            ..Default::default()
+        });
+        assert!(app.background_image().is_none());
+        app.endpoint = session::Endpoint::Forwarded(Some("mimir".into()));
+        app.follow_background();
+        assert_eq!(app.background.path.as_deref(), Some("/old.png"));
+        let (send, read) = mpsc::channel();
+        app.background.loading = Some(read);
+        app.background.checked = true;
+        app.endpoint = session::Endpoint::Forwarded(Some("zeus".into()));
+        app.pacer.drawn(Instant::now());
+        send.send(outcome).unwrap();
+        // Delivery wins the race with both drawing and the end-of-turn check.
+        app.finish_background();
+        assert_eq!(app.pacer.decide(Instant::now()), Decision::Idle);
+        assert!(!app.background.checked && !app.background.loaded);
+        load_and_finish(&mut app, &wakes);
+        assert_eq!(loaded(&app).as_ref(), Some(&path));
+
+        app.settings.remote_background_images = None;
+        app.reload_background();
+        assert!(app.background_image().is_none());
+        assert_eq!(loaded(&app), None);
+    }
 }

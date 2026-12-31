@@ -4,8 +4,8 @@
 //! The renderer blends it with the scene, which also works on a display without transparent
 //! surfaces.
 //!
-//! A worker reads the file when the window first needs it, and after a reload of the
-//! configuration. A replacement can have the same size and timestamps as the old file.
+//! A worker reads the file when the window first needs it, when a switch selects another
+//! file, and after a reload. A replacement can have the same size and timestamps as the old file.
 
 use super::*;
 use crate::render::image_io::{self, Image};
@@ -18,12 +18,14 @@ const MOST_PIXELS: u32 = 8192;
 
 #[derive(Default)]
 pub(super) struct Background {
+    /// The active session's picture. The reader and texture belong to this path while
+    /// `checked` and `loaded`, respectively, are set.
+    path: Option<String>,
     /// Set when a reader starts. A reload clears this even if that reader is still
     /// running, so its result is stale and the next fullscreen turn needs a fresh read.
     checked: bool,
     loading: Option<Receiver<Result<Image>>>,
-    /// The file whose image the renderer has.
-    loaded: Option<String>,
+    loaded: bool,
     shown: bool,
 }
 
@@ -61,13 +63,39 @@ fn load(path: &Path) -> Result<Image> {
 }
 
 impl App {
-    /// Whether the settings ask for an image that can show through the window.
-    pub(super) fn has_background_image(&self) -> bool {
-        self.settings.background_image().is_some() && self.settings.opacity_value() < 1.0
+    /// During startup the window can show a host before it has an endpoint. When switching
+    /// between live sessions, the active endpoint keeps its picture until the switch commits.
+    pub(super) fn background_image(&self) -> Option<&str> {
+        if self.settings.opacity_value() >= 1.0 {
+            return None;
+        }
+        let host = match &self.endpoint {
+            session::Endpoint::Forwarded(host) => host.as_deref(),
+            session::Endpoint::Local => self
+                .connecting
+                .as_ref()
+                .map(|c| c.host.as_str())
+                .or_else(|| self.reopen.as_ref().and_then(reopen::Reopen::remote_host)),
+        };
+        self.settings.background_image_for(host)
     }
 
-    fn needs_background(&self) -> bool {
-        self.has_background_image()
+    /// A draw or a worker reply can precede the end-of-turn check after a host switch.
+    /// Only invalidate the reader and texture when the effective file changes.
+    fn sync_background_path(&mut self) {
+        let path = self.background_image();
+        if self.background.path.as_deref() != path {
+            self.background.path = path.map(str::to_owned);
+            self.background.checked = false;
+            if self.background.loaded {
+                self.drop_background();
+            }
+        }
+    }
+
+    fn needs_background(&mut self) -> bool {
+        self.sync_background_path();
+        self.background.path.is_some()
             && self
                 .surfaces
                 .as_ref()
@@ -76,7 +104,8 @@ impl App {
 
     /// Decide whether the frame about to be drawn shows the image.
     pub(super) fn place_background(&mut self) {
-        self.set_background_visibility(self.background.loaded.is_some() && self.needs_background());
+        let needed = self.needs_background();
+        self.set_background_visibility(needed && self.background.loaded);
     }
 
     pub(super) fn set_background_visibility(&mut self, shown: bool) {
@@ -93,7 +122,7 @@ impl App {
         if needed {
             self.load_background();
         }
-        if self.background.shown != (needed && self.background.loaded.is_some()) {
+        if self.background.shown != (needed && self.background.loaded) {
             self.pacer.schedule();
         }
     }
@@ -102,10 +131,10 @@ impl App {
         if self.background.checked || self.background.loading.is_some() {
             return;
         }
-        self.background.checked = true;
-        let Some(configured) = self.settings.background_image() else {
+        let Some(configured) = &self.background.path else {
             return;
         };
+        self.background.checked = true;
         let path = resolve(configured, self.paths.home_dir());
         let wake = self.wake_reader.clone();
         let (result, loading) = mpsc::channel();
@@ -130,6 +159,7 @@ impl App {
             return;
         };
         self.background.loading = None;
+        self.sync_background_path();
         // Keep the reader slot occupied until delivery, even across clears. The
         // normal end-of-turn follow will start only the latest request if needed.
         if !self.background.checked {
@@ -142,7 +172,7 @@ impl App {
                     .set_background(Some(&image))
                     .context("hand the image to the GPU")?;
             }
-            self.background.loaded = self.settings.background_image().map(str::to_owned);
+            self.background.loaded = true;
             Ok(())
         });
         if let Err(error) = kept {
@@ -154,13 +184,13 @@ impl App {
     fn background_failed(&mut self, error: &anyhow::Error) {
         log::warn!(
             "cannot show the terminal background_image {:?}: {error:#}",
-            self.settings.background_image().unwrap_or_default()
+            self.background.path.as_deref().unwrap_or_default()
         );
         self.drop_background();
     }
 
     fn drop_background(&mut self) {
-        self.background.loaded = None;
+        self.background.loaded = false;
         if let Some(surfaces) = &mut self.surfaces {
             surfaces
                 .renderer
@@ -173,12 +203,8 @@ impl App {
     /// The settings were read again. An image that is still wanted stays until its file was
     /// looked at.
     pub(super) fn reload_background(&mut self) {
+        self.sync_background_path();
         self.background.checked = false;
-        if !self.has_background_image()
-            || self.background.loaded.as_deref() != self.settings.background_image()
-        {
-            self.drop_background();
-        }
     }
 }
 

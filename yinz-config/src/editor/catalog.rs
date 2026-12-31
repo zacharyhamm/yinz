@@ -67,6 +67,8 @@ enum Kind {
     Depth(f64, f64),
     /// All arguments of one node.
     List,
+    /// Child nodes with one text value each, keyed by name.
+    Mapping,
     Text,
     Multiline,
     File,
@@ -84,6 +86,7 @@ impl Kind {
             Self::Decimal(..) => "decimal",
             Self::Depth(..) => "depth",
             Self::List => "list",
+            Self::Mapping => "mapping",
             Self::Text => "text",
             Self::Multiline => "multiline",
             Self::File => "file",
@@ -525,6 +528,8 @@ const CATALOG: &[(&str, &[Entry])] = &[
                 "Blur what shows through a clear window. Works on KDE Plasma and macOS."),
             entry("terminal.background_image", "Background image", File, "None",
                 "PNG or JPEG shown behind a fullscreen window's text while the window opacity is below 1."),
+            entry("terminal.remote_background_images", "Remote background images", Mapping, "Same as local sessions",
+                "For fullscreen with opacity below 1, set a local file per SSH host, like mimir=~/sky.png."),
             entry("terminal.padding", "Padding", PIXELS, "0",
                 "Space around the text, in pixels. The settings for single sides override it."),
             entry("terminal.padding_top", "Top padding", PIXELS, "Follows padding",

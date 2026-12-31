@@ -775,11 +775,14 @@ pub fn merge_kdl_fragment(managed: &mut kdl::KdlDocument, fragment: &kdl::KdlDoc
     if let Some(root) = managed.get_mut("plugin_runners") {
         crate::kdl::runners::quote_strings(root);
     }
-    if let Some(edits) = managed
-        .get_mut(crate::editor::EDITS_BLOCK)
-        .and_then(|block| block.children_mut().as_mut())
-    {
-        crate::editor::quote_names(edits);
+    // Both edits and terminal image overrides can have user-chosen node names.
+    for name in [crate::editor::EDITS_BLOCK, "terminal"] {
+        if let Some(children) = managed
+            .get_mut(name)
+            .and_then(|block| block.children_mut().as_mut())
+        {
+            crate::editor::quote_names(children);
+        }
     }
 }
 

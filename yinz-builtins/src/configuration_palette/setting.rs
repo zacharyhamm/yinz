@@ -84,7 +84,7 @@ impl Control {
             return Self::Any(empty);
         }
         Self::Text(match setting.kind.as_str() {
-            "list" | "multiline" => "multiline",
+            "list" | "mapping" | "multiline" => "multiline",
             "file" => "file",
             "directory" => "directory",
             _ => "text",
@@ -179,6 +179,22 @@ fn field_text(setting: &ConfigurationSetting, node: &Node) -> String {
         texts.collect::<Vec<_>>().join(separator)
     };
     match setting.kind.as_str() {
+        "mapping" => node
+            .children
+            .iter()
+            .map(|entry| match entry.arguments.first() {
+                Some(Value::String(text))
+                    if text.trim() == text
+                        && !text.starts_with('"')
+                        && !text.contains(char::is_control) =>
+                {
+                    format!("{}={text}", entry.name)
+                },
+                Some(quoted) => format!("{}={quoted}", entry.name),
+                None => format!("{}=", entry.name),
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
         "list" => texts("\n"),
         "text" | "multiline" | "file" | "directory" => texts(" "),
         // A file can hold a percentage.
@@ -332,7 +348,7 @@ fn limits(setting: &ConfigurationSetting) -> String {
         "number" | "integer" => format!("A whole number, {range}."),
         "decimal" => format!("A number, {range}."),
         "depth" => format!("Enabled, Disabled or a whole number {range}."),
-        "list" => "One entry on each line.".into(),
+        "list" | "mapping" => "One entry on each line.".into(),
         _ => String::new(),
     }
 }

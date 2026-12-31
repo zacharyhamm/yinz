@@ -1,6 +1,45 @@
 use super::*;
 
 #[test]
+fn background_overrides_match_the_whole_ssh_destination() {
+    let mut config = TerminalConfig::default();
+    let omitted = serde_json::to_value(&config).unwrap();
+    assert!(omitted.get("remote_background_images").is_none());
+    assert_eq!(config.background_image_for(Some("mimir")), None);
+    config.remote_background_images = Some(
+        [
+            ("mimir".into(), "~/winter.png".into()),
+            ("user@mimir".into(), "~/spring.jpg".into()),
+            ("zeus".into(), " ".into()),
+        ]
+        .into(),
+    );
+    assert_eq!(
+        config.background_image_for(Some("mimir")),
+        Some("~/winter.png")
+    );
+    config.background_image = Some("/default.jpg".into());
+    for host in [
+        None,
+        Some("MIMIR"),
+        Some("mimir.example"),
+        Some("other@mimir"),
+    ] {
+        assert_eq!(config.background_image_for(host), Some("/default.jpg"));
+    }
+    assert_eq!(
+        config.background_image_for(Some("user@mimir")),
+        Some("~/spring.jpg")
+    );
+    assert_eq!(config.background_image_for(Some("zeus")), None);
+    let encoded = serde_json::to_string(&config).unwrap();
+    assert_eq!(
+        serde_json::from_str::<TerminalConfig>(&encoded).unwrap(),
+        config
+    );
+}
+
+#[test]
 fn font_spellings_serialize_canonically_and_preserve_blank_resets() {
     for spelling in ["font", "font_family"] {
         for family in ["Iosevka Term", "", "  "] {

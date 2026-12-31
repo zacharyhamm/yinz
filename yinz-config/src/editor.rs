@@ -377,6 +377,7 @@ fn takes_children(ancestors: &[&str], name: &str) -> bool {
         ["keybinds"] => name != "unbind",
         ["keybinds", _] => name == "bind",
         ["plugin_runners", _] => name == "env",
+        ["terminal"] => name == "remote_background_images",
         _ => false,
     }
 }

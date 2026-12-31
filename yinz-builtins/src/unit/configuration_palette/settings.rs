@@ -181,6 +181,15 @@ fn cases() -> Vec<Case> {
             json!(["a", "b"]),
             "a, b",
         ),
+        case(
+            "mapping",
+            "None",
+            json!("multiline"),
+            "One entry on each line. Leave empty for the default.",
+            "zeus=\n\nmimir=~/a, b=1.jpg",
+            json!({"mimir": "~/a, b=1.jpg", "zeus": ""}),
+            r#"mimir=~/a, b=1.jpg, zeus="""#,
+        ),
     ]
 }
 
@@ -201,6 +210,13 @@ fn case_state(case: &Case) -> ConfigurationSnapshot {
 
 fn case_node(case: &Case) -> Node {
     match &case.written {
+        Value::Object(entries) => section(
+            "mouse_mode",
+            entries
+                .iter()
+                .map(|(key, value)| node(key, vec![value.clone()], vec![]))
+                .collect(),
+        ),
         Value::Array(entries) => node("mouse_mode", entries.clone(), vec![]),
         value => mouse(value.clone()),
     }
@@ -266,6 +282,9 @@ fn every_kind_shows_its_default_and_writes_only_what_the_user_sets() {
             let mut editor = Editor::open(editor.state, "mouse_mode");
             let shown = editor.field("value")["initialValue"].clone();
             assert_ne!(shown, initial, "{kind}");
+            if kind == "mapping" {
+                assert_eq!(shown, "mimir=~/a, b=1.jpg\nzeus=");
+            }
             assert!(editor.description().contains(if button == SESSION {
                 "This session: "
             } else {
@@ -367,6 +386,12 @@ fn invalid_values_keep_the_form() {
             "integer" => &["6", "1.5", "x"],
             "decimal" => &["0.4", "3.1", "x"],
             "depth" => &["17", "on"],
+            "mapping" => &[
+                "mimir",
+                "=/a.png",
+                "mimir=/a.png\n mimir =/b.png",
+                "mimir=\"open",
+            ],
             "boolean" | "choice" | "theme" => &["other"],
             _ => &[],
         };
@@ -381,6 +406,24 @@ fn invalid_values_keep_the_form() {
         }
         assert!(editor.writes.is_empty() && editor.previews.is_empty());
     }
+}
+
+#[test]
+fn editing_a_mapping_keeps_a_multiline_path_in_one_entry() {
+    let state = unset("mapping", "None", &[]);
+    let mimir = node("mimir", vec![json!("~/one\nzeus=two.png")], vec![]);
+    let previous = section("mouse_mode", vec![mimir.clone()]);
+    let mut editor = Editor::open(configured(state, previous), "mouse_mode");
+    let shown = editor.field("value")["initialValue"].as_str().unwrap();
+    assert_eq!(shown, r#"mimir="~/one\nzeus=two.png""#);
+    let changed = format!("{shown}\nzeus = ~/a, b=1.jpg");
+    editor.write(PERMANENT, json!({"value": changed}));
+    let zeus = node("zeus", vec![json!("~/a, b=1.jpg")], vec![]);
+    let updated = section("mouse_mode", vec![mimir, zeus]);
+    assert_eq!(
+        editor.written().patches,
+        [set(&["mouse_mode"], Some(updated))]
+    );
 }
 
 #[test]

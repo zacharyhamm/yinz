@@ -35,6 +35,7 @@ pub(super) fn inputs(setting: &ConfigurationSetting, state: &ConfigurationSnapsh
                 .chain(samples)
                 .collect()
         },
+        "mapping" => texts(&["zeus=/b.jpg\nmimir=~/a b.png", "mimir=", ""]),
         "list" if setting.name == "terminal.font_features" => texts(&["calt\n-ss01", ""]),
         "list" if setting.name == "web.allowed_origins" => {
             texts(&["https://a:7443\nhttp://b", "http://b", ""])

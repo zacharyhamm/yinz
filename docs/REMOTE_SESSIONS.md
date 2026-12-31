@@ -41,6 +41,8 @@ The host supplies session settings, layouts, plugins and working directories.
 `--config` and `--config-dir` select local client settings. Remote attach
 rejects local session options such as layout and data directory overrides,
 `--index`, `--create-background` and `--force-run-commands`.
+To tell hosts apart in fullscreen, set [a background image for each
+SSH destination](native-terminal.md#background-image) on the window's machine.
 
 - **Switch session…** can move to another machine. On failure, the palette
   stays open and refreshes. **Not confirmed** entries need another reply

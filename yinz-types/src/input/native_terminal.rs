@@ -1,5 +1,6 @@
 //! Settings shared with the native terminal client.
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Which layers `opacity` applies to. Unset means [`OpacityMode::Background`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -324,6 +325,10 @@ pub struct TerminalConfig {
     /// [`TerminalConfig::background_image`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background_image: Option<String>,
+    /// Local image paths keyed by the SSH destination used to open a remote session.
+    /// An empty block clears inherited overrides. A blank path disables the image for one host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_background_images: Option<BTreeMap<String, String>>,
 }
 
 /// The font size in points when `font_size` is unset.
@@ -538,6 +543,14 @@ impl TerminalConfig {
     /// The configured background image, whether or not `opacity` lets it show.
     pub fn background_image(&self) -> Option<&str> {
         named(self.background_image.as_deref())
+    }
+
+    /// A local session or an unlisted host uses the window's default picture.
+    pub fn background_image_for(&self, remote_host: Option<&str>) -> Option<&str> {
+        match remote_host.and_then(|host| self.remote_background_images.as_ref()?.get(host)) {
+            Some(path) => named(Some(path)),
+            None => self.background_image(),
+        }
     }
 
     /// The effective opacity mode; unset means [`OpacityMode::Background`].

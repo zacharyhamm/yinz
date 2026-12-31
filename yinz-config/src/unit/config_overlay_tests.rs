@@ -634,6 +634,46 @@ fn font_features_layer_wholesale_in_filename_order_and_skip_invalid_fragments() 
 }
 
 #[test]
+fn managed_remote_background_images_preserve_aliases_and_reject_duplicates_atomically() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = Config::write_managed_fragment(
+        dir.path(),
+        r#"terminal { background_image "/local.png"; remote_background_images {
+            "true" "/a.jpg"
+            "ssh://user@[::1]:2222" "/b.png"
+        }; }"#,
+    )
+    .unwrap();
+    Config::write_managed_fragment(dir.path(), "terminal { opacity 0.7; }").unwrap();
+    let before = std::fs::read_to_string(&path).unwrap();
+    let config = Config::from_kdl(&before, None).unwrap();
+    assert_eq!(
+        config.terminal.background_image_for(Some("true")),
+        Some("/a.jpg")
+    );
+    assert_eq!(
+        config
+            .terminal
+            .background_image_for(Some("ssh://user@[::1]:2222")),
+        Some("/b.png")
+    );
+    assert!(Config::write_managed_fragment(
+        dir.path(),
+        r#"terminal { opacity 0.2; remote_background_images { mimir "/a"; mimir "/b"; }; }"#,
+    )
+    .is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    Config::write_managed_fragment(dir.path(), "terminal { remote_background_images {}; }")
+        .unwrap();
+    let saved = Config::from_kdl(&std::fs::read_to_string(path).unwrap(), None).unwrap();
+    assert_eq!(
+        saved.terminal.background_image_for(Some("true")),
+        Some("/local.png")
+    );
+    assert_eq!(saved.terminal.opacity, Some(0.7));
+}
+
+#[test]
 fn managed_font_feature_writes_replace_one_node_and_reject_errors_atomically() {
     let dir = tempfile::tempdir().unwrap();
     let path = Config::write_managed_fragment(
