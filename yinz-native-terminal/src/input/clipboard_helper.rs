@@ -57,6 +57,10 @@ pub(crate) enum Mode {
     Regular,
     Primary,
     WaylandSeat,
+    #[cfg(target_os = "linux")]
+    ArboardRegular,
+    #[cfg(target_os = "linux")]
+    ArboardPrimary,
 }
 
 impl Mode {
@@ -65,13 +69,25 @@ impl Mode {
             Self::Regular => "regular",
             Self::Primary => "primary",
             Self::WaylandSeat => "wayland-seat",
+            #[cfg(target_os = "linux")]
+            Self::ArboardRegular => "arboard-regular",
+            #[cfg(target_os = "linux")]
+            Self::ArboardPrimary => "arboard-primary",
         }
     }
 
     fn parse(arg: &OsStr) -> Option<Self> {
-        [Self::Regular, Self::Primary, Self::WaylandSeat]
-            .into_iter()
-            .find(|mode| arg == mode.as_arg())
+        [
+            Self::Regular,
+            Self::Primary,
+            Self::WaylandSeat,
+            #[cfg(target_os = "linux")]
+            Self::ArboardRegular,
+            #[cfg(target_os = "linux")]
+            Self::ArboardPrimary,
+        ]
+        .into_iter()
+        .find(|mode| arg == mode.as_arg())
     }
 }
 
@@ -100,6 +116,13 @@ pub fn parse_reader_args(args: &[OsString]) -> Result<ReaderArgs> {
         _ => bail!("unexpected private clipboard helper arguments"),
     };
     let mode = Mode::parse(mode).context("invalid clipboard reader selection")?;
+    #[cfg(target_os = "linux")]
+    if matches!(mode, Mode::ArboardRegular | Mode::ArboardPrimary) {
+        anyhow::ensure!(
+            protocol == Protocol::Correlated,
+            "arboard requires a correlated request"
+        );
+    }
     Ok(ReaderArgs { mode, protocol })
 }
 
@@ -165,7 +188,7 @@ impl Body {
     fn refused(mode: Mode) -> Self {
         match mode {
             Mode::WaylandSeat => Self::Seat(None),
-            Mode::Regular | Mode::Primary => Self::Text(ClipboardText::Indeterminate),
+            _ => Self::Text(ClipboardText::Indeterminate),
         }
     }
 }
@@ -209,7 +232,7 @@ pub(crate) fn validate_reply(request: &ReaderRequest, payload: &[u8]) -> Result<
     }
     match (request.mode, reply.body) {
         (Mode::WaylandSeat, Body::Seat(seat)) => Ok(Body::Seat(seat)),
-        (Mode::Regular | Mode::Primary, Body::Text(text)) => Ok(Body::Text(bounded(text))),
+        (mode, Body::Text(text)) if mode != Mode::WaylandSeat => Ok(Body::Text(bounded(text))),
         _ => Err(Rejection::Frame),
     }
 }
@@ -567,12 +590,12 @@ pub(crate) enum Source {
 
 #[cfg(target_os = "linux")]
 impl Source {
-    pub(super) fn at_open() -> Self {
+    fn from_env(socket: Option<std::ffi::OsString>) -> Self {
         Self::from_displays(
             std::env::var_os("DISPLAY"),
             std::env::var_os("WAYLAND_DISPLAY"),
             std::env::var_os("XDG_RUNTIME_DIR"),
-            std::env::var_os("WAYLAND_SOCKET"),
+            socket,
         )
     }
     fn from_displays(
@@ -609,6 +632,10 @@ impl Source {
     fn reader(&self, program: &ReaderProgram, mode: Mode, budget: Duration) -> Option<Command> {
         let mut cmd = command(program, mode, budget);
         cmd.env_remove("WAYLAND_SOCKET");
+        if matches!(mode, Mode::ArboardRegular | Mode::ArboardPrimary) {
+            // Pass both display names through for arboard's Wayland-to-X11 fallback.
+            return Some(cmd);
+        }
         match self {
             Self::X11(display) => {
                 cmd.env("DISPLAY", display).env_remove("WAYLAND_DISPLAY");
@@ -662,33 +689,33 @@ fn snapshot_with_reader(
     read_offers(&launch, &desktop, seat.as_ref(), deadline, publish)
 }
 
-/// One isolated read of a selection through the bound provider and its pinned seat.
+/// A refused binding keeps arboard's display choice. Run it in the supervised child
+/// too, so a stalled pipe cannot outlive the deadline or tie up a later paste.
 #[cfg(target_os = "linux")]
 pub(crate) fn read_selection(
-    source: &Source,
-    seat: Option<&WaylandSeat>,
+    context: Option<&super::clipboard_context::DesktopContext>,
     executable: &std::path::Path,
     primary: bool,
     deadline: Instant,
 ) -> ClipboardText {
-    if matches!(source, Source::Wayland(_)) && seat.is_none() {
-        return ClipboardText::Indeterminate;
-    }
     let program = ReaderProgram::new(executable);
-    let mode = if primary {
-        Mode::Primary
-    } else {
-        Mode::Regular
+    // The reader inherits display names but never the window's WAYLAND_SOCKET.
+    let source = context.map_or_else(|| Source::from_env(None), |ctx| ctx.source());
+    let mode = match (context, primary) {
+        (Some(_), false) => Mode::Regular,
+        (Some(_), true) => Mode::Primary,
+        (None, false) => Mode::ArboardRegular,
+        (None, true) => Mode::ArboardPrimary,
     };
     match request_reply(
         |budget| source.reader(&program, mode, budget),
         mode,
         &source.desktop(),
-        seat,
+        context.and_then(|ctx| ctx.seat()),
         None,
         deadline,
     ) {
-        Ok(Body::Text(text)) => text,
+        Ok(Body::Text(text)) if Instant::now() < deadline => text,
         _ => ClipboardText::Indeterminate,
     }
 }
@@ -1046,7 +1073,7 @@ struct DesktopHost {
 impl DesktopHost {
     fn at_open() -> Self {
         Self {
-            source: Source::at_open(),
+            source: Source::from_env(std::env::var_os("WAYLAND_SOCKET")),
         }
     }
 }
@@ -1082,6 +1109,24 @@ impl ReaderHost for DesktopHost {
                 mode == Mode::Primary,
                 deadline,
             )),
+            Mode::ArboardRegular | Mode::ArboardPrimary => {
+                use arboard::{GetExtLinux, LinuxClipboardKind};
+                let kind = if mode == Mode::ArboardPrimary {
+                    LinuxClipboardKind::Primary
+                } else {
+                    LinuxClipboardKind::Clipboard
+                };
+                Body::Text(
+                    match arboard::Clipboard::new()
+                        .and_then(|mut clipboard| clipboard.get().clipboard(kind).text())
+                    {
+                        Ok(text) => bounded(ClipboardText::Text(text)),
+                        Err(arboard::Error::ContentNotAvailable) => ClipboardText::Absent,
+                        Err(arboard::Error::ClipboardNotSupported) => ClipboardText::Unsupported,
+                        Err(_) => ClipboardText::Indeterminate,
+                    },
+                )
+            },
         }
     }
 }

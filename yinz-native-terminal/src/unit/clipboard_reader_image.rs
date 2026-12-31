@@ -86,7 +86,7 @@ fn clipboard_reader_stub_fake() {
             global: 7,
             name: format!("budget-{}", request.budget_ms),
         })),
-        Mode::Regular | Mode::Primary => Body::Text(ClipboardText::Text(text.clone())),
+        _ => Body::Text(ClipboardText::Text(text.clone())),
     };
     let mut reply = ReaderReply {
         version: PROTOCOL,
@@ -845,6 +845,20 @@ fn fields(text: &ClipboardText) -> std::collections::HashMap<String, String> {
         .filter_map(|field| field.split_once('='))
         .map(|(key, value)| (key.to_owned(), value.to_owned()))
         .collect()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn native_paste_arboard_reader_inherits_display_names_without_the_window_socket() {
+    for mode in [Mode::ArboardRegular, Mode::ArboardPrimary] {
+        assert!(parse_reader_args(&[mode.as_arg().into()]).is_err());
+        let program = ReaderProgram::libtest_helper(RUN);
+        let reader = Source::Unknown.reader(&program, mode, TIMEOUT).unwrap();
+        let env: std::collections::HashMap<_, _> = reader.get_envs().collect();
+        assert_eq!(env[OsStr::new("WAYLAND_SOCKET")], None);
+        assert!(!env.contains_key(OsStr::new("DISPLAY")));
+        assert!(!env.contains_key(OsStr::new("WAYLAND_DISPLAY")));
+    }
 }
 
 #[cfg(target_os = "linux")]

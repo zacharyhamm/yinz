@@ -1,7 +1,8 @@
 //! Isolated real-desktop reads: a private headless sway with a rootful Xwayland.
 //! Run explicitly, since they need sway and Xwayland on PATH:
-//! `cargo x test -p yinz-native-terminal --run-ignored only -E 'test(/native_capture_desktop_/)'`
+//! `cargo x test -- -p yinz-native-terminal --run-ignored only -E 'test(/::desktop_tests::native_/)'`
 use super::super::*;
+use crate::input::clipboard_context::DesktopContext;
 use std::{
     io::BufRead,
     sync::{Arc, Mutex},
@@ -157,6 +158,39 @@ impl Fixture {
         self.snapshot(Source::Wayland(self.wayland.clone()))
     }
 
+    // arboard uses the process environment. Give the window its own private display.
+    fn paste(&self, context: Option<DesktopContext>) {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "window::tests::deferred_paste::desktop_window",
+                "--include-ignored",
+                "--nocapture",
+            ])
+            .env(
+                "YINZ_TEST_PASTE_CONTEXT",
+                serde_json::to_string(&context).unwrap(),
+            )
+            .env("XDG_RUNTIME_DIR", self.runtime.path())
+            .env_remove("WAYLAND_SOCKET");
+        if matches!(context, Some(DesktopContext::X11 { .. })) {
+            command
+                .env("DISPLAY", &self.display)
+                .env_remove("WAYLAND_DISPLAY");
+        } else {
+            command
+                .env("WAYLAND_DISPLAY", &self.wayland)
+                .env_remove("DISPLAY");
+        }
+        let mut window = Owned(command.stdout(Stdio::piped()).spawn().unwrap());
+        let status = wait_for("the window to finish pasting", START, || {
+            window.0.try_wait().unwrap()
+        });
+        let output = std::io::read_to_string(window.0.stdout.take().unwrap()).unwrap();
+        assert!(status.success() && output.contains("1 passed"), "{output}");
+    }
+
     /// Start a Wayland data-control owner process and wait until it offers `mime`.
     fn own_wayland(&self, primary: bool, mime: &str, data: OwnerData) -> Owned {
         let mut owner = Command::new(std::env::current_exe().unwrap());
@@ -178,6 +212,20 @@ impl Fixture {
         let owner = Owned(owner);
         line_within(stdout, START, |line| (line == "owner-ready").then_some(()))
             .expect("Wayland owner ready");
+        owner
+    }
+
+    fn stall_wayland(&self) -> Owned {
+        let owner = self.own_wayland(
+            false,
+            "text/plain;charset=utf-8",
+            OwnerData::Text("never sent"),
+        );
+        // SAFETY: kill takes plain integers and the owner is this test's child.
+        assert_eq!(
+            unsafe { libc::kill(owner.0.id() as libc::pid_t, libc::SIGSTOP) },
+            0
+        );
         owner
     }
 }
@@ -589,12 +637,7 @@ fn native_capture_desktop_wayland_oversized_and_stalled_owners_degrade_one_selec
     assert_eq!(text(&state.primary), Some("primary"));
 
     // The stopped owner keeps its offer but never writes the transfer pipe.
-    let stalled = desktop.own_wayland(false, text_mime, OwnerData::Text("never sent"));
-    // SAFETY: kill takes plain integers; the owner is this test's child.
-    assert_eq!(
-        unsafe { libc::kill(stalled.0.id() as libc::pid_t, libc::SIGSTOP) },
-        0
-    );
+    let stalled = desktop.stall_wayland();
     let (state, elapsed) = desktop.wayland();
     assert!(matches!(state.regular, ClipboardText::Indeterminate));
     assert_eq!(text(&state.primary), Some("primary"));
@@ -613,4 +656,39 @@ fn native_capture_desktop_wayland_oversized_and_stalled_owners_degrade_one_selec
     assert_eq!(text(&state.regular), Some("later"));
     assert_eq!(text(&state.primary), Some("primary"));
     drop(stalled);
+}
+
+#[test]
+#[ignore = "requires headless sway and Xwayland"]
+fn native_paste_desktop_x11_stalled_owner() {
+    let desktop = Fixture::start();
+    let requests = own_x11(&desktop.display, b"CLIPBOARD", Answer::Stall);
+    desktop.paste(Some(DesktopContext::X11 {
+        display: desktop.display.clone(),
+    }));
+    assert!(!requests.lock().unwrap().is_empty());
+}
+
+#[test]
+#[ignore = "requires headless sway and Xwayland"]
+fn native_paste_desktop_wayland_stalled_owner() {
+    let desktop = Fixture::start();
+    let source = Source::Wayland(desktop.wayland.clone());
+    let Ok(Body::Seat(Some(seat))) = desktop.read(&source, Mode::WaylandSeat, None) else {
+        panic!("the isolated compositor has one seat");
+    };
+    let _stalled = desktop.stall_wayland();
+    desktop.paste(Some(DesktopContext::Wayland {
+        socket: desktop.wayland.clone(),
+        seat,
+        primary: true,
+    }));
+}
+
+#[test]
+#[ignore = "requires headless sway and Xwayland"]
+fn native_paste_desktop_refused_binding_stalled_owner() {
+    let desktop = Fixture::start();
+    let _stalled = desktop.stall_wayland();
+    desktop.paste(None);
 }

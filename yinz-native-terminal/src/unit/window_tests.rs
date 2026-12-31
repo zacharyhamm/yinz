@@ -13576,6 +13576,93 @@ mod deferred_paste {
     }
 
     #[test]
+    #[ignore = "window on the clipboard desktop fixture's private display"]
+    fn desktop_window() {
+        use crate::input::clipboard_context::{Binding, DesktopContext};
+        use ClipboardTarget::{Primary, Regular};
+        let context: Option<DesktopContext> =
+            serde_json::from_str(&std::env::var("YINZ_TEST_PASTE_CONTEXT").unwrap()).unwrap();
+        let binding = context.map_or_else(|| Binding::Refused("test".into()), Binding::Bound);
+        let (mut app, mut peer, wakes) = deferred_app();
+        let mut clipboard = Clipboard::open();
+        assert!(!clipboard.in_memory_mode());
+        clipboard.serve_from(std::env::var_os("YINZ_TEST_WORKER_BINARY").unwrap().into());
+        clipboard.bind(binding, None, false);
+        *app.clipboard.lock().unwrap() = clipboard;
+        let finish = |app: &mut App| {
+            let id = wakes
+                .recv_timeout(yinz_test_support::default_timeout())
+                .unwrap();
+            assert_eq!(id, PASTE_WAKE);
+            app.dispatch_user_event(id, || panic!("window exited"));
+            assert!(app.error.is_none());
+        };
+
+        let start = Instant::now();
+        app.paste().unwrap();
+        app.type_text("after".into()).unwrap();
+        assert!(
+            app.paste_worker.pending(),
+            "paste blocked for {:?}",
+            start.elapsed()
+        );
+        assert!(app.clipboard.try_lock().is_ok());
+        app.write_clipboard(Primary, "primary".into());
+        app.paste_from(Primary).unwrap();
+        app.type_text("last".into()).unwrap();
+        assert!(wakes.try_recv().is_err(), "stalled read already returned");
+        finish(&mut app);
+        assert!(start.elapsed() >= Duration::from_secs(2));
+        assert!(
+            matches!(peer.recv_client_msg().msg(), Some((ClientToServerMsg::Text(s), _)) if s == "after")
+        );
+        finish(&mut app);
+        assert!(
+            matches!(peer.recv_client_msg().msg(), Some((ClientToServerMsg::Paste(s), _)) if s == "primary")
+        );
+        assert!(
+            matches!(peer.recv_client_msg().msg(), Some((ClientToServerMsg::Text(s), _)) if s == "last")
+        );
+
+        for (target, text) in [(Regular, "regular"), (Primary, "new primary")] {
+            app.write_clipboard(target, text.into());
+            app.paste_from(target).unwrap();
+            finish(&mut app);
+            assert!(
+                matches!(peer.recv_client_msg().msg(), Some((ClientToServerMsg::Paste(s), _)) if s == text)
+            );
+        }
+        check_paste_limit(&app);
+    }
+
+    fn check_paste_limit(app: &App) {
+        use crate::input::clipboard::PasteRead;
+        // Run the job on this test thread to capture its warning before any IPC encoding.
+        let paste = |text: &str| {
+            app.set_clipboard(text.into());
+            let read = app
+                .clipboard
+                .lock()
+                .unwrap()
+                .paste(ClipboardTarget::Regular);
+            let PasteRead::Later(read) = read else {
+                panic!("system paste must be deferred");
+            };
+            read()
+        };
+        let mut text = "é".repeat(2 * 1024 * 1024);
+        assert!(paste(&text).as_ref() == Some(&text));
+        text.push('x');
+        let warnings = logged_during(log::Level::Warn, || assert!(paste(&text).is_none()));
+        assert!(
+            warnings
+                .iter()
+                .any(|line| line.contains("4 MiB paste limit")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
     fn input_after_a_deferred_paste_is_sent_after_it() {
         let (mut app, mut peer, wakes) = deferred_app();
         app.set_clipboard("second".into());

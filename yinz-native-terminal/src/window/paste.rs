@@ -1,6 +1,5 @@
-//! Paste reads that cannot run on the window thread. In clipboard publisher mode a paste
-//! waits for the window's own earlier copies and then reads through the isolated reader,
-//! so it runs on one worker and posts [`PASTE_WAKE`] with its text.
+//! Linux system pastes run on a worker and post [`PASTE_WAKE`] with the result.
+//! In publisher mode the worker first waits for the window's own earlier copies.
 //!
 //! A paste keeps its place among the user's input. While a read is pending, keys, typed
 //! text and further paste gestures are held in order and released once it resolves, so a
@@ -45,10 +44,7 @@ pub(super) struct PasteWorker {
 impl PasteWorker {
     #[cfg_attr(
         not(target_os = "linux"),
-        expect(
-            dead_code,
-            reason = "only the Linux clipboard publisher defers paste reads"
-        )
+        expect(dead_code, reason = "only Linux defers system paste reads")
     )]
     pub(super) fn start(&mut self, connection: u64, read: PasteJob, wake: &ReaderWake) {
         let Ok(mut slot) = self.slot.lock() else {
@@ -135,10 +131,7 @@ impl App {
     /// Start a read off the window thread. Input that follows waits for it.
     #[cfg_attr(
         not(target_os = "linux"),
-        expect(
-            dead_code,
-            reason = "only the Linux clipboard publisher defers paste reads"
-        )
+        expect(dead_code, reason = "only Linux defers system paste reads")
     )]
     pub(super) fn start_paste(&mut self, read: PasteJob) {
         self.paste_worker

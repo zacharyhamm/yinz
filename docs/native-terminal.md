@@ -309,6 +309,12 @@ To route session copies and middle-click paste through Linux PRIMARY,
 set `copy_clipboard "primary"` on both the session host and the window's
 machine. Set `middle_click_paste false` inside `terminal` to disable it.
 
+On Linux, the window stays responsive while it reads CLIPBOARD or PRIMARY.
+Keystrokes and later pastes wait in order. Each system paste read has a
+three-second timeout and a **4 MiB** text limit. If the owner stalls or the
+text exceeds the limit, Yinz logs a warning, skips that paste and resumes
+queued input on the original connection.
+
 ### Session bookmarks and switching
 
 Windows sharing a data directory store [numbered shortcuts](features/sessions.md#bookmark-a-session-in-a-native-window)
@@ -469,10 +475,10 @@ the line after reconnecting. Selection and copy use confirmed text.
 ### Clipboard publisher
 
 On Linux, set `clipboard_publisher true` to serve copies in a separate
-process. A stalled reader cannot freeze the window. Paste reads run
-asynchronously and subsequent keystrokes wait in order. Copies and
-pastes are limited to 4 MiB each. Oversized copies leave the previous
-offer in place. Oversized pastes insert nothing.
+process so a stalled reader cannot freeze the window. The publisher
+limits copies to 4 MiB each. Oversized copies leave the previous offer
+in place. A [paste](#links-and-clipboard) waits for earlier copies to
+the same selection before reading it.
 
 On Wayland the publisher needs exactly one named seat and
 `ext-data-control-v1` or `zwlr-data-control-v1` (v2 for PRIMARY).

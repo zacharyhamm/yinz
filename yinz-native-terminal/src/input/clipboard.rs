@@ -155,8 +155,8 @@ impl Clipboard {
         }
     }
 
-    /// Bind to the window's desktop context, once per window. Capture and publisher-mode
-    /// paste reads use this context from now on; with the publisher enabled, copies go to
+    /// Bind to the window's desktop context, once per window. Capture and paste
+    /// reads use this context from now on. With the publisher enabled, copies go to
     /// a publisher serving exactly this context.
     #[cfg(target_os = "linux")]
     pub(crate) fn bind(
@@ -255,8 +255,8 @@ impl Clipboard {
             .collect()
     }
 
-    /// Serve publisher processes from `executable` instead of the running image.
-    #[cfg(all(target_os = "linux", feature = "attachment-test-support"))]
+    /// Serve publishers and paste readers from `executable` instead of the running image.
+    #[cfg(all(target_os = "linux", any(test, feature = "attachment-test-support")))]
     pub(crate) fn serve_from(&mut self, executable: std::path::PathBuf) {
         self.publisher.executable = executable;
     }
@@ -421,17 +421,30 @@ impl Clipboard {
         }
     }
 
-    /// What a paste of `target` sends. In publisher mode the read waits for this window's
-    /// earlier copies to `target` and runs off the window thread.
+    /// Prepare Linux desktop reads under the lock, leaving all I/O to the paste worker.
     pub(crate) fn paste(&mut self, target: ClipboardTarget) -> PasteRead {
         #[cfg(target_os = "linux")]
-        if let Backend::Publisher { handle, context } = &self.backend {
-            return publisher_paste(handle, context, target, &self.publisher.executable);
-        }
-        #[cfg(target_os = "linux")]
-        if let Backend::Held { .. } = &self.backend {
-            report!("the clipboard is being handed to this window; nothing was pasted");
-            return PasteRead::Now(None);
+        match &self.backend {
+            Backend::System(_) => {
+                let context = match &self.binding {
+                    Some(super::clipboard_context::Binding::Bound(context)) => Some(context),
+                    _ => None,
+                };
+                return desktop_paste(context, target, &self.publisher.executable, None);
+            },
+            Backend::Publisher { handle, context } => {
+                return desktop_paste(
+                    Some(context),
+                    target,
+                    &self.publisher.executable,
+                    Some(handle.waiter(target)),
+                );
+            },
+            Backend::Held { .. } => {
+                report!("the clipboard is being handed to this window; nothing was pasted");
+                return PasteRead::Now(None);
+            },
+            Backend::Memory { .. } => {},
         }
         PasteRead::Now(match target {
             ClipboardTarget::Primary if cfg!(freedesktop) => self.get_primary(),
@@ -545,32 +558,30 @@ impl Clipboard {
 }
 
 #[cfg(target_os = "linux")]
-fn publisher_paste(
-    handle: &super::clipboard_publisher::PublisherHandle,
-    context: &super::clipboard_context::DesktopContext,
+fn desktop_paste(
+    context: Option<&super::clipboard_context::DesktopContext>,
     target: ClipboardTarget,
     executable: &std::path::Path,
+    waiter: Option<super::clipboard_publisher::WriteWaiter>,
 ) -> PasteRead {
     use crate::resume::ClipboardText;
-    if target == ClipboardTarget::Primary && !context.primary_supported() {
+    if target == ClipboardTarget::Primary && context.is_some_and(|ctx| !ctx.primary_supported()) {
         report!("this desktop has no PRIMARY selection; nothing was pasted");
         return PasteRead::Now(None);
     }
-    // The gesture's position among this window's copies is fixed here, on the window thread.
-    let waiter = handle.waiter(target);
-    let source = context.source();
-    let seat = context.seat().cloned();
+    let context = context.cloned();
     let executable = executable.to_owned();
     PasteRead::Later(Box::new(move || {
-        let settle = std::time::Instant::now() + super::clipboard_publisher::PASTE_SETTLE_DEADLINE;
-        if !waiter.wait(settle) {
+        if let Some(waiter) = waiter
+            && !waiter
+                .wait(std::time::Instant::now() + super::clipboard_publisher::PASTE_SETTLE_DEADLINE)
+        {
             report!("a clipboard copy is still being published; nothing was pasted");
             return None;
         }
         let deadline = std::time::Instant::now() + super::clipboard_helper::TIMEOUT;
         match super::clipboard_helper::read_selection(
-            &source,
-            seat.as_ref(),
+            context.as_ref(),
             &executable,
             target == ClipboardTarget::Primary,
             deadline,
@@ -581,7 +592,7 @@ fn publisher_paste(
                 None
             },
             ClipboardText::TooLarge => {
-                report!("the clipboard text exceeds the paste limit; nothing was pasted");
+                report!("the clipboard text exceeds the 4 MiB paste limit; nothing was pasted");
                 None
             },
             ClipboardText::Unsupported => {
