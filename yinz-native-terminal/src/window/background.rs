@@ -76,7 +76,7 @@ impl App {
                 .as_ref()
                 .map(|c| c.host.as_str())
                 .or_else(|| self.reopen.as_ref().and_then(reopen::Reopen::remote_host))
-                .or_else(|| match &self.picker {
+                .or(match &self.picker {
                     Some(picker::Picker::Loading { host, .. }) => Some(host.as_str()),
                     Some(picker::Picker::Choosing { mixed: None, .. }) => {
                         self.opts.remote.as_deref()
