@@ -36,6 +36,18 @@ pub(super) fn effective_features(requested: &[FontFeature], ligatures: bool) -> 
     features
 }
 
+// Swash 0.2 can loop on Myanmar and SignWriting or panic reordering two Khmer
+// vowels with pre-base glyphs. Even a caught panic would print to the terminal.
+pub(super) fn needs_harfrust(script: Script, text: &str) -> bool {
+    let prebase = |ch| matches!(ch, '\u{17be}'..='\u{17c5}');
+    matches!(script, Script::Myanmar | Script::SignWriting)
+        || (script == Script::Khmer
+            && text
+                .chars()
+                .zip(text.chars().skip(1))
+                .any(|(a, b)| prebase(a) && prebase(b)))
+}
+
 impl FontStack {
     pub(crate) fn update_shaping(&mut self, options: &super::FontOptions) {
         // Derive from the original requests, never from already-expanded features.
@@ -128,14 +140,11 @@ impl FontStack {
         let Some(face) = self.faces.get(font.0).copied() else {
             return;
         };
-        // Swash 0.2 never finishes some clusters of these scripts: a contextual rule that inserts a
-        // glyph before the base, as Noto's do, meets the same base again.
-        if matches!(script, Script::Myanmar | Script::SignWriting) {
+        if needs_harfrust(script, text) {
             return self.shape_with_harfrust(font, size, text, features, emit);
         }
         let mut clusters = Vec::new();
-        // It also indexes out of bounds in some malformed clusters, such as a Khmer letter with two
-        // vowels that go before it. Programs choose the text, so that must not take the window down.
+        // Other malformed clusters must not take the window down.
         let finished = catch_unwind(AssertUnwindSafe(|| {
             let mut shaper = self
                 .shaping

@@ -814,6 +814,21 @@ fn another_clients_cursor_shows_in_a_viewers_own_grid() {
     assert_eq!(rig.marked(SECOND_NATIVE), []);
 }
 
+#[test]
+fn a_completed_frame_clips_the_peer_cursor_in_a_native_grid() {
+    let mut rig = Rig::compact();
+    rig.attach_window(SECOND_NATIVE, LARGER);
+    rig.text_size(SECOND_NATIVE, PaneTextSize::Compact);
+    rig.output("\x1b[1;26H界Z\x1b[H");
+    rig.pan(SECOND_NATIVE, Direction::Right);
+    rig.focus(SECOND_NATIVE, NEIGHBOUR);
+    rig.output("\x1b[?2026h");
+    rig.output("\x1b[1;27H\x1b[?2026l\x1b[?2026h\x1b[H");
+    assert!(rig.own(SECOND_NATIVE).unwrap()[0].starts_with(" Z"));
+    assert_eq!(rig.marked(SECOND_NATIVE), [(0, 0)]);
+    assert!(rig.frame(SECOND_NATIVE)[0].starts_with(" Z"));
+}
+
 /// A click into the shell ends the other client's cursor there without rendering the shell. The
 /// cell is cleared by the next output, also when that client pans in between.
 #[test]

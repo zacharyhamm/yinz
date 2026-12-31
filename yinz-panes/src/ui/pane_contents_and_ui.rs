@@ -2,7 +2,7 @@ use crate::output::{
     crop_to_rect, pad_to_rect, pan_to_rect, CharacterChunk, Output, PanePass, PaneTitle,
 };
 use crate::pane::{ClientView, Pane, RenderedPane};
-use crate::panes::terminal_character::{AnsiCode, EMPTY_TERMINAL_CHARACTER};
+use crate::panes::terminal_character::AnsiCode;
 use crate::panes::PaneId;
 use crate::ui::boundaries::Boundaries;
 use crate::ui::damage::CellRect;
@@ -566,36 +566,36 @@ impl<'a> PaneContentsAndUi<'a> {
                     .terminal_mut()
                     .and_then(|term| term.render_fake_cursor(colors.0, colors.1))
             {
-                let at = |cell: (usize, usize), columns: usize| {
-                    let mut cursor = cursor.clone();
-                    (cursor.x, cursor.y) = (x + cell.0, y + cell.1);
-                    if cell.0 + cursor.width() > columns {
-                        // The view's edge cuts this glyph, so it is blank there.
-                        for character in &mut cursor.terminal_characters {
-                            let styles = character.styles.clone();
-                            *character = EMPTY_TERMINAL_CHARACTER;
-                            character.styles = styles;
-                        }
-                    }
-                    vec![cursor]
+                // The cursor can be on the second column. Crop the glyph just like its row.
+                let view = self.pane.client_view(client_id);
+                let at = |cursor, offset, (cols, rows)| {
+                    let mut text = vec![cursor];
+                    let bounds = CellRect { x, y, cols, rows };
+                    pan_to_rect(&mut text, &mut vec![], &mut vec![], bounds, offset, None);
+                    text
                 };
                 // The window clips its own grid to what it shows, so what covers the frame's
                 // cursor does not matter there.
-                if let Some(cell) = cells.own
-                    && let Some((columns, _)) = self.pane.client_grid_size(client_id)
+                if cells.own.is_some()
+                    && let Some(own) = view.and_then(|view| view.own)
                 {
                     self.output.add_pane_local_content(
                         client_id,
                         self.pane.pid(),
                         (x, y),
-                        at(cell, columns),
+                        at(cursor.clone(), own.offset, own.size),
                     );
                 }
-                if let Some(cell) = frame {
+                if frame.is_some() {
+                    let offset = view.map_or((0, 0), |view| view.frame);
+                    let size = (
+                        self.pane.get_content_columns(),
+                        self.pane.get_content_rows(),
+                    );
                     self.output
                         .add_character_chunks_to_client(
                             client_id,
-                            at(cell, self.pane.get_content_columns()),
+                            at(cursor, offset, size),
                             self.z_index,
                         )
                         .context("failed to render multiplayer cursor")?;

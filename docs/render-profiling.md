@@ -118,8 +118,18 @@ CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
 CARGO_PROFILE_RELEASE_STRIP=none cargo x build --release
 ```
 
-Start with one pane in `target/release/yinz`. For scaling tests, start one
-demo per pane together and time the run until the last one finishes.
+To check for native window freezes, choose an unused session name and
+open a GPU window.
+
+```sh
+target/release/yinz terminal --create perf-demo
+```
+
+For a separate run profiling IPC and writes to your usual terminal,
+start `target/release/yinz` without the `terminal` subcommand.
+
+Start with one pane. For scaling tests, start one demo per pane together
+and time the run until the last one finishes.
 Keep the size of each pane, configuration and software versions fixed.
 Collect three **unprofiled** runs per layout before and after the change.
 

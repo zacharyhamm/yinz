@@ -373,14 +373,27 @@ fn clusters_that_swash_never_finishes_are_shaped_in_cells_and_labels() {
 
 #[test]
 fn a_cluster_that_swash_panics_on_is_shaped_anyway() {
+    use crate::text::font::{script_of, shaping::needs_harfrust};
+
     let mut fonts = stack(None, None);
+    assert!(!needs_harfrust(
+        Script::Khmer,
+        "\u{1780}\u{17c1}\u{1780}\u{17c1}"
+    ));
     // Two vowels that go before the letter confuse swash after a cluster with more glyphs.
-    for cluster in ["\u{1780}\u{17c1}\u{17be}", "\u{1780}\u{17c1}\u{17c1}"] {
+    let clusters = ["\u{1780}\u{17c1}\u{17be}", "\u{1780}\u{17c1}\u{17c1}"];
+    for cluster in clusters {
+        assert!(needs_harfrust(script_of(cluster), cluster));
         let font = fonts.cluster_font(FaceStyle::Regular, cluster).unwrap();
         let glyphs = fonts.shape_cluster(font, cluster);
         assert!(glyphs.len() >= 3);
         assert!(glyphs.iter().all(|glyph| glyph.glyph != 0));
     }
+    let text = clusters.concat();
+    let font = fonts.cluster_font(FaceStyle::Regular, &text).unwrap();
+    let label = fonts.shape_label(font, DEFAULT_FONT_SIZE, &text);
+    assert!(label.glyphs.len() >= 6);
+    assert!(label.glyphs.iter().all(|glyph| glyph.glyph != 0));
     let primary = fonts.primary[0];
     assert!(!fonts.shape_cluster(primary, "e\u{301}").is_empty());
 }

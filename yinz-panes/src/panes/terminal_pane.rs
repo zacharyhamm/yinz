@@ -1404,11 +1404,11 @@ impl TerminalPaneOps for TerminalPane {
         if let Some((cursor_x, cursor_y, true)) = self.cursor_coordinates() {
             // the character at the cell we are about to draw on, which is not necessarily the
             // one under the pty cursor (a keyboard selection moves the cursor to its live end)
-            let mut character_under_cursor = self
+            let (start, mut character_under_cursor) = self
                 .grid
                 .frame_cell(cursor_x, cursor_y)
-                .map(|(_, cell)| cell.clone())
-                .unwrap_or(EMPTY_TERMINAL_CHARACTER);
+                .map(|(start, cell)| (start, cell.clone()))
+                .unwrap_or((cursor_x, EMPTY_TERMINAL_CHARACTER));
             character_under_cursor.styles.update(|styles| {
                 styles.background = Some(cursor_color.into());
                 styles.foreground = Some(text_color.into());
@@ -1417,7 +1417,7 @@ impl TerminalPaneOps for TerminalPane {
             self.fake_cursor_locations.insert((cursor_y, cursor_x));
             let mut fake_cursor = CharacterChunk::new(
                 vec![character_under_cursor],
-                self.get_content_x() + cursor_x,
+                self.get_content_x() + start,
                 self.get_content_y() + cursor_y,
             );
             fake_cursor.links = Some(self.grid.links());

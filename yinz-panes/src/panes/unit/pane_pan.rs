@@ -461,6 +461,28 @@ fn a_completed_frame_moves_followers_and_paints_the_finished_cursor() {
 }
 
 #[test]
+fn a_completed_frame_clips_the_peer_cursor_at_the_glyph_start() {
+    let mut session = Session::new();
+    session.focused = vec![A];
+    session.feed("\x1b[1;3H界Z\x1b[H");
+    session.draw();
+    assert!(session.pane.pan_client_view(B, Right));
+    session.draw();
+    assert_eq!(session.shown(B)[0], " Zfghi");
+    session.feed("\x1b[?2026h");
+    session.draw();
+    session.feed("\x1b[1;4H\x1b[?2026l\x1b[?2026h\x1b[H");
+    session.draw();
+    assert_eq!(session.shown(B)[0], " Zfghi");
+    assert_eq!(session.cursors(B), [(0, 0)]);
+
+    assert!(session.pane.follow_cursor_for_client(B));
+    session.draw();
+    assert_eq!(session.shown(B)[0], "界Zfgh");
+    assert_eq!(session.cursors(B), [(0, 0)]);
+}
+
+#[test]
 fn a_completed_frame_follows_the_whole_glyph_and_replaces_an_in_view_cursor() {
     let mut session = Session::new();
     session.focused = vec![A];
