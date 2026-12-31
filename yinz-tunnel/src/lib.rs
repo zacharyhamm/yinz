@@ -39,13 +39,15 @@
 //!   received by then is lost.
 //! - SIGKILL allows no cleanup. The relay then notices only at its idle timeout, so close stdin
 //!   first and give the helper a moment. It needs up to 1 s.
-//! - Stdout has one line for each [`HelperStatus`]. The parent must read it. The first line is
+//! - Stdout reports [`HelperStatus`] changes. The parent must read it. The first line is
 //!   `ready`, `unreachable` if the relay did not answer, or `refused` if either side rejected the
 //!   other's certificate. `ready` is followed by `contact-lost` after [`contact_lost_after`] without a datagram, and by
 //!   `contact-restored`. If a long sleep could time out the relay first, the helper reports
 //!   `checking-contact` until it confirms contact, reports a loss or exits.
 //!   With `YINZ_TUNNEL_REPORT_TIME=1`, the helper appends Unix time and awake uptime in
 //!   nanoseconds to `contact-restored` so a delayed read cannot hide a sleep.
+//!   With `YINZ_TUNNEL_REPORT_STATS=1`, it also writes `stats ` followed by a JSON object with
+//!   `rtt_us`, `min_rtt_us`, `sent_packets` and `lost_packets` while in contact.
 //! - Any other end is a failure: exit code 1 and one error on stderr. That includes `unreachable` and
 //!   `refused`. The parent may fall back to SSH after `unreachable`, but not after `refused`. Without
 //!   any status line, the helper itself failed.

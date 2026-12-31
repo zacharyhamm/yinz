@@ -223,6 +223,20 @@ pub struct TabHit {
     pub target: String,
 }
 
+/// The local QUIC endpoint's round trips and outgoing packet counters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuicStats {
+    pub rtt_us: u64,
+    pub min_rtt_us: u64,
+    pub sent_packets: u64,
+    pub lost_packets: u64,
+}
+
+impl QuicStats {
+    /// Private custom message from the screen to the builtin bar showing the tooltip.
+    pub const MESSAGE: &str = "quic-stats";
+}
+
 /// Private envelope between the two bundled bar runners and their own host.
 /// Positions are session-wide, even for a strip showing only one group.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -233,6 +247,9 @@ pub struct BarLayout {
     /// None for a compact bar that addresses every tab across groups.
     pub group_order: Option<Vec<String>>,
     pub hits: Vec<TabHit>,
+    /// Only request measurements while this viewer has the QUIC tooltip open.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quic_tooltip: bool,
 }
 
 impl BarLayout {

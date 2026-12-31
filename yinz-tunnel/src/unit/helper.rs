@@ -67,6 +67,7 @@ struct Helper {
     _dir: TempDir,
     socket: PathBuf,
     statuses: watch::Receiver<Statuses>,
+    sample: watch::Receiver<Option<HelperStatus>>,
     stop: Option<oneshot::Sender<()>>,
     task: JoinHandle<anyhow::Result<()>>,
 }
@@ -80,12 +81,17 @@ impl Helper {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("tunnel.sock");
         let (reports, statuses) = watch::channel(Vec::new());
+        let (samples, sample) = watch::channel(None);
         let (stop, stopped) = oneshot::channel::<()>();
         let (pin, identity) = (pins.relay_pin, pins.helper.take().unwrap());
         let path = socket.clone();
         let task = tokio::spawn(async move {
             let stop = async { drop(stopped.await) };
             let report = |status, _| {
+                if matches!(status, HelperStatus::Stats { .. }) {
+                    samples.send_replace(Some(status));
+                    return;
+                }
                 let failed = matches!(status, HelperStatus::Unreachable | HelperStatus::Refused);
                 assert_eq!(path.exists(), !failed, "{status:?}");
                 reports.send_modify(|all: &mut Statuses| all.push((Instant::now(), status)));
@@ -96,6 +102,7 @@ impl Helper {
             _dir: dir,
             socket,
             statuses,
+            sample,
             stop: Some(stop),
             task,
         }
@@ -140,6 +147,63 @@ impl Helper {
         assert!(!self.socket.exists());
         result
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn quic_stats_measure_a_shaped_path_and_track_new_traffic() {
+    let _ticker = ticker();
+    let (_endpoint, relay, mut helper, proxy) = ready_through(Shape::lossless(100)).await;
+    within("initial measurements", helper.sample.changed())
+        .await
+        .unwrap();
+    let Some(HelperStatus::Stats {
+        rtt,
+        min_rtt,
+        sent_packets,
+        lost_packets,
+    }) = *helper.sample.borrow_and_update()
+    else {
+        panic!("missing QUIC measurements")
+    };
+    assert!(
+        (Duration::from_millis(100)..Duration::from_millis(200)).contains(&rtt),
+        "{rtt:?}"
+    );
+    assert!(
+        (Duration::from_millis(100)..Duration::from_millis(200)).contains(&min_rtt),
+        "{min_rtt:?}"
+    );
+    assert!(sent_packets > 0);
+    assert_eq!(lost_packets, 0);
+    let (mut local, _send, mut recv) = helper.open(&relay, b"hello").await;
+    within("updated measurements", helper.sample.wait_for(|sample| {
+        matches!(sample, Some(HelperStatus::Stats { sent_packets: sent, .. }) if *sent > sent_packets)
+    })).await.unwrap();
+    // The proxy discards the first transmissions. The stream still delivers its bytes,
+    // and Quinn should account for the lost packets after contact resumes.
+    proxy.cut();
+    local.write_all(b"!").await.unwrap();
+    assert_eq!(helper.status(2).await.1, HelperStatus::ContactLost);
+    proxy.restore(0);
+    assert_eq!(helper.status(3).await.1, HelperStatus::ContactRestored);
+    within("the retransmitted byte", recv.read_exact(&mut [0]))
+        .await
+        .unwrap();
+    within(
+        "outgoing loss",
+        helper.sample.wait_for(|sample| {
+            matches!(
+                sample,
+                Some(HelperStatus::Stats {
+                    lost_packets: 1..,
+                    ..
+                })
+            )
+        }),
+    )
+    .await
+    .unwrap();
+    helper.stop().await;
 }
 
 async fn accept(relay: &Endpoint) -> Connection {
@@ -791,8 +855,11 @@ async fn cut_for(rtt_ms: u64, cut: Duration, slept: Duration) -> (Instant, Insta
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("tunnel.sock");
     let (reports, mut statuses) = watch::channel(Statuses::new());
-    let mut report =
-        |status, _| reports.send_modify(|all: &mut Statuses| all.push((Instant::now(), status)));
+    let mut report = |status, _| {
+        if !matches!(status, HelperStatus::Stats { .. }) {
+            reports.send_modify(|all: &mut Statuses| all.push((Instant::now(), status)));
+        }
+    };
     let (stop, stopped) = oneshot::channel::<()>();
     let mut forwards = JoinSet::new();
     // When the client last received a datagram. The cut itself can be 500 ms later.
@@ -918,7 +985,9 @@ async fn a_sleep_of_eleven_minutes_ends_the_helper_only_if_the_relay_is_silent()
         // The paused clock advances only between polls. The check and
         // its report must share the simulated wall clock, including sleep.
         assert_eq!(observed, wall.now());
-        statuses.borrow_mut().push(status);
+        if !matches!(status, HelperStatus::Stats { .. }) {
+            statuses.borrow_mut().push(status);
+        }
     };
     let mut forwards = JoinSet::new();
 

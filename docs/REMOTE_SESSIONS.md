@@ -94,6 +94,15 @@ This is per client. Running Yinz locally inside an SSH shell has no mark.
 Narrow bars and older builds may omit details. Hover requires
 `mouse_hover_bars` or, for the compact bar, `mouse_hover_plugins`.
 
+On QUIC, keep the pointer on 🌐 to see live measurements for your window.
+**RTT** is the smoothed round-trip time from the local helper to the remote
+relay. **Min** is the shortest round trip seen on this path. **Loss** is
+the percentage of outgoing QUIC packets declared lost, with the cumulative
+lost and sent counts in parentheses. These numbers exclude time spent
+processing input in the remote application. The helper samples existing
+traffic about once a second on an active connection. No extra probes are
+needed. If space is tight, the bar gives RTT priority.
+
 ### Compression
 
 Each SSH attachment owns a separate foreground forward and private socket.

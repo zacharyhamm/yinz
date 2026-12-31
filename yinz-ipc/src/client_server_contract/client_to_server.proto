@@ -14,6 +14,8 @@ message ClientToServerMsg {
     bool predictive_echo = 55;
     // The pointer is no longer over the native window.
     bool pointer_left = 56;
+    // Requested by a visible connection tooltip in a native navigation frame.
+    QuicStatsMsg quic_stats = 57;
     bool query_session_run = 51;
     TopRowCutoutMsg top_row_cutout = 49;
     string native_transition_json = 48;
@@ -61,6 +63,13 @@ message ClientToServerMsg {
     ModifiersHeldMsg modifiers_held = 30;
     SynchronizedOutputSupportMsg synchronized_output_support = 31;
   }
+}
+
+message QuicStatsMsg {
+  uint64 rtt_us = 1;
+  uint64 min_rtt_us = 2;
+  uint64 sent_packets = 3;
+  uint64 lost_packets = 4;
 }
 
 message DetachSessionMsg {

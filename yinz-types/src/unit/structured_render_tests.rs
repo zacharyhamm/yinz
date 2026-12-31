@@ -2501,12 +2501,14 @@ fn navigation_metadata_plugin_tokens_are_optional_for_older_peers() {
     let legacy = br#"{"active":"a","order":["a"],"shortcuts":[],"bars":[]}"#;
     let mut nav = Navigation::decode(legacy).unwrap();
     assert!(nav.non_navigation_plugins.is_empty());
+    assert!(!nav.quic_tooltip);
     assert_eq!(serde_json::to_vec(&nav).unwrap(), legacy);
     nav.non_navigation_plugins.push(9);
     let status_only = br#"{"active":"a","order":["a"],"shortcuts":[],"bars":[],"status_bars":[9]}"#;
     assert_eq!(Navigation::decode(status_only).unwrap(), nav);
     nav.redirects = Some(vec![]);
     nav.held_prefix = true;
+    nav.quic_tooltip = true;
     let bytes = serde_json::to_vec(&nav).unwrap();
     let old: LegacyNavigation = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(serde_json::to_vec(&old).unwrap(), legacy);

@@ -36,6 +36,7 @@ impl Bar {
         Self::with_plugin(hostname, TabBar::default())
     }
     fn with_plugin(hostname: &str, plugin: TabBar) -> Self {
+        let bundled = plugin.report_layout;
         let mut bar = Harness::start(plugin, parent()).unwrap();
         bar.expect_raw(
             serde_json::json!("GetPluginIds"),
@@ -57,7 +58,9 @@ impl Bar {
                     EventType::Timer,
                     EventType::InputReceived,
                 ]
-                .into(),
+                .into_iter()
+                .chain(bundled.then_some(EventType::CustomMessage))
+                .collect(),
             ),
         ] {
             bar.expect(command, TypedReply::Unit(())).unwrap();

@@ -1331,6 +1331,7 @@ impl Screen {
                 redirects: Some(shortcuts.redirects),
                 held_prefix: shortcuts.held_prefix,
                 bars: vec![],
+                quic_tooltip: false,
                 non_navigation_plugins: vec![],
             },
             non_navigation_plugins,

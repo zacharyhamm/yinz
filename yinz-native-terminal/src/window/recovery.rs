@@ -1362,12 +1362,30 @@ impl App {
         {
             remote.sample_tunnel(now);
         }
-        if !self.recoverable() {
+        let requested = self.state.navigation().is_some_and(|nav| nav.quic_tooltip);
+        if !requested {
+            self.connection_geometry.reported_quic_stats = None;
+        }
+        let recoverable = self.recoverable();
+        if !recoverable && !requested {
             return;
         }
         let Some((report, delay)) = self.tunnel_contact() else {
             return;
         };
+        // A navigation frame from a server that understands the reply explicitly asks for
+        // samples. The helper already limits their frequency. Never queue them across a loss.
+        if requested && self.connection_geometry.reported_quic_stats != report.stats {
+            self.connection_geometry.reported_quic_stats = report.stats;
+            if let Some(stats) = report.stats {
+                self.send(ClientToServerMsg::QuicStats(stats))
+                    .context("report measurements for the QUIC tooltip")
+                    .non_fatal();
+            }
+        }
+        if !recoverable {
+            return;
+        }
         match report.status {
             TunnelStatus::InContact | TunnelStatus::CheckingContact | TunnelStatus::ContactLost => {
                 if let Some(recovery) = &mut self.recovery {
@@ -1853,6 +1871,10 @@ impl App {
     /// polls while a tunnel is parked or awaiting commit.
     pub(super) fn suspend_wake(&self, now: Instant) -> Option<Instant> {
         let Some(recovery) = self.recovery.as_ref().filter(|_| self.sender.is_some()) else {
+            if self.sender.is_some() && self.state.navigation().is_some_and(|nav| nav.quic_tooltip)
+            {
+                return Some(now + SUSPEND_POLL);
+            }
             return self
                 .parked
                 .iter()

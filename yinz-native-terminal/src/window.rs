@@ -2148,6 +2148,8 @@ struct ConnectionGeometry {
     cutout: Option<yinz_types::data::CutoutColumns>,
     /// Whether this connection was told about a cutout, or that there is none.
     cutout_reported: bool,
+    /// Last sample sent during the current hover on this attachment.
+    reported_quic_stats: Option<yinz_types::tab_bar::QuicStats>,
 }
 
 impl ConnectionGeometry {
@@ -2162,6 +2164,7 @@ impl ConnectionGeometry {
             reported: None,
             cutout: None,
             cutout_reported: false,
+            reported_quic_stats: None,
         }
     }
 

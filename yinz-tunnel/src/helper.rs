@@ -58,6 +58,9 @@ const CHUNK: usize = 16 * 1024;
 /// How often to check whether datagrams still arrive.
 const CONTACT_TICK: Duration = Duration::from_millis(250);
 
+/// Bound reports on a busy tunnel without changing the keep-alive interval.
+const STATS_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Allow the full ping interval and the same 2.5 s of slack as at 500 ms.
 /// Round up because only whole checks count toward a report.
 fn silent_ticks(keep_alive_ms: u16) -> u32 {
@@ -86,6 +89,13 @@ pub enum HelperStatus {
     ContactLost,
     /// Datagrams arrive again after a loss or a wake check.
     ContactRestored,
+    /// Quinn's smoothed and minimum round trips and its outgoing packet counts.
+    Stats {
+        rtt: Duration,
+        min_rtt: Duration,
+        sent_packets: u64,
+        lost_packets: u64,
+    },
     /// No connection was completed within 3 s, or the attempt failed without either side judging the
     /// other's certificate. The caller can fall back to SSH. Reported once, last.
     Unreachable,
@@ -102,6 +112,7 @@ impl HelperStatus {
             Self::CheckingContact => "checking-contact",
             Self::ContactLost => "contact-lost",
             Self::ContactRestored => "contact-restored",
+            Self::Stats { .. } => "stats",
             Self::Unreachable => "unreachable",
             Self::Refused => "refused",
         }
@@ -428,17 +439,40 @@ async fn watch_contact(
     wall: impl Fn() -> SystemTime,
     report: &mut impl FnMut(HelperStatus, SystemTime),
 ) -> ConnectionError {
-    let received = || connection.stats().udp_rx.datagrams;
     let mut ticks = interval_at(Instant::now() + CONTACT_TICK, CONTACT_TICK);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut contact = Contact::new(wall(), received(), keep_alive_ms);
+    let mut contact = Contact::new(wall(), connection.stats().udp_rx.datagrams, keep_alive_ms);
+    let mut last_sample: Option<(Instant, u64)> = None;
     loop {
         ticks.tick().await;
         let now = wall();
-        match contact.check(now, received()) {
+        let stats = connection.stats();
+        match contact.check(now, stats.udp_rx.datagrams) {
             Checked::Unchanged => {},
-            Checked::Report(status) => report(status, now),
+            Checked::Report(status) => {
+                report(status, now);
+                last_sample = None;
+            },
             Checked::RelayGone => return ConnectionError::TimedOut,
+        }
+        // The handshake already measured the path. After that, wait for fresh traffic and
+        // never publish a sample while checking contact or during an outage.
+        if !contact.checking
+            && contact.silent < contact.lost_after
+            && last_sample
+                .is_none_or(|(at, seen)| at.elapsed() >= STATS_INTERVAL && seen != contact.seen)
+        {
+            last_sample = Some((Instant::now(), contact.seen));
+            let path = stats.path;
+            report(
+                HelperStatus::Stats {
+                    rtt: path.rtt,
+                    min_rtt: path.min_rtt,
+                    sent_packets: path.sent_packets,
+                    lost_packets: path.lost_packets,
+                },
+                now,
+            );
         }
     }
 }

@@ -1526,6 +1526,20 @@ impl Tab {
         self.mode_info.insert(client_id, mode_info);
     }
 
+    /// Only bundled bars supply a layout. Check the hover as well, since the pointer may
+    /// have left before the window's measurements arrive or the bar redraws.
+    pub fn quic_tooltip(&self, client: ClientId) -> Option<PluginId> {
+        let pane = *self.plugin_hover_pane_id.get(&client)?;
+        let PaneId::Plugin(plugin) = pane else {
+            return None;
+        };
+        let layout = self
+            .get_pane_with_id(pane)?
+            .plugin_control()?
+            .bar_layout(client)?;
+        layout.quic_tooltip.then_some(plugin)
+    }
+
     /// The part of `client_id`'s top-row cutout that falls in plugin `plugin_id`'s
     /// top rows, in the cells the plugin draws in for that client. Every
     /// `ModeUpdate` a plugin pane receives carries this value instead of the

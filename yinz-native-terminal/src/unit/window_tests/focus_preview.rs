@@ -99,6 +99,7 @@ fn navigation_frame(
     }
     let mut bytes = b.finish();
     Navigation {
+        quic_tooltip: false,
         active: active.into(),
         order: vec!["a".into(), "b".into()],
         non_navigation_plugins: vec![],
@@ -173,6 +174,7 @@ fn rapid_vertical_moves_defer_at_stack_sources_only() {
             b.push_pane_grids(r.grids.as_ref().unwrap());
             let mut bytes = b.finish();
             Navigation {
+                quic_tooltip: false,
                 active: "a".into(),
                 order: vec!["a".into()],
                 shortcuts: vec![

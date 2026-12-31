@@ -37,6 +37,9 @@ pub struct Navigation {
     pub non_navigation_plugins: Vec<u64>,
     /// Pane token and left-click destinations in that pane's own cells.
     pub bars: Vec<(u64, Vec<crate::tab_bar::TabHit>)>,
+    /// A visible bar requests QUIC samples from this viewer. Older servers never ask.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quic_tooltip: bool,
 }
 
 impl Navigation {

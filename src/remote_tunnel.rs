@@ -14,9 +14,10 @@ use tokio::{
     signal::unix::{signal, SignalKind},
     sync::oneshot,
 };
-use yinz_process::ssh::{TunnelReport, TUNNEL_REPORT_TIME};
+use yinz_process::ssh::{TunnelReport, TUNNEL_REPORT_STATS, TUNNEL_REPORT_TIME};
 use yinz_runtime::errors::prelude::*;
 use yinz_tunnel::{run_helper, Fingerprint, HelperStatus, Identity};
+use yinz_types::tab_bar::QuicStats;
 use zeroize::Zeroizing;
 
 /// Several times what an identity takes.
@@ -84,6 +85,7 @@ async fn serve(
         }
     };
     let timed = std::env::var_os(TUNNEL_REPORT_TIME).is_some_and(|value| value == "1");
+    let stats = std::env::var_os(TUNNEL_REPORT_STATS).is_some_and(|value| value == "1");
     run_helper(
         relay,
         relay_fingerprint,
@@ -91,7 +93,7 @@ async fn serve(
         socket,
         keep_alive_ms,
         stop,
-        |status, wall| report(status, wall, timed),
+        |status, wall| report(status, wall, timed, stats).non_fatal(),
     )
     .await
 }
@@ -129,14 +131,34 @@ fn read_identity(input: &mut impl BufRead) -> Result<Identity> {
 }
 
 /// A parent that has closed the pipe or has gone is not an error here. Stdin decides about that.
-fn report(status: HelperStatus, wall: std::time::SystemTime, timed: bool) {
-    let restoration;
-    let line = if timed && status == HelperStatus::ContactRestored {
-        restoration = TunnelReport::restoration_line(wall);
-        restoration.as_str()
-    } else {
-        status.as_str()
+fn report(
+    status: HelperStatus,
+    wall: std::time::SystemTime,
+    timed: bool,
+    stats: bool,
+) -> Result<()> {
+    let line = match status {
+        HelperStatus::ContactRestored if timed => TunnelReport::restoration_line(wall),
+        HelperStatus::Stats { .. } if !stats => return Ok(()),
+        HelperStatus::Stats {
+            rtt,
+            min_rtt,
+            sent_packets,
+            lost_packets,
+        } => {
+            let sample = QuicStats {
+                rtt_us: rtt.as_micros() as u64,
+                min_rtt_us: min_rtt.as_micros() as u64,
+                sent_packets,
+                lost_packets,
+            };
+            let json =
+                serde_json::to_string(&sample).context("encode the tunnel's QUIC statistics")?;
+            format!("stats {json}")
+        },
+        _ => status.as_str().to_owned(),
     };
     let mut stdout = std::io::stdout().lock();
     let _ = writeln!(stdout, "{line}").and_then(|()| stdout.flush());
+    Ok(())
 }

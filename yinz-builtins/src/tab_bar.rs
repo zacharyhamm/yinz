@@ -13,7 +13,7 @@ use yinz_plugin_sdk::{
         graphemes::{clusters, strip_control_characters},
         input::actions::Action,
         internal_ids::{TabId, TabNumber, TabPosition},
-        tab_bar::{TabGroupInfo, TabTitle},
+        tab_bar::{QuicStats, TabGroupInfo, TabTitle},
         ui_components::mark_button,
         units::FractionalSeconds,
     },
@@ -78,6 +78,7 @@ struct Region {
 struct Frame {
     output: String,
     regions: Vec<Region>,
+    connection_tooltip: bool,
 }
 
 /// What a part shows: a line for each text row of its strip, all equally wide, or a single line
@@ -816,6 +817,7 @@ pub(crate) fn with_layout<'a>(
     size: (usize, usize),
     tabs: &[TabInfo],
     group: Option<&[TabInfo]>,
+    quic_tooltip: bool,
     hits: impl Iterator<Item = (usize, Range<usize>, &'a TabInfo)>,
 ) -> String {
     use yinz_plugin_sdk::types::tab_bar::{BarLayout, TabHit};
@@ -854,6 +856,7 @@ pub(crate) fn with_layout<'a>(
         positions,
         group_order,
         hits,
+        quic_tooltip,
     }
     .wrap(output)
 }
@@ -892,7 +895,9 @@ impl Plugin for TabBar {
                     EventType::Timer,
                     EventType::InputReceived,
                 ]
-                .into(),
+                .into_iter()
+                .chain(self.report_layout.then_some(EventType::CustomMessage))
+                .collect(),
             ),
         );
     }
@@ -901,6 +906,10 @@ impl Plugin for TabBar {
         let changed = match event {
             Event::TabUpdate(tabs) => self.tabs_changed(viewer(host.actor()), tabs),
             Event::ModeUpdate(mode) => self.mode_changed(viewer(host.actor()), mode),
+            Event::CustomMessage(name, payload) if name == QuicStats::MESSAGE => self
+                .connections
+                .get_mut(&viewer(host.actor()))
+                .is_some_and(|connection| connection.receive_stats(&payload)),
             Event::InitialKeybinds(mut keybinds) => {
                 self.clear_keybinds = keybinds.is_empty();
                 if !self.clear_keybinds {
@@ -962,6 +971,10 @@ impl Plugin for TabBar {
             frame = self.frame(&viewer, group_row, rows, columns);
         }
         if self.report_layout {
+            let quic_tooltip = self
+                .connections
+                .get_mut(&viewer)
+                .is_some_and(|connection| connection.request_stats(frame.connection_tooltip));
             let hits = frame.regions.iter().filter_map(|region| {
                 let Target::Tab(index) = region.target else {
                     return None;
@@ -973,6 +986,7 @@ impl Plugin for TabBar {
                 (columns, rows),
                 &self.all_tabs,
                 Some(&self.tabs),
+                quic_tooltip,
                 hits,
             );
         }
@@ -1036,12 +1050,7 @@ impl TabBar {
     }
 
     fn mode_changed(&mut self, viewer: Viewer, mut mode: ModeInfo) -> bool {
-        let connection = Connection::take(&mut mode);
-        let previous = match connection {
-            Some(connection) => self.connections.insert(viewer, connection),
-            None => self.connections.remove(&viewer),
-        };
-        let reconnected = previous != connection;
+        let reconnected = Connection::update(&mut self.connections, viewer, &mut mode);
         let regroup = self.mode.tab_groups != mode.tab_groups;
         let lost_cutout = mode.top_cutout.is_none() && self.mode.top_cutout.is_some();
         let changed = if std::mem::take(&mut self.clear_keybinds) {
@@ -1305,7 +1314,8 @@ impl TabBar {
             None => 0..cols,
         };
         let colors = self.mode.style.colors.ribbon_unselected;
-        let text = ellipsize(&connection.tooltip(), within.len());
+        frame.connection_tooltip = true;
+        let text = ellipsize(&connection.tooltip(within.len()), within.len());
         let text = self.label(&text, colors.base, colors.emphasis_1);
         let start = tooltip_start(&mark.columns, text.cols, &within);
         let rows = if mark.row < cutout_rows {

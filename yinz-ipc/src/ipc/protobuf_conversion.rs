@@ -232,6 +232,14 @@ impl TryFrom<ClientToServerMsg> for ProtoClientToServerMsg {
             ClientToServerMsg::PredictiveEcho { active } => {
                 client_to_server_msg::Message::PredictiveEcho(active)
             },
+            ClientToServerMsg::QuicStats(stats) => {
+                client_to_server_msg::Message::QuicStats(wire::QuicStatsMsg {
+                    rtt_us: stats.rtt_us,
+                    min_rtt_us: stats.min_rtt_us,
+                    sent_packets: stats.sent_packets,
+                    lost_packets: stats.lost_packets,
+                })
+            },
             ClientToServerMsg::PointerLeft => client_to_server_msg::Message::PointerLeft(true),
             ClientToServerMsg::BackgroundColor { color } => {
                 client_to_server_msg::Message::BackgroundColor(BackgroundColorMsg { color })
@@ -614,6 +622,14 @@ impl TryFrom<ProtoClientToServerMsg> for ClientToServerMsg {
             Some(client_to_server_msg::Message::PredictiveEcho(active)) => {
                 Ok(ClientToServerMsg::PredictiveEcho { active })
             },
+            Some(client_to_server_msg::Message::QuicStats(stats)) => Ok(
+                ClientToServerMsg::QuicStats(yinz_types::tab_bar::QuicStats {
+                    rtt_us: stats.rtt_us,
+                    min_rtt_us: stats.min_rtt_us,
+                    sent_packets: stats.sent_packets,
+                    lost_packets: stats.lost_packets,
+                }),
+            ),
             Some(client_to_server_msg::Message::PointerLeft(_)) => {
                 Ok(ClientToServerMsg::PointerLeft)
             },

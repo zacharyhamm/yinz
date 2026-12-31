@@ -397,6 +397,7 @@ impl GridState {
             };
             if grid.token != 0 && layout.size == (usize::from(size.0), usize::from(size.1)) {
                 snapshot.bars.push((grid.token, layout.hits.clone()));
+                snapshot.quic_tooltip |= layout.quic_tooltip;
             }
         }
         snapshot.append(frame);

@@ -2421,6 +2421,7 @@ fn navigation_metadata_binds_hits_to_rendered_grid_and_rejects_stale_positions()
     let (active, target) = (id(0), id(1));
     asset.bar_layout = Some(BarLayout {
         size,
+        quic_tooltip: true,
         active: active.clone(),
         group_order: Some(vec![active.clone(), target.clone()]),
         positions: vec![(0, active), (1, target.clone())],
@@ -2433,6 +2434,7 @@ fn navigation_metadata_binds_hits_to_rendered_grid_and_rejects_stale_positions()
     scene.receive(vec![asset.clone()]);
     let token = scene.entry(0).1.token;
     let snapshot = scene.windows[0].navigation.as_ref().unwrap();
+    assert!(snapshot.quic_tooltip);
     assert_eq!(snapshot.destination(token, 0, 2), Some(target.as_str()));
     assert_eq!(snapshot.destination(token, 0, 5), None);
     assert_eq!(snapshot.destination(token + 1, 0, 2), None);
@@ -2483,6 +2485,7 @@ fn navigation_metadata_binds_hits_to_rendered_grid_and_rejects_stale_positions()
     asset.bar_layout.as_mut().unwrap().positions[1].1 = "retired".into();
     scene.receive(vec![asset]);
     let stale = scene.windows[0].navigation.as_ref().unwrap();
+    assert!(!stale.quic_tooltip);
     assert!(stale.non_navigation_plugins.is_empty());
     assert!(stale.bars.is_empty());
 }

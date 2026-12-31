@@ -1770,8 +1770,8 @@ fn legacy_scheme_git_alias_and_legacy_scheme_layout_alias_only_reply_to_sender()
     router.join().unwrap().unwrap();
 }
 
-/// A window's text size choice reaches the screen in order with its other input, and only from
-/// an attachment that agreed to pane grids.
+/// A window's text size choice, pane mouse events and tooltip samples reach the screen
+/// only from an attachment that agreed to pane grids.
 #[test]
 fn compact_pane_text_size_is_routed_in_order_under_an_agreement() {
     use interprocess::{local_socket::traits::Listener, TryClone};
@@ -1848,9 +1848,16 @@ fn compact_pane_text_size_is_routed_in_order_under_an_agreement() {
         if grids {
             offer.features |= PANE_GRIDS;
         }
+        let stats = yinz_types::tab_bar::QuicStats {
+            rtt_us: 32_000,
+            min_rtt_us: 28_000,
+            sent_packets: 180,
+            lost_packets: 2,
+        };
         // Too early to mean anything.
         for message in [
             ClientToServerMsg::PaneTextSize(PaneTextSize::Normal),
+            ClientToServerMsg::QuicStats(stats),
             ClientToServerMsg::NativeRenderRequest(Request::Offer(offer)),
         ] {
             sender.send_client_msg(message).unwrap();
@@ -1881,6 +1888,7 @@ fn compact_pane_text_size_is_routed_in_order_under_an_agreement() {
         for message in [
             ClientToServerMsg::PaneTextSize(PaneTextSize::Compact),
             ClientToServerMsg::PaneMouse(mouse),
+            ClientToServerMsg::QuicStats(stats),
             ClientToServerMsg::PointerLeft,
             ClientToServerMsg::PaneTextSize(PaneTextSize::Reset),
             ClientToServerMsg::ClientExited,
@@ -1890,6 +1898,7 @@ fn compact_pane_text_size_is_routed_in_order_under_an_agreement() {
         wait_for_router_remove(&threads, id);
         router.join().unwrap().unwrap();
         let mut pointer_left = 0;
+        let mut samples = vec![];
         let routed: Vec<_> = threads
             .screen_receiver
             .try_iter()
@@ -1908,10 +1917,16 @@ fn compact_pane_text_size_is_routed_in_order_under_an_agreement() {
                     assert_eq!(client, id);
                     Some(Err(event))
                 },
+                ScreenInstruction::QuicStats(client, sample) => {
+                    assert_eq!(client, id);
+                    samples.push(sample);
+                    None
+                },
                 _ => None,
             })
             .collect();
         assert_eq!(pointer_left, 1);
+        assert_eq!(samples, grids.then_some(stats).as_slice());
         if grids {
             let choice = |choice| Ok(choice);
             assert_eq!(

@@ -17,7 +17,7 @@ use yinz_plugin_sdk::{
         input::actions::Action,
         internal_ids::{PluginId, TabNumber, TabPosition},
         multiplayer::ColorSlot,
-        tab_bar::cell_width,
+        tab_bar::{cell_width, QuicStats},
         ui_components::mark_button,
     },
     ui::{serialize_text, Text},
@@ -960,7 +960,7 @@ impl View {
     fn tooltip(&self, viewer: &Viewer, cols: usize) -> Option<String> {
         let mark = self.hovered_mark(viewer)?;
         let colors = self.mode.style.colors.ribbon_unselected;
-        let text = self.connections.get(viewer)?.tooltip();
+        let text = self.connections.get(viewer)?.tooltip(cols);
         let text = clip(&text, cols);
         let attrs = if dimmed(&self.mode) { [3] } else { [1] };
         let text = paint(&text, Some(colors.base), colors.emphasis_1, &attrs);
@@ -1134,6 +1134,9 @@ impl Plugin for CompactBar {
                 EventType::InputReceived,
                 EventType::SystemClipboardFailure,
             ]);
+            if self.report_layout {
+                events.push(EventType::CustomMessage);
+            }
         }
         send(host, PluginCommand::Subscribe(events.into_iter().collect()));
         if !self.tooltip {
@@ -1203,12 +1206,7 @@ impl Plugin for CompactBar {
             },
             Event::ModeUpdate(mut info) => {
                 let viewer = viewer(host.actor());
-                let connection = Connection::take(&mut info);
-                let previous = match connection {
-                    Some(connection) => view.connections.insert(viewer, connection),
-                    None => view.connections.remove(&viewer),
-                };
-                let reconnected = previous != connection;
+                let reconnected = Connection::update(&mut view.connections, viewer, &mut info);
                 let mode = info.mode;
                 let previous = view.mode.mode;
                 let transient = mode != info.base_mode.unwrap_or(InputMode::Normal)
@@ -1243,6 +1241,12 @@ impl Plugin for CompactBar {
             _ if self.tooltip => false,
             // The regions stay, because nothing moves.
             Event::Mouse(mouse) => return view.mouse(mouse, host),
+            Event::CustomMessage(name, payload) if name == QuicStats::MESSAGE => {
+                return view
+                    .connections
+                    .get_mut(&viewer(host.actor()))
+                    .is_some_and(|connection| connection.receive_stats(&payload));
+            },
             Event::CopyToClipboard(dest) => self.copied.replace(dest) != Some(dest),
             Event::SystemClipboardFailure => {
                 self.failed = true;
@@ -1260,6 +1264,9 @@ impl Plugin for CompactBar {
         if changed && (self.failed || self.copied.is_some()) {
             for view in self.views.values_mut() {
                 view.regions.clear();
+                for connection in view.connections.values_mut() {
+                    connection.request_stats(false);
+                }
             }
         } else if changed {
             view.regions.clear();
@@ -1347,8 +1354,14 @@ impl Plugin for CompactBar {
             cols,
             view.connections.contains_key(&viewer),
         );
+        view.regions.insert(viewer.clone(), frame.regions);
+        let tooltip = view.tooltip(&viewer, cols);
         let output = if self.report_layout {
-            let hits = frame.regions.iter().filter_map(|region| {
+            let quic_tooltip = view
+                .connections
+                .get_mut(&viewer)
+                .is_some_and(|connection| connection.request_stats(tooltip.is_some()));
+            let hits = view.regions[&viewer].iter().filter_map(|region| {
                 let Target::Tab(position) = region.target else {
                     return None;
                 };
@@ -1358,12 +1371,18 @@ impl Plugin for CompactBar {
                     view.tabs.iter().find(|tab| tab.position == position)?,
                 ))
             });
-            crate::tab_bar::with_layout(frame.output, (cols, rows), &view.tabs, None, hits)
+            crate::tab_bar::with_layout(
+                frame.output,
+                (cols, rows),
+                &view.tabs,
+                None,
+                quic_tooltip,
+                hits,
+            )
         } else {
             frame.output
         };
-        view.regions.insert(viewer.clone(), frame.regions);
-        output + &view.tooltip(&viewer, cols).unwrap_or_default()
+        output + &tooltip.unwrap_or_default()
     }
 
     fn retire_client(&mut self, actor: Actor) {

@@ -1,9 +1,14 @@
 //! The icon that both bars show after the host name to a client over SSH, and what they say about its
 //! connection while the pointer is on it.
 
-use std::ops::Range;
+use std::{collections::BTreeMap, ops::Range};
 
-use yinz_plugin_sdk::types::data::ModeInfo;
+use yinz_plugin_sdk::types::{
+    data::ModeInfo,
+    tab_bar::{cell_width, QuicStats},
+};
+
+use crate::tab_bar::Viewer;
 
 pub(crate) const ICON: &str = "🌐";
 /// The icon with the blank after it. The pointer can be on either.
@@ -16,31 +21,109 @@ pub(crate) const MARK_COLS: usize = ICON_COLS + 1;
 pub(crate) struct Connection {
     over_quic: Option<bool>,
     predictive_echo: Option<bool>,
+    showing_stats: bool,
+    stats: Option<QuicStats>,
 }
 
 impl Connection {
-    /// Moves the connection out of a client's mode. A shared bar keeps one mode for all its clients,
-    /// so that cannot hold it. There is none for a local client, or for one that did not say.
-    pub(crate) fn take(mode: &mut ModeInfo) -> Option<Self> {
-        let connection = Self {
-            over_quic: mode.over_quic.take(),
-            predictive_echo: mode.predictive_echo.take(),
+    /// A shared bar keeps one mode for all its clients. Keep the transport and any live
+    /// measurements with the viewer instead, including across mode and prediction changes.
+    pub(crate) fn update(
+        connections: &mut BTreeMap<Viewer, Self>,
+        viewer: Viewer,
+        mode: &mut ModeInfo,
+    ) -> bool {
+        let over_quic = mode.over_quic.take();
+        let predictive_echo = mode.predictive_echo.take();
+        if mode.over_ssh.take() != Some(true) {
+            return connections.remove(&viewer).is_some();
+        }
+        let live = connections.get(&viewer).filter(|_| over_quic == Some(true));
+        let next = Self {
+            over_quic,
+            predictive_echo,
+            showing_stats: live.is_some_and(|c| c.showing_stats),
+            stats: live.and_then(|c| c.stats),
         };
-        (mode.over_ssh.take() == Some(true)).then_some(connection)
+        connections.insert(viewer, next) != Some(next)
+    }
+
+    /// Let the window know when to send measurements. A new hover starts with no stale sample.
+    pub(crate) fn request_stats(&mut self, tooltip: bool) -> bool {
+        self.showing_stats = tooltip && self.over_quic == Some(true);
+        if !self.showing_stats {
+            self.stats = None;
+        }
+        self.showing_stats
+    }
+
+    pub(crate) fn receive_stats(&mut self, payload: &str) -> bool {
+        if !self.showing_stats {
+            return false;
+        }
+        let Ok(stats) = serde_json::from_str::<QuicStats>(payload) else {
+            return false;
+        };
+        self.stats.replace(stats) != Some(stats)
     }
 
     /// The text of the tooltip, with a blank on both sides.
-    pub(crate) fn tooltip(self) -> String {
+    pub(crate) fn tooltip(self, cols: usize) -> String {
         let transport = match self.over_quic {
             Some(true) => "QUIC",
             Some(false) => "SSH only",
             None => "SSH",
         };
-        match self.predictive_echo {
-            Some(true) => format!(" {transport} · echo prediction on "),
-            Some(false) => format!(" {transport} · echo prediction off "),
-            None => format!(" {transport} "),
+        let (echo, brief) = match self.predictive_echo {
+            Some(true) => (" · echo prediction on", " · echo on"),
+            Some(false) => (" · echo prediction off", " · echo off"),
+            None => ("", ""),
+        };
+        let Some(stats) = self.stats else {
+            return format!(" {transport}{echo} ");
+        };
+        let rtt = format!(" QUIC · RTT {} ms", millis(stats.rtt_us));
+        let minimum = format!(" (min {} ms)", millis(stats.min_rtt_us));
+        let (loss, counts) = packet_loss(stats);
+        // Keep the RTT and prediction status together. Omit whole details as space runs out.
+        for (min, rate, packets, prediction) in [
+            (minimum.as_str(), loss.as_str(), counts.as_str(), echo),
+            (&minimum, &loss, "", echo),
+            ("", &loss, "", echo),
+            ("", &loss, "", brief),
+            ("", "", "", echo),
+            ("", "", "", brief),
+        ] {
+            let text = format!("{rtt}{min}{rate}{packets}{prediction} ");
+            if cell_width(&text) <= cols {
+                return text;
+            }
         }
+        format!("{rtt} ")
+    }
+}
+
+fn packet_loss(stats: QuicStats) -> (String, String) {
+    let (lost, sent) = (stats.lost_packets, stats.sent_packets);
+    if sent == 0 || lost > sent {
+        return (String::new(), String::new());
+    }
+    let percent = 100.0 * lost as f64 / sent as f64;
+    let rate = if lost == 0 {
+        "0".to_owned()
+    } else if percent < 0.1 {
+        "<0.1".to_owned()
+    } else {
+        format!("{percent:.1}")
+    };
+    (format!(" · loss {rate}%"), format!(" ({lost}/{sent})"))
+}
+
+fn millis(us: u64) -> String {
+    if us < 1000 {
+        "<1".to_owned()
+    } else {
+        (us.saturating_add(500) / 1000).to_string()
     }
 }
 

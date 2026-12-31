@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use yinz_runtime::errors::prelude::*;
+use yinz_types::tab_bar::QuicStats;
 
 const FORWARD_READY_TIMEOUT: Duration = Duration::from_secs(15);
 const FORWARD_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -54,6 +55,8 @@ pub struct HostForward {
 
 /// Opt in on the local child only. Older parents expect a bare `contact-restored`.
 pub const TUNNEL_REPORT_TIME: &str = "YINZ_TUNNEL_REPORT_TIME";
+/// Older parents and standalone helpers only exchange contact transitions.
+pub const TUNNEL_REPORT_STATS: &str = "YINZ_TUNNEL_REPORT_STATS";
 
 /// One snapshot, so a poll can detect a restoration even if it missed the preceding check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +65,8 @@ pub struct TunnelReport {
     /// Both clocks at the helper's contact check, absent for initial readiness
     /// and reports from older helpers.
     pub restored_at: Option<(SystemTime, Instant)>,
+    /// Latest sample since readiness or restoration. A loss invalidates it.
+    pub stats: Option<QuicStats>,
 }
 
 impl TunnelReport {
@@ -97,6 +102,7 @@ impl TunnelReport {
         Some(Self {
             status,
             restored_at,
+            stats: None,
         })
     }
 
@@ -575,7 +581,9 @@ impl HostForward {
         deadline: Instant,
     ) -> Result<(Self, FirstLine)> {
         check_cancelled(cancelled)?;
-        command.env(TUNNEL_REPORT_TIME, "1");
+        command
+            .env(TUNNEL_REPORT_TIME, "1")
+            .env(TUNNEL_REPORT_STATS, "1");
         let mut tunnel = Self::spawn_owned(
             host,
             command,
@@ -611,6 +619,7 @@ impl HostForward {
         let report = Arc::new(Mutex::new(TunnelReport {
             status,
             restored_at: None,
+            stats: None,
         }));
         tunnel.tunnel = Some(report.clone());
         if reads_on {
@@ -718,7 +727,7 @@ impl HostForward {
     }
 }
 
-/// Log a tunnel's reports and keep the last one in `current`, until its stdout ends. This must
+/// Log contact changes and keep the latest status and measurements in `current`. This must
 /// never wait for anything else, because a full pipe would block the helper's only thread.
 fn follow_tunnel_status(
     host: String,
@@ -733,7 +742,16 @@ fn follow_tunnel_status(
                 *current.lock().unwrap_or_else(|error| error.into_inner()) = report;
             };
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if let Some(report) = TunnelReport::from_line(&host, &line) {
+                if let Some(sample) = line.strip_prefix("stats ") {
+                    // A sample is not a contact transition. In particular, keep the helper's
+                    // restoration stamp even if the window hasn't polled it yet.
+                    if let Ok(stats) = serde_json::from_str(sample) {
+                        let mut report = current.lock().unwrap_or_else(|error| error.into_inner());
+                        if report.status == TunnelStatus::InContact {
+                            report.stats = Some(stats);
+                        }
+                    }
+                } else if let Some(report) = TunnelReport::from_line(&host, &line) {
                     set(report);
                 } else {
                     log::info!("the tunnel to {host} reported {line:?}");
@@ -742,6 +760,7 @@ fn follow_tunnel_status(
             set(TunnelReport {
                 status: TunnelStatus::Ended,
                 restored_at: None,
+                stats: None,
             });
         })
         .context("start the tunnel's status reader")?;

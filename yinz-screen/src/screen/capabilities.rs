@@ -16,6 +16,7 @@ use yinz_types::internal_ids::PluginId;
 use yinz_types::pane_size::SizeInPixels;
 use yinz_types::render_negotiation as caps;
 use yinz_types::structured_render::{PaneTextSize, TextScale};
+use yinz_types::tab_bar::QuicStats;
 
 /// How long an attached client has to report its display cutout.
 const CUTOUT_REPORT_TIMEOUT: Duration = Duration::from_secs(1);
@@ -420,6 +421,38 @@ impl Screen {
         }
         self.update_background_modes(client_id, &mode_info)
             .context("tell background plugins about predictive echo")
+    }
+
+    /// Send samples only to the requesting bar and viewer. A changing packet count should
+    /// not cause mode updates for every client and plugin in the session.
+    pub(super) fn update_quic_stats(&self, client: ClientId, stats: QuicStats) -> Result<()> {
+        if !self.connected_clients_contains(&client)
+            || !self
+                .core
+                .mode_info
+                .get(&client)
+                .is_some_and(|mode| mode.over_quic == Some(true))
+        {
+            return Ok(());
+        }
+        let Some(plugin) = self
+            .get_active_tab(client)
+            .ok()
+            .and_then(|tab| tab.quic_tooltip(client))
+        else {
+            return Ok(());
+        };
+        let payload =
+            serde_json::to_string(&stats).context("encode QUIC measurements for the bar")?;
+        self.core
+            .bus
+            .senders
+            .send_to_plugin(PluginInstruction::Update(vec![(
+                Some(plugin),
+                Some(client),
+                Event::CustomMessage(QuicStats::MESSAGE.into(), payload),
+            )]))
+            .context("deliver the viewer's QUIC measurements to the bar")
     }
 
     pub fn update_sixel_support(&mut self, client_id: ClientId, supported: bool) -> Result<()> {

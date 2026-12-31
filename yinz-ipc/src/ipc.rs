@@ -216,6 +216,9 @@ pub enum ClientToServerMsg {
     PredictiveEcho {
         active: bool,
     },
+    /// A sample for the connection tooltip. Only sent in response to a native
+    /// navigation frame requesting it, so older servers never see this message.
+    QuicStats(yinz_types::tab_bar::QuicStats),
     /// The pointer is no longer over this window, so nothing in it is hovered. Sent only to servers
     /// that select `render_negotiation::POINTER_LEAVE`.
     PointerLeft,
@@ -1101,6 +1104,7 @@ where
                     match &mut msg {
                         ClientToServerMsg::PaneMetrics(_)
                         | ClientToServerMsg::PaneMouse(_)
+                        | ClientToServerMsg::QuicStats(_)
                         | ClientToServerMsg::PaneTextSize(_) => return Ok(None),
                         ClientToServerMsg::NativeRenderRequest(Request::Offer(o)) => {
                             o.features &= !(PANE_GRIDS | PANE_TEXT_SCALES | PANE_TITLES)
@@ -1151,6 +1155,7 @@ where
                     msg,
                     ClientToServerMsg::PaneMetrics(_)
                         | ClientToServerMsg::PaneMouse(_)
+                        | ClientToServerMsg::QuicStats(_)
                         | ClientToServerMsg::PaneTextSize(_)
                 ) && (!grids || tag.is_none() || negotiation.received_offer.get() != Some(&true))
                 {

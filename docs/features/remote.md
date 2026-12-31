@@ -113,9 +113,13 @@ the window. SSH still starts the connection. QUIC needs a direct route
 to UDP ports 60000–61000. Keep SSH for jump-only hosts. See
 [QUIC configuration and fallback](../REMOTE_SESSIONS.md#quic-tunnel).
 
+Hover over 🌐 beside the host in the tab or compact bar to see whether
+the window is using QUIC or SSH. On QUIC, the [connection details](../REMOTE_SESSIONS.md#the-ssh-mark)
+also show round-trip latency and outgoing packet loss as they change.
+
 ## Show keystrokes sooner
 
 Set `predictive_echo true` in the same block for faster feedback over
 SSH or QUIC. Wait for the password prompt before typing a password.
-Hover over 🌐 to check the transport and prediction status.
+Hover over 🌐 to check whether echo prediction is on.
 See [predictive echo](../native-terminal.md#predictive-echo) for limits.

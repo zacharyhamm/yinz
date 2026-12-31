@@ -906,6 +906,14 @@ fn test_client_messages() {
     test_client_roundtrip!(ClientToServerMsg::TopRowCutout { columns: None });
     test_client_roundtrip!(ClientToServerMsg::PredictiveEcho { active: true });
     test_client_roundtrip!(ClientToServerMsg::PredictiveEcho { active: false });
+    test_client_roundtrip!(ClientToServerMsg::QuicStats(
+        yinz_types::tab_bar::QuicStats {
+            rtt_us: 142_500,
+            min_rtt_us: 980,
+            sent_packets: u64::MAX,
+            lost_packets: 784,
+        }
+    ));
     test_client_roundtrip!(ClientToServerMsg::PointerLeft);
     test_client_roundtrip!(ClientToServerMsg::TopRowCutout {
         columns: Some(yinz_types::data::CutoutColumns {

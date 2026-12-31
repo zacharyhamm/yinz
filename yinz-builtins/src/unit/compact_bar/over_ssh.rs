@@ -712,6 +712,75 @@ fn compact_ssh_mark_tooltip_follows_the_connection_of_its_own_client() {
     }
 }
 
+#[test]
+fn quic_stats_belong_to_each_viewer_of_a_shared_compact_bar() {
+    use yinz_plugin_sdk::types::tab_bar::{BarLayout, QuicStats};
+
+    let mut bar = Bar::start("mbp", &[("shared", "true")], CompactBar::bundled());
+    let mode = ModeInfo {
+        over_ssh: Some(true),
+        over_quic: Some(true),
+        predictive_echo: Some(true),
+        ..session(InputMode::Normal, false)
+    };
+    let mut tabs = tabs(&["a"], 0);
+    tabs[0].incarnation = Some("first".into());
+    let draw = |bar: &mut Bar, viewer, cols| {
+        let mut bytes = bar.draw(viewer, cols).into_bytes();
+        let layout = BarLayout::take(&mut bytes).unwrap();
+        (layout.quic_tooltip, String::from_utf8(bytes).unwrap())
+    };
+    let sample = |rtt_us, lost_packets| {
+        let stats = QuicStats {
+            rtt_us,
+            min_rtt_us: 500,
+            sent_packets: 3000,
+            lost_packets,
+        };
+        Event::CustomMessage(
+            QuicStats::MESSAGE.into(),
+            serde_json::to_string(&stats).unwrap(),
+        )
+    };
+    for viewer in [&LOCAL, &SSH] {
+        bar.send(viewer, Event::ModeUpdate(mode.clone()));
+        bar.send(viewer, Event::TabUpdate(tabs.clone()));
+        assert!(!draw(&mut bar, viewer, 100).0);
+        assert!(bar.send(viewer, Event::Mouse(Mouse::Hover(0, 5))));
+        assert!(draw(&mut bar, viewer, 100).0);
+    }
+    assert!(bar.send(&LOCAL, sample(800, 0)));
+    assert!(bar.send(&SSH, sample(101_800, 1)));
+    let local = sanitize(&draw(&mut bar, &LOCAL, 100).1);
+    let remote = sanitize(&draw(&mut bar, &SSH, 100).1);
+    assert!(
+        local.ends_with(" QUIC · RTT <1 ms (min <1 ms) · loss 0% (0/3000) · echo prediction on "),
+        "{local}"
+    );
+    assert!(
+        remote.ends_with(
+            " QUIC · RTT 102 ms (min <1 ms) · loss <0.1% (1/3000) · echo prediction on "
+        ),
+        "{remote}"
+    );
+    assert!(bar.send(&LOCAL, Event::Mouse(Mouse::Hover(1, 5))));
+    assert!(!draw(&mut bar, &LOCAL, 100).0);
+    assert!(!bar.send(&LOCAL, sample(50_000, 2)));
+    assert_eq!(sanitize(&draw(&mut bar, &SSH, 100).1), remote);
+    let narrow = sanitize(&draw(&mut bar, &SSH, 32).1);
+    assert!(
+        narrow.ends_with(" QUIC · RTT 102 ms · echo on "),
+        "{narrow}"
+    );
+    // Clipboard feedback replaces the bar even when the pointer hasn't moved.
+    assert!(bar.send(&SSH, Event::CopyToClipboard(CopyDestination::System)));
+    assert!(!bar.send(&SSH, sample(220_000, 2)));
+    assert!(bar.send(&SSH, Event::InputReceived));
+    let (requested, waiting) = draw(&mut bar, &SSH, 100);
+    assert!(requested);
+    assert!(sanitize(&waiting).ends_with(" QUIC · echo prediction on "));
+}
+
 /// The mark is only in the first row, and the pointer can be above or below it.
 #[test]
 fn compact_ssh_mark_tooltip_needs_the_pointer_in_the_row_of_the_mark() {

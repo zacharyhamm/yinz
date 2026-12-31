@@ -2,6 +2,7 @@ use super::*;
 
 fn tunnel_report(status: TunnelStatus) -> TunnelReport {
     TunnelReport {
+        stats: None,
         status,
         restored_at: None,
     }
@@ -42,6 +43,7 @@ fn quic_contact_restored_before_sleep_ends_only_the_previous_outage() {
     let sleep = Duration::from_secs(60);
     let poll = Duration::from_millis(500);
     let restored = TunnelReport {
+        stats: None,
         status: TunnelStatus::InContact,
         restored_at: Some((wall, start)),
     };
@@ -74,6 +76,7 @@ fn quic_contact_counts_sleep_after_a_backward_clock_step() {
     let start = Instant::now();
     let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
     let restored = TunnelReport {
+        stats: None,
         status: TunnelStatus::InContact,
         restored_at: Some((wall, start)),
     };
@@ -116,6 +119,7 @@ fn quic_contact_restoration_after_the_clock_sample_can_confirm_the_next_wake() {
     let wall = SystemTime::UNIX_EPOCH + sleep;
     let reply = Duration::from_millis(750);
     let restored = TunnelReport {
+        stats: None,
         status: TunnelStatus::InContact,
         restored_at: Some((wall + reply, sample + reply)),
     };
@@ -136,6 +140,7 @@ fn quic_contact_restoration_must_be_from_after_the_latest_sleep() {
     let start = Instant::now();
     let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
     let restored = |wall, now| TunnelReport {
+        stats: None,
         status: TunnelStatus::InContact,
         restored_at: Some((wall, now)),
     };

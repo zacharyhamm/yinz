@@ -197,6 +197,72 @@ fn predictive_echo_reaches_background_plugins_of_its_client() {
     assert_eq!((*client, mode.predictive_echo), (Some(SECOND), Some(true)));
 }
 
+fn enable_hover(screen: &mut Screen) -> Position {
+    let tab = screen.get_active_tab_mut(SECOND).unwrap();
+    let bar = tab.get_pane_with_id(PaneId::Plugin(BAR)).unwrap();
+    let on_bar = Position::new(bar.get_content_y() as i32, bar.get_content_x() as u16);
+    let mut effects = tab.mouse_options();
+    effects.mouse_hover_effects.plugins = true;
+    tab.update_mouse_hover_effects(effects.mouse_hover_effects);
+    on_bar
+}
+
+#[test]
+fn quic_stats_only_reach_the_requesting_bar_and_client_during_hover() {
+    use yinz_types::{
+        mouse::MouseEvent,
+        tab_bar::{BarLayout, QuicStats},
+    };
+    let (mut screen, capture) = opened_by(Some(false));
+    screen.set_client_connection(SECOND, Some(true), Some(true));
+    screen.add_client(SECOND).unwrap();
+    configure(&mut screen, SECOND, InputMode::Normal);
+    let on_bar = enable_hover(&mut screen);
+    let stats = QuicStats {
+        rtt_us: 41_000,
+        min_rtt_us: 27_000,
+        sent_packets: 123,
+        lost_packets: 1,
+    };
+    for client in [FIRST, SECOND] {
+        screen.handle_mouse_event(MouseEvent::new_buttonless_motion(on_bar), client);
+    }
+    capture.drain_plugin_updates();
+    screen.update_quic_stats(SECOND, stats).unwrap();
+    assert!(capture.drain_plugin_updates().is_empty(), "no request");
+    let tab = screen.get_active_tab_mut(SECOND).unwrap();
+    let active = tab.agent_tab_incarnation().to_owned();
+    let bar = tab.get_pane_with_id_mut(PaneId::Plugin(BAR)).unwrap();
+    let size = (bar.get_content_columns(), bar.get_content_rows());
+    for client in [FIRST, SECOND] {
+        bar.plugin_control_mut().unwrap().set_bar_layout(
+            client,
+            Some(BarLayout {
+                size,
+                active: active.clone(),
+                positions: vec![(0, active.clone())],
+                group_order: None,
+                hits: vec![],
+                quic_tooltip: true,
+            }),
+        );
+    }
+    screen.update_quic_stats(FIRST, stats).unwrap();
+    assert!(capture.drain_plugin_updates().is_empty(), "local client");
+    screen.update_quic_stats(SECOND, stats).unwrap();
+    let updates = capture.drain_plugin_updates();
+    let [(Some(BAR), Some(SECOND), Event::CustomMessage(name, payload))] = updates.as_slice()
+    else {
+        panic!("{updates:?}");
+    };
+    assert_eq!(name, QuicStats::MESSAGE);
+    assert_eq!(serde_json::from_str::<QuicStats>(payload).unwrap(), stats);
+    screen.pointer_left(SECOND);
+    capture.drain_plugin_updates();
+    screen.update_quic_stats(SECOND, stats).unwrap();
+    assert!(capture.drain_plugin_updates().is_empty(), "late sample");
+}
+
 /// The tooltip on the icon goes when the pointer leaves the window, for that client alone.
 #[test]
 fn hover_of_a_client_over_ssh_ends_when_its_pointer_leaves_the_window() {
@@ -204,15 +270,7 @@ fn hover_of_a_client_over_ssh_ends_when_its_pointer_leaves_the_window() {
     use yinz_types::mouse::MouseEvent;
     let (mut screen, capture) = opened_by(Some(false));
     attach(&mut screen, Some(true));
-    let tab = screen.get_active_tab(SECOND).unwrap();
-    let bar = tab.get_pane_with_id(PaneId::Plugin(BAR)).unwrap();
-    let on_bar = Position::new(bar.get_content_y() as i32, bar.get_content_x() as u16);
-    let mut effects = screen.get_active_tab(SECOND).unwrap().mouse_options();
-    effects.mouse_hover_effects.plugins = true;
-    screen
-        .get_active_tab_mut(SECOND)
-        .unwrap()
-        .update_mouse_hover_effects(effects.mouse_hover_effects);
+    let on_bar = enable_hover(&mut screen);
     let hovers = |capture: &ThemeCapture| -> Vec<_> {
         let updates = capture.drain_plugin_updates().into_iter();
         updates

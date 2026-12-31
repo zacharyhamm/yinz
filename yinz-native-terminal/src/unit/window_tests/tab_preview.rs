@@ -151,6 +151,7 @@ fn frame_with_routing(
         vec![]
     };
     let mut navigation = Navigation {
+        quic_tooltip: false,
         active: active.into(),
         order: order.chars().map(|c| c.to_string()).collect(),
         shortcuts,
@@ -1327,6 +1328,7 @@ fn preview_requires_a_fresh_live_click_to_open_a_link() {
         builder.push_row(2, 0, &cells("plain text", |_| {}));
         let mut bytes = builder.finish();
         Navigation {
+            quic_tooltip: false,
             active: id.into(),
             order: vec!["a".into(), "b".into()],
             shortcuts: vec![(

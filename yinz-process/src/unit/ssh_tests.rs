@@ -667,11 +667,13 @@ fn a_tunnel_restoration_buffered_through_sleep_keeps_the_helpers_observation() {
 #[test]
 fn a_tunnels_reports_change_its_status_until_it_ends() {
     let tunnel = Tunnel::new();
-    // The first restoration echoes a timestamped report. The second uses
-    // the bare line an older helper sends, which cannot prove freshness.
+    // The first restoration is followed immediately by a sample, which must preserve
+    // the timestamp. The second uses the bare line an older helper sends.
     let (mut forward, first) = tunnel.start(
-        "test \"$YINZ_TUNNEL_REPORT_TIME\" = 1 || exit 1; read -r line; echo ready; \
+        "test \"$YINZ_TUNNEL_REPORT_TIME\" = 1 && test \"$YINZ_TUNNEL_REPORT_STATS\" = 1 || exit 1; \
+         read -r line; echo ready; \
          read -r go; echo checking-contact; read -r line; echo \"$line\"; \
+         echo 'stats {\"rtt_us\":1200,\"min_rtt_us\":820,\"sent_packets\":24,\"lost_packets\":1}'; \
          read -r go; echo contact-lost; read -r go; echo other; \
          echo contact-restored; read -r go; echo contact-lost; exit 1",
         soon(),
@@ -680,6 +682,7 @@ fn a_tunnels_reports_change_its_status_until_it_ends() {
     assert_eq!(
         forward.tunnel_report(),
         Some(TunnelReport {
+            stats: None,
             status: TunnelStatus::InContact,
             restored_at: None,
         })
@@ -695,12 +698,23 @@ fn a_tunnels_reports_change_its_status_until_it_ends() {
     ] {
         writeln!(forward.ssh.stdin.as_mut().unwrap(), "{line}").unwrap();
         let deadline = soon();
-        while forward.tunnel_status() != Some(expected) {
+        while !forward.tunnel_report().is_some_and(|report| {
+            report.status == expected && (restored.is_none() || report.stats.is_some())
+        }) {
             assert!(Instant::now() < deadline, "timed out for {expected:?}");
             std::thread::sleep(Duration::from_millis(1));
         }
         let report = forward.tunnel_report().unwrap();
         assert_eq!(report.restored_at.map(|(wall, _)| wall), restored);
+        assert_eq!(
+            report.stats,
+            restored.map(|_| QuicStats {
+                rtt_us: 1200,
+                min_rtt_us: 820,
+                sent_packets: 24,
+                lost_packets: 1,
+            })
+        );
     }
 }
 

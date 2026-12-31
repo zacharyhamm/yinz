@@ -490,6 +490,8 @@ pub enum ScreenInstruction {
     TopRowCutout(ClientId, Option<yinz_types::data::CutoutColumns>),
     /// Whether the client's window draws typed text before the session shows it.
     PredictiveEcho(ClientId, bool),
+    /// One viewer's measurements for the bar under its pointer.
+    QuicStats(ClientId, yinz_types::tab_bar::QuicStats),
     /// The pointer is no longer over the client's window.
     PointerLeft(ClientId),
     TerminalBackgroundColor(ClientId, String),

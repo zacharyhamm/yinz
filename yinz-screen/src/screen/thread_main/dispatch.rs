@@ -1046,6 +1046,9 @@ pub(super) fn dispatch(
         ScreenInstruction::PredictiveEcho(client_id, active) => {
             screen.update_predictive_echo(client_id, active)?;
         },
+        ScreenInstruction::QuicStats(client_id, stats) => {
+            screen.update_quic_stats(client_id, stats)?;
+        },
         ScreenInstruction::TerminalPixelDimensions(client_id, pixel_dimensions) => {
             let character_cell_size_changed =
                 screen.update_pixel_dimensions(client_id, pixel_dimensions);

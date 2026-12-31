@@ -1296,6 +1296,92 @@ fn connected(over_quic: Option<bool>, predictive_echo: Option<bool>, mode: ModeI
 }
 
 #[test]
+fn quic_stats_follow_a_hover_without_moving_the_tabs() {
+    use yinz_plugin_sdk::types::tab_bar::BarLayout;
+
+    let mut bar = Bar::with_plugin("mbp", TabBar::bundled());
+    let mode = |quic, echo| connected(Some(quic), Some(echo), session(InputMode::Normal));
+    bar.mode(&mode(true, true));
+    let mut tabs = tabs(1, None, None);
+    for tab in &mut tabs {
+        tab.incarnation = Some(tab.position.get().to_string());
+    }
+    bar.tabs(&tabs);
+    let draw = |bar: &mut Bar| {
+        let mut bytes = bar.raw(1, 100).into_bytes();
+        let layout = BarLayout::take(&mut bytes).unwrap();
+        (layout, String::from_utf8(bytes).unwrap())
+    };
+    let sample = |rtt_us| {
+        let stats = QuicStats {
+            rtt_us,
+            min_rtt_us: 31_100,
+            sent_packets: 1000,
+            lost_packets: 7,
+        };
+        Event::CustomMessage(
+            QuicStats::MESSAGE.into(),
+            serde_json::to_string(&stats).unwrap(),
+        )
+    };
+    let (layout, plain) = draw(&mut bar);
+    assert!(!layout.quic_tooltip);
+    assert!(!bar.event(sample(42_000)));
+    assert!(bar.hover((0, 5)));
+    let (requested, waiting) = draw(&mut bar);
+    assert!(requested.quic_tooltip);
+    assert_eq!(
+        split_tooltip(&waiting).1[0].2,
+        " QUIC · echo prediction on "
+    );
+    assert!(bar.event(sample(42_000)));
+    assert!(!bar.event(sample(42_000)));
+    let (current, shown) = draw(&mut bar);
+    assert_eq!(current, requested);
+    let (below, tooltip) = split_tooltip(&shown);
+    assert_eq!(below, plain);
+    assert_eq!(
+        tooltip[0].2,
+        " QUIC · RTT 42 ms (min 31 ms) · loss 0.7% (7/1000) · echo prediction on "
+    );
+    assert!(!bar.event(Event::CustomMessage(QuicStats::MESSAGE.into(), "{}".into())));
+    // The left of this cutout has room for RTT, the loss rate and a short prediction label.
+    let mut narrow = mode(true, true);
+    narrow.top_cutout = Notch::Centered(1).cutout(110);
+    bar.mode(&narrow);
+    let mut bytes = bar.raw(1, 110).into_bytes();
+    assert!(BarLayout::take(&mut bytes).unwrap().quic_tooltip);
+    let raw = String::from_utf8(bytes).unwrap();
+    let (_, start, text) = &split_tooltip(&raw).1[0];
+    assert_eq!(text, " QUIC · RTT 42 ms · loss 0.7% · echo on ");
+    assert!(start + text.chars().count() <= narrow.top_cutout.unwrap().start);
+    assert!(bar.event(sample(88_800)));
+    assert!(bar.mode(&mode(true, false)));
+    let text = &split_tooltip(&draw(&mut bar).1).1[0].2;
+    assert!(
+        text.contains("RTT 89 ms") && text.contains("echo prediction off"),
+        "{text}"
+    );
+    assert!(bar.hover((0, usize::from(u16::MAX))));
+    assert_eq!(draw(&mut bar), (layout, plain));
+    assert!(!bar.event(sample(99_000)), "late sample");
+    assert!(bar.hover((0, 5)));
+    assert_eq!(
+        split_tooltip(&draw(&mut bar).1).1[0].2,
+        " QUIC · echo prediction off "
+    );
+    assert!(bar.event(sample(50_000)));
+    assert!(bar.mode(&mode(false, false)));
+    let (layout, ssh) = draw(&mut bar);
+    assert!(!layout.quic_tooltip);
+    assert_eq!(
+        split_tooltip(&ssh).1[0].2,
+        " SSH only · echo prediction off "
+    );
+    assert!(!bar.event(sample(99_000)));
+}
+
+#[test]
 fn ssh_mark_says_how_the_client_is_connected_under_the_pointer() {
     for (over_quic, predictive_echo, said) in [
         (Some(false), Some(false), " SSH only · echo prediction off "),

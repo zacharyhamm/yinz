@@ -519,6 +519,10 @@ impl AttachedWindow {
             "--create-background",
             NAME,
         ]);
+        Self::attach(session, 60)
+    }
+
+    fn attach(session: Session, cols: u16) -> Self {
         session.wait_for_panes(false);
         let host = Host::reaching(session, "127.0.0.1");
         let directory = |name: &str| Some(host.session.0.path().join(name));
@@ -532,7 +536,7 @@ impl AttachedWindow {
             },
             yinz_cli::args::TerminalArgs {
                 rows: Some(16),
-                cols: Some(60),
+                cols: Some(cols),
                 ..Default::default()
             },
             "box".into(),
@@ -562,7 +566,16 @@ impl AttachedWindow {
     fn pump(&mut self, what: &str, done: impl FnMut(&ForwardedWindow) -> bool) {
         self.window
             .pump_until(what, default_timeout(), done)
-            .unwrap();
+            .unwrap_or_else(|err| {
+                panic!(
+                    "{err:#}\nbar count and QUIC tooltip request: {:?}\n{}",
+                    self.window
+                        .state()
+                        .navigation()
+                        .map(|nav| (nav.bars.len(), nav.quic_tooltip)),
+                    self.window.applied_rows().join("\n"),
+                )
+            });
     }
 
     /// The pane still has everything typed before.
@@ -614,6 +627,87 @@ impl AttachedWindow {
         self.host.assert_no_local_end();
         self.host.assert_session_remains();
     }
+}
+
+/// The helper measures a real QUIC connection. The two runners request updates independently,
+/// and the packet count changes even if the pointer stays on the same cell.
+#[test]
+fn quic_stats_refresh_while_hovering_each_globe() {
+    let session = Session::new();
+    // Keep both bars on the base grid, where the display-free window reads cell text.
+    fs::write(
+        session.0.path().join("config.kdl"),
+        r#"
+        detachable_panes false
+        load_plugins clear-defaults=true
+        mouse_hover_bars true
+        mouse_hover_plugins true
+        plugin_text_sizes { "yinz:tab-bar" "normal"; "yinz:compact-bar" "normal"; }
+    "#,
+    )
+    .unwrap();
+    session.success(&[
+        "--layout-string",
+        r#"layout {
+            pane size=1 borderless=true { plugin location="yinz:tab-bar"; }
+            pane command="/bin/sh" { args "-c" "echo READY; exec cat"; }
+            pane size=1 borderless=true { plugin location="yinz:compact-bar"; }
+        }"#,
+        "attach",
+        "--create-background",
+        NAME,
+    ]);
+    let mut attached = AttachedWindow::attach(session, 120);
+    let ready = |w: &ForwardedWindow| {
+        w.state()
+            .navigation()
+            .is_some_and(|nav| nav.bars.len() == 2 && !nav.quic_tooltip)
+            && w.applied_rows()
+                .iter()
+                .filter(|line| line.contains('🌐'))
+                .count()
+                == 2
+    };
+    attached.pump("both globes", ready);
+    let rows = attached.window.applied_rows();
+    for (row, line) in rows.iter().enumerate() {
+        let Some(col) = line.chars().position(|ch| ch == '🌐') else {
+            continue;
+        };
+        attached.window.pointer(row, col).unwrap();
+        let sent = |w: &ForwardedWindow| {
+            let rows = w.applied_rows();
+            let line = &rows[row];
+            if !line.contains("QUIC · RTT ")
+                || !line.contains(" ms (min ")
+                || !line.contains(" · loss ")
+                || !line.contains("echo prediction off")
+            {
+                return None;
+            }
+            let (_, counts) = line.split_once("% (")?;
+            let (_, sent) = counts.split_once('/')?;
+            sent.split_once(')')?.0.parse::<u64>().ok()
+        };
+        attached.pump("QUIC statistics", |w| sent(w).is_some());
+        let first = sent(&attached.window).unwrap();
+        assert!(first > 0);
+        attached.pump("a newer packet count", |w| {
+            sent(w).is_some_and(|next| next > first)
+        });
+        assert_eq!(
+            attached
+                .window
+                .applied_rows()
+                .iter()
+                .filter(|row| row.contains("RTT "))
+                .count(),
+            1
+        );
+        attached.window.pointer(5, 10).unwrap();
+        attached.pump("the end of the hover", |w| ready(w) && !w.shows("RTT "));
+    }
+    attached.close();
 }
 
 /// The session may still list the client of the killed helper, because its relay waits for it.
