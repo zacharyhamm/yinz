@@ -205,7 +205,14 @@ pub enum ServerToBrokerMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         owner: Option<String>,
     },
-    Resize(WireWinsize),
+    Resize {
+        #[serde(flatten)]
+        size: WireWinsize,
+        /// Give the child a chance to observe this size before the real resize.
+        /// Older brokers ignore the hint and apply both sizes back to back.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        temporary: bool,
+    },
     SignalChild(ChildSignal),
     AgentTheme(yinz_types::agent::theme::AgentThemeEvent),
     Terminate,

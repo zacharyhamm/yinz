@@ -432,55 +432,45 @@ impl RemoteConn {
         Ok(out.has_sendable())
     }
 
-    pub fn resize(&self, size: WireWinsize) -> Result<()> {
-        if let Ok(mut last) = self.last_size.lock() {
-            *last = Some(size);
-        }
-        self.send_control(&ServerToBrokerMsg::Resize(size))
+    /// A pane sized by Spawn may reconnect before its first Resize.
+    pub(super) fn with_initial_size(mut self, size: Option<WireWinsize>) -> Self {
+        self.last_size = Mutex::new(size);
+        self
     }
 
-    /// Tell the broker the size again, whatever it currently believes.
-    ///
-    /// A resize made while the transport was down updated `last_size` and then
-    /// failed to send — `send_control` refuses a broken connection, and the
-    /// queues are cleared on the way through `mark_transport_lost` and
-    /// `reconnect` besides. So a reconnect has to say it again, or the remote
-    /// application keeps drawing at the size it had before the outage inside a
-    /// grid that has since changed shape.
-    ///
-    /// Unlike `nudge_for_redraw` this is a plain resize, and deliberately: if
-    /// the size did not in fact change, the broker's `TIOCSWINSZ` is a no-op, no
-    /// `SIGWINCH` is raised, and a reconnect that changed nothing costs the user
-    /// no repaint.
-    pub fn resend_size(&self) {
-        // No `cols > 1` guard here — that belongs to the nudge's wiggle. Any
-        // size is worth resending; only never having had one is a no-op.
-        let Some(size) = self.last_size.lock().ok().and_then(|s| *s) else {
+    pub fn resize(&self, size: WireWinsize) -> Result<()> {
+        // Keep the recorded size and the order on the wire in sync with a redraw.
+        let mut last = self
+            .last_size
+            .lock()
+            .to_anyhow()
+            .context("lock remote pane size")?;
+        *last = Some(size);
+        self.send_control(&ServerToBrokerMsg::Resize {
+            size,
+            temporary: false,
+        })
+    }
+
+    /// A resize during the outage was recorded even if it could not be sent.
+    /// Hold the lock through both sends so a newer resize always lands last.
+    pub fn nudge_for_redraw(&self) {
+        let Ok(last) = self.last_size.lock() else {
             return;
         };
-        let _ = self.send_control(&ServerToBrokerMsg::Resize(size));
-    }
-
-    /// Make a full-screen application repaint.
-    ///
-    /// After a lossy replay the local grid has been reset, but the remote
-    /// application does not know that and will not redraw until something makes
-    /// it. A window-size change raises `SIGWINCH`, which is the only lever
-    /// available from this side — so send a size that differs, then the real one
-    /// back. Both are ordinary resizes, so nothing else has to understand this.
-    pub fn nudge_for_redraw(&self) {
-        let size = match self.last_size.lock().ok().and_then(|s| *s) {
-            Some(size) if size.cols > 1 => size,
-            // Nothing has sized this pane yet, so there is nothing to nudge and
-            // nothing on screen to repair.
-            _ => return,
-        };
-        let smaller = WireWinsize {
-            cols: size.cols - 1,
+        let Some(size) = *last else { return };
+        let temporary = WireWinsize {
+            cols: if size.cols > 1 { size.cols - 1 } else { 2 },
             ..size
         };
-        let _ = self.send_control(&ServerToBrokerMsg::Resize(smaller));
-        let _ = self.send_control(&ServerToBrokerMsg::Resize(size));
+        let _ = self.send_control(&ServerToBrokerMsg::Resize {
+            size: temporary,
+            temporary: true,
+        });
+        let _ = self.send_control(&ServerToBrokerMsg::Resize {
+            size,
+            temporary: false,
+        });
     }
 
     pub fn pane_token(&self) -> &str {

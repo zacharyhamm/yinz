@@ -73,12 +73,15 @@ fn server_messages() -> Vec<ServerToBrokerMsg> {
             }),
             owner: Some("owner".to_owned()),
         },
-        ServerToBrokerMsg::Resize(WireWinsize {
-            cols: 120,
-            rows: 40,
-            width_in_pixels: 0,
-            height_in_pixels: 0,
-        }),
+        ServerToBrokerMsg::Resize {
+            size: WireWinsize {
+                cols: 120,
+                rows: 40,
+                width_in_pixels: 0,
+                height_in_pixels: 0,
+            },
+            temporary: true,
+        },
         ServerToBrokerMsg::SignalChild(ChildSignal::Hup),
         ServerToBrokerMsg::SignalChild(ChildSignal::Int),
         ServerToBrokerMsg::SignalChild(ChildSignal::Kill),
@@ -604,6 +607,7 @@ mod first_v9_release {
 
     #[derive(Debug, PartialEq, Serialize, Deserialize)]
     enum OldServerToBrokerMsg {
+        Resize(WireWinsize),
         Spawn {
             cmd: RunCommand,
             initial_size: Option<WireWinsize>,
@@ -632,6 +636,31 @@ mod first_v9_release {
             .unwrap()
             .decode_control()
             .unwrap()
+    }
+
+    #[test]
+    fn a_redraw_is_an_ordinary_resize_to_an_older_broker() {
+        let size = WireWinsize {
+            cols: 79,
+            rows: 24,
+            width_in_pixels: 640,
+            height_in_pixels: 480,
+        };
+        let old = OldServerToBrokerMsg::Resize(size);
+        assert_eq!(
+            cross::<OldServerToBrokerMsg>(&ServerToBrokerMsg::Resize {
+                size,
+                temporary: true
+            }),
+            old
+        );
+        assert_eq!(
+            cross::<ServerToBrokerMsg>(&old),
+            ServerToBrokerMsg::Resize {
+                size,
+                temporary: false
+            }
+        );
     }
 
     #[test]

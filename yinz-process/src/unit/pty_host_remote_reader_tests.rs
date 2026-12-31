@@ -1,7 +1,6 @@
 use super::*;
-use yinz_test_support::Watched;
 
-use std::io::{Read as _, Write};
+use std::io::Write;
 use std::os::unix::net::UnixStream;
 
 use crate::pty_host::protocol::WireWinsize;
@@ -90,7 +89,10 @@ async fn accepted_input_and_control_drain_without_another_write() {
                 frame @ Frame::Control(_) => {
                     assert_eq!(
                         frame.decode_control::<ServerToBrokerMsg>().unwrap(),
-                        ServerToBrokerMsg::Resize(size)
+                        ServerToBrokerMsg::Resize {
+                            size,
+                            temporary: false
+                        }
                     );
                     resized = true;
                 },
@@ -563,88 +565,51 @@ async fn a_dropped_link_reconnects_instead_of_ending_the_pane() {
     );
 }
 
-/// A resize made while the link was down never reached the broker: the send
-/// failed on a broken connection and the outbound queues were cleared behind it.
-/// Nothing else will ever mention it either — the size is only sent when it
-/// changes — so the reconnect has to, or the remote application keeps drawing at
-/// the old shape inside a grid that has since changed.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_resize_made_during_an_outage_is_sent_again_on_reconnect() {
-    let (mut reader, conn, peer, peer_rx, _rc) = reconnecting_pair(0, 0);
-    conn.resize(WireWinsize {
-        cols: 80,
-        rows: 24,
-        width_in_pixels: 0,
-        height_in_pixels: 0,
-    })
-    .expect("the first resize goes over a healthy link");
+    for cols in [120, 1] {
+        let (mut reader, conn, peer, peers, _) = reconnecting_pair(0, 0);
+        let original = WireWinsize {
+            cols: 80,
+            rows: 24,
+            width_in_pixels: 640,
+            height_in_pixels: 480,
+        };
+        conn.resize(original).unwrap();
+        drop(peer);
+        read_until(&mut reader, "disconnected").await;
 
-    // The link dies, and the user reshapes the window while it is down.
-    drop(peer);
-    // The reconnect is picked up on a helper thread and handed back through a `Watched`, so the
-    // wait below is for the socket actually arriving rather than for a duration. The two used to
-    // disagree - the helper allowed 10s, the main flow gave up after ~5 and then read the slot -
-    // so a reconnect landing in between failed the test with "never produced a socket".
-    let taken: Watched<Option<UnixStream>> = Watched::default();
-    let sink = taken.clone();
-    std::thread::spawn(move || {
-        if let Ok(peer) = peer_rx.recv_timeout(yinz_test_support::default_timeout()) {
-            *sink.lock() = Some(peer);
-        }
-    });
+        let size = WireWinsize {
+            cols,
+            rows: 40,
+            width_in_pixels: cols * 8,
+            height_in_pixels: 800,
+        };
+        conn.resize(size).unwrap_err();
+        read_until(&mut reader, "reconnected").await;
 
-    // The outage is announced before the first try to end it.
-    read_until(&mut reader, "disconnected").await;
-    let read = read_until(&mut reader, "reconnected");
-    tokio::pin!(read);
-    // Resize into the outage: `last_size` records it, the send cannot land.
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    let _ = conn.resize(WireWinsize {
-        cols: 120,
-        rows: 40,
-        width_in_pixels: 0,
-        height_in_pixels: 0,
-    });
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), &mut read).await;
-
-    // Whatever the broker is told after the reconnect must include the new size.
-    taken.wait_until(
-        "the reconnect to produce a socket",
-        yinz_test_support::default_timeout(),
-        |slot| slot.is_some().then_some(()),
-    );
-    let mut peer = taken.lock().take().expect("just waited for it to arrive");
-    peer.set_read_timeout(Some(std::time::Duration::from_secs(2)))
-        .expect("failed to set a read timeout");
-    let mut seen = Vec::new();
-    let mut chunk = [0u8; 4096];
-    while let Ok(n) = peer.read(&mut chunk) {
-        if n == 0 {
-            break;
-        }
-        seen.extend_from_slice(&chunk[..n]);
-        if seen.len() > 2048 {
-            break;
-        }
+        // The notice returns after both frames are queued. The broker has applied
+        // only the temporary size when another user resize arrives.
+        let mut peer = peers.try_recv().unwrap();
+        peer.set_read_timeout(Some(yinz_test_support::default_timeout()))
+            .unwrap();
+        let mut next_resize = || {
+            let frame = protocol::read_frame(&mut peer).unwrap().unwrap();
+            let ServerToBrokerMsg::Resize { size, temporary } = frame.decode_control().unwrap()
+            else {
+                panic!("expected a resize, got {frame:?}");
+            };
+            (size, temporary)
+        };
+        let temporary = WireWinsize {
+            cols: if cols == 1 { 2 } else { 119 },
+            ..size
+        };
+        assert_eq!(next_resize(), (temporary, true));
+        conn.resize(original).unwrap();
+        assert_eq!(next_resize(), (size, false));
+        assert_eq!(next_resize(), (original, false));
     }
-    let resized_to_the_new_size = std::iter::successors(Some(seen.as_slice()), |rest| {
-        protocol::try_decode_frame(rest)
-            .ok()
-            .flatten()
-            .map(|(_, consumed)| &rest[consumed..])
-    })
-    .filter_map(|rest| protocol::try_decode_frame(rest).ok().flatten())
-    .any(|(frame, _)| {
-        matches!(
-            frame.decode_control::<ServerToBrokerMsg>(),
-            Ok(ServerToBrokerMsg::Resize(size)) if size.cols == 120 && size.rows == 40
-        )
-    });
-    assert!(
-        resized_to_the_new_size,
-        "the size the pane was given during the outage never reached the broker, so the \
-         remote application is still drawing at the old one"
-    );
 }
 
 /// The accounting the replay depends on. Notices this side made up must not

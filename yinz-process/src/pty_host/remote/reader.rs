@@ -413,28 +413,20 @@ impl RemoteReader {
             0 => String::new(),
             bytes => format!("; {} of input may not have arrived", count_bytes(bytes)),
         };
-        if dropped == 0 {
+        let notice = if dropped == 0 {
             let color = if input.is_empty() { 32 } else { 33 };
-            let notice = format!("\x1b[{color}m── reconnected{input} ──\x1b[0m\r\n");
-            self.inject(notice.as_bytes());
-            // A resize during the outage never reached the broker — the send
-            // failed on a broken connection and the queues were cleared behind
-            // it — so the pane on the far machine is still the shape it was
-            // before. Nothing else will say so: the size only goes out when it
-            // changes, and from here it never changes again.
-            self.conn.resend_size();
-            return;
-        }
-        // A replay with a hole cannot simply be continued: splicing a torn
-        // middle into the grid produces a corrupt screen that looks like real
-        // output. Clear it, say so, and make the application repaint.
-        let bound = if at_least { "at least " } else { "" };
-        let output = count_bytes(dropped);
-        let were = if dropped == 1 { "was" } else { "were" };
-        let notice = format!(
-            "\x1b[2J\x1b[H\x1b[33m── reconnected; {bound}{output} of output {were} lost{input} ──\x1b[0m\r\n"
-        );
+            format!("\x1b[{color}m── reconnected{input} ──\x1b[0m\r\n")
+        } else {
+            // Only a replay with a hole needs to clear the grid.
+            let bound = if at_least { "at least " } else { "" };
+            let output = count_bytes(dropped);
+            let were = if dropped == 1 { "was" } else { "were" };
+            format!(
+                "\x1b[2J\x1b[H\x1b[33m── reconnected; {bound}{output} of output {were} lost{input} ──\x1b[0m\r\n"
+            )
+        };
         self.inject(notice.as_bytes());
+        // Even a lossless replay follows notices that moved the application's cursor.
         self.conn.nudge_for_redraw();
     }
 

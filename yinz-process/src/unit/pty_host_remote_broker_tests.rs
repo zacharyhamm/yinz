@@ -2466,6 +2466,26 @@ mod silent_link_loss {
         assert_eq!((size.ws_col, size.ws_row), (123, 45));
     }
 
+    #[test]
+    fn a_silent_pane_finishes_a_lossless_reconnect_at_one_column() {
+        let broker = Broker::holding_one_pane();
+        let (mut peer, _) = broker.resume(None);
+        // There is no child to answer the temporary resize with output.
+        for (cols, temporary) in [(2, true), (1, false)] {
+            peer.send(json!({"Resize": {
+                "cols": cols, "rows": 24, "width_in_pixels": 8, "height_in_pixels": 480,
+                "temporary": temporary,
+            }}));
+        }
+        peer.send(json!("ListPanes"));
+        assert!(peer.receive()["PaneList"].is_object());
+        let size = window_size(&broker.slave);
+        assert_eq!(
+            (size.ws_col, size.ws_row, size.ws_xpixel, size.ws_ypixel),
+            (1, 24, 8, 480)
+        );
+    }
+
     fn window_size(terminal: &std::fs::File) -> libc::winsize {
         use std::os::fd::AsRawFd;
         // SAFETY: the call only fills in `size`, for which all zeroes are a valid value.

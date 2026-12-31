@@ -1324,7 +1324,6 @@ fn pump_frames(
     registry: &Arc<PaneRegistry>,
     input: &InputWriter,
 ) -> Result<Outcome> {
-    let master_fd = session.master_fd();
     let child_pid = session.child_pid;
     let mut settled = false;
     loop {
@@ -1350,23 +1349,19 @@ fn pump_frames(
             Frame::Control(_) => {
                 let msg: ServerToBrokerMsg = frame.decode_control()?;
                 match msg {
-                    ServerToBrokerMsg::Resize(WireWinsize {
-                        cols,
-                        rows,
-                        width_in_pixels,
-                        height_in_pixels,
-                    }) => {
-                        crate::pty_host::terminal::resize(
-                            master_fd,
-                            &nix::pty::Winsize {
-                                ws_col: cols,
-                                ws_row: rows,
-                                ws_xpixel: width_in_pixels,
-                                ws_ypixel: height_in_pixels,
-                            },
-                        )
-                        .context("failed to resize remote pane")
-                        .non_fatal();
+                    ServerToBrokerMsg::Resize { size, temporary } => {
+                        session
+                            .resize(
+                                &nix::pty::Winsize {
+                                    ws_col: size.cols,
+                                    ws_row: size.rows,
+                                    ws_xpixel: size.width_in_pixels,
+                                    ws_ypixel: size.height_in_pixels,
+                                },
+                                temporary,
+                            )
+                            .context("failed to resize remote pane")
+                            .non_fatal();
                     },
                     ServerToBrokerMsg::GetGitProbe { cwd, refresh_token } => {
                         if cwd.is_empty() {

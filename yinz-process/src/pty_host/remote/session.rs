@@ -310,6 +310,7 @@ pub struct PaneSession {
     master_fd: RawFd,
     pub child_pid: ProcessId,
     ring: Mutex<OutputRing>,
+    output_changed: Condvar,
     /// Who the pane is talking to, and which connection that is.
     wire: Mutex<WireState>,
     /// Locked while `wire` is, or alone.
@@ -403,6 +404,7 @@ impl PaneSession {
             master_fd,
             child_pid,
             ring: Mutex::new(ring),
+            output_changed: Condvar::new(),
             wire: Mutex::new(WireState::Detached { since }),
             owners: Mutex::new(Owners::default()),
             generation: AtomicU64::new(0),
@@ -445,12 +447,29 @@ impl PaneSession {
         self.master_fd
     }
 
+    pub(super) fn resize(&self, size: &nix::pty::Winsize, temporary: bool) -> nix::Result<()> {
+        // Wait here: SSH can deliver both sizes together and SIGWINCH can coalesce.
+        // Bound the wait for a program that draws nothing on a resize.
+        let ring = temporary.then(|| self.ring.lock().ok()).flatten();
+        crate::pty_host::terminal::resize(self.master_fd, size)?;
+        if let Some(ring) = ring {
+            let before = ring.produced();
+            let _ =
+                self.output_changed
+                    .wait_timeout_while(ring, Duration::from_millis(100), |ring| {
+                        ring.produced() == before
+                    });
+        }
+        Ok(())
+    }
+
     /// Buffer output and choose its live recipient under the same lock used by
     /// `resume_step`. Otherwise a reconnect can replay this chunk and attach
     /// before the pump selects its wire, delivering the chunk twice.
     pub fn append_output(&self, bytes: &[u8]) -> Option<(super::broker::Wire, u64)> {
         let mut ring = self.ring.lock().ok()?;
         ring.append(bytes);
+        self.output_changed.notify_all();
         self.wire_and_generation()
     }
 

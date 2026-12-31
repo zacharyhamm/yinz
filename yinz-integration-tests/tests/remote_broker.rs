@@ -392,7 +392,14 @@ fn a_pane_that_does_not_read_can_be_resized_and_closed() {
         width_in_pixels: 0,
         height_in_pixels: 0,
     };
-    write_control(&mut pane.socket, &ServerToBrokerMsg::Resize(size)).unwrap();
+    write_control(
+        &mut pane.socket,
+        &ServerToBrokerMsg::Resize {
+            size,
+            temporary: false,
+        },
+    )
+    .unwrap();
     pane.read_until("45 123");
     write_control(&mut pane.socket, &ServerToBrokerMsg::Terminate).unwrap();
     wait_for("the pane to end", || !is_alive(pid));

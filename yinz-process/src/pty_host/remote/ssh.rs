@@ -372,7 +372,8 @@ impl RemoteHosts {
             pane_token,
             cmd.clone(),
             Some(Arc::new(reconnector) as Arc<dyn Reconnector>),
-        )?;
+        )?
+        .with_initial_size(initial_size);
         conn.set_input_window(windows_input);
         let conn = Arc::new(conn);
         Ok((conn, reader_socket))

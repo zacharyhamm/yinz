@@ -9,6 +9,125 @@ use std::process::Stdio;
 
 use std::os::unix::net::UnixStream;
 
+#[tokio::test]
+async fn lossless_reconnect_repaints_at_the_unchanged_size() {
+    use crate::pty_host::client::PtyHostHandle;
+    use crate::pty_host::remote::session::{PaneRegistry, PaneSession};
+    use crate::pty_host::remote::{broker, RemoteReader};
+    use crate::pty_host::terminal;
+    use crate::AsyncReader;
+    use std::os::fd::AsRawFd;
+    use yinz_types::internal_ids::ProcessId;
+
+    // Replace only the SSH forward. Both connections use the real broker and PTY.
+    struct LocalBroker(Arc<PaneRegistry>);
+    impl Reconnector for LocalBroker {
+        fn reconnect(&self, host: &str, token: &str, received: u64) -> Result<Reconnected> {
+            let (socket, peer) = UnixStream::pair().unwrap();
+            let registry = self.0.clone();
+            std::thread::spawn(move || {
+                broker::serve_connection(peer, Path::new("/nonexistent"), &registry, None)
+            });
+            resume_over(socket, host, token, received, "owner")
+        }
+    }
+
+    let pty = terminal::open(
+        Some(&nix::pty::Winsize {
+            ws_row: 24,
+            ws_col: 80,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        }),
+        None,
+    )
+    .unwrap();
+    let slave = pty.slave.as_raw_fd();
+    let mut command = tokio::process::Command::new("python3");
+    command.kill_on_drop(true).args([
+        "-c",
+        r#"
+import os, signal
+winch = {signal.SIGWINCH}
+signal.pthread_sigmask(signal.SIG_BLOCK, winch)
+last = None
+while True:
+    size = os.get_terminal_size()
+    if size != last:
+        last = size
+        print("paint", size.lines, size.columns, flush=True)
+    signal.sigwait(winch)
+"#,
+    ]);
+    // SAFETY: the slave stays open through spawn and the child claims its own terminal.
+    unsafe { command.pre_exec(move || terminal::prepare_child(slave, false)) };
+    let mut child = command.spawn().unwrap();
+    drop(pty.slave);
+    let (control, _supervisor) = UnixStream::pair().unwrap();
+    let session = Arc::new(PaneSession::new(
+        "token".into(),
+        vec![],
+        PtyHostHandle::for_test(control),
+        pty.master,
+        ProcessId::new(child.id().unwrap()),
+    ));
+    let broker = Arc::new(LocalBroker(Arc::new(PaneRegistry::new())));
+    broker.0.insert(session.clone());
+    broker::start_output_pump(session).unwrap();
+    let link = broker.reconnect("host", "token", 0).unwrap();
+    let cut = link.read_socket.try_clone().unwrap();
+    let conn = Arc::new(
+        RemoteConn::new(
+            link.write_socket,
+            "host".into(),
+            "token".into(),
+            RunCommand::default(),
+            Some(broker),
+        )
+        .unwrap()
+        .with_initial_size(Some(WireWinsize {
+            rows: 24,
+            cols: 80,
+            width_in_pixels: 0,
+            height_in_pixels: 0,
+        })),
+    );
+    let mut reader = RemoteReader::new(conn, link.read_socket).unwrap();
+
+    async fn paint(reader: &mut RemoteReader) -> String {
+        let mut output = String::new();
+        let read = async {
+            while !output.contains("paint 24 80\r\n") {
+                let mut buf = [0; 1024];
+                let n = reader.read(&mut buf).await.unwrap();
+                assert_ne!(n, 0);
+                output.push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+        };
+        if tokio::time::timeout(yinz_test_support::default_timeout(), read)
+            .await
+            .is_err()
+        {
+            panic!("no paint at 24x80, saw {output:?}");
+        }
+        output
+    }
+
+    paint(&mut reader).await;
+    cut.shutdown(std::net::Shutdown::Both).unwrap();
+    let output = paint(&mut reader).await;
+    let (_, replay) = output.split_once("reconnected").expect("reconnect notice");
+    assert!(
+        output.contains("disconnected") && !output.contains("lost"),
+        "{output:?}"
+    );
+    assert!(
+        replay.contains("paint 24 79\r\npaint 24 80\r\n"),
+        "{replay:?}"
+    );
+    child.kill().await.unwrap();
+}
+
 #[test]
 fn bootstrap_captures_output_larger_than_both_pipe_buffers() {
     let mut command = Command::new("/bin/sh");
