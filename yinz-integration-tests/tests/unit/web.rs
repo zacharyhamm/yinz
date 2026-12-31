@@ -311,7 +311,7 @@ fn wait_public(addr: SocketAddr, path: &str, text: &str) {
     wait_http("web publication", || get(addr, path).contains(text));
 }
 
-fn wait_http(what: &str, ready: impl Fn() -> bool + Send) {
+fn wait_http(what: &str, mut ready: impl FnMut() -> bool + Send) {
     let published = Watched::new(false);
     let observed = published.clone();
     std::thread::scope(|scope| {
@@ -1773,13 +1773,21 @@ fn web_builtin_manage_agent_routes() {
 
     report_codex_session_start(&session, agent.terminal_id());
     let list = || call_ok(addr, "GET", "/api/agents", &token, "");
-    let rows = list();
-    let row = rows["agents"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|a| a["pane_id"] == launched["pane_id"])
-        .unwrap();
+    // A spawned pane is listed before its SessionStart gives it a usable reference.
+    let reported = |pane: &Value, conversation: &str| {
+        let mut row = None;
+        wait_http(&format!("{pane} to report {conversation}"), || {
+            row = list()["agents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|a| a["pane_id"] == *pane && a["ref"]["session_id"] == conversation)
+                .cloned();
+            row.is_some()
+        });
+        row.unwrap()
+    };
+    let row = reported(&launched["pane_id"], "web-native");
     let reference = &row["ref"];
     assert_eq!(row["run"], run.id, "{row}");
     let history = |agent: Option<&str>| {
@@ -1874,13 +1882,7 @@ fn web_builtin_manage_agent_routes() {
         );
         let pane = panes.next("codex");
         report_session_start(&session, pane.terminal_id(), "codex", id);
-        let rows = list();
-        let row = rows["agents"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["pane_id"] == started["pane_id"])
-            .unwrap();
+        let row = reported(&started["pane_id"], id);
         assert_eq!(&row["location"]["group"]["id"], group);
         let tab = &row["location"]["tab"]["id"];
         assert!(!tabs.contains(tab));
@@ -1977,13 +1979,7 @@ fn web_builtin_manage_agent_routes() {
         });
         assert_eq!(pane.cwd(), cwd.canonicalize().unwrap());
         report_session_start(&session, pane.terminal_id(), kind, op);
-        let rows = list();
-        let child = rows["agents"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|r| r["pane_id"] == reply["pane_id"])
-            .unwrap();
+        let child = reported(&reply["pane_id"], op);
         assert_eq!(&child["location"]["group"]["id"], group);
         assert_eq!(child["location"]["tab"]["id"], moved_tab["id"]);
         if op == "fork" {
