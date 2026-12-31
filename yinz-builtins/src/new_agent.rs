@@ -905,18 +905,22 @@ impl State {
         }
         match (kind.as_str(), mode.as_str()) {
             ("codex", "skip") => "Bypasses approvals AND sandbox",
-            ("codex", "never") => "No prompts; keeps sandbox setting",
+            ("codex" | "muse", "never") => "No prompts; keeps sandbox setting",
             ("codex", "full-auto") => "Automatic mode with workspace sandbox",
             ("codex", "untrusted") => "Asks before any untrusted command",
-            ("codex", "on-request") => "Agent decides when to ask for approval",
+            ("codex" | "muse", "on-request") => "Agent decides when to ask for approval",
             ("codex", "on-failure") => "Asks after a sandboxed command fails",
-            ("claude", "skip" | "bypassPermissions") => "Bypasses all permission checks",
-            ("claude", "acceptEdits") => "Auto-approves file edits",
+            ("claude", "skip" | "bypassPermissions") | ("agy", "skip") => {
+                "Bypasses all permission checks"
+            },
+            ("claude", "acceptEdits") | ("agy", "accept-edits") => "Auto-approves file edits",
             ("claude", "dontAsk") => "Denies actions that need approval",
-            ("claude", "plan") => "Plans without making changes",
+            ("claude" | "agy", "plan") => "Plans without making changes",
             ("claude", "auto") => "Automatic permission approval",
             ("claude", "manual") => "Requests manual permission approvals",
             ("cursor", "skip" | "force") => "Allows commands without approval",
+            ("muse", "untrusted") => "Asks before untrusted tool calls",
+            ("muse", "skip") => "No approvals/sandbox. Trusts workspace this run",
             _ => "Uses the agent's permission settings",
         }
         .into()

@@ -546,6 +546,36 @@ fn every_picker_opens_and_chooses_from_the_keyboard() {
 }
 
 #[test]
+fn every_builtin_permission_mode_explains_what_it_allows() {
+    for (index, &kind) in OFFERED.iter().enumerate() {
+        let mut modal = Modal::open();
+        modal.choose("agent", index);
+        assert_eq!(modal.state().kind(), kind);
+        modal.focus_on("permission_mode");
+        let default_help = modal.state().help();
+        assert_eq!(default_help, "Uses the agent's permission settings");
+
+        for mode in permission_modes(kind) {
+            modal.choose("permission_mode", 1);
+            assert_eq!(modal.text("permission_mode"), mode);
+            let help = modal.state().help();
+            assert_ne!(help, default_help, "{kind} {mode}");
+            assert!(modal.shows(&help), "{kind} {mode}");
+            let warning = match (kind, mode.as_str()) {
+                ("codex", "skip") => "Bypasses approvals AND sandbox",
+                ("claude", "skip" | "bypassPermissions") | ("agy", "skip") => {
+                    "Bypasses all permission checks"
+                },
+                ("cursor", "skip" | "force") => "Allows commands without approval",
+                ("muse", "skip") => "No approvals/sandbox. Trusts workspace this run",
+                _ => continue,
+            };
+            assert_eq!(help, warning, "{kind} {mode}");
+        }
+    }
+}
+
+#[test]
 fn dropdown_rows_follow_the_pointer_at_every_viewport() {
     for (rows, columns) in [(30, 60), (14, 34)] {
         let mut modal = Modal::open();
@@ -859,6 +889,7 @@ fn provider_changes_reset_options_only_for_a_removed_agent() {
     assert_eq!(modal.text("agent"), "Fixture-agent");
     modal.choose("effort", 1);
     modal.choose("permission_mode", 1);
+    assert!(modal.shows("Uses the agent's permission settings"));
     modal.event(provider(&["high", "low"], &["skip"]));
     assert_eq!(modal.text("effort"), "high");
     assert_eq!(modal.text("permission_mode"), "skip");
