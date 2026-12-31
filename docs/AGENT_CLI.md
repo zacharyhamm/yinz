@@ -669,6 +669,27 @@ answered once it is back. If an older Yinz session has the pane, the command
 reports `withdrawn` or `unavailable`. Panes started by an older Yinz report
 `unavailable`.
 
+Offering a question doesn't change the agent's state, so a busy agent stays
+listed as busy. To list it as waiting for an answer, report `Elicitation` before
+the command and `ElicitationResult` once it ends, whatever the outcome:
+
+```sh
+report() {
+  printf '{"hook_event_name":"%s","session_id":"%s","turn_id":"%s"}\n' \
+    "$1" "$session_id" "$turn_id" |
+    yinz action agent-report --hook-json --kind demo-agent
+}
+
+report Elicitation
+yinz agent question --kind demo-agent --conversation "$session_id" \
+  < question.json > answer.json
+report ElicitationResult
+```
+
+Use the kind, conversation and turn of the agent's other hooks, and report the
+same way as they do. `ElicitationResult` makes the agent busy again. Send it also
+if you stop the command, but before the hook that ends the turn.
+
 ### Request permission from a hook
 
 A hook of any agent can let the user allow or deny a tool in the
@@ -683,7 +704,10 @@ JSON
 ```
 
 Both fields are required. `input` can be any JSON value. The web app shows all of
-it, so a request over 64 KiB is refused and not shortened.
+it, so a request over 64 KiB is refused and not shortened. Input that it could not
+show exactly is refused as well: an object that repeats a key, or a number that
+would be rounded, such as an integer beyond 64 bits. Send such a number as a
+string. The `unavailable` message names the key or number.
 
 The command waits and then prints one JSON line. **Run the tool only if it exits
 with 0.** Nothing but the user's **Allow once** for this request does that:
@@ -700,9 +724,13 @@ stop it with any signal. It then prints nothing and does not exit with 0.
 
 [Questions](#ask-a-question-from-a-hook) and permission requests have the same
 rules for the kind and conversation, for who can ask and for SSH panes. They
-share the limit of 32 for each pane. A Yinz version that knows only questions
-never shows a permission request. The command then reports `withdrawn` or
-`unavailable`.
+share the limit of 32 for each pane. If the pane or its SSH connection belongs to
+a Yinz version that knows only questions, the request is never shown and the
+command reports `withdrawn` or `unavailable`.
+
+If only the session that serves the web app is that old, it can show the request
+of a newer session on the same machine but can't decide it. The command keeps
+waiting. Restart the session that serves the web app.
 
 Plan approval is available for Claude Code only.
 

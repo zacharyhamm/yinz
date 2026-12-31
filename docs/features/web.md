@@ -83,6 +83,10 @@ server's machine, including peer sessions and Bubblewrap panes. Any other
 agent, including one from a plugin, has them where its hooks run
 [`yinz agent question`](../AGENT_CLI.md#ask-a-question-from-a-hook).
 
+All of these forms, also for Claude Code and Codex, need the agent to run under
+the pane's own process. An agent inside a terminal multiplexer server, such as
+tmux, has none. Use **Term** for it.
+
 Claude Code tool permissions appear in the same panes. For any other agent they
 appear where its hooks run
 [`yinz agent permission`](../AGENT_CLI.md#request-permission-from-a-hook).

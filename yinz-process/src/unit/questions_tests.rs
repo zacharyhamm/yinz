@@ -550,3 +550,60 @@ fn permission_hook_input_must_name_the_tool_and_its_input() {
         );
     }
 }
+
+#[test]
+fn permission_hook_input_that_would_be_shown_differently_is_refused() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let reference = "0123456789ab";
+    let path = protocol::socket_path(dir.path(), &SupervisorId::new(reference));
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let supervisor = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    supervisor.set_nonblocking(true).unwrap();
+    for (input, named) in [
+        (r#"{"command":"rm","command":"ls"}"#, r#""command""#),
+        (r#"[{"a":{"b":1,"c":2,"b":1}}]"#, r#""b""#),
+        (r#"{"key":1,"k\u0065y":2}"#, r#""key""#),
+        ("18446744073709551616", "18446744073709551616"),
+        ("[-9223372036854775809]", "-9223372036854775809"),
+        (
+            r#"{"\"":"\\","n":0.1000000000000000055}"#,
+            "0.1000000000000000055",
+        ),
+        ("1e400", "1e400"),
+        ("1E-400", "1E-400"),
+        ("1e-99999999999999999999", "1e-99999999999999999999"),
+    ] {
+        let outcome = request_permission_from_hook(
+            dir.path(),
+            Some(HookRoute::Supervisor {
+                reference: reference.into(),
+            }),
+            "my-agent",
+            "conversation",
+            format!(r#"{{"tool":"Bash","input":{input}}}"#).as_bytes(),
+            Vec::new(),
+        )
+        .unwrap();
+        assert!(
+            matches!(&outcome, HookOutcome::Unavailable { message } if message.contains(named)),
+            "{input}: {outcome:?}"
+        );
+        assert_eq!(
+            supervisor.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "{input} reached the supervisor"
+        );
+    }
+}
+
+#[test]
+fn permission_hook_input_may_spell_a_number_or_text_in_another_way() {
+    for input in [
+        "[0, -0, 0.0, 0e99999, 1.10, 1e3, 1E+3, 100e-2, 0.1, 1.5e300, 5e-324]",
+        "[18446744073709551615, -9223372036854775808, 9007199254740993]",
+        r#"{"a":{"id":1},"b":{"id":1},"A":"18446744073709551616 \" 1e400","c":[true,null]}"#,
+    ] {
+        let tool = hook_tool(format!(r#"{{"tool":"Bash","input":{input}}}"#).as_bytes()).unwrap();
+        assert_eq!(tool.input, serde_json::from_str::<Value>(input).unwrap());
+    }
+}

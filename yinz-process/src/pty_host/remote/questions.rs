@@ -11,6 +11,7 @@
 //! session for it. The session only knows of questions while it is connected and up to date.
 
 use std::collections::HashMap;
+use std::io::{self, Read as _};
 use std::os::fd::AsFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -32,6 +33,8 @@ use crate::questions::{
 
 /// How long one lookup may hold up the next.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long an endpoint waits after a failure that can pass, such as too many open files.
+const RETRY_WAIT: Duration = Duration::from_millis(100);
 
 // --- on the broker ---
 
@@ -213,7 +216,7 @@ impl OfferedQuestions {
         if self
             .endpoint
             .as_ref()
-            .is_none_or(|endpoint| !endpoint.path.exists())
+            .is_none_or(|endpoint| !endpoint.socket.0.exists())
         {
             self.endpoint = Some(Endpoint::bind(sockets, Arc::downgrade(conn))?);
         }
@@ -229,10 +232,21 @@ pub(crate) fn endpoint_path(sockets: &Path, reference: &str) -> PathBuf {
     super::ssh::local_socket_dir(sockets).join(format!("{reference}.sock"))
 }
 
+/// Removes the socket's file. Its thread has one as well, so that no lookup finds a socket that
+/// nobody serves.
+struct SocketFile(PathBuf);
+
+impl Drop for SocketFile {
+    fn drop(&mut self) {
+        // Fails only if something has already removed it.
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// A listening question socket. Dropping it ends its thread.
 struct Endpoint {
     reference: String,
-    path: PathBuf,
+    socket: SocketFile,
     _stop: UnixStream,
 }
 
@@ -244,59 +258,113 @@ impl Endpoint {
         crate::pty_host::protocol::check_socket_path_length(&path, 0)?;
         let listener = UnixListener::bind(&path)
             .with_context(|| format!("failed to bind {}", path.display()))?;
+        let served = SocketFile(path.clone());
+        let socket = SocketFile(path);
         let (stop, stopped) = UnixStream::pair().context("watch a question endpoint")?;
-        let endpoint = Self {
-            reference,
-            path,
-            _stop: stop,
-        };
-        crate::pty_host::secure_socket(&endpoint.path, 0o1700)?;
+        stopped
+            .set_read_timeout(Some(RETRY_WAIT))
+            .context("bound the wait of a question endpoint")?;
+        crate::pty_host::secure_socket(&socket.0, 0o1700)?;
         std::thread::Builder::new()
             .name("remote-questions".to_owned())
-            .spawn(move || serve(&listener, &stopped, &conn))
+            .spawn(move || {
+                let _served = served;
+                serve(
+                    &stopped,
+                    || next_client(&listener, &stopped),
+                    |client| answer_client(client, &conn),
+                );
+            })
             .context("failed to start a question endpoint")?;
-        Ok(endpoint)
+        Ok(Self {
+            reference,
+            socket,
+            _stop: stop,
+        })
     }
 }
 
-impl Drop for Endpoint {
-    fn drop(&mut self) {
-        // Fails only if something has already removed it.
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
-fn serve(listener: &UnixListener, stopped: &UnixStream, conn: &Weak<RemoteConn>) {
+/// Serve until the endpoint is dropped, `answer` returns false or `next` fails for good.
+fn serve(
+    stopped: &UnixStream,
+    mut next: impl FnMut() -> io::Result<Option<UnixStream>>,
+    mut answer: impl FnMut(UnixStream) -> bool,
+) {
+    let mut failing = false;
     loop {
-        let mut ready = [
-            PollFd::new(stopped.as_fd(), PollFlags::POLLIN),
-            PollFd::new(listener.as_fd(), PollFlags::POLLIN),
-        ];
-        match poll(&mut ready, PollTimeout::NONE) {
-            Err(Errno::EINTR) => continue,
+        match next() {
+            Ok(Some(client)) => {
+                failing = false;
+                if !answer(client) {
+                    return;
+                }
+            },
+            Ok(None) => return,
+            Err(error) if can_pass(&error) => {
+                if !failing {
+                    log::warn!("a question endpoint failed and tries again: {error}");
+                }
+                failing = true;
+                if dropped_during_wait(stopped) {
+                    return;
+                }
+            },
             Err(error) => {
                 log::warn!("a question endpoint failed: {error}");
                 return;
             },
-            Ok(_) => {},
         }
-        if ready[0].any().unwrap_or(true) {
-            return;
-        }
-        let client = match listener.accept() {
-            Ok((client, _)) => client,
-            Err(error) => {
-                log::warn!("a question endpoint could not accept: {error}");
-                return;
-            },
-        };
-        let Some(conn) = conn.upgrade() else {
-            return;
-        };
-        handle(client, &conn)
-            .context("answer a remote question request")
-            .non_fatal();
     }
+}
+
+/// The next connection, or `None` once the endpoint has been dropped.
+fn next_client(listener: &UnixListener, stopped: &UnixStream) -> io::Result<Option<UnixStream>> {
+    let mut ready = [
+        PollFd::new(stopped.as_fd(), PollFlags::POLLIN),
+        PollFd::new(listener.as_fd(), PollFlags::POLLIN),
+    ];
+    poll(&mut ready, PollTimeout::NONE)?;
+    if ready[0].any().unwrap_or(true) {
+        return Ok(None);
+    }
+    listener.accept().map(|(client, _)| Some(client))
+}
+
+fn can_pass(error: &io::Error) -> bool {
+    error.raw_os_error().is_some_and(|code| {
+        matches!(
+            Errno::from_raw(code),
+            Errno::EINTR
+                | Errno::EAGAIN
+                | Errno::ECONNABORTED
+                | Errno::EPROTO
+                | Errno::EMFILE
+                | Errno::ENFILE
+                | Errno::ENOBUFS
+                | Errno::ENOMEM
+        )
+    })
+}
+
+/// Wait for the read timeout of `stopped`. This does not use `poll`, which can be what fails.
+fn dropped_during_wait(mut stopped: &UnixStream) -> bool {
+    !stopped.read_exact(&mut [0]).is_err_and(|error| {
+        matches!(
+            error.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        )
+    })
+}
+
+/// Returns false once the pane's connection is gone.
+fn answer_client(client: UnixStream, conn: &Weak<RemoteConn>) -> bool {
+    let Some(conn) = conn.upgrade() else {
+        return false;
+    };
+    handle(client, &conn)
+        .context("answer a remote question request")
+        .non_fatal();
+    true
 }
 
 fn handle(mut client: UnixStream, conn: &RemoteConn) -> Result<()> {
@@ -318,3 +386,7 @@ fn handle(mut client: UnixStream, conn: &RemoteConn) -> Result<()> {
         None => Ok(()),
     }
 }
+
+#[cfg(test)]
+#[path = "../../unit/pty_host_remote_questions_tests.rs"]
+mod pty_host_remote_questions_tests;

@@ -883,6 +883,153 @@ fn hook_questions(input: impl Read) -> Result<Vec<Question>> {
         .collect())
 }
 
+/// The user decides on what the web app shows, so input that a `Value` does not hold as the hook
+/// wrote it is refused: a repeated key, of which only the last value is left, or a rounded number.
+fn hook_tool(json: &[u8]) -> Result<HookInputTool> {
+    // First, because the parser does not name a number that is out of its range.
+    check_numbers(json)?;
+    let tool = serde_json::from_slice(json)?;
+    serde_json::from_slice::<UniqueKeys>(json)?;
+    Ok(tool)
+}
+
+/// Check every number in `json`, which may still turn out to be invalid.
+fn check_numbers(json: &[u8]) -> Result<()> {
+    let mut rest = json;
+    while let Some((&first, after)) = rest.split_first() {
+        rest = match first {
+            b'"' => after_string(after),
+            b'-' | b'0'..=b'9' => {
+                let end = rest
+                    .iter()
+                    .position(|byte| {
+                        !matches!(byte, b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+                    })
+                    .unwrap_or(rest.len());
+                let (number, after) = rest.split_at(end);
+                check_number(std::str::from_utf8(number).context("read a number")?)?;
+                after
+            },
+            _ => after,
+        };
+    }
+    Ok(())
+}
+
+/// What follows a JSON string, given what follows its opening quote.
+fn after_string(mut rest: &[u8]) -> &[u8] {
+    loop {
+        rest = match rest {
+            [b'\\', _, after @ ..] => after,
+            [b'"', after @ ..] => return after,
+            [_, after @ ..] => after,
+            [] => return rest,
+        };
+    }
+}
+
+fn check_number(written: &str) -> Result<()> {
+    let shown = serde_json::from_str::<serde_json::Number>(written)
+        .with_context(|| format!("cannot read the number {written}"))?
+        .to_string();
+    ensure!(
+        decimal(written) == decimal(&shown),
+        "the number {written} would be shown as {shown}"
+    );
+    Ok(())
+}
+
+/// The value of a JSON number: its sign, its digits without outer zeros, and the power of ten of
+/// the last one. `None` for an exponent that no digits in a request can make up for.
+fn decimal(number: &str) -> Option<(bool, String, i64)> {
+    let (mantissa, exponent) = number.split_once(['e', 'E']).unwrap_or((number, "0"));
+    let (negative, mantissa) = match mantissa.strip_prefix('-') {
+        Some(mantissa) => (true, mantissa),
+        None => (false, mantissa),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = format!("{whole}{fraction}");
+    let digits = digits.trim_start_matches('0');
+    let significant = digits.trim_end_matches('0');
+    if significant.is_empty() {
+        return Some((false, String::new(), 0));
+    }
+    let power = exponent
+        .parse::<i64>()
+        .ok()?
+        .checked_sub(i64::try_from(fraction.len()).ok()?)?
+        .checked_add(i64::try_from(digits.len() - significant.len()).ok()?)?;
+    Some((negative, significant.to_owned(), power))
+}
+
+/// Any JSON value in which no object repeats a key.
+struct UniqueKeys;
+
+impl<'de> Deserialize<'de> for UniqueKeys {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        deserializer.deserialize_any(Self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for UniqueKeys {
+    type Value = Self;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("a JSON value")
+    }
+
+    fn visit_unit<E>(self) -> std::result::Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_bool<E>(self, _: bool) -> std::result::Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> std::result::Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> std::result::Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> std::result::Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_str<E>(self, _: &str) -> std::result::Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(
+        self,
+        mut items: A,
+    ) -> std::result::Result<Self, A::Error> {
+        while items.next_element::<Self>()?.is_some() {}
+        Ok(self)
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(
+        self,
+        mut fields: A,
+    ) -> std::result::Result<Self, A::Error> {
+        let mut keys = HashSet::new();
+        while let Some(key) = fields.next_key::<String>()? {
+            if keys.contains(&key) {
+                return Err(serde::de::Error::custom(format_args!(
+                    "the key {key:?} is repeated"
+                )));
+            }
+            keys.insert(key);
+            fields.next_value::<Self>()?;
+        }
+        Ok(self)
+    }
+}
+
 /// Where a hook registers: this machine's broker in a pane of an SSH session, and otherwise the
 /// supervisor of its pane.
 #[derive(Debug, Clone)]
@@ -970,7 +1117,7 @@ pub fn request_permission_from_hook(
         || {
             let bytes = read_input(input, "permission request")?;
             let HookInputTool { tool, input } =
-                serde_json::from_slice(&bytes).context("invalid permission request")?;
+                hook_tool(&bytes).context("invalid permission request")?;
             Ok(HookQuestion::for_tool(kind, conversation, tool, input))
         },
         |answer| permission_outcome(&answer),
