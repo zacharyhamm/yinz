@@ -4446,18 +4446,51 @@ done"#,
         let path = query("/api/history", &[("run", run), ("agent", id)]);
         call_ok(addr, "GET", &path, &token, "")["live"].clone()
     };
-    // A conversation gets a run of its own only after its first report, so look again each time.
+    // A pane keeps the run of its last conversation until the archive names the new one's. Until
+    // then an answer can be refused for its run, before its token is looked at.
+    let own_run = |conversation: &str| yinz_types::agent::session_run_id("my-agent", conversation);
+    let start = |terminal: TerminalId, conversation: &str| {
+        report_session_start(&session, terminal, "my-agent", conversation);
+        let run = own_run(conversation);
+        let deadline = std::time::Instant::now() + default_timeout();
+        loop {
+            let (code, panes) =
+                session.run_cli_action_reporting(yinz_cli::args::CliAction::ListPanes {
+                    tab: false,
+                    command: false,
+                    state: false,
+                    geometry: false,
+                    all: true,
+                    json: true,
+                });
+            assert_eq!(code, 0, "{panes}");
+            let panes: Vec<serde_json::Value> = serde_json::from_str(&panes).unwrap();
+            let agent = &panes
+                .iter()
+                .find(|pane| pane["is_plugin"] == false && pane["id"] == terminal.get())
+                .unwrap()["agent"];
+            if agent["run_id"] == run.as_str() {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "no {run}: {agent}");
+            std::thread::park_timeout(Duration::from_millis(20));
+        }
+    };
     let opened = |conversation: &str, name: &str| {
         let text = format!("Which color for {name}?");
+        let run = own_run(conversation);
         let deadline = std::time::Instant::now() + default_timeout();
         loop {
             let target = find(conversation);
             let live = live(&target);
             let question = live["pending_question"].clone();
-            if question["questions"][0]["question"] == text.as_str() {
+            if target.1 == run && question["questions"][0]["question"] == text.as_str() {
                 return (target, question);
             }
-            assert!(std::time::Instant::now() < deadline, "{name}: {live}");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{name}: {target:?} {live}"
+            );
             std::thread::park_timeout(Duration::from_millis(20));
         }
     };
@@ -4491,7 +4524,7 @@ done"#,
     for (hooks, name) in [(&mut local, "local"), (&mut remote, "remote")] {
         let terminal = hooks.terminal_id();
         let conversation = format!("{name}-first");
-        report_session_start(&session, terminal, "my-agent", &conversation);
+        start(terminal, &conversation);
         hooks.ask("answered", &conversation);
         let (target, question) = opened(&conversation, "answered");
         answer(&target, &question, json!([0, 1])).error_code(400);
@@ -4524,7 +4557,7 @@ done"#,
         hooks.ask("replaced", &conversation);
         let (target, question) = opened(&conversation, "replaced");
         let replacement = format!("{name}-second");
-        report_session_start(&session, terminal, "my-agent", &replacement);
+        start(terminal, &replacement);
         hooks.ask("new", &replacement);
         let (new_target, new_question) = opened(&replacement, "new");
         assert_eq!(
