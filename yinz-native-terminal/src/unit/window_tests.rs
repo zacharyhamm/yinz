@@ -14679,6 +14679,18 @@ fn check_font_reload(scanner: bool) {
     let fonts = root.join("fonts");
     fs::create_dir(&fonts).unwrap();
     let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+    // Fontconfig compares a directory's modification time with its cache in whole seconds, so it
+    // misses a font added within a second of the last scan. Give each change its own second.
+    let mut changes = 0;
+    let mut install = |asset: &str, name: &str| {
+        fs::copy(assets.join(asset), fonts.join(name)).unwrap();
+        changes += 1;
+        let modified = std::time::UNIX_EPOCH + Duration::from_secs(changes);
+        fs::File::open(&fonts)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+    };
     let (_log_root, paths) = own_paths();
     yinz_runtime::logging::configure_logger(&paths).unwrap();
     let file = root.join("config.kdl");
@@ -14754,11 +14766,7 @@ fn check_font_reload(scanner: bool) {
         );
     }
 
-    fs::copy(
-        assets.join("fonts/IosevkaTerm-Regular.ttf"),
-        fonts.join("initial.ttf"),
-    )
-    .unwrap();
+    install("fonts/IosevkaTerm-Regular.ttf", "initial.ttf");
     // Keep Fontconfig on the initial directory contents for the scanner run.
     if scanner {
         assert!(Discovery::refresh());
@@ -14785,11 +14793,7 @@ fn check_font_reload(scanner: bool) {
     reload(&mut windows[0]);
     finish(&mut windows[0]);
     assert_eq!(warnings(), 3);
-    fs::copy(
-        assets.join("test-fonts/Inter-Regular.otf"),
-        fonts.join("added.otf"),
-    )
-    .unwrap();
+    install("test-fonts/Inter-Regular.otf", "added.otf");
     for app in &mut windows {
         reload(app);
         app.update_fonts(1.5, 2.0);
@@ -14820,11 +14824,7 @@ fn check_font_reload(scanner: bool) {
     app.reload().unwrap();
     finish(app);
     assert!(app.active_fonts.family.is_none());
-    fs::copy(
-        assets.join("fonts/NotoSansMonoCJK-Regular.otf"),
-        fonts.join("new.otf"),
-    )
-    .unwrap();
+    install("fonts/NotoSansMonoCJK-Regular.otf", "new.otf");
     for key in [
         "font",
         "font_bold",
