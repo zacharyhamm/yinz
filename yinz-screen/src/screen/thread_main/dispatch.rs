@@ -990,9 +990,13 @@ pub(super) fn dispatch(
             layout::layout_spawn_failed(state, screen, tab_id, destination)?
         },
         ScreenInstruction::TabGroup(action, client, completion) => {
+            let was_loading = screen.has_pending_tabs();
             screen
                 .tab_group_action(action, client, completion, &mut state.pending.tab_switches)
                 .non_fatal();
+            if was_loading && !screen.has_pending_tabs() {
+                screen.resume_after_cancelled_layout(&mut state.pending);
+            }
             screen.render()?;
         },
         ScreenInstruction::GoToTabName(

@@ -2923,13 +2923,12 @@ impl TerminalPane {
                 // binding key, but do not apply it to the character a second time.
                 return Some(AdjustedInput::WriteBytesToTerminal(raw_input_bytes));
             }
-            // here what happens is that the host terminal is operating in "kitty keys" mode, but
-            // this terminal pane is not - so we need to serialize the kitty key to "non kitty" if
-            // possible - if not possible (eg. with multiple modifiers), we'll return a None here
-            // and write nothing to the terminal pane
-            key.as_ref()
-                .and_then(yinz_key_codec::keys::serialize_non_kitty)
-                .map(|s| AdjustedInput::WriteBytesToTerminal(s.as_bytes().to_vec()))
+            // Distinguish a failed conversion from input intentionally consumed by the pane.
+            let key = key.as_ref()?;
+            Some(match yinz_key_codec::keys::serialize_non_kitty(key) {
+                Some(bytes) => AdjustedInput::WriteBytesToTerminal(bytes.into_bytes()),
+                None => AdjustedInput::UnencodableKey(key.clone()),
+            })
         } else {
             Some(AdjustedInput::WriteBytesToTerminal(raw_input_bytes))
         }

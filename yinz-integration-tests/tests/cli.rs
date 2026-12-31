@@ -1589,7 +1589,33 @@ fn send_keys_translates_escape_for_a_targeted_legacy_terminal_and_keeps_raw_byte
 }
 
 #[test]
-fn send_keys_translates_escape_for_a_targeted_kitty_terminal() {
+fn send_keys_translates_until_an_unsupported_key_on_a_targeted_legacy_terminal() {
+    let mut yinz = start_yinz();
+    let terminal = claim_first_terminal_and_wait_for_prompt(&yinz);
+    let pane_id = format!("terminal_{}", terminal.terminal_id());
+    let (status, reason) = yinz.run_cli_action_reporting(CliAction::SendKeys {
+        keys: vec!["F24".into(), "F25".into(), "x".into()],
+        pane_id: Some(pane_id.clone()),
+    });
+    assert_eq!(status, 2, "{reason}");
+    assert!(
+        reason.contains("F25") && reason.contains(&pane_id),
+        "{reason}"
+    );
+
+    // A later literal write marks the end of the sequence and bypasses translation.
+    let sent = yinz.run_cli_action_reporting(CliAction::Write {
+        bytes: b"\x1b[57388;1u!".to_vec(),
+        pane_id: Some(pane_id),
+    });
+    assert_eq!(sent.0, 0, "{sent:?}");
+    let received = terminal.wait_for_stdin("the literal write", |bytes| bytes.ends_with(b"!"));
+    assert_eq!(received, b"\x1b[45~\x1b[57388;1u!");
+    yinz.quit();
+}
+
+#[test]
+fn send_keys_translates_escape_and_extended_keys_for_a_targeted_kitty_terminal() {
     let mut yinz = start_yinz();
     let terminal = claim_first_terminal_and_wait_for_prompt(&yinz);
     terminal.disable_echo();
@@ -1597,12 +1623,15 @@ fn send_keys_translates_escape_for_a_targeted_kitty_terminal() {
     let before =
         terminal.wait_for_stdin("Kitty mode enabled", |bytes| bytes.ends_with(b"\x1b[?1u"));
     let sent = yinz.run_cli_action_reporting(CliAction::SendKeys {
-        keys: vec!["Esc".into()],
+        keys: vec!["Esc".into(), "F24".into(), "F25".into(), "x".into()],
         pane_id: Some(format!("terminal_{}", terminal.terminal_id())),
     });
     assert_eq!(sent.0, 0, "{sent:?}");
-    let received = terminal.wait_for_stdin("the Escape key", |bytes| bytes.len() > before.len());
-    assert_eq!(&received[before.len()..], b"\x1b[27;1u");
+    let received = terminal.wait_for_stdin("the final x", |bytes| bytes.ends_with(b"x"));
+    assert_eq!(
+        &received[before.len()..],
+        b"\x1b[27;1u\x1b[57387;1u\x1b[57388;1ux"
+    );
     yinz.quit();
 }
 

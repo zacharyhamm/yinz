@@ -761,6 +761,17 @@ impl Tab {
                                 terminal_input = Some(adjusted_input);
                             }
                         },
+                        Some(AdjustedInput::UnencodableKey(key)) => {
+                            // A targeted send-keys waits for each key before sending the next.
+                            if client_id.is_none()
+                                && let Some(completion) = completion_tx.as_mut()
+                            {
+                                completion.set_exit_status(1);
+                                completion.set_error_message(format!(
+                                    "Cannot encode {key} for {pane_id} in legacy keyboard mode"
+                                ));
+                            }
+                        },
                         Some(AdjustedInput::ReRunCommandInThisPane) => {
                             // Through the screen, which re-runs it with
                             // `rerun_terminal_pane_with_id` and reads the agent record around the

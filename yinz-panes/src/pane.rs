@@ -1138,6 +1138,8 @@ pub enum GuestChoiceIndicator {
 #[derive(Clone, Debug)]
 pub enum AdjustedInput {
     WriteBytesToTerminal(Vec<u8>),
+    /// The terminal's keyboard protocol cannot represent this key.
+    UnencodableKey(KeyWithModifier),
     /// The pane is held and was asked to run its command again. The tab hands this to the
     /// screen (`ScreenInstruction::RerunCommandPane`) rather than to the pty: the screen's
     /// re-run is the one that fires `agent_start` for an exited agent coming back.

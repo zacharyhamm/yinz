@@ -1594,6 +1594,82 @@ fn group_navigation_to_loaded_tab_waits_for_other_pending_tabs() {
 }
 
 #[test]
+fn closing_the_group_with_the_last_pending_tab_releases_navigation_once() {
+    use super::paneless_plugins::{answer, completion, Harness};
+    use crate::screen::thread_main::{process_instruction, EventLoopState};
+
+    let mut harness = Harness::new();
+    let mut state = EventLoopState::default();
+    let first = TabId::new(0);
+    let second = TabId::new(1);
+    new_tab(&mut harness.screen, 2, second);
+    harness.screen.go_to_tab(TabNumber::new(1), CLIENT).unwrap();
+    let group_action = |action| ScreenInstruction::TabGroup(action, CLIENT, None);
+    let mut dispatch = |screen: &mut Screen, instruction| {
+        assert!(process_instruction(screen, &mut state, instruction)
+            .unwrap()
+            .is_continue());
+    };
+    dispatch(&mut harness.screen, group_action(Action::NewTabGroup));
+    let (loading, completion_tx) = harness
+        .plugin_instructions()
+        .into_iter()
+        .find_map(|op| match op {
+            PluginInstruction::NewTab(.., tab, _, _, _, _, end) => Some((tab, end)),
+            _ => None,
+        })
+        .unwrap();
+    let screen = &mut harness.screen;
+    let id = screen.core.tab_group_ids[&loading];
+    let (done, mut result) = completion();
+    let switch = group_action(Action::GoToTabInGroup {
+        index: TabNumber::new(2),
+    });
+    let move_first = ScreenInstruction::MoveTab {
+        tab: TabTarget::Id(first),
+        direction: Direction::Right,
+        completion: Some(done),
+    };
+    dispatch(screen, switch);
+    dispatch(screen, move_first);
+    assert_eq!(screen.core.active_tab_ids[&CLIENT], first);
+    assert_eq!(screen.navigation_tabs(first), [first, second]);
+    assert!(matches!(
+        result.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+
+    dispatch(screen, group_action(Action::CloseTabGroup { id }));
+    let assert_navigation = |screen: &Screen| {
+        assert!(!screen.has_pending_tabs());
+        assert_eq!(screen.core.tabs.len(), 2);
+        assert_eq!(screen.core.active_tab_ids[&CLIENT], second);
+        assert_eq!(screen.navigation_tabs(first), [second, first]);
+    };
+    assert_navigation(screen);
+    assert_eq!(answer(result).error_message, None);
+
+    let late_layout = ApplyLayoutRequest {
+        layout: TiledPaneLayout::default(),
+        floating_panes_layout: vec![],
+        new_pane_pids: vec![(TerminalId::new(3), None)],
+        new_floating_pane_pids: vec![],
+        adopted_terminals: vec![],
+        new_plugin_ids: HashMap::new(),
+        tab_id: loading,
+        should_change_focus_to_new_tab: true,
+        client_id: CLIENT,
+        completion_tx,
+        blocking_terminal: None,
+    };
+    dispatch(
+        screen,
+        ScreenInstruction::ApplyLayout(Box::new(late_layout)),
+    );
+    assert_navigation(screen);
+}
+
+#[test]
 fn new_group_tab_captures_membership_before_layout_arrives() {
     let mut screen = grouped_screen();
     let (tx, rx): ChannelWithContext<PluginInstruction> = channels::unbounded();
