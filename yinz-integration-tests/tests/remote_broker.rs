@@ -98,6 +98,14 @@ fn is_alive(pid: i32) -> bool {
     kill(Pid::from_raw(pid), None).is_ok()
 }
 
+/// What a session can be offered.
+#[derive(Clone, Copy, PartialEq)]
+enum Knows {
+    Nothing,
+    Questions,
+    Permissions,
+}
+
 /// A session's connection to a pane.
 struct Pane {
     socket: UnixStream,
@@ -105,16 +113,15 @@ struct Pane {
     output: String,
     /// The output that the session has, or knows to be lost.
     received: u64,
-    /// Whether the session can be offered questions.
-    questions: bool,
+    knows: Knows,
 }
 
 impl Pane {
     fn connect(broker: &Path) -> Self {
-        Self::connect_as(broker, false)
+        Self::connect_as(broker, Knows::Nothing)
     }
 
-    fn connect_as(broker: &Path, questions: bool) -> Self {
+    fn connect_as(broker: &Path, knows: Knows) -> Self {
         let mut socket = UnixStream::connect(broker).unwrap();
         socket
             .set_read_timeout(Some(yinz_test_support::default_timeout()))
@@ -123,7 +130,8 @@ impl Pane {
             protocol_version: REMOTE_PROTOCOL_VERSION,
             yinz_version: "0.0.0-test".to_owned(),
             windows_input: true,
-            questions,
+            questions: knows != Knows::Nothing,
+            permissions: knows == Knows::Permissions,
         };
         write_control(&mut socket, &hello).unwrap();
         let mut pane = Self {
@@ -131,7 +139,7 @@ impl Pane {
             token: String::new(),
             output: String::new(),
             received: 0,
-            questions,
+            knows,
         };
         assert!(matches!(
             pane.message(),
@@ -144,11 +152,11 @@ impl Pane {
     }
 
     fn open(machine: &Machine, script: &str) -> Self {
-        Self::open_as(machine, script, false)
+        Self::open_as(machine, script, Knows::Nothing)
     }
 
-    fn open_as(machine: &Machine, script: &str, questions: bool) -> Self {
-        let mut pane = Self::connect_as(&machine.broker_socket(), questions);
+    fn open_as(machine: &Machine, script: &str, knows: Knows) -> Self {
+        let mut pane = Self::connect_as(&machine.broker_socket(), knows);
         let spawn = ServerToBrokerMsg::Spawn {
             cmd: RunCommand {
                 command: "/bin/sh".into(),
@@ -174,7 +182,7 @@ impl Pane {
     }
 
     fn resume_as(&self, machine: &Machine, owner: &str) -> Result<(Self, u64), ResumeRefusal> {
-        let mut pane = Self::connect_as(&machine.broker_socket(), self.questions);
+        let mut pane = Self::connect_as(&machine.broker_socket(), self.knows);
         pane.token.clone_from(&self.token);
         let resume = ServerToBrokerMsg::Resume {
             pane_token: self.token.clone(),
@@ -402,19 +410,21 @@ fn killing_a_broker_test_ends_its_remote_pane() {
 }
 
 /// The question commands of hooks in one remote pane. Each line typed into the pane names a file
-/// prefix in this directory.
+/// prefix in this directory. With `tool` in front, the hook requests permission for one instead.
 struct Hooks(tempfile::TempDir);
 
 const HOOK_GROUP: &str = r#"{"questions":[{"id":"q","question":"Which?","options":[{"label":"Red"},{"label":"Blue"}]}]}"#;
+
+const HOOK_TOOL: &str = r#"{"tool":"Bash","input":{"command":"ls"}}"#;
 
 impl Hooks {
     fn new() -> Self {
         Self(tempfile::tempdir().unwrap())
     }
 
-    fn command(conversation: &str) -> String {
+    fn command(verb: &str) -> String {
         format!(
-            "'{}' agent question --kind my-agent --conversation {conversation}",
+            "'{}' agent {verb} --kind my-agent --conversation conversation",
             std::env::var("YINZ_TEST_WORKER_BINARY").unwrap()
         )
     }
@@ -425,15 +435,19 @@ impl Hooks {
         format!(
             r#"export YINZ_SOCKET_DIR='{sockets}'; stty -echo; cd '{dir}'; echo "$YINZ_REMOTE_PANE_TOKEN" > token; echo ready.
 while read -r name; do
+  case $name in
+    tool*) verb=permission input='{HOOK_TOOL}' ;;
+    *) verb=question input='{HOOK_GROUP}' ;;
+  esac
   (
-    echo '{HOOK_GROUP}' | sh -c 'echo $$ > "$1.pid"; exec {hook}' sh "$name" > "$name.out"
+    echo "$input" | sh -c 'echo $$ > "$1.pid"; exec {hook}' sh "$name" "$verb" > "$name.out"
     echo $? > "$name.status"
     mv "$name.status" "$name.done"
   ) &
 done"#,
             sockets = machine.root.path().display(),
             dir = self.0.path().display(),
-            hook = Self::command("conversation").replace('\'', "\"")
+            hook = Self::command("$2").replace('\'', "\"")
         )
     }
 
@@ -474,23 +488,46 @@ impl Pane {
         }
     }
 
-    fn offered(&mut self) -> String {
+    fn offered_any(&mut self) -> serde_json::Value {
         match self.question_message() {
             BrokerToServerMsg::QuestionOffered { question } => {
                 assert_eq!(
                     (question.kind.as_str(), question.conversation.as_str()),
                     ("my-agent", "conversation")
                 );
-                question.token
+                serde_json::to_value(question).unwrap()
             },
             other => panic!("{other:?}"),
         }
     }
 
+    fn offered(&mut self) -> String {
+        let question = self.offered_any();
+        assert_eq!(question["questions"][0]["id"], "q", "{question}");
+        question["token"].as_str().unwrap().to_owned()
+    }
+
+    fn offered_tool(&mut self) -> String {
+        let request = self.offered_any();
+        assert_eq!(
+            request["permission"],
+            serde_json::json!({"kind":"tool","name":"Bash","input":{"command":"ls"}})
+        );
+        assert_eq!(request["questions"], serde_json::json!([]));
+        request["token"].as_str().unwrap().to_owned()
+    }
+
     fn answer(&mut self, token: &str) -> bool {
+        self.answer_with(
+            token,
+            serde_json::json!({"q":{"choices":["Blue"],"text":null}}),
+        )
+    }
+
+    fn answer_with(&mut self, token: &str, answer: serde_json::Value) -> bool {
         let answer = ServerToBrokerMsg::AnswerQuestion {
             token: token.to_owned(),
-            answer: serde_json::json!({"q":{"choices":["Blue"],"text":null}}),
+            answer,
         };
         write_control(&mut self.socket, &answer).unwrap();
         match self.question_message() {
@@ -514,7 +551,7 @@ fn answered() -> (String, serde_json::Value) {
 fn question_of_a_remote_hook_survives_an_outage_and_moves_with_the_pane() {
     let machine = Machine::new("600");
     let hooks = Hooks::new();
-    let mut pane = Pane::open_as(&machine, &hooks.script(&machine), true);
+    let mut pane = Pane::open_as(&machine, &hooks.script(&machine), Knows::Permissions);
     assert_eq!(pane.question_message(), BrokerToServerMsg::QuestionsCurrent);
     pane.read_until("ready.");
 
@@ -580,7 +617,7 @@ fn question_of_a_remote_hook_survives_an_outage_and_moves_with_the_pane() {
 fn question_of_a_remote_hook_is_unavailable_in_an_older_session_and_the_pane_goes_on() {
     let machine = Machine::new("600");
     let hooks = Hooks::new();
-    let mut pane = Pane::open_as(&machine, &hooks.script(&machine), true);
+    let mut pane = Pane::open_as(&machine, &hooks.script(&machine), Knows::Permissions);
     assert_eq!(pane.question_message(), BrokerToServerMsg::QuestionsCurrent);
     pane.read_until("ready.");
     pane.type_line("adopted");
@@ -589,7 +626,7 @@ fn question_of_a_remote_hook_is_unavailable_in_an_older_session_and_the_pane_goe
     while !matches!(pane.message(), BrokerToServerMsg::Released) {}
 
     // An older session adopts the pane. It does not know the messages, and must not get them.
-    pane.questions = false;
+    pane.knows = Knows::Nothing;
     let (mut older, _) = pane.resume_as(&machine, "older").unwrap();
     write_control(&mut older.socket, &ServerToBrokerMsg::Pong).unwrap();
     let (status, outcome) = hooks.outcome("adopted");
@@ -621,7 +658,7 @@ fn question_of_a_remote_hook_is_unavailable_in_an_older_session_and_the_pane_goe
 fn question_from_outside_the_remote_pane_is_refused() {
     let machine = Machine::new("600");
     let hooks = Hooks::new();
-    let mut pane = Pane::open_as(&machine, &hooks.script(&machine), true);
+    let mut pane = Pane::open_as(&machine, &hooks.script(&machine), Knows::Permissions);
     pane.read_until("ready.");
     let input = hooks.0.path().join("input");
     std::fs::write(&input, HOOK_GROUP).unwrap();
@@ -629,7 +666,7 @@ fn question_from_outside_the_remote_pane_is_refused() {
     let token = std::fs::read_to_string(hooks.0.path().join("token")).unwrap();
     assert_eq!(token.trim(), pane.token);
     let foreign = std::process::Command::new("/bin/sh")
-        .args(["-c", &Hooks::command("conversation")])
+        .args(["-c", &Hooks::command("question")])
         .env("YINZ_REMOTE_PANE_TOKEN", token.trim())
         .env("YINZ_SOCKET_DIR", machine.root.path())
         .env("HOME", machine.root.path())
@@ -644,4 +681,101 @@ fn question_from_outside_the_remote_pane_is_refused() {
         .unwrap()
         .contains("running in the pane"));
     write_control(&mut pane.socket, &ServerToBrokerMsg::Terminate).unwrap();
+}
+
+fn ended(status: &str, outcome: &str) -> (String, serde_json::Value) {
+    (status.into(), serde_json::json!({ "outcome": outcome }))
+}
+
+#[test]
+fn permission_of_a_remote_hook_is_allowed_only_by_a_decision_for_it() {
+    let machine = Machine::new("600");
+    let hooks = Hooks::new();
+    let mut pane = Pane::open_as(&machine, &hooks.script(&machine), Knows::Permissions);
+    assert_eq!(pane.question_message(), BrokerToServerMsg::QuestionsCurrent);
+    pane.read_until("ready.");
+
+    pane.type_line("tool-allowed");
+    let allowed = pane.offered_tool();
+    assert!(pane.answer_with(&allowed, "allow".into()));
+    assert_eq!(hooks.outcome("tool-allowed"), ended("0", "allowed"));
+
+    // A repeated decision reaches nobody, and not the next request either.
+    pane.type_line("tool-denied");
+    let denied = pane.offered_tool();
+    assert!(!pane.answer_with(&allowed, "allow".into()));
+    assert!(pane.answer_with(&denied, "deny".into()));
+    assert_eq!(hooks.outcome("tool-denied"), ended("1", "denied"));
+
+    pane.type_line("tool-malformed");
+    let malformed = pane.offered_tool();
+    assert!(!pane.answer_with(&malformed, serde_json::json!({"allow":null})));
+    assert_eq!(hooks.outcome("tool-malformed"), ended("1", "withdrawn"));
+
+    // An outage decides nothing. The request is still open after it.
+    pane.type_line("tool-outage");
+    let outage = pane.offered_tool();
+    pane.socket.shutdown(std::net::Shutdown::Both).unwrap();
+    let (mut back, _) = pane.resume(&machine);
+    assert_eq!(back.offered_tool(), outage);
+    assert_eq!(back.question_message(), BrokerToServerMsg::QuestionsCurrent);
+    assert!(!hooks.0.path().join("tool-outage.done").exists());
+    hooks.kill("tool-outage");
+    let token = outage.clone();
+    assert_eq!(
+        back.question_message(),
+        BrokerToServerMsg::QuestionClosed { token }
+    );
+    assert!(!back.answer_with(&outage, "allow".into()));
+    let (status, printed) = hooks.outcome("tool-outage");
+    assert_ne!(status, "0");
+    assert_eq!(printed, serde_json::Value::Null);
+    write_control(&mut back.socket, &ServerToBrokerMsg::Terminate).unwrap();
+}
+
+#[test]
+fn permission_of_a_remote_hook_ends_in_a_session_that_knows_only_questions() {
+    let machine = Machine::new("600");
+    let hooks = Hooks::new();
+    let mut pane = Pane::open_as(&machine, &hooks.script(&machine), Knows::Permissions);
+    assert_eq!(pane.question_message(), BrokerToServerMsg::QuestionsCurrent);
+    pane.read_until("ready.");
+    pane.type_line("tool-adopted");
+    pane.offered_tool();
+    pane.type_line("kept");
+    let kept = pane.offered();
+    write_control(&mut pane.socket, &ServerToBrokerMsg::Release).unwrap();
+    while !matches!(pane.message(), BrokerToServerMsg::Released) {}
+
+    // It takes the pane over. `offered` fails on anything but a question.
+    pane.knows = Knows::Questions;
+    let (mut older, _) = pane.resume_as(&machine, "older").unwrap();
+    write_control(&mut older.socket, &ServerToBrokerMsg::Pong).unwrap();
+    assert_eq!(older.offered(), kept);
+    assert_eq!(
+        older.question_message(),
+        BrokerToServerMsg::QuestionsCurrent
+    );
+    assert_eq!(hooks.outcome("tool-adopted"), ended("1", "withdrawn"));
+
+    // It is attached when the hook asks.
+    older.type_line("tool-refused");
+    let (status, outcome) = hooks.outcome("tool-refused");
+    assert_eq!(
+        (status.as_str(), &outcome["outcome"]),
+        ("1", &"unavailable".into())
+    );
+    assert!(outcome["message"]
+        .as_str()
+        .unwrap()
+        .contains("cannot show permission requests"));
+
+    // Its questions work as before, and nothing of the refused request came in between.
+    assert!(older.answer(&kept));
+    assert_eq!(hooks.outcome("kept"), answered());
+    older.type_line("asked");
+    let asked = older.offered();
+    assert!(older.answer(&asked));
+    assert_eq!(hooks.outcome("asked"), answered());
+    write_control(&mut older.socket, &ServerToBrokerMsg::Terminate).unwrap();
 }

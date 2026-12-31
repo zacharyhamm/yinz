@@ -1183,7 +1183,11 @@ fn web_agents_history_distinguishes_closed_questions_and_live_permissions_from_u
         let permission = supervisor_reply
             .as_ref()
             .is_some_and(|group| group["permission"].is_object());
-        let kind = if permission { "claude" } else { "my-agent" };
+        // Any agent's tool request is shown. Only Claude has plans.
+        let plan = supervisor_reply
+            .as_ref()
+            .is_some_and(|group| group["permission"]["kind"] == "plan");
+        let kind = if plan { "claude" } else { "my-agent" };
         let mut agent = live("local", AgentState::Waiting, true);
         agent.pane.process.agent.as_mut().unwrap().kind = kind.into();
         let request = json!({"op":"history","agent":agent.id,"run":"run"});

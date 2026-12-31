@@ -256,7 +256,13 @@ function permissionCommand(permission) {
   }
 }
 
-function PermissionCard({ permission, draft, submit, stale, moves }) {
+/** The agent that asks for a permission. A kind can come from a plugin. */
+function askerName(live) {
+  const kind = live.ref?.kind;
+  return kind === 'claude' ? 'Claude' : kind ? escapeBidiControls(kind) : null;
+}
+
+function PermissionCard({ permission, asker, draft, submit, stale, moves }) {
   const plan = permission.kind === 'plan';
   // The command leads. The full arguments always follow it.
   const command = plan ? null : permissionCommand(permission);
@@ -266,7 +272,7 @@ function PermissionCard({ permission, draft, submit, stale, moves }) {
   const decide = (event, decision) => { if (!drops(event)) submit(draft, decision); };
   if (draft.phase === 'submitted') return html`<p role="status" tabindex="-1" data-answer-card>Decision submitted.</p>`;
   return html`<section class="permission-card timeline-item" aria-labelledby="permission-heading" tabindex="-1" data-answer-card>
-    <h3 id="permission-heading">${plan ? 'Review Claude’s plan' : `Allow Claude to use ${escapeBidiControls(permission.name)}?`}</h3>
+    <h3 id="permission-heading">${plan ? 'Review Claude’s plan' : `Allow ${asker ?? 'the agent'} to use ${escapeBidiControls(permission.name)}?`}</h3>
     ${command ? html`<code class="permission-command">${escapeBidiControls(command)}</code>` : null}
     <pre>${escapeBidiControls(plan ? permission.plan : permission.input_preview)}</pre>
     ${draft.error ? html`<p class="error-text" role="alert">${draft.error}</p>` : null}
@@ -521,7 +527,7 @@ function Timeline({ api, items: events, notes, confirmed, agentGone, cardRevisio
         active=${readsItem(activeReader, item)} blocked=${readerBlocked} full=${full?.get(item)} onFull=${full && toggleFull} />`)}
       ${outgoing.map((message) => html`<${OutgoingItem} key=${`outgoing-${message.submission_id}`} message=${message} />`)}
       ${form}
-      ${permission && draft ? html`<${PermissionCard} key=${draft.key} permission=${permission.permission}
+      ${permission && draft ? html`<${PermissionCard} key=${draft.key} permission=${permission.permission} asker=${askerName(live)}
         draft=${draft} submit=${submit} stale=${stale || live.question_unavailable} moves=${moves} />` : null}
       ${onRespondInTerminal ? html`<div class="timeline-response">
         <button type="button" class="button" onClick=${onRespondInTerminal}>Respond in terminal</button>
@@ -2346,7 +2352,7 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
   const answerable = centerTab === 'term' && !!group && questionDraft?.phase !== 'submitted';
   const answerText = !answerable ? null : !live.pending_permission ? 'The agent has a question for you.'
     : group.permission.kind === 'plan' ? 'Claude’s plan is ready for review.'
-    : `Claude asks to use ${escapeBidiControls(group.permission.name)}.`;
+    : `${askerName(live) ?? 'The agent'} asks to use ${escapeBidiControls(group.permission.name)}.`;
   const showNext = handled && others?.count > 0;
   const barHadFocus = !!document.activeElement?.closest?.('.answer-bar');
   useLayoutEffect(() => {

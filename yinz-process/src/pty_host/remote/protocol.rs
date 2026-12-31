@@ -74,6 +74,8 @@ use crate::questions::HookQuestion;
 ///   * Both ends say in the handshake whether they know `questions`. The broker offers a hook's
 ///     question only to a server that does, and that server answers only what it was offered. A
 ///     hook sends [`ServerToBrokerMsg::OpenQuestion`] only to a broker that does.
+///   * A question can be a request to use a tool. Whether an end knows that is said apart, as
+///     `permissions`, because one that knows only `questions` would drop the request from it.
 pub const REMOTE_PROTOCOL_VERSION: u32 = 9;
 
 /// Frame kind tags. The tag is what lets pty bytes stay raw while everything
@@ -163,6 +165,9 @@ pub enum ServerToBrokerMsg {
         /// Whether this server can be offered the questions of hooks in the pane.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         questions: bool,
+        /// Whether these can be requests to use a tool.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        permissions: bool,
     },
     /// Start the pane's process.
     ///
@@ -308,6 +313,9 @@ pub enum BrokerToServerMsg {
         /// Whether this broker takes `OpenQuestion`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         questions: bool,
+        /// Whether that can be a request to use a tool.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        permissions: bool,
     },
     /// The child is running.
     ///

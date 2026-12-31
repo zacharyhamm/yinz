@@ -74,18 +74,25 @@ the page.
 
 ### Answer a question or approval request
 
-Use **Timeline** for question forms, Claude tool permissions and
+Use **Timeline** for question forms, tool permissions and
 Claude plan approval. Review the tool and its arguments before choosing
-**Allow once**.
+**Allow once**. The decision applies to that request only.
 
 Claude Code and Codex questions have forms in supervised panes on the web
 server's machine, including peer sessions and Bubblewrap panes. Any other
 agent, including one from a plugin, has them where its hooks run
 [`yinz agent question`](../AGENT_CLI.md#ask-a-question-from-a-hook).
 
-Those forms also work in SSH panes. While the connection is down the form is
-unavailable. An open question comes back when the pane reconnects or another
-session takes it over. Both machines need a Yinz version with this command.
+Claude Code tool permissions appear in the same panes. For any other agent they
+appear where its hooks run
+[`yinz agent permission`](../AGENT_CLI.md#request-permission-from-a-hook).
+The request names the agent that asks. If it closes without a decision, the
+tool is not allowed.
+
+What hooks ask with these commands also works in SSH panes. While the connection
+is down it cannot be answered. An open request comes back when the pane
+reconnects or another session takes it over. Both machines need a Yinz version
+with the command.
 
 For Claude Code and Codex in SSH panes, or dialogs without a form,
 use **Term**. **Send keys** previews up to eight keys. **Interrupt** asks

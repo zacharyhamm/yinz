@@ -1060,10 +1060,6 @@ fn question_admission_checks_token_variant_and_typed_size() {
         ),
         "Invalid prompt token.",
     );
-    routes.invalid(
-        &answer(agent(), json!({"token":TOKEN,"decision":"allow"})),
-        "Only Claude supports permission responses.",
-    );
     let submission = json!({"token":TOKEN,"answers":[{"id":"color","choices":[0]}]});
     // The registered request decides, whichever agent it belongs to.
     routes.accepted(
@@ -1074,6 +1070,15 @@ fn question_admission_checks_token_variant_and_typed_size() {
         "answer_question",
     );
     routes.accepted(&answer(claude.clone(), submission), "answer_question");
+    for decision in ["allow", "deny"] {
+        routes.accepted(
+            &answer(
+                json!({"id":"a","kind":"my-agent","session_id":"s"}),
+                json!({"token":TOKEN,"decision":decision}),
+            ),
+            "answer_question",
+        );
+    }
 
     let mut answers: Vec<_> = (0..12)
         .map(|index| json!({"id":format!("choice-{index}"),"choices":[0]}))

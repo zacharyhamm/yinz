@@ -38,11 +38,21 @@ fn sample_question() -> crate::questions::HookQuestion {
     )
 }
 
+fn sample_permission() -> crate::questions::HookQuestion {
+    crate::questions::HookQuestion::for_tool(
+        "my-agent",
+        "conversation",
+        "Bash".to_owned(),
+        serde_json::json!({"command":"ls"}),
+    )
+}
+
 fn server_messages() -> Vec<ServerToBrokerMsg> {
     vec![
         ServerToBrokerMsg::Hello {
             windows_input: false,
             questions: false,
+            permissions: false,
             protocol_version: REMOTE_PROTOCOL_VERSION,
             yinz_version: yinz_runtime::consts::VERSION.to_owned(),
         },
@@ -86,6 +96,10 @@ fn server_messages() -> Vec<ServerToBrokerMsg> {
             pane_token: "abc123".to_owned(),
             question: sample_question(),
         },
+        ServerToBrokerMsg::OpenQuestion {
+            pane_token: "abc123".to_owned(),
+            question: sample_permission(),
+        },
         ServerToBrokerMsg::AnswerQuestion {
             token: "question".to_owned(),
             answer: serde_json::json!({"q":{"choices":["Blue"],"text":null}}),
@@ -100,6 +114,7 @@ fn broker_messages() -> Vec<BrokerToServerMsg> {
         BrokerToServerMsg::HelloAck {
             windows_input: false,
             questions: false,
+            permissions: false,
             protocol_version: REMOTE_PROTOCOL_VERSION,
             yinz_version: yinz_runtime::consts::VERSION.to_owned(),
             checks_holders: true,
@@ -111,6 +126,9 @@ fn broker_messages() -> Vec<BrokerToServerMsg> {
         BrokerToServerMsg::QuestionReply { refused: None },
         BrokerToServerMsg::QuestionOffered {
             question: sample_question(),
+        },
+        BrokerToServerMsg::QuestionOffered {
+            question: sample_permission(),
         },
         BrokerToServerMsg::QuestionsCurrent,
         BrokerToServerMsg::QuestionClosed {
@@ -677,6 +695,7 @@ mod first_v9_release {
             BrokerToServerMsg::HelloAck {
                 windows_input: false,
                 questions: false,
+                permissions: false,
                 protocol_version: 9,
                 yinz_version: "old".to_owned(),
                 checks_holders: false,
@@ -685,6 +704,7 @@ mod first_v9_release {
         let new = BrokerToServerMsg::HelloAck {
             windows_input: false,
             questions: false,
+            permissions: false,
             protocol_version: 9,
             yinz_version: "old".to_owned(),
             checks_holders: true,
@@ -707,6 +727,7 @@ fn what_is_new_is_left_out_unless_it_says_something() {
             yinz_version: "0.1.3".to_owned(),
             windows_input,
             questions: windows_input,
+            permissions: windows_input,
         })
         .unwrap()
     };
@@ -714,11 +735,15 @@ fn what_is_new_is_left_out_unless_it_says_something() {
     let old = hello(false);
     assert!(old["Hello"].get("windows_input").is_none(), "{old}");
     assert!(old["Hello"].get("questions").is_none(), "{old}");
+    assert!(old["Hello"].get("permissions").is_none(), "{old}");
+    let question = serde_json::to_value(sample_question()).unwrap();
+    assert!(question.get("permission").is_none(), "{question}");
     assert!(matches!(
         serde_json::from_value(old).unwrap(),
         ServerToBrokerMsg::Hello {
             windows_input: false,
             questions: false,
+            permissions: false,
             ..
         }
     ));

@@ -5666,6 +5666,28 @@ async function answerPermission(open) {
     'opening Term sent a permission decision or terminal input');
 }
 
+async function pluginAgentPermission(open) {
+  const { page, fx } = await open({ width: 390 });
+  const path = '/api/agent/question/answer';
+  fx.live = { run: 'run-7', ref: { ...REF7, kind: 'my-agent' }, state: 'waiting', pending_permission: permissionPrompt('one', '{"command":"ls"}') };
+  await openApp(page, detailHash('run-7', 'term'));
+  await textUntil(page, '#answer-bar', 'my-agent asks to use Bash.', 'Term names the plugin agent');
+  await page.click('#answer-in-timeline');
+  const card = page.locator('.permission-card');
+  await card.waitFor();
+  check(await card.locator('h3').textContent() === 'Allow my-agent to use Bash?', 'the card does not name the plugin agent');
+  check(await card.locator('pre').textContent() === '{"command":"ls"}', 'the card lacks the full input');
+  await card.getByRole('button', { name: 'Allow once' }).click();
+  await until('the plugin agent is allowed', () => fx.count(path) === 1);
+  await card.waitFor({ state: 'hidden' });
+  fx.live.pending_permission = permissionPrompt('two', '{"path":"notes.txt"}');
+  await fixturePoll(page, fx);
+  await card.getByRole('button', { name: 'Deny' }).click();
+  await until('the plugin agent is denied', () => fx.count(path) === 2);
+  const sent = fx.bodies(path).map(({ agent, submission }) => [agent.kind, submission.token, submission.decision].join());
+  check(sent.join(' ') === 'my-agent,one,allow my-agent,two,deny', `wrong decisions: ${sent.join(' ')}`);
+}
+
 async function timelineResponseSpinner(open) {
   const { page, fx } = await open();
   const spinner = '#timeline .timeline-spinner';
@@ -16886,6 +16908,7 @@ async function main() {
   await scenario('Start cancels a delayed return to the last agent', startDuringResume);
   await scenario('grouped chat question at phone width', answerQuestion);
   await scenario('Claude permission and plan at phone width', answerPermission);
+  await scenario('permission of a plugin agent in Term and Timeline', pluginAgentPermission);
   await scenario('phone layout 320px: overflow, touch targets, text-only server strings', (open) => phoneLayout(open, 320));
   await scenario('phone layout 390px: overflow, touch targets, text-only server strings', (open) => phoneLayout(open, 390));
   await scenario('iPhone 16 Screen key row with defaults', (open) => iphoneScreenKeys(open));

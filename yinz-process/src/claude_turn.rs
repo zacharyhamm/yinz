@@ -1727,7 +1727,13 @@ fn answer_question_from(
         };
 
         let pending = if let Some(permission) = permission {
-            Pending::open_permission(sockets, reference, hook.session_id(), permission)?
+            Pending::open_permission(
+                sockets,
+                reference,
+                "claude",
+                hook.session_id(),
+                permission,
+            )?
         } else {
             Pending::open(sockets, reference, "claude", hook.session_id(), questions)?
         };

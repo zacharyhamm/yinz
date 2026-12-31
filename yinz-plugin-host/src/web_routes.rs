@@ -450,9 +450,7 @@ fn decode(
                 "Choose a file inside the run’s working directory.",
             ));
         },
-        Operation::AnswerQuestion {
-            agent, submission, ..
-        } => {
+        Operation::AnswerQuestion { submission, .. } => {
             if Uuid::parse_str(submission.token()).is_err() {
                 return Err(invalid_response("Invalid prompt token."));
             }
@@ -462,11 +460,6 @@ fn decode(
                 ));
             }
             match submission {
-                PromptSubmission::Permission(_) if agent.kind != "claude" => {
-                    return Err(invalid_response(
-                        "Only Claude supports permission responses.",
-                    ));
-                },
                 PromptSubmission::Question(submission) => {
                     if submission.answers.iter().any(|answer| {
                         answer
@@ -486,7 +479,8 @@ fn decode(
                         ));
                     }
                 },
-                _ => {},
+                // The registered request decides whether the pane can take a decision.
+                PromptSubmission::Permission(_) => {},
             }
         },
         _ => {},

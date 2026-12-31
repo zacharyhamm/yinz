@@ -848,6 +848,7 @@ fn say_hello(
             yinz_version: yinz_runtime::consts::VERSION.to_owned(),
             windows_input: true,
             questions: true,
+            permissions: true,
         },
     )?;
     match read_broker_msg(read_half)? {

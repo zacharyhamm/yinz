@@ -638,7 +638,7 @@ prints nothing. The question also closes when the hook or the pane's process exi
 
 - Only a process running in the pane can ask, including one inside Bubblewrap.
 - A group and its answers can take up to 64 KiB each.
-- A pane can have 32 open questions.
+- A pane can have 32 open questions and permission requests.
 - Each question takes one answer. Later ones are refused, as are answers for a
   conversation that the pane has left.
 
@@ -646,6 +646,43 @@ In an SSH pane, the question stays open while the connection is down and can be
 answered once it is back. If an older Yinz session has the pane, the command
 reports `withdrawn` or `unavailable`. Panes started by an older Yinz report
 `unavailable`.
+
+### Request permission from a hook
+
+A hook of any agent can let the user allow or deny a tool in the
+[web timeline](features/web.md#answer-a-question-or-approval-request).
+Run `yinz agent permission` from the hook and write the tool's name and its
+input to the command:
+
+```sh
+yinz agent permission --kind demo-agent --conversation "$session_id" <<'JSON'
+{"tool": "Bash", "input": {"command": "cargo test"}}
+JSON
+```
+
+Both fields are required. `input` can be any JSON value. The web app shows all of
+it, so a request over 64 KiB is refused and not shortened.
+
+The command waits and then prints one JSON line. **Run the tool only if it exits
+with 0.** Nothing but the user's **Allow once** for this request does that:
+
+| Output | Exit status | Meaning |
+| --- | --- | --- |
+| `{"outcome":"allowed"}` | 0 | The user allowed this use of the tool. |
+| `{"outcome":"denied"}` | 1 | The user denied it. |
+| `{"outcome":"withdrawn"}` | 1 | The request closed without a decision. |
+| `{"outcome":"unavailable","message":"..."}` | 1 | The request was never offered. Ask in the terminal only. |
+
+The command has no time limit. To set one, or after a decision in the terminal,
+stop it with any signal. It then prints nothing and does not exit with 0.
+
+[Questions](#ask-a-question-from-a-hook) and permission requests have the same
+rules for the kind and conversation, for who can ask and for SSH panes. They
+share the limit of 32 for each pane. A Yinz version that knows only questions
+never shows a permission request. The command then reports `withdrawn` or
+`unavailable`.
+
+Plan approval is available for Claude Code only.
 
 ### Manifest agent plugins
 

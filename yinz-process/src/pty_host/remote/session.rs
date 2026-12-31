@@ -200,6 +200,8 @@ struct Holder {
     owner: Option<String>,
     /// Whether the session can be offered questions.
     questions: bool,
+    /// Whether these can be requests to use a tool.
+    permissions: bool,
     /// The wire's socket, to end the connection without waiting for the wire: a write that a dead
     /// peer has stalled keeps that locked for seconds.
     socket: Option<UnixStream>,
@@ -211,6 +213,7 @@ impl Holder {
             generation,
             owner,
             questions: false,
+            permissions: false,
             socket: wire.lock().ok().and_then(|socket| socket.try_clone().ok()),
         }
     }
@@ -774,13 +777,15 @@ impl PaneSession {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Record that the session behind a connection can be offered questions.
-    pub(super) fn accept_questions(&self, generation: u64) {
+    /// Record that the session behind a connection can be offered questions, and whether it can be
+    /// offered permission requests too.
+    pub(super) fn accept_questions(&self, generation: u64, permissions: bool) {
         if let Ok(mut slot) = self.wire.lock()
             && let WireState::Attaching(holder) | WireState::Attached(_, holder) = &mut *slot
             && holder.generation == generation
         {
             holder.questions = true;
+            holder.permissions = permissions;
         }
     }
 
@@ -801,12 +806,15 @@ impl PaneSession {
         if self.child_exit().is_some() || self.is_terminated() {
             return Err("the pane's process has exited".to_owned());
         }
-        if self
-            .wire
-            .lock()
-            .is_ok_and(|slot| matches!(&*slot, WireState::Attached(_, holder) if !holder.questions))
-        {
-            return Err("the session attached to this pane cannot show questions".to_owned());
+        let permission = question.permission.is_some();
+        if self.wire.lock().is_ok_and(|slot| {
+            matches!(&*slot, WireState::Attached(_, holder)
+                if !holder.questions || (permission && !holder.permissions))
+        }) {
+            return Err(format!(
+                "the session attached to this pane cannot show {}",
+                question.plural()
+            ));
         }
         let asked = questions.add(question.clone())?;
         self.announce(&questions, &BrokerToServerMsg::QuestionOffered { question });
@@ -820,11 +828,11 @@ impl PaneSession {
         generation: u64,
     ) -> yinz_runtime::errors::prelude::Result<()> {
         let mut questions = self.questions();
-        let wire = match self.wire.lock().as_deref() {
+        let (wire, permissions) = match self.wire.lock().as_deref() {
             Ok(WireState::Attached(wire, holder))
                 if holder.generation == generation && holder.questions =>
             {
-                wire.clone()
+                (wire.clone(), holder.permissions)
             },
             Ok(WireState::Attached(_, holder)) if holder.generation == generation => {
                 questions.clear();
@@ -832,6 +840,9 @@ impl PaneSession {
             },
             _ => return Ok(()),
         };
+        if !permissions {
+            questions.withdraw_permissions();
+        }
         questions.offered_to = Some(generation);
         for question in questions.all() {
             let question = question.clone();

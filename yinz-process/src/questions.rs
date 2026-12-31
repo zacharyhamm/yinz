@@ -1,5 +1,5 @@
-//! Ephemeral question endpoints owned by live provider requests. Nothing is replayed
-//! from history. The owning screen supplies the endpoint reference for web callers.
+//! Ephemeral question and permission endpoints owned by live provider requests. Nothing is
+//! replayed from history. The owning screen supplies the endpoint reference for web callers.
 //!
 //! A local request registers with its pane's supervisor. A hook on an SSH host registers with
 //! that machine's broker, which offers the question to the session that has the pane. See
@@ -25,6 +25,7 @@ pub(crate) const LIMIT: usize = 64 * 1024;
 // A native answer can include labels from the group and text from the submission.
 const ANSWER_LIMIT: usize = LIMIT * 2;
 const TIMEOUT: Duration = Duration::from_secs(3);
+const PERMISSION_TOO_LARGE: &str = "the permission request exceeds 64 KiB";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Choice {
@@ -48,7 +49,8 @@ pub struct Question {
     pub secret: bool,
 }
 
-/// One question group that a hook offers for its own pane and conversation.
+/// One question group, or one request to use a tool, that a hook offers for its own pane and
+/// conversation.
 ///
 /// `kind` and `conversation` are the hook's claim. A lookup names the identity that the owning
 /// session has for the pane, so a group with any other claim is never shown or answered.
@@ -58,6 +60,10 @@ pub struct HookQuestion {
     pub conversation: String,
     pub token: String,
     pub questions: Vec<Question>,
+    /// Set instead of `questions`. No peer is sent one that it does not know: see
+    /// `QuestionRequest::OpenPermission` and `permissions` in the remote protocol.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission: Option<PermissionPrompt>,
 }
 
 impl HookQuestion {
@@ -67,6 +73,22 @@ impl HookQuestion {
             conversation: conversation.into(),
             token: uuid::Uuid::new_v4().simple().to_string(),
             questions,
+            permission: None,
+        }
+    }
+
+    pub(crate) fn for_tool(kind: &str, conversation: &str, name: String, input: Value) -> Self {
+        Self {
+            permission: Some(PermissionPrompt::Tool { name, input }),
+            ..Self::new(kind, conversation, Vec::new())
+        }
+    }
+
+    /// What this is, for a message about a peer that cannot take it.
+    pub(crate) fn plural(&self) -> &'static str {
+        match self.permission {
+            Some(_) => "permission requests",
+            None => "questions",
         }
     }
 
@@ -80,10 +102,24 @@ impl HookQuestion {
             return Err("the conversation ID is invalid");
         }
         if uuid::Uuid::parse_str(&self.token).is_err() {
-            return Err("the question token is invalid");
+            return Err("the token is invalid");
         }
-        if self.questions.is_empty() {
-            return Err("the question group is empty");
+        match &self.permission {
+            None if self.questions.is_empty() => return Err("the question group is empty"),
+            None => {},
+            Some(_) if !self.questions.is_empty() => {
+                return Err("a permission request cannot have questions")
+            },
+            Some(PermissionPrompt::Plan { .. }) => {
+                return Err("a hook can only request permission for a tool")
+            },
+            Some(PermissionPrompt::Tool { name, .. })
+                if name.trim().is_empty() || name.chars().any(char::is_control) =>
+            {
+                return Err("the tool name is invalid")
+            },
+            Some(prompt) if !prompt.fits() => return Err(PERMISSION_TOO_LARGE),
+            Some(_) => {},
         }
         for question in &self.questions {
             if question.id.is_empty() || !ids.insert(&question.id) {
@@ -97,7 +133,10 @@ impl HookQuestion {
             }
         }
         if !serde_json::to_vec(self).is_ok_and(|bytes| bytes.len() < LIMIT) {
-            return Err("the question group exceeds 64 KiB");
+            return Err(match self.permission {
+                Some(_) => PERMISSION_TOO_LARGE,
+                None => "the question group exceeds 64 KiB",
+            });
         }
         Ok(())
     }
@@ -127,7 +166,7 @@ pub struct Submission {
     pub answers: Vec<Answer>,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionDecision {
     Allow,
@@ -164,7 +203,7 @@ impl PromptSubmission {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PermissionPrompt {
     Tool { name: String, input: Value },
@@ -276,6 +315,9 @@ pub enum QuestionRequest {
     /// From `yinz agent question`. Always answered, unlike `Register`. An older supervisor
     /// hangs up instead, which tells the hook that it cannot take the question.
     Open(HookQuestion),
+    /// The same from `yinz agent permission`. Apart from `Open`, so that a supervisor that knows
+    /// only questions hangs up here too.
+    OpenPermission(HookQuestion),
     Query {
         kind: String,
         conversation: String,
@@ -357,7 +399,7 @@ impl<P> QuestionRegistry<P> {
         provider: P,
     ) -> std::result::Result<&P, (&'static str, P)> {
         let checked = if self.len() >= MAX_REGISTRATIONS {
-            Err("the pane already has 32 open questions")
+            Err(REGISTRY_FULL)
         } else {
             question.check()
         };
@@ -370,7 +412,7 @@ impl<P> QuestionRegistry<P> {
             conversation: question.conversation,
             token: question.token,
             questions: question.questions,
-            permission: None,
+            permission: question.permission,
             native: false,
             provider,
         });
@@ -463,8 +505,9 @@ impl QuestionRegistry {
                         && !conversation.is_empty()
                         && uuid::Uuid::parse_str(&token).is_ok()
                         && match &permission {
-                            Some(prompt) =>
-                                kind == "claude" && questions.is_empty() && prompt.fits(),
+                            // Only Claude has a plan to approve, and its own encoding for that.
+                            Some(PermissionPrompt::Plan { .. }) if kind != "claude" => false,
+                            Some(prompt) => questions.is_empty() && prompt.fits(),
                             None =>
                                 !questions.is_empty()
                                     && serde_json::to_vec(&questions)
@@ -485,7 +528,7 @@ impl QuestionRegistry {
                 });
                 Ok(())
             },
-            QuestionRequest::Open(question) => {
+            QuestionRequest::Open(question) | QuestionRequest::OpenPermission(question) => {
                 let token = question.token.clone();
                 let refused = match pane {
                     None => Err(("the pane's process has exited", client)),
@@ -539,6 +582,8 @@ impl QuestionRegistry {
     }
 }
 
+pub(crate) const REGISTRY_FULL: &str =
+    "the pane already has 32 open questions and permission requests";
 pub(crate) const NOT_IN_PANE: &str = "only a process running in the pane can ask for it";
 
 /// Whether the process at the other end of `stream` is `root` or descends from it.
@@ -658,13 +703,14 @@ impl Pending {
     pub(crate) fn open_permission(
         sockets: &Path,
         reference: &str,
+        kind: &str,
         conversation: &str,
         permission: PermissionPrompt,
     ) -> Result<Self> {
         Self::register(
             sockets,
             reference,
-            "claude",
+            kind,
             conversation,
             Vec::new(),
             Some(permission),
@@ -760,16 +806,19 @@ fn query(
         .context("supervisor closed question connection")
 }
 
-/// How `yinz agent question` ended, as it is printed for the hook.
+/// How `yinz agent question` or `yinz agent permission` ended, as it is printed for the hook.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum HookOutcome {
     Answered {
         answers: Value,
     },
-    /// The question was registered, and closed without an answer.
+    /// The user allowed the tool, this once. Nothing else means that.
+    Allowed,
+    Denied,
+    /// The request was registered, and closed without an answer.
     Withdrawn,
-    /// The question was never registered.
+    /// The request was never registered.
     Unavailable {
         message: String,
     },
@@ -798,13 +847,26 @@ struct HookInputQuestion {
     secret: bool,
 }
 
-fn hook_questions(input: impl Read) -> Result<Vec<Question>> {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HookInputTool {
+    tool: String,
+    input: Value,
+}
+
+/// `what` is what the hook writes, for its errors.
+fn read_input(input: impl Read, what: &str) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     input
         .take(LIMIT as u64 + 1)
         .read_to_end(&mut bytes)
-        .context("read the question group")?;
-    ensure!(bytes.len() <= LIMIT, "the question group exceeds 64 KiB");
+        .with_context(|| format!("read the {what}"))?;
+    ensure!(bytes.len() <= LIMIT, "the {what} exceeds 64 KiB");
+    Ok(bytes)
+}
+
+fn hook_questions(input: impl Read) -> Result<Vec<Question>> {
+    let bytes = read_input(input, "question group")?;
     let input: HookInput = serde_json::from_slice(&bytes).context("invalid question group")?;
     Ok(input
         .questions
@@ -842,21 +904,22 @@ impl HookRoute {
     }
 
     fn open(&self, sockets: &Path, question: HookQuestion) -> Result<UnixStream> {
+        let plural = question.plural();
         let (stream, reply) = match self {
             Self::Broker { token } => {
                 crate::pty_host::remote::broker::open_question(sockets, token, question)?
             },
             Self::Supervisor { reference } => {
                 let mut stream = connect(sockets, reference)?;
-                write_msg(
-                    &mut stream,
-                    &ServerToHostMsg::Question(QuestionRequest::Open(question)),
-                )
-                .context("register the question")?;
-                let reply = read_msg(&mut stream)
-                    .ok()
-                    .flatten()
-                    .context("this pane was started by a Yinz that cannot take questions")?;
+                let request = match question.permission {
+                    Some(_) => QuestionRequest::OpenPermission(question),
+                    None => QuestionRequest::Open(question),
+                };
+                write_msg(&mut stream, &ServerToHostMsg::Question(request))
+                    .with_context(|| format!("register {plural}"))?;
+                let reply = read_msg(&mut stream).ok().flatten().with_context(|| {
+                    format!("this pane was started by a Yinz that cannot take {plural}")
+                })?;
                 (stream, reply)
             },
         };
@@ -875,6 +938,61 @@ pub fn ask_from_hook(
     kind: &str,
     conversation: &str,
     input: impl Read,
+    output: impl Write,
+) -> Result<HookOutcome> {
+    offer_from_hook(
+        sockets,
+        route,
+        || {
+            Ok(HookQuestion::new(
+                kind,
+                conversation,
+                hook_questions(input)?,
+            ))
+        },
+        |answers| Some(HookOutcome::Answered { answers }),
+        output,
+    )
+}
+
+/// `yinz agent permission`: the same for the use of the tool on `input`.
+pub fn request_permission_from_hook(
+    sockets: &Path,
+    route: Option<HookRoute>,
+    kind: &str,
+    conversation: &str,
+    input: impl Read,
+    output: impl Write,
+) -> Result<HookOutcome> {
+    offer_from_hook(
+        sockets,
+        route,
+        || {
+            let bytes = read_input(input, "permission request")?;
+            let HookInputTool { tool, input } =
+                serde_json::from_slice(&bytes).context("invalid permission request")?;
+            Ok(HookQuestion::for_tool(kind, conversation, tool, input))
+        },
+        |answer| permission_outcome(&answer),
+        output,
+    )
+}
+
+/// Only the exact words count. Serde would also take `{"allow":null}` for the decision.
+fn permission_outcome(answer: &Value) -> Option<HookOutcome> {
+    match answer.as_str()? {
+        "allow" => Some(HookOutcome::Allowed),
+        "deny" => Some(HookOutcome::Denied),
+        _ => None,
+    }
+}
+
+/// An answer that `decode` does not know is not confirmed, and ends like a withdrawal.
+fn offer_from_hook(
+    sockets: &Path,
+    route: Option<HookRoute>,
+    request: impl FnOnce() -> Result<HookQuestion>,
+    decode: impl FnOnce(Value) -> Option<HookOutcome>,
     mut output: impl Write,
 ) -> Result<HookOutcome> {
     // A hook that is killed leaves this process behind, with another parent.
@@ -882,15 +1000,15 @@ pub fn ask_from_hook(
     let opened = route
         .context("this process does not run in a Yinz pane")
         .and_then(|route| {
-            let question = HookQuestion::new(kind, conversation, hook_questions(input)?);
+            let question = request()?;
             question.check().map_err(|reason| anyhow!(reason))?;
             route.open(sockets, question)
         });
     let (outcome, stream) = match opened {
         Ok(mut stream) => {
             let answer = wait_for_answer(&mut stream, || nix::unistd::getppid() == hook)?;
-            match answer {
-                Some(answers) => (HookOutcome::Answered { answers }, Some(stream)),
+            match answer.and_then(decode) {
+                Some(outcome) => (outcome, Some(stream)),
                 None => (HookOutcome::Withdrawn, None),
             }
         },
@@ -899,12 +1017,12 @@ pub fn ask_from_hook(
             (HookOutcome::Unavailable { message }, None)
         },
     };
-    let mut line = serde_json::to_vec(&outcome).context("encode the question outcome")?;
+    let mut line = serde_json::to_vec(&outcome).context("encode the outcome")?;
     line.push(b'\n');
     output
         .write_all(&line)
         .and_then(|()| output.flush())
-        .context("print the question outcome")?;
+        .context("print the outcome")?;
     if let Some(mut stream) = stream {
         stream
             .write_all(b"true")

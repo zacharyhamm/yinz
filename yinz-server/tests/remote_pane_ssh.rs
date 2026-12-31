@@ -2618,6 +2618,7 @@ fn a_resume_for_an_unknown_token_is_refused() {
         &ServerToBrokerMsg::Hello {
             windows_input: false,
             questions: false,
+            permissions: false,
             protocol_version: REMOTE_PROTOCOL_VERSION,
             yinz_version: yinz_runtime::consts::VERSION.to_owned(),
         },

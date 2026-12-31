@@ -4283,7 +4283,8 @@ impl QuestionHooks {
         Self { dir, requests }
     }
 
-    /// The pane's process. It starts `yinz agent question` for each conversation in `requests`.
+    /// The pane's process. It starts `yinz agent question` or `yinz agent permission` for each
+    /// conversation in `requests`.
     /// `environment` is for the panes of the broker fixture, which is not where a real one is.
     fn script(&self, environment: &str) -> String {
         format!(
@@ -4291,9 +4292,9 @@ impl QuestionHooks {
 {environment}
 exec 3<> requests
 echo "$YINZ_PANE_ID" > id.new && mv id.new id
-while read -r name conversation <&3; do
+while read -r verb name conversation <&3; do
   (
-    '{yinz}' agent question --kind my-agent --conversation "$conversation" \
+    '{yinz}' agent "$verb" --kind my-agent --conversation "$conversation" \
       < "$name.json" > "$name.out" 3<&- &
     echo $! > "$name.pid"
     wait $!
@@ -4326,8 +4327,18 @@ done"#,
             "options":[{"label":"Red"},{"label":"Blue","description":"cool"}],
             "custom":true
         }]});
-        std::fs::write(self.dir.join(format!("{name}.json")), group.to_string()).unwrap();
-        writeln!(self.requests, "{name} {conversation}").unwrap();
+        self.start("question", name, conversation, &group);
+    }
+
+    /// The tool has the name of the request, which tells one from another.
+    fn ask_for_tool(&mut self, name: &str, conversation: &str, input: &serde_json::Value) {
+        let tool = serde_json::json!({"tool":name,"input":input});
+        self.start("permission", name, conversation, &tool);
+    }
+
+    fn start(&mut self, verb: &str, name: &str, conversation: &str, input: &serde_json::Value) {
+        std::fs::write(self.dir.join(format!("{name}.json")), input.to_string()).unwrap();
+        writeln!(self.requests, "{verb} {name} {conversation}").unwrap();
     }
 
     fn outcome(&self, name: &str) -> (String, serde_json::Value) {
@@ -4354,7 +4365,7 @@ use yinz_server::pty_host::{client, remote::session::ORPHAN_TIMEOUT_ENV};
 /// The server, its web app, the panes, the broker of the other machine and the hook command are the
 /// real ones. Only `ssh` is not: it leads to a broker on this machine.
 #[test]
-fn web_question_of_a_plugin_agent_is_answered_locally_and_over_the_remote_broker() {
+fn web_question_and_permission_of_a_plugin_agent_are_answered_locally_and_over_the_remote_broker() {
     use serde_json::json;
     use yinz_server::pty_host::remote::{
         broker::broker_socket_path, protocol::REMOTE_PROTOCOL_VERSION,
@@ -4483,9 +4494,12 @@ done"#,
         loop {
             let target = find(conversation);
             let live = live(&target);
-            let question = live["pending_question"].clone();
+            let (question, permission) = (&live["pending_question"], &live["pending_permission"]);
             if target.1 == run && question["questions"][0]["question"] == text.as_str() {
-                return (target, question);
+                return (target, question.clone());
+            }
+            if target.1 == run && permission["permission"]["name"] == name {
+                return (target, permission.clone());
             }
             assert!(
                 std::time::Instant::now() < deadline,
@@ -4498,20 +4512,18 @@ done"#,
         let deadline = std::time::Instant::now() + default_timeout();
         loop {
             let live = live(target);
-            if live["pending_question"].is_null() && live["question_unavailable"] != true {
+            if live["pending_question"].is_null()
+                && live["pending_permission"].is_null()
+                && live["question_unavailable"] != true
+            {
                 return;
             }
             assert!(std::time::Instant::now() < deadline, "still open: {live}");
             std::thread::park_timeout(Duration::from_millis(20));
         }
     };
-    let answer = |(agent, run): &(serde_json::Value, String),
-                  question: &serde_json::Value,
-                  choices: serde_json::Value| {
-        let body = json!({"agent":agent,"run":run,"submission":{
-            "token":question["token"],
-            "answers":[{"id":"color","choices":choices}]
-        }});
+    let submit = |(agent, run): &(serde_json::Value, String), submission: serde_json::Value| {
+        let body = json!({"agent":agent,"run":run,"submission":submission});
         call(
             addr,
             "POST",
@@ -4520,6 +4532,19 @@ done"#,
             &body.to_string(),
         )
     };
+    let answer = |target: &(serde_json::Value, String),
+                  question: &serde_json::Value,
+                  choices: serde_json::Value| {
+        let answers = json!([{"id":"color","choices":choices}]);
+        submit(target, json!({"token":question["token"],"answers":answers}))
+    };
+    let decide =
+        |target: &(serde_json::Value, String), request: &serde_json::Value, decision: &str| {
+            submit(
+                target,
+                json!({"token":request["token"],"decision":decision}),
+            )
+        };
 
     for (hooks, name) in [(&mut local, "local"), (&mut remote, "remote")] {
         let terminal = hooks.terminal_id();
@@ -4553,6 +4578,55 @@ done"#,
             "question_closed"
         );
 
+        // A tool is allowed or denied by a decision for that request, and by nothing else.
+        let input = json!({"command":"rm -r build","options":[{"force":true}]});
+        hooks.ask_for_tool("allowed", &conversation, &input);
+        let (target, allowed) = opened(&conversation, "allowed");
+        assert_eq!(allowed["permission"]["kind"], "tool");
+        let shown = allowed["permission"]["input_preview"].as_str().unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(shown).unwrap(),
+            input
+        );
+        answer(&target, &allowed, json!([0])).error_code(400);
+        assert_eq!(
+            decide(&target, &question, "allow").error_code(409),
+            "question_closed"
+        );
+        let reply = decide(&target, &allowed, "allow");
+        assert_eq!(reply.json(), json!({"submitted":true}), "{name}: {reply}");
+        assert_eq!(
+            hooks.outcome("allowed"),
+            ("0".into(), json!({"outcome":"allowed"}))
+        );
+        closed(&target);
+
+        hooks.ask_for_tool("denied", &conversation, &input);
+        let (target, denied) = opened(&conversation, "denied");
+        assert_eq!(
+            decide(&target, &allowed, "allow").error_code(409),
+            "question_closed"
+        );
+        let reply = decide(&target, &denied, "deny");
+        assert_eq!(reply.json(), json!({"submitted":true}), "{name}: {reply}");
+        assert_eq!(
+            hooks.outcome("denied"),
+            ("1".into(), json!({"outcome":"denied"}))
+        );
+        closed(&target);
+
+        hooks.ask_for_tool("withdrawn", &conversation, &input);
+        let (target, withdrawn) = opened(&conversation, "withdrawn");
+        hooks.kill("withdrawn");
+        closed(&target);
+        assert_eq!(
+            decide(&target, &withdrawn, "allow").error_code(409),
+            "question_closed"
+        );
+        let (status, printed) = hooks.outcome("withdrawn");
+        assert_ne!(status, "0");
+        assert!(printed.is_null(), "{printed}");
+
         // The conversation in the pane decides which question is shown and can be answered.
         hooks.ask("replaced", &conversation);
         let (target, question) = opened(&conversation, "replaced");
@@ -4571,6 +4645,26 @@ done"#,
         let reply = answer(&new_target, &new_question, json!([0]));
         assert_eq!(reply.json(), json!({"submitted":true}), "{name}: {reply}");
         assert_eq!(hooks.outcome("new").0, "0");
+
+        // The same holds for a permission.
+        hooks.ask_for_tool("left", &replacement, &input);
+        let (target, left) = opened(&replacement, "left");
+        let last = format!("{name}-third");
+        start(terminal, &last);
+        hooks.ask_for_tool("current", &last, &input);
+        let (new_target, current) = opened(&last, "current");
+        assert_eq!(
+            decide(&target, &left, "allow").error_code(409),
+            "target_changed"
+        );
+        assert_eq!(
+            decide(&new_target, &left, "allow").error_code(409),
+            "question_closed"
+        );
+        let reply = decide(&new_target, &current, "allow");
+        assert_eq!(reply.json(), json!({"submitted":true}), "{name}: {reply}");
+        assert_eq!(hooks.outcome("current").0, "0");
+        assert!(!hooks.dir.join("left.done").exists());
     }
     drop(machine);
     session.quit();

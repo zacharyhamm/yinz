@@ -3525,8 +3525,14 @@ async fn question_endpoint_legacy_queries_skip_permission_registrations() {
         name: "Bash".into(),
         input: json!({"command":"printf fixture"}),
     };
-    let pending_permission =
-        Pending::open_permission(sockets, reference, "conversation", permission.clone()).unwrap();
+    let pending_permission = Pending::open_permission(
+        sockets,
+        reference,
+        "claude",
+        "conversation",
+        permission.clone(),
+    )
+    .unwrap();
     let opted_in = || request_prompt(sockets, reference, "claude", "conversation", None).unwrap();
     let expected_permission = json!({"token":pending_permission.token(),"permission":permission});
     assert_eq!(opted_in(), expected_permission);

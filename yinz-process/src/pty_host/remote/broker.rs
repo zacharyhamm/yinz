@@ -204,6 +204,7 @@ pub(super) fn serve_connection(
     let ServerFeatures {
         windows_input: windowed,
         questions,
+        permissions,
     } = handshake(&mut reader, &wire)?;
 
     let request = read_control(&mut reader)?
@@ -270,7 +271,7 @@ pub(super) fn serve_connection(
     };
 
     if questions {
-        session.accept_questions(generation);
+        session.accept_questions(generation, permissions);
         if resumed_from.is_none() && session.offer_questions(generation).is_err() {
             session.detach_if(generation);
         }
@@ -434,6 +435,8 @@ struct ServerFeatures {
     windows_input: bool,
     /// It can be offered questions.
     questions: bool,
+    /// It can be offered permission requests.
+    permissions: bool,
 }
 
 fn handshake(reader: &mut UnixStream, wire: &Wire) -> Result<ServerFeatures> {
@@ -443,6 +446,7 @@ fn handshake(reader: &mut UnixStream, wire: &Wire) -> Result<ServerFeatures> {
         yinz_version,
         windows_input,
         questions,
+        permissions,
     } = hello
     else {
         return Err(anyhow!("expected a hello, got {hello:?}"));
@@ -461,6 +465,7 @@ fn handshake(reader: &mut UnixStream, wire: &Wire) -> Result<ServerFeatures> {
             checks_holders: true,
             windows_input: true,
             questions: true,
+            permissions: true,
         },
     )?;
 
@@ -477,6 +482,7 @@ fn handshake(reader: &mut UnixStream, wire: &Wire) -> Result<ServerFeatures> {
     Ok(ServerFeatures {
         windows_input,
         questions,
+        permissions,
     })
 }
 
@@ -1632,6 +1638,7 @@ fn hook_hello() -> ServerToBrokerMsg {
         yinz_version: VERSION.to_owned(),
         windows_input: false,
         questions: false,
+        permissions: false,
     }
 }
 
@@ -1648,11 +1655,14 @@ pub(crate) fn open_question(
         Some(BrokerToServerMsg::HelloAck {
             protocol_version,
             questions: true,
+            permissions,
             ..
-        }) if protocol_version == REMOTE_PROTOCOL_VERSION => {},
+        }) if protocol_version == REMOTE_PROTOCOL_VERSION
+            && (permissions || question.permission.is_none()) => {},
         Some(BrokerToServerMsg::HelloAck { .. }) => {
             return Err(anyhow!(
-                "the broker of this pane runs a Yinz that cannot take questions"
+                "the broker of this pane runs a Yinz that cannot take {}",
+                question.plural()
             ));
         },
         other => return Err(anyhow!("unexpected broker handshake: {other:?}")),

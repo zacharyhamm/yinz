@@ -1,4 +1,5 @@
-//! Questions from hooks on an SSH host, on both ends of the pane's connection.
+//! Questions from hooks on an SSH host, on both ends of the pane's connection. A request to use a
+//! tool is one of them here, except that a session can know questions without knowing those.
 //!
 //! A hook connects to the broker of its own machine, which checks that it runs in the pane and
 //! keeps its connection for as long as it waits. The broker offers the question to the attached
@@ -26,7 +27,7 @@ use yinz_runtime::shared::ensure_secure_dir;
 use super::conn::RemoteConn;
 use crate::pty_host::protocol::{read_msg, write_msg, ServerToHostMsg};
 use crate::questions::{
-    HookQuestion, QuestionRegistry, QuestionRequest, Routed, MAX_REGISTRATIONS,
+    HookQuestion, QuestionRegistry, QuestionRequest, Routed, MAX_REGISTRATIONS, REGISTRY_FULL,
 };
 
 /// How long one lookup may hold up the next.
@@ -60,7 +61,7 @@ impl HookQuestions {
     pub(super) fn add(&mut self, question: HookQuestion) -> Result<Asked, String> {
         question.check()?;
         if self.open.len() >= MAX_REGISTRATIONS {
-            return Err("the pane already has 32 open questions".to_owned());
+            return Err(REGISTRY_FULL.to_owned());
         }
         let (wake, closed) =
             UnixStream::pair().map_err(|error| format!("cannot watch the question: {error}"))?;
@@ -101,6 +102,11 @@ impl HookQuestions {
 
     pub(super) fn clear(&mut self) {
         self.open.clear();
+    }
+
+    pub(super) fn withdraw_permissions(&mut self) {
+        self.open
+            .retain(|waiting| waiting.question.permission.is_none());
     }
 }
 

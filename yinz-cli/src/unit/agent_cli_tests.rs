@@ -543,3 +543,23 @@ fn question_hook_names_its_agent_and_conversation() {
     ));
     assert!(AgentCli::try_parse_from(&complete[..4]).is_err());
 }
+
+#[test]
+fn permission_hook_names_its_agent_and_conversation() {
+    use clap::Parser;
+    let complete = [
+        "agent",
+        "permission",
+        "--kind",
+        "my-agent",
+        "--conversation",
+        "c",
+    ];
+    let parsed = AgentCli::try_parse_from(complete).unwrap().command;
+    assert!(parsed.json());
+    assert!(matches!(
+        parsed,
+        Agent::Permission { kind, conversation } if kind == "my-agent" && conversation == "c"
+    ));
+    assert!(AgentCli::try_parse_from(&complete[..4]).is_err());
+}

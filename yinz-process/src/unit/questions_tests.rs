@@ -298,3 +298,255 @@ fn hook_question_outside_a_pane_is_unavailable() {
     assert!(printed["message"].as_str().unwrap().contains("pane"));
     assert_eq!(output.last(), Some(&b'\n'));
 }
+
+fn tool_request() -> HookQuestion {
+    HookQuestion::for_tool(
+        "my-agent",
+        "conversation",
+        "Bash".into(),
+        json!({"command":"ls"}),
+    )
+}
+
+#[test]
+fn hook_permission_is_for_one_tool_that_can_be_shown_in_full() {
+    let good = tool_request();
+    good.check().unwrap();
+    let refused = |permission: PermissionPrompt| {
+        let mut request = good.clone();
+        request.permission = Some(permission);
+        request.check().unwrap_err()
+    };
+    let tool = |name: &str, input| PermissionPrompt::Tool {
+        name: name.into(),
+        input,
+    };
+    for name in ["", " ", "Ba\nsh"] {
+        assert!(refused(tool(name, json!({}))).contains("name"), "{name:?}");
+    }
+    assert!(refused(tool("Bash", json!("x".repeat(LIMIT)))).contains("64 KiB"));
+    assert!(refused(PermissionPrompt::Plan { plan: "1".into() }).contains("tool"));
+    let mut mixed = good.clone();
+    mixed.questions = hook_group();
+    assert!(mixed.check().unwrap_err().contains("questions"));
+    let mut long = good.clone();
+    long.conversation = "x".repeat(LIMIT);
+    assert_eq!(long.check().unwrap_err(), PERMISSION_TOO_LARGE);
+}
+
+#[test]
+fn permission_decision_applies_once_and_only_to_the_request_it_names() {
+    let mut registry = QuestionRegistry::<()>::default();
+    let [first, second] = [(); 2].map(|()| tool_request());
+    let question = HookQuestion::new("my-agent", "conversation", hook_group());
+    let tokens = [&first, &second, &question].map(|request| request.token.clone());
+    for request in [first, second, question] {
+        assert!(registry.open(request, ()).is_ok());
+    }
+    let allow = |token: &str| {
+        PromptSubmission::Permission(PermissionSubmission {
+            token: token.into(),
+            decision: PermissionDecision::Allow,
+        })
+    };
+    // A web app that does not know permissions is shown the question behind them.
+    let mut look = |include| match registry.route("my-agent", "conversation", None, include) {
+        Ok(Routed::Reply(reply)) => reply,
+        _ => panic!("a lookup was accepted"),
+    };
+    assert_eq!(look(false)["token"], tokens[2]);
+    assert_eq!(
+        look(true),
+        json!({"token":tokens[0],"permission":{"kind":"tool","name":"Bash","input":{"command":"ls"}}})
+    );
+    let mut refused = |kind: &str, conversation: &str, submission| match registry.route(
+        kind,
+        conversation,
+        Some(submission),
+        true,
+    ) {
+        Ok(Routed::Reply(reply)) => reply,
+        _ => panic!("accepted for {kind} {conversation}"),
+    };
+    assert!(refused("claude", "conversation", allow(&tokens[0]))["error"].is_string());
+    assert!(refused("my-agent", "replacement", allow(&tokens[0]))["error"].is_string());
+    assert!(refused("my-agent", "conversation", allow("another"))["error"].is_string());
+    let answers = PromptSubmission::Question(Submission {
+        token: tokens[0].clone(),
+        answers: vec![answer("color", &[0], None)],
+    });
+    for mismatched in [answers, allow(&tokens[2])] {
+        assert_eq!(
+            refused("my-agent", "conversation", mismatched),
+            json!({"invalid":true})
+        );
+    }
+    let accepted = registry.route("my-agent", "conversation", Some(allow(&tokens[0])), true);
+    assert!(matches!(
+        accepted,
+        Ok(Routed::Accepted { token, answer, .. }) if token == tokens[0] && answer == json!("allow")
+    ));
+    let repeated = registry.route("my-agent", "conversation", Some(allow(&tokens[0])), true);
+    assert!(matches!(repeated, Ok(Routed::Reply(reply)) if reply["error"].is_string()));
+    assert_eq!(registry.len(), 2, "the other requests stay open");
+}
+
+#[test]
+fn native_permission_is_registered_for_any_kind_but_a_plan_only_for_claude() {
+    let register = |kind: &str, permission| {
+        let (_provider, client) = UnixStream::pair().unwrap();
+        QuestionRegistry::default().handle(
+            QuestionRequest::Register {
+                kind: kind.into(),
+                conversation: "session".into(),
+                token: uuid::Uuid::new_v4().to_string(),
+                questions: vec![],
+                permission: Some(permission),
+            },
+            client,
+            Some(ProcessId::new(std::process::id())),
+        )
+    };
+    let tool = || PermissionPrompt::Tool {
+        name: "Bash".into(),
+        input: json!({}),
+    };
+    let plan = || PermissionPrompt::Plan { plan: "1".into() };
+    register("claude", tool()).unwrap();
+    register("claude", plan()).unwrap();
+    register("my-agent", tool()).unwrap();
+    assert!(register("my-agent", plan()).is_err());
+}
+
+/// Run `yinz agent permission` against `owner`, which gets the connection to a socket at `path`.
+fn permission_from(
+    sockets: &Path,
+    path: &Path,
+    route: HookRoute,
+    owner: impl FnOnce(UnixStream) + Send,
+) -> (HookOutcome, Value) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
+    let mut printed = Vec::new();
+    let outcome = std::thread::scope(|scope| {
+        scope.spawn(|| owner(listener.accept().unwrap().0));
+        request_permission_from_hook(
+            sockets,
+            Some(route),
+            "my-agent",
+            "conversation",
+            &br#"{"tool":"Bash","input":{"command":"ls"}}"#[..],
+            &mut printed,
+        )
+        .unwrap()
+    });
+    (outcome, serde_json::from_slice(&printed).unwrap())
+}
+
+#[test]
+fn permission_hook_is_allowed_only_by_an_explicit_and_complete_allow() {
+    let withdrawn = || HookOutcome::Withdrawn;
+    for (reply, expected) in [
+        (r#""allow""#, HookOutcome::Allowed),
+        (r#""deny""#, HookOutcome::Denied),
+        ("", withdrawn()),
+        (r#""allow"#, withdrawn()),
+        (r#""allow" "allow""#, withdrawn()),
+        (r#""Allow""#, withdrawn()),
+        ("true", withdrawn()),
+        (r#"{"allow":null}"#, withdrawn()),
+        (r#"{"q":{"choices":["allow"],"text":null}}"#, withdrawn()),
+    ] {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let reference = "0123456789ab";
+        let path = protocol::socket_path(dir.path(), &SupervisorId::new(reference));
+        let route = HookRoute::Supervisor {
+            reference: reference.into(),
+        };
+        let (outcome, printed) = permission_from(dir.path(), &path, route, |mut hook| {
+            let request = read_msg::<Value, _>(&mut hook).unwrap().unwrap();
+            assert_eq!(
+                request["Question"]["OpenPermission"]["permission"]["name"],
+                "Bash"
+            );
+            write_msg(&mut hook, &OpenReply::Registered).unwrap();
+            hook.write_all(reply.as_bytes()).unwrap();
+            hook.shutdown(std::net::Shutdown::Write).unwrap();
+            // Only a decision is confirmed.
+            let mut ack = String::new();
+            let _ = hook.read_to_string(&mut ack);
+            let decided = reply == r#""allow""# || reply == r#""deny""#;
+            assert_eq!(ack, if decided { "true" } else { "" }, "{reply}");
+        });
+        assert_eq!(outcome, expected, "{reply}");
+        assert_eq!(printed, serde_json::to_value(&expected).unwrap());
+    }
+}
+
+#[test]
+fn permission_hook_is_unavailable_where_only_questions_are_known() {
+    use crate::pty_host::remote::{
+        broker::broker_socket_path,
+        protocol::{read_frame, write_control, BrokerToServerMsg, REMOTE_PROTOCOL_VERSION},
+    };
+    let check = |(outcome, printed): (HookOutcome, Value)| {
+        assert!(matches!(outcome, HookOutcome::Unavailable { .. }));
+        let message = printed["message"].as_str().unwrap();
+        assert!(message.contains("permission requests"), "{message}");
+    };
+    // A supervisor hangs up on a message that it cannot read.
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let reference = "0123456789ab";
+    let path = protocol::socket_path(dir.path(), &SupervisorId::new(reference));
+    let route = HookRoute::Supervisor {
+        reference: reference.into(),
+    };
+    check(permission_from(dir.path(), &path, route, |mut hook| {
+        read_msg::<Value, _>(&mut hook).unwrap();
+    }));
+
+    // A broker says what it knows, and is not sent the request.
+    let path = broker_socket_path(dir.path());
+    let route = HookRoute::Broker {
+        token: "pane".into(),
+    };
+    check(permission_from(dir.path(), &path, route, |mut hook| {
+        read_frame(&mut hook).unwrap().unwrap();
+        let ack = BrokerToServerMsg::HelloAck {
+            protocol_version: REMOTE_PROTOCOL_VERSION,
+            yinz_version: "old".into(),
+            checks_holders: true,
+            windows_input: true,
+            questions: true,
+            permissions: false,
+        };
+        write_control(&mut hook, &ack).unwrap();
+        assert!(read_frame(&mut hook).unwrap().is_none());
+    }));
+}
+
+#[test]
+fn permission_hook_input_must_name_the_tool_and_its_input() {
+    for input in [
+        "",
+        "{}",
+        r#"{"tool":"Bash"}"#,
+        r#"{"tool":"Bash","input":{},"typo":1}"#,
+    ] {
+        let outcome = request_permission_from_hook(
+            Path::new("/nonexistent"),
+            Some(HookRoute::Supervisor {
+                reference: "0123456789ab".into(),
+            }),
+            "my-agent",
+            "conversation",
+            input.as_bytes(),
+            Vec::new(),
+        )
+        .unwrap();
+        assert!(
+            matches!(&outcome, HookOutcome::Unavailable { message } if message.contains("invalid permission request")),
+            "{input}: {outcome:?}"
+        );
+    }
+}
