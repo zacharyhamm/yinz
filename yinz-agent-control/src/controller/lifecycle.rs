@@ -115,10 +115,10 @@ impl super::AgentController {
                         pending.pane == pane
                             && pending.kind == event.kind
                             && (!pending.superseded || pending.queued)
-                            && pending.prompt.as_ref().is_some_and(|p| {
-                                p.matches_submission(hook)
-                                    && (!p.acknowledged() || p.acknowledges(hook))
-                            })
+                            && (pending.may_acknowledge(hook)
+                                || pending.prompt.as_ref().is_some_and(|p| {
+                                    p.matches_submission(hook) && p.acknowledges(hook)
+                                }))
                     })
                     // The same owner that submission correlation picks.
                     .min_by_key(|pending| pending.queued)

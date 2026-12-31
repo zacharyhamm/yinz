@@ -1952,7 +1952,10 @@ fn provider_environment_reaches_only_json_runners_that_announce_it() -> Result<(
             "effort_env": {"low": {"AGENT_EFFORT": "l"}},
             "permission_env": {"skip": {"AGENT_ASK": "0"}}
         },
-        "input": {"slash_commands": true, "reset_command": "/new"}
+        "input": {
+            "slash_commands": true, "reset_command": "/new",
+            "mid_turn": "joins", "clear_key_mid_turn": true
+        }
     });
     let provider: AgentProvider = serde_json::from_value(definition.clone())?;
     let mut plain = provider.clone();

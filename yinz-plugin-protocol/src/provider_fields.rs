@@ -3,9 +3,9 @@
 use crate::{postcard::Codec, v1, TypedReply};
 use yinz_types::{agent::provider::AgentProvider, data::Event};
 
-/// The Ready capability of a runner that reads `model_env`, `effort_env`,
-/// `permission_env`, `slash_commands` and `reset_command` in provider lists.
-/// Postcard selects this per message instead.
+/// The Ready capability of a runner that reads the environment templates, command
+/// declarations and mid-turn settings in provider lists. Postcard selects this per message
+/// instead.
 pub const PROVIDER_FIELDS: &str = "agent-provider-fields/1";
 
 fn clear(providers: &mut [AgentProvider]) {
@@ -25,15 +25,24 @@ pub(crate) fn omit_from_json(event: &mut v1::Json) {
     let providers = event
         .get_mut("AgentProvidersChanged")
         .and_then(v1::Json::as_array_mut);
+    const FIELDS: [(&str, &[&str]); 2] = [
+        ("launch", &["model_env", "effort_env", "permission_env"]),
+        (
+            "input",
+            &[
+                "slash_commands",
+                "reset_command",
+                "mid_turn",
+                "clear_key_mid_turn",
+            ],
+        ),
+    ];
     for provider in providers.into_iter().flatten() {
-        if let Some(launch) = provider.get_mut("launch").and_then(v1::Json::as_object_mut) {
-            for field in ["model_env", "effort_env", "permission_env"] {
-                launch.remove(field);
-            }
-        }
-        if let Some(input) = provider.get_mut("input").and_then(v1::Json::as_object_mut) {
-            for field in ["slash_commands", "reset_command"] {
-                input.remove(field);
+        for (part, fields) in FIELDS {
+            if let Some(part) = provider.get_mut(part).and_then(v1::Json::as_object_mut) {
+                for field in fields {
+                    part.remove(*field);
+                }
             }
         }
     }

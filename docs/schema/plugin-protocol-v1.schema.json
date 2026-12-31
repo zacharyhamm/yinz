@@ -4063,11 +4063,26 @@
         "clear_key": {
           "type": "string"
         },
+        "clear_key_mid_turn": {
+          "type": "boolean"
+        },
         "command_prefixes": {
           "items": {
             "type": "string"
           },
           "type": "array"
+        },
+        "mid_turn": {
+          "oneOf": [
+            {
+              "const": "joins",
+              "type": "string"
+            },
+            {
+              "const": "queued",
+              "type": "string"
+            }
+          ]
         },
         "newline": {
           "type": "string"

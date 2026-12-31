@@ -15,7 +15,8 @@ variants!(AnswerV4<'a> { Previous(AnswerV3<'a>), Service(Box<ServiceSuccess<'a>>
 
 pub(in crate::postcard) const LOST_FIELDS: &str =
     "this Yinz version cannot receive newer agent provider fields; update Yinz or remove \
-     model_env, effort_env, permission_env, slash_commands and reset_command";
+     model_env, effort_env, permission_env, slash_commands, reset_command, mid_turn and \
+     clear_key_mid_turn";
 
 type Buffer<'a> = Binary<'a, false>;
 choices!(Verb => d::HttpVerb { Get, Post, Put, Delete, Patch });

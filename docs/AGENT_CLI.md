@@ -228,7 +228,7 @@ input access and bracketed paste. `readiness` lists checks.
 | `pending_submission` | [Track the earlier prompt](#unconfirmed-and-held-submissions). |
 | `clearing_draft` | Wait for editing and queued writes. |
 | `unresolved_turn` | Check the accepted turn by submission ID. Sending again can overlap work. |
-| `unconsumed_input` | Check for a person's draft. An explicit prompt can replace it. |
+| `unconsumed_input` | Check for a person's draft. An explicit prompt can replace it, except during a plugin agent's turn without a safe `clear_key`. |
 
 For missing reports, check `yinz hooks status --agent KIND` on the agent
 host. Set `YINZ_HOOK_TRACE=1` for the reporter and match report IDs in
@@ -238,8 +238,9 @@ A restart loses live tracking.
 ### Steering a busy agent
 
 A busy builtin agent can be ready. `agent prompt` sends text without
-interrupting the turn. Resolve dialogs first. Plugin providers require
-an idle agent.
+interrupting the turn. Resolve dialogs first. A plugin provider must
+[declare mid-turn input](#input-during-a-turn). Without it the agent has
+to be idle, and a prompt returns `not_idle`.
 
 | Provider | Mid-turn input |
 | --- | --- |
@@ -248,6 +249,8 @@ an idle agent.
 | Pi | Acknowledges on the running turn and takes up text after current tools. |
 | Muse | Joins the running turn without acknowledgement. |
 | agy | Queues until turn end. Messages can merge and lose individual acknowledgements. |
+| Plugin, `joins` | Joins the running turn and acknowledges with its turn ID. If the turn ends first, follows the turn the agent reports. |
+| Plugin, `queued` | Queues until the next turn and acknowledges with that turn's ID when the agent takes it up. |
 
 The CLI can time out after delivery. The web app and palette can return
 `steered` with `acknowledged: false`. Check the original submission.
@@ -280,6 +283,11 @@ unfamiliar layouts. The key must clear the whole composer. An idle
 During work, Yinz leaves visibly empty composers alone. Claude gets Ctrl+U
 and Ctrl+K to avoid interruption. Codex, Pi and Muse skip unreadable
 composers. **A working agy can send its draft with your prompt.**
+
+Yinz cannot read a plugin agent's composer. During its turn, a prompt goes
+straight in when all earlier input is known to be consumed. Otherwise Yinz
+sends `clear_key` only if the provider declares it safe, and refuses the
+prompt as `unconsumed_input` if not.
 
 ## Outcomes and deadlines
 
@@ -821,6 +829,51 @@ still cancels a running clear.
 Yinz accepts reports only for the pane's current plugin provider and
 conversation. It ignores them on worker hooks (`agent_id`) and from built-in
 agents. The last report survives a live update.
+
+#### Input during a turn
+
+The optional `input` object declares how Yinz types prompts. Two of its
+settings cover an agent that accepts text while a turn runs:
+
+```json
+{
+  "kind": "demo-agent",
+  "executable": "demo-agent",
+  "input": {
+    "clear_key": "Ctrl u",
+    "mid_turn": "queued",
+    "clear_key_mid_turn": true
+  }
+}
+```
+
+| Setting | Meaning |
+|---|---|
+| `mid_turn` | `joins`: submitted text joins the running turn. `queued`: it waits for the next turn. Omit it if the agent must be idle. |
+| `clear_key_mid_turn` | `true` if `clear_key` only empties the composer during a turn and never interrupts it. Default `false`. Requires `mid_turn`. |
+
+The agent must keep its composer usable during the turn, and `submit_key`
+must not interrupt it. Its hooks must send `UserPromptSubmit` with the
+prompt and a `turn_id` when it takes the text up: the running turn's ID for
+`joins`, the new turn's ID for `queued`. For `queued`, Yinz ignores a
+submit report under a turn that was already running. An earlier prompt
+keeps its own turn and result in both modes.
+
+Without `clear_key_mid_turn`, Yinz never sends `clear_key` during a turn.
+It delivers a prompt only when no draft can be in the composer. After a
+turn that a person started by typing, it cannot know that, so it refuses
+prompts as `unconsumed_input` until the agent is idle. Prompts that Yinz
+queued and dialog answers it sent do not count as a draft.
+
+An agent that reports idle before it takes up a queued prompt still counts
+as busy here. A turn can also start while Yinz prepares a prompt for an
+idle agent. The same rules then apply, but the space that Yinz pastes first
+may already be in the composer. A prompt refused at that point says that
+partial input may remain.
+
+A prompt keeps the settings it was sent with, even if the plugin registers
+again. Yinz refuses prompts while a question or permission dialog is open,
+and does not press `submit_key` if one opens after the paste.
 
 To register a provider at runtime, load a shared plugin with
 `permissions "RunCommands"` and send `RegisterAgentProvider` or

@@ -11,7 +11,7 @@ pub struct Composer {
 }
 use yinz_types::agent::{
     control::{claude_prompt_text, needs_paste_lead_in, pi_prompt_text, PASTE_LEAD_IN},
-    provider::AgentInput,
+    provider::{AgentInput, MidTurnInput},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -88,9 +88,9 @@ impl Provider {
     }
 
     /// Whether the prompt editor stays usable while a turn runs, so Enter steers the turn or
-    /// queues the text. Checked with Claude 2.1, Codex 0.179, Pi 1.0, Muse 1.5 and agy 1.6;
-    /// nothing is known about plugin-registered providers.
-    pub fn accepts_input_while_busy(self) -> bool {
+    /// queues the text. Checked with Claude 2.1, Codex 0.179, Pi 1.0, Muse 1.5 and agy 1.6.
+    /// Plugin-registered providers declare it instead; see [`MidTurn`].
+    fn accepts_input_while_busy(self) -> bool {
         self != Self::Other
     }
 
@@ -105,6 +105,59 @@ impl Provider {
     /// declared reset command.
     pub fn type_empty_paste(self) -> bool {
         matches!(self, Self::Codex | Self::Pi | Self::Other)
+    }
+}
+
+/// What Yinz may do with a prompt while the agent's turn runs. Each prompt keeps the value it
+/// was admitted with, so a plugin that registers again cannot change it in flight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MidTurn {
+    /// The agent must be idle.
+    Refused,
+    /// A built-in provider, whose editor and clearing input Yinz knows.
+    Builtin,
+    /// A plugin provider declared it. Yinz cannot read this agent's editor.
+    Declared {
+        mode: MidTurnInput,
+        /// The clear key edits the draft without interrupting the turn.
+        clear_key: bool,
+    },
+}
+
+impl MidTurn {
+    pub fn new(kind: &str, input: Option<&AgentInput>) -> Self {
+        if Provider::for_kind(kind).accepts_input_while_busy() {
+            return Self::Builtin;
+        }
+        match input.and_then(|input| Some((input.mid_turn?, input.clear_key_mid_turn))) {
+            Some((mode, clear_key)) => Self::Declared { mode, clear_key },
+            None => Self::Refused,
+        }
+    }
+
+    /// The provider as it is registered now, for a pane without a prompt of its own.
+    pub fn registered(kind: &str) -> Self {
+        let provider = yinz_types::agent::provider::registered_provider(kind);
+        Self::new(kind, provider.as_ref().and_then(|p| p.input.as_ref()))
+    }
+
+    pub fn accepted(self) -> bool {
+        self != Self::Refused
+    }
+
+    pub fn declared(self) -> bool {
+        matches!(self, Self::Declared { .. })
+    }
+
+    /// Text submitted during a turn starts a turn of its own.
+    pub fn queues(self) -> bool {
+        matches!(
+            self,
+            Self::Declared {
+                mode: MidTurnInput::Queued,
+                ..
+            }
+        )
     }
 }
 

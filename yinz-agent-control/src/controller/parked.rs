@@ -61,6 +61,8 @@ pub(in crate::controller) struct ParkedPrompt {
     /// The pane's input revision when the prompt was held.
     pub parked_revision: u64,
     pub blocker: String,
+    /// The provider's input settings when the prompt was held; it is sent with these.
+    pub input: Option<yinz_types::agent::provider::AgentInput>,
 }
 
 /// Whether a web slash command starts another conversation by its common name. A plugin
@@ -119,6 +121,7 @@ impl super::AgentController {
         pane: PaneId,
         status: &AgentStatus,
         observation: &PromptObservation,
+        mid_turn: MidTurn,
         reset: bool,
         timeout_ms: u64,
         released: Option<&str>,
@@ -168,7 +171,7 @@ impl super::AgentController {
                 return reject(reason)
             },
             _ if status.agent.state != AgentState::Idle
-                && !self.can_steer(host, pane, &status.agent, now) =>
+                && !self.can_steer(host, pane, &status.agent, mid_turn, now) =>
             {
                 if released.is_some() && status.agent.state == AgentState::Busy {
                     return PromptGate::Reject {
@@ -245,6 +248,18 @@ impl super::AgentController {
                     unconfirmed: None,
                 }
             };
+        }
+        // Nothing may empty this editor beside the turn, so a draft there would be sent too.
+        if matches!(
+            mid_turn,
+            MidTurn::Declared {
+                clear_key: false,
+                ..
+            }
+        ) && self.beside_turn(pane, &status.agent)
+            && !self.input_consumed(host, pane, &status.agent)
+        {
+            return reject(NotReadyReason::UnconsumedInput);
         }
         PromptGate::Admit
     }
@@ -660,14 +675,13 @@ impl super::AgentController {
         else {
             return false;
         };
-        let provider = yinz_types::agent::provider::registered_provider(&status.agent.kind);
-        let input = provider.as_ref().and_then(|p| p.input.as_ref());
         let observation = PromptObservation::with_input(
             &status.agent.kind,
             status.agent.session_id.as_deref().unwrap_or_default(),
             &head.prompt,
-            input,
+            head.input.as_ref(),
         );
+        let mid_turn = MidTurn::new(&status.agent.kind, head.input.as_ref());
         let remaining = head.deadline.saturating_duration_since(now);
         if let PromptGate::Park { blocker } = self.prompt_gate(
             host,
@@ -675,6 +689,7 @@ impl super::AgentController {
             pane,
             &status,
             &observation,
+            mid_turn,
             false,
             u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX),
             Some(head.blocker.as_str()),
@@ -705,7 +720,7 @@ impl super::AgentController {
             host,
             pane,
             status,
-            input,
+            parked.input.as_ref(),
             PromptRequest {
                 client: parked.client,
                 now,

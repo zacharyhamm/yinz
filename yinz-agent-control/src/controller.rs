@@ -15,6 +15,7 @@ use reports::ReportDecision;
 mod providers;
 mod status;
 mod submissions;
+use crate::providers::MidTurn;
 use providers::Provider;
 mod notifications;
 mod read;
@@ -278,12 +279,15 @@ struct Pending {
     /// Written after a declared reset whose new conversation was not reported. The prompt may
     /// follow the agent into that conversation once.
     after_reset: bool,
+    mid_turn: MidTurn,
+    /// The latest turn known to have started without this queued prompt.
+    beside_turn: Option<String>,
 }
 
 impl Pending {
     /// Later input on the pane belongs to another prompt, not to this one's composer.
     fn past_composer(&self) -> bool {
-        Provider::for_kind(&self.kind).accepts_input_while_busy()
+        self.mid_turn.accepted()
             && (self.queued
                 || self
                     .prompt
@@ -299,6 +303,18 @@ impl Pending {
                 .prompt
                 .as_ref()
                 .is_some_and(|prompt| !prompt.acknowledged())
+    }
+
+    /// Whether this submit hook can be the agent taking the prompt up. Text declared to wait
+    /// for the next turn is not taken up by a turn that was already running.
+    fn may_acknowledge(&self, hook: &AgentHook) -> bool {
+        self.prompt
+            .as_ref()
+            .is_some_and(|prompt| !prompt.acknowledged() && prompt.matches_submission(hook))
+            && !(self.mid_turn.queues()
+                && self.awaits_take_up()
+                && self.beside_turn.is_some()
+                && self.beside_turn.as_deref() == hook.turn_id())
     }
 
     /// Abandoned before acknowledgement with nothing left to write: only a late hook can
@@ -380,6 +396,9 @@ struct DraftClear {
     delivery: Option<tokio::sync::oneshot::Receiver<yinz_bus::route::ActionCompletionResult>>,
     failure: Option<(AgentOutcome, String)>,
     prompt: Option<(Pending, Vec<u8>, Vec<u8>)>,
+    /// All input before the preparation was known to be consumed. The preparation itself
+    /// discards that record.
+    consumed: bool,
 }
 
 #[derive(Debug)]

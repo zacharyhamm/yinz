@@ -206,6 +206,7 @@ impl super::AgentController {
                     !composer.empty,
                 )
             };
+        let consumed = self.input_consumed(host, pane, &agent);
         let Some(lifecycle) = self.agent_lifecycle.get(&pane) else {
             return;
         };
@@ -227,6 +228,7 @@ impl super::AgentController {
             delivery: None,
             failure: None,
             prompt,
+            consumed,
         };
         if let Some(lifecycle) = self.agent_lifecycle.get_mut(&pane) {
             lifecycle.input_revision = None;
@@ -526,12 +528,14 @@ impl super::AgentController {
                 input,
                 &Provider::for_kind(&status.agent.kind).normalize(prompt.clone()),
             );
+        let mid_turn = MidTurn::new(&status.agent.kind, input);
         let admission = match self.prompt_gate(
             host,
             now,
             pane,
             &status,
             &observation,
+            mid_turn,
             conversation_reset,
             timeout_ms,
             released.as_deref(),
@@ -681,7 +685,7 @@ impl super::AgentController {
             return;
         }
         let claude_steering = self.claude_steering(pane, &status.agent);
-        let steering = claude_steering || self.can_steer(host, pane, &status.agent, now);
+        let steering = claude_steering || self.can_steer(host, pane, &status.agent, mid_turn, now);
         // A held prompt's composer is checked at release: the earlier prompt's paste may
         // still occupy it now.
         if !matches!(admission, PromptGate::Park { .. })
@@ -725,11 +729,23 @@ impl super::AgentController {
                     deadline,
                     parked_revision: host.agent_input_revision(pane),
                     blocker,
+                    input: input.cloned(),
                 };
                 self.park_prompt(host, pane, parked, released.is_some());
                 return;
             },
-            PromptGate::Admit => self.supersede_unconfirmed(pane, &submission_id),
+            PromptGate::Admit => {
+                self.supersede_unconfirmed(pane, &submission_id);
+                // The plugin may have declared mid-turn input after an earlier prompt was sent.
+                // That prompt still owns its turn; this one's input must not end its observation.
+                if mid_turn.declared() && self.beside_turn(pane, &status.agent) {
+                    for pending in self.agent_controls.iter_mut().filter(|pending| {
+                        pending.pane == pane && pending.mid_turn == MidTurn::Refused
+                    }) {
+                        pending.mid_turn = mid_turn;
+                    }
+                }
+            },
             PromptGate::Reject { .. } => return,
         }
         let after_reset = !reset && !web_command && self.follows_declared_reset(pane, &status);
@@ -793,6 +809,8 @@ impl super::AgentController {
             declared_reset,
             settle_at: None,
             after_reset,
+            mid_turn,
+            beside_turn: None,
         };
         // Expose Claude's slash command before its arguments can collapse into a chip,
         // and type Codex's `/new`: a pasted command is draft text, not a command.
@@ -802,14 +820,19 @@ impl super::AgentController {
         // Clearing an empty editor can interrupt the running turn, so an editor that is
         // already empty is left alone, and so is one that cannot be read or safely cleared.
         // Claude's clearing bytes only edit text, so they need no visible editor.
-        let keep_editor = steering
-            && ((claude_steering && preserve_draft)
-                || adapter == Provider::Agy
-                || (matches!(
-                    crate::providers::busy_clear(&status.agent.kind),
-                    crate::providers::BusyClear::ClearKey
-                ) && !crate::providers::visible_composer(host, pane, &status.agent.kind))
-                || crate::providers::empty_composer(host, pane, &status.agent.kind));
+        // A plugin agent's editor cannot be read, so only the record of consumed input counts.
+        let keep_editor = if mid_turn.declared() {
+            self.beside_turn(pane, &status.agent) && self.input_consumed(host, pane, &status.agent)
+        } else {
+            steering
+                && ((claude_steering && preserve_draft)
+                    || adapter == Provider::Agy
+                    || (matches!(
+                        crate::providers::busy_clear(&status.agent.kind),
+                        crate::providers::BusyClear::ClearKey
+                    ) && !crate::providers::visible_composer(host, pane, &status.agent.kind))
+                    || crate::providers::empty_composer(host, pane, &status.agent.kind))
+        };
         if keep_editor {
             self.deliver_agent_prompt(host, pending, prefix, paste);
             return;

@@ -1,4 +1,4 @@
-//! Agent providers with environment templates and command input. The records for provider
+//! Agent providers with environment templates and newer input settings. The records for provider
 //! registration, the provider lists and the provider event each add one
 //! revision. Everything else keeps its previous declaration inside it.
 use super::*;
@@ -12,10 +12,11 @@ view!(LaunchV2<'a> => provider::AgentLaunch {
     model_env: Strings<'a>, effort_env: Vec<(&'a str, Strings<'a>)>,
     permission_env: Vec<(&'a str, Strings<'a>)>
 });
+choices!(MidTurn => provider::MidTurnInput { Joins, Queued });
 view!(InputV2<'a> => provider::AgentInput {
     clear_key: &'a str, submit_key: &'a str, submit_delay_ms: u64, paste_prefix: &'a str,
     command_prefixes: Vec<&'a str>, newline: &'a str, slash_commands: bool,
-    reset_command: Option<&'a str>
+    reset_command: Option<&'a str>, mid_turn: Option<MidTurn>, clear_key_mid_turn: bool
 });
 view!(AgentProviderV2<'a> => provider::AgentProvider {
     kind: &'a str, executable: &'a str, aliases: Vec<&'a str>, launch: LaunchV2<'a>,

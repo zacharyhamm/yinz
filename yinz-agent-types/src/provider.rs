@@ -203,6 +203,25 @@ pub struct AgentInput {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(required))]
     pub reset_command: Option<String>,
+    /// What happens to text submitted while a turn runs. Absent when the agent must be idle.
+    /// Left out of JSON when unset, because released readers reject unknown fields.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(required))]
+    pub mid_turn: Option<MidTurnInput>,
+    /// Whether `clear_key` only edits the composer while a turn runs, without interrupting it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub clear_key_mid_turn: bool,
+}
+
+/// How an agent takes text that is submitted while its turn runs.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MidTurnInput {
+    /// The text joins the running turn and is reported with its turn ID.
+    Joins,
+    /// The text waits for the next turn and is reported with that turn's ID.
+    Queued,
 }
 
 impl Default for AgentInput {
@@ -216,6 +235,8 @@ impl Default for AgentInput {
             newline: "\n".into(),
             slash_commands: false,
             reset_command: None,
+            mid_turn: None,
+            clear_key_mid_turn: false,
         }
     }
 }
@@ -230,6 +251,14 @@ impl AgentInput {
     /// Whether `prompt` is exactly the declared reset command.
     pub fn is_reset(&self, prompt: &str) -> bool {
         self.reset_command.as_deref() == Some(prompt)
+    }
+
+    /// Whether this declares fields that a plugin protocol peer must negotiate.
+    fn has_negotiated_fields(&self) -> bool {
+        self.slash_commands
+            || self.reset_command.is_some()
+            || self.mid_turn.is_some()
+            || self.clear_key_mid_turn
     }
 }
 
@@ -268,7 +297,7 @@ impl AgentProvider {
             || self
                 .input
                 .as_ref()
-                .is_some_and(|input| input.slash_commands || input.reset_command.is_some())
+                .is_some_and(AgentInput::has_negotiated_fields)
     }
 
     /// Remove the fields that a peer without them would reject.
@@ -277,6 +306,8 @@ impl AgentProvider {
         if let Some(input) = &mut self.input {
             input.slash_commands = false;
             input.reset_command = None;
+            input.mid_turn = None;
+            input.clear_key_mid_turn = false;
         }
     }
 
@@ -423,6 +454,12 @@ impl AgentProvider {
                 || command.chars().any(char::is_control))
         {
             return Err("agent reset command must be a slash command of at most 128 bytes on one line without surrounding whitespace".into());
+        }
+        if let Some(input) = &self.input
+            && input.clear_key_mid_turn
+            && input.mid_turn.is_none()
+        {
+            return Err("agent input clear_key_mid_turn requires mid_turn".into());
         }
         if self.hooks.len() > 16 {
             return Err("agent provider has too many hook artifacts".into());

@@ -177,8 +177,7 @@ impl super::AgentController {
         // progress may continue while we replace the steering draft, and a turn may start
         // or end under it. Only a conversation reset needs the agent to stay as it was.
         let steering = operation.prompt.as_ref().is_some_and(|(pending, _, _)| {
-            pending.steering
-                || (!pending.clear && Provider::for_kind(&pending.kind).accepts_input_while_busy())
+            pending.steering || (!pending.clear && pending.mid_turn.accepted())
         });
         // A freshly started agent's run record is bound asynchronously: the plugin
         // keeping its history publishes `<kind>:<conversation>` (`session_run_id`)
@@ -210,6 +209,13 @@ impl super::AgentController {
                     .map(|lifecycle| lifecycle.last_report);
             }
         }
+        let declared = match &operation.prompt {
+            Some((pending, _, _)) => match pending.mid_turn {
+                MidTurn::Declared { clear_key, .. } => Some(clear_key),
+                _ => None,
+            },
+            None => None,
+        };
         // A prompt may start a turn beside background work; discarding a draft or resetting
         // the conversation may not.
         let refuses_background = operation
@@ -281,12 +287,13 @@ impl super::AgentController {
                         || now.saturating_duration_since(*since) >= Duration::from_millis(600)
                     {
                         let key = clear_key.clone();
-                        // Claude reports idle before it takes up queued text, so a clear key
-                        // sent while some is outstanding could interrupt that turn.
+                        // Claude reports idle before it takes up queued text, and a plugin agent
+                        // may too, so a clear key sent while some is outstanding could interrupt
+                        // that turn.
                         let idle = status
                             .as_ref()
                             .is_some_and(|status| status.agent.state == AgentState::Idle)
-                            && !(operation.agent.kind == "claude"
+                            && !((operation.agent.kind == "claude" || declared.is_some())
                                 && self.agent_controls.iter().any(|pending| {
                                     pending.pane == pane
                                         && pending.queued
@@ -295,8 +302,18 @@ impl super::AgentController {
                                             .as_ref()
                                             .is_some_and(|prompt| !prompt.acknowledged())
                                 }));
+                        if !idle && declared == Some(false) && !operation.consumed {
+                            // The draft can be neither cleared nor sent along with the prompt.
+                            operation.failure = Some((
+                                AgentOutcome::Rejected,
+                                "a turn started while the composer may have held unconsumed input"
+                                    .into(),
+                            ));
+                        }
                         let (key, bytes) = match crate::providers::busy_clear(&operation.agent.kind)
                         {
+                            // Only the marker is in the composer, and the prompt can follow it.
+                            _ if !idle && declared == Some(false) => (None, Vec::new()),
                             crate::providers::BusyClear::Bytes(bytes) if !idle => (None, bytes),
                             crate::providers::BusyClear::Keep if !idle => (None, Vec::new()),
                             _ => (Some(key), Vec::new()),
@@ -305,7 +322,7 @@ impl super::AgentController {
                         // could do something else.
                         operation.stage = DraftStage::PromptCleared {
                             since: None,
-                            repeats: if key.is_none() {
+                            repeats: if key.is_none() && declared.is_none() {
                                 DRAFT_CLEAR_REPEATS
                             } else {
                                 0
@@ -411,7 +428,7 @@ impl super::AgentController {
                 self.finish_agent_control(host,
                         &pending,
                         *outcome,
-                        Some(format!("{message}; prompt was not sent. Partial clearing may have occurred; inspect the composer before manual recovery.")),
+                        Some(format!("{message}; prompt was not sent. Partial input may remain in the composer and partial clearing may have occurred; inspect the composer before manual recovery.")),
                         operation
                             .delivery
                             .is_some()

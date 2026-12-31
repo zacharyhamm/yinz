@@ -382,7 +382,7 @@ fails startup and identifies the plugin, runner and capability.
 | `web` | Offer web routes and handle Web |
 | `describe` | Confirm the effective pane declaration |
 | `describe-names` | Confirm the manifest worker list |
-| `agent-provider-fields/1` | Read `model_env`, `effort_env`, `permission_env`, `slash_commands` and `reset_command` in JSON [provider lists](#agent-provider-metadata) |
+| `agent-provider-fields/1` | Read environment templates, command declarations and mid-turn input settings in JSON [provider lists](#agent-provider-metadata) |
 | `yinz-postcard/1` | Accept an optional binary offer after Ready |
 | `yinz-postcard-messages/1` | With `yinz-postcard/1`, also accept individual message negotiation |
 
@@ -514,13 +514,15 @@ At runtime a shared plugin with `RunCommands` can send `RegisterAgentProvider`
 or `RegisterProjectProvider`. Registrations expire with the generation.
 Project providers have no offline descriptor.
 
-[Environment templates](AGENT_CLI.md#options-in-the-environment) and
-[command declarations](AGENT_CLI.md#slash-commands-and-resets) may be new
-to a plugin that lists providers. A JSON runner that rejects unknown
-fields keeps working, because Yinz omits `model_env`, `effort_env`,
-`permission_env`, `slash_commands` and `reset_command` from its replies and
-events. Advertise `agent-provider-fields/1` in Ready to receive them.
-Registering a provider with these fields needs no capability. Postcard runners select this
+[Environment templates](AGENT_CLI.md#options-in-the-environment),
+[command declarations](AGENT_CLI.md#slash-commands-and-resets) and
+[mid-turn input settings](AGENT_CLI.md#input-during-a-turn) may be new to a
+plugin that lists providers. A JSON runner that rejects unknown fields keeps
+working, because Yinz omits `model_env`, `effort_env`, `permission_env`,
+`slash_commands`, `reset_command`, `mid_turn` and `clear_key_mid_turn` from
+its replies and events. Advertise `agent-provider-fields/1` in Ready to
+receive them. Registering a provider with these fields needs no capability.
+Postcard runners select this
 [per message](PLUGIN_POSTCARD.md#agent-provider-fields).
 
 ### Configured runner example

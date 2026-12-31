@@ -35,6 +35,12 @@ impl super::AgentController {
             .map(|pending| pending.pane)
             .filter(|pane| self.may_take_up_queued(*pane, now))
             .collect();
+        let queued_ahead: std::collections::HashSet<PaneId> = self
+            .agent_controls
+            .iter()
+            .filter(|pending| pending.awaits_take_up())
+            .map(|pending| pending.pane)
+            .collect();
         let mut advances = Vec::new();
         for mut pending in std::mem::take(&mut self.agent_controls) {
             for &(pane, from, to) in &advances {
@@ -248,8 +254,7 @@ impl super::AgentController {
             // Steering shares the PTY with running work. Its submit delay starts at
             // paste delivery and must not be extended by unrelated background output.
             let working = status.as_ref().is_some_and(|status| {
-                status.agent.state == AgentState::Busy
-                    && Provider::for_kind(&status.agent.kind).accepts_input_while_busy()
+                status.agent.state == AgentState::Busy && pending.mid_turn.accepted()
             });
             if working && pending.enter_at.is_some() && !pending.clear {
                 pending.steering = true;
@@ -283,6 +288,11 @@ impl super::AgentController {
                         && crate::providers::visible_composer(host, pending.pane, &pending.kind);
                     let mid_turn = status.as_ref().is_some_and(|status| {
                         (working && !pending.clear)
+                            // Text sent now waits behind the queued text the agent has yet to
+                            // take up, although it reports idle.
+                            || (pending.mid_turn.declared()
+                                && status.agent.state == AgentState::Idle
+                                && queued_ahead.contains(&pending.pane))
                             || (status.agent.state == AgentState::Waiting && editor_open_in_wait)
                     });
                     if status
@@ -310,6 +320,12 @@ impl super::AgentController {
                             )
                         } else {
                             pending.queued = mid_turn;
+                            if mid_turn {
+                                pending.beside_turn = self
+                                    .agent_lifecycle
+                                    .get(&pending.pane)
+                                    .and_then(|lifecycle| lifecycle.closeout_turn.clone());
+                            }
                             let receipt = (pending.declared_reset
                                 || (mid_turn && pending.accept_steered && !pending.wait))
                                 .then(|| {
@@ -523,12 +539,7 @@ impl super::AgentController {
             .and_then(|hook| {
                 self.agent_controls
                     .iter()
-                    .filter(|pending| {
-                        pending.pane == pane
-                            && pending.prompt.as_ref().is_some_and(|prompt| {
-                                !prompt.acknowledged() && prompt.matches_submission(hook)
-                            })
-                    })
+                    .filter(|pending| pending.pane == pane && pending.may_acknowledge(hook))
                     // The oldest match, but a steer nobody acknowledged must not take the
                     // turn of the same text sent once the agent was idle.
                     .min_by_key(|pending| pending.queued)
@@ -599,7 +610,7 @@ impl super::AgentController {
                     if prompt.acknowledged() {
                         submit_owner.as_ref().is_some_and(|(owner, _, queued)| {
                             *queued && *owner != pending.submission_id
-                        }) || (Provider::for_kind(&pending.kind).accepts_input_while_busy()
+                        }) || (pending.mid_turn.accepted()
                             && hook.is_some_and(|hook| prompt.acknowledges(hook)))
                     } else {
                         pending.queued
@@ -609,6 +620,12 @@ impl super::AgentController {
                     }
                 })
             {
+                if pending.mid_turn.queues() && pending.awaits_take_up() {
+                    // This turn is not the prompt's, however often it is reported.
+                    if let Some(turn) = hook.and_then(AgentHook::turn_id) {
+                        pending.beside_turn = Some(turn.to_owned());
+                    }
+                }
                 keep.push(pending);
                 continue;
             }
@@ -950,6 +967,8 @@ impl super::AgentController {
             declared_reset: false,
             settle_at: None,
             after_reset: false,
+            mid_turn: MidTurn::Refused,
+            beside_turn: None,
         });
         Some(Completion::Refresh)
     }
@@ -1009,6 +1028,8 @@ impl super::AgentController {
             declared_reset: false,
             settle_at: None,
             after_reset: false,
+            mid_turn: MidTurn::Refused,
+            beside_turn: None,
         });
         Some(Completion::Refresh)
     }

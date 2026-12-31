@@ -70,7 +70,8 @@ before granting Codex worktree trust.
 **Sending can replace a draft.** Check for human input and dialogs.
 At idle after startup, `unconsumed_input` alone allows an authorized
 prompt. A busy agent can be ready for steering. Muse may never acknowledge
-it. A working agy can merge messages or include a draft.
+it. A working agy can merge messages or include a draft. A busy plugin agent
+accepts prompts only if its provider declares mid-turn input.
 
 Save a unique submission ID before sending (1–128 ASCII letters, digits,
 `.`, `_` or `-`). For parallel workers, omit `--wait` and retain each pane,

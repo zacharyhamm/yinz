@@ -234,7 +234,7 @@ view!(Restart<'a> => provider::AgentRestart {
 view!(Input<'a> => provider::AgentInput {
     clear_key: &'a str, submit_key: &'a str, submit_delay_ms: u64, paste_prefix: &'a str,
     command_prefixes: Vec<&'a str>, newline: &'a str
-} private { slash_commands, reset_command });
+} private { slash_commands, reset_command, mid_turn, clear_key_mid_turn });
 choices!(HookBase => provider::AgentHookBase { Config, Home });
 view!(Artifact<'a> => provider::AgentHookArtifact {
     base: HookBase, path: &'a str, content: &'a str, marker: &'a str, executable: bool

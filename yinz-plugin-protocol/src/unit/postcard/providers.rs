@@ -3,7 +3,7 @@ use super::*;
 use crate::{decode_command, prepare_provider_event, PROVIDER_FIELDS};
 use v1::{HostMessage, Operation};
 use yinz_types::{
-    agent::provider::AgentProvider,
+    agent::provider::{AgentProvider, MidTurnInput},
     data::{CommandType, Event, PluginCommand},
 };
 
@@ -18,7 +18,10 @@ pub(super) fn provider() -> AgentProvider {
             "permission_env": {"skip": {"AGENT_ASK": "0"}},
             "permission_descriptions": {}
         },
-        "input": {"slash_commands": true, "reset_command": "/new"}
+        "input": {
+            "slash_commands": true, "reset_command": "/new",
+            "mid_turn": "queued", "clear_key_mid_turn": true
+        }
     }))
     .unwrap()
 }
@@ -166,6 +169,45 @@ fn provider_environment_survives_only_revisions_that_declare_it() -> Result<()> 
     Ok(())
 }
 
+/// Either kind of field alone is negotiated, and one that is lost refuses the registration.
+#[test]
+fn provider_mid_turn_input_alone_is_negotiated() -> Result<()> {
+    let session = session();
+    let mut joins = plain();
+    joins.input.as_mut().unwrap().mid_turn = Some(MidTurnInput::Joins);
+    for (index, (codec, carries)) in codecs()?.into_iter().enumerate() {
+        let list = event(false, false, vec![joins.clone()]);
+        assert_eq!(
+            delivered(&codec, &list)?,
+            Event::AgentProvidersChanged(vec![if carries { joins.clone() } else { plain() }]),
+            "codec {index}"
+        );
+        let call = v1::HostCall {
+            exchange_id: 3,
+            actor: Some(None),
+            permission_id: None,
+            command: PluginCommand::RegisterAgentProvider(joins.clone()).into(),
+        };
+        match codec.prepare_callback(&session, call, v1::MAX_FRAME) {
+            Ok((_, frame)) => {
+                assert!(carries, "codec {index}");
+                let Response::HostCall(received) = codec.decode_response(&frame[4..])? else {
+                    panic!()
+                };
+                assert_eq!(
+                    codec.pending(&session, received.command).decode()?,
+                    PluginCommand::RegisterAgentProvider(joins.clone())
+                );
+            },
+            Err(error) => {
+                assert!(!carries, "codec {index}: {error:#}");
+                assert!(format!("{error:#}").contains("mid_turn"), "{error:#}");
+            },
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn a_registration_that_would_lose_one_new_field_is_refused() -> Result<()> {
     let session = session();
@@ -250,8 +292,13 @@ fn provider_environment_reaches_json_runners_that_announce_it() -> Result<()> {
             let list = reply.reply.unwrap();
             assert_eq!(list, v1::json!([expected]));
             assert_eq!(list[0]["launch"].get("model_env").is_some(), announced);
-            for field in ["slash_commands", "reset_command"] {
-                assert_eq!(list[0]["input"].get(field).is_some(), announced);
+            for field in [
+                "slash_commands",
+                "reset_command",
+                "mid_turn",
+                "clear_key_mid_turn",
+            ] {
+                assert_eq!(list[0]["input"].get(field).is_some(), announced, "{field}");
             }
         }
     }

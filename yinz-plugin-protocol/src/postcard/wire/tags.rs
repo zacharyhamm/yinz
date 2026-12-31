@@ -472,6 +472,7 @@ tags!(LayoutError { Kdl = 0, Syntax = 1 });
 tags!(LoadState { Unloaded = 0, Loading = 1, PermissionPending = 2, Ready = 3, Failed = 4 });
 tags!(Machine { CurrentServer = 0, Local = 1, Remote = 2 });
 tags!(MenuPane { Terminal = 0, Plugin = 1 });
+tags!(MidTurn { Joins = 0, Queued = 1 });
 tags!(Mode {
     Normal = 0,
     Locked = 1,

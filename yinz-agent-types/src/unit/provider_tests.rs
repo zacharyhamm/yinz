@@ -368,3 +368,43 @@ fn command_declarations_are_optional_validated_and_omitted_when_unset() {
         assert!(error.contains("reset command"), "{command:?}: {error}");
     }
 }
+
+#[test]
+fn provider_mid_turn_input_is_optional_validated_and_omitted_when_unset() {
+    let mut descriptor = fixture("provider-test-mid-turn");
+    descriptor.input = Some(AgentInput::default());
+    assert!(!descriptor.has_negotiated_fields());
+    let json = serde_json::to_value(&descriptor).unwrap();
+    for field in ["mid_turn", "clear_key_mid_turn"] {
+        assert!(json["input"].get(field).is_none(), "{field}");
+    }
+    for (name, mode) in [
+        ("joins", MidTurnInput::Joins),
+        ("queued", MidTurnInput::Queued),
+    ] {
+        for clear in [false, true] {
+            let input: AgentInput = serde_json::from_value(
+                serde_json::json!({"mid_turn": name, "clear_key_mid_turn": clear}),
+            )
+            .unwrap();
+            assert_eq!(
+                (input.mid_turn, input.clear_key_mid_turn),
+                (Some(mode), clear)
+            );
+            descriptor.input = Some(input);
+            descriptor.validate().unwrap();
+            assert!(descriptor.has_negotiated_fields());
+            let json = serde_json::to_string(&descriptor).unwrap();
+            assert_eq!(
+                serde_json::from_str::<AgentProvider>(&json).unwrap(),
+                descriptor
+            );
+        }
+    }
+    descriptor.input.as_mut().unwrap().mid_turn = None;
+    let error = descriptor.validate().unwrap_err();
+    assert!(error.contains("requires mid_turn"), "{error}");
+    descriptor.clear_negotiated_fields();
+    assert_eq!(descriptor.input, Some(AgentInput::default()));
+    assert!(serde_json::from_str::<AgentInput>(r#"{"mid_turn":"both"}"#).is_err());
+}

@@ -23,8 +23,8 @@ impl super::AgentController {
         let status_available = readiness.status_available();
         let prompt_supported = readiness.prompt_supported();
         let cwd = agent.cwd.clone().or_else(|| host.terminal_cwd(pane_id));
-        let works_in_editor = agent.state == AgentState::Busy
-            && Provider::for_kind(&agent.kind).accepts_input_while_busy();
+        let mid_turn = MidTurn::registered(&agent.kind);
+        let works_in_editor = agent.state == AgentState::Busy && mid_turn.accepted();
         // An accepted turn has its own identity. While the agent works, its unknown outcome
         // does not keep anyone from steering; once idle, it still needs attention.
         let claims_editor =
@@ -46,6 +46,11 @@ impl super::AgentController {
         } else if self.claude_steering(pane_id, &agent) {
             (!self.claude_steering_composer(host, pane_id))
                 .then_some(NotReadyReason::UnconsumedInput)
+        } else if mid_turn.declared()
+            && self.beside_turn(pane_id, &agent)
+            && self.input_consumed(host, pane_id, &agent)
+        {
+            None
         } else if (readiness.provisional_lifecycle
             && !providers::startup_composer(host, pane_id, &agent.kind, true))
             || !(self.agent_lifecycle.get(&pane_id).is_some_and(|lifecycle| {
@@ -218,11 +223,14 @@ impl super::AgentController {
         host: &impl AgentHost,
         pane: PaneId,
         agent: &AgentInfo,
+        mid_turn: MidTurn,
         now: Instant,
     ) -> bool {
-        Provider::for_kind(&agent.kind).accepts_input_while_busy()
+        mid_turn.accepted()
             && match agent.state {
                 AgentState::Busy => true,
+                // Yinz cannot tell a plugin agent's editor from its dialog.
+                AgentState::Waiting if mid_turn.declared() => false,
                 AgentState::Waiting => {
                     self.agent_lifecycle.get(&pane).is_some_and(|lifecycle| {
                         now.saturating_duration_since(lifecycle.last_report) >= DIALOG_DRAW_TIME
@@ -230,6 +238,40 @@ impl super::AgentController {
                 },
                 _ => false,
             }
+    }
+
+    /// Whether a prompt written now lands beside a turn: one that runs, or one the agent may
+    /// still start for queued text although it reports idle.
+    pub(in crate::controller) fn beside_turn(&self, pane: PaneId, agent: &AgentInfo) -> bool {
+        agent.state == AgentState::Busy
+            || self
+                .agent_controls
+                .iter()
+                .any(|pending| pending.pane == pane && pending.awaits_take_up())
+    }
+
+    /// Whether everything written to the pane is known to have left the editor. Prompts Yinz
+    /// submitted and dialog answers it tracked are no draft, even before a report confirms them.
+    pub(in crate::controller) fn input_consumed(
+        &self,
+        host: &impl AgentHost,
+        pane: PaneId,
+        agent: &AgentInfo,
+    ) -> bool {
+        let revision = host.agent_input_revision(pane);
+        self.agent_lifecycle
+            .get(&pane)
+            .is_some_and(|lifecycle| lifecycle.input_revision == Some(revision))
+            || self.agent_controls.iter().any(|pending| {
+                pending.pane == pane
+                    && pending.awaits_take_up()
+                    && pending.input_revision == revision
+            })
+            || self.agent_dialog_inputs.get(&pane).is_some_and(|input| {
+                input.kind == agent.kind
+                    && input.conversation == agent.session_id
+                    && input.input_revision == revision
+            })
     }
 
     pub(super) fn claude_steering_composer(&self, host: &impl AgentHost, pane: PaneId) -> bool {

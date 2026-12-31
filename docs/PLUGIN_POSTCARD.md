@@ -348,10 +348,12 @@ A watch requires a delivery path for the initiating role.
 ### Agent provider fields
 
 A provider's `model_env`, `effort_env` and `permission_env` templates and its
-`slash_commands` and `reset_command` input declarations need
+`slash_commands`, `reset_command`, `mid_turn` and `clear_key_mid_turn` input
+settings need
 [AgentProviderV2](../yinz-plugin-protocol/src/postcard/wire/events/providers.rs).
-It appends three ordered maps to the launch record, then a boolean and an
-optional string to the input record. It changes nothing else.
+It appends three ordered maps to the launch record. To the input record it
+appends a boolean, an optional string, an optional mode (tag 0 `joins`, tag 1
+`queued`) and a boolean, in the order above. It changes nothing else.
 
 | Family | Revision with these fields | Layout |
 |---|---|---|
