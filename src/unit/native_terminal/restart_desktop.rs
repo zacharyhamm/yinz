@@ -24,18 +24,13 @@
 //!
 //! Run with (Linux, `sway`, `Xwayland` and `wl-clipboard` on PATH):
 //! `cargo x test -- -p yinz --run-ignored only -j 2
-//!  -E 'binary(yinz) & test(/^live_update::tests::client_update_real::restart_desktop::/)'
+//!  -E 'binary(yinz) & test(/^(live_update::tests::client_update_real::restart_desktop|desktop_fixture)::/)'
 //!  --no-tests fail`
-//!
-//! `desktop_fixture.rs` is mounted here too, so the filter also selects this tree's copy of the
-//! fixture's own ignored regression.
-#[path = "desktop_fixture.rs"]
-mod desktop_fixture;
 
 use super::native_restart::{grant_of, shim_binary, Event, Restart, Stage};
 use super::*;
+use crate::desktop_fixture::Desktop;
 use crate::live_update::journal::Phase;
-use desktop_fixture::Desktop;
 use yinz_client::update::resume::{BoundRecord, Direction};
 use yinz_native_terminal::clipboard_fixture::{
     self as fx, FixtureBinding, LeaseState, PublisherLease,

@@ -2,9 +2,7 @@
 //! 0700 runtime directory, and optionally a rootful Xwayland on it as an independent X server.
 //! Every process is killed and reaped when the desktop is dropped.
 //!
-//! Mounted in two test trees: the `native_terminal` suites and, for the real-process restart
-//! cases, `client_update_real::restart_desktop` in the `yinz` binary's unit tests. Its imports
-//! are explicit so it compiles in both.
+//! Shared by the `native_terminal` clipboard suites and the `yinz` binary's restart and SSH tests.
 use std::{
     fs,
     os::{

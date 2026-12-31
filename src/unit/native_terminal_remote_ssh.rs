@@ -11,11 +11,6 @@
 //!
 //! The `sequential_ssh` module name routes the tests to the root binary's remote suite.
 
-#[cfg(target_os = "linux")]
-#[path = "native_terminal/desktop_fixture.rs"]
-#[expect(dead_code, reason = "the SSH window only needs the Wayland desktop")]
-mod desktop_fixture;
-
 #[path = "continuous_typing_metrics.rs"]
 mod continuous_typing_metrics;
 
@@ -753,7 +748,7 @@ while True:
     #[test]
     #[ignore = "requires the Docker SSH fixture, sway, grim and ImageMagick"]
     fn local_config_reload() {
-        use super::desktop_fixture::{bounded_output, Desktop};
+        use crate::desktop_fixture::{bounded_output, Desktop};
         let _lease = fixture();
         let desktop = Desktop::sway("config");
         let guest = Far::new();
@@ -821,11 +816,13 @@ while True:
                     String::from_utf8_lossy(&shot.stderr)
                 );
                 let rgb = shot.stdout.splitn(4, |b| *b == b'\n').nth(3).unwrap();
+                let (pixels, _) = rgb.as_chunks::<3>();
                 // A majority of the private screen must show the requested solid image.
-                rgb.chunks_exact(3)
+                pixels
+                    .iter()
                     .filter(|p| p[channel] > 180 && p[(channel + 1) % 3] < 90)
                     .count()
-                    > rgb.len() / 6
+                    > pixels.len() / 2
             });
         };
         visible("initial red", 0);

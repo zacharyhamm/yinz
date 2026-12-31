@@ -755,7 +755,7 @@ uses `strip` from binutils.
 
 ```sh
 cargo x test -- -p yinz --test native_terminal --run-ignored only -j 4 -E 'test(/native_clipboard_publisher_/)' --no-tests fail
-cargo x test -- -p yinz --run-ignored only -j 2 -E 'binary(yinz) & test(/^live_update::tests::client_update_real::restart_desktop::/)' --no-tests fail
+cargo x test -- -p yinz --run-ignored only -j 2 -E 'binary(yinz) & test(/^(live_update::tests::client_update_real::restart_desktop|desktop_fixture)::/)' --no-tests fail
 ```
 
 ## Upstream source

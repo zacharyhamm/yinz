@@ -8,6 +8,9 @@ mod agent_report;
 mod builtin_packaging;
 mod builtin_sdk_runner;
 mod commands;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "unit/native_terminal/desktop_fixture.rs"]
+mod desktop_fixture;
 mod live_update;
 #[cfg(feature = "native-terminal")]
 mod native_remote;
