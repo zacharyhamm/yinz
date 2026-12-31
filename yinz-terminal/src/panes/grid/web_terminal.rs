@@ -85,7 +85,11 @@ impl Grid {
         };
         let restore_tabstops = |vt: &mut String| -> Option<()> {
             vt.push_str("\x1b[3g");
-            for stop in self.horizontal_tabstops.range(..self.width) {
+            for stop in self
+                .horizontal_tabstops
+                .iter()
+                .take_while(|&x| x < self.width)
+            {
                 write!(vt, "\x1b[{}G\x1bH", stop + 1).ok()?;
             }
             Some(())

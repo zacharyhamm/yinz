@@ -42,7 +42,7 @@ fn native_disabled_styled_underlines_keep_default_color() {
         underline_color: Some(AnsiCode::NamedColor(NamedColor::Red)),
         ..DEFAULT_STYLES
     };
-    let cell = wire_cell(&TerminalCharacter::new('x'), styles, Some(&palette), false);
+    let cell = wire_style(styles, Some(&palette), false);
     assert_eq!(WireColor::unpack(cell.underline_color), WireColor::Default);
 }
 

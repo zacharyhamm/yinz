@@ -19,6 +19,7 @@ yinz-terminal = { path = "../yinz-terminal", version = "0.1.8-alpha.2" }
 ansi_term = { workspace = true }
 kasuari = { version = "0.4.12", default-features = false }
 log = { workspace = true }
+rustc-hash = "2.1.3"
 serde = { workspace = true }
 serde_json = { workspace = true }
 unicode-width = { workspace = true }

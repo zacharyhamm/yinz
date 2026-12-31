@@ -765,10 +765,10 @@ impl<'a> CellEncoder<'a> {
     }
 
     /// The chunk's cells from its first column, one per column.
-    fn encode(
+    fn encode<'cells>(
         &mut self,
         chunk: &CharacterChunk,
-        layout: &NativeLayout<'_>,
+        layout: &'cells NativeLayout<'_>,
         cluster: &mut dyn FnMut(&str) -> Option<u32>,
         link: &mut dyn FnMut(&crate::panes::LinkIdentity<'_>) -> u8,
     ) -> Vec<WireCell> {
@@ -777,6 +777,39 @@ impl<'a> CellEncoder<'a> {
             .as_deref()
             .or(self.handler)
             .filter(|_| self.sends_links);
+        let highlights = chunk.selection_and_colors();
+        // Only a nonempty selection can change the same pen's colors between columns.
+        let reuse = highlights.iter().all(|h| h.selection.is_empty());
+        let mut previous: Option<(&RcCharacterStyles, WireCell)> = None;
+        let mut style_at = |character: &'cells TerminalCharacter, column| {
+            if let Some((last, style)) = previous
+                && last.ptr_eq(&character.styles)
+            {
+                return style;
+            }
+            let selected = adjust_styles_for_possible_selection(
+                highlights,
+                chunk.application_styles(*character.styles),
+                chunk.y,
+                column,
+            );
+            let default_background = uses_default_background(chunk, character, &selected, column);
+            let styles = adjust_styles_for_custom_bg_fg(
+                selected,
+                chunk.pane_default_fg,
+                chunk.pane_default_bg,
+            );
+            let mut style = wire_style(styles, chunk.changed_colors.as_ref(), true);
+            // A theme's default background arrives as a concrete color. Mark it
+            // so a see-through native background still treats it as default.
+            if default_background && WireColor::unpack(style.bg) != WireColor::Default {
+                style.attrs |= ATTR_THEME_BACKGROUND;
+            }
+            if reuse {
+                previous = Some((&character.styles, style));
+            }
+            style
+        };
         let mut cells = Vec::new();
         for unit in &layout.units {
             let members = &layout.cells[unit.start..unit.end];
@@ -786,24 +819,11 @@ impl<'a> CellEncoder<'a> {
             let mut col = unit.column;
             for (offset, character) in members.iter().enumerate() {
                 let width = character.width();
-                let selected = adjust_styles_for_possible_selection(
-                    chunk.selection_and_colors(),
-                    chunk.application_styles(*character.styles),
-                    chunk.y,
-                    col,
-                );
-                let default_background = uses_default_background(chunk, character, &selected, col);
-                let styles = adjust_styles_for_custom_bg_fg(
-                    selected,
-                    chunk.pane_default_fg,
-                    chunk.pane_default_bg,
-                );
-                let mut cell = wire_cell(character, styles, chunk.changed_colors.as_ref(), true);
-                // A theme's default background arrives as a concrete color; mark it
-                // so a see-through native background still treats it as default.
-                if default_background && WireColor::unpack(cell.bg) != WireColor::Default {
-                    cell.attrs |= ATTR_THEME_BACKGROUND;
-                }
+                let mut cell = WireCell {
+                    ch: character.character as u32,
+                    width: width.min(u8::MAX as usize) as u8,
+                    ..style_at(character, col)
+                };
                 if character.character == PLACEHOLDER {
                     // Native clients take the image as placements; the cell, and its
                     // diacritics, would only draw a fallback glyph.
@@ -851,31 +871,13 @@ impl<'a> CellEncoder<'a> {
             // in, with only its background: the receiver rewrites only the cells in
             // row records, so these would otherwise keep an earlier frame's text,
             // clusters and links.
-            let character = &layout.cells[fill.clipped];
-            let selected = adjust_styles_for_possible_selection(
-                chunk.selection_and_colors(),
-                chunk.application_styles(*character.styles),
-                chunk.y,
-                fill.column,
-            );
-            let default_background =
-                uses_default_background(chunk, character, &selected, fill.column);
-            let styles = adjust_styles_for_custom_bg_fg(
-                selected,
-                chunk.pane_default_fg,
-                chunk.pane_default_bg,
-            );
-            let mut blank = WireCell {
-                bg: wire_color(substitute_changed_color(
-                    styles.background,
-                    chunk.changed_colors.as_ref(),
-                )),
+            let style = style_at(&layout.cells[fill.clipped], fill.column);
+            let blank = WireCell {
+                bg: style.bg,
+                attrs: (style.attrs & ATTR_THEME_BACKGROUND)
+                    | style.button().map_or(0, ButtonCell::attrs),
                 ..WireCell::BLANK
             };
-            blank.attrs |= styles.button.map_or(0, ButtonCell::attrs);
-            if default_background && WireColor::unpack(blank.bg) != WireColor::Default {
-                blank.attrs |= ATTR_THEME_BACKGROUND;
-            }
             cells.extend(std::iter::repeat_n(blank, fill.count));
         }
         cells
@@ -2409,14 +2411,12 @@ fn wire_attrs(styles: &CharacterStyles, styled_underlines: bool) -> u16 {
 }
 
 #[inline]
-fn wire_cell(
-    t_character: &TerminalCharacter,
+fn wire_style(
     styles: CharacterStyles,
     chunk_changed_colors: Option<&[Option<AnsiCode>; 256]>,
     styled_underlines: bool,
 ) -> WireCell {
     WireCell {
-        ch: t_character.character as u32,
         fg: wire_color(substitute_changed_color(
             styles.foreground,
             chunk_changed_colors,
@@ -2434,8 +2434,7 @@ fn wire_cell(
             WireColor::Default.pack()
         },
         attrs: wire_attrs(&styles, styled_underlines),
-        width: t_character.width().min(u8::MAX as usize) as u8,
-        link: LINK_NONE,
+        ..WireCell::BLANK
     }
 }
 

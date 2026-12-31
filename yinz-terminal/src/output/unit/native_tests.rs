@@ -186,6 +186,72 @@ fn native_cells_mark_only_a_theme_default_background() {
 }
 
 #[test]
+fn native_shared_theme_styles_respect_selection_columns_and_wide_cells() {
+    use yinz_types::agent::theme::*;
+    use yinz_types::position::Position;
+
+    let snapshot = AgentThemeSnapshot {
+        availability: Availability::Available,
+        definitions: vec![Definition {
+            token: "background".into(),
+            channel: Channel::Background,
+            color: SourceColor::Index(42),
+            pair: None,
+            target: Some(Role::Background.into()),
+        }],
+        ..AgentThemeSnapshot::pending("codex")
+    };
+    let button = ButtonCell::default();
+    let styles: RcCharacterStyles = CharacterStyles {
+        background: Some(AnsiCode::ColorIndex(42)),
+        bold: Some(AnsiCode::On),
+        button: Some(button),
+        ..DEFAULT_STYLES
+    }
+    .into();
+    let cells = "a界bc"
+        .chars()
+        .map(|ch| TerminalCharacter::new_styled(ch, styles.clone()))
+        .collect();
+    let mut chunk = CharacterChunk::new(cells, 0, 0);
+    chunk.agent_theme = Some(Rc::new(crate::agent_theme::SourcePalette::new(
+        Some(snapshot),
+        Default::default(),
+    )));
+    // The cut wide cell takes only the shared background and button.
+    let (clipped, text) = native_chunk(chunk.clone(), Size { cols: 2, rows: 1 });
+    assert_eq!(text, ["a", " "]);
+    assert!(clipped[0].has(ATTR_BOLD));
+    assert_eq!(clipped[1].bg, clipped[0].bg);
+    assert_eq!(clipped[1].attrs, ATTR_THEME_BACKGROUND | button.attrs());
+
+    for end in [3, 4] {
+        let mut selection = Selection::default();
+        selection.set_start_and_end_positions(Position::new(0, 3), Position::new(0, end));
+        chunk.selection_and_colors = vec![HighlightSelection {
+            selection,
+            bg: Some(AnsiCode::RgbCode((1, 2, 3))),
+            fg: None,
+            bold: false,
+            italic: false,
+            underline: false,
+            layer: HighlightLayer::Hint,
+        }];
+        let (row, text) = native_chunk(chunk.clone(), WIDE);
+        assert_eq!(text, ["a", "界", " ", "b", "c"]);
+        for (column, cell) in row.iter().enumerate() {
+            let selected = end == 4 && column == 3;
+            assert_eq!(cell.has(ATTR_THEME_BACKGROUND), !selected);
+            if selected {
+                assert_eq!(WireColor::unpack(cell.bg), WireColor::Rgb(1, 2, 3));
+            } else {
+                assert_eq!(cell.bg, row[0].bg);
+            }
+        }
+    }
+}
+
+#[test]
 fn native_and_ansi_clients_receive_the_same_composed_cells() {
     let native = ClientId::new(1);
     let ansi = ClientId::new(2);
@@ -1021,11 +1087,13 @@ fn ui_cells(text: &str) -> Vec<TerminalCharacter> {
 }
 
 fn native_row(cells: Vec<TerminalCharacter>, size: Size) -> (Vec<WireCell>, Vec<String>) {
+    native_chunk(CharacterChunk::new(cells, 0, 0), size)
+}
+
+fn native_chunk(chunk: CharacterChunk, size: Size) -> (Vec<WireCell>, Vec<String>) {
     let client = ClientId::new(1);
     let mut output = Output::default();
-    output
-        .client_character_chunks
-        .insert(client, vec![CharacterChunk::new(cells, 0, 0)]);
+    output.client_character_chunks.insert(client, vec![chunk]);
     let mut states = HashMap::from([(client, NativeRenderState::default())]);
     let sizes = HashMap::from([(client, size)]);
     let frames = output.serialize_native(&mut states, &sizes, &HashMap::new());

@@ -242,10 +242,82 @@ fn right_margin_tabs_use_the_visible_column_during_a_pending_wrap() {
     let mut grid = create_grid_with_size_and_raw(3, 9, b"123456789\x1b[ZX");
     assert_eq!(viewport_texts(&grid), ["X23456789"]);
     feed_bytes(&mut grid, b"\r123456789\x1b[g");
-    assert!(!grid.horizontal_tabstops.contains(&8));
+    assert_eq!(grid.horizontal_tabstops.iter().next(), None);
     feed_bytes(&mut grid, b"\r123456789\x1bH");
-    assert!(grid.horizontal_tabstops.contains(&8));
-    assert!(!grid.horizontal_tabstops.contains(&9));
+    assert!(grid.horizontal_tabstops.iter().eq([8]));
+}
+
+#[test]
+fn tab_stops_reset_on_width_change_and_terminal_reset() {
+    let mut grid = create_grid_with_size_and_raw(3, 16, b"\x1b[3g\x1b[4G\x1bH\r");
+    grid.change_size(4, 16);
+    assert!(grid.horizontal_tabstops.iter().eq([3]));
+    // Terminal panes resize with this, which wraps the text again.
+    grid.force_change_size(5, 16);
+    assert!(grid.horizontal_tabstops.iter().eq([3]));
+    grid.change_size(4, 24);
+    assert!(grid.horizontal_tabstops.iter().eq([8, 16, 24]));
+    feed_bytes(&mut grid, b"\x1b[3g\x1bc\t");
+    assert_eq!(grid.cursor.x, 8);
+}
+
+/// A pane that only moves is laid out again at the size it has, and its program is not told.
+#[test]
+fn a_layout_at_the_same_size_keeps_margins_and_tab_stops_on_both_screens() {
+    for screen in ["", "\x1b[?1049h"] {
+        let mut grid = create_grid_with_size_and_raw(4, 16, screen.as_bytes());
+        feed_bytes(
+            &mut grid,
+            b"\x1b[3g\x1b[4G\x1bH\x1b[4;1Hstatus\x1b[1;3r\x1b[H1\r\n2\r\n3",
+        );
+        grid.force_change_size(4, 16);
+        feed_bytes(&mut grid, b"\r\n4");
+        assert_eq!(
+            viewport_texts(&grid),
+            ["2", "3", "4", "status"],
+            "{screen:?}"
+        );
+        assert!(grid.horizontal_tabstops.iter().eq([3]), "{screen:?}");
+    }
+}
+
+#[test]
+fn widening_the_alternate_screen_gives_only_the_new_columns_default_tab_stops() {
+    let mut grid = create_grid_with_size_and_raw(4, 20, b"\x1b[?1049h");
+    grid.force_change_size(4, 40);
+    for expected in [8, 16, 24, 32, 39] {
+        feed_bytes(&mut grid, b"\t");
+        assert_eq!(grid.cursor.x, expected);
+    }
+
+    // The program moved its stops. Column 16 is new, and 8 is not.
+    let mut grid = create_grid_with_size_and_raw(4, 16, b"\x1b[3g\x1b[4G\x1bH\x1b[?1049h");
+    grid.force_change_size(4, 24);
+    assert!(grid.horizontal_tabstops.iter().eq([3, 16, 24]));
+    // A stop cleared there stays cleared when the pane is narrow for a while.
+    feed_bytes(&mut grid, b"\x1b[17G\x1b[g");
+    grid.force_change_size(4, 10);
+    grid.force_change_size(4, 24);
+    assert!(grid.horizontal_tabstops.iter().eq([3, 24]));
+    // Back at the first width, as after a zoom, the shell still has its own stops.
+    grid.force_change_size(4, 16);
+    feed_bytes(&mut grid, b"\x1b[?1049l\r\t");
+    assert_eq!(grid.cursor.x, 3);
+    feed_bytes(&mut grid, b"\t");
+    assert_eq!(grid.cursor.x, 15);
+}
+
+#[test]
+fn leaving_the_alternate_screen_drops_its_margins_and_keeps_tab_stops() {
+    let mut grid = create_grid_with_size_and_raw(4, 16, b"\x1b[3g\x1b[4G\x1bH");
+    feed_bytes(&mut grid, b"\x1b[?1049h\x1b[2;3r\x1b[?1049l");
+    assert_eq!(grid.scroll_region, (0, 3));
+    assert!(grid.horizontal_tabstops.iter().eq([3]));
+    // The columns that the pane gained meanwhile have stops as well.
+    feed_bytes(&mut grid, b"\x1b[?1049h");
+    grid.force_change_size(4, 24);
+    feed_bytes(&mut grid, b"\x1b[?1049l");
+    assert!(grid.horizontal_tabstops.iter().eq([8, 16, 24]));
 }
 
 #[test]
@@ -1784,6 +1856,25 @@ fn newline_past_the_viewport_takes_no_background() {
             }),
             "row {y}"
         );
+    }
+}
+
+#[test]
+fn a_tab_past_the_text_takes_no_styles() {
+    let blue = Some(AnsiCode::ColorIndex(4));
+    for tab in ["\t", "\x1b[I"] {
+        // The columns that an erase colored keep that color.
+        for (erase, gap) in [("", Some(AnsiCode::Reset)), ("\x1b[2K", blue)] {
+            let text = format!("\x1b[48;5;4m{erase}\x1b[4mA{tab}B");
+            let grid = create_grid_with_size_and_raw(2, 16, text.as_bytes());
+            for (x, cell) in grid.viewport[0].columns.iter().take(9).enumerate() {
+                let printed = x == 0 || x == 8;
+                let background = if printed { blue } else { gap };
+                assert_eq!(cell.styles.background, background, "{text:?} at {x}");
+                let underlined = matches!(cell.styles.underline, Some(AnsiCode::Underline(_)));
+                assert_eq!(underlined, printed, "{text:?} at {x}");
+            }
+        }
     }
 }
 

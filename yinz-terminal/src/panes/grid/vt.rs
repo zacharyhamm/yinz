@@ -60,7 +60,7 @@ impl Perform for Grid {
             },
             9 => {
                 // tab
-                self.advance_to_next_tabstop(self.cursor.pending_styles.clone());
+                self.advance_to_next_tabstop();
             },
             10..=12 => {
                 // 0a, newline

@@ -120,9 +120,37 @@ fn intersections_keep_foreground_precedence_and_chrome_background() {
     for colors in [(selected, None), (None, selected)] {
         let first = BoundarySymbol::new(boundary_type::HORIZONTAL).color(colors.0, chrome);
         let second = BoundarySymbol::new(boundary_type::VERTICAL).color(colors.1, chrome);
-        let combined = combine_symbols(first, second).unwrap();
+        let mut boundaries = Boundaries::new(Viewport::default());
+        let at = Coordinates::new(1, 1);
+        boundaries.merge_symbol(at, first);
+        boundaries.merge_symbol(at, second);
+        let combined = boundaries.boundary_characters[&at];
         assert_eq!(combined.boundary_type, boundary_type::CROSS);
         assert_eq!(combined.color, selected);
         assert_eq!(combined.background, chrome.map(|(_, bg)| bg));
+    }
+}
+
+#[test]
+fn the_first_color_wins_a_tie_at_every_intersection() {
+    use boundary_type::*;
+    let types = [
+        VERTICAL,
+        HORIZONTAL,
+        TOP_LEFT,
+        TOP_RIGHT,
+        BOTTOM_LEFT,
+        BOTTOM_RIGHT,
+    ];
+    let color = |red| Some((PaletteColor::Rgb((red, 0, 0)), 10));
+    for first in types {
+        for second in types {
+            let mut boundaries = Boundaries::new(Viewport::default());
+            let at = Coordinates::new(1, 1);
+            boundaries.merge_symbol(at, BoundarySymbol::new(first).color(color(1), None));
+            boundaries.merge_symbol(at, BoundarySymbol::new(second).color(color(2), None));
+            let combined = boundaries.boundary_characters[&at];
+            assert_eq!(combined.color, color(1), "{first} then {second}");
+        }
     }
 }

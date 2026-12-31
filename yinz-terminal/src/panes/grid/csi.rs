@@ -263,7 +263,7 @@ impl Grid {
             'I' => {
                 // Each stop is at least one column further.
                 for _ in 0..next_param_or(&mut params_iter, 1).min(self.width) {
-                    self.advance_to_next_tabstop(self.cursor.pending_styles.clone());
+                    self.advance_to_next_tabstop();
                 }
             },
             'q' => {
@@ -424,7 +424,10 @@ impl Grid {
                         self.invalidate_scroll_offset();
                         self.enter_row(RowEntry::Settled);
                         self.clear_viewport_before_rendering = true;
-                        self.force_change_size(self.height, self.width); // the alternative_viewport might have been of a different size...
+                        // The alternative viewport might have been of a different size, and the
+                        // margins of the program that left would confine the shell.
+                        self.force_change_size(self.height, self.width);
+                        self.set_scroll_region_to_viewport_size();
                         self.mark_for_rerender();
                     },
                     25 => {

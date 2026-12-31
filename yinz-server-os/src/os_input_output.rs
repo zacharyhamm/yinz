@@ -39,7 +39,9 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     process::Command,
-    sync::{Arc, Condvar, LockResult, Mutex, MutexGuard},
+    sync::{
+        Arc, Condvar, LockResult, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard,
+    },
     time::{Duration, Instant},
 };
 
@@ -987,7 +989,8 @@ type PtyResizeObserver = Arc<std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>>;
 #[derive(Clone)]
 pub struct ServerOsInputOutput {
     pty_backend: PtyBackendImpl,
-    client_senders: Arc<Mutex<HashMap<ClientId, ClientSender>>>,
+    // Sends share the registry. Lifecycle transitions must exclude in-flight enqueues.
+    client_senders: Arc<RwLock<HashMap<ClientId, ClientSender>>>,
     /// Writer threads that have not finished draining yet. See `LiveWriters`.
     live_writers: Arc<LiveWriters>,
     cached_resizes: Arc<Mutex<Option<BTreeMap<TerminalId, CachedResize>>>>,
@@ -1035,8 +1038,14 @@ impl ServerOsInputOutput {
         })
     }
 
-    fn lock_client_senders(&self) -> MutexGuard<'_, HashMap<ClientId, ClientSender>> {
-        self.client_senders.lock().unwrap_or_else(|poisoned| {
+    fn read_client_senders(&self) -> RwLockReadGuard<'_, HashMap<ClientId, ClientSender>> {
+        self.recover_client_senders(self.client_senders.read())
+    }
+    fn write_client_senders(&self) -> RwLockWriteGuard<'_, HashMap<ClientId, ClientSender>> {
+        self.recover_client_senders(self.client_senders.write())
+    }
+    fn recover_client_senders<G>(&self, result: LockResult<G>) -> G {
+        result.unwrap_or_else(|poisoned| {
             // HashMap remains valid after an interrupted operation. Each sender
             // recovers its own queue before using its possibly interrupted state.
             let senders = poisoned.into_inner();
@@ -1047,7 +1056,7 @@ impl ServerOsInputOutput {
     }
     /// The client's writer queue, cloned out so the registry is not held while it is inspected.
     fn client_queue(&self, client_id: ClientId) -> Option<Arc<CoalescingSendQueue>> {
-        self.lock_client_senders()
+        self.read_client_senders()
             .get(&client_id)
             .map(|sender| sender.queue.clone())
     }
@@ -1955,7 +1964,7 @@ impl ClientTransport for ServerOsInputOutput {
         // Keep lookup and enqueue atomic with replacement/removal. Callbacks may
         // reenter the registry, so run them only after releasing its guard.
         let pending = self
-            .lock_client_senders()
+            .read_client_senders()
             .get(&client_id)
             .map(|sender| sender.queue.push_deferred(msg));
         match pending {
@@ -1990,7 +1999,7 @@ impl ClientTransport for ServerOsInputOutput {
     }
     fn abort_native_drain(&self, client: ClientId, observed: Option<Instant>) -> bool {
         use std::os::fd::AsRawFd;
-        let senders = self.lock_client_senders();
+        let senders = self.write_client_senders();
         let Some(sender) = senders.get(&client) else {
             return true;
         };
@@ -2008,7 +2017,7 @@ impl ClientTransport for ServerOsInputOutput {
     }
     fn classify_provisional(&self, client: ClientId) -> Result<yinz_bus::native_update::Transport> {
         use std::os::fd::AsRawFd;
-        let senders = self.lock_client_senders();
+        let senders = self.write_client_senders();
         let sender = senders.get(&client).context("no provisional writer")?;
         let fd = sender.stream_fd.try_clone();
         let queue = sender.queue.clone();
@@ -2080,7 +2089,7 @@ impl ClientTransport for ServerOsInputOutput {
         // A refused predecessor keeps its original read half and writer entry for its
         // cumulative ACKs. Other superseded readers must wake and retire their own state.
         let removed: Vec<_> = {
-            let mut senders = self.lock_client_senders();
+            let mut senders = self.write_client_senders();
             let mut removed: Vec<_> = senders
                 .extract_if(|owner, sender| {
                     owner.get() == client_id.get()
@@ -2103,7 +2112,7 @@ impl ClientTransport for ServerOsInputOutput {
     fn remove_client(&mut self, client_id: ClientId) -> Result<()> {
         // Dropped after the registry is released: closing the queue runs any armed
         // render-ready callback.
-        let sender = self.lock_client_senders().remove(&client_id);
+        let sender = self.write_client_senders().remove(&client_id);
         if let Some(sender) = sender {
             // Order matters: dropping `sender` closes the queue so the writer
             // thread drains and sends its final `Exit`, and `shutdown_reads`
@@ -2127,7 +2136,7 @@ impl ClientTransport for ServerOsInputOutput {
         // Provisional writers are hard-aborted by their owner and do not
         // participate in ordinary output drain.
         let queues: Vec<_> = self
-            .lock_client_senders()
+            .write_client_senders()
             .values()
             .filter(|sender| {
                 !sender
@@ -2353,7 +2362,7 @@ fn server_os_input_with_backend(
         pty_backend,
         runtime: Arc::default(),
         detected_themes: Default::default(),
-        client_senders: Arc::new(Mutex::new(HashMap::new())),
+        client_senders: Arc::default(),
         live_writers: Arc::new(LiveWriters::default()),
         cached_resizes: Arc::new(Mutex::new(None)),
         #[cfg(feature = "native-update-test-support")]

@@ -746,3 +746,84 @@ fn snapshot_keeps_buttons_and_loads_without_them() {
     assert_eq!(buttons(&replacement), [false; 3]);
     assert_eq!(replacement.dump_screen(false), original.dump_screen(false));
 }
+
+#[test]
+fn custom_tab_stops_survive_migration_and_web_replay() {
+    for stops in [vec![], vec![0, 3, 11, 18, 19], vec![5], vec![8, 16]] {
+        let mut input = String::from("\x1b[3g");
+        for &x in stops.iter().rev() {
+            input.push_str(&format!("\x1b[{}G\x1bH\x1bH", x + 1));
+        }
+        let original = grid(input.as_bytes());
+        let snapshot = original.migration_state().unwrap();
+        assert_eq!(snapshot["horizontal_tabstops"], serde_json::json!(stops));
+        let mut restored = grid(b"");
+        restored.restore_migration_state(snapshot).unwrap();
+        let web = grid(original.web_terminal_snapshot().unwrap().as_bytes());
+        for mut candidate in [original, restored, web] {
+            // The snapshot's set would hide a stop that is held twice.
+            assert!(candidate.horizontal_tabstops.iter().eq(stops.clone()));
+            let mut parser = vte::Parser::new();
+            for x in 0..candidate.width {
+                let cmd = format!("\x1b[{}G", x + 1);
+                parser.advance(&mut candidate, cmd.as_bytes());
+                parser.advance(&mut candidate, b"\t");
+                let next = stops
+                    .iter()
+                    .copied()
+                    .find(|&s| s > x)
+                    .unwrap_or(candidate.width - 1);
+                assert_eq!(candidate.cursor.x, next, "forward from {x} with {stops:?}");
+                parser.advance(&mut candidate, cmd.as_bytes());
+                parser.advance(&mut candidate, b"\x1b[Z");
+                let previous = stops.iter().copied().rfind(|&s| s < x).unwrap_or(0);
+                assert_eq!(candidate.cursor.x, previous, "back from {x} with {stops:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn alternate_screen_resize_retains_offscreen_tab_stops_on_migration() {
+    let mut original = grid(b"\x1b[?1049h");
+    original.change_size(5, 8);
+    let saved = original.migration_state().unwrap();
+    assert_eq!(saved["horizontal_tabstops"], serde_json::json!([8, 16]));
+    let mut restored = grid(b"");
+    restored.restore_migration_state(saved).unwrap();
+    for mut candidate in [original, restored] {
+        let mut parser = vte::Parser::new();
+        parser.advance(&mut candidate, b"\t");
+        assert_eq!(candidate.cursor.x, 7);
+        candidate.change_size(5, 30);
+        parser.advance(&mut candidate, b"\t\t");
+        assert_eq!(candidate.cursor.x, 16);
+        parser.advance(&mut candidate, b"\t");
+        assert_eq!(candidate.cursor.x, 24);
+        parser.advance(&mut candidate, b"\t");
+        assert_eq!(candidate.cursor.x, 29);
+        parser.advance(&mut candidate, b"\x1b[Z\x1b[Z");
+        assert_eq!(candidate.cursor.x, 16);
+    }
+}
+
+#[test]
+fn leaving_a_migrated_alternate_screen_gives_a_new_width_its_tab_stops() {
+    let mut parser = vte::Parser::new();
+    // Seven columns have no default stops, as if a program had cleared them.
+    for columns in [7, 12] {
+        let mut original = grid(b"");
+        original.change_size(5, columns);
+        parser.advance(&mut original, b"\x1b[?1049h");
+        original.change_size(5, 20);
+        let mut restored = grid(b"");
+        restored
+            .restore_migration_state(original.migration_state().unwrap())
+            .unwrap();
+        for mut candidate in [original, restored] {
+            parser.advance(&mut candidate, b"\x1b[?1049l");
+            let stops: Vec<_> = candidate.horizontal_tabstops.iter().collect();
+            assert_eq!(stops, [8, 16], "entered with {columns} columns");
+        }
+    }
+}

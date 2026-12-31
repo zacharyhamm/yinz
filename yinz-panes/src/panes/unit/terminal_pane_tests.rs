@@ -4493,6 +4493,18 @@ fn warp_terminal_state_same_size_preserves_alternate_screen_margins_and_tab_stop
 }
 
 #[test]
+fn moving_a_pane_keeps_margins_and_tab_stops() {
+    let mut pane = agent_pane();
+    pane.handle_pty_bytes(b"\x1b[3;10r\x1b[3g\x1b[5G\x1bH".to_vec());
+    let mut geom = pane.position_and_size();
+    geom.x += 1;
+    pane.set_geom(geom);
+    let state = pane.grid.migration_state().unwrap();
+    assert_eq!(state["scroll_region"], serde_json::json!([2, 9]));
+    assert_eq!(state["horizontal_tabstops"], serde_json::json!([4]));
+}
+
+#[test]
 fn warp_snapshot_refuses_graphics_in_either_screen_buffer() {
     let mut pane = agent_pane();
     pane.handle_pty_bytes(apc_b64("a=t,f=24,s=1,v=1,i=1,q=2", &[255, 0, 0]));

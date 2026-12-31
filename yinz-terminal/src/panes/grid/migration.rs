@@ -541,7 +541,7 @@ impl Grid {
             paused_themes,
             links: links.clone(),
             changed_colors: self.changed_colors.map(|colors| colors.to_vec()),
-            horizontal_tabstops: self.horizontal_tabstops.clone(),
+            horizontal_tabstops: self.horizontal_tabstops.iter().collect(),
             cursor: self.cursor.clone(),
             cursor_is_hidden: self.cursor_is_hidden,
             saved_cursor_position: self.saved_cursor_position.clone(),
@@ -724,7 +724,15 @@ impl Grid {
         self.changed_colors = changed_colors;
         self.agent_theme.active = active;
         self.agent_theme.palettes = palettes.iter().map(Rc::downgrade).collect();
-        self.horizontal_tabstops = state.horizontal_tabstops;
+        // A resize on the alternate screen keeps the stops made for the earlier width. The snapshot
+        // does not say if there was one, so leaving that screen sets the default stops.
+        let made_for = if self.alternate_screen_state.is_some() {
+            0
+        } else {
+            state.width
+        };
+        self.horizontal_tabstops =
+            TabStops::restore(made_for, state.width, state.horizontal_tabstops);
         self.cursor = state.cursor;
         self.cursor_is_hidden = state.cursor_is_hidden;
         self.saved_cursor_position = state.saved_cursor_position;

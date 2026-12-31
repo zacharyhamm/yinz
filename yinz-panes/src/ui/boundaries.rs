@@ -4,7 +4,7 @@ use crate::output::CharacterChunk;
 use crate::pane::Pane;
 use crate::panes::terminal_character::{TerminalCharacter, EMPTY_TERMINAL_CHARACTER, RESET_STYLES};
 use ansi_term::Colour::{Fixed, RGB};
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 use yinz_runtime::errors::prelude::*;
 use {yinz_types::colors::default_colors as colors, yinz_types::data::PaletteColor};
 
@@ -466,7 +466,13 @@ fn combine_symbols(
                 background,
             })
         },
-        (_, _) => combine_symbols(next_symbol, current_symbol),
+        // Look up the types the other way around. The first color still wins a tie.
+        (_, _) => combine_symbols(next_symbol, current_symbol).map(|symbol| BoundarySymbol {
+            invisible,
+            color,
+            background,
+            ..symbol
+        }),
     }
 }
 
@@ -485,14 +491,15 @@ impl Coordinates {
 #[derive(Clone)]
 pub struct Boundaries {
     viewport: Viewport,
-    pub boundary_characters: HashMap<Coordinates, BoundarySymbol>,
+    // Keys come from grid geometry, so a fast non-randomized hash is sufficient.
+    pub boundary_characters: FxHashMap<Coordinates, BoundarySymbol>,
 }
 
 impl Boundaries {
     pub fn new(viewport: Viewport) -> Self {
         Boundaries {
             viewport,
-            boundary_characters: HashMap::new(),
+            boundary_characters: FxHashMap::default(),
         }
     }
     /// Paint only the vertical edges exposed by width-limit gutters. These cells lie
@@ -552,6 +559,13 @@ impl Boundaries {
         }
     }
 
+    fn merge_symbol(&mut self, at: Coordinates, symbol: BoundarySymbol) {
+        self.boundary_characters
+            .entry(at)
+            .and_modify(|existing| *existing = combine_symbols(*existing, symbol).unwrap_or(symbol))
+            .or_insert(symbol);
+    }
+
     pub fn add_rect(
         &mut self,
         rect: &dyn Pane,
@@ -604,12 +618,7 @@ impl Boundaries {
                 } else {
                     BoundarySymbol::new(boundary_type::VERTICAL).color(color, chrome_colors)
                 };
-                let next_symbol = self
-                    .boundary_characters
-                    .remove(&coordinates)
-                    .and_then(|current_symbol| combine_symbols(current_symbol, symbol_to_add))
-                    .unwrap_or(symbol_to_add);
-                self.boundary_characters.insert(coordinates, next_symbol);
+                self.merge_symbol(coordinates, symbol_to_add);
             }
         }
         if rect.y() > self.viewport.y && !should_skip_top_boundary {
@@ -628,12 +637,7 @@ impl Boundaries {
                 } else {
                     BoundarySymbol::new(boundary_type::HORIZONTAL).color(color, chrome_colors)
                 };
-                let next_symbol = self
-                    .boundary_characters
-                    .remove(&coordinates)
-                    .and_then(|current_symbol| combine_symbols(current_symbol, symbol_to_add))
-                    .unwrap_or(symbol_to_add);
-                self.boundary_characters.insert(coordinates, next_symbol);
+                self.merge_symbol(coordinates, symbol_to_add);
             }
         }
         if self.rect_right_boundary_is_before_screen_edge(rect) {
@@ -665,12 +669,7 @@ impl Boundaries {
                 } else {
                     BoundarySymbol::new(boundary_type::VERTICAL).color(color, chrome_colors)
                 };
-                let next_symbol = self
-                    .boundary_characters
-                    .remove(&coordinates)
-                    .and_then(|current_symbol| combine_symbols(current_symbol, symbol_to_add))
-                    .unwrap_or(symbol_to_add);
-                self.boundary_characters.insert(coordinates, next_symbol);
+                self.merge_symbol(coordinates, symbol_to_add);
             }
         }
         if self.rect_bottom_boundary_is_before_screen_edge(rect) && !should_skip_bottom_boundary {
@@ -689,12 +688,7 @@ impl Boundaries {
                 } else {
                     BoundarySymbol::new(boundary_type::HORIZONTAL).color(color, chrome_colors)
                 };
-                let next_symbol = self
-                    .boundary_characters
-                    .remove(&coordinates)
-                    .and_then(|current_symbol| combine_symbols(current_symbol, symbol_to_add))
-                    .unwrap_or(symbol_to_add);
-                self.boundary_characters.insert(coordinates, next_symbol);
+                self.merge_symbol(coordinates, symbol_to_add);
             }
         }
     }

@@ -894,7 +894,7 @@ mod coalescing_send_queue {
         let client = ClientId::new(1);
         let queue = Arc::new(CoalescingSendQueue::new());
         let (socket, _peer) = UnixStream::pair().unwrap();
-        server.client_senders.lock().unwrap().insert(
+        server.write_client_senders().insert(
             client,
             ClientSender {
                 drain_registration: Arc::default(),
@@ -911,7 +911,7 @@ mod coalescing_send_queue {
         };
         let started = Instant::now();
         loop {
-            match server.client_senders.try_lock() {
+            match server.client_senders.try_write() {
                 Err(TryLockError::WouldBlock) => break,
                 Err(TryLockError::Poisoned(_)) => panic!("registry poisoned"),
                 Ok(_) => {},
@@ -922,6 +922,10 @@ mod coalescing_send_queue {
             );
             std::thread::yield_now();
         }
+        assert!(
+            server.client_senders.try_read().is_ok(),
+            "a blocked enqueue must allow other senders to look up their queues"
+        );
         let replacement = Arc::new(CoalescingSendQueue::new());
         let (checked, was_checked) = std::sync::mpsc::channel();
         let replacing = {
@@ -931,11 +935,11 @@ mod coalescing_send_queue {
             std::thread::spawn(move || {
                 checked
                     .send(matches!(
-                        server.client_senders.try_lock(),
+                        server.client_senders.try_write(),
                         Err(TryLockError::WouldBlock)
                     ))
                     .unwrap();
-                let old = server.lock_client_senders().insert(
+                let old = server.write_client_senders().insert(
                     client,
                     ClientSender {
                         drain_registration: Arc::default(),
@@ -971,7 +975,7 @@ mod coalescing_send_queue {
         let client = ClientId::new(1);
         let queue = Arc::new(CoalescingSendQueue::new());
         let (socket, _peer) = UnixStream::pair().unwrap();
-        server.client_senders.lock().unwrap().insert(
+        server.write_client_senders().insert(
             client,
             ClientSender {
                 drain_registration: Arc::default(),
@@ -984,8 +988,9 @@ mod coalescing_send_queue {
         let ready: RenderReady = {
             let server = server.clone();
             Arc::new(move || {
-                let _ = server.client_queue(client);
-                called.send(()).unwrap();
+                called
+                    .send(server.client_senders.try_write().is_ok())
+                    .unwrap();
             })
         };
         server.client_render_backlog_and_notify(client, 1, &ready);
@@ -996,11 +1001,11 @@ mod coalescing_send_queue {
         })
         .join()
         .is_err());
-        let sending = std::thread::spawn(move || server.send_to_client(client, render("late")));
-        was_called
-            .recv_timeout(AMPLE_TIMEOUT)
-            .expect("enqueue callback deadlocked on the registry");
-        sending.join().unwrap().unwrap();
+        server.send_to_client(client, render("late")).unwrap();
+        assert!(
+            was_called.try_recv().unwrap(),
+            "enqueue callback ran while the registry was locked"
+        );
         assert!(queue.state.lock().unwrap().closed);
         assert_eq!(queue.len(), 0);
     }
@@ -1018,7 +1023,7 @@ mod coalescing_send_queue {
             let queue = Arc::new(CoalescingSendQueue::new());
             queue.push(render("frame"));
             let (socket, _peer) = UnixStream::pair().unwrap();
-            server.client_senders.lock().unwrap().insert(
+            server.write_client_senders().insert(
                 client,
                 ClientSender {
                     drain_registration: Arc::default(),
@@ -1029,10 +1034,10 @@ mod coalescing_send_queue {
             let (called, was_called) = mpsc::channel();
             let ready: RenderReady = {
                 let server = server.clone();
-                let called = std::sync::Mutex::new(called);
                 Arc::new(move || {
-                    let _ = server.client_queue(client);
-                    let _ = called.lock().unwrap().send(());
+                    called
+                        .send(server.client_senders.try_write().is_ok())
+                        .unwrap();
                 })
             };
             assert_eq!(
@@ -1041,17 +1046,15 @@ mod coalescing_send_queue {
                     .map(|backlog| backlog.queued_renders),
                 Some(1)
             );
-            // Run where a deadlock cannot hang the test: the callback reports from that thread.
-            std::thread::spawn(move || {
-                if flush {
-                    server.flush_client_writers(Duration::ZERO);
-                } else {
-                    server.remove_client(client).unwrap();
-                }
-            });
-            was_called
-                .recv_timeout(Duration::from_secs(10))
-                .unwrap_or_else(|_| panic!("callback deadlocked on the registry, flush={flush}"));
+            if flush {
+                server.flush_client_writers(Duration::ZERO);
+            } else {
+                server.remove_client(client).unwrap();
+            }
+            assert!(
+                was_called.try_recv().unwrap(),
+                "callback ran while the registry was locked, flush={flush}"
+            );
         }
     }
 
@@ -1063,7 +1066,7 @@ mod coalescing_send_queue {
         let client = ClientId::new(1);
         let queue = Arc::new(CoalescingSendQueue::new());
         let (socket, _peer) = UnixStream::pair().unwrap();
-        server.client_senders.lock().unwrap().insert(
+        server.write_client_senders().insert(
             client,
             ClientSender {
                 drain_registration: Arc::default(),
@@ -1088,13 +1091,16 @@ mod coalescing_send_queue {
         assert!(!queue.state.is_poisoned());
         assert!(queue.state.lock().unwrap().closed);
 
-        let senders = server.client_senders.clone();
-        assert!(std::thread::spawn(move || {
-            let _guard = senders.lock().unwrap();
-            panic!("poison client sender registry");
-        })
-        .join()
-        .is_err());
+        let poison_registry = || {
+            let senders = server.client_senders.clone();
+            assert!(std::thread::spawn(move || {
+                let _guard = senders.write().unwrap();
+                panic!("poison client sender registry");
+            })
+            .join()
+            .is_err());
+        };
+        poison_registry();
         assert_eq!(
             server
                 .client_queue(client)
@@ -1103,7 +1109,10 @@ mod coalescing_send_queue {
         );
         assert!(!server.client_senders.is_poisoned());
         server.send_to_client(client, render("late")).unwrap();
+        // Teardown takes the write lock, through a helper of its own.
+        poison_registry();
         server.flush_client_writers(Duration::ZERO);
+        assert!(!server.client_senders.is_poisoned());
         let mut server = server;
         server.remove_client(client).unwrap();
         assert!(server.client_queue(client).is_none());
@@ -2140,7 +2149,7 @@ mod client_writer_flush {
             yinz_ipc::MAX_IPC_FRAME_LEN,
         )
         .unwrap();
-        os.lock_client_senders().insert(id, writer);
+        os.write_client_senders().insert(id, writer);
         wait_pop.recv_timeout(super::AMPLE_TIMEOUT).unwrap();
         assert!(os
             .send_to_client(
@@ -2201,7 +2210,7 @@ mod client_writer_flush {
             fd,
         )
         .unwrap();
-        os.lock_client_senders().insert(id, writer);
+        os.write_client_senders().insert(id, writer);
         for seq in [1, 2] {
             let frame = yinz_types::structured_render::FrameBuilder::new(2, 1, seq).finish();
             os.send_to_client(

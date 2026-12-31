@@ -74,7 +74,7 @@ use yinz_host_protocol::nested_session::NestedSessionMessage;
 use yinz_types::data::PaletteColor;
 use yinz_types::input::options::DEFAULT_WORD_SEPARATORS;
 
-/// The ECMA-48 default; HTS/TBC (`set_horizontal_tabstop`, `clear_tabstop_at_position`)
+/// The ECMA-48 default; HTS/TBC (`set_horizontal_tabstop`, `clear_tabstop`)
 /// let an application move them.
 const TABSTOP_WIDTH: usize = 8;
 pub const MAX_TITLE_STACK_SIZE: usize = 1000;
@@ -583,17 +583,87 @@ fn bounded_push(
     dropped_height
 }
 
-pub fn create_horizontal_tabstops(columns: usize) -> BTreeSet<usize> {
-    let mut i = TABSTOP_WIDTH;
-    let mut horizontal_tabstops = BTreeSet::new();
-    loop {
-        if i > columns {
-            break;
+fn default_tabstops(columns: usize) -> impl Iterator<Item = usize> {
+    (TABSTOP_WIDTH..=columns).step_by(TABSTOP_WIDTH)
+}
+
+/// Default stops need only the width that they cover.
+/// On the first edit, keep the actual columns in sorted order.
+#[derive(Clone)]
+struct TabStops {
+    /// The width they were made for, or 0 if a snapshot could not tell. A resize on the
+    /// alternate screen changes the pane's width and not this.
+    made_for: usize,
+    /// The widest that the screen has been with them. A narrower one keeps the stops beyond it.
+    columns: usize,
+    custom: Option<Vec<usize>>,
+}
+
+impl TabStops {
+    fn new(columns: usize) -> Self {
+        Self {
+            made_for: columns,
+            columns,
+            custom: None,
         }
-        horizontal_tabstops.insert(i);
-        i += TABSTOP_WIDTH;
     }
-    horizontal_tabstops
+
+    fn restore(made_for: usize, width: usize, stops: BTreeSet<usize>) -> Self {
+        let columns = stops.last().map_or(width, |&stop| stop.max(width));
+        let regular = stops.iter().copied().eq(default_tabstops(columns));
+        Self {
+            made_for,
+            columns,
+            custom: (!regular).then(|| stops.into_iter().collect()),
+        }
+    }
+
+    /// Gives the columns that a wider screen adds their default stops, and keeps the others.
+    fn widen(&mut self, width: usize) {
+        if width <= self.columns {
+            return;
+        }
+        if let Some(stops) = &mut self.custom {
+            for stop in default_tabstops(width).skip_while(|&stop| stop < self.columns) {
+                if let Err(index) = stops.binary_search(&stop) {
+                    stops.insert(index, stop);
+                }
+            }
+        }
+        self.columns = width;
+    }
+
+    fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        let (columns, custom) = match self.custom.as_deref() {
+            None => (self.columns, &[][..]),
+            Some(stops) => (0, stops),
+        };
+        default_tabstops(columns).chain(custom.iter().copied())
+    }
+
+    fn edit(&mut self) -> &mut Vec<usize> {
+        self.custom
+            .get_or_insert_with(|| default_tabstops(self.columns).collect())
+    }
+
+    fn next_after(&self, column: usize) -> Option<usize> {
+        if let Some(stops) = &self.custom {
+            return stops
+                .get(stops.partition_point(|&stop| stop <= column))
+                .copied();
+        }
+        let next = column.checked_add(TABSTOP_WIDTH - column % TABSTOP_WIDTH)?;
+        (next <= self.columns).then_some(next)
+    }
+
+    fn previous_before(&self, column: usize) -> usize {
+        if let Some(stops) = &self.custom {
+            let end = stops.partition_point(|&stop| stop < column);
+            return stops[..end].last().copied().unwrap_or(0);
+        }
+        let before = column.saturating_sub(1).min(self.columns);
+        before - before % TABSTOP_WIDTH
+    }
 }
 
 fn calculate_row_display_height(row_width: usize, viewport_width: usize) -> usize {
@@ -881,7 +951,7 @@ pub struct Grid {
     lines_above: LinesAbove,
     pub(crate) viewport: VecDeque<Row>,
     lines_below: VecDeque<Row>,
-    horizontal_tabstops: BTreeSet<usize>,
+    horizontal_tabstops: TabStops,
     alternate_screen_state: Option<AlternateScreenState>,
     cursor: Cursor,
     recent_styles: [RcCharacterStyles; 16],
@@ -1293,7 +1363,7 @@ impl Grid {
             lines_above: LinesAbove::new(super::scrollback::limit()),
             viewport: VecDeque::from(vec![Row::new().canonical()]),
             lines_below: VecDeque::new(),
-            horizontal_tabstops: create_horizontal_tabstops(columns),
+            horizontal_tabstops: TabStops::new(columns),
             cursor: Cursor::new(0, 0, styled_underlines),
             recent_styles: [const { RcCharacterStyles::Reset }; 16],
             cursor_is_hidden: false,
@@ -1488,41 +1558,20 @@ impl Grid {
     pub fn unsent_overpainted_rows(&self) -> &[usize] {
         &self.overpainted_rows
     }
-    pub fn advance_to_next_tabstop(&mut self, styles: RcCharacterStyles) {
-        let next_tabstop = self
+    pub fn advance_to_next_tabstop(&mut self) {
+        self.cursor.x = self
             .horizontal_tabstops
-            .iter()
-            .copied()
-            .find(|&tabstop| tabstop > self.cursor.x && tabstop < self.width);
-        match next_tabstop {
-            Some(tabstop) => {
-                self.cursor.x = tabstop;
-            },
-            None => {
-                self.cursor.x = self.width.saturating_sub(1);
-            },
-        }
-        let mut empty_character = EMPTY_TERMINAL_CHARACTER;
-        empty_character.styles = styles;
-        self.pad_current_line_until(self.cursor.x, empty_character);
+            .next_after(self.cursor.x)
+            .filter(|&stop| stop < self.width)
+            .unwrap_or_else(|| self.width.saturating_sub(1));
+        // A tab only moves the cursor. The columns it skips do not take the pen's styles.
+        self.pad_current_line_until(self.cursor.x, EMPTY_TERMINAL_CHARACTER);
         self.output_buffer.update_line(self.cursor.y);
     }
     pub fn move_to_previous_tabstop(&mut self) {
-        let column = self.cursor_column();
-        let previous_tabstop = self
+        self.cursor.x = self
             .horizontal_tabstops
-            .iter()
-            .rev()
-            .copied()
-            .find(|&tabstop| tabstop < column);
-        match previous_tabstop {
-            Some(tabstop) => {
-                self.cursor.x = tabstop;
-            },
-            None => {
-                self.cursor.x = 0;
-            },
-        }
+            .previous_before(self.cursor_column());
     }
     pub fn cursor_shape(&self) -> CursorShape {
         self.cursor.get_shape()
@@ -1549,13 +1598,20 @@ impl Grid {
     }
 
     fn set_horizontal_tabstop(&mut self) {
-        self.horizontal_tabstops.insert(self.cursor_column());
+        let column = self.cursor_column();
+        let stops = self.horizontal_tabstops.edit();
+        if let Err(index) = stops.binary_search(&column) {
+            stops.insert(index, column);
+        }
     }
     fn clear_tabstop(&mut self, position: usize) {
-        self.horizontal_tabstops.remove(&position);
+        let stops = self.horizontal_tabstops.edit();
+        if let Ok(index) = stops.binary_search(&position) {
+            stops.remove(index);
+        }
     }
     fn clear_all_tabstops(&mut self) {
-        self.horizontal_tabstops.clear();
+        self.horizontal_tabstops.custom = Some(Vec::new());
     }
     fn save_cursor_position(&mut self) {
         self.saved_cursor_position = Some(self.cursor.clone());
@@ -1977,17 +2033,23 @@ impl Grid {
             return;
         }
         self.invalidate_scroll_offset();
+        // A pane that only moves is given the size it has. Its program is not told, so it would
+        // not set its margins again.
+        let size_changed = (new_rows, new_columns) != (self.height, self.width);
         if self.alternate_screen_state.is_some() {
             // in alternate screen we do nothing but log the new size, the program in the terminal
             // is in control now...
             self.height = new_rows;
             self.width = new_columns;
+            self.horizontal_tabstops.widen(new_columns);
             if !self.search_results.needle.is_empty() {
                 self.search_results.selections.clear();
                 self.search_viewport();
                 self.search_results.unset_active_selection_if_nonexistent();
             }
-            self.set_scroll_region_to_viewport_size();
+            if size_changed {
+                self.set_scroll_region_to_viewport_size();
+            }
             self.output_buffer.update_all_lines();
             return;
         }
@@ -2003,7 +2065,10 @@ impl Grid {
         self.kitty_ensure_anchors();
         let unused_rows = self.unused_rows_at_bottom();
         let cursors = if new_columns != self.width || wrap_again {
-            self.horizontal_tabstops = create_horizontal_tabstops(new_columns);
+            // Not `self.width`, which the alternate screen changes without making new stops.
+            if self.horizontal_tabstops.made_for != new_columns {
+                self.horizontal_tabstops = TabStops::new(new_columns);
+            }
             // Erasing scrollback can leave the viewport starting in a wrapped line. Its
             // visible remainder is now a new line, including for cursor bookkeeping.
             if self.lines_above.is_empty()
@@ -2309,7 +2374,9 @@ impl Grid {
             rows_below.saturating_add_signed(rows_added_at_bottom - at_bottom_for_height);
         self.height = new_rows;
         self.width = new_columns;
-        self.set_scroll_region_to_viewport_size();
+        if size_changed {
+            self.set_scroll_region_to_viewport_size();
+        }
         self.scrollback_buffer_lines = self.recalculate_scrollback_buffer_count();
         if below_viewport.is_some() {
             self.scroll_up_rows(rows_below, false);
@@ -4473,7 +4540,7 @@ impl Grid {
         self.active_charset = Default::default();
         self.preceding_char = None;
         self.repeated_character = false;
-        self.horizontal_tabstops = create_horizontal_tabstops(self.width);
+        self.horizontal_tabstops = TabStops::new(self.width);
         self.bracketed_paste_mode = false;
         self.insert_mode = false;
         self.color_palette_notification_enabled = false;

@@ -7540,6 +7540,7 @@ dependencies = [
  "kdl",
  "log",
  "png",
+ "rustc-hash",
  "serde",
  "serde_json",
  "tokio",
