@@ -161,7 +161,10 @@ fn clean_restart_args(
             match arg.as_str() {
                 "--" => options_done = true,
                 "-i" | "--ignore-environment" | "-" => {},
-                "-u" | "--unset" | "-C" | "--chdir" => {
+                option
+                    if crate::env_unsets_next_word(option)
+                        || matches!(option, "-C" | "--chdir") =>
+                {
                     args.get(index).ok_or("incomplete env option")?;
                     index += 1;
                 },

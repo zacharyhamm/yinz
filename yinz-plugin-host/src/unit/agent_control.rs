@@ -624,6 +624,11 @@ fn spawn_guidance_lists_recognized_kinds_before_any_checkout_work() {
         (Some("cursor-agent"), None, vec![]),
         (None, Some("/opt/bin/claude.js"), vec![]),
         (None, Some("node"), vec!["/opt/bin/gemini.js".into()]),
+        (
+            None,
+            Some("env"),
+            vec!["-iu".into(), "HOME".into(), "gemini".into()],
+        ),
     ] {
         let mut spec = AgentSpawnSpec {
             kind: kind.map(str::to_owned),
@@ -632,16 +637,20 @@ fn spawn_guidance_lists_recognized_kinds_before_any_checkout_work() {
             allow_outside_worktree: Some(true),
             ..Default::default()
         };
-        assert!(prepare_automation_agent(
+        let prepared = prepare_automation_agent(
             &crate::test_env::test_paths(),
             &mut spec,
             Some(directory.path().into()),
             None,
             None,
             &data,
-            &Default::default()
-        )
-        .is_ok());
+            &Default::default(),
+        );
+        assert!(
+            prepared.is_ok(),
+            "{:?}",
+            prepared.err().map(|error| error.to_string())
+        );
     }
 }
 

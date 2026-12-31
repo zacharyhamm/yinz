@@ -94,6 +94,7 @@ fn restart_distinguishes_option_values_from_separators() {
                 "env",
                 strings(&["--", "SETTING=1", "env", "-u", "OLD", kind]),
             ),
+            ("env", strings(&["-iu", "OLD", "SETTING=1", kind])),
         ];
         if kind == "claude" {
             wrappers.push(("yinz", strings(&["agent", kind, "--command", kind, "--"])));
@@ -848,6 +849,7 @@ fn restart_refuses_unknown_or_ambiguous_commands() {
         ("muse", vec!["resume", "abc", "def"]),
         ("env", vec!["--split-string", "claude work"]),
         ("env", vec!["-u"]),
+        ("env", vec!["-iu"]),
         ("agy", vec!["update"]),
         ("agy", vec!["one", "two"]),
         ("agy", vec!["--add-dir"]),

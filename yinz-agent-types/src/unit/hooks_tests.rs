@@ -218,6 +218,13 @@ fn a_program_and_its_arguments_name_an_agent_through_env_and_an_interpreter() {
             &["--unset", "HOME", "node", "/opt/bin/gemini"][..],
             "gemini",
         ),
+        (&["-iu", "HOME", "claude"][..], "claude"),
+        (&["-ivu", "HOME", "K=V", "claude"][..], "claude"),
+        // The name is attached here, so the next word is the program.
+        (&["-iuHOME", "claude"][..], "claude"),
+        (&["-uMENu", "claude"][..], "claude"),
+        (&["-iuMENu", "claude"][..], "claude"),
+        (&["-C/menu", "claude"][..], "claude"),
     ] {
         assert_eq!(
             kind_from_program_and_args(Path::new("env"), &args(list)).as_deref(),

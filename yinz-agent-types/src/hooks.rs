@@ -296,6 +296,17 @@ pub fn bubblewrap_inner_argv(argv: &[String]) -> Option<&[String]> {
     (!inner.is_empty()).then_some(inner)
 }
 
+/// Whether an `env(1)` option word unsets the variable that the next word names: `-u`,
+/// `--unset`, or a group of short flags that ends in `u`, such as `-iu`.
+pub fn env_unsets_next_word(word: &str) -> bool {
+    word == "--unset"
+        || word
+            .strip_prefix('-')
+            .and_then(|flags| flags.strip_suffix('u'))
+            // Any other flag may take the rest of the word as its value, as in `-C/menu`.
+            .is_some_and(|flags| flags.chars().all(|flag| matches!(flag, 'i' | '0' | 'v')))
+}
+
 /// The program and arguments behind an `env(1)` or `yinz agent` wrapper.
 /// Other commands are returned unchanged.
 pub fn unwrapped_program_and_args<'a>(
@@ -341,7 +352,7 @@ pub fn unwrapped_program_and_args<'a>(
             skip_next = false;
             continue;
         }
-        if arg == "-u" || arg == "--unset" || arg == "-C" || arg == "--chdir" {
+        if env_unsets_next_word(arg) || arg == "-C" || arg == "--chdir" {
             skip_next = true;
             continue;
         }

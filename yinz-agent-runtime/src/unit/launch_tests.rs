@@ -538,6 +538,13 @@ fn environment_plan(spec: Spec) -> Result<Vec<String>, String> {
     use yinz_types::agent::provider::with_snapshot;
     with_snapshot(&[crate::provider_fixture::environment_agent()], || {
         let (command, _) = plan(&spec)?;
+        // A spawn refuses a planned command that does not name its agent.
+        assert_eq!(
+            yinz_types::agent::kind_from_program_and_args(&command.path, &command.args).as_deref(),
+            Some("env-agent"),
+            "{:?}",
+            command.args
+        );
         let mut words = vec![command.path.to_str().unwrap().to_owned()];
         words.extend(command.args);
         Ok(words)
