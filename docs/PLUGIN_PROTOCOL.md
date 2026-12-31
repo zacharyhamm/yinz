@@ -1503,7 +1503,8 @@ launch and restart vectors and maps default to empty, their flags to false,
 and restart `max_positionals` to zero. Input defaults to `Ctrl c`, `Enter`,
 100 milliseconds, an empty paste prefix, `["/"]`, and LF. The supported
 newline strings are LF, CR and CRLF. Its `slash_commands` defaults to false and
-`reset_command` to none. The writer omits both when unset, and
+`reset_command` to none. Its `mid_turn` defaults to none and
+`clear_key_mid_turn` to false. The writer omits all four when unset, and
 [older runners](PLUGIN_RUNNERS.md#agent-provider-metadata) never receive them. Hooks require `path`, `content`, and
 `marker`, and default `base` to `config` and `executable` to false. The
 optional `skills` directory requires a relative `path` without `..` and

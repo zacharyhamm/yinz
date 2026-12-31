@@ -1231,6 +1231,7 @@ fn ordinary_agent_provider_replies() {
         );
         for (wire_input, newline) in [
             (json!({}), "\n"),
+            (json!({"mid_turn":null,"clear_key_mid_turn":false}), "\n"),
             (json!({"newline":"\n"}), "\n"),
             (json!({"newline":"\r"}), "\r"),
             (json!({"newline":"\r\n"}), "\r\n"),

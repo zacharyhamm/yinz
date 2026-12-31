@@ -648,7 +648,20 @@ fn provider_environment_launch_options_win_inside_an_explicit_env_wrapper() {
         ),
         (
             "-u AGENT_EFFORT -u OTHER --unset AGENT_BUDGET --unset=AGENT_EFFORT -uAGENT_EFFORT env-agent",
-            "-u OTHER env-agent",
+            "-u OTHER --unset AGENT_BUDGET env-agent",
+        ),
+        // `low` sets no budget, so these keep an inherited one from the agent.
+        (
+            "-u AGENT_BUDGET --unset=AGENT_BUDGET -uAGENT_BUDGET AGENT_BUDGET=1 env-agent",
+            "-u AGENT_BUDGET --unset=AGENT_BUDGET -uAGENT_BUDGET env-agent",
+        ),
+        (
+            "-iuAGENT_BUDGET env-agent",
+            "-iuAGENT_BUDGET AGENT_EFFORT=low env-agent",
+        ),
+        (
+            "-iu AGENT_BUDGET env-agent",
+            "-iu AGENT_BUDGET AGENT_EFFORT=low env-agent",
         ),
         (
             "-C /work -- AGENT_EFFORT=x K=v env AGENT_EFFORT=y /bin/env-agent",
@@ -681,6 +694,9 @@ fn provider_environment_launch_options_win_inside_an_explicit_env_wrapper() {
     spec.args = vec!["-S".into(), "AGENT_EFFORT=x env-agent".into()];
     let error = environment_plan(spec.clone()).unwrap_err();
     assert!(error.contains("--split-string"), "{error}");
+    spec.args = vec!["-iuAGENT_EFFORT".into(), "env-agent".into()];
+    let error = environment_plan(spec.clone()).unwrap_err();
+    assert!(error.contains("a word of its own"), "{error}");
     // Without a choice the wrapper is the request's own business.
     spec.effort = None;
     spec.args = vec!["AGENT_EFFORT=x".into(), "env-agent".into()];

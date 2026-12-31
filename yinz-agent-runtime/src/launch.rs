@@ -640,7 +640,8 @@ impl ChosenEnvironment {
     }
 
     /// Drop this environment's variables from the `env(1)` wrappers at the front of a request's
-    /// own command, which would otherwise win over the wrapper the planner adds. A wrapper that
+    /// own command, which would otherwise win over the wrapper the planner adds. An unset goes
+    /// only when a chosen value replaces it. A wrapper that
     /// starts from an empty environment also hides the planner's, so it takes the values itself.
     fn apply_to_wrappers(&mut self, program: &str, args: &[String]) -> Result<Vec<String>, String> {
         let is_env = |word: &str| yinz_types::agent::program(word) == "env";
@@ -668,7 +669,7 @@ impl ChosenEnvironment {
                         let value = words.next().ok_or("incomplete env option")?;
                         // `-iu NAME` also clears.
                         cleared |= !word.starts_with("--") && word.contains('i');
-                        if !unset || !self.names.contains(value) {
+                        if !unset || !self.values.contains_key(value) {
                             kept.extend([word.clone(), value.clone()]);
                         } else if let Some(flags) = word
                             .strip_suffix('u')
@@ -700,8 +701,9 @@ impl ChosenEnvironment {
     fn env_option(&self, word: &str) -> Result<EnvOption, String> {
         const SPLIT: &str = "env --split-string cannot be combined with a model, effort or \
                              permission mode that sets environment variables";
+        // An unset of a variable without a chosen value still hides an inherited one.
         let unset = |name: &str| {
-            if self.names.contains(name) {
+            if self.values.contains_key(name) {
                 EnvOption::Drop
             } else {
                 EnvOption::Keep
@@ -737,7 +739,7 @@ impl ChosenEnvironment {
                     return Ok(EnvOption::Value { unset: flag == 'u' })
                 },
                 'u' if index == 0 => return Ok(unset(value)),
-                'u' if self.names.contains(value) => {
+                'u' if self.values.contains_key(value) => {
                     return Err(format!("put env option -u {value} in a word of its own"))
                 },
                 'u' | 'C' | 'a' => break,

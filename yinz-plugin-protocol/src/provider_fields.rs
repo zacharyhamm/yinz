@@ -38,12 +38,34 @@ pub(crate) fn omit_from_json(event: &mut v1::Json) {
         ),
     ];
     for provider in providers.into_iter().flatten() {
+        if let Some(launch) = provider.get_mut("launch") {
+            omit_environment_descriptions(launch);
+        }
         for (part, fields) in FIELDS {
             if let Some(part) = provider.get_mut(part).and_then(v1::Json::as_object_mut) {
                 for field in fields {
                     part.remove(*field);
                 }
             }
+        }
+    }
+}
+
+/// The JSON form of the description cleanup in `AgentLaunch::clear_environment`.
+fn omit_environment_descriptions(launch: &mut v1::Json) {
+    let modes = |field: &str| launch.get(field).and_then(v1::Json::as_object);
+    let removed: Vec<String> = modes("permission_env")
+        .into_iter()
+        .flat_map(|env| env.keys())
+        .filter(|mode| !modes("permissions").is_some_and(|args| args.contains_key(*mode)))
+        .cloned()
+        .collect();
+    if let Some(descriptions) = launch
+        .get_mut("permission_descriptions")
+        .and_then(v1::Json::as_object_mut)
+    {
+        for mode in removed {
+            descriptions.remove(&mode);
         }
     }
 }

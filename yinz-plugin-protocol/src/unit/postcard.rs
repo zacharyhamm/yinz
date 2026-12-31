@@ -141,7 +141,7 @@ fn samples() -> Vec<Packet<'static>> {
         payload: Data::Json(Json("{}")),
     };
     static PROVIDERS: LazyLock<Vec<yinz_types::agent::provider::AgentProvider>> =
-        LazyLock::new(|| vec![providers::provider()]);
+        LazyLock::new(|| vec![providers::frozen_provider()]);
     let changed_providers = || DeliveryV7 {
         call: call(),
         event: EventV7::AgentProvidersChanged(Vec::project(&*PROVIDERS).unwrap()),

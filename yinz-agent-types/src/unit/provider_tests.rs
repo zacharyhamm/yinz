@@ -277,6 +277,19 @@ fn provider_environment_choices_join_arguments_and_templates() {
     let json = serde_json::to_string(&descriptor).unwrap();
     let read: AgentProvider = serde_json::from_str(&json).unwrap();
     assert_eq!(read, descriptor);
+    let mut older = descriptor.clone();
+    older.launch.clear_environment();
+    older.validate().unwrap();
+    assert_eq!(
+        older.launch.permission_descriptions,
+        BTreeMap::from([("ask".to_owned(), "Asks".to_owned())])
+    );
+    // A description that never named a declared mode stays invalid.
+    let mut unknown = descriptor.clone();
+    let descriptions = &mut unknown.launch.permission_descriptions;
+    descriptions.insert("other".into(), "Undeclared".into());
+    unknown.launch.clear_environment();
+    assert!(unknown.validate().unwrap_err().contains("description"));
     descriptor.launch.permission_env.clear();
     assert!(descriptor.validate().unwrap_err().contains("description"));
 }

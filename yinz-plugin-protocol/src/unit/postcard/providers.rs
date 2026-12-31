@@ -7,7 +7,8 @@ use yinz_types::{
     data::{CommandType, Event, PluginCommand},
 };
 
-pub(super) fn provider() -> AgentProvider {
+/// The provider in the frozen frames. Changing it changes their bytes.
+pub(super) fn frozen_provider() -> AgentProvider {
     serde_json::from_value(v1::json!({
         "kind": "env-agent",
         "executable": "env-agent",
@@ -26,9 +27,26 @@ pub(super) fn provider() -> AgentProvider {
     .unwrap()
 }
 
+/// Describes a mode that arguments declare and one that only the environment declares.
+fn provider() -> AgentProvider {
+    let mut provider = frozen_provider();
+    let launch = &mut provider.launch;
+    launch
+        .permissions
+        .insert("ask".into(), vec!["--ask".into()]);
+    launch.permission_descriptions = [("ask", "Asks first"), ("skip", "Never asks")]
+        .map(|(mode, text)| (mode.into(), text.into()))
+        .into();
+    provider.validate().unwrap();
+    provider
+}
+
 fn plain() -> AgentProvider {
     let mut provider = provider();
     provider.clear_negotiated_fields();
+    provider.validate().unwrap();
+    let descriptions = &provider.launch.permission_descriptions;
+    assert_eq!(descriptions.keys().collect::<Vec<_>>(), ["ask"]);
     provider
 }
 

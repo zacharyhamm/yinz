@@ -75,8 +75,17 @@ impl AgentLaunch {
         !self.model_env.is_empty() || !self.effort_env.is_empty() || !self.permission_env.is_empty()
     }
 
-    /// Remove the fields that a peer without environment support would reject.
+    /// Whether only the environment templates declare this permission mode.
+    pub fn is_environment_permission(&self, mode: &str) -> bool {
+        self.permission_env.contains_key(mode) && !self.permissions.contains_key(mode)
+    }
+
+    /// Remove the fields that a peer without environment support would reject, and the
+    /// descriptions of the permission modes that go with them.
     pub fn clear_environment(&mut self) {
+        let mut descriptions = std::mem::take(&mut self.permission_descriptions);
+        descriptions.retain(|mode, _| !self.is_environment_permission(mode));
+        self.permission_descriptions = descriptions;
         self.model_env.clear();
         self.effort_env.clear();
         self.permission_env.clear();

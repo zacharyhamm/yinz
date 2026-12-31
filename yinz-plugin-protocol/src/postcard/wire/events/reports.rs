@@ -220,11 +220,46 @@ impl<'a> Project<'a, d::HookPayload> for Payload<'a> {
 view!(ProjectProvider<'a> => yinz_types::project_provider::ProjectProvider {
     id: &'a str, priority: i32, plugin_id: u32, generation: u64
 });
-view!(Launch<'a> => provider::AgentLaunch {
+record!(Launch {
     args: Vec<&'a str>, model_args: Vec<&'a str>, prompt_args: Vec<&'a str>, resume_args: Vec<&'a str>,
     resume_last_args: Vec<&'a str>, resume_before_args: bool, permissions: Vec<(&'a str, Vec<&'a str>)>,
     permission_descriptions: Strings<'a>, efforts: Vec<(&'a str, Vec<&'a str>)>
-} private { model_env, effort_env, permission_env });
+});
+impl<'a> Project<'a, provider::AgentLaunch> for Launch<'a> {
+    /// This record has no environment templates, so it also leaves out the descriptions of
+    /// permission modes that only they declare. Its reader rejects undeclared modes.
+    fn project(v: &'a provider::AgentLaunch) -> Result<Self> {
+        let mut permission_descriptions = Strings::project(&v.permission_descriptions)?;
+        permission_descriptions.retain(|(mode, _)| !v.is_environment_permission(mode));
+        Ok(Self {
+            args: Vec::project(&v.args)?,
+            model_args: Vec::project(&v.model_args)?,
+            prompt_args: Vec::project(&v.prompt_args)?,
+            resume_args: Vec::project(&v.resume_args)?,
+            resume_last_args: Vec::project(&v.resume_last_args)?,
+            resume_before_args: v.resume_before_args,
+            permissions: Vec::project(&v.permissions)?,
+            permission_descriptions,
+            efforts: Vec::project(&v.efforts)?,
+        })
+    }
+    fn guest(self) -> Result<provider::AgentLaunch> {
+        Ok(provider::AgentLaunch {
+            args: self.args.guest()?,
+            model_args: self.model_args.guest()?,
+            prompt_args: self.prompt_args.guest()?,
+            resume_args: self.resume_args.guest()?,
+            resume_last_args: self.resume_last_args.guest()?,
+            resume_before_args: self.resume_before_args,
+            permissions: self.permissions.guest()?,
+            permission_descriptions: self.permission_descriptions.guest()?,
+            efforts: self.efforts.guest()?,
+            model_env: Default::default(),
+            effort_env: Default::default(),
+            permission_env: Default::default(),
+        })
+    }
+}
 view!(Restart<'a> => provider::AgentRestart {
     values: Vec<&'a str>, switches: Vec<&'a str>, inline_values: Vec<&'a str>,
     forbidden_commands: Vec<&'a str>,
