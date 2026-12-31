@@ -394,6 +394,77 @@ fn a_respawned_command_keeps_its_own_screen_when_the_pane_collapses() {
     assert_nothing_below_the_prompt(&grid, "expanded");
 }
 
+#[test]
+fn typing_after_a_resize_follows_unfinished_wide_text() {
+    for (from, to, input, expected) in [
+        (5, 10, "界界界", &["界界界X"][..]),
+        (10, 5, "界界界界界", &["界界", "界界", "界X"]),
+        (5, 20, "界界界ab", &["界界界abX"]),
+    ] {
+        let mut grid = create_grid_with_size_and_raw(6, from, input.as_bytes());
+        grid.change_size(6, to);
+        feed_bytes(&mut grid, b"X");
+        assert_eq!(screen(&grid).0, expected, "{from} to {to}");
+    }
+}
+
+#[test]
+fn a_saved_cursor_follows_wide_text_across_a_resize() {
+    let mut grid = create_grid_with_size_and_raw(6, 5, "界界界\x1b7\r".as_bytes());
+    grid.change_size(6, 10);
+    assert_eq!(grid.cursor.x, 4);
+    feed_bytes(&mut grid, b"\x1b8X");
+    assert_eq!(screen(&grid).0, ["界界界X"]);
+}
+
+#[test]
+fn a_cursor_before_a_wide_character_follows_it_to_the_next_row() {
+    let mut grid = create_grid_with_size_and_raw(6, 10, "界界界ab\x1b[5G".as_bytes());
+    grid.change_size(6, 5);
+    assert_eq!((grid.cursor.y, grid.cursor.x), (1, 0));
+    feed_bytes(&mut grid, b"X");
+    assert_eq!(viewport_texts(&grid)[..2], ["界界", "X ab"]);
+}
+
+#[test]
+fn a_saved_cursor_in_blank_space_keeps_its_row_after_an_early_wrap() {
+    let mut grid = create_grid_with_size_and_raw(6, 12, "界界界\x1b[11G\x1b7\r\nnext".as_bytes());
+    grid.change_size(6, 5);
+    feed_bytes(&mut grid, b"\x1b8X");
+    assert_eq!(viewport_texts(&grid), ["界界", "界", " X", "next"]);
+}
+
+#[test]
+fn a_pending_wrap_and_a_row_start_stay_on_opposite_sides_of_a_full_row() {
+    let mut grid = create_grid_with_size_and_raw(6, 5, "界界\x1b7界\r".as_bytes());
+    grid.change_size(6, 4);
+    assert_eq!((grid.cursor.y, grid.cursor.x), (1, 0));
+    feed_bytes(&mut grid, b"\x1b8");
+    assert_eq!((grid.cursor.y, grid.cursor.x), (0, 4));
+}
+
+#[test]
+fn a_wide_line_that_begins_in_scrollback_keeps_the_cursor_after_its_text() {
+    let mut grid = create_grid_with_size_and_raw(2, 5, "界界界界界".as_bytes());
+    assert_eq!(scrollback_texts(&grid), ["界界"]);
+    grid.change_size(2, 12);
+    feed_bytes(&mut grid, b"X");
+    assert_eq!(screen(&grid).0, ["界界界界界X"]);
+}
+
+#[test]
+fn both_cursors_follow_wide_text_through_a_one_column_pane() {
+    let mut grid = create_grid_with_size_and_raw(6, 8, "界\x1b7界".as_bytes());
+    grid.change_size(6, 1);
+    let saved = grid.saved_cursor_position.as_ref().unwrap();
+    assert_eq!((saved.y, saved.x), (1, 1));
+    assert_eq!((grid.cursor.y, grid.cursor.x), (2, 1));
+    grid.change_size(6, 8);
+    assert_eq!(grid.cursor.x, 4);
+    feed_bytes(&mut grid, b"\x1b8X");
+    assert_eq!(screen(&grid).0, ["界X"]);
+}
+
 /// Everything the grid holds, from the oldest line on, and the part before the cursor.
 fn text_and_text_before_cursor(grid: &Grid) -> (String, String) {
     let cells = |rows: &mut dyn Iterator<Item = &Row>| -> String {
@@ -429,6 +500,8 @@ fn no_resize_loses_text_or_moves_the_cursor_before_it(tc: hegel::TestCase) {
             "\r\n",
             "\r\n\r\n\r\n",
             "abcdefghijklmnopqrstuvwxyzabcdefghijklm\r\n",
+            "界界界界界",
+            "界界界ab",
             "$ ",
             "\x1b[H\x1b[2J",
             "\x1b[H\x1b[J",
@@ -464,7 +537,7 @@ fn no_resize_loses_text_or_moves_the_cursor_before_it(tc: hegel::TestCase) {
             "{context}"
         );
         if let Some(saved) = &grid.saved_cursor_position {
-            assert!(saved.y < rows, "{context}");
+            assert!(saved.y < rows && saved.x <= columns, "{context}");
         }
     }
 }

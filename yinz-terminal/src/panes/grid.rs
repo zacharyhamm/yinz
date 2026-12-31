@@ -1627,52 +1627,64 @@ impl Grid {
     fn set_active_charset(&mut self, index: CharsetIndex) {
         self.active_charset = index;
     }
-    fn cursor_canonical_line_index(&self, cursor: &Cursor) -> usize {
-        let mut cursor_canonical_line_index = 0;
-        let mut canonical_lines_traversed = 0;
-        for (i, line) in self.viewport.iter().enumerate() {
-            // A leading continuation becomes a logical line when rejoined with scrollback.
-            if i == 0 || line.is_canonical {
-                cursor_canonical_line_index = canonical_lines_traversed;
-                canonical_lines_traversed += 1;
+    /// The logical line in the viewport and the cursor's column in the joined text.
+    fn cursor_in_canonical_line(&self, cursor: &Cursor) -> (usize, usize) {
+        let mut line = 0;
+        let mut start = 0;
+        for (y, row) in self.viewport.iter().enumerate().take(cursor.y + 1).skip(1) {
+            if row.is_canonical {
+                line += 1;
+                start = y;
             }
-            if i == cursor.y {
+        }
+        let Some(row) = self.viewport.get(cursor.y) else {
+            return (line, 0);
+        };
+        let mut offset = self
+            .viewport
+            .range(start..cursor.y)
+            .map(Row::width)
+            .sum::<usize>();
+        if !self.viewport[start].is_canonical {
+            offset += self.lines_above.back().map_or(0, Row::width);
+        }
+        // In a one-column pane a pending wrap can follow a two-column character.
+        let x = if self.width == 1 && cursor.x == 1 && row.columns.len() == 1 {
+            row.width().max(cursor.x)
+        } else {
+            cursor.x
+        };
+        (line, offset + x)
+    }
+
+    /// The row and column before trimming implicit blanks, including blank space past the text.
+    fn rewrapped_cursor(
+        line: &Row,
+        columns: usize,
+        mut offset: usize,
+        at_start: bool,
+    ) -> (usize, usize) {
+        let mut y = 0;
+        for cells in line.display_rows(columns) {
+            let last = cells.end == line.columns.len();
+            let width = line
+                .columns
+                .range(cells)
+                .map(|cell| cell.width())
+                .sum::<usize>();
+            if last && width <= columns {
                 break;
             }
-        }
-        cursor_canonical_line_index
-    }
-    fn cursor_index_in_canonical_line(&self, cursor: &Cursor) -> usize {
-        let mut cursor_canonical_line_index = 0;
-        let mut cursor_index_in_canonical_line = 0;
-        let mut scrollback_prefix_width = self.lines_above.back().map_or(0, Row::width);
-        for (i, line) in self.viewport.iter().enumerate() {
-            if line.is_canonical {
-                cursor_canonical_line_index = i;
-                scrollback_prefix_width = 0;
+            // A full row can have a wrap pending. A short row wraps before the next wide cell.
+            if offset < width || (offset == width && width >= columns && !at_start) {
+                return (y, offset);
             }
-            if i == cursor.y {
-                let line_wraps = cursor.y.saturating_sub(cursor_canonical_line_index);
-                cursor_index_in_canonical_line =
-                    scrollback_prefix_width + (line_wraps * self.width) + cursor.x;
-                break;
-            }
+            offset -= width;
+            y += 1;
         }
-        cursor_index_in_canonical_line
-    }
-    fn canonical_line_y_coordinates(&self, canonical_line_index: usize) -> usize {
-        let mut canonical_lines_traversed = 0;
-        let mut y_coordinates = 0;
-        for (i, line) in self.viewport.iter().enumerate() {
-            if line.is_canonical {
-                canonical_lines_traversed += 1;
-                y_coordinates = i;
-                if canonical_lines_traversed == canonical_line_index + 1 {
-                    break;
-                }
-            }
-        }
-        y_coordinates
+        // The last row can extend into as many full rows of blanks as the cursor needs.
+        let extra = offset.saturating_sub(usize::from(!at_start)) / columns;
+        (y + extra, offset - extra * columns)
     }
 
     pub fn scroll_up_one_line(&mut self) -> bool {
@@ -2063,7 +2075,9 @@ impl Grid {
         // change.
         self.kitty_ensure_anchors();
         let unused_rows = self.unused_rows_at_bottom();
-        let cursors = if new_columns != self.width || wrap_again {
+        let rewrap = new_columns != self.width || wrap_again;
+        let mut rows_from_above = 0;
+        if rewrap {
             // The alternate screen may have changed the pane width while these stops were saved.
             if self.horizontal_tabstops.columns != new_columns {
                 self.horizontal_tabstops = TabStops::new(new_columns);
@@ -2076,16 +2090,11 @@ impl Grid {
                 first_row.writing(&self.agent_theme.active);
                 first_row.is_canonical = true;
             }
-            let cursor_canonical_line_index = self.cursor_canonical_line_index(&self.cursor);
-            let saved_cursor_canonical_line_index = self
+            let position = self.cursor_in_canonical_line(&self.cursor);
+            let saved_position = self
                 .saved_cursor_position
                 .as_ref()
-                .map(|cursor| self.cursor_canonical_line_index(cursor));
-            let cursor_index_in_canonical_line = self.cursor_index_in_canonical_line(&self.cursor);
-            let saved_cursor_index_in_canonical_line = self
-                .saved_cursor_position
-                .as_ref()
-                .map(|cursor| self.cursor_index_in_canonical_line(cursor));
+                .map(|cursor| self.cursor_in_canonical_line(cursor));
             let mut viewport_canonical_lines = vec![];
             let mut cells_from_above = 0;
             for mut row in self.viewport.drain(..) {
@@ -2100,43 +2109,25 @@ impl Grid {
                 }
             }
 
-            // The width that a line needs for a cursor to stay on a row of it. Without that row the
-            // cursor would land on the text before it, and the next output would overwrite that.
-            let cursor_rows = [
-                Some((
-                    cursor_canonical_line_index,
-                    cursor_index_in_canonical_line,
-                    self.cursor.x,
-                )),
-                saved_cursor_canonical_line_index
-                    .zip(saved_cursor_index_in_canonical_line)
-                    .zip(self.saved_cursor_position.as_ref())
-                    .map(|((line, index), cursor)| (line, index, cursor.x)),
-            ];
-            let width_for_cursors = |line_index: usize| {
-                cursor_rows
-                    .iter()
-                    .flatten()
-                    .filter(|(line, ..)| *line == line_index)
-                    .map(|(_, index, x)| {
-                        // As below: at the end of a row, unless it was at the beginning of one.
-                        let row = if *x == 0 {
-                            index / new_columns
-                        } else {
-                            index.saturating_sub(1) / new_columns
-                        };
-                        if row == 0 {
-                            0
-                        } else {
-                            row * new_columns + 1
-                        }
-                    })
-                    .max()
-                    .unwrap_or(0)
-            };
+            let mut new_viewport_rows = vec![];
+            for (line_index, mut line) in viewport_canonical_lines.into_iter().enumerate() {
+                let mut width_for_cursors = 0;
+                let cursors = std::iter::once((position, &mut self.cursor))
+                    .chain(saved_position.zip(self.saved_cursor_position.as_mut()));
+                for ((index, offset), cursor) in cursors {
+                    if index != line_index {
+                        continue;
+                    }
+                    let (y, x) = Self::rewrapped_cursor(&line, new_columns, offset, cursor.x == 0);
+                    cursor.y = new_viewport_rows.len() + y;
+                    cursor.x = x.min(new_columns);
+                    if y > 0 {
+                        // One cell in the cursor's row keeps it through the split.
+                        width_for_cursors = width_for_cursors.max(offset - x + 1);
+                    }
+                }
 
-            // Remove unprinted padding before reflow, preserving explicitly printed spaces.
-            for (line_index, line) in viewport_canonical_lines.iter_mut().enumerate() {
+                // Remove unprinted padding before reflow, preserving explicitly printed spaces.
                 let mut trim_at = None;
                 for (index, character) in line.columns.iter().enumerate() {
                     let is_trimmable_space = character.is_implicit_blank()
@@ -2156,23 +2147,14 @@ impl Grid {
                 if let Some(trim_at) = trim_at {
                     let excess_width_until_trim_at = line.excess_width_until(trim_at);
                     let width = trim_at + excess_width_until_trim_at;
-                    line.truncate(width.max(width_for_cursors(line_index)));
+                    line.truncate(width.max(width_for_cursors));
                 }
                 // Erasing a whole row leaves it without any cells.
-                for _ in line.width()..width_for_cursors(line_index) {
+                for _ in line.width()..width_for_cursors {
                     line.push(EMPTY_TERMINAL_CHARACTER);
                 }
-            }
 
-            let mut new_viewport_rows = vec![];
-            let mut rows_from_above = 0;
-            for mut canonical_line in viewport_canonical_lines {
-                let mut canonical_line_parts = canonical_line.split_to_rows_of_length(new_columns);
-                // If a character is wider than the grid, split_to_rows_of_length returns an empty
-                // vec — skip the line, matching the old `break` behavior
-                if canonical_line_parts.is_empty() {
-                    continue;
-                }
+                let mut canonical_line_parts = line.split_to_rows_of_length(new_columns);
                 if cells_from_above > 0 {
                     // The viewport began in this line, the first one.
                     let mut cells = 0;
@@ -2191,43 +2173,6 @@ impl Grid {
 
             self.viewport = VecDeque::from(new_viewport_rows);
 
-            let mut new_cursor_y = self.canonical_line_y_coordinates(cursor_canonical_line_index)
-                + (cursor_index_in_canonical_line / new_columns);
-            let mut saved_cursor_y_coordinates = saved_cursor_canonical_line_index
-                .zip(saved_cursor_index_in_canonical_line)
-                .map(|(line_index, column_index)| {
-                    self.canonical_line_y_coordinates(line_index) + column_index / new_columns
-                });
-
-            // A cursor at EOL has two equivalent positions - end of this line or beginning of
-            // next. If not already at the beginning of line, bias to EOL so add character logic
-            // doesn't create spurious canonical lines
-            let mut new_cursor_x = cursor_index_in_canonical_line % new_columns;
-            if self.cursor.x != 0 && new_cursor_x == 0 {
-                new_cursor_y = new_cursor_y.saturating_sub(1);
-                new_cursor_x = new_columns
-            }
-            let saved_cursor_x_coordinates = match (
-                saved_cursor_index_in_canonical_line.as_ref(),
-                self.saved_cursor_position.as_mut(),
-                saved_cursor_y_coordinates.as_mut(),
-            ) {
-                (
-                    Some(saved_cursor_index_in_canonical_line),
-                    Some(saved_cursor_position),
-                    Some(saved_cursor_y_coordinates),
-                ) => {
-                    let x = saved_cursor_position.x;
-                    let mut new_x = *saved_cursor_index_in_canonical_line % new_columns;
-                    let new_y = saved_cursor_y_coordinates;
-                    if x != 0 && new_x == 0 {
-                        *new_y = new_y.saturating_sub(1);
-                        new_x = new_columns
-                    }
-                    Some(new_x)
-                },
-                _ => None,
-            };
             if rows_from_above > 0 {
                 // The part of the first line that was above the viewport goes back there.
                 let rows = self.viewport.drain(..rows_from_above).collect();
@@ -2239,48 +2184,13 @@ impl Grid {
                     new_columns,
                 );
             }
-            new_cursor_y = new_cursor_y.saturating_sub(rows_from_above);
-            if let Some(y) = saved_cursor_y_coordinates.as_mut() {
-                *y = y.saturating_sub(rows_from_above);
-            }
-            Some((
-                new_cursor_y,
-                saved_cursor_y_coordinates,
-                new_cursor_x,
-                saved_cursor_x_coordinates,
-            ))
-        } else if new_rows != self.height {
-            let saved_cursor_y_coordinates = self
-                .saved_cursor_position
-                .as_ref()
-                .map(|saved_cursor| saved_cursor.y);
-            let saved_cursor_x_coordinates = self
-                .saved_cursor_position
-                .as_ref()
-                .map(|saved_cursor| saved_cursor.x);
-
-            Some((
-                self.cursor.y,
-                saved_cursor_y_coordinates,
-                self.cursor.x,
-                saved_cursor_x_coordinates,
-            ))
-        } else {
-            None
-        };
+        }
 
         let rows_below = below_viewport.map_or(0, |text| self.rows_of_last_text(text, new_columns));
         let mut rows_added_at_bottom = 0;
-        if let Some(cursors) = cursors {
-            // At this point the x coordinates have been calculated, the y coordinates
-            // will be updated within this block
-            let (
-                mut new_cursor_y,
-                mut saved_cursor_y_coordinates,
-                new_cursor_x,
-                saved_cursor_x_coordinates,
-            ) = cursors;
-
+        if rewrap || new_rows != self.height {
+            let mut rows_removed_at_top = rows_from_above;
+            let mut rows_pulled = 0;
             let current_viewport_row_count = self.viewport.len();
             match current_viewport_row_count.cmp(&new_rows) {
                 Ordering::Less => {
@@ -2292,7 +2202,7 @@ impl Grid {
                         new_rows - current_viewport_row_count,
                         new_columns,
                     );
-                    let rows_pulled = self
+                    rows_pulled = self
                         .viewport
                         .len()
                         .saturating_sub(current_viewport_row_count);
@@ -2307,13 +2217,10 @@ impl Grid {
                             );
                         }
                     }
-                    new_cursor_y += rows_pulled;
-                    if let Some(saved_cursor_y_coordinates) = saved_cursor_y_coordinates.as_mut() {
-                        *saved_cursor_y_coordinates += rows_pulled;
-                    };
                 },
                 Ordering::Greater => {
                     let surplus = current_viewport_row_count - new_rows;
+                    let new_cursor_y = self.cursor.y.saturating_sub(rows_from_above);
                     let rows_below_cursor =
                         current_viewport_row_count.saturating_sub(new_cursor_y + 1);
                     let removed_rows = surplus.min(unused_rows).min(rows_below_cursor);
@@ -2321,18 +2228,7 @@ impl Grid {
                         .truncate(current_viewport_row_count - removed_rows);
                     rows_added_at_bottom = -(removed_rows as isize);
                     let row_count_to_transfer = surplus - removed_rows;
-                    if row_count_to_transfer > new_cursor_y {
-                        new_cursor_y = 0;
-                    } else {
-                        new_cursor_y -= row_count_to_transfer;
-                    }
-                    if let Some(saved_cursor_y_coordinates) = saved_cursor_y_coordinates.as_mut() {
-                        if row_count_to_transfer > *saved_cursor_y_coordinates {
-                            *saved_cursor_y_coordinates = 0;
-                        } else {
-                            *saved_cursor_y_coordinates -= row_count_to_transfer;
-                        }
-                    }
+                    rows_removed_at_top += row_count_to_transfer;
                     transfer_rows_from_viewport_to_lines_above(
                         &mut self.viewport,
                         &mut self.lines_above,
@@ -2346,22 +2242,10 @@ impl Grid {
             }
             // The row of a cursor can be gone: removed as unused below the text, or pushed off
             // the top by text below the cursor.
-            let last_row = new_rows - 1;
-            self.cursor.y = new_cursor_y.min(last_row);
-            self.cursor.x = new_cursor_x;
-            if let Some(saved_cursor_position) = self.saved_cursor_position.as_mut() {
-                match (saved_cursor_x_coordinates, saved_cursor_y_coordinates) {
-                    (Some(saved_cursor_x_coordinates), Some(saved_cursor_y_coordinates)) => {
-                        saved_cursor_position.x = saved_cursor_x_coordinates;
-                        saved_cursor_position.y = saved_cursor_y_coordinates.min(last_row);
-                    },
-                    _ => log::error!(
-                        "invalid state - cannot set saved cursor to {:?} {:?}",
-                        saved_cursor_x_coordinates,
-                        saved_cursor_y_coordinates
-                    ),
-                }
-            };
+            for cursor in std::iter::once(&mut self.cursor).chain(&mut self.saved_cursor_position) {
+                let y = cursor.y.saturating_sub(rows_removed_at_top) + rows_pulled;
+                cursor.y = y.min(new_rows - 1);
+            }
         }
         self.kitty_reproject_all_from_anchor();
         // A pane that is scrolled back still ends at the same text. Where a change of the height
