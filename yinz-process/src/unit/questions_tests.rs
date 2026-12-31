@@ -563,6 +563,14 @@ fn permission_hook_input_that_would_be_shown_differently_is_refused() {
         (r#"{"command":"rm","command":"ls"}"#, r#""command""#),
         (r#"[{"a":{"b":1,"c":2,"b":1}}]"#, r#""b""#),
         (r#"{"key":1,"k\u0065y":2}"#, r#""key""#),
+        (
+            r#"{"$serde_json::private::RawValue":"{\"command\":\"ls\"}"}"#,
+            r#""$serde_json::private::RawValue""#,
+        ),
+        (
+            r#"[{"a":{"$serde_json::private\u003a:RawValue":"not JSON","b":1}}]"#,
+            r#""$serde_json::private::RawValue""#,
+        ),
         ("18446744073709551616", "18446744073709551616"),
         ("[-9223372036854775809]", "-9223372036854775809"),
         (

@@ -722,6 +722,11 @@ with 0.** Nothing but the user's **Allow once** for this request does that:
 The command has no time limit. To set one, or after a decision in the terminal,
 stop it with any signal. It then prints nothing and does not exit with 0.
 
+A permission request doesn't change the agent's state either. To list the agent
+as waiting for permission, report `PermissionRequest` before the command and
+`ElicitationResult` once it ends, whatever the outcome, which makes it busy again.
+Use the `report` function from [the question example](#ask-a-question-from-a-hook).
+
 [Questions](#ask-a-question-from-a-hook) and permission requests have the same
 rules for the kind and conversation, for who can ask and for SSH panes. They
 share the limit of 32 for each pane. If the pane or its SSH connection belongs to

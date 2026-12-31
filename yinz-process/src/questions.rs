@@ -884,13 +884,14 @@ fn hook_questions(input: impl Read) -> Result<Vec<Question>> {
 }
 
 /// The user decides on what the web app shows, so input that a `Value` does not hold as the hook
-/// wrote it is refused: a repeated key, of which only the last value is left, or a rounded number.
+/// wrote it is refused: a repeated key, of which only the last value is left, a rounded number, or
+/// serde_json's own key for a raw value, which a `Value` replaces with the JSON in its text.
 fn hook_tool(json: &[u8]) -> Result<HookInputTool> {
     // First, because the parser does not name a number that is out of its range.
     check_numbers(json)?;
-    let tool = serde_json::from_slice(json)?;
-    serde_json::from_slice::<UniqueKeys>(json)?;
-    Ok(tool)
+    // Before the tool, because its parser does not name a raw value's key.
+    serde_json::from_slice::<ExactKeys>(json)?;
+    Ok(serde_json::from_slice(json)?)
 }
 
 /// Check every number in `json`, which may still turn out to be invalid.
@@ -962,10 +963,14 @@ fn decimal(number: &str) -> Option<(bool, String, i64)> {
     Some((negative, significant.to_owned(), power))
 }
 
-/// Any JSON value in which no object repeats a key.
-struct UniqueKeys;
+/// The key that serde_json reads as a raw value with its `raw_value` feature, which other crates
+/// of the workspace enable. It does not export the name.
+const RAW_VALUE_KEY: &str = "$serde_json::private::RawValue";
 
-impl<'de> Deserialize<'de> for UniqueKeys {
+/// Any JSON value in which no object repeats a key or has a raw value's key.
+struct ExactKeys;
+
+impl<'de> Deserialize<'de> for ExactKeys {
     fn deserialize<D: serde::Deserializer<'de>>(
         deserializer: D,
     ) -> std::result::Result<Self, D::Error> {
@@ -973,7 +978,7 @@ impl<'de> Deserialize<'de> for UniqueKeys {
     }
 }
 
-impl<'de> serde::de::Visitor<'de> for UniqueKeys {
+impl<'de> serde::de::Visitor<'de> for ExactKeys {
     type Value = Self;
 
     fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -1018,6 +1023,11 @@ impl<'de> serde::de::Visitor<'de> for UniqueKeys {
     ) -> std::result::Result<Self, A::Error> {
         let mut keys = HashSet::new();
         while let Some(key) = fields.next_key::<String>()? {
+            if key == RAW_VALUE_KEY {
+                return Err(serde::de::Error::custom(format_args!(
+                    "the key {key:?} is reserved"
+                )));
+            }
             if keys.contains(&key) {
                 return Err(serde::de::Error::custom(format_args!(
                     "the key {key:?} is repeated"
