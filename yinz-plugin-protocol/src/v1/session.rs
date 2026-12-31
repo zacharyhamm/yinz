@@ -76,7 +76,10 @@ impl Ready {
         }
     }
     pub fn supports(&self, cap: &str) -> bool {
-        (matches!(cap, "describe" | "describe-names") || CAPABILITIES.contains(&cap))
+        (matches!(
+            cap,
+            "describe" | "describe-names" | crate::PROVIDER_ENVIRONMENT
+        ) || CAPABILITIES.contains(&cap))
             && self.capabilities.iter().any(|s| s == cap)
     }
     pub fn require(&self, cap: &str) -> Result<()> {

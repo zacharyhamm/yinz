@@ -89,10 +89,14 @@ pub fn effort_levels(kind: Option<&str>) -> &'static [&'static str] {
     }
 }
 
+fn owned(choices: std::collections::BTreeSet<&str>) -> Vec<String> {
+    choices.into_iter().map(str::to_owned).collect()
+}
+
 /// Current effort choices, including plugin registrations.
 pub fn effort_options(kind: &str) -> Vec<String> {
     if let Some(provider) = provider(kind) {
-        return provider.launch.efforts.keys().cloned().collect();
+        return owned(provider.launch.effort_choices());
     }
     effort_levels(Some(kind))
         .iter()
@@ -102,7 +106,7 @@ pub fn effort_options(kind: &str) -> Vec<String> {
 
 pub fn permission_modes(kind: &str) -> Vec<String> {
     if let Some(provider) = provider(kind) {
-        return provider.launch.permissions.keys().cloned().collect();
+        return owned(provider.launch.permission_choices());
     }
     let modes = match normalize_kind(kind) {
         "codex" => CODEX_PERMISSION_MODES,

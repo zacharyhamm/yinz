@@ -229,9 +229,11 @@ fn every_service_pair_matches_v1_in_both_sdk_views() -> Result<()> {
         peer(|_, r| r <= 1),
         peer(|_, r| r <= 2),
         peer(|_, r| r <= 3),
+        peer(|id, r| !matches!(id, 2 | 3) || r <= 4),
         peer(|_, _| true),
     ] {
-        let native = matches!(&codec, Codec::Postcard(n) if n.has(2,4));
+        let native = matches!(&codec, Codec::Postcard(n) if n.at_least(2, 4));
+        let latest = matches!(&codec, Codec::Postcard(n) if n.has(2, 5));
         for (index, (input, output)) in cases.iter().enumerate() {
             let command =
                 crate::decode_command(input.clone()).with_context(|| format!("case {index}"))?;
@@ -246,7 +248,12 @@ fn every_service_pair_matches_v1_in_both_sdk_views() -> Result<()> {
                 crate::encode::REJECT_PROJECTION.set(false);
                 let (sent, frame) = result.with_context(|| kind.to_string())?;
                 if native {
-                    assert_eq!(&frame[BODY + 4..BODY + 6], &[1, tag], "{kind}");
+                    let tags: &[u8] = match kind {
+                        CommandType::RegisterAgentProvider if latest => &[1],
+                        _ if latest => &[0, 1, tag],
+                        _ => &[1, tag],
+                    };
+                    assert!(frame[BODY + 4..].starts_with(tags), "{kind}");
                     assert!(matches!(sent.command,ExpectedReply::Service(k) if k==kind));
                 }
                 let Response::HostCall(call) = codec.decode_response(&frame[4..])? else {
@@ -259,7 +266,13 @@ fn every_service_pair_matches_v1_in_both_sdk_views() -> Result<()> {
                 );
                 let reply = codec.encode_success(3, 4, Granted::new(kind, answer()?)?)?;
                 if native {
-                    assert_eq!(&reply[BODY + 2..BODY + 4], &[1, tag], "{kind}");
+                    let tags: &[u8] = match kind {
+                        CommandType::RegisterAgentProvider if latest => &[1],
+                        CommandType::GetAgentProviders if latest => &[2],
+                        _ if latest => &[0, 1, tag],
+                        _ => &[1, tag],
+                    };
+                    assert!(reply[BODY + 2..].starts_with(tags), "{kind}");
                 }
                 let response = codec
                     .decode_answer(&reply[4..], &sent.command)?
@@ -282,7 +295,7 @@ fn deferred_services_require_matching_replies_and_the_callers_delivery_path() ->
     let parent = session(false);
     let latest = peer(|_, _| true);
     let cases = pairs();
-    for revision in [1, 2, 3, 4] {
+    for revision in [1, 2, 3, 4, 5] {
         let limited = peer(|id, r| id != 20 && (!matches!(id, 2 | 3) || r == revision));
         for (input, _) in &cases {
             let command = crate::decode_command(input.clone())?;

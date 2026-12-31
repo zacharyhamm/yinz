@@ -171,6 +171,28 @@ impl SessionLayoutMetadata {
         !command.target.is_local() || command.resume_agent.is_some()
     }
 
+    // `env` replaces itself with the agent, so the running process no longer shows a model,
+    // effort or permission mode that its provider passes through the environment.
+    fn keep_option_assignments(launched: &RunCommand, running: &mut RunCommand) {
+        use yinz_types::agent::kind_from_program_and_args as kind;
+        let assignments =
+            yinz_agent_runtime::launch::option_assignments(&launched.command, &launched.args);
+        if assignments.is_empty()
+            || kind(&launched.command, &launched.args) != kind(&running.command, &running.args)
+            || running
+                .command
+                .file_name()
+                .is_some_and(|name| name == "env")
+        {
+            return;
+        }
+        let program = std::mem::replace(&mut running.command, "env".into());
+        running
+            .args
+            .insert(0, program.to_string_lossy().into_owned());
+        running.args.splice(0..0, assignments);
+    }
+
     fn is_default_shell(default_shell: Option<&Path>, command: &RunCommand) -> bool {
         !Self::preserve_command(command)
             && default_shell == Some(command.command.as_path())
@@ -268,6 +290,9 @@ impl SessionLayoutMetadata {
                 if let Some(name) = command_line.next() {
                     let mut run = RunCommand::new(PathBuf::from(name));
                     run.args = command_line.collect();
+                    if let Some(Run::Command(launched)) = &pane.run {
+                        Self::keep_option_assignments(launched, &mut run);
+                    }
                     pane.run = (!Self::is_default_shell(self.default_shell.as_deref(), &run))
                         .then_some(Run::Command(run));
                 }

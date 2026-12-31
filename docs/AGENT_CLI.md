@@ -743,3 +743,53 @@ To register a provider at runtime, load a shared plugin with
 `permissions "RunCommands"` and send `RegisterAgentProvider` or
 `RegisterProjectProvider`. Project providers are runtime-only.
 Reload and unload remove that generation's registrations.
+
+#### Options in the environment
+
+`launch` declares how the agent takes a model, effort and permission mode.
+Use argument templates, environment templates or both for each option.
+
+| Option | Arguments | Environment |
+|---|---|---|
+| Model | `model_args` | `model_env` |
+| Effort | `efforts`, by level | `effort_env`, by level |
+| Permission mode | `permissions`, by mode | `permission_env`, by mode |
+
+```json
+{
+  "kind": "demo-agent",
+  "executable": "demo-agent",
+  "launch": {
+    "model_env": {"DEMO_MODEL": "{value}"},
+    "efforts": {"high": ["--think"]},
+    "effort_env": {
+      "low": {"DEMO_EFFORT": "low"},
+      "high": {"DEMO_EFFORT": "high", "DEMO_BUDGET": "32000"}
+    },
+    "permission_env": {"skip": {"DEMO_APPROVALS": "off"}},
+    "permission_descriptions": {"skip": "Runs without asking"}
+  }
+}
+```
+
+An environment template maps variable names to values. `{value}` becomes
+the chosen model, level or mode. Launch forms offer every level and mode
+that either kind of template declares. Yinz refuses an option with neither.
+
+Yinz sets the variables for new launches and resumes, on this machine and
+over SSH. Restarting the pane or restoring its session keeps them.
+
+A chosen option replaces the request's own values for every variable that
+the option declares, under any of its choices. With the example above,
+`--effort low` also removes a `DEMO_BUDGET` from the request. This includes
+assignments in a request's explicit `env` command, but Yinz refuses
+`env --split-string` there. Without a choice, the request's values pass
+through unchanged.
+
+Each template takes up to 64 variables, with names up to 128 bytes and
+values up to 8,192 bytes. Two options cannot declare the same variable.
+Yinz also refuses `YINZ_*` and the names that a Bubblewrap environment
+sets: `HOME`, `PATH`, `TMPDIR`, `CARGO_TARGET_DIR`, `XDG_RUNTIME_DIR`,
+`XDG_CONFIG_HOME`, `XDG_CACHE_HOME` and `XDG_DATA_HOME`. The values are
+visible in the pane's command and saved with the session. Do not put
+secrets in them.

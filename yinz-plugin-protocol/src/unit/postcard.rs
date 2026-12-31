@@ -140,6 +140,12 @@ fn samples() -> Vec<Packet<'static>> {
         call: call(),
         payload: Data::Json(Json("{}")),
     };
+    static PROVIDERS: LazyLock<Vec<yinz_types::agent::provider::AgentProvider>> =
+        LazyLock::new(|| vec![providers::provider()]);
+    let changed_providers = || DeliveryV7 {
+        call: call(),
+        event: EventV7::AgentProvidersChanged(Vec::project(&*PROVIDERS).unwrap()),
+    };
     vec![
         Packet::Initialize(Initialize {
             exchange_id: 2,
@@ -182,6 +188,14 @@ fn samples() -> Vec<Packet<'static>> {
             permission_id: None,
             command: RequestV4::Service(Box::new(ServiceCommand::project(&WRITE).unwrap())),
         }),
+        Packet::HostCallV5(CallV5 {
+            exchange_id: 3,
+            actor: Some(None),
+            permission_id: None,
+            command: RequestV5::RegisterAgentProvider(Box::new(
+                AgentProviderV2::project(&PROVIDERS[0]).unwrap(),
+            )),
+        }),
         Packet::HostReply(HostReply {
             exchange_id: 3,
             next_id: 4,
@@ -204,6 +218,11 @@ fn samples() -> Vec<Packet<'static>> {
             exchange_id: 3,
             next_id: 4,
             reply: AnswerV4::Service(Box::new(ServiceSuccess::FsWrite(true))),
+        }),
+        Packet::HostReplyV5(ReplyV5 {
+            exchange_id: 3,
+            next_id: 4,
+            reply: AnswerV5::GetAgentProviders(Vec::project(&*PROVIDERS).unwrap()),
         }),
         Packet::Finished(Finished {
             exchange_id: 4,
@@ -260,6 +279,7 @@ fn samples() -> Vec<Packet<'static>> {
             event: EventV5::project(&USER).unwrap(),
         }),
         Packet::UpdateV6(change()),
+        Packet::UpdateV7(changed_providers()),
         Packet::Tick(call()),
         Packet::RetireClient(RetireClient {
             call: call(),
@@ -334,6 +354,7 @@ fn samples() -> Vec<Packet<'static>> {
             event: EventV5::InitialKeybinds(vec![]),
         }),
         Packet::EventV6(change()),
+        Packet::EventV7(changed_providers()),
         Packet::ControlCall(ControlCall {
             exchange_id: 3,
             actor: Some(Some(Actor {
@@ -715,6 +736,8 @@ fn binary_worker_ports_charge_each_phase_without_json_selection() {
 
 #[path = "postcard/events.rs"]
 pub(crate) mod events;
+#[path = "postcard/providers.rs"]
+mod providers;
 
 pub(super) fn messages(keep: impl Fn(u64, u64) -> bool) -> Result<Codec> {
     let mut ready = v1::Ready::fixture();
@@ -779,7 +802,12 @@ fn postcard_inventory_messages_transcript() -> Result<()> {
     let frames = include_str!("postcard/messages.hex");
     assert_eq!(frames.lines().count(), MESSAGES.len());
     let mut archive = Sha256::new();
+    // Append later revisions without changing this historical set.
+    let added = [(160, 2), (360, 2), (1170, 2), (2170, 2), (2171, 2)];
     for (e, hex) in MESSAGES.iter().zip(frames.lines()) {
+        if added.contains(&(e.id, e.revision)) {
+            continue;
+        }
         archive.update(e.identity.as_bytes());
         for i in (0..hex.len()).step_by(2) {
             archive.update([u8::from_str_radix(&hex[i..i + 2], 16)?]);

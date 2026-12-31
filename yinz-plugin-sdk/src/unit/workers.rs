@@ -237,7 +237,13 @@ fn worker_roles_discovery_and_persistence() {
         assert!(t.commands().is_empty());
         assert_eq!(
             t.ready().capabilities,
-            ["render", "workers", "describe", "describe-names"]
+            [
+                "render",
+                yinz_plugin_protocol::PROVIDER_ENVIRONMENT,
+                "workers",
+                "describe",
+                "describe-names"
+            ]
         );
     }
     for t in [&a, &b] {

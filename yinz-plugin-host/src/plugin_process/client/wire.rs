@@ -102,7 +102,10 @@ impl WorkerRuntime {
         self.diagnostics.retire(self.transport.stderr(), false);
     }
 
-    pub(super) fn stage_call(&self, call: v::Call) -> Result<Vec<u8>> {
+    pub(super) fn stage_call(&self, mut call: v::Call) -> Result<Vec<u8>> {
+        if let Some(ready) = self.ready() {
+            yinz_plugin_protocol::prepare_provider_event(&self.codec, ready, &mut call.operation);
+        }
         let mut message = v::HostMessage::Call(call);
         self.codec.encode_host(&message).or_else(|error| {
             // Before the first write only the body can change. Keep the
@@ -162,7 +165,10 @@ impl WorkerRuntime {
                     let id = c.exchange_id;
                     let mut success = reply.is_ok();
                     let staged = match reply {
-                        Ok(value) => self.codec.encode_success(id, next_id, value),
+                        Ok(value) => {
+                            let value = value.for_runner(&self.codec, state.ready());
+                            self.codec.encode_success(id, next_id, value)
+                        },
                         Err(error) => self.codec.encode_denial_for(origin, id, next_id, error),
                     };
                     // Substitution is local to staging. Never repeat the effect or a write.

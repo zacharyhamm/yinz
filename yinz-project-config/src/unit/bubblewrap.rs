@@ -306,6 +306,41 @@ fn spawn_env_cannot_override_the_sandbox_boundary() {
 }
 
 #[test]
+fn spawn_env_and_provider_templates_reserve_the_same_names() {
+    use yinz_types::agent::provider::{AgentLaunch, AgentProvider};
+    for name in [
+        "HOME",
+        "PATH",
+        "TMPDIR",
+        "XDG_RUNTIME_DIR",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_DATA_HOME",
+        "CARGO_TARGET_DIR",
+        "YINZ_SOCKET_DIR",
+        "AGENT_MODEL",
+    ] {
+        let template = BTreeMap::from([(name.to_owned(), "x".to_owned())]);
+        let provider = AgentProvider {
+            kind: "reserved-test".into(),
+            executable: "reserved-test".into(),
+            launch: AgentLaunch {
+                model_env: template.clone(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let accepted = name == "AGENT_MODEL";
+        assert_eq!(provider.validate().is_ok(), accepted, "{name}");
+        let spawn = Declaration::default().validate_spawn_env(&template);
+        assert_eq!(spawn.is_ok(), accepted, "{name}");
+        let declared = format!("env {name:?} \"x\"").parse().unwrap();
+        let parsed = parse(&declared, Path::new("/project"), Path::new("/host"));
+        assert_eq!(parsed.is_ok(), accepted, "{name}");
+    }
+}
+
+#[test]
 fn checkout_built_binary_is_not_mounted_over_the_writable_project() {
     let binds = |binary: &str| {
         let mut command = Command::new("bwrap");

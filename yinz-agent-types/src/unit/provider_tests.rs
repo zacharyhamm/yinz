@@ -249,3 +249,73 @@ fn clear_key_defaults_and_overrides_are_validated() {
     descriptor.input.as_mut().unwrap().clear_key = "not a key".into();
     assert!(descriptor.validate().is_err());
 }
+
+fn templates(value: serde_json::Value) -> AgentLaunch {
+    serde_json::from_value(value).unwrap()
+}
+
+#[test]
+fn provider_environment_choices_join_arguments_and_templates() {
+    use crate::launch::options::{effort_options, permission_modes};
+    let mut descriptor = fixture("provider-test-env");
+    let json = serde_json::to_value(&descriptor).unwrap();
+    for field in ["model_env", "effort_env", "permission_env"] {
+        assert!(json["launch"].get(field).is_none(), "{field}");
+    }
+    descriptor.launch = templates(serde_json::json!({
+        "efforts": {"high": ["--high"]},
+        "effort_env": {"high": {"EFFORT": "h"}, "low": {"EFFORT": "{value}"}},
+        "permissions": {"ask": ["--ask"]},
+        "permission_env": {"skip": {"ASK": "0"}},
+        "permission_descriptions": {"ask": "Asks", "skip": "Never asks"}
+    }));
+    descriptor.validate().unwrap();
+    with_snapshot(std::slice::from_ref(&descriptor), || {
+        assert_eq!(effort_options(&descriptor.kind), ["high", "low"]);
+        assert_eq!(permission_modes(&descriptor.kind), ["ask", "skip"]);
+    });
+    let json = serde_json::to_string(&descriptor).unwrap();
+    let read: AgentProvider = serde_json::from_str(&json).unwrap();
+    assert_eq!(read, descriptor);
+    descriptor.launch.permission_env.clear();
+    assert!(descriptor.validate().unwrap_err().contains("description"));
+}
+
+#[test]
+fn provider_environment_rejects_unsafe_and_ambiguous_templates() {
+    let check = |launch: serde_json::Value| {
+        let mut descriptor = fixture("provider-test-env-limits");
+        descriptor.launch = templates(launch);
+        descriptor.validate()
+    };
+    let model = |name: &str, value: &str| check(serde_json::json!({"model_env": {name: value}}));
+    model("MODEL_2", "a={value} b").unwrap();
+    model(&"N".repeat(128), &"v".repeat(8192)).unwrap();
+    for name in ["", "2MODEL", "MO-DEL", "MODEL=x", "MO\0DEL", "MODÈL"] {
+        assert!(model(name, "x").unwrap_err().contains("invalid"), "{name}");
+    }
+    assert!(model(&"N".repeat(129), "x")
+        .unwrap_err()
+        .contains("invalid"));
+    for name in ["YINZ_AGENT_PANE", "HOME", "PATH", "CARGO_TARGET_DIR"] {
+        assert!(model(name, "x").unwrap_err().contains("reserved"), "{name}");
+    }
+    for value in ["a\0b", &"v".repeat(8193)] {
+        assert!(model("MODEL", value).unwrap_err().contains("NUL"));
+    }
+    let many = |count: usize| {
+        let vars: BTreeMap<_, _> = (0..count).map(|n| (format!("V{n}"), "x")).collect();
+        check(serde_json::json!({"effort_env": {"high": vars}}))
+    };
+    many(64).unwrap();
+    assert!(many(65).unwrap_err().contains("more than 64"));
+    // Choices of one option may share a variable. Different options may not.
+    check(serde_json::json!({"effort_env": {"a": {"E": "1"}, "b": {"E": "2"}}})).unwrap();
+    for launch in [
+        serde_json::json!({"model_env": {"E": "1"}, "effort_env": {"b": {"E": "2"}}}),
+        serde_json::json!({"model_env": {"E": "1"}, "permission_env": {"b": {"E": "2"}}}),
+        serde_json::json!({"effort_env": {"a": {"E": "1"}}, "permission_env": {"b": {"E": "2"}}}),
+    ] {
+        assert!(check(launch).unwrap_err().contains("declared for both"));
+    }
+}

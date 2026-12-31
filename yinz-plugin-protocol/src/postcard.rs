@@ -117,12 +117,13 @@ macro_rules! registry {
 
 registry! {
     1 HostToRunner true Initialize { 1 => Initialize(Initialize) }
-    2 RunnerToHost true HostCall { 1 => HostCall(HostCall), 2 => HostCallV2(BoundCall), 3 => HostCallV3(CallV3), 4 => HostCallV4(CallV4) }
-    3 HostToRunner true HostReply { 1 => HostReply(HostReply), 2 => HostReplyV2(BoundReply), 3 => HostReplyV3(ReplyV3), 4 => HostReplyV4(ReplyV4) }
+    2 RunnerToHost true HostCall { 1 => HostCall(HostCall), 2 => HostCallV2(BoundCall), 3 => HostCallV3(CallV3), 4 => HostCallV4(CallV4), 5 => HostCallV5(CallV5) }
+    3 HostToRunner true HostReply { 1 => HostReply(HostReply), 2 => HostReplyV2(BoundReply), 3 => HostReplyV3(ReplyV3), 4 => HostReplyV4(ReplyV4), 5 => HostReplyV5(ReplyV5) }
     4 RunnerToHost true Finished { 1 => Finished(Finished), 2 => FinishedV2(Terminal) }
     5 HostToRunner true Load { 1 => Load(Load), 2 => LoadV2(ConfiguredLoad) }
     6 HostToRunner true Update { 1 => Update(Delivery), 2 => UpdateV2(EventDelivery),
-        3 => UpdateV3(DeliveryV3), 4 => UpdateV4(DeliveryV4), 5 => UpdateV5(DeliveryV5), 6 => UpdateV6(DeliveryV6) }
+        3 => UpdateV3(DeliveryV3), 4 => UpdateV4(DeliveryV4), 5 => UpdateV5(DeliveryV5), 6 => UpdateV6(DeliveryV6),
+        7 => UpdateV7(DeliveryV7) }
     7 HostToRunner true Tick { 1 => Tick(Call) }
     8 HostToRunner true RetireClient { 1 => RetireClient(RetireClient) }
     9 HostToRunner true PermissionResult { 1 => PermissionResult(PermissionResult) }
@@ -137,7 +138,8 @@ registry! {
     18 HostToRunner false DescribeNames { 1 => DescribeNames(Call) }
     19 HostToRunner false Message { 1 => Message(Message) }
     20 HostToRunner false Event { 1 => Event(Delivery), 2 => EventV2(EventDelivery),
-        3 => EventV3(DeliveryV3), 4 => EventV4(DeliveryV4), 5 => EventV5(DeliveryV5), 6 => EventV6(DeliveryV6) }
+        3 => EventV3(DeliveryV3), 4 => EventV4(DeliveryV4), 5 => EventV5(DeliveryV5), 6 => EventV6(DeliveryV6),
+        7 => EventV7(DeliveryV7) }
     21 RunnerToHost false ControlCall { 1 => ControlCall(ControlCall) }
     22 HostToRunner false ControlSuccess { 1 => ControlSuccess(ControlSuccess) }
 }

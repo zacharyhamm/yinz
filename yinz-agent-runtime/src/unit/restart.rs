@@ -1104,3 +1104,62 @@ fn retired_provider_saved_shell_exact_kind() {
     shell.resume_agent = None;
     restore(&mut shell).unwrap();
 }
+
+#[test]
+fn provider_environment_survives_restart_and_restore_once() {
+    use yinz_types::{agent::provider::with_snapshot, input::command::RunCommand};
+    with_snapshot(&[crate::provider_fixture::environment_agent()], || {
+        let (launched, _) = plan(&Spec {
+            kind: Some("env-agent".into()),
+            model: Some("one".into()),
+            effort: Some("high".into()),
+            permission_mode: Some("skip".into()),
+            prompt: Some("task".into()),
+            env: [
+                ("AGENT_EFFORT".into(), "stale".into()),
+                ("OTHER".into(), "kept".into()),
+            ]
+            .into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let wrapped = |rest: &[&str]| {
+            let mut words = strings(&[
+                "AGENT_ASK=0",
+                "AGENT_BUDGET=9",
+                "AGENT_EFFORT=high",
+                "AGENT_MODEL=m/one",
+                "OTHER=kept",
+                "env-agent",
+                "--think",
+            ]);
+            words.extend(strings(rest));
+            words
+        };
+        assert_eq!(launched.args, wrapped(&["--prompt", "task"]));
+        let mut args = launched.args;
+        for session in ["first", "second"] {
+            args = restart_with_prompt(&launched.path, &args, Some(session), None).unwrap();
+            assert_eq!(args, wrapped(&["--session", session]));
+        }
+        args = restart_with_prompt(&launched.path, &args, None, Some("again")).unwrap();
+        assert_eq!(args, wrapped(&["--prompt", "again"]));
+
+        let mut command = RunCommand {
+            command: launched.path,
+            args,
+            resume_agent: Some(
+                serde_json::from_value(serde_json::json!({
+                    "kind": "env-agent", "state": "Exited", "session_id": "saved"
+                }))
+                .unwrap(),
+            ),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            restore_command(&mut command, &test_env()).unwrap();
+            assert_eq!(command.command, Path::new("env"));
+            assert_eq!(command.args, wrapped(&["--session", "saved"]));
+        }
+    });
+}

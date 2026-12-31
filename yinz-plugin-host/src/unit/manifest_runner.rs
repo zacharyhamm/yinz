@@ -34,7 +34,7 @@ fn sdk_revisions() -> Vec<(u16, u16)> {
         .map(|id| {
             (
                 id,
-                if matches!(id, 5 | 14..=17 | 105 | 305) {
+                if matches!(id, 5 | 14..=17 | 105 | 160 | 305 | 360 | 1170 | 2170 | 2171) {
                     2
                 } else {
                     1

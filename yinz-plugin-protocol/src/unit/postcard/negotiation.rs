@@ -376,9 +376,9 @@ fn current() -> Handshake {
 fn postcard_inventory_full_offer_is_bounded_and_legacy_controls_stay_small() -> Result<()> {
     let legacy = handshake().offer()?;
     let (reply, selection) = current().respond(&legacy)?;
-    assert!(selection.unwrap().has(6, 6));
+    assert!(selection.unwrap().has(6, 7));
     assert!(reply.len() <= MAX_CONTROL + 4);
-    assert!(handshake().accept(&reply)?.unwrap().has(2, 4));
+    assert!(handshake().accept(&reply)?.unwrap().has(2, 5));
     let offer = current().offer()?;
     assert!(offer.len() > MAX_CONTROL + 4);
     assert!(handshake().respond(&offer).is_err());

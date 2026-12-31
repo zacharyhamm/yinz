@@ -69,7 +69,7 @@ algorithm described below. For PostcardMessages allow up to 1,536 revisions
 and 262,144 payload bytes per control frame. The complete opening object
 key must fit in the first 65,536 bytes, including whitespace. Check it
 before allocating the remaining body. Use `Handshake::limit()` when
-reading a selection. The current offer has 1,073 revisions for 1,066 IDs.
+reading a selection. The current offer has 1,078 revisions for 1,066 IDs.
 The host recomputes the exact sorted selection from both sets of identities.
 Both sides require all mandatory IDs. An unmatched optional ID becomes
 unavailable even when other members of its family match. Never retry a
@@ -104,8 +104,9 @@ Each Update or worker event starts with Call. PaneUpdate IDs 105 and 305
 have two revisions. Revision 1 carries ManifestV1 immediately after Call.
 Reject a present display title anywhere in the manifest, even an empty
 string. Revision 2 carries EventV6 with Previous and PaneUpdate tags
-followed by ManifestV2. All other events currently use revision 1 and the
-corresponding EventV6 branch. Check every tag against the envelope ID.
+followed by ManifestV2. AgentProvidersChanged IDs 160 and 360 also have
+two revisions, [described below](#agent-provider-environment). All other
+events currently use revision 1 and the corresponding EventV6 branch. Check every tag against the envelope ID.
 For example, ID 109 carries Previous, Report, Timer and the finite f64
 bits. Its revision is independent of both pane IDs.
 
@@ -216,10 +217,12 @@ include the prefix, one hexadecimal frame per row.
 | 2 | HostCall | RunnerToHost | 2 | yes |
 | 2 | HostCall | RunnerToHost | 3 | yes |
 | 2 | HostCall | RunnerToHost | 4 | yes |
+| 2 | HostCall | RunnerToHost | 5 | yes |
 | 3 | HostReply | HostToRunner | 1 | yes |
 | 3 | HostReply | HostToRunner | 2 | yes |
 | 3 | HostReply | HostToRunner | 3 | yes |
 | 3 | HostReply | HostToRunner | 4 | yes |
+| 3 | HostReply | HostToRunner | 5 | yes |
 | 4 | Finished | RunnerToHost | 1 | yes |
 | 4 | Finished | RunnerToHost | 2 | yes |
 | 5 | Load | HostToRunner | 1 | yes |
@@ -230,6 +233,7 @@ include the prefix, one hexadecimal frame per row.
 | 6 | Update | HostToRunner | 4 | yes |
 | 6 | Update | HostToRunner | 5 | yes |
 | 6 | Update | HostToRunner | 6 | yes |
+| 6 | Update | HostToRunner | 7 | yes |
 | 7 | Tick | HostToRunner | 1 | yes |
 | 8 | RetireClient | HostToRunner | 1 | yes |
 | 9 | PermissionResult | HostToRunner | 1 | yes |
@@ -253,6 +257,7 @@ include the prefix, one hexadecimal frame per row.
 | 20 | Event | HostToRunner | 4 | no |
 | 20 | Event | HostToRunner | 5 | no |
 | 20 | Event | HostToRunner | 6 | no |
+| 20 | Event | HostToRunner | 7 | no |
 | 21 | ControlCall | RunnerToHost | 1 | no |
 | 22 | ControlSuccess | HostToRunner | 1 | no |
 
@@ -339,6 +344,26 @@ share the same value tags. Real numbers and timer delays use finite f64
 bits. Allow up to 64 MiB per command buffer or Git probe field. For data
 replies and change events the same limit covers all blobs together.
 A watch requires a delivery path for the initiating role.
+
+### Agent provider environment
+
+A provider's `model_env`, `effort_env` and `permission_env` templates need
+[AgentProviderV2](../yinz-plugin-protocol/src/postcard/wire/events/providers.rs).
+It appends three ordered maps to the launch record and changes nothing else.
+
+| Family | Revision with templates | Layout |
+|---|---|---|
+| HostCall | 5 | Tag 0 carries a revision 4 request, tag 1 RegisterAgentProvider |
+| HostReply | 5 | Tag 0 carries a revision 4 reply, tags 1 and 2 the lists for RegisterAgentProvider and GetAgentProviders |
+| Update, Event | 7 | Tag 0 carries a revision 6 event, tag 1 AgentProvidersChanged |
+| 1170 | 2 | RequestHeader, then the provider |
+| 2170, 2171 | 2 | ReplyHeader, then the list |
+| 160, 360 | 2 | Call, then the list |
+
+These revisions always use the new tag for provider data. Reject the same
+data under tag 0. When a peer selects an earlier revision the host omits
+the templates and still sends the list. A runner cannot send a registration
+that would lose them, and the SDK returns an error before writing it.
 
 ### Actions and bindings
 

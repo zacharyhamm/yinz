@@ -325,6 +325,38 @@ fn agent_provider_registration_is_permissioned_owned_and_released() {
 }
 
 #[test]
+fn provider_environment_registration_is_checked_before_it_takes_effect() {
+    use yinz_types::agent::provider::{provider, AgentProvider};
+    let mut env = crate::test_env::test_env();
+    let root = tempfile::tempdir().unwrap();
+    *env.permissions.lock().unwrap() = Some(HashSet::from([PermissionType::RunCommands]));
+    env.plugin_config = provider_manifest(root.path());
+    env.plugin_config.initial_userspace_configuration =
+        yinz_types::input::layout::PluginUserConfiguration::new(BTreeMap::from([(
+            "shared".into(),
+            "true".into(),
+        )]));
+    env.generation = Some(43);
+    let mut register = |name: &str| {
+        let definition: AgentProvider = serde_json::from_value(serde_json::json!({
+            "kind": "env-fixture-agent", "executable": "env-fixture-agent",
+            "launch": {"model_env": {name: "{value}"}}
+        }))
+        .unwrap();
+        run_plugin_command(&mut env, PluginCommand::RegisterAgentProvider(definition))
+    };
+    for name in ["YINZ_SOCKET_DIR", "PATH", "NOT-VALID"] {
+        let error = register(name).unwrap_err().to_string();
+        assert!(error.contains(name), "{error}");
+        assert!(provider("env-fixture-agent").is_none());
+    }
+    register("AGENT_MODEL").unwrap();
+    let registered = provider("env-fixture-agent").unwrap();
+    assert_eq!(registered.launch.model_env["AGENT_MODEL"], "{value}");
+    env.clear_agent_providers();
+}
+
+#[test]
 fn agent_placement_timeout_preserves_known_tab_and_checkout_without_cancelling_the_launch() {
     use yinz_types::internal_ids::TabId;
     let resources = AgentLaunchResources {

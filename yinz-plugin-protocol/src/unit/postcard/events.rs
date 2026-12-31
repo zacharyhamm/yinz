@@ -57,7 +57,7 @@ fn postcard_inventory_frozen_panes_preserve_following_record_and_independent_rev
         (4, include_bytes!("panes-v2.bin").as_slice()),
     ] {
         let selection = negotiate_revision(6, revision);
-        assert!(selection.has(7, 1) && selection.has(20, 6));
+        assert!(selection.has(7, 1) && selection.has(20, 7));
         let codec = Codec::Postcard(selection);
         let update = delivery(Event::PaneUpdate(manifest(revision == 4)), false);
         let bytes = codec.encode_host(&update)?;
@@ -103,7 +103,7 @@ fn postcard_inventory_frozen_panes_preserve_following_record_and_independent_rev
 
 pub(crate) fn round_trip(event: &Event, expected: &Event) -> Result<()> {
     for (id, worker) in [(6, false), (20, true)] {
-        for revision in [3, 4, 5, 6] {
+        for revision in [3, 4, 5, 6, 7] {
             let codec = Codec::Postcard(negotiate_revision(id, revision));
             let frame = codec.encode_host(&delivery(event.clone(), worker))?;
             assert_eq!(&frame[6..10], &[0, id as u8, 0, revision as u8]);
@@ -268,7 +268,7 @@ fn postcard_inventory_events_for_both_roles() -> Result<()> {
     };
     let context = BTreeMap::from([("job".into(), "12".into())]);
     let individual = messages(|_, _| true)?;
-    let older = messages(|id, rev| !matches!(id, 105 | 305) || rev == 1)?;
+    let older = messages(|_, rev| rev == 1)?;
     for event in [
         Event::NotificationReceived(notice.clone()),
         Event::NotificationRequested(notice.clone()),
@@ -427,8 +427,12 @@ fn postcard_inventory_events_for_both_roles() -> Result<()> {
         round_trip(&event, &expected).with_context(|| kind.to_string())?;
         for worker in [false, true] {
             let id = messages::event_id(kind, worker);
-            let old_panes = (kind == EventType::PaneUpdate).then_some(&older);
-            for codec in std::iter::once(&individual).chain(old_panes) {
+            let revised = matches!(
+                kind,
+                EventType::PaneUpdate | EventType::AgentProvidersChanged
+            )
+            .then_some(&older);
+            for codec in std::iter::once(&individual).chain(revised) {
                 let frame = codec.encode_host(&delivery(event.clone(), worker))?;
                 assert_eq!(&frame[6..8], &id.to_be_bytes());
                 golden(&frame);
@@ -543,7 +547,7 @@ fn postcard_inventory_every_action_kind_has_an_independent_golden_tag_and_round_
     for e in REGISTRY.iter() {
         assert_eq!(
             e.layout.contains("ActionV1<"),
-            matches!((e.id, e.revision), (2, 3 | 4) | (6 | 20, 5 | 6))
+            matches!((e.id, e.revision), (2, 3..=5) | (6 | 20, 5..=7))
         );
     }
     Ok(())
@@ -603,7 +607,7 @@ fn postcard_inventory_nested_actions_follow_sdk_visibility_and_each_delivery_rev
             for (input, expected) in events(new.clone()).into_iter().zip(events(visible)) {
                 let event = crate::withhold_actions(&input, withheld);
                 let bytes = codec.encode_host(&delivery(event.clone().into_owned(), worker))?;
-                assert_eq!(bytes[9], 6);
+                assert_eq!(bytes[9], 7);
                 assert_eq!(
                     codec.decode_host(&bytes[4..])?,
                     delivery(expected.clone(), worker)
@@ -817,7 +821,7 @@ fn changed_rows_use_native_buffers_and_independent_role_revisions() -> Result<()
         let codec = Codec::Postcard(negotiate_revision(other_id, 5));
         let native = delivery(event.clone(), worker);
         let frame = codec.encode_host(&native)?;
-        assert_eq!(frame[9], 6);
+        assert_eq!(frame[9], 7);
         assert!(frame.windows(3).any(|b| b == [255, 0, 128]));
         assert_eq!(codec.decode_host(&frame[4..])?, native);
         let mut raw = native.clone();

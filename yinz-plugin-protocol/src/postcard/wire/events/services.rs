@@ -13,6 +13,10 @@ variants!(RequestV4<'a> { Previous(RequestV3<'a>), Service(Box<ServiceCommand<'a
 record!(ReplyV4 { exchange_id: u64, next_id: u64, reply: AnswerV4<'a> });
 variants!(AnswerV4<'a> { Previous(AnswerV3<'a>), Service(Box<ServiceSuccess<'a>>) });
 
+pub(in crate::postcard) const LOST_ENVIRONMENT: &str =
+    "this Yinz version cannot receive provider environment templates; \
+     update Yinz or remove model_env, effort_env and permission_env";
+
 type Buffer<'a> = Binary<'a, false>;
 choices!(Verb => d::HttpVerb { Get, Post, Put, Delete, Patch });
 view!(FileEntry<'a> => d::FsEntry { path: &'a str, metadata: Option<FileInfo> });
@@ -212,6 +216,8 @@ macro_rules! services {
             pub(in crate::postcard) fn project(command: &'a PluginCommand) -> Result<Self> {
                 use PluginCommand as C;
                 check_filters(command)?;
+                // This projection has no place for them. Never drop them silently.
+                ensure!(!registers_environment(command), LOST_ENVIRONMENT);
                 Ok(match command {
                     $(C::$unit => Self::$unit(()),)+
                     $(C::$tuple($($arg),+) => Self::$tuple($tuple { $($arg: <$at>::project($arg)?),+ }),)+

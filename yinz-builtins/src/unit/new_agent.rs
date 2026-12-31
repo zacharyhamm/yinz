@@ -871,6 +871,43 @@ fn provider_changes_reset_options_only_for_a_removed_agent() {
 }
 
 #[test]
+fn provider_options_declared_through_the_environment_are_offered_and_sent() {
+    let provider: AgentProvider = serde_json::from_value(serde_json::json!({
+        "kind": "fixture-agent", "executable": "fixture-agent",
+        "launch": {
+            "efforts": {"high": ["--high"]},
+            "model_env": {"FIXTURE_MODEL": "{value}"},
+            "effort_env": {"low": {"FIXTURE_EFFORT": "{value}"}},
+            "permission_env": {"skip": {"FIXTURE_ASK": "0"}},
+            "permission_descriptions": {"skip": "Never asks here"}
+        }
+    }))
+    .unwrap();
+    let mut modal = Modal::open();
+    assert!(modal.event(Event::AgentProvidersChanged(vec![provider])));
+    modal.choose("agent", OFFERED.len());
+    assert_eq!(modal.text("agent"), "Fixture-agent");
+    modal.choose("effort", 2);
+    assert_eq!(modal.text("effort"), "low");
+    modal.choose("permission_mode", 1);
+    assert_eq!(modal.text("permission_mode"), "skip");
+    assert!(modal.shows("Never asks here"));
+    modal.enter("model", "large");
+    modal.enter("branch", "topic");
+    let request = AgentSpawnSpec {
+        kind: Some("Fixture-agent".into()),
+        model: Some("large".into()),
+        effort: Some("low".into()),
+        permission_mode: Some("skip".into()),
+        ..spec("topic")
+    };
+    modal.reply(spawn(request, "/work"), spawned(11));
+    modal.expect_closed(Some(11));
+    modal.expect_probes_stopped();
+    modal.press("create");
+}
+
+#[test]
 fn confirm_first_agent_after_removal_preserves_prompt() {
     let prompt = "Keep this\nwhole prompt";
     for mouse in [false, true] {

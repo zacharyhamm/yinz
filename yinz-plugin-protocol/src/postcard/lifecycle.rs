@@ -6,7 +6,7 @@ use anyhow::bail;
 use messages::{event_id, Body as IndividualBody};
 use serde::Deserialize;
 use v::{HostMessage as Host, Operation as Op, RunnerMessage as Runner};
-use yinz_types::data::{Event, PaneId, PipeMessage, PipeSource};
+use yinz_types::data::{CommandType, Event, PaneId, PipeMessage, PipeSource, PluginCommand};
 use yinz_types::internal_ids::PluginId;
 use Direction::{HostToRunner, RunnerToHost};
 
@@ -104,6 +104,15 @@ impl Codec {
                                 command: crate::encode_command(command)?,
                             }))
                         },
+                        IndividualBody::Register(h, provider) => {
+                            ensure!(h.completions.is_empty(), "wrong completion paths");
+                            Ok(Runner::HostCall(v::HostCall {
+                                exchange_id: h.exchange_id,
+                                actor: h.actor.map(|a| a.map(owned)),
+                                permission_id: h.permission_id.map(str::to_owned),
+                                command: registration(provider)?,
+                            }))
+                        },
                         IndividualBody::Finished(f) => runner_message(Packet::FinishedV2(f)),
                         _ => bail!("expected runner packet"),
                     };
@@ -142,6 +151,10 @@ fn check_runner_target(message: &Runner) -> Result<()> {
         raw_target(kind, &call.command)?;
     }
     Ok(())
+}
+
+fn registration(provider: Box<AgentProviderV2<'_>>) -> Result<v::Json> {
+    crate::encode_command(PluginCommand::RegisterAgentProvider((*provider).guest()?))
 }
 
 pub(super) fn opaque(value: &impl serde::Serialize) -> Result<String> {
@@ -225,7 +238,7 @@ impl Negotiated {
 
     pub(super) fn typed_actions(&self, worker: bool) -> bool {
         let id = if worker { 20 } else { 6 };
-        self.individual() || self.has(id, 5) || self.has(id, 6)
+        self.individual() || self.at_least(id, 5)
     }
 
     fn typed(&self, call: Call<'_>, worker: bool, event: EventSource<'_>) -> Result<Vec<u8>> {
@@ -241,6 +254,10 @@ impl Negotiated {
                 && revision == 1
             {
                 IndividualBody::Panes(worker, call, ManifestV1::project(panes)?)
+            } else if let Event::AgentProvidersChanged(list) = event
+                && revision == 2
+            {
+                IndividualBody::ProvidersChanged(worker, call, Vec::project(list)?)
             } else {
                 view = event_view(event)?;
                 IndividualBody::Event(
@@ -253,7 +270,21 @@ impl Negotiated {
             };
             return self.message(id, body);
         }
-        let packet = if self.has(id, 6) {
+        let packet = if self.has(id, 7) {
+            let EventSource::Typed(event) = event else {
+                bail!("expected typed event")
+            };
+            view = event_view(event)?;
+            let d = DeliveryV7 {
+                call,
+                event: EventV7::project(&view)?,
+            };
+            if worker {
+                Packet::EventV7(d)
+            } else {
+                Packet::UpdateV7(d)
+            }
+        } else if self.has(id, 6) {
             let EventSource::Typed(event) = event else {
                 bail!("expected typed event")
             };
@@ -311,7 +342,7 @@ impl Negotiated {
         if self.typed_events(worker) {
             if legacy_event(value)
                 && !self.individual()
-                && !self.has(if worker { 20 } else { 6 }, 6)
+                && !self.at_least(if worker { 20 } else { 6 }, 6)
                 && (!self.typed_actions(worker) || value.get("PluginDataChanged").is_some())
             {
                 return self.typed(call, worker, EventSource::Legacy(Json(&opaque(value)?)));
@@ -324,6 +355,12 @@ impl Negotiated {
             };
             return self.typed(call, worker, EventSource::Typed(&event));
         }
+        // These revisions carry the v1 value, and an older reader rejects unknown fields.
+        let mut value = std::borrow::Cow::Borrowed(value);
+        if value.get("AgentProvidersChanged").is_some() {
+            crate::provider_environment::omit_from_json(value.to_mut());
+        }
+        let value = value.as_ref();
         let text;
         let packet = if self.separates_event_tag(worker) {
             let event = match value {
@@ -512,7 +549,7 @@ impl Negotiated {
                 if self.typed_events(worker)
                     && match event.as_ref() {
                         Event::PluginDataChanged { .. } => {
-                            self.individual() || self.has(if worker { 20 } else { 6 }, 6)
+                            self.individual() || self.at_least(if worker { 20 } else { 6 }, 6)
                         },
                         Event::UserAction(..)
                         | Event::ActionComplete(..)
@@ -596,6 +633,14 @@ fn host_message(packet: Packet<'_>) -> Result<Host> {
                 (c, EventV3::PaneUpdate(panes).guest(worker)?)
             },
             IndividualBody::Event(worker, d) => (d.call, d.event.guest(worker)?),
+            IndividualBody::ProvidersChanged(worker, c, list) => (c, provider_event(list, worker)?),
+            IndividualBody::Providers(kind, h, list) => {
+                return Ok(Host::HostReply(v::HostReply {
+                    exchange_id: h.exchange_id,
+                    next_id: h.next_id,
+                    reply: Ok(crate::encode_host_reply(&kind, provider_success(list)?)?),
+                }))
+            },
             IndividualBody::RawSuccess(h, text) => {
                 return Ok(Host::HostReply(v::HostReply {
                     exchange_id: h.exchange_id,
@@ -647,6 +692,24 @@ fn host_message(packet: Packet<'_>) -> Result<Host> {
                 },
                 runner: json(i.runner)?,
             }))
+        },
+        Packet::HostReplyV5(r) => {
+            let (kind, list) = match r.reply.checked()? {
+                AnswerV5::Previous(reply) => {
+                    return host_message(Packet::HostReplyV4(ReplyV4 {
+                        exchange_id: r.exchange_id,
+                        next_id: r.next_id,
+                        reply,
+                    }))
+                },
+                AnswerV5::RegisterAgentProvider(list) => (CommandType::RegisterAgentProvider, list),
+                AnswerV5::GetAgentProviders(list) => (CommandType::GetAgentProviders, list),
+            };
+            return Ok(Host::HostReply(v::HostReply {
+                exchange_id: r.exchange_id,
+                next_id: r.next_id,
+                reply: Ok(crate::encode_host_reply(&kind, provider_success(list)?)?),
+            }));
         },
         Packet::HostReplyV4(ReplyV4 {
             exchange_id,
@@ -763,6 +826,8 @@ fn host_message(packet: Packet<'_>) -> Result<Host> {
         Packet::EventV4(d) => (d.call, d.event.guest(true)?),
         Packet::UpdateV6(d) => (d.call, d.event.guest(false)?),
         Packet::EventV6(d) => (d.call, d.event.guest(true)?),
+        Packet::UpdateV7(d) => (d.call, d.event.guest(false)?),
+        Packet::EventV7(d) => (d.call, d.event.guest(true)?),
         Packet::EventV5(d) => (d.call, d.event.guest(true)?),
         Packet::UpdateV2(d) => (d.call, Op::Update(event(d.event)?)),
         Packet::EventV2(d) => (d.call, Op::Event(event(d.event)?)),
@@ -1068,6 +1133,25 @@ pub(super) fn runner_message(packet: Packet<'_>) -> Result<Runner> {
         error_detail,
         edit,
     ) = match packet {
+        Packet::HostCallV5(c) => {
+            let provider = match c.command.checked()? {
+                RequestV5::Previous(command) => {
+                    return runner_message(Packet::HostCallV4(CallV4 {
+                        exchange_id: c.exchange_id,
+                        actor: c.actor,
+                        permission_id: c.permission_id,
+                        command,
+                    }))
+                },
+                RequestV5::RegisterAgentProvider(provider) => provider,
+            };
+            return Ok(Runner::HostCall(v::HostCall {
+                exchange_id: c.exchange_id,
+                actor: c.actor.map(|s| s.map(owned)),
+                permission_id: c.permission_id.map(str::to_owned),
+                command: registration(provider)?,
+            }));
+        },
         Packet::HostCallV4(c) => {
             let command = match c.command {
                 RequestV4::Service(s) => crate::encode_command(s.guest()?)?,

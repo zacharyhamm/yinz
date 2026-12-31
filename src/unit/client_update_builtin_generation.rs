@@ -50,7 +50,12 @@ fn preflight(fixture: &Fixture, b: &Path) {
     use yinz_plugin_sdk::protocol::postcard::{CAPABILITY, MESSAGE_CAPABILITY};
     assert_eq!(
         ready.capabilities,
-        ["render", CAPABILITY, MESSAGE_CAPABILITY]
+        [
+            "render",
+            yinz_plugin_sdk::protocol::PROVIDER_ENVIRONMENT,
+            CAPABILITY,
+            MESSAGE_CAPABILITY
+        ]
     );
     assert_eq!(client.codec(), CAPABILITY);
     client

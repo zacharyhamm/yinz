@@ -183,6 +183,12 @@ impl Negotiated {
                 );
             },
             Message::RawSuccess(..) | Message::RawError(..) => self.raw_paths()?,
+            Message::Register(h, _) => {
+                ensure!(
+                    self.pair(CommandType::RegisterAgentProvider)? == [h.success, h.error],
+                    "mismatched callback paths for RegisterAgentProvider"
+                );
+            },
             Message::Command(kind, h, _) => {
                 ensure!(
                     self.pair(*kind)? == [h.success, h.error],
@@ -192,7 +198,9 @@ impl Negotiated {
                     ensure!(self.has(id, revision), "unavailable completion for {kind}");
                 }
             },
-            Message::Success(kind, ..) | Message::Error(kind, ..) => {
+            Message::Success(kind, ..)
+            | Message::Providers(kind, ..)
+            | Message::Error(kind, ..) => {
                 self.pair(*kind)?;
             },
             _ => {},
@@ -236,6 +244,12 @@ impl Negotiated {
             error,
             completions: self.completions(command, worker)?,
         };
+        if let PluginCommand::RegisterAgentProvider(provider) = command
+            && self.registers_environment()
+        {
+            let provider = Box::new(AgentProviderV2::project(provider)?);
+            return self.message(command_id(kind), Message::Register(header, provider));
+        }
         let request = if direct(kind) {
             crate::validate_command_native_metadata(command)?;
             RequestBody::Direct(Box::new(Direct::project(command)?))
@@ -263,6 +277,12 @@ impl Negotiated {
             next_id: next,
             command,
         };
+        if let TypedReply::AgentProviders(list) = reply
+            && self.has(command + SUCCESS, 2)
+        {
+            let list = Vec::project(list)?;
+            return self.message(command + SUCCESS, Message::Providers(kind, header, list));
+        }
         let body = if direct(kind) {
             SuccessBody::Direct(Box::new(DirectValue::project(reply)?))
         } else if Control::covers(kind) {

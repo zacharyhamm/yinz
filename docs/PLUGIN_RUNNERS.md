@@ -382,6 +382,7 @@ fails startup and identifies the plugin, runner and capability.
 | `web` | Offer web routes and handle Web |
 | `describe` | Confirm the effective pane declaration |
 | `describe-names` | Confirm the manifest worker list |
+| `agent-provider-environment/1` | Read `model_env`, `effort_env` and `permission_env` in JSON [provider lists](#agent-provider-metadata) |
 | `yinz-postcard/1` | Accept an optional binary offer after Ready |
 | `yinz-postcard-messages/1` | With `yinz-postcard/1`, also accept individual message negotiation |
 
@@ -512,6 +513,14 @@ See the [repository example](AGENT_CLI.md#manifest-agent-plugins).
 At runtime a shared plugin with `RunCommands` can send `RegisterAgentProvider`
 or `RegisterProjectProvider`. Registrations expire with the generation.
 Project providers have no offline descriptor.
+
+[Environment templates](AGENT_CLI.md#options-in-the-environment) may be new
+to a plugin that lists providers. A JSON runner that rejects unknown launch
+fields keeps working, because Yinz omits `model_env`, `effort_env` and
+`permission_env` from its replies and events. Advertise
+`agent-provider-environment/1` in Ready to receive them. Registering a
+provider with templates needs no capability. Postcard runners select this
+[per message](PLUGIN_POSTCARD.md#agent-provider-environment).
 
 ### Configured runner example
 

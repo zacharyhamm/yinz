@@ -166,6 +166,18 @@ macro_rules! models {
             }
         }
 
+        impl Granted {
+            /// Omit environment templates for a JSON runner that never announced them.
+            pub fn for_runner(mut self, codec: &Codec, ready: &v::Ready) -> Self {
+                if !crate::provider_environment::reads_environment(codec, ready)
+                    && let Payload::Service(_, reply) = &mut self.payload
+                {
+                    crate::provider_environment::omit_from_reply(reply);
+                }
+                self
+            }
+        }
+
         impl Codec {
             pub fn encode_success(&self, id: u64, next: u64, success: Granted) -> Result<Vec<u8>> {
                 let Granted { kind, model, payload } = success;
@@ -178,20 +190,26 @@ macro_rules! models {
                 }
                 match payload {
                     Payload::Configuration(kind, reply) => {
-                        if let Self::Postcard(n) = self && (n.has(3, 3) || n.has(3, 4)) {
+                        if let Self::Postcard(n) = self && n.at_least(3, 3) {
                             let answer = ConfigSuccess::project(&reply)?;
                             n.previous_answer(id, next, AnswerV3::Configuration(Box::new(answer)))
                         } else {
                             self.answer(id, next, model, Ok(crate::encode_host_reply(&kind, *reply)?))
                         }
                     },
-                    Payload::Service(kind, reply) => {
-                        if let Self::Postcard(n) = self && n.has(3, 4) {
+                    Payload::Service(kind, mut reply) => {
+                        if let Self::Postcard(n) = self && n.at_least(3, 4) {
+                            if n.has(3, 5) && let TypedReply::AgentProviders(list) = reply.as_ref() {
+                                return n.encode(HostToRunner, &Packet::HostReplyV5(ReplyV5 {
+                                    exchange_id: id, next_id: next, reply: AnswerV5::project(kind, list)?
+                                }));
+                            }
                             let answer = ServiceSuccess::project(kind, &reply)?;
-                            n.encode(HostToRunner, &Packet::HostReplyV4(ReplyV4 {
-                                exchange_id: id, next_id: next, reply: AnswerV4::Service(Box::new(answer))
-                            }))
+                            n.service_answer(id, next, AnswerV4::Service(Box::new(answer)))
                         } else {
+                            if matches!(self, Self::Postcard(_)) {
+                                crate::provider_environment::omit_from_reply(&mut reply);
+                            }
                             self.answer(id, next, model, Ok(crate::encode_host_reply(&kind, *reply)?))
                         }
                     },
@@ -442,6 +460,8 @@ enum Body<'a> {
     V3(RequestV3<'a>),
     Control(Box<Control<'a>>, ControlModel),
     V4(RequestV4<'a>),
+    /// Completion paths belong to the individual message only.
+    Register(Vec<(u16, u16)>, Box<AgentProviderV2<'a>>),
 }
 
 // Read one tag without allocating an object or traversing nested values into
@@ -469,6 +489,7 @@ impl CommandBody<'_> {
     pub fn origin(&self) -> Option<CommandType> {
         match self.0 {
             Body::Individual(kind, ..) => Some(kind),
+            Body::Register(..) => Some(CommandType::RegisterAgentProvider),
             _ => None,
         }
     }
@@ -492,6 +513,10 @@ impl CommandBody<'_> {
                     "wrong completion paths"
                 );
                 return Ok(command);
+            },
+            Body::Register(paths, provider) => {
+                ensure!(paths.is_empty(), "wrong completion paths");
+                return Ok(PluginCommand::RegisterAgentProvider((*provider).guest()?));
             },
             Body::Control(command, model) => {
                 ensure!(
@@ -585,6 +610,7 @@ impl<'a> PendingCommand<'a> {
             Body::Individual(..)
             | Body::V3(RequestV3::Configuration(_))
             | Body::V4(_)
+            | Body::Register(..)
             | Body::Control(..) => "",
         }
     }
@@ -729,7 +755,7 @@ impl Codec {
                 return n.check_terminal(30);
             }
             ensure!(
-                (1..=4).any(|rev| n.has(2, rev) && n.has(3, rev)),
+                (1..=5).any(|rev| n.has(2, rev) && n.has(3, rev)),
                 "no matching HostReply revision"
             );
             ensure!(n.has(4, 1) || n.has(4, 2), "missing Finished");
@@ -768,6 +794,10 @@ impl Codec {
             check_context_copies(action, context, bytes, items)?;
         }
         if let Self::Postcard(n) = self {
+            ensure!(
+                !registers_environment(command) || n.registers_environment(),
+                LOST_ENVIRONMENT
+            );
             if n.individual() {
                 n.pair(command.into())?;
                 n.completions(command, worker)?;
@@ -1023,6 +1053,12 @@ impl Codec {
                         h.permission_id.map(str::to_owned),
                         Body::Individual(kind, h.completions, body),
                     ),
+                    MessageBody::Register(h, provider) => (
+                        h.exchange_id,
+                        h.actor.map(|a| a.map(lifecycle::owned)),
+                        h.permission_id.map(str::to_owned),
+                        Body::Register(h.completions, provider),
+                    ),
                     _ => bail!("expected runner response"),
                 },
                 Packet::ControlCall(c) => {
@@ -1034,6 +1070,15 @@ impl Codec {
                         Body::Control(c.command, c.model),
                     )
                 },
+                Packet::HostCallV5(c) => (
+                    c.exchange_id,
+                    c.actor.map(|a| a.map(lifecycle::owned)),
+                    c.permission_id.map(str::to_owned),
+                    match c.command.checked()? {
+                        RequestV5::Previous(command) => Body::V4(command),
+                        RequestV5::RegisterAgentProvider(p) => Body::Register(vec![], p),
+                    },
+                ),
                 Packet::HostCallV4(c) => (
                     c.exchange_id,
                     c.actor.map(|a| a.map(lifecycle::owned)),
@@ -1175,7 +1220,28 @@ impl Codec {
                     r.reply.map(|v| CallbackSuccess::Text(v.get().into())),
                 )
             },
-            Self::Postcard(n) => match n.decode_payload(HostToRunner, payload)? {
+            Self::Postcard(n) => match previous_reply(n.decode_payload(HostToRunner, payload)?)? {
+                Packet::HostReplyV5(r) => {
+                    let (kind, list) = match r.reply {
+                        AnswerV5::RegisterAgentProvider(l) => {
+                            (CommandType::RegisterAgentProvider, l)
+                        },
+                        AnswerV5::GetAgentProviders(l) => (CommandType::GetAgentProviders, l),
+                        AnswerV5::Previous(_) => bail!("expected a provider list"),
+                    };
+                    ensure!(
+                        matches!(expected, ExpectedReply::Service(k) if k == kind),
+                        "unexpected provider list for {kind}"
+                    );
+                    (
+                        r.exchange_id,
+                        r.next_id,
+                        Ok(CallbackSuccess::Native(
+                            kind,
+                            Box::new(provider_success(list)?),
+                        )),
+                    )
+                },
                 Packet::Individual(m) => {
                     if matches!(expected, ExpectedReply::Raw) {
                         let (h, reply) = match m.body {
@@ -1200,6 +1266,14 @@ impl Codec {
                             h.exchange_id,
                             h.next_id,
                             Ok(CallbackSuccess::Native(kind, Box::new(body.reply(kind)?))),
+                        ),
+                        MessageBody::Providers(kind, h, list) if kind == origin => (
+                            h.exchange_id,
+                            h.next_id,
+                            Ok(CallbackSuccess::Native(
+                                kind,
+                                Box::new(provider_success(list)?),
+                            )),
                         ),
                         MessageBody::Error(kind, h, error) if kind == origin => {
                             (h.exchange_id, h.next_id, Err(error.into()))
@@ -1296,6 +1370,21 @@ impl Codec {
             reply,
         })
     }
+}
+
+/// Unwrap a revision 5 reply that carries an earlier declaration.
+fn previous_reply(packet: Packet<'_>) -> Result<Packet<'_>> {
+    let Packet::HostReplyV5(r) = packet else {
+        return Ok(packet);
+    };
+    Ok(match r.reply.checked()? {
+        AnswerV5::Previous(reply) => Packet::HostReplyV4(ReplyV4 {
+            exchange_id: r.exchange_id,
+            next_id: r.next_id,
+            reply,
+        }),
+        reply => Packet::HostReplyV5(ReplyV5 { reply, ..r }),
+    })
 }
 
 /// Use the same terminal failure for admission and delivery, including the
@@ -1488,8 +1577,8 @@ impl Negotiated {
     }
 
     pub(super) fn typed_call_supported(&self, kind: CommandType) -> bool {
-        self.has(2, 4) && (ServiceCommand::supports(kind) || ConfigCommand::supports(kind))
-            || self.has(2, 3) && ConfigCommand::supports(kind)
+        self.at_least(2, 4) && ServiceCommand::supports(kind)
+            || self.at_least(2, 3) && ConfigCommand::supports(kind)
     }
 
     pub(super) fn typed_call(
@@ -1500,8 +1589,19 @@ impl Negotiated {
         command: &PluginCommand,
     ) -> Result<Vec<u8>> {
         let actor = actor.map(|a| a.as_ref().map(lifecycle::actor));
-        let packet = if ServiceCommand::supports(command.into()) {
-            Packet::HostCallV4(CallV4 {
+        let packet = if let PluginCommand::RegisterAgentProvider(provider) = command
+            && self.has(2, 5)
+        {
+            Packet::HostCallV5(CallV5 {
+                exchange_id,
+                actor,
+                permission_id,
+                command: RequestV5::RegisterAgentProvider(Box::new(AgentProviderV2::project(
+                    provider,
+                )?)),
+            })
+        } else if ServiceCommand::supports(command.into()) {
+            self.service_call(CallV4 {
                 exchange_id,
                 actor,
                 permission_id,
@@ -1518,9 +1618,53 @@ impl Negotiated {
         self.encode(RunnerToHost, &packet)
     }
 
+    /// Whether this selection can carry a registration's environment templates.
+    fn registers_environment(&self) -> bool {
+        if self.individual() {
+            self.has(messages::command_id(CommandType::RegisterAgentProvider), 2)
+        } else {
+            self.has(2, 5)
+        }
+    }
+
+    fn service_call<'a>(&self, c: CallV4<'a>) -> Packet<'a> {
+        if self.has(2, 5) {
+            Packet::HostCallV5(CallV5 {
+                exchange_id: c.exchange_id,
+                actor: c.actor,
+                permission_id: c.permission_id,
+                command: RequestV5::Previous(c.command),
+            })
+        } else {
+            Packet::HostCallV4(c)
+        }
+    }
+
+    fn service_answer(
+        &self,
+        exchange_id: u64,
+        next_id: u64,
+        reply: AnswerV4<'_>,
+    ) -> Result<Vec<u8>> {
+        let packet = if self.has(3, 5) {
+            Packet::HostReplyV5(ReplyV5 {
+                exchange_id,
+                next_id,
+                reply: AnswerV5::Previous(reply),
+            })
+        } else {
+            Packet::HostReplyV4(ReplyV4 {
+                exchange_id,
+                next_id,
+                reply,
+            })
+        };
+        self.encode(HostToRunner, &packet)
+    }
+
     fn previous_call<'a>(&self, c: CallV3<'a>) -> Packet<'a> {
-        if self.has(2, 4) {
-            Packet::HostCallV4(CallV4 {
+        if self.at_least(2, 4) {
+            self.service_call(CallV4 {
                 exchange_id: c.exchange_id,
                 actor: c.actor,
                 permission_id: c.permission_id,
@@ -1537,19 +1681,14 @@ impl Negotiated {
         next_id: u64,
         reply: AnswerV3<'_>,
     ) -> Result<Vec<u8>> {
-        let packet = if self.has(3, 4) {
-            Packet::HostReplyV4(ReplyV4 {
-                exchange_id,
-                next_id,
-                reply: AnswerV4::Previous(reply),
-            })
-        } else {
-            Packet::HostReplyV3(ReplyV3 {
-                exchange_id,
-                next_id,
-                reply,
-            })
-        };
+        if self.at_least(3, 4) {
+            return self.service_answer(exchange_id, next_id, AnswerV4::Previous(reply));
+        }
+        let packet = Packet::HostReplyV3(ReplyV3 {
+            exchange_id,
+            next_id,
+            reply,
+        });
         self.encode(HostToRunner, &packet)
     }
 
@@ -1562,7 +1701,7 @@ impl Negotiated {
         text: &str,
     ) -> Result<Vec<u8>> {
         let actor = actor.map(|a| a.as_ref().map(lifecycle::actor));
-        let packet = if self.has(2, 3) || self.has(2, 4) {
+        let packet = if self.at_least(2, 3) {
             self.previous_call(CallV3 {
                 exchange_id,
                 actor,
@@ -1610,7 +1749,7 @@ impl Negotiated {
                 },
                 Err(ref e) => Answer::Err(e),
             };
-            if self.has(3, 3) || self.has(3, 4) {
+            if self.at_least(3, 3) {
                 return self.previous_answer(exchange_id, next_id, AnswerV3::Other(reply));
             } else {
                 Packet::HostReplyV2(BoundReply {

@@ -1375,6 +1375,104 @@ exit 23"#,
     }
 }
 
+/// A plugin's agent takes its options from the environment. They are part of the command, so the
+/// far machine needs neither the plugin nor this side's variables.
+#[test]
+#[ignore = "requires the remote SSH fixture"]
+fn provider_environment_reaches_launched_resumed_and_restarted_remote_agents() {
+    use yinz_agent_runtime::{launch, restart};
+    use yinz_types::agent::provider::{with_snapshot, AgentProvider};
+    let hosts = start();
+    let bin = tempfile::tempdir_in(remote_test_dir()).unwrap();
+    std::fs::set_permissions(bin.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    yinz_test_support::write_warm_script(
+        &bin.path().join("env-agent"),
+        r#"count() { tr '\0' '\n' < /proc/$$/environ | grep -c "^$1="; }
+printf 'options=%s|%s|%s|%s|%s\n' "$AGENT_MODEL" "$AGENT_EFFORT" "${AGENT_BUDGET-unset}" "$AGENT_ASK" "$OTHER"
+printf 'once=%s%s%s\nargs=<%s>\n' "$(count AGENT_MODEL)" "$(count AGENT_EFFORT)" "$(count AGENT_ASK)" "$*"
+echo remote-agent-done"#,
+    );
+    let executable = format!(
+        "/usr/src/yinz/remote-test/{}/env-agent",
+        bin.path().file_name().unwrap().to_str().unwrap()
+    );
+    let provider: AgentProvider = serde_json::from_value(serde_json::json!({
+        "kind": "env-agent", "executable": executable,
+        "launch": {
+            "prompt_args": ["--prompt", "{value}"],
+            "resume_args": ["--session", "{value}"],
+            "model_env": {"AGENT_MODEL": "m/{value}"},
+            "effort_env": {
+                "high": {"AGENT_EFFORT": "high", "AGENT_BUDGET": "9"},
+                "low": {"AGENT_EFFORT": "low"}
+            },
+            "permission_env": {"skip": {"AGENT_ASK": "0"}}
+        },
+        "restart": {"remove_values": ["--prompt", "--session"]}
+    }))
+    .unwrap();
+    let commands = with_snapshot(&[provider], || {
+        let plan = |resume: Option<&str>| {
+            let spec = launch::Spec {
+                kind: Some("env-agent".into()),
+                model: Some("large one".into()),
+                effort: Some("low".into()),
+                permission_mode: Some("skip".into()),
+                resume: resume.map(str::to_owned),
+                env: ["AGENT_MODEL", "AGENT_BUDGET", "OTHER"]
+                    .map(|name| (name.to_owned(), "request".to_owned()))
+                    .into(),
+                ..Default::default()
+            };
+            launch::plan(&spec).unwrap().0
+        };
+        let launched = plan(None);
+        let restarted = restart::restart_with_prompt(
+            &launched.path,
+            &launched.args,
+            Some("sid"),
+            Some("again"),
+        )
+        .unwrap();
+        [
+            (launched.path.clone(), launched.args, ""),
+            (
+                launched.path.clone(),
+                plan(Some("sid")).args,
+                "--session sid",
+            ),
+            (launched.path, restarted, "--session sid --prompt again"),
+        ]
+    });
+    for (command, args, expected) in commands {
+        let cmd = RunCommand {
+            command,
+            args,
+            target: PaneTarget::Ssh { host: HOST.into() },
+            ..Default::default()
+        };
+        // A variable carried from this side loses to the command's own.
+        let carried = vec![("AGENT_EFFORT".into(), "carried".into())];
+        let terminal = yinz_types::internal_ids::TerminalId::new(0);
+        let (conn, socket) = hosts
+            .open_pane_with_env(HOST, &cmd, None, terminal, carried)
+            .unwrap();
+        let reader = RemoteReader::new(conn.clone(), socket).unwrap();
+        let pane = pump(conn, reader);
+        let output = pane.wait_for_output("remote-agent-done");
+        for line in [
+            "options=m/large one|low|unset|0|request".to_owned(),
+            "once=111".to_owned(),
+            format!("args=<{expected}>"),
+        ] {
+            assert!(output.contains(&format!("{line}\r\n")), "{line}: {output}");
+        }
+        pane.wait_until_ended(SETTLE).unwrap();
+        assert_eq!(pane.conn.child_exit(), Some(Some(0)));
+        pane.close();
+    }
+}
+
 /// A child can be gone before the broker has finished registering the pane it
 /// belongs to. The exit has to be held and replayed rather than dropped on the
 /// floor, or the pane sits on screen looking alive until the orphan timeout.

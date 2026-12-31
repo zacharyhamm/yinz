@@ -36,10 +36,22 @@ fn sdk_plain_handshake_and_capabilities() {
     let mut t = Harness::start(Quiet, parent()).unwrap();
     assert_eq!(t.ready().version, 1);
     assert_eq!(t.ready().exchange_id, 1);
-    assert!(t.ready().capabilities.is_empty());
+    assert_eq!(
+        t.ready().capabilities,
+        [yinz_plugin_protocol::PROVIDER_ENVIRONMENT]
+    );
     assert!(t.call(Some(actor(1)), crate::lifecycle::render()).is_err());
     let t = Harness::start(Loud, init()).unwrap();
-    assert_eq!(t.ready().capabilities, ["render", "pipe", "palette", "web"]);
+    assert_eq!(
+        t.ready().capabilities,
+        [
+            "render",
+            "pipe",
+            "palette",
+            "web",
+            yinz_plugin_protocol::PROVIDER_ENVIRONMENT
+        ]
+    );
 }
 #[test]
 fn sdk_initialize_is_pure() {

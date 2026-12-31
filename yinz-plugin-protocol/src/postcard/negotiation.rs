@@ -197,6 +197,11 @@ impl Negotiated {
             .ok()
             .map(|i| self.0[i].1)
     }
+    /// Later revisions of the original families keep everything an earlier one could do.
+    pub(super) fn at_least(&self, id: u16, revision: u16) -> bool {
+        self.revision(id)
+            .is_some_and(|selected| selected >= revision)
+    }
     pub(super) fn has(&self, id: u16, revision: u16) -> bool {
         self.0.binary_search(&(id, revision)).is_ok()
     }

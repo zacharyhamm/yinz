@@ -687,3 +687,58 @@ fn dumped_pane_has_no_record_and_reports_its_discovered_command() {
     assert_eq!(command.resume_agent, None);
     assert_eq!(command.args, ["--discovered"]);
 }
+
+#[test]
+fn saved_agent_command_keeps_the_provider_environment_it_was_launched_with() {
+    use yinz_types::agent::provider::{with_snapshot, AgentProvider};
+    let provider: AgentProvider = serde_json::from_value(serde_json::json!({
+        "kind": "env-agent", "executable": "env-agent",
+        "launch": {
+            "model_env": {"AGENT_MODEL": "{value}"},
+            "effort_env": {"high": {"AGENT_EFFORT": "{value}"}}
+        }
+    }))
+    .unwrap();
+    let words =
+        |words: &[&str]| -> Vec<String> { words.iter().map(|&word| word.to_owned()).collect() };
+    let saved = |launched: &[&str], running: &[&str]| {
+        let mut pane = make_command_pane(TerminalId::new(1), launched[0], vec![]);
+        pane.run = Some(Run::Command(RunCommand {
+            command: launched[0].into(),
+            args: words(&launched[1..]),
+            ..Default::default()
+        }));
+        let mut metadata = one_pane_session(pane, false);
+        metadata.update_terminal_commands(HashMap::from([(TerminalId::new(1), words(running))]));
+        let Some(Run::Command(command)) = metadata.tabs[0].tiled_panes[0].run.clone() else {
+            panic!("expected a command")
+        };
+        let mut saved = vec![command.command.to_str().unwrap().to_owned()];
+        saved.extend(command.args);
+        saved
+    };
+    with_snapshot(&[provider], || {
+        let launched = [
+            "env",
+            "AGENT_EFFORT=high",
+            "AGENT_MODEL=one two",
+            "TOKEN=private",
+            "env-agent",
+            "--prompt",
+        ];
+        // Only declared variables reach the file. Saving the restored command changes nothing.
+        let kept = [
+            "env",
+            "AGENT_EFFORT=high",
+            "AGENT_MODEL=one two",
+            "/bin/env-agent",
+            "--now",
+        ];
+        let running = ["/bin/env-agent", "--now"];
+        assert_eq!(saved(&launched, &running), kept);
+        assert_eq!(saved(&kept, &running), kept);
+        assert_eq!(saved(&kept, &kept), kept);
+        assert_eq!(saved(&launched, &["vim", "file"]), ["vim", "file"]);
+        assert_eq!(saved(&["env-agent"], &running), running);
+    });
+}

@@ -4104,6 +4104,15 @@
           },
           "type": "array"
         },
+        "effort_env": {
+          "additionalProperties": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "type": "object"
+        },
         "efforts": {
           "additionalProperties": {
             "items": {
@@ -4119,9 +4128,24 @@
           },
           "type": "array"
         },
+        "model_env": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
         "permission_descriptions": {
           "additionalProperties": {
             "type": "string"
+          },
+          "type": "object"
+        },
+        "permission_env": {
+          "additionalProperties": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
           },
           "type": "object"
         },

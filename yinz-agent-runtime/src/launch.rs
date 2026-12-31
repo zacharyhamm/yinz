@@ -13,14 +13,17 @@
 //! [`plan`] turns it into the pair Yinz wants. Everything here is pure and tests on the
 //! host triple; the host call that acts on the plan is the server's `spawn_agent` handler.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 pub use yinz_types::agent::launch::options::{
     effort_levels, effort_options, normalize_kind, offered, permission_modes, AGY_PERMISSION_MODES,
     CLAUDE_PERMISSION_MODES, CODEX_PERMISSION_MODES, CURSOR_PERMISSION_MODES, DEFAULT_BASE,
     MUSE_PERMISSION_MODES, OFFERED, PI_PERMISSION_MODES, WORKTREE_PREFIX,
 };
-use yinz_types::agent::provider::{provider, AgentProvider};
+use yinz_types::agent::provider::{expand_env, provider, AgentProvider};
 
 use yinz_types::{
     agent::AgentSpawnSpec,
@@ -421,7 +424,7 @@ fn provider_args(
     let mut leading = provider.launch.args.clone();
     let mut flags = Vec::new();
     if let Some(model) = trimmed(&spec.model) {
-        if provider.launch.model_args.is_empty() {
+        if provider.launch.model_args.is_empty() && provider.launch.model_env.is_empty() {
             return Err(format!(
                 "{} does not support selecting a model",
                 provider.kind
@@ -429,23 +432,32 @@ fn provider_args(
         }
         flags.extend(expand_args(&provider.launch.model_args, model));
     }
-    for (label, value, options) in [
-        ("effort", trimmed(&spec.effort), &provider.launch.efforts),
+    for (label, value, options, choices) in [
+        (
+            "effort",
+            trimmed(&spec.effort),
+            &provider.launch.efforts,
+            provider.launch.effort_choices(),
+        ),
         (
             "permission mode",
             trimmed(&spec.permission_mode),
             &provider.launch.permissions,
+            provider.launch.permission_choices(),
         ),
     ] {
         if let Some(value) = value {
-            let args = options.get(value).ok_or_else(|| {
-                format!(
+            if !choices.contains(value) {
+                return Err(format!(
                     "{} does not support {label} {value:?}; accepted: {}",
                     provider.kind,
-                    options.keys().cloned().collect::<Vec<_>>().join(", ")
-                )
-            })?;
-            flags.extend(expand_args(args, value));
+                    choices.into_iter().collect::<Vec<_>>().join(", ")
+                ));
+            }
+            // A choice declared only through the environment adds no arguments.
+            if let Some(args) = options.get(value) {
+                flags.extend(expand_args(args, value));
+            }
         }
     }
     if let Some(resume) = trimmed(&spec.resume) {
@@ -594,8 +606,199 @@ pub fn display_command(command: &str) -> String {
     words.join(" ")
 }
 
-fn launch_environment(spec: &Spec, kind: Option<&str>) -> BTreeMap<String, String> {
+/// The environment of the options a launch chose.
+#[derive(Default)]
+struct ChosenEnvironment {
+    /// Every variable the chosen options declare under any of their choices. A request value
+    /// for one of these belongs to another choice.
+    names: BTreeSet<String>,
+    values: BTreeMap<String, String>,
+}
+
+impl ChosenEnvironment {
+    fn new(provider: &AgentProvider, spec: &Spec) -> Self {
+        let launch = &provider.launch;
+        let mut chosen = Self::default();
+        if let Some(model) = trimmed(&spec.model) {
+            chosen.names.extend(launch.model_env.keys().cloned());
+            chosen.values.extend(expand_env(&launch.model_env, model));
+        }
+        for (value, options) in [
+            (trimmed(&spec.effort), &launch.effort_env),
+            (trimmed(&spec.permission_mode), &launch.permission_env),
+        ] {
+            if let Some(value) = value {
+                chosen
+                    .names
+                    .extend(options.values().flat_map(|vars| vars.keys().cloned()));
+                if let Some(template) = options.get(value) {
+                    chosen.values.extend(expand_env(template, value));
+                }
+            }
+        }
+        chosen
+    }
+
+    /// Drop this environment's variables from the `env(1)` wrappers at the front of a request's
+    /// own command, which would otherwise win over the wrapper the planner adds. A wrapper that
+    /// starts from an empty environment also hides the planner's, so it takes the values itself.
+    fn apply_to_wrappers(&mut self, program: &str, args: &[String]) -> Result<Vec<String>, String> {
+        let is_env = |word: &str| yinz_types::agent::program(word) == "env";
+        if self.names.is_empty() || !is_env(program) {
+            return Ok(args.to_vec());
+        }
+        let mut kept = Vec::with_capacity(args.len());
+        let mut cleared = false;
+        let mut options_done = false;
+        let mut words = args.iter();
+        while let Some(word) = words.next() {
+            if !options_done && word.starts_with('-') {
+                match self.env_option(word)? {
+                    EnvOption::Keep => kept.push(word.clone()),
+                    EnvOption::End => {
+                        options_done = true;
+                        kept.push(word.clone());
+                    },
+                    EnvOption::Clear => {
+                        cleared = true;
+                        kept.push(word.clone());
+                    },
+                    EnvOption::Drop => (),
+                    EnvOption::Value { unset } => {
+                        let value = words.next().ok_or("incomplete env option")?;
+                        // `-iu NAME` also clears.
+                        cleared |= !word.starts_with("--") && word.contains('i');
+                        if !unset || !self.names.contains(value) {
+                            kept.extend([word.clone(), value.clone()]);
+                        } else if let Some(flags) = word
+                            .strip_suffix('u')
+                            .filter(|flags| flags.len() > 1 && !word.starts_with("--"))
+                        {
+                            kept.push(flags.to_owned());
+                        }
+                    },
+                }
+            } else if let Some((name, _)) = word.split_once('=') {
+                if !self.names.contains(name) {
+                    kept.push(word.clone());
+                }
+            } else if is_env(word) {
+                options_done = false;
+                kept.push(word.clone());
+            } else {
+                if cleared {
+                    kept.extend(assignments(&std::mem::take(&mut self.values)));
+                }
+                kept.push(word.clone());
+                kept.extend(words.by_ref().cloned());
+            }
+        }
+        Ok(kept)
+    }
+
+    /// Read one option word of `env(1)`.
+    fn env_option(&self, word: &str) -> Result<EnvOption, String> {
+        const SPLIT: &str = "env --split-string cannot be combined with a model, effort or \
+                             permission mode that sets environment variables";
+        let unset = |name: &str| {
+            if self.names.contains(name) {
+                EnvOption::Drop
+            } else {
+                EnvOption::Keep
+            }
+        };
+        if let Some(long) = word.strip_prefix("--") {
+            let (name, value) = match long.split_once('=') {
+                Some((name, value)) => (name, Some(value)),
+                None => (long, None),
+            };
+            return Ok(match (name, value) {
+                ("", None) => EnvOption::End,
+                ("ignore-environment", _) => EnvOption::Clear,
+                ("unset", Some(name)) => unset(name),
+                ("unset", None) => EnvOption::Value { unset: true },
+                ("chdir" | "argv0", None) => EnvOption::Value { unset: false },
+                ("split-string", _) => return Err(SPLIT.into()),
+                _ => EnvOption::Keep,
+            });
+        }
+        let flags = &word[1..];
+        let mut option = if flags.is_empty() {
+            EnvOption::Clear
+        } else {
+            EnvOption::Keep
+        };
+        for (index, flag) in flags.char_indices() {
+            let value = &flags[index + 1..];
+            match flag {
+                'i' => option = EnvOption::Clear,
+                'S' => return Err(SPLIT.into()),
+                'u' | 'C' | 'a' if value.is_empty() => {
+                    return Ok(EnvOption::Value { unset: flag == 'u' })
+                },
+                'u' if index == 0 => return Ok(unset(value)),
+                'u' if self.names.contains(value) => {
+                    return Err(format!("put env option -u {value} in a word of its own"))
+                },
+                'u' | 'C' | 'a' => break,
+                _ => (),
+            }
+        }
+        Ok(option)
+    }
+}
+
+/// What one word of `env(1)` options means for the variables after it.
+enum EnvOption {
+    Keep,
+    Drop,
+    /// Start from an empty environment.
+    Clear,
+    /// The next word is this option's value.
+    Value {
+        unset: bool,
+    },
+    /// `--`
+    End,
+}
+
+fn assignments(env: &BTreeMap<String, String>) -> Vec<String> {
+    env.iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect()
+}
+
+/// The assignments in a launched command's `env(1)` wrapper that hold its provider's options.
+/// The process that `env` becomes no longer shows them in its own arguments.
+pub fn option_assignments(program: &std::path::Path, args: &[String]) -> Vec<String> {
+    let Some(provider) = yinz_types::agent::kind_from_program_and_args(program, args)
+        .as_deref()
+        .and_then(provider)
+    else {
+        return vec![];
+    };
+    let Some((_, own)) = yinz_types::agent::unwrapped_program_and_args(program, args) else {
+        return vec![];
+    };
+    let names = provider.launch.declared_environment();
+    // The last assignment is the one the agent received.
+    let env: BTreeMap<String, String> = args[..args.len() - own.len()]
+        .iter()
+        .filter_map(|word| word.split_once('='))
+        .filter(|(name, _)| names.contains(name))
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect();
+    assignments(&env)
+}
+
+fn launch_environment(
+    spec: &Spec,
+    kind: Option<&str>,
+    chosen: ChosenEnvironment,
+) -> BTreeMap<String, String> {
     let mut env = spec.env.clone();
+    env.retain(|name, _| !chosen.names.contains(name));
+    env.extend(chosen.values);
     if kind == Some("claude") {
         // Override inherited markers too: installed hooks must report without inline hooks.
         let inline_hooks = spec.hooks.unwrap_or(true);
@@ -676,13 +879,16 @@ fn plan_command(
     if indirect_agent && !leading.is_empty() {
         return Err("resume for an interpreter or wrapper command requires a directly executable agent shim; alternatively, put the complete resume invocation in args and omit resume".to_owned());
     }
+    let mut chosen = provider
+        .map(|provider| ChosenEnvironment::new(provider, spec))
+        .unwrap_or_default();
     let mut args = leading;
-    args.extend(spec.args.iter().cloned());
+    args.extend(chosen.apply_to_wrappers(&program, &spec.args)?);
     args.extend(flags);
     // Settled from the flags alone, before the prompt joins them: a prompt whose text reads
     // like a flag is still a prompt, and what the agent was asked to do says nothing about
     // how it was asked to run.
-    let env = launch_environment(spec, kind);
+    let env = launch_environment(spec, kind, chosen);
     let options_ended = ends_options(&program, &spec.args);
     args.extend(prompt_args(kind, provider, spec, options_ended)?);
 
@@ -696,10 +902,7 @@ fn plan_command(
     let (path, args) = if env.is_empty() {
         (program, args)
     } else {
-        let mut wrapped: Vec<String> = env
-            .iter()
-            .map(|(key, value)| format!("{key}={value}"))
-            .collect();
+        let mut wrapped = assignments(&env);
         wrapped.push(program);
         wrapped.extend(args);
         ("env".to_owned(), wrapped)

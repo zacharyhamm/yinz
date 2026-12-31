@@ -29,7 +29,12 @@ fn ready(s: &Session) {
     assert_eq!(s.ready().runner.name, "yinz-plugin-sdk");
     assert_eq!(
         s.ready().capabilities,
-        ["render", CAPABILITY, MESSAGE_CAPABILITY]
+        [
+            "render",
+            yinz_plugin_protocol::PROVIDER_ENVIRONMENT,
+            CAPABILITY,
+            MESSAGE_CAPABILITY
+        ]
     );
     assert_eq!(s.ready().version, 1);
 }

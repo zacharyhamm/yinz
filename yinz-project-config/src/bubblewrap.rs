@@ -13,6 +13,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use yinz_runtime::errors::prelude::*;
+use yinz_types::agent::provider::{reserved_environment, valid_environment_name};
 
 pub const RUN_FLAG: &str = yinz_types::agent::BUBBLEWRAP_RUN_FLAG;
 const LOG_LIMIT: u64 = 1024 * 1024;
@@ -238,27 +239,8 @@ fn arguments(node: &KdlNode) -> Result<Vec<String>> {
         .collect()
 }
 
-fn reserved_env(name: &str) -> bool {
-    name.starts_with("YINZ_")
-        || matches!(
-            name,
-            "HOME"
-                | "PATH"
-                | "TMPDIR"
-                | "XDG_RUNTIME_DIR"
-                | "XDG_CONFIG_HOME"
-                | "XDG_CACHE_HOME"
-                | "XDG_DATA_HOME"
-                | "CARGO_TARGET_DIR"
-        )
-}
-
 fn env_name(name: &str) -> Result<()> {
-    if name.is_empty()
-        || name.starts_with(|c: char| c.is_ascii_digit())
-        || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        || reserved_env(name)
-    {
+    if !valid_environment_name(name) || reserved_environment(name) {
         bail!("invalid or reserved environment variable: {name}");
     }
     Ok(())
@@ -344,7 +326,7 @@ fn parse(doc: &KdlDocument, root: &Path, host_home: &Path) -> Result<Declaration
 impl Declaration {
     fn validate_spawn_env(&self, env: &BTreeMap<String, String>) -> Result<()> {
         for name in env.keys() {
-            if reserved_env(name) && name != "YINZ_AGENT_PANE" {
+            if reserved_environment(name) && name != "YINZ_AGENT_PANE" {
                 bail!("Bubblewrap spawn cannot override {name}");
             }
         }

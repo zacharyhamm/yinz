@@ -491,7 +491,7 @@ fn postcard_mixed_release_stale_actor_and_spent_callback_grant() -> Result<()> {
             assert_eq!(client.codec(), if binary { CAPABILITY } else { "json/1" });
             let revisions = client.test_runtime().selected_revisions();
             assert_eq!(
-                revisions.contains(&(2, 4)) && revisions.contains(&(3, 4)),
+                revisions.contains(&(2, 5)) && revisions.contains(&(3, 5)),
                 binary
             );
             initialize(&mut client, worker)?;
@@ -1937,6 +1937,94 @@ fn postcard_scans_and_restarts_target_the_requesting_generation() -> Result<()> 
         )?;
         assert!(
             matches!(screen.try_recv()?.0, ScreenInstruction::RerunCommandPane(id, None) if id == pane)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn provider_environment_reaches_only_json_runners_that_announce_it() -> Result<()> {
+    use yinz_types::agent::provider::AgentProvider;
+    let definition = json!({
+        "kind": "env-agent", "executable": "env-agent",
+        "launch": {
+            "model_env": {"AGENT_MODEL": "{value}"},
+            "effort_env": {"low": {"AGENT_EFFORT": "l"}},
+            "permission_env": {"skip": {"AGENT_ASK": "0"}}
+        }
+    });
+    let provider: AgentProvider = serde_json::from_value(definition.clone())?;
+    let mut plain = provider.clone();
+    plain.launch.clear_environment();
+    for announced in [false, true] {
+        let root = tempfile::tempdir()?;
+        let log = root.path().join("log");
+        let mut args: Vec<OsString> = [
+            "python3",
+            "-I",
+            "-c",
+            yinz_test_support::PROVIDER_PEER,
+            log.to_str().unwrap(),
+            &definition.to_string(),
+        ]
+        .map(OsString::from)
+        .into();
+        if announced {
+            args.push(yinz_plugin_protocol::PROVIDER_ENVIRONMENT.into());
+        }
+        let registered = Arc::new(Mutex::new(None));
+        let received = registered.clone();
+        let mut client = Client::command(
+            CommandLaunch {
+                program: Path::new("/usr/bin/env"),
+                root: Path::new("/"),
+                args: &args,
+                label: "test",
+                id: "9".into(),
+                postcard: Default::default(),
+                overlay: Default::default(),
+                inherited: Default::default(),
+            },
+            Default::default(),
+            move |_, _, command| {
+                let command = command.decode()?;
+                let kind = CommandType::from(&command);
+                let PluginCommand::RegisterAgentProvider(provider) = command else {
+                    return Granted::new(kind, TypedReply::Unit(()));
+                };
+                *received.lock().unwrap() = Some(provider.clone());
+                Granted::new(kind, TypedReply::AgentProviders(vec![provider]))
+            },
+            |_| Ok(()),
+        )?;
+        assert_eq!(client.codec(), "json/1");
+        initialize(&mut client, false)?;
+        let configuration = Default::default();
+        turn(
+            &mut client,
+            Op::ConfiguredLoad {
+                configuration,
+                initial_render: false,
+            },
+        )?;
+        // The definition arrives whole even from a runner that cannot list it.
+        assert_eq!(registered.lock().unwrap().as_ref(), Some(&provider));
+        let event = Event::AgentProvidersChanged(vec![provider.clone()]);
+        turn(&mut client, encode_for(&[], &event, false, false)?)?;
+        let expected = json!([if announced { &provider } else { &plain }]);
+        let lines = std::fs::read_to_string(&log)?;
+        let lines: Vec<Value> = lines
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        assert_eq!(
+            lines,
+            [
+                json!(["Subscribe", {"Ok": null}]),
+                json!(["RegisterAgentProvider", {"Ok": expected}]),
+                json!(["AgentProvidersChanged", expected]),
+            ],
+            "announced: {announced}"
         );
     }
     Ok(())

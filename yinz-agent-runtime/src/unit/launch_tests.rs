@@ -533,3 +533,159 @@ fn pi_launches_use_host_resolved_reporting_and_keep_user_extensions() {
     .unwrap_err()
     .contains("pi has no permission mode"));
 }
+
+fn environment_plan(spec: Spec) -> Result<Vec<String>, String> {
+    use yinz_types::agent::provider::with_snapshot;
+    with_snapshot(&[crate::provider_fixture::environment_agent()], || {
+        let (command, _) = plan(&spec)?;
+        let mut words = vec![command.path.to_str().unwrap().to_owned()];
+        words.extend(command.args);
+        Ok(words)
+    })
+}
+
+fn environment_spec(model: &str, effort: &str, permission: &str, env: &[(&str, &str)]) -> Spec {
+    let option = |value: &str| (!value.is_empty()).then(|| value.to_owned());
+    Spec {
+        kind: Some("env-agent".into()),
+        model: option(model),
+        effort: option(effort),
+        permission_mode: option(permission),
+        env: env
+            .iter()
+            .map(|&(name, value)| (name.to_owned(), value.to_owned()))
+            .collect(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn provider_environment_launch_options_override_every_declared_request_value() {
+    let request = [
+        ("AGENT_ASK", "request"),
+        ("AGENT_BUDGET", "request"),
+        ("AGENT_EFFORT", "request"),
+        ("AGENT_MODEL", "request"),
+        ("OTHER", "kept"),
+    ];
+    let requested = |name: &str| format!("{name}=request");
+    // Without a choice every request value passes through unchanged.
+    assert_eq!(
+        environment_plan(environment_spec("", "", "", &request)).unwrap(),
+        [
+            "env",
+            &requested("AGENT_ASK"),
+            &requested("AGENT_BUDGET"),
+            &requested("AGENT_EFFORT"),
+            &requested("AGENT_MODEL"),
+            "OTHER=kept",
+            "env-agent"
+        ]
+    );
+    // `low` sets no budget, but the variable still belongs to the effort.
+    assert_eq!(
+        environment_plan(environment_spec("a b", "low", "", &request)).unwrap(),
+        [
+            "env",
+            &requested("AGENT_ASK"),
+            "AGENT_EFFORT=low",
+            "AGENT_MODEL=m/a b",
+            "OTHER=kept",
+            "env-agent"
+        ]
+    );
+    let mut spec = environment_spec("", "high", "skip", &[]);
+    spec.resume = Some("sid".into());
+    spec.prompt = Some("work".into());
+    assert_eq!(
+        environment_plan(spec).unwrap(),
+        [
+            "env",
+            "AGENT_ASK=0",
+            "AGENT_BUDGET=9",
+            "AGENT_EFFORT=high",
+            "env-agent",
+            "--think",
+            "--session",
+            "sid",
+            "--prompt",
+            "work"
+        ]
+    );
+    let error = environment_plan(environment_spec("", "max", "", &[])).unwrap_err();
+    assert!(error.contains("accepted: high, low"), "{error}");
+    let error = environment_plan(environment_spec("", "", "ask", &[])).unwrap_err();
+    assert!(error.contains("accepted: skip"), "{error}");
+}
+
+#[test]
+fn provider_environment_launch_without_templates_still_refuses_options() {
+    use yinz_types::agent::provider::with_snapshot;
+    let mut provider = crate::provider_fixture::environment_agent();
+    provider.launch.clear_environment();
+    with_snapshot(&[provider], || {
+        for (spec, reason) in [
+            (environment_spec("m", "", "", &[]), "selecting a model"),
+            (environment_spec("", "low", "", &[]), "accepted: high"),
+            (environment_spec("", "", "skip", &[]), "permission mode"),
+        ] {
+            let error = plan(&spec).unwrap_err();
+            assert!(error.contains(reason), "{error}");
+        }
+        let (command, _) = plan(&environment_spec("", "high", "", &[])).unwrap();
+        assert_eq!(command.path.to_str(), Some("env-agent"));
+        assert_eq!(command.args, ["--think"]);
+    });
+}
+
+#[test]
+fn provider_environment_launch_options_win_inside_an_explicit_env_wrapper() {
+    const CHOSEN: &str = "AGENT_EFFORT=low";
+    for (wrapper, expected) in [
+        (
+            "AGENT_EFFORT=x AGENT_BUDGET=1 AGENT_MODEL=kept env-agent AGENT_EFFORT=prompt",
+            "AGENT_MODEL=kept env-agent AGENT_EFFORT=prompt",
+        ),
+        (
+            "-u AGENT_EFFORT -u OTHER --unset AGENT_BUDGET --unset=AGENT_EFFORT -uAGENT_EFFORT env-agent",
+            "-u OTHER env-agent",
+        ),
+        (
+            "-C /work -- AGENT_EFFORT=x K=v env AGENT_EFFORT=y /bin/env-agent",
+            "-C /work -- K=v env /bin/env-agent",
+        ),
+        (
+            "-i AGENT_EFFORT=x K=v env-agent --flag",
+            "-i K=v AGENT_EFFORT=low env-agent --flag",
+        ),
+        ("- env-agent", "- AGENT_EFFORT=low env-agent"),
+        (
+            "-iu AGENT_EFFORT env-agent",
+            "-i AGENT_EFFORT=low env-agent",
+        ),
+    ] {
+        let mut spec = environment_spec("", "low", "", &[("AGENT_EFFORT", "request")]);
+        spec.command = Some("env".into());
+        spec.args = wrapper.split(' ').map(str::to_owned).collect();
+        let words = environment_plan(spec).unwrap().join(" ");
+        // A wrapper that clears its environment also hides the planner's own.
+        let outer = if expected.contains(CHOSEN) {
+            String::new()
+        } else {
+            format!("env {CHOSEN} ")
+        };
+        assert_eq!(words, format!("{outer}env {expected}"), "{wrapper}");
+    }
+    let mut spec = environment_spec("", "low", "", &[]);
+    spec.command = Some("env".into());
+    spec.args = vec!["-S".into(), "AGENT_EFFORT=x env-agent".into()];
+    let error = environment_plan(spec.clone()).unwrap_err();
+    assert!(error.contains("--split-string"), "{error}");
+    // Without a choice the wrapper is the request's own business.
+    spec.effort = None;
+    spec.args = vec!["AGENT_EFFORT=x".into(), "env-agent".into()];
+    assert_eq!(
+        environment_plan(spec).unwrap(),
+        ["env", "AGENT_EFFORT=x", "env-agent"]
+    );
+}

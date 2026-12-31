@@ -27,7 +27,7 @@ fn postcard_near_limit_completions_follow_update_and_event_revisions() -> Result
     ];
     for (legacy_id, legacy_worker) in [(6, false), (20, true)] {
         // The other role can fit the JSON body alone or use native pairs.
-        for revision in [2, 3, 4] {
+        for revision in [2, 3, 4, 5] {
             let codec = peer(|id, rev| {
                 if id == legacy_id {
                     rev == 1
@@ -754,6 +754,7 @@ fn postcard_inventory_command_families_and_granted_results() -> Result<()> {
     let session = session(false);
     let binary = peer(|_, _| true);
     let individual = crate::postcard::tests::messages(|_, _| true)?;
+    let first = crate::postcard::tests::messages(|_, revision| revision == 1)?;
     let sample = |kind| {
         let mut reply = crate::schema_tests::replies::sample(kind);
         if let TypedReply::Configuration(snapshot) = &mut reply {
@@ -780,7 +781,12 @@ fn postcard_inventory_command_families_and_granted_results() -> Result<()> {
         };
         assert!(Granted::new(kind, wrong).is_err(), "{kind}");
         let expected = crate::encode_host_reply(&kind, sample(kind))?;
-        for codec in [&Codec::Json, &binary, &individual] {
+        // Freeze the earlier revision of the messages that have a later one.
+        let revised = (reply_model(&kind) == ReplyModel::AgentProviders).then_some(&first);
+        for codec in [&Codec::Json, &binary, &individual]
+            .into_iter()
+            .chain(revised)
+        {
             for raw in [false, true] {
                 let (sent, bytes) = codec
                     .prepare_callback(&session, callback_request(&command, raw)?, v::MAX_FRAME)
@@ -792,7 +798,10 @@ fn postcard_inventory_command_families_and_granted_results() -> Result<()> {
                     );
                 }
                 let record = matches!(sent.command, ExpectedReply::Individual(_)) && !raw;
-                if record {
+                // A request names its reply revision, so the frozen frame of an unrevised
+                // request belongs to the earlier selection.
+                let unrevised = kind == CommandType::GetAgentProviders;
+                if record && (!unrevised || std::ptr::eq(codec, &first)) {
                     crate::postcard::tests::golden(&bytes);
                 }
                 let Response::HostCall(call) = codec.decode_response(&bytes[HEADER_LEN..])? else {

@@ -224,7 +224,7 @@ view!(Launch<'a> => provider::AgentLaunch {
     args: Vec<&'a str>, model_args: Vec<&'a str>, prompt_args: Vec<&'a str>, resume_args: Vec<&'a str>,
     resume_last_args: Vec<&'a str>, resume_before_args: bool, permissions: Vec<(&'a str, Vec<&'a str>)>,
     permission_descriptions: Strings<'a>, efforts: Vec<(&'a str, Vec<&'a str>)>
-});
+} private { model_env, effort_env, permission_env });
 view!(Restart<'a> => provider::AgentRestart {
     values: Vec<&'a str>, switches: Vec<&'a str>, inline_values: Vec<&'a str>,
     forbidden_commands: Vec<&'a str>,

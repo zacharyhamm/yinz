@@ -442,6 +442,9 @@ pub(super) enum Body<'a> {
     RawError(ReplyHeader, &'a str),
     Panes(bool, Call<'a>, ManifestV1<'a>),
     Event(bool, DeliveryV6<'a>),
+    ProvidersChanged(bool, Call<'a>, ProvidersV2<'a>),
+    Register(RequestHeader<'a>, Box<AgentProviderV2<'a>>),
+    Providers(CommandType, ReplyHeader, ProvidersV2<'a>),
     Command(CommandType, RequestHeader<'a>, RequestBody<'a>),
     Success(CommandType, ReplyHeader, SuccessBody<'a>),
     Error(CommandType, ReplyHeader, &'a str),
@@ -624,6 +627,16 @@ pub static MESSAGES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
                 event_layout(kind, name),
                 false,
             );
+            if kind == EventType::AgentProvidersChanged {
+                add(
+                    id,
+                    title,
+                    2,
+                    route,
+                    format!("{};{}", Call::layout(), ProvidersV2::layout()),
+                    false,
+                );
+            }
         }
     }
     for &(kind, name, success, error) in COMMANDS {
@@ -631,6 +644,26 @@ pub static MESSAGES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
         let (request, reply) = command_layout(kind, name);
         add(id, name, 1, Route::Command(kind), request, false);
         add(id + SUCCESS, success, 1, Route::Success(kind), reply, false);
+        if kind == CommandType::RegisterAgentProvider {
+            add(
+                id,
+                name,
+                2,
+                Route::Command(kind),
+                format!("{};{}", RequestHeader::layout(), AgentProviderV2::layout()),
+                false,
+            );
+        }
+        if crate::reply_model(&kind) == crate::ReplyModel::AgentProviders {
+            add(
+                id + SUCCESS,
+                success,
+                2,
+                Route::Success(kind),
+                format!("{};{}", ReplyHeader::layout(), ProvidersV2::layout()),
+                false,
+            );
+        }
         add(
             id + ERROR,
             error,
@@ -657,6 +690,15 @@ impl<'a> Individual<'a> {
             Route::Raw => Body::Raw(RequestHeader::read(r, 0)?, Json::read(r, 0)?),
             Route::RawSuccess => Body::RawSuccess(ReplyHeader::read(r, 0)?, Json::read(r, 0)?),
             Route::RawError => Body::RawError(ReplyHeader::read(r, 0)?, <&str>::read(r, 0)?),
+            Route::Command(CommandType::RegisterAgentProvider) if entry.revision == 2 => {
+                Body::Register(RequestHeader::read(r, 0)?, Box::read(r, 0)?)
+            },
+            Route::Success(kind) if entry.revision == 2 => {
+                Body::Providers(kind, ReplyHeader::read(r, 0)?, Vec::read(r, 0)?)
+            },
+            Route::Event(worker, "AgentProvidersChanged") if entry.revision == 2 => {
+                Body::ProvidersChanged(worker, Call::read(r, 0)?, Vec::read(r, 0)?)
+            },
             Route::Command(kind) => {
                 Body::Command(kind, RequestHeader::read(r, 0)?, RequestBody::read(r, 0)?)
             },
@@ -685,6 +727,19 @@ impl<'a> Individual<'a> {
             },
             (Body::RawSuccess(h, _), Some(Route::RawSuccess))
             | (Body::RawError(h, _), Some(Route::RawError)) => h.command == 40,
+            (Body::Register(..), Some(Route::Command(expected))) => {
+                expected == CommandType::RegisterAgentProvider && entry.revision == 2
+            },
+            (Body::Providers(kind, header, _), Some(Route::Success(expected))) => {
+                *kind == expected
+                    && header.command == command_id(expected)
+                    && crate::reply_model(&expected) == crate::ReplyModel::AgentProviders
+                    && entry.revision == 2
+            },
+            (
+                Body::ProvidersChanged(worker, ..),
+                Some(Route::Event(role, "AgentProvidersChanged")),
+            ) => *worker == role && entry.revision == 2,
             (Body::Command(kind, _, body), Some(Route::Command(expected))) => {
                 let name = match body {
                     RequestBody::Control(c) => c.case(),
@@ -692,7 +747,10 @@ impl<'a> Individual<'a> {
                     RequestBody::Service(c) => c.case(),
                     RequestBody::Direct(c) => c.case(),
                 };
-                *kind == expected && body.case() == family(expected) && name == entry.name
+                *kind == expected
+                    && body.case() == family(expected)
+                    && name == entry.name
+                    && entry.revision == 1
             },
             (Body::Success(kind, header, body), Some(Route::Success(expected))) => {
                 let name = match body {
@@ -705,6 +763,7 @@ impl<'a> Individual<'a> {
                     && header.command == command_id(expected)
                     && body.case() == family(expected)
                     && name == model(expected)
+                    && entry.revision == 1
             },
             (Body::Error(kind, h, _), Some(Route::Error(expected))) => {
                 *kind == expected && h.command == command_id(expected)
@@ -722,7 +781,9 @@ impl<'a> Individual<'a> {
                     EventV6::Previous(e) => e.case(),
                     EventV6::PluginDataChanged(_) => "PluginDataChanged",
                 };
-                *worker == role && name == branch && (name != "PaneUpdate" || entry.revision == 2)
+                *worker == role
+                    && name == branch
+                    && entry.revision == if name == "PaneUpdate" { 2 } else { 1 }
             },
             _ => false,
         };
@@ -738,6 +799,9 @@ impl<'a> Individual<'a> {
             Body::RawError(h, e) => encode_pair(entry, (h, e)),
             Body::Panes(_, c, p) => encode_pair(entry, (c, p)),
             Body::Event(_, d) => encode_body(entry, d),
+            Body::ProvidersChanged(_, c, p) => encode_pair(entry, (c, p)),
+            Body::Register(h, p) => encode_pair(entry, (h, p)),
+            Body::Providers(_, h, p) => encode_pair(entry, (h, p)),
             Body::Command(_, h, c) => encode_pair(entry, (h, c)),
             Body::Success(_, h, s) => encode_pair(entry, (h, s)),
             Body::Error(_, h, e) => encode_pair(entry, (h, e)),
@@ -781,7 +845,9 @@ impl Negotiated {
     pub(super) fn message(&self, id: u16, body: Body<'_>) -> Result<Vec<u8>> {
         let key = self.selected(id)?;
         let direction = match body {
-            Body::Raw(..) | Body::Command(..) | Body::Finished(_) => RunnerToHost,
+            Body::Raw(..) | Body::Command(..) | Body::Register(..) | Body::Finished(_) => {
+                RunnerToHost
+            },
             _ => HostToRunner,
         };
         self.encode(

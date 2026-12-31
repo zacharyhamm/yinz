@@ -1,7 +1,7 @@
 //! Agent behavior registered by plugins and shared with host and guest callers.
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Component, Path},
     sync::{Arc, LazyLock, RwLock},
 };
@@ -27,7 +27,12 @@ pub struct AgentProvider {
 }
 
 /// Argument templates are argv elements, never shell commands. `{value}` is substituted
-/// inside an element without splitting it. An empty template rejects that operation.
+/// inside an element without splitting it. An empty template rejects that operation, unless
+/// an environment template covers the same option.
+///
+/// Environment templates map variable names to values with the same `{value}` substitution.
+/// They work beside or instead of the argument templates for the model, effort and permission
+/// mode. Empty ones are left out of JSON, because released readers reject unknown fields.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -41,6 +46,124 @@ pub struct AgentLaunch {
     pub permissions: BTreeMap<String, Vec<String>>,
     pub permission_descriptions: BTreeMap<String, String>,
     pub efforts: BTreeMap<String, Vec<String>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_env: EnvTemplate,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub effort_env: BTreeMap<String, EnvTemplate>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub permission_env: BTreeMap<String, EnvTemplate>,
+}
+
+/// Variable names and their value templates.
+pub type EnvTemplate = BTreeMap<String, String>;
+
+const MAX_ENV_ENTRIES: usize = 64;
+const MAX_ENV_NAME: usize = 128;
+
+impl AgentLaunch {
+    /// Efforts declared through arguments, the environment or both.
+    pub fn effort_choices(&self) -> BTreeSet<&str> {
+        choices(&self.efforts, &self.effort_env)
+    }
+
+    /// Permission modes declared through arguments, the environment or both.
+    pub fn permission_choices(&self) -> BTreeSet<&str> {
+        choices(&self.permissions, &self.permission_env)
+    }
+
+    pub fn has_environment(&self) -> bool {
+        !self.model_env.is_empty() || !self.effort_env.is_empty() || !self.permission_env.is_empty()
+    }
+
+    /// Remove the fields that a peer without environment support would reject.
+    pub fn clear_environment(&mut self) {
+        self.model_env.clear();
+        self.effort_env.clear();
+        self.permission_env.clear();
+    }
+
+    /// Every variable that some choice of an option declares.
+    pub fn declared_environment(&self) -> BTreeSet<&str> {
+        self.model_env
+            .keys()
+            .chain(self.effort_env.values().flat_map(BTreeMap::keys))
+            .chain(self.permission_env.values().flat_map(BTreeMap::keys))
+            .map(String::as_str)
+            .collect()
+    }
+
+    fn validate_environment(&self) -> Result<(), String> {
+        let mut owners = BTreeMap::new();
+        let options = [
+            ("model", vec![&self.model_env]),
+            ("effort", self.effort_env.values().collect()),
+            ("permission mode", self.permission_env.values().collect()),
+        ];
+        for (option, templates) in options {
+            for template in templates {
+                if template.len() > MAX_ENV_ENTRIES {
+                    return Err(format!(
+                        "agent {option} environment template has more than {MAX_ENV_ENTRIES} variables"
+                    ));
+                }
+                for (name, value) in template {
+                    if name.len() > MAX_ENV_NAME || !valid_environment_name(name) {
+                        return Err(format!(
+                            "agent {option} environment template has an invalid variable name {name:?}"
+                        ));
+                    }
+                    if reserved_environment(name) {
+                        return Err(format!(
+                            "agent {option} environment template cannot set reserved variable {name}"
+                        ));
+                    }
+                    if value.len() > 8192 || value.contains('\0') {
+                        return Err(format!(
+                            "agent {option} environment template for {name} exceeds 8192 bytes or contains NUL"
+                        ));
+                    }
+                    if let Some(owner) = owners.insert(name, option)
+                        && owner != option
+                    {
+                        return Err(format!(
+                            "agent environment variable {name} is declared for both {owner} and {option}"
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn choices<'a>(
+    args: &'a BTreeMap<String, Vec<String>>,
+    env: &'a BTreeMap<String, EnvTemplate>,
+) -> BTreeSet<&'a str> {
+    args.keys().chain(env.keys()).map(String::as_str).collect()
+}
+
+/// Whether a shell could assign this environment variable name.
+pub fn valid_environment_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Variables that Yinz or a Bubblewrap environment sets itself.
+pub fn reserved_environment(name: &str) -> bool {
+    name.starts_with("YINZ_")
+        || matches!(
+            name,
+            "HOME"
+                | "PATH"
+                | "TMPDIR"
+                | "XDG_RUNTIME_DIR"
+                | "XDG_CONFIG_HOME"
+                | "XDG_CACHE_HOME"
+                | "XDG_DATA_HOME"
+                | "CARGO_TARGET_DIR"
+        )
 }
 
 /// Explicit argv grammar for restarting without replaying the previous prompt/session.
@@ -180,16 +303,14 @@ impl AgentProvider {
                 return Err("agent argument templates exceed their limits or contain NUL".into());
             }
         }
-        if self.launch.permissions.len() > 64
-            || self.launch.efforts.len() > 64
-            || self
-                .launch
-                .permissions
-                .keys()
-                .chain(self.launch.efforts.keys())
-                .any(|name| {
-                    name.is_empty() || name.len() > 64 || name.chars().any(char::is_control)
-                })
+        self.launch.validate_environment()?;
+        let modes = self.launch.permission_choices();
+        let efforts = self.launch.effort_choices();
+        if modes.len() > 64
+            || efforts.len() > 64
+            || modes.iter().chain(&efforts).any(|name| {
+                name.is_empty() || name.len() > 64 || name.chars().any(char::is_control)
+            })
         {
             return Err("agent option names exceed their limits".into());
         }
@@ -198,7 +319,7 @@ impl AgentProvider {
             .permission_descriptions
             .iter()
             .any(|(mode, description)| {
-                !self.launch.permissions.contains_key(mode)
+                !modes.contains(mode.as_str())
                     || description.len() > 128
                     || description.chars().any(char::is_control)
             })
@@ -317,6 +438,14 @@ pub fn expand_args(template: &[String], value: &str) -> Vec<String> {
     template
         .iter()
         .map(|arg| arg.replace("{value}", value))
+        .collect()
+}
+
+/// Expand one environment template. Names are fixed, only values take the choice.
+pub fn expand_env(template: &EnvTemplate, value: &str) -> BTreeMap<String, String> {
+    template
+        .iter()
+        .map(|(name, template)| (name.clone(), template.replace("{value}", value)))
         .collect()
 }
 

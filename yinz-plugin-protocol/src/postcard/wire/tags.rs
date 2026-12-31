@@ -14,6 +14,7 @@ tags!(AgentState { Busy = 0, Waiting = 1, Idle = 2, Exited = 3 });
 tags!(Answer { Ok = 0, Err = 1 });
 tags!(AnswerV3 { Other = 0, Configuration = 1 });
 tags!(AnswerV4 { Previous = 0, Service = 1 });
+tags!(AnswerV5 { Previous = 0, RegisterAgentProvider = 1, GetAgentProviders = 2 });
 tags!(Audience { Actor = 0, All = 1 });
 tags!(Axis { LeftRight = 0, TopBottom = 1 });
 tags!(Bare {
@@ -416,6 +417,7 @@ tags!(EventV5 {
     ActionComplete = 6
 });
 tags!(EventV6 { Previous = 0, PluginDataChanged = 1 });
+tags!(EventV7 { Previous = 0, AgentProvidersChanged = 1 });
 tags!(FormField { Input = 0, Text = 1, Directory = 2, Choice = 3 });
 tags!(FrameStyle { Full = 0, Titles = 1, None = 2 });
 tags!(GitRef { Branch = 0, Tag = 1, Commit = 2 });
@@ -638,6 +640,7 @@ tags!(
 });
 tags!(RequestV3 { Other = 0, Configuration = 1 });
 tags!(RequestV4 { Previous = 0, Service = 1 });
+tags!(RequestV5 { Previous = 0, RegisterAgentProvider = 1 });
 tags!(ResizeAmount { Increase = 0, Decrease = 1 });
 tags!(RestartSession { Resume = 0, Fresh = 1 });
 tags!(Role { Parent = 0, Worker = 1 });
