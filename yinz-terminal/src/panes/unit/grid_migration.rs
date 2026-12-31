@@ -206,6 +206,49 @@ fn malformed_snapshot_does_not_mutate_destination() {
     assert_eq!(replacement.migration_state().unwrap(), before);
 }
 
+fn assert_missing_program_state_preserves_destination(field: &str) {
+    let mut snapshot = grid(b"source").migration_state().unwrap();
+    snapshot[field] = serde_json::json!([{"updated_ms": 0}]);
+    let mut destination = grid(b"destination\x1b]7501;state=working\x07");
+    let before = destination.migration_state().unwrap();
+    let error = destination.restore_migration_state(snapshot).unwrap_err();
+    assert_eq!(error.root_cause().to_string(), "missing program state");
+    assert_eq!(destination.migration_state().unwrap(), before);
+}
+
+#[test]
+fn invalid_program_status_does_not_mutate_destination() {
+    assert_missing_program_state_preserves_destination("program_status");
+}
+
+#[test]
+fn invalid_applicable_program_status_does_not_mutate_destination() {
+    assert_missing_program_state_preserves_destination("applicable_program_status");
+}
+
+#[test]
+fn restore_releases_completed_sixel() {
+    let mut destination = grid(b"");
+    *destination.character_cell_size.borrow_mut() = Some(SizeInPixels {
+        width: 8,
+        height: 6,
+    });
+    vte::Parser::new().advance(&mut destination, b"\x1bPq~\x1b\\");
+    destination
+        .render(0, 0, &Style::default())
+        .unwrap()
+        .unwrap();
+    let retained = destination.completed_sixel[0].sixel_image_id;
+    let store = destination.sixel_grid.sixel_image_store.clone();
+    assert!(store.borrow().image_size(retained).is_some());
+
+    destination
+        .restore_migration_state(grid(b"source").migration_state().unwrap())
+        .unwrap();
+    assert!(destination.completed_sixel.is_empty());
+    assert!(store.borrow().image_size(retained).is_none());
+}
+
 #[test]
 fn migration_preserves_incomplete_frame_but_waits_for_host_reply() {
     let mut original = grid(b"content");

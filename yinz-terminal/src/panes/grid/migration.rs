@@ -5,6 +5,7 @@ use crate::panes::terminal_character::LinkAnchor;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::num::NonZeroU32;
+use yinz_host_protocol::program_status::ProgramStatusRecords;
 use yinz_types::agent::theme::AgentThemeSnapshot;
 
 const FORMAT: u32 = yinz_types::data::WARP_TERMINAL_STATE_VERSION;
@@ -742,6 +743,13 @@ impl Grid {
                     .collect::<Result<Vec<_>>>()
             })
             .collect::<Result<Vec<_>>>()?;
+        let program_status = ProgramStatusRecords::restore(state.program_status)
+            .map_err(anyhow::Error::msg)
+            .context("restore program status")?;
+        let applicable_program_status =
+            ProgramStatusRecords::restore(state.applicable_program_status)
+                .map_err(anyhow::Error::msg)
+                .context("restore applicable program status")?;
         // All validation and shared-link allocation above precede mutation of the live grid.
         *self.link_handler.borrow_mut() = merged_links;
         // The source's deadline is not transferred. A restored lock starts a fresh one, so the
@@ -792,14 +800,8 @@ impl Grid {
         self.agent_theme.deferred_detection = state.deferred_detection;
         self.copied_text_selection = state.copied_text_selection;
         self.text_selection_active = state.text_selection_active;
-        self.program_status =
-            yinz_host_protocol::program_status::ProgramStatusRecords::restore(state.program_status)
-                .map_err(|e| anyhow!(e))?;
-        self.applicable_program_status =
-            yinz_host_protocol::program_status::ProgramStatusRecords::restore(
-                state.applicable_program_status,
-            )
-            .map_err(|e| anyhow!(e))?;
+        self.program_status = program_status;
+        self.applicable_program_status = applicable_program_status;
         self.advance_program_status_revision();
         self.title = state.title.as_deref().map(bounded_title);
         self.is_scrolled = state.is_scrolled;
@@ -836,7 +838,7 @@ impl Grid {
         self.completed_text = completed_text;
         self.repaint_completed_text_colors();
         self.completed_cursor = state.completed_cursor.filter(|_| state.lock_renders);
-        self.completed_sixel.clear();
+        self.clear_completed_sixel();
         self.completed_kitty.clear();
         self.clear_viewport_before_rendering = true;
         self.should_render = true;
