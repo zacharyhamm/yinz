@@ -201,7 +201,7 @@ fn stacking_a_zoomed_guest_sends_the_exit_frame_before_the_next_instruction() {
     );
     assert_eq!(guest_fullscreen_frames(), [true]);
 
-    assert_eq!(screen.stack_panes(vec![sibling, guest]), Some(guest));
+    assert_eq!(screen.stack_panes(vec![sibling, guest]).unwrap(), guest);
     assert_eq!(guest_fullscreen_frames(), [false]);
 }
 

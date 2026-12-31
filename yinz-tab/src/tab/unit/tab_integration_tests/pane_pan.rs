@@ -582,7 +582,7 @@ fn a_page_of_an_enlarged_shell_passes_over_no_row() {
     assert_eq!(shown_after(&|_| ()), lines[35..]);
     let up = |tab: &mut Tab| tab.scroll_active_terminal_up_page(CLIENT);
     assert_eq!(shown_after(&up), lines[30..35]);
-    let up = |tab: &mut Tab| tab.page_scroll_up_by_pane_id(SHELL);
+    let up = |tab: &mut Tab| tab.page_scroll_up_by_pane_id(SHELL).unwrap();
     assert_eq!(shown_after(&up), lines[25..30]);
     let up = |tab: &mut Tab| tab.scroll_active_terminal_up_half_page(CLIENT);
     assert_eq!(shown_after(&up), lines[23..28]);
@@ -609,7 +609,7 @@ fn a_page_of_a_framed_shell_passes_over_no_row() {
     assert_eq!(shown_after(&|_| ()), lines[50..]);
     let up = |tab: &mut Tab| tab.scroll_active_terminal_up_page(CLIENT);
     assert_eq!(shown_after(&up), lines[40..50]);
-    let up = |tab: &mut Tab| tab.page_scroll_up_by_pane_id(SHELL);
+    let up = |tab: &mut Tab| tab.page_scroll_up_by_pane_id(SHELL).unwrap();
     assert_eq!(shown_after(&up), lines[30..40]);
     let up = |tab: &mut Tab| tab.scroll_terminal_page_up(TerminalId::new(1));
     assert_eq!(shown_after(&up), lines[20..30]);
@@ -637,7 +637,7 @@ fn half_a_page_scrolls_a_shell_enlarged_to_one_row() {
     assert_eq!(shown_after(&|_| ()), "8");
     let up = |tab: &mut Tab| tab.scroll_active_terminal_up_half_page(CLIENT);
     assert_eq!(shown_after(&up), "7");
-    let up = |tab: &mut Tab| tab.half_page_scroll_up_by_pane_id(SHELL);
+    let up = |tab: &mut Tab| tab.half_page_scroll_up_by_pane_id(SHELL).unwrap();
     assert_eq!(shown_after(&up), "6");
     let down = |tab: &mut Tab| tab.scroll_active_terminal_down_half_page(CLIENT).unwrap();
     assert_eq!(shown_after(&down), "7");

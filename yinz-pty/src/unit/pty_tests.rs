@@ -1530,10 +1530,8 @@ fn suspended_sandbox_and_remote_reruns_use_the_worker() {
             !command.defers_spawn(),
             "initial suspended creation must not launch"
         );
-        assert!(pty
-            .request_rerun(PaneId::Terminal(TerminalId::new(41)), command, None)
-            .unwrap()
-            .is_none());
+        pty.request_rerun(PaneId::Terminal(TerminalId::new(41)), command, None)
+            .unwrap();
         place_launches(&mut pty);
         os_api.spawn_started.wait();
         assert!(pty.close_pane(PaneId::Terminal(TerminalId::new(7))).is_ok());
@@ -1543,6 +1541,25 @@ fn suspended_sandbox_and_remote_reruns_use_the_worker() {
         assert!(!pending.run_command.hold_on_start);
         pty.handle_rerun_spawned(pending, spawned).unwrap();
     }
+}
+
+fn rerun_completion() -> (
+    Option<NotificationEnd>,
+    tokio::sync::oneshot::Receiver<yinz_bus::route::ActionCompletionResult>,
+) {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    (Some(NotificationEnd::new(tx)), rx)
+}
+
+fn assert_rerun_failed(result: yinz_bus::route::ActionCompletionResult, reason: &str) {
+    assert_eq!(result.exit_status, Some(1), "{result:?}");
+    assert!(
+        result
+            .error_message
+            .as_deref()
+            .is_some_and(|message| message.contains(reason)),
+        "{result:?}"
+    );
 }
 
 /// The worker has already registered the remote transport and started the guest command by
@@ -1558,35 +1575,27 @@ fn closing_a_pane_mid_transport_tears_down_the_late_spawn() {
     let (pty_tx, pty_rx) = channels::unbounded();
     pty.bus.senders.to_pty = Some(SenderWithContext::new(pty_tx));
 
-    assert!(pty
-        .request_rerun(
-            PaneId::Terminal(crate::TerminalId::new(41)),
-            ssh_command(),
-            None
-        )
-        .unwrap()
-        .is_none());
+    let (completion, mut active) = rerun_completion();
+    pty.request_rerun(PaneId::Terminal(TERMINAL_41), ssh_command(), completion)
+        .unwrap();
     place_launches(&mut pty);
     os_api.transport_started.wait();
     // A rerun asked for while the spawn is off-thread is parked behind it; it must go
     // with the pane rather than being started against a closed one.
-    assert!(pty
-        .request_rerun(
-            PaneId::Terminal(crate::TerminalId::new(41)),
-            ssh_command(),
-            None
-        )
-        .unwrap()
-        .is_none());
+    let (completion, mut queued) = rerun_completion();
+    pty.request_rerun(PaneId::Terminal(TERMINAL_41), ssh_command(), completion)
+        .unwrap();
     assert_eq!(pty.reruns[&TerminalId::new(41)].queued.len(), 1);
     assert!(pty
         .close_pane(PaneId::Terminal(crate::TerminalId::new(41)))
         .is_ok());
     let closed_at = os_api.cleared_terminal_ids.lock().unwrap().len();
+    assert_rerun_failed(queued.try_recv().unwrap(), "closed");
     os_api.transport_release.wait();
 
     let (pending, spawned) = resolved_rerun(&pty_rx);
     pty.handle_rerun_spawned(pending, spawned).unwrap();
+    assert_rerun_failed(active.try_recv().unwrap(), "closed");
 
     assert_eq!(
         os_api.cleared_terminal_ids.lock().unwrap()[closed_at..],
@@ -1600,9 +1609,7 @@ fn closing_a_pane_mid_transport_tears_down_the_late_spawn() {
     );
 }
 
-/// The same race, but the spawn that comes back failed. There is no pane left to hold the
-/// failure and no waiter to report it to, and the pty thread takes its errors fatally — so a
-/// stale failure must be logged and dropped rather than propagated out of the handler.
+/// A stale failure still has a waiter, even though the pane is gone.
 #[test]
 fn a_failed_spawn_for_a_closed_pane_does_not_fail_the_pty_thread() {
     let mut os_api = MockOsApi::new();
@@ -1613,14 +1620,9 @@ fn a_failed_spawn_for_a_closed_pane_does_not_fail_the_pty_thread() {
     let (pty_tx, pty_rx) = channels::unbounded();
     pty.bus.senders.to_pty = Some(SenderWithContext::new(pty_tx));
 
-    assert!(pty
-        .request_rerun(
-            PaneId::Terminal(crate::TerminalId::new(41)),
-            ssh_command(),
-            None
-        )
-        .unwrap()
-        .is_none());
+    let (completion, mut late) = rerun_completion();
+    pty.request_rerun(PaneId::Terminal(TERMINAL_41), ssh_command(), completion)
+        .unwrap();
     place_launches(&mut pty);
     os_api.spawn_started.wait();
     assert!(pty
@@ -1632,6 +1634,7 @@ fn a_failed_spawn_for_a_closed_pane_does_not_fail_the_pty_thread() {
     let (pending, spawned) = resolved_rerun(&pty_rx);
     pty.handle_rerun_spawned(pending, spawned)
         .expect("a stale failure must not reach the pty thread");
+    assert_rerun_failed(late.try_recv().unwrap(), "closed");
 
     assert!(
         os_api.cleared_terminal_ids.lock().unwrap()[closed_at..].is_empty(),
@@ -1658,26 +1661,21 @@ fn a_local_rerun_during_a_deferred_one_is_queued_not_run_twice() {
     pty.bus.senders.to_pty = Some(SenderWithContext::new(pty_tx));
     os_api.mark_remote(crate::TerminalId::new(41));
 
-    assert!(pty
-        .request_rerun(
-            PaneId::Terminal(crate::TerminalId::new(41)),
-            ssh_command(),
-            None
-        )
-        .unwrap()
-        .is_none());
+    pty.request_rerun(
+        PaneId::Terminal(crate::TerminalId::new(41)),
+        ssh_command(),
+        None,
+    )
+    .unwrap();
     place_launches(&mut pty);
     os_api.spawn_started.wait();
     let local = RunCommand {
         command: PathBuf::from("sh"),
         ..Default::default()
     };
-    assert!(
-        pty.request_rerun(PaneId::Terminal(crate::TerminalId::new(41)), local, None)
-            .unwrap()
-            .is_none(),
-        "a local rerun of a pane with one in flight is queued, not handed back"
-    );
+    pty.request_rerun(PaneId::Terminal(TERMINAL_41), local, None)
+        .unwrap();
+    assert_eq!(pty.reruns[&TERMINAL_41].queued.len(), 1);
     assert!(os_api.rerun_commands().is_empty());
     os_api.spawn_release.wait();
 
@@ -1705,22 +1703,18 @@ fn a_second_deferred_rerun_is_queued_and_the_first_result_is_kept() {
     let (pty_tx, pty_rx) = channels::unbounded();
     pty.bus.senders.to_pty = Some(SenderWithContext::new(pty_tx));
 
-    assert!(pty
-        .request_rerun(
-            PaneId::Terminal(crate::TerminalId::new(41)),
-            ssh_command(),
-            None
-        )
-        .unwrap()
-        .is_none());
+    pty.request_rerun(
+        PaneId::Terminal(crate::TerminalId::new(41)),
+        ssh_command(),
+        None,
+    )
+    .unwrap();
     place_launches(&mut pty);
     os_api.spawn_started.wait();
     let mut second = ssh_command();
     second.args = vec!["--second".to_owned()];
-    assert!(pty
-        .request_rerun(PaneId::Terminal(crate::TerminalId::new(41)), second, None)
-        .unwrap()
-        .is_none());
+    pty.request_rerun(PaneId::Terminal(crate::TerminalId::new(41)), second, None)
+        .unwrap();
     assert_eq!(pty.process_serial, 0);
     os_api.spawn_release.wait();
 
@@ -4185,6 +4179,7 @@ fn originating_pane_replies_preserve_generation_on_open_rerun_exit_and_failure()
                 command: "missing".into(),
             }
             .into()),
+            None,
         )
         .unwrap();
         let payload = OpenFilePayload::new(PathBuf::from("notes.md"), None, None)
@@ -5112,14 +5107,12 @@ fn a_ssh_rerun_does_not_block_the_pty_during_transport() {
     let (pty_tx, pty_rx) = channels::unbounded();
     pty.bus.senders.to_pty = Some(SenderWithContext::new(pty_tx));
 
-    assert!(pty
-        .request_rerun(
-            PaneId::Terminal(crate::TerminalId::new(41)),
-            ssh_command(),
-            None
-        )
-        .unwrap()
-        .is_none());
+    pty.request_rerun(
+        PaneId::Terminal(crate::TerminalId::new(41)),
+        ssh_command(),
+        None,
+    )
+    .unwrap();
     place_launches(&mut pty);
     os_api.spawn_started.wait();
     assert!(pty
@@ -5812,6 +5805,85 @@ fn failed_rerun_waits_for_write_cancellation_before_retry_and_ignores_stale_acks
     }
 }
 
+#[test]
+fn a_queued_rerun_reports_its_own_failure_after_the_previous_start_succeeds() {
+    let pane = PaneId::Terminal(TERMINAL_41);
+    let os = MockOsApi::new();
+    let (mut pty, _plugins, _screen) = make_pty_with_screen_receiver(os.clone());
+    let (tx, rx) = channels::unbounded();
+    pty.bus.senders.to_pty = Some(SenderWithContext::new(tx));
+    let (first, mut started) = rerun_completion();
+    let (second, mut failed) = rerun_completion();
+    pty.request_rerun(pane, RunCommand::default(), first)
+        .unwrap();
+    pty.request_rerun(pane, RunCommand::default(), second)
+        .unwrap();
+    place_launches(&mut pty);
+    let (pending, spawned) = resolved_rerun(&rx);
+    os.fail_rerun_of(TERMINAL_41);
+    pty.handle_rerun_spawned(pending, spawned).unwrap();
+    let result = started.try_recv().unwrap();
+    assert_eq!((result.exit_status, result.error_message), (None, None));
+    assert!(failed.try_recv().is_err());
+    place_launches(&mut pty);
+    let (pending, spawned) = resolved_rerun(&rx);
+    pty.handle_rerun_spawned(pending, spawned).unwrap();
+    assert_rerun_failed(failed.try_recv().unwrap(), "injected rerun failure");
+}
+
+#[test]
+fn drop_to_shell_and_immediate_rerun_refusals_reach_their_waiters() {
+    let os = MockOsApi::new();
+    os.fail_rerun_of(TERMINAL_41);
+    let (mut pty, _plugins, screen) = make_pty_with_screen_receiver(os);
+    let (tx, rx) = channels::unbounded();
+    let sender = SenderWithContext::new(tx);
+    let mut bus = Bus::new(
+        vec![rx],
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        pty.bus.os_input.take(),
+    );
+    bus.senders = pty.bus.senders.clone();
+    bus.senders.to_pty = Some(sender.clone());
+    pty.bus = bus;
+    let (shell, shell_result) = rerun_completion();
+    let (plugin, plugin_result) = rerun_completion();
+    sender
+        .send(PtyInstruction::ReRunCommandInPane(
+            PaneId::Plugin(PluginId::new(7)),
+            RunCommand::default(),
+            plugin,
+        ))
+        .unwrap();
+    sender
+        .send(PtyInstruction::DropToShellInPane {
+            pane_id: PaneId::Terminal(TERMINAL_41),
+            shell: "sh".into(),
+            working_dir: None,
+            completion_tx: shell,
+        })
+        .unwrap();
+    // Resolution fails before the worker needs placement dimensions.
+    let thread = std::thread::spawn(move || pty_thread_main(pty, Box::default()).unwrap());
+    let results = async_runtime().block_on(async {
+        tokio::time::timeout(yinz_test_support::default_timeout(), async {
+            (plugin_result.await.unwrap(), shell_result.await.unwrap())
+        })
+        .await
+    });
+    sender.send(PtyInstruction::Exit).unwrap();
+    thread.join().unwrap();
+    let (plugin, shell) = results.unwrap();
+    assert_rerun_failed(plugin, "cannot respawn plugin");
+    assert_rerun_failed(shell, "injected rerun failure");
+    assert!(pane_messages(&drain_screen(&screen)).is_empty());
+}
+
 /// Screen clears a pane before its command runs again. A failure that names no pane, such as a
 /// working directory that is gone, must still end in a held pane that says why.
 #[test]
@@ -5831,18 +5903,21 @@ fn a_rerun_that_cannot_start_shows_the_reason_and_holds_the_pane_again() {
     let (tx, rx) = channels::unbounded();
     pty.bus.senders.to_pty = Some(SenderWithContext::new(tx));
     let mut rerun = |command: &RunCommand| {
-        pty.request_rerun(pane, command.clone(), None).unwrap();
+        let (completion, mut result) = rerun_completion();
+        pty.request_rerun(pane, command.clone(), completion)
+            .unwrap();
         place_launches(&mut pty);
         let (pending, spawned) = resolved_rerun(&rx);
         let generation = pending.generation;
         pty.handle_rerun_spawned(pending, spawned).unwrap();
         pty.startup_writes_cancelled(id, generation).unwrap();
-        drain_screen(&screen)
+        (drain_screen(&screen), result.try_recv().unwrap())
     };
 
     // The second attempt fails in the same way.
     for _ in 0..2 {
-        let shown = rerun(&command);
+        let (shown, result) = rerun(&command);
+        assert_rerun_failed(result, "injected rerun failure");
         assert_eq!(
             pane_messages(&shown).get(&id).map(String::as_str),
             Some("injected rerun failure"),
@@ -5860,7 +5935,8 @@ fn a_rerun_that_cannot_start_shows_the_reason_and_holds_the_pane_again() {
 
     // The held pane can run once the cause is gone.
     os.rerun_failures.lock().unwrap().remove(&id);
-    let shown = rerun(&command);
+    let (shown, result) = rerun(&command);
+    assert_eq!((result.exit_status, result.error_message), (None, None));
     assert!(
         !shown
             .iter()
@@ -5873,10 +5949,11 @@ fn a_rerun_that_cannot_start_shows_the_reason_and_holds_the_pane_again() {
 
     // A pane that does not stay open after its command only logs the failure, as before.
     os.fail_rerun_of(id);
-    let shown = rerun(&RunCommand {
+    let (shown, result) = rerun(&RunCommand {
         hold_on_close: false,
         ..command
     });
+    assert_rerun_failed(result, "injected rerun failure");
     assert!(pane_messages(&shown).is_empty(), "{shown:?}");
 }
 
@@ -6878,14 +6955,12 @@ fn launch_transaction_ordinary_rerun_cannot_start_a_held_reservation() {
         ..Default::default()
     };
     let (reply, mut received) = tokio::sync::oneshot::channel();
-    assert!(pty
-        .request_rerun(
-            PaneId::Terminal(TERMINAL_41),
-            command.clone(),
-            Some(NotificationEnd::new(reply))
-        )
-        .unwrap()
-        .is_none());
+    pty.request_rerun(
+        PaneId::Terminal(TERMINAL_41),
+        command.clone(),
+        Some(NotificationEnd::new(reply)),
+    )
+    .unwrap();
     assert!(received
         .try_recv()
         .unwrap()

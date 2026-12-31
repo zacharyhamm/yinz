@@ -115,29 +115,8 @@ pub(super) fn dispatch(
                 target.kind(),
                 &mut completion,
             ),
-            (PaneTarget::Pane(pane_id), ScrollMotion::Up) => {
-                input::scroll_up_with_pane_id(screen, pane_id, completion)?
-            },
-            (PaneTarget::Pane(pane_id), ScrollMotion::Down) => {
-                input::scroll_down_with_pane_id(screen, pane_id, completion)?
-            },
-            (PaneTarget::Pane(pane_id), ScrollMotion::ToTop) => {
-                input::scroll_to_top_with_pane_id(screen, pane_id, completion)?
-            },
-            (PaneTarget::Pane(pane_id), ScrollMotion::ToBottom) => {
-                input::scroll_to_bottom_with_pane_id(screen, pane_id, completion)?
-            },
-            (PaneTarget::Pane(pane_id), ScrollMotion::PageUp) => {
-                input::page_scroll_up_with_pane_id(screen, pane_id, completion)?
-            },
-            (PaneTarget::Pane(pane_id), ScrollMotion::PageDown) => {
-                input::page_scroll_down_with_pane_id(screen, pane_id, completion)?
-            },
-            (PaneTarget::Pane(pane_id), ScrollMotion::HalfPageUp) => {
-                input::half_page_scroll_up_with_pane_id(screen, pane_id, completion)?
-            },
-            (PaneTarget::Pane(pane_id), ScrollMotion::HalfPageDown) => {
-                input::half_page_scroll_down_with_pane_id(screen, pane_id, completion)?
+            (PaneTarget::Pane(pane_id), motion) => {
+                input::scroll_with_pane_id(screen, pane_id, motion, completion)?
             },
         },
         ScreenInstruction::ClearScreen {

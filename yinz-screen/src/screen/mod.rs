@@ -4132,22 +4132,17 @@ impl Screen {
             ),
         }
     }
-    pub fn stack_panes(&mut self, mut pane_ids_to_stack: Vec<PaneId>) -> Option<PaneId> {
+    pub fn stack_panes(&mut self, pane_ids_to_stack: Vec<PaneId>) -> Result<PaneId> {
         if self.selection_has_multipane(&pane_ids_to_stack) {
-            return None;
-        }
-        // if successful, returns the pane id of the last pane in the stack
-        if pane_ids_to_stack.is_empty() {
-            log::error!("Got an empty list of pane_ids to stack");
-            return None;
+            return Err(anyhow!("Cannot stack panes that belong to a multipane"));
         }
         let stack_size = pane_ids_to_stack.len();
-        let root_pane_id = pane_ids_to_stack.remove(0);
-        let last_pane_id = pane_ids_to_stack.last();
-        let Some(root_tab_id) = self.tab_id_containing_pane(root_pane_id) else {
-            log::error!("Failed to find tab for root_pane_id: {:?}", root_pane_id);
-            return None;
+        let &[root_pane_id, .., last_pane_id] = pane_ids_to_stack.as_slice() else {
+            return Err(anyhow!("A stack needs at least two panes"));
         };
+        let root_tab_id = self
+            .tab_id_containing_pane(root_pane_id)
+            .with_context(|| format!("Stack root pane {root_pane_id} not found"))?;
         let root_pane_id_is_floating = self
             .core
             .tabs
@@ -4168,10 +4163,11 @@ impl Screen {
             .map(|t| t.has_room_for_stack(root_pane_id, stack_size))
             .unwrap_or(false);
         if !target_tab_has_room_for_stack {
-            log::error!("No room for stack with root pane id: {:?}", root_pane_id);
             // Embedding a floating root can clear fullscreen even when the stack won't fit.
             self.sync_nested_guest_fullscreen_state();
-            return None;
+            return Err(anyhow!(
+                "No room for a stack of {stack_size} panes at {root_pane_id}"
+            ));
         }
 
         let mut moved_between_tabs = false;
@@ -4181,7 +4177,7 @@ impl Screen {
                 // relayout according to the next swapped tiled pane
                 tab.set_tiled_panes_damaged();
             }
-            for pane_id in &pane_ids_to_stack {
+            for pane_id in &pane_ids_to_stack[1..] {
                 if tab.has_pane_with_pid(pane_id) {
                     let carried_respawn = tab.take_pending_respawn(*pane_id);
                     let extracted = if *tab_id == root_tab_id {
@@ -4220,7 +4216,7 @@ impl Screen {
             self.refresh_agent_worktrees();
         }
         self.sync_nested_guest_fullscreen_state();
-        last_pane_id.copied()
+        Ok(last_pane_id)
     }
     /// Move or resize overlays where they already are, in the overlay collection.
     pub fn change_overlay_coordinates(

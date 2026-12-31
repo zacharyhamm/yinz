@@ -3035,6 +3035,23 @@ fn exiting_fullscreen_editor_restoring_nonselectable_plugin_keeps_usable_focus()
 }
 
 #[test]
+fn rerun_reports_a_missing_terminal_or_an_undelivered_request() {
+    let mut tab = create_new_tab(Size { cols: 80, rows: 24 }, true);
+    let id = TerminalId::new(1);
+    tab.hold_pane(PaneId::Terminal(id), Some(2), false, RunCommand::default());
+    tab.senders.to_pty = None;
+    for (target, reason) in [(TerminalId::new(999), "not found"), (id, "pty sender")] {
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        assert!(
+            !tab.rerun_terminal_pane_with_id(target, Some(crate::route::NotificationEnd::new(tx)))
+        );
+        let result = rx.try_recv().unwrap();
+        assert_eq!(result.exit_status, Some(1));
+        assert!(result.error_message.unwrap().contains(reason));
+    }
+}
+
+#[test]
 fn buffered_hold_requeues_the_last_replacement_through_screen() {
     let mut tab = create_new_tab(Size { cols: 80, rows: 24 }, true);
     let id = TerminalId::new(1);

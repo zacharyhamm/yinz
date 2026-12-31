@@ -2394,7 +2394,11 @@ fn an_overlay_counts_as_visible_for_kitty_graphics() {
 // ---------------------------------------------------------------------------
 
 /// Open an overlay with exactly these coordinates, saying nothing the caller did not say.
-fn open_overlay_with(screen: &mut Screen, pane_id: u32, coordinates: FloatingPaneCoordinates) {
+pub(super) fn open_overlay_with(
+    screen: &mut Screen,
+    pane_id: u32,
+    coordinates: FloatingPaneCoordinates,
+) {
     screen
         .get_active_tab_mut(crate::ClientId::new(1))
         .unwrap()
@@ -2582,13 +2586,14 @@ fn an_overlay_cannot_be_the_root_of_a_stack_and_no_pane_is_lost_refusing() {
             >= 3 + crate::tab::MIN_TERMINAL_HEIGHT
     );
 
-    assert_eq!(
-        screen.stack_panes(vec![
-            overlay,
-            PaneId::Terminal(crate::TerminalId::new(2)),
-            PaneId::Terminal(crate::TerminalId::new(3))
-        ]),
-        None,
+    assert!(
+        screen
+            .stack_panes(vec![
+                overlay,
+                PaneId::Terminal(crate::TerminalId::new(2)),
+                PaneId::Terminal(crate::TerminalId::new(3))
+            ])
+            .is_err(),
         "an overlay root is refused"
     );
 
@@ -6890,7 +6895,7 @@ fn multipane_structural_commands_and_transfers_keep_mixed_children_contained() {
                     children[selected],
                     PaneId::Terminal(crate::TerminalId::new(2))
                 ])
-                .is_none());
+                .is_err());
             assert_contained(&screen);
             let tab = screen.core.tabs.get_mut(&TabId::new(0)).unwrap();
             tab.new_stacked_pane(

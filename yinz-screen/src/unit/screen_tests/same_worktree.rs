@@ -386,8 +386,8 @@ fn same_worktree_markers_follow_resolved_agents_across_tab_moves() {
         let scans = scene.screen.core.worktree_scans.get();
         if stack {
             assert_eq!(
-                scene.screen.stack_panes(vec![pane(1), pane(2)]),
-                Some(pane(2))
+                scene.screen.stack_panes(vec![pane(1), pane(2)]).unwrap(),
+                pane(2)
             );
         } else {
             scene
@@ -743,8 +743,9 @@ fn same_worktree_marker_includes_a_hidden_group_terminal_stacked_across_tabs() {
     assert_eq!(
         scene
             .screen
-            .stack_panes(vec![pane(1), PaneId::Plugin(plugin)]),
-        Some(PaneId::Plugin(plugin))
+            .stack_panes(vec![pane(1), PaneId::Plugin(plugin)])
+            .unwrap(),
+        PaneId::Plugin(plugin)
     );
     assert!(scene.screen.core.tabs[&TAB].has_pane_with_pid(&pane(2)));
     let roots = &scene.screen.core.tabs[&TAB].agent_worktrees();

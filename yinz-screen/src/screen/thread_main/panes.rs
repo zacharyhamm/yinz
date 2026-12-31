@@ -763,25 +763,34 @@ pub(super) fn stack_panes(
 ) -> Result<()> {
     // Those that are there are stacked all the same, unless the first, which holds the stack, is
     // the one missing.
-    if let Some(missing) = pane_ids_to_stack
+    let missing = pane_ids_to_stack
         .iter()
-        .find(|pane_id| screen.tab_containing_pane(**pane_id).is_none())
-    {
-        Screen::report_pane_not_found(*missing, &mut completion_tx);
+        .copied()
+        .find(|id| screen.tab_containing_pane(*id).is_none());
+    if let Some(id) = missing {
+        Screen::report_pane_not_found(id, &mut completion_tx);
     }
-    if let Some(last_pane_id) = screen.stack_panes(pane_ids_to_stack) {
-        let _ = screen.focus_pane_with_id(last_pane_id, false, false, client_id);
-        let _ = screen.render();
-        let pane_group = screen.get_client_pane_group(&client_id);
-        if !pane_group.is_empty() {
-            let _ = screen.core.bus.senders.send_to_background_jobs(
-                BackgroundJob::HighlightPanesWithMessage(
-                    pane_group.iter().copied().collect(),
-                    "STACKED".to_owned(),
-                ),
-            );
-        }
-        screen.clear_pane_group(&client_id);
+    match screen.stack_panes(pane_ids_to_stack) {
+        Ok(last_pane_id) => {
+            let _ = screen.focus_pane_with_id(last_pane_id, false, false, client_id);
+            let _ = screen.render();
+            let pane_group = screen.get_client_pane_group(&client_id);
+            if !pane_group.is_empty() {
+                let _ = screen.core.bus.senders.send_to_background_jobs(
+                    BackgroundJob::HighlightPanesWithMessage(
+                        pane_group.iter().copied().collect(),
+                        "STACKED".to_owned(),
+                    ),
+                );
+            }
+            screen.clear_pane_group(&client_id);
+        },
+        Err(error) => {
+            if missing.is_none() {
+                Screen::fail_request(format!("{error:#}"), &mut completion_tx);
+            }
+            screen.render()?;
+        },
     }
     Ok(())
 }
@@ -1043,12 +1052,17 @@ pub(super) fn rename_pane_with_pane_id(
     screen: &mut Screen,
     pane_id: PaneId,
     name: Vec<u8>,
-    mut _completion_tx: Option<NotificationEnd>,
+    mut completion_tx: Option<NotificationEnd>,
 ) -> Result<()> {
     if let Some(tab) = screen.tab_containing_pane_mut(pane_id) {
-        tab.rename_pane_by_pane_id(pane_id, name).non_fatal();
+        if let Err(error) = tab.rename_pane_by_pane_id(pane_id, name) {
+            Screen::fail_request(
+                format!("Failed to rename pane {pane_id}: {error:#}"),
+                &mut completion_tx,
+            );
+        }
     } else {
-        Screen::report_pane_not_found(pane_id, &mut _completion_tx);
+        Screen::report_pane_not_found(pane_id, &mut completion_tx);
     }
     screen.render()?;
     screen.log_and_report_session_state()?;

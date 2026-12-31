@@ -1734,33 +1734,26 @@ impl Tab {
         completion_tx: Option<NotificationEnd>,
     ) -> bool {
         let pane_id = PaneId::Terminal(terminal_pane_id);
-        match self.get_pane_with_id_mut(pane_id) {
-            Some(pane_to_rerun) => {
-                if let Some(command_to_rerun) =
-                    pane_to_rerun.terminal_mut().and_then(|term| term.rerun())
-                {
-                    self.pids_waiting_resize.insert(terminal_pane_id);
-                    // Queued by the run whose screen this erased. Its queries must not be
-                    // answered to the next one either.
-                    self.pending_vte_events.remove(&terminal_pane_id);
-                    let _ = self.senders.send_to_pty(PtyInstruction::ReRunCommandInPane(
-                        pane_id,
-                        command_to_rerun,
-                        completion_tx,
-                    ));
-                    return true;
-                } else {
-                    log::error!("Pane is still running!")
-                }
-            },
-            None => {
-                log::error!(
-                    "Failed to find terminal pane with id {} to rerun in tab",
-                    terminal_pane_id
-                );
-            },
-        }
-        false
+        yinz_bus::route::answer_after(|| {
+            let command = self
+                .get_terminal_mut(pane_id)
+                .with_context(|| format!("Terminal pane {terminal_pane_id} not found"))?
+                .rerun()
+                .with_context(|| format!("Terminal pane {terminal_pane_id} is still running"))?;
+            self.pids_waiting_resize.insert(terminal_pane_id);
+            // Queued by the run whose screen this erased. Its queries must not be
+            // answered to the next one either.
+            self.pending_vte_events.remove(&terminal_pane_id);
+            self.senders
+                .send_to_pty(PtyInstruction::ReRunCommandInPane(
+                    pane_id,
+                    command,
+                    completion_tx,
+                ))
+                .with_context(|| format!("Failed to request a rerun in pane {terminal_pane_id}"))
+        })
+        .to_log()
+        .is_ok()
     }
     /// Run a *different* command in an existing command pane, reusing its pane id. When the
     /// pane's current command is still running — which includes the window between the

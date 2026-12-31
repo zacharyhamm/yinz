@@ -4581,7 +4581,7 @@ fn plugin_pane_id_scroll_and_terminal_actions() {
     tab.progress_plugin_loading_offset(plugin);
     assert!(contents(&tab, attaching).contains("second grid"));
     assert!(contents(&tab, client).contains("visible plugin text"));
-    tab.scroll_up_by_pane_id(id);
+    tab.scroll_up_by_pane_id(id).unwrap();
     tab.scroll_down_by_pane_id(id).unwrap();
     assert_eq!(
         plugin_mouse_events(&rx),

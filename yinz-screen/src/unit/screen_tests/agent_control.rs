@@ -19904,7 +19904,7 @@ fn web_terminal_pauses_until_desktop_scrollback_is_drained() {
         keys: vec!["y".into()],
     };
     let tab = screen.tab_containing_pane_mut(PANE).unwrap();
-    tab.page_scroll_up_by_pane_id(PANE);
+    tab.page_scroll_up_by_pane_id(PANE).unwrap();
     for queued in [false, true] {
         if queued {
             let tab = screen.tab_containing_pane_mut(PANE).unwrap();

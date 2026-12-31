@@ -37,9 +37,13 @@ fn finish_command_rerun(
     pane_id: PaneId,
     run_command: RunCommand,
     result: Result<()>,
+    mut completion_tx: Option<NotificationEnd>,
 ) -> Result<()> {
-    let err_context = move || format!("failed to rerun command in pane {pane_id:?}");
+    let err_context = move || format!("failed to rerun command in pane {pane_id}");
     if let Err(error) = result.with_context(err_context) {
+        if let Some(completion) = completion_tx.as_mut() {
+            completion.set_error_message(format!("{error:#}"));
+        }
         match pane_start_failure(&error) {
             Some((terminal_id, message)) if run_command.shows_start_failure() => {
                 pty.report_command_failure(terminal_id, message, run_command)
@@ -48,6 +52,9 @@ fn finish_command_rerun(
             Some(_) => {},
             None => Err::<(), _>(error).non_fatal(),
         }
+    } else if let Some(completion) = completion_tx.as_mut() {
+        completion.clear_exit_status();
+        completion.confirm();
     }
     Ok(())
 }
@@ -935,20 +942,28 @@ impl Pty {
         pane_id: PaneId,
         mut run_command: RunCommand,
         mut completion_tx: Option<NotificationEnd>,
-    ) -> Result<Option<(RunCommand, Option<NotificationEnd>)>> {
+    ) -> Result<()> {
+        // A pane can close with the request still queued or on a worker.
+        if let Some(completion) = completion_tx.as_mut() {
+            completion.set_exit_status(1);
+            completion.require_confirmation(format!(
+                "Pane {pane_id} closed or rerun cancelled before startup"
+            ));
+        }
         run_command.hold_on_start = false;
         let PaneId::Terminal(terminal_id) = pane_id else {
-            return Ok(Some((run_command, completion_tx)));
+            let result = self.rerun_command_in_pane(pane_id, run_command.clone());
+            return finish_command_rerun(self, pane_id, run_command, result, completion_tx);
         };
         if let Err(error) = self.authorize_ordinary_rerun(terminal_id) {
             if let Some(completion) = completion_tx.as_mut() {
                 completion.set_error_message(error.to_string());
             }
-            return Ok(None);
+            return Ok(());
         }
         if let Some(state) = self.reruns.get_mut(&terminal_id) {
             state.queued.push_back((run_command, completion_tx));
-            return Ok(None);
+            return Ok(());
         }
         // The bookkeeping `rerun_command_in_pane` does before spawning, done
         // here for the same reason: what the pane knew is captured before
@@ -974,7 +989,7 @@ impl Pty {
             previous_host: self.host_of_pane(&pane_id),
             requested_cwd: run_command.cwd.clone(),
             run_command,
-            _completion_tx: completion_tx,
+            completion_tx,
             generation,
         };
         self.reruns.insert(
@@ -984,8 +999,7 @@ impl Pty {
                 queued: VecDeque::new(),
             },
         );
-        self.defer_spawn(SpawnJob::Rerun(Box::new(pending)))?;
-        Ok(None)
+        self.defer_spawn(SpawnJob::Rerun(Box::new(pending)))
     }
 
     fn handle_terminal_spawned(
@@ -1162,10 +1176,8 @@ impl Pty {
     /// Terminal ids come from a counter and are never reused, so a stale spawn
     /// cannot name anyone else's pane.
     ///
-    /// A stale completion never fails this handler: the pty thread takes its
-    /// errors fatally, and there is nothing left to report a failure to, so a
-    /// spawn that failed on its way back to a closed pane is logged and
-    /// dropped.
+    /// Leave a stale request unconfirmed so its waiter hears about the closure.
+    /// The PTY thread treats returned errors as fatal.
     pub(crate) fn handle_rerun_spawned(
         &mut self,
         pending: PendingRerun,
@@ -1245,16 +1257,21 @@ impl Pty {
             pending.requested_cwd,
             spawned,
         );
-        finish_command_rerun(self, pending.pane_id, pending.run_command, result)?;
+        finish_command_rerun(
+            self,
+            pending.pane_id,
+            pending.run_command,
+            result,
+            pending.completion_tx,
+        )?;
         if !self.pending_write_cancellations.contains_key(&terminal_id) {
             self.run_queued_reruns(pending.pane_id, queued)?;
         }
         Ok(())
     }
 
-    /// Run the reruns that queued up behind one that just finished, in order,
-    /// until the queue is empty or one of them goes off-thread (which takes the
-    /// rest of the queue with it).
+    /// Each terminal rerun takes the remaining queue with it. If placement closes
+    /// the pane, the remaining requests must drop unconfirmed too.
     fn run_queued_reruns(
         &mut self,
         pane_id: PaneId,
@@ -1263,18 +1280,10 @@ impl Pty {
         let PaneId::Terminal(terminal_id) = pane_id else {
             return Ok(());
         };
-        while let Some((run_command, completion_tx)) = queued.pop_front() {
-            match self.request_rerun(pane_id, run_command, completion_tx)? {
-                Some((run_command, _completion_tx)) => {
-                    let result = self.rerun_command_in_pane(pane_id, run_command.clone());
-                    finish_command_rerun(self, pane_id, run_command, result)?;
-                },
-                None => {
-                    if let Some(state) = self.reruns.get_mut(&terminal_id) {
-                        state.queued.append(&mut queued);
-                    }
-                    return Ok(());
-                },
+        if let Some((run_command, completion_tx)) = queued.pop_front() {
+            self.request_rerun(pane_id, run_command, completion_tx)?;
+            if let Some(state) = self.reruns.get_mut(&terminal_id) {
+                state.queued.append(&mut queued);
             }
         }
         Ok(())
@@ -1855,8 +1864,7 @@ impl Pty {
                     };
                     completion.set_error_message(message.into());
                 }
-                // Dropping a queued rerun's completion notifies its waiter; the
-                // pane it asked about is gone.
+                // Queued requests drop unconfirmed, as do late worker results.
                 self.reruns.remove(&id);
                 // Abort and move on. The reader stops at its next await point;
                 // nothing here reuses its socket, so there is nothing to wait

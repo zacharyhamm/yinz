@@ -234,8 +234,9 @@ impl Tab {
         completion_tx: Option<NotificationEnd>,
     ) -> Result<()> {
         if !matches!(pane_id, PaneId::Terminal(_)) {
-            log::error!("Editing plugin pane scrollback is currently unsupported.");
-            return Ok(());
+            return Err(anyhow!(
+                "Editing plugin pane scrollback is currently unsupported."
+            ));
         }
         self.make_hidden_stack_list_member_visible(pane_id);
         let (dump, line_number) = self
@@ -527,14 +528,15 @@ impl Tab {
     }
 
     // --- Pane-targeting CLI methods ---
-    pub fn scroll_up_by_pane_id(&mut self, pane_id: PaneId) {
+    pub fn scroll_up_by_pane_id(&mut self, pane_id: PaneId) -> Result<()> {
         if let Some(pane) = self.get_pane_with_id_mut(pane_id) {
-            scroll_up(&mut **pane, 1, None);
+            try_scroll_up(&mut **pane, 1, None)?;
         }
+        Ok(())
     }
     pub fn scroll_down_by_pane_id(&mut self, pane_id: PaneId) -> Result<()> {
         if let Some(pane) = self.get_pane_with_id_mut(pane_id)
-            && let Some(raw_fd) = scroll_down(&mut **pane, 1, None)
+            && let Some(raw_fd) = try_scroll_down(&mut **pane, 1, None)?
         {
             self.process_pending_vte_events(raw_fd)?;
         }
@@ -552,34 +554,36 @@ impl Tab {
     pub fn scroll_to_bottom_by_pane_id(&mut self, pane_id: PaneId) -> Result<()> {
         self.clear_terminal_scroll(pane_id).map(|_| ())
     }
-    pub fn page_scroll_up_by_pane_id(&mut self, pane_id: PaneId) {
+    pub fn page_scroll_up_by_pane_id(&mut self, pane_id: PaneId) -> Result<()> {
         if let Some(pane) = self.get_pane_with_id_mut(pane_id) {
             let rows = pane.rows().max(1).saturating_sub(1);
             let scroll_rows = page_rows(&**pane, rows, None);
-            scroll_up(&mut **pane, scroll_rows, None);
+            try_scroll_up(&mut **pane, scroll_rows, None)?;
         }
+        Ok(())
     }
     pub fn page_scroll_down_by_pane_id(&mut self, pane_id: PaneId) -> Result<()> {
         if let Some(pane) = self.get_pane_with_id_mut(pane_id) {
             let scroll_rows = page_rows(&**pane, pane.get_content_rows(), None);
-            if let Some(raw_fd) = scroll_down(&mut **pane, scroll_rows, None) {
+            if let Some(raw_fd) = try_scroll_down(&mut **pane, scroll_rows, None)? {
                 self.process_pending_vte_events(raw_fd)?;
             }
         }
         Ok(())
     }
-    pub fn half_page_scroll_up_by_pane_id(&mut self, pane_id: PaneId) {
+    pub fn half_page_scroll_up_by_pane_id(&mut self, pane_id: PaneId) -> Result<()> {
         if let Some(pane) = self.get_pane_with_id_mut(pane_id) {
             let rows = pane.rows().max(1).saturating_sub(1);
             let scroll_rows = half_page_rows(&**pane, rows, None);
-            scroll_up(&mut **pane, scroll_rows, None);
+            try_scroll_up(&mut **pane, scroll_rows, None)?;
         }
+        Ok(())
     }
     pub fn half_page_scroll_down_by_pane_id(&mut self, pane_id: PaneId) -> Result<()> {
         if let Some(pane) = self.get_pane_with_id_mut(pane_id) {
             let rows = pane.rows().max(1).saturating_sub(1);
             let scroll_rows = half_page_rows(&**pane, rows, None);
-            if let Some(raw_fd) = scroll_down(&mut **pane, scroll_rows, None) {
+            if let Some(raw_fd) = try_scroll_down(&mut **pane, scroll_rows, None)? {
                 self.process_pending_vte_events(raw_fd)?;
             }
         }
@@ -603,29 +607,40 @@ fn half_page_rows(pane: &dyn Pane, rows: usize, client: Option<ClientId>) -> usi
 }
 
 fn scroll_up(pane: &mut dyn Pane, count: usize, client: Option<ClientId>) {
+    try_scroll_up(pane, count, client).non_fatal();
+}
+
+fn try_scroll_up(pane: &mut dyn Pane, count: usize, client: Option<ClientId>) -> Result<()> {
     if let Some(terminal) = pane.terminal_mut() {
         terminal.scroll_up(count);
     } else if let Some(plugin) = pane.plugin_control() {
-        plugin
-            .send_mouse(Mouse::ScrollUp(count), client)
-            .non_fatal();
+        plugin.send_mouse(Mouse::ScrollUp(count), client)?;
     }
+    Ok(())
 }
 
 /// A terminal at the bottom can consume its queued PTY output.
 fn scroll_down(pane: &mut dyn Pane, count: usize, client: Option<ClientId>) -> Option<TerminalId> {
+    try_scroll_down(pane, count, client)
+        .to_log()
+        .unwrap_or_default()
+}
+
+fn try_scroll_down(
+    pane: &mut dyn Pane,
+    count: usize,
+    client: Option<ClientId>,
+) -> Result<Option<TerminalId>> {
     let id = pane.pid();
     if let Some(terminal) = pane.terminal_mut() {
         terminal.scroll_down(count);
         if !terminal.is_scrolled()
             && let PaneId::Terminal(id) = id
         {
-            return Some(id);
+            return Ok(Some(id));
         }
     } else if let Some(plugin) = pane.plugin_control() {
-        plugin
-            .send_mouse(Mouse::ScrollDown(count), client)
-            .non_fatal();
+        plugin.send_mouse(Mouse::ScrollDown(count), client)?;
     }
-    None
+    Ok(None)
 }

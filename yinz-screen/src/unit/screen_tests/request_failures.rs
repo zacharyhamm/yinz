@@ -513,3 +513,170 @@ fn plugin_dumps_use_the_attached_viewers_grid() {
         }
     }
 }
+
+fn assert_refused(result: ActionCompletionResult, reason: &str) {
+    assert_eq!(result.exit_status, Some(1), "{reason}: {result:?}");
+    assert!(
+        result
+            .error_message
+            .as_deref()
+            .is_some_and(|message| message.contains(reason)),
+        "{reason}: {result:?}"
+    );
+}
+
+#[test]
+fn rerun_needs_a_held_terminal() {
+    let mut harness = Harness::new();
+    for (id, reason) in [(99, "not found"), (1, "running")] {
+        let result = request(&mut harness, |c| {
+            ScreenInstruction::RerunCommandPane(TerminalId::new(id), c)
+        });
+        assert_refused(result, reason);
+    }
+}
+
+#[test]
+fn targeted_scroll_reports_errors_replaying_queued_output() {
+    let id = TerminalId::new(1);
+    let pane = PaneId::Terminal(id);
+    for motion in [
+        ScrollMotion::Down,
+        ScrollMotion::ToBottom,
+        ScrollMotion::ToTop,
+        ScrollMotion::PageDown,
+        ScrollMotion::HalfPageDown,
+    ] {
+        let mut harness = Harness::new();
+        let scroll = |completion| ScreenInstruction::Scroll {
+            target: PaneTarget::Pane(pane),
+            motion,
+            completion,
+        };
+        let boundary = request(&mut harness, scroll);
+        assert_eq!((boundary.exit_status, boundary.error_message), (None, None));
+
+        // A search pauses output even without history. The queued cursor report needs a writer.
+        let tab = harness.screen.core.tabs.get_mut(&FIRST).unwrap();
+        tab.handle_pty_bytes(id, b"needle\r\n".to_vec()).unwrap();
+        tab.update_search_term(b"needle".to_vec(), CLIENT);
+        tab.handle_pty_bytes(id, b"\x1b[6n".to_vec()).unwrap();
+        assert!(tab.terminal_output_paused(pane));
+        tab.senders_mut().to_pty_writer = None;
+        assert_refused(request(&mut harness, scroll), "pty writer");
+    }
+}
+
+#[test]
+fn targeted_plugin_scroll_reports_undelivered_input() {
+    let mut harness = Harness::new();
+    let pane = PaneId::Plugin(PluginId::new(7));
+    let (tx, rx) = channels::unbounded();
+    let tab = harness.screen.core.tabs.get_mut(&FIRST).unwrap();
+    let original = tab
+        .senders_mut()
+        .to_plugin
+        .replace(SenderWithContext::new(tx));
+    add_pane_to_tab(&mut harness.screen, FIRST, pane, false);
+    let tab = harness.screen.get_active_tab_mut(CLIENT).unwrap();
+    tab.senders_mut().to_plugin = original;
+    drop(rx);
+    for motion in [
+        ScrollMotion::Up,
+        ScrollMotion::Down,
+        ScrollMotion::PageUp,
+        ScrollMotion::PageDown,
+        ScrollMotion::HalfPageUp,
+        ScrollMotion::HalfPageDown,
+    ] {
+        let result = request(&mut harness, |completion| ScreenInstruction::Scroll {
+            target: PaneTarget::Pane(pane),
+            motion,
+            completion,
+        });
+        assert_refused(result, "deliver input to plugin");
+    }
+}
+
+#[test]
+fn targeted_edit_scrollback_reports_plugin_and_editor_failures() {
+    let mut harness = Harness::new();
+    let plugin = PaneId::Plugin(PluginId::new(7));
+    add_pane_to_tab(&mut harness.screen, FIRST, plugin, false);
+    let tab = harness.screen.get_active_tab_mut(CLIENT).unwrap();
+    tab.senders_mut().to_pty = None;
+    for ansi in [true, false] {
+        for (pane, reason) in [
+            (plugin, "plugin"),
+            (PaneId::Terminal(TerminalId::new(1)), "pty sender"),
+        ] {
+            let result = request(&mut harness, |completion| {
+                ScreenInstruction::EditScrollback {
+                    target: PaneTarget::Pane(pane),
+                    ansi,
+                    completion,
+                }
+            });
+            assert_refused(result, reason);
+        }
+    }
+}
+
+#[test]
+fn targeted_rename_reports_a_failed_pane_tab_refresh() {
+    use super::paneless_plugins::{mount_compact_tooltip, PLUGIN};
+    let mut harness = Harness::new();
+    mount_compact_tooltip(&mut harness, 0, 1);
+    let tab = harness.screen.get_active_tab_mut(CLIENT).unwrap();
+    tab.senders_mut().to_plugin = None;
+    let result = request(&mut harness, |completion| ScreenInstruction::RenamePane {
+        target: PaneTarget::Pane(PaneId::Plugin(PLUGIN)),
+        name: b"new name".to_vec(),
+        completion,
+    });
+    assert_refused(result, "resize pane tab");
+}
+
+#[test]
+fn stack_refusal_preserves_missing_pane_errors() {
+    let mut harness = Harness::new();
+    super::overlays::open_overlay_with(&mut harness.screen, 2, Default::default());
+    let terminal = PaneId::Terminal(TerminalId::new(1));
+    let overlay = PaneId::Terminal(TerminalId::new(2));
+    for (panes, reason) in [
+        (vec![overlay, terminal], "No room for a stack"),
+        (vec![PaneId::Terminal(TerminalId::new(99))], "not found"),
+        (vec![], "at least two panes"),
+    ] {
+        let result = request(&mut harness, |c| {
+            ScreenInstruction::StackPanes(panes, CLIENT, c)
+        });
+        assert_refused(result, reason);
+    }
+}
+
+#[test]
+fn close_by_position_reports_failed_teardown() {
+    let mut harness = Harness::new();
+    harness.screen.core.bus.senders.to_server = None;
+    let result = request(&mut harness, |completion| ScreenInstruction::CloseTab {
+        tab: TabTarget::Position(yinz_types::internal_ids::TabPosition::new(0)),
+        completion,
+    });
+    assert_refused(result, "server sender");
+}
+
+#[test]
+fn toggle_by_tab_id_reports_failed_floating_pane_spawn_request() {
+    let mut harness = Harness::new();
+    let tab = harness.screen.get_active_tab_mut(CLIENT).unwrap();
+    tab.senders_mut().to_pty = None;
+    let result = request(&mut harness, |completion| {
+        ScreenInstruction::ToggleFloatingPanes {
+            tab: TabTarget::Id(FIRST),
+            default_shell: None,
+            completion,
+        }
+    });
+    assert_refused(result, "pty sender");
+}

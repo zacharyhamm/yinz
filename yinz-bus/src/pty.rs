@@ -253,9 +253,8 @@ impl std::fmt::Debug for SpawnedRerun {
 pub struct PendingRerun {
     pub pane_id: PaneId,
     pub run_command: RunCommand,
-    /// Held until the rerun finishes; dropping it then is what notifies the
-    /// waiter, so nothing reads it.
-    pub _completion_tx: Option<NotificationEnd>,
+    /// Confirmed only when this generation starts in a live pane.
+    pub completion_tx: Option<NotificationEnd>,
     /// Which request this is; a completion whose generation the pane no longer
     /// carries belongs to a pane that was closed meanwhile.
     pub generation: u64,

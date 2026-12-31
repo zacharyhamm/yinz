@@ -394,9 +394,9 @@ pub(super) fn close_tab_with_index(
     // Resolve the display position before the shared close preflight.
 
     if let Some(tab_id) = screen.get_tab_id_at_position(tab_index) {
-        screen
-            .request_close_tab(tab_id, None, completion)
-            .non_fatal();
+        if let Err(error) = screen.request_close_tab(tab_id, None, completion) {
+            Screen::fail_request(format!("{error:#}"), completion);
+        }
     } else {
         Screen::fail_request(format!("Tab at position {tab_index} not found"), completion);
     }
@@ -550,8 +550,10 @@ pub(super) fn toggle_floating_panes_with_tab_id(
     if let Some(tab) = screen.core.tabs.get_mut(&tab_id) {
         // Pass None as client_id so that if a new floating pane must be spawned,
         // it targets this tab (via TabIndex) rather than the focused tab of some client.
-        tab.toggle_floating_panes(None, default_shell, completion_tx)
-            .non_fatal();
+        yinz_bus::route::answer_after(|| {
+            tab.toggle_floating_panes(None, default_shell, completion_tx)
+        })
+        .non_fatal();
     } else {
         Screen::report_tab_not_found(tab_id, &mut completion_tx);
         drop(completion_tx);

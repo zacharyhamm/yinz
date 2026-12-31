@@ -2,10 +2,7 @@
 
 use super::layouts::PendingLayoutOverride;
 use super::warp::{release_pane_for_warp, release_tab_with_held_for_warp, strand_pane_after_warp};
-use super::{
-    finish_command_rerun, pane_start_failure, send_pane_error_to_screen, PanePlacement,
-    PendingPaneSpawn, Pty,
-};
+use super::{PanePlacement, PendingPaneSpawn, Pty};
 use crate::background_jobs::BackgroundJob;
 use crate::os_input_output::ReleasedPane;
 use crate::plugins::PluginInstruction;
@@ -443,21 +440,14 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                 pty.adopted_tabs.insert(claim, terminals);
             },
             PtyInstruction::ReRunCommandInPane(pane_id, run_command, completion_tx) => {
-                if let Some((run_command, _completion_tx)) =
-                    pty.request_rerun(pane_id, run_command, completion_tx)?
-                {
-                    let result = pty.rerun_command_in_pane(pane_id, run_command.clone());
-                    finish_command_rerun(&mut pty, pane_id, run_command, result)?;
-                }
+                pty.request_rerun(pane_id, run_command, completion_tx)?;
             },
             PtyInstruction::DropToShellInPane {
                 pane_id,
                 shell,
                 working_dir,
-                completion_tx: _completion_tx,
+                completion_tx,
             } => {
-                let err_context = || format!("failed to rerun command in pane {:?}", pane_id);
-
                 let run_command = RunCommand {
                     command: shell,
                     hold_on_close: false,
@@ -465,33 +455,7 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                     cwd: working_dir,
                     ..Default::default()
                 };
-                // Behind any rerun the pane already has in flight, like every
-                // other rerun; a shell is local, so otherwise it runs here.
-                let Some((run_command, _)) =
-                    pty.request_rerun(pane_id, run_command, _completion_tx)?
-                else {
-                    continue;
-                };
-                match pty
-                    .rerun_command_in_pane(pane_id, run_command.clone())
-                    .with_context(err_context)
-                {
-                    Ok(..) => {},
-                    Err(err) => match pane_start_failure(&err) {
-                        Some((terminal_id, message)) => {
-                            if run_command.hold_on_close {
-                                send_pane_error_to_screen(
-                                    &pty.bus.senders,
-                                    terminal_id,
-                                    message,
-                                    run_command,
-                                )
-                                .with_context(err_context)?;
-                            }
-                        },
-                        None => Err::<(), _>(err).non_fatal(),
-                    },
-                }
+                pty.request_rerun(pane_id, run_command, completion_tx)?;
             },
             PtyInstruction::DumpLayout(mut session_layout_metadata, client_id, completion_tx) => {
                 let err_context = || "Failed to dump layout".to_string();

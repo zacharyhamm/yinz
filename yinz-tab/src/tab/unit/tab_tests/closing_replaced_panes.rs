@@ -141,7 +141,7 @@ fn output_queued_for_a_pane_goes_with_it_when_its_replacement_closes_it() {
     let mut tab = create_new_tab(SIZE, true);
     let id = TerminalId::new(1);
     tab.handle_pty_bytes(id, b"line\r\n".repeat(100)).unwrap();
-    tab.scroll_up_by_pane_id(terminal(1));
+    tab.scroll_up_by_pane_id(terminal(1)).unwrap();
     tab.handle_pty_bytes(id, b"queued".to_vec()).unwrap();
     assert!(tab.pending_vte_events.contains_key(&id));
     replace(&mut tab, terminal(1), terminal(2), ReplacedPane::Close);

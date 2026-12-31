@@ -657,124 +657,34 @@ pub(super) fn page_scroll_down_in_pane_id(screen: &mut Screen, pane_id: PaneId) 
     Ok(())
 }
 
-pub(super) fn scroll_up_with_pane_id(
+pub(super) fn scroll_with_pane_id(
     screen: &mut Screen,
     pane_id: PaneId,
-    mut _completion_tx: Option<NotificationEnd>,
+    motion: ScrollMotion,
+    mut completion: Option<NotificationEnd>,
 ) -> Result<()> {
     if let Some(tab) = screen.tab_containing_pane_mut(pane_id) {
-        tab.scroll_up_by_pane_id(pane_id);
+        let result = match motion {
+            ScrollMotion::Up => tab.scroll_up_by_pane_id(pane_id),
+            ScrollMotion::Down => tab.scroll_down_by_pane_id(pane_id),
+            ScrollMotion::ToTop => tab.scroll_to_top_by_pane_id(pane_id),
+            ScrollMotion::ToBottom => tab.scroll_to_bottom_by_pane_id(pane_id),
+            ScrollMotion::PageUp => tab.page_scroll_up_by_pane_id(pane_id),
+            ScrollMotion::PageDown => tab.page_scroll_down_by_pane_id(pane_id),
+            ScrollMotion::HalfPageUp => tab.half_page_scroll_up_by_pane_id(pane_id),
+            ScrollMotion::HalfPageDown => tab.half_page_scroll_down_by_pane_id(pane_id),
+        };
+        if let Err(error) = result {
+            Screen::fail_request(
+                format!("Failed to scroll pane {pane_id}: {error:#}"),
+                &mut completion,
+            );
+        }
     } else {
-        Screen::report_pane_not_found(pane_id, &mut _completion_tx);
+        Screen::report_pane_not_found(pane_id, &mut completion);
     }
     screen.sync_scroll_mode_for_pane_id(pane_id)?;
-    screen.render()?;
-    Ok(())
-}
-
-pub(super) fn scroll_down_with_pane_id(
-    screen: &mut Screen,
-    pane_id: PaneId,
-    mut _completion_tx: Option<NotificationEnd>,
-) -> Result<()> {
-    if let Some(tab) = screen.tab_containing_pane_mut(pane_id) {
-        tab.scroll_down_by_pane_id(pane_id).non_fatal();
-    } else {
-        Screen::report_pane_not_found(pane_id, &mut _completion_tx);
-    }
-    screen.sync_scroll_mode_for_pane_id(pane_id)?;
-    screen.render()?;
-    Ok(())
-}
-
-pub(super) fn scroll_to_top_with_pane_id(
-    screen: &mut Screen,
-    pane_id: PaneId,
-    mut _completion_tx: Option<NotificationEnd>,
-) -> Result<()> {
-    if let Some(tab) = screen.tab_containing_pane_mut(pane_id) {
-        tab.scroll_to_top_by_pane_id(pane_id).non_fatal();
-    } else {
-        Screen::report_pane_not_found(pane_id, &mut _completion_tx);
-    }
-    screen.sync_scroll_mode_for_pane_id(pane_id)?;
-    screen.render()?;
-    Ok(())
-}
-
-pub(super) fn scroll_to_bottom_with_pane_id(
-    screen: &mut Screen,
-    pane_id: PaneId,
-    mut _completion_tx: Option<NotificationEnd>,
-) -> Result<()> {
-    if let Some(tab) = screen.tab_containing_pane_mut(pane_id) {
-        tab.scroll_to_bottom_by_pane_id(pane_id).non_fatal();
-    } else {
-        Screen::report_pane_not_found(pane_id, &mut _completion_tx);
-    }
-    screen.sync_scroll_mode_for_pane_id(pane_id)?;
-    screen.render()?;
-    Ok(())
-}
-
-pub(super) fn page_scroll_up_with_pane_id(
-    screen: &mut Screen,
-    pane_id: PaneId,
-    mut _completion_tx: Option<NotificationEnd>,
-) -> Result<()> {
-    if let Some(tab) = screen.tab_containing_pane_mut(pane_id) {
-        tab.page_scroll_up_by_pane_id(pane_id);
-    } else {
-        Screen::report_pane_not_found(pane_id, &mut _completion_tx);
-    }
-    screen.sync_scroll_mode_for_pane_id(pane_id)?;
-    screen.render()?;
-    Ok(())
-}
-
-pub(super) fn page_scroll_down_with_pane_id(
-    screen: &mut Screen,
-    pane_id: PaneId,
-    mut _completion_tx: Option<NotificationEnd>,
-) -> Result<()> {
-    if let Some(tab) = screen.tab_containing_pane_mut(pane_id) {
-        tab.page_scroll_down_by_pane_id(pane_id).non_fatal();
-    } else {
-        Screen::report_pane_not_found(pane_id, &mut _completion_tx);
-    }
-    screen.sync_scroll_mode_for_pane_id(pane_id)?;
-    screen.render()?;
-    Ok(())
-}
-
-pub(super) fn half_page_scroll_up_with_pane_id(
-    screen: &mut Screen,
-    pane_id: PaneId,
-    mut _completion_tx: Option<NotificationEnd>,
-) -> Result<()> {
-    if let Some(tab) = screen.tab_containing_pane_mut(pane_id) {
-        tab.half_page_scroll_up_by_pane_id(pane_id);
-    } else {
-        Screen::report_pane_not_found(pane_id, &mut _completion_tx);
-    }
-    screen.sync_scroll_mode_for_pane_id(pane_id)?;
-    screen.render()?;
-    Ok(())
-}
-
-pub(super) fn half_page_scroll_down_with_pane_id(
-    screen: &mut Screen,
-    pane_id: PaneId,
-    mut _completion_tx: Option<NotificationEnd>,
-) -> Result<()> {
-    if let Some(tab) = screen.tab_containing_pane_mut(pane_id) {
-        tab.half_page_scroll_down_by_pane_id(pane_id).non_fatal();
-    } else {
-        Screen::report_pane_not_found(pane_id, &mut _completion_tx);
-    }
-    screen.sync_scroll_mode_for_pane_id(pane_id)?;
-    screen.render()?;
-    Ok(())
+    screen.render()
 }
 
 pub(super) fn edit_scrollback_with_pane_id(
@@ -784,13 +694,14 @@ pub(super) fn edit_scrollback_with_pane_id(
     mut completion_tx: Option<NotificationEnd>,
 ) -> Result<()> {
     if let Some(tab) = screen.tab_containing_pane_mut(pane_id) {
-        if ansi {
-            tab.edit_scrollback_raw_for_pane_with_id(pane_id, completion_tx)
-                .non_fatal();
-        } else {
-            tab.edit_scrollback_for_pane_with_id(pane_id, completion_tx)
-                .non_fatal();
-        }
+        yinz_bus::route::answer_after(|| {
+            if ansi {
+                tab.edit_scrollback_raw_for_pane_with_id(pane_id, completion_tx)
+            } else {
+                tab.edit_scrollback_for_pane_with_id(pane_id, completion_tx)
+            }
+        })
+        .non_fatal();
     } else {
         Screen::report_pane_not_found(pane_id, &mut completion_tx);
     }

@@ -963,7 +963,7 @@ pub fn scroll_up_by_pane_id() {
     let mut tab = create_new_tab(size, true);
     let pane_id = PaneId::Terminal(crate::TerminalId::new(1));
     assert!(tab.has_pane_with_pid(&pane_id));
-    tab.scroll_up_by_pane_id(pane_id);
+    tab.scroll_up_by_pane_id(pane_id).unwrap();
 }
 
 #[test]
@@ -1011,7 +1011,7 @@ pub fn page_scroll_up_by_pane_id() {
     let mut tab = create_new_tab(size, true);
     let pane_id = PaneId::Terminal(crate::TerminalId::new(1));
     assert!(tab.has_pane_with_pid(&pane_id));
-    tab.page_scroll_up_by_pane_id(pane_id);
+    tab.page_scroll_up_by_pane_id(pane_id).unwrap();
 }
 
 #[test]
@@ -1035,7 +1035,7 @@ pub fn half_page_scroll_up_by_pane_id() {
     let mut tab = create_new_tab(size, true);
     let pane_id = PaneId::Terminal(crate::TerminalId::new(1));
     assert!(tab.has_pane_with_pid(&pane_id));
-    tab.half_page_scroll_up_by_pane_id(pane_id);
+    tab.half_page_scroll_up_by_pane_id(pane_id).unwrap();
 }
 
 #[test]
@@ -1199,7 +1199,7 @@ pub fn scroll_up_nonexistent_pane_id_does_not_panic() {
     let mut tab = create_new_tab(size, true);
     let pane_id = PaneId::Terminal(crate::TerminalId::new(999));
     assert!(!tab.has_pane_with_pid(&pane_id));
-    tab.scroll_up_by_pane_id(pane_id);
+    tab.scroll_up_by_pane_id(pane_id).unwrap();
 }
 
 /// A pane named by id that is in neither layer - suppressed behind another pane, as `hide_self`
