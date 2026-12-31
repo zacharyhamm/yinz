@@ -74,10 +74,43 @@ fn current_script(agent: HookAgent, text: &str) -> bool {
 /// Matched against the entry's `command`, so a person who moved the script or wrapped
 /// it in something still has their entry replaced rather than duplicated.
 const MARKER: &str = "yinz-hook.sh";
+
+/// Why `name` selects no agent, or `None` if it names a plugin manifest that exists.
+fn unknown_agent(name: &str) -> Option<String> {
+    use yinz_types::input::plugins::{plugin_entry, PluginEntry, MANIFEST_NAME};
+    let path = Path::new(name);
+    let manifest = if path.is_dir() {
+        path.join(MANIFEST_NAME)
+    } else {
+        path.to_owned()
+    };
+    if manifest.is_file() && plugin_entry(&manifest) == PluginEntry::Manifest {
+        return None;
+    }
+    let builtins = HookAgent::value_variants()
+        .iter()
+        .filter_map(|agent| Some(agent.to_possible_value()?.get_name().to_owned()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "{name} is neither a built-in agent ({builtins}) nor a readable plugin path"
+    ))
+}
+
+/// Read the provider of an `--agent` value that is not a built-in name.
+pub(crate) fn inspect_provider(
+    name: &str,
+    data_dir: &Path,
+) -> Result<yinz_types::agent::provider::AgentProvider> {
+    yinz_server::inspect_agent_provider(name, data_dir).with_context(|| {
+        unknown_agent(name).unwrap_or_else(|| format!("cannot read agent provider {name}"))
+    })
+}
+
 /// Inspect manifest JSON or Scheme in a worker with no host authority.
 /// The CLI, after explicit install/uninstall, performs only the declared file operations.
 fn provider_command(command: &Hooks, location: &str, data_dir: &Path) -> Result<()> {
-    let provider = yinz_server::inspect_agent_provider(location, data_dir)?;
+    let provider = inspect_provider(location, data_dir)?;
     if provider.hooks.is_empty() {
         return Err(anyhow!("{} declares no hook files", provider.kind));
     }
@@ -160,7 +193,12 @@ pub(crate) fn run(paths: &yinz_runtime::RuntimePaths, hooks: Hooks, data_dir: &P
         Some(name) => match HookAgent::from_str(name, true) {
             Ok(agent) => Some(agent),
             Err(_) if project => {
-                bail!("Provider hook files are installed at their declared home or config paths")
+                const DECLARED: &str =
+                    "Provider hook files are installed at their declared home or config paths";
+                match unknown_agent(name) {
+                    Some(unknown) => bail!("{unknown}. {DECLARED}"),
+                    None => bail!(DECLARED),
+                }
             },
             Err(_) => return provider_command(&hooks, name, data_dir),
         },

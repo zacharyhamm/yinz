@@ -72,14 +72,13 @@ fn skill_roots(
     dest: Option<PathBuf>,
     data_dir: &Path,
 ) -> Result<Vec<PathBuf>> {
-    use crate::agent_hooks::{agent_root, home, provider_bases, selected_agents};
+    use crate::agent_hooks::{agent_root, home, inspect_provider, provider_bases, selected_agents};
     let builtin = match agent {
         None => None,
         Some(name) => match HookAgent::from_str(name, true) {
             Ok(agent) => Some(agent),
             Err(_) => {
-                let provider = yinz_server::inspect_agent_provider(name, data_dir)
-                    .with_context(|| format!("cannot read agent provider {name}"))?;
+                let provider = inspect_provider(name, data_dir)?;
                 if let Some(dest) = dest {
                     return Ok(vec![dest]);
                 }

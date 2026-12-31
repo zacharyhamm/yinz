@@ -1201,9 +1201,9 @@ pub enum Agent {
         /// Ignored compatibility option: explicit prompts always replace drafts.
         #[clap(long, hide = true)]
         preserve_draft: bool,
-        /// Wait for this turn's outcome after the agent acknowledges the prompt. If Claude was
-        /// still working in the background, the reply sets `background`; `agent wait --until idle`
-        /// returns its final answer.
+        /// Wait for this turn's outcome after the agent acknowledges the prompt. If the agent
+        /// reports work still running in the background, the reply sets `background`;
+        /// `agent wait --until idle` returns its final answer.
         #[clap(long)]
         wait: bool,
         /// Total deadline, including acknowledgement (default: 30s, or 10m with --wait).
@@ -1214,8 +1214,9 @@ pub enum Agent {
     },
     /// Wait for a submission's exact outcome, or observe a reported state without sending input.
     /// A successful idle state wait returns the final
-    /// text of the last completed turn. For Claude, it also waits until Claude's session registry
-    /// reports no background work (agents, workflows or Bash) still running.
+    /// text of the last completed turn. It also waits for background work that the agent reports,
+    /// such as subagents, to end. For Claude, this includes agents, workflows and Bash in its
+    /// session registry.
     Wait {
         /// Terminal pane ID, such as terminal_7 or 7.
         #[clap(value_parser = parse_agent_target)]
@@ -1274,6 +1275,7 @@ pub enum Agent {
     },
     /// Restore readiness after inspecting the pane and clearing any draft. Plain terminal text
     /// includes ghost suggestions and cannot establish whether the composer contains a draft.
+    /// Also clears reported background work. Verify first that the work stopped.
     Recover {
         /// Terminal pane ID, such as terminal_7 or 7.
         #[clap(value_parser = parse_agent_target)]

@@ -423,6 +423,31 @@ fn preserve_draft_is_accepted_only_as_a_hidden_compatibility_flag() {
 }
 
 #[test]
+fn background_work_help_covers_every_agent_and_recovery() {
+    use clap::CommandFactory;
+    for (verb, text) in [
+        (
+            "prompt",
+            "If the agent reports work still running in the background",
+        ),
+        ("wait", "waits for background work that the agent reports"),
+        (
+            "recover",
+            "Also clears reported background work. Verify first that the work stopped",
+        ),
+    ] {
+        let mut command = AgentCli::command();
+        let help = command
+            .find_subcommand_mut(verb)
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(help.contains(text), "{verb}: {help}");
+    }
+}
+
+#[test]
 fn suppressed_launch_and_visibility_commands_parse() {
     use clap::Parser;
     for args in [vec!["--suppressed"], vec!["--suppressed", "--tab", "0"]] {

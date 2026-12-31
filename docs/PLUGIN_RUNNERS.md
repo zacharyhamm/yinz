@@ -452,7 +452,7 @@ outside conditional `pane` are invalid.
 | `pane` | Omit for headless. Bare `pane` always declares a pane. `pane unless="view" value="headless"` declares one unless the load configuration matches exactly |
 | `workers` | Up to 16 distinct string names of 1–128 UTF-8 bytes each |
 | `permissions` | Canonical [permission names](#permissions). An empty or absent list grants none |
-| `agent-provider` | Relative path to a JSON descriptor for hook management |
+| `agent-provider` | Relative path to a JSON descriptor for managing hooks and installing skills |
 | `build` | Program and literal arguments to run before launch and reload |
 | `name`, `version` | Optional metadata, one string per node |
 

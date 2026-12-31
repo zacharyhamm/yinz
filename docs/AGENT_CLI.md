@@ -753,6 +753,22 @@ files, its `path` is relative without `..`, and its `base` is `config`
 `--dest DIR` to `yinz skills install`. `--dest` also overrides a declared
 directory. The default and `--agent all` install only for built-in agents.
 
+#### Report the session start
+
+[Background work](#report-background-work) and
+[composer](#report-the-composer) reports on hooks that set no state need an
+earlier hook that set one. `SessionStart` sets the state (`Idle`) only with
+`source` `startup`, `resume`, `fork` or `clear`. Send it to
+`yinz action agent-report --hook-json --kind KIND`.
+
+```json
+{
+  "hook_event_name": "SessionStart",
+  "session_id": "CONVERSATION_ID",
+  "source": "startup"
+}
+```
+
 #### Report background work
 
 A plugin agent's hook can report work that continues after its turn, such
@@ -784,8 +800,8 @@ allows `close-completed` before the final answer.
 To report work that ends without another turn, or a changed task list between
 turns, send a hook with a name that Yinz doesn't recognize, such as
 `BackgroundWork`. It leaves the agent's state alone and needs an earlier
-hook, such as `SessionStart`, that set one. Hooks without `background_work`
-leave the last report in place.
+hook, such as [`SessionStart` with a `source`](#report-the-session-start),
+that set one. Hooks without `background_work` leave the last report in place.
 
 Yinz accepts reports only for the pane's current provider and conversation.
 It ignores them on worker hooks (`agent_id`) and from Claude, which has its
@@ -823,8 +839,9 @@ whether the composer holds anything. Add `composer` to any root hook JSON.
 
 Report each change between empty and not empty, and each new marker, also when
 the marker is pasted into an existing draft. Send one report when the
-conversation starts, after a hook such as `SessionStart` that set the agent's
-state. Until then `clear_draft_supported` is `false`.
+conversation starts, after a hook such as
+[`SessionStart` with a `source`](#report-the-session-start) that set the
+agent's state. Until then `clear_draft_supported` is `false`.
 
 Send these reports on a hook name that Yinz doesn't recognize, such as
 `Composer`, without `background_work`. Yinz then doesn't count them as agent

@@ -83,7 +83,7 @@ yinz agent prompt terminal_3 --file prompt.md --conversation CONVERSATION_ID --s
 
 Check `outcome`, `acknowledged`, `turn_id` and `message` even on error.
 `submitted` means acknowledged. `completed` means the turn ended. Verify the work.
-For Claude with `background: true`, wait separately with `--until idle` and
+With `background: true`, wait separately with `--until idle` and
 the same conversation for final text. Idle alone cannot prove task success.
 
 After a timeout, disconnect, manual input or dialog, **wait for the same

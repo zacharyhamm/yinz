@@ -326,6 +326,47 @@ fn failure(output: Output) -> String {
     String::from_utf8(output.stderr).unwrap()
 }
 
+const BUILTINS: &str = "built-in agent (claude, codex, muse, agy, pi, all)";
+
+#[test]
+fn unknown_agent_errors_name_the_builtin_agents_and_keep_the_cause() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::create_dir(root.join("empty")).unwrap();
+    for (agent, cause) in [
+        ("cluade", "expected plugin.kdl or a plugin directory"),
+        ("./missing/plugin.kdl", "No such file"),
+        ("./empty", "plugin.kdl"),
+    ] {
+        for run in [hooks, skills] {
+            let error = failure(run(root, &["install", "--agent", agent]));
+            let (message, rest) = error.split_once("readable plugin path: ").unwrap();
+            assert!(message.contains(agent), "{error}");
+            assert!(message.contains(BUILTINS), "{error}");
+            assert!(rest.contains(cause), "{error}");
+        }
+        for project in [&["--project"][..], &["--project-dir", "."]] {
+            let args = [&["install", "--agent", agent][..], project].concat();
+            let error = failure(hooks(root, &args));
+            assert!(error.contains(BUILTINS), "{error}");
+            assert!(error.contains("declared home or config paths"), "{error}");
+        }
+    }
+
+    // A manifest that exists was not a mistyped name, even when its provider is invalid.
+    skills_provider(root, serde_json::Value::Null);
+    std::fs::write(root.join("provider.json"), "{").unwrap();
+    for agent in [".", "./plugin.kdl"] {
+        for error in [
+            failure(hooks(root, &["install", "--agent", agent])),
+            failure(skills(root, &["install", "--agent", agent])),
+            failure(hooks(root, &["install", "--agent", agent, "--project"])),
+        ] {
+            assert!(!error.contains("built-in agent"), "{error}");
+        }
+    }
+}
+
 const SKILL: &str = include_str!("../../assets/skills/yinz-sessions/SKILL.md");
 
 #[test]
