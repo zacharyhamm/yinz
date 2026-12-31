@@ -313,6 +313,56 @@ fn empty_session_lists_keep_diagnostics_out_of_the_pipeline() {
     }
 }
 
+#[tokio::test]
+async fn subscribe_exits_after_head() {
+    let session = Session::in_memory();
+    session.success(&[
+        "--layout-string",
+        r#"layout { pane command="/bin/sh" { args "-c" "i=0; while :; do echo tick-$i; i=$((i+1)); sleep 0.1; done"; }; }"#,
+        "attach",
+        "--create-background",
+        NAME,
+    ]);
+    let panes = session.wait_for_pane_list("the printing terminal", has_terminal);
+    let id = panes
+        .iter()
+        .find(|pane| pane["is_plugin"] == false)
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+
+    let (reader, writer) = std::io::pipe().unwrap();
+    let subscribe = tokio::process::Command::from(session.command())
+        .args(["--session", NAME, "subscribe", "--pane-id", &id.to_string()])
+        .stdout(writer)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let head = tokio::process::Command::new("head")
+        .arg("-1")
+        .stdin(reader)
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let (head, subscribe) = tokio::time::timeout(yinz_test_support::default_timeout(), async {
+        tokio::try_join!(head.wait_with_output(), subscribe.wait_with_output())
+    })
+    .await
+    .expect("subscribe | head -1 did not exit")
+    .unwrap();
+    assert!(head.status.success(), "{head:?}");
+    assert!(head.stdout.ends_with(b"\n"), "{head:?}");
+    assert!(subscribe.status.success(), "{subscribe:?}");
+    let panes = session.list_panes().unwrap();
+    assert!(
+        panes.as_array().unwrap().iter().any(|pane| {
+            pane["is_plugin"] == false && pane["id"] == id && pane["exited"] == false
+        }),
+        "{panes}"
+    );
+}
+
 #[test]
 fn pane_shell_inherits_the_launching_clients_umask_through_daemonization() {
     let session = Session::new();

@@ -407,9 +407,11 @@ pub fn start_subscribe_client_at(
     // Track remaining panes for exit-on-all-closed
     let mut remaining_panes: HashSet<PaneId> = pane_ids.into_iter().collect();
 
-    // Streaming receive loop
-    let stdout = io::stdout();
-    let mut stdout = stdout.lock();
+    let write_json = |json: serde_json::Value| {
+        let mut stdout = os_input.get_stdout_writer();
+        writeln!(stdout, "{json}")?;
+        stdout.flush()
+    };
 
     let end = loop {
         match os_input.recv_from_server() {
@@ -421,45 +423,45 @@ pub fn start_subscribe_client_at(
                     is_initial,
                 },
                 _,
-            ) => match subscribe_cli.format {
-                SubscribeFormat::Raw => {
-                    if let Some(ref scrollback_lines) = scrollback {
-                        for line in scrollback_lines {
-                            let _ = writeln!(stdout, "{}", line);
-                        }
-                    }
-                    for line in &viewport {
-                        let _ = writeln!(stdout, "{}", line);
-                    }
-                    let _ = stdout.flush();
-                },
-                SubscribeFormat::Json => {
-                    let mut json = serde_json::json!({
-                        "event": "pane_update",
-                        "pane_id": pane_id.to_string(),
-                        "viewport": null,
-                        "scrollback": null,
-                        "is_initial": is_initial,
-                    });
-                    // Move the strings into the JSON tree instead of copying the entire history.
-                    json["viewport"] = viewport.into();
-                    json["scrollback"] = scrollback.into();
-                    let _ = writeln!(stdout, "{}", json);
-                    let _ = stdout.flush();
-                },
+            ) => {
+                let result = match subscribe_cli.format {
+                    SubscribeFormat::Raw => {
+                        let mut stdout = os_input.get_stdout_writer();
+                        scrollback
+                            .iter()
+                            .flatten()
+                            .chain(&viewport)
+                            .try_for_each(|line| writeln!(stdout, "{line}"))
+                            .and_then(|()| stdout.flush())
+                    },
+                    SubscribeFormat::Json => {
+                        let mut json = serde_json::json!({
+                            "event": "pane_update",
+                            "pane_id": pane_id.to_string(),
+                            "viewport": null,
+                            "scrollback": null,
+                            "is_initial": is_initial,
+                        });
+                        // Move the strings into the JSON tree instead of copying the entire history.
+                        json["viewport"] = viewport.into();
+                        json["scrollback"] = scrollback.into();
+                        write_json(json)
+                    },
+                };
+                if result.is_err() {
+                    break StreamEnd::Finished;
+                }
             },
             IpcRecv::Msg(ServerToClientMsg::SubscribedPaneClosed { pane_id }, _) => {
                 remaining_panes.remove(&pane_id);
-                match subscribe_cli.format {
-                    SubscribeFormat::Raw => {},
-                    SubscribeFormat::Json => {
-                        let json = serde_json::json!({
-                            "event": "pane_closed",
-                            "pane_id": pane_id.to_string(),
-                        });
-                        let _ = writeln!(stdout, "{}", json);
-                        let _ = stdout.flush();
-                    },
+                if matches!(subscribe_cli.format, SubscribeFormat::Json)
+                    && write_json(serde_json::json!({
+                        "event": "pane_closed",
+                        "pane_id": pane_id.to_string(),
+                    }))
+                    .is_err()
+                {
+                    break StreamEnd::Finished;
                 }
                 if remaining_panes.is_empty() {
                     break StreamEnd::Finished;

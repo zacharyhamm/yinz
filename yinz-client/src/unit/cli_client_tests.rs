@@ -1,5 +1,9 @@
-use crate::cli_client::{start_cli_client, start_events_client, start_subscribe_client};
+use crate::cli_client::{
+    start_cli_client, start_events_client, start_subscribe_client, start_subscribe_client_at,
+    StreamEnd,
+};
 use crate::os_input_output::ServerConnection;
+use crate::session_target::SessionTarget;
 use crate::test_support::FakeClientOsApi;
 use yinz_cli::args::{EventsCli, SubscribeCli, SubscribeFormat};
 use yinz_ipc::ipc::{
@@ -280,6 +284,88 @@ fn pipe_input_eof_waits_for_the_final_response() {
             .collect();
         assert_eq!(payloads, expected_payloads);
         assert_eq!(os.stdout_bytes(), b"final result");
+    }
+}
+
+fn pane_update(id: &str) -> ServerToClientMsg {
+    ServerToClientMsg::PaneRenderUpdate {
+        pane_id: id.parse().unwrap(),
+        viewport: vec!["visible".into(), "".into()],
+        scrollback: Some(vec!["history".into()]),
+        is_initial: true,
+    }
+}
+
+fn subscribe(os: &FakeClientOsApi, format: SubscribeFormat, panes: &[&str]) {
+    os.queue_server_hangup();
+    let end = start_subscribe_client_at(
+        Box::new(os.clone()),
+        &SessionTarget {
+            name: "test".into(),
+            socket: "fake".into(),
+        },
+        SubscribeCli {
+            pane_id: panes.iter().map(|id| id.to_string()).collect(),
+            scrollback: Some(1),
+            format,
+            ansi: false,
+        },
+    );
+    assert_eq!(end, StreamEnd::Finished);
+    assert!(matches!(
+        os.sent_messages().last(),
+        Some(ClientToServerMsg::ClientExited)
+    ));
+}
+
+#[test]
+fn subscribe_stops_at_the_first_broken_write() {
+    for (format, first) in [
+        (SubscribeFormat::Raw, pane_update("1")),
+        (SubscribeFormat::Json, pane_update("1")),
+        (
+            SubscribeFormat::Json,
+            ServerToClientMsg::SubscribedPaneClosed {
+                pane_id: "1".parse().unwrap(),
+            },
+        ),
+    ] {
+        let os = FakeClientOsApi::default()
+            .capturing_stdout()
+            .with_stdout_error(std::io::ErrorKind::BrokenPipe);
+        os.queue_from_server(first);
+        os.queue_from_server(pane_update("2"));
+        subscribe(&os, format, &["1", "2"]);
+        assert_eq!(os.stdout_attempts.get().len(), 1);
+        assert!(matches!(
+            os.recv_from_server(),
+            IpcRecv::Msg(ServerToClientMsg::PaneRenderUpdate { pane_id, .. }, _)
+                if pane_id == "2".parse().unwrap()
+        ));
+    }
+}
+
+#[test]
+fn subscribe_preserves_scrollback_viewport_and_pane_closed_output() {
+    for (format, expected) in [
+        (SubscribeFormat::Raw, "history\nvisible\n\n"),
+        (
+            SubscribeFormat::Json,
+            concat!(
+                r#"{"event":"pane_update","pane_id":"terminal_1","viewport":["visible",""],"scrollback":["history"],"is_initial":true}"#,
+                "\n",
+                r#"{"event":"pane_closed","pane_id":"terminal_1"}"#,
+                "\n",
+            ),
+        ),
+    ] {
+        let os = FakeClientOsApi::default().capturing_stdout();
+        os.queue_from_server(pane_update("1"));
+        os.queue_from_server(ServerToClientMsg::SubscribedPaneClosed {
+            pane_id: "1".parse().unwrap(),
+        });
+        subscribe(&os, format, &["1"]);
+        assert_eq!(os.stdout_bytes(), expected.as_bytes());
     }
 }
 
