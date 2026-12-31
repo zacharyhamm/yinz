@@ -197,6 +197,19 @@ impl super::AgentController {
         {
             operation.agent.run_id = Some(derived);
         }
+        if operation.after_reset
+            && let Some(status) = &status
+            && status.agent.kind == operation.agent.kind
+            && status.agent.session_id == operation.agent.session_id
+        {
+            operation.agent.run_id = status.agent.run_id.clone();
+            if operation.report.is_none() {
+                operation.report = self
+                    .agent_lifecycle
+                    .get(&pane)
+                    .map(|lifecycle| lifecycle.last_report);
+            }
+        }
         // A prompt may start a turn beside background work; discarding a draft or resetting
         // the conversation may not.
         let refuses_background = operation
@@ -205,6 +218,13 @@ impl super::AgentController {
             .is_none_or(|(pending, _, _)| pending.clear);
         let failure = if host.pane_info(pane).is_none() {
             Some((AgentOutcome::TargetClosed, "pane closed"))
+        } else if status.is_none()
+            && operation.awaits_new_conversation()
+            && now < operation.deadline
+        {
+            // The old conversation ended first. Write nothing until the new one starts.
+            self.agent_draft_clears.insert(pane, operation);
+            return None;
         } else if status.is_none() {
             Some((AgentOutcome::StatusUnavailable, "agent status unavailable"))
         } else if status.as_ref().is_some_and(|status| {
@@ -234,7 +254,7 @@ impl super::AgentController {
             && self
                 .agent_lifecycle
                 .get(&pane)
-                .is_none_or(|lifecycle| lifecycle.last_report != operation.report))
+                .is_none_or(|lifecycle| Some(lifecycle.last_report) != operation.report))
         {
             Some((
                 AgentOutcome::Interrupted,

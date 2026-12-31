@@ -257,7 +257,7 @@ mod fixture_tests {
 
     pub(super) fn launch(root: &Path, id: u32, generation: u64, binary: bool) -> Result<Client> {
         use protocol::postcard::{CAPABILITY, FORCE_JSON, MESSAGE_CAPABILITY};
-        use protocol::PROVIDER_ENVIRONMENT;
+        use protocol::PROVIDER_FIELDS;
         let mut client = Client::command(
             CommandLaunch {
                 program: Path::new(BIN),
@@ -283,15 +283,10 @@ mod fixture_tests {
         if binary {
             assert_eq!(
                 ready.capabilities,
-                [
-                    "render",
-                    PROVIDER_ENVIRONMENT,
-                    CAPABILITY,
-                    MESSAGE_CAPABILITY
-                ]
+                ["render", PROVIDER_FIELDS, CAPABILITY, MESSAGE_CAPABILITY]
             );
         } else {
-            assert_eq!(ready.capabilities, ["render", PROVIDER_ENVIRONMENT]);
+            assert_eq!(ready.capabilities, ["render", PROVIDER_FIELDS]);
         }
         assert_eq!(client.codec(), if binary { CAPABILITY } else { "json/1" });
         assert_eq!(client.typed_events(false), binary);

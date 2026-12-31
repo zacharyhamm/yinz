@@ -1,15 +1,16 @@
-//! JSON messages have no revisions. Released readers reject unknown launch
-//! fields, so a JSON runner announces that it reads environment templates.
+//! JSON messages have no revisions. Released readers reject unknown provider
+//! fields, so a JSON runner announces that it reads the newer ones.
 use crate::{postcard::Codec, v1, TypedReply};
 use yinz_types::{agent::provider::AgentProvider, data::Event};
 
-/// The Ready capability of a runner that reads `model_env`, `effort_env` and
-/// `permission_env` in provider lists. Postcard selects this per message instead.
-pub const PROVIDER_ENVIRONMENT: &str = "agent-provider-environment/1";
+/// The Ready capability of a runner that reads `model_env`, `effort_env`,
+/// `permission_env`, `slash_commands` and `reset_command` in provider lists.
+/// Postcard selects this per message instead.
+pub const PROVIDER_FIELDS: &str = "agent-provider-fields/1";
 
 fn clear(providers: &mut [AgentProvider]) {
     for provider in providers {
-        provider.launch.clear_environment();
+        provider.clear_negotiated_fields();
     }
 }
 
@@ -19,7 +20,7 @@ pub(crate) fn omit_from_reply(reply: &mut TypedReply) {
     }
 }
 
-/// Omit environment templates from a v1 JSON event.
+/// Omit the negotiated fields from a v1 JSON event.
 pub(crate) fn omit_from_json(event: &mut v1::Json) {
     let providers = event
         .get_mut("AgentProvidersChanged")
@@ -30,13 +31,18 @@ pub(crate) fn omit_from_json(event: &mut v1::Json) {
                 launch.remove(field);
             }
         }
+        if let Some(input) = provider.get_mut("input").and_then(v1::Json::as_object_mut) {
+            for field in ["slash_commands", "reset_command"] {
+                input.remove(field);
+            }
+        }
     }
 }
 
-/// Omit environment templates from an event for a JSON runner that never announced them.
+/// Omit the negotiated fields from an event for a JSON runner that never announced them.
 pub fn prepare_provider_event(codec: &Codec, ready: &v1::Ready, operation: &mut v1::Operation) {
     use v1::Operation::{Event as Worker, ParentUpdate, Update, WorkerEvent};
-    if reads_environment(codec, ready) {
+    if reads_fields(codec, ready) {
         return;
     }
     match operation {
@@ -50,6 +56,6 @@ pub fn prepare_provider_event(codec: &Codec, ready: &v1::Ready, operation: &mut 
     }
 }
 
-pub(crate) fn reads_environment(codec: &Codec, ready: &v1::Ready) -> bool {
-    !matches!(codec, Codec::Json) || ready.supports(PROVIDER_ENVIRONMENT)
+pub(crate) fn reads_fields(codec: &Codec, ready: &v1::Ready) -> bool {
+    !matches!(codec, Codec::Json) || ready.supports(PROVIDER_FIELDS)
 }

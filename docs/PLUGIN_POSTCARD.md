@@ -105,7 +105,7 @@ have two revisions. Revision 1 carries ManifestV1 immediately after Call.
 Reject a present display title anywhere in the manifest, even an empty
 string. Revision 2 carries EventV6 with Previous and PaneUpdate tags
 followed by ManifestV2. AgentProvidersChanged IDs 160 and 360 also have
-two revisions, [described below](#agent-provider-environment). All other
+two revisions, [described below](#agent-provider-fields). All other
 events currently use revision 1 and the corresponding EventV6 branch. Check every tag against the envelope ID.
 For example, ID 109 carries Previous, Report, Timer and the finite f64
 bits. Its revision is independent of both pane IDs.
@@ -345,13 +345,15 @@ bits. Allow up to 64 MiB per command buffer or Git probe field. For data
 replies and change events the same limit covers all blobs together.
 A watch requires a delivery path for the initiating role.
 
-### Agent provider environment
+### Agent provider fields
 
-A provider's `model_env`, `effort_env` and `permission_env` templates need
+A provider's `model_env`, `effort_env` and `permission_env` templates and its
+`slash_commands` and `reset_command` input declarations need
 [AgentProviderV2](../yinz-plugin-protocol/src/postcard/wire/events/providers.rs).
-It appends three ordered maps to the launch record and changes nothing else.
+It appends three ordered maps to the launch record, then a boolean and an
+optional string to the input record. It changes nothing else.
 
-| Family | Revision with templates | Layout |
+| Family | Revision with these fields | Layout |
 |---|---|---|
 | HostCall | 5 | Tag 0 carries a revision 4 request, tag 1 RegisterAgentProvider |
 | HostReply | 5 | Tag 0 carries a revision 4 reply, tags 1 and 2 the lists for RegisterAgentProvider and GetAgentProviders |
@@ -362,7 +364,7 @@ It appends three ordered maps to the launch record and changes nothing else.
 
 These revisions always use the new tag for provider data. Reject the same
 data under tag 0. When a peer selects an earlier revision the host omits
-the templates and still sends the list. A runner cannot send a registration
+these fields and still sends the list. A runner cannot send a registration
 that would lose them, and the SDK returns an error before writing it.
 
 ### Actions and bindings

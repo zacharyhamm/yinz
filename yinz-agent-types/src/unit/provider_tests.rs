@@ -319,3 +319,40 @@ fn provider_environment_rejects_unsafe_and_ambiguous_templates() {
         assert!(check(launch).unwrap_err().contains("declared for both"));
     }
 }
+
+#[test]
+fn command_declarations_are_optional_validated_and_omitted_when_unset() {
+    let mut descriptor = fixture("provider-test-commands");
+    descriptor.input = Some(AgentInput::default());
+    let plain = descriptor.clone();
+    let json = serde_json::to_value(&descriptor).unwrap();
+    for field in ["slash_commands", "reset_command"] {
+        assert!(json["input"].get(field).is_none(), "{field}");
+    }
+    assert!(!descriptor.has_negotiated_fields());
+
+    let declare = |command: &str| {
+        let mut descriptor = plain.clone();
+        descriptor.input = serde_json::from_value(serde_json::json!({
+            "slash_commands": true, "reset_command": command
+        }))
+        .unwrap();
+        descriptor
+    };
+    for command in ["/new", ":session new", &"n".repeat(128)] {
+        let mut descriptor = declare(command);
+        descriptor.validate().unwrap();
+        let json = serde_json::to_string(&descriptor).unwrap();
+        assert_eq!(
+            serde_json::from_str::<AgentProvider>(&json).unwrap(),
+            descriptor
+        );
+        assert!(descriptor.has_negotiated_fields());
+        descriptor.clear_negotiated_fields();
+        assert_eq!(descriptor, plain);
+    }
+    for command in ["", " /new", "/new ", "/new\n", "/a\tb", &"n".repeat(129)] {
+        let error = declare(command).validate().unwrap_err();
+        assert!(error.contains("reset command"), "{command:?}: {error}");
+    }
+}

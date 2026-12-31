@@ -1316,6 +1316,7 @@ fn replacing_the_provider_retires_its_native_waits_and_blocks_old_replays() {
             input_revision: 4,
             deadline: Instant::now(),
             session_ended: false,
+            declared: false,
         },
     );
     let resume = |source: Source| {

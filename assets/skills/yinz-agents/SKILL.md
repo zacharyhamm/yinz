@@ -101,7 +101,9 @@ yinz agent wait terminal_3 --submission SUBMISSION_ID --conversation CONVERSATIO
   submission on a live pane returns `status_unavailable`. Live history holds
   32 recent submissions per pane plus unresolved work. Save results externally.
 - To reset an idle conversation, prompt exactly `/clear` for Claude or
-  `/new` for Codex or Pi. After `target_changed`, wait for idle and bind the new ID.
+  `/new` for Codex or Pi, or a plugin agent's declared reset command. After
+  `target_changed`, wait for idle and bind the new ID. After `command_sent` the
+  agent reported nothing. Send the next prompt with the old ID.
 
 ## Recovery and cleanup
 

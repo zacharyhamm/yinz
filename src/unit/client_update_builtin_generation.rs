@@ -52,7 +52,7 @@ fn preflight(fixture: &Fixture, b: &Path) {
         ready.capabilities,
         [
             "render",
-            yinz_plugin_sdk::protocol::PROVIDER_ENVIRONMENT,
+            yinz_plugin_sdk::protocol::PROVIDER_FIELDS,
             CAPABILITY,
             MESSAGE_CAPABILITY
         ]

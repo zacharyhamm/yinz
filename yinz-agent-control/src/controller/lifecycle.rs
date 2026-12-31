@@ -372,7 +372,15 @@ impl super::AgentController {
         pane: PaneId,
         reason: &str,
     ) {
-        if let Some(operation) = self.agent_draft_clears.get_mut(&pane) {
+        let moved = self.move_prompts_after_reset(host, pane);
+        if let Some(operation) = self.agent_draft_clears.get_mut(&pane)
+            && !operation.prompt.as_ref().is_some_and(|(pending, _, _)| {
+                pending
+                    .submission_id
+                    .as_ref()
+                    .is_some_and(|id| moved.contains(id))
+            })
+        {
             operation.failure = Some((
                 AgentOutcome::TargetChanged,
                 "agent identity invalidated".into(),
@@ -411,6 +419,15 @@ impl super::AgentController {
                 keep.push(pending);
                 continue;
             }
+            if pending.pane == pane
+                && pending
+                    .submission_id
+                    .as_ref()
+                    .is_some_and(|id| moved.contains(id))
+            {
+                keep.push(pending);
+                continue;
+            }
             if pending.pane == pane && pending.submission_id.is_some() {
                 self.finish_agent_control(
                     host,
@@ -430,11 +447,12 @@ impl super::AgentController {
         self.agent_controls = keep;
         if let Some(submissions) = self.agent_submissions.get_mut(&pane) {
             submissions.retain(|submission| {
-                self.agent_controls.iter().any(|pending| {
-                    pending.pane == pane
-                        && pending.command_enter_sent
-                        && pending.submission_id.as_deref() == Some(submission.id.as_str())
-                })
+                moved.contains(&submission.id)
+                    || self.agent_controls.iter().any(|pending| {
+                        pending.pane == pane
+                            && pending.command_enter_sent
+                            && pending.submission_id.as_deref() == Some(submission.id.as_str())
+                    })
             });
             if submissions.is_empty() {
                 self.agent_submissions.remove(&pane);

@@ -329,7 +329,9 @@ impl Scope {
             | (Agent, "wait_reason", WireShape::Null)
             | (PaneTab, "terminal_id", WireShape::Null)
             | (PaneTabDescriptor, "initial_cwd", WireShape::Null)
-            | (PaneTabs, "overlay_group", WireShape::Bool(false)) => true,
+            | (PaneTabs, "overlay_group", WireShape::Bool(false))
+            | (Input, "reset_command", WireShape::Null)
+            | (Input, "slash_commands", WireShape::Bool(false)) => true,
             (Inventory | TaggedInventory, "bookmarks", WireShape::List(items))
             | (Tab, "other_focused_client_slots", WireShape::List(items)) => items.is_empty(),
             (PaneTabDescriptor, "metadata", WireShape::Object(fields)) => fields.is_empty(),

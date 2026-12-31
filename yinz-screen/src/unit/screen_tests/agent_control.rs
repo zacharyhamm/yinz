@@ -13,6 +13,9 @@ use yinz_types::command::PaneTarget;
 use yinz_types::internal_ids::PluginId;
 use yinz_types::keys::{BareKey, KeyWithModifier};
 
+#[path = "agent_control/declared_reset.rs"]
+mod declared_reset;
+
 pub(super) const PANE: PaneId = PaneId::Terminal(TerminalId::new(7));
 pub(super) const CLIENT: ClientId = ClientId::new(1);
 
@@ -7844,6 +7847,7 @@ fn plugin_agent_input_uses_declared_bytes_delay_and_correlated_hooks() {
             paste_prefix: "Instructions: ".into(),
             newline: "\r".into(),
             command_prefixes: vec![":".into()],
+            ..Default::default()
         }),
         ..Default::default()
     };
@@ -22255,7 +22259,8 @@ fn web_agents_slash_commands_use_command_input_and_never_claim_prompt_completion
                     .set_error_message("command input write failed".into());
             }
             drop(completion);
-            let (typed, args) = yinz_types::agent::control::web_slash_input(kind, text).unwrap();
+            let (typed, args) =
+                yinz_types::agent::control::web_slash_input(kind, None, text).unwrap();
             let expected = if args.is_empty() {
                 typed
             } else {

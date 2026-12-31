@@ -1,4 +1,4 @@
-//! Agent providers with environment templates. The records for provider
+//! Agent providers with environment templates and command input. The records for provider
 //! registration, the provider lists and the provider event each add one
 //! revision. Everything else keeps its previous declaration inside it.
 use super::*;
@@ -12,10 +12,15 @@ view!(LaunchV2<'a> => provider::AgentLaunch {
     model_env: Strings<'a>, effort_env: Vec<(&'a str, Strings<'a>)>,
     permission_env: Vec<(&'a str, Strings<'a>)>
 });
+view!(InputV2<'a> => provider::AgentInput {
+    clear_key: &'a str, submit_key: &'a str, submit_delay_ms: u64, paste_prefix: &'a str,
+    command_prefixes: Vec<&'a str>, newline: &'a str, slash_commands: bool,
+    reset_command: Option<&'a str>
+});
 view!(AgentProviderV2<'a> => provider::AgentProvider {
     kind: &'a str, executable: &'a str, aliases: Vec<&'a str>, launch: LaunchV2<'a>,
     restart: Option<Restart<'a>>,
-    input: Option<Input<'a>>, hooks: Vec<Artifact<'a>>
+    input: Option<InputV2<'a>>, hooks: Vec<Artifact<'a>>
 } private { skills });
 pub type ProvidersV2<'a> = Vec<AgentProviderV2<'a>>;
 
@@ -34,8 +39,8 @@ variants!(EventV7<'a> { Previous(EventV6<'a>), AgentProvidersChanged(ProvidersV2
 record!(DeliveryV7 { call: Call<'a>, event: EventV7<'a> });
 
 /// Whether a command registers fields that only [AgentProviderV2] carries.
-pub(in crate::postcard) fn registers_environment(command: &PluginCommand) -> bool {
-    matches!(command, PluginCommand::RegisterAgentProvider(p) if p.launch.has_environment())
+pub(in crate::postcard) fn registers_new_fields(command: &PluginCommand) -> bool {
+    matches!(command, PluginCommand::RegisterAgentProvider(p) if p.has_negotiated_fields())
 }
 
 pub(in crate::postcard) fn provider_success(list: ProvidersV2<'_>) -> Result<TypedReply> {

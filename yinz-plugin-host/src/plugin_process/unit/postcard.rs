@@ -1951,11 +1951,12 @@ fn provider_environment_reaches_only_json_runners_that_announce_it() -> Result<(
             "model_env": {"AGENT_MODEL": "{value}"},
             "effort_env": {"low": {"AGENT_EFFORT": "l"}},
             "permission_env": {"skip": {"AGENT_ASK": "0"}}
-        }
+        },
+        "input": {"slash_commands": true, "reset_command": "/new"}
     });
     let provider: AgentProvider = serde_json::from_value(definition.clone())?;
     let mut plain = provider.clone();
-    plain.launch.clear_environment();
+    plain.clear_negotiated_fields();
     for announced in [false, true] {
         let root = tempfile::tempdir()?;
         let log = root.path().join("log");
@@ -1970,7 +1971,7 @@ fn provider_environment_reaches_only_json_runners_that_announce_it() -> Result<(
         .map(OsString::from)
         .into();
         if announced {
-            args.push(yinz_plugin_protocol::PROVIDER_ENVIRONMENT.into());
+            args.push(yinz_plugin_protocol::PROVIDER_FIELDS.into());
         }
         let registered = Arc::new(Mutex::new(None));
         let received = registered.clone();

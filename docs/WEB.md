@@ -305,7 +305,8 @@ revocation. If that happens, revoke sessions from the server.
 
 ### Slash commands
 
-Send `/command` or `/command arguments` to Claude, Codex or Pi. Yinz
+Send `/command` or `/command arguments` to Claude, Codex, Pi or a plugin
+agent that [declares slash commands](AGENT_CLI.md#slash-commands-and-resets). Yinz
 types the command name and pastes arguments, including multiple lines.
 The provider decides which commands work during a turn. Check **Term**
 for results or dialogs. Commands such as `/clear` may replace the

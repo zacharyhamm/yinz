@@ -194,6 +194,14 @@ pub struct AgentInput {
     pub paste_prefix: String,
     pub command_prefixes: Vec<String>,
     pub newline: String,
+    /// The web app may send `/command arguments`: Yinz types the name and pastes the rest.
+    /// Left out of JSON when unset, because released readers reject unknown fields.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub slash_commands: bool,
+    /// The exact text that starts a new conversation in place. Left out of JSON when unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(required))]
+    pub reset_command: Option<String>,
 }
 
 impl Default for AgentInput {
@@ -205,6 +213,8 @@ impl Default for AgentInput {
             paste_prefix: String::new(),
             command_prefixes: vec!["/".into()],
             newline: "\n".into(),
+            slash_commands: false,
+            reset_command: None,
         }
     }
 }
@@ -214,6 +224,11 @@ impl AgentInput {
         self.command_prefixes
             .iter()
             .any(|prefix| prompt.trim_start().starts_with(prefix))
+    }
+
+    /// Whether `prompt` is exactly the declared reset command.
+    pub fn is_reset(&self, prompt: &str) -> bool {
+        self.reset_command.as_deref() == Some(prompt)
     }
 }
 
@@ -246,6 +261,24 @@ pub struct AgentSkillsDirectory {
 }
 
 impl AgentProvider {
+    /// Whether this declares fields that a peer reads only after negotiating them.
+    pub fn has_negotiated_fields(&self) -> bool {
+        self.launch.has_environment()
+            || self
+                .input
+                .as_ref()
+                .is_some_and(|input| input.slash_commands || input.reset_command.is_some())
+    }
+
+    /// Remove the fields that a peer without them would reject.
+    pub fn clear_negotiated_fields(&mut self) {
+        self.launch.clear_environment();
+        if let Some(input) = &mut self.input {
+            input.slash_commands = false;
+            input.reset_command = None;
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if !valid_kind(&self.kind) || super::KINDS.contains(&self.kind.as_str()) {
             return Err("agent provider kind must be a new lowercase name of 1–32 letters, digits, underscores or hyphens".into());
@@ -376,6 +409,17 @@ impl AgentProvider {
                 || !matches!(input.newline.as_str(), "\n" | "\r" | "\r\n"))
         {
             return Err("agent input settings are invalid or exceed their limits".into());
+        }
+        if let Some(command) = self
+            .input
+            .as_ref()
+            .and_then(|input| input.reset_command.as_deref())
+            && (command.is_empty()
+                || command.len() > 128
+                || command.trim() != command
+                || command.chars().any(char::is_control))
+        {
+            return Err("agent reset command must be 1 to 128 bytes on one line without surrounding whitespace".into());
         }
         if self.hooks.len() > 16 {
             return Err("agent provider has too many hook artifacts".into());

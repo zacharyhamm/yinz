@@ -337,14 +337,19 @@ fn provider_environment_registration_is_checked_before_it_takes_effect() {
             "true".into(),
         )]));
     env.generation = Some(43);
-    let mut register = |name: &str| {
+    let mut register_with = |name: &str, reset: &str| {
         let definition: AgentProvider = serde_json::from_value(serde_json::json!({
             "kind": "env-fixture-agent", "executable": "env-fixture-agent",
-            "launch": {"model_env": {name: "{value}"}}
+            "launch": {"model_env": {name: "{value}"}},
+            "input": {"slash_commands": true, "reset_command": reset}
         }))
         .unwrap();
         run_plugin_command(&mut env, PluginCommand::RegisterAgentProvider(definition))
     };
+    let error = register_with("AGENT_MODEL", "/new\n").unwrap_err();
+    assert!(error.to_string().contains("reset command"), "{error}");
+    assert!(provider("env-fixture-agent").is_none());
+    let mut register = |name: &str| register_with(name, "/new");
     for name in ["YINZ_SOCKET_DIR", "PATH", "NOT-VALID"] {
         let error = register(name).unwrap_err().to_string();
         assert!(error.contains(name), "{error}");
@@ -353,6 +358,9 @@ fn provider_environment_registration_is_checked_before_it_takes_effect() {
     register("AGENT_MODEL").unwrap();
     let registered = provider("env-fixture-agent").unwrap();
     assert_eq!(registered.launch.model_env["AGENT_MODEL"], "{value}");
+    let input = registered.input.as_ref().unwrap();
+    assert!(input.slash_commands);
+    assert_eq!(input.reset_command.as_deref(), Some("/new"));
     env.clear_agent_providers();
 }
 

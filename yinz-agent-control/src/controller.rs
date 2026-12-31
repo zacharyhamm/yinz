@@ -20,6 +20,7 @@ mod notifications;
 mod read;
 mod recover;
 mod request;
+mod reset;
 mod restart;
 mod yielded;
 pub use close_completed::AgentClose;
@@ -197,6 +198,9 @@ struct ClearInput {
     input_revision: u64,
     deadline: Instant,
     session_ended: bool,
+    /// A plugin agent's declared reset. It may start the new conversation without ending the
+    /// old one, and need not name the start `clear`.
+    declared: bool,
 }
 
 /// How long an agent must go without reporting after input before an interrupted recovery may
@@ -267,6 +271,13 @@ struct Pending {
     /// A web command that starts another conversation. Unlike `clear`, only its delivery is
     /// observed.
     command_resets: bool,
+    /// Sends exactly the reset command that a plugin provider declares.
+    declared_reset: bool,
+    /// When a delivered declared reset is answered although the agent reported nothing.
+    settle_at: Option<Instant>,
+    /// Written after a declared reset whose new conversation was not reported. The prompt may
+    /// follow the agent into that conversation once.
+    after_reset: bool,
 }
 
 impl Pending {
@@ -357,7 +368,11 @@ struct DraftClear {
     client: Option<Reply>,
     agent: AgentInfo,
     revision: u64,
-    report: Instant,
+    /// The last report when clearing began, or `None` to adopt the first one of the
+    /// conversation that a declared reset started.
+    report: Option<Instant>,
+    /// Moved to that conversation, whose run ID may be bound at any time.
+    after_reset: bool,
     deadline: Instant,
     marker: String,
     stage: DraftStage,
@@ -428,6 +443,9 @@ impl AgentController {
                         .enter_at
                         .map(|enter| enter.saturating_duration_since(now)),
                     pending.delivery.as_ref().map(|_| Duration::from_millis(10)),
+                    pending
+                        .settle_at
+                        .map(|settle| settle.saturating_duration_since(now)),
                 ]
             })
             .flatten()
@@ -519,7 +537,9 @@ impl AgentController {
             || pending.resolved
             || matches!(
                 outcome,
-                AgentOutcome::TargetChanged | AgentOutcome::TargetClosed
+                AgentOutcome::TargetChanged
+                    | AgentOutcome::TargetClosed
+                    | AgentOutcome::CommandSent
             );
         let background = pending.prompt.as_ref().map_or_else(
             || {
@@ -800,6 +820,10 @@ pub struct AgentController {
     claude: providers::ClaudeState,
     agent_dialog_inputs: HashMap<PaneId, DialogInput>,
     agent_clear_inputs: HashMap<PaneId, ClearInput>,
+    /// Declared resets sent to a conversation that the agent has not left yet.
+    declared_resets: HashMap<PaneId, reset::DeclaredReset>,
+    /// The pane whose current report may move prompts sent after a declared reset.
+    reset_move: Option<PaneId>,
     agent_worker_waits: HashMap<PaneId, WorkerWaits>,
     /// Local hook activity, guarded by agent identity and sampled with monotonic frame time.
     agent_hook_flashes: HashMap<PaneId, reports::HookFlash>,

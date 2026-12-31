@@ -70,7 +70,7 @@ impl<T: Transport> Wire<T> {
         };
         hello.validate().map_err(Error::wire)?;
         let mut capabilities = P::CAPABILITIES.names();
-        capabilities.push(yinz_plugin_protocol::PROVIDER_ENVIRONMENT.into());
+        capabilities.push(yinz_plugin_protocol::PROVIDER_FIELDS.into());
         if workers {
             capabilities.extend(["workers", "describe", "describe-names"].map(String::from));
         }

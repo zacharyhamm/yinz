@@ -263,9 +263,9 @@ impl super::AgentController {
                         && Instant::now() < input.deadline
                         && ((hook.hook_event_name() == "SessionEnd"
                             && hook.session_id() == input.conversation)
-                            || (input.session_ended
+                            || (((input.session_ended && hook.source() == Some("clear"))
+                                || (input.declared && reset::starts_conversation(hook)))
                                 && hook.hook_event_name() == "SessionStart"
-                                && hook.source() == Some("clear")
                                 && !hook.session_id().is_empty()
                                 && hook.session_id() != input.conversation))
                 })
@@ -450,6 +450,9 @@ impl super::AgentController {
         if !preserve_shutdown {
             self.claude.clear_permission_wait(pane);
         }
+        self.reset_move = self
+            .report_moves_prompts(pane, &report.kind, hook)
+            .then_some(pane);
         let result = !matches!(
             self.stage_agent(
                 host,
@@ -460,6 +463,7 @@ impl super::AgentController {
             ),
             reports::AgentUpdate::Missing
         );
+        self.reset_move = None;
         if result {
             self.claude.restore_permission_wait(pane, permission_wait);
         }

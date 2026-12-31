@@ -527,5 +527,5 @@ pub use store::*;
 mod providers;
 mod services;
 pub use providers::*;
-pub(in crate::postcard) use services::LOST_ENVIRONMENT;
+pub(in crate::postcard) use services::LOST_FIELDS;
 pub use services::{AnswerV4, CallV4, ReplyV4, RequestV4, ServiceCommand, ServiceSuccess};

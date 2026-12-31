@@ -1,6 +1,6 @@
-//! Provider environment templates reach only peers that can read them.
+//! Newer provider fields reach only peers that can read them.
 use super::*;
-use crate::{decode_command, prepare_provider_event, PROVIDER_ENVIRONMENT};
+use crate::{decode_command, prepare_provider_event, PROVIDER_FIELDS};
 use v1::{HostMessage, Operation};
 use yinz_types::{
     agent::provider::AgentProvider,
@@ -17,14 +17,15 @@ pub(super) fn provider() -> AgentProvider {
             "effort_env": {"high": {"AGENT_EFFORT": "h"}, "low": {"AGENT_EFFORT": "l"}},
             "permission_env": {"skip": {"AGENT_ASK": "0"}},
             "permission_descriptions": {}
-        }
+        },
+        "input": {"slash_commands": true, "reset_command": "/new"}
     }))
     .unwrap()
 }
 
 fn plain() -> AgentProvider {
     let mut provider = provider();
-    provider.launch.clear_environment();
+    provider.clear_negotiated_fields();
     provider
 }
 
@@ -166,6 +167,32 @@ fn provider_environment_survives_only_revisions_that_declare_it() -> Result<()> 
 }
 
 #[test]
+fn a_registration_that_would_lose_one_new_field_is_refused() -> Result<()> {
+    let session = session();
+    for input in [
+        v1::json!({"slash_commands": true}),
+        v1::json!({"reset_command": "/new"}),
+    ] {
+        let mut provider = plain();
+        provider.input = serde_json::from_value(input)?;
+        for (codec, carries) in codecs()? {
+            let call = v1::HostCall {
+                exchange_id: 3,
+                actor: Some(None),
+                permission_id: None,
+                command: PluginCommand::RegisterAgentProvider(provider.clone()).into(),
+            };
+            let sent = codec.prepare_callback(&session, call, v1::MAX_FRAME);
+            assert_eq!(sent.is_ok(), carries);
+            if let Err(error) = sent {
+                assert!(format!("{error:#}").contains("reset_command"));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn provider_environment_uses_one_encoding_per_revision() -> Result<()> {
     // A provider without templates is not an excuse to use the previous tag.
     let n = negotiate_revision(2, 5);
@@ -197,7 +224,7 @@ fn provider_environment_reaches_json_runners_that_announce_it() -> Result<()> {
     let mut ready = v1::Ready::fixture();
     for announced in [false, true] {
         if announced {
-            ready.capabilities.push(PROVIDER_ENVIRONMENT.into());
+            ready.capabilities.push(PROVIDER_FIELDS.into());
         }
         let expected = if announced { provider() } else { plain() };
         for (worker, json) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -223,6 +250,9 @@ fn provider_environment_reaches_json_runners_that_announce_it() -> Result<()> {
             let list = reply.reply.unwrap();
             assert_eq!(list, v1::json!([expected]));
             assert_eq!(list[0]["launch"].get("model_env").is_some(), announced);
+            for field in ["slash_commands", "reset_command"] {
+                assert_eq!(list[0]["input"].get(field).is_some(), announced);
+            }
         }
     }
     // Existing definitions and announcements stay valid in both directions.

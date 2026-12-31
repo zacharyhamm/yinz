@@ -4075,6 +4075,12 @@
         "paste_prefix": {
           "type": "string"
         },
+        "reset_command": {
+          "type": "string"
+        },
+        "slash_commands": {
+          "type": "boolean"
+        },
         "submit_delay_ms": {
           "format": "uint64",
           "maximum": 18446744073709551615,

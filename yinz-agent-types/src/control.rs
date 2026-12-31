@@ -1028,6 +1028,23 @@ impl PromptObservation {
         self.kind == kind && self.conversation_id == conversation
     }
 
+    /// Follow a declared reset into the conversation it started.
+    pub fn move_to_conversation(&mut self, conversation: &str) {
+        self.conversation_id = conversation.to_owned();
+    }
+
+    /// Whether a submit hook carries this text, in whatever conversation it reports.
+    pub fn matches_text(&self, hook: &AgentHook) -> bool {
+        hook.hook_event_name() == "UserPromptSubmit"
+            && submit_matches(
+                hook,
+                &self.kind,
+                &self.prompt_sha256,
+                &self.claude_prompt_sha256,
+                &self.provider_prompt_sha256,
+            )
+    }
+
     pub fn supported(&self) -> bool {
         self.supported
     }
@@ -1361,12 +1378,12 @@ pub fn pi_prompt_text(text: &str) -> &str {
 }
 
 /// Whether `prompt` is exactly the command that starts a new conversation in place: Claude's
-/// `/clear` or Codex's `/new`. Its lifecycle carries the submission to the new conversation.
-pub fn is_conversation_reset(kind: &str, prompt: &str) -> bool {
+/// `/clear`, Codex's or Pi's `/new`, or the one a plugin provider declares.
+pub fn is_conversation_reset(kind: &str, input: Option<&AgentInput>, prompt: &str) -> bool {
     matches!(
         (kind, prompt),
         ("claude", "/clear") | ("codex" | "pi", "/new")
-    )
+    ) || input.is_some_and(|input| input.is_reset(prompt))
 }
 
 /// Whether the provider declares the input and hook correlation needed for safe prompting.
@@ -1391,7 +1408,7 @@ pub fn is_command_prompt(kind: &str, prompt: &str) -> bool {
 }
 
 pub fn is_command_with_input(kind: &str, input: Option<&AgentInput>, prompt: &str) -> bool {
-    if is_conversation_reset(kind, prompt) {
+    if is_conversation_reset(kind, input, prompt) {
         return false;
     }
     let text = if kind == "claude" {
@@ -1411,10 +1428,17 @@ pub fn is_command_with_input(kind: &str, input: Option<&AgentInput>, prompt: &st
 }
 
 /// Web commands use the interactive command parser, independently of prompt hooks.
-/// Type the command token so paste placeholders cannot hide it; paste arguments verbatim.
-/// Providers without a verified command input path fail closed.
-pub fn web_slash_input(kind: &str, text: &str) -> Result<(Vec<u8>, Vec<u8>), &'static str> {
-    if !matches!(kind, "claude" | "codex" | "pi") {
+/// Type the command token so paste placeholders cannot hide it. Paste arguments verbatim,
+/// except for a plugin provider's declared newline. A declared reset is typed whole.
+/// Providers without a verified or declared command input path fail closed.
+pub fn web_slash_input(
+    kind: &str,
+    input: Option<&AgentInput>,
+    text: &str,
+) -> Result<(Vec<u8>, Vec<u8>), &'static str> {
+    if !matches!(kind, "claude" | "codex" | "pi")
+        && !input.is_some_and(|input| input.slash_commands)
+    {
         return Err(
             "slash command input is unsupported for this provider; use its terminal interface",
         );
@@ -1433,9 +1457,18 @@ pub fn web_slash_input(kind: &str, text: &str) -> Result<(Vec<u8>, Vec<u8>), &'s
     if !text.starts_with('/') || end <= 1 {
         return Err("enter a slash command name, optionally followed by arguments");
     }
+    let Some(input) = input else {
+        return Ok((
+            text.as_bytes()[..end].to_vec(),
+            text.as_bytes()[end..].to_vec(),
+        ));
+    };
+    if input.is_reset(text) {
+        return Ok((text.as_bytes().to_vec(), Vec::new()));
+    }
     Ok((
         text.as_bytes()[..end].to_vec(),
-        text.as_bytes()[end..].to_vec(),
+        text[end..].replace('\n', &input.newline).into_bytes(),
     ))
 }
 

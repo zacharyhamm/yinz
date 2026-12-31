@@ -1502,7 +1502,9 @@ Omitted or null `restart` and `input` yield none. Within supplied objects,
 launch and restart vectors and maps default to empty, their flags to false,
 and restart `max_positionals` to zero. Input defaults to `Ctrl c`, `Enter`,
 100 milliseconds, an empty paste prefix, `["/"]`, and LF. The supported
-newline strings are LF, CR and CRLF. Hooks require `path`, `content`, and
+newline strings are LF, CR and CRLF. Its `slash_commands` defaults to false and
+`reset_command` to none. The writer omits both when unset, and
+[older runners](PLUGIN_RUNNERS.md#agent-provider-metadata) never receive them. Hooks require `path`, `content`, and
 `marker`, and default `base` to `config` and `executable` to false. The
 optional `skills` directory requires a relative `path` without `..` and
 defaults `base` to `config`. The host validates and then drops it at
@@ -2285,10 +2287,11 @@ History and Usage accept the selector in the existing `agent` field, with legacy
 IDs eligible for local live rows only. Usage returns `not_found` without a
 unique binding. Action requests continue to carry `AgentRef`.
 
-Web `prompt` text beginning with `/` uses command submission for Claude, Codex
-and Pi, with arbitrary command names and arguments. It retains the same complete
+Web `prompt` text beginning with `/` uses command submission for Claude, Codex,
+Pi and plugin providers whose `input` sets `slash_commands`, with arbitrary command names and arguments. It retains the same complete
 identity guards, limits and submission ID as ordinary prompts. The command token
-is typed and arguments are bracketed-pasted. Other providers reject slash input
+is typed and arguments are bracketed-pasted, using a plugin provider's declared
+newline. Its exact `reset_command` is typed whole. Other providers reject slash input
 as unsupported. `command_sent` confirms the input and submit-key writes only;
 `acknowledged` remains false, and no prompt turn completion is implied. Inspect
 pane output for provider rejection or dialogs. Retrying the same ID returns its

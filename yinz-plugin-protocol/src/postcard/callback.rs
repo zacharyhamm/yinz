@@ -167,12 +167,12 @@ macro_rules! models {
         }
 
         impl Granted {
-            /// Omit environment templates for a JSON runner that never announced them.
+            /// Omit the negotiated provider fields for a JSON runner that never announced them.
             pub fn for_runner(mut self, codec: &Codec, ready: &v::Ready) -> Self {
-                if !crate::provider_environment::reads_environment(codec, ready)
+                if !crate::provider_fields::reads_fields(codec, ready)
                     && let Payload::Service(_, reply) = &mut self.payload
                 {
-                    crate::provider_environment::omit_from_reply(reply);
+                    crate::provider_fields::omit_from_reply(reply);
                 }
                 self
             }
@@ -208,7 +208,7 @@ macro_rules! models {
                             n.service_answer(id, next, AnswerV4::Service(Box::new(answer)))
                         } else {
                             if matches!(self, Self::Postcard(_)) {
-                                crate::provider_environment::omit_from_reply(&mut reply);
+                                crate::provider_fields::omit_from_reply(&mut reply);
                             }
                             self.answer(id, next, model, Ok(crate::encode_host_reply(&kind, *reply)?))
                         }
@@ -795,8 +795,8 @@ impl Codec {
         }
         if let Self::Postcard(n) = self {
             ensure!(
-                !registers_environment(command) || n.registers_environment(),
-                LOST_ENVIRONMENT
+                !registers_new_fields(command) || n.registers_new_fields(),
+                LOST_FIELDS
             );
             if n.individual() {
                 n.pair(command.into())?;
@@ -1618,8 +1618,8 @@ impl Negotiated {
         self.encode(RunnerToHost, &packet)
     }
 
-    /// Whether this selection can carry a registration's environment templates.
-    fn registers_environment(&self) -> bool {
+    /// Whether this selection can carry every field of a provider registration.
+    fn registers_new_fields(&self) -> bool {
         if self.individual() {
             self.has(messages::command_id(CommandType::RegisterAgentProvider), 2)
         } else {

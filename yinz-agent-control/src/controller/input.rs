@@ -213,7 +213,8 @@ impl super::AgentController {
             client: Some(client),
             agent,
             revision: host.agent_input_revision(pane),
-            report: lifecycle.last_report,
+            report: Some(lifecycle.last_report),
+            after_reset: false,
             deadline,
             // Automatic replacement never verifies the marker, so keep it out of prompt text.
             marker: if prompt.is_some() {
@@ -501,7 +502,7 @@ impl super::AgentController {
             }
         }
         let command_input = if web_command {
-            match yinz_types::agent::control::web_slash_input(&status.agent.kind, &prompt) {
+            match yinz_types::agent::control::web_slash_input(&status.agent.kind, input, &prompt) {
                 Ok(input) => Some(input),
                 Err(message) => {
                     self.refuse_prompt(host, &origin, pane, AgentOutcome::Rejected, message, None);
@@ -522,6 +523,7 @@ impl super::AgentController {
         let conversation_reset = !web_command
             && yinz_types::agent::control::is_conversation_reset(
                 &status.agent.kind,
+                input,
                 &Provider::for_kind(&status.agent.kind).normalize(prompt.clone()),
             );
         let admission = match self.prompt_gate(
@@ -586,7 +588,7 @@ impl super::AgentController {
             return;
         };
         if !web_command && providers::is_command(&status.agent.kind, input, &prompt) {
-            self.refuse_prompt(host, &origin, pane, AgentOutcome::Rejected, "command input requires agent send-keys; prompt accepts text, exact Claude /clear, and exact Codex/Pi /new", None);
+            self.refuse_prompt(host, &origin, pane, AgentOutcome::Rejected, "command input requires agent send-keys; prompt accepts text, exact Claude /clear, exact Codex/Pi /new, and the exact reset command that a plugin agent declares", None);
             return;
         }
         let submit_key = match input
@@ -635,7 +637,18 @@ impl super::AgentController {
             return;
         }
         let reset = !web_command
-            && yinz_types::agent::control::is_conversation_reset(&status.agent.kind, &prompt);
+            && yinz_types::agent::control::is_conversation_reset(
+                &status.agent.kind,
+                input,
+                &prompt,
+            );
+        let declared_reset = input
+            .is_some_and(|input| input.is_reset(if web_command { prompt.trim() } else { &prompt }));
+        let command_resets = web_command
+            && (declared_reset
+                || command_input
+                    .as_ref()
+                    .is_some_and(|(command, _)| super::parked::resets_conversation(command)));
         if reset
             && (status.agent.state != AgentState::Idle
                 || self.background_pending(pane)
@@ -706,6 +719,7 @@ impl super::AgentController {
                     prompt: raw_prompt,
                     preserve_draft,
                     web_command,
+                    resets_conversation: command_resets,
                     accept_steered,
                     wait,
                     deadline,
@@ -717,6 +731,11 @@ impl super::AgentController {
             },
             PromptGate::Admit => self.supersede_unconfirmed(pane, &submission_id),
             PromptGate::Reject { .. } => return,
+        }
+        let after_reset = !reset && !web_command && self.follows_declared_reset(pane, &status);
+        if after_reset {
+            // The new input supersedes what the reset may have left in the editor.
+            self.agent_clear_inputs.remove(&pane);
         }
         let protected = self.protected_submissions();
         let submissions = self.agent_submissions.entry(pane).or_default();
@@ -770,9 +789,10 @@ impl super::AgentController {
             waiting_report: (status.agent.state == AgentState::Waiting)
                 .then(|| self.agent_lifecycle.get(&pane).map(|l| l.last_report))
                 .flatten(),
-            command_resets: command_input
-                .as_ref()
-                .is_some_and(|(command, _)| super::parked::resets_conversation(command)),
+            command_resets,
+            declared_reset,
+            settle_at: None,
+            after_reset,
         };
         // Expose Claude's slash command before its arguments can collapse into a chip,
         // and type Codex's `/new`: a pasted command is draft text, not a command.

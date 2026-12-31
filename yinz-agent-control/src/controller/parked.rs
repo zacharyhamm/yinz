@@ -53,6 +53,8 @@ pub(in crate::controller) struct ParkedPrompt {
     pub prompt: String,
     pub preserve_draft: bool,
     pub web_command: bool,
+    /// A web command that starts another conversation.
+    pub resets_conversation: bool,
     pub accept_steered: bool,
     pub wait: bool,
     pub deadline: Instant,
@@ -61,15 +63,8 @@ pub(in crate::controller) struct ParkedPrompt {
     pub blocker: String,
 }
 
-impl ParkedPrompt {
-    fn resets_conversation(&self) -> bool {
-        self.web_command
-            && yinz_types::agent::control::web_slash_input(&self.kind, &self.prompt)
-                .is_ok_and(|(command, _)| resets_conversation(&command))
-    }
-}
-
-/// Whether a web slash command starts another conversation.
+/// Whether a web slash command starts another conversation by its common name. A plugin
+/// provider can declare another one.
 pub(in crate::controller) fn resets_conversation(command: &[u8]) -> bool {
     matches!(command, b"/clear" | b"/new" | b"/reset")
 }
@@ -146,10 +141,12 @@ impl super::AgentController {
         };
         // A web reset may itself be held. A prompt queued after it would only be refused later.
         if released.is_none()
-            && self
-                .agent_parked_prompts
-                .get(&pane)
-                .is_some_and(|queue| queue.prompts.iter().any(ParkedPrompt::resets_conversation))
+            && self.agent_parked_prompts.get(&pane).is_some_and(|queue| {
+                queue
+                    .prompts
+                    .iter()
+                    .any(|parked| parked.resets_conversation)
+            })
         {
             return reject(NotReadyReason::PendingSubmission);
         }

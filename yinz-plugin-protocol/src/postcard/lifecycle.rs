@@ -358,7 +358,7 @@ impl Negotiated {
         // These revisions carry the v1 value, and an older reader rejects unknown fields.
         let mut value = std::borrow::Cow::Borrowed(value);
         if value.get("AgentProvidersChanged").is_some() {
-            crate::provider_environment::omit_from_json(value.to_mut());
+            crate::provider_fields::omit_from_json(value.to_mut());
         }
         let value = value.as_ref();
         let text;

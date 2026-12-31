@@ -38,7 +38,7 @@ fn sdk_plain_handshake_and_capabilities() {
     assert_eq!(t.ready().exchange_id, 1);
     assert_eq!(
         t.ready().capabilities,
-        [yinz_plugin_protocol::PROVIDER_ENVIRONMENT]
+        [yinz_plugin_protocol::PROVIDER_FIELDS]
     );
     assert!(t.call(Some(actor(1)), crate::lifecycle::render()).is_err());
     let t = Harness::start(Loud, init()).unwrap();
@@ -49,7 +49,7 @@ fn sdk_plain_handshake_and_capabilities() {
             "pipe",
             "palette",
             "web",
-            yinz_plugin_protocol::PROVIDER_ENVIRONMENT
+            yinz_plugin_protocol::PROVIDER_FIELDS
         ]
     );
 }

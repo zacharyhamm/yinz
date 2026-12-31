@@ -110,9 +110,10 @@ select the caption beside **Send** to require `Ctrl+Enter` or `Cmd+Enter`.
 
 **Past prompts** lists the 100 newest distinct prompts across agents and
 sessions. The filter searches every stored prompt and shows the 100 newest
-matches. Choosing one appends it to your draft. Claude, Codex and Pi
-also accept [slash commands](../WEB.md#slash-commands). Check Term for
-results or a new dialog.
+matches. Choosing one appends it to your draft. Claude, Codex, Pi and
+plugin agents that declare it also accept
+[slash commands](../WEB.md#slash-commands). Check Term for results or a
+new dialog.
 
 Answer open dialogs before sending a follow-up. Some agents accept
 messages while working. **Queued** means the agent may pick it up later.

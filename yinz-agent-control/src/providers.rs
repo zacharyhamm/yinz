@@ -101,14 +101,18 @@ impl Provider {
         }
     }
 
+    /// Whether text without a paste is only typed. A plugin agent has such text only for its
+    /// declared reset command.
     pub fn type_empty_paste(self) -> bool {
-        matches!(self, Self::Codex | Self::Pi)
+        matches!(self, Self::Codex | Self::Pi | Self::Other)
     }
 }
 
 pub use yinz_types::agent::control::is_command_with_input as is_command;
 pub fn encode_prompt(kind: &str, input: Option<&AgentInput>, prompt: String) -> (Vec<u8>, Vec<u8>) {
-    if let Some(input) = input {
+    if input.is_some_and(|input| input.is_reset(&prompt)) {
+        (prompt.into_bytes(), Vec::new())
+    } else if let Some(input) = input {
         (
             input.paste_prefix.as_bytes().to_vec(),
             prompt.replace('\n', &input.newline).into_bytes(),
@@ -119,7 +123,7 @@ pub fn encode_prompt(kind: &str, input: Option<&AgentInput>, prompt: String) -> 
             prompt.into_bytes(),
         )
     } else if (Provider::for_kind(kind) == Provider::Claude && prompt.starts_with('/'))
-        || yinz_types::agent::control::is_conversation_reset(kind, &prompt)
+        || yinz_types::agent::control::is_conversation_reset(kind, None, &prompt)
     {
         let end = prompt.find(char::is_whitespace).unwrap_or(prompt.len());
         (

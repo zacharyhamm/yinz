@@ -31,7 +31,7 @@ fn ready(s: &Session) {
         s.ready().capabilities,
         [
             "render",
-            yinz_plugin_protocol::PROVIDER_ENVIRONMENT,
+            yinz_plugin_protocol::PROVIDER_FIELDS,
             CAPABILITY,
             MESSAGE_CAPABILITY
         ]

@@ -13,9 +13,9 @@ variants!(RequestV4<'a> { Previous(RequestV3<'a>), Service(Box<ServiceCommand<'a
 record!(ReplyV4 { exchange_id: u64, next_id: u64, reply: AnswerV4<'a> });
 variants!(AnswerV4<'a> { Previous(AnswerV3<'a>), Service(Box<ServiceSuccess<'a>>) });
 
-pub(in crate::postcard) const LOST_ENVIRONMENT: &str =
-    "this Yinz version cannot receive provider environment templates; \
-     update Yinz or remove model_env, effort_env and permission_env";
+pub(in crate::postcard) const LOST_FIELDS: &str =
+    "this Yinz version cannot receive newer agent provider fields; update Yinz or remove \
+     model_env, effort_env, permission_env, slash_commands and reset_command";
 
 type Buffer<'a> = Binary<'a, false>;
 choices!(Verb => d::HttpVerb { Get, Post, Put, Delete, Patch });
@@ -217,7 +217,7 @@ macro_rules! services {
                 use PluginCommand as C;
                 check_filters(command)?;
                 // This projection has no place for them. Never drop them silently.
-                ensure!(!registers_environment(command), LOST_ENVIRONMENT);
+                ensure!(!registers_new_fields(command), LOST_FIELDS);
                 Ok(match command {
                     $(C::$unit => Self::$unit(()),)+
                     $(C::$tuple($($arg),+) => Self::$tuple($tuple { $($arg: <$at>::project($arg)?),+ }),)+

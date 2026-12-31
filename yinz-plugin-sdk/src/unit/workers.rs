@@ -239,7 +239,7 @@ fn worker_roles_discovery_and_persistence() {
             t.ready().capabilities,
             [
                 "render",
-                yinz_plugin_protocol::PROVIDER_ENVIRONMENT,
+                yinz_plugin_protocol::PROVIDER_FIELDS,
                 "workers",
                 "describe",
                 "describe-names"

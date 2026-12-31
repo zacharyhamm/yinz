@@ -57,7 +57,16 @@ impl super::AgentController {
                         delivery_error = result.error_message;
                         command_delivered = pending.command_enter_sent && delivery_error.is_none();
                         let submitted = std::mem::take(&mut pending.submit_receipt);
+                        if submitted && pending.declared_reset && delivery_error.is_none() {
+                            let settle = now + reset::SETTLE;
+                            pending.settle_at = Some(
+                                pending
+                                    .deadline
+                                    .map_or(settle, |deadline| deadline.min(settle)),
+                            );
+                        }
                         steered = submitted
+                            && !pending.declared_reset
                             && delivery_error.is_none()
                             && pending
                                 .prompt
@@ -99,7 +108,12 @@ impl super::AgentController {
                 continue;
             }
             if pending.abandoned {
-                keep.push(pending);
+                if pending.settle_at.is_some() {
+                    // The caller is gone or was answered before the submit key's receipt.
+                    self.release_abandoned_reset(host, &pending);
+                } else {
+                    keep.push(pending);
+                }
                 continue;
             }
             let status = self.agent_status(host, pending.pane, claimed.get(&pending.pane).copied());
@@ -118,6 +132,13 @@ impl super::AgentController {
                     delivery_error = Some(STEERED_MESSAGE.into());
                     Some(AgentOutcome::Steered)
                 },
+                _ if pending.settle_at.is_some() => {
+                    let outcome = reset::outcome(host, &pending, status.as_ref(), now);
+                    if outcome == Some(AgentOutcome::CommandSent) {
+                        delivery_error = Some(reset::SENT_MESSAGE.into());
+                    }
+                    outcome
+                },
                 _ if submission_result.is_some() => submission_result.map(|result| result.outcome),
                 _ if delivery_error.is_some() => Some(AgentOutcome::Failed),
                 _ if pending.command_enter_sent && pending.deadline.is_some_and(|d| now < d) => {
@@ -125,6 +146,13 @@ impl super::AgentController {
                 },
                 None if host.tab_for_pane(pending.pane).is_none() => {
                     Some(AgentOutcome::TargetClosed)
+                },
+                // The old conversation ended first. The new one may still start.
+                None if pending.after_reset
+                    && host.agent_process_matches(pending.pane, &pending.kind)
+                    && pending.deadline.is_some_and(|deadline| now < deadline) =>
+                {
+                    None
                 },
                 None if !pending.session_ended => Some(AgentOutcome::TargetChanged),
                 None if host
@@ -233,6 +261,10 @@ impl super::AgentController {
             {
                 pending.enter_at = Some(enter.max(output + Duration::from_millis(100)));
             }
+            if status.is_none() && pending.after_reset && pending.enter_at.is_some() {
+                // Between two conversations. Press the submit key once the new one starts.
+                pending.enter_at = Some(now + pending.submit_delay.max(Duration::from_millis(50)));
+            }
             if outcome.is_none() && pending.enter_at.is_some_and(|enter| now >= enter) {
                 pending.enter_at = None;
                 if pending.command
@@ -278,7 +310,8 @@ impl super::AgentController {
                             )
                         } else {
                             pending.queued = mid_turn;
-                            let receipt = (mid_turn && pending.accept_steered && !pending.wait)
+                            let receipt = (pending.declared_reset
+                                || (mid_turn && pending.accept_steered && !pending.wait))
                                 .then(|| {
                                     let (tx, rx) = tokio::sync::oneshot::channel();
                                     pending.delivery = Some(rx);
@@ -326,6 +359,7 @@ impl super::AgentController {
                                             input_revision: pending.input_revision,
                                             deadline,
                                             session_ended: false,
+                                            declared: pending.declared_reset,
                                         },
                                     );
                                 }
@@ -335,6 +369,9 @@ impl super::AgentController {
                 }
             }
             if let Some(outcome) = outcome {
+                if outcome == AgentOutcome::CommandSent {
+                    self.note_declared_reset(host, &pending);
+                }
                 if pending.clear
                     && matches!(
                         outcome,
@@ -509,6 +546,29 @@ impl super::AgentController {
         let protected = self.protected_submissions();
         for mut pending in std::mem::take(&mut self.agent_controls) {
             if pending.pane != pane || pending.command {
+                keep.push(pending);
+                continue;
+            }
+            // A declared reset is answered by a conversation change or its own delivery. Other
+            // reports say nothing about it.
+            if pending.declared_reset
+                && !(parent
+                    && match event.hook.as_str() {
+                        "SessionStart" => pending.conversation != event.session_id,
+                        "SessionEnd" => pending.conversation == event.session_id,
+                        _ => false,
+                    })
+            {
+                keep.push(pending);
+                continue;
+            }
+            // The declared reset before this prompt ended the old conversation. The prompt waits
+            // for the next one.
+            if parent
+                && event.hook == "SessionEnd"
+                && event.session_id == pending.conversation
+                && pending.can_move()
+            {
                 keep.push(pending);
                 continue;
             }
@@ -887,6 +947,9 @@ impl super::AgentController {
             submit_receipt: false,
             waiting_report: None,
             command_resets: false,
+            declared_reset: false,
+            settle_at: None,
+            after_reset: false,
         });
         Some(Completion::Refresh)
     }
@@ -943,6 +1006,9 @@ impl super::AgentController {
             submit_receipt: false,
             waiting_report: None,
             command_resets: false,
+            declared_reset: false,
+            settle_at: None,
+            after_reset: false,
         });
         Some(Completion::Refresh)
     }

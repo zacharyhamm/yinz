@@ -245,7 +245,7 @@ impl Negotiated {
             completions: self.completions(command, worker)?,
         };
         if let PluginCommand::RegisterAgentProvider(provider) = command
-            && self.registers_environment()
+            && self.registers_new_fields()
         {
             let provider = Box::new(AgentProviderV2::project(provider)?);
             return self.message(command_id(kind), Message::Register(header, provider));

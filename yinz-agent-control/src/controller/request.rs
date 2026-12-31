@@ -653,6 +653,9 @@ impl super::AgentController {
                         submit_receipt: false,
                         waiting_report: None,
                         command_resets: false,
+                        declared_reset: false,
+                        settle_at: None,
+                        after_reset: false,
                     });
                     return None;
                 }

@@ -1578,7 +1578,7 @@ fn pi_requires_matching_prompt_conversation_and_turn() {
         ),
         Some(AgentOutcome::TargetChanged)
     );
-    assert!(is_conversation_reset("pi", "/new"));
+    assert!(is_conversation_reset("pi", None, "/new"));
     assert!(!is_command_prompt("pi", "/new"));
     for prompt in [
         "/reload",
@@ -2055,11 +2055,11 @@ fn web_slash_input_types_arbitrary_tokens_and_pastes_arguments() {
             "/new",
             "/clear",
         ] {
-            let (typed, pasted) = web_slash_input(kind, command).unwrap();
+            let (typed, pasted) = web_slash_input(kind, None, command).unwrap();
             assert_eq!(typed, command.as_bytes());
             assert!(pasted.is_empty());
             let text = format!("  {command} detailed arguments\nwith a second line\tand tab");
-            let (typed, pasted) = web_slash_input(kind, &text).unwrap();
+            let (typed, pasted) = web_slash_input(kind, None, &text).unwrap();
             assert_eq!(typed, command.as_bytes());
             assert_eq!(pasted, b" detailed arguments\nwith a second line\tand tab");
         }
@@ -2069,17 +2069,63 @@ fn web_slash_input_types_arbitrary_tokens_and_pastes_arguments() {
         ("pi", "\u{feff}/plan args"),
     ] {
         assert_eq!(
-            web_slash_input(kind, text).unwrap(),
+            web_slash_input(kind, None, text).unwrap(),
             (b"/plan".to_vec(), b" args".to_vec())
         );
     }
     for kind in ["agy", "muse", "custom"] {
-        assert!(web_slash_input(kind, "/plan")
+        assert!(web_slash_input(kind, None, "/plan")
             .unwrap_err()
             .contains("unsupported"));
     }
-    assert!(web_slash_input("codex", "/").is_err());
-    assert!(web_slash_input("claude", "ordinary text").is_err());
+    assert!(web_slash_input("codex", None, "/").is_err());
+    assert!(web_slash_input("claude", None, "ordinary text").is_err());
+}
+
+#[test]
+fn declared_slash_commands_and_resets_extend_only_their_provider() {
+    let input = AgentInput {
+        newline: "\r".into(),
+        slash_commands: true,
+        reset_command: Some("/session new".into()),
+        ..Default::default()
+    };
+    let slash = |text| web_slash_input("custom", Some(&input), text);
+    assert_eq!(
+        slash(" /review one\ntwo ").unwrap(),
+        (b"/review".to_vec(), b" one\rtwo".to_vec())
+    );
+    // The reset is typed whole. Anything longer is an ordinary command.
+    assert_eq!(
+        slash("/session new").unwrap(),
+        (b"/session new".to_vec(), vec![])
+    );
+    assert_eq!(
+        slash("/session new x").unwrap(),
+        (b"/session".to_vec(), b" new x".to_vec())
+    );
+    assert!(slash("/").is_err());
+    assert!(slash("text").is_err());
+
+    assert!(is_conversation_reset(
+        "custom",
+        Some(&input),
+        "/session new"
+    ));
+    assert!(!is_command_with_input(
+        "custom",
+        Some(&input),
+        "/session new"
+    ));
+    for text in ["/session new x", " /session new", "/new", "/clear"] {
+        assert!(!is_conversation_reset("custom", Some(&input), text));
+        assert!(is_command_with_input("custom", Some(&input), text));
+    }
+    let undeclared = AgentInput::default();
+    assert!(!is_conversation_reset("custom", Some(&undeclared), "/new"));
+    assert!(web_slash_input("custom", Some(&undeclared), "/review")
+        .unwrap_err()
+        .contains("unsupported"));
 }
 
 #[test]

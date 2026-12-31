@@ -21,7 +21,7 @@ mod permission;
 mod pick_request_reply;
 mod positions;
 pub mod postcard;
-mod provider_environment;
+mod provider_fields;
 mod reply;
 pub mod reply_models;
 mod reply_shape;
@@ -48,7 +48,7 @@ pub use pick_request_reply::{decode_pick_request_reply, encode_pick_request_repl
 pub use positions::{
     has_typed_reply, is_compact_command_byte_path, is_event_byte_path, is_reply_byte_path,
 };
-pub use provider_environment::{prepare_provider_event, PROVIDER_ENVIRONMENT};
+pub use provider_fields::{prepare_provider_event, PROVIDER_FIELDS};
 pub use reply::{
     decode_reply, decode_typed_reply, encode_host_reply, encode_reply, encode_typed_reply,
     SuccessReply,

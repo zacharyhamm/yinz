@@ -267,7 +267,8 @@ agy's prompt ID.
 To reset an idle conversation, submit exactly `/clear` to Claude or
 `/new` to Codex or Pi. After `target_changed`, wait for idle and save
 the new conversation ID. Other builtin slash commands and Claude or Pi
-`!` shell input require deliberate terminal interaction.
+`!` shell input require deliberate terminal interaction. A plugin agent
+resets with the command [it declares](#slash-commands-and-resets), if any.
 
 ### Automatic draft replacement
 
@@ -303,6 +304,7 @@ yinz agent wait terminal_7 --submission review-1 \
 | `failed`, `interrupted` | Check what ran. Manual input can interrupt `prompt --wait` while the turn continues. |
 | `timed_out` | Observation ended. Wait again by ID. |
 | `steered` | Sent mid-turn without confirmed acceptance. |
+| `command_sent` | A plugin agent's reset command was typed, but no new conversation was reported. Acceptance is unknown. |
 | `target_changed`, `target_closed` | The original identity or pane is gone. |
 | `target_not_found`, `not_agent`, `target_exited` | Lookup failed, the pane lacks an agent record or the process exited. |
 | `status_unavailable` | Evidence or history is missing. |
@@ -824,6 +826,38 @@ To register a provider at runtime, load a shared plugin with
 `permissions "RunCommands"` and send `RegisterAgentProvider` or
 `RegisterProjectProvider`. Project providers are runtime-only.
 Reload and unload remove that generation's registrations.
+
+#### Slash commands and resets
+
+Yinz pastes prompts to a plugin agent and refuses its slash commands,
+unless `input` declares how the agent takes them. Both fields are optional.
+
+| Field | Meaning |
+|---|---|
+| `slash_commands` | `true` lets the [web app](WEB.md#slash-commands) send `/command arguments`. Yinz types the name, then pastes the arguments with the declared `newline`. |
+| `reset_command` | The exact text that starts a new conversation in place, such as `/new`. Up to 128 bytes on one line, without surrounding spaces. |
+
+```json
+{
+  "kind": "demo-agent",
+  "executable": "demo-agent",
+  "input": {"slash_commands": true, "reset_command": "/new"}
+}
+```
+
+Neither uses `paste_prefix`. `yinz agent prompt` accepts the exact reset
+command at idle and still refuses other text that starts with a command
+prefix. Sending the reset from the web app also needs `slash_commands`.
+
+From the CLI, a reset returns `target_changed` when the agent reports a new
+conversation or the end of the old one. Without such a report it returns
+`command_sent` two seconds after the submit key is delivered, or at the
+request's deadline if that is sooner. The CLI exits with 1 for both.
+
+Some agents report a new conversation only with its first prompt. After
+`command_sent`, send the next prompt with the old conversation ID. It follows
+the agent into the new conversation once, and only a report of that prompt's
+own text acknowledges it. Nothing queues behind a reset.
 
 #### Options in the environment
 
