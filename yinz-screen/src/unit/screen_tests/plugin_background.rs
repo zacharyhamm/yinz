@@ -10,13 +10,13 @@ use yinz_types::agent::provider::{register, unregister_owner, AgentInput, AgentP
 use yinz_types::agent::{hook_outcome, AgentHook, AgentState, HookOutcome};
 
 /// A provider that is not built in, registered until the test ends.
-struct Provider {
+pub(super) struct Provider {
     kind: &'static str,
     owner: u64,
 }
 
 impl Provider {
-    fn new(kind: &'static str, owner: u64, input: Option<AgentInput>) -> Self {
+    pub(super) fn new(kind: &'static str, owner: u64, input: Option<AgentInput>) -> Self {
         register(
             owner,
             AgentProvider {

@@ -24546,7 +24546,8 @@ mod mid_turn_providers;
 
 #[test]
 fn session_usage_tracks_only_the_live_plugin_conversation() {
-    const KIND: &str = "demo-agent";
+    const KIND: &str = "screen-session-usage-test";
+    let _provider = super::plugin_background::Provider::new(KIND, 70_106, None);
     let (mut screen, _messages, _writes) = setup(KIND);
     let (sender, plugins) = channels::unbounded();
     screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(sender));

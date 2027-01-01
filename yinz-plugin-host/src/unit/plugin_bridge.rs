@@ -640,6 +640,7 @@ fn status_bar_session_usage_survives_builtin_delivery() {
         ..Default::default()
     };
     pane.focus.is_focused = true;
+    pane.process.agent = Some(agent_proto::agents::registered_agent("demo-agent", None));
     let position = tab.position;
     bar.update(&Event::TabUpdate(vec![tab])).unwrap();
     for usage in [
