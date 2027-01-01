@@ -3724,9 +3724,9 @@ pub enum PluginCommand {
         from: PathBuf,
         to: PathBuf,
     },
-    /// Grant `permissions` to the plugin at `plugin_url` ahead of it asking, as if the user had
-    /// answered its prompt. Builtins only: this is how a plugin that authors other plugins
-    /// carries the user's approval of the source over to the permissions that source asks for.
+    /// Kept only for wire compatibility. The host rejects this command for all callers,
+    /// including builtins. Declare permissions in the target plugin's `plugin.kdl`,
+    /// then reload the plugin.
     GrantPluginPermissions {
         plugin_url: String,
         permissions: Vec<PermissionType>,

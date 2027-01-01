@@ -292,8 +292,9 @@ pub fn command_permission(kind: CommandType) -> Option<PermissionType> {
         | CommandType::EditConfiguration
         | CommandType::Reconfigure => PermissionType::Reconfigure,
         CommandType::ChangeHostFolder => PermissionType::FullHdAccess,
-        // Nominal: the handler refuses anything that is not a builtin, and a builtin is never
-        // asked. Listed so that the command is not permissionless on paper.
+        // This mapping is nominal. The command remains only for wire compatibility.
+        // The host rejects it for all callers, including builtins, before checking permissions.
+        // Edit the target plugin's plugin.kdl and reload the plugin to change its permissions.
         CommandType::GrantPluginPermissions => PermissionType::ChangeApplicationState,
         CommandType::TestPlugin | CommandType::CancelPluginTest => PermissionType::AuthorPlugins,
         CommandType::ProjectConfigRead
