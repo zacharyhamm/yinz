@@ -28,14 +28,18 @@ pub struct SessionCost {
     pub estimated: bool,
 }
 
-// Keep cost opaque until the counts have passed, even for numbers outside JSON Value's range.
 #[derive(Deserialize)]
-struct Counts<'a> {
+struct Counts {
     total_tokens: Option<u64>,
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
     cached_input_tokens: Option<u64>,
     reasoning_tokens: Option<u64>,
+}
+
+// Parse separately so duplicate cost keys invalidate only the price.
+#[derive(Deserialize)]
+struct Pricing<'a> {
     #[serde(borrow)]
     cost: Option<&'a RawValue>,
 }
@@ -51,7 +55,6 @@ impl SessionUsage {
             output_tokens,
             cached_input_tokens,
             reasoning_tokens,
-            cost,
         } = serde_json::from_str(json).ok()?;
         let total_tokens = match (input_tokens, output_tokens, total_tokens) {
             (Some(input), Some(output), total) => {
@@ -67,7 +70,9 @@ impl SessionUsage {
         if cached_input_tokens > input_tokens || reasoning_tokens > output_tokens {
             return None;
         }
-        let cost = cost
+        let cost = serde_json::from_str::<Pricing>(json)
+            .ok()
+            .and_then(|pricing| pricing.cost)
             .filter(|raw| raw.get().starts_with('{'))
             .and_then(|raw| serde_json::from_str::<SessionCost>(raw.get()).ok())
             .filter(|c| {

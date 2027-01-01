@@ -876,6 +876,16 @@ fn session_usage_is_checked_independently_of_stop() {
 }
 
 #[test]
+fn session_usage_repeated_cost_keeps_valid_counts() {
+    let raw = r#"{"hook_event_name":"Stop","session_id":"root","session_usage":{"total_tokens":7,"cost":null,"cost":{"micros":20,"currency":"USD","estimated":true}}}"#;
+    let hook = AgentHook::from_json(raw).unwrap();
+    assert_eq!(hook.state_for("demo-agent"), Some(crate::AgentState::Idle));
+    let usage = hook.session_usage().unwrap();
+    assert_eq!(usage.total_tokens, 7);
+    assert_eq!(usage.cost, None);
+}
+
+#[test]
 fn session_usage_requires_a_root_and_preserves_explicit_zero() {
     let usage = json!({"input_tokens":2,"output_tokens":0,"cached_input_tokens":1,"reasoning_tokens":0,
         "cost":{"micros":0,"currency":"USD","estimated":false}});

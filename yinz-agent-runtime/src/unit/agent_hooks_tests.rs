@@ -1483,6 +1483,10 @@ fn session_usage_duplicates_do_not_change_stop_or_revive_rejected_values() {
             None,
         ),
         (
+            r#""session_usage":{"total_tokens":155,"cost":null,"cost":{"micros":20,"currency":"USD","estimated":true}}"#,
+            Some(155),
+        ),
+        (
             r#""session_usage":{"total_tokens":7,"cost":{"micros":-1,"micros":20,"currency":"USD","estimated":true}}"#,
             Some(7),
         ),
