@@ -1800,6 +1800,50 @@ fn recent_prompts_search_the_whole_archive() {
     // The agent kind matches, but not the rest of the run id.
     assert_eq!(found("claude", 2), newest);
     assert_eq!(found("recent", 5), [""; 0]);
+    // Words match in any order, and a word of the agent kind narrows the others.
+    assert_eq!(found(" here  find ", 5), ["Find the NEEDLE here"]);
+    assert_eq!(found("cachée UNE", 5), ["Une AIGUILLE CACHÉE"]);
+    assert_eq!(found("claude needle", 5), ["Find the NEEDLE here"]);
+    assert_eq!(found("needle done", 5), [""; 0]);
+}
+
+#[test]
+fn prompt_text_is_the_whole_prompt_without_its_envelope() {
+    let envelope = "<task-notification>\n<status>completed</status>\n</task-notification>";
+    let long = format!("first line\n{}\nlast line", "word ".repeat(5_000));
+    let backend = with_prompts(vec![
+        prompt(1, &format!("{envelope}\n\n{long}"), Some(1)),
+        prompt(2, "again", Some(2)),
+        prompt(3, "again", Some(3)),
+        entry(4, RunEntryKind::Message, "a reply", 4),
+    ]);
+
+    let recent = recent_prompts(&backend, "", 5).unwrap();
+
+    assert_eq!(recent.len(), 2);
+    for listed in &recent {
+        assert_eq!(
+            prompt_text(&backend, listed.id).unwrap().as_deref(),
+            Some(&*listed.text)
+        );
+    }
+    assert_eq!(&*recent[1].text, long);
+    // Only prompts are served by id.
+    let reply = backend
+        .fetch(&FetchRequest::entity(rows::ENTRY_ENTITY).filter(Pred::eq("text", "a reply")))
+        .unwrap();
+    let Some(DataValue::Int(reply)) = reply.get(&reply.rows[0], "id").cloned() else {
+        panic!("the reply has no id");
+    };
+    assert_eq!(prompt_text(&backend, reply).unwrap(), None);
+    assert_eq!(prompt_text(&backend, i64::MAX).unwrap(), None);
+}
+
+#[test]
+fn snippets_show_the_first_word_of_a_query_that_appears() {
+    let text = format!("{} needle {}", "x ".repeat(500), "y ".repeat(500));
+    assert!(snippet(&text, "absent needle").contains("needle"));
+    assert!(snippet(&text, "absent missing").starts_with("x x"));
 }
 
 #[test]

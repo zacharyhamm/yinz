@@ -135,7 +135,7 @@ impl Routes {
         self.rejected(request, 400, "invalid", Some(message));
     }
 }
-fn standard_routes() -> [(WebRequest, &'static str, Option<&'static str>); 27] {
+fn standard_routes() -> [(WebRequest, &'static str, Option<&'static str>); 28] {
     let submission = json!({"agent":agent(),"submission_id":"retry"});
     let launch_submission = json!({"agent":agent(),"submission_id":format!("{TOKEN}.retry")});
     let only_agent = json!({"agent":agent()});
@@ -168,6 +168,11 @@ fn standard_routes() -> [(WebRequest, &'static str, Option<&'static str>); 27] {
             Some("required field is missing"),
         ),
         (get("/api/prompts", &[]), "prompts", None),
+        (
+            get("/api/prompts/text", &[("id", "7")]),
+            "prompt_text",
+            Some("required field is missing"),
+        ),
         (
             get("/api/agent/launch-choices", &[("project", "p")]),
             "launch_choices",

@@ -1,7 +1,7 @@
 // Bottom composer and submission retry UI, driven by submission.js.
 import { KEYS, describeError } from '../api.js';
 import { recordView, MOVED_TEXT, STEERED_TEXT, targetKey, UNKNOWN_TEXT } from '../submission.js';
-import { APPLE, html, useState, useEffect, useLayoutEffect, useMemo, useRef, cx, Loading } from './ui.js';
+import { APPLE, html, useState, useEffect, useLayoutEffect, useMemo, useRef, cx } from './ui.js';
 import { Sheet } from './sheets.js';
 
 function useSubmissions(env) {
@@ -15,6 +15,9 @@ const DOUBLE_PRESS_MS = 500;
 // When a button last put text into the prompt box or retried, and gave the box the focus: a
 // second press then lands there. An edit resets it.
 let insertedAt = -Infinity;
+/** Whether a click is a finger's tap. Focusing a text box then opens the on-screen keyboard. */
+const tapped = (event) => event?.type === 'click' && event.detail > 0
+  && (event.pointerType ? event.pointerType === 'touch' : !window.matchMedia('(pointer: fine)').matches);
 const CHORD = APPLE ? 'Cmd+Enter' : 'Ctrl+Enter';
 // For a browser that does not store the choice below.
 let sendKeyChoice = null;
@@ -55,25 +58,52 @@ function FullText({ text }) {
 }
 
 // A pause in typing this long asks the host, which searches every stored prompt.
-const FILTER_DELAY_MS = 200;
+const FILTER_DELAY_MS = 120;
 // The host refuses a URL query over 2048 bytes. A character can encode to nine.
 const FILTER_LENGTH = 200;
+
+/** The words of a filter. The host looks for each of them too, in any order. */
+function wordsOf(filter) {
+  return filter.toLowerCase().split(/\s+/).filter(Boolean);
+}
+
+/** A listed prompt on one line. The host sends a long one as a `preview` without its `text`. */
+function lineOf(prompt) {
+  return (prompt.text ?? prompt.preview).replace(/\s+/g, ' ').trim();
+}
+
+/** `text` with the filter's words marked. One letter would mark most of it. */
+function Marked({ text, words }) {
+  const long = words.filter((word) => word.length > 1).sort((a, b) => b.length - a.length);
+  if (!long.length) return text;
+  const found = new RegExp(`(${long.map((word) => word.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&')).join('|')})`, 'gi');
+  return text.split(found).map((part, i) => i % 2 ? html`<mark>${part}</mark>` : part);
+}
 
 /**
  * Past prompts with a live filter. The host returns only the newest matches, so each
  * filter asks again. Until it answers, or if it fails, the prompts already here are filtered.
- * The request belongs to the picker: closing its sheet or inspector tab, or switching agents,
- * aborts it. Rows are keyed by text, so an answer cannot put another prompt under a press or
- * the focus.
+ * A long prompt is listed by a preview, and choosing it loads the rest. Both requests belong
+ * to the picker: closing its sheet or inspector tab, or switching agents, aborts them. Rows are
+ * keyed by prompt, so an answer cannot put another one under a press or the focus.
  */
-export function PromptsPicker({ env, onPick }) {
+export function PromptsPicker({ env, onPick, autofocus = true }) {
   // `query` is the filter that `error`, or else `prompts`, answers. `newest` is the last
-  // unfiltered answer, which a search must not discard.
-  const [state, setState] = useState({ query: null, prompts: [], newest: [], error: null });
+  // unfiltered answer, which a search must not discard. `more` tells of older matches.
+  const [state, setState] = useState({ query: null, prompts: [], newest: [], more: false, error: null });
   const [filter, setFilter] = useState('');
+  // The long prompt that was chosen: { id }, and then { id, error } if it did not load.
+  const [chosen, setChosen] = useState(null);
+  const input = useRef(null);
+  const list = useRef(null);
+  const reading = useRef(null);
+  // The agent can start a new conversation while a prompt loads.
+  const picked = useRef(onPick);
+  picked.current = onPick;
   const query = filter.trim();
+  const words = useMemo(() => wordsOf(query), [query]);
   const loading = state.query !== query;
-  const error = loading ? null : state.error;
+  const error = chosen?.error ?? (loading ? null : state.error);
   useEffect(() => {
     const controller = new AbortController();
     const read = () => env.api.get(`/api/prompts${query ? `?query=${encodeURIComponent(query)}` : ''}`, { signal: controller.signal }).then((r) => {
@@ -82,53 +112,115 @@ export function PromptsPicker({ env, onPick }) {
         setState((last) => ({ ...last, query, error: describeError(r) }));
         return;
       }
-      const prompts = r.data && Array.isArray(r.data.prompts) ? r.data.prompts.filter((p) => p && typeof p.text === 'string') : [];
-      setState((last) => ({ query, prompts, newest: query ? last.newest : prompts, error: null }));
+      const prompts = Array.isArray(r.data?.prompts) ? r.data.prompts.filter((p) => typeof (p?.text ?? p?.preview) === 'string') : [];
+      setState((last) => ({ query, prompts, newest: query ? last.newest : prompts, more: r.data?.more === true, error: null }));
     });
     const timer = query ? setTimeout(read, FILTER_DELAY_MS) : null;
     if (!query) read();
     return () => { clearTimeout(timer); controller.abort(); };
   }, [query]);
+  useEffect(() => () => reading.current?.abort(), []);
   const shown = useMemo(() => {
-    if (!loading && !error) return state.prompts;
-    const q = query.toLowerCase();
-    const newest = new Set(state.newest.map((p) => p.text));
-    const loaded = [...state.newest, ...state.prompts.filter((p) => !newest.has(p.text))];
-    return loaded.filter((p) => p.text.toLowerCase().includes(q) || String(p.description || '').toLowerCase().includes(q));
+    if (!loading && !state.error) return state.prompts;
+    const newest = new Set(state.newest.map((p) => p.id));
+    const loaded = [...state.newest, ...state.prompts.filter((p) => !newest.has(p.id))];
+    return loaded.filter((p) => {
+      const text = `${lineOf(p)}\n${p.description || ''}`.toLowerCase();
+      return words.every((word) => text.includes(word));
+    });
   }, [query, state]);
+
+  function change(value) {
+    setChosen((last) => last?.error ? null : last);
+    setFilter(value);
+  }
+  async function choose(prompt) {
+    if (chosen?.id === prompt.id && !chosen.error) return;
+    reading.current?.abort();
+    if (typeof prompt.text === 'string') {
+      onPick(prompt.text);
+      return;
+    }
+    const controller = new AbortController();
+    reading.current = controller;
+    setChosen({ id: prompt.id });
+    const r = await env.api.get(`/api/prompts/text?id=${encodeURIComponent(prompt.id)}`, { signal: controller.signal });
+    if (controller.signal.aborted) return;
+    if (r.ok && typeof r.data?.text === 'string') {
+      setChosen(null);
+      picked.current(r.data.text);
+    } else setChosen({ id: prompt.id, error: describeError(r.ok ? { kind: 'malformed' } : r) });
+  }
+  // Enter and the arrows go from the filter to the results. On a touch screen Enter puts the
+  // keyboard away instead, which uncovers them.
+  function onFilterKey(event) {
+    if (event.isComposing || event.keyCode === 229 || (event.key !== 'Enter' && event.key !== 'ArrowDown')) return;
+    event.preventDefault();
+    if (event.key === 'Enter' && !window.matchMedia('(pointer: fine)').matches) input.current.blur();
+    else list.current.querySelector('.prompt-item')?.focus();
+  }
+  function onListKey(event) {
+    // A held Enter that came from the filter must not also choose.
+    if (event.key === 'Enter' && event.repeat) event.preventDefault();
+    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+    event.preventDefault();
+    const items = [...list.current.querySelectorAll('.prompt-item')];
+    const next = items.indexOf(document.activeElement) + (event.key === 'ArrowDown' ? 1 : -1);
+    if (next < 0) input.current.focus();
+    else items[next]?.focus();
+  }
+  const count = `${shown.length} ${query ? shown.length === 1 ? 'match' : 'matches' : shown.length === 1 ? 'prompt' : 'prompts'}`;
+  const busy = chosen && !chosen.error ? 'Loading the prompt…' : !loading ? null : query ? 'Searching…' : 'Loading past prompts…';
+  const status = busy ?? (error ? null
+    : !shown.length ? query ? 'No matching prompts.' : 'No past prompts yet.'
+      : !state.more ? count
+        : query ? `Newest ${count}. Add a word to narrow them.` : `Newest ${count}. Filter to search all.`);
   return html`<div class="prompts-picker">
-    <label class="field">
-      <span class="field-label">Filter</span>
-      <input type="search" id="prompts-filter" class="input" value=${filter} autocomplete="off" maxlength=${FILTER_LENGTH} data-autofocus
-        onInput=${(e) => setFilter(e.currentTarget.value)} />
-    </label>
-    ${error ? html`<p class="error-text" role="alert">${error}</p>` : null}
-    ${!loading && !error && !shown.length ? html`<p class="empty">No matching prompts.</p>` : null}
-    <ul class="prompt-list">
-      ${shown.map((p) => html`<li key=${p.text}>
-        <button type="button" class="prompt-item" onClick=${() => onPick(p.text)}>
-          <span class="prompt-text">${preview(p.text)}</span>
+    <div class="prompts-head">
+      <div class="prompts-search">
+        <label class="visually-hidden" for="prompts-filter">Filter past prompts</label>
+        <input type="search" id="prompts-filter" class="input" ref=${input} value=${filter} maxlength=${FILTER_LENGTH}
+          data-autofocus=${autofocus ? true : null} placeholder="Filter past prompts"
+          autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="search"
+          onInput=${(e) => change(e.currentTarget.value)} onKeyDown=${onFilterKey} />
+        ${filter ? html`<button type="button" class="icon-button" id="prompts-clear" aria-label="Clear filter"
+          onClick=${() => { change(''); input.current.focus(); }}>✕</button>` : null}
+      </div>
+      <div class=${cx('prompts-status', busy && 'loading')} role="status">
+        ${busy ? html`<span class="spinner" aria-hidden="true"></span>` : null}<span class="loading-text">${status}</span></div>
+      ${error ? html`<p class="error-text" role="alert">${error}</p>` : null}
+    </div>
+    <ul class="prompt-list" ref=${list} onKeyDown=${onListKey}>
+      ${shown.map((p) => html`<li key=${p.id}>
+        <button type="button" class="prompt-item" aria-busy=${chosen?.id === p.id && !chosen.error ? 'true' : null} onClick=${() => choose(p)}>
+          <span class="prompt-text"><${Marked} text=${lineOf(p)} words=${words} /></span>
           ${p.description ? html`<span class="prompt-desc">${String(p.description)}</span>` : null}
         </button>
       </li>`)}
     </ul>
-    ${loading ? html`<${Loading} label="Loading past prompts…" />` : null}
   </div>`;
 }
 
-function PromptsSheet({ env, onPick, onClose }) {
-  return html`<${Sheet} id="sheet-prompts" title="Past prompts" onClose=${onClose} wide=${true}>
-    <${PromptsPicker} env=${env} onPick=${onPick} />
+function PromptsSheet({ env, onPick, onClose, autofocus }) {
+  return html`<${Sheet} id="sheet-prompts" title="Past prompts" onClose=${onClose} wide=${true} tall=${true}>
+    <${PromptsPicker} env=${env} onPick=${onPick} autofocus=${autofocus} />
   <//>`;
 }
 
-/** Append a past prompt to the target's draft on its own line. */
-export function appendPrompt(env, target, text) {
+// The draft that a past prompt last replaced: { key, draft, text }. Undo can bring it back
+// while the box still holds that prompt as it was.
+let replaced = null;
+
+/** Put a past prompt in the target's prompt box in place of the draft. */
+export function replaceDraft(env, target, text) {
   if (!target) return;
   insertedAt = performance.now();
-  const rec = env.submissions.get(target);
-  const draft = rec ? rec.draft : '';
-  env.submissions.setDraft(target, draft.trim() ? `${draft}\n${text}` : text);
+  const key = targetKey(target);
+  const draft = env.submissions.get(target)?.draft ?? '';
+  // Trying one prompt after another keeps the user's own text.
+  const own = replaced?.key === key && replaced.text === draft ? replaced.draft : draft;
+  replaced = own.trim() && own !== text ? { key, draft: own, text } : null;
+  env.submissions.setDraft(target, text);
 }
 
 /**
@@ -225,7 +317,8 @@ export function focusPromptOnArrival() {
  */
 export function Composer({ env, live, target, enabled, onTargetChanged, desktop = false, inspectorPrompts = null, onPromptsSheet, onEdit, onSend, seen, showsQueued = false }) {
   useSubmissions(env);
-  const [prompts, setPrompts] = useState(false);
+  // The open sheet of past prompts: { autofocus }.
+  const [prompts, setPrompts] = useState(null);
   // The drawer closes on an outside pointerdown, before ☰'s click runs. A
   // pointer click uses the state seen at its pointerdown; a keyboard click
   // (detail 0) reads the live state. Each click consumes the snapshot.
@@ -257,9 +350,7 @@ export function Composer({ env, live, target, enabled, onTargetChanged, desktop 
   // next words typed. After a tap, that would open the on-screen keyboard.
   function sent(event) {
     onSend?.();
-    const tap = event?.type === 'click' && event.detail > 0
-      && (event.pointerType ? event.pointerType === 'touch' : !window.matchMedia('(pointer: fine)').matches);
-    if (!tap) document.getElementById('composer-input')?.focus({ preventScroll: true });
+    if (!tapped(event)) document.getElementById('composer-input')?.focus({ preventScroll: true });
   }
   async function send(event) {
     setProblem(null);
@@ -303,9 +394,17 @@ export function Composer({ env, live, target, enabled, onTargetChanged, desktop 
     onEdit?.();
   }
   function pick(text) {
-    setPrompts(false);
-    appendPrompt(env, target, text);
+    setPrompts(null);
+    replaceDraft(env, target, text);
     onEdit?.();
+  }
+  function undoReplace(event) {
+    const { draft: own } = replaced;
+    replaced = null;
+    insertedAt = performance.now();
+    env.submissions.setDraft(target, own);
+    onEdit?.();
+    if (!tapped(event)) document.getElementById('composer-input')?.focus({ preventScroll: true });
   }
   function putBack() {
     insertedAt = performance.now();
@@ -316,7 +415,8 @@ export function Composer({ env, live, target, enabled, onTargetChanged, desktop 
   function openPrompts(event) {
     const press = promptsPress.current;
     promptsPress.current = null;
-    if (!inspectorPrompts) setPrompts(true);
+    // The keyboard would cover half of the list before anything is read.
+    if (!inspectorPrompts) setPrompts({ autofocus: !tapped(event) });
     else inspectorPrompts.toggle(event.detail > 0 && press !== null ? press : inspectorPrompts.shown);
   }
   const blocked = !target || !enabled || !canPrompt;
@@ -340,6 +440,7 @@ export function Composer({ env, live, target, enabled, onTargetChanged, desktop 
       : refusal.draft !== draft || refusal.reason !== sendProblem ? null
         : sending ? `This message is not sent yet. Press ${sendKey} again when the last one is delivered.`
           : `Not sent. ${sendProblem}`;
+  const undo = !note && !blocked && replaced && replaced.key === targetKey(target) && replaced.text === draft;
   // A failed attempt's own text returns to a blank box. Beside newer text it stays here.
   const failure = view.state === 'incompatible' || (rec?.pending && !rec.lastFailure?.text) ? null : rec?.lastFailure;
   const refused = failure?.text ? html`<p class="hint">This message was not sent. It is kept here because the prompt box has newer text.</p>
@@ -407,9 +508,10 @@ export function Composer({ env, live, target, enabled, onTargetChanged, desktop 
     ${sending ? html`<p class=${desktop ? 'visually-hidden' : 'submission-panel submission-sending'} id="submission-sending" role="status">${SENDING_TEXT}</p>` : null}
     ${reason ? html`<p class="composer-reason" id="composer-reason">${reason}</p>` : null}
     ${problem && problem !== sendProblem ? html`<p class="composer-reason error-text" role="alert">${problem}</p>` : null}
-    <p class="composer-note" id="composer-note" role="status">${note}</p>
+    <p class="composer-note" id="composer-note" role="status">${undo
+      ? html`The past prompt replaced your draft. <button type="button" class="link-button" id="composer-undo" onClick=${undoReplace}>Undo</button>` : note}</p>
     <div class="composer-row">
-      <button type="button" class="icon-button" id="composer-prompts" aria-label="Past prompts"
+      <button type="button" class="icon-button" id="composer-prompts" aria-label="Past prompts" title="Past prompts"
         aria-haspopup=${inspectorPrompts ? null : 'dialog'} aria-controls=${inspectorPrompts ? 'detail-inspector' : null}
         aria-expanded=${inspectorPrompts ? String(inspectorPrompts.shown) : null} disabled=${blocked}
         aria-disabled=${inspectorPrompts?.blocked ? 'true' : null}
@@ -433,6 +535,6 @@ export function Composer({ env, live, target, enabled, onTargetChanged, desktop 
         <span>${sendKey}</span><span>sends</span></button>` : null}
     </div>
     ${guidance ? html`<span class="visually-hidden" id="composer-keys">${sendKey} sends. ${newlineKey} adds a line.</span>` : null}
-    ${promptsSheet ? html`<${PromptsSheet} env=${env} onPick=${pick} onClose=${() => setPrompts(false)} />` : null}
+    ${promptsSheet ? html`<${PromptsSheet} env=${env} onPick=${pick} autofocus=${prompts.autofocus} onClose=${() => setPrompts(null)} />` : null}
   </div>`;
 }

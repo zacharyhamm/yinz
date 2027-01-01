@@ -1142,7 +1142,15 @@ fn web_builtin_production_http() {
     let empty = call_ok(addr, "GET", "/api/agents", &token, "");
     assert_eq!(empty["session"], session.session_name());
     assert!(empty["agents"].is_array(), "{empty}");
-    assert!(call_ok(addr, "GET", "/api/prompts", &token, "")["prompts"].is_array());
+    assert_eq!(
+        call_ok(addr, "GET", "/api/prompts?query=retained", &token, ""),
+        json!({"prompts": [], "more": false})
+    );
+    // The archive's first entry is a reply, and only prompts are served by id.
+    assert_eq!(
+        call(addr, "GET", "/api/prompts/text?id=1", Some(&token), "").error_code(404),
+        "not_found"
+    );
     let head = call(addr, "HEAD", "/api/agents", Some(&token), "");
     assert_eq!(head.status, 200, "{head}");
     assert!(head.body.is_empty(), "{head}");

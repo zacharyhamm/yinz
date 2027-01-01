@@ -36,11 +36,38 @@ function keepFocus(event) {
   event.preventDefault();
 }
 
-export function Sheet({ id, title, onClose, children, footer, wide = false, inactive = false, opener, fallbackFocusRef }) {
+/**
+ * Keep the layer of a `tall` sheet on the part of the page that the on-screen keyboard leaves
+ * visible. Browsers lay fixed elements out behind it, where the end of a list cannot be reached.
+ * CSP disallows inline styles.
+ */
+function useVisibleViewport(tall) {
+  useLayoutEffect(() => {
+    const viewport = window.visualViewport;
+    if (!tall || !viewport || !('adoptedStyleSheets' in document)) return undefined;
+    const sheet = new CSSStyleSheet();
+    document.adoptedStyleSheets.push(sheet);
+    // A pinch zoom also shows less of the page, and must not change its layout.
+    const measure = () => sheet.replaceSync(viewport.scale > 1.01 ? ''
+      : `.sheet-layer-tall { --visible-top: ${viewport.offsetTop}px; --visible-height: ${viewport.height}px; }`);
+    viewport.addEventListener('resize', measure);
+    viewport.addEventListener('scroll', measure);
+    measure();
+    return () => {
+      viewport.removeEventListener('resize', measure);
+      viewport.removeEventListener('scroll', measure);
+      document.adoptedStyleSheets = document.adoptedStyleSheets.filter((candidate) => candidate !== sheet);
+    };
+  }, [tall]);
+}
+
+/** `tall` keeps the height whatever the content, and above the on-screen keyboard. */
+export function Sheet({ id, title, onClose, children, footer, wide = false, tall = false, inactive = false, opener, fallbackFocusRef }) {
   const panel = useRef(null);
   const titleId = `${id}-title`;
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
+  useVisibleViewport(tall);
   useLayoutEffect(() => {
     const active = document.activeElement;
     const returnFocus = opener || (active && active !== document.body ? active : lastActivated);
@@ -93,9 +120,9 @@ export function Sheet({ id, title, onClose, children, footer, wide = false, inac
       }
     };
   }, []);
-  return html`<div class="sheet-layer" inert=${inactive}>
+  return html`<div class=${cx('sheet-layer', tall && 'sheet-layer-tall')} inert=${inactive}>
     <div class="sheet-backdrop" data-testid="sheet-backdrop" onMouseDown=${keepFocus} onClick=${() => closeRef.current()}></div>
-    <div class=${cx('sheet', wide && 'sheet-wide')} id=${id} role="dialog" aria-modal=${inactive ? null : 'true'} aria-labelledby=${titleId} tabindex="-1" ref=${panel}>
+    <div class=${cx('sheet', wide && 'sheet-wide', tall && 'sheet-tall')} id=${id} role="dialog" aria-modal=${inactive ? null : 'true'} aria-labelledby=${titleId} tabindex="-1" ref=${panel}>
       <div class="sheet-head">
         <h2 class="sheet-title" id=${titleId}>${title}</h2>
         <button type="button" class="sheet-close icon-button" aria-label="Close" onClick=${() => closeRef.current()}>✕</button>

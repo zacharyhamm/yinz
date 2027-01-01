@@ -328,6 +328,11 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
   animation: sheet-in 0.18s ease-out;
 }
 .sheet-wide { max-width: 860px; }
+/* sheets.js measures what the on-screen keyboard leaves visible. */
+.sheet-layer-tall { top: var(--visible-top, 0px); bottom: auto; height: var(--visible-height, 100%); }
+/* Up to the sheet's ordinary limit, so a filter inside keeps its place as its results change. */
+.sheet-tall { height: 100%; }
+.sheet-tall > .sheet-body { flex: 1; min-height: 0; padding-top: 8px; }
 .sheet-head { display: flex; align-items: center; gap: 8px; padding: 8px 8px 8px 16px; border-bottom: 1px solid var(--border); }
 .sheet-title { flex: 1; font-size: 18px; overflow-wrap: anywhere; }
 .sheet-body { padding: 12px 16px; overflow-y: auto; overscroll-behavior: contain; display: grid; gap: 12px; align-content: start; }
@@ -780,12 +785,33 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 .submission-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .stale-submissions { display: grid; gap: 8px; }
 
-.prompts-picker { display: grid; gap: 12px; align-content: start; }
-.prompt-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
-.prompt-item {
-  width: 100%; display: grid; gap: 2px; text-align: left; padding: 10px 12px;
-  border: 1px solid var(--border); background: var(--surface);
+/* The filter and its status stay in view above the scrolling results. The offset and margins
+   cover the padding of the sheet or inspector panel that scrolls. */
+.prompts-picker { --pad-x: 8px; --head-bg: var(--bg); display: grid; gap: 8px; align-content: start; }
+.sheet .prompts-picker { --pad-x: 16px; --head-bg: var(--surface); }
+.prompts-head {
+  position: sticky; top: -8px; z-index: 1; display: grid; gap: 4px;
+  margin: -8px calc(-1 * var(--pad-x)) 0; padding: 8px var(--pad-x) 6px;
+  background: var(--head-bg); border-bottom: 1px solid var(--border);
 }
+.prompts-search { display: flex; gap: 6px; min-width: 0; }
+.prompts-search .input { flex: 1; min-width: 0; appearance: none; }
+.prompts-search .input::-webkit-search-cancel-button { display: none; }
+.prompts-search .input::placeholder { color: var(--muted); opacity: 1; }
+#prompts-clear { flex: none; }
+/* One line in every state, so the results do not move as it changes. */
+.prompts-status { min-height: 20px; padding: 0; font-size: 13px; line-height: 20px; color: var(--muted); animation: none; }
+.prompt-list { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
+.prompt-item {
+  width: 100%; display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; text-align: left; padding: 10px 12px;
+  border: 1px solid var(--border); background: var(--surface); scroll-margin-top: 96px;
+}
+.prompt-item:active { background: var(--hover); }
+.prompt-text {
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3; overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.prompt-text mark { background: transparent; color: var(--accent); font-weight: 700; }
 .prompt-desc { font-size: 13px; color: var(--muted); }
 .key-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(56px, 1fr)); gap: 6px; }
 .keys-sequence { font-family: var(--font); min-height: 1.5em; }

@@ -2194,20 +2194,14 @@ fn web_agents_peer_controls_keep_wire_guard_and_retry_id_on_disconnect() {
 }
 
 #[test]
-fn web_agents_prompts_keep_the_newest_that_fit_a_response() {
+fn web_agents_prompts_list_previews_and_load_one_whole_text() {
     use agent_proto::agents::{rows, RunEntry, RunEntryKind};
     let (_dir, data) = data();
-    // JSON writes a line break as two bytes, so these texts fit a response only before encoding.
-    let filler = "\n".repeat(MAX_RESPONSE_BODY / 50);
-    let count: u64 = 40;
-    assert!(filler.len() * (count as usize) < MAX_RESPONSE_BODY);
-    let too_large = "\n".repeat(MAX_RESPONSE_BODY / 2);
-    for revision in 1..=count + 1 {
-        let text = if revision > count {
-            format!("too large{too_large}.")
-        } else {
-            format!("prompt {revision}{filler}.")
-        };
+    let long = |revision: u64| {
+        let filler = "word ".repeat(2_000);
+        format!("Review\nchange {revision}. {filler}needle-{revision} {filler}end")
+    };
+    let record = |revision: u64, text: String| {
         let entry = rows::entry_mutation(
             "prompts",
             &yinz_types::internal_ids::HostId::new("test-host"),
@@ -2225,10 +2219,12 @@ fn web_agents_prompts_keep_the_newest_that_fit_a_response() {
         data.plugin_data()
             .apply(project_data::store::SHARED, &[entry])
             .unwrap();
-    }
-
-    let shown = |request: Value| -> Vec<String> {
-        let reply = handle(
+    };
+    let count = WEB_PROMPTS as u64 + 1;
+    (1..count).for_each(|revision| record(revision, long(revision)));
+    record(count, "Run\nthe tests".into());
+    let reply = |request: Value| {
+        handle(
             &request.to_string(),
             true,
             ClientId::new(1),
@@ -2237,48 +2233,55 @@ fn web_agents_prompts_keep_the_newest_that_fit_a_response() {
                 ..Default::default()
             },
             &data,
-        );
-        assert!(reply["ok"].to_string().len() <= MAX_RESPONSE_BODY);
-        reply["ok"]["prompts"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|prompt| {
-                prompt["text"]
-                    .as_str()
-                    .unwrap()
-                    .lines()
-                    .next()
-                    .unwrap()
-                    .into()
-            })
-            .collect()
+        )
     };
-    let newest: Vec<_> = (1..=count)
-        .rev()
-        .take(24)
-        .map(|revision| format!("prompt {revision}"))
-        .collect();
-    assert_eq!(shown(json!({"op":"prompts"})), newest);
-    // A search still finds one that the list has no room for.
-    assert_eq!(
-        shown(json!({"op":"prompts","query":"PROMPT 7"})),
-        ["prompt 7"]
-    );
-}
 
-#[test]
-fn web_agents_prompts_can_fill_a_response_exactly() {
-    let record = |text: String| PromptRecord {
-        text: text.into(),
-        description: String::new(),
-    };
-    let empty = prompts_body(vec![record(String::new())]).to_string().len();
-    // The comma is counted for the first prompt too, so one byte stays free.
-    let room = MAX_RESPONSE_BODY - empty - 1;
-    let body = |len| prompts_body(vec![record("x".repeat(len))]);
-    assert_eq!(body(room).to_string().len(), MAX_RESPONSE_BODY - 1);
-    assert_eq!(body(room + 1), json!({"prompts":[]}));
+    let list = reply(json!({"op":"prompts"}));
+
+    // The whole texts are two megabytes.
+    assert!(list.to_string().len() < 64 * 1024);
+    assert_eq!(list["ok"]["more"], true);
+    let prompts = list["ok"]["prompts"].as_array().unwrap();
+    assert_eq!(prompts.len(), WEB_PROMPTS);
+    // A short one is complete, line breaks included.
+    assert_eq!(prompts[0]["text"], "Run\nthe tests");
+    assert!(prompts[0].get("preview").is_none());
+    let newest = &prompts[1];
+    assert!(newest.get("text").is_none());
+    assert!(newest["preview"]
+        .as_str()
+        .unwrap()
+        .starts_with(&format!("Review change {}. word", count - 1)));
+    let whole = reply(json!({"op":"prompt_text","id":newest["id"]}));
+    assert_eq!(whole["ok"]["text"], long(count - 1));
+
+    // A search reaches past the list and shows where it matched.
+    let found = reply(json!({"op":"prompts","query":"NEEDLE-1 review end"}));
+    assert_eq!(found["ok"]["more"], false);
+    let found = found["ok"]["prompts"].as_array().unwrap();
+    assert!(found
+        .iter()
+        .all(|prompt| prompt["preview"].as_str().unwrap().contains("needle-1")));
+    assert_eq!(
+        reply(json!({"op":"prompt_text","id":found.last().unwrap()["id"]}))["ok"]["text"],
+        long(1)
+    );
+    assert_eq!(
+        reply(json!({"op":"prompt_text","id":i64::MAX}))["error"]["code"],
+        "not_found"
+    );
+
+    // JSON writes a line break as two bytes, so this text fits a response only before encoding.
+    record(
+        count + 1,
+        format!("large{}.", "\n".repeat(MAX_RESPONSE_BODY / 2)),
+    );
+    let large = reply(json!({"op":"prompts","query":"large"}));
+    let id = &large["ok"]["prompts"][0]["id"];
+    assert_eq!(
+        reply(json!({"op":"prompt_text","id":id}))["error"]["code"],
+        "failed"
+    );
 }
 
 #[test]

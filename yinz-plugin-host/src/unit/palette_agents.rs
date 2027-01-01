@@ -3930,7 +3930,7 @@ fn palette_prompt_library_replies_with_described_prompts_from_a_real_store() {
         history::recent_prompts(&data, "", limit)
             .unwrap()
             .into_iter()
-            .map(|p| (p.text.to_string(), p.description))
+            .map(|(_, p)| (p.text.to_string(), p.description))
             .collect::<Vec<_>>()
     };
     let again = ("again\nwith a break".to_owned(), "codex · 2h".to_owned());

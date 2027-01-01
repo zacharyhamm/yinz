@@ -934,6 +934,8 @@ pub fn regex_snippet(text: &str, at: usize) -> String {
 /// One distinct prompt a person sent, however many times they sent it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LibraryPrompt {
+    /// The newest entry with these words, for [`prompt_text`].
+    pub id: i64,
     /// The words as written, line breaks included. No harness envelopes.
     pub text: Arc<str>,
     /// The newest use that recorded a time.
@@ -946,15 +948,17 @@ pub struct LibraryPrompt {
 /// Distinct prompts, collected from rows given newest first.
 #[derive(Default)]
 struct PromptCollector {
-    /// Lowercase. Only prompts with this in their words or agent kind are kept.
-    query: String,
+    /// Lowercase. Only prompts with each of these in their words or agent kind are kept.
+    terms: Vec<String>,
     prompts: Vec<LibraryPrompt>,
     positions: HashMap<Arc<str>, usize>,
 }
 
 impl PromptCollector {
     fn add(&mut self, rows: &DataRows, row: &[DataValue]) {
-        let Some(DataValue::Text(raw)) = rows.get(row, "text") else {
+        let (Some(DataValue::Int(id)), Some(DataValue::Text(raw))) =
+            (rows.get(row, "id"), rows.get(row, "text"))
+        else {
             return;
         };
         // Stored prompts keep their envelopes verbatim, so machinery is excluded on the way out.
@@ -971,13 +975,16 @@ impl PromptCollector {
             Some(DataValue::Text(id)) => agents::run_id_kind(id).map(str::to_owned),
             _ => None,
         };
-        if !self.query.is_empty()
-            && !text.to_lowercase().contains(&self.query)
-            && !agent
-                .as_ref()
-                .is_some_and(|kind| kind.contains(&self.query))
-        {
-            return;
+        if !self.terms.is_empty() {
+            let words = text.to_lowercase();
+            let kind = agent.as_deref().unwrap_or_default();
+            if !self
+                .terms
+                .iter()
+                .all(|term| words.contains(term) || kind.contains(term))
+            {
+                return;
+            }
         }
         if let Some(position) = self.positions.get(text) {
             let prompt = &mut self.prompts[*position];
@@ -991,6 +998,7 @@ impl PromptCollector {
         let text: Arc<str> = Arc::from(text);
         self.positions.insert(text.clone(), self.prompts.len());
         self.prompts.push(LibraryPrompt {
+            id: *id,
             text,
             last_used_ms: at,
             agent,
@@ -1016,7 +1024,7 @@ pub fn prompt_library(backend: &impl Backend) -> Result<Vec<LibraryPrompt>, Stri
         backend,
         FetchRequest::entity(rows::ENTRY_ENTITY)
             .filter(Pred::eq("kind", RunEntryKind::Prompt.label()))
-            .select(["text", "created_at_ms", "run_id"]),
+            .select(["id", "text", "created_at_ms", "run_id"]),
     )?;
     let mut prompts = PromptCollector::default();
     for row in rows.rows.iter().rev() {
@@ -1028,8 +1036,9 @@ pub fn prompt_library(backend: &impl Backend) -> Result<Vec<LibraryPrompt>, Stri
 /// Rows per read of [`recent_prompts`]. Few enough that a short list costs one small read.
 const RECENT_PROMPT_ROWS: u32 = 200;
 
-/// The newest `limit` distinct prompts with `query` in their words or agent kind, in any case,
-/// without reading the archive's older ones. An empty query matches every prompt.
+/// The newest `limit` distinct prompts with every word of `query` in their words or agent kind,
+/// in any case and order, without reading the archive's older ones. A blank query matches every
+/// prompt.
 ///
 /// Rows are read by descending id, the order they were recorded in, until enough distinct
 /// prompts turn up, and those prompts are then ordered by last use. So `uses` counts only the rows
@@ -1046,12 +1055,12 @@ pub fn recent_prompts(
         .limit(RECENT_PROMPT_ROWS);
     // The store leaves out most rows that cannot match. The collector decides, because these also
     // match inside envelopes and run ids. SQLite ignores case only in ASCII.
-    if !query.is_empty() && query.is_ascii() {
-        newest = newest.filter(Pred::contains("text", query).or(Pred::contains("run_id", query)));
+    for term in query.split_whitespace().filter(|term| term.is_ascii()) {
+        newest = newest.filter(Pred::contains("text", term).or(Pred::contains("run_id", term)));
     }
     let mut request = newest.clone();
     let mut prompts = PromptCollector {
-        query: query.to_lowercase(),
+        terms: query.split_whitespace().map(str::to_lowercase).collect(),
         ..Default::default()
     };
     while prompts.prompts.len() < limit {
@@ -1068,6 +1077,23 @@ pub fn recent_prompts(
     let mut prompts = prompts.newest_first();
     prompts.truncate(limit);
     Ok(prompts)
+}
+
+/// The words of the prompt that [`LibraryPrompt::id`] names, or `None` once it is gone.
+pub fn prompt_text(backend: &impl Backend, id: i64) -> Result<Option<String>, String> {
+    let rows = backend.fetch(
+        &FetchRequest::entity(rows::ENTRY_ENTITY)
+            .filter(Pred::eq("id", id))
+            .filter(Pred::eq("kind", RunEntryKind::Prompt.label()))
+            .select(["text"])
+            .limit(1),
+    )?;
+    Ok(
+        match rows.rows.first().and_then(|row| rows.get(row, "text")) {
+            Some(DataValue::Text(raw)) => Some(crate::envelope::parse(raw).prose.trim().to_owned()),
+            _ => None,
+        },
+    )
 }
 
 /// The matching entries, FTS first and a substring pass behind it.
@@ -1286,14 +1312,13 @@ fn find_fold(haystack: &str, needle: &str) -> Option<usize> {
     }
     let hay: Vec<char> = haystack.chars().map(fold_char).collect();
     let needle: Vec<char> = needle.chars().map(fold_char).collect();
-    // Also try the first word alone: a multi-word query rarely appears verbatim, and the
-    // word it starts with usually does.
-    let first: Vec<char> = needle
-        .iter()
-        .copied()
-        .take_while(|c| !c.is_whitespace())
-        .collect();
-    window_at(&hay, &needle).or_else(|| window_at(&hay, &first))
+    // Also try the words alone, in order: a multi-word query rarely appears verbatim, and
+    // the word it starts with usually does.
+    window_at(&hay, &needle).or_else(|| {
+        needle
+            .split(|c| c.is_whitespace())
+            .find_map(|word| window_at(&hay, word))
+    })
 }
 
 /// One character folded to one, keeping the first of a multi-character lowercasing.

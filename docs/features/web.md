@@ -113,8 +113,10 @@ select the caption beside **Send** to require `Ctrl+Enter` or `Cmd+Enter`.
 **Sending can replace a draft in the agent's terminal.**
 
 **Past prompts** lists the 100 newest distinct prompts across agents and
-sessions. The filter searches every stored prompt and shows the 100 newest
-matches. Choosing one appends it to your draft. Claude, Codex, Pi and
+sessions. The filter searches every stored prompt for all of its words, in
+any order, and shows the 100 newest matches. Add an agent kind, such as
+`codex`, to narrow them. Choosing one replaces your draft. **Undo** brings
+the draft back until you edit or send the prompt. Claude, Codex, Pi and
 plugin agents that declare it also accept
 [slash commands](../WEB.md#slash-commands). Check Term for results or a
 new dialog.

@@ -15,8 +15,8 @@
 // section plugin's frozen /static/plugins/<id>/ modules, except where a scenario withholds
 // them to act as a plugin that is down.
 // INTERCEPTED (page.route fixtures, labelled `intercepted` below): the agent-data routes
-// /api/agents, /api/history, /api/hit, /api/event, /api/tools, /api/usage, /api/prompts and
-// /api/agent/*. Each intercepted request first replays its Authorization header against the
+// /api/agents, /api/history, /api/hit, /api/event, /api/tools, /api/usage, /api/prompts,
+// /api/prompts/text and /api/agent/*. Each intercepted request first replays its Authorization header against the
 // live GET /api/session, so revoked or missing bearers still get the real native 401.
 //
 // The password, tokens, Authorization headers, login bodies and draft text are never
@@ -91,7 +91,7 @@ function redact(text) {
 // ---------------------------------------------------------------------------------------
 // Fixtures for the intercepted agent-data routes (deterministic, mutable per context)
 
-const INTERCEPTED = new Set(['/api/agents', '/api/history', '/api/hit', '/api/event', '/api/tools', '/api/usage', '/api/prompts']);
+const INTERCEPTED = new Set(['/api/agents', '/api/history', '/api/hit', '/api/event', '/api/tools', '/api/usage', '/api/prompts', '/api/prompts/text']);
 const intercepted = (pathname) => INTERCEPTED.has(pathname) || pathname.startsWith('/api/agent/');
 const AGENT_ID = 'live:dev:7';
 const cardSelector = (id) => `.agent-card[data-agent-id="${id}"]`;
@@ -122,6 +122,8 @@ class Fixture {
     this.header = 'short'; // short | long | absent | wrapped | custom | file
     this.live = {};
     this.usage = null;
+    this.prompts = null; // the newest past prompts, or the default two
+    this.morePrompts = false;
     this.toolEvents = null; // tool events for the first /api/tools page
     this.fail = new Map(); // path -> {mode:'abort'|'hold'|'reply', times, matches?, status, headers, body}
     this.held = [];
@@ -531,6 +533,10 @@ function termSocket(fx, ws) {
   });
 }
 
+// The list holds only a preview of a long prompt.
+const LONG_TEXT = `Plan the migration\nin small steps.\n${'Keep every build green. '.repeat(40)}\nThe end.`;
+const LONG_PROMPT = { id: 4, preview: `Plan the migration in small steps. ${'Keep every build green. '.repeat(6)}…`, description: 'claude · 2h' };
+
 function fixtureReply(fx, entry) {
   const q = entry.query;
   switch (entry.path) {
@@ -556,12 +562,14 @@ function fixtureReply(fx, entry) {
         display: { weekly_label: 'Weekly', value: 9, remaining: 9, stale: false, short: '5hr · 58%', other: [], compact: 'Weekly · 9% · 5hr · 58%', reset: '2d left' },
       }];
     case '/api/prompts': {
-      const recent = [{ text: 'Run the tests', description: 'tests' }, { text: 'Commit the change', description: '' }];
-      const query = (q.get('query') ?? '').toLowerCase();
-      // Only a search reaches the older one.
-      const prompts = query ? [...recent, { text: 'Archived release notes', description: 'codex' }].filter((p) => p.text.toLowerCase().includes(query)) : recent;
-      return [200, { prompts }];
+      const recent = fx.prompts ?? [{ id: 1, text: 'Run the tests', description: 'tests' }, { id: 2, text: 'Commit the change', description: '' }];
+      const words = (q.get('query') ?? '').toLowerCase().split(/\s+/).filter(Boolean);
+      // Only a search reaches the older ones.
+      const prompts = words.length ? [...recent, { id: 3, text: 'Archived release notes', description: 'codex' }, LONG_PROMPT]
+        .filter((p) => words.every((word) => (p.text ?? p.preview).toLowerCase().includes(word))) : recent;
+      return [200, { prompts, more: fx.morePrompts && !words.length }];
     }
+    case '/api/prompts/text': return [200, { text: LONG_TEXT }];
     default:
       return agentRoute(fx, entry);
   }
@@ -10794,7 +10802,7 @@ async function workbenchPrompts(open) {
     await until(`${at}: the unfiltered read is held`, () => fx.held.length === 1);
     await page.locator('#inspector-panel-prompts .prompt-item', { hasText: 'Commit the change' }).focus();
     const newest = ['Review the diff', 'Run the tests', 'Commit the change'];
-    await fx.held.shift().fulfill({ status: 200, json: { prompts: newest.map((text) => ({ text, description: '' })) } });
+    await fx.held.shift().fulfill({ status: 200, json: { prompts: newest.map((text, i) => ({ id: [5, 1, 2][i], text, description: '' })) } });
     await until(`${at}: the newest prompts return`, async () => await page.locator('#inspector-panel-prompts .prompt-item').count() === 3);
     check((await page.evaluate(() => document.activeElement.textContent)).includes('Commit the change'), `${at}: the answer put another prompt under the focus`);
     check(Number(await page.getAttribute('#prompts-filter', 'maxlength')) * encodeURIComponent('漢').length + 'query='.length <= 2048,
@@ -10831,8 +10839,8 @@ async function workbenchPrompts(open) {
     await page.fill('#prompts-filter', 'commit');
     await until(`${at}: the filter applies again`, async () => await page.locator('#inspector-panel-prompts .prompt-item').count() === 1);
     await page.click('#inspector-panel-prompts .prompt-item');
-    await until(`${at}: the pick appends on its own line and focuses the composer`, async () =>
-      await valueOf(page, '#composer-input') === 'Existing draft\nCommit the change' && await activeId(page) === 'composer-input');
+    await until(`${at}: the pick replaces the draft and focuses the composer`, async () =>
+      await valueOf(page, '#composer-input') === 'Commit the change' && await activeId(page) === 'composer-input');
     if (width === 1280) {
       await inspectorTabSelected(page, 'prompts', 'the column stays open on Prompts');
       await page.click('#composer-prompts');
@@ -10872,6 +10880,157 @@ async function workbenchPrompts(open) {
   check(!(await exists(page, '#prompts-filter')), 'the blocked tab kept the picker');
 }
 
+/** The pinned filter starts at the edge of `scroller`, and the first result starts below it. */
+async function promptsHeadCovers(page, scroller, what) {
+  const { gap, below, scrolled } = await page.evaluate((sel) => {
+    const box = document.querySelector(sel);
+    const head = box.querySelector('.prompts-head').getBoundingClientRect();
+    return {
+      gap: Math.abs(head.top - box.getBoundingClientRect().top - box.clientTop),
+      below: box.querySelector('.prompt-item').getBoundingClientRect().top - head.bottom,
+      scrolled: box.scrollTop > 0,
+    };
+  }, scroller);
+  check(gap <= 1 && (scrolled || below >= 4), `${what}: results show above or under the filter (${gap}, ${below})`);
+}
+
+/** A past prompt takes the place of the draft, which Undo brings back until either changes. */
+async function pastPromptReplaces(open) {
+  const { page, fx } = await openComposer(open);
+  const panel = '#inspector-panel-prompts';
+  const item = (text) => page.locator(`${panel} .prompt-item`, { hasText: text });
+  const draftIs = (text, what) => until(what, async () => await valueOf(page, '#composer-input') === text);
+  await page.click('#composer-prompts');
+  await until('past prompts', async () => await item('').count() === 2);
+  await promptsHeadCovers(page, '.inspector-panel', 'in the inspector');
+  await item('Run the tests').click();
+  await draftIs('Run the tests', 'a prompt fills an empty box');
+  check(!await exists(page, '#composer-undo'), 'Undo is offered although no draft was replaced');
+
+  await page.fill('#composer-input', 'My own\nunsent text');
+  await item('Run the tests').click();
+  await draftIs('Run the tests', 'a prompt replaces the whole draft');
+  await textUntil(page, '#composer-note', 'The past prompt replaced your draft. Undo', 'the page says what happened to the draft');
+  // The next prompt replaces the first one. The user's own text is still the one to bring back.
+  await item('Commit the change').click();
+  await draftIs('Commit the change', 'the next prompt replaces the first');
+  await page.click('#composer-undo');
+  await draftIs('My own\nunsent text', 'Undo brings the draft back');
+  check(await activeId(page) === 'composer-input' && !await exists(page, '#composer-undo'), 'Undo stayed or lost the focus');
+
+  await item('Run the tests').click();
+  await page.locator('#composer-undo').waitFor();
+  await page.locator('#composer-input').press('End');
+  await page.keyboard.type(' again');
+  await draftIs('Run the tests again', 'the prompt is edited');
+  check(!await exists(page, '#composer-undo'), 'Undo would discard an edited prompt');
+
+  // The keyboard goes from the filter through the results and back.
+  await page.fill('#prompts-filter', 'the');
+  await until('the matches', async () => (await textOf(page, `${panel} .prompts-status`)) === '3 matches');
+  await page.focus('#prompts-filter');
+  await page.keyboard.press('ArrowDown');
+  const focused = () => page.evaluate(() => document.activeElement.textContent);
+  check((await focused()).includes('Run the tests'), 'Down did not reach the first result');
+  await page.keyboard.press('ArrowDown');
+  check((await focused()).includes('Commit the change'), 'Down did not reach the next result');
+  await page.keyboard.press('ArrowUp');
+  await page.keyboard.press('ArrowUp');
+  check(await activeId(page) === 'prompts-filter', 'Up did not return to the filter');
+  await page.keyboard.press('Enter');
+  check((await focused()).includes('Run the tests'), 'Enter did not reach the first result');
+  check(await valueOf(page, '#composer-input') === 'Run the tests again', 'Enter in the filter chose a prompt');
+  check(fx.count('/api/agent/prompt') === 0, 'choosing a prompt sent it');
+}
+
+/** The phone sheet by touch: no keyboard before it is asked for, and nothing moves while filtering. */
+async function pastPromptsByTouch(open) {
+  const { page, fx } = await open({ viewport: { width: 390, height: 700 }, hasTouch: true });
+  fx.prompts = Array.from({ length: 40 }, (_, i) => ({ id: 100 + i, text: `Recent prompt ${i} about the parser and /a/path/${'long'.repeat(20)}`, description: 'codex · 2h' }));
+  fx.morePrompts = true;
+  await openDetail(page);
+  await page.fill('#composer-input', 'A draft to replace');
+  await page.tap('#composer-prompts');
+  await until('past prompts', async () => await page.locator('#sheet-prompts .prompt-item').count() === 40);
+  await sheetReady(page, 'sheet-prompts', 'the sheet has the focus');
+  check(await activeId(page) !== 'prompts-filter', 'a tap opened the on-screen keyboard over the list');
+  check((await textOf(page, '.prompts-status')) === 'Newest 40 prompts. Filter to search all.', 'the list does not say that it is only the newest');
+  const box = (sel) => page.locator(sel).first().boundingBox();
+  const at = async () => JSON.stringify([await box('#sheet-prompts'), await box('#prompts-filter').then((b) => b.y)]);
+  const before = await at();
+  await promptsHeadCovers(page, '#sheet-prompts .sheet-body', 'at the top of the sheet');
+  check(await page.evaluate(() => {
+    const body = document.querySelector('#sheet-prompts .sheet-body');
+    return body.scrollWidth <= body.clientWidth && body.scrollHeight > body.clientHeight;
+  }), 'the results do not scroll, or a long path scrolls them sideways');
+  await page.evaluate(() => { document.querySelector('#sheet-prompts .sheet-body').scrollTop = 900; });
+  check(await at() === before, 'the filter scrolled away with the results');
+  await promptsHeadCovers(page, '#sheet-prompts .sheet-body', 'over scrolled results');
+  for (const sel of ['#prompts-filter', '#sheet-prompts .prompt-item', '#sheet-prompts .sheet-close']) {
+    check((await box(sel)).height >= 44, `${sel} is too small for a finger`);
+  }
+
+  // Words match in any order, and the match is marked.
+  await page.tap('#prompts-filter');
+  await page.fill('#prompts-filter', 'green migration');
+  await until('the long prompt is found', async () => await page.locator('#sheet-prompts .prompt-item').count() === 1
+    && (await textOf(page, '.prompts-status')) === '1 match');
+  check((await page.locator('#sheet-prompts mark').first().textContent()) === 'migration', 'the match is not marked');
+  check(await at() === before, 'fewer results moved the filter');
+
+  // The on-screen keyboard leaves less to see, and the sheet fits into that.
+  await page.evaluate(() => {
+    Object.defineProperty(window.visualViewport, 'height', { configurable: true, value: 380 });
+    window.visualViewport.dispatchEvent(new Event('resize'));
+  });
+  const fitted = await box('#sheet-prompts');
+  check(fitted.y >= 0 && fitted.y + fitted.height <= 381, `the keyboard covers the sheet: ${JSON.stringify(fitted)}`);
+  await page.keyboard.press('Enter');
+  check(await activeId(page) !== 'prompts-filter', 'the search key left the on-screen keyboard open');
+  await page.evaluate(() => {
+    delete window.visualViewport.height;
+    window.visualViewport.dispatchEvent(new Event('resize'));
+  });
+  check(await at() === before, 'the sheet kept the keyboard\'s room');
+
+  // Only its preview is here, so the rest loads first. A failure keeps the list and the draft.
+  const item = page.locator('#sheet-prompts .prompt-item');
+  fx.fail.set('/api/prompts/text', { mode: 'reply', times: 1, status: 404, body: { error: { code: 'not_found', message: 'This prompt is no longer stored.' } } });
+  await item.tap();
+  await textUntil(page, '#sheet-prompts .error-text', 'This prompt is no longer stored.', 'a prompt that is gone');
+  check(await valueOf(page, '#composer-input') === 'A draft to replace', 'a prompt that did not load changed the draft');
+  fx.fail.set('/api/prompts/text', { mode: 'hold', times: 1 });
+  await item.tap();
+  await until('the text is on its way', () => fx.held.length === 1);
+  check(await item.getAttribute('aria-busy') === 'true' && !await exists(page, '#sheet-prompts .error-text'), 'the chosen prompt does not show that it loads');
+  await item.tap();
+  await fx.held.shift().fulfill({ status: 200, json: { text: LONG_TEXT } });
+  await until('the whole prompt replaces the draft', async () => await valueOf(page, '#composer-input') === LONG_TEXT && !await exists(page, '#sheet-prompts'));
+  check(fx.count('/api/prompts/text') === 2, 'a second tap loaded the prompt again');
+  check(await activeId(page) !== 'composer-input', 'choosing by touch opened the on-screen keyboard');
+  await page.tap('#composer-undo');
+  await until('Undo by touch', async () => await valueOf(page, '#composer-input') === 'A draft to replace');
+
+  // Clear empties the filter and keeps typing in it.
+  await page.tap('#composer-prompts');
+  await page.tap('#prompts-filter');
+  await page.fill('#prompts-filter', 'nothing like it');
+  await until('no matches', async () => (await textOf(page, '.prompts-status')) === 'No matching prompts.');
+  await page.tap('#prompts-clear');
+  await until('the newest again', async () => await page.locator('#sheet-prompts .prompt-item').count() === 40);
+  check(await activeId(page) === 'prompts-filter' && !await exists(page, '#prompts-clear'), 'Clear left the filter');
+  // Closing the sheet stops what it was loading.
+  await page.fill('#prompts-filter', 'green');
+  await until('the long prompt again', async () => await page.locator('#sheet-prompts .prompt-item').count() === 1);
+  fx.fail.set('/api/prompts/text', { mode: 'hold', times: 1 });
+  await item.tap();
+  await until('another text on its way', () => fx.held.length === 1);
+  const late = fx.held.shift();
+  await page.tap('#sheet-prompts .sheet-close');
+  await heldAborted(late, 'closing the sheet aborts the prompt that loads');
+  check(await valueOf(page, '#composer-input') === 'A draft to replace' && fx.count('/api/agent/prompt') === 0, 'a closed sheet changed the draft');
+}
+
 async function workbenchAgentSwitch(open) {
   const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
   await holdPastGetTimeout(page);
@@ -10905,7 +11064,7 @@ async function workbenchAgentSwitch(open) {
   await page.locator(`${cardSelector(AGENT_ID)} .agent-open-area`).click();
   await until('switched back', async () => hashOf(page).includes('run=run-7') && await page.locator('#composer-input').isEnabled());
   await heldAborted(heldPrompts, 'the agent switch aborts the held prompts read');
-  await heldPrompts.fulfill({ status: 200, json: { prompts: [{ text: 'Late prompt', description: '' }] } });
+  await heldPrompts.fulfill({ status: 200, json: { prompts: [{ id: 9, text: 'Late prompt', description: '' }] } });
   await idle(page);
   await page.click('#inspector-tab-prompts');
   await until('fresh prompts for this agent', () => page.locator('#inspector-panel-prompts .prompt-item').count().then((n) => n === 2));
@@ -13905,7 +14064,7 @@ async function polishPreviewPastPrompt(open) {
   check(hashOf(page).startsWith('#/g/'), 'opening the prompts opened the agent');
   await doubleEnter(page, '.prompt-item');
   await until('the agent has its own URL', () => hashOf(page).startsWith(`#/a/${encodeURIComponent(AGENT_ID)}`));
-  check(await draftOf(page) !== '' && await activeId(page) === 'composer-input', 'the prompt was not added');
+  check(await draftOf(page) !== '' && await activeId(page) === 'composer-input', 'the prompt is not in the box');
   await idle(page);
   check(sentTexts(fx).length === 0, 'a double press on a past prompt sent it');
 }
@@ -17029,6 +17188,8 @@ async function main() {
   await scenario('inspector workbench: Keys instant and sequence', workbenchKeys);
   await scenario('inspector workbench: Keys target_changed', workbenchKeysTargetChanged);
   await scenario('inspector workbench: Prompts filter and insertion', workbenchPrompts);
+  await scenario('past prompts: replacing a draft, Undo and the keyboard', pastPromptReplaces);
+  await scenario('past prompts: the phone sheet by touch', pastPromptsByTouch);
   await scenario('inspector workbench: agent switch clears and aborts', workbenchAgentSwitch);
   await scenario('inspector workbench: tier handoff at 719px and 720px', workbenchTierHandoff);
   await scenario('inspector workbench: phone sheets below 720px', workbenchPhoneSheets);

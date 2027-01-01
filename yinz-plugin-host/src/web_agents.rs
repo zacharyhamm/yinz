@@ -5,6 +5,7 @@ use crate::web_host::PublishedCard;
 use palette_agents::history;
 #[path = "web_section_action.rs"]
 pub(crate) mod section_action;
+use agent_proto::run_history::{snippet, SNIPPET_CHARS};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -164,6 +165,9 @@ enum Operation {
     Prompts {
         #[serde(default)]
         query: String,
+    },
+    PromptText {
+        id: i64,
     },
     AnswerQuestion {
         agent: WebAgentRef,
@@ -545,7 +549,7 @@ impl Operation {
                     return Err(invalid("Search text too long"));
                 }
             },
-            Self::List { .. } => {},
+            Self::List { .. } | Self::PromptText { .. } => {},
         }
         Ok(op)
     }
@@ -1306,23 +1310,23 @@ fn group_preview(mut text: String, limit: usize) -> String {
 /// How many past prompts the web app's picker offers at once. Its filter searches all of them.
 const WEB_PROMPTS: usize = 100;
 
-/// The past prompts as a response body. Prompts are whole texts, so even these few can encode to
-/// more than a response may hold. One that does not fit is left out in favor of older ones.
-fn prompts_body(prompts: Vec<PromptRecord>) -> Value {
-    let mut left = MAX_RESPONSE_BODY - json!({"prompts":[]}).to_string().len();
+/// The past prompts as a response body. Most are agents' instructions of several pages, which
+/// would make a list of a megabyte for a phone to load at every pause in typing. So a longer one
+/// is only a `preview` around its first match, and its `text` is a request of its own.
+fn prompts_body(mut prompts: Vec<(i64, PromptRecord)>, query: &str) -> Value {
+    let more = prompts.len() > WEB_PROMPTS;
+    prompts.truncate(WEB_PROMPTS);
     let prompts: Vec<_> = prompts
         .into_iter()
-        .map(|p| json!({"text":p.text,"description":p.description}))
-        .filter(|prompt| {
-            let separated = prompt.to_string().len() + 1;
-            let fits = separated <= left;
-            if fits {
-                left -= separated;
+        .map(|(id, p)| {
+            if p.text.chars().nth(SNIPPET_CHARS).is_none() {
+                json!({"id":id,"text":p.text,"description":p.description})
+            } else {
+                json!({"id":id,"preview":snippet(&p.text, query),"description":p.description})
             }
-            fits
         })
         .collect();
-    json!({"prompts":prompts})
+    json!({"prompts":prompts,"more":more})
 }
 
 const MAX_FILE_PREVIEW_BYTES: usize = 256 * 1024;
@@ -2190,8 +2194,21 @@ fn execute(
             )
         },
         Operation::Prompts { query } => Ok(prompts_body(
-            history::recent_prompts(data, &query, WEB_PROMPTS).map_err(|e| error("failed", e))?,
+            // One more than the list shows tells whether there are older ones.
+            history::recent_prompts(data, &query, WEB_PROMPTS + 1)
+                .map_err(|e| error("failed", e))?,
+            &query,
         )),
+        Operation::PromptText { id } => {
+            let body = history::prompt_text(data, id)
+                .map_err(|e| error("failed", e))?
+                .map(|text| json!({"text":text}))
+                .ok_or_else(|| error("not_found", "This prompt is no longer stored."))?;
+            if body.to_string().len() > MAX_RESPONSE_BODY {
+                return Err(error("failed", "This prompt is too long to load here."));
+            }
+            Ok(body)
+        },
         Operation::Usage { agent } => {
             let live = detail_target(snapshot(senders)?, &agent)
                 .ok_or_else(|| error("not_found", "Agent not found"))?;

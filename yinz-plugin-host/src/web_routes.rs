@@ -151,6 +151,13 @@ const ROUTES: &[Route] = &[
     ),
     route!(
         Get,
+        ["api", "prompts", "text"],
+        "prompt_text",
+        &[("id", Decimal(1))],
+        Required(&["id"])
+    ),
+    route!(
+        Get,
         ["api", "agent", "launch-choices"],
         "launch_choices",
         &[("project", Identity)],

@@ -26,7 +26,7 @@ import {
   validLaunchChoices,
 } from './manage.js';
 import { Sheet, ConfirmSheet } from './sheets.js';
-import { Composer, StaleSubmissions, PromptsPicker, appendPrompt, focusPromptOnArrival, useSendKey } from './composer.js';
+import { Composer, StaleSubmissions, PromptsPicker, replaceDraft, focusPromptOnArrival, useSendKey } from './composer.js';
 import { TermPanel } from './term.js';
 import { KeysPad, KeysSheet, KEYS_IDLE, resetKeys } from './keys.js';
 import { Inspector, InspectorSkip, InspectorToggle } from './inspector.js';
@@ -2282,7 +2282,7 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
     },
   } : null;
   function pickPrompt(text) {
-    appendPrompt(env, currentRef, text);
+    replaceDraft(env, currentRef, text);
     claim?.();
     document.getElementById('composer-input')?.focus();
   }
