@@ -57,6 +57,10 @@ mod native_restart;
 mod native_switch;
 
 #[cfg(target_os = "linux")]
+#[path = "detached_apps.rs"]
+mod detached_apps;
+
+#[cfg(target_os = "linux")]
 #[path = "pane_apps.rs"]
 mod pane_apps;
 

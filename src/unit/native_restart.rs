@@ -186,7 +186,7 @@ impl Proc {
     }
 
     /// Write an input line of the shim.
-    fn input(&mut self, line: &str) {
+    pub(super) fn input(&mut self, line: &str) {
         let stdin = self.stdin.as_mut().expect("the process has a stdin");
         stdin.write_all(format!("{line}\n").as_bytes()).unwrap();
         stdin.flush().unwrap();

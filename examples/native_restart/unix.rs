@@ -154,8 +154,50 @@ fn observed(event: &Observed) {
         Observed::AppSupport { refusal } => {
             serde_json::json!({ "event": "app-support", "refusal": refusal })
         },
+        #[cfg(target_os = "linux")]
+        Observed::DetachedApp(event) => detached_app(event),
+        #[cfg(target_os = "linux")]
+        Observed::AppsWithoutPane(apps) => {
+            serde_json::json!({ "event": "apps-without-pane", "apps": apps })
+        },
     };
     report(line);
+}
+
+#[cfg(target_os = "linux")]
+fn detached_app(event: &fx::AppEvent) -> serde_json::Value {
+    let (what, app) = match event {
+        fx::AppEvent::Started {
+            result: Err(error), ..
+        } => return serde_json::json!({ "event": "app-failed", "error": error }),
+        fx::AppEvent::Started {
+            result: Ok((app, _)),
+            ..
+        } => ("app-started", app),
+        fx::AppEvent::Found(app, _) => ("app-found", app),
+        fx::AppEvent::Settled(app) => ("app-settled", app),
+        fx::AppEvent::Ended(app) => ("app-ended", app),
+    };
+    serde_json::json!({ "event": what, "app": app.as_str() })
+}
+
+/// The request for an app outside any pane that a stdin line makes, if it is one.
+#[cfg(target_os = "linux")]
+fn app_request(kind: &str, value: &str) -> Option<fx::AppRequest> {
+    Some(match kind {
+        "app-start" => {
+            let args: Vec<String> = serde_json::from_str(value).ok()?;
+            let mut args = args.into_iter().map(OsString::from);
+            fx::AppRequest::Start(args.next()?, args.collect())
+        },
+        "app-opened" => fx::AppRequest::Opened(fx::AppId::parse(value)?),
+        "app-close" => fx::AppRequest::Close(fx::AppId::parse(value)?),
+        "app-panes" => {
+            let apps = value.split(',').filter(|app| !app.is_empty());
+            fx::AppRequest::Panes(apps.map(fx::AppId::parse).collect::<Option<_>>()?)
+        },
+        _ => return None,
+    })
 }
 
 fn interrupted() {
@@ -353,7 +395,7 @@ fn source(args: &[OsString]) -> anyhow::Result<i32> {
     fx::set_observer(observed);
     let holds = HOLDS.get_or_init(|| Holds::from_env(None));
     fx::set_hold(hold_point);
-    if holds.points.is_empty() && !desktop() {
+    if holds.points.is_empty() {
         std::thread::spawn(read_input);
     }
     let options = fx::SourceOptions {
@@ -417,8 +459,9 @@ fn desktop_source(
 
 /// Give the window the input that each stdin line names, until end of input: `type:<text>` types
 /// `<text>` and a newline, `field:<text>` omits the newline, and `key:enter` and `key:escape`
-/// press that key. Reads are unbuffered, as for held points, so what is written after an exec is
-/// the successor's.
+/// press that key. Only a window without a surface takes those. The `app-` lines are for any
+/// window, see `main.rs`. Reads are unbuffered, as for held points, so what is written after an
+/// exec is the successor's.
 fn read_input() {
     let mut line = Vec::new();
     loop {
@@ -426,6 +469,13 @@ fn read_input() {
         match nix::unistd::read(std::io::stdin(), &mut byte) {
             Ok(1) if byte[0] == b'\n' => {
                 let line = String::from_utf8_lossy(&std::mem::take(&mut line)).into_owned();
+                #[cfg(target_os = "linux")]
+                if let Some((kind, value)) = line.split_once(':')
+                    && let Some(request) = app_request(kind, value)
+                {
+                    fx::queue_app_request(request);
+                    continue;
+                }
                 match line.split_once(':') {
                     Some((kind @ ("type" | "field"), text)) => {
                         let suffix = if kind == "type" { "\n" } else { "" };
@@ -494,9 +544,8 @@ fn resume_entry(args: &[OsString]) -> i32 {
     }
     fx::set_hold(hold_point);
     fx::set_observer(observed);
-    if holds.points.is_empty() && !desktop() {
-        // Held points own stdin bytes, and only the surface-free driver takes queued input:
-        // an unheld headless successor reads input lines (#258).
+    if holds.points.is_empty() {
+        // Held points own stdin bytes: an unheld successor reads input lines (#258).
         std::thread::spawn(read_input);
     }
     let paths = match process_paths() {

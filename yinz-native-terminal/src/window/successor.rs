@@ -98,6 +98,12 @@ pub(crate) mod hooks {
             pane: String,
             picture: Option<(usize, usize, u32)>,
         },
+        /// What happened to an app outside any pane, for the window's session (#1664).
+        #[cfg(target_os = "linux")]
+        DetachedApp(yinz_display::Event),
+        /// The session confirmed its panes, and these apps have to close, as none is theirs.
+        #[cfg(target_os = "linux")]
+        AppsWithoutPane(Vec<String>),
         /// The window found out whether this computer can run Wayland apps, or why not (#1393).
         AppSupport { refusal: Option<String> },
     }
@@ -120,6 +126,46 @@ pub(crate) mod hooks {
         CtrlShiftEnter,
         /// Ctrl+Shift plus a bookmark digit.
         Bookmark(u8),
+    }
+
+    /// What the code of the window will ask for the apps outside any pane (#1664): #1667 starts
+    /// one, and #1665 knows its pane.
+    #[cfg(target_os = "linux")]
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum AppRequest {
+        /// Start this program with these arguments.
+        Start(std::ffi::OsString, Vec<std::ffi::OsString>),
+        /// The pane of the app that the window started is open.
+        Opened(yinz_display::AppId),
+        Close(yinz_display::AppId),
+        /// The session says that it has panes for these apps, and no others.
+        Panes(std::collections::BTreeSet<yinz_display::AppId>),
+    }
+
+    #[cfg(target_os = "linux")]
+    static APP_REQUESTS: Mutex<(Vec<AppRequest>, Option<super::ReaderWake>)> =
+        Mutex::new((Vec::new(), None));
+
+    /// Queue `request` for the window, which can have a surface.
+    #[cfg(target_os = "linux")]
+    pub fn queue_app_request(request: AppRequest) {
+        let mut requests = APP_REQUESTS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        requests.0.push(request);
+        // Without one, the window has not looked for requests yet.
+        if let Some(wake) = &requests.1 {
+            wake(super::APPS_WAKE);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::window) fn take_app_requests(wake: &super::ReaderWake) -> Vec<AppRequest> {
+        let mut requests = APP_REQUESTS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        requests.1.get_or_insert_with(|| wake.clone());
+        std::mem::take(&mut requests.0)
     }
 
     /// Defer every later successor's Consume request until [`open_consume_gate`].

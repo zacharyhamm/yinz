@@ -33,6 +33,8 @@ fn requests_arrive_as_they_were_sent() {
         Request::Hide,
         Request::Presented,
         Request::Take,
+        Request::Opened,
+        Request::Close,
     ] {
         request.send(&window).unwrap();
         let packet = receive(&app).unwrap().unwrap();
@@ -130,4 +132,31 @@ fn a_picture_that_its_memory_cannot_hold_is_refused() {
     // Not memory at all.
     let null = File::open("/dev/null").unwrap();
     assert!(refused([2, 3], Some(&null)).contains("seals"));
+}
+
+#[test]
+fn a_process_hears_which_app_it_runs() {
+    let (window, process) = pair();
+    let record = Record {
+        app: crate::AppId::random().unwrap(),
+        program: "\u{1}".repeat(255),
+        owner: crate::Owner {
+            host: Some("h".repeat(255)),
+            session: "\"".repeat(255),
+        },
+    };
+    assign(&window, &record).unwrap();
+    settled(&window).unwrap();
+    assert_eq!(assignment(&process).unwrap(), record);
+    let packet = receive(&process).unwrap().unwrap();
+    assert_eq!(Update::read(packet).unwrap(), Update::Settled);
+    assert!(assignment(&process).is_err(), "the window said nothing");
+    drop(window);
+    assert!(assignment(&process).is_err(), "the window is gone");
+
+    let longer = Record {
+        program: "p".repeat(LONGEST_RECORD),
+        ..record
+    };
+    assert!(assign(&process, &longer).is_err());
 }

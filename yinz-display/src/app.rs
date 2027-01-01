@@ -1,12 +1,14 @@
 //! The app's process: its group, its output and its exit status.
-use crate::Launch;
 use anyhow::Context;
 use smithay::reexports::rustix::{
-    io::ioctl_fionbio,
-    process::{kill_process_group, pidfd_open, Pid, PidfdFlags, Signal},
+    io::{ioctl_fionbio, Errno},
+    process::{
+        getpid, getppid, kill_process_group, pidfd_open, set_parent_process_death_signal, Pid,
+        PidfdFlags, Signal,
+    },
 };
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     io::{PipeReader, Read},
     os::{
         fd::OwnedFd,
@@ -33,14 +35,20 @@ pub(crate) struct App {
 }
 
 impl App {
-    /// Start the app on the display that listens on `socket`.
-    pub(crate) fn start(launch: &Launch, socket: &Path) -> anyhow::Result<Self> {
-        let name = display_name(launch.command);
+    /// Start the app on the display that listens on `socket`. The program is found as a shell
+    /// finds it. A `tied` app is killed when the calling thread ends, even if that is killed.
+    pub(crate) fn start(
+        program: &OsStr,
+        args: &[OsString],
+        socket: &Path,
+        tied: bool,
+    ) -> anyhow::Result<Self> {
+        let name = display_name(program);
         let (output, writer) = std::io::pipe().context("create a pipe for the app's output")?;
         ioctl_fionbio(&output, true).context("read the app's output without waiting")?;
-        let mut command = Command::new(launch.command);
+        let mut command = Command::new(program);
         command
-            .args(launch.args)
+            .args(args)
             .env("WAYLAND_DISPLAY", socket)
             .env_remove("WAYLAND_SOCKET")
             .env_remove("DISPLAY")
@@ -55,6 +63,20 @@ impl App {
             // A closing pane signals the group of its command. The app must outlive that signal
             // to be asked to close.
             .process_group(0);
+        if tied {
+            let display = getpid();
+            let tie = move || {
+                set_parent_process_death_signal(Some(Signal::KILL))?;
+                // The display can have ended before that.
+                if getppid() == Some(display) {
+                    Ok(())
+                } else {
+                    Err(Errno::SRCH.into())
+                }
+            };
+            // SAFETY: both are single system calls, which are allowed between fork and exec.
+            unsafe { command.pre_exec(tie) };
+        }
         let child = command
             .spawn()
             .with_context(|| format!("could not start {name}"))?;
@@ -90,7 +112,7 @@ impl App {
         }
         // An empty group is not an error: its processes can exit at any time.
         if let Err(error) = kill_process_group(self.group, signal)
-            && error != smithay::reexports::rustix::io::Errno::SRCH
+            && error != Errno::SRCH
         {
             log::warn!("could not send {signal:?} to {}: {error}", self.name);
         }
@@ -158,7 +180,7 @@ pub(crate) fn exit_code(status: ExitStatus) -> i32 {
 }
 
 /// What the pane shows: the program without its directory.
-fn display_name(command: &OsStr) -> String {
+pub(crate) fn display_name(command: &OsStr) -> String {
     let name = Path::new(command).file_name().unwrap_or(command);
     printable(&name.to_string_lossy())
 }

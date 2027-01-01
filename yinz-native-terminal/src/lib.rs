@@ -48,6 +48,8 @@ mod testing {
     }
 }
 
+#[cfg(target_os = "linux")]
+mod detached_app;
 mod remote;
 mod resume;
 mod session;
@@ -142,6 +144,9 @@ pub use input::clipboard_helper::{parse_reader_args, ReaderArgs};
 pub fn clipboard_reader_main(args: ReaderArgs) -> anyhow::Result<()> {
     input::clipboard_helper::run(args)
 }
+
+#[cfg(target_os = "linux")]
+pub use detached_app::{detached_app_main, DETACHED_APP_ARG};
 
 /// Reopen a migrated graphical window from its private native record (#256).
 ///
@@ -530,7 +535,11 @@ pub mod restart_fixture {
         arm_consume_gate, open_consume_gate, queue_input, set_hold, set_observer, HoldPoint, Input,
         Observed,
     };
+    #[cfg(target_os = "linux")]
+    pub use crate::window::successor::hooks::{queue_app_request, AppRequest};
     pub use winit::keyboard::NamedKey;
+    #[cfg(target_os = "linux")]
+    pub use yinz_display::{AppId, Event as AppEvent};
 
     /// Admit a verified bound input exactly as [`crate::admit_native_input`] does, then run
     /// the production successor without a surface: reopen, provisional attachment, promotion,

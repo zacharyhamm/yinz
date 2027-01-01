@@ -17,7 +17,7 @@
 //!   surface-free successor (`headless`) or `admit_native_input` with a winit window (`desktop`).
 //! - The resume and remote target probes print the production
 //!   reports in-process, so the launcher's exact-report and identity checks apply to the shim.
-//! - Everything else (participant helpers, version queries) is
+//! - Everything else (participant helpers, version queries, the process of an app) is
 //!   exec-forwarded with unchanged arguments to the real `yinz` named by
 //!   `YINZ_TEST_NATIVE_RESTART_YINZ`.
 //!
@@ -38,6 +38,13 @@
 //! On Linux they also report whether the window can run Wayland apps (`app-support`) and each picture
 //! of an app in a pane (`app`). With `YINZ_DISPLAY_TEST_APP` the shim is that app: the one that the
 //! tests of `yinz-display` use (#1393).
+//!
+//! A window with or without a surface takes the apps outside any pane from stdin lines (#1664), as its
+//! own code will. `app-start:<JSON array>` starts a program with its arguments, `app-opened:<ID>` and
+//! `app-close:<ID>` say what became of the app's pane, and `app-panes:<ID>,<ID>` lists all panes that
+//! the session has for apps. The window reports `app-started`, `app-failed`, `app-found`,
+//! `app-settled`, `app-ended`, and `apps-without-pane` for each list. The process of such an app is
+//! the real `yinz`, to which the shim forwards it.
 //!
 //! A headless source window reaches SSH hosts as one of the `yinz` command does, so it can switch to
 //! their sessions. Its `ssh` is the first in the `PATH` of its configured environment.

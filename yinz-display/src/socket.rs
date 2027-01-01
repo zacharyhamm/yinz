@@ -2,6 +2,11 @@
 //!
 //! A socket is named after its pane. Binding, and removing what an ended app left, both hold a
 //! lock on the directory. So a socket that refuses a connection under the lock is stale.
+//!
+//! The socket of an app outside any pane is named after the app. Its record and the socket of its
+//! display are beside it. They come and go together, under the lock, so one that is there without
+//! the other is stale as well.
+use crate::record::{AppId, Owner, Record};
 use anyhow::{bail, ensure, Context};
 use smithay::reexports::rustix::{
     fs::OFlags,
@@ -13,11 +18,15 @@ use smithay::reexports::rustix::{
     process::geteuid,
 };
 use std::{
+    collections::BTreeSet,
     fs::{DirBuilder, File, OpenOptions, Permissions, TryLockError},
-    io::ErrorKind,
+    io::{ErrorKind, Write},
     os::{
         fd::{AsFd, BorrowedFd, OwnedFd},
-        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+        unix::{
+            fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+            net::UnixListener,
+        },
     },
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -27,6 +36,8 @@ use std::{
 const LOCK_LIMIT: Duration = Duration::from_secs(1);
 /// Connections that can wait at once.
 const BACKLOG: i32 = 16;
+/// A record that is being written. Only the holder of the lock has one.
+const UNFINISHED_RECORD: &str = ".record";
 
 /// Whether `name` is the whole reference of a pane, which is also the name of its app's socket.
 pub(crate) fn is_reference(name: &str) -> bool {
@@ -93,75 +104,186 @@ impl Directory {
         }
     }
 
-    /// Connect to the app in `pane`. None if there is none, and a socket that an ended app left
-    /// is removed.
-    pub(crate) fn connect(&self, pane: &str) -> anyhow::Result<Option<OwnedFd>> {
-        let path = self.path.join(pane);
+    /// Connect to the app in a pane, or to the one with this ID. None if there is none, and what
+    /// an ended app left is removed.
+    pub(crate) fn connect(&self, name: &str) -> anyhow::Result<Option<OwnedFd>> {
+        let path = self.path.join(name);
+        let others = self.beside(name);
         match connect(&path)? {
             Answer::Connected(socket) => return Ok(Some(socket)),
-            Answer::Missing => return Ok(None),
+            Answer::Missing if others.iter().all(|file| !file.exists()) => return Ok(None),
             // An app that is about to listen also refuses, but it holds the lock.
-            Answer::Refused => {},
+            Answer::Missing | Answer::Refused => {},
         }
         let _lock = self.lock()?;
-        match connect(&path)? {
-            Answer::Connected(socket) => Ok(Some(socket)),
-            Answer::Missing => Ok(None),
-            Answer::Refused => {
-                remove(&path)?;
-                Ok(None)
-            },
+        if let Answer::Connected(socket) = connect(&path)? {
+            return Ok(Some(socket));
         }
+        remove_all(others.iter().chain([&path]))?;
+        Ok(None)
     }
 
-    /// Remove every socket that an ended app left.
+    /// The files that an app has beside its socket.
+    fn beside(&self, name: &str) -> Vec<PathBuf> {
+        AppId::parse(name).map_or_else(Vec::new, |app| {
+            [app.record(), app.display()]
+                .map(|file| self.path.join(file))
+                .into()
+        })
+    }
+
+    /// The names of the files in the directory.
+    fn files(&self) -> anyhow::Result<Vec<String>> {
+        let list = || format!("list {}", self.path.display());
+        let mut files = Vec::new();
+        for entry in self.path.read_dir().with_context(list)? {
+            // No app has a file with any other name.
+            files.extend(entry.with_context(list)?.file_name().into_string());
+        }
+        Ok(files)
+    }
+
+    /// Remove everything that an ended app left.
     pub(crate) fn sweep(&self) -> anyhow::Result<()> {
-        let entries = self
-            .path
-            .read_dir()
-            .with_context(|| format!("list {}", self.path.display()))?;
-        for entry in entries {
-            let name = entry
-                .with_context(|| format!("list {}", self.path.display()))?
-                .file_name();
-            // Nothing else belongs to an app, and a failure concerns only one of them.
-            if let Some(name) = name.to_str()
-                && is_reference(name)
-                && let Err(error) = self.connect(name)
-            {
-                log::debug!("could not check the app in pane {name}: {error:#}");
+        let files = self.files()?;
+        let apps: BTreeSet<_> = files
+            .iter()
+            .filter_map(|file| match AppId::of_file(file) {
+                Some(app) => Some(app.to_string()),
+                None => is_reference(file).then(|| file.clone()),
+            })
+            .collect();
+        for app in apps {
+            // A failure concerns only one of them.
+            if let Err(error) = self.connect(&app) {
+                log::debug!("could not check the app {app}: {error:#}");
             }
         }
+        if files.iter().any(|file| file == UNFINISHED_RECORD) {
+            let _lock = self.lock()?;
+            remove(&self.path.join(UNFINISHED_RECORD))?;
+        }
         Ok(())
+    }
+
+    /// The record of an app that runs outside any pane. None if there is none.
+    pub(crate) fn record(&self, app: &AppId) -> anyhow::Result<Option<Record>> {
+        let path = self.path.join(app.record());
+        let bytes = match std::fs::read(&path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            bytes => bytes.with_context(|| format!("read {}", path.display()))?,
+        };
+        let record: Record =
+            serde_json::from_slice(&bytes).with_context(|| format!("read {}", path.display()))?;
+        ensure!(
+            record.app == *app,
+            "{} is the record of another app",
+            path.display()
+        );
+        Ok(Some(record))
+    }
+
+    /// The records of this session's apps. One can be of an app that was killed.
+    pub(crate) fn records_of(&self, owner: &Owner) -> anyhow::Result<Vec<Record>> {
+        let files = self.files()?;
+        let records = files
+            .iter()
+            .filter_map(|file| self.record(&AppId::of_record(file)?).transpose());
+        Ok(records
+            // One that cannot be read hides only its own app.
+            .filter_map(|record| {
+                record
+                    .inspect_err(|error| log::warn!("could not find an app: {error:#}"))
+                    .ok()
+            })
+            .filter(|record| record.owner == *owner)
+            .collect())
+    }
+
+    /// Give the apps of one session to another, such as when the session has a new name.
+    pub(crate) fn hand_over(&self, from: &Owner, to: &Owner) -> anyhow::Result<()> {
+        // An app that ends meanwhile waits for the lock, and then removes the new record.
+        let _lock = self.lock()?;
+        for record in self.records_of(from)? {
+            self.write(&Record {
+                owner: to.clone(),
+                ..record
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Write a record at once, so that nobody reads a part of it. The caller holds the lock.
+    fn write(&self, record: &Record) -> anyhow::Result<()> {
+        let unfinished = self.path.join(UNFINISHED_RECORD);
+        let bytes = serde_json::to_vec(record).context("describe an app")?;
+        // One that a killed process left can have any contents.
+        remove(&unfinished)?;
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&unfinished)
+            .and_then(|mut file| file.write_all(&bytes))
+            .with_context(|| format!("write {}", unfinished.display()))?;
+        let path = self.path.join(record.app.record());
+        std::fs::rename(&unfinished, &path).with_context(|| format!("write {}", path.display()))
+    }
+
+    /// Wait for windows at the socket of an app outside any pane, and for the app itself at the
+    /// other. Both are there together with the record, or not at all.
+    pub(crate) fn host(self, record: &Record) -> anyhow::Result<(Listener, UnixListener, PathBuf)> {
+        let path = self.path.join(record.app.as_str());
+        let display = std::path::absolute(self.path.join(record.app.display()))
+            .context("locate the display's socket")?;
+        let others = self.beside(record.app.as_str());
+        let lock = self.lock()?;
+        let created = (|| {
+            let (socket, identity) = create(&path)?;
+            let listener = UnixListener::bind(&display)
+                .with_context(|| format!("listen on {}", display.display()))?;
+            self.write(record)?;
+            Ok((socket, identity, listener))
+        })();
+        let (socket, identity, listener) = match created {
+            Ok(created) => created,
+            Err(error) => {
+                // The ID is random, so nobody else has files with this name.
+                if let Err(error) = remove_all(others.iter().chain([&path])) {
+                    log::warn!("could not remove the sockets of a failed app: {error:#}");
+                }
+                return Err(error);
+            },
+        };
+        drop(lock);
+        let windows = Listener {
+            directory: self,
+            path,
+            identity,
+            socket,
+            others,
+        };
+        Ok((windows, listener, display))
     }
 
     /// Wait for windows at the socket of `pane`. Fails if another running app has it.
     pub(crate) fn listen(self, pane: &str) -> anyhow::Result<Listener> {
         ensure!(is_reference(pane), "{pane:?} is not a pane");
         let path = self.path.join(pane);
-        let socket = new_socket()?;
         let lock = self.lock()?;
-        let address = address(&path)?;
-        match bind(&socket, &address) {
-            Err(Errno::ADDRINUSE) => {
-                match connect(&path)? {
-                    Answer::Connected(_) => bail!("another app is running in pane {pane}"),
-                    Answer::Refused => remove(&path)?,
-                    Answer::Missing => {},
-                }
-                bind(&socket, &address)
-            },
-            result => result,
+        match connect(&path)? {
+            Answer::Connected(_) => bail!("another app is running in pane {pane}"),
+            Answer::Refused => remove(&path)?,
+            Answer::Missing => {},
         }
-        .with_context(|| format!("create {}", path.display()))?;
-        listen(&socket, BACKLOG).with_context(|| format!("listen on {}", path.display()))?;
-        let identity = identity(&path)?;
+        let (socket, identity) = create(&path)?;
         drop(lock);
         Ok(Listener {
             directory: self,
             path,
             identity,
             socket,
+            others: Vec::new(),
         })
     }
 }
@@ -185,6 +307,8 @@ pub(crate) struct Listener {
     /// Which file the socket is. A new app in the pane can have another one at the same path.
     identity: (u64, u64),
     socket: OwnedFd,
+    /// What is removed together with the socket.
+    others: Vec<PathBuf>,
 }
 
 impl Listener {
@@ -202,7 +326,9 @@ impl Listener {
     fn remove(&self) -> anyhow::Result<()> {
         let _lock = self.directory.lock()?;
         match identity(&self.path) {
-            Ok(identity) if identity == self.identity => remove(&self.path),
+            Ok(identity) if identity == self.identity => {
+                remove_all(self.others.iter().chain([&self.path]))
+            },
             // Someone else removed or replaced it.
             _ => Ok(()),
         }
@@ -242,6 +368,14 @@ fn connect(path: &Path) -> anyhow::Result<Answer> {
     }
 }
 
+/// Create a socket that takes connections, and say which file it is.
+fn create(path: &Path) -> anyhow::Result<(OwnedFd, (u64, u64))> {
+    let socket = new_socket()?;
+    bind(&socket, &address(path)?).with_context(|| format!("create {}", path.display()))?;
+    listen(&socket, BACKLOG).with_context(|| format!("listen on {}", path.display()))?;
+    Ok((socket, identity(path)?))
+}
+
 fn new_socket() -> anyhow::Result<OwnedFd> {
     socket_with(
         AddressFamily::UNIX,
@@ -270,6 +404,15 @@ fn remove(path: &Path) -> anyhow::Result<()> {
         },
         _ => Ok(()),
     }
+}
+
+/// Remove these files in turn, even if one of them stays.
+fn remove_all<'a>(paths: impl Iterator<Item = &'a PathBuf>) -> anyhow::Result<()> {
+    let mut removed = Ok(());
+    for path in paths {
+        removed = removed.and(remove(path));
+    }
+    removed
 }
 
 #[cfg(test)]

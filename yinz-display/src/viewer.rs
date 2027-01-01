@@ -135,10 +135,15 @@ impl Viewer {
 
     /// End the connection.
     pub(crate) fn dismiss(&self) {
-        // The window may have gone already.
-        if let Err(error) = shutdown(&self.socket, Shutdown::Both) {
-            log::debug!("could not end the connection to a window: {error}");
-        }
+        end(&self.socket);
+    }
+}
+
+/// End the connection to a window. Its source then hears that, and goes.
+pub(crate) fn end(window: &OwnedFd) {
+    // The window may have gone already.
+    if let Err(error) = shutdown(window, Shutdown::Both) {
+        log::debug!("could not end the connection to a window: {error}");
     }
 }
 

@@ -3,7 +3,7 @@ use crate::{
     app::App,
     picture::MAX_SIDE,
     viewer::{self, Heard, Scene, Viewer},
-    wire::{Request, View},
+    wire::{self, Request, View},
     Picture,
 };
 use anyhow::Context;
@@ -55,6 +55,7 @@ use std::{
     os::fd::OwnedFd,
     path::Path,
     process::ExitStatus,
+    rc::Rc,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -66,7 +67,7 @@ const REFRESH: i32 = 60_000;
 /// How long a frame lasts. An app that animates draws one picture in each.
 const FRAME: Duration = Duration::from_micros(1_000_000_000 / REFRESH as u64);
 /// How long an app has to close. The pane's supervisor kills `yinz open` after 2 seconds, and
-/// that would leave the app running.
+/// that would leave the app running. An app outside any pane has the same time.
 const CLOSE_GRACE: Duration = Duration::from_millis(1500);
 
 /// What a surface shows: the copy of its last buffer.
@@ -125,6 +126,18 @@ pub(crate) struct Display {
     /// A timer runs that answers `frames`.
     frame_ends: bool,
     closing: bool,
+    /// None for an app in a pane, which has its pane from the start.
+    opening: Option<Opening>,
+}
+
+/// Whether an app outside any pane waits for its first pane. Until it has one, a session without a
+/// pane for it says nothing about the app.
+#[derive(Default)]
+struct Opening {
+    /// The connection of the window that started the app, while it opens the pane.
+    by: Option<u64>,
+    /// The windows that want to know when that is over.
+    waiting: Vec<(u64, Rc<OwnedFd>)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -231,34 +244,82 @@ impl Display {
             frames: Vec::new(),
             frame_ends: false,
             closing: false,
+            opening: None,
         }
     }
 
+    /// Run an app that has no pane of its own.
+    pub(crate) fn detach(&mut self) {
+        self.opening = Some(Opening::default());
+    }
+
+    /// Greet the window that started the app, and that opens a pane for it next.
+    pub(crate) fn meet_first(&mut self, socket: OwnedFd) -> anyhow::Result<()> {
+        if let Some(opening) = &mut self.opening {
+            opening.by = Some(self.connections + 1);
+        }
+        self.meet(socket)
+    }
+
     /// Greet a window that looks for the app.
-    pub(crate) fn meet(&mut self, socket: OwnedFd) {
+    pub(crate) fn meet(&mut self, socket: OwnedFd) -> anyhow::Result<()> {
         self.connections += 1;
-        let mut connection = match viewer::Connection::new(self.connections, socket) {
-            Ok(connection) => connection,
-            Err(error) => {
-                // It only looked whether an app runs here.
-                log::debug!("could not greet a window: {error}");
-                return;
-            },
-        };
+        let mut connection =
+            viewer::Connection::new(self.connections, socket).context("greet a window")?;
+        if let Some(opening) = &mut self.opening {
+            if opening.by.is_some() {
+                let socket = connection.socket.clone();
+                opening.waiting.push((connection.number, socket));
+            } else {
+                wire::settled(&connection.socket).context("tell a window about the app's pane")?;
+            }
+        }
         let source = Generic::new(
             connection.socket.clone(),
             Interest::READ,
             smithay::reexports::calloop::Mode::Level,
         );
-        if let Err(error) = self.timers.insert_source(source, move |_, _, display| {
-            Ok(display.hear(&mut connection))
-        }) {
-            log::warn!("could not listen to a window: {}", error.error);
+        self.timers
+            .insert_source(source, move |_, _, display| {
+                Ok(display.hear(&mut connection))
+            })
+            // The error holds the source, which cannot be shared with `anyhow`.
+            .map_err(|error| anyhow::anyhow!("listen to a window: {}", error.error))?;
+        Ok(())
+    }
+
+    /// A window is gone, or is done with opening the app's pane. Once no window opens it, tell
+    /// those that wait for that.
+    fn finish_opening(&mut self, number: u64, gone: bool) {
+        let Some(opening) = &mut self.opening else {
+            return;
+        };
+        if gone {
+            opening.waiting.retain(|(waiting, _)| *waiting != number);
+        }
+        if opening.by != Some(number) {
+            return;
+        }
+        opening.by = None;
+        for (_, window) in opening.waiting.drain(..) {
+            if let Err(error) = wire::settled(&window) {
+                log::warn!("lost a window of {}: {error}", self.app.name());
+                // It asks again when it comes back.
+                viewer::end(&window);
+            }
         }
     }
 
     /// Do what a window asks for.
     fn hear(&mut self, connection: &mut viewer::Connection) -> PostAction {
+        let after = self.obey(connection);
+        if after == PostAction::Remove {
+            self.finish_opening(connection.number, true);
+        }
+        after
+    }
+
+    fn obey(&mut self, connection: &mut viewer::Connection) -> PostAction {
         let heard = connection.hear();
         let window = self
             .windows
@@ -301,6 +362,8 @@ impl Display {
                 let frames = std::mem::take(&mut window.frames);
                 self.answer(frames);
             },
+            (Heard::Request(Request::Opened), _) => self.finish_opening(connection.number, false),
+            (Heard::Request(Request::Close), _) => self.close(),
             (Heard::Nothing | Heard::Request(_), _) => {},
         }
         PostAction::Continue

@@ -42,7 +42,7 @@ fn open_args(file: &Path) -> Vec<String> {
         .collect()
 }
 
-fn until<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
+pub(super) fn until<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
     let deadline = Instant::now() + TIMEOUT;
     loop {
         if let Some(result) = ready() {
@@ -286,7 +286,7 @@ fn pane_app_goes_on_when_its_session_gets_a_new_name() {
 }
 
 /// A window of `session`, which is not the fixture's own.
-fn attach(restart: &Restart, session: &str) -> Proc {
+pub(super) fn attach(restart: &Restart, session: &str) -> Proc {
     let mut command = restart.shim(&restart.window.executable, "");
     command.args(["source", "--session", session]);
     let window = restart.spawn(session, command);

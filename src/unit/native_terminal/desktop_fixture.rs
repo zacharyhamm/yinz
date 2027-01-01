@@ -225,12 +225,19 @@ impl Desktop {
     }
 }
 
-impl Drop for Desktop {
-    fn drop(&mut self) {
-        for process in self.processes.iter_mut().rev() {
+impl Desktop {
+    /// End the desktop, as a logout does.
+    pub(super) fn end(&mut self) {
+        for mut process in self.processes.drain(..).rev() {
             let _ = process.kill();
             let _ = process.wait();
         }
+    }
+}
+
+impl Drop for Desktop {
+    fn drop(&mut self) {
+        self.end();
     }
 }
 

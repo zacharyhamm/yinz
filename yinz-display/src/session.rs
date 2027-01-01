@@ -1,21 +1,30 @@
 //! One app on its display, from its start to its exit.
 use crate::{
     app::{exit_code, App},
+    detached::Detached,
     display::{Connection, Display, Globals},
-    socket::Directory,
+    record::Record,
+    socket::{Directory, Listener},
 };
 use anyhow::{anyhow, Context};
 use smithay::reexports::{
     calloop::{generic::Generic, EventLoop, EventSource, Interest, Mode, PostAction},
+    rustix::{
+        io::Errno,
+        net::{recv, RecvFlags},
+    },
     wayland_server,
 };
 use std::{
     ffi::{OsStr, OsString},
     fs::Permissions,
     io::{ErrorKind, Write},
-    os::unix::{
-        fs::PermissionsExt,
-        net::{UnixListener, UnixStream},
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::{
+            fs::PermissionsExt,
+            net::{UnixListener, UnixStream},
+        },
     },
     path::{Path, PathBuf},
     sync::Arc,
@@ -46,7 +55,19 @@ pub struct Launch<'a> {
 /// Run an app until it exits, and return its exit status. A hangup, interrupt, quit or
 /// termination signal asks it to close.
 pub fn run(launch: &Launch) -> anyhow::Result<i32> {
-    // Before the app starts, so that none of them can end this process and leave the app behind.
+    let signals = take_signals()?;
+    let mut session = Session::start(launch)?;
+    session.close_on(signals)?;
+    // The app runs without this line too, such as when the pane has just closed.
+    if let Err(error) = writeln!(std::io::stdout(), "{}", session.display.app.name()) {
+        log::warn!("could not print the app's name: {error}");
+    }
+    session.wait()
+}
+
+/// Turn the signals that ask an app to close into input. Call this before the app starts, so that
+/// none of them can end this process and leave the app behind.
+pub(crate) fn take_signals() -> anyhow::Result<UnixStream> {
     let (signals, sender) = UnixStream::pair().context("create a pipe for signals")?;
     for signal in [
         signal_hook::consts::SIGHUP,
@@ -58,40 +79,45 @@ pub fn run(launch: &Launch) -> anyhow::Result<i32> {
         signal_hook::low_level::pipe::register(signal, sender)
             .with_context(|| format!("handle signal {signal}"))?;
     }
-    let mut session = Session::start(launch)?;
-    session.watch(signals, |_, display| {
-        display.close();
-        // The first signal decides, and any other changes nothing.
-        PostAction::Remove
-    })?;
-    // The app runs without this line too, such as when the pane has just closed.
-    if let Err(error) = writeln!(std::io::stdout(), "{}", session.display.app.name()) {
-        log::warn!("could not print the app's name: {error}");
-    }
-    session.wait()
+    Ok(signals)
 }
 
 /// Find out whether this system can run apps, without starting one. `sockets` and `keymaps` are
 /// those of a [`Launch`].
 pub fn check(sockets: &Path, keymaps: &Path) -> anyhow::Result<()> {
-    Setup::new(sockets, keymaps).map(drop)
+    Setup::new(keymaps)?;
+    PrivateSocket::new(sockets).map(drop)
 }
 
-/// A display that is ready for an app to connect to.
+/// A display without an app.
 struct Setup {
     events: EventLoop<'static, Display>,
     clients: wayland_server::Display<Display>,
     globals: Globals,
-    listener: UnixListener,
-    socket: PathBuf,
-    directory: tempfile::TempDir,
 }
 
 impl Setup {
-    fn new(sockets: &Path, keymaps: &Path) -> anyhow::Result<Self> {
+    fn new(keymaps: &Path) -> anyhow::Result<Self> {
         let events = EventLoop::try_new().context("create the display's event loop")?;
         let clients = wayland_server::Display::<Display>::new().context("create the display")?;
         let globals = Globals::new(&clients.handle(), keymaps)?;
+        Ok(Self {
+            events,
+            clients,
+            globals,
+        })
+    }
+}
+
+/// Where a display waits for its app, in a directory of its own.
+struct PrivateSocket {
+    listener: UnixListener,
+    path: PathBuf,
+    directory: tempfile::TempDir,
+}
+
+impl PrivateSocket {
+    fn new(sockets: &Path) -> anyhow::Result<Self> {
         let directory = tempfile::Builder::new()
             .prefix("open-")
             .permissions(Permissions::from_mode(0o700))
@@ -102,20 +128,14 @@ impl Setup {
                     sockets.display()
                 )
             })?;
-        let socket = std::path::absolute(directory.path())
+        let path = std::path::absolute(directory.path())
             .context("locate the display's directory")?
             .join("wayland");
-        let listener = UnixListener::bind(&socket)
-            .with_context(|| format!("listen on {}", socket.display()))?;
-        listener
-            .set_nonblocking(true)
-            .context("accept apps without waiting")?;
+        let listener =
+            UnixListener::bind(&path).with_context(|| format!("listen on {}", path.display()))?;
         Ok(Self {
-            events,
-            clients,
-            globals,
             listener,
-            socket,
+            path,
             directory,
         })
     }
@@ -123,23 +143,68 @@ impl Setup {
 
 /// A running app. Dropping it ends the app and removes the sockets.
 pub struct Session {
-    // Dropped in this order: the app, its connections and the pane's socket, its own socket.
+    // Dropped in this order: the app, its connections and the socket for windows, its own socket.
     display: Display,
     events: EventLoop<'static, Display>,
-    _socket: tempfile::TempDir,
+    /// None if the app's own socket goes together with the one for windows.
+    _socket: Option<tempfile::TempDir>,
 }
 
 impl Session {
     pub fn start(launch: &Launch) -> anyhow::Result<Self> {
+        let setup = Setup::new(launch.keymaps)?;
+        let socket = PrivateSocket::new(launch.sockets)?;
+        let app = App::start(launch.command, launch.args, &socket.path, false)?;
+        let mut session = Self::new(setup, app, socket.listener, Some(socket.directory))?;
+        // The app is useful without a window too, such as one that plays music.
+        if let Some(pane) = &launch.pane
+            && let Err(error) = session.wait_in(pane)
+        {
+            log::warn!(
+                "no window can show {}: {error:#}",
+                session.display.app.name()
+            );
+        }
+        Ok(session)
+    }
+
+    /// Start an app outside any pane. Without its socket and record no window could find it, so
+    /// it does not start without them.
+    pub(crate) fn detached(launch: Detached, record: &Record) -> anyhow::Result<Self> {
+        let setup = Setup::new(launch.keymaps)?;
+        let (windows, listener, socket) = open_apps(launch.sockets)?.host(record)?;
+        let app = App::start(launch.command, launch.args, &socket, true)?;
+        let mut session = Self::new(setup, app, listener, None)?;
+        session.display.detach();
+        session.wait_for_windows(windows)?;
+        if let Some(desktop) = launch.desktop {
+            session.watch(desktop, |desktop, display| {
+                if is_there(desktop) {
+                    return PostAction::Continue;
+                }
+                log::info!("the desktop of {} is gone", display.app.name());
+                display.close();
+                PostAction::Remove
+            })?;
+        }
+        Ok(session)
+    }
+
+    /// Run the display for an app that connects to `listener`.
+    fn new(
+        setup: Setup,
+        app: App,
+        listener: UnixListener,
+        directory: Option<tempfile::TempDir>,
+    ) -> anyhow::Result<Self> {
         let Setup {
             events,
             clients,
             globals,
-            listener,
-            socket,
-            directory,
-        } = Setup::new(launch.sockets, launch.keymaps)?;
-        let app = App::start(launch, &socket)?;
+        } = setup;
+        listener
+            .set_nonblocking(true)
+            .context("accept apps without waiting")?;
         let exit = app.exit_watch()?;
         let output = app.output_watch()?;
         let mut session = Self {
@@ -173,29 +238,25 @@ impl Session {
                 Ok(PostAction::Continue)
             },
         )?;
-        // The app is useful without a window too, such as one that plays music.
-        if let Some(pane) = &launch.pane
-            && let Err(error) = session.wait_for_windows(pane)
-        {
-            log::warn!(
-                "no window can show {}: {error:#}",
-                session.display.app.name()
-            );
-        }
         Ok(session)
     }
 
     /// Let the windows that show this pane find the app.
-    fn wait_for_windows(&mut self, pane: &Pane) -> anyhow::Result<()> {
-        let directory = Directory::open(pane.sockets)?;
-        if let Err(error) = directory.sweep() {
-            log::warn!("could not remove the sockets of ended apps: {error:#}");
-        }
-        let listener = directory.listen(pane.reference)?;
+    fn wait_in(&mut self, pane: &Pane) -> anyhow::Result<()> {
+        let listener = open_apps(pane.sockets)?.listen(pane.reference)?;
+        self.wait_for_windows(listener)
+    }
+
+    fn wait_for_windows(&mut self, listener: Listener) -> anyhow::Result<()> {
         self.watch(listener, |listener, display| {
             loop {
                 match listener.accept() {
-                    Ok(Some(window)) => display.meet(window),
+                    Ok(Some(window)) => {
+                        if let Err(error) = display.meet(window) {
+                            // It only looked whether an app runs here.
+                            log::debug!("could not greet a window: {error:#}");
+                        }
+                    },
                     Ok(None) => break,
                     Err(error) => {
                         log::warn!("could not accept a window: {error}");
@@ -204,6 +265,21 @@ impl Session {
                 }
             }
             PostAction::Continue
+        })
+    }
+
+    /// Greet the window that started the app, which then knows that it runs. The app is not
+    /// missing a pane until this window says that it is done with opening one, or goes away.
+    pub(crate) fn meet_first(&mut self, window: OwnedFd) -> anyhow::Result<()> {
+        self.display.meet_first(window)
+    }
+
+    /// Ask the app to close when one of the signals comes.
+    pub(crate) fn close_on(&mut self, signals: UnixStream) -> anyhow::Result<()> {
+        self.watch(signals, |_, display| {
+            display.close();
+            // The first signal decides, and any other changes nothing.
+            PostAction::Remove
         })
     }
 
@@ -246,7 +322,7 @@ impl Session {
     }
 
     /// Call `ready` whenever `source` has something to read.
-    fn watch<F: std::os::fd::AsFd + 'static>(
+    fn watch<F: AsFd + 'static>(
         &mut self,
         source: F,
         mut ready: impl FnMut(&F, &mut Display) -> PostAction + 'static,
@@ -268,6 +344,28 @@ impl Session {
             // The error holds the source, which cannot be shared with `anyhow`.
             .map_err(|error| anyhow!("watch the app's display: {}", error.error))?;
         Ok(())
+    }
+}
+
+/// Open the directory in which windows look for apps, without what ended apps left there.
+fn open_apps(sockets: &Path) -> anyhow::Result<Directory> {
+    let directory = Directory::open(sockets)?;
+    if let Err(error) = directory.sweep() {
+        log::warn!("could not remove the sockets of ended apps: {error:#}");
+    }
+    Ok(directory)
+}
+
+/// Whether the desktop still has its end of this connection. What it says does not matter: an X
+/// server tells every client about a new keyboard, for example.
+fn is_there(desktop: &OwnedFd) -> bool {
+    let mut said = [0; 4096];
+    loop {
+        match recv(desktop, &mut said, RecvFlags::DONTWAIT) {
+            Ok((0, _)) => return false,
+            Ok(_) | Err(Errno::INTR) => {},
+            Err(error) => return error == Errno::WOULDBLOCK,
+        }
     }
 }
 

@@ -3,7 +3,7 @@
 //! Each packet is one message. The app greets every connection with the version that it speaks,
 //! and the window decides whether to go on. The greeting never changes, so that any two versions
 //! can tell each other apart.
-use crate::{picture::MAX_SIDE, Picture};
+use crate::{picture::MAX_SIDE, record::Record, Picture};
 use anyhow::{bail, ensure, Context};
 use smithay::reexports::rustix::{
     fs::{fcntl_add_seals, fcntl_get_seals, memfd_create, MemfdFlags, SealFlags},
@@ -25,10 +25,15 @@ use std::{
 
 /// The version of the messages after the greeting. An app keeps its version when Yinz is
 /// updated, so a window that stops speaking this one leaves running apps behind.
+///
+/// [`Request::Opened`], [`Request::Close`] and [`Update::Settled`] came later. Only an app outside
+/// any pane and its windows use them, and no such app is older.
 pub(crate) const VERSION: u32 = 1;
 const GREETING: [u8; 8] = *b"yinz-app";
 /// What the system needs to pass one file.
 const FILE_SPACE: usize = smithay::reexports::rustix::cmsg_space!(ScmRights(1));
+/// The names in a record are those of files and SSH hosts, which are short.
+const LONGEST_RECORD: usize = 16 * 1024;
 /// A kind and three numbers.
 const MESSAGE: usize = 1 + 3 * 4;
 
@@ -54,6 +59,10 @@ pub(crate) enum Request {
     Presented,
     /// The user is in this window, so it gets the app from the one that has it.
     Take,
+    /// The window that started the app is done with opening a pane for it.
+    Opened,
+    /// The app has no pane any more, so it has to close.
+    Close,
 }
 
 /// From the app to the window.
@@ -62,6 +71,26 @@ pub(crate) enum Update {
     Picture(Picture),
     /// The app has no window, or an empty one, or another window of Yinz shows it.
     NoPicture,
+    /// No window is opening a pane for the app any more. Sent once to each window.
+    Settled,
+}
+
+/// Tell the process that is about to run an app which one it is. This comes before the greeting.
+pub(crate) fn assign(socket: impl AsFd, record: &Record) -> anyhow::Result<()> {
+    let bytes = serde_json::to_vec(record).context("describe an app")?;
+    ensure!(
+        bytes.len() <= LONGEST_RECORD,
+        "a description of {} bytes",
+        bytes.len()
+    );
+    send(socket, &bytes, None).context("describe the app to its process")
+}
+
+pub(crate) fn assignment(socket: impl AsFd) -> anyhow::Result<Record> {
+    let packet = receive_up_to(LONGEST_RECORD, socket)
+        .context("ask the window which app to run")?
+        .context("the window is gone")?;
+    serde_json::from_slice(&packet.bytes).context("read which app to run")
 }
 
 /// One packet, and the file that came with it.
@@ -73,7 +102,11 @@ pub(crate) struct Packet {
 /// Take the next packet. None once the other end is gone. Fails with `WOULDBLOCK` if there is
 /// no packet yet.
 pub(crate) fn receive(socket: impl AsFd) -> Result<Option<Packet>, Errno> {
-    let mut bytes = [0; 64];
+    receive_up_to(64, socket)
+}
+
+fn receive_up_to(longest: usize, socket: impl AsFd) -> Result<Option<Packet>, Errno> {
+    let mut bytes = vec![0; longest];
     let mut space = [MaybeUninit::uninit(); FILE_SPACE];
     let mut files = RecvAncillaryBuffer::new(&mut space);
     let received = match recvmsg(
@@ -96,10 +129,8 @@ pub(crate) fn receive(socket: impl AsFd) -> Result<Option<Packet>, Errno> {
     if received.flags.contains(ReturnFlags::TRUNC) {
         return Err(Errno::MSGSIZE);
     }
-    Ok(Some(Packet {
-        bytes: bytes[..received.bytes].to_vec(),
-        file,
-    }))
+    bytes.truncate(received.bytes);
+    Ok(Some(Packet { bytes, file }))
 }
 
 /// Send one packet, or fail without waiting.
@@ -168,6 +199,8 @@ impl Request {
             Self::Hide => message(2, [0; 3]),
             Self::Presented => message(3, [0; 3]),
             Self::Take => message(4, [0; 3]),
+            Self::Opened => message(5, [0; 3]),
+            Self::Close => message(6, [0; 3]),
         };
         send(socket, &message, None)
     }
@@ -184,6 +217,8 @@ impl Request {
             (2, _) => Self::Hide,
             (3, _) => Self::Presented,
             (4, _) => Self::Take,
+            (5, _) => Self::Opened,
+            (6, _) => Self::Close,
             (kind, _) => bail!("unknown request {kind}"),
         })
     }
@@ -196,6 +231,7 @@ impl Update {
         let (width, height) = match packet.message()? {
             (1, [width, height, _]) => (width, height),
             (2, _) => return Ok(Self::NoPicture),
+            (3, _) => return Ok(Self::Settled),
             (kind, _) => bail!("unknown update {kind}"),
         };
         let sides = 1..=MAX_SIDE as u32;
@@ -220,6 +256,11 @@ impl Update {
         file.read_exact_at(bytes, 0).context("read a picture")?;
         Ok(Self::Picture(Picture::new(width, height, pixels)))
     }
+}
+
+/// Tell a window that no window is opening a pane for the app any more.
+pub(crate) fn settled(socket: impl AsFd) -> Result<(), Errno> {
+    send(socket, &message(3, [0; 3]), None)
 }
 
 /// The app's memory for the pictures that it sends to one window: two, used in turn. The window

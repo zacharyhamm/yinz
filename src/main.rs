@@ -114,6 +114,22 @@ fn main() {
         }
         return;
     }
+    // A window starts this for an app outside any pane. It forks, so it comes before anything that
+    // starts a thread.
+    #[cfg(all(feature = "native-terminal", target_os = "linux"))]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == yinz_native_terminal::DETACHED_APP_ARG)
+    {
+        let args: Vec<_> = std::env::args_os().skip(2).collect();
+        match yinz_native_terminal::detached_app_main(&args) {
+            Ok(status) => std::process::exit(status),
+            Err(error) => {
+                eprintln!("Error: {error:#}");
+                std::process::exit(1);
+            },
+        }
+    }
     if std::env::args().nth(1).as_deref() == Some(yinz_types::update_client::RESUME_ARG) {
         let paths = &process_paths();
         start_logging(paths);

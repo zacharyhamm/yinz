@@ -28,6 +28,9 @@ use yinz_types::{
 const PANE: [u8; 12] = *b"012345abcdef";
 const OTHER: [u8; 12] = *b"fedcba543210";
 
+/// What an app says to every window first.
+pub(super) const GREETING: &[u8] = b"yinz-app\x01\0\0\0";
+
 /// A pane of the 18 by 2 window with a border on its left and right.
 fn pane(flags: u8) -> PaneRect {
     PaneRect {
@@ -40,16 +43,16 @@ fn pane(flags: u8) -> PaneRect {
     }
 }
 
-struct Window {
-    app: App,
-    session: Peer,
+pub(super) struct Window {
+    pub(super) app: App,
+    pub(super) session: Peer,
     wakes: Receiver<u64>,
     frames: u32,
     _root: yinz_test_support::SyncedFixture,
 }
 
 impl Window {
-    fn open() -> Self {
+    pub(super) fn open() -> Self {
         Self::configure(|_| {})
     }
 
@@ -77,7 +80,7 @@ impl Window {
     }
 
     /// Show these panes, and run the end of an event loop's turn.
-    fn show(&mut self, panes: &[(Option<[u8; 12]>, PaneRect)]) {
+    pub(super) fn show(&mut self, panes: &[(Option<[u8; 12]>, PaneRect)]) {
         self.frames += 1;
         let mut frame = FrameBuilder::new(18, 2, self.frames.into());
         frame.set_full_repaint(true);
@@ -117,7 +120,7 @@ impl Window {
     }
 
     /// Deliver what the app's thread sent.
-    fn receive(&mut self) {
+    pub(super) fn receive(&mut self) {
         loop {
             let id = self.wakes.recv_timeout(Duration::from_secs(30)).unwrap();
             if id == APPS_WAKE {
@@ -139,19 +142,21 @@ impl Window {
     }
 }
 
-/// The socket of an app in `PANE`.
-struct Listener(OwnedFd);
+/// The socket of an app.
+pub(super) struct Listener(OwnedFd);
 
 /// The app's end of one connection.
 #[derive(Debug)]
-struct Link(OwnedFd);
+pub(super) struct Link(OwnedFd);
 
 #[derive(Debug, PartialEq)]
-enum Request {
+pub(super) enum Request {
     Show(View),
     Hide,
     Presented,
     Take,
+    Opened,
+    Close,
 }
 
 fn retry<T>(what: &str, mut call: impl FnMut() -> nix::Result<T>) -> T {
@@ -164,6 +169,11 @@ fn retry<T>(what: &str, mut call: impl FnMut() -> nix::Result<T>) -> T {
 
 impl Listener {
     fn new(app: &App) -> Self {
+        Self::named(app, str::from_utf8(&PANE).unwrap())
+    }
+
+    /// The socket with this name, which is that of a pane or of an app.
+    pub(super) fn named(app: &App, name: &str) -> Self {
         let directory = app.paths.app_socket_dir();
         fs::create_dir_all(&directory).unwrap();
         let socket = socket(
@@ -173,7 +183,6 @@ impl Listener {
             None,
         )
         .unwrap();
-        let name = str::from_utf8(&PANE).unwrap();
         bind(
             socket.as_raw_fd(),
             &UnixAddr::new(&directory.join(name)).unwrap(),
@@ -183,15 +192,20 @@ impl Listener {
         Self(socket)
     }
 
+    /// A connection that waits.
+    pub(super) fn accept(&self) -> nix::Result<Link> {
+        let flags = SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC;
+        let link = accept4(self.0.as_raw_fd(), flags)?;
+        // SAFETY: accept4 returned this new descriptor, which nothing else owns.
+        Ok(Link(unsafe { OwnedFd::from_raw_fd(link) }))
+    }
+
     /// The connection that asks for the app, and what it asks. A window first connects to every
     /// socket once, to see whether its app still runs.
     fn asked(&self) -> (Link, Request) {
         loop {
-            let flags = SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC;
-            let link = retry("a connection", || accept4(self.0.as_raw_fd(), flags));
-            // SAFETY: accept4 returned this new descriptor, which nothing else owns.
-            let link = Link(unsafe { OwnedFd::from_raw_fd(link) });
-            if link.send(b"yinz-app\x01\0\0\0", None).is_ok()
+            let link = retry("a connection", || self.accept());
+            if link.send(GREETING, None).is_ok()
                 && let Some(request) = link.request()
             {
                 return (link, request);
@@ -201,7 +215,7 @@ impl Listener {
 }
 
 impl Link {
-    fn send(&self, bytes: &[u8], memory: Option<&OwnedFd>) -> nix::Result<usize> {
+    pub(super) fn send(&self, bytes: &[u8], memory: Option<&OwnedFd>) -> nix::Result<usize> {
         let memory = memory.map(|memory| [memory.as_raw_fd()]);
         let files: Vec<_> = memory
             .iter()
@@ -234,16 +248,19 @@ impl Link {
 
     /// The next request. None once the window is gone.
     fn request(&self) -> Option<Request> {
+        retry("a request", || self.receive())
+    }
+
+    /// The request that waits. None once the window is gone.
+    pub(super) fn receive(&self) -> nix::Result<Option<Request>> {
         let mut bytes = [0; 64];
-        let length = retry("a request", || {
-            recv(self.0.as_raw_fd(), &mut bytes, MsgFlags::empty())
-        });
+        let length = recv(self.0.as_raw_fd(), &mut bytes, MsgFlags::empty())?;
         if length == 0 {
-            return None;
+            return Ok(None);
         }
         assert_eq!(length, 13);
         let number = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
-        Some(match bytes[0] {
+        Ok(Some(match bytes[0] {
             1 => Request::Show(View {
                 width: number(1),
                 height: number(5),
@@ -252,8 +269,10 @@ impl Link {
             2 => Request::Hide,
             3 => Request::Presented,
             4 => Request::Take,
+            5 => Request::Opened,
+            6 => Request::Close,
             kind => panic!("unknown request {kind}"),
-        })
+        }))
     }
 }
 
@@ -309,9 +328,10 @@ fn apps_are_looked_for_in_the_local_panes_on_screen() {
 }
 
 #[test]
-fn a_remote_window_starts_no_search_for_apps() {
+fn a_remote_window_looks_for_no_app_in_its_panes() {
     let mut window = Window::open();
-    window.app.endpoint = session::Endpoint::Forwarded(Some("host".into()));
+    // It does not even look for the apps of a session whose host it does not know.
+    window.app.endpoint = session::Endpoint::Forwarded(None);
     window.show(&[(Some(PANE), pane(PANE_FOCUSED))]);
     assert!(!window.app.paths.app_socket_dir().exists());
     window.app.endpoint = session::Endpoint::Local;

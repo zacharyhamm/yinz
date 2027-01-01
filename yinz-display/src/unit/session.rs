@@ -18,6 +18,8 @@ use yinz_test_support::{default_timeout, reexec_test_with, Watched};
 #[path = "test_app.rs"]
 mod test_app;
 
+/// Says which part the test app plays.
+pub(crate) const APP_PART: &str = PART;
 const KEYMAPS: &str = "/usr/share/X11/xkb";
 const WINDOW: (usize, usize) = (1280, 720);
 const PANE: &str = "abcdef012345";

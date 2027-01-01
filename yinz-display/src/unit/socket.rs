@@ -20,6 +20,14 @@ fn leave_stale(path: &Path) {
     let socket = new_socket().unwrap();
     bind(&socket, &address(path).unwrap()).unwrap();
     listen(&socket, BACKLOG).unwrap();
+    drop(socket);
+    // Another test in this process can start a program meanwhile, which holds the socket until
+    // it runs.
+    let limit = Instant::now() + yinz_test_support::default_timeout();
+    while !matches!(connect(path).unwrap(), Answer::Refused) {
+        assert!(Instant::now() < limit, "{} stays open", path.display());
+        std::thread::park_timeout(Duration::from_millis(1));
+    }
 }
 
 #[test]
@@ -134,4 +142,121 @@ fn a_lock_that_nobody_releases_does_not_hold_up_an_app_forever() {
     let _lock = directory.lock().unwrap();
     let error = open(&path).listen(PANE).err().unwrap();
     assert!(format!("{error:#}").starts_with("lock "), "{error:#}");
+}
+
+fn owner(host: Option<&str>) -> Owner {
+    Owner {
+        host: host.map(str::to_owned),
+        session: "main".to_owned(),
+    }
+}
+
+fn record(host: Option<&str>) -> Record {
+    Record {
+        app: AppId::random().unwrap(),
+        program: "editor".to_owned(),
+        owner: owner(host),
+    }
+}
+
+fn files(path: &Path) -> Vec<String> {
+    let mut files = open(path).files().unwrap();
+    files.sort();
+    files
+}
+
+#[test]
+fn an_app_outside_any_pane_has_a_private_record() {
+    let (_root, path) = directory();
+    let (here, there) = (record(None), record(Some("host")));
+    let (windows, listener, display) = open(&path).host(&here).unwrap();
+    let other = open(&path).host(&there).unwrap();
+    assert!(open(&path).connect(here.app.as_str()).unwrap().is_some());
+    assert!(windows.accept().unwrap().is_some());
+    assert!(std::os::unix::net::UnixStream::connect(&display).is_ok());
+    assert!(listener.accept().is_ok());
+    let file = path.join(here.app.record());
+    assert_eq!(file.metadata().unwrap().mode() & 0o777, 0o600);
+    let text = std::fs::read_to_string(&file).unwrap();
+    let expected = format!(
+        r#"{{"app":"{}","program":"editor","host":null,"session":"main"}}"#,
+        here.app
+    );
+    assert_eq!(text, expected);
+
+    // Each session finds only its own, also when one of them gets a new name.
+    let directory = open(&path);
+    assert_eq!(
+        directory.records_of(&here.owner).unwrap(),
+        std::slice::from_ref(&here)
+    );
+    let renamed = Owner {
+        session: "renamed".to_owned(),
+        ..there.owner.clone()
+    };
+    directory.hand_over(&there.owner, &renamed).unwrap();
+    assert!(directory.records_of(&there.owner).unwrap().is_empty());
+    assert_eq!(directory.records_of(&renamed).unwrap().len(), 1);
+    assert_eq!(directory.records_of(&owner(None)).unwrap().len(), 1);
+
+    directory.sweep().unwrap();
+    assert_eq!(files(&path).len(), 6);
+    drop((windows, other));
+    assert_eq!(files(&path), [] as [&str; 0]);
+}
+
+/// Everything that a killed process can leave, at any point of its start and its end.
+#[test]
+fn nothing_of_an_ended_app_stays() {
+    let (_root, path) = directory();
+    let record = record(None);
+    let others = [record.app.record(), record.app.display()];
+    for left in [
+        &[true, true, true][..],
+        &[true, false, false],
+        &[false, true, true],
+        &[false, false, true],
+    ] {
+        let leave = || {
+            open(&path);
+            if left[0] {
+                leave_stale(&path.join(record.app.as_str()));
+            }
+            for (file, _) in others.iter().zip(&left[1..]).filter(|(_, left)| **left) {
+                std::fs::write(path.join(file), "{}").unwrap();
+            }
+            std::fs::write(path.join(UNFINISHED_RECORD), "{").unwrap();
+        };
+        leave();
+        assert!(open(&path).connect(record.app.as_str()).unwrap().is_none());
+        assert_eq!(files(&path), [UNFINISHED_RECORD], "{left:?}");
+        leave();
+        open(&path).sweep().unwrap();
+        assert_eq!(files(&path), [] as [&str; 0], "{left:?}");
+    }
+}
+
+#[test]
+fn an_app_that_cannot_be_found_does_not_start() {
+    let (_root, path) = directory();
+    let record = record(None);
+    open(&path);
+    // Nothing can replace this with a record.
+    let blocked = path.join(record.app.record());
+    std::fs::create_dir(&blocked).unwrap();
+    assert!(open(&path).host(&record).is_err());
+    std::fs::remove_dir(&blocked).unwrap();
+    open(&path).sweep().unwrap();
+    assert_eq!(files(&path), [] as [&str; 0]);
+
+    // A record that says nothing hides only its own app.
+    let (_windows, _, _) = open(&path).host(&record).unwrap();
+    let broken = AppId::random().unwrap();
+    std::fs::write(path.join(broken.record()), "{").unwrap();
+    std::fs::copy(
+        path.join(record.app.record()),
+        path.join(AppId::random().unwrap().record()),
+    )
+    .unwrap();
+    assert_eq!(open(&path).records_of(&owner(None)).unwrap(), [record]);
 }

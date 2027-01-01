@@ -2,7 +2,8 @@
 //! An independent desktop client reads each new OSC 52 copy.
 //!
 //! `pane_app_follows_a_real_window` and `pane_app_stays_in_the_focused_window` show apps that
-//! `yinz open` runs in panes (#1393).
+//! `yinz open` runs in panes (#1393). `detached_app_ends_with_a_real_desktop_*` start one outside any
+//! pane and end the desktop (#1664).
 //!
 //! S1 is the source update (#259), on a rootful Xwayland. The window's installation starts
 //! unprepared ([`Stage::Source`]): the coordinator streams it the stripped, marked real `yinz`
@@ -446,6 +447,46 @@ fn pane_app_stays_in_the_focused_window() {
     app.leaves(front);
     behind.kill();
     app.goes_on(front, shown);
+}
+
+/// An app outside any pane goes on when a real window restarts in place or closes, and only then
+/// does the desktop end.
+fn detached_app_ends_with(backend: Backend) {
+    use super::detached_apps::DetachedApp;
+    let mut case = Case::start(
+        &format!("detached-{backend:?}"),
+        backend,
+        Stage::Release(&shim_binary()),
+    );
+    let ended = case.restart.spawn("ended", Command::new("/usr/bin/true"));
+    let mut window = std::mem::replace(&mut case.restart.source, ended);
+    let app = DetachedApp::open(&case.restart, &mut window);
+    case.restart.coordinate(None, false);
+    window.event("promoted");
+    app.is_found(&window, Some("promoted"));
+    app.settles(&window, Some("promoted"));
+    app.assert_runs();
+    window.kill();
+    app.assert_runs();
+    let (next, _) = case.restart.fresh_window("next", "");
+    app.is_found(&next, None);
+    app.assert_runs();
+    drop(next);
+    app.assert_runs();
+    case.desktop.end();
+    app.assert_gone();
+}
+
+#[test]
+#[ignore = "needs headless sway"]
+fn detached_app_ends_with_a_real_desktop_wayland() {
+    detached_app_ends_with(Backend::Wayland);
+}
+
+#[test]
+#[ignore = "needs headless sway and Xwayland"]
+fn detached_app_ends_with_a_real_desktop_x11() {
+    detached_app_ends_with(Backend::X11);
 }
 
 /// A pane's pid, from the file its script writes when it starts.

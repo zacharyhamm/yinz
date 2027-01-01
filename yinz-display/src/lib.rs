@@ -1,4 +1,5 @@
-//! A private Wayland display for one app. `yinz open` runs it in a pane.
+//! A private Wayland display for one app. `yinz open` runs it in a pane, and a window runs it in a
+//! process of its own for an app outside any pane.
 //!
 //! The display draws nothing to a screen. It waits at a socket for a window that shows its pane,
 //! and sends that window a picture each time the last one is on the screen. [`Apps`] is the
@@ -8,9 +9,13 @@ mod app;
 #[cfg(target_os = "linux")]
 mod apps;
 #[cfg(target_os = "linux")]
+mod detached;
+#[cfg(target_os = "linux")]
 mod display;
 #[cfg(target_os = "linux")]
 mod picture;
+#[cfg(target_os = "linux")]
+mod record;
 #[cfg(target_os = "linux")]
 mod session;
 #[cfg(target_os = "linux")]
@@ -22,8 +27,10 @@ mod wire;
 
 #[cfg(target_os = "linux")]
 pub use {
-    apps::{Apps, News},
+    apps::{Apps, Event, News},
+    detached::{run_detached, Detached, Launcher},
     picture::Picture,
+    record::{AppId, Owner},
     session::{check, run, Launch, Pane, Session},
     wire::View,
 };

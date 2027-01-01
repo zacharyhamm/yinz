@@ -81,6 +81,8 @@ mod background;
 mod blur;
 use blur::BlurState;
 
+#[cfg(target_os = "linux")]
+mod detached_apps;
 mod notch;
 #[cfg(target_os = "linux")]
 mod output_scale;
@@ -356,6 +358,8 @@ struct App {
     background: background::Background,
     #[cfg(target_os = "linux")]
     pane_apps: pane_apps::PaneApps,
+    #[cfg(target_os = "linux")]
+    detached_apps: detached_apps::DetachedApps,
     picker: Option<picker::Picker>,
     /// How this window reaches SSH hosts, as its launcher handed it over. `None` for an
     /// embedder's window and for one that only shows an error.
@@ -2875,6 +2879,8 @@ impl App {
             background: Default::default(),
             #[cfg(target_os = "linux")]
             pane_apps: Default::default(),
+            #[cfg(target_os = "linux")]
+            detached_apps: Default::default(),
             picker: None,
             hooks: None,
             picker_worker: None,

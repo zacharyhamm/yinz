@@ -84,6 +84,52 @@ An app runs within these limits.
 
 If the app cannot start, the command exits with status 1 and prints the reason.
 
+## Graphical apps outside any pane
+
+A terminal window can also run an app without `yinz open`, for the session
+that it shows. Each app has the display of `yinz open`, with the same
+requirements and limits, in a detached process of its own. Only the window's
+own code can start one, and a session has no way to ask for it. No menu or
+command starts one yet, and no pane shows it.
+
+- **Start.** The window starts its own program again, with its environment,
+  also after an update has replaced the file. The process tells the window
+  that the app runs, or why not. An app that no window could find would be
+  lost, so without its socket and its record it does not start.
+- **Lifetime.** The detached process does not depend on the window. It goes
+  on when the window closes, restarts for an update or loses the session. It
+  ends with the app, and the app ends with it, even if it is killed.
+- **Record.** The app waits at a socket in the same private directory
+  `.apps`, under a random ID such as `app-0123456789abcdef`. Beside it are
+  the socket of its display and a record that only you can read. That holds
+  the app's ID, the program's name and the session: its name, and the host
+  as the window knows it. The app's arguments are not in the record, the log
+  or any message to a session. All three files go when the app ends. After a
+  crash, the next window or app removes them.
+- **Session.** Each window of the session finds its apps through their
+  records, after it starts, reconnects or restarts for an update. Sessions
+  with the same name on different hosts stay apart. The record follows a new
+  name of the session that a window sees.
+- **Close.** When the app's pane is closed, the window asks the app to close,
+  and kills it after 1.5 seconds. The same happens when the session confirms
+  that it has no pane for the app in any tab. A lost connection says nothing
+  about the panes, nor does a pane that a window is still opening.
+- **Desktop.** The app is also asked to close when the desktop of the window
+  that started it ends, as at a logout.
+
+This has some limits.
+
+- An app whose session you never open again runs until you close it or the
+  desktop ends. If the window had no desktop, only the former ends it.
+- The host is the one that the window was given, such as an SSH alias. With
+  another alias for the same machine, a window does not find the apps.
+- A window that was opened through a forwarded socket and does not know its
+  session's host has no such apps.
+- If a session gets a new name while no window shows it, its apps stay with
+  the old one.
+- If the detached process is killed, so is the app's first process. Any others
+  that the app started only lose their display.
+
 ## Switch to a session on another host
 
 In the command palette, open **Switch session** and choose **Connect to host…**.
@@ -808,6 +854,14 @@ They show it in such windows through updates, detaches, renames and moves.
 
 ```sh
 cargo x test -- -p yinz -E 'test(/pane_app_/)' --no-tests fail
+```
+
+Apps [outside any pane](#graphical-apps-outside-any-pane) have tests of
+their own. The example starts them in place of the window's code, and the
+real `yinz` is their process.
+
+```sh
+cargo x test -- -p yinz -E 'test(/detached_app_/)' --no-tests fail
 ```
 
 The Linux clipboard and restart suites start private headless desktops.

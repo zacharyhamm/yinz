@@ -41,6 +41,9 @@ impl Rename {
 pub(in crate::window) struct Renames {
     pending: Vec<Rename>,
     pub(super) retry_at: Option<Instant>,
+    /// Every new name that the window has seen, whether the session has a shortcut or not.
+    #[cfg(target_os = "linux")]
+    seen: Vec<Rename>,
 }
 
 impl Renames {
@@ -62,6 +65,12 @@ impl Renames {
         if old == new || recovery::retired_name(new) || recovery::retired_name(old) {
             return;
         }
+        #[cfg(target_os = "linux")]
+        self.seen.push(Rename {
+            machine: machine.clone(),
+            old: old.into(),
+            new: new.into(),
+        });
         // A full legacy list hides remote 1 from shortcuts, but it still owns
         // its session name until there is room to shift it.
         let Ok(snapshot) = store::read(paths.data_dir())
@@ -94,6 +103,16 @@ impl Renames {
             self.pending.push(rename);
             self.retry_at.get_or_insert_with(|| Instant::now() + RETRY);
         }
+    }
+
+    /// The new names since the last call, as the machine, the old name and the new one.
+    #[cfg(target_os = "linux")]
+    pub(in crate::window) fn take_seen(
+        &mut self,
+    ) -> impl Iterator<Item = (Destination, String, String)> + use<> {
+        std::mem::take(&mut self.seen)
+            .into_iter()
+            .map(|rename| (rename.machine, rename.old, rename.new))
     }
 
     pub(super) fn retry(&mut self, paths: &RuntimePaths, now: Instant) -> bool {

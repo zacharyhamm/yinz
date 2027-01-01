@@ -40,7 +40,7 @@ struct Support {
 
 #[derive(Default)]
 enum Connections {
-    /// The window has shown no local pane.
+    /// The window has shown no local pane, and no session that can have apps outside a pane.
     #[default]
     None,
     Running(Apps),
@@ -128,9 +128,12 @@ impl App {
 
     /// Tell the apps what changed for their panes since the last turn of the event loop.
     pub(super) fn follow_pane_apps(&mut self) {
+        self.follow_detached_apps();
+        #[cfg(feature = "attachment-test-support")]
+        self.obey_app_requests();
         let shown = self.visible_app_panes();
         let focused = self.user_is_here();
-        if matches!(self.pane_apps.apps, Connections::None) && !shown.is_empty() {
+        if !shown.is_empty() {
             self.start_pane_apps();
         }
         let Connections::Running(apps) = &self.pane_apps.apps else {
@@ -152,7 +155,11 @@ impl App {
         }
     }
 
-    fn start_pane_apps(&mut self) {
+    /// Start the thread for apps, unless it runs or could not start.
+    pub(super) fn start_pane_apps(&mut self) {
+        if !matches!(self.pane_apps.apps, Connections::None) {
+            return;
+        }
         let wake = self.wake_reader.clone();
         let started = Apps::start(self.paths.app_socket_dir(), move || wake(APPS_WAKE));
         self.pane_apps.apps = match started {
@@ -166,6 +173,7 @@ impl App {
 
     /// Take what the apps sent.
     pub(super) fn receive_pane_apps(&mut self) {
+        self.receive_detached_apps();
         let Connections::Running(apps) = &self.pane_apps.apps else {
             return;
         };
@@ -219,6 +227,14 @@ impl App {
 }
 
 impl PaneApps {
+    /// The connections to apps, once there can be any.
+    pub(super) fn running_mut(&mut self) -> Option<&mut Apps> {
+        match &mut self.apps {
+            Connections::Running(apps) => Some(apps),
+            Connections::None | Connections::Failed => None,
+        }
+    }
+
     /// The visible panes with a picture that no frame followed.
     fn waiting(&self) -> impl Iterator<Item = &str> {
         self.shown.iter().filter_map(|(pane, _)| {
