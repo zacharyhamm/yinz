@@ -53,7 +53,7 @@ fn manifest_log_host_and_offline_cli_select_only_the_declared_marker() {
     fs::rename(cwd.join("tools"), cwd.join("original")).unwrap();
     fs::write(
         &log,
-        markers.values().cloned().collect::<Vec<_>>().join("\n"),
+        markers.values().cloned().collect::<Vec<_>>().join("\n") + "\n",
     )
     .unwrap();
     let cli_log = |name: &str| -> serde_json::Value {
@@ -68,6 +68,8 @@ fn manifest_log_host_and_offline_cli_select_only_the_declared_marker() {
                 .arg(&data)
                 .arg("--config")
                 .arg(&config)
+                .arg("--config-dir")
+                .arg(&cwd)
                 .args(["plugins", "log", name, "--json"])
                 .output()
                 .unwrap();
