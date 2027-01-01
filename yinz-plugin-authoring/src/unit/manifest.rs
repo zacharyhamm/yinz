@@ -36,7 +36,7 @@ fn manifest_check_paths_provider_and_lines() {
     fs::write(root.join("entry"), "").unwrap();
     for build in ["", "\nbuild \"true\""] {
         for (path, reason) in [
-            ("absent", "No such file"),
+            ("absent", "expected an existing regular file"),
             ("entry/sub", "Not a directory"),
             ("dir", "not a regular file"),
         ] {

@@ -1,12 +1,12 @@
 //! Compose the directory, file and declaration checks for a single selection.
 use super::{
     paths::binding::{self, Binding, Mode, Pass, Refusal, Relation, Role},
-    reader, validate_manifest_path, Excerpt, ManifestPathDeclaration as Declaration,
-    ManifestPathField as Field, ManifestTextError, ManifestValidationOutcome as Outcome,
-    NativePathMetadata, PluginManifest,
+    paths::native,
+    reader, Excerpt, ManifestPathDeclaration as Declaration, ManifestPathField as Field,
+    ManifestTextError, NativePathMetadata, PluginManifest,
 };
 use std::{
-    ffi::OsStr,
+    ffi::{CString, OsStr},
     fmt, io,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
@@ -194,8 +194,8 @@ fn describe_role(f: &mut fmt::Formatter<'_>, name: &str, before: &Role, now: &Ro
 ///
 /// Checks launch, build and provider paths before confirming directory bindings.
 /// A build may provisionally explain a missing launch file. Revalidate after
-/// building and before launch. These observations are neither atomic nor lasting,
-/// and the physical paths need not be accessible from the filesystem root.
+/// building and before launch. Containment catches mistakes at check time.
+/// The physical paths need not be accessible from the filesystem root.
 pub fn read_manifest(
     selected: &Path,
     pinned_root: Option<&Path>,
@@ -339,7 +339,7 @@ fn read_selection<T>(
                 .map(|path| Declaration::agent_provider(selected, path)),
         ];
         for declaration in declarations.into_iter().flatten() {
-            match validate(&binding, declaration, manifest.build.is_some()).map_err(error)? {
+            match validate(&binding, declaration).map_err(error)? {
                 Validated::Provider(expected) => {
                     validation.provider = Some((declaration, expected))
                 },
@@ -385,10 +385,11 @@ fn bind<'a>(selected: &'a Path, pinned_root: Option<&'a Path>) -> Result<Binding
     })
 }
 
+fn physical(role: &Role) -> Option<&PathBuf> {
+    role.held.as_ref().ok()?.spelling.as_ref().ok()
+}
+
 fn confirm(binding: Binding<'_>) -> Result<(PathBuf, PathBuf), Cause> {
-    fn physical(role: &Role) -> Option<&PathBuf> {
-        role.held.as_ref().ok()?.spelling.as_ref().ok()
-    }
     let done = binding.complete();
     let parent = physical(&done.closing.parent);
     let root = done.closing.pin.as_ref().map_or(parent, physical);
@@ -416,7 +417,6 @@ impl ManifestFile {
         validate(
             &binding,
             Declaration::pre_build_launch(&self.selected, &self.manifest).existing_only(),
-            false,
         )
         .map_err(error)?;
         let (parent, root) = confirm(binding).map_err(error)?;
@@ -435,41 +435,107 @@ enum Validated {
     Provider(NativePathMetadata),
 }
 
-fn validate(
-    binding: &Binding<'_>,
-    declaration: Declaration<'_>,
-    has_build: bool,
-) -> Result<Validated, Cause> {
-    let result = validate_manifest_path(declaration, binding.parent(), binding.root())
-        .map_err(|e| Cause::Declaration(declaration.field(), e.to_string()))?;
-    let lookup = matches!(declaration.field(), Field::Command | Field::Build)
-        && !declaration.spelling().contains('/');
-    let provisional =
-        has_build && !lookup && matches!(declaration.field(), Field::Command | Field::Entrypoint);
-    match result.outcome {
-        Outcome::Confirmed(proof) if declaration.field() == Field::AgentProvider => {
-            Ok(Validated::Provider(proof.original.named))
+fn validate(binding: &Binding<'_>, declaration: Declaration<'_>) -> Result<Validated, Cause> {
+    let refuse = |reason: &dyn fmt::Display| {
+        Cause::Declaration(declaration.field(), format!("{declaration}: {reason}"))
+    };
+    let Some(relative) = declaration.path().map_err(|e| refuse(&e))? else {
+        return Ok(Validated::Ready);
+    };
+    let initial = binding.initial();
+    let root = physical(initial.pass.pin.as_ref().unwrap_or(&initial.pass.parent))
+        .expect("bound root has a physical path");
+    let parent = Path::new(OsStr::from_bytes(initial.operands.parent.as_bytes()));
+    let path = parent.join(relative);
+    match path.metadata() {
+        Ok(metadata) if !metadata.is_file() => return Err(refuse(&"not a regular file")),
+        Ok(_) => {},
+        Err(error) if error.kind() == io::ErrorKind::NotFound && declaration.pre_build => {
+            check_output(&path, root).map_err(|e| refuse(&e))?;
+            return Ok(Validated::BuildOutput);
         },
-        Outcome::Confirmed(_) => Ok(Validated::Ready),
-        Outcome::Lookup if lookup => Ok(Validated::Ready),
-        Outcome::BuildOutput { .. } if provisional => Ok(Validated::BuildOutput),
-        _ => {
-            let rule = if provisional {
-                "expected a regular file or valid missing build output within the containment root"
-            } else {
-                "expected an existing regular file within the containment root"
-            };
-            let reason = match result.outcome {
-                Outcome::Nonregular => "not a regular file, ",
-                Outcome::Outside { .. } => "outside the containment root, ",
-                _ => "",
-            };
-            Err(Cause::Declaration(
-                declaration.field(),
-                format!("{declaration}: {reason}{rule} ({})", result.details()),
-            ))
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(refuse(&"expected an existing regular file"));
         },
+        Err(error) => return Err(refuse(&error)),
     }
+    check_containment(&path, root, None).map_err(|e| refuse(&e))?;
+    if declaration.field() == Field::AgentProvider {
+        let name = CString::new(relative.as_os_str().as_bytes()).map_err(|e| refuse(&e))?;
+        let expected =
+            native::provider_metadata(binding.parent(), &name).map_err(|e| refuse(&e))?;
+        return Ok(Validated::Provider(expected));
+    }
+    Ok(Validated::Ready)
+}
+
+fn check_containment(path: &Path, root: &Path, missing: Option<&Path>) -> io::Result<()> {
+    let resolved = match path.canonicalize() {
+        Ok(resolved) => resolved,
+        // realpath can retry from / even when the relative lookup succeeded.
+        Err(e) if path.is_relative() && e.kind() == io::ErrorKind::PermissionDenied => {
+            let mut target = missing.unwrap_or(path).to_owned();
+            if missing.is_none() {
+                // The kernel already followed this file. Bound retries if a link changes.
+                for _ in 0..40 {
+                    if !target.symlink_metadata()?.is_symlink() {
+                        break;
+                    }
+                    target = target.with_file_name(target.read_link()?);
+                }
+                if !target.symlink_metadata()?.is_file() {
+                    return Err(io::Error::other("not a regular file"));
+                }
+            }
+            let parent = binding::bind(&target, Mode::Local).map_err(|_| e)?;
+            physical(&parent.initial().pass.parent)
+                .expect("bound parent")
+                .clone()
+        },
+        Err(e) => return Err(e),
+    };
+    if !resolved.starts_with(root) {
+        return Err(io::Error::other("outside the containment root"));
+    }
+    Ok(())
+}
+
+fn check_output(mut path: &Path, root: &Path) -> io::Result<()> {
+    let mut longest = 0;
+    let parent = loop {
+        // A missing target does not make the symlink itself a build output.
+        match path.symlink_metadata() {
+            Ok(_) => return Err(io::Error::other("dangling symlink")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {},
+            Err(e) => return Err(e),
+        }
+        let name = path
+            .file_name()
+            .ok_or_else(|| io::Error::other("cannot use .. through a missing directory"))?;
+        longest = longest.max(name.len());
+        let parent = path.parent().expect("filename has a parent");
+        match parent.metadata() {
+            Ok(metadata) if metadata.is_dir() => break parent,
+            Ok(_) => return Err(io::Error::other("build output parent is not a directory")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => path = parent,
+            Err(e) => return Err(e),
+        }
+    };
+    check_containment(parent, root, Some(path))?;
+    let parent = CString::new(parent.as_os_str().as_bytes())?;
+    // SAFETY: the directory name is NUL-terminated and lives through pathconf.
+    let limit = unsafe { libc::pathconf(parent.as_ptr(), libc::_PC_NAME_MAX) };
+    if limit <= 0 {
+        return Err(io::Error::other(
+            "cannot determine the maximum filename length",
+        ));
+    }
+    if longest > limit as usize {
+        return Err(io::Error::other(format!(
+            "filename is {longest} bytes, limit {limit}"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -25,13 +25,9 @@ mod paths;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod reader;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use paths::{
-    discover_manifest_path, native::*, validation::*, ManifestLinkTarget,
-    ManifestPathAdmissionError, ManifestPathAuxiliaryError, ManifestPathComponent,
-    ManifestPathDeclaration, ManifestPathDiscovery, ManifestPathField, ManifestPathLinkRole,
-    ManifestPathOrigin, ManifestPathOutcome, ManifestPathParent, ManifestPathPhase,
-    ManifestPathStep, NativePathMetadata,
-};
+use paths::{native::NativeSelection, NativePathMetadata};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use paths::{ManifestPathDeclaration, ManifestPathField};
 
 /// Inclusive limit on the decoded UTF-8 bytes of one path or program declaration.
 /// The text parser has its own input budget. Source labels and argv are outside this limit.
@@ -272,7 +268,7 @@ impl fmt::Debug for Excerpt<'_> {
     }
 }
 
-/// Why a decoded path or program declaration was refused before native discovery.
+/// Why a decoded path or program declaration was refused before filesystem lookup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManifestPathAdmissionReason {
     TooLong { actual_bytes: usize, limit: usize },

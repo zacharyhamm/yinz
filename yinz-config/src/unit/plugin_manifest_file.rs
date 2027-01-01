@@ -289,10 +289,9 @@ fn all_declarations_precede_completion() {
         let err = read_with(&path, None, || calls += 1).unwrap_err();
         assert_eq!(err.is_build_program(), file == "make");
         let message = diagnostic_body(&path, None, &err);
-        assert!(
-            message.starts_with(&format!("{declaration}: expected an existing regular file"))
-                && message.contains("OriginalError"),
-            "{message}"
+        assert_eq!(
+            message,
+            format!("{declaration}: expected an existing regular file")
         );
         assert_eq!(calls, 0);
         fs::write(root.join(file), "").unwrap();
@@ -302,7 +301,7 @@ fn all_declarations_precede_completion() {
     assert_eq!(calls, 1);
     fs::remove_file(root.join("provider")).unwrap();
     fs::create_dir(root.join("provider")).unwrap();
-    refused(&path, None, "Nonregular");
+    refused(&path, None, "not a regular file");
 }
 
 fn build_source(program: &str) -> String {
@@ -337,20 +336,27 @@ fn missing_launch_and_non_link_paths() {
         let generated = format!("{launch}\nbuild \"make\"");
         fs::write(&path, &generated).unwrap();
         success(&path, pin, &generated);
+        let (_, inspection) = inspect_manifest(&path, pin, None, true, |_, _| {}).unwrap();
+        assert!(inspection.pending);
     }
     fs::write(root.join("shared"), "").unwrap();
     fs::write(tools.join("target"), "").unwrap();
     let shared = build_source("../shared");
     fs::write(&path, &shared).unwrap();
     success(&path, pin, &shared);
-    refused(&path, None, "Outside");
-    check_refusal(&path, pin, "./nested", "Nonregular");
-    check_refusal(&path, pin, "missing/../output", "unresolved parent");
-    check_refusal(&path, pin, "target/output", "OriginalError");
+    refused(&path, None, "outside the containment root");
+    check_refusal(&path, pin, "./nested", "not a regular file");
+    check_refusal(
+        &path,
+        pin,
+        "missing/../output",
+        "cannot use .. through a missing directory",
+    );
+    check_refusal(&path, pin, "target/output", "Not a directory");
 }
 
 #[test]
-fn native_links() {
+fn manifest_symlinks_and_missing_build_outputs() {
     let Some(t) = reader_fixture() else { return };
     let root = t.path();
     let tools = root.join("tools");
@@ -366,70 +372,47 @@ fn native_links() {
     fs::write(outside.path().join("external"), "").unwrap();
     symlink(outside.path(), tools.join("out")).unwrap();
     symlink(root.join("shared"), outside.path().join("back")).unwrap();
-    #[cfg(target_os = "linux")]
-    if let Err(errno) =
-        path_tests::links::probe_qualification(&File::open(&tools).unwrap(), c"./ordinary")
-    {
-        fs::write(&path, build_source("./ordinary")).unwrap();
-        let message = refused(&path, pin, "Insufficient");
-        for part in [
-            "command ./ordinary",
-            "QualificationOpen",
-            &format!("errno Some({errno})"),
-        ] {
-            assert!(message.contains(part), "{message}");
-        }
-        assert_ne!(
-            std::env::var("YINZ_REQUIRE_MANIFEST_PATH_FIXTURES").as_deref(),
-            Ok("1"),
-            "ordinary link qualification required: {message}"
-        );
-        return;
-    }
     for program in ["./ordinary", "out/back", "link/../target/output"] {
         let text = build_source(program);
         fs::write(&path, &text).unwrap();
         success(&path, pin, &text);
     }
-    check_refusal(&path, pin, "./dangling", "Dangling");
-    check_refusal(&path, pin, "out/external", "Outside");
+    for program in ["./dangling", "dangling/output"] {
+        check_refusal(&path, pin, program, "dangling symlink");
+    }
+    check_refusal(
+        &path,
+        pin,
+        "out/missing/app",
+        "outside the containment root",
+    );
+    check_refusal(
+        &path,
+        None,
+        "../missing/app",
+        "outside the containment root",
+    );
+    check_refusal(&path, pin, "out/external", "outside the containment root");
 }
 
 #[test]
-fn declaration_refusal_explains_target_before_native_metadata() {
+fn declaration_refusals_name_only_the_field_path_and_reason() {
     let Some(t) = reader_fixture() else { return };
     let tools = t.path().join("tools");
     fs::create_dir_all(tools.join("dir")).unwrap();
     fs::write(t.path().join("shared"), "").unwrap();
     let path = tools.join("plugin.kdl");
-    for (program, reason, outcome) in [
-        ("./dir", "not a regular file", "Nonregular"),
-        ("../shared", "outside the containment root", "Outside"),
+    let reason = std::io::Error::from_raw_os_error(libc::ENOTDIR).to_string();
+    for (program, reason) in [
+        ("./dir", "not a regular file"),
+        ("../shared", "outside the containment root"),
+        ("./plugin.kdl/app", reason.as_str()),
     ] {
         fs::write(&path, build_source(program)).unwrap();
-        let message = refused(&path, None, outcome);
-        let prefix = format!("command {program}: {reason}");
-        let details = message
-            .strip_prefix(&prefix)
-            .unwrap_or_else(|| panic!("{message}"));
-        assert!(details.contains("NativePathMetadata"), "{message}");
-    }
-}
-
-#[test]
-fn native_declaration_error_includes_platform_reason() {
-    let Some(t) = reader_fixture() else { return };
-    let path = t.path().join("plugin.kdl");
-    fs::write(&path, "runner \"exec\"\ncommand \"./plugin.kdl/app\"").unwrap();
-    let message = refused(&path, None, "existing regular file");
-    let reason = std::io::Error::from_raw_os_error(libc::ENOTDIR);
-    for part in [
-        "command ./plugin.kdl/app",
-        "OriginalError",
-        &format!("errno Some({})", libc::ENOTDIR),
-        &reason.to_string(),
-    ] {
-        assert!(message.contains(part), "{message}");
+        assert_eq!(
+            refused(&path, None, reason),
+            format!("command {program}: {reason}")
+        );
     }
 }
 
@@ -451,7 +434,11 @@ fn native_byte_limits() {
     fs::write(&path, source(&(exact + "x"))).unwrap();
     refused(&path, None, &format!("bytes, limit {limit}"));
     fs::write(&path, source(&("x/".repeat(libc::PATH_MAX as usize) + "z"))).unwrap();
-    refused(&path, None, &format!("errno Some({})", libc::ENAMETOOLONG));
+    refused(
+        &path,
+        None,
+        &std::io::Error::from_raw_os_error(libc::ENAMETOOLONG).to_string(),
+    );
 }
 
 type Identity = (libc::dev_t, u64);
@@ -735,6 +722,13 @@ fn restricted_relative_selection() {
                 fs::rename(new, old).unwrap();
             }
         }
+        let path = Path::new("tools/plugin.kdl");
+        symlink("../app", "tools/link").unwrap();
+        for program in ["./link", "../build/bin/app"] {
+            fs::write(path, build_source(program)).unwrap();
+            read_manifest(path, Some(Path::new("."))).unwrap();
+            refused(path, None, "outside the containment root");
+        }
         drop(guard);
         println!("completed restricted reader matrix");
         return;
@@ -938,15 +932,18 @@ fn provider_read_requires_existing_regular_file_inside_selected_boundary() {
     .unwrap();
     let target = root.join("data");
     symlink("../data", plugin.join("provider.json")).unwrap();
-    let refused = |pin| {
-        let error = read_agent_provider(&manifest, pin).unwrap_err().to_string();
-        assert!(error.contains("provider.json"), "{error}");
+    let refused = |pin, reason| {
+        let error = read_agent_provider(&manifest, pin).unwrap_err();
+        assert_eq!(
+            diagnostic_body(&manifest, pin, &error),
+            format!("agent-provider provider.json: {reason}")
+        );
     };
-    refused(Some(root));
+    refused(Some(root), "expected an existing regular file");
     fs::create_dir(&target).unwrap();
-    refused(Some(root));
+    refused(Some(root), "not a regular file");
     fs::remove_dir(&target).unwrap();
     fs::write(&target, "{}").unwrap();
-    refused(None);
+    refused(None, "outside the containment root");
     assert_eq!(read_agent_provider(&manifest, Some(root)).unwrap().1, b"{}");
 }

@@ -23,8 +23,5 @@ insta = "1.48"
 hegeltest = "0.29.3"
 yinz-test-support = { path = "../yinz-test-support", features = ["synced-fixture"] }
 
-[target.'cfg(unix)'.dev-dependencies]
-libc.workspace = true
-
 [features]
 attachment-test-support = []

@@ -135,27 +135,17 @@ cargo x test -- -p rust-clock -p rust-plugin-examples --no-tests fail
 
 ### Manifest paths
 
-On Linux and macOS, the fixture guard requires the native capabilities and
-effective permissions used by the test. The ignored platform checks need
-mount evidence and working `openat2` on Linux, plus Bubblewrap for the procfs
-case, or APFS on macOS. The ignored Cargo fixture needs a writable private
-temporary directory outside any workspace with no ancestor Cargo config.
+The reader tests cover local and pinned paths, symlinks, missing build
+outputs, provider files and launch rechecks. The session and CLI tests
+check the public diagnostics. On Linux and macOS, set
+`YINZ_REQUIRE_MANIFEST_PATH_FIXTURES=1` to require all directory binding
+and permission fixtures, including effective search denial. On Linux this
+also requires procfs, mount IDs and permission to unshare the working directory.
 
 ```sh
-env YINZ_REQUIRE_MANIFEST_PATH_FIXTURES=1 cargo x test -p yinz-config --lib -E 'test(/^plugin_manifest::path_tests::/) + test(documented_public_reader_paths)' --no-tests fail
-cargo x test -p yinz-config --lib --run-ignored only -E 'test(/^plugin_manifest::path_tests::strict_(linux|darwin)_(ordinary_links|links_without_proc|attachment|apfs_attachment)$/)' --no-tests fail --no-capture
-cargo x test -p yinz-session --lib -E 'test(/discover_manifest_path_public_api|manifest_build_output_public_api|manifest_cargo_fixture_cleanup/)' --no-tests fail
-cargo x test -p yinz-session --lib --run-ignored only -E 'test(manifest_cargo_build_output)' --no-tests fail
-```
-
-Two additional ignored Linux checks require a non-root user, working
-procfs, comparable mount IDs and private fixtures on this worktree's
-target filesystem. Their source checks the fixture directory name.
-
-```sh
-env YINZ_TEST_TMPDIR=target/issue-731-fixtures YINZ_REQUIRE_MANIFEST_PATH_FIXTURES=1 \
-  cargo x test -p yinz-config --lib --run-ignored only -j 1 --no-tests fail \
-  -E 'test(/::(linux_opaque_directory_roster|strict_linux_opaque_public)$/)'
+cargo x test -p yinz-config --lib -E 'test(plugin_manifest::)' --no-tests fail
+cargo x test -p yinz-session --lib -E 'test(file_plugins::)' --no-tests fail
+cargo x test -p yinz --test portable_cli -E 'test(manifest_cli_selection_reports_and_refusals)' --no-tests fail
 ```
 
 ### Configured web recovery

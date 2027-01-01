@@ -244,6 +244,7 @@ impl<'a> Binding<'a> {
 
     /// Local selections reuse the parent. A Git proof always owns its pin,
     /// even when the two directories are identical.
+    #[cfg(test)]
     pub fn root(&self) -> BorrowedFd<'_> {
         self.pin.as_ref().unwrap_or(&self.parent).as_fd()
     }
@@ -308,22 +309,15 @@ impl Probe {
     }
 
     fn call(&self, fd: RawFd, call: Call<'_>) -> Observation<Reply> {
-        native::acquire(
-            Request {
-                fd,
-                call,
-                phase: None,
-            },
-            |request| {
-                let result = native::dispatch(request);
-                #[cfg(test)]
-                let result = {
-                    let mut result = result;
-                    self.event(Event::Native(request, &mut result)).and(result)
-                };
-                Some(result)
-            },
-        )
+        native::acquire(Request { fd, call }, |request| {
+            let result = native::dispatch(request);
+            #[cfg(test)]
+            let result = {
+                let mut result = result;
+                self.event(Event::Native(request, &mut result)).and(result)
+            };
+            Some(result)
+        })
         .map_err(|failure| match failure.cause {
             Cause::Io(errno) => Gap::Native {
                 operation: failure.operation,

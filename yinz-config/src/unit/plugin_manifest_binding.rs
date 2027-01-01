@@ -643,7 +643,7 @@ fn completion_native_failures() {
                         ) => *id ^= 1,
                         #[cfg(target_os = "linux")]
                         (Partial, Reply::Metadata(m)) => {
-                            *reply = Ok(Reply::Partial(super::super::PartialStatx {
+                            *reply = Ok(Reply::Partial(super::super::paths::native::PartialStatx {
                                 mask: libc::STATX_TYPE | libc::STATX_INO,
                                 file_type: Some(m.file_type),
                                 device: m.device,

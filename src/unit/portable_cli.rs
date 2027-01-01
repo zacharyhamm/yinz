@@ -2945,10 +2945,11 @@ plugins {{
             fs::read_to_string(&file).unwrap(),
             "runner \"custom\"\nentrypoint \"absent\""
         );
-        for (path, reason, details) in [
-            ("absent", "No such file", "errno Some(2)"),
-            ("entry/missing", "Not a directory", "OriginalError"),
-            ("dir", "not a regular file", "NativePathMetadata"),
+        let not_dir = std::io::Error::from_raw_os_error(nix::libc::ENOTDIR).to_string();
+        for (path, reason) in [
+            ("absent", "expected an existing regular file"),
+            ("entry/missing", not_dir.as_str()),
+            ("dir", "not a regular file"),
         ] {
             fs::create_dir_all(folder.join("dir")).unwrap();
             fs::write(&file, format!("runner \"custom\"\nentrypoint \"{path}\"")).unwrap();
@@ -2967,9 +2968,9 @@ plugins {{
                 } else {
                     String::from_utf8(out.stderr).unwrap()
                 };
-                for part in [path, reason, details] {
-                    assert!(msg.contains(part), "{msg}");
-                }
+                let expected = format!("plugin.kdl: entrypoint {path}: {reason}");
+                assert!(msg.trim_end().ends_with(&expected), "{msg}");
+                assert_eq!(msg.matches(&expected).count(), 1, "{msg}");
             }
         }
         fs::write(&file, original).unwrap();

@@ -153,28 +153,28 @@ Git history.
 
 | Measure | Yinz | Upstream | Combined |
 | --- | ---: | ---: | ---: |
-| Product fixes | 1,734 | 727 | 2,461 |
-| Detected | 1,734 | 658 | 2,392 |
-| Share | 100.00% | 90.51% | 97.20% |
+| Product fixes | 1,728 | 727 | 2,455 |
+| Detected | 1,728 | 658 | 2,386 |
+| Share | 100.00% | 90.51% | 97.19% |
 | Hunk | 318 | 13 | 331 |
-| Segment | 517 | 52 | 569 |
-| Fault | 842 | 549 | 1,391 |
+| Segment | 514 | 52 | 566 |
+| Fault | 839 | 549 | 1,388 |
 | Baseline | 0 | 2 | 2 |
 | Other checks | 57 | 42 | 99 |
 | No demonstrated detection | 0 | 69 | 69 |
 | Build fixes | 45 | 68 | 113 |
-| CI and test fixes | 423 | 32 | 455 |
-| Build and CI detections | 337 | 61 | 398 |
+| CI and test fixes | 412 | 32 | 444 |
+| Build and CI detections | 328 | 61 | 389 |
 | Of those, isolated warning examples | 5 | 28 | 33 |
-| All active fixes | 2,202 | 827 | 3,029 |
-| All detections | 2,071 | 719 | 2,790 |
-| Share of all active fixes | 94.05% | 86.94% | 92.11% |
-| Detections excluding isolated examples | 2,066 | 691 | 2,757 |
-| Share excluding isolated examples | 93.82% | 83.56% | 91.02% |
-| Retired code | 357 | 174 | 531 |
+| All active fixes | 2,185 | 827 | 3,012 |
+| All detections | 2,056 | 719 | 2,775 |
+| Share of all active fixes | 94.10% | 86.94% | 92.13% |
+| Detections excluding isolated examples | 2,051 | 691 | 2,742 |
+| Share excluding isolated examples | 93.87% | 83.56% | 91.04% |
+| Retired code | 374 | 174 | 548 |
 | Other commits | 1,472 | 2,315 | 3,787 |
 
-The inventory also covers tests associated with 267 build and CI fixes.
+The inventory also covers tests associated with 256 build and CI fixes.
 The broader rate above counts a build or CI fix only when a check has
 actually caught the corresponding problem. Scheduling a once-flaky test
 does not demonstrate that the race will recur or that a new check will

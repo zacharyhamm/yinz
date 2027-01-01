@@ -481,24 +481,22 @@ cannot be empty, end in a slash or end in a `.` or `..` component. Keep
 programs, paths and arguments free of NUL. Arguments preserve spaces,
 order and empty strings.
 
-Yinz checks the original spelling, including symlinks and parent hops.
-It refuses paths outside the root, conflicting filesystem observations
-and paths whose containment it cannot establish. Linux symlink checks
-need `openat2` and mount identity from `statx`. Opaque aliases such as
-procfs descriptor links are unsupported.
+Yinz follows symlinks and `..` and checks that the resolved path names a
+regular file inside the allowed root. This catches mistakes. Plugins run
+with your account's permissions and can access files outside that root.
 
 A declared build can supply a missing path-based command or entrypoint.
-The missing suffix must start in a verified directory and have valid
-component lengths. A dangling symlink or `..` through a missing directory
-does not qualify. Path-based build programs and provider files must already
-exist. The host revalidates after the build and before launch.
+The nearest existing parent must be a directory inside the root. Each
+missing name must fit that directory's filename length limit. A dangling
+symlink or `..` through a missing directory does not qualify. Path-based
+build programs and provider files must already exist. The host revalidates
+after the build and before launch.
 
 For Rust callers, [parse_manifest and validate_manifest](../yinz-config/src/plugin_manifest.rs)
 check source text and parsed KDL respectively. [read_manifest](../yinz-config/src/plugin_manifest/file.rs)
 also checks file paths. Pass the selected filename and optional Git root
 independently, both relative to cwd unless absolute. Results describe the
-filesystem at check time. See [path validation](../yinz-config/src/plugin_manifest/paths.rs)
-and its [native tests](PLUGIN_TESTING.md#manifest-paths).
+filesystem at check time. See the [manifest path tests](PLUGIN_TESTING.md#manifest-paths).
 
 ### Agent provider metadata
 
