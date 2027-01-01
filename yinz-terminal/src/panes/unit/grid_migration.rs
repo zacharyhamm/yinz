@@ -1057,22 +1057,32 @@ fn leaving_a_migrated_alternate_screen_gives_a_new_width_its_tab_stops() {
 }
 
 #[test]
-fn a_pixel_mouse_request_survives_a_server_update() {
-    let asked = grid(b"\x1b[?1003;1006;1016h").migration_state().unwrap();
+fn pixel_mouse_reports_survive_a_server_update_and_a_web_terminal_snapshot() {
+    let event = yinz_types::mouse::MouseEvent::new_left_press_event(Position::new(0, 1));
+    let cells = Some("\x1b[<0;2;1M");
+    let original = grid(b"\x1b[?1003;1016h");
+    let pixels = original.mouse_event_signal(&event, None);
+    let saved = original.migration_state().unwrap();
     let mut restored = grid(b"");
-    restored.restore_migration_state(asked.clone()).unwrap();
-    assert!(restored.wants_pixel_motion());
-    // Nothing else in the saved state changes, so older servers read it, and theirs has no
-    // such request.
-    let never = grid(b"\x1b[?1003;1006h").migration_state().unwrap();
-    let mut older = asked;
+    restored.restore_migration_state(saved.clone()).unwrap();
+    let web = grid(original.web_terminal_snapshot().unwrap().as_bytes());
+    for copy in [&restored, &web] {
+        assert!(copy.wants_pixel_motion());
+        assert_eq!(copy.mouse_event_signal(&event, None), pixels);
+    }
+    // An older server reads the state as that of mode 1006, which looks the closest.
+    let sgr = grid(b"\x1b[?1003;1006h");
+    assert_eq!(sgr.mouse_event_signal(&event, None).as_deref(), cells);
+    let mut older = saved;
     older
         .as_object_mut()
         .unwrap()
         .remove("pixel_mouse_requested")
-        .expect("the request is saved");
-    assert_eq!(older, never);
+        .expect("the mode is saved");
+    assert_eq!(older, sgr.migration_state().unwrap());
+    // Its own state has no such field.
     let mut restored = grid(b"\x1b[?1016h");
     restored.restore_migration_state(older).unwrap();
     assert!(!restored.wants_pixel_motion());
+    assert_eq!(restored.mouse_event_signal(&event, None).as_deref(), cells);
 }

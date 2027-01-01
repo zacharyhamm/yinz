@@ -6,8 +6,12 @@ import "common_types.proto";
 message ServerToClientMsg {
   reserved 11, 17, 19;
   optional bytes attachment_generation = 38;
+  // Limits set_pixel_motion to motion past the grid with a button held. Older clients ignore
+  // it and also report motion inside a cell, which the server drops.
+  bool pixel_motion_past_grid_only = 46;
   oneof message {
-    // Whether to report pointer motion inside a cell. Sent only to clients that set
+    // Whether to report pointer motion inside a cell, and repeated motion past the grid with a
+    // button held. Sent only to clients that set
     // CliAssets.supports_pixel_motion.
     bool set_pixel_motion = 45;
     // Sent only to clients that set CliAssets.supports_open_url.

@@ -43,6 +43,7 @@ use yinz_types::pane_size::Offset;
 use yinz_types::pane_size::PaneGeom;
 use yinz_types::pane_size::SizeInPixels;
 use yinz_types::pane_size::TerminalSize;
+use yinz_types::pointer::PointerOffset;
 use yinz_types::position::Position;
 use yinz_types::structured_render::CellDensity;
 use yinz_types::style::{Style, Styling};
@@ -1213,14 +1214,16 @@ impl TerminalPaneOps for TerminalPane {
     fn is_alternate_mode_active(&self) -> bool {
         self.grid.is_alternate_mode_active()
     }
-    fn mouse_event(&self, event: &MouseEvent, _client_id: ClientId) -> Option<String> {
-        self.grid.mouse_event_signal(event)
+    fn mouse_event(
+        &self,
+        event: &MouseEvent,
+        offset: Option<PointerOffset>,
+        _client_id: ClientId,
+    ) -> Option<String> {
+        self.grid.mouse_event_signal(event, offset)
     }
     fn mouse_left_click(&self, position: &Position, is_held: bool) -> Option<String> {
         self.grid.mouse_left_click_signal(position, is_held)
-    }
-    fn mouse_left_click_release(&self, position: &Position) -> Option<String> {
-        self.grid.mouse_left_click_release_signal(position)
     }
     fn mouse_scroll_up(&self, position: &Position) -> Option<String> {
         self.grid.mouse_scroll_up_signal(position)

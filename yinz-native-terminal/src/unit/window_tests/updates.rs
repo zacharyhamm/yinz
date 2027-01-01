@@ -2977,7 +2977,7 @@ fn mouse_events_carry_their_offset_in_the_cell_without_pane_grids() {
 
 #[test]
 fn mouse_motion_inside_a_cell_is_sent_only_while_the_session_wants_it() {
-    use yinz_types::pointer::{PixelMotion, PointerOffset};
+    use yinz_types::pointer::{PixelMotion, PointerOffset, WantedMotion};
     let (mut app, mut peer) = open_local(CliArgs::default(), cli_window);
     let metrics = app.cache.metrics();
     let cell = (metrics.width as u16, metrics.height as u16);
@@ -2989,7 +2989,7 @@ fn mouse_motion_inside_a_cell_is_sent_only_while_the_session_wants_it() {
     assert_eq!(sent_pointer(&mut app, &mut peer).len(), 1);
     peer.message(
         &mut app,
-        ServerToClientMsg::SetPixelMotion { enabled: true },
+        ServerToClientMsg::SetPixelMotion(WantedMotion::Pixels),
     );
     point_at_pixel(&mut app, 2., 0.);
     left_button(&mut app, ElementState::Pressed);
@@ -3008,11 +3008,11 @@ fn mouse_motion_inside_a_cell_is_sent_only_while_the_session_wants_it() {
                 event: MouseEvent::new_left_press_event(at(0, 0)),
                 offset: offset(2)
             },
-            // The first motion after a press is an ordinary one.
-            ClientToServerMsg::Mouse {
+            // A click that slips by a pixel is no drag to a program that gets cell reports.
+            ClientToServerMsg::PixelMotion(PixelMotion::Cell {
                 event: held,
                 offset: offset(3)
-            },
+            }),
             ClientToServerMsg::PixelMotion(PixelMotion::Cell {
                 event: held,
                 offset: offset(4)
@@ -3021,15 +3021,18 @@ fn mouse_motion_inside_a_cell_is_sent_only_while_the_session_wants_it() {
     );
     peer.message(
         &mut app,
-        ServerToClientMsg::SetPixelMotion { enabled: false },
+        ServerToClientMsg::SetPixelMotion(WantedMotion::PastGrid),
     );
     point_at_pixel(&mut app, 5., 0.);
-    assert!(sent_pointer(&mut app, &mut peer).is_empty());
+    assert!(
+        sent_pointer(&mut app, &mut peer).is_empty(),
+        "a selection scrolls by motion past the grid alone"
+    );
 }
 
 #[test]
 fn mouse_motion_inside_a_pane_grid_cell_keeps_its_target() {
-    use yinz_types::pointer::PixelMotion;
+    use yinz_types::pointer::{PixelMotion, WantedMotion};
     use yinz_types::{render_negotiation as caps, structured_render::*};
     let (mut app, mut peer) = open_local(CliArgs::default(), cli_window);
     let mut offer = caps::Offer::reader(None);
@@ -3068,7 +3071,7 @@ fn mouse_motion_inside_a_pane_grid_cell_keeps_its_target() {
     ));
     peer.message(
         &mut app,
-        ServerToClientMsg::SetPixelMotion { enabled: true },
+        ServerToClientMsg::SetPixelMotion(WantedMotion::Pixels),
     );
     point_at_pixel(&mut app, 3., 4.);
     // The next cell of the pane's own grid is an ordinary motion.

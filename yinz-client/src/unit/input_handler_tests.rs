@@ -935,12 +935,21 @@ mod pixel_mouse {
         let held = MouseEvent::new_left_motion_event(Position::new(2, 0));
         assert_eq!(client.host("\x1b[<32;-1;40M"), [in_cells(held)]);
         assert_eq!(client.host("\x1b[<32;-2;40M"), [], "as from a cell host");
-        client.run(vec![InputInstruction::SetPixelMotion(true)]);
-        for _ in 0..2 {
-            // The server scrolls a selection once for each of these.
-            assert_eq!(client.host("\x1b[<32;-1;40M"), [in_cells(held)]);
+        for wanted in [WantedMotion::PastGrid, WantedMotion::Pixels] {
+            client.run(vec![InputInstruction::SetPixelMotion(wanted)]);
+            for _ in 0..2 {
+                // The server scrolls a selection once for each of these.
+                assert_eq!(client.host("\x1b[<32;-1;40M"), [in_cells(held)]);
+            }
         }
-        client.run(vec![InputInstruction::SetPixelMotion(false)]);
+        // A selection in the edge row wants nothing of motion inside a cell.
+        client.run(vec![InputInstruction::SetPixelMotion(
+            WantedMotion::PastGrid,
+        )]);
+        assert_eq!(client.host("\x1b[<32;1;40M\x1b[<32;2;40M"), []);
+        client.run(vec![InputInstruction::SetPixelMotion(
+            WantedMotion::PerCell,
+        )]);
         // Leaving the grid from its last cell is no new motion either.
         let corner = MouseEvent::new_left_motion_event(Position::new(23, 79));
         assert_eq!(client.host("\x1b[<32;720;432M"), [at(corner, (8, 17))]);
@@ -962,7 +971,7 @@ mod pixel_mouse {
             "the first motion after a release restores the hover"
         );
 
-        client.run(vec![InputInstruction::SetPixelMotion(true)]);
+        client.run(vec![InputInstruction::SetPixelMotion(WantedMotion::Pixels)]);
         let pixel = |event, place| {
             ClientToServerMsg::PixelMotion(PixelMotion::Cell {
                 event,
@@ -979,11 +988,14 @@ mod pixel_mouse {
             client.host("\x1b[<0;10;2M\x1b[<32;11;2M\x1b[<32;12;2M"),
             [
                 at(MouseEvent::new_left_press_event(first), (0, 1)),
-                at(held, (1, 1)),
+                // A click that slips by a pixel is no drag to a program that gets cell reports.
+                pixel(held, (1, 1)),
                 pixel(held, (2, 1))
             ]
         );
-        client.run(vec![InputInstruction::SetPixelMotion(false)]);
+        client.run(vec![InputInstruction::SetPixelMotion(
+            WantedMotion::PerCell,
+        )]);
         assert_eq!(client.host("\x1b[<32;13;2M"), []);
     }
 
@@ -1004,19 +1016,28 @@ mod pixel_mouse {
             let stamp = recovery.control.stamp();
             client.run(vec![InputInstruction::FromGeneration(
                 stamp,
-                Box::new(InputInstruction::SetPixelMotion(true)),
+                Box::new(InputInstruction::SetPixelMotion(WantedMotion::Pixels)),
             )]);
         };
         wants(&mut client);
-        assert!(client.handler.pixel_mouse.motion_wanted);
+        assert_eq!(
+            client.handler.pixel_mouse.motion_wanted,
+            WantedMotion::Pixels
+        );
         recovery.control.lost(0, "EOF".into());
         recovery.control.replacing();
         recovery.control.repainted();
         client.host("x");
-        assert!(!client.handler.pixel_mouse.motion_wanted);
+        assert_eq!(
+            client.handler.pixel_mouse.motion_wanted,
+            WantedMotion::PerCell
+        );
         wants(&mut client);
         client.host("x");
-        assert!(client.handler.pixel_mouse.motion_wanted);
+        assert_eq!(
+            client.handler.pixel_mouse.motion_wanted,
+            WantedMotion::Pixels
+        );
     }
 
     #[test]

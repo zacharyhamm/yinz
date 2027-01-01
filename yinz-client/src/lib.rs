@@ -111,7 +111,7 @@ pub(crate) enum ClientInstruction {
     UserActivity,
     RepaintComplete,
     SetMouseMode(bool),
-    SetPixelMotion(bool),
+    SetPixelMotion(yinz_types::pointer::WantedMotion),
     /// Server asked us to forward `query_bytes` to the host terminal and
     /// collect the reply bytes into the window identified by `token`.
     ForwardQueryToHost {
@@ -171,9 +171,7 @@ impl From<ServerToClientMsg> for ClientInstruction {
             ServerToClientMsg::QueryTerminalSize => ClientInstruction::QueryTerminalSize,
             ServerToClientMsg::RenamedSession { name } => ClientInstruction::RenamedSession(name),
             ServerToClientMsg::SetMouseMode { enabled } => ClientInstruction::SetMouseMode(enabled),
-            ServerToClientMsg::SetPixelMotion { enabled } => {
-                ClientInstruction::SetPixelMotion(enabled)
-            },
+            ServerToClientMsg::SetPixelMotion(wanted) => ClientInstruction::SetPixelMotion(wanted),
             ServerToClientMsg::ClipboardUpdate { content } => {
                 ClientInstruction::ClipboardUpdate(content)
             },
@@ -519,7 +517,7 @@ pub(crate) enum InputInstruction {
     FromGeneration((u64, bool), Box<InputInstruction>),
     SetMouseMode(bool),
     /// Whether the server wants pointer motion inside a cell.
-    SetPixelMotion(bool),
+    SetPixelMotion(yinz_types::pointer::WantedMotion),
     KeyEvent(InputEvent, Vec<u8>),
     KeyWithModifierEvent(KeyWithModifier, Vec<u8>, bool), // bool = is_kitty_keyboard_protocol
     AnsiStdinInstructions(Vec<AnsiStdinInstruction>),

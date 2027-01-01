@@ -18,6 +18,7 @@ use yinz_types::geometry::Direction;
 use yinz_types::internal_ids::TerminalId;
 use yinz_types::mouse::{MouseEvent, MouseEventType};
 use yinz_types::pane_size::Viewport;
+use yinz_types::pointer::PointerOffset;
 use yinz_types::position::Position;
 
 impl Tab {
@@ -142,7 +143,7 @@ impl Tab {
         lines: usize,
         client_id: ClientId,
     ) -> Result<MouseEffect> {
-        MouseHandler::handle_scrollwheel_up(self, point, lines, client_id, None)
+        MouseHandler::handle_scrollwheel_up(self, point, lines, client_id, None, None)
     }
 
     pub fn handle_scrollwheel_down(
@@ -151,7 +152,7 @@ impl Tab {
         lines: usize,
         client_id: ClientId,
     ) -> Result<MouseEffect> {
-        MouseHandler::handle_scrollwheel_down(self, point, lines, client_id, None)
+        MouseHandler::handle_scrollwheel_down(self, point, lines, client_id, None, None)
     }
 
     pub(super) fn get_pane_id_at(
@@ -246,7 +247,7 @@ impl Tab {
         client_id: ClientId,
         passthrough_pane_id: Option<PaneId>,
     ) -> Result<MouseEffect> {
-        self.handle_grid_mouse(event, client_id, passthrough_pane_id, None)
+        self.handle_grid_mouse(event, client_id, passthrough_pane_id, None, None)
     }
     fn layout_drag_owner(&self) -> Option<ClientId> {
         if let Some(resize) = self.pane_being_resized_with_mouse {
@@ -300,6 +301,7 @@ impl Tab {
         client_id: ClientId,
         passthrough_pane_id: Option<PaneId>,
         local: Option<(PaneId, Position)>,
+        offset: Option<PointerOffset>,
     ) -> Result<MouseEffect> {
         let mut released = None;
         if let Some(button) = MouseButton::transition(event) {
@@ -312,7 +314,7 @@ impl Tab {
                 released = Some(button);
             }
         }
-        let result = self.dispatch_grid_mouse(event, client_id, passthrough_pane_id, local);
+        let result = self.dispatch_grid_mouse(event, client_id, passthrough_pane_id, local, offset);
         // The press is known until its release has been reported.
         if let Some(button) = released {
             self.terminal_mouse_presses.remove(&(client_id, button));
@@ -326,22 +328,50 @@ impl Tab {
         client_id: ClientId,
         passthrough_pane_id: Option<PaneId>,
         local: Option<(PaneId, Position)>,
+        offset: Option<PointerOffset>,
     ) -> Result<MouseEffect> {
         // A drag belongs to the pane it started in, across a pane-tab bar as across a toast.
         // The bar would otherwise take its motion and release, and the release with it would
         // leave the drag open.
-        let dragging = self.owns_layout_drag(client_id)
-            || self.selecting_with_mouse_in_pane.contains_key(&client_id);
-        if !dragging && self.pane_tabs_mouse(event, client_id)? {
+        if !self.is_dragging(client_id) && self.pane_tabs_mouse(event, client_id)? {
             return Ok(MouseEffect::state_changed());
         }
         if self.layout_drag_owned_by_other(client_id) {
             return Ok(MouseEffect::default());
         }
-        let result =
-            MouseHandler::handle_mouse_event(self, event, client_id, local, passthrough_pane_id);
+        let result = MouseHandler::handle_mouse_event(
+            self,
+            event,
+            client_id,
+            local,
+            offset,
+            passthrough_pane_id,
+        );
         self.move_or_seam_owner = self.moving_or_dragging_seam().then_some(client_id);
         result
+    }
+
+    fn is_dragging(&self, client: ClientId) -> bool {
+        self.owns_layout_drag(client) || self.selecting_with_mouse_in_pane.contains_key(&client)
+    }
+
+    /// Report motion inside a cell to the program that ordinary motion there would reach, if it
+    /// asked for pixels. `event` is that motion.
+    pub fn pixel_motion(
+        &mut self,
+        event: &MouseEvent,
+        client: ClientId,
+        passthrough_pane_id: Option<PaneId>,
+        local: Option<(PaneId, Position)>,
+        offset: Option<PointerOffset>,
+    ) -> Result<()> {
+        if self.is_dragging(client)
+            || self.layout_drag_owned_by_other(client)
+            || self.pane_tabs_mouse(event, client)?
+        {
+            return Ok(());
+        }
+        MouseHandler::report_pixel_motion(self, event, client, local, offset, passthrough_pane_id)
     }
 
     /// The pane whose content holds this client's drag or terminal press. Its motion and release
@@ -375,8 +405,8 @@ impl Tab {
             .is_some_and(|pane| pane.terminal().is_some())
     }
 
-    /// Whether the pane that holds this client's drag, or else the one under its pointer, wants
-    /// motion inside a cell.
+    /// Whether the pane that holds this client's drag, or else the focused one under its pointer,
+    /// wants motion inside a cell. Programs in other panes hear of no motion.
     pub fn pointer_wants_pixels(&mut self, event: &MouseEvent, client: ClientId) -> Result<bool> {
         if self.layout_drag_owner().is_some() {
             return Ok(false);
@@ -385,7 +415,8 @@ impl Tab {
             Some(id) => Some(id),
             None => MouseHandler::get_pane_at(self, &event.position, false)
                 .context("find the pane under the pointer")?
-                .map(|pane| pane.pid()),
+                .map(|pane| pane.pid())
+                .filter(|id| self.get_active_pane_id(client) == Some(*id)),
         };
         Ok(pane
             .and_then(|id| self.get_pane_with_id(id))
@@ -399,7 +430,8 @@ impl Tab {
             .map(|(id, _)| *id)
     }
 
-    /// Complete a cancelled grid press at its verified terminal and local position.
+    /// Complete a cancelled grid press at its verified terminal and local position. No pointer is
+    /// there any more, so a report in pixels names the middle of that cell.
     pub fn release_terminal_mouse(
         &mut self,
         client_id: ClientId,
@@ -410,7 +442,7 @@ impl Tab {
             if let Some(report) = self
                 .get_pane_with_id(id)
                 .and_then(|pane| pane.terminal())
-                .and_then(|term| term.mouse_event(&event, client_id))
+                .and_then(|term| term.mouse_event(&event, None, client_id))
             {
                 self.write_mouse_to_pane_id(report.into_bytes(), id, Some(client_id))
                     .context("release interrupted terminal mouse")?;

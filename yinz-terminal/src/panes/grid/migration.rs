@@ -73,7 +73,7 @@ struct Snapshot {
     ring_bell: bool,
     scrollback_buffer_lines: usize,
     mouse_mode: MouseMode,
-    // Older servers ignore this and send none.
+    // Mode 1016 is on, in place of `mouse_mode`. Older servers ignore this or only record it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pixel_mouse_requested: bool,
     mouse_tracking: MouseTracking,
@@ -598,8 +598,11 @@ impl Grid {
             is_scrolled: self.is_scrolled,
             ring_bell: self.ring_bell,
             scrollback_buffer_lines: self.scrollback_buffer_lines,
-            mouse_mode: self.mouse_mode.clone(),
-            pixel_mouse_requested: self.pixel_mouse_requested,
+            mouse_mode: match self.mouse_mode {
+                MouseMode::SgrPixels => MouseMode::Sgr,
+                ref mode => mode.clone(),
+            },
+            pixel_mouse_requested: matches!(self.mouse_mode, MouseMode::SgrPixels),
             mouse_tracking: self.mouse_tracking.clone(),
             focus_event_tracking: self.focus_event_tracking,
             color_palette_notification_enabled: self.color_palette_notification_enabled,
@@ -820,8 +823,11 @@ impl Grid {
         self.ring_bell = state.ring_bell;
         // The snapshot counts rows that are left out here if they are too many.
         self.scrollback_buffer_lines = self.recalculate_scrollback_buffer_count();
-        self.mouse_mode = state.mouse_mode;
-        self.pixel_mouse_requested = state.pixel_mouse_requested;
+        self.mouse_mode = if state.pixel_mouse_requested {
+            MouseMode::SgrPixels
+        } else {
+            state.mouse_mode
+        };
         self.mouse_tracking = state.mouse_tracking;
         self.focus_event_tracking = state.focus_event_tracking;
         self.color_palette_notification_enabled = state.color_palette_notification_enabled;

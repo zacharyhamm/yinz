@@ -99,3 +99,51 @@ fn pin_floating_panes() {
     assert_snapshot!(normalized(&grid_snapshot));
     yinz.quit();
 }
+
+/// A host that reports the mouse in pixels is asked for motion inside a cell once a program
+/// wants it, and the program gets each step of that motion in its own pane's pixels.
+#[test]
+fn pixel_mouse_motion_within_a_cell_reaches_the_program() {
+    const CELL: (usize, usize) = (9, 18);
+    let mut yinz = start_yinz();
+    let terminal = claim_first_terminal_and_wait_for_prompt(&yinz);
+    terminal.disable_echo();
+    yinz.send_stdin(b"\x1b[6;18;9t\x1b[?1016;2$y\x1b[?1016;1$y");
+    terminal.wait_for_cell_size(9, 18);
+
+    // The pane's content begins in the first column of the third row.
+    let content = (0, 2 * CELL.1);
+    let motion = |x: usize, y: usize| sgr_mouse_report(content.0 + x, content.1 + y, 35);
+    let reported = |x: usize, y: usize| sgr_mouse_report(x, y, 35);
+    terminal.output(b"\x1b[?1003;1016hREADY");
+    yinz.wait_until("program tracks the mouse", |grid| grid.contains("READY"));
+    let before = terminal.stdin_bytes().len();
+    // Entering the cell is ordinary motion. It makes the server ask for the rest.
+    let (x, y) = (4 * CELL.0 + 1, 3 * CELL.1 + 1);
+    yinz.send_stdin(&motion(x, y));
+    yinz.wait_for_server_messages("request for motion inside a cell", |messages| {
+        messages.iter().any(|message| message == "SetPixelMotion")
+    });
+    terminal.wait_for_stdin("report of the cell", |stdin| {
+        stdin[before..] == reported(x, y)
+    });
+    // The client has the request, but may not act on it yet. Move until it does.
+    let deadline = std::time::Instant::now() + yinz_integration_tests::default_timeout();
+    for dx in [1, 2].into_iter().cycle() {
+        yinz.send_stdin(&motion(x + dx, y));
+        if terminal.stdin_bytes().len() > before + reported(x, y).len() {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "no motion arrives");
+        std::thread::yield_now();
+    }
+    let mut expected = Vec::new();
+    for (dx, dy) in [(3, 0), (4, 5), (CELL.0 - 2, CELL.1 - 2)] {
+        yinz.send_stdin(&motion(x + dx, y + dy));
+        expected.extend(reported(x + dx, y + dy));
+    }
+    terminal.wait_for_stdin("reports of motion inside the cell", |stdin| {
+        stdin.ends_with(&expected)
+    });
+    yinz.quit();
+}

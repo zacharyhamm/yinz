@@ -1139,7 +1139,7 @@ fn publish_screen_output(
                 log::warn!("client {client} is too old to open URLs; update it");
             }
         },
-        ServerInstruction::SetPixelMotion(client, enabled) => {
+        ServerInstruction::SetPixelMotion(client, wanted) => {
             let supported = session_state
                 .read()
                 .to_anyhow()
@@ -1147,7 +1147,7 @@ fn publish_screen_output(
                 .pixel_motion_clients
                 .contains(&client);
             if supported {
-                publish(client, ServerToClientMsg::SetPixelMotion { enabled })?;
+                publish(client, ServerToClientMsg::SetPixelMotion(wanted))?;
             }
         },
         ServerInstruction::RepaintComplete(client) => {

@@ -4934,6 +4934,7 @@ fn pane_grid_plugin_receives_distinct_positions_for_one_outer_cell() {
             client,
             None,
             Some((id, Position::new(0, x))),
+            None,
         )
         .unwrap();
     }
@@ -4965,6 +4966,7 @@ fn pane_grid_terminal_distinguishes_two_hits_within_an_outer_cell() {
             ClientId::new(1),
             None,
             Some((PaneId::Terminal(id), Position::new(0, x))),
+            None,
         )
         .unwrap();
     }

@@ -9,6 +9,7 @@ use yinz_types::internal_ids::ContextMenuRequestId;
 use yinz_types::internal_ids::{PluginId, TerminalId};
 use yinz_types::mouse::{MouseEvent, MouseEventType};
 use yinz_types::pane_size::{PaneGeom, Viewport};
+use yinz_types::pointer::PointerOffset;
 use yinz_types::position::Position;
 use {yinz_types::data::ContextMenuContext, yinz_types::data::ContextMenuLink};
 
@@ -720,6 +721,26 @@ fn reported_position(
     Some(position)
 }
 
+/// The client's pointer offset for a report at `reported` in `pane`'s grid, if it was measured in
+/// the cell that `position` names there. Past the last cell, where `reported` stops, the pointer
+/// is on that cell's far edge.
+fn offset_in(
+    local: Option<(PaneId, Position)>,
+    offset: Option<PointerOffset>,
+    pane: &dyn Pane,
+    position: Position,
+    reported: Position,
+) -> Option<PointerOffset> {
+    let mut offset = offset.filter(|_| local.is_none_or(|(measured, _)| measured == pane.pid()))?;
+    if reported.column() < position.column() {
+        offset.dx = offset.cell_width - 1;
+    }
+    if reported.line() < position.line() {
+        offset.dy = offset.cell_height - 1;
+    }
+    Some(offset)
+}
+
 /// Where a selection released at `position` ends, exclusive. Beside the cells the client sees that
 /// is the end of the row, and below them the end of the last one: the rows that follow are out of
 /// sight.
@@ -745,6 +766,7 @@ impl MouseHandler {
         event: &MouseEvent,
         client_id: ClientId,
         local: Option<(PaneId, Position)>,
+        offset: Option<PointerOffset>,
         passthrough_pane_id: Option<PaneId>,
     ) -> Result<MouseEffect> {
         if let Some(effect) = Self::intercept_guest_modal_mouse_event(tab, event, client_id)? {
@@ -764,7 +786,7 @@ impl MouseHandler {
         {
             return Ok(MouseEffect::default());
         }
-        Self::execute_mouse_action(tab, action, event, client_id, local)
+        Self::execute_mouse_action(tab, action, event, client_id, local, offset)
     }
 
     fn intercept_guest_modal_mouse_event(
@@ -1211,6 +1233,7 @@ impl MouseHandler {
         event: &MouseEvent,
         client_id: ClientId,
         local: Option<(PaneId, Position)>,
+        offset: Option<PointerOffset>,
     ) -> Result<MouseEffect> {
         let err_context =
             || format!("failed to execute mouse action {action:?} for client {client_id}");
@@ -1296,6 +1319,7 @@ impl MouseHandler {
                 click_event,
                 client_id,
                 local,
+                offset,
             ),
             MouseAction::ShowFloatingPanesAndFocus { pane_id: _ } => {
                 Self::focus_pane_at(tab, &event.position, client_id).with_context(err_context)?;
@@ -1353,7 +1377,7 @@ impl MouseHandler {
                 Ok(MouseEffect::default())
             },
             MouseAction::EndSelection { position } => {
-                Self::execute_end_selection(tab, position, client_id, local)
+                Self::execute_end_selection(tab, position, client_id, local, offset)
             },
             MouseAction::StartMovingFloatingPane { position } => {
                 Self::execute_move_floating_pane(tab, position)
@@ -1390,11 +1414,11 @@ impl MouseHandler {
                 Ok(MouseEffect::state_changed())
             },
             MouseAction::ScrollUp { pane_id: _, lines } => {
-                Self::handle_scrollwheel_up(tab, &event.position, lines, client_id, local)
+                Self::handle_scrollwheel_up(tab, &event.position, lines, client_id, local, offset)
                     .with_context(err_context)
             },
             MouseAction::ScrollDown { pane_id: _, lines } => {
-                Self::handle_scrollwheel_down(tab, &event.position, lines, client_id, local)
+                Self::handle_scrollwheel_down(tab, &event.position, lines, client_id, local, offset)
                     .with_context(err_context)
             },
             MouseAction::ScrollLeft { pane_id, cols } => {
@@ -1430,11 +1454,11 @@ impl MouseHandler {
                     .with_context(err_context)
             },
             MouseAction::ScrollToPreviousPrompt { pane_id } => {
-                Self::handle_prompt_jump(tab, pane_id, true, event, client_id, local)
+                Self::handle_prompt_jump(tab, pane_id, true, event, client_id, local, offset)
                     .with_context(err_context)
             },
             MouseAction::ScrollToNextPrompt { pane_id } => {
-                Self::handle_prompt_jump(tab, pane_id, false, event, client_id, local)
+                Self::handle_prompt_jump(tab, pane_id, false, event, client_id, local, offset)
                     .with_context(err_context)
             },
             MouseAction::UpdateHover { pane_id, position } => {
@@ -1444,7 +1468,7 @@ impl MouseHandler {
                 Self::execute_focus_on_hover(tab, pane_id, position, client_id, local)
             },
             MouseAction::SendToTerminal { pane_id, event } => {
-                Self::execute_send_to_terminal(tab, pane_id, event, client_id, local)
+                Self::execute_send_to_terminal(tab, pane_id, event, client_id, local, offset)
             },
             MouseAction::FrameIntercepted { pane_id } => {
                 tab.floating_panes.restack_pane(pane_id);
@@ -1641,6 +1665,7 @@ impl MouseHandler {
         click_event: MouseEvent,
         client_id: ClientId,
         local: Option<(PaneId, Position)>,
+        offset: Option<PointerOffset>,
     ) -> Result<MouseEffect> {
         let err_context = || "failed to focus pane and click through";
 
@@ -1686,10 +1711,11 @@ impl MouseHandler {
             let relative_position = content_position(local, pane, client_id, &click_event.position);
             let mut event_for_pane = click_event;
             event_for_pane.position = relative_position;
+            let offset = offset_in(local, offset, pane, relative_position, relative_position);
             if !is_off_cells(local, pane, client_id, &relative_position)
                 && let Some(mouse_event) = pane
                     .terminal()
-                    .and_then(|term| term.mouse_event(&event_for_pane, client_id))
+                    .and_then(|term| term.mouse_event(&event_for_pane, offset, client_id))
                 && !pane.position_is_on_frame(&click_event.position)
             {
                 Self::write_terminal_mouse(
@@ -1729,10 +1755,12 @@ impl MouseHandler {
         position: Position,
         client_id: ClientId,
         local: Option<(PaneId, Position)>,
+        offset: Option<PointerOffset>,
     ) -> Result<MouseEffect> {
         let err_context = || "failed to end selection";
         let mut leave_clipboard_message = false;
         let copy_on_release = tab.copy_on_select;
+        let outer = position;
 
         // The release ends this client's gesture whatever became of its pane, or a pane that
         // went away mid-drag would leave every later press in the tab swallowed.
@@ -1767,7 +1795,12 @@ impl MouseHandler {
                     relative_position,
                     true,
                 ))
-                .and_then(|(term, position)| term.mouse_left_click_release(&position))
+                .and_then(|(term, position)| {
+                    let at = content_position(local, &**pane_with_selection, client_id, &outer);
+                    let offset = offset_in(local, offset, &**pane_with_selection, at, position);
+                    let release = MouseEvent::new_left_release_event(position);
+                    term.mouse_event(&release, offset, client_id)
+                })
             {
                 let pane_id = pane_with_selection.pid();
                 tab.clear_search(client_id);
@@ -2050,12 +2083,86 @@ impl MouseHandler {
         Ok(())
     }
 
+    /// The position in `pane`'s grid that its program is told for `event`, if it is told one.
+    fn terminal_position(
+        tab: &Tab,
+        pane: &dyn Pane,
+        event: &MouseEvent,
+        client_id: ClientId,
+        local: Option<(PaneId, Position)>,
+    ) -> Option<Position> {
+        let position = content_position(local, pane, client_id, &event.position);
+        let gesture = tab.grid_gesture_pane(client_id, event) == Some(pane.pid());
+        let held = event.left || event.right || event.middle;
+        // A press off the cells was not the program's, so neither is the rest of its drag.
+        let began_off_cells = held
+            && event.event_type != MouseEventType::Press
+            && !gesture
+            && pane.client_view(client_id).is_some();
+        reported_position(local, pane, client_id, position, gesture).filter(|_| !began_off_cells)
+    }
+
+    /// The event in `pane`'s grid and the report of it that its program gets, if it gets one.
+    fn terminal_report(
+        tab: &Tab,
+        pane: &dyn Pane,
+        event: &MouseEvent,
+        client_id: ClientId,
+        local: Option<(PaneId, Position)>,
+        offset: Option<PointerOffset>,
+    ) -> Option<(MouseEvent, String)> {
+        let position = Self::terminal_position(tab, pane, event, client_id, local)?;
+        if pane.position_is_on_frame(&event.position) {
+            return None;
+        }
+        let pointer = content_position(local, pane, client_id, &event.position);
+        let offset = offset_in(local, offset, pane, pointer, position);
+        let event = MouseEvent { position, ..*event };
+        let report = pane.terminal()?.mouse_event(&event, offset, client_id)?;
+        Some((event, report))
+    }
+
+    /// Report motion inside a cell to the program that gets ordinary motion there, if that one
+    /// asked for pixels. Nothing else learns of it, and nothing is drawn.
+    pub(super) fn report_pixel_motion(
+        tab: &mut Tab,
+        event: &MouseEvent,
+        client_id: ClientId,
+        local: Option<(PaneId, Position)>,
+        offset: Option<PointerOffset>,
+        passthrough_pane_id: Option<PaneId>,
+    ) -> Result<()> {
+        if Self::intercept_guest_modal_mouse_event(tab, event, client_id)?.is_some() {
+            return Ok(());
+        }
+        let context =
+            Self::gather_mouse_event_context(tab, event, client_id, local, passthrough_pane_id)?;
+        let MouseAction::SendToTerminal { pane_id, event } =
+            Self::determine_mouse_action(event, &context)?
+        else {
+            return Ok(());
+        };
+        let report = tab
+            .get_pane_with_id(pane_id)
+            .filter(|pane| {
+                pane.terminal()
+                    .is_some_and(|term| term.wants_pixel_motion())
+            })
+            .and_then(|pane| Self::terminal_report(tab, pane, &event, client_id, local, offset));
+        if let Some((_, report)) = report {
+            Self::write_to_pane(tab, report.into_bytes(), pane_id, client_id)
+                .context("write pixel motion")?;
+        }
+        Ok(())
+    }
+
     fn execute_send_to_terminal(
         tab: &mut Tab,
         pane_id: PaneId,
         event: MouseEvent,
         client_id: ClientId,
         local: Option<(PaneId, Position)>,
+        offset: Option<PointerOffset>,
     ) -> Result<MouseEffect> {
         let err_context = || format!("failed to send to terminal for pane {pane_id:?}");
         let mut should_render = false;
@@ -2067,15 +2174,7 @@ impl MouseHandler {
                 .get_pane_with_id(pane_id)
                 .ok_or_else(|| anyhow!("Failed to find pane {pane_id:?}"))?;
             let relative_position = content_position(local, pane, client_id, &event.position);
-            let gesture = tab.grid_gesture_pane(client_id, &event) == Some(pane_id);
-            let held = event.left || event.right || event.middle;
-            // A press off the cells was not the program's, so neither is the rest of its drag.
-            let began_off_cells = held
-                && event.event_type != MouseEventType::Press
-                && !gesture
-                && pane.client_view(client_id).is_some();
-            let reported = reported_position(local, pane, client_id, relative_position, gesture)
-                .filter(|_| !began_off_cells);
+            let reported = Self::terminal_position(tab, pane, &event, client_id, local);
             // Off its content a plugin hears only motion, so its hover can follow the pointer
             // out. Anything else there is on a frame, not outside the content: its own frame
             // (a right press may already have toggled a floating plugin's pin), or a multipane
@@ -2107,12 +2206,8 @@ impl MouseHandler {
                     plugin.send_mouse(mouse, Some(client_id)).non_fatal();
                 }
             }
-            if let Some(position) = reported
-                && let event_for_pane = (MouseEvent { position, ..event })
-                && let Some(mouse_event) = pane
-                    .terminal()
-                    .and_then(|term| term.mouse_event(&event_for_pane, client_id))
-                && !on_frame
+            if let Some((event_for_pane, mouse_event)) =
+                Self::terminal_report(tab, pane, &event, client_id, local, offset)
             {
                 Self::write_terminal_mouse(tab, pane_id, client_id, event_for_pane, mouse_event)
                     .with_context(err_context)?;
@@ -2704,6 +2799,7 @@ impl MouseHandler {
         lines: usize,
         client_id: ClientId,
         local: Option<(PaneId, Position)>,
+        offset: Option<PointerOffset>,
     ) -> Result<MouseEffect> {
         let err_context = || {
             format!("failed to handle scrollwheel up at position {point:?} for client {client_id}")
@@ -2724,12 +2820,17 @@ impl MouseHandler {
                 );
             }
             let off_cells = is_off_cells(local, &**pane, client_id, &relative_position);
+            let offset = offset_in(local, offset, &**pane, relative_position, relative_position);
             let terminal = pane
                 .terminal_mut()
                 .context("wheel target has no terminal")?;
             if off_cells && terminal.terminal_emulator_wants_mouse() {
                 // The program under the pointer has no cell there to scroll.
-            } else if let Some(mouse_event) = terminal.mouse_scroll_up(&relative_position) {
+            } else if let Some(mouse_event) = terminal.mouse_event(
+                &MouseEvent::new_scroll_up_event(relative_position),
+                offset,
+                client_id,
+            ) {
                 Self::write_to_pane(tab, mouse_event.into_bytes(), pane_id, client_id)
                     .with_context(err_context)?;
             } else if terminal.is_alternate_mode_active() {
@@ -2758,6 +2859,7 @@ impl MouseHandler {
         lines: usize,
         client_id: ClientId,
         local: Option<(PaneId, Position)>,
+        offset: Option<PointerOffset>,
     ) -> Result<MouseEffect> {
         let err_context = || {
             format!(
@@ -2778,12 +2880,17 @@ impl MouseHandler {
                 );
             }
             let off_cells = is_off_cells(local, &**pane, client_id, &relative_position);
+            let offset = offset_in(local, offset, &**pane, relative_position, relative_position);
             let terminal = pane
                 .terminal_mut()
                 .context("wheel target has no terminal")?;
             if off_cells && terminal.terminal_emulator_wants_mouse() {
                 // The program under the pointer has no cell there to scroll.
-            } else if let Some(mouse_event) = terminal.mouse_scroll_down(&relative_position) {
+            } else if let Some(mouse_event) = terminal.mouse_event(
+                &MouseEvent::new_scroll_down_event(relative_position),
+                offset,
+                client_id,
+            ) {
                 Self::write_to_pane(tab, mouse_event.into_bytes(), pane_id, client_id)
                     .with_context(err_context)?;
             } else if terminal.is_alternate_mode_active() {
@@ -2821,6 +2928,7 @@ impl MouseHandler {
         event: &MouseEvent,
         client_id: ClientId,
         local: Option<(PaneId, Position)>,
+        offset: Option<PointerOffset>,
     ) -> Result<MouseEffect> {
         let err_context =
             || format!("failed to jump to prompt in pane {pane_id:?} for client {client_id}");
@@ -2839,12 +2947,14 @@ impl MouseHandler {
         }
         let report_for_pane = tab.get_pane_with_id(pane_id).and_then(|pane| {
             let position = content_position(local, pane, client_id, &event.position);
+            let reported = reported_position(local, pane, client_id, position, gesture)?;
             let event_for_pane = MouseEvent {
-                position: reported_position(local, pane, client_id, position, gesture)?,
+                position: reported,
                 ..*event
             };
+            let offset = offset_in(local, offset, pane, position, reported);
             pane.terminal()
-                .and_then(|term| term.mouse_event(&event_for_pane, client_id))
+                .and_then(|term| term.mouse_event(&event_for_pane, offset, client_id))
         });
         if let Some(report_for_pane) = report_for_pane {
             Self::write_to_pane(tab, report_for_pane.into_bytes(), pane_id, client_id)

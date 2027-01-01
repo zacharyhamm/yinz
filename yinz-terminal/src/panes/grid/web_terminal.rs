@@ -178,6 +178,10 @@ impl Grid {
             (self.insert_mode, "\x1b[4h"),
             (matches!(self.mouse_mode, MouseMode::Sgr), "\x1b[?1006h"),
             (matches!(self.mouse_mode, MouseMode::Utf8), "\x1b[?1005h"),
+            (
+                matches!(self.mouse_mode, MouseMode::SgrPixels),
+                "\x1b[?1016h",
+            ),
             (self.mouse_tracking == MouseTracking::Normal, "\x1b[?1000h"),
             (
                 self.mouse_tracking == MouseTracking::ButtonEventTracking,

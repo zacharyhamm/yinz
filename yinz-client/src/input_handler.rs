@@ -19,7 +19,7 @@ use yinz_types::diagnostics::ErrorContext;
 use yinz_types::keys::KeyWithModifier;
 use yinz_types::mouse::{MouseEvent, MouseEventType};
 use yinz_types::pane_size::Size;
-use yinz_types::pointer::{PixelMotion, PointerOffset};
+use yinz_types::pointer::{PixelMotion, PointerOffset, WantedMotion};
 use yinz_types::position::Position;
 use {
     yinz_ipc::ipc::ClientToServerMsg, yinz_ipc::ipc::ExitReason, yinz_ipc::nested_session,
@@ -137,8 +137,7 @@ struct PixelMouse {
     enabled: bool,
     /// The mode was found on before this client asked for it, and was turned off once.
     cleared: bool,
-    /// The server wants motion inside a cell, and held-button motion past the grid.
-    motion_wanted: bool,
+    motion_wanted: WantedMotion,
     /// The motion that would repeat what was last sent.
     last: Option<MouseEvent>,
 }
@@ -299,7 +298,7 @@ impl InputHandler {
                         self.os_input.pin_input_generation(current.0);
                         if self.server_generation.replace(current.0) != Some(current.0) {
                             // Another attachment asks again for what it wants.
-                            self.pixel_mouse.motion_wanted = false;
+                            self.pixel_mouse.motion_wanted = WantedMotion::PerCell;
                             self.pixel_mouse.last = None;
                         }
                         let offline = !current.1 || stamp.is_some_and(|stamp| !stamp.1);
@@ -614,27 +613,26 @@ impl InputHandler {
     fn handle_pixel_mouse_event(&mut self, event: MouseEvent, offset: Option<PointerOffset>) {
         if event.event_type == MouseEventType::Motion {
             if self.pixel_mouse.last == Some(event) {
-                if !self.pixel_mouse.motion_wanted {
-                    return;
-                }
-                if let Some(offset) = offset {
-                    self.os_input.send_to_server(ClientToServerMsg::PixelMotion(
-                        PixelMotion::Cell { event, offset },
-                    ));
-                } else if event.left || event.middle || event.right {
+                let held = event.left || event.middle || event.right;
+                match (self.pixel_mouse.motion_wanted, offset) {
+                    (WantedMotion::Pixels, Some(offset)) => self.os_input.send_to_server(
+                        ClientToServerMsg::PixelMotion(PixelMotion::Cell { event, offset }),
+                    ),
                     // The server scrolls a selection one step per motion past the grid.
-                    self.handle_mouse_event(&event);
+                    (WantedMotion::PastGrid | WantedMotion::Pixels, None) if held => {
+                        self.handle_mouse_event(&event)
+                    },
+                    _ => {},
                 }
                 return;
             }
             self.pixel_mouse.last = Some(event);
         } else {
             // As in a cell host, a press holds its cell, so a click that slips by a pixel is no
-            // drag. A wheel step has no button.
+            // drag. Only a program that asked for pixels learns of it, as of other motion inside
+            // a cell. A wheel step has no button.
             let held = event.left || event.middle || event.right;
-            let holds = event.event_type == MouseEventType::Press
-                && held
-                && !self.pixel_mouse.motion_wanted;
+            let holds = event.event_type == MouseEventType::Press && held;
             self.pixel_mouse.last = holds.then_some(MouseEvent {
                 event_type: MouseEventType::Motion,
                 ..event

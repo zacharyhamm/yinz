@@ -1726,7 +1726,7 @@ fn wheel_reports_share_encoding_and_preserve_modifiers() {
                     grid.mouse_scroll_down_signal(&position),
                 ),
             ] {
-                assert_eq!(specialized, grid.mouse_event_signal(&event));
+                assert_eq!(specialized, grid.mouse_event_signal(&event, None));
                 for modifiers in 0..8 {
                     let mut event = event;
                     event.shift = modifiers & 1 != 0;
@@ -1738,7 +1738,7 @@ fn wheel_reports_share_encoding_and_preserve_modifiers() {
                     } else {
                         format!("\u{1b}[M{}'%", char::from(button + 32))
                     };
-                    assert_eq!(grid.mouse_event_signal(&event), Some(expected));
+                    assert_eq!(grid.mouse_event_signal(&event, None), Some(expected));
                 }
             }
         }
@@ -1746,7 +1746,7 @@ fn wheel_reports_share_encoding_and_preserve_modifiers() {
         assert_eq!(grid.mouse_scroll_up_signal(&position), None);
         assert_eq!(grid.mouse_scroll_down_signal(&position), None);
         assert_eq!(
-            grid.mouse_event_signal(&MouseEvent::new_alt_scroll_up_event(position)),
+            grid.mouse_event_signal(&MouseEvent::new_alt_scroll_up_event(position), None),
             None
         );
     }

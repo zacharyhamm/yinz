@@ -29,9 +29,21 @@ impl PointerOffset {
     }
 }
 
+/// What a client reports of its pointer's motion. Every server gets one report per cell.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WantedMotion {
+    #[default]
+    PerCell,
+    /// Also each motion past the grid with a button held, as a repeated mouse event. A text
+    /// selection scrolls by one step for each.
+    PastGrid,
+    /// Those, and motion inside a cell as [`PixelMotion`].
+    Pixels,
+}
+
 /// Pointer motion inside the cell of the client's last mouse report. A client sends it only
-/// while the server asks for it, and it never counts as a mouse event: panes, plugins and
-/// selections see one motion per cell.
+/// for [`WantedMotion::Pixels`], and it never counts as a mouse event: only a program that asked
+/// for pixels learns of it. Other programs, plugins and selections see one motion per cell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PixelMotion {
     Cell {

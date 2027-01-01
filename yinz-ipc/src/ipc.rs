@@ -23,7 +23,7 @@ use yinz_types::keys::KeyModifier;
 use yinz_types::keys::KeyWithModifier;
 use yinz_types::pane_size::Size;
 use yinz_types::pane_size::SizeInPixels;
-use yinz_types::pointer::PixelMotion;
+use yinz_types::pointer::{PixelMotion, WantedMotion};
 use yinz_types::render_negotiation::{
     AttachmentGeneration, Request, PANE_GRIDS, PANE_TEXT_SCALES, PANE_TITLES,
 };
@@ -482,12 +482,10 @@ pub enum ServerToClientMsg {
     SetMouseMode {
         enabled: bool,
     },
-    /// Whether the pane under the pointer, or the one that holds its drag, wants motion inside
-    /// a cell. Also on while a text selection at the top or bottom row can scroll by repeated
-    /// motion past the grid. Only for clients with `CliAssets::supports_pixel_motion`.
-    SetPixelMotion {
-        enabled: bool,
-    },
+    /// `Pixels` while the pane under the pointer, or the one that holds its drag, wants motion
+    /// inside a cell. `PastGrid` while a text selection at the top or bottom row can scroll by
+    /// repeated motion past the grid. Only for clients with `CliAssets::supports_pixel_motion`.
+    SetPixelMotion(WantedMotion),
     PaneRenderUpdate {
         pane_id: PaneId,
         viewport: Vec<String>,

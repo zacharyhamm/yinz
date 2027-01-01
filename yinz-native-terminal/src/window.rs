@@ -72,7 +72,7 @@ use yinz_types::input::native_terminal::{
 use yinz_types::input::options::Options;
 use yinz_types::mouse::{MouseEvent, MouseEventType};
 use yinz_types::pane_size::{Size, SizeInPixels};
-use yinz_types::pointer::PixelMotion;
+use yinz_types::pointer::{PixelMotion, WantedMotion};
 use yinz_types::position::Position;
 use yinz_types::structured_render::{PaneTextSize, TextScale};
 use yinz_types::update_client;
@@ -276,8 +276,8 @@ struct App {
     selection: LocalSelection,
     scaled: compact_panes::ScaledPanes,
     mouse_mode: bool,
-    /// The session wants pointer motion inside a cell. Each attachment says so again.
-    pixel_motion: bool,
+    /// The pointer motion that the session wants. Each attachment says so again.
+    pixel_motion: WantedMotion,
     focused: bool,
     pacer: Pacer,
     refresh_millihertz: Option<u32>,
@@ -648,8 +648,8 @@ struct PendingSwitch {
     sender: Option<AttachedSender>,
     messages: ReaderMessages,
     mouse_mode: bool,
-    /// The session wants pointer motion inside a cell. Each attachment says so again.
-    pixel_motion: bool,
+    /// The pointer motion that the session wants. Each attachment says so again.
+    pixel_motion: WantedMotion,
     reload: bool,
     /// A notification of this session arrived in the background. The window passes it on.
     attention: bool,
@@ -838,7 +838,7 @@ impl PendingSwitch {
             sender: None,
             messages,
             mouse_mode: true,
-            pixel_motion: false,
+            pixel_motion: WantedMotion::PerCell,
             reload: false,
             attention: false,
             restart: None,
@@ -964,8 +964,8 @@ impl PendingSwitch {
                 self.mouse_mode = enabled;
                 Ok(StagedUpdate::Waiting)
             },
-            ServerToClientMsg::SetPixelMotion { enabled } => {
-                self.pixel_motion = enabled;
+            ServerToClientMsg::SetPixelMotion(wanted) => {
+                self.pixel_motion = wanted;
                 Ok(StagedUpdate::Waiting)
             },
             ServerToClientMsg::ConfigFileUpdated => {
@@ -2831,7 +2831,7 @@ impl App {
             selection: LocalSelection::default(),
             scaled: compact_panes::ScaledPanes::default(),
             mouse_mode: true,
-            pixel_motion: false,
+            pixel_motion: WantedMotion::PerCell,
             focused: true,
             pacer: Pacer::new(None),
             refresh_millihertz: None,
@@ -4732,7 +4732,7 @@ impl App {
             .flatten();
         if kind == MouseEventType::Motion && !edge_drag && self.last_mouse == Some(reported) {
             // Behind a pending paste it could only crowd out input that matters.
-            if !self.pixel_motion || self.paste_worker.pending() {
+            if self.pixel_motion != WantedMotion::Pixels || self.paste_worker.pending() {
                 return Ok(());
             }
             let Some(offset) = offset else {
@@ -4755,8 +4755,7 @@ impl App {
         } else {
             self.action(Action::MouseEvent { event })?;
         }
-        // A press holds its cell until the pointer leaves it, as in xterm, except for motion in
-        // pixels, whose first report after a press is an ordinary one. The server clears
+        // A press holds its cell until the pointer leaves it, as in xterm. The server clears
         // hover on presses and pane-consumed scrolls and restores it only from a later motion,
         // so a release or wheel step lets the next motion through even in the same cell.
         // Success does not prove delivery: a lost attachment or held opening drops writes, so a
@@ -4767,7 +4766,7 @@ impl App {
         self.last_mouse = match kind {
             _ if dropped => None,
             MouseEventType::Motion => Some(reported),
-            MouseEventType::Press if !wheel && !self.pixel_motion => Some(reported),
+            MouseEventType::Press if !wheel => Some(reported),
             _ => None,
         };
         Ok(())
@@ -5142,7 +5141,7 @@ impl App {
                 self.mouse_mode = enabled;
                 self.last_mouse = None;
             },
-            ServerToClientMsg::SetPixelMotion { enabled } => self.pixel_motion = enabled,
+            ServerToClientMsg::SetPixelMotion(wanted) => self.pixel_motion = wanted,
             ServerToClientMsg::ForwardQueryToHost {
                 token, query_bytes, ..
             } => {

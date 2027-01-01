@@ -326,8 +326,10 @@ fn client_to_server_message_over_socket() {
 /// message must be listed there as well as in the proto, or the server drops it as unreadable.
 #[test]
 fn cutouts_and_pixel_mouse_motion_survive_the_attachment_envelope() {
+    use crate::ipc::attachment_envelope::{Direction, Envelope};
     use crate::ipc::{ProtoClientToServerMsg, ProtoServerToClientMsg};
     use prost::Message;
+    use yinz_types::pointer::WantedMotion;
     use yinz_types::render_negotiation::{AttachmentGeneration, Offer, Request};
 
     let owner = AttachmentGeneration([1; 16]);
@@ -375,6 +377,21 @@ fn cutouts_and_pixel_mouse_motion_survive_the_attachment_envelope() {
             IpcRecv::Msg(received, _) => assert_eq!(received, message),
             _ => panic!("{message:?} was not admitted"),
         }
+    }
+    for wanted in [
+        WantedMotion::PerCell,
+        WantedMotion::PastGrid,
+        WantedMotion::Pixels,
+    ] {
+        let mut proto = ProtoServerToClientMsg::from(ServerToClientMsg::SetPixelMotion(wanted));
+        proto.attachment_generation = Some(owner.0.to_vec());
+        let bytes = proto.encode_to_vec();
+        Envelope::inspect(&bytes, Direction::Server).unwrap();
+        let read = ProtoServerToClientMsg::decode(&bytes[..]).unwrap();
+        assert!(matches!(
+            ServerToClientMsg::try_from(read).unwrap(),
+            ServerToClientMsg::SetPixelMotion(read) if read == wanted
+        ));
     }
 }
 

@@ -69,8 +69,8 @@ impl SwitchFrame {
                 pending.mouse_mode = enabled;
                 return Ok(None);
             },
-            ServerToClientMsg::SetPixelMotion { enabled } => {
-                pending.pixel_motion = enabled;
+            ServerToClientMsg::SetPixelMotion(wanted) => {
+                pending.pixel_motion = wanted;
                 return Ok(None);
             },
             ServerToClientMsg::ConfigFileUpdated => {

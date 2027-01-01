@@ -35,6 +35,7 @@ use yinz_types::internal_ids::SessionName;
 use yinz_types::keys::KeyWithModifier;
 use yinz_types::mouse::{MouseEvent, MouseEventType};
 use yinz_types::pane_size::{Offset, PaneGeom, SizeInPixels, TerminalSize};
+use yinz_types::pointer::PointerOffset;
 use yinz_types::position::Position;
 use yinz_types::structured_render::CellDensity;
 use yinz_types::style::{Style, Styling};
@@ -449,9 +450,14 @@ pub trait TerminalPaneOps: TerminalPaneIo {
     /// Whether the program wants pointer motion inside a cell.
     fn wants_pixel_motion(&self) -> bool;
     fn is_alternate_mode_active(&self) -> bool;
-    fn mouse_event(&self, event: &MouseEvent, client_id: ClientId) -> Option<String>;
+    /// `offset` is where in the cell of `event` the pointer is, if a client said so.
+    fn mouse_event(
+        &self,
+        event: &MouseEvent,
+        offset: Option<PointerOffset>,
+        client_id: ClientId,
+    ) -> Option<String>;
     fn mouse_left_click(&self, position: &Position, is_held: bool) -> Option<String>;
-    fn mouse_left_click_release(&self, position: &Position) -> Option<String>;
     fn mouse_scroll_up(&self, position: &Position) -> Option<String>;
     fn mouse_scroll_down(&self, position: &Position) -> Option<String>;
     fn focus_event(&self) -> Option<String>;

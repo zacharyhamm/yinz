@@ -89,7 +89,7 @@ use {
     yinz_types::data::InputMode,
     yinz_types::data::PaneId,
     yinz_types::{
-        pointer::{PixelMotion, PointerOffset},
+        pointer::{PixelMotion, PointerOffset, WantedMotion},
         structured_render::PaneMouse,
     },
 };
@@ -898,6 +898,10 @@ impl TryFrom<ProtoClientToServerMsg> for ClientToServerMsg {
 // Convert Rust ServerToClientMsg to protobuf
 impl From<ServerToClientMsg> for ProtoServerToClientMsg {
     fn from(msg: ServerToClientMsg) -> Self {
+        let pixel_motion_past_grid_only = matches!(
+            msg,
+            ServerToClientMsg::SetPixelMotion(WantedMotion::PastGrid)
+        );
         let message = match msg {
             ServerToClientMsg::NativeTransitionDecision(decision) => {
                 server_to_client_msg::Message::NativeTransitionDecisionJson(
@@ -1095,8 +1099,8 @@ impl From<ServerToClientMsg> for ProtoServerToClientMsg {
                     name: name.to_string(),
                 })
             },
-            ServerToClientMsg::SetPixelMotion { enabled } => {
-                server_to_client_msg::Message::SetPixelMotion(enabled)
+            ServerToClientMsg::SetPixelMotion(wanted) => {
+                server_to_client_msg::Message::SetPixelMotion(wanted != WantedMotion::PerCell)
             },
             ServerToClientMsg::SetMouseMode { enabled } => {
                 server_to_client_msg::Message::SetMouseMode(enabled)
@@ -1156,6 +1160,7 @@ impl From<ServerToClientMsg> for ProtoServerToClientMsg {
 
         ProtoServerToClientMsg {
             attachment_generation: None,
+            pixel_motion_past_grid_only,
             message: Some(message),
         }
     }
@@ -1366,7 +1371,13 @@ impl TryFrom<ProtoServerToClientMsg> for ServerToClientMsg {
                 })
             },
             Some(server_to_client_msg::Message::SetPixelMotion(enabled)) => {
-                Ok(ServerToClientMsg::SetPixelMotion { enabled })
+                Ok(ServerToClientMsg::SetPixelMotion(
+                    match (enabled, msg.pixel_motion_past_grid_only) {
+                        (false, _) => WantedMotion::PerCell,
+                        (true, true) => WantedMotion::PastGrid,
+                        (true, false) => WantedMotion::Pixels,
+                    },
+                ))
             },
             Some(server_to_client_msg::Message::SetMouseMode(enabled)) => {
                 Ok(ServerToClientMsg::SetMouseMode { enabled })

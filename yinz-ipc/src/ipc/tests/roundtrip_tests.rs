@@ -7155,6 +7155,7 @@ fn signal_quit_capability_defaults_to_false_for_older_servers() {
     for bytes in [&b""[..], &b"\x08\x01\x10\x01"[..]] {
         let message = WireMessage {
             attachment_generation: None,
+            pixel_motion_past_grid_only: false,
             message: Some(server_to_client_msg::Message::Connected(
                 ConnectedMsg::decode(bytes).unwrap(),
             )),
@@ -8152,7 +8153,9 @@ fn a_mouse_offset_is_one_more_field_of_the_action_an_older_server_reads() {
 
 #[test]
 fn pixel_motion_and_its_mouse_request_round_trip() {
-    use yinz_types::pointer::{PixelMotion, PointerOffset};
+    use crate::client_server_contract::client_server_contract::server_to_client_msg;
+    use crate::ipc::ProtoServerToClientMsg;
+    use yinz_types::pointer::{PixelMotion, PointerOffset, WantedMotion};
     use yinz_types::structured_render::PaneMouse;
 
     let event = MouseEvent::new_buttonless_motion(Position::new(3, 9));
@@ -8170,7 +8173,17 @@ fn pixel_motion_and_its_mouse_request_round_trip() {
             event,
         }
     )));
-    for enabled in [false, true] {
-        test_server_roundtrip!(ServerToClientMsg::SetPixelMotion { enabled });
+    // Older peers know only the flag, for both kinds of motion.
+    for (wanted, flag) in [
+        (WantedMotion::PerCell, false),
+        (WantedMotion::PastGrid, true),
+        (WantedMotion::Pixels, true),
+    ] {
+        test_server_roundtrip!(ServerToClientMsg::SetPixelMotion(wanted));
+        let proto = ProtoServerToClientMsg::from(ServerToClientMsg::SetPixelMotion(wanted));
+        assert_eq!(
+            proto.message,
+            Some(server_to_client_msg::Message::SetPixelMotion(flag))
+        );
     }
 }

@@ -952,8 +952,8 @@ impl StdinAnsiParser {
                         },
                         _ => {
                             if let Some(reply) = HostReply::from_csi_report(&raw) {
-                                // Panes are told that the pixel mouse mode is unknown, and never ask
-                                // about the window.
+                                // Panes are answered with their own mouse mode, and never ask about
+                                // the window.
                                 let own = matches!(reply, HostReply::PixelMouse { .. })
                                     || reply.is_about_window_visibility();
                                 out.replies.push(reply);

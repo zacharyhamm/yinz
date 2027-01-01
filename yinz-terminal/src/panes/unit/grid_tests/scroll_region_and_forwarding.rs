@@ -1502,7 +1502,7 @@ fn osc_11_override_short_circuits_only_the_overridden_channel() {
 #[test]
 fn private_mode_queries_report_each_stored_mode_after_set_and_reset() {
     for mode in [
-        1, 6, 7, 25, 80, 1000, 1002, 1003, 1004, 1005, 1006, 1049, 2004, 2031,
+        1, 6, 7, 25, 80, 1000, 1002, 1003, 1004, 1005, 1006, 1016, 1049, 2004, 2031,
     ] {
         let mut grid = new_grid_for_forwarding_test();
         for (action, value) in [('h', 1), ('l', 2)] {
@@ -1519,36 +1519,124 @@ fn private_mode_queries_report_each_stored_mode_after_set_and_reset() {
     }
 }
 
+/// The modes of 1005, 1006 and 1016 that DECRQM calls set.
+fn mouse_encodings(grid: &mut Grid) -> Vec<u16> {
+    feed_bytes(grid, b"\x1b[?1005;1006;1016$p");
+    let replies = std::mem::take(&mut grid.pending_messages_to_pty);
+    let modes = [1005, 1006, 1016];
+    assert_eq!(replies.len(), modes.len());
+    modes
+        .into_iter()
+        .zip(replies)
+        .filter_map(|(mode, reply)| {
+            let set = reply == format!("\x1b[?{mode};1$y").into_bytes();
+            assert!(set || reply == format!("\x1b[?{mode};2$y").into_bytes());
+            set.then_some(mode)
+        })
+        .collect()
+}
+
+/// xterm and kitty agree that the last encoding set is the only one. xterm ignores the reset of
+/// another one, and Yinz does too. kitty ends the current one.
 #[test]
-fn a_pixel_mouse_request_is_recorded_without_changing_the_reports() {
-    use yinz_types::mouse::MouseEvent;
+fn mouse_encodings_replace_each_other_and_end_by_their_own_reset() {
+    for (input, expected) in [
+        ("\x1b[?1006;1016h", vec![1016]),
+        ("\x1b[?1016;1006h", vec![1006]),
+        ("\x1b[?1016;1005h", vec![1005]),
+        ("\x1b[?1006;1016h\x1b[?1016l", vec![]),
+        ("\x1b[?1006;1016h\x1b[?1006l", vec![1016]),
+        ("\x1b[?1006;1016h\x1b[?1005l", vec![1016]),
+        ("\x1b[?1016;1006h\x1b[?1016l", vec![1006]),
+        ("\x1b[?1006h\x1b[?1005l", vec![1006]),
+        ("\x1b[?1006;1016h\x1b[?1006;1016l", vec![]),
+        ("\x1b[?1016h\x1bc", vec![]),
+    ] {
+        let mut grid = new_grid_for_forwarding_test();
+        feed_bytes(&mut grid, input.as_bytes());
+        assert_eq!(mouse_encodings(&mut grid), expected, "{input:?}");
+        feed_bytes(&mut grid, b"\x1b[?1003h");
+        assert_eq!(grid.wants_pixel_motion(), expected == [1016], "{input:?}");
+    }
+}
+
+#[test]
+fn pixel_mouse_motion_is_wanted_only_by_modes_that_report_motion() {
     let mut grid = new_grid_for_forwarding_test();
-    let press = MouseEvent::new_left_press_event(Position::new(2, 3));
     feed_bytes(&mut grid, b"\x1b[?1016h");
     assert!(!grid.wants_pixel_motion(), "nothing tracks the mouse yet");
-    feed_bytes(&mut grid, b"\x1b[?1003h\x1b[?1006h");
-    assert!(grid.wants_pixel_motion());
-    assert_eq!(
-        grid.mouse_event_signal(&press).as_deref(),
-        Some("\x1b[<0;4;3M")
-    );
-    feed_bytes(&mut grid, b"\x1b[?1016$p");
-    assert_eq!(
-        grid.pending_messages_to_pty,
-        [b"\x1b[?1016;0$y".to_vec()],
-        "no pane gets pixel reports"
-    );
-    feed_bytes(&mut grid, b"\x1b[?1016l");
+    for (mode, wanted) in [(1000, false), (1002, true), (1003, true)] {
+        feed_bytes(&mut grid, format!("\x1b[?{mode}h").as_bytes());
+        assert_eq!(grid.wants_pixel_motion(), wanted, "{mode}");
+    }
+    feed_bytes(&mut grid, b"\x1b[?1003l");
     assert!(!grid.wants_pixel_motion());
-    assert_eq!(
-        grid.mouse_event_signal(&press).as_deref(),
-        Some("\x1b[<0;4;3M")
-    );
-    for reset in ["\x1bc", "\x1b[?1003l"] {
-        feed_bytes(&mut grid, b"\x1b[?1003;1016h");
-        assert!(grid.wants_pixel_motion());
-        feed_bytes(&mut grid, reset.as_bytes());
-        assert!(!grid.wants_pixel_motion(), "{reset:?}");
+}
+
+#[test]
+fn pixel_mouse_reports_count_from_one_at_the_top_left_of_the_grid() {
+    use yinz_types::mouse::MouseEvent;
+    use yinz_types::pointer::PointerOffset;
+    let mut grid = new_grid_for_forwarding_test();
+    feed_bytes(&mut grid, b"\x1b[?1003;1016h");
+    let in_cell = |at, cell| Some(PointerOffset::new(at, cell).unwrap());
+    // The cells of this grid are 8x16, and it has 20x10 of them.
+    let press = MouseEvent::new_left_press_event;
+    for (cell, offset, expected) in [
+        // kitty calls this pixel 0;0.
+        ((0, 0), in_cell((0, 0), (8, 16)), "1;1"),
+        ((3, 2), in_cell((5, 9), (8, 16)), "30;42"),
+        ((19, 9), in_cell((7, 15), (8, 16)), "160;160"),
+        // Scaled from the cell it was measured in.
+        ((3, 2), in_cell((5, 9), (16, 32)), "27;37"),
+        ((3, 2), in_cell((3, 7), (4, 8)), "31;47"),
+        // The middle of the cell.
+        ((3, 2), None, "29;41"),
+        // The nearest pixel of the grid.
+        ((25, 12), in_cell((1, 1), (8, 16)), "160;160"),
+        ((3, -1), in_cell((5, 9), (8, 16)), "30;1"),
+    ] {
+        let position = Position::new(cell.1, cell.0);
+        assert_eq!(
+            grid.mouse_event_signal(&press(position), offset),
+            Some(format!("\x1b[<0;{expected}M")),
+            "{cell:?} {offset:?}"
+        );
+    }
+
+    let at = Position::new(2, 3);
+    let mut modified = MouseEvent::new_right_press_event(at);
+    (modified.shift, modified.alt, modified.ctrl) = (true, true, true);
+    for (event, button, end) in [
+        (MouseEvent::new_left_release_event(at), 0, 'm'),
+        (MouseEvent::new_left_motion_event(at), 32, 'M'),
+        (MouseEvent::new_buttonless_motion(at), 35, 'M'),
+        (MouseEvent::new_scroll_up_event(at), 64, 'M'),
+        (MouseEvent::new_scroll_down_event(at), 65, 'M'),
+        (modified, 30, 'M'),
+    ] {
+        assert_eq!(
+            grid.mouse_event_signal(&event, in_cell((5, 9), (8, 16))),
+            Some(format!("\x1b[<{button};30;42{end}")),
+            "{event:?}"
+        );
+    }
+
+    // Without a cell size each cell is one pixel, as in mode 1006.
+    for size in [
+        None,
+        Some(SizeInPixels {
+            width: 0,
+            height: 0,
+        }),
+    ] {
+        grid.set_character_cell_size(Rc::new(RefCell::new(size)));
+        for offset in [None, in_cell((5, 9), (8, 16))] {
+            assert_eq!(
+                grid.mouse_event_signal(&press(at), offset).as_deref(),
+                Some("\x1b[<0;4;3M")
+            );
+        }
     }
 }
 

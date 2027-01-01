@@ -664,14 +664,14 @@ fn compact_pane_drag_keeps_its_grid_position_until_release() {
         (MouseEvent::new_left_press_event(outer), cols - 4),
         (MouseEvent::new_left_motion_event(outer), cols),
     ] {
-        tab.handle_grid_mouse(&event, CLIENT, None, at(column))
+        tab.handle_grid_mouse(&event, CLIENT, None, at(column), None)
             .unwrap();
     }
     let release = MouseEvent::new_left_release_event(outer);
     assert_eq!(tab.grid_gesture_pane(CLIENT, &release), Some(PANE));
     let pane = tab.get_pane_with_id(PANE).unwrap();
     assert_eq!(pane.get_selected_text(CLIENT).as_deref(), Some("ab界"));
-    tab.handle_grid_mouse(&release, CLIENT, None, at(cols))
+    tab.handle_grid_mouse(&release, CLIENT, None, at(cols), None)
         .unwrap();
     assert_eq!(tab.grid_gesture_pane(CLIENT, &release), None);
 }
@@ -694,7 +694,9 @@ fn compact_pane_context_menu_reports_the_logical_cell() {
         (None, (3, 2)),
         (Some((NEIGHBOUR, past_the_frame)), (3, 2)),
     ] {
-        let effect = tab.handle_grid_mouse(&press, CLIENT, None, local).unwrap();
+        let effect = tab
+            .handle_grid_mouse(&press, CLIENT, None, local, None)
+            .unwrap();
         let menu = effect.open_context_menu.unwrap();
         assert_eq!(menu.pane_id, PANE);
         assert_eq!(menu.click_in_pane, expected, "{local:?}");

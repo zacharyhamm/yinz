@@ -730,6 +730,7 @@ pub(super) fn advertisement_with_generation(
 ) -> Vec<u8> {
     wire::ServerToClientMsg {
         attachment_generation: None,
+        pixel_motion_past_grid_only: false,
         message: Some(wire::server_to_client_msg::Message::Connected(
             wire::ConnectedMsg {
                 native_render_revision: revision,

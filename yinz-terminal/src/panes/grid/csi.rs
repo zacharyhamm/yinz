@@ -470,16 +470,12 @@ impl Grid {
                     1004 => {
                         self.focus_event_tracking = false;
                     },
-                    1005 => {
-                        self.mouse_mode = MouseMode::NoEncoding;
-                    },
-                    1006 => {
-                        self.mouse_mode = MouseMode::NoEncoding;
-                    },
-                    // Only recorded: the program still gets cell reports, and DECRQM still says
-                    // that the mode is unknown.
-                    1016 => {
-                        self.pixel_mouse_requested = false;
+                    // As in xterm, the encodings replace each other, and only the reset of the
+                    // current one has an effect. In kitty the reset of any of them has.
+                    1005 | 1006 | 1016 => {
+                        if self.private_mode_status(param) == 1 {
+                            self.mouse_mode = MouseMode::NoEncoding;
+                        }
                     },
                     2031 => {
                         self.color_palette_notification_enabled = false;
@@ -602,7 +598,7 @@ impl Grid {
                         self.mouse_mode = MouseMode::Sgr;
                     },
                     1016 => {
-                        self.pixel_mouse_requested = true;
+                        self.mouse_mode = MouseMode::SgrPixels;
                     },
                     2031 => {
                         self.color_palette_notification_enabled = true;
@@ -645,6 +641,7 @@ impl Grid {
             1004 => self.focus_event_tracking,
             1005 => matches!(self.mouse_mode, MouseMode::Utf8),
             1006 => matches!(self.mouse_mode, MouseMode::Sgr),
+            1016 => matches!(self.mouse_mode, MouseMode::SgrPixels),
             1049 => self.alternate_screen_state.is_some(),
             2004 => self.bracketed_paste_mode,
             2026 => return 2, // Yinz synchronises its own frames.

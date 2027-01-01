@@ -207,7 +207,7 @@ fn a_press_on_the_padding_is_not_the_programs() {
     let send = |tab: &mut Tab, event: NewEvent, (x, y): (i32, i32)| {
         let local = Some((SHELL, Position::new(y, x as u16)));
         let at = outer(((x / 4) as usize, (y / 4) as usize));
-        tab.handle_grid_mouse(&event(at), CLIENT, None, local)
+        tab.handle_grid_mouse(&event(at), CLIENT, None, local, None)
             .unwrap();
         written(&writes)
     };
@@ -246,7 +246,7 @@ fn input_past_the_last_whole_cell_scrolls_but_reports_nothing() {
     let send = |tab: &mut Tab, event: NewEvent, (x, y): (usize, usize)| {
         let local = Some((SHELL, Position::new(y as i32, x as u16)));
         let at = outer((x * 6 / 8, (y * 12 / 16).min(VIEW.1 - 1)));
-        tab.handle_grid_mouse(&event(at), CLIENT, None, local)
+        tab.handle_grid_mouse(&event(at), CLIENT, None, local, None)
             .unwrap();
         written(&writes)
     };
@@ -307,7 +307,7 @@ fn a_drag_released_past_the_last_whole_cell_ends_on_a_visible_one() {
     let send = |tab: &mut Tab, event: NewEvent, (x, y): (usize, usize)| {
         let local = Some((SHELL, Position::new(y as i32, x as u16)));
         let at = outer(((x * 6 / 8).min(VIEW.0 - 1), (y * 12 / 16).min(VIEW.1 - 1)));
-        tab.handle_grid_mouse(&event(at), CLIENT, None, local)
+        tab.handle_grid_mouse(&event(at), CLIENT, None, local, None)
             .unwrap();
         written(&writes)
     };
@@ -358,7 +358,7 @@ fn a_drag_onto_a_cell_from_past_the_last_whole_one_is_not_the_programs() {
     let send = |tab: &mut Tab, event: NewEvent, (x, y): (usize, usize)| {
         let local = Some((SHELL, Position::new(y as i32, x as u16)));
         let at = outer(((x * 6 / 8).min(VIEW.0 - 1), (y * 12 / 16).min(VIEW.1 - 1)));
-        tab.handle_grid_mouse(&event(at), CLIENT, None, local)
+        tab.handle_grid_mouse(&event(at), CLIENT, None, local, None)
             .unwrap();
         written(&writes)
     };
@@ -438,7 +438,8 @@ fn a_prompt_jump_past_the_last_whole_cell_leaves_a_mouse_program_alone() {
         wheel.alt = true;
         let local = Some((SHELL, Position::new(rows as i32, 3)));
         written(&writes);
-        tab.handle_grid_mouse(&wheel, CLIENT, None, local).unwrap();
+        tab.handle_grid_mouse(&wheel, CLIENT, None, local, None)
+            .unwrap();
         let pane = tab.get_pane_with_id(SHELL).unwrap();
         (written(&writes), pane.terminal().unwrap().is_scrolled())
     };

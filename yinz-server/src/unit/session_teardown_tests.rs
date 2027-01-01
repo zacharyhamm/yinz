@@ -1360,6 +1360,7 @@ fn the_final_save_is_asked_for_before_the_last_client_is_removed() {
 
 #[test]
 fn only_clients_that_can_read_it_are_asked_for_pixel_mouse_motion() {
+    use yinz_types::pointer::WantedMotion;
     let mut state = SessionState::new();
     let [able, older, gone] = [(); 3].map(|()| state.new_client().unwrap());
     state.interactive_clients.extend([able, older, gone]);
@@ -1372,7 +1373,7 @@ fn only_clients_that_can_read_it_are_asked_for_pixel_mouse_motion() {
     let capture = crate::capturing_os::CapturingOs::default();
     let mut os: Box<dyn ServerOsApi> = Box::new(capture.clone());
     for client in [able, older, gone] {
-        for wanted in [true, false] {
+        for wanted in [WantedMotion::Pixels, WantedMotion::PerCell] {
             publish_screen_output(
                 ServerInstruction::SetPixelMotion(client, wanted),
                 &mut os,
@@ -1387,8 +1388,8 @@ fn only_clients_that_can_read_it_are_asked_for_pixel_mouse_motion() {
         *capture.server_to_client_messages.lock(),
         HashMap::from([(
             able,
-            [true, false]
-                .map(|enabled| ServerToClientMsg::SetPixelMotion { enabled })
+            [WantedMotion::Pixels, WantedMotion::PerCell]
+                .map(ServerToClientMsg::SetPixelMotion)
                 .to_vec()
         )])
     );

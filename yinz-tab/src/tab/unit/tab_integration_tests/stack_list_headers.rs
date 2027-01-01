@@ -842,7 +842,8 @@ fn pane_grid_stack_header_binding_tracks_member_order() {
             .swap(hidden[0], hidden[1]);
         assert_ne!(headers, tab.grid_stack_headers());
         let event = MouseEvent::new_left_press_event(point(hidden[0]));
-        tab.handle_grid_mouse(&event, CLIENT, None, None).unwrap();
+        tab.handle_grid_mouse(&event, CLIENT, None, None, None)
+            .unwrap();
         assert_eq!(tab.get_active_pane_id(CLIENT), Some(members[hidden[1]]));
     }
 }

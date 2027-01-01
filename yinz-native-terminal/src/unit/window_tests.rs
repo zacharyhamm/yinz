@@ -218,7 +218,7 @@ fn stage_test_switch(
         sender: None,
         messages,
         mouse_mode: true,
-        pixel_motion: false,
+        pixel_motion: Default::default(),
         reload: false,
         attention: false,
         restart: None,
@@ -306,7 +306,7 @@ pub(super) fn begin_test_switch(
                 sender: None,
                 messages,
                 mouse_mode: true,
-                pixel_motion: false,
+                pixel_motion: Default::default(),
                 reload: false,
                 attention: false,
                 restart: None,
@@ -15254,29 +15254,30 @@ fn check_font_reload(scanner: bool) {
 
 #[test]
 fn a_new_attachment_starts_without_the_pixel_mouse_motion_of_the_last_one() {
+    use yinz_types::pointer::WantedMotion;
     for asks in [false, true] {
         let now = Instant::now();
         let mut app = switch_app(Default::default());
         let (source, _source_peer) = switch_peer();
         app.sender = Some(source);
         app.handle_message(
-            ServerToClientMsg::SetPixelMotion { enabled: true },
+            ServerToClientMsg::SetPixelMotion(WantedMotion::Pixels),
             || panic!(),
         )
         .unwrap();
-        assert!(app.pixel_motion);
+        assert_eq!(app.pixel_motion, WantedMotion::Pixels);
         let (sender, _peer) = switch_peer();
         let messages = stage_test_switch(&mut app, 7, now, Ok(("destination".into(), sender)));
         app.receive_switch(7, now).unwrap();
         if asks {
             messages
-                .send(Ok(ServerToClientMsg::SetPixelMotion { enabled: true }))
+                .send(Ok(ServerToClientMsg::SetPixelMotion(WantedMotion::Pixels)))
                 .unwrap();
             app.receive_switch(7, now).unwrap();
         }
         messages.send(Ok(destination_frame())).unwrap();
         app.receive_switch(7, now).unwrap();
         assert_eq!(app.connection_id, 7);
-        assert_eq!(app.pixel_motion, asks);
+        assert_eq!(app.pixel_motion == WantedMotion::Pixels, asks);
     }
 }
