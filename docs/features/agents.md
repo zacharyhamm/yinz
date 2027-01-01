@@ -134,8 +134,16 @@ a text field for shortcuts.
   sessions sharing the data directory. `Enter` replaces your draft
   with the selection. `Esc` keeps it.
 - Press `d` for **Details**. An idle agent may have failed. Check its
-  reply or prompt outcome. [Account quotas](#provider-quotas) show
-  usage and resets. The status bar shows the weekly percentage **remaining**.
+  reply or prompt outcome.
+
+**Tokens** shows the live conversation total. **In** and **Out** show
+input and output tokens when reported. A cost includes its currency, and
+`~` marks an estimate. Open **Details** for exact counts and the full
+reported amount. These figures update as the agent reports them and
+require no subscription login.
+
+[Account quotas](#provider-quotas) show provider limits and reset times
+separately. The status bar shows the weekly percentage **remaining**.
 
 **Sending can replace a draft in the agent's terminal.** Check for human
 input first. `Esc` stops waiting even if the prompt arrived. An unchanged

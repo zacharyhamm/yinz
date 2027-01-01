@@ -6627,6 +6627,13 @@ fn history_navigation_keeps_live_target_only_for_the_current_run() {
                     run_id: Some("run".into()),
                 }),
             );
+        screen.with_pane(PaneId::Terminal(TerminalId::new(1)), |pane| {
+            pane.terminal_mut()
+                .unwrap()
+                .set_session_usage(yinz_types::agent::SessionUsage::parse(
+                    r#"{"total_tokens":321}"#,
+                ));
+        });
         let receiver = screen_wired_to_server(&mut screen);
         let mut grid = grid_for_render_snapshot(SIZE);
         let (tx, requests) = channels::unbounded();
@@ -6685,6 +6692,11 @@ fn history_navigation_keeps_live_target_only_for_the_current_run() {
         };
         screen.plugin_palette_instruction(reply(&child, history));
         let frame = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
+        assert_eq!(
+            frame.contains("Tokens: 321"),
+            keeps_live,
+            "{action:?}: {frame}"
+        );
         assert_eq!(frame.contains("Focus"), keeps_live, "{action:?}: {frame}");
         let view = screen.palette.palettes()[&CLIENT].widget().view();
         // A successful live reply schedules generation 1; an archived view stays at 0.
@@ -10329,6 +10341,64 @@ fn inspected_run(rx: &Receiver<(PluginInstruction, ErrorContext)>) -> String {
             return id;
         }
     }
+}
+
+#[test]
+fn session_usage_refreshes_for_the_selected_local_or_peer_agent() {
+    use yinz_types::agent::SessionUsage;
+
+    let mut screen = screen_with_peer_agents();
+    let renders = screen_wired_to_server(&mut screen);
+    let mut grid = grid_for_render_snapshot(SIZE);
+    let pane = PaneId::Terminal(TerminalId::new(1));
+    let usage = |total| SessionUsage::parse(&format!(r#"{{"total_tokens":{total}}}"#));
+    let agent = screen
+        .with_pane(pane, |pane| {
+            let term = pane.terminal_mut().unwrap();
+            let mut agent = term.agent_info().unwrap().clone();
+            agent.kind = "demo-agent".into();
+            agent.session_id = Some("local-conversation".into());
+            term.set_agent_info(Some(agent.clone()));
+            agent.session_id = Some("peer-conversation".into());
+            agent
+        })
+        .unwrap();
+    let peer = screen.core.peer_sessions_cache.get_mut("older").unwrap();
+    peer.panes
+        .panes
+        .values_mut()
+        .flatten()
+        .next()
+        .unwrap()
+        .process
+        .agent = Some(agent);
+    screen.open_agents(CLIENT);
+    let local = screen
+        .live_palette_agents()
+        .into_iter()
+        .find(|a| a.current_session);
+    screen.open_palette_history(CLIENT, local, None);
+    for total in [123, 456] {
+        screen.with_pane(pane, |pane| {
+            pane.terminal_mut().unwrap().set_session_usage(usage(total));
+        });
+        let frame = render_frame_into(&mut screen, &renders, CLIENT, &mut grid);
+        assert!(frame.contains(&format!("Tokens: {total}")), "{frame}");
+    }
+    palette_key(&mut screen, BareKey::Esc);
+    select_older_peer(&mut screen);
+    palette_key(&mut screen, BareKey::Enter);
+    for total in [789, 987] {
+        let peer = screen.core.peer_sessions_cache.get_mut("older").unwrap();
+        let live = peer.panes.panes.values_mut().flatten().next().unwrap();
+        live.process.session_usage = usage(total);
+        let frame = render_frame_into(&mut screen, &renders, CLIENT, &mut grid);
+        assert!(frame.contains(&format!("Tokens: {total}")), "{frame}");
+        assert!(!frame.contains("Tokens: 456"), "{frame}");
+    }
+    screen.core.peer_sessions_cache.remove("older");
+    let frame = render_frame_into(&mut screen, &renders, CLIENT, &mut grid);
+    assert!(!frame.contains("Tokens:"), "{frame}");
 }
 
 #[test]

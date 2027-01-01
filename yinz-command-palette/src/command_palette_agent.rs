@@ -579,7 +579,9 @@ impl AgentView {
     fn activate_action(&mut self, index: usize) -> Outcome {
         if let Some(action) = self.actions.get(index) {
             if action.id == "history-details" {
-                self.reader("Details".into(), self.header.details_text(), String::new());
+                let mut lines = session_lines(&self.header, 0);
+                lines.push(self.header.details_text());
+                self.reader("Details".into(), lines.join("\n"), String::new());
             } else {
                 return Outcome::Activate(action.id.clone());
             }
@@ -1401,6 +1403,58 @@ struct HeaderLayout {
     quota: Option<agent_proto::quota::Display>,
 }
 
+// Details uses one exact field per line. Pack the same fields into the header.
+fn session_lines(header: &HistoryHeader, width: usize) -> Vec<String> {
+    let Some(usage) = header.session_usage() else {
+        return vec![];
+    };
+    let mut lines = Vec::<String>::new();
+    let mut push = |field: String| {
+        if let Some(last) = lines.last_mut()
+            && last.len() + 2 + field.len() <= width
+        {
+            last.push_str("  ");
+            last.push_str(&field);
+        } else {
+            lines.push(field);
+        }
+    };
+    for (label, count) in [
+        ("Tokens", Some(usage.total_tokens)),
+        ("In", usage.input_tokens),
+        ("Out", usage.output_tokens),
+    ] {
+        if let Some(mut count) = count {
+            let mut suffix = "";
+            if width > 0 && label.len() + 2 + count.to_string().len() > width {
+                for unit in ["K", "M", "B", "T", "P", "E"] {
+                    if count < 1000 {
+                        break;
+                    }
+                    count /= 1000;
+                    suffix = unit;
+                }
+            }
+            push(format!("{label}: {count}{suffix}"));
+        }
+    }
+    if let Some(cost) = &usage.cost {
+        let whole = cost.micros / 1_000_000;
+        let amount = format!("{whole}.{:06}", cost.micros % 1_000_000);
+        let amount = amount.trim_end_matches('0').trim_end_matches('.');
+        let estimate = if cost.estimated { "~" } else { "" };
+        let short = format!("{estimate}{} {amount}", cost.currency);
+        if width == 0 || "Cost: ".len() + short.len() <= width {
+            push(format!("Cost: {short}"));
+        } else if short.len() > width && whole == 0 && cost.micros > 0 {
+            push(format!("{estimate}{} <1", cost.currency));
+        } else {
+            push(short);
+        }
+    }
+    lines
+}
+
 /// Both render modes share one grid, so changing graphics support cannot move hit targets.
 fn agent_header(
     header: &HistoryHeader,
@@ -1415,9 +1469,15 @@ fn agent_header(
         .usage
         .as_ref()
         .map(|usage| agent_proto::quota::Display::new(usage, now));
+    let unavailable = if header.session_usage().is_some() {
+        "Quota unavailable"
+    } else {
+        "Usage unavailable"
+    };
     let full = full && width >= 44 && budget >= 6;
     let left_width = if full { width - 21 } else { width };
     let settings = header.settings();
+    let session = session_lines(header, left_width);
     let usage_rows = usize::from(quota.is_some())
         + usize::from(quota.as_ref().is_some_and(|q| !q.reset.is_empty()));
     let show_settings = !settings.is_empty() && budget >= if full { 7 } else { 3 + usage_rows };
@@ -1497,8 +1557,21 @@ fn agent_header(
             ),
         );
     }
+    let reserved = if full { 0 } else { usage_rows };
+    let detail_budget = budget
+        .saturating_sub(reserved)
+        .max(1 + session.len())
+        .min(budget);
+    if !session.is_empty() {
+        let at = if detail_budget >= 2 + session.len() {
+            2
+        } else {
+            1
+        };
+        details.splice(at..at, session.into_iter().map(MdLine::plain));
+    }
+    details.truncate(detail_budget);
     if !full {
-        details.truncate(budget.saturating_sub(usage_rows).max(1).min(budget));
         if let Some(q) = quota {
             for text in [&q.compact, &q.reset].into_iter().filter(|s| !s.is_empty()) {
                 if details.len() < budget {
@@ -1547,12 +1620,12 @@ fn agent_header(
         }
         right.extend(tail);
         if q.value.is_none() && q.short.is_empty() && q.other.is_empty() {
-            right[0] = "Usage unavailable".into();
+            right[0] = unavailable.into();
             right[1] = q.compact.clone();
         }
     } else {
         right = vec![
-            "Usage unavailable".into(),
+            unavailable.into(),
             "—".into(),
             "5hr · —".into(),
             "Reset —".into(),

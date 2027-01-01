@@ -1370,36 +1370,51 @@ fn waiting_notice_tracks_refreshed_matches_only() {
     assert_eq!(picker.frame.notice.as_deref(), Some("Other notice"));
 }
 
-#[test]
-fn session_usage_follows_live_agent_info_and_clears_on_target_loss() {
-    let mut palette = CommandPalette::default();
-    palette.set_agent_history(Default::default(), vec![], vec![], String::new());
+pub(super) fn usage_pane(snapshot: &str) -> PaneInfo {
     let mut live = pane(AgentState::Busy);
     let agent = live.process.agent.as_mut().unwrap();
     agent.kind = "demo-agent".into();
     agent.session_id = Some("one".into());
-    for snapshot in [
-        r#"{"total_tokens":10,"cost":{"micros":50,"currency":"USD","estimated":false}}"#,
-        r#"{"total_tokens":20}"#,
-    ] {
-        let hook = yinz_types::agent::AgentHook::from_json(&format!(
-            r#"{{"hook_event_name":"Usage","session_id":"one","session_usage":{snapshot}}}"#
-        ))
-        .unwrap();
-        live.process.session_usage = hook.session_usage().cloned();
-        assert!(live.process.session_usage.is_some());
-        palette.refresh_agent_title(live.clone(), String::new(), String::new());
-        assert_eq!(
-            palette.frame.agent().unwrap().header.session_usage(),
-            live.process.session_usage.as_ref()
-        );
+    let hook = yinz_types::agent::AgentHook::from_json(&format!(
+        r#"{{"hook_event_name":"Usage","session_id":"one","session_usage":{snapshot}}}"#
+    ))
+    .unwrap();
+    live.process.session_usage = Some(hook.session_usage().unwrap().clone());
+    live
+}
+
+#[test]
+fn session_usage_follows_live_agent_info_and_clears_on_target_loss() {
+    let mut palette = CommandPalette::default();
+    palette.set_agent_history(Default::default(), vec![], vec![], String::new());
+    let render = |palette: &mut CommandPalette| {
+        let layout = palette.layout(Viewport {
+            x: 0,
+            y: 0,
+            cols: 100,
+            rows: 40,
+        });
+        texts(&layout.agent.unwrap().lines).join("\n")
+    };
+    assert!(!render(&mut palette).contains("Tokens:"));
+    let priced = usage_pane(
+        r#"{"input_tokens":8,"output_tokens":2,"cost":{"micros":50,"currency":"USD","estimated":false}}"#,
+    );
+    palette.refresh_agent_title(priced, String::new(), String::new());
+    let first = render(&mut palette);
+    for field in ["Tokens: 10", "In: 8", "Out: 2", "Cost: USD 0.00005"] {
+        assert!(first.contains(field), "{first}");
+    }
+    palette.refresh_agent_title(
+        usage_pane(r#"{"total_tokens":20}"#),
+        String::new(),
+        String::new(),
+    );
+    let second = render(&mut palette);
+    assert!(second.contains("Tokens: 20"), "{second}");
+    for field in ["Tokens: 10", "In:", "Out:", "Cost:"] {
+        assert!(!second.contains(field), "{second}");
     }
     palette.set_agent_target_lost(true);
-    assert!(palette
-        .frame
-        .agent()
-        .unwrap()
-        .header
-        .session_usage()
-        .is_none());
+    assert!(!render(&mut palette).contains("Tokens:"));
 }

@@ -459,6 +459,50 @@ fn a_single_available_row_shows_event_content_instead_of_a_separator() {
 }
 
 #[test]
+fn session_usage_keeps_exact_details_and_room_for_replies() {
+    use super::super::live_agent_tests::usage_pane;
+    let mut view = view(1);
+    view.prompt_available = true;
+    view.set_prompt("draft");
+    for (snapshot, fields, exact) in [
+        (
+            r#"{"input_tokens":0,"output_tokens":0,"cost":{"micros":0,"currency":"EUR","estimated":false}}"#,
+            ["Tokens: 0", "In: 0", "Out: 0", "Cost: EUR 0"],
+            "Tokens: 0",
+        ),
+        (
+            r#"{"input_tokens":18446744073709551614,"output_tokens":1,"cost":{"micros":1,"currency":"GBP","estimated":true}}"#,
+            ["Tokens: 18E", "In: 18E", "Out: 1", "Cost: ~GBP 0.000001"],
+            "Tokens: 18446744073709551615",
+        ),
+    ] {
+        view.header.live = Some(usage_pane(snapshot));
+        if fields[3].contains('~') {
+            assert!(session_lines(&view.header, 10)
+                .iter()
+                .any(|line| line == "~GBP <1"));
+        }
+        let shown = layout(&mut view, 24, 16);
+        let text = shown
+            .lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for field in fields.into_iter().chain(["draft", "first", "Details"]) {
+            assert!(text.contains(field), "{field}: {text}");
+        }
+        key(&mut view, BareKey::Char('d'));
+        let details = &view.reader.as_ref().unwrap().source;
+        assert!(
+            details.contains(exact) && details.contains(fields[3]),
+            "{details}"
+        );
+        view.back(&mut TextInput::default());
+    }
+}
+
+#[test]
 fn pinned_details_and_quota_leave_room_for_chat_at_small_sizes() {
     use yinz_types::agent::control::{ProviderUsage, ProviderUsageStatus, ProviderUsageWindow};
     let mut h = header();
@@ -522,6 +566,18 @@ fn pinned_details_and_quota_leave_room_for_chat_at_small_sizes() {
             .iter()
             .all(|l| l.text.width() <= width));
             assert!(view.page > 0);
+        }
+    }
+    view.header.live = Some(super::super::live_agent_tests::usage_pane(
+        r#"{"total_tokens":42}"#,
+    ));
+    for width in [32, 90] {
+        let shown = layout(&mut view, width, 24);
+        for field in ["Tokens: 42", "75%", "Event 1"] {
+            assert!(
+                shown.lines.iter().any(|line| line.text.contains(field)),
+                "{field}"
+            );
         }
     }
     view.header.usage.as_mut().unwrap().status = ProviderUsageStatus::Error;
