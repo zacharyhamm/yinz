@@ -11,10 +11,6 @@ macro_rules! tags {
 tags!(ActionTarget { Local = 0, Ssh = 1, Bubblewrap = 2 });
 tags!(AgentSource { Spawned = 0, Registered = 1, Reported = 2, Detected = 3 });
 tags!(AgentState { Busy = 0, Waiting = 1, Idle = 2, Exited = 3 });
-tags!(Answer { Ok = 0, Err = 1 });
-tags!(AnswerV3 { Other = 0, Configuration = 1 });
-tags!(AnswerV4 { Previous = 0, Service = 1 });
-tags!(AnswerV5 { Previous = 0, RegisterAgentProvider = 1, GetAgentProviders = 2 });
 tags!(Audience { Actor = 0, All = 1 });
 tags!(Axis { LeftRight = 0, TopBottom = 1 });
 tags!(Bare {
@@ -47,15 +43,6 @@ tags!(Change { Increase = 0, Decrease = 1 });
 tags!(Check { Syntax = 0, Semantic = 1, Format = 2, Prepare = 3 });
 tags!(Checkout { Current = 0, NewBranch = 1, NewWorktree = 2 });
 tags!(Clipboard { Command = 0, Primary = 1, System = 2 });
-tags!(Completion {
-    Unit = 0,
-    Frame = 1,
-    Unchanged = 2,
-    Status = 3,
-    Pane = 4,
-    Names = 5,
-    Error = 6
-});
 tags!(ConfigCommand {
     GenerateRandomName = 0,
     GetLayoutDir = 1,
@@ -284,34 +271,6 @@ tags!(Control {
     WarpTabFromSession = 187,
     AdoptOrphanedPane = 188
 });
-tags!(ControlModel {
-    Unit = 0,
-    Boolean = 1,
-    String = 2,
-    Strings = 3,
-    StringMap = 4,
-    Signed = 5,
-    NullableUnsigned = 6,
-    Clients = 7,
-    NullableTabId = 8,
-    NewTabPane = 9,
-    NullableNewTabPane = 10,
-    FocusedPaneInfo = 11,
-    PaneInfo = 12,
-    TabInfo = 13,
-    Scrollback = 14,
-    PaneTabs = 15,
-    Multipane = 16,
-    NullableMultipane = 17,
-    SessionList = 18,
-    Inventory = 19,
-    SessionSwitch = 20,
-    OrphanedPanes = 21,
-    NullableTerminal = 22,
-    Terminal = 23,
-    NullablePlugin = 24,
-    Plugin = 25
-});
 tags!(ControlValue {
     Unit = 0,
     Boolean = 1,
@@ -404,9 +363,6 @@ tags!(DirectValue {
     Notifications = 10
 });
 tags!(ErrorDetail { Entry = 0, EvalLimit = 1, Setup = 2, InitErrorLimit = 3 });
-tags!(EventBody { Unit = 0, Tagged = 1, Opaque = 2 });
-tags!(EventV3 { PaneUpdate = 0, Report = 1, Legacy = 2 });
-tags!(EventV4 { PaneUpdate = 0, Report = 1, Legacy = 2 });
 tags!(EventV5 {
     PaneUpdate = 0,
     Report = 1,
@@ -417,7 +373,6 @@ tags!(EventV5 {
     ActionComplete = 6
 });
 tags!(EventV6 { Previous = 0, PluginDataChanged = 1 });
-tags!(EventV7 { Previous = 0, AgentProvidersChanged = 1 });
 tags!(FormField { Input = 0, Text = 1, Directory = 2, Choice = 3 });
 tags!(FrameStyle { Full = 0, Titles = 1, None = 2 });
 tags!(GitRef { Branch = 0, Tag = 1, Commit = 2 });
@@ -492,20 +447,6 @@ tags!(Mode {
     Select = 15,
     Notifications = 16
 });
-tags!(Model {
-    Legacy = 0,
-    Unit = 1,
-    String = 2,
-    NullableString = 3,
-    StringMap = 4,
-    NullableSigned = 5,
-    Plugins = 6,
-    PluginIds = 7,
-    PluginInfo = 8,
-    PluginCheck = 9,
-    CellPixelSize = 10,
-    Notifications = 11
-});
 tags!(Modifier { Ctrl = 0, Alt = 1, Shift = 2, Super = 3 });
 tags!(Motion { Left = 0, Right = 1, Up = 2, Down = 3 });
 tags!(Mouse {
@@ -574,7 +515,6 @@ tags!(Predicate {
 });
 tags!(ProgramState { Idle = 0, Working = 1, Done = 2, Blocked = 3, Error = 4 });
 tags!(Rebind { Conflict = 0, Applied = 1, Saved = 2, AppliedNotSaved = 3 });
-tags!(Reply { Ok = 0, Err = 1 });
 tags!(
     #[expect(clippy::enum_variant_names, reason = "tags must match the frozen Report variants")]
     Report {
@@ -639,9 +579,6 @@ tags!(
     Hook = 58,
     ModifiersHeld = 59
 });
-tags!(RequestV3 { Other = 0, Configuration = 1 });
-tags!(RequestV4 { Previous = 0, Service = 1 });
-tags!(RequestV5 { Previous = 0, RegisterAgentProvider = 1 });
 tags!(ResizeAmount { Increase = 0, Decrease = 1 });
 tags!(RestartSession { Resume = 0, Fresh = 1 });
 tags!(Role { Parent = 0, Worker = 1 });

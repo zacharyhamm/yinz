@@ -24,7 +24,7 @@ pub(super) struct Budget {
 impl Budget {
     pub(super) fn for_message(id: u16) -> Self {
         Self {
-            command: id == 2 || (1000..2000).contains(&id),
+            command: (1000..2000).contains(&id),
             ..Default::default()
         }
     }
@@ -432,52 +432,17 @@ record!(PermissionResult { call: Call<'a>, id: &'a str, outcome: Permission<'a> 
 record!(Render { call: Call<'a>, rows: u32, columns: u32 });
 record!(Message { call: Call<'a>, name: &'a str, payload: &'a str });
 
-record!(HostCall {
-    exchange_id: u64, actor: Option<Option<Actor<'a>>>, permission_id: Option<&'a str>,
-    command: Data<'a>,
-});
-variants!(Reply<'a> { Ok(Data<'a>), Err(&'a str) });
-record!(HostReply { exchange_id: u64, next_id: u64, reply: Reply<'a> });
-
-// Stable wire tags, independent of the order of the Rust reply model enum.
-// Legacy delegates to the command-specific v1 codec for other families.
-variants!(Model {
-    Legacy(()), Unit(()), String(()), NullableString(()), StringMap(()),
-    NullableSigned(()), Plugins(()), PluginIds(()), PluginInfo(()), PluginCheck(()),
-    CellPixelSize(()), Notifications(()),
-});
-record!(BoundCall {
-    exchange_id: u64, actor: Option<Option<Actor<'a>>>, permission_id: Option<&'a str>,
-    model: Model, command: Json<'a>,
-});
-record!(Success { model: Model, value: Json<'a> });
-variants!(Answer<'a> { Ok(Success<'a>), Err(&'a str) });
-record!(BoundReply { exchange_id: u64, next_id: u64, reply: Answer<'a> });
-
-variants!(Completion<'a> {
-    Unit(()), Frame(&'a str), Unchanged(()), Status(bool), Pane(Json<'a>), Names(Json<'a>), Error(&'a str),
-});
 record!(WorkerInit { bind: bool, output: &'a str, diagnostics: &'a str });
 variants!(ErrorDetail<'a> { Entry(()), EvalLimit(()), Setup(Vec<&'a str>), InitErrorLimit(Origin) });
 variants!(Origin { Setup(()), Eval(()), Bind(()) });
 record!(Edit { written: u64, keep: u64, replace: Option<&'a str> });
-record!(Finished {
-    exchange_id: u64, value: Completion<'a>, render_requested: bool, loaded: bool,
-    output: &'a str, diagnostics: &'a str, busy: Option<bool>, worker_init: Option<WorkerInit<'a>>,
-    error_detail: Option<ErrorDetail<'a>>, edit: Option<Edit<'a>>,
-});
-
-// Revision 2. String maps have unique keys. Event bodies and guest projections
-// stay separate from lifecycle metadata so they can evolve independently.
+// Revision 2 string maps have unique keys.
 record!(Pair { key: &'a str, value: &'a str });
 impl SequenceItem for Pair<'_> {
     const MIN_SIZE: usize = 2;
 }
 record!(ConfiguredLoad { call: Call<'a>, configuration: Vec<Pair<'a>>, initial_render: bool });
 record!(Describe { call: Call<'a>, configuration: Vec<Pair<'a>> });
-variants!(EventBody<'a> { Unit(&'a str), Tagged(Tagged<'a>), Opaque(Json<'a>) });
-record!(Tagged { name: &'a str, body: Data<'a> });
-record!(EventDelivery { call: Call<'a>, event: EventBody<'a> });
 variants!(Source<'a> { Cli(&'a str), Plugin(u32), Keybind(()) });
 variants!(Pane { Terminal(u32), Plugin(u32) });
 record!(Pipe {
@@ -501,8 +466,10 @@ mod events;
 pub(super) use events::Project;
 pub use events::*;
 pub mod controls;
-pub(super) use controls::{control_json, validate_target};
-pub use controls::{Control, ControlCall, ControlModel, ControlSuccess, ControlValue};
+#[cfg(any(test, feature = "test-support"))]
+pub(super) use controls::control_json;
+pub(super) use controls::validate_target;
+pub use controls::{Control, ControlValue};
 
 use controls::{Direct, DirectValue};
 variants!(RequestBody<'a> {

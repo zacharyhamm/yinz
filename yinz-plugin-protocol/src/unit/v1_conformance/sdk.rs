@@ -77,7 +77,7 @@ fn status() -> Value {
 
 #[test]
 fn postcard_sdk_rejects_padded_control_and_worker_without_event() -> Result<()> {
-    use yinz_plugin_protocol::postcard::{Codec, Handshake, MAX_CONTROL};
+    use yinz_plugin_protocol::postcard::{Codec, Handshake, STARTUP_KEY_LIMIT};
     for missing_event in [false, true] {
         let child = ProcessSupervisor::spawn(command("manifest-sdk"))?;
         let end = Instant::now() + Duration::from_secs(20);
@@ -108,8 +108,8 @@ fn postcard_sdk_rejects_padded_control_and_worker_without_event() -> Result<()> 
             "lacks capability workers"
         } else {
             // Leave stdin open with the rest of the declared frame withheld.
-            writer.write_all(&((2 * MAX_CONTROL) as u32).to_be_bytes())?;
-            writer.write_all(&vec![b' '; MAX_CONTROL])?;
+            writer.write_all(&((2 * STARTUP_KEY_LIMIT) as u32).to_be_bytes())?;
+            writer.write_all(&vec![b' '; STARTUP_KEY_LIMIT])?;
             "invalid startup frame"
         };
         assert_eq!(reader.read(&mut [0])?, 0);
@@ -125,7 +125,7 @@ fn postcard_sdk_rejects_padded_control_and_worker_without_event() -> Result<()> 
 
 #[test]
 fn postcard_ready_accepts_an_old_hosts_large_json_initialize() -> Result<()> {
-    use yinz_plugin_protocol::postcard::MAX_CONTROL;
+    use yinz_plugin_protocol::postcard::STARTUP_KEY_LIMIT;
     let mut peer = Peer::spawn(command("normal"));
     peer.send(HostMessage::Hello(Hello::default()))?;
     let RunnerMessage::Ready(ready) = peer.receive()? else {
@@ -133,7 +133,7 @@ fn postcard_ready_accepts_an_old_hosts_large_json_initialize() -> Result<()> {
     };
     assert!(ready.capabilities.iter().any(|cap| cap == CAPABILITY));
     let mut init = initialize(false);
-    init.runner = Json::String("x".repeat(MAX_CONTROL));
+    init.runner = Json::String("x".repeat(STARTUP_KEY_LIMIT));
     peer.send(HostMessage::Initialize(init))?;
     assert_eq!(
         peer.receive()?,
@@ -144,27 +144,22 @@ fn postcard_ready_accepts_an_old_hosts_large_json_initialize() -> Result<()> {
 }
 
 #[test]
-fn postcard_mixed_release_sdk_accepts_original_offer() -> Result<()> {
-    use yinz_plugin_protocol::postcard::{Codec, Handshake, MAX_CONTROL};
+fn postcard_sdk_accepts_published_message_offer() -> Result<()> {
+    use yinz_plugin_protocol::postcard::{Codec, Handshake};
     let child = ProcessSupervisor::spawn(command("normal"))?;
     let end = Instant::now() + Duration::from_secs(20);
     let mut writer = Timed(child.pipes.stdin, end);
     let mut reader = Timed(child.pipes.stdout, end);
     CODEC.write_json(&mut writer, &HostMessage::Hello(Hello::default()))?;
-    let RunnerMessage::Ready(mut ready) = CODEC.read_json(&mut reader)? else {
+    let RunnerMessage::Ready(ready) = CODEC.read_json(&mut reader)? else {
         bail!("expected Ready")
     };
-    // An older host ignores the second capability. The current SDK must
-    // answer within the original limit and use the original Finished ID.
-    assert!(ready
-        .capabilities
-        .iter()
-        .any(|cap| cap == MESSAGE_CAPABILITY));
-    ready.capabilities.retain(|cap| cap != MESSAGE_CAPABILITY);
-    let host = Handshake::after_ready(&ready).context("missing original capability")?;
-    writer.write_all(&host.offer()?)?;
-    let response = FrameCodec::new(MAX_CONTROL).read_payload(&mut reader)?;
-    let transcript = include_str!("../postcard/transcript.jsonl");
+    let host = Handshake::after_ready(&ready).context("missing Postcard capabilities")?;
+    let transcript = include_str!("../postcard/messages.jsonl");
+    let offer = host.offer()?;
+    assert_eq!(&offer[4..], transcript.lines().nth(2).unwrap().as_bytes());
+    writer.write_all(&offer)?;
+    let response = FrameCodec::new(host.limit()).read_payload(&mut reader)?;
     assert_eq!(response, transcript.lines().nth(3).unwrap().as_bytes());
     let codec = Codec::Postcard(host.accept_payload(&response)?.context("declined offer")?);
     writer.write_all(&codec.encode_host(&HostMessage::Initialize(initialize(false)))?)?;

@@ -282,9 +282,6 @@ impl<'a> EventV6<'a> {
     pub(in crate::postcard) fn guest(self, worker: bool) -> Result<crate::v1::Operation> {
         use crate::v1::Operation;
         let change = match self {
-            Self::Previous(EventV5::PluginDataChanged(_)) => {
-                anyhow::bail!("expected typed data event")
-            },
             Self::Previous(event) => return event.guest(worker),
             Self::PluginDataChanged(change) => change,
         };

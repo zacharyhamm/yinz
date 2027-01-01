@@ -365,6 +365,7 @@ fn postcard_fallback_and_fresh_selection() -> Result<()> {
         "postcard-default",
         "postcard-force",
         "postcard-near",
+        "postcard-original",
         "postcard-decline",
         "postcard-render",
     ] {
@@ -390,7 +391,7 @@ fn postcard_fallback_and_fresh_selection() -> Result<()> {
 fn postcard_invalid_selection_and_oversized_header_retire() {
     for (mode, reason) in [
         ("postcard-invalid", "invalid Postcard"),
-        ("postcard-oversize", "65536"),
+        ("postcard-oversize", "262144"),
     ] {
         let err = start(mode, Arc::default()).err().unwrap();
         let message = format!("{err:#}");
@@ -491,7 +492,7 @@ fn postcard_mixed_release_stale_actor_and_spent_callback_grant() -> Result<()> {
             assert_eq!(client.codec(), if binary { CAPABILITY } else { "json/1" });
             let revisions = client.test_runtime().selected_revisions();
             assert_eq!(
-                revisions.contains(&(2, 5)) && revisions.contains(&(3, 5)),
+                revisions.contains(&(1014, 1)) && revisions.contains(&(2014, 1)),
                 binary
             );
             initialize(&mut client, worker)?;
@@ -970,7 +971,7 @@ fn postcard_action_completion_checks_populated_commands_and_resolved_tabs_before
     use yinz_bus::screen::ScreenInstruction;
     use yinz_plugin_protocol::{
         frame::HEADER_LEN,
-        postcard::{Codec, Handshake, Request, Response, MAX_ITEMS, MAX_JSON},
+        postcard::{Request, Response, MAX_ITEMS},
     };
     use yinz_runtime::channels::{unbounded, SenderWithContext};
     use yinz_types::{
@@ -993,11 +994,7 @@ fn postcard_action_completion_checks_populated_commands_and_resolved_tabs_before
     env.senders.to_plugin = Some(SenderWithContext::new(to_plugin));
     env.senders.to_pty = Some(SenderWithContext::new(to_pty));
 
-    let mut ready = v::Ready::fixture();
-    ready.capabilities.push(CAPABILITY.into());
-    let session = v::Session::negotiate(&v::Hello::default(), ready)?;
-    let handshake = Handshake::after_ready(session.ready()).unwrap();
-    let mut offer: Value = v::CODEC.read_json(&mut handshake.offer()?.as_slice())?;
+    let (codec, session) = individual_codec(false, &[])?;
     let layout = |context| {
         PluginCommand::OverrideLayout(
             LayoutInfo::Stringified("layout { pane; }".into()),
@@ -1021,211 +1018,71 @@ fn postcard_action_completion_checks_populated_commands_and_resolved_tabs_before
     };
     *initial_panes = Some(vec![CommandOrPlugin::Command(Default::default()); 4]);
 
-    for revision in [5, 4] {
-        offer["PostcardOffer"]["revisions"]
-            .as_array_mut()
-            .unwrap()
-            .retain(|r| r["id"] != 6 || r["revision"].as_u64().unwrap() <= revision);
-        let codec = Codec::Postcard(
-            handshake
-                .respond(&v::CODEC.encode_json(&offer)?)?
-                .1
-                .unwrap(),
-        );
-        let mut dispatch = |command: PluginCommand, raw: bool| -> Result<Granted> {
-            let call = v::HostCall {
-                exchange_id: 3,
-                actor: Some(None),
-                permission_id: None,
-                command: if raw {
-                    Request::Raw(yinz_plugin_protocol::encode_command(command)?)
-                } else {
-                    Request::from(command)
-                },
-            };
-            let (_, frame) = codec.prepare_callback(&session, call, v::MAX_FRAME)?;
-            let Response::HostCall(call) = codec.decode_response(&frame[HEADER_LEN..])? else {
-                panic!()
-            };
-            let pending = codec.pending(&session, call.command);
-            dispatch_scoped(
-                &mut env,
-                None,
-                None,
-                Some(pending.action_completion()),
-                || pending.decode(),
-            )
+    let mut dispatch = |command: PluginCommand, raw: bool| -> Result<Granted> {
+        let call = v::HostCall {
+            exchange_id: 3,
+            actor: Some(None),
+            permission_id: None,
+            command: if raw {
+                Request::Raw(yinz_plugin_protocol::encode_command(command)?)
+            } else {
+                Request::from(command)
+            },
         };
-        // The contexts alone fit, but the resolved tab, initial commands
-        // and populated origin fields put the completion over budget.
-        let mut commands = if revision == 5 {
-            vec![
-                layout(pairs(MAX_ITEMS)),
-                PluginCommand::RunAction(tab.clone(), pairs(MAX_ITEMS / 5)),
-            ]
-        } else {
-            vec![
-                layout(value(MAX_JSON - 128)),
-                PluginCommand::RunAction(tab.clone(), value(MAX_JSON / 5 - 32)),
-            ]
+        let (_, frame) = codec.prepare_callback(&session, call, v::MAX_FRAME)?;
+        let Response::HostCall(call) = codec.decode_response(&frame[HEADER_LEN..])? else {
+            panic!()
         };
-        if revision == 4 {
-            commands.push(PluginCommand::RunAction(
-                Action::Run {
-                    command: Default::default(),
-                    near_current_pane: false,
-                    no_focus: false,
-                },
-                value(MAX_JSON / 2 - 32),
-            ));
-        }
-        for command in commands {
-            for raw in [false, true] {
-                let err = dispatch(command.clone(), raw)
-                    .err()
-                    .expect("completion must be refused");
-                assert!(
-                    err.is::<crate::response::GuestError>()
-                        && err.to_string().contains("ActionComplete"),
-                    "{err:#}"
-                );
-                assert!(screen.is_empty() && pty.is_empty() && plugin.is_empty());
-            }
-        }
-        let context = value(32);
-        dispatch(layout(context.clone()), false)?;
-        let (instruction, _) = screen.recv_timeout(Duration::from_secs(30))?;
-        assert!(matches!(instruction, ScreenInstruction::OverrideLayout(..)));
-        drop(instruction);
-        // Only this action owns these channels. Releasing the screen
-        // completion allows its worker to send ActionComplete.
-        loop {
-            let (instruction, _) = plugin.recv_timeout(Duration::from_secs(30))?;
-            let PluginInstruction::Update(events) = instruction else {
-                panic!()
-            };
-            if let [(_, _, Event::ActionComplete(Action::OverrideLayout { tabs, .. }, _, seen))] =
-                events.as_slice()
-            {
-                assert_eq!(tabs.len(), 1);
-                assert_eq!(seen, &context);
-                break;
-            }
-            assert!(matches!(events.as_slice(), [(_, _, Event::InputReceived)]));
-        }
-    }
-    Ok(())
-}
-
-#[test]
-fn postcard_and_json_sdk_services_dispatch_once_and_deliver_the_registered_watch() -> Result<()> {
-    use yinz_bus::background_jobs::BackgroundJob;
-    use yinz_runtime::channels::{self, SenderWithContext};
-    use yinz_storage::data_access::DataAccess;
-    use yinz_types::{
-        data::PermissionType::*, input::layout::RunPluginLocation,
-        internal_ids::AttachmentGeneration,
+        let pending = codec.pending(&session, call.command);
+        dispatch_scoped(
+            &mut env,
+            None,
+            None,
+            Some(pending.action_completion()),
+            || pending.decode(),
+        )
     };
-    for force_json in [true, false] {
-        let root = tempfile::tempdir().context("service fixture")?;
-        let mut env = crate::test_env::test_env();
-        env.plugin_config.location = RunPluginLocation::File("plugin.kdl".into());
-        env.plugin_cwd = root.path().to_owned();
-        env.data_access = Arc::new(DataAccess::sqlite(root.path()));
-        env.plugin_id = crate::PluginId::new(9);
-        let generation = next_generation()?;
-        let _mailbox = PluginReplies::new(generation);
-        env.generation = Some(generation);
-        env.fixed_grants = true;
-        env.set_permissions([ReadFiles, WriteFiles, PluginData, RunCommands, WebAccess].into());
-        let client = crate::ClientId::for_attachment(
-            7,
-            AttachmentGeneration(
-                *uuid::Uuid::parse_str(actor().generation.as_deref().unwrap())?.as_bytes(),
-            ),
-        );
-        env.issued_actors.insert(client);
-        let (tx, jobs) = channels::unbounded();
-        env.senders.to_background_jobs = Some(SenderWithContext::new(tx));
-        let (tx, updates) = channels::unbounded();
-        env.senders.to_plugin = Some(SenderWithContext::new(tx));
-        let mut peer = start_peer(
-            "service-check",
-            true,
-            force_json,
-            move |scope, permission, pending| {
-                assert_eq!(scope, Some(actor()));
-                dispatch_scoped(
-                    &mut env,
-                    scope,
-                    permission,
-                    Some(pending.action_completion()),
-                    || pending.decode(),
-                )
-            },
-        )?;
-        assert_eq!(peer.codec(), if force_json { "json/1" } else { CAPABILITY });
-        initialize(&mut peer, false)?;
-        let load = peer.group().call(
-            Some(Entry::Enter(actor())),
-            Op::ConfiguredLoad {
-                configuration: BTreeMap::new(),
-                initial_render: false,
-            },
-        )?;
-        assert!(load.result.with_context(|| load.logs)?.loaded);
-
-        // Load is synchronous. These channels have no job executor or other
-        // writers, so any duplicate append, request or cancellation is observable.
-        assert_eq!(
-            std::fs::read(root.path().join("exchange")).context("read append")?,
-            [0, 128, 255]
-        );
-        let BackgroundJob::WebRequest(_, caller, _, _, _, body, context, stream, _, g) =
-            jobs.try_recv()?.0
-        else {
+    // The contexts alone fit, but the resolved tab, initial commands
+    // and populated origin fields put the completion over budget.
+    let commands = [
+        layout(pairs(MAX_ITEMS - 1)),
+        PluginCommand::RunAction(tab.clone(), pairs(MAX_ITEMS / 5)),
+    ];
+    for command in commands {
+        for raw in [false, true] {
+            let err = dispatch(command.clone(), raw)
+                .err()
+                .expect("completion must be refused");
+            assert!(
+                err.is::<crate::response::GuestError>()
+                    && err.to_string().contains("ActionComplete"),
+                "{err:#}"
+            );
+            assert!(screen.is_empty() && pty.is_empty() && plugin.is_empty());
+        }
+    }
+    let context = value(32);
+    dispatch(layout(context.clone()), false)?;
+    let (instruction, _) = screen.recv_timeout(Duration::from_secs(30))?;
+    assert!(matches!(instruction, ScreenInstruction::OverrideLayout(..)));
+    drop(instruction);
+    // Only this action owns these channels. Releasing the screen
+    // completion allows its worker to send ActionComplete.
+    loop {
+        let (instruction, _) = plugin.recv_timeout(Duration::from_secs(30))?;
+        let PluginInstruction::Update(events) = instruction else {
             panic!()
         };
-        assert_eq!((caller, g), (client, Some(generation)));
-        assert_eq!(body, [0, 128, 255]);
-        assert_eq!(context["token"], "opaque");
-        assert_eq!(stream.as_deref(), Some("stream"));
-        let BackgroundJob::CancelWebRequest(_, caller, id) = jobs.try_recv()?.0 else {
-            panic!()
-        };
-        assert_eq!((caller, id.as_str()), (client, "stream"));
-        assert!(jobs.is_empty());
-
-        let PluginInstruction::PluginReply(_, caller, g, event, claim) = updates.try_recv()?.0
-        else {
-            panic!()
-        };
-        assert_eq!((caller, g), (client, generation));
-        assert_eq!(claim.claim(), Some((client, event.clone())));
-        assert!(claim.claim().is_none());
-        let result = peer.group().call(
-            Some(Entry::Enter(actor())),
-            encode_for(&[], &event, !force_json, false)?,
-        )?;
-        result.result?;
-        assert!(result.logs.contains("service callbacks complete"));
-        assert!(updates.is_empty());
+        if let [(_, _, Event::ActionComplete(Action::OverrideLayout { tabs, .. }, _, seen))] =
+            events.as_slice()
+        {
+            assert_eq!(tabs.len(), 1);
+            assert_eq!(seen, &context);
+            break;
+        }
+        assert!(matches!(events.as_slice(), [(_, _, Event::InputReceived)]));
     }
     Ok(())
-}
-
-fn service_codec(update: u64) -> Result<(postcard::Codec, v::Session)> {
-    let mut ready = v::Ready::fixture();
-    ready.capabilities.push(CAPABILITY.into());
-    let session = v::Session::negotiate(&v::Hello::default(), ready)?;
-    let handshake = postcard::Handshake::after_ready(session.ready()).unwrap();
-    let mut offer: Value = v::CODEC.read_json(&mut handshake.offer()?.as_slice())?;
-    offer["PostcardOffer"]["revisions"]
-        .as_array_mut()
-        .unwrap()
-        .retain(|r| r["id"] != 6 || r["revision"] == update);
-    let (_, selection) = handshake.respond(&v::CODEC.encode_json(&offer)?)?;
-    Ok((postcard::Codec::Postcard(selection.unwrap()), session))
 }
 
 fn service_call(
@@ -1266,7 +1123,7 @@ fn service_call(
 }
 
 #[test]
-fn postcard_spawn_aliases_fit_the_resolved_exit_budget() -> Result<()> {
+fn postcard_spawn_aliases_use_the_resolved_agent_marker() -> Result<()> {
     use yinz_storage::data_access::DataAccess;
     use yinz_types::data::{PermissionType, AGENT_PANE_CONTEXT};
 
@@ -1278,12 +1135,9 @@ fn postcard_spawn_aliases_fit_the_resolved_exit_budget() -> Result<()> {
     env.plugin_cwd = root.path().to_owned();
     env.data_access = Arc::new(DataAccess::sqlite(root.path()));
     env.set_permissions([PermissionType::RunCommands].into());
-    let (codec, session) = service_codec(2)?;
+    let (codec, session) = individual_codec(false, &[])?;
     for (alias, marker) in [("cursor-agent", "cursor"), ("antigravity", "agy")] {
-        // Update 2 charges the JSON body. The widest exit fits exactly with
-        // the resolved marker, while the longer alias would exceed the limit.
-        let body = json!([u32::MAX, i32::MIN, {"agent_pane":marker,"x":""}]);
-        let value = "x".repeat(postcard::MAX_JSON - serde_json::to_vec(&body)?.len());
+        let value = "x".repeat(postcard::MAX_JSON);
         for kind in [alias, marker] {
             for raw in [false, true] {
                 let command = yinz_plugin_protocol::decode_command(json!({"SpawnAgent":{
@@ -1301,31 +1155,6 @@ fn postcard_spawn_aliases_fit_the_resolved_exit_budget() -> Result<()> {
             }
         }
     }
-    Ok(())
-}
-
-#[test]
-fn postcard_checks_the_resolved_agent_marker_before_launch() -> Result<()> {
-    use yinz_types::data::PermissionType;
-    let mut env = crate::test_env::test_env();
-    env.set_permissions([PermissionType::RunCommands].into());
-    let (codec, session) = service_codec(2)?;
-    // The key alone fits, but the resolved "codex" exceeds the limit by one byte.
-    let body = json!([u32::MAX, i32::MIN, {"agent_pane":"codex","x":""}]);
-    let value = "x".repeat(postcard::MAX_JSON + 1 - serde_json::to_vec(&body)?.len());
-    let command = yinz_plugin_protocol::decode_command(json!({"SpawnAgent":{
-        "spec":{"command":"codex"}, "context":{"x":value}
-    }}))?;
-    let error = service_call(&session, &mut env, &codec, command, false).unwrap_err();
-    assert!(error.to_string().contains("CommandPaneExited"), "{error:#}");
-    assert!(service_call(
-        &session,
-        &mut env,
-        &codec,
-        PluginCommand::GetYinzVersion,
-        false
-    )?
-    .is_string());
     Ok(())
 }
 
@@ -1358,8 +1187,7 @@ fn postcard_watch_checks_reply_and_change_before_publishing_and_allows_retry() -
         })
         .collect::<Vec<_>>();
     store.apply(&namespace, &insert)?;
-    let (legacy, session) = service_codec(5)?;
-    let (latest, _) = service_codec(6)?;
+    let (latest, session) = individual_codec(false, &[])?;
     let watch = |columns| PluginCommand::DataWatch {
         request: FetchRequest::entity("records")
             .select(names(columns))
@@ -1387,30 +1215,11 @@ fn postcard_watch_checks_reply_and_change_before_publishing_and_allows_retry() -
     let refresh = || store.refresh_watches(&namespace, &["records".into()].into());
     assert!(refresh()?.is_empty());
 
-    // 40,000 tagged integers fit revision 6 but overflow the JSON item
-    // budget on revision 5. A rejection must leave the other handle live.
     let first: DataWatchHandle =
         serde_json::from_value(service_call(&session, &mut env, &latest, watch(40), false)?)?;
     assert_eq!(first.rows.rows.len(), 1000);
-    for raw in [true, false] {
-        let error = service_call(&session, &mut env, &legacy, watch(40), raw).unwrap_err();
-        assert!(
-            format!("{error:#}").contains("initial PluginDataChanged"),
-            "{error:#}"
-        );
-        assert!(error.to_string().contains("fewer columns"));
-        assert_eq!(
-            *env.watch_generations.lock().unwrap(),
-            [(first.watch_id, generation)].into()
-        );
-        assert!(env
-            .subscriptions
-            .lock()
-            .unwrap()
-            .contains(&EventType::PluginDataChanged));
-    }
     let retry: DataWatchHandle =
-        serde_json::from_value(service_call(&session, &mut env, &legacy, watch(1), true)?)?;
+        serde_json::from_value(service_call(&session, &mut env, &latest, watch(1), true)?)?;
     let change = |value| {
         store.apply(
             &namespace,
@@ -1431,7 +1240,7 @@ fn postcard_watch_checks_reply_and_change_before_publishing_and_allows_retry() -
             service_call(
                 &session,
                 &mut env,
-                &legacy,
+                &latest,
                 PluginCommand::DataUnwatch { watch_id },
                 false
             )?,
@@ -1444,7 +1253,7 @@ fn postcard_watch_checks_reply_and_change_before_publishing_and_allows_retry() -
     Ok(())
 }
 
-fn oversized_update_failure(codec: &postcard::Codec, event: &Event, typed: bool) -> Result<Event> {
+fn update_failure(codec: &postcard::Codec, event: &Event, typed: bool) -> Result<Event> {
     let mut message = v::HostMessage::Call(v::Call {
         exchange_id: 3,
         generation: 7,
@@ -1453,9 +1262,7 @@ fn oversized_update_failure(codec: &postcard::Codec, event: &Event, typed: bool)
         group: v::Group::Continue,
         operation: encode_for(&[], event, typed, false)?,
     });
-    assert!(codec.encode_host(&message).is_err());
-    assert!(postcard::Codec::Json.encode_host(&message).is_ok());
-    assert!(service_codec(6)?.0.encode_host(&message).is_ok());
+    // Simulate a size failure without allocating a full frame.
     let v::HostMessage::Call(call) = &mut message else {
         panic!()
     };
@@ -1466,16 +1273,16 @@ fn oversized_update_failure(codec: &postcard::Codec, event: &Event, typed: bool)
     };
     assert_eq!(call.actor, Some(actor()));
     assert_eq!((call.exchange_id, call.generation), (3, 7));
-    let Op::Update(update) = call.operation else {
+    let Op::ParentUpdate { event } = call.operation else {
         panic!()
     };
-    yinz_plugin_protocol::decode_event(update.event)
+    Ok(*event)
 }
 
 #[test]
 fn postcard_unbounded_picker_and_stream_errors_keep_their_ids() -> Result<()> {
     use yinz_types::pick::PickResult;
-    let (codec, _) = service_codec(2)?;
+    let (codec, _) = individual_codec(false, &[])?;
     for typed in [false, true] {
         for event in [
             Event::PickResult(PickResult {
@@ -1489,7 +1296,7 @@ fn postcard_unbounded_picker_and_stream_errors_keep_their_ids() -> Result<()> {
                 error: Some("x".repeat(postcard::MAX_JSON)),
             },
         ] {
-            let failure = oversized_update_failure(&codec, &event, typed)?;
+            let failure = update_failure(&codec, &event, typed)?;
             match event {
                 Event::PickResult(_) => assert!(
                     matches!(failure, Event::PickResult(PickResult {request_id, result: Err(e)}) if request_id == "pick" && e.contains("Postcard limits"))
@@ -1512,7 +1319,7 @@ fn postcard_agent_replies_keep_the_id_after_ack_and_allow_the_next_call() -> Res
         data::PermissionType,
     };
 
-    let (codec, session) = service_codec(2)?;
+    let (codec, session) = individual_codec(false, &[])?;
     let mut env = crate::test_env::test_env();
     let generation = next_generation()?;
     env.generation = Some(generation);
@@ -1555,8 +1362,7 @@ fn postcard_agent_replies_keep_the_id_after_ack_and_allow_the_next_call() -> Res
                 (plugin, client, reply_generation),
                 (env.plugin_id, env.client_id, generation)
             );
-            let Event::CustomMessage(name, body) = oversized_update_failure(&codec, &event, !raw)?
-            else {
+            let Event::CustomMessage(name, body) = update_failure(&codec, &event, !raw)? else {
                 panic!("missing agent failure")
             };
             assert_eq!(name, "agent-response");
@@ -1594,8 +1400,7 @@ fn postcard_agent_replies_keep_the_id_after_ack_and_allow_the_next_call() -> Res
             "agent-view-response".into(),
             json!({"id":call.id,"reply":{"ok":{"prompts":prompts}}}).to_string(),
         );
-        let Event::CustomMessage(name, body) = oversized_update_failure(&codec, &event, !raw)?
-        else {
+        let Event::CustomMessage(name, body) = update_failure(&codec, &event, !raw)? else {
             panic!("missing view failure")
         };
         assert_eq!(name, "agent-view-response");

@@ -37,29 +37,18 @@ impl Pipe {
             ..Self::default()
         }
     }
-    fn postcard_peer(revision: u64, palette: bool) -> Self {
-        let host = handshake();
-        let mut offer: Json = CODEC
-            .read_json(&mut host.offer().unwrap().as_slice())
-            .unwrap();
-        offer["PostcardOffer"]["revisions"]
-            .as_array_mut()
-            .unwrap()
-            .retain(|r| r["revision"].as_u64().unwrap() <= revision && (palette || r["id"] != 15));
-        Self::from_offer(host, offer)
-    }
     fn messages(omit: Option<u64>) -> Self {
-        let host = with_capabilities(vec![CAPABILITY.into(), MESSAGE_CAPABILITY.into()]);
+        Self::postcard_peer(2, omit)
+    }
+    fn postcard_peer(revision: u64, omit: Option<u64>) -> Self {
+        let host = handshake();
         let mut offer: Json = CODEC
             .read_json(&mut host.offer().unwrap().as_slice())
             .unwrap();
         offer["PostcardMessages"]["revisions"]
             .as_array_mut()
             .unwrap()
-            .retain(|row| row["id"].as_u64() != omit);
-        Self::from_offer(host, offer)
-    }
-    fn from_offer(host: Handshake, offer: Json) -> Self {
+            .retain(|r| r["revision"].as_u64().unwrap() <= revision && r["id"].as_u64() != omit);
         let offer = CODEC.encode_json(&offer).unwrap();
         let (selection, negotiated) = host.respond(&offer).unwrap();
         let codec = Codec::Postcard(negotiated.unwrap());
@@ -412,9 +401,6 @@ impl Transport for &mut Pipe {
 }
 
 fn handshake() -> Handshake {
-    with_capabilities(vec![CAPABILITY.into()])
-}
-fn with_capabilities(capabilities: Vec<String>) -> Handshake {
     Handshake::after_ready(&Ready {
         exchange_id: 1,
         version: VERSION,
@@ -422,7 +408,7 @@ fn with_capabilities(capabilities: Vec<String>) -> Handshake {
             name: "peer".into(),
             version: "1".into(),
         },
-        capabilities,
+        capabilities: vec![CAPABILITY.into(), MESSAGE_CAPABILITY.into()],
     })
     .unwrap()
 }
@@ -520,7 +506,7 @@ fn managed_palette_preflights_delivery_and_both_grants_before_subscribing() {
                     explicit,
                     error: None,
                 },
-                Pipe::postcard_peer(revision, palette),
+                Pipe::postcard_peer(revision, (!palette).then_some(15)),
                 json!({}),
             );
             d.wire.ceiling = ceiling;
@@ -550,7 +536,7 @@ fn managed_palette_preflights_delivery_and_both_grants_before_subscribing() {
                     assert!(matches!(d.plugin.error, Some(Error::GrantExhausted)));
                 } else {
                     assert!(
-                        matches!(d.plugin.error, Some(Error::Local(s)) if s.contains("unsupported palette delivery"))
+                        matches!(d.plugin.error, Some(Error::Local(s)) if s.contains("missing negotiated message 15"))
                     );
                 }
             }
@@ -586,8 +572,7 @@ fn literal_configuration_and_raw_alias_replies_survive_both_transports() {
         let map = Values::from([(key.into(), value.into())]);
         for pipe in [
             Pipe::handshake(),
-            Pipe::postcard_peer(1, true),
-            Pipe::postcard_peer(2, true),
+            Pipe::postcard_peer(1, None),
             Pipe::messages(None),
         ] {
             let mut d = loading(Alias(map.clone()), pipe, json!(map));
@@ -673,11 +658,7 @@ fn postcard_controls_bind_typed_and_raw_calls_to_the_grant() {
             );
         }
     }
-    for pipe in [
-        Pipe::handshake(),
-        Pipe::postcard_peer(2, true),
-        Pipe::messages(None),
-    ] {
+    for pipe in [Pipe::handshake(), Pipe::messages(None)] {
         let mut driver = loading(Controls, pipe, json!({}));
         driver
             .wire
@@ -727,7 +708,7 @@ fn postcard_wrong_launch_success_retires_the_exchange() {
             }
         }
     }
-    let mut driver = loading(Launch, Pipe::postcard_peer(2, true), json!({}));
+    let mut driver = loading(Launch, Pipe::messages(None), json!({}));
     driver.wire.io.success(
         3,
         CommandType::OpenPluginPaneFloating,

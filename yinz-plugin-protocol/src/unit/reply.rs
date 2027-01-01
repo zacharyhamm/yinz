@@ -451,7 +451,7 @@ fn callback_reply(command: CommandType, wire: &Value) -> anyhow::Result<TypedRep
         "HostReply": {"exchange_id":3,"next_id":4,"reply":{"Ok":wire}}
     }))?;
     crate::postcard::Codec::Json
-        .decode_answer(&frame[4..], &crate::postcard::Model::Legacy(()))?
+        .decode_answer(&frame[4..], crate::postcard::ExpectedReply::Json)?
         .reply
         .unwrap()
         .typed(command)

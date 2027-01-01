@@ -6,7 +6,7 @@ use anyhow::bail;
 use messages::{event_id, Body as IndividualBody};
 use serde::Deserialize;
 use v::{HostMessage as Host, Operation as Op, RunnerMessage as Runner};
-use yinz_types::data::{CommandType, Event, PaneId, PipeMessage, PipeSource, PluginCommand};
+use yinz_types::data::{Event, PaneId, PipeMessage, PipeSource, PluginCommand};
 use yinz_types::internal_ids::PluginId;
 use Direction::{HostToRunner, RunnerToHost};
 
@@ -36,8 +36,7 @@ impl Codec {
         }
     }
 
-    /// For a successful revision 2 or higher HostReply use [Self::encode_success]
-    /// with the command that selected the reply model.
+    /// Use encode_success or encode_denial_for for Postcard replies.
     pub fn encode_host(&self, message: &Host) -> Result<Vec<u8>> {
         match self {
             Self::Json => CODEC.encode_json(message).context("encode host JSON"),
@@ -78,56 +77,46 @@ impl Codec {
             },
             Self::Postcard(n) => {
                 let packet = n.decode_payload(RunnerToHost, payload)?;
-                if let Packet::Individual(m) = packet {
-                    return match m.body {
-                        IndividualBody::Raw(h, text) => Ok(Runner::HostCall(v::HostCall {
+                let Packet::Individual(m) = packet else {
+                    bail!("expected runner packet")
+                };
+                match m.body {
+                    IndividualBody::Raw(h, text) => Ok(Runner::HostCall(v::HostCall {
+                        exchange_id: h.exchange_id,
+                        actor: h.actor.map(|a| a.map(owned)),
+                        permission_id: h.permission_id.map(str::to_owned),
+                        command: json(text)?,
+                    })),
+                    IndividualBody::Command(kind, h, body) => {
+                        let command = body.command()?;
+                        ensure!(kind == (&command).into(), "wrong command ID");
+                        // Scripted readers have no session. The host additionally
+                        // checks the initiating role in PendingCommand::decode.
+                        ensure!(
+                            [false, true].into_iter().any(|worker| n
+                                .completions(&command, worker)
+                                .is_ok_and(|paths| paths == h.completions)),
+                            "wrong completion paths"
+                        );
+                        Ok(Runner::HostCall(v::HostCall {
                             exchange_id: h.exchange_id,
                             actor: h.actor.map(|a| a.map(owned)),
                             permission_id: h.permission_id.map(str::to_owned),
-                            command: json(text)?,
-                        })),
-                        IndividualBody::Command(kind, h, body) => {
-                            let command = body.command()?;
-                            ensure!(kind == (&command).into(), "wrong command ID");
-                            // Scripted readers have no session. The host additionally
-                            // checks the initiating role in PendingCommand::decode.
-                            ensure!(
-                                [false, true].into_iter().any(|worker| n
-                                    .completions(&command, worker)
-                                    .is_ok_and(|paths| paths == h.completions)),
-                                "wrong completion paths"
-                            );
-                            Ok(Runner::HostCall(v::HostCall {
-                                exchange_id: h.exchange_id,
-                                actor: h.actor.map(|a| a.map(owned)),
-                                permission_id: h.permission_id.map(str::to_owned),
-                                command: crate::encode_command(command)?,
-                            }))
-                        },
-                        IndividualBody::Register(h, provider) => {
-                            ensure!(h.completions.is_empty(), "wrong completion paths");
-                            Ok(Runner::HostCall(v::HostCall {
-                                exchange_id: h.exchange_id,
-                                actor: h.actor.map(|a| a.map(owned)),
-                                permission_id: h.permission_id.map(str::to_owned),
-                                command: registration(provider)?,
-                            }))
-                        },
-                        IndividualBody::Finished(f) => runner_message(Packet::FinishedV2(f)),
-                        _ => bail!("expected runner packet"),
-                    };
+                            command: crate::encode_command(command)?,
+                        }))
+                    },
+                    IndividualBody::Register(h, provider) => {
+                        ensure!(h.completions.is_empty(), "wrong completion paths");
+                        Ok(Runner::HostCall(v::HostCall {
+                            exchange_id: h.exchange_id,
+                            actor: h.actor.map(|a| a.map(owned)),
+                            permission_id: h.permission_id.map(str::to_owned),
+                            command: registration(provider)?,
+                        }))
+                    },
+                    IndividualBody::Finished(f) => Ok(Runner::Finished(finished(f)?)),
+                    _ => bail!("expected runner packet"),
                 }
-                let typed = matches!(packet, Packet::ControlCall(_));
-                let message = runner_message(packet)?;
-                if let Runner::HostCall(c) = &message
-                    && raw_kind(&c.command).is_some_and(Control::covers)
-                {
-                    ensure!(typed == n.controls()?, "wrong control request encoding");
-                    if !typed {
-                        check_runner_target(&message)?;
-                    }
-                }
-                Ok(message)
             },
         }
     }
@@ -218,182 +207,40 @@ fn strings(entries: Vec<Pair<'_>>) -> Result<std::collections::BTreeMap<String, 
     Ok(values)
 }
 
-enum EventSource<'a> {
-    Typed(&'a Event),
-    Legacy(Json<'a>),
-}
-
 impl Negotiated {
-    /// Update and Event independently negotiate whether the tag is outside
-    /// the opaque JSON budget.
-    pub fn separates_event_tag(&self, worker: bool) -> bool {
-        self.has(if worker { 20 } else { 6 }, 2)
-    }
-
-    /// The role determines which independently selected revision to use.
-    pub fn typed_events(&self, worker: bool) -> bool {
-        let id = if worker { 20 } else { 6 };
-        self.has(id, 3) || self.has(id, 4) || self.typed_actions(worker)
-    }
-
-    pub(super) fn typed_actions(&self, worker: bool) -> bool {
-        let id = if worker { 20 } else { 6 };
-        self.individual() || self.at_least(id, 5)
-    }
-
-    fn typed(&self, call: Call<'_>, worker: bool, event: EventSource<'_>) -> Result<Vec<u8>> {
+    fn typed(&self, call: Call<'_>, worker: bool, event: &Event) -> Result<Vec<u8>> {
         let view;
-        let id = if worker { 20 } else { 6 };
-        if self.individual() {
-            let EventSource::Typed(event) = event else {
-                bail!("expected typed event")
-            };
-            let id = event_id(event.into(), worker);
-            let (_, revision) = self.selected(id)?;
-            let body = if let Event::PaneUpdate(panes) = event
-                && revision == 1
-            {
-                IndividualBody::Panes(worker, call, ManifestV1::project(panes)?)
-            } else if let Event::AgentProvidersChanged(list) = event
-                && revision == 2
-            {
-                IndividualBody::ProvidersChanged(worker, call, Vec::project(list)?)
-            } else {
-                view = event_view(event)?;
-                IndividualBody::Event(
-                    worker,
-                    DeliveryV6 {
-                        call,
-                        event: EventV6::project(&view)?,
-                    },
-                )
-            };
-            return self.message(id, body);
-        }
-        let packet = if self.has(id, 7) {
-            let EventSource::Typed(event) = event else {
-                bail!("expected typed event")
-            };
-            view = event_view(event)?;
-            let d = DeliveryV7 {
-                call,
-                event: EventV7::project(&view)?,
-            };
-            if worker {
-                Packet::EventV7(d)
-            } else {
-                Packet::UpdateV7(d)
-            }
-        } else if self.has(id, 6) {
-            let EventSource::Typed(event) = event else {
-                bail!("expected typed event")
-            };
-            view = event_view(event)?;
-            let d = DeliveryV6 {
-                call,
-                event: EventV6::project(&view)?,
-            };
-            if worker {
-                Packet::EventV6(d)
-            } else {
-                Packet::UpdateV6(d)
-            }
-        } else if self.has(id, 5) {
-            let event = match event {
-                EventSource::Typed(e) => {
-                    view = event_view(e)?;
-                    EventV5::project(&view)?
-                },
-                EventSource::Legacy(json) => EventV5::PluginDataChanged(json),
-            };
-            let d = DeliveryV5 { call, event };
-            if worker {
-                Packet::EventV5(d)
-            } else {
-                Packet::UpdateV5(d)
-            }
-        } else if self.has(id, 3) {
-            let event = match event {
-                EventSource::Typed(e) => EventV3::project(e)?,
-                EventSource::Legacy(json) => EventV3::Legacy(json),
-            };
-            let d = DeliveryV3 { call, event };
-            if worker {
-                Packet::EventV3(d)
-            } else {
-                Packet::UpdateV3(d)
-            }
+        let id = event_id(event.into(), worker);
+        let (_, revision) = self.selected(id)?;
+        let body = if let Event::PaneUpdate(panes) = event
+            && revision == 1
+        {
+            IndividualBody::Panes(worker, call, ManifestV1::project(panes)?)
+        } else if let Event::AgentProvidersChanged(list) = event
+            && revision == 2
+        {
+            IndividualBody::ProvidersChanged(worker, call, Vec::project(list)?)
         } else {
-            let event = match event {
-                EventSource::Typed(e) => EventV4::project(e)?,
-                EventSource::Legacy(json) => EventV4::Legacy(json),
-            };
-            let d = DeliveryV4 { call, event };
-            if worker {
-                Packet::EventV4(d)
-            } else {
-                Packet::UpdateV4(d)
-            }
+            view = event_view(event)?;
+            IndividualBody::Event(
+                worker,
+                DeliveryV6 {
+                    call,
+                    event: EventV6::project(&view)?,
+                },
+            )
         };
-        self.encode(HostToRunner, &packet)
+        self.message(id, body)
     }
 
     fn json_event(&self, call: Call<'_>, worker: bool, value: &v::Json) -> Result<Vec<u8>> {
-        if self.typed_events(worker) {
-            if legacy_event(value)
-                && !self.individual()
-                && !self.at_least(if worker { 20 } else { 6 }, 6)
-                && (!self.typed_actions(worker) || value.get("PluginDataChanged").is_some())
-            {
-                return self.typed(call, worker, EventSource::Legacy(Json(&opaque(value)?)));
-            }
-            let event = if legacy_event(value) {
-                check_raw_depth(value)?;
-                crate::decode_event_lenient(value.clone())?
-            } else {
-                crate::decode_event(value.clone())?
-            };
-            return self.typed(call, worker, EventSource::Typed(&event));
-        }
-        // These revisions carry the v1 value, and an older reader rejects unknown fields.
-        let mut value = std::borrow::Cow::Borrowed(value);
-        if value.get("AgentProvidersChanged").is_some() {
-            crate::provider_fields::omit_from_json(value.to_mut());
-        }
-        let value = value.as_ref();
-        let text;
-        let packet = if self.separates_event_tag(worker) {
-            let event = match value {
-                v::Json::String(name) => EventBody::Unit(name),
-                v::Json::Object(map) if map.len() == 1 => {
-                    let (name, body) = map.iter().next().context("missing event tag")?;
-                    text = opaque(body)?;
-                    EventBody::Tagged(Tagged {
-                        name,
-                        body: Data::Json(Json(&text)),
-                    })
-                },
-                other => {
-                    text = opaque(other)?;
-                    EventBody::Opaque(Json(&text))
-                },
-            };
-            let packet = EventDelivery { call, event };
-            if worker {
-                Packet::EventV2(packet)
-            } else {
-                Packet::UpdateV2(packet)
-            }
+        let event = if legacy_event(value) {
+            check_raw_depth(value)?;
+            crate::decode_event_lenient(value.clone())?
         } else {
-            text = opaque(value)?;
-            let packet = delivery(call, &text);
-            if worker {
-                Packet::Event(packet)
-            } else {
-                Packet::Update(packet)
-            }
+            crate::decode_event(value.clone())?
         };
-        self.encode(HostToRunner, &packet)
+        self.typed(call, worker, &event)
     }
 
     fn host(&self, message: &Host) -> Result<Vec<u8>> {
@@ -420,15 +267,9 @@ impl Negotiated {
                 incarnation: i.server.incarnation.as_deref(),
                 runner: Json(&opaque(&i.runner)?),
             })),
-            Host::HostReply(r) if !self.has(3, 1) && r.reply.is_ok() => {
-                bail!("revision 2 or higher HostReply success requires Codec::encode_success")
+            Host::HostReply(_) => {
+                bail!("Postcard replies require encode_success or encode_denial_for")
             },
-            Host::HostReply(r) => self.answer(
-                r.exchange_id,
-                r.next_id,
-                Model::Legacy(()),
-                r.reply.as_ref().map_err(Clone::clone),
-            ),
             Host::Call(c) => self.operation(c),
         }
     }
@@ -546,22 +387,7 @@ impl Negotiated {
             },
             Op::ParentUpdate { event } | Op::WorkerEvent { event } => {
                 let worker = matches!(c.operation, Op::WorkerEvent { .. });
-                if self.typed_events(worker)
-                    && match event.as_ref() {
-                        Event::PluginDataChanged { .. } => {
-                            self.individual() || self.at_least(if worker { 20 } else { 6 }, 6)
-                        },
-                        Event::UserAction(..)
-                        | Event::ActionComplete(..)
-                        | Event::ModeUpdate(_)
-                        | Event::InitialKeybinds(_) => self.typed_actions(worker),
-                        _ => true,
-                    }
-                {
-                    return self.typed(call, worker, EventSource::Typed(event));
-                }
-                let view = event_view(event)?;
-                return self.json_event(call, worker, &crate::encode_event(&view)?);
+                return self.typed(call, worker, event);
             },
             Op::Update(e) | Op::Event(e) => {
                 let worker = matches!(c.operation, Op::Event(_));
@@ -615,22 +441,19 @@ fn pipe_packet<'a>(call: Call<'a>, pipe: &'a PipeMessage) -> Result<Packet<'a>> 
     }))
 }
 
-fn event(body: EventBody<'_>) -> Result<v::Event> {
-    let event = match body {
-        EventBody::Unit(name) => name.into(),
-        EventBody::Tagged(t) => {
-            v::Json::Object([(t.name.to_owned(), data(t.body)?)].into_iter().collect())
-        },
-        EventBody::Opaque(text) => json(text)?,
-    };
-    Ok(v::Event { event })
-}
-
 fn host_message(packet: Packet<'_>) -> Result<Host> {
     let (c, operation) = match packet {
         Packet::Individual(m) => match m.body {
             IndividualBody::Panes(worker, c, panes) => {
-                (c, EventV3::PaneUpdate(panes).guest(worker)?)
+                let event = Box::new(Event::PaneUpdate(panes.guest()?));
+                (
+                    c,
+                    if worker {
+                        Op::WorkerEvent { event }
+                    } else {
+                        Op::ParentUpdate { event }
+                    },
+                )
             },
             IndividualBody::Event(worker, d) => (d.call, d.event.guest(worker)?),
             IndividualBody::ProvidersChanged(worker, c, list) => (c, provider_event(list, worker)?),
@@ -693,82 +516,6 @@ fn host_message(packet: Packet<'_>) -> Result<Host> {
                 runner: json(i.runner)?,
             }))
         },
-        Packet::HostReplyV5(r) => {
-            let (kind, list) = match r.reply.checked()? {
-                AnswerV5::Previous(reply) => {
-                    return host_message(Packet::HostReplyV4(ReplyV4 {
-                        exchange_id: r.exchange_id,
-                        next_id: r.next_id,
-                        reply,
-                    }))
-                },
-                AnswerV5::RegisterAgentProvider(list) => (CommandType::RegisterAgentProvider, list),
-                AnswerV5::GetAgentProviders(list) => (CommandType::GetAgentProviders, list),
-            };
-            return Ok(Host::HostReply(v::HostReply {
-                exchange_id: r.exchange_id,
-                next_id: r.next_id,
-                reply: Ok(crate::encode_host_reply(&kind, provider_success(list)?)?),
-            }));
-        },
-        Packet::HostReplyV4(ReplyV4 {
-            exchange_id,
-            next_id,
-            reply: AnswerV4::Service(s),
-        }) => {
-            return Ok(Host::HostReply(v::HostReply {
-                exchange_id,
-                next_id,
-                reply: Ok(s.raw()?),
-            }))
-        },
-        Packet::HostReplyV4(ReplyV4 {
-            exchange_id,
-            next_id,
-            reply: AnswerV4::Previous(reply),
-        })
-        | Packet::HostReplyV3(ReplyV3 {
-            exchange_id,
-            next_id,
-            reply,
-        }) => {
-            return Ok(Host::HostReply(v::HostReply {
-                exchange_id,
-                next_id,
-                reply: match reply {
-                    AnswerV3::Other(Answer::Ok(s)) => Ok(json(s.value)?),
-                    AnswerV3::Other(Answer::Err(e)) => Err(e.into()),
-                    AnswerV3::Configuration(s) => Ok(s.raw()?),
-                },
-            }))
-        },
-        Packet::ControlSuccess(r) => {
-            return Ok(Host::HostReply(v::HostReply {
-                exchange_id: r.exchange_id,
-                next_id: r.next_id,
-                reply: Ok(control_json(&r.value.guest()?)?),
-            }))
-        },
-        Packet::HostReplyV2(r) => {
-            return Ok(Host::HostReply(v::HostReply {
-                exchange_id: r.exchange_id,
-                next_id: r.next_id,
-                reply: match r.reply {
-                    Answer::Ok(success) => Ok(json(success.value)?),
-                    Answer::Err(s) => Err(s.into()),
-                },
-            }))
-        },
-        Packet::HostReply(r) => {
-            return Ok(Host::HostReply(v::HostReply {
-                exchange_id: r.exchange_id,
-                next_id: r.next_id,
-                reply: match r.reply {
-                    Reply::Ok(value) => Ok(data(value)?),
-                    Reply::Err(s) => Err(s.into()),
-                },
-            }))
-        },
         Packet::Load(l) => (
             l.call,
             Op::Load(v::Load {
@@ -819,18 +566,6 @@ fn host_message(packet: Packet<'_>) -> Result<Host> {
                 payload: m.payload.into(),
             }),
         ),
-        Packet::UpdateV3(d) => (d.call, d.event.guest(false)?),
-        Packet::UpdateV4(d) => (d.call, d.event.guest(false)?),
-        Packet::UpdateV5(d) => (d.call, d.event.guest(false)?),
-        Packet::EventV3(d) => (d.call, d.event.guest(true)?),
-        Packet::EventV4(d) => (d.call, d.event.guest(true)?),
-        Packet::UpdateV6(d) => (d.call, d.event.guest(false)?),
-        Packet::EventV6(d) => (d.call, d.event.guest(true)?),
-        Packet::UpdateV7(d) => (d.call, d.event.guest(false)?),
-        Packet::EventV7(d) => (d.call, d.event.guest(true)?),
-        Packet::EventV5(d) => (d.call, d.event.guest(true)?),
-        Packet::UpdateV2(d) => (d.call, Op::Update(event(d.event)?)),
-        Packet::EventV2(d) => (d.call, Op::Event(event(d.event)?)),
         Packet::DescribeV2(d) => (
             d.call,
             Op::DescribeMap {
@@ -868,18 +603,6 @@ fn host_message(packet: Packet<'_>) -> Result<Host> {
                 request: json(d.request)?,
             }),
         ),
-        Packet::Update(d) => (
-            d.call,
-            Op::Update(v::Event {
-                event: data(d.payload)?,
-            }),
-        ),
-        Packet::Event(d) => (
-            d.call,
-            Op::Event(v::Event {
-                event: data(d.payload)?,
-            }),
-        ),
         Packet::Describe(d) => (
             d.call,
             Op::Describe(v::Configuration {
@@ -904,7 +627,6 @@ fn host_message(packet: Packet<'_>) -> Result<Host> {
                 request: data(d.payload)?,
             }),
         ),
-        _ => bail!("expected host packet"),
     };
     Ok(Host::Call(v::Call {
         exchange_id: c.exchange_id,
@@ -929,52 +651,23 @@ impl Negotiated {
         let f = match message {
             Runner::Ready(_) => bail!("Ready must use JSON"),
             Runner::HostCall(c) => {
-                if self.individual() {
-                    let command = match callback::individual_raw(c.command.clone())? {
-                        Request::Raw(value) => {
-                            return self.raw_request(
-                                c.exchange_id,
-                                c.actor.as_ref(),
-                                c.permission_id.as_deref(),
-                                &value,
-                            )
-                        },
-                        Request::Typed(command) => command,
-                    };
-                    return self.request(
-                        c.exchange_id,
-                        c.actor.as_ref(),
-                        c.permission_id.as_deref(),
-                        &command,
-                        false,
-                    );
-                }
-                if raw_kind(&c.command).is_some_and(|kind| self.typed_call_supported(kind)) {
-                    check_raw_command(&c.command)?;
-                    return self.typed_call(
-                        c.exchange_id,
-                        c.actor.as_ref(),
-                        c.permission_id.as_deref(),
-                        &crate::decode_command(c.command.clone())?,
-                    );
-                }
-                if let Some(kind) = raw_kind(&c.command).filter(|kind| Control::covers(*kind))
-                    && self.controls()?
-                {
-                    return self.control(
-                        c.exchange_id,
-                        c.actor.as_ref(),
-                        c.permission_id.as_deref(),
-                        &raw_control(kind, c.command.clone())?,
-                    );
-                }
-                check_runner_target(message)?;
-                return self.callback(
+                let command = match callback::individual_raw(c.command.clone())? {
+                    Request::Raw(value) => {
+                        return self.raw_request(
+                            c.exchange_id,
+                            c.actor.as_ref(),
+                            c.permission_id.as_deref(),
+                            &value,
+                        )
+                    },
+                    Request::Typed(command) => command,
+                };
+                return self.request(
                     c.exchange_id,
                     c.actor.as_ref(),
                     c.permission_id.as_deref(),
-                    &Model::raw(&c.command)?,
-                    &opaque(&c.command)?,
+                    &command,
+                    false,
                 );
             },
             Runner::Finished(f) => f,
@@ -1016,248 +709,73 @@ impl Negotiated {
                 v::Suffix::Unchanged => None,
             },
         });
-        let text;
-        let packet = if self.individual() || self.has(4, 2) {
-            let value = match &f.value {
-                Ok(v::Value::Unit) => Outcome::Unit(()),
-                Ok(v::Value::Frame(s)) => Outcome::Frame(s),
-                Ok(v::Value::Unchanged) => Outcome::Unchanged(()),
-                Ok(v::Value::Status(s)) => Outcome::Status(s.finished),
-                Ok(v::Value::Pane(pane)) => {
-                    Outcome::Pane(pane.as_bool().context("expected pane boolean")?)
-                },
-                Ok(v::Value::WorkerNames(names)) => {
-                    Outcome::Names(names.iter().map(String::as_str).collect())
-                },
-                Ok(v::Value::Names(names)) => Outcome::Names(
-                    names
-                        .as_array()
-                        .context("expected worker names")?
-                        .iter()
-                        .map(|n| n.as_str().context("expected worker name"))
-                        .collect::<Result<_>>()?,
-                ),
-                Err(s) => Outcome::Error(s),
-            };
-            let terminal = Terminal {
-                exchange_id,
-                value,
-                render_requested,
-                loaded,
-                output,
-                diagnostics,
-                busy,
-                worker_init,
-                error_detail,
-                edit,
-            };
-            if self.individual() {
-                let id = match terminal.value {
-                    Outcome::Unit(_) => 30,
-                    Outcome::Frame(_) => 31,
-                    Outcome::Unchanged(_) => 32,
-                    Outcome::Status(_) => 33,
-                    Outcome::Pane(_) => 34,
-                    Outcome::Names(_) => 35,
-                    Outcome::Error(_) => 36,
-                };
-                return self.message(id, IndividualBody::Finished(terminal));
-            }
-            Packet::FinishedV2(terminal)
-        } else {
-            let value = match &f.value {
-                Ok(v::Value::Unit) => Completion::Unit(()),
-                Ok(v::Value::Frame(s)) => Completion::Frame(s),
-                Ok(v::Value::Unchanged) => Completion::Unchanged(()),
-                Ok(v::Value::Status(s)) => Completion::Status(s.finished),
-                Ok(v::Value::Pane(pane)) => {
-                    text = opaque(pane)?;
-                    Completion::Pane(Json(&text))
-                },
-                Ok(v::Value::WorkerNames(names)) => {
-                    text = opaque(names)?;
-                    Completion::Names(Json(&text))
-                },
-                Ok(v::Value::Names(names)) => {
-                    text = opaque(names)?;
-                    Completion::Names(Json(&text))
-                },
-                Err(s) => Completion::Error(s),
-            };
-            Packet::Finished(Finished {
-                exchange_id,
-                value,
-                render_requested,
-                loaded,
-                output,
-                diagnostics,
-                busy,
-                worker_init,
-                error_detail,
-                edit,
-            })
+        let value = match &f.value {
+            Ok(v::Value::Unit) => Outcome::Unit(()),
+            Ok(v::Value::Frame(s)) => Outcome::Frame(s),
+            Ok(v::Value::Unchanged) => Outcome::Unchanged(()),
+            Ok(v::Value::Status(s)) => Outcome::Status(s.finished),
+            Ok(v::Value::Pane(pane)) => {
+                Outcome::Pane(pane.as_bool().context("expected pane boolean")?)
+            },
+            Ok(v::Value::WorkerNames(names)) => {
+                Outcome::Names(names.iter().map(String::as_str).collect())
+            },
+            Ok(v::Value::Names(names)) => Outcome::Names(
+                names
+                    .as_array()
+                    .context("expected worker names")?
+                    .iter()
+                    .map(|n| n.as_str().context("expected worker name"))
+                    .collect::<Result<_>>()?,
+            ),
+            Err(s) => Outcome::Error(s),
         };
-        self.encode(RunnerToHost, &packet)
+        let terminal = Terminal {
+            exchange_id,
+            value,
+            render_requested,
+            loaded,
+            output,
+            diagnostics,
+            busy,
+            worker_init,
+            error_detail,
+            edit,
+        };
+        let id = match terminal.value {
+            Outcome::Unit(_) => 30,
+            Outcome::Frame(_) => 31,
+            Outcome::Unchanged(_) => 32,
+            Outcome::Status(_) => 33,
+            Outcome::Pane(_) => 34,
+            Outcome::Names(_) => 35,
+            Outcome::Error(_) => 36,
+        };
+        self.message(id, IndividualBody::Finished(terminal))
     }
 }
 
-fn previous_command(command: RequestV3<'_>, typed_services: bool) -> Result<v::Json> {
-    match command {
-        RequestV3::Configuration(command) => crate::encode_command(command.guest()?),
-        RequestV3::Other(other) => {
-            let command = json(other.command)?;
-            ensure!(
-                !raw_kind(&command).is_some_and(|k| ConfigCommand::supports(k)
-                    || (typed_services && ServiceCommand::supports(k))),
-                "expected typed command"
-            );
-            ensure!(
-                Model::raw(&command)? == other.model,
-                "mismatched reply model"
-            );
-            Ok(command)
-        },
-    }
-}
-
-pub(super) fn runner_message(packet: Packet<'_>) -> Result<Runner> {
-    let (
-        exchange_id,
-        value,
-        render_requested,
-        loaded,
-        output,
-        diagnostics,
-        busy,
-        worker_init,
-        error_detail,
-        edit,
-    ) = match packet {
-        Packet::HostCallV5(c) => {
-            let provider = match c.command.checked()? {
-                RequestV5::Previous(command) => {
-                    return runner_message(Packet::HostCallV4(CallV4 {
-                        exchange_id: c.exchange_id,
-                        actor: c.actor,
-                        permission_id: c.permission_id,
-                        command,
-                    }))
-                },
-                RequestV5::RegisterAgentProvider(provider) => provider,
-            };
-            return Ok(Runner::HostCall(v::HostCall {
-                exchange_id: c.exchange_id,
-                actor: c.actor.map(|s| s.map(owned)),
-                permission_id: c.permission_id.map(str::to_owned),
-                command: registration(provider)?,
-            }));
-        },
-        Packet::HostCallV4(c) => {
-            let command = match c.command {
-                RequestV4::Service(s) => crate::encode_command(s.guest()?)?,
-                RequestV4::Previous(command) => previous_command(command, true)?,
-            };
-            return Ok(Runner::HostCall(v::HostCall {
-                exchange_id: c.exchange_id,
-                actor: c.actor.map(|s| s.map(owned)),
-                permission_id: c.permission_id.map(str::to_owned),
-                command,
-            }));
-        },
-        Packet::ControlCall(c) => {
-            return Ok(Runner::HostCall(v::HostCall {
-                exchange_id: c.exchange_id,
-                actor: c.actor.map(|s| s.map(owned)),
-                permission_id: c.permission_id.map(str::to_owned),
-                command: crate::encode_command(c.command.decode(c.model)?)?,
-            }))
-        },
-        Packet::HostCallV3(c) => {
-            let command = previous_command(c.command, false)?;
-            return Ok(Runner::HostCall(v::HostCall {
-                exchange_id: c.exchange_id,
-                actor: c.actor.map(|s| s.map(owned)),
-                permission_id: c.permission_id.map(str::to_owned),
-                command,
-            }));
-        },
-        Packet::HostCallV2(c) => {
-            let command = json(c.command)?;
-            ensure!(Model::raw(&command)? == c.model, "mismatched reply model");
-            return Ok(Runner::HostCall(v::HostCall {
-                exchange_id: c.exchange_id,
-                actor: c.actor.map(|s| s.map(owned)),
-                permission_id: c.permission_id.map(str::to_owned),
-                command,
-            }));
-        },
-        Packet::HostCall(c) => {
-            return Ok(Runner::HostCall(v::HostCall {
-                exchange_id: c.exchange_id,
-                actor: c.actor.map(|s| s.map(owned)),
-                permission_id: c.permission_id.map(str::to_owned),
-                command: data(c.command)?,
-            }))
-        },
-        Packet::FinishedV2(f) => {
-            let value = match f.value {
-                Outcome::Unit(()) => Ok(v::Value::Unit),
-                Outcome::Frame(s) => Ok(v::Value::Frame(s.into())),
-                Outcome::Unchanged(()) => Ok(v::Value::Unchanged),
-                Outcome::Status(finished) => Ok(v::Value::Status(v::Status { finished })),
-                Outcome::Pane(b) => Ok(v::Value::Pane(b.into())),
-                Outcome::Names(names) => Ok(v::Value::WorkerNames(
-                    names.into_iter().map(str::to_owned).collect(),
-                )),
-                Outcome::Error(s) => Err(s.to_owned()),
-            };
-            (
-                f.exchange_id,
-                value,
-                f.render_requested,
-                f.loaded,
-                f.output,
-                f.diagnostics,
-                f.busy,
-                f.worker_init,
-                f.error_detail,
-                f.edit,
-            )
-        },
-        Packet::Finished(f) => {
-            let value = match f.value {
-                Completion::Unit(()) => Ok(v::Value::Unit),
-                Completion::Frame(s) => Ok(v::Value::Frame(s.into())),
-                Completion::Unchanged(()) => Ok(v::Value::Unchanged),
-                Completion::Status(finished) => Ok(v::Value::Status(v::Status { finished })),
-                Completion::Pane(b) => Ok(v::Value::Pane(json(b)?)),
-                Completion::Names(names) => Ok(v::Value::Names(json(names)?)),
-                Completion::Error(s) => Err(s.to_owned()),
-            };
-            (
-                f.exchange_id,
-                value,
-                f.render_requested,
-                f.loaded,
-                f.output,
-                f.diagnostics,
-                f.busy,
-                f.worker_init,
-                f.error_detail,
-                f.edit,
-            )
-        },
-        _ => bail!("expected runner packet"),
+pub(super) fn finished(f: Terminal<'_>) -> Result<v::Finished> {
+    let value = match f.value {
+        Outcome::Unit(()) => Ok(v::Value::Unit),
+        Outcome::Frame(s) => Ok(v::Value::Frame(s.into())),
+        Outcome::Unchanged(()) => Ok(v::Value::Unchanged),
+        Outcome::Status(finished) => Ok(v::Value::Status(v::Status { finished })),
+        Outcome::Pane(b) => Ok(v::Value::Pane(b.into())),
+        Outcome::Names(names) => Ok(v::Value::WorkerNames(
+            names.into_iter().map(str::to_owned).collect(),
+        )),
+        Outcome::Error(s) => Err(s.to_owned()),
     };
-    Ok(Runner::Finished(v::Finished {
-        exchange_id,
+    Ok(v::Finished {
+        exchange_id: f.exchange_id,
         value,
-        render_requested,
-        loaded,
-        output: output.to_owned().into(),
-        diagnostics: diagnostics.to_owned().into(),
-        busy,
-        worker_init: worker_init.map(|w| v::WorkerInit {
+        render_requested: f.render_requested,
+        loaded: f.loaded,
+        output: f.output.to_owned().into(),
+        diagnostics: f.diagnostics.to_owned().into(),
+        busy: f.busy,
+        worker_init: f.worker_init.map(|w| v::WorkerInit {
             phase: if w.bind {
                 v::Phase::Bind
             } else {
@@ -1268,7 +786,7 @@ pub(super) fn runner_message(packet: Packet<'_>) -> Result<Runner> {
                 diagnostics: w.diagnostics.to_owned().into(),
             },
         }),
-        error_detail: error_detail.map(|d| match d {
+        error_detail: f.error_detail.map(|d| match d {
             ErrorDetail::Entry(()) => v::ErrorDetail::Entry,
             ErrorDetail::EvalLimit(()) => v::ErrorDetail::EvalLimit,
             ErrorDetail::Setup(causes) => {
@@ -1280,7 +798,8 @@ pub(super) fn runner_message(packet: Packet<'_>) -> Result<Runner> {
                 Origin::Bind(()) => v::Origin::Bind,
             }),
         }),
-        edit: edit
+        edit: f
+            .edit
             .map(|e| -> Result<_> {
                 Ok(v::Edit {
                     written: e.written.try_into().context("log length")?,
@@ -1291,5 +810,5 @@ pub(super) fn runner_message(packet: Packet<'_>) -> Result<Runner> {
                 })
             })
             .transpose()?,
-    }))
+    })
 }

@@ -11,12 +11,7 @@ import sys
 # understand the newer Load, Finished and callback protocols.
 IDENTITIES = {
     (1, 1): "c601b8b1c8c7584b283983cba5f147866508de3a128749b69bfa1b9b37d8c188",
-    (2, 4): "9923a7923b9437ec853f144009b8109716b89bddf5b174ec8cdf556a06652740",
-    (3, 4): "efae70fb567d304d39973709c07a1240e61e4fcd4e6b8cfe314ad4c6e243b17c",
-    (4, 2): "26c3a7f5878798a1e61d052474c425c8e2b3b72650ef46e373258aabe14fa937",
     (5, 2): "d27fc70047123a4401169d0b76355975b59ea74e181e6569f88c50fde02894ad",
-    (6, 3): "0a35ef751a2dcf3e6464211e5dfee5304c572eb45f329d0121ba7f4a0e4ba133",
-    (6, 4): "f33d7668e9b8433c747ee1ed67fdd86855f47f1fd410693a85f5cf8e4de367e4",
     (7, 1): "32376bfd20d54865f3a45c370899e51156cb0cbc55a56394c894862eb4173e83",
     (8, 1): "54ad41fbc12c023cfcc0f63b6727e01a218509a93213167ba9c81f8b50250028",
     (9, 1): "f2ce56629b0c0ad6d5f67ef3c199814c1cfb7f95053513e879ba7be2953f26a9",
@@ -74,17 +69,11 @@ def empty_fields():
 
 
 def exchange(host, version):
-    revisions = {1: 1, 2: 4, 3: 4, 4: 2, 5: 2, 6: version,
-                 7: 1, 8: 1, 9: 1, 10: 1, 11: 1, 12: 1}
-    individual = version <= 2
-    if individual:
-        revisions = {1: 1, 5: 2, 7: 1, 8: 1, 9: 1, 10: 1, 11: 1, 12: 1,
-                     30: 1, 33: 1, 36: 1, 105: version, 109: 1,
-                     1014: 1, 2014: 1, 3014: 1}
-    capabilities = ["yinz-postcard/1"]
-    if individual:
-        capabilities.append("yinz-postcard-messages/1")
-    offer = "PostcardMessages" if individual else "PostcardOffer"
+    revisions = {1: 1, 5: 2, 7: 1, 8: 1, 9: 1, 10: 1, 11: 1, 12: 1,
+                 30: 1, 33: 1, 36: 1, 105: version, 109: 1,
+                 1014: 1, 2014: 1, 3014: 1}
+    capabilities = ["yinz-postcard/1", "yinz-postcard-messages/1"]
+    offer = "PostcardMessages"
     inventory = dict(exchange_id=1, envelope=1, revisions=[
         dict(id=k, revision=v, required=k < 100, identity=IDENTITIES[k, v])
         for k, v in revisions.items()
@@ -120,7 +109,7 @@ def exchange(host, version):
             assert received == data, (received.hex(), data.hex())
 
     def finished(grant, loaded):
-        frame(2, 30 if individual else 4, bytes([grant, 0, 0, loaded]) + bytes(6))
+        frame(2, 30, bytes([grant, 0, 0, loaded]) + bytes(6))
 
     def call(grant):
         return bytes([grant, 7, 1, 2, 0, 0, 0])
@@ -130,30 +119,21 @@ def exchange(host, version):
     finished(2, False)
     frame(1, 5, call(3) + bytes([0, 1]))
     finished(3, True)
-    if version in (1, 3):
+    if version == 1:
         panes = [pane_v1(0, 4, "alpha"), pane_v1(1, 4, "beta"), pane_v1(0, 9, "gamma")]
     else:
         panes = [pane_v2(0, 4, "alpha", "A"), pane_v2(1, 4, "beta", None),
                  pane_v2(0, 9, "gamma", "Last")]
-    if individual:
-        # PaneUpdate/1 is a bare manifest. Revision 2 carries native event tags.
-        tags = b"" if version == 1 else bytes([0, 0])
-        frame(1, 105, call(4) + tags + bytes([1, 5, 3]) + b"".join(panes))
-        # Actor, no permission ID, (2014,1), (3014,1), no completions,
-        # direct command 1. The success echoes command 1014.
-        frame(2, 1014, bytes([4, 1, 1, 2, 0, 0, 222, 15, 1, 198, 23, 1, 0, 0, 1]))
-        frame(1, 2014, bytes([4, 5, 246, 7, 0, 1]) + text("1.0"))
-        finished(5, True)
-        # Same Update stream, Timer 0.25 as varint f64 bits.
-        frame(1, 109, call(6) + bytes([0, 1, 11]) + bytes.fromhex("80808080808080e83f"))
-        finished(6, True)
-        return
-    frame(1, 6, call(4) + bytes([0, 1, 5, 3]) + b"".join(panes))
-    # Explicit actor 2 and a revision 4 model-bound callback.
-    frame(2, 2, bytes([4, 1, 1, 2, 0, 0, 0, 0, 2]) + text('"GetYinzVersion"'))
-    frame(1, 3, bytes([4, 5, 0, 0, 0, 2]) + text('"1.0"'))
+    # PaneUpdate/1 is a bare manifest. Revision 2 carries native event tags.
+    tags = b"" if version == 1 else bytes([0, 0])
+    frame(1, 105, call(4) + tags + bytes([1, 5, 3]) + b"".join(panes))
+    # Actor, no permission ID, (2014,1), (3014,1), no completions,
+    # direct command 1. The success echoes command 1014.
+    frame(2, 1014, bytes([4, 1, 1, 2, 0, 0, 222, 15, 1, 198, 23, 1, 0, 0, 1]))
+    frame(1, 2014, bytes([4, 5, 246, 7, 0, 1]) + text("1.0"))
     finished(5, True)
-    frame(1, 7, call(6))
+    # Same Update stream, Timer 0.25 as varint f64 bits.
+    frame(1, 109, call(6) + bytes([0, 1, 11]) + bytes.fromhex("80808080808080e83f"))
     finished(6, True)
 
 

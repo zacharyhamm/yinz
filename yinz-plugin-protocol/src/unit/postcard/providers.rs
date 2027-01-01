@@ -7,8 +7,7 @@ use yinz_types::{
     data::{CommandType, Event, PluginCommand},
 };
 
-/// The provider in the frozen frames. Changing it changes their bytes.
-pub(super) fn frozen_provider() -> AgentProvider {
+fn frozen_provider() -> AgentProvider {
     serde_json::from_value(v1::json!({
         "kind": "env-agent",
         "executable": "env-agent",
@@ -48,17 +47,6 @@ fn plain() -> AgentProvider {
     let descriptions = &provider.launch.permission_descriptions;
     assert_eq!(descriptions.keys().collect::<Vec<_>>(), ["ask"]);
     provider
-}
-
-fn original(keep: impl Fn(u64, u64) -> bool) -> Result<Codec> {
-    let host = handshake();
-    let mut offer: v1::Json = CODEC.read_json(&mut host.offer()?.as_slice())?;
-    offer["PostcardOffer"]["revisions"]
-        .as_array_mut()
-        .unwrap()
-        .retain(|r| keep(r["id"].as_u64().unwrap(), r["revision"].as_u64().unwrap()));
-    let (_, runner) = host.respond(&CODEC.encode_json(&offer)?)?;
-    Ok(Codec::Postcard(runner.unwrap()))
 }
 
 fn session() -> v1::Session {
@@ -105,21 +93,10 @@ fn delivered(codec: &Codec, message: &HostMessage) -> Result<Event> {
 
 /// Each codec and whether it carries the templates in calls, replies and events.
 fn codecs() -> Result<Vec<(Codec, bool)>> {
-    let mut codecs = vec![
+    Ok(vec![
         (messages(|_, _| true)?, true),
         (messages(|_, revision| revision == 1)?, false),
-        (original(|_, _| true)?, true),
-    ];
-    for last in 1..=6 {
-        let calls = last.min(4);
-        codecs.push((
-            original(move |id, revision| {
-                revision <= if matches!(id, 2 | 3) { calls } else { last }
-            })?,
-            false,
-        ));
-    }
-    Ok(codecs)
+    ])
 }
 
 #[test]
@@ -249,33 +226,6 @@ fn a_registration_that_would_lose_one_new_field_is_refused() -> Result<()> {
             }
         }
     }
-    Ok(())
-}
-
-#[test]
-fn provider_environment_uses_one_encoding_per_revision() -> Result<()> {
-    // A provider without templates is not an excuse to use the previous tag.
-    let n = negotiate_revision(2, 5);
-    let command = PluginCommand::RegisterAgentProvider(plain());
-    let packet = Packet::HostCallV5(CallV5 {
-        exchange_id: 3,
-        actor: Some(None),
-        permission_id: None,
-        command: RequestV5::Previous(RequestV4::Service(Box::new(ServiceCommand::project(
-            &command,
-        )?))),
-    });
-    let frame = n.encode(RunnerToHost, &packet)?;
-    assert!(Codec::Postcard(n).decode_response(&frame[4..]).is_err());
-
-    let list = Event::AgentProvidersChanged(vec![plain()]);
-    let n = negotiate_revision(6, 7);
-    let packet = Packet::UpdateV7(DeliveryV7 {
-        call: call(),
-        event: EventV7::Previous(EventV6::project(&list)?),
-    });
-    let frame = n.encode(HostToRunner, &packet)?;
-    assert!(Codec::Postcard(n).decode_host(&frame[4..]).is_err());
     Ok(())
 }
 

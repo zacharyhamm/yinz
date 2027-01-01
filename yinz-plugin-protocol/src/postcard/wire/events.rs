@@ -436,39 +436,6 @@ pub use panes::*;
 mod reports;
 pub use reports::*;
 
-macro_rules! delivery {
-    ($delivery:ident, $body:ident, $manifest:ident) => {
-        variants!($body<'a> {
-            PaneUpdate($manifest<'a>), Report(Box<Report<'a>>), Legacy(Json<'a>)
-        });
-        record!($delivery { call: Call<'a>, event: $body<'a> });
-        impl<'a> $body<'a> {
-            pub(in crate::postcard) fn project(event: &'a Event) -> Result<Self> {
-                match event {
-                    Event::PaneUpdate(m) => Ok(Self::PaneUpdate($manifest::project(m)?)),
-                    _ => Ok(Self::Report(Box::new(Report::project(event)?))),
-                }
-            }
-            pub(in crate::postcard) fn guest(self, worker: bool) -> Result<crate::v1::Operation> {
-                use crate::v1::{self as v, Operation as Op};
-                let event = Box::new(match self {
-                    Self::PaneUpdate(m) => Event::PaneUpdate(m.guest()?),
-                    Self::Report(r) => r.guest()?,
-                    Self::Legacy(json) => {
-                        let event = v::literal::parse(json.0).context("read legacy event")?;
-                        ensure!(legacy_event(&event), "unexpected legacy event");
-                        let delivery = v::Event { event };
-                        return Ok(if worker { Op::Event(delivery) } else { Op::Update(delivery) });
-                    }
-                });
-                Ok(if worker { Op::WorkerEvent { event } } else { Op::ParentUpdate { event } })
-            }
-        }
-    };
-}
-delivery!(DeliveryV3, EventV3, ManifestV1);
-delivery!(DeliveryV4, EventV4, ManifestV2);
-
 pub(in crate::postcard) fn legacy_event(value: &serde_json::Value) -> bool {
     let Some(fields) = value.as_object().filter(|m| m.len() == 1) else {
         return false;
@@ -528,4 +495,4 @@ mod providers;
 mod services;
 pub use providers::*;
 pub(in crate::postcard) use services::LOST_FIELDS;
-pub use services::{AnswerV4, CallV4, ReplyV4, RequestV4, ServiceCommand, ServiceSuccess};
+pub use services::{ServiceCommand, ServiceSuccess};

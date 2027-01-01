@@ -729,7 +729,7 @@ impl PluginProcess {
         crate::reply_verifier::register(&env);
         env.runner = runtime.ready().cloned();
         let withheld_actions = withheld_actions(&env);
-        let typed_events = runtime.typed_events(worker.is_some());
+        let typed_events = runtime.typed_events();
         for capability in required {
             env.require_startup_capability(capability)?;
         }

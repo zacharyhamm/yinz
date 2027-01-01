@@ -12,39 +12,31 @@ fn postcard_dispatch_only_expands_the_registry_on_inspection() {
     };
     use yinz_types::data::Event;
 
-    let [families, messages] = [false, true].map(|individual| {
-        let mut ready = v1::Ready::fixture();
-        ready.capabilities.push(CAPABILITY.into());
-        if individual {
-            ready.capabilities.push(MESSAGE_CAPABILITY.into());
-        }
-        let host = Handshake::after_ready(&ready).unwrap();
-        let (response, runner) = host.respond(&host.offer().unwrap()).unwrap();
-        let codec = Codec::Postcard(host.accept(&response).unwrap().unwrap());
-        let update = HostMessage::Call(v1::Call {
-            exchange_id: 3,
-            generation: 1,
-            actor: Some(v1::Actor {
-                id: 1,
-                generation: None,
-            }),
-            entry: v1::Entry::Enter,
-            group: v1::Group::Start,
-            operation: Operation::ParentUpdate {
-                event: Box::new(Event::InputReceived),
-            },
-        });
-        let frame = codec.encode_host(&update).unwrap();
-        assert_eq!(codec.decode_host(&frame[HEADER_LEN..]).unwrap(), update);
-        runner.unwrap()
+    let mut ready = v1::Ready::fixture();
+    ready.capabilities.push(CAPABILITY.into());
+    ready.capabilities.push(MESSAGE_CAPABILITY.into());
+    let host = Handshake::after_ready(&ready).unwrap();
+    let (response, runner) = host.respond(&host.offer().unwrap()).unwrap();
+    let codec = Codec::Postcard(host.accept(&response).unwrap().unwrap());
+    let update = HostMessage::Call(v1::Call {
+        exchange_id: 3,
+        generation: 1,
+        actor: Some(v1::Actor {
+            id: 1,
+            generation: None,
+        }),
+        entry: v1::Entry::Enter,
+        group: v1::Group::Start,
+        operation: Operation::ParentUpdate {
+            event: Box::new(Event::InputReceived),
+        },
     });
+    let frame = codec.encode_host(&update).unwrap();
+    assert_eq!(codec.decode_host(&frame[HEADER_LEN..]).unwrap(), update);
+    let messages = runner.unwrap();
     assert!(LazyLock::get(&REGISTRY).is_none());
     assert!(LazyLock::get(&MESSAGES).is_none());
 
-    assert!(families
-        .entries()
-        .any(|e| e.id == 6 && !e.layout.is_empty()));
-    assert!(LazyLock::get(&MESSAGES).is_none());
     assert!(messages
         .entries()
         .any(|e| e.name == "Update.InputReceived" && !e.layout.is_empty()));

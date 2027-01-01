@@ -289,7 +289,7 @@ mod fixture_tests {
             assert_eq!(ready.capabilities, ["render", PROVIDER_FIELDS]);
         }
         assert_eq!(client.codec(), if binary { CAPABILITY } else { "json/1" });
-        assert_eq!(client.typed_events(false), binary);
+        assert_eq!(client.typed_events(), binary);
         let initialized = client
             .group()
             .initialize(

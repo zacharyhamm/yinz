@@ -1,17 +1,8 @@
-//! Revision 4 keeps the revision 3 families and binds each new command
-//! to its own success tag, even where several commands return unit.
+//! Each service command has its own success tag, even for unit results.
 use super::*;
 use crate::{LaunchReply, TypedReply};
 use d::{CommandType, PluginCommand};
 use yinz_types::{pick, project_config};
-
-record!(CallV4 {
-    exchange_id: u64, actor: Option<Option<Actor<'a>>>, permission_id: Option<&'a str>,
-    command: RequestV4<'a>
-});
-variants!(RequestV4<'a> { Previous(RequestV3<'a>), Service(Box<ServiceCommand<'a>>) });
-record!(ReplyV4 { exchange_id: u64, next_id: u64, reply: AnswerV4<'a> });
-variants!(AnswerV4<'a> { Previous(AnswerV3<'a>), Service(Box<ServiceSuccess<'a>>) });
 
 pub(in crate::postcard) const LOST_FIELDS: &str =
     "this Yinz version cannot receive newer agent provider fields; update Yinz or remove \
@@ -193,6 +184,7 @@ macro_rules! replies {
                 }
                 Ok((kind, reply))
             }
+            #[cfg(feature = "test-support")]
             pub(in crate::postcard) fn raw(self) -> Result<serde_json::Value> {
                 let (kind, reply) = self.guest()?;
                 crate::encode_host_reply(&kind, reply)

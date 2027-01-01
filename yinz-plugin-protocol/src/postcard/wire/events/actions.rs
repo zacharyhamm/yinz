@@ -599,7 +599,6 @@ variants!(EventV5<'a> {
     ModeUpdate(Box<ModeV1<'a>>), InitialKeybinds(BindingsV1<'a>),
     UserAction(Box<UserAction<'a>>), ActionComplete(Box<ActionComplete<'a>>)
 });
-record!(DeliveryV5 { call: Call<'a>, event: EventV5<'a> });
 
 // Bound recursive native inputs before Serde, cloning, or projection. The
 // wire reader independently bounds nested containers and counts on receipt.
@@ -729,7 +728,7 @@ impl<'a> EventV5<'a> {
         })
     }
     pub(in crate::postcard) fn guest(self, worker: bool) -> Result<crate::v1::Operation> {
-        use crate::v1::{self as v, Operation as Op};
+        use crate::v1::Operation as Op;
         let event = Box::new(match self {
             Self::PaneUpdate(m) => Event::PaneUpdate(m.guest()?),
             Self::Report(r) => r.guest()?,
@@ -744,19 +743,7 @@ impl<'a> EventV5<'a> {
             Self::ActionComplete(a) => {
                 Event::ActionComplete(a.action.guest()?, a.pane_id.guest()?, a.context.guest()?)
             },
-            Self::PluginDataChanged(json) => {
-                let event = v::literal::parse(json.0).context("read data event")?;
-                ensure!(
-                    legacy_event(&event) && event.get("PluginDataChanged").is_some(),
-                    "expected data event"
-                );
-                let delivery = v::Event { event };
-                return Ok(if worker {
-                    Op::Event(delivery)
-                } else {
-                    Op::Update(delivery)
-                });
-            },
+            Self::PluginDataChanged(_) => anyhow::bail!("expected typed data event"),
         });
         Ok(if worker {
             Op::WorkerEvent { event }

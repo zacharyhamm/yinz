@@ -226,21 +226,16 @@ fn every_service_pair_matches_v1_in_both_sdk_views() -> Result<()> {
     let cases = pairs();
     for codec in [
         Codec::Json,
-        peer(|_, r| r <= 1),
-        peer(|_, r| r <= 2),
-        peer(|_, r| r <= 3),
-        peer(|id, r| !matches!(id, 2 | 3) || r <= 4),
-        peer(|_, _| true),
+        messages(|_, r| r == 1)?,
+        messages(|_, _| true)?,
     ] {
-        let native = matches!(&codec, Codec::Postcard(n) if n.at_least(2, 4));
-        let latest = matches!(&codec, Codec::Postcard(n) if n.has(2, 5));
+        let native = matches!(codec, Codec::Postcard(_));
         for (index, (input, output)) in cases.iter().enumerate() {
             let command =
                 crate::decode_command(input.clone()).with_context(|| format!("case {index}"))?;
             let kind = CommandType::from(&command);
             let answer = || crate::decode_typed_reply(&kind, output.clone());
             let canonical = crate::encode_host_reply(&kind, answer()?)?;
-            let tag = if index >= 48 { 12 } else { index as u8 };
             for raw in [false, true] {
                 let call = callback_request(&command, raw)?;
                 crate::encode::REJECT_PROJECTION.set(native);
@@ -248,13 +243,8 @@ fn every_service_pair_matches_v1_in_both_sdk_views() -> Result<()> {
                 crate::encode::REJECT_PROJECTION.set(false);
                 let (sent, frame) = result.with_context(|| kind.to_string())?;
                 if native {
-                    let tags: &[u8] = match kind {
-                        CommandType::RegisterAgentProvider if latest => &[1],
-                        _ if latest => &[0, 1, tag],
-                        _ => &[1, tag],
-                    };
-                    assert!(frame[BODY + 4..].starts_with(tags), "{kind}");
-                    assert!(matches!(sent.command,ExpectedReply::Service(k) if k==kind));
+                    assert_eq!(&frame[6..8], &messages::command_id(kind).to_be_bytes());
+                    assert!(matches!(sent.command,ExpectedReply::Individual(k) if k==kind));
                 }
                 let Response::HostCall(call) = codec.decode_response(&frame[4..])? else {
                     panic!()
@@ -266,13 +256,10 @@ fn every_service_pair_matches_v1_in_both_sdk_views() -> Result<()> {
                 );
                 let reply = codec.encode_success(3, 4, Granted::new(kind, answer()?)?)?;
                 if native {
-                    let tags: &[u8] = match kind {
-                        CommandType::RegisterAgentProvider if latest => &[1],
-                        CommandType::GetAgentProviders if latest => &[2],
-                        _ if latest => &[0, 1, tag],
-                        _ => &[1, tag],
-                    };
-                    assert!(reply[BODY + 2..].starts_with(tags), "{kind}");
+                    assert_eq!(
+                        &reply[6..8],
+                        &(messages::command_id(kind) + messages::SUCCESS).to_be_bytes()
+                    );
                 }
                 let response = codec
                     .decode_answer(&reply[4..], &sent.command)?
@@ -293,46 +280,45 @@ fn every_service_pair_matches_v1_in_both_sdk_views() -> Result<()> {
 fn deferred_services_require_matching_replies_and_the_callers_delivery_path() -> Result<()> {
     let worker = session(true);
     let parent = session(false);
-    let latest = peer(|_, _| true);
+    let latest = messages(|_, _| true)?;
     let cases = pairs();
-    for revision in [1, 2, 3, 4, 5] {
-        let limited = peer(|id, r| id != 20 && (!matches!(id, 2 | 3) || r == revision));
-        for (input, _) in &cases {
-            let command = crate::decode_command(input.clone())?;
-            if !matches!(
-                command,
-                PluginCommand::RunCommand(..)
-                    | PluginCommand::WebRequest(..)
-                    | PluginCommand::SetTimeout(_)
-                    | PluginCommand::Pick(_)
-                    | PluginCommand::DataWatch { .. }
-                    | PluginCommand::AgentControl { .. }
-                    | PluginCommand::AgentView { .. }
-                    | PluginCommand::ScanHostFolder(_)
-                    | PluginCommand::WatchFilesystem
-                    | PluginCommand::ChangeHostFolder(_)
-                    | PluginCommand::SpawnAgent { .. }
-                    | PluginCommand::RestartAgentPane { .. }
-            ) {
-                continue;
-            }
-            for raw in [false, true] {
-                let call = || callback_request(&command, raw);
-                assert!(limited
-                    .prepare_callback(&worker, call()?, v::MAX_FRAME)
-                    .is_err());
-                // A hostile runner can still send the parent's bytes. Admission
-                // must independently consult the host's actual session role.
-                let (_, frame) = limited.prepare_callback(&parent, call()?, v::MAX_FRAME)?;
-                let Response::HostCall(call) = limited.decode_response(&frame[4..])? else {
-                    panic!()
-                };
-                assert!(limited.pending(&worker, call.command).decode().is_err());
-            }
+    let limited = messages(|id, _| !(300..500).contains(&id))?;
+    for (input, _) in &cases {
+        let command = crate::decode_command(input.clone())?;
+        if !matches!(
+            command,
+            PluginCommand::RunCommand(..)
+                | PluginCommand::WebRequest(..)
+                | PluginCommand::CancelWebRequest(_)
+                | PluginCommand::SetTimeout(_)
+                | PluginCommand::Pick(PickCommand::Start { .. } | PickCommand::Cancel { .. })
+                | PluginCommand::DataWatch { .. }
+                | PluginCommand::AgentControl { .. }
+                | PluginCommand::AgentView { .. }
+                | PluginCommand::ScanHostFolder(_)
+                | PluginCommand::WatchFilesystem
+                | PluginCommand::ChangeHostFolder(_)
+                | PluginCommand::SpawnAgent { .. }
+                | PluginCommand::RestartAgentPane { .. }
+        ) {
+            continue;
+        }
+        for raw in [false, true] {
+            let call = || callback_request(&command, raw);
+            assert!(limited
+                .prepare_callback(&worker, call()?, v::MAX_FRAME)
+                .is_err());
+            // A hostile runner can still send the parent's bytes. Admission
+            // must independently consult the host's actual session role.
+            let (_, frame) = limited.prepare_callback(&parent, call()?, v::MAX_FRAME)?;
+            let Response::HostCall(call) = limited.decode_response(&frame[4..])? else {
+                panic!()
+            };
+            assert!(limited.pending(&worker, call.command).decode().is_err());
         }
     }
     let command = PluginCommand::CancelWebRequest("stream".into());
-    let mixed = peer(|id, r| id != 3 || r == 3);
+    let mixed = messages(|id, _| id != 2102)?;
     for raw in [false, true] {
         assert!(mixed
             .prepare_callback(&parent, callback_request(&command, raw)?, v::MAX_FRAME)
@@ -349,116 +335,19 @@ fn deferred_services_require_matching_replies_and_the_callers_delivery_path() ->
 }
 
 #[test]
-fn completion_ids_must_fit_the_receiving_roles_event_revision() -> Result<()> {
-    let codec = peer(|id, rev| id != 20 || rev == 2);
-    let parent = session(false);
-    let worker = session(true);
-    for command in [
-        PluginCommand::WebRequest(
-            "url".into(),
-            yinz_types::data::HttpVerb::Get,
-            Default::default(),
-            vec![],
-            Default::default(),
-            Some("x".repeat(MAX_JSON)),
-            None,
-        ),
-        // The inner JSON fits, but quoting it inside CustomMessage does not.
-        PluginCommand::AgentView {
-            id: "\0".repeat(MAX_JSON / 6 - 100),
-            request: "{}".into(),
-        },
-    ] {
-        for raw in [false, true] {
-            let call = || callback_request(&command, raw);
-            assert!(codec
-                .prepare_callback(&worker, call()?, v::MAX_FRAME)
-                .is_err());
-            let (_, frame) = codec.prepare_callback(&parent, call()?, v::MAX_FRAME)?;
-            let Response::HostCall(call) = codec.decode_response(&frame[4..])? else {
-                panic!()
-            };
-            assert!(codec.pending(&worker, call.command).decode().is_err());
-        }
-    }
-    Ok(())
-}
-
-#[test]
-fn agent_failure_budget_includes_the_envelope_and_receiving_role() -> Result<()> {
-    for (worker, completion) in [
-        (false, AgentCompletion::Control),
-        (true, AgentCompletion::View),
-    ] {
-        let codec = peer(|id, rev| id != if worker { 20 } else { 6 } || rev == 2);
-        let limited = session(worker);
-        let native = session(!worker);
-        // Revision 2 charges the entire tagged body, including both levels of quoting.
-        let event = crate::encode_event(&completion.failure("")?)?;
-        let overhead = serde_json::to_vec(&event["CustomMessage"])?.len();
-        for extra in [0, 1] {
-            let id = "x".repeat(MAX_JSON - overhead + extra);
-            let command = if worker {
-                PluginCommand::AgentView {
-                    id,
-                    request: r#"{"op":"prompts"}"#.into(),
-                }
-            } else {
-                PluginCommand::AgentControl {
-                    id,
-                    request: r#"{"Usage":{"provider":"cursor"}}"#.into(),
-                }
-            };
-            for raw in [false, true] {
-                let call = || callback_request(&command, raw);
-                assert_eq!(
-                    codec
-                        .prepare_callback(&limited, call()?, v::MAX_FRAME)
-                        .is_ok(),
-                    extra == 0
-                );
-                // Bypass the SDK check with the native role's revision 4 request.
-                let (_, frame) = codec.prepare_callback(&native, call()?, v::MAX_FRAME)?;
-                let Response::HostCall(call) = codec.decode_response(&frame[HEADER_LEN..])? else {
-                    panic!()
-                };
-                assert_eq!(
-                    codec.pending(&limited, call.command).decode().is_ok(),
-                    extra == 0
-                );
-            }
-        }
-    }
-    Ok(())
-}
-
-#[test]
-fn malformed_service_counts_nonfinite_values_and_legacy_bypass_are_rejected() -> Result<()> {
+fn malformed_service_counts_and_nonfinite_values_are_rejected() -> Result<()> {
     use yinz_types::units::FractionalSeconds;
     let session = session(false);
-    let codec = peer(|_, _| true);
-    let Codec::Postcard(n) = &codec else { panic!() };
+    let codec = messages(|_, _| true)?;
     let prepare = |cmd| {
         codec
             .prepare_callback(&session, request(cmd), v::MAX_FRAME)
             .map(|(_, f)| f)
     };
-    let legacy = n.callback(
-        3,
-        None,
-        None,
-        &Model::Legacy(()),
-        r#"{"CancelWebRequest":"id"}"#,
-    )?;
-    let Response::HostCall(c) = codec.decode_response(&legacy[4..])? else {
-        panic!()
-    };
-    assert!(codec.pending(&session, c.command).decode().is_err());
-    assert!(codec.decode_runner(&legacy[4..]).is_err());
-
     let mut short = prepare(PluginCommand::ExecCmd(vec!["a".into()]))?;
     assert!(short.ends_with(&[1, 1, b'a']));
-    short[BODY + 6] = 127;
+    let count = short.len() - 3;
+    short[count] = 127;
     assert!(codec.decode_response(&short[4..]).is_err());
     let timeout = |n| PluginCommand::SetTimeout(FractionalSeconds::new(n));
     let mut frame = prepare(timeout(0.0))?;
@@ -488,7 +377,7 @@ fn malformed_service_counts_nonfinite_values_and_legacy_bypass_are_rejected() ->
 #[test]
 fn unsafe_launch_fields_and_unrepresentable_paths_never_become_local_defaults() -> Result<()> {
     let session = session(false);
-    for codec in [Codec::Json, peer(|_, r| r <= 3), peer(|_, _| true)] {
+    for codec in [Codec::Json, messages(|_, _| true)?] {
         for value in [
             json!({"SpawnAgent":{"spec":{"kind":"a"},"target":{"Ssh":{"host":"far"}}}}),
             json!({"RestartAgentPane":{"pane_id":{"Terminal":1},"session":"fresh","remote_host":"far"}}),
@@ -523,7 +412,7 @@ fn unsafe_launch_fields_and_unrepresentable_paths_never_become_local_defaults() 
 fn service_binary_budget_is_per_command_field_and_git_buffer_but_shared_across_rows() -> Result<()>
 {
     use yinz_types::{compact_bytes::MAX_BYTES, data::PaneGitProbe, plugin_data::DataRows};
-    let codec = peer(|_, _| true);
+    let codec = messages(|_, _| true)?;
     let Codec::Postcard(n) = &codec else { panic!() };
     let command = PluginCommand::DataApply {
         namespace: None,
@@ -532,7 +421,7 @@ fn service_binary_budget_is_per_command_field_and_git_buffer_but_shared_across_r
             .set("b", vec![1u8])
             .build()],
     };
-    let bytes = n.typed_call(3, None, None, &command)?;
+    let bytes = n.request(3, None, None, &command, false)?;
     assert!(bytes.ends_with(&[1, b'b', 5, 1, 1, 0]));
     n.decode(RunnerToHost, &bytes)?;
     drop(bytes);
@@ -573,117 +462,5 @@ fn service_binary_budget_is_per_command_field_and_git_buffer_but_shared_across_r
     frame.insert(end - 2, 0);
     let err = codec.decode_host(&frame[4..]).unwrap_err();
     assert!(format!("{err:#}").contains("aggregate blob limit"));
-    Ok(())
-}
-
-#[test]
-fn deferred_results_fit_the_callers_update_or_event_before_dispatch() -> Result<()> {
-    let large = "x".repeat(MAX_JSON - 512);
-    let exit = "x".repeat(MAX_JSON);
-    // The context alone fits, but even an empty agent marker costs one byte too many.
-    let body = json!([u32::MAX, i32::MIN, {"agent_pane":"","x":""}]);
-    let no_marker_room = "x".repeat(MAX_JSON + 1 - serde_json::to_vec(&body)?.len());
-    let web = |id: &str| json!({"WebRequest":["url","Get",{},[],{},id,null]});
-    for (worker, input) in [
-        (false, web(&large)),
-        // A single read fits here, but a read just crossing the flush
-        // threshold can produce almost three reads of pending data.
-        (true, web(&"x".repeat(MAX_JSON - 30_000))),
-        (
-            false,
-            json!({"RunCommand":[["cmd"],{},"/",{"x":large},0,true]}),
-        ),
-        (
-            true,
-            json!({"Pick":{"Start":{"request_id":large,"options":{"kind":"file"}}}}),
-        ),
-        (
-            false,
-            json!({"RestartAgentPane":{"pane_id":{"Terminal":7},"prompt":"go","session":"resume","context":{"x":exit}}}),
-        ),
-        (
-            true,
-            json!({"SpawnAgent":{"spec":{"kind":"agent"},"context":{"x":exit}}}),
-        ),
-        (
-            false,
-            json!({"SpawnAgent":{"spec":{"kind":"antigravity"},"context":{"x":no_marker_room}}}),
-        ),
-    ] {
-        let codec = peer(|id, rev| id != if worker { 20 } else { 6 } || rev == 2);
-        let command = crate::decode_command(input)?;
-        let limited = session(worker);
-        let native = session(!worker);
-        for raw in [false, true] {
-            let call = || callback_request(&command, raw);
-            assert!(codec
-                .prepare_callback(&limited, call()?, v::MAX_FRAME)
-                .is_err());
-            // Send a valid revision 4 frame from the opposite role to bypass
-            // SDK admission. The host must independently reject it.
-            let (_, frame) = codec.prepare_callback(&native, call()?, v::MAX_FRAME)?;
-            let Response::HostCall(call) = codec.decode_response(&frame[HEADER_LEN..])? else {
-                panic!()
-            };
-            assert!(codec.pending(&limited, call.command).decode().is_err());
-        }
-    }
-    // A non-streaming command only needs room for the terminal failure.
-    let codec = peer(|id, rev| id != 6 || rev == 2);
-    let parent = session(false);
-    for input in [
-        json!({"RunCommand":[["cmd"],{},"/",{"x":large},0,false]}),
-        web(&"x".repeat(MAX_JSON - 33_000)),
-    ] {
-        let command = crate::decode_command(input)?;
-        let (_, frame) = codec.prepare_callback(&parent, request(command.clone()), v::MAX_FRAME)?;
-        let Response::HostCall(call) = codec.decode_response(&frame[HEADER_LEN..])? else {
-            panic!()
-        };
-        assert_eq!(codec.pending(&parent, call.command).decode()?, command);
-    }
-    Ok(())
-}
-
-#[test]
-fn spawn_exit_reserves_the_agent_marker_unless_it_is_replaced() -> Result<()> {
-    use yinz_types::data::{AgentSpawnSpec, AGENT_PANE_CONTEXT};
-    let codec = peer(|_, _| true);
-    let Codec::Postcard(n) = &codec else { panic!() };
-    let parent = session(false);
-    let mut command = PluginCommand::SpawnAgent {
-        spec: AgentSpawnSpec {
-            kind: Some("agent".into()),
-            ..Default::default()
-        },
-        source_directory: None,
-        cwd: None,
-        name: None,
-        start_suppressed: false,
-        context: (0..MAX_ITEMS)
-            .map(|i| (i.to_string(), String::new()))
-            .collect(),
-    };
-    for raw in [false, true] {
-        assert!(codec
-            .prepare_callback(&parent, callback_request(&command, raw)?, v::MAX_FRAME)
-            .is_err());
-    }
-    let frame = n.typed_call(3, None, None, &command)?;
-    let Response::HostCall(call) = codec.decode_response(&frame[HEADER_LEN..])? else {
-        panic!()
-    };
-    assert!(codec.pending(&parent, call.command).decode().is_err());
-
-    let PluginCommand::SpawnAgent { context, .. } = &mut command else {
-        panic!()
-    };
-    context.remove("0");
-    context.insert(AGENT_PANE_CONTEXT.into(), "old".into());
-    let (_, frame) = codec.prepare_callback(&parent, request(command), v::MAX_FRAME)?;
-    let Response::HostCall(call) = codec.decode_response(&frame[HEADER_LEN..])? else {
-        panic!()
-    };
-    codec.pending(&parent, call.command).decode()?;
     Ok(())
 }

@@ -22,9 +22,8 @@ pub enum PostcardPolicy {
 
 impl PostcardPolicy {
     pub(crate) fn parent(shared: bool) -> Self {
-        // Only shared parents with pipe can register commands. Any worker
-        // could use the original offer, where ReplyToCall is opaque JSON
-        // (4 MiB vs 32 MiB replies). Keep the whole provider on JSON.
+        // Keep shared command providers and their workers on JSON to
+        // preserve the ReplyToCall size limit.
         if shared {
             Self::UnlessPipe
         } else {
@@ -256,8 +255,8 @@ impl Client {
     pub(in crate::plugin_process) fn wire_codec(&self) -> &postcard::Codec {
         &self.0.codec
     }
-    pub fn typed_events(&self, worker: bool) -> bool {
-        matches!(&self.0.codec,postcard::Codec::Postcard(selection) if selection.typed_events(worker))
+    pub fn typed_events(&self) -> bool {
+        matches!(&self.0.codec, postcard::Codec::Postcard(_))
     }
     pub fn ready(&self) -> Option<&v::Ready> {
         self.0.ready()

@@ -1,6 +1,6 @@
 //! Typed pane, tab, launch and session callbacks. The command and success
 //! inventories are positional and evolve independently. The request carries
-//! the expected result tag so the host can verify the binding before effects.
+//! the selected result ID and revision for verification before effects.
 use super::{
     events::{Project, Strings},
     *,
@@ -196,24 +196,18 @@ controls! {
 view!(Focused => crate::FocusedPaneInfo { tab_id: u32, pane_id: Pane });
 view!(NewTabResult => d::OpenPaneInNewTabResponse { tab_id: Option<u64>, pane_id: Option<Pane> });
 
-// The model tag on the request has no dependency on the fields of the
-// success records. Keep both independent of the domain enum's ordering.
 macro_rules! results {
     ($($name:ident($ty:ty)),+; $($launch:ident($lt:ty)),+) => {
-        variants!(ControlModel { $($name(()),)+ $($launch(())),+ });
         variants!(ControlValue<'a> { $($name($ty),)+ $($launch($lt)),+ });
 
-        impl ControlModel {
-            pub(in crate::postcard) fn expected(kind: CommandType) -> Result<Self> {
-                Ok(match reply_model(&kind) {
-                    $(ReplyModel::$name => Self::$name(()),)+
-                    $(ReplyModel::Launch(LaunchReplyModel::$launch) => Self::$launch(()),)+
-                    _ => bail!("unsupported control reply for {kind}"),
-                })
-            }
-        }
-
         impl<'a> ControlValue<'a> {
+            pub(in crate::postcard) fn name(kind: CommandType) -> &'static str {
+                match reply_model(&kind) {
+                    $(ReplyModel::$name => stringify!($name),)+
+                    $(ReplyModel::Launch(LaunchReplyModel::$launch) => stringify!($launch),)+
+                    _ => unreachable!("unsupported control reply for {kind}"),
+                }
+            }
             pub(in crate::postcard) fn project(reply: &'a TypedReply) -> Result<Self> {
                 crate::reply_validation::validate(reply)?;
                 Ok(match reply {
@@ -233,7 +227,7 @@ macro_rules! results {
             }
         }
 
-        // Only raw/scripted callers need a JSON tree.
+        #[cfg(any(test, feature = "test-support"))]
         pub(in crate::postcard) fn control_json(reply: &TypedReply) -> Result<serde_json::Value> {
             match reply {
                 $(TypedReply::$name(value) => serde_json::to_value(value).context("project control reply"),)+
@@ -254,29 +248,12 @@ results! {
     NullableTerminal(Option<u32>), Terminal(u32), NullablePlugin(Option<u32>), Plugin(u32)
 }
 
-record!(ControlCall {
-    exchange_id: u64, actor: Option<Option<Actor<'a>>>, permission_id: Option<&'a str>,
-    model: ControlModel, command: Box<Control<'a>>
-});
-record!(ControlSuccess { exchange_id: u64, next_id: u64, value: Box<ControlValue<'a>> });
-
 impl<'a> Control<'a> {
     pub(in crate::postcard) fn from_command(command: &'a PluginCommand) -> Result<Self> {
         crate::validate_command_native_metadata(command)?;
         let wire = Self::project(command)?;
         validate_target(command)?;
         Ok(wire)
-    }
-
-    pub(in crate::postcard) fn decode(self, model: ControlModel) -> Result<PluginCommand> {
-        let command = self.guest()?;
-        let kind = CommandType::from(&command);
-        ensure!(
-            model == ControlModel::expected(kind)?,
-            "mismatched control reply model for {kind}"
-        );
-        validate_target(&command)?;
-        Ok(command)
     }
 }
 

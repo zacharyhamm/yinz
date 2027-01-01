@@ -4,46 +4,16 @@ use crate::v1;
 use std::collections::{BTreeMap, BTreeSet};
 use Direction::{HostToRunner, RunnerToHost};
 
-fn handshake() -> Handshake {
+pub(super) fn handshake() -> Handshake {
     let mut ready = v1::Ready::fixture();
-    ready.capabilities.push(CAPABILITY.into());
+    ready
+        .capabilities
+        .extend([CAPABILITY, MESSAGE_CAPABILITY].map(String::from));
     Handshake::after_ready(&ready).unwrap()
 }
 
 #[test]
-fn postcard_inventory_transcript_and_documented_registry_are_current() {
-    let mut lines = include_str!("postcard/transcript.jsonl").lines();
-    let v1::HostMessage::Hello(hello) = serde_json::from_str(lines.next().unwrap()).unwrap() else {
-        panic!()
-    };
-    let v1::RunnerMessage::Ready(ready) = serde_json::from_str(lines.next().unwrap()).unwrap()
-    else {
-        panic!()
-    };
-    let session = v1::Session::negotiate(&hello, ready).unwrap();
-    let host = Handshake::after_ready(session.ready()).unwrap();
-    let offer = host.offer().unwrap();
-    let (reply, runner) = handshake().respond(&offer).unwrap();
-    let negotiated = host.accept(&reply).unwrap().unwrap();
-    assert_eq!(session.next_id().unwrap(), 2);
-    let mut highest = BTreeMap::new();
-    for entry in REGISTRY.iter() {
-        let revision = highest.entry(entry.id).or_insert(0);
-        *revision = entry.revision.max(*revision);
-    }
-    let expected = highest.into_iter().collect::<Vec<_>>();
-    for peer in [negotiated, runner.unwrap()] {
-        let mut selected = peer
-            .entries()
-            .map(|e| (e.id, e.revision))
-            .collect::<Vec<_>>();
-        selected.sort_unstable();
-        assert_eq!(selected, expected);
-    }
-    for frame in [offer, reply] {
-        assert_eq!(&frame[HEADER_LEN..], lines.next().unwrap().as_bytes());
-    }
-    assert_eq!(lines.next(), None);
+fn postcard_inventory_documented_registry_is_current() {
     let rows = REGISTRY
         .iter()
         .map(|e| {
@@ -63,17 +33,19 @@ fn postcard_inventory_transcript_and_documented_registry_are_current() {
 
 #[test]
 fn reject_reuse_and_detect_nested_drift_even_if_both_peers_agree() {
-    assert!(check_ids(&[1, 2, 1]).is_err());
-    assert!(check_ids(&[RETIRED_IDS[0]]).is_err());
-    let e = REGISTRY.iter().find(|e| e.name == "HostCall").unwrap();
+    assert!(check_ids(&[1, 5, 1]).is_err());
+    for id in [0, 2, 3, 4, 6, 20, 21, 22] {
+        assert!(check_ids(&[id]).is_err());
+    }
+    let e = REGISTRY.iter().find(|e| e.name == "Pipe").unwrap();
     let published: serde_json::Value = serde_json::from_str(
-        include_str!("postcard/transcript.jsonl")
+        include_str!("postcard/messages.jsonl")
             .lines()
             .nth(2)
             .unwrap(),
     )
     .unwrap();
-    let pinned = published["PostcardOffer"]["revisions"]
+    let pinned = published["PostcardMessages"]["revisions"]
         .as_array()
         .unwrap()
         .iter()
@@ -112,39 +84,9 @@ fn call() -> Call<'static> {
 }
 
 fn samples() -> Vec<Packet<'static>> {
-    use yinz_types::{data::Event, input::actions::Action};
-    static USER: LazyLock<Event> = LazyLock::new(|| {
-        Event::UserAction(
-            Action::SkipConfirm {
-                action: Box::new(Action::OpenSessions),
-            },
-            7.into(),
-            None,
-            None,
-        )
-    });
-    static CHANGED: LazyLock<Event> =
-        LazyLock::new(|| crate::event_tests::changed(vec![255, 0], vec![]));
-    static WRITE: LazyLock<yinz_types::data::PluginCommand> =
-        LazyLock::new(|| yinz_types::data::PluginCommand::FsWrite {
-            path: "/data/f".into(),
-            contents: vec![255, 0, 128],
-            append: true,
-            create_dirs: false,
-        });
-    let change = || DeliveryV6 {
-        call: call(),
-        event: EventV6::project(&CHANGED).unwrap(),
-    };
     let delivery = || Delivery {
         call: call(),
         payload: Data::Json(Json("{}")),
-    };
-    static PROVIDERS: LazyLock<Vec<yinz_types::agent::provider::AgentProvider>> =
-        LazyLock::new(|| vec![providers::frozen_provider()]);
-    let changed_providers = || DeliveryV7 {
-        call: call(),
-        event: EventV7::AgentProvidersChanged(Vec::project(&*PROVIDERS).unwrap()),
     };
     vec![
         Packet::Initialize(Initialize {
@@ -160,94 +102,6 @@ fn samples() -> Vec<Packet<'static>> {
             incarnation: None,
             runner: Json("null"),
         }),
-        Packet::HostCall(HostCall {
-            exchange_id: 3,
-            actor: Some(None),
-            permission_id: Some("p"),
-            command: Data::Object(vec![Field {
-                name: "Write",
-                value: Child(Data::Bytes(Bytes(&[0, 255, 128]))),
-            }]),
-        }),
-        Packet::HostCallV2(BoundCall {
-            exchange_id: 3,
-            actor: Some(None),
-            permission_id: None,
-            model: Model::String(()),
-            command: Json(r#""GetYinzVersion""#),
-        }),
-        Packet::HostCallV3(CallV3 {
-            exchange_id: 3,
-            actor: Some(None),
-            permission_id: None,
-            command: RequestV3::Configuration(Box::new(ConfigCommand::GetLayoutDir(()))),
-        }),
-        Packet::HostCallV4(CallV4 {
-            exchange_id: 3,
-            actor: Some(None),
-            permission_id: None,
-            command: RequestV4::Service(Box::new(ServiceCommand::project(&WRITE).unwrap())),
-        }),
-        Packet::HostCallV5(CallV5 {
-            exchange_id: 3,
-            actor: Some(None),
-            permission_id: None,
-            command: RequestV5::RegisterAgentProvider(Box::new(
-                AgentProviderV2::project(&PROVIDERS[0]).unwrap(),
-            )),
-        }),
-        Packet::HostReply(HostReply {
-            exchange_id: 3,
-            next_id: 4,
-            reply: Reply::Ok(Data::Json(Json("true"))),
-        }),
-        Packet::HostReplyV2(BoundReply {
-            exchange_id: 3,
-            next_id: 4,
-            reply: Answer::Ok(Success {
-                model: Model::String(()),
-                value: Json(r#""1.0""#),
-            }),
-        }),
-        Packet::HostReplyV3(ReplyV3 {
-            exchange_id: 3,
-            next_id: 4,
-            reply: AnswerV3::Configuration(Box::new(ConfigSuccess::String("/l"))),
-        }),
-        Packet::HostReplyV4(ReplyV4 {
-            exchange_id: 3,
-            next_id: 4,
-            reply: AnswerV4::Service(Box::new(ServiceSuccess::FsWrite(true))),
-        }),
-        Packet::HostReplyV5(ReplyV5 {
-            exchange_id: 3,
-            next_id: 4,
-            reply: AnswerV5::GetAgentProviders(Vec::project(&*PROVIDERS).unwrap()),
-        }),
-        Packet::Finished(Finished {
-            exchange_id: 4,
-            value: Completion::Unit(()),
-            render_requested: false,
-            loaded: true,
-            output: "",
-            diagnostics: "",
-            busy: None,
-            worker_init: None,
-            error_detail: None,
-            edit: None,
-        }),
-        Packet::FinishedV2(Terminal {
-            exchange_id: 4,
-            value: Outcome::Names(vec!["abc"]),
-            render_requested: false,
-            loaded: false,
-            output: "",
-            diagnostics: "",
-            busy: None,
-            worker_init: None,
-            error_detail: None,
-            edit: None,
-        }),
         Packet::Load(Load {
             call: call(),
             configuration: Json("{}"),
@@ -261,25 +115,6 @@ fn samples() -> Vec<Packet<'static>> {
             }],
             initial_render: true,
         }),
-        Packet::Update(delivery()),
-        Packet::UpdateV2(EventDelivery {
-            call: call(),
-            event: EventBody::Unit("Tick"),
-        }),
-        Packet::UpdateV3(DeliveryV3 {
-            call: call(),
-            event: EventV3::Report(Box::new(Report::InputReceived(()))),
-        }),
-        Packet::UpdateV4(DeliveryV4 {
-            call: call(),
-            event: EventV4::Report(Box::new(Report::InputReceived(()))),
-        }),
-        Packet::UpdateV5(DeliveryV5 {
-            call: call(),
-            event: EventV5::project(&USER).unwrap(),
-        }),
-        Packet::UpdateV6(change()),
-        Packet::UpdateV7(changed_providers()),
         Packet::Tick(call()),
         Packet::RetireClient(RetireClient {
             call: call(),
@@ -333,48 +168,6 @@ fn samples() -> Vec<Packet<'static>> {
             name: "x",
             payload: "y",
         }),
-        Packet::Event(delivery()),
-        Packet::EventV2(EventDelivery {
-            call: call(),
-            event: EventBody::Tagged(Tagged {
-                name: "X",
-                body: Data::Json(Json("1")),
-            }),
-        }),
-        Packet::EventV3(DeliveryV3 {
-            call: call(),
-            event: EventV3::Report(Box::new(Report::InputReceived(()))),
-        }),
-        Packet::EventV4(DeliveryV4 {
-            call: call(),
-            event: EventV4::Report(Box::new(Report::InputReceived(()))),
-        }),
-        Packet::EventV5(DeliveryV5 {
-            call: call(),
-            event: EventV5::InitialKeybinds(vec![]),
-        }),
-        Packet::EventV6(change()),
-        Packet::EventV7(changed_providers()),
-        Packet::ControlCall(ControlCall {
-            exchange_id: 3,
-            actor: Some(Some(Actor {
-                id: 7,
-                generation: Some("g"),
-            })),
-            permission_id: None,
-            model: ControlModel::Boolean(()),
-            command: Box::new(Control::DeleteConfirmedSession(
-                controls::DeleteConfirmedSession {
-                    session: "work",
-                    generation: "save-2",
-                },
-            )),
-        }),
-        Packet::ControlSuccess(ControlSuccess {
-            exchange_id: 3,
-            next_id: 4,
-            value: Box::new(ControlValue::Boolean(true)),
-        }),
     ]
 }
 
@@ -398,9 +191,7 @@ fn postcard_inventory_every_revision_reads_and_writes_its_frozen_frame() {
     // Freeze the published (identity, length-prefixed frame) pairs even if
     // somebody regenerates the transcript and frames from a changed codec.
     // Append future revisions without changing this historical set.
-    let historical = [
-        1, 4, 4, 2, 2, 6, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 1, 1, 6, 1, 1,
-    ];
+    let historical = [1, 0, 0, 0, 2, 0, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 1, 1];
     let mut archive = BTreeMap::new();
     for (entry, (hex, packet)) in REGISTRY.iter().zip(frames.into_iter().zip(samples)) {
         let bytes = (0..hex.len())
@@ -448,31 +239,29 @@ fn postcard_inventory_every_revision_reads_and_writes_its_frozen_frame() {
     }
     assert_eq!(
         hex_digest(&hash.finalize()),
-        "ffb87bccb354a291383605121a6082d2b834d1313d5791f9eef88803a75c073b"
+        "5d1b5f1e33fa4c42e3537fceb60864371725e363f9d97d5ae504b04d3bed2705"
     );
 }
 
-fn command(data: Data<'_>) -> Packet<'_> {
-    Packet::HostCall(HostCall {
-        exchange_id: u64::MAX,
-        actor: None,
-        permission_id: None,
-        command: data,
+fn delivery(data: Data<'_>) -> Packet<'_> {
+    Packet::Pipe(Delivery {
+        call: call(),
+        payload: data,
     })
 }
 
 #[test]
 fn opaque_literals_and_native_buffers_survive_nested_round_trip() {
-    let n = negotiate_revision(2, 1);
+    let n = negotiate_revision(14, 1);
     let json = r#"{"$yinz-bytes":"AA==","n":18446744073709551615,"m":-9223372036854775808,"raw":[1.00,{"base64_utf8":"literal"}]}"#;
-    let packet = command(Data::Array(vec![
+    let packet = delivery(Data::Array(vec![
         Child(Data::Json(Json(json))),
         Child(Data::Bytes(Bytes(&[0, 255, 1]))),
     ]));
-    let bytes = n.encode(RunnerToHost, &packet).unwrap();
+    let bytes = n.encode(HostToRunner, &packet).unwrap();
     assert!(bytes.ends_with(&[1, 3, 0, 255, 1]));
-    assert_eq!(n.decode(RunnerToHost, &bytes).unwrap(), packet);
-    assert!(n.encode(HostToRunner, &packet).is_err());
+    assert_eq!(n.decode(HostToRunner, &bytes).unwrap(), packet);
+    assert!(n.encode(RunnerToHost, &packet).is_err());
 }
 
 #[test]
@@ -500,8 +289,8 @@ fn reject_bad_frame_envelope_direction_and_trailing_bytes() {
         .is_err());
 }
 
-fn raw_command(data: &[u8]) -> Vec<u8> {
-    let mut frame = vec![0, 0, 0, 0, 1, 2, 0, 2, 0, 1, 3, 0, 0];
+fn raw_delivery(data: &[u8]) -> Vec<u8> {
+    let mut frame = vec![0, 0, 0, 0, 1, 1, 0, 14, 0, 1, 3, 7, 1, 2, 0, 0, 1];
     frame.extend_from_slice(data);
     let size = CODEC.checked_size(frame.len() - 4).unwrap();
     frame[..4].copy_from_slice(&size.header());
@@ -510,7 +299,7 @@ fn raw_command(data: &[u8]) -> Vec<u8> {
 
 #[test]
 fn bound_counts_lengths_depth_and_json_before_materializing() {
-    let n = negotiate_revision(2, 1);
+    let n = negotiate_revision(14, 1);
     for bytes in [
         &[9][..],
         &[0, 1, 255],
@@ -521,39 +310,39 @@ fn bound_counts_lengths_depth_and_json_before_materializing() {
         &[2, 127, 0],
         &[3, 255, 255, 255, 255, 255],
     ] {
-        assert!(n.decode(RunnerToHost, &raw_command(bytes)).is_err());
+        assert!(n.decode(HostToRunner, &raw_delivery(bytes)).is_err());
     }
     let mut many = vec![2, 129, 128, 4]; // 65,537
     many.resize(4 + 2 * (MAX_ITEMS + 1), 0);
-    assert!(n.decode(RunnerToHost, &raw_command(&many)).is_err());
+    assert!(n.decode(HostToRunner, &raw_delivery(&many)).is_err());
     let deep = [2, 1].repeat(MAX_DEPTH + 1);
     assert!(n
-        .decode(RunnerToHost, &raw_command(&[deep, vec![1, 0]].concat()))
+        .decode(HostToRunner, &raw_delivery(&[deep, vec![1, 0]].concat()))
         .is_err());
     let deep_json = format!("{}{}", "[".repeat(MAX_DEPTH + 1), "]".repeat(MAX_DEPTH + 1));
     let huge = " ".repeat(MAX_JSON) + "1";
     for text in ["{", "null true", &deep_json, &huge] {
         assert!(n
-            .encode(RunnerToHost, &command(Data::Json(Json(text))))
+            .encode(HostToRunner, &delivery(Data::Json(Json(text))))
             .is_err());
         let mut data = vec![0; text.len() + 8];
         let data = ::postcard::to_slice(&Data::Json(Json(text)), &mut data).unwrap();
-        assert!(n.decode(RunnerToHost, &raw_command(data)).is_err());
+        assert!(n.decode(HostToRunner, &raw_delivery(data)).is_err());
     }
 }
 
 #[test]
 fn inclusive_payload_ceiling_excludes_only_the_prefix() {
-    let n = negotiate_revision(2, 1);
-    // Envelope, ten-byte grant, two absent options, bytes tag and four-byte length.
-    let len = v1::MAX_FRAME - ENVELOPE_LEN - 10 - 2 - 1 - 4;
+    let n = negotiate_revision(14, 1);
+    // Envelope, seven-byte call, bytes tag and four-byte length.
+    let len = v1::MAX_FRAME - ENVELOPE_LEN - 7 - 1 - 4;
     let data = vec![0; len + 1];
-    let packet = command(Data::Bytes(Bytes(&data[..len])));
-    let bytes = n.encode(RunnerToHost, &packet).unwrap();
+    let packet = delivery(Data::Bytes(Bytes(&data[..len])));
+    let bytes = n.encode(HostToRunner, &packet).unwrap();
     assert_eq!(bytes.len(), v1::MAX_FRAME + 4);
-    assert_eq!(n.decode(RunnerToHost, &bytes).unwrap(), packet);
+    assert_eq!(n.decode(HostToRunner, &bytes).unwrap(), packet);
     assert!(n
-        .encode(RunnerToHost, &command(Data::Bytes(Bytes(&data))))
+        .encode(HostToRunner, &delivery(Data::Bytes(Bytes(&data))))
         .is_err());
 }
 
@@ -603,9 +392,18 @@ fn tag(value: &impl serde::Serialize) -> String {
 #[test]
 fn postcard_inventory_lifecycle_preserves_v1_fields_and_uses_only_selected_revisions() {
     let encode = |codec: &Codec, message: &v1::HostMessage| {
-        if let v1::HostMessage::HostReply(reply) = message
-            && let Ok(ids) = &reply.reply
-        {
+        if let v1::HostMessage::HostReply(reply) = message {
+            if let Err(error) = &reply.reply {
+                return codec
+                    .encode_denial_for(
+                        Some(yinz_types::data::CommandType::GetPluginIds),
+                        reply.exchange_id,
+                        reply.next_id,
+                        error.clone(),
+                    )
+                    .unwrap();
+            }
+            let ids = reply.reply.as_ref().unwrap();
             // Both successful fixture replies answer GetPluginIds.
             let kind = yinz_types::data::CommandType::GetPluginIds;
             let success =
@@ -619,8 +417,8 @@ fn postcard_inventory_lifecycle_preserves_v1_fields_and_uses_only_selected_revis
     let hosts: Vec<v1::HostMessage> = serde_json::from_str(include_str!("v1/host.json")).unwrap();
     let runners: Vec<v1::RunnerMessage> =
         serde_json::from_str(include_str!("v1/runner.json")).unwrap();
+    let codec = messages(|_, _| true).unwrap();
     for revision in [1, 2] {
-        let codec = Codec::Postcard(negotiate_revision(4, revision));
         let mut operations = BTreeSet::new();
         let mut values = BTreeSet::new();
         let mut errors = BTreeSet::new();
@@ -667,8 +465,12 @@ fn postcard_inventory_lifecycle_preserves_v1_fields_and_uses_only_selected_revis
             assert_eq!(projected, message);
             if let v1::HostMessage::Call(call) = &projected {
                 let op = tag(&call.operation);
-                let entry = REGISTRY.iter().find(|e| e.id == id).unwrap();
-                assert_eq!(entry.name, op);
+                let entry = REGISTRY
+                    .iter()
+                    .chain(MESSAGES.iter())
+                    .find(|e| e.id == id)
+                    .unwrap();
+                assert_eq!(entry.name.split('.').next().unwrap(), op);
                 operations.insert(op);
             }
             if frame != current {
@@ -689,7 +491,7 @@ fn binary_worker_ports_charge_each_phase_without_json_selection() {
     };
     let mut session = v1::Session::negotiate(&v1::Hello::default(), v1::Ready::fixture()).unwrap();
     session.initialize(init).unwrap();
-    let codec = Codec::Postcard(negotiate_revision(4, 2));
+    let codec = Codec::Postcard(negotiate_revision(30, 1));
     let mut f = v1::Finished::success(2, v1::Value::Unit);
     f.busy = Some(false);
     f.output = "\0".repeat(40).into();
@@ -740,11 +542,7 @@ pub(crate) mod events;
 mod providers;
 
 pub(super) fn messages(keep: impl Fn(u64, u64) -> bool) -> Result<Codec> {
-    let mut ready = v1::Ready::fixture();
-    ready
-        .capabilities
-        .extend([CAPABILITY, MESSAGE_CAPABILITY].map(String::from));
-    let host = Handshake::after_ready(&ready).unwrap();
+    let host = handshake();
     let mut offer: v1::Json = CODEC.read_json(&mut host.offer()?.as_slice())?;
     offer["PostcardMessages"]["revisions"]
         .as_array_mut()
@@ -775,25 +573,22 @@ pub(super) fn golden(frame: &[u8]) {
 
 #[test]
 fn postcard_inventory_messages_transcript() -> Result<()> {
-    let mut lines = include_str!("postcard/transcript.jsonl").lines();
-    let hello = lines.next().unwrap();
-    let v1::RunnerMessage::Ready(mut ready) = serde_json::from_str(lines.next().unwrap())? else {
+    let mut transcript = include_str!("postcard/messages.jsonl").lines();
+    let v1::HostMessage::Hello(hello) = serde_json::from_str(transcript.next().unwrap())? else {
         panic!()
     };
-    ready.capabilities.push(MESSAGE_CAPABILITY.into());
-    let host = Handshake::after_ready(&ready).unwrap();
+    let v1::RunnerMessage::Ready(ready) = serde_json::from_str(transcript.next().unwrap())? else {
+        panic!()
+    };
+    let session = v1::Session::negotiate(&hello, ready)?;
+    assert_eq!(session.next_id()?, 2);
+    let host = Handshake::after_ready(session.ready()).unwrap();
     let offer = host.offer()?;
     let (response, runner) = host.respond(&offer)?;
     let host = host.accept(&response)?.unwrap();
     assert_eq!(
         host.entries().map(|e| e.id).collect::<Vec<_>>(),
         runner.unwrap().entries().map(|e| e.id).collect::<Vec<_>>()
-    );
-    let mut transcript = include_str!("postcard/messages.jsonl").lines();
-    assert_eq!(transcript.next(), Some(hello));
-    assert_eq!(
-        transcript.next().unwrap(),
-        serde_json::to_string(&v1::RunnerMessage::Ready(ready))?
     );
     for frame in [offer, response] {
         assert_eq!(transcript.next().unwrap().as_bytes(), &frame[4..]);

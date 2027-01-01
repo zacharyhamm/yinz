@@ -471,15 +471,11 @@ fn model(kind: CommandType) -> &'static str {
         // Services have command-specific tags, even for unit results.
         command_name(kind)
     } else if Control::covers(kind) {
-        ControlModel::expected(kind)
-            .expect("registered control")
-            .case()
+        ControlValue::name(kind)
     } else if ConfigCommand::supports(kind) {
         ConfigSuccess::name(kind)
     } else {
-        Model::for_kind(kind)
-            .expect("registered direct command")
-            .case()
+        callback::direct_model(kind)
     }
 }
 
@@ -800,8 +796,8 @@ impl Codec {
     /// A worker cannot determine the parent's independently selected updates.
     pub fn supports_update(&self, kind: EventType) -> bool {
         match self {
-            Self::Postcard(n) if n.individual() => n.revision(event_id(kind, false)).is_some(),
-            _ => true,
+            Self::Postcard(n) => n.revision(event_id(kind, false)).is_some(),
+            Self::Json => true,
         }
     }
 }
@@ -812,9 +808,6 @@ impl Negotiated {
             self.selected(id)?;
         }
         Ok(())
-    }
-    pub(super) fn individual(&self) -> bool {
-        self.revision(30).is_some()
     }
     pub(super) fn selected(&self, id: u16) -> Result<(u16, u16)> {
         self.revision(id)
@@ -840,26 +833,24 @@ impl Negotiated {
     // A Render without either possible success, for example, must never
     // reach the guest. Apply this to both encoding and decoding.
     pub(super) fn check_terminal(&self, id: u16) -> Result<()> {
-        if self.individual() {
-            self.selected(36)?;
-            match id {
-                13 => {
-                    self.selected(31)?;
-                    self.selected(32)?;
-                },
-                17 => {
-                    self.selected(34)?;
-                },
-                18 => {
-                    self.selected(35)?;
-                },
-                11 => {
-                    self.selected(33)?;
-                },
-                _ => {
-                    self.selected(30)?;
-                },
-            }
+        self.selected(36)?;
+        match id {
+            13 => {
+                self.selected(31)?;
+                self.selected(32)?;
+            },
+            17 => {
+                self.selected(34)?;
+            },
+            18 => {
+                self.selected(35)?;
+            },
+            11 => {
+                self.selected(33)?;
+            },
+            _ => {
+                self.selected(30)?;
+            },
         }
         Ok(())
     }

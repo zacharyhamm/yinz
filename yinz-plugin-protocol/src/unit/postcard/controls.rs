@@ -14,15 +14,8 @@ fn received(codec: &Codec, session: &v::Session, frame: &[u8]) -> Result<PluginC
     codec.pending(session, call.command).decode()
 }
 
-fn control_codecs() -> [Codec; 6] {
-    [
-        Codec::Json,
-        peer(|id, rev| id < 21 && rev == 1),
-        peer(|id, rev| id < 21 && rev <= 2),
-        peer(|id, rev| id < 21 && rev <= 3),
-        peer(|id, _| id < 21),
-        peer(|_, _| true),
-    ]
+fn control_codecs() -> [Codec; 2] {
+    [Codec::Json, messages(|_, _| true).unwrap()]
 }
 
 fn raw_call(value: Value) -> v::HostCall<Request> {
@@ -33,19 +26,16 @@ fn raw_call(value: Value) -> v::HostCall<Request> {
 }
 
 // Bypass SDK preparation to exercise the host's own admission check.
-fn unchecked_json(codec: &Codec, value: &Value) -> Result<Vec<u8>> {
-    match codec {
-        Codec::Json => CODEC
-            .encode_json(&Outgoing::HostCall(raw_call(value.clone())))
-            .context("encode test callback"),
-        Codec::Postcard(n) => n.callback(3, None, None, &Model::Legacy(()), &value.to_string()),
-    }
+fn unchecked_json(value: &Value) -> Result<Vec<u8>> {
+    CODEC
+        .encode_json(&Outgoing::HostCall(raw_call(value.clone())))
+        .context("encode test callback")
 }
 
 #[test]
 fn all_control_pairs_match_v1_without_dispatching_effects() -> Result<()> {
     let session = session(false);
-    let binary = peer(|_, _| true);
+    let binary = messages(|_, _| true)?;
     let mut seen = HashSet::new();
     for line in include_str!("controls.jsonl").lines() {
         let value = v::literal::parse(line).with_context(|| line)?;
@@ -61,8 +51,8 @@ fn all_control_pairs_match_v1_without_dispatching_effects() -> Result<()> {
         let (sent, frame) = binary
             .prepare_callback(&session, call, v::MAX_FRAME)
             .with_context(|| line)?;
-        assert!(matches!(sent.command, ExpectedReply::Control(k) if k == kind));
-        assert_eq!(&frame[6..10], &[0, 21, 0, 1]);
+        assert!(matches!(sent.command, ExpectedReply::Individual(k) if k == kind));
+        assert_eq!(&frame[6..8], &messages::command_id(kind).to_be_bytes());
         let Response::HostCall(call) = binary.decode_response(&frame[HEADER_LEN..])? else {
             panic!()
         };
@@ -83,7 +73,10 @@ fn all_control_pairs_match_v1_without_dispatching_effects() -> Result<()> {
         assert_eq!(received(&Codec::Json, &session, &json_frame)?, decoded);
         let answer = |codec: &Codec| codec.encode_success(3, 4, Granted::new(kind, sample(kind))?);
         let frame = answer(&binary)?;
-        assert_eq!(&frame[6..10], &[0, 22, 0, 1]);
+        assert_eq!(
+            &frame[6..8],
+            &(messages::command_id(kind) + messages::SUCCESS).to_be_bytes()
+        );
         let receive = |codec: &Codec, bytes: &[u8], expected: &ExpectedReply| -> Result<_> {
             let reply = codec.decode_answer(&bytes[HEADER_LEN..], expected)?;
             assert_eq!((reply.exchange_id, reply.next_id), (3, 4));
@@ -110,7 +103,7 @@ fn all_control_pairs_match_v1_without_dispatching_effects() -> Result<()> {
 
 #[test]
 fn no_json_or_marker_budget_for_large_writes_and_scrollback() -> Result<()> {
-    let codec = peer(|_, _| true);
+    let codec = messages(|_, _| true)?;
     let session = session(false);
     let bytes = [0, 255, 128, 1].repeat(MAX_JSON / 4 + 1);
     let cmd = PluginCommand::Write(bytes.clone());
@@ -139,8 +132,8 @@ fn no_json_or_marker_budget_for_large_writes_and_scrollback() -> Result<()> {
             .typed(kind)
     };
     assert_eq!(
-        receive(&codec, ExpectedReply::Control(kind))?,
-        receive(&Codec::Json, ExpectedReply::Previous(Model::Legacy(())))?
+        receive(&codec, ExpectedReply::Individual(kind))?,
+        receive(&Codec::Json, ExpectedReply::Json)?
     );
     Ok(())
 }
@@ -204,10 +197,10 @@ fn literal_metadata_survives_write_report_and_removal() -> Result<()> {
                     TypedReply::SessionList(sessions),
                 ),
             ] {
-                let expected = if matches!(&codec, Codec::Postcard(n) if n.controls()?) {
-                    ExpectedReply::Control(kind)
+                let expected = if matches!(&codec, Codec::Postcard(_)) {
+                    ExpectedReply::Individual(kind)
                 } else {
-                    ExpectedReply::Previous(Model::Legacy(()))
+                    ExpectedReply::Json
                 };
                 let wire = control_json(&report)?;
                 let frame = codec.encode_success(3, 4, Granted::new(kind, report)?)?;
@@ -244,86 +237,18 @@ fn session_snapshot_omits_checkpoint_state() -> Result<()> {
             resurrectable_sessions: vec![],
         })
     };
-    let codec = peer(|_, _| true);
+    let codec = messages(|_, _| true)?;
     let kind = CommandType::GetSessionList;
     let frame = codec.encode_success(3, 4, Granted::new(kind, snapshot(live))?)?;
     assert!(!frame.windows(7).any(|s| s == b"private"));
-    let reply = codec.decode_answer(&frame[HEADER_LEN..], ExpectedReply::Control(kind))?;
+    let reply = codec.decode_answer(&frame[HEADER_LEN..], ExpectedReply::Individual(kind))?;
     assert_eq!(reply.reply.unwrap().typed(kind)?, snapshot(visible));
     Ok(())
 }
 
 #[test]
-fn both_peers_require_the_pair_and_original_model() -> Result<()> {
-    let session = session(false);
-    let codec = peer(|_, _| true);
-    let Codec::Postcard(n) = &codec else { panic!() };
-    let command = PluginCommand::DeleteConfirmedSession("work".into(), "save-2".into());
-    let (sent, valid) = codec.prepare_callback(&session, request(command.clone()), v::MAX_FRAME)?;
-    for missing in [21, 22] {
-        let partial = peer(|id, _| id != missing);
-        assert!(partial
-            .prepare_callback(&session, request(command.clone()), v::MAX_FRAME)
-            .is_err());
-        assert!(received(&partial, &session, &valid).is_err());
-    }
-    for revision in [1, 2, 3, 4] {
-        let older = peer(|id, rev| id < 21 && rev <= revision);
-        // Match the outer callback revision so the rejection tests the control pair.
-        let paired = peer(|_, rev| rev <= revision);
-        let (old, legacy) =
-            older.prepare_callback(&session, request(command.clone()), v::MAX_FRAME)?;
-        assert_eq!(received(&older, &session, &legacy)?, command);
-        assert!(received(&paired, &session, &legacy).is_err());
-        let frame = older.encode_success(
-            3,
-            4,
-            Granted::new(
-                CommandType::DeleteConfirmedSession,
-                TypedReply::Boolean(true),
-            )?,
-        )?;
-        assert_eq!(
-            older
-                .decode_answer(&frame[HEADER_LEN..], &old.command)?
-                .reply
-                .unwrap()
-                .raw()?,
-            true
-        );
-        assert!(paired
-            .decode_answer(&frame[HEADER_LEN..], &sent.command)
-            .is_err());
-    }
-    let Packet::ControlCall(mut call) = n.decode(RunnerToHost, &valid)? else {
-        panic!()
-    };
-    call.model = ControlModel::Unit(());
-    let wrong = n.encode(RunnerToHost, &Packet::ControlCall(call))?;
-    assert!(received(&codec, &session, &wrong).is_err());
-    let frame = codec.encode_success(
-        3,
-        4,
-        Granted::new(CommandType::Detach, TypedReply::Unit(()))?,
-    )?;
-    assert!(codec
-        .decode_answer(&frame[HEADER_LEN..], &sent.command)
-        .is_err());
-    let denied = codec.encode_denial(3, 4, "permission denied".into())?;
-    assert_eq!(
-        codec
-            .decode_answer(&denied[HEADER_LEN..], &sent.command)?
-            .reply
-            .err()
-            .as_deref(),
-        Some("permission denied")
-    );
-    Ok(())
-}
-
-#[test]
 fn typed_unit_successes_are_not_interchangeable() -> Result<()> {
-    let codec = peer(|_, _| true);
+    let codec = messages(|_, _| true)?;
     let session = session(false);
     let exchange = |command: PluginCommand| -> Result<_> {
         let kind = CommandType::from(&command);
@@ -383,7 +308,7 @@ fn invalid_targets_and_lossy_confirmations_never_reach_dispatch() -> Result<()> 
 
 #[test]
 fn recursive_arrangements_are_bounded_before_projection() {
-    let codec = peer(|_, _| true);
+    let codec = messages(|_, _| true).unwrap();
     let mut tree = PaneTree::Pane(Default::default());
     for _ in 0..=MAX_DEPTH {
         tree = PaneTree::Row(vec![(1, tree)]);
@@ -416,7 +341,10 @@ fn raw_session_requests_cannot_discard_new_ownership_fields() -> Result<()> {
                 "{value}"
             );
             assert!(codec.encode_runner(&call, v::MAX_FRAME).is_err(), "{value}");
-            let frame = unchecked_json(&codec, &value)?;
+            if matches!(codec, Codec::Postcard(_)) {
+                continue;
+            }
+            let frame = unchecked_json(&value)?;
             assert!(
                 codec.decode_runner(&frame[HEADER_LEN..]).is_err(),
                 "{value}"
@@ -449,21 +377,26 @@ fn assert_invalid_target(value: Value) -> Result<()> {
             codec.encode_runner(&runner, v::MAX_FRAME).is_err(),
             "{value}"
         );
-        let frame = if let Codec::Postcard(n) = &codec
-            && n.controls()?
-        {
-            n.encode(
-                RunnerToHost,
-                &Packet::ControlCall(ControlCall {
-                    exchange_id: 3,
-                    actor: None,
-                    permission_id: None,
-                    model: ControlModel::expected(CommandType::from(&command))?,
-                    command: Box::new(Control::project(&command)?),
-                }),
+        let frame = if let Codec::Postcard(n) = &codec {
+            let kind = CommandType::from(&command);
+            let [success, error] = n.pair(kind)?;
+            n.message(
+                messages::command_id(kind),
+                MessageBody::Command(
+                    kind,
+                    RequestHeader {
+                        exchange_id: 3,
+                        actor: None,
+                        permission_id: None,
+                        success,
+                        error,
+                        completions: n.completions(&command, false)?,
+                    },
+                    RequestBody::Control(Box::new(Control::project(&command)?)),
+                ),
             )?
         } else {
-            unchecked_json(&codec, &value)?
+            unchecked_json(&value)?
         };
         assert!(
             codec.decode_runner(&frame[HEADER_LEN..]).is_err(),
@@ -545,7 +478,7 @@ fn unknown_raw_calls_remain_opaque_for_scripted_peers() -> Result<()> {
 fn launch_nullability_and_pane_kinds_are_distinct_on_the_wire() -> Result<()> {
     use crate::LaunchReply::*;
     use CommandType::*;
-    let codec = peer(|_, _| true);
+    let codec = messages(|_, _| true)?;
     for (kind, value) in [
         (OpenTerminal, NullableTerminal(None)),
         (OpenPluginPaneFloating, NullablePlugin(None)),
@@ -567,7 +500,7 @@ fn launch_nullability_and_pane_kinds_are_distinct_on_the_wire() -> Result<()> {
             OpenPluginPaneInPlaceOfPaneId,
         ] {
             let answer =
-                codec.decode_answer(&frame[HEADER_LEN..], ExpectedReply::Control(expected));
+                codec.decode_answer(&frame[HEADER_LEN..], ExpectedReply::Individual(expected));
             if expected == kind {
                 assert_eq!(
                     answer?.reply.unwrap().typed(kind)?,
@@ -583,7 +516,7 @@ fn launch_nullability_and_pane_kinds_are_distinct_on_the_wire() -> Result<()> {
 
 #[test]
 fn destination_switch_preserves_expected_occupant_and_remote_listing() -> Result<()> {
-    let binary = peer(|_, _| true);
+    let binary = messages(|_, _| true)?;
     let session = session(false);
     let source = json!({"destination":{"Remote":"builder"},"name":"work","slot":4});
     let occupant = json!({"destination":"Local","name":"work","slot":5});
@@ -607,7 +540,7 @@ fn destination_switch_preserves_expected_occupant_and_remote_listing() -> Result
     let kind = CommandType::SwitchSessionDestination;
     let result = crate::decode_typed_reply(&kind, listing.clone())?;
     let frame = binary.encode_success(3, 4, Granted::new(kind, result)?)?;
-    let reply = binary.decode_answer(&frame[HEADER_LEN..], ExpectedReply::Control(kind))?;
+    let reply = binary.decode_answer(&frame[HEADER_LEN..], ExpectedReply::Individual(kind))?;
     assert_eq!(reply.reply.unwrap().raw()?, listing);
     Ok(())
 }

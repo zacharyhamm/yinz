@@ -11,58 +11,7 @@ fn session(worker: bool) -> v1::Session {
     s
 }
 
-#[test]
-fn postcard_near_limit_completions_follow_update_and_event_revisions() -> Result<()> {
-    // The revision 2 failures fit by 10 and 19 bytes respectively.
-    // Either revision 1 wrapper adds 21 bytes.
-    let context = |remaining| {
-        json!({
-            "k": "x".repeat(MAX_JSON - remaining),
-            "yinz.sdk.request": "yinz.sdk:22:1"
-        })
-    };
-    let commands = [
-        json!({"RunCommand": [["/usr/bin/true"], {}, "/", context(135), null, null]}),
-        json!({"WebRequest": ["http://a/", "Get", {}, {"$yinz-bytes":""}, context(130), null, null]}),
-    ];
-    for (legacy_id, legacy_worker) in [(6, false), (20, true)] {
-        // The other role can fit the JSON body alone or use native pairs.
-        for revision in [2, 3, 4, 5] {
-            let codec = peer(|id, rev| {
-                if id == legacy_id {
-                    rev == 1
-                } else {
-                    rev <= revision
-                }
-            });
-            for command in &commands {
-                let command = crate::decode_command(command.clone())?;
-                codec.admit(&session(!legacy_worker), &command)?;
-                let error = codec.admit(&session(legacy_worker), &command).unwrap_err();
-                assert!(error.to_string().contains("completion budget"));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn peer(keep: impl Fn(u64, u64) -> bool) -> Codec {
-    let mut ready = v1::Ready::fixture();
-    ready.capabilities.push(CAPABILITY.into());
-    let handshake = Handshake::after_ready(&ready).unwrap();
-    let control = FrameCodec::new(MAX_CONTROL);
-    let mut offer: Value = control
-        .read_json(&mut handshake.offer().unwrap().as_slice())
-        .unwrap();
-    offer["PostcardOffer"]["revisions"]
-        .as_array_mut()
-        .unwrap()
-        .retain(|r| keep(r["id"].as_u64().unwrap(), r["revision"].as_u64().unwrap()));
-    let (_, selection) = handshake
-        .respond(&control.encode_json(&offer).unwrap())
-        .unwrap();
-    Codec::Postcard(selection.unwrap())
-}
+use crate::postcard::tests::messages;
 
 fn request(command: PluginCommand) -> v1::HostCall<Request> {
     v1::HostCall {
@@ -74,14 +23,9 @@ fn request(command: PluginCommand) -> v1::HostCall<Request> {
 }
 
 #[test]
-fn host_call_uses_native_model_on_json_and_all_postcard_revisions() -> Result<()> {
+fn host_call_uses_native_model_on_json_and_postcard() -> Result<()> {
     let session = session(false);
-    for codec in [
-        Codec::Json,
-        peer(|_, rev| rev == 1),
-        peer(|_, rev| rev <= 2),
-        peer(|_, _| true),
-    ] {
+    for codec in [Codec::Json, messages(|_, _| true)?] {
         let command = PluginCommand::GetPluginAliasConfiguration("$yinz-bytes".into());
         crate::encode::REJECT_PROJECTION.set(true);
         let (sent, frame) =
@@ -104,7 +48,7 @@ fn host_call_uses_native_model_on_json_and_all_postcard_revisions() -> Result<()
         };
         assert_eq!(receive().typed(kind)?, success());
         assert_eq!(receive().raw()?, json!({"$yinz-bytes":"%%%"}));
-        let denial = codec.encode_denial(3, 4, "permission pending".into())?;
+        let denial = codec.encode_denial_for(Some(kind), 3, 4, "permission pending".into())?;
         let reply = codec.decode_answer(&denial[HEADER_LEN..], &sent.command)?;
         assert_eq!(reply.reply.err().as_deref(), Some("permission pending"));
     }
@@ -116,14 +60,11 @@ fn raw_reply_preserves_nested_literal_keys_and_values() -> Result<()> {
     let value = json!([{"$serde_json::private::RawValue":"literal", "other":42},
         {"nested":[{"$serde_json::private::RawValue":"{\"changed\":true}"}]},
         {"$yinz-bytes":"%%%"}, null, false, u64::MAX, i64::MIN, -1.5]);
-    for codec in [
-        Codec::Json,
-        peer(|_, rev| rev == 1),
-        peer(|_, rev| rev <= 2),
-        peer(|_, _| true),
-    ] {
-        let model = Model::Legacy(());
-        let frame = codec.answer(3, 4, model.clone(), Ok(&value))?;
+    for codec in [Codec::Json, messages(|_, _| true)?] {
+        let (model, frame) = match codec {
+            Codec::Json => (ExpectedReply::Json, json_answer(3, 4, Ok(&value))?),
+            Codec::Postcard(_) => (ExpectedReply::Raw, codec.encode_raw_success(3, 4, &value)?),
+        };
         let payload = &frame[HEADER_LEN..];
         let answer = codec.decode_answer(payload, &model)?;
         assert_eq!(answer.reply.unwrap().raw()?, value);
@@ -136,91 +77,8 @@ fn raw_reply_preserves_nested_literal_keys_and_values() -> Result<()> {
 }
 
 #[test]
-fn scripted_host_reply_requires_a_bound_success_on_bound_revisions() -> Result<()> {
-    let generic = |reply| {
-        v1::HostMessage::HostReply(v1::HostReply {
-            exchange_id: 3,
-            next_id: 4,
-            reply,
-        })
-    };
-    for codec in [
-        Codec::Json,
-        peer(|_, rev| rev == 1),
-        peer(|_, rev| rev <= 2),
-        peer(|_, _| true),
-    ] {
-        let unbound = codec.encode_host(&generic(Ok(Value::Null)));
-        let unit = Granted::new(CommandType::Subscribe, TypedReply::Unit(()))?;
-        let frame = codec.encode_success(3, 4, unit)?;
-        if matches!(&codec, Codec::Postcard(n) if !n.has(3, 1)) {
-            assert!(unbound.unwrap_err().to_string().contains("encode_success"));
-        } else {
-            assert_eq!(unbound?, frame);
-        }
-        let answer = codec.decode_answer(&frame[HEADER_LEN..], &Model::Unit(()))?;
-        assert_eq!(
-            answer.reply.unwrap().typed(CommandType::Subscribe)?,
-            TypedReply::Unit(())
-        );
-        let denial = codec.encode_host(&generic(Err("denied".into())))?;
-        let answer = codec.decode_answer(&denial[HEADER_LEN..], &Model::Unit(()))?;
-        assert_eq!(answer.reply.err().as_deref(), Some("denied"));
-    }
-    Ok(())
-}
-
-#[test]
-fn host_call_refuses_unknown_commands_events_and_wrong_models_before_dispatch() -> Result<()> {
-    let codec = peer(|_, _| true);
-    let Codec::Postcard(n) = &codec else { panic!() };
-    let session = session(false);
-    for (model, body) in [
-        (Model::Legacy(()), r#""Unknown""#),
-        (
-            Model::Unit(()),
-            r#"{"Subscribe":["InputReceived","Unknown"]}"#,
-        ),
-        (Model::String(()), r#"{"Subscribe":["InputReceived"]}"#),
-        (Model::Legacy(()), r#""GetYinzVersion""#),
-    ] {
-        let frame = n.callback(3, None, None, &model, body)?;
-        let Response::HostCall(call) = codec.decode_response(&frame[HEADER_LEN..])? else {
-            panic!()
-        };
-        assert!(codec.pending(&session, call.command).decode().is_err());
-    }
-    let wrong = Granted::new(CommandType::GetYinzVersion, TypedReply::String("v".into()))?;
-    let frame = codec.encode_success(3, 4, wrong)?;
-    assert!(codec
-        .decode_answer(&frame[HEADER_LEN..], &Model::PluginIds(()))
-        .is_err());
-    assert!(Granted::new(CommandType::GetPluginIds, TypedReply::Unit(())).is_err());
-    Ok(())
-}
-
-#[test]
-fn host_call_requires_matching_revisions_and_available_completion_paths() {
-    for id in [2, 3] {
-        let codec = peer(|key, rev| key != id || rev == 1);
-        // A missing callback pair does not disable the independent Finished path.
-        let runners: Vec<v::RunnerMessage> =
-            serde_json::from_str(include_str!("../v1/runner.json")).unwrap();
-        let finished = runners
-            .iter()
-            .find(|m| matches!(m, v::RunnerMessage::Finished(_)))
-            .unwrap();
-        let bytes = codec.encode_runner(finished, v::MAX_FRAME).unwrap();
-        assert!(matches!(
-            codec.decode_response(&bytes[HEADER_LEN..]),
-            Ok(Response::Finished(_))
-        ));
-        let call = request(PluginCommand::GetPluginIds);
-        assert!(codec
-            .prepare_callback(&session(false), call, v::MAX_FRAME)
-            .is_err());
-    }
-    let codec = peer(|id, _| !matches!(id, 14 | 15 | 19 | 20));
+fn host_call_requires_available_completion_paths() {
+    let codec = messages(|id, _| !matches!(id, 14 | 15 | 19 | 314)).unwrap();
     for command in [
         PluginCommand::SetCommands(vec![]),
         PluginCommand::PostMessageTo(yinz_types::data::PluginMessage::new_to_worker(
@@ -383,18 +241,12 @@ fn configuration_pairs() -> Vec<(PluginCommand, Value)> {
 }
 
 #[test]
-fn configuration_commands_bind_typed_and_raw_successes_across_revisions() -> Result<()> {
+fn configuration_commands_bind_typed_and_raw_successes() -> Result<()> {
     let session = session(false);
     let pairs = configuration_pairs();
     assert_eq!(pairs.len(), 22);
-    for codec in [
-        Codec::Json,
-        peer(|_, r| r == 1),
-        peer(|_, r| r <= 2),
-        peer(|_, r| r <= 3),
-        peer(|_, _| true),
-    ] {
-        let native = matches!(&codec, Codec::Postcard(n) if n.has(2, 3) || n.has(2, 4));
+    for codec in [Codec::Json, messages(|_, _| true)?] {
+        let native = matches!(codec, Codec::Postcard(_));
         for (command, value) in &pairs {
             let kind = CommandType::from(command);
             let raw = crate::encode_command(command.clone())?;
@@ -405,7 +257,7 @@ fn configuration_commands_bind_typed_and_raw_successes_across_revisions() -> Res
                 };
                 let (sent, frame) = codec.prepare_callback(&session, request, v::MAX_FRAME)?;
                 if native {
-                    assert!(matches!(sent.command, ExpectedReply::Configuration(k) if k == kind));
+                    assert!(matches!(sent.command, ExpectedReply::Individual(k) if k == kind));
                     let name = kind.to_string();
                     assert!(!frame.windows(name.len()).any(|w| w == name.as_bytes()));
                 }
@@ -428,7 +280,7 @@ fn configuration_commands_bind_typed_and_raw_successes_across_revisions() -> Res
                 assert_eq!(receive()?.raw()?, *value);
                 if native {
                     assert!(codec
-                        .decode_answer(&answer[HEADER_LEN..], &Model::Legacy(()))
+                        .decode_answer(&answer[HEADER_LEN..], ExpectedReply::Raw)
                         .is_err());
                     let wrong = codec.encode_success(
                         3,
@@ -446,11 +298,10 @@ fn configuration_commands_bind_typed_and_raw_successes_across_revisions() -> Res
 }
 
 #[test]
-fn malformed_actions_and_unsafe_downgrades_never_reach_effects() -> Result<()> {
+fn malformed_actions_never_reach_effects() -> Result<()> {
     use yinz_types::input::actions::Action;
     let session = session(false);
-    let codec = peer(|_, _| true);
-    let Codec::Postcard(n) = &codec else { panic!() };
+    let codec = messages(|_, _| true)?;
     let run = |action| PluginCommand::RunAction(action, Default::default());
     let mut deep = Action::OpenSessions;
     for _ in 0..MAX_DEPTH {
@@ -468,18 +319,6 @@ fn malformed_actions_and_unsafe_downgrades_never_reach_effects() -> Result<()> {
     assert!(codec
         .prepare_callback(&session, request(run(deep)), v::MAX_FRAME)
         .is_err());
-    for rev in [1, 2] {
-        let old = peer(|id, r| !matches!(id, 2 | 3) || r == rev);
-        let mut deep = Action::Copy;
-        for _ in 0..MAX_DEPTH {
-            deep = Action::SkipConfirm {
-                action: Box::new(deep),
-            };
-        }
-        assert!(old
-            .prepare_callback(&session, request(run(deep)), v::MAX_FRAME)
-            .is_err());
-    }
     let mut bad = request(run(Action::Copy));
     bad.command = Request::Raw(json!({"RunAction":[{"SkipConfirm":{"action":"Future"}},{}]}));
     assert!(codec.prepare_callback(&session, bad, v::MAX_FRAME).is_err());
@@ -502,23 +341,10 @@ fn malformed_actions_and_unsafe_downgrades_never_reach_effects() -> Result<()> {
     assert!(dispatch(&frame).is_err());
     frame.splice(tag..=tag, [0x94, 1].repeat(MAX_DEPTH));
     assert!(dispatch(&frame).is_err());
-    for text in [
-        r#"{"RunAction":["Copy",{}]}"#,
-        r#"{"RunAction":["Future",{}]}"#,
-    ] {
-        let frame = n.callback(3, None, None, &Model::Legacy(()), text)?;
-        assert!(dispatch(&frame).is_err());
-    }
     assert_eq!(effects, 0);
 
     let (action, _) = crate::event_tests::projected_actions().remove(0);
     let command = run(action);
-    for rev in [1, 2] {
-        let old = peer(|id, r| !matches!(id, 2 | 3) || r == rev);
-        assert!(old
-            .prepare_callback(&session, request(command.clone()), v::MAX_FRAME)
-            .is_err());
-    }
     let (_, frame) = codec.prepare_callback(&session, request(command.clone()), v::MAX_FRAME)?;
     let Response::HostCall(call) = codec.decode_response(&frame[HEADER_LEN..])? else {
         panic!()
@@ -532,8 +358,8 @@ fn mixed_revisions_require_a_deliverable_action_completion_even_for_raw_calls() 
     use yinz_types::input::actions::Action;
     for worker in [false, true] {
         let session = session(worker);
-        let event_id = if worker { 20 } else { 6 };
-        let codec = peer(|id, rev| id != event_id || rev == 4);
+        let event_id = messages::event_id(yinz_types::data::EventType::ActionComplete, worker);
+        let codec = messages(|id, _| id != u64::from(event_id))?;
         let command = PluginCommand::RunAction(
             Action::SearchInput {
                 input: vec![128; MAX_ITEMS + 1],
@@ -547,11 +373,8 @@ fn mixed_revisions_require_a_deliverable_action_completion_even_for_raw_calls() 
             .prepare_callback(&session, request(command.clone()), v::MAX_FRAME)
             .is_err());
         let (_, frame) =
-            peer(|_, _| true).prepare_callback(&session, request(command), v::MAX_FRAME)?;
-        let Response::HostCall(call) = codec.decode_response(&frame[HEADER_LEN..])? else {
-            panic!()
-        };
-        assert!(codec.pending(&session, call.command).decode().is_err());
+            messages(|_, _| true)?.prepare_callback(&session, request(command), v::MAX_FRAME)?;
+        assert!(codec.decode_response(&frame[HEADER_LEN..]).is_err());
     }
     Ok(())
 }
@@ -588,33 +411,20 @@ fn repeated_action_context_is_bounded_before_origin_population() -> Result<()> {
             .map(|i| (i.to_string(), String::new()))
             .collect::<BTreeMap<_, _>>()
     };
-    let value = |n| BTreeMap::from([("key".into(), "x".repeat(n))]);
-    for (worker, revision) in [(false, 4), (true, 5)] {
+    let codec = messages(|_, _| true)?;
+    for worker in [false, true] {
         let session = session(worker);
-        // Negotiate the other role at the opposite revision.
-        let codec = peer(|id, rev| match id {
-            6 => rev == 4,
-            20 => rev == 5,
-            _ => true,
-        });
         let Codec::Postcard(n) = &codec else {
             unreachable!()
         };
-        let cases = if revision == 4 {
-            [
-                (&run, value(2_200_000), value(MAX_JSON / 2 - 512)),
-                (&tab, value(850_000), value(MAX_JSON / 5 - 512)),
-            ]
-        } else {
-            [
-                (&run, pairs(33_000), pairs(MAX_ITEMS / 2)),
-                (&tab, pairs(13_200), pairs((MAX_ITEMS - 4) / 5)),
-            ]
-        };
+        let cases = [
+            (&run, pairs(33_000), pairs(MAX_ITEMS / 2)),
+            (&tab, pairs(13_200), pairs((MAX_ITEMS - 4) / 5)),
+        ];
         for (action, large, fits) in cases {
             let rejected = PluginCommand::RunAction(action.clone(), large);
             // Bypass preparation to verify the host independently refuses it.
-            let frame = n.typed_call(3, None, None, &rejected)?;
+            let frame = n.request(3, None, None, &rejected, worker)?;
             let Response::HostCall(call) = codec.decode_response(&frame[HEADER_LEN..])? else {
                 panic!()
             };
@@ -651,25 +461,6 @@ fn repeated_action_context_is_bounded_before_origin_population() -> Result<()> {
 }
 
 #[test]
-fn legacy_action_completion_reserves_the_largest_pane_id() -> Result<()> {
-    let codec = peer(|id, rev| id != 6 || rev == 4);
-    let context = |n| BTreeMap::from([("key".into(), "x".repeat(n))]);
-    let pane = PaneId::Terminal(yinz_types::internal_ids::TerminalId::new(u32::MAX));
-    let event = Event::ActionComplete(Action::Copy, Some(pane), context(0));
-    let room = MAX_JSON - serde_json::to_vec(&crate::encode_event(&event)?)?.len();
-    let check = |n| {
-        ActionCompletion {
-            codec: &codec,
-            worker: false,
-        }
-        .check(&Action::Copy, &context(n), &[])
-    };
-    check(room)?;
-    assert!(check(room + 1).is_err());
-    Ok(())
-}
-
-#[test]
 fn recursive_tiled_layouts_and_configuration_children_are_bounded() -> Result<()> {
     use strum::IntoEnumIterator;
     use yinz_types::{
@@ -677,7 +468,7 @@ fn recursive_tiled_layouts_and_configuration_children_are_bounded() -> Result<()
         input::{actions::Action, layout::TiledPaneLayout},
     };
     let session = session(false);
-    let codec = peer(|_, _| true);
+    let codec = messages(|_, _| true)?;
     let mut layout = TiledPaneLayout::default();
     for _ in 1..MAX_DEPTH {
         layout = TiledPaneLayout {
@@ -752,7 +543,6 @@ fn postcard_inventory_command_families_and_granted_results() -> Result<()> {
     use strum::IntoEnumIterator;
 
     let session = session(false);
-    let binary = peer(|_, _| true);
     let individual = crate::postcard::tests::messages(|_, _| true)?;
     let first = crate::postcard::tests::messages(|_, revision| revision == 1)?;
     let sample = |kind| {
@@ -783,19 +573,13 @@ fn postcard_inventory_command_families_and_granted_results() -> Result<()> {
         let expected = crate::encode_host_reply(&kind, sample(kind))?;
         // Freeze the earlier revision of the messages that have a later one.
         let revised = (reply_model(&kind) == ReplyModel::AgentProviders).then_some(&first);
-        for codec in [&Codec::Json, &binary, &individual]
-            .into_iter()
-            .chain(revised)
-        {
+        for codec in [&Codec::Json, &individual].into_iter().chain(revised) {
             for raw in [false, true] {
                 let (sent, bytes) = codec
                     .prepare_callback(&session, callback_request(&command, raw)?, v::MAX_FRAME)
                     .with_context(|| kind.to_string())?;
                 if matches!(codec, Codec::Postcard(_)) {
-                    assert!(
-                        !matches!(sent.command, ExpectedReply::Previous(Model::Legacy(()))),
-                        "{kind}"
-                    );
+                    assert!(matches!(sent.command,ExpectedReply::Individual(k) if k==kind));
                 }
                 let record = matches!(sent.command, ExpectedReply::Individual(_)) && !raw;
                 // A request names its reply revision, so the frozen frame of an unrevised

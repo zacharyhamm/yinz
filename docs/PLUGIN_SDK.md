@@ -70,7 +70,7 @@ See [offline builds](../yinz-plugin-sdk/DEPENDENCIES.md) in the repository.
 The standalone pin above uses JSON v1. In this checkout, `run` advertises
 `yinz-postcard/1` and `yinz-postcard-messages/1` automatically on stdio.
 A matching host normally selects [individual message revisions](PLUGIN_POSTCARD.md#independent-message-selection).
-Older binary hosts can still offer the original family layouts.
+Released hosts check the first capability before the second. Both are required for the upgrade.
 Shared plugins with `Capabilities::pipe` and their workers stay
 on JSON v1 so they can send named command replies up to 32 MiB.
 A JSON-only host can still send Initialize directly. Keep

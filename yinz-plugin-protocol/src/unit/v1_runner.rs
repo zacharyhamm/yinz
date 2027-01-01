@@ -1363,7 +1363,7 @@ fn postcard_peer(
     input: &mut impl Read,
     output: &mut impl Write,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use yinz_plugin_protocol::postcard::{Codec, Handshake, CAPABILITY, MAX_CONTROL};
+    use yinz_plugin_protocol::postcard::{Codec, Handshake, CAPABILITY, MESSAGE_CAPABILITY};
     let pane = matches!(mode, "postcard-pane" | "postcard-no-render");
     if pane {
         ready.capabilities.push("describe".into());
@@ -1379,17 +1379,21 @@ fn postcard_peer(
         }
         .into(),
     );
+    if mode != "postcard-original" {
+        ready.capabilities.push(MESSAGE_CAPABILITY.into());
+    }
     let handshake = Handshake::after_ready(&ready);
     CODEC.write_json(output, &RunnerMessage::Ready(ready))?;
     let codec = if matches!(
         mode,
-        "postcard-near" | "postcard-force" | "postcard-stale-force"
+        "postcard-near" | "postcard-original" | "postcard-force" | "postcard-stale-force"
     ) {
         Codec::Json
     } else {
-        let control = FrameCodec::new(MAX_CONTROL);
+        let handshake = handshake.unwrap();
+        let control = FrameCodec::new(handshake.limit());
         let offer: Json = control.read_json(input)?;
-        let mut inventory = offer["PostcardOffer"].clone();
+        let mut inventory = offer["PostcardMessages"].clone();
         assert_eq!(inventory["exchange_id"], 1);
         match mode {
             "postcard-decline" | "postcard-stale-decline" => {
@@ -1401,7 +1405,7 @@ fn postcard_peer(
                 if mode == "postcard-invalid" {
                     control.write_json(output,&json!({"PostcardSelection":{"runner":inventory,"selected":[],"secret-payload":true}}))?;
                 } else if mode == "postcard-oversize" {
-                    output.write_all(&(MAX_CONTROL as u32 + 1).to_be_bytes())?;
+                    output.write_all(&(handshake.limit() as u32 + 1).to_be_bytes())?;
                     output.flush()?;
                 }
                 assert_eq!(input.read(&mut [0])?, 0);
@@ -1411,29 +1415,29 @@ fn postcard_peer(
                 // The parent completes Initialize before its child starts.
                 // Only the child lacks a worker delivery path.
                 let missing = match mode {
-                    "postcard-no-render" => Some(13),
-                    "postcard-no-pipe" => Some(14),
-                    "postcard-no-message" if std::path::Path::new("calls").exists() => Some(19),
-                    "postcard-no-event" if std::path::Path::new("calls").exists() => Some(20),
+                    "postcard-no-render" => Some(13..14),
+                    "postcard-no-pipe" => Some(14..15),
+                    "postcard-no-message" if std::path::Path::new("calls").exists() => Some(19..20),
+                    "postcard-no-event" if std::path::Path::new("calls").exists() => Some(300..500),
                     _ => None,
                 };
-                if let Some(id) = missing {
+                if let Some(ids) = missing {
                     inventory["revisions"]
                         .as_array_mut()
                         .unwrap()
-                        .retain(|r| r["id"] != id);
+                        .retain(|r| !ids.contains(&r["id"].as_u64().unwrap()));
                 }
                 // The host offered the full local registry. Compute the same
                 // intersection in reverse, then advertise the reduced inventory.
-                let reduced = control.encode_json(&json!({"PostcardOffer": inventory}))?;
-                let (selection, n) = handshake.unwrap().respond(&reduced)?;
+                let reduced = control.encode_json(&json!({"PostcardMessages": inventory}))?;
+                let (selection, n) = handshake.respond(&reduced)?;
                 let mut response: Json = control.read_json(&mut selection.as_slice())?;
                 response["PostcardSelection"]["runner"] = inventory;
                 control.write_json(output, &response)?;
                 Codec::Postcard(n.unwrap())
             },
             _ => {
-                let (selection, n) = handshake.unwrap().respond(&control.encode_json(&offer)?)?;
+                let (selection, n) = handshake.respond(&control.encode_json(&offer)?)?;
                 output.write_all(&selection)?;
                 output.flush()?;
                 Codec::Postcard(n.unwrap())

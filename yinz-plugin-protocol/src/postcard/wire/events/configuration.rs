@@ -1,5 +1,4 @@
-//! Callback revision 3. The command tag determines the success type.
-//! Other command families retain the revision 2 request and response.
+//! The configuration command tag determines the success type.
 use super::*;
 use crate::{reply_model, TypedReply};
 use yinz_types::{
@@ -51,15 +50,6 @@ impl<'a> Project<'a, Binding> for Rebound<'a> {
         Ok((self.mode.guest()?, self.key.guest()?, self.actions.guest()?))
     }
 }
-
-record!(OtherRequest { model: Model, command: Json<'a> });
-record!(CallV3 {
-    exchange_id: u64, actor: Option<Option<Actor<'a>>>, permission_id: Option<&'a str>,
-    command: RequestV3<'a>
-});
-variants!(RequestV3<'a> { Other(OtherRequest<'a>), Configuration(Box<ConfigCommand<'a>>) });
-record!(ReplyV3 { exchange_id: u64, next_id: u64, reply: AnswerV3<'a> });
-variants!(AnswerV3<'a> { Other(Answer<'a>), Configuration(Box<ConfigSuccess<'a>>) });
 
 macro_rules! commands {
     (units { $($unit:ident),+ }
@@ -231,6 +221,7 @@ macro_rules! successes {
                 crate::reply_validation::validate(&reply)?;
                 Ok(reply)
             }
+            #[cfg(feature = "test-support")]
             pub(in crate::postcard) fn raw(self) -> Result<serde_json::Value> {
                 match self.guest()? {
                     $(TypedReply::$name(v) => serde_json::to_value(v).context("project raw reply"),)+

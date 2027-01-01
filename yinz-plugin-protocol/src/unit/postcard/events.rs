@@ -49,86 +49,14 @@ fn manifest(new: bool) -> PaneManifest {
     }
 }
 
-#[test]
-fn postcard_inventory_frozen_panes_preserve_following_record_and_independent_revisions(
-) -> Result<()> {
-    for (revision, mut fixture) in [
-        (3, include_bytes!("panes-v1.bin").as_slice()),
-        (4, include_bytes!("panes-v2.bin").as_slice()),
-    ] {
-        let selection = negotiate_revision(6, revision);
-        assert!(selection.has(7, 1) && selection.has(20, 7));
-        let codec = Codec::Postcard(selection);
-        let update = delivery(Event::PaneUpdate(manifest(revision == 4)), false);
-        let bytes = codec.encode_host(&update)?;
-        assert!(fixture.starts_with(&bytes));
-        let first = CODEC.read_payload(&mut fixture)?;
-        assert_eq!(codec.decode_host(&first)?, update);
-        let next = CODEC.read_payload(&mut fixture)?;
-        assert!(matches!(
-            codec.decode_host(&next)?,
-            HostMessage::Call(v1::Call {
-                operation: Operation::Tick,
-                exchange_id: 4,
-                ..
-            })
-        ));
-        assert!(fixture.is_empty());
-        if revision == 3 {
-            let error = codec
-                .encode_host(&delivery(Event::PaneUpdate(manifest(true)), false))
-                .unwrap_err();
-            assert!(format!("{error:#}").contains("display_title"));
-            let mut last = manifest(false);
-            last.panes.get_mut(&TabPosition::new(5)).unwrap()[2].display_title =
-                Some(String::new());
-            let error = codec
-                .encode_host(&delivery(Event::PaneUpdate(last), false))
-                .unwrap_err();
-            assert!(format!("{error:#}").contains("display_title"));
-            let worker = delivery(Event::PaneUpdate(manifest(true)), true);
-            assert_eq!(
-                codec.decode_host(&codec.encode_host(&worker)?[4..])?,
-                worker
-            );
-            let mut wrong = first;
-            wrong[5] = 4;
-            assert!(Codec::Postcard(negotiate_revision(6, 4))
-                .decode_host(&wrong)
-                .is_err());
-        }
-    }
-    Ok(())
-}
-
 pub(crate) fn round_trip(event: &Event, expected: &Event) -> Result<()> {
-    for (id, worker) in [(6, false), (20, true)] {
-        for revision in [3, 4, 5, 6, 7] {
-            let codec = Codec::Postcard(negotiate_revision(id, revision));
-            let frame = codec.encode_host(&delivery(event.clone(), worker))?;
-            assert_eq!(&frame[6..10], &[0, id as u8, 0, revision as u8]);
-            let guest = codec.decode_host(&frame[4..])?;
-            let native_since = match event {
-                Event::PluginDataChanged { .. } => 6,
-                Event::UserAction(..)
-                | Event::ActionComplete(..)
-                | Event::ModeUpdate(_)
-                | Event::InitialKeybinds(_) => 5,
-                _ => 3,
-            };
-            if revision >= native_since {
-                assert_eq!(guest, delivery(expected.clone(), worker));
-            } else {
-                let HostMessage::Call(call) = guest else {
-                    panic!("missing delivery")
-                };
-                let data = match (worker, call.operation) {
-                    (false, Operation::Update(e)) | (true, Operation::Event(e)) => e.event,
-                    _ => panic!("expected legacy event"),
-                };
-                assert_eq!(&crate::decode_event(data)?, expected);
-            }
-        }
+    let codec = messages(|_, _| true)?;
+    for worker in [false, true] {
+        let frame = codec.encode_host(&delivery(event.clone(), worker))?;
+        assert_eq!(
+            codec.decode_host(&frame[4..])?,
+            delivery(expected.clone(), worker)
+        );
     }
     Ok(())
 }
@@ -184,43 +112,46 @@ fn session_manifests_stay_on_v2_and_only_guest_fields_cross() -> Result<()> {
 }
 
 #[test]
-fn native_fields_preserve_bytes_and_legacy_codecs_still_project() -> Result<()> {
+fn native_fields_preserve_bytes_and_json_still_projects() -> Result<()> {
     for slot in 0..6 {
         let event = crate::event_tests::direct_event(slot, (0..=255).collect());
         round_trip(&event, &event)?;
-        for codec in [
-            Codec::Json,
-            Codec::Postcard(negotiate_revision(6, 1)),
-            Codec::Postcard(negotiate_revision(6, 2)),
-        ] {
-            let bytes = codec.encode_host(&delivery(event.clone(), false))?;
-            let HostMessage::Call(v1::Call {
-                operation: Operation::Update(e),
-                ..
-            }) = codec.decode_host(&bytes[4..])?
-            else {
-                panic!()
-            };
-            assert_eq!(crate::decode_event(e.event)?, event);
-        }
+        let codec = Codec::Json;
+        let bytes = codec.encode_host(&delivery(event.clone(), false))?;
+        let HostMessage::Call(v1::Call {
+            operation: Operation::Update(e),
+            ..
+        }) = codec.decode_host(&bytes[4..])?
+        else {
+            panic!()
+        };
+        assert_eq!(crate::decode_event(e.event)?, event);
     }
     Ok(())
 }
 
 #[test]
 fn binary_budget_spans_stdout_and_stderr_on_both_sides() -> Result<()> {
-    let selection = negotiate_revision(6, 4);
+    let selection = negotiate_revision(123, 1);
     let stdout = vec![255; MAX_BYTES - 1];
     let packet = |stderr: &'static [u8]| {
-        Packet::UpdateV4(DeliveryV4 {
-            call: call(),
-            event: EventV4::Report(Box::new(Report::RunCommandResult(RunCommandResult {
-                exit_code: None,
-                stdout: EventBytes(&stdout),
-                stderr: EventBytes(stderr),
-                context: vec![],
-            }))),
-        })
+        Packet::Individual(Box::new(Individual {
+            key: (123, 1),
+            body: messages::Body::Event(
+                false,
+                DeliveryV6 {
+                    call: call(),
+                    event: EventV6::Previous(EventV5::Report(Box::new(Report::RunCommandResult(
+                        RunCommandResult {
+                            exit_code: None,
+                            stdout: EventBytes(&stdout),
+                            stderr: EventBytes(stderr),
+                            context: vec![],
+                        },
+                    )))),
+                },
+            ),
+        }))
     };
     let mut frame = selection.encode(HostToRunner, &packet(&[128]))?;
     assert_eq!(selection.decode(HostToRunner, &frame)?, packet(&[128]));
@@ -460,8 +391,8 @@ fn postcard_provider_layout_has_no_skills_directory() -> Result<()> {
         };
         delivery(Event::AgentProvidersChanged(vec![provider]), true)
     };
-    for revision in [6, 7] {
-        let codec = Codec::Postcard(negotiate_revision(20, revision));
+    for revision in [1, 2] {
+        let codec = Codec::Postcard(negotiate_revision(360, revision));
         let declared = codec.encode_host(&changed(Some(AgentSkillsDirectory {
             path: "demo/skills".into(),
             ..Default::default()
@@ -474,7 +405,7 @@ fn postcard_provider_layout_has_no_skills_directory() -> Result<()> {
 
 #[test]
 fn nonfinite_timer_events_fail_in_both_directions() -> Result<()> {
-    let codec = Codec::Postcard(negotiate_revision(20, 6));
+    let codec = messages(|_, _| true)?;
     let timer = |n| {
         delivery(
             Event::Timer(yinz_types::units::FractionalSeconds::new(n)),
@@ -486,34 +417,6 @@ fn nonfinite_timer_events_fail_in_both_directions() -> Result<()> {
     assert_eq!(frame.pop(), Some(0));
     frame.extend_from_slice(::postcard::to_slice(&f64::NAN.to_bits(), &mut [0; 10])?);
     assert!(codec.decode_host(&frame[4..]).is_err());
-    Ok(())
-}
-
-#[test]
-fn typed_delivery_reserves_json_for_unmigrated_events() -> Result<()> {
-    let selection = negotiate_revision(20, 3);
-    let packet = Packet::EventV3(DeliveryV3 {
-        call: call(),
-        event: EventV3::Legacy(Json(r#"{"PaneUpdate":{"panes":{}}}"#)),
-    });
-    let forged = selection.encode(HostToRunner, &packet)?;
-    let codec = Codec::Postcard(selection);
-    assert!(codec.decode_host(&forged[4..]).is_err());
-    for event in [
-        Event::InitialKeybinds(vec![]),
-        Event::ModeUpdate(Default::default()),
-        crate::event_tests::changed(vec![255], vec![128]),
-    ] {
-        let frame = codec.encode_host(&delivery(event.clone(), true))?;
-        let HostMessage::Call(v1::Call {
-            operation: Operation::Event(e),
-            ..
-        }) = codec.decode_host(&frame[4..])?
-        else {
-            panic!()
-        };
-        assert_eq!(crate::decode_event(e.event)?, event);
-    }
     Ok(())
 }
 
@@ -534,15 +437,15 @@ fn postcard_inventory_every_action_kind_has_an_independent_golden_tag_and_round_
         assert!(tags.insert(name, bytes).is_none());
     }
     assert_eq!(tags.len(), ActionKind::iter().count());
-    let codec = Codec::Postcard(negotiate_revision(6, 5));
+    let codec = messages(|_, _| true)?;
     for action in Action::iter() {
         let kind = format!("{:?}", ActionKind::from(&action));
         let tag = tags.remove(kind.as_str()).unwrap();
         let update = delivery(Event::UserAction(action, 7.into(), None, None), false);
         let frame = codec.encode_host(&update).with_context(|| kind.clone())?;
         // The fixed Call fixture takes seven bytes, followed by UserAction.
-        assert_eq!(frame[BODY + 7], 5);
-        assert!(frame[BODY + 8..].starts_with(&tag), "{kind}");
+        assert_eq!(frame[BODY + 8], 5);
+        assert!(frame[BODY + 9..].starts_with(&tag), "{kind}");
         assert_eq!(codec.decode_host(&frame[4..])?, update, "{kind}");
     }
     assert!(tags.is_empty());
@@ -586,37 +489,31 @@ fn initial_keybinds_preserve_action_sequences_without_spare_action_slots() -> Re
     for (_, actions) in &projected[1].1 {
         assert_eq!(actions.capacity(), actions.len());
     }
-    for codec in [
-        messages(|_, _| true)?,
-        Codec::Postcard(negotiate_revision(6, 5)),
-    ] {
-        for worker in [false, true] {
-            let input = delivery(Event::InitialKeybinds(bindings.clone()), worker);
-            let frame = codec.encode_host(&input)?;
-            let decoded = codec.decode_host(&frame[HEADER_LEN..])?;
-            assert_eq!(decoded, input);
-            let HostMessage::Call(call) = decoded else {
-                panic!()
-            };
-            let (Operation::ParentUpdate { event } | Operation::WorkerEvent { event }) =
-                call.operation
-            else {
-                panic!("expected typed event")
-            };
-            let Event::InitialKeybinds(keys) = *event else {
-                panic!()
-            };
-            for (_, actions) in &keys[1].1 {
-                assert_eq!(actions.capacity(), actions.len());
-            }
+    let codec = messages(|_, _| true)?;
+    for worker in [false, true] {
+        let input = delivery(Event::InitialKeybinds(bindings.clone()), worker);
+        let frame = codec.encode_host(&input)?;
+        let decoded = codec.decode_host(&frame[HEADER_LEN..])?;
+        assert_eq!(decoded, input);
+        let HostMessage::Call(call) = decoded else {
+            panic!()
+        };
+        let (Operation::ParentUpdate { event } | Operation::WorkerEvent { event }) = call.operation
+        else {
+            panic!("expected typed event")
+        };
+        let Event::InitialKeybinds(keys) = *event else {
+            panic!()
+        };
+        for (_, actions) in &keys[1].1 {
+            assert_eq!(actions.capacity(), actions.len());
         }
     }
     Ok(())
 }
 
 #[test]
-fn postcard_inventory_nested_actions_follow_sdk_visibility_and_each_delivery_revision() -> Result<()>
-{
+fn postcard_inventory_nested_actions_follow_sdk_visibility_in_both_roles() -> Result<()> {
     use yinz_types::data::{InputMode, ModeInfo};
     let new = wrapped(wrapped(Action::OpenSessions));
     let older = crate::withheld_action_kinds(|release| release != "0.1.3");
@@ -638,8 +535,8 @@ fn postcard_inventory_nested_actions_follow_sdk_visibility_and_each_delivery_rev
         ],
         ..Default::default()
     };
+    let codec = messages(|_, _| true)?;
     for worker in [false, true] {
-        let codec = Codec::Postcard(negotiate_revision(if worker { 6 } else { 20 }, 4));
         for (withheld, visible) in [(older.as_slice(), Action::NoOp), (&[][..], new.clone())] {
             let events = |action: Action| {
                 [
@@ -662,20 +559,10 @@ fn postcard_inventory_nested_actions_follow_sdk_visibility_and_each_delivery_rev
             for (input, expected) in events(new.clone()).into_iter().zip(events(visible)) {
                 let event = crate::withhold_actions(&input, withheld);
                 let bytes = codec.encode_host(&delivery(event.clone().into_owned(), worker))?;
-                assert_eq!(bytes[9], 7);
                 assert_eq!(
                     codec.decode_host(&bytes[4..])?,
                     delivery(expected.clone(), worker)
                 );
-                let old = codec.encode_host(&delivery(event.into_owned(), !worker))?;
-                assert_eq!(old[9], 4);
-                let HostMessage::Call(call) = codec.decode_host(&old[4..])? else {
-                    panic!()
-                };
-                let (Operation::Update(e) | Operation::Event(e)) = call.operation else {
-                    panic!()
-                };
-                assert_eq!(crate::decode_event(e.event)?, expected);
             }
         }
     }
@@ -684,7 +571,7 @@ fn postcard_inventory_nested_actions_follow_sdk_visibility_and_each_delivery_rev
 
 #[test]
 fn action_bounds_are_checked_in_both_directions() -> Result<()> {
-    let codec = Codec::Postcard(negotiate_revision(6, 5));
+    let codec = messages(|_, _| true)?;
     let event = |action| {
         delivery(
             Event::ActionComplete(action, None, Default::default()),
@@ -698,10 +585,10 @@ fn action_bounds_are_checked_in_both_directions() -> Result<()> {
     let mut frame = codec.encode_host(&event(action.clone()))?;
     assert_eq!(codec.decode_host(&frame[4..])?, event(action.clone()));
     assert!(codec.encode_host(&event(wrapped(action))).is_err());
-    frame.splice(BODY + 8..BODY + 8, [0x94, 1]);
+    frame.splice(BODY + 9..BODY + 9, [0x94, 1]);
     assert!(codec.decode_host(&frame[4..]).is_err());
     let mut invalid = codec.encode_host(&event(Action::Copy))?;
-    invalid[BODY + 8] = 0;
+    invalid[BODY + 9] = 0;
     assert!(codec.decode_host(&invalid[4..]).is_err());
     let bytes = vec![255; MAX_JSON + 1];
     let update = event(wrapped(Action::Write {
@@ -723,7 +610,7 @@ fn typed_action_projections_match_guarded_guest_views() -> Result<()> {
             .zip(action_events(&expected))
         {
             for worker in [false, true] {
-                let codec = Codec::Postcard(negotiate_revision(6, 5));
+                let codec = messages(|_, _| true)?;
                 let frame = codec.encode_host(&delivery(e.clone(), worker))?;
                 assert_eq!(
                     codec.decode_host(&frame[4..])?,
@@ -747,7 +634,7 @@ fn unreadable_mode_paths_are_lossy_and_only_the_bad_action_is_hidden() -> Result
         layout: None,
         cwd: Some(bad.clone()),
     });
-    let codec = Codec::Postcard(negotiate_revision(20, 5));
+    let codec = messages(|_, _| true)?;
     for mut event in crate::event_tests::action_events(&action) {
         if let Event::ModeUpdate(mode) = &mut event {
             mode.shell = Some(bad.clone());
@@ -771,7 +658,7 @@ fn raw_delivery_hides_the_entire_unknown_wrapper_and_preserves_neighbors() -> Re
             .to_string()
             .replace(r#""action":"Copy""#, r#""action":"Future""#);
         for worker in [false, true] {
-            let codec = Codec::Postcard(negotiate_revision(6, 5));
+            let codec = messages(|_, _| true)?;
             let mut msg = delivery(input.clone(), worker);
             let HostMessage::Call(call) = &mut msg else {
                 panic!()
@@ -823,7 +710,7 @@ fn action_payloads_preserve_launch_configuration_agent_and_session_targets() -> 
         run_plugin: Some(plugin),
     });
     let pane_id = PaneId::Plugin(PluginId::new(42));
-    let codec = Codec::Postcard(negotiate_revision(6, 5));
+    let codec = messages(|_, _| true)?;
     for action in [
         Action::LaunchPlugin {
             plugin,
@@ -865,18 +752,17 @@ fn action_payloads_preserve_launch_configuration_agent_and_session_targets() -> 
 }
 
 #[test]
-fn changed_rows_use_native_buffers_and_independent_role_revisions() -> Result<()> {
+fn changed_rows_use_native_buffers_in_both_roles() -> Result<()> {
     let mut event = crate::event_tests::changed(vec![255, 0, 128], vec![]);
     let Event::PluginDataChanged { truncated, .. } = &mut event else {
         panic!()
     };
     *truncated = false; // Independent of rows.truncated.
     let json = crate::encode_event(&event)?;
-    for (worker, other_id) in [(false, 20), (true, 6)] {
-        let codec = Codec::Postcard(negotiate_revision(other_id, 5));
+    let codec = messages(|_, _| true)?;
+    for worker in [false, true] {
         let native = delivery(event.clone(), worker);
         let frame = codec.encode_host(&native)?;
-        assert_eq!(frame[9], 7);
         assert!(frame.windows(3).any(|b| b == [255, 0, 128]));
         assert_eq!(codec.decode_host(&frame[4..])?, native);
         let mut raw = native.clone();
@@ -892,22 +778,13 @@ fn changed_rows_use_native_buffers_and_independent_role_revisions() -> Result<()
             Operation::Update(raw_event)
         };
         assert_eq!(codec.encode_host(&raw)?, frame);
-        let older = codec.encode_host(&delivery(event.clone(), !worker))?;
-        assert_eq!(older[9], 5);
-        let HostMessage::Call(c) = codec.decode_host(&older[4..])? else {
-            panic!()
-        };
-        let (Operation::Update(e) | Operation::Event(e)) = c.operation else {
-            panic!()
-        };
-        assert_eq!(e.event, json);
     }
     Ok(())
 }
 
 #[test]
 fn watch_event_budget_spans_all_rows_on_encode_and_decode() -> Result<()> {
-    let codec = Codec::Postcard(negotiate_revision(6, 6));
+    let codec = messages(|_, _| true)?;
     let change = |n| {
         delivery(
             crate::event_tests::changed(vec![255; MAX_BYTES - 1], vec![128; n]),

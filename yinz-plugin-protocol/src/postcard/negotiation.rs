@@ -1,4 +1,4 @@
-use super::{messages, payload, Definition, Entry, DEFINITIONS, ENVELOPE, REGISTRY};
+use super::{messages, payload, Entry, DEFINITIONS, ENVELOPE, REGISTRY};
 use crate::{frame::FrameCodec, v1};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{de, Deserialize, Deserializer, Serialize};
@@ -9,9 +9,7 @@ pub const CAPABILITY: &str = "yinz-postcard/1";
 pub const MESSAGE_CAPABILITY: &str = "yinz-postcard-messages/1";
 const MESSAGE_CONTROL: usize = 256 << 10;
 const MESSAGE_REVISIONS: usize = 1536;
-pub const MAX_CONTROL: usize = 64 << 10;
-pub const MAX_REVISIONS: usize = 128;
-const CONTROL: FrameCodec = FrameCodec::new(MAX_CONTROL);
+pub const STARTUP_KEY_LIMIT: usize = 64 << 10;
 
 // One grant for the entire handshake. Initialize still receives grant 2.
 const GRANT: u64 = 1;
@@ -36,25 +34,14 @@ struct Inventory {
 
 impl Inventory {
     fn local() -> Self {
-        Self::from_definitions(DEFINITIONS.iter())
-    }
-
-    fn messages() -> Self {
-        Self::from_definitions(
-            DEFINITIONS
-                .iter()
-                .filter(|e| !matches!(e.id, 2 | 3 | 4 | 6 | 20 | 21 | 22))
-                .chain(messages::DEFINITIONS.iter()),
-        )
-    }
-
-    fn from_definitions(definitions: impl Iterator<Item = &'static Definition>) -> Self {
         // Each identity commits to its complete layout, but we need only one at a time.
         let mut layout = String::new();
         Self {
             exchange_id: GRANT,
             envelope: ENVELOPE,
-            revisions: definitions
+            revisions: DEFINITIONS
+                .iter()
+                .chain(messages::DEFINITIONS.iter())
                 .map(|e| Revision {
                     id: e.id,
                     revision: e.revision,
@@ -114,8 +101,6 @@ struct Selection {
 enum Control {
     #[serde(rename = "PostcardMessages")]
     Messages(#[serde(deserialize_with = "object")] Inventory),
-    #[serde(rename = "PostcardOffer")]
-    Offer(#[serde(deserialize_with = "object")] Inventory),
     #[serde(rename = "PostcardSelection")]
     Selection(#[serde(deserialize_with = "object")] Selection),
     #[serde(rename = "PostcardDecline")]
@@ -125,7 +110,7 @@ enum Control {
 impl Control {
     fn inventory(&self) -> &Inventory {
         match self {
-            Self::Messages(host) | Self::Offer(host) => host,
+            Self::Messages(host) => host,
             Self::Selection(selection) => &selection.runner,
             Self::Decline(runner) => runner,
         }
@@ -184,16 +169,13 @@ impl Negotiated {
     pub fn restrict_capabilities(&self, session: &mut v1::Session) {
         let selected = |id| self.0.binary_search_by_key(&id, |&(key, _)| key).is_ok();
         session.retain_capabilities(|cap| match cap {
-            "render" => selected(13) && (!self.individual() || (selected(31) && selected(32))),
+            "render" => selected(13) && selected(31) && selected(32),
             "pipe" => selected(14),
             "palette" => selected(15),
             "web" => selected(16),
-            "describe" => selected(17) && (!self.individual() || selected(34)),
-            "describe-names" => selected(18) && (!self.individual() || selected(35)),
-            "workers" => {
-                selected(19)
-                    && (selected(20) || self.0.iter().any(|(id, _)| (300..500).contains(id)))
-            },
+            "describe" => selected(17) && selected(34),
+            "describe-names" => selected(18) && selected(35),
+            "workers" => selected(19) && self.0.iter().any(|(id, _)| (300..500).contains(id)),
             _ => true,
         });
     }
@@ -204,99 +186,56 @@ impl Negotiated {
             .ok()
             .map(|i| self.0[i].1)
     }
-    /// Later revisions of the original families keep everything an earlier one could do.
-    pub(super) fn at_least(&self, id: u16, revision: u16) -> bool {
-        self.revision(id)
-            .is_some_and(|selected| selected >= revision)
-    }
     pub(super) fn has(&self, id: u16, revision: u16) -> bool {
         self.0.binary_search(&(id, revision)).is_ok()
     }
     pub fn entries(&self) -> impl Iterator<Item = &'static Entry> + '_ {
         REGISTRY
             .iter()
-            .chain(
-                self.individual()
-                    .then(|| super::MESSAGES.iter())
-                    .into_iter()
-                    .flatten(),
-            )
+            .chain(super::MESSAGES.iter())
             .filter(|e| self.0.binary_search(&(e.id, e.revision)).is_ok())
     }
 }
 
 /// Construct after v1 validates Ready. A missing capability leaves v1 unchanged.
 pub struct Handshake {
-    messages: bool,
+    _private: (),
 }
+
+// Only the host negotiates with many peers. A runner needs the inventory
+// once, then keeps just the selected IDs and revisions for dispatch.
+static HOST_OFFER: LazyLock<Control> = LazyLock::new(|| Control::Messages(Inventory::local()));
 
 impl Handshake {
     pub fn after_ready(ready: &v1::Ready) -> Option<Self> {
         (ready.exchange_id == GRANT
             && ready.version == v1::VERSION
-            && ready.capabilities.iter().any(|s| s == CAPABILITY))
-        .then(|| Self {
-            messages: ready.capabilities.iter().any(|s| s == MESSAGE_CAPABILITY),
-        })
+            && ready.capabilities.iter().any(|s| s == CAPABILITY)
+            && ready.capabilities.iter().any(|s| s == MESSAGE_CAPABILITY))
+        .then_some(Self { _private: () })
     }
 
     pub fn limit(&self) -> usize {
-        if self.messages {
-            MESSAGE_CONTROL
-        } else {
-            MAX_CONTROL
-        }
-    }
-
-    // Only the host negotiates with many peers. A runner needs the inventory
-    // once, then keeps just the selected IDs and revisions for dispatch.
-    fn host_offer(&self) -> &'static LazyLock<Control> {
-        static FAMILIES: LazyLock<Control> = LazyLock::new(|| Control::Offer(Inventory::local()));
-        static MESSAGES: LazyLock<Control> =
-            LazyLock::new(|| Control::Messages(Inventory::messages()));
-        if self.messages {
-            &MESSAGES
-        } else {
-            &FAMILIES
-        }
-    }
-
-    fn runner_inventory(&self) -> Inventory {
-        // In-process peers can reuse a host's existing identities. Never
-        // initialize the process-wide cache just to answer an offer.
-        match LazyLock::get(self.host_offer()) {
-            Some(offer) => offer.inventory().clone(),
-            None if self.messages => Inventory::messages(),
-            None => Inventory::local(),
-        }
+        MESSAGE_CONTROL
     }
 
     pub fn offer(&self) -> Result<Vec<u8>> {
-        let offer = self.host_offer();
-        offer.inventory().validate().context(if self.messages {
-            "check individual message inventory"
-        } else {
-            "check local inventory"
-        })?;
-        offer.frame()
+        HOST_OFFER
+            .inventory()
+            .validate()
+            .context("check individual message inventory")?;
+        HOST_OFFER.frame()
     }
 
     /// Runner side. Switch only after writing the entire response.
     pub fn respond(&self, frame: &[u8]) -> Result<(Vec<u8>, Option<Negotiated>)> {
-        payload(FrameCodec::new(self.limit()), frame)?;
-        let (host, runner) = match Control::read(frame)? {
-            Control::Messages(host) if self.messages => (host, self.runner_inventory()),
-            // An older host knows only the first Ready capability. Never
-            // answer its offer with the expanded inventory.
-            Control::Offer(host) => {
-                payload(CONTROL, frame)?;
-                ensure!(
-                    host.revisions.len() <= MAX_REVISIONS,
-                    "legacy inventory limit"
-                );
-                (host, Self { messages: false }.runner_inventory())
-            },
-            _ => bail!("expected Postcard offer"),
+        let Control::Messages(host) = Control::read(frame)? else {
+            bail!("expected Postcard messages")
+        };
+        // In-process peers can reuse a host's existing identities.
+        let runner = match LazyLock::get(&HOST_OFFER) {
+            Some(offer) => offer.inventory().clone(),
+            None => Inventory::local(),
         };
         match select(&host, &runner)? {
             Some(selected) => {
@@ -326,15 +265,9 @@ impl Handshake {
             match serde_json::from_slice(bytes).context("read Postcard selection")? {
                 Control::Selection(Selection { runner, selected }) => (runner, Some(selected)),
                 Control::Decline(runner) => (runner, None),
-                Control::Messages(_) | Control::Offer(_) => bail!("unexpected Postcard offer"),
+                Control::Messages(_) => bail!("unexpected Postcard offer"),
             };
-        if !self.messages {
-            ensure!(
-                runner.revisions.len() <= MAX_REVISIONS,
-                "legacy inventory limit"
-            );
-        }
-        let expected = select(self.host_offer().inventory(), &runner)?;
+        let expected = select(HOST_OFFER.inventory(), &runner)?;
         ensure!(choice == expected, "invalid Postcard selection or decline");
         Ok(expected.map(Negotiated))
     }
@@ -400,7 +333,7 @@ impl Startup {
             .read_exact(&mut header)
             .context("read startup header")?;
         let size = v1::CODEC.decode_header(header).context("startup size")?;
-        if size.payload_len() <= MAX_CONTROL {
+        if size.payload_len() <= STARTUP_KEY_LIMIT {
             let mut frame = header.to_vec();
             frame.resize(size.frame_len(), 0);
             input
@@ -419,7 +352,7 @@ impl Startup {
         // Authenticate the outer tag before reserving a large body. A JSON
         // encoder can escape each ASCII letter as six bytes.
         // Limit the underlying reader so whitespace and read-ahead both count.
-        let mut body = std::io::BufReader::new(input.take(MAX_CONTROL as u64));
+        let mut body = std::io::BufReader::new(input.take(STARTUP_KEY_LIMIT as u64));
         let mut byte = [0];
         for expected in *b"{\"" {
             loop {
@@ -451,7 +384,7 @@ impl Startup {
         } else {
             br#"{"Initialize""#.to_vec()
         };
-        let fetched = MAX_CONTROL - body.get_ref().limit() as usize;
+        let fetched = STARTUP_KEY_LIMIT - body.get_ref().limit() as usize;
         let unread = size.payload_len() - fetched;
         body.get_mut().set_limit(unread as u64);
         let remaining = unread + body.buffer().len();

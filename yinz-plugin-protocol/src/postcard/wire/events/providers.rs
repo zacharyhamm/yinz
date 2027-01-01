@@ -1,9 +1,7 @@
-//! Agent providers with environment templates and newer input settings. The records for provider
-//! registration, the provider lists and the provider event each add one
-//! revision. Everything else keeps its previous declaration inside it.
+//! Agent providers with environment templates and newer input settings.
 use super::*;
 use crate::TypedReply;
-use d::{CommandType, PluginCommand};
+use d::PluginCommand;
 
 view!(LaunchV2<'a> => provider::AgentLaunch {
     args: Vec<&'a str>, model_args: Vec<&'a str>, prompt_args: Vec<&'a str>, resume_args: Vec<&'a str>,
@@ -24,20 +22,6 @@ view!(AgentProviderV2<'a> => provider::AgentProvider {
     input: Option<InputV2<'a>>, hooks: Vec<Artifact<'a>>
 } private { skills });
 pub type ProvidersV2<'a> = Vec<AgentProviderV2<'a>>;
-
-record!(CallV5 {
-    exchange_id: u64, actor: Option<Option<Actor<'a>>>, permission_id: Option<&'a str>,
-    command: RequestV5<'a>
-});
-variants!(RequestV5<'a> {
-    Previous(RequestV4<'a>), RegisterAgentProvider(Box<AgentProviderV2<'a>>)
-});
-record!(ReplyV5 { exchange_id: u64, next_id: u64, reply: AnswerV5<'a> });
-variants!(AnswerV5<'a> {
-    Previous(AnswerV4<'a>), RegisterAgentProvider(ProvidersV2<'a>), GetAgentProviders(ProvidersV2<'a>)
-});
-variants!(EventV7<'a> { Previous(EventV6<'a>), AgentProvidersChanged(ProvidersV2<'a>) });
-record!(DeliveryV7 { call: Call<'a>, event: EventV7<'a> });
 
 /// Whether a command registers fields that only [AgentProviderV2] carries.
 pub(in crate::postcard) fn registers_new_fields(command: &PluginCommand) -> bool {
@@ -61,60 +45,4 @@ pub(in crate::postcard) fn provider_event(
     } else {
         Operation::ParentUpdate { event }
     })
-}
-
-impl<'a> RequestV5<'a> {
-    /// The previous request, unless it hides a registration from its own tag.
-    pub(in crate::postcard) fn checked(self) -> Result<Self> {
-        ensure!(
-            !matches!(&self, Self::Previous(RequestV4::Service(c))
-                if matches!(**c, ServiceCommand::RegisterAgentProvider(_))),
-            "expected a revision 5 provider registration"
-        );
-        Ok(self)
-    }
-}
-
-impl<'a> AnswerV5<'a> {
-    pub(in crate::postcard) fn project(
-        kind: CommandType,
-        list: &'a Vec<provider::AgentProvider>,
-    ) -> Result<Self> {
-        let list = Vec::project(list)?;
-        match kind {
-            CommandType::RegisterAgentProvider => Ok(Self::RegisterAgentProvider(list)),
-            CommandType::GetAgentProviders => Ok(Self::GetAgentProviders(list)),
-            _ => anyhow::bail!("unexpected provider list for {kind}"),
-        }
-    }
-    pub(in crate::postcard) fn checked(self) -> Result<Self> {
-        ensure!(
-            !matches!(&self, Self::Previous(AnswerV4::Service(s)) if matches!(
-                **s,
-                ServiceSuccess::RegisterAgentProvider(_) | ServiceSuccess::GetAgentProviders(_)
-            )),
-            "expected a revision 5 provider list"
-        );
-        Ok(self)
-    }
-}
-
-impl<'a> EventV7<'a> {
-    pub(in crate::postcard) fn project(event: &'a Event) -> Result<Self> {
-        Ok(match event {
-            Event::AgentProvidersChanged(list) => Self::AgentProvidersChanged(Vec::project(list)?),
-            _ => Self::Previous(EventV6::project(event)?),
-        })
-    }
-    pub(in crate::postcard) fn guest(self, worker: bool) -> Result<crate::v1::Operation> {
-        match self {
-            Self::Previous(EventV6::Previous(EventV5::Report(r)))
-                if matches!(*r, Report::AgentProvidersChanged(_)) =>
-            {
-                anyhow::bail!("expected a revision 7 provider event")
-            },
-            Self::Previous(event) => event.guest(worker),
-            Self::AgentProvidersChanged(list) => provider_event(list, worker),
-        }
-    }
 }
