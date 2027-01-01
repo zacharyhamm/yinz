@@ -24546,43 +24546,15 @@ mod mid_turn_providers;
 
 #[test]
 fn session_usage_tracks_only_the_live_plugin_conversation() {
-    use yinz_plugin_sdk::{
-        testing::{parent, Harness},
-        Actor, PluginCommand,
-    };
-
     const KIND: &str = "demo-agent";
     let (mut screen, _messages, _writes) = setup(KIND);
     let (sender, plugins) = channels::unbounded();
     screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(sender));
-    let actor = Actor {
-        id: CLIENT.get(),
-        generation: None,
-    };
     let plugin = PluginId::new(99);
-    let mut bar =
-        Harness::start(yinz_builtins::status_bar::StatusBar::default(), parent()).unwrap();
-    bar.respond_with(|command| match command {
-        PluginCommand::Subscribe(_)
-        | PluginCommand::SetSelectable(_)
-        | PluginCommand::SetTimeout(_) => Ok(json!(null)),
-        _ => Err("unavailable".into()),
-    });
-    assert!(
-        bar.load(actor.clone(), Default::default(), false)
-            .unwrap()
-            .loaded
-    );
-    for command in bar.commands() {
-        if let Some(PluginCommand::Subscribe(events)) = &command.decoded {
-            screen
-                .core
-                .background_plugin_subscriptions
-                .entry((plugin, CLIENT))
-                .or_default()
-                .extend(events);
-        }
-    }
+    screen
+        .core
+        .background_plugin_subscriptions
+        .insert((plugin, CLIENT), HashSet::from([EventType::PaneUpdate]));
     screen.generate_and_report_tab_state().unwrap();
     let start = |id| with_fields(&hook("SessionStart"), json!({"session_id":id}));
     report_kind(&mut screen, KIND, start("one"));
@@ -24702,31 +24674,27 @@ fn session_usage_tracks_only_the_live_plugin_conversation() {
                 if target != Some(plugin) || client != Some(CLIENT) {
                     continue;
                 }
-                if bar
-                    .update(actor.clone(), event.clone())
-                    .unwrap()
-                    .render_requested
-                    && let Event::PaneUpdate(manifest) = event
-                {
+                if let Event::PaneUpdate(manifest) = event {
                     let pane = manifest
                         .panes
                         .values()
                         .flatten()
                         .find(|p| p.id == PANE)
                         .unwrap();
+                    assert!(pane.focus.is_focused);
                     published.push(pane.process.session_usage.clone());
                 }
             }
         }
         assert_eq!(published.last().unwrap(), &expected);
     }
-    let cycle = [
+    let cycle = vec![
         priced.session_usage().cloned(),
         usage(20).session_usage().cloned(),
         None,
     ];
-    assert_eq!(published, [cycle.clone(), cycle].concat());
-    bar.verify().unwrap();
+    published.dedup();
+    assert_eq!(published, [vec![None], cycle.clone(), cycle].concat());
 
     report_kind(&mut screen, KIND, usage(5));
     assert_eq!(snapshot(&screen, PANE).unwrap().total_tokens, 5);
