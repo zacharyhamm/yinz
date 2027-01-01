@@ -10,7 +10,8 @@ use agent_proto::{
 use project_data::{location::Location, projects};
 use std::collections::{BTreeMap, BTreeSet};
 use yinz_bus::command_palette::{
-    query::AgentQuery, AgentRequest, HistoryAction, HistoryReply, HistoryRow, ResumeScope,
+    query::AgentQuery, AgentRequest, ArchiveColumns, HistoryAction, HistoryReply, HistoryRow,
+    ResumeScope,
 };
 use yinz_tile::prelude::*;
 
@@ -37,6 +38,7 @@ fn entry_hits(
     backend: &Reader<'_>,
     text: &str,
     archive: bool,
+    order: SortDir,
 ) -> Result<(BTreeMap<String, Hit>, bool), String> {
     let mut hits = BTreeMap::new();
     // Literal words, including pasted paths and punctuation, never FTS operators.
@@ -47,7 +49,15 @@ fn entry_hits(
         .collect::<Vec<_>>()
         .join(" ");
     let entries = visible_entries();
-    if !words.is_empty() && text_hits(request, backend, entries.clone().search(words), &mut hits)? {
+    if !words.is_empty()
+        && text_hits(
+            request,
+            backend,
+            entries.clone().search(words),
+            order,
+            &mut hits,
+        )?
+    {
         return Ok((hits, true));
     }
 
@@ -70,6 +80,7 @@ fn entry_hits(
             request,
             backend,
             recent.clone().filter(Pred::contains("text", text)),
+            SortDir::Desc,
             &mut hits,
         )?;
     }
@@ -78,15 +89,17 @@ fn entry_hits(
 }
 
 /// Only read row identities here. A single tool result can fill a fetch by itself.
+/// `order` decides which matches are left out when there are more than [`MAX_HITS`].
 fn text_hits(
     request: &AgentRequest,
     backend: &Reader<'_>,
     query: FetchRequest,
+    order: SortDir,
     hits: &mut BTreeMap<String, Hit>,
 ) -> Result<bool, String> {
     let query = query
         .select(["id", "run_id", "revision"])
-        .sort_by("id", SortDir::Desc)
+        .sort_by("id", order)
         .limit(MAX_FETCH_ROWS);
     let mut offset = 0;
     loop {
@@ -95,10 +108,16 @@ fn text_hits(
         for row in &page.rows {
             if let [DataValue::Int(id), DataValue::Text(run), DataValue::Int(rev)] = row.as_slice()
             {
-                hits.entry(run.clone()).or_insert(Hit {
+                let hit = Hit {
                     preview: Preview::Entry(*id),
                     revision: *rev as u64,
-                });
+                };
+                // Open each run at its newest match in either order.
+                if order == SortDir::Asc {
+                    hits.insert(run.clone(), hit);
+                } else {
+                    hits.entry(run.clone()).or_insert(hit);
+                }
             }
         }
         offset += page.len();
@@ -161,9 +180,13 @@ fn header_candidates(
     projects: &projects::Registry,
     hits: &BTreeMap<String, Hit>,
 ) -> FetchRequest {
-    let mut headers = FetchRequest::entity(rows::RUN_ENTITY)
-        .select(["id", "uid", "header", "host_id", "yinz_session_name"])
-        .sort_by("id", SortDir::Desc);
+    let mut headers = FetchRequest::entity(rows::RUN_ENTITY).select([
+        "id",
+        "uid",
+        "header",
+        "host_id",
+        "yinz_session_name",
+    ]);
     if let Some(ResumeScope::Directory(key)) = scope {
         let path = Location::parse(key).path;
         if let Some(name) = std::path::Path::new(&path)
@@ -229,7 +252,7 @@ fn page_headers(backend: &Reader<'_>, page: &DataRows) -> Result<Vec<AgentRunHea
     }
     let mut by_id = history::headers_by_id(backend, &missing)?;
     by_id.extend(headers.into_iter().map(|h| (h.id.clone(), h)));
-    // Preserve newest-first order across both formats, before the result limit.
+    // Preserve page order across both formats, before the result limit.
     Ok(page
         .rows
         .iter()
@@ -285,6 +308,7 @@ fn filters_match(
     query.filters.iter().all(|(key, value)| {
         let contains = |s: &str| s.to_lowercase().contains(&value.to_lowercase());
         match key.as_str() {
+            "sort" => true,
             "since" => value
                 .parse::<i64>()
                 .is_ok_and(|since| h.started_at_ms >= since),
@@ -344,6 +368,13 @@ fn record_matches(
     .any(|field| field.to_lowercase().contains(needle))
 }
 
+struct MatchedRun {
+    header: AgentRunHeader,
+    hit: Option<Hit>,
+    directory: String,
+    outcome: String,
+}
+
 pub(super) fn search(
     request: &AgentRequest,
     backend: &Reader<'_>,
@@ -355,19 +386,36 @@ pub(super) fn search(
     let worktrees = matches!(scope, Some(ResumeScope::Worktrees));
     let needle = query.text.trim().to_lowercase();
     let scoped = matches!(scope, Some(ResumeScope::Directory(_)));
+    let sort = if scope.is_none() {
+        query.archive_sort()
+    } else {
+        "newest"
+    };
+    let order = if sort == "oldest" {
+        SortDir::Asc
+    } else {
+        SortDir::Desc
+    };
     let (mut hits, mut partial) = if worktrees || scoped || needle.is_empty() {
         (BTreeMap::new(), false)
     } else {
-        entry_hits(request, backend, query.text.trim(), scope.is_none())?
+        entry_hits(request, backend, query.text.trim(), scope.is_none(), order)?
     };
     let mut rows = Vec::new();
-    let mut previews = BTreeMap::new();
+    let mut runs = Vec::new();
     let mut destinations = Vec::new();
     let mut seen = BTreeSet::new();
-    let now = agent_proto::agents::now_ms();
-    // Walk the primary key newest first. Avoid sorting and re-reading the entire
-    // archive for every page of headers, including on pre-upgrade databases.
-    let headers = header_candidates(scope, query, projects, &hits);
+    let column: Option<fn(&MatchedRun) -> &str> = match sort {
+        "title" => Some(|run| &run.header.title),
+        "provider" => Some(|run| &run.header.kind),
+        "model" => Some(|run| run.header.settings.model.as_deref().unwrap_or_default()),
+        "session" => Some(|run| run.header.yinz_session_name.as_str()),
+        "outcome" => Some(|run| &run.outcome),
+        "worktree" => Some(|run| &run.directory),
+        "newest" | "oldest" => None,
+        _ => return Err("Unknown archive sort".into()),
+    };
+    let headers = header_candidates(scope, query, projects, &hits).sort_by("id", order);
     let mut next = headers.clone().limit(100);
     let mut scanned = 0;
     let mut searched_runs = 0;
@@ -438,7 +486,7 @@ pub(super) fn search(
                     continue;
                 }
             }
-            if rows.len() == MAX_RUNS {
+            if column.is_none() && rows.len() + runs.len() == MAX_RUNS {
                 partial = true;
                 break 'pages;
             }
@@ -455,27 +503,26 @@ pub(super) fn search(
                 ));
                 continue;
             }
-            if let Some(Hit {
-                preview: Preview::Entry(id),
-                ..
-            }) = &hit
-            {
-                previews.insert(*id, rows.len());
-            }
-            rows.push(run_row(
-                h,
-                scope.is_some(),
-                hit.as_ref(),
-                &directory,
-                &outcome,
-                now,
-                &query.text,
-            ));
+            runs.push(MatchedRun {
+                header: h,
+                hit,
+                directory,
+                outcome,
+            });
             if scope.is_some()
                 && let Some(location) = location
             {
                 destinations.push(location);
             }
+        }
+        // Keep only the best page of matches. Stable ties stay newest stored first.
+        if let Some(column) = column {
+            runs.sort_by_cached_key(|run| {
+                let value = column(run);
+                (value.is_empty(), value.to_lowercase())
+            });
+            partial |= runs.len() > MAX_RUNS;
+            runs.truncate(MAX_RUNS);
         }
         if !page.truncated {
             break;
@@ -489,8 +536,31 @@ pub(super) fn search(
         };
         next = headers
             .clone()
-            .filter(Pred::lt("id", *last))
+            .filter(if order == SortDir::Asc {
+                Pred::gt("id", *last)
+            } else {
+                Pred::lt("id", *last)
+            })
             .limit(MAX_FETCH_ROWS.min((MAX_HEADERS - scanned) as u32));
+    }
+    let mut archive = BTreeMap::new();
+    let mut previews = BTreeMap::new();
+    let now = agent_proto::agents::now_ms();
+    for run in runs {
+        if let Some(Hit {
+            preview: Preview::Entry(id),
+            ..
+        }) = &run.hit
+        {
+            previews.insert(*id, rows.len());
+        }
+        rows.push(run_row(
+            run,
+            scope.is_some(),
+            &mut archive,
+            now,
+            &query.text,
+        ));
     }
     label_destinations(&mut rows, &destinations);
     add_previews(request, backend, &mut rows, previews, &query.text)?;
@@ -499,10 +569,12 @@ pub(super) fn search(
         Some(ResumeScope::Worktrees) => "Recorded directories · Enter chooses a worktree",
         Some(ResumeScope::Directory(_)) => "Search this directory · Enter resumes in a new pane",
         Some(ResumeScope::All) => "Search history or use worktree:… · Enter resumes in a new pane",
+        None if rows.is_empty() => "No matching archived agents",
         None => "Ended runs · all stored hosts and sessions",
     };
     Ok(HistoryReply::Rows {
         rows,
+        archive,
         status: if partial {
             format!("Partial results · {status}")
         } else {
@@ -512,22 +584,29 @@ pub(super) fn search(
 }
 
 fn run_row(
-    h: AgentRunHeader,
+    run: MatchedRun,
     resume: bool,
-    hit: Option<&Hit>,
-    directory: &str,
-    outcome: &str,
+    archive: &mut BTreeMap<String, ArchiveColumns>,
     now: i64,
     text: &str,
 ) -> HistoryRow {
+    let MatchedRun {
+        header: h,
+        hit,
+        directory,
+        outcome,
+    } = run;
     let age = agent_proto::agents::short_age(now, h.ended_at_ms.unwrap_or(h.started_at_ms));
-    let mut description = h.kind.clone();
-    if !h.settings.is_empty() {
-        description.push_str(" · ");
-        description.push_str(&h.settings.summary());
-    }
-    description.push_str(&format!(" · {} · {outcome}", h.yinz_session_name));
-    let (label, action) = if resume {
+    let (label, mut description, action) = if resume {
+        let mut description = h.kind;
+        if !h.settings.is_empty() {
+            description.push_str(" · ");
+            description.push_str(&h.settings.summary());
+        }
+        description.push_str(&format!(" · {} · {outcome}", h.yinz_session_name));
+        if !directory.is_empty() {
+            description.push_str(&format!(" · {directory}"));
+        }
         let name = if h.title.is_empty() || h.title == "agent run" {
             &h.session_id
         } else {
@@ -535,32 +614,43 @@ fn run_row(
         };
         (
             format!("{name} · {age}"),
+            description,
             HistoryAction::Resume { id: h.id.clone() },
         )
     } else {
-        description.push_str(&format!(" · {age}"));
-        let action = match hit {
+        archive.insert(
+            h.id.clone(),
+            ArchiveColumns {
+                provider: h.kind,
+                settings: h.settings,
+                session: h.yinz_session_name,
+                outcome,
+                age,
+            },
+        );
+        let action = match &hit {
             Some(hit) => HistoryAction::Hit {
                 id: h.id.clone(),
                 revision: hit.revision,
             },
             None => run_action(&h.id, None),
         };
-        (h.title, action)
+        (h.title, directory, action)
     };
-    if !directory.is_empty() {
-        description.push_str(&format!(" · {directory}"));
-    }
     if hit.is_none()
         && let Some(summary) = &h.summary
+        && !summary.text.trim().is_empty()
     {
-        description.push_str(&format!(" · {}", history::snippet(&summary.text, text)));
+        if !description.is_empty() {
+            description.push_str(" · ");
+        }
+        description.push_str(&history::snippet(&summary.text, text));
     }
     let mut row = row(h.id, label, description, action);
     if let Some(Hit {
         preview: Preview::Tool(snippet),
         ..
-    }) = hit
+    }) = &hit
     {
         add_snippet(&mut row, snippet);
     }
@@ -606,11 +696,14 @@ fn label_destinations(rows: &mut [HistoryRow], destinations: &[Location]) {
 }
 
 fn add_snippet(row: &mut HistoryRow, snippet: &str) {
-    if matches!(row.action, HistoryAction::Resume { .. }) {
-        row.description = format!("{snippet} · {}", row.description);
+    row.description = if row.description.is_empty() {
+        snippet.to_owned()
+    } else if matches!(row.action, HistoryAction::Resume { .. }) {
+        format!("{snippet} · {}", row.description)
     } else {
-        row.description.push_str(&format!(" · {snippet}"));
-    }
+        // A long preview fills the lines below the table. Keep the worktree ahead of it.
+        format!("{} · {snippet}", row.description)
+    };
 }
 
 fn add_previews(

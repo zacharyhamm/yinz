@@ -6,13 +6,14 @@ use crate::ui::command_palette::{
 use crate::ui::prompt_picker;
 use std::collections::{BTreeMap, HashMap};
 use yinz_bus::command_palette::{
-    query::{AgentQuery, ARCHIVE_FIELDS, LIVE_FIELDS},
+    query::{AgentQuery, ARCHIVE_FIELDS, ARCHIVE_SORTS, LIVE_FIELDS, RESUME_FIELDS},
     AgentAction, HistoryAction, HistoryHeader, HistoryReply, HistoryRow, Instruction, PromptPeer,
     ResumeScope,
 };
 use yinz_runtime::errors::prelude::*;
 use yinz_types::{
     agent::AgentState,
+    command_palette::Column,
     data::{PaneId, PaneInfo, PaneManifest, SessionInfo},
     input::actions::Action,
     internal_ids::{ClientId, HostId, SessionName, TabId, TabPosition},
@@ -533,6 +534,26 @@ fn list_title(action: &HistoryAction) -> String {
     }
 }
 
+fn archive_columns() -> Vec<Column> {
+    [
+        ("Title", Some(28)),
+        ("Provider", Some(9)),
+        ("Model", Some(17)),
+        ("Session", Some(16)),
+        ("Outcome", Some(9)),
+        ("Age", Some(3)),
+        ("Details", None),
+    ]
+    .into_iter()
+    .map(|(header, width)| Column {
+        header: header.into(),
+        width,
+        max_lines: 2,
+        explains: width.is_none(),
+    })
+    .collect()
+}
+
 fn worker_for(action: &HistoryAction) -> Option<&str> {
     match action {
         HistoryAction::Conversation { worker, .. } => worker.as_deref(),
@@ -919,6 +940,9 @@ impl Screen {
                 | HistoryAction::ResumeSearch { .. }
                 | HistoryAction::Workers { .. }
         ) {
+            if matches!(action, HistoryAction::Search(_)) {
+                state.widget.set_table(archive_columns(), BTreeMap::new());
+            }
             state.widget.set_sections(vec![PluginSection {
                 title,
                 entries,
@@ -1215,31 +1239,51 @@ impl Screen {
                     }
                 }
             },
-            HistoryReply::Rows { rows, status } => {
+            HistoryReply::Rows {
+                rows,
+                mut archive,
+                status,
+            } => {
                 browser.rows.clear();
                 let mut entries = Vec::new();
-                let entry = |id: String, label: String, description: String| Entry {
-                    id,
-                    label: escape_literal(&label),
-                    description: escape_literal(&description),
-                    shortcut: String::new(),
-                    aliases: vec![],
-                    kind: EntryKind::Plugin,
+                let mut cells = BTreeMap::new();
+                let entry = |id: String, label: &str, description: &str| Entry {
+                    description: escape_literal(description),
+                    ..history_button(id, escape_literal(label))
                 };
-                let filters = || {
-                    entry(
-                        "history-filters".into(),
-                        "Filters…".into(),
-                        ARCHIVE_FIELDS.join(" "),
-                    )
-                };
-                if matches!(browser.action, HistoryAction::Search(_)) {
-                    entries.push(filters());
+                let partial = status.starts_with("Partial results");
+                if let HistoryAction::Search(query) = &browser.action {
+                    let mut order = match query.archive_sort() {
+                        "newest" => "Newest stored first".into(),
+                        "oldest" => "Oldest stored first".into(),
+                        field => format!("Sorted by {field} · A–Z"),
+                    };
+                    if partial {
+                        order.push_str(" · Partial results");
+                    }
+                    entries.push(entry("history-filters".into(), "Sort and filter…", &order));
                 }
                 for r in rows {
                     let id = format!("history:{}:{}", state.widget.view(), r.id);
                     browser.rows.insert(id.clone(), r.action);
-                    entries.push(entry(id, r.label, r.description));
+                    entries.push(entry(id.clone(), &r.label, &r.description));
+                    if let Some(run) = archive.remove(&r.id) {
+                        cells.insert(
+                            id,
+                            vec![
+                                r.label,
+                                run.provider,
+                                run.settings.summary(),
+                                run.session.to_string(),
+                                run.outcome,
+                                run.age,
+                                r.description,
+                            ],
+                        );
+                    }
+                }
+                if matches!(browser.action, HistoryAction::Search(_)) {
+                    state.widget.set_table(archive_columns(), cells);
                 }
                 // In the resume picker Enter acts on the first matching run.
                 if matches!(
@@ -1249,17 +1293,17 @@ impl Screen {
                         ..
                     }
                 ) {
-                    entries.push(filters());
+                    entries.push(entry(
+                        "history-filters".into(),
+                        "Filters…",
+                        &RESUME_FIELDS.join(" "),
+                    ));
                 }
-                entries.push(entry(
-                    "history-refresh".into(),
-                    "Refresh".into(),
-                    String::new(),
-                ));
+                entries.push(history_button("history-refresh", "Refresh"));
                 // A large archive normally has more results. Show the limit
                 // above the list without clearing an Enter waiting for results.
                 let mut title = list_title(&browser.action);
-                if status.starts_with("Partial results") {
+                if partial && !matches!(browser.action, HistoryAction::Search(_)) {
                     title.push_str(" · Partial results");
                 }
                 state.widget.set_sections(vec![PluginSection {
@@ -1428,6 +1472,11 @@ impl Screen {
                 query: state.widget.query().into(),
             };
         }
+        let fields = if matches!(browser.action, HistoryAction::Search(_)) {
+            ARCHIVE_FIELDS
+        } else {
+            RESUME_FIELDS
+        };
         match &mut browser.action {
             HistoryAction::ResumeSearch {
                 scope: ResumeScope::Worktrees,
@@ -1436,7 +1485,7 @@ impl Screen {
                 query.text = state.widget.query().into();
             },
             HistoryAction::Search(query) | HistoryAction::ResumeSearch { query, .. } => {
-                match AgentQuery::parse(state.widget.query(), ARCHIVE_FIELDS) {
+                match AgentQuery::parse(state.widget.query(), fields) {
                     Ok(parsed) => *query = parsed,
                     Err(error) => {
                         state.widget.set_error(error);
@@ -1664,28 +1713,32 @@ impl Screen {
             return false;
         };
         if let Outcome::Submit { id, values } = outcome
-            && (id == "archive-filter-form" || id == "live-filter-form")
+            && let Some(fields) = (match id.as_str() {
+                "archive-filter-form" => Some(ARCHIVE_FIELDS),
+                "resume-filter-form" => Some(RESUME_FIELDS),
+                "live-filter-form" => Some(LIVE_FIELDS),
+                _ => None,
+            })
         {
-            let fields = if id == "archive-filter-form" {
-                ARCHIVE_FIELDS
-            } else {
-                LIVE_FIELDS
-            };
-            let query = AgentQuery {
+            let tokens = AgentQuery {
                 text: values.first().cloned().unwrap_or_default(),
                 filters: fields
                     .iter()
+                    .copied()
                     .zip(values.iter().skip(1))
-                    .filter(|(_, v)| !v.is_empty())
-                    .map(|(k, v)| ((*k).into(), v.clone()))
+                    .filter(|&(key, value)| {
+                        !value.is_empty() && (key != "sort" || value != ARCHIVE_SORTS[0])
+                    })
+                    .map(|(key, value)| (key.into(), value.clone()))
                     .collect(),
-            };
-            if let Err(error) = AgentQuery::parse(&query.tokens(), fields) {
+            }
+            .tokens();
+            if let Err(error) = AgentQuery::parse(&tokens, fields) {
                 state.widget.set_error(error);
                 return true;
             }
             state.widget.back();
-            state.widget.set_query(query.tokens());
+            state.widget.set_query(tokens);
             self.refresh_palette_history(client, true);
             self.palette
                 .refresh_plugin_palette(&self.core, client, false);
@@ -1884,8 +1937,13 @@ impl super::CommandPaletteController {
             return;
         };
         state.agents.cancel();
-        let archive = state.agents.browsers.contains_key(&state.widget.view());
-        let fields = if archive { ARCHIVE_FIELDS } else { LIVE_FIELDS };
+        let (id, fields) = match state.agents.browsers.get(&state.widget.view()) {
+            Some(browser) if matches!(browser.action, HistoryAction::Search(_)) => {
+                ("archive-filter-form", ARCHIVE_FIELDS)
+            },
+            Some(_) => ("resume-filter-form", RESUME_FIELDS),
+            None => ("live-filter-form", LIVE_FIELDS),
+        };
         let query = match AgentQuery::parse(state.widget.query(), fields) {
             Ok(q) => q,
             Err(e) => {
@@ -1898,15 +1956,17 @@ impl super::CommandPaletteController {
             .widget
             .push_view((1 << 63) + state.agents.step, "Filters".into());
         state.widget.open_form(Form::new(
-            if archive {
-                "archive-filter-form"
-            } else {
-                "live-filter-form"
-            }
-            .into(),
+            id.into(),
             "Agent filters (blank removes filter)".into(),
             std::iter::once(Field::text("Search", &query.text))
                 .chain(fields.iter().map(|key| {
+                    if *key == "sort" {
+                        return Field::choice_of(
+                            "Sort by",
+                            ARCHIVE_SORTS,
+                            Some(query.archive_sort()),
+                        );
+                    }
                     Field::text(
                         key,
                         query.filters.get(*key).map(String::as_str).unwrap_or(""),

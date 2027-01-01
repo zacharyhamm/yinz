@@ -5148,7 +5148,7 @@ fn agent_info_keeps_missing_history_readable_and_rejects_replaced_identity() {
 #[test]
 fn archive_queries_discard_stale_replies_and_resume_cannot_be_submitted_twice() {
     use yinz_bus::command_palette::{
-        AgentReply, HistoryAction, HistoryReply, HistoryRow, Instruction,
+        AgentReply, ArchiveColumns, HistoryAction, HistoryReply, HistoryRow, Instruction,
     };
     let mut screen = screen();
     let receiver = screen_wired_to_server(&mut screen);
@@ -5173,13 +5173,24 @@ fn archive_queries_discard_stale_replies_and_resume_cannot_be_submitted_twice() 
             opening: request.opening,
             step: request.step,
             reply: Ok(AgentReply::History(HistoryReply::Rows {
+                archive: [(
+                    "run".into(),
+                    ArchiveColumns {
+                        provider: "codex".into(),
+                        settings: Default::default(),
+                        session: "dev_test".into(),
+                        outcome: "Completed".into(),
+                        age: "4h".into(),
+                    },
+                )]
+                .into(),
                 rows: vec![HistoryRow {
                     id: "run".into(),
                     label: label.into(),
-                    description: String::new(),
+                    description: "dev_test · /tmp/my_dir".into(),
                     action,
                 }],
-                status: String::new(),
+                status: "Partial results · Ended runs".into(),
             })),
         }
     };
@@ -5198,24 +5209,28 @@ fn archive_queries_discard_stale_replies_and_resume_cannot_be_submitted_twice() 
     screen.plugin_palette_instruction(reply(&old, "STALE ARCHIVE", run.clone()));
     let snapshot = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
     assert!(!snapshot.contains("STALE ARCHIVE"));
-    let mut response = reply(&current, "[report]: /tmp/output", run);
-    if let Instruction::AgentReply {
-        reply: Ok(AgentReply::History(HistoryReply::Rows { rows, .. })),
-        ..
-    } = &mut response
-    {
-        rows[0].description = "dev_test · /tmp/my_dir".into();
-    }
-    screen.plugin_palette_instruction(response);
+    screen.plugin_palette_instruction(reply(&current, "[report]: /tmp/output", run));
     let snapshot = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
-    assert!(snapshot.contains("[report]: /tmp/output"), "{snapshot}");
-    assert!(snapshot.contains("dev_test · /tmp/my_dir"), "{snapshot}");
+    for field in [
+        "Title",
+        "Provider",
+        "Session",
+        "Outcome",
+        "Age",
+        "Sort and filter…",
+        "Partial results",
+        "[report]: /tmp/output",
+    ] {
+        assert!(snapshot.contains(field), "{field}: {snapshot}");
+    }
     screen.command_palette_handles_input(
         &Some(KeyWithModifier::new(BareKey::Down)),
         b"",
         false,
         CLIENT,
     );
+    let selected = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
+    assert!(selected.contains("dev_test · /tmp/my_dir"), "{selected}");
     screen.command_palette_handles_input(&enter, b"", false, CLIENT);
     let details = next();
     screen.plugin_palette_instruction(Instruction::AgentReply {
@@ -5417,6 +5432,7 @@ fn history_typing_preserves_pending_hit_and_event_replies() {
             opening: search.opening,
             step: search.step,
             reply: Ok(AgentReply::History(HistoryReply::Rows {
+                archive: Default::default(),
                 rows: vec![HistoryRow {
                     id: "result".into(),
                     label: "Result".into(),
@@ -5719,6 +5735,7 @@ fn archive_filter_forms_preserve_literal_search_text() {
         opening: request.opening,
         step: request.step,
         reply: Ok(AgentReply::History(HistoryReply::Rows {
+            archive: Default::default(),
             rows: vec![],
             status: String::new(),
         })),
@@ -6263,6 +6280,7 @@ fn history_workers_refresh_retains_results_until_the_new_list_arrives() {
         opening: request.opening,
         step: request.step,
         reply: Ok(AgentReply::History(HistoryReply::Rows {
+            archive: Default::default(),
             rows: vec![HistoryRow {
                 id: worker.into(),
                 label: format!("Worker {worker}"),
@@ -6410,6 +6428,7 @@ fn history_workers_picker_case(live: bool) {
     screen.plugin_palette_instruction(reply(
         &workers,
         HistoryReply::Rows {
+            archive: Default::default(),
             rows: ["alpha", "bravo"]
                 .into_iter()
                 .map(|worker| HistoryRow {
@@ -6616,6 +6635,7 @@ fn history_navigation_keeps_live_target_only_for_the_current_run() {
         let child = next();
         let history = if matches!(action, HistoryAction::Search(_)) {
             HistoryReply::Rows {
+                archive: Default::default(),
                 rows: vec![],
                 status: String::new(),
             }
@@ -12929,6 +12949,7 @@ fn resume_past_agent_pickers_keep_the_worktree_and_launch_the_selected_run() {
             opening: request.opening,
             step: request.step,
             reply: Ok(AgentReply::History(HistoryReply::Rows {
+                archive: Default::default(),
                 rows: vec![HistoryRow {
                     id: "choice".into(),
                     label: "Choice".into(),

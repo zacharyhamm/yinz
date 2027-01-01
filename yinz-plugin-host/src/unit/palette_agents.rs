@@ -2204,12 +2204,21 @@ fn palette_history_search_exact_event_predecessor_and_resume() {
         )
         .unwrap(),
     ));
-    let AgentReply::History(HistoryReply::Rows { rows, .. }) = reply.unwrap() else {
+    let AgentReply::History(HistoryReply::Rows { rows, archive, .. }) = reply.unwrap() else {
         panic!("expected search rows")
     };
     assert_eq!(rows.len(), 1);
     assert!(commands.is_empty());
-    assert!(rows[0].description.contains("codex · gpt-5 · high"));
+    let cells = &archive[&rows[0].id];
+    assert_eq!(cells.provider, "codex");
+    assert_eq!(cells.settings, recorded.settings);
+    assert_eq!(cells.session, recorded.yinz_session_name);
+    assert_eq!(cells.outcome, "Completed");
+    // The worktree leads, because a long preview is clipped after it.
+    let directory = recorded.cwd.as_deref().unwrap();
+    assert!(rows[0]
+        .description
+        .starts_with(&format!("{directory} · needle")));
     let (reply, _) = execute(rows[0].action.clone());
     let AgentReply::History(HistoryReply::Run {
         header,
@@ -2501,12 +2510,12 @@ fn assert_active_run_resumes(session: &str, host: &str, can_resume: bool, case: 
     for text in ["", "needle"] {
         let query = AgentQuery::parse(text, ARCHIVE_FIELDS).unwrap();
         let (reply, _) = execute(HistoryAction::Search(query));
-        let AgentReply::History(HistoryReply::Rows { rows, .. }) = reply.unwrap() else {
+        let AgentReply::History(HistoryReply::Rows { rows, archive, .. }) = reply.unwrap() else {
             panic!("expected search rows")
         };
         assert_eq!(rows.len(), usize::from(can_resume), "{case}, {text:?}");
         for row in rows {
-            assert!(row.description.contains("Session stopped"), "{case}");
+            assert_eq!(archive[&row.id].outcome, "Session stopped", "{case}");
         }
     }
     // The second one is a refresh, which joins two pages.
@@ -4427,7 +4436,7 @@ fn retired_provider_history_remains_readable_after_reopen() {
 fn resume_picker_searches_records_and_history_and_rechecks_the_directory() {
     use agent_proto::agents::{rows, Summary};
     use yinz_bus::command_palette::{
-        query::{AgentQuery, ARCHIVE_FIELDS},
+        query::{AgentQuery, RESUME_FIELDS},
         HistoryAction, HistoryReply, ResumeScope,
     };
     let (temp, data) = repository();
@@ -4458,7 +4467,7 @@ fn resume_picker_searches_records_and_history_and_rechecks_the_directory() {
     }
     let execute = |action| run(&request(temp.path(), AgentAction::History(action)), &data);
     let search = |scope, text| {
-        let query = AgentQuery::parse(text, ARCHIVE_FIELDS).unwrap();
+        let query = AgentQuery::parse(text, RESUME_FIELDS).unwrap();
         let (reply, commands) = execute(HistoryAction::ResumeSearch { scope, query });
         let AgentReply::History(HistoryReply::Rows { rows, .. }) = reply.unwrap() else {
             panic!()
@@ -4560,7 +4569,7 @@ fn resume_worktrees_group_only_launchable_runs_and_separate_remote_paths() {
 fn resume_picker_finds_older_runs_beyond_the_first_page_and_limits_matches() {
     use agent_proto::agents::rows;
     use yinz_bus::command_palette::{
-        query::{AgentQuery, ARCHIVE_FIELDS},
+        query::{AgentQuery, RESUME_FIELDS},
         HistoryAction, HistoryReply, ResumeScope,
     };
     let (temp, data) = repository();
@@ -4583,11 +4592,11 @@ fn resume_picker_finds_older_runs_beyond_the_first_page_and_limits_matches() {
     let search = |text| {
         let action = HistoryAction::ResumeSearch {
             scope: ResumeScope::All,
-            query: AgentQuery::parse(text, ARCHIVE_FIELDS).unwrap(),
+            query: AgentQuery::parse(text, RESUME_FIELDS).unwrap(),
         };
         let (reply, commands) = run(&request(temp.path(), AgentAction::History(action)), &data);
         assert!(commands.is_empty());
-        let AgentReply::History(HistoryReply::Rows { rows, status }) = reply.unwrap() else {
+        let AgentReply::History(HistoryReply::Rows { rows, status, .. }) = reply.unwrap() else {
             panic!()
         };
         (rows, status)
@@ -4609,13 +4618,15 @@ fn search_palette_history(
     text: &str,
 ) -> Vec<yinz_bus::command_palette::HistoryRow> {
     use yinz_bus::command_palette::{
-        query::{AgentQuery, ARCHIVE_FIELDS},
+        query::{AgentQuery, ARCHIVE_FIELDS, RESUME_FIELDS},
         HistoryAction, HistoryReply,
     };
-    let query = AgentQuery::parse(text, ARCHIVE_FIELDS).unwrap();
     let action = match scope {
-        Some(scope) => HistoryAction::ResumeSearch { scope, query },
-        None => HistoryAction::Search(query),
+        Some(scope) => HistoryAction::ResumeSearch {
+            scope,
+            query: AgentQuery::parse(text, RESUME_FIELDS).unwrap(),
+        },
+        None => HistoryAction::Search(AgentQuery::parse(text, ARCHIVE_FIELDS).unwrap()),
     };
     let (reply, commands) = run(&request(root, AgentAction::History(action)), data);
     assert!(commands.is_empty());
@@ -4623,6 +4634,64 @@ fn search_palette_history(
         panic!("expected search results")
     };
     rows
+}
+
+#[test]
+fn palette_history_sorts_before_the_limit_and_keeps_hits_on_their_runs() {
+    use agent_proto::agents::{rows, RunOutcome, Summary};
+    use yinz_bus::command_palette::{query::ARCHIVE_SORTS, HistoryAction};
+    let (temp, data) = repository();
+    let mut record = recorded_run(temp.path());
+    let mut writes = Vec::new();
+    // The alphabetically first match is beyond the initial 100 headers.
+    for i in 0..110 {
+        let name = if i == 0 { "alpha" } else { "Zulu" };
+        record.kind = if i == 0 { "claude" } else { "codex" }.into();
+        record.id = format!("{}:{i}", record.kind);
+        record.yinz_session_name = name.into();
+        record.settings.model = (i != 1).then(|| name.into());
+        record.cwd = Some(format!("/work/{name}"));
+        record.outcome = if i == 0 {
+            RunOutcome::Closed
+        } else {
+            RunOutcome::Completed
+        };
+        record.summary = Some(Summary {
+            title: format!("{name} · task"),
+            text: String::new(),
+            awaiting: false,
+            hash: 0,
+            created_at_ms: None,
+        });
+        record.entries[0].text = format!("matching entry {i}");
+        writes.extend(rows::run_mutations(&record, REV_ABSENT));
+    }
+    data.plugin_data()
+        .apply(project_data::store::SHARED, &writes)
+        .unwrap();
+    let search = |text: &str| search_palette_history(temp.path(), &data, None, text);
+    for sort in ARCHIVE_SORTS {
+        let found = search(&format!("matching directory:/work sort:{sort}"));
+        assert_eq!(found.len(), agent_proto::run_history::MAX_RUNS);
+        let first = if *sort == "newest" {
+            "codex:109"
+        } else {
+            "claude:0"
+        };
+        assert_eq!(found[0].id, first, "{sort}");
+        if !matches!(*sort, "newest" | "oldest") {
+            assert_eq!(found[1].id, "codex:109", "newest first among equal {sort}s");
+        }
+        for r in found {
+            let (_, index) = r.id.split_once(':').unwrap();
+            assert!(r
+                .description
+                .ends_with(&format!(" · matching entry {index}")));
+            assert!(matches!(r.action, HistoryAction::Hit { id, revision: 1 } if id == r.id));
+        }
+    }
+    assert_eq!(search("sort:oldest run:codex:109")[0].id, "codex:109");
+    assert_eq!(search("sort:title provider:codex")[0].id, "codex:109");
 }
 
 #[test]
@@ -4821,7 +4890,7 @@ fn palette_history_limits_fragment_fallback_without_limiting_indexed_history() {
     ] {
         let query = AgentQuery::parse(text, ARCHIVE_FIELDS).unwrap();
         let action = AgentAction::History(HistoryAction::Search(query));
-        let AgentReply::History(HistoryReply::Rows { rows, status }) =
+        let AgentReply::History(HistoryReply::Rows { rows, status, .. }) =
             run(&request(temp.path(), action), &data).0.unwrap()
         else {
             panic!()
@@ -4835,6 +4904,39 @@ fn palette_history_limits_fragment_fallback_without_limiting_indexed_history() {
     let directory = ResumeScope::Directory(temp.path().to_str().unwrap().into());
     let scoped = search_palette_history(temp.path(), &data, Some(directory), "ldfragment");
     assert_eq!(scoped[0].id, record.id);
+}
+
+#[test]
+fn palette_history_oldest_order_keeps_the_oldest_of_too_many_hits() {
+    use agent_proto::agents::rows;
+    use yinz_bus::command_palette::HistoryAction;
+    let (temp, data) = repository();
+    let mut record = recorded_run(temp.path());
+    record.entries[0].text = "commonword".into();
+    record.id = "codex:oldest".into();
+    let mut writes = rows::run_mutations(&record, REV_ABSENT);
+    record.id = "codex:newer".into();
+    record.revision = 4001;
+    writes.extend(rows::run_mutations(&record, REV_ABSENT));
+    let entry = &mut record.entries[0];
+    for revision in 2..=4001 {
+        entry.revision = revision;
+        writes.push(rows::entry_mutation(&record.id, &record.host_id, entry));
+    }
+    data.plugin_data()
+        .apply(project_data::store::SHARED, &writes)
+        .unwrap();
+    let search = |text: &str| search_palette_history(temp.path(), &data, None, text);
+    // The newer run alone has more matches than one search reads.
+    let newest = search("commonword");
+    assert_eq!(newest.len(), 1);
+    assert_eq!(newest[0].id, "codex:newer");
+    let oldest = search("sort:oldest commonword");
+    assert_eq!(oldest.len(), 2);
+    assert_eq!(oldest[0].id, "codex:oldest");
+    assert_eq!(oldest[1].id, "codex:newer");
+    // A run with several matches still opens at the newest one that was read.
+    assert!(matches!(oldest[1].action, HistoryAction::Hit { revision, .. } if revision > 1));
 }
 
 #[test]

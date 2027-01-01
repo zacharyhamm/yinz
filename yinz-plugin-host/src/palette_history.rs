@@ -647,6 +647,7 @@ pub(super) fn execute(
         HistoryAction::Workers { id } => {
             let workers = agent_proto::conversation::workers(&Reader(data), id)?;
             return Ok(AgentReply::History(HistoryReply::Rows {
+                archive: BTreeMap::new(),
                 rows: workers
                     .into_iter()
                     .map(|worker| {

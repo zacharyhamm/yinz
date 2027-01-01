@@ -416,6 +416,16 @@ pub struct HistoryRow {
     pub action: HistoryAction,
 }
 
+/// Archive table cells in addition to the row's title and preview.
+#[derive(Clone, Debug)]
+pub struct ArchiveColumns {
+    pub provider: String,
+    pub settings: AgentSettings,
+    pub session: yinz_types::internal_ids::SessionName,
+    pub outcome: String,
+    pub age: String,
+}
+
 /// Identity from the archive read, independent of any live header overlay.
 #[derive(Clone, Debug)]
 pub struct RecordedConversation {
@@ -511,6 +521,8 @@ pub enum HistoryReply {
     },
     Rows {
         rows: Vec<HistoryRow>,
+        /// Keyed by run ID. Worker and resume lists have no table.
+        archive: std::collections::BTreeMap<String, ArchiveColumns>,
         status: String,
     },
 }

@@ -184,7 +184,20 @@ to resume that conversation in a new focused pane.
   available and falls back to the last recorded directory. The same path
   on an SSH host is a separate choice.
 
-The palette shows up to 50 results, newest stored first. Global search
+Choose **Archived agents…** to inspect a run before resuming or to read
+runs that can no longer be launched here. The table shows the title,
+provider, model and effort, session, outcome and age. Highlight a row
+to see its worktree and preview below the table when they don't fit.
+Press **Enter** to open the timeline or jump to a search hit. Use
+**Workers** for child conversations.
+
+Open **Sort and filter…** to change **Sort by** with **←** and **→**,
+then choose **Apply**. You can also type `provider:codex sort:title rollback`.
+Use `sort:newest` or `sort:oldest` for storage order, or sort alphabetically
+by `title`, `provider`, `model`, `session`, `outcome` or `worktree`.
+Blank values come last. Ties keep the newest stored run first.
+
+The palette shows up to 50 results, newest stored first by default. Global search
 uses indexed words from up to 4,000 matching entries. It also checks the
 newest 4,000 entries for tool output missing from the index. **Archived
 agents…** checks that same window for text fragments when the index
@@ -194,11 +207,8 @@ newer matches elsewhere filled the global search. Both searches check up
 to 20,000 candidate run records. **Partial results** means a limit was
 reached. Add filters or more specific words to narrow the search.
 
-Choose **Archived agents…** to inspect the timeline and tool output before
-resuming, or to read runs that can no longer be launched here.
-Use **Workers** for child conversations. A run can stay out of the archive
-while a session or [surviving pane](sessions.md#reclaim-a-surviving-process)
-could still be using it.
+A run can stay out of the archive while a session or
+[surviving pane](sessions.md#reclaim-a-surviving-process) could still be using it.
 
 From a shell, [restart an exited agent](../AGENT_CLI.md#restart-an-exited-agent)
 or [search and repair archived runs](../AGENT_CLI.md#durable-archives).

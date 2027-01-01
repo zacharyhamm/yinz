@@ -1931,6 +1931,76 @@ fn command_palette_resumes_a_past_agent_by_worktree_and_text() {
 }
 
 #[test]
+fn command_palette_sorts_filtered_archived_agents_and_opens_the_selected_run() {
+    use agent_proto::{
+        agents::{rows, RunEntryKind},
+        store,
+    };
+    let (data, mut run) = palette_history_fixture();
+    run.entries[0].kind = RunEntryKind::Prompt;
+    for (provider, name) in [("codex", "alpha"), ("codex", "Zulu"), ("claude", "Other")] {
+        run.kind = provider.into();
+        run.id = format!("{provider}:{name}");
+        run.session_id = name.into();
+        run.entries[0].text = format!("{name} · report");
+        data.plugin_data()
+            .apply(store::SHARED, &rows::run_mutations(&run, REV_ABSENT))
+            .unwrap();
+    }
+    let mut yinz = TestRunner::new(yinz_integration_tests::Size { cols: 80, rows: 24 })
+        .with_config("load_plugins clear-defaults=true {}\npane_animations false")
+        .with_layout(LayoutInfo::Stringified("layout { pane; }".into()))
+        .start();
+    yinz.expect_pty_spawn().output(PROMPT);
+    yinz.wait_until("shell ready", |s| s.contains("$"));
+    palette_query(&yinz, "Archived agents");
+    yinz.wait_until("archive table", |s| {
+        s.contains("Other · report") && s.contains("Provider")
+    });
+    yinz.send_stdin(b"report provider:codex");
+    let newest = yinz.wait_until("filtered archive table", |s| {
+        s.contains("alpha · report") && s.contains("Zulu · report") && !s.contains("Other · report")
+    });
+    assert!(
+        newest.row_of_line("Zulu · report") < newest.row_of_line("alpha · report"),
+        "{}",
+        newest.text
+    );
+    yinz.send_stdin(&keys::ENTER);
+    yinz.wait_until("archive sort choices", |s| {
+        s.contains("Sort by") && s.contains("provider: codex")
+    });
+    yinz.send_stdin(b"\t\x1b[C\x1b[C"); // Search -> Sort by -> oldest -> title.
+    yinz.wait_until("title selected", |s| s.contains("‹ title ›"));
+    yinz.send_stdin(b"\x1b[A\x1b[A\r"); // Wrap through Search to Apply.
+    let sorted = yinz.wait_until("filtered titles sorted alphabetically", |s| {
+        s.contains("Sorted by title") && s.contains("alpha · report") && s.contains("Zulu · report")
+    });
+    assert!(!sorted.contains("Other · report"), "{}", sorted.text);
+    assert!(
+        sorted.row_of_line("alpha · report") < sorted.row_of_line("Zulu · report"),
+        "{}",
+        sorted.text
+    );
+    yinz.send_stdin(b"\x1b[B\r");
+    yinz.wait_until("first sorted hit opens its own conversation", |s| {
+        s.contains("Latest / Refresh") && s.contains("alpha · report")
+    });
+    yinz.send_stdin(&keys::ESC);
+    yinz.wait_until("sort and selection restored", |s| {
+        s.contains("Sorted by title") && s.contains("› alpha · report")
+    });
+    yinz.send_stdin(&keys::ctrl('u'));
+    yinz.send_stdin(b"sort:oldest provider:missing");
+    yinz.wait_until("empty archive search retains the selected order", |s| {
+        s.contains("No matching archived agents")
+            && s.contains("Oldest stored first")
+            && !s.contains("alpha · report")
+    });
+    yinz.quit();
+}
+
+#[test]
 fn command_palette_agent_history_event_back_focus_and_archive_resume() {
     use yinz_types::data::PaneId;
     let run_id = seed_palette_history();
@@ -1997,7 +2067,7 @@ fn command_palette_agent_history_event_back_focus_and_archive_resume() {
             && !s.contains("Loading")
     });
     assert!(hit.contains("gpt-5 · high"), "{}", hit.text);
-    yinz.send_stdin(b"\x1b[B"); // Filters, then the matching run.
+    yinz.send_stdin(b"\x1b[B"); // Sort and filter, then the matching run.
     yinz.wait_until("archive run selected", |s| s.contains("› agent run"));
     yinz.send_stdin(b"\r");
     let info = yinz.wait_until("archived info", |s| {

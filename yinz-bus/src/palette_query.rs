@@ -19,6 +19,7 @@ pub const LIVE_FIELDS: &[&str] = &[
     "waiting",
 ];
 pub const ARCHIVE_FIELDS: &[&str] = &[
+    "sort",
     "worktree",
     "provider",
     "project",
@@ -32,6 +33,11 @@ pub const ARCHIVE_FIELDS: &[&str] = &[
     "target",
     "outcome",
 ];
+/// Resume pickers use the archive filters but keep their own ordering.
+pub const RESUME_FIELDS: &[&str] = ARCHIVE_FIELDS.split_at(1).1;
+pub const ARCHIVE_SORTS: &[&str] = &[
+    "newest", "oldest", "title", "provider", "model", "session", "outcome", "worktree",
+];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AgentQuery {
@@ -40,6 +46,12 @@ pub struct AgentQuery {
 }
 
 impl AgentQuery {
+    pub fn archive_sort(&self) -> &str {
+        self.filters
+            .get("sort")
+            .map_or(ARCHIVE_SORTS[0], String::as_str)
+    }
+
     pub fn parse(input: &str, fields: &[&str]) -> Result<Self, String> {
         let mut words = Vec::new();
         let mut word = String::new();
@@ -97,6 +109,9 @@ impl AgentQuery {
                 }
                 if key == "since" && value.parse::<i64>().is_err() {
                     return Err("since requires epoch milliseconds".into());
+                }
+                if key == "sort" && !ARCHIVE_SORTS.contains(&value) {
+                    return Err(format!("sort must be one of {}", ARCHIVE_SORTS.join(", ")));
                 }
                 if query.filters.insert(key.into(), value.into()).is_some() {
                     return Err(format!("Duplicate {key} filter"));

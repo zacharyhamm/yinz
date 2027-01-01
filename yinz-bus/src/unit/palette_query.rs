@@ -1,4 +1,30 @@
 use super::*;
+
+#[test]
+fn only_the_archive_interprets_sort_options() {
+    assert_eq!(AgentQuery::default().archive_sort(), "newest");
+    for order in ARCHIVE_SORTS {
+        let input = format!("sort:{order} provider:codex \"sort:literal\"");
+        let query = AgentQuery::parse(&input, ARCHIVE_FIELDS).unwrap();
+        assert_eq!(query.archive_sort(), *order);
+        assert_eq!(query.text, "sort:literal");
+        assert_eq!(query.filters["provider"], "codex");
+        assert_eq!(
+            AgentQuery::parse(&query.tokens(), ARCHIVE_FIELDS).unwrap(),
+            query
+        );
+    }
+    for input in ["sort:", "sort:nope", "sort:title sort:newest"] {
+        assert!(AgentQuery::parse(input, ARCHIVE_FIELDS).is_err());
+    }
+    for fields in [RESUME_FIELDS, LIVE_FIELDS] {
+        assert_eq!(
+            AgentQuery::parse("sort:title", fields).unwrap().text,
+            "sort:title"
+        );
+    }
+}
+
 #[test]
 fn quoted_filters_roundtrip_and_match_only_available_fields() {
     let q = AgentQuery::parse("fix café state:waiting directory:\"/a b\"", LIVE_FIELDS).unwrap();
