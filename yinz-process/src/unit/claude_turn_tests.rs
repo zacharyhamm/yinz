@@ -972,10 +972,15 @@ fn background_watch_reports_idle_for_the_turn_once_the_registry_is_idle() {
     });
     observation.hook.envelope.hook_event_name = "UserPromptSubmit".into();
     observation.hook.prompt_mut().prompt = HookField::Set("review".into());
+    observation.hook = with_fields(
+        &observation.hook,
+        json!({"session_usage":{"total_tokens":10}}),
+    );
     std::fs::write(&status_path, registry("shell", now_ms())).unwrap();
     REGISTRY_UPDATES.set(&[("shell", "busy"), ("busy", "idle")]);
     let mut reports = vec![];
     watch_background(&observation, |hook| {
+        assert_eq!(hook.session_usage(), None);
         reports.push(hook.clone());
         Ok(())
     })
@@ -2570,12 +2575,17 @@ fn claude_permission_observer_lock_has_independent_namespace_and_releases() {
 fn issue85_missing_transcript_then_lost_confirmation_ack_recovers_original_prompt() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("delayed.jsonl");
-    let observation = observation(&path, None);
+    let mut observation = observation(&path, None);
+    observation.hook = with_fields(
+        &observation.hook,
+        json!({"session_usage":{"total_tokens":10}}),
+    );
     let mut unavailable = 0;
     let mut confirmations = Vec::new();
     let turn = follow_with_limits(
         &observation, None,
         |hook| {
+            assert_eq!(hook.session_usage(), None);
             if hook.claude().and_then(|claude| claude.turn_complete.value()) == Some(false) {
                 unavailable += 1;
                 std::fs::write(&path, [
@@ -3003,6 +3013,7 @@ fn claude_usage_counts_final_root_responses_across_resume() {
             yinz_agent_runtime::hooks::prune_for_forward("claude", value.to_string()).unwrap();
         AgentHook::from_json(&raw).unwrap().session_usage().cloned()
     };
+    let first_len = file.metadata().unwrap().len();
     let first = report(&native).unwrap();
     assert_eq!(first.total_tokens, 19);
     assert_eq!(first.cached_input_tokens, Some(5));
@@ -3040,8 +3051,44 @@ fn claude_usage_counts_final_root_responses_across_resume() {
 
     write!(file, "{{").unwrap();
     assert_eq!(report(&native), None);
+    file.set_len(first_len).unwrap();
+    assert_eq!(report(&native).unwrap(), first);
     file.set_len(9 * 1024 * 1024).unwrap();
     assert_eq!(report(&native), None);
     native["session_usage"] = json!({"total_tokens":0});
     assert_eq!(report(&native).unwrap().total_tokens, 0);
+}
+
+#[test]
+fn claude_usage_confirmation_does_not_replay_prompt_snapshot() {
+    use yinz_agent_runtime::hooks::parse_hook_event;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("conversation.jsonl");
+    let mut observer = observation(&path, None);
+    observer.hook = with_fields(
+        &observer.hook,
+        json!({
+            "hook_event_name":"UserPromptSubmit", "session_usage":{"total_tokens":10}
+        }),
+    );
+    assert_eq!(observer.hook.session_usage().unwrap().total_tokens, 10);
+    let row = json!({"type":"assistant","sessionId":"conversation","message":{
+        "id":"a","stop_reason":"end_turn","usage":{"input_tokens":28,"output_tokens":2}
+    }});
+    std::fs::write(&path, format!("{row}\n")).unwrap();
+    let stop = json!({"hook_event_name":"Stop","session_id":"conversation","prompt_id":"prompt",
+        "transcript_path":path,"cost":{"total_cost_usd":0.01}});
+    let (native, _) = parse_hook_event("claude", stop.to_string()).unwrap();
+    let usage = native.session_usage().unwrap();
+    assert_eq!(usage.total_tokens, 30);
+    assert_eq!(usage.cost.as_ref().unwrap().micros, 10000);
+    let mut turn = Turn::new("claude", &observer.hook);
+    confirm(&observer, &mut turn, Instant::now(), &mut |hook| {
+        let (confirmation, _) =
+            parse_hook_event("claude", serde_json::to_string(hook).unwrap()).unwrap();
+        assert_eq!(confirmation.prompt_id(), native.prompt_id());
+        assert_eq!(confirmation.session_usage(), None);
+        Ok(())
+    })
+    .unwrap();
 }

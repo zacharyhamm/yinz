@@ -488,7 +488,7 @@ pub fn start(kind: &str, hook: &AgentHook, route: Route, paths: &ObserverPaths) 
     {
         let mut unavailable = hook.clone();
         unavailable.envelope.hook_event_name = "Stop".into();
-        clear_prompt(&mut unavailable, false);
+        clear_prompt(kind, &mut unavailable, false);
         if kind == "claude" {
             let claude = unavailable.claude_mut();
             claude.turn_complete = HookField::Set(false);
@@ -509,7 +509,11 @@ fn recovered_after(hook: &AgentHook) -> Option<&str> {
 
 /// Drop the prompt text a host confirmation does not repeat, and its fingerprint too when
 /// `fingerprint` is set.
-fn clear_prompt(hook: &mut AgentHook, fingerprint: bool) {
+fn clear_prompt(kind: &str, hook: &mut AgentHook, fingerprint: bool) {
+    // A delayed observer report can arrive after the native Stop updated usage.
+    if kind == "claude" {
+        hook.envelope.session_usage = HookField::Absent;
+    }
     if let Some(prompt) = hook.prompt.as_mut() {
         prompt.prompt = HookField::Absent;
         if fingerprint {
@@ -729,7 +733,7 @@ pub fn run(fallback_paths: impl FnOnce() -> Result<yinz_runtime::RuntimePaths>) 
         return Ok(());
     }
     observation.hook.envelope.hook_event_name = "Stop".into();
-    clear_prompt(&mut observation.hook, true);
+    clear_prompt(&observation.kind, &mut observation.hook, true);
     if observation.kind == "claude" {
         let claude = observation.hook.claude_mut();
         claude.turn_complete = HookField::Set(completed.is_ok());
@@ -933,7 +937,7 @@ fn follow_with_limits(
                 {
                     let mut hook = observation.hook.clone();
                     hook.envelope.hook_event_name = "Stop".into();
-                    clear_prompt(&mut hook, true);
+                    clear_prompt(&observation.kind, &mut hook, true);
                     hook.claude_mut().turn_complete = HookField::Set(false);
                     log::debug!(
                         "Claude transcript acquisition retry process={:?} prompt={:?}",
@@ -1028,7 +1032,7 @@ fn follow_with_limits(
             {
                 let mut hook = observation.hook.clone();
                 hook.envelope.hook_event_name = "NotificationAccepted".into();
-                clear_prompt(&mut hook, false);
+                clear_prompt(&observation.kind, &mut hook, false);
                 hook.claude_mut()
                     .update_notifications(|evidence| evidence.notice = Some(notice.clone()));
                 report_with_retry(observation, &hook, deadline, &mut report)?;
@@ -1102,7 +1106,7 @@ fn confirm(
 ) -> Result<()> {
     let mut hook = observation.hook.clone();
     hook.envelope.hook_event_name = "Stop".into();
-    clear_prompt(&mut hook, true);
+    clear_prompt(&observation.kind, &mut hook, true);
     hook.message_mut().last_assistant_message = turn.last_text.clone().into();
     let claude = hook.claude_mut();
     claude.turn_complete = HookField::Set(!turn.interrupted);
@@ -1222,7 +1226,7 @@ fn watch_background(
     }
     let mut hook = observation.hook.clone();
     hook.envelope.hook_event_name = yinz_types::agent::CLAUDE_BACKGROUND_IDLE.into();
-    clear_prompt(&mut hook, true);
+    clear_prompt(&observation.kind, &mut hook, true);
     hook.claude_mut().background = HookField::Set(false);
     report(&hook)
 }

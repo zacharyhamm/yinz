@@ -170,3 +170,36 @@ fn claude_usage_survives_local_and_forwarded_report_bounds() {
         assert_eq!(measured.micros, 100);
     }
 }
+
+#[test]
+fn claude_usage_rejects_bad_wrapper_prices_without_losing_stop() {
+    use yinz_agent_runtime::hooks::parse_hook_event;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("root.jsonl");
+    let row = serde_json::json!({"type":"assistant","sessionId":"root","message":{
+        "id":"a","stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":2}
+    }});
+    std::fs::write(&path, format!("{row}\n")).unwrap();
+    for price in [
+        r#""cost":{"total_cost_usd":1e400}"#,
+        r#""cost":{"total_cost_usd":1,"total_cost_usd":2}"#,
+        r#""cost":{"total_cost_usd":1},"cost":{"total_cost_usd":2}"#,
+        r#""cost":{"total_cost_usd":1e400},"cost":{"total_cost_usd":2}"#,
+        r#""cost":{"total_cost_usd":1e20}"#,
+        r#""cost":{"total_cost_usd":-1}"#,
+    ] {
+        for (snapshot, total) in [("", 12), (r#""session_usage":{"total_tokens":51},"#, 51)] {
+            let path = serde_json::to_string(&path).unwrap();
+            let raw = format!(
+                r#"{{"hook_event_name":"Stop","session_id":"root","transcript_path":{path},{snapshot}{price}}}"#
+            );
+            let (hook, forwarded) = parse_hook_event("claude", raw).unwrap();
+            for event in [hook, parse_hook_event("claude", forwarded).unwrap().0] {
+                assert_eq!(event.hook_event_name(), "Stop");
+                let usage = event.session_usage().unwrap();
+                assert_eq!(usage.total_tokens, total);
+                assert_eq!(usage.cost, None);
+            }
+        }
+    }
+}

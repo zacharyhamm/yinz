@@ -47,7 +47,11 @@ pub fn parse_hook_event(kind: &str, json: String) -> serde_json::Result<(AgentHo
             // A price such as 1e400 can pass the hook parser but exceed Value's range.
             let mut fields: std::collections::BTreeMap<String, &serde_json::value::RawValue> =
                 serde_json::from_str(&json)?;
-            if fields.remove("session_usage").is_none() {
+            let removed_usage = fields.remove("session_usage").is_some();
+            let removed_cost = kind == "claude"
+                && serde_json::from_str::<ClaudeWrapper>(&json).is_err()
+                && fields.remove("cost").is_some();
+            if !removed_usage && !removed_cost {
                 return Err(error);
             }
             (serde_json::to_value(fields)?, true)
@@ -63,6 +67,13 @@ pub fn parse_hook_event(kind: &str, json: String) -> serde_json::Result<(AgentHo
             },
         }
         super::history::enrich(&mut event);
+        // Validate before forwarding: Value alone silently keeps the last duplicate price.
+        if let Some(cost) = raw.get_mut("cost").and_then(Value::as_object_mut)
+            && cost.contains_key("total_cost_usd")
+            && serde_json::from_str::<ClaudeWrapper>(&json).is_err()
+        {
+            cost.remove("total_cost_usd");
+        }
         super::history::enrich_usage(&mut event, &raw);
         event.write_claude_enrichment(&mut raw)?;
     }
@@ -109,6 +120,18 @@ pub fn parse_hook_event(kind: &str, json: String) -> serde_json::Result<(AgentHo
         return Ok((bounded.into_owned(), json));
     }
     Ok((event, json))
+}
+
+#[derive(serde::Deserialize)]
+struct ClaudeWrapper {
+    #[serde(rename = "cost")]
+    _cost: ClaudeCost,
+}
+
+#[derive(serde::Deserialize)]
+struct ClaudeCost {
+    #[serde(rename = "total_cost_usd")]
+    _usd: f64,
 }
 
 fn write_session_usage(event: &AgentHook, raw: &mut Value) -> serde_json::Result<()> {

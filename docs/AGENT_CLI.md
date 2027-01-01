@@ -865,7 +865,10 @@ across turns and tool blocks. Input includes cache writes and reads.
 `cached_input_tokens` counts reads only. Worker and sidechain rows are excluded.
 
 The fallback requires a complete file of at most 8 MiB named for the session.
-A missing, truncated or oversized file leaves the previous snapshot unchanged.
+A missing or oversized file, an unfinished last line or a size change detected
+during the read leaves the previous snapshot unchanged. If the file has
+already lost whole records and ends on a complete line, a later report can
+replace the snapshot with lower totals and omit the previous cost.
 The transcript can lag a hook, so newer responses may appear on a later report.
 A new conversation after clear or fork has its own ID.
 
