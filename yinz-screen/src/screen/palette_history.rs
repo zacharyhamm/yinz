@@ -984,6 +984,9 @@ impl Screen {
                 status: Some("Loading…".into()),
             }]);
         } else {
+            if live.is_some() {
+                entries.push(history_button("history-details", "Details"));
+            }
             state.widget.set_agent_history(
                 HistoryHeader {
                     worker: worker_for(&action).map(str::to_owned),

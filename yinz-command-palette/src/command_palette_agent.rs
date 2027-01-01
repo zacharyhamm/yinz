@@ -579,7 +579,7 @@ impl AgentView {
     fn activate_action(&mut self, index: usize) -> Outcome {
         if let Some(action) = self.actions.get(index) {
             if action.id == "history-details" {
-                let mut lines = session_lines(&self.header, 0);
+                let mut lines = session_lines(&self.header, 0, false);
                 lines.push(self.header.details_text());
                 self.reader("Details".into(), lines.join("\n"), String::new());
             } else {
@@ -1404,7 +1404,7 @@ struct HeaderLayout {
 }
 
 // Details uses one exact field per line. Pack the same fields into the header.
-fn session_lines(header: &HistoryHeader, width: usize) -> Vec<String> {
+fn session_lines(header: &HistoryHeader, width: usize, compact: bool) -> Vec<String> {
     let Some(usage) = header.session_usage() else {
         return vec![];
     };
@@ -1426,7 +1426,7 @@ fn session_lines(header: &HistoryHeader, width: usize) -> Vec<String> {
     ] {
         if let Some(mut count) = count {
             let mut suffix = "";
-            if width > 0 && label.len() + 2 + count.to_string().len() > width {
+            if compact || (width > 0 && label.len() + 2 + count.to_string().len() > width) {
                 for unit in ["K", "M", "B", "T", "P", "E"] {
                     if count < 1000 {
                         break;
@@ -1444,7 +1444,7 @@ fn session_lines(header: &HistoryHeader, width: usize) -> Vec<String> {
         let amount = amount.trim_end_matches('0').trim_end_matches('.');
         let estimate = if cost.estimated { "~" } else { "" };
         let short = format!("{estimate}{} {amount}", cost.currency);
-        if width == 0 || "Cost: ".len() + short.len() <= width {
+        if !compact && (width == 0 || "Cost: ".len() + short.len() <= width) {
             push(format!("Cost: {short}"));
         } else if short.len() > width && whole == 0 && cost.micros > 0 {
             push(format!("{estimate}{} <1", cost.currency));
@@ -1477,7 +1477,13 @@ fn agent_header(
     let full = full && width >= 44 && budget >= 6;
     let left_width = if full { width - 21 } else { width };
     let settings = header.settings();
-    let session = session_lines(header, left_width);
+    let mut session = session_lines(header, left_width, false);
+    if session.len() > budget.saturating_sub(1) {
+        let compact = session_lines(header, left_width, true);
+        if compact.len() < session.len() {
+            session = compact;
+        }
+    }
     let usage_rows = usize::from(quota.is_some())
         + usize::from(quota.as_ref().is_some_and(|q| !q.reset.is_empty()));
     let show_settings = !settings.is_empty() && budget >= if full { 7 } else { 3 + usage_rows };

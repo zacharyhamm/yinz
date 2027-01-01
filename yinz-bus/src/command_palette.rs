@@ -462,6 +462,10 @@ pub struct HistoryHeader {
 
 impl HistoryHeader {
     pub fn session_usage(&self) -> Option<&yinz_types::agent::SessionUsage> {
+        // Workers retain the root pane for Focus, but its usage belongs to the root.
+        if self.worker.is_some() {
+            return None;
+        }
         self.live.as_ref()?.process.session_usage.as_ref()
     }
 

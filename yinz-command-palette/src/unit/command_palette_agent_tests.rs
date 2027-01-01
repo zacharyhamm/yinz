@@ -478,7 +478,7 @@ fn session_usage_keeps_exact_details_and_room_for_replies() {
     ] {
         view.header.live = Some(usage_pane(snapshot));
         if fields[3].contains('~') {
-            assert!(session_lines(&view.header, 10)
+            assert!(session_lines(&view.header, 10, false)
                 .iter()
                 .any(|line| line == "~GBP <1"));
         }
@@ -499,6 +499,59 @@ fn session_usage_keeps_exact_details_and_room_for_replies() {
             "{details}"
         );
         view.back(&mut TextInput::default());
+    }
+}
+
+#[test]
+fn session_usage_packs_cost_above_bordered_timeline_controls() {
+    use super::super::live_agent_tests::usage_pane;
+    for (rows, snapshot, fields) in [
+        (
+            14,
+            r#"{"input_tokens":8,"output_tokens":2,"cost":{"micros":50,"currency":"USD","estimated":false}}"#,
+            ["Tokens: 10", "In: 8", "Out: 2", "USD 0.00005"],
+        ),
+        (
+            15,
+            r#"{"input_tokens":123456,"output_tokens":123456,"cost":{"micros":1250000,"currency":"USD","estimated":false}}"#,
+            ["Tokens: 246K", "In: 123K", "Out: 123K", "USD 1.25"],
+        ),
+    ] {
+        let mut palette = CommandPalette::default();
+        palette.set_agent_history(
+            HistoryHeader {
+                live: Some(usage_pane(snapshot)),
+                ..header()
+            },
+            events(1),
+            vec![
+                action("Focus"),
+                action("history-prompt"),
+                action("history-details"),
+            ],
+            String::new(),
+        );
+        palette.set_agent_prompt("draft");
+        let layout = palette.layout(Viewport {
+            x: 0,
+            y: 0,
+            cols: 24,
+            rows,
+        });
+        let text = layout
+            .agent
+            .unwrap()
+            .lines
+            .into_iter()
+            .map(|line| line.text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        for field in fields
+            .into_iter()
+            .chain(["Focus", "Details", "draft", "first"])
+        {
+            assert!(text.contains(field), "{field}: {text}");
+        }
     }
 }
 

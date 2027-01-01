@@ -6692,11 +6692,16 @@ fn history_navigation_keeps_live_target_only_for_the_current_run() {
         };
         screen.plugin_palette_instruction(reply(&child, history));
         let frame = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
-        assert_eq!(
-            frame.contains("Tokens: 321"),
-            keeps_live,
-            "{action:?}: {frame}"
-        );
+        assert!(!frame.contains("Tokens: 321"), "{action:?}: {frame}");
+        if keeps_live {
+            palette_key(&mut screen, BareKey::Char('d'));
+            let details = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
+            assert!(
+                details.contains("Reader") && !details.contains("Tokens: 321"),
+                "{details}"
+            );
+            palette_key(&mut screen, BareKey::Esc);
+        }
         assert_eq!(frame.contains("Focus"), keeps_live, "{action:?}: {frame}");
         let view = screen.palette.palettes()[&CLIENT].widget().view();
         // A successful live reply schedules generation 1; an archived view stays at 0.
@@ -10341,6 +10346,64 @@ fn inspected_run(rx: &Receiver<(PluginInstruction, ErrorContext)>) -> String {
             return id;
         }
     }
+}
+
+#[test]
+fn session_usage_details_survive_initial_history_failure() {
+    use yinz_bus::command_palette::{AgentAction, Instruction};
+    use yinz_types::agent::SessionUsage;
+
+    let mut screen = screen_with_peer_agents();
+    let renders = screen_wired_to_server(&mut screen);
+    let mut grid = grid_for_render_snapshot(SIZE);
+    let (tx, rx) = channels::unbounded();
+    screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(tx));
+    screen.with_pane(PaneId::Terminal(TerminalId::new(1)), |pane| {
+        let term = pane.terminal_mut().unwrap();
+        let mut agent = term.agent_info().unwrap().clone();
+        agent.kind = "demo-agent".into();
+        agent.session_id = Some("conversation".into());
+        agent.run_id = Some("run".into());
+        term.set_agent_info(Some(agent));
+        term.set_session_usage(SessionUsage::parse(
+            r#"{"total_tokens":18446744073709551615,"cost":{"micros":1,"currency":"USD","estimated":true}}"#,
+        ));
+    });
+    screen.open_agents(CLIENT);
+    let local = screen
+        .live_palette_agents()
+        .into_iter()
+        .find(|a| a.current_session);
+    screen.open_palette_history(CLIENT, local, None);
+    let request = loop {
+        let (instruction, _) = rx
+            .recv_timeout(yinz_test_support::default_timeout())
+            .unwrap();
+        if let PluginInstruction::PaletteAgent(request) = instruction
+            && matches!(request.action, AgentAction::History(_))
+        {
+            break request;
+        }
+    };
+    screen.plugin_palette_instruction(Instruction::AgentReply {
+        client: CLIENT,
+        opening: request.opening,
+        step: request.step,
+        reply: Err("Temporary read failure".into()),
+    });
+    let failed = render_frame_into(&mut screen, &renders, CLIENT, &mut grid);
+    assert!(
+        failed.contains("Temporary read failure") && failed.contains("Tokens:"),
+        "{failed}"
+    );
+    palette_key(&mut screen, BareKey::Char('d'));
+    let details = render_frame_into(&mut screen, &renders, CLIENT, &mut grid);
+    assert!(
+        details.contains("Reader")
+            && details.contains("Tokens: 18446744073709551615")
+            && details.contains("Cost: ~USD 0.000001"),
+        "{details}"
+    );
 }
 
 #[test]
