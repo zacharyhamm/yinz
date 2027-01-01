@@ -38,7 +38,18 @@ const load = () => {
 };
 let session = 'one';
 let idle = true;
-const ctx = { mode: 'tui', cwd: '/work', isIdle: () => idle, sessionManager: { getSessionId: () => session } };
+let history = [];
+let scans = 0;
+const ctx = {
+  mode: 'tui', cwd: '/work', isIdle: () => idle,
+  sessionManager: { getSessionId: () => session, getEntries() { scans++; return history; } },
+  modelRegistry: { find: () => ({ cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }) },
+};
+const priced = { input: 10, output: 5, cacheRead: 4, cacheWrite: 2, totalTokens: 21, cost: { total: 0.0000124 } };
+const tool = { role: 'assistant', content: [], stopReason: 'toolUse', usage: priced };
+const final = { ...tool, content: [{ type: 'text', text: 'final' }], stopReason: 'stop' };
+const counts = n => ({ input_tokens: 16 * n, output_tokens: 5 * n, cached_input_tokens: 4 * n, total_tokens: 21 * n });
+const cost = micros => ({ micros, currency: 'USD', estimated: true });
 let handlers = load();
 assert.equal(load().size, 0, 'installed and inline copies have one owner');
 const emit = (name, event = {}) => handlers.get(name)(event, ctx);
@@ -127,6 +138,7 @@ emit('input', { text: 'starts a turn', source: 'interactive' });
 emit('input', { text: 'from an extension', source: 'extension', streamingBehavior: 'steer' });
 await flush();
 assert.equal(children.length, consumed, 'only text typed into a running turn is reported');
+emit('message_end', { message: tool });
 const input = { command: 'original' };
 emit('tool_execution_start', { toolName: 'bash', toolCallId: 'tool', args: input });
 input.command = 'changed';
@@ -158,12 +170,15 @@ assert.equal(dialogResult.source, 'busy');
 assert.equal(dialogResult.turn_id, submit.turn_id);
 emit('tool_execution_end', { toolName: 'bash', toolCallId: 'tool', isError: false });
 assert.equal((await next()).hook_event_name, 'PostToolUse', 'progress resumes after dismissal');
-emit('message_end', { message: { role: 'assistant', content: [{ type: 'text', text: 'final' }], stopReason: 'stop' } });
+emit('message_end', { message: { role: 'toolResult', usage: priced } });
+emit('message_end', { message: final });
 emit('agent_settled');
 const stop = await next();
-assert.equal(stop.hook_event_name, 'Stop');
-assert.equal(stop.turn_id, submit.turn_id);
-assert.equal(stop.last_assistant_message, 'final');
+assert.deepEqual(stop, {
+  hook_event_name: 'Stop', session_id: 'one', cwd: '/work', turn_id: submit.turn_id,
+  last_assistant_message: 'final', session_usage: { ...counts(2), cost: cost(25) },
+});
+assert.equal(scans, 1, 'only session start scans history');
 idle = true;
 emit('ui_prompt_start', { kind: 'input' });
 assert.equal((await next()).pi_dialog_kind, 'input');
@@ -176,13 +191,16 @@ for (const outcome of ['session_compact', 'session_compact_failed']) {
   emit(outcome, { reason: 'manual' });
   assert.equal((await next()).source, 'idle');
 }
+let messages = 2;
 for (const [reason, expected] of [['error', 'StopFailure'], ['aborted', 'Interrupt']]) {
   emit('before_agent_start', { prompt: reason });
   assert.notEqual((await next()).turn_id, submit.turn_id);
-  emit('message_end', { message: { role: 'assistant', content: [{ type: 'text', text: 'old' }], stopReason: 'stop' } });
-  emit('message_end', { message: { role: 'assistant', content: [], stopReason: reason, errorMessage: 'failure' } });
+  emit('message_end', { message: { role: 'assistant', content: [{ type: 'text', text: 'old' }], stopReason: 'toolUse', usage: priced } });
+  emit('message_end', { message: { role: 'assistant', content: [], stopReason: reason, errorMessage: 'failure', usage: priced } });
   emit('agent_settled');
   const result = await next();
+  messages += 2;
+  assert.deepEqual(result.session_usage, { ...counts(messages), cost: cost(Math.round(messages * 12.4)) });
   assert.equal(result.hook_event_name, expected);
   assert.equal(result.last_assistant_message, '', 'final empty failure replaces earlier text');
   idle = true;
@@ -199,12 +217,14 @@ for (const [reason, expected] of [['stop', 'Stop'], ['error', 'StopFailure'], ['
   assert.equal((await next()).hook_event_name, 'Elicitation');
   const errorMessage = reason === 'stop' ? undefined : `${reason} details`;
   emit('message_end', { message: { role: 'assistant', content: [{ type: 'text', text: `${reason} final` }],
-    stopReason: reason, errorMessage } });
+    stopReason: reason, errorMessage, usage: priced } });
+  messages++;
   const beforeSettled = spawns;
   emit('agent_settled');
   await flush();
   assert.equal(spawns, beforeSettled, `${expected} must leave the dialog waiting`);
   // Capture metadata at settlement, not at dismissal.
+  emit('message_end', { message: tool });
   session = 'changed-after-settlement';
   ctx.cwd = '/changed';
   emit('ui_prompt_end');
@@ -215,11 +235,13 @@ for (const [reason, expected] of [['stop', 'Stop'], ['error', 'StopFailure'], ['
   assert.deepEqual(await next(), {
     hook_event_name: expected, session_id: turn.session_id, cwd: turn.cwd,
     turn_id: turn.turn_id, last_assistant_message: `${reason} final`,
+    session_usage: { ...counts(messages), cost: cost(Math.round(messages * 12.4)) },
     ...(errorMessage === undefined ? {} : { message: errorMessage }),
   });
   emit('ui_prompt_end');
   assert.equal((await next()).hook_event_name, 'ElicitationResult');
   assert.equal(children.length, consumed, 'repeated dismissal cannot replay completion');
+  messages++;
   session = 'one';
   ctx.cwd = '/work';
 }
@@ -253,8 +275,31 @@ await next();
 await shutdown;
 handlers = load();
 assert.ok(handlers.size);
-emit('session_start', { reason: 'reload' });
-assert.equal((await next()).session_id, 'one');
+history = [{ type: 'message', message: tool }, { type: 'compaction' }, { type: 'message', message: final }];
+const settle = async message => {
+  emit('before_agent_start', { prompt: 'continue' });
+  await next();
+  emit('message_end', { message });
+  emit('agent_settled');
+  return (await next()).session_usage;
+};
+for (const reason of ['reload', 'resume']) {
+  const before = scans;
+  emit('session_start', { reason });
+  assert.equal((await next()).session_id, 'one');
+  assert.deepEqual(await settle(final), { ...counts(3), cost: cost(37) });
+  assert.equal(scans, before + 1);
+}
+session = 'other';
+history = [];
+emit('session_start', { reason: 'resume' });
+assert.equal((await next()).session_id, 'other');
+const zero = { ...final, usage: { ...priced, cost: { total: 0 } } };
+assert.deepEqual(await settle({ ...zero, provider: 'openrouter', model: 'demo:free' }),
+  { ...counts(1), cost: cost(0) });
+assert.deepEqual(await settle({ ...zero, provider: 'custom', model: 'unknown' }), counts(2));
+assert.deepEqual(await settle(final), counts(3), 'partial cost stays unknown');
+history = [{ type: 'message', message: final }];
 shutdown = emit('session_shutdown', { reason: 'new' });
 assert.equal((await next()).hook_event_name, 'SessionEnd');
 await shutdown;
@@ -262,6 +307,12 @@ session = 'two';
 handlers = load();
 emit('session_start', { reason: 'new' });
 assert.equal((await next()).source, 'clear');
+assert.equal(await settle({ ...final, usage: undefined }), undefined);
+for (const invalid of [undefined, { total: -1 }, { total: Infinity }]) {
+  emit('session_start', { reason: 'new' });
+  await next();
+  assert.deepEqual(await settle({ ...final, usage: { ...priced, cost: invalid } }), counts(1));
+}
 for (const mode of ['spawn', 'stdin', 'error', 'stdin-event']) {
   failure = mode;
   emit('ui_prompt_end');

@@ -71,11 +71,20 @@ Pass a custom provider's path each time.
 
 Yinz injects a reporting extension locally. `"hooks": false` skips injection
 but leaves installed extensions enabled. For SSH or standalone Pi, run
-`yinz hooks install --agent pi` on the agent host. Repeat after upgrades.
+`yinz hooks install --agent pi` on the agent host. After upgrading Yinz, repeat
+the install and run `/reload` in active Pi sessions. For inline reporting,
+launch a new Pi process with the upgraded Yinz.
 The installer uses `$PI_CODING_AGENT_DIR/extensions` or `~/.pi/agent/extensions`.
 
 Use `--model` and `--effort` (`none` maps to `off`). Extensions handle
 permissions, so omit `--permission-mode`. Resume by ID, file or `last`.
+At `agent_settled`, extension v11 reports cumulative assistant tokens,
+including intermediate tool turns. Input includes cache reads and writes.
+Only reads count as cached input. Pi costs are USD estimates. If any
+message lacks pricing, the extension omits the session cost. An all-zero
+rate table alone cannot confirm free usage. On resume or reload, totals
+come from the available session history.
+
 Completion waits for `agent_settled`. Third-party dialogs can go undetected.
 
 ### Run `yinz` from inside a Codex agent
