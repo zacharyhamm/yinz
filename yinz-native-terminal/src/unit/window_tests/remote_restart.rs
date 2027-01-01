@@ -55,7 +55,6 @@ pub(super) fn write_installation(path: &Path, remote: bool) {
         path,
         &format!(
             r#"
-if [ "$1" = "{publisher}" ]; then printf '%s\n' '{publisher_report}'; exit 0; fi
 if [ "$1" = "{input}" ] && [ -e "{refusal}" ]; then exit 3; fi
 if [ "$1" = "{input}" ]; then printf '%s\n' '{support}'; exit 0; fi
 {target}
@@ -69,8 +68,6 @@ esac
 "#,
             input = update_client::NATIVE_INPUT_SUPPORT_ARG,
             refusal = path.with_extension("refuse").display(),
-            publisher = update_client::NATIVE_CLIPBOARD_PUBLISHER_SUPPORT_ARG,
-            publisher_report = yinz_client::update::resume::publisher_support_report(true).unwrap(),
         ),
     );
 }
@@ -592,7 +589,7 @@ fn remote_native_restart_shares_the_launch_limit_with_the_helpers_close() {
     assert_eq!(left(0), 3500);
     // After an authorization that took its whole limit.
     assert_eq!(left(2000), 1500);
-    // After a clipboard lease release that took most of the rest, all of it, or more.
+    // After a launch step that took most of the rest, all of it, or more.
     assert_eq!([left(3500), left(5000), left(7000)], [1000; 3]);
 }
 
@@ -1091,12 +1088,6 @@ fn signal_during_native_launch_with_staged_bookmark() {
 #[test]
 fn signal_during_native_launch_record_wait() {
     super::session_commit::restart_overlap(super::session_commit::Overlap::Holder);
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn signal_during_native_launch_publisher_release() {
-    super::session_commit::restart_overlap(super::session_commit::Overlap::Publisher);
 }
 
 #[test]

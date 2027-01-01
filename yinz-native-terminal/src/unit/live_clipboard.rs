@@ -1,8 +1,61 @@
-//! Display-free graphical client for the clipboard publisher fixtures. It binds through the
+//! Display-free graphical client for the clipboard fixtures. It binds through the
 //! same clipboard binding a window uses, from a real fixture connection, and drives the App's
 //! real message, key and pointer handlers, which a headless seat cannot deliver to a window.
 use super::*;
-use crate::input::clipboard_publisher::fixture_clients::FixtureBinding;
+use crate::input::clipboard_context::{self, Binding, DisplayEnv, WindowBackend};
+use std::{
+    os::{fd::AsFd, unix::net::UnixStream},
+    path::Path,
+};
+
+/// Derive the binding from a connection to the private desktop.
+#[derive(Clone, Debug)]
+pub struct FixtureBinding(Binding);
+
+impl FixtureBinding {
+    pub fn x11(display: &str) -> Result<Self> {
+        let (connection, _) =
+            x11rb::connect(Some(display)).context("connect the fixture binding to X11")?;
+        let fd = connection.stream().as_fd();
+        let peer = clipboard_context::peer_of(fd);
+        let env = DisplayEnv {
+            display: Some(display.into()),
+            ..Default::default()
+        };
+        Ok(Self(clipboard_context::derive(
+            WindowBackend::X11,
+            peer,
+            &env,
+            None,
+        )))
+    }
+
+    pub fn wayland(runtime_dir: &Path, name: &str) -> Result<Self> {
+        let stream = UnixStream::connect(runtime_dir.join(name))
+            .context("connect the fixture binding to Wayland")?;
+        let connection = wayland_client::Connection::from_socket(stream)
+            .context("open the fixture Wayland connection")?;
+        let display = connection.backend();
+        let fd = display.poll_fd();
+        let peer = clipboard_context::peer_of(fd);
+        let globals = clipboard_context::probe_wayland(&connection);
+        let env = DisplayEnv {
+            wayland_display: Some(name.into()),
+            runtime_dir: Some(runtime_dir.into()),
+            ..Default::default()
+        };
+        Ok(Self(clipboard_context::derive(
+            WindowBackend::Wayland,
+            peer,
+            &env,
+            Some(globals),
+        )))
+    }
+
+    pub fn refused(reason: &str) -> Self {
+        Self(Binding::Refused(reason.into()))
+    }
+}
 
 pub struct LiveClipboard {
     app: App,
@@ -11,39 +64,12 @@ pub struct LiveClipboard {
 }
 
 impl LiveClipboard {
-    /// Attach to `session` through the configuration in `opts`, with the clipboard bound as
-    /// `binding` and publishers served from `executable`. The window starts from the
-    /// in-process system clipboard a real window opens when `system_clipboard` is set, and
-    /// from an in-memory one otherwise.
+    /// Attach with the window's system clipboard and the isolated reader from executable.
     pub fn open(
         opts: CliArgs,
         session: &str,
         binding: &FixtureBinding,
         executable: &std::path::Path,
-        system_clipboard: bool,
-    ) -> Result<Self> {
-        Self::open_with(opts, session, binding, executable, system_clipboard, false)
-    }
-
-    /// Attach as [`Self::open`] does, as a window carrying a publisher lease (#333): marked as
-    /// awaiting adoption before it binds, so its copies are held and its pastes read nothing
-    /// until it adopts the leased publisher.
-    pub fn open_awaiting_adoption(
-        opts: CliArgs,
-        session: &str,
-        binding: &FixtureBinding,
-        executable: &std::path::Path,
-    ) -> Result<Self> {
-        Self::open_with(opts, session, binding, executable, false, true)
-    }
-
-    fn open_with(
-        opts: CliArgs,
-        session: &str,
-        binding: &FixtureBinding,
-        executable: &std::path::Path,
-        system_clipboard: bool,
-        awaiting_adoption: bool,
     ) -> Result<Self> {
         let args = TerminalArgs {
             session_name: Some(session.into()),
@@ -56,29 +82,21 @@ impl LiveClipboard {
         let mut config = load_native_config(&opts, &paths)?;
         // This fixture drives input without presenting a graphical surface.
         config.1.disable_splash_screen = Some(true);
-        let publisher = config.0.terminal.clipboard_publisher_enabled();
         let mut app = App::new(
             paths,
             args,
             opts,
             config,
             Arc::new(move |id| wake.send(id).is_ok()),
-            if system_clipboard {
-                Clipboard::open
-            } else {
-                Clipboard::in_memory
-            },
+            Clipboard::open,
         )?;
         {
             let mut clipboard = app
                 .clipboard
                 .lock()
                 .map_err(|_| anyhow!("clipboard lock poisoned"))?;
-            clipboard.serve_from(executable.to_owned());
-            if awaiting_adoption {
-                clipboard.await_adoption();
-            }
-            clipboard.bind(binding.0.clone(), binding.1, publisher);
+            clipboard.read_from(executable.to_owned());
+            clipboard.bind(binding.0.clone());
         }
         live_window::open_running(&mut app, Host::Embedding)?;
         Ok(Self {
@@ -205,49 +223,5 @@ impl LiveClipboard {
             .clipboard
             .lock()
             .is_ok_and(|clipboard| clipboard.in_memory_mode())
-    }
-
-    fn clipboard(&self) -> Result<std::sync::MutexGuard<'_, Clipboard>> {
-        self.app
-            .clipboard
-            .lock()
-            .map_err(|_| anyhow!("clipboard lock poisoned"))
-    }
-
-    /// The identity this window presents to a lease claim, from its own display connection.
-    pub fn desktop(&self) -> Option<crate::clipboard_fixture::DesktopIdentity> {
-        self.clipboard().ok()?.desktop_identity()
-    }
-
-    /// Whether the window holds its copies for a lease it has not adopted yet.
-    pub fn holding(&self) -> bool {
-        self.clipboard().is_ok_and(|clipboard| clipboard.holding())
-    }
-
-    /// Activate `claim` and install the leased publisher in this window's clipboard.
-    pub fn adopt(
-        &mut self,
-        claim: crate::clipboard_fixture::FixtureClaim,
-        binding: &FixtureBinding,
-    ) -> Result<()> {
-        claim.adopt_into(&mut *self.clipboard()?, binding)
-    }
-
-    /// End the adopted lease, so ordinary Idle and Shutdown resume.
-    pub fn close_recovery(&self) -> Result<()> {
-        let clipboard = self.clipboard()?;
-        clipboard
-            .publisher()
-            .context("the window has no adopted publisher")?
-            .close_recovery(Instant::now() + Duration::from_secs(5))
-    }
-
-    /// The running publisher's process id, when this window publishes.
-    pub fn publisher_pid(&self) -> Option<u32> {
-        self.app
-            .clipboard
-            .lock()
-            .ok()
-            .and_then(|clipboard| clipboard.publisher().and_then(|handle| handle.pid()))
     }
 }

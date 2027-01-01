@@ -2252,7 +2252,7 @@ fn reconcile_shadowed_settings(live: &mut Config, replayed: &Config, disk: &Conf
         smooth_scrolling, scroll_animation_duration, bookmark_swipe, bookmark_swipe_duration,
         button_depth, open_links,
         middle_click_paste,
-        clipboard_publisher, remote_transport, quic_keep_alive_ms, predictive_echo, button_pressed_depth, button_edge,
+        remote_transport, quic_keep_alive_ms, predictive_echo, button_pressed_depth, button_edge,
         button_font, button_font_weight, button_font_italic, button_font_size, title_font,
         title_font_weight, title_font_italic, title_font_size, background_image, remote_background_images,
     });

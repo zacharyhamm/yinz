@@ -1302,8 +1302,7 @@ fn native_input_check_support_reports_why_an_executable_is_unsupported() {
         .unwrap();
 }
 
-/// #333's lease launchers probe both images for the publisher lease exactly, as for native
-/// input; any other answer is UnsupportedPublisher and nothing is released.
+/// Older launchers require the exact probe response.
 #[test]
 fn native_input_publisher_lease_probe_is_exact() {
     let root = tempfile::tempdir().unwrap();
@@ -1404,7 +1403,7 @@ fn native_input_remote_target_probe_is_exact() {
     probe("exact", &format!("echo '{exact}'")).unwrap();
 }
 
-/// The publisher's read-only view of #361's current attempt: no lock, no claim.
+/// A read-only view of #361's current attempt: no lock, no claim.
 #[test]
 fn native_input_attempt_watch_follows_the_current_attempt() {
     let (_root, mut record) = fresh();

@@ -361,27 +361,18 @@ fn cursor_unfocused_hollow_optional_boolean_roundtrips() {
 }
 
 #[test]
-fn clipboard_publisher_optional_boolean_roundtrips() {
-    let default = TerminalConfig::default();
-    assert_eq!(default.clipboard_publisher, None);
-    assert!(!default.clipboard_publisher_enabled());
-    for text in ["{}", r#"{"clipboard_publisher":null}"#] {
-        let config = serde_json::from_str::<TerminalConfig>(text).unwrap();
-        assert_eq!(config.clipboard_publisher, None);
-        assert!(!config.clipboard_publisher_enabled());
-    }
-    for enabled in [false, true] {
+fn retired_clipboard_publisher_is_read_only() {
+    for value in ["true", "false", "null"] {
         let config: TerminalConfig =
-            serde_json::from_value(serde_json::json!({"clipboard_publisher": enabled})).unwrap();
-        assert_eq!(config.clipboard_publisher, Some(enabled));
-        assert_eq!(config.clipboard_publisher_enabled(), enabled);
-        let value = serde_json::to_value(&config).unwrap();
-        assert_eq!(value["clipboard_publisher"], enabled);
-        assert_eq!(
-            serde_json::from_value::<TerminalConfig>(value).unwrap(),
-            config
-        );
+            serde_json::from_str(&format!(r#"{{"clipboard_publisher":{value},"padding":2}}"#))
+                .unwrap();
+        assert_eq!(config.padding, Some(2.0));
+        assert!(serde_json::to_value(config)
+            .unwrap()
+            .get("clipboard_publisher")
+            .is_none());
     }
+    assert!(serde_json::from_str::<TerminalConfig>(r#"{"unknown":true}"#).is_err());
     for bad in ["1", "0", "\"true\"", "[]", "{}"] {
         assert!(
             serde_json::from_str::<TerminalConfig>(&format!("{{\"clipboard_publisher\":{bad}}}"))

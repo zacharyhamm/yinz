@@ -20,10 +20,7 @@ pub const NATIVE_ENTRY_ARG: &str = "--native-entry";
 pub const NATIVE_EXPECT_ARG: &str = "--native-expect";
 /// Print the exact native resume-input support of this executable as JSON, then exit.
 pub const NATIVE_INPUT_SUPPORT_ARG: &str = "--native-resume-support";
-/// Print the exact Linux clipboard publisher lease support of this executable as JSON, then
-/// exit. Launchers that carry a publisher lease probe both images with it (#333). It is
-/// separate from [`NATIVE_INPUT_SUPPORT_ARG`], so lease-free launches of images without the
-/// publisher lease keep working.
+/// Older Linux windows require this probe before they can restart into this image.
 pub const NATIVE_CLIPBOARD_PUBLISHER_SUPPORT_ARG: &str = "--native-clipboard-publisher-support";
 /// Print the exact remote-target native resume support of this executable as JSON, then exit.
 /// A remote window's launcher probes its forward image with it before exec (#260), because an
@@ -33,7 +30,7 @@ pub const NATIVE_CLIPBOARD_PUBLISHER_SUPPORT_ARG: &str = "--native-clipboard-pub
 pub const NATIVE_REMOTE_TARGET_SUPPORT_ARG: &str = "--native-remote-target-support";
 /// The only remote-target record revision this build writes and admits.
 pub const NATIVE_REMOTE_TARGET_REVISION: u32 = 1;
-/// The only publisher lease revision this build serves and claims.
+/// The legacy revision reported to older Linux windows.
 pub const NATIVE_CLIPBOARD_PUBLISHER_LEASE_REVISION: u32 = 1;
 /// The only `--native-entry` revision this build accepts.
 pub const NATIVE_INPUT_ENTRY_REVISION: u32 = 1;
@@ -48,7 +45,7 @@ pub const NATIVE_RESUME_REVISION: u32 = 1;
 pub const NATIVE_PARTICIPANT_REVISION: u32 = 1;
 
 /// Phase 1 of a native restart, carried by [`ClientRequest::Restart`]. The window captures
-/// its state, prepares its Linux clipboard publisher lease and writes (or adopts) its bound
+/// its state and writes (or adopts) its bound
 /// record, then replies [`ClientReply::NativePrepared`]. It carries no grant: the
 /// coordinator obtains one only after the slow source work, so the destination's attempt
 /// lifetime counts only launch and successor admission.
@@ -67,7 +64,7 @@ pub struct NativeRestart {
 pub enum NativeTransition {
     /// Consume the verified bound resume input (#361).
     Consume,
-    /// Activate the provisionally claimed Linux clipboard publisher lease (#333).
+    /// Retained for older native clients on the same session protocol.
     Activate,
 }
 
@@ -424,7 +421,7 @@ pub enum ClientRequest {
         native: Option<NativeRestart>,
     },
     /// Phase 2 of a native restart: authorize the prepared record's next attempt with
-    /// `grant`, release the clipboard publisher for exec and exec the forward image.
+    /// `grant`, then exec the forward image.
     /// Answered with [`ClientReply::Restarting`] just before exec.
     NativeLaunch {
         operation: String,

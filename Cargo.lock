@@ -7524,7 +7524,6 @@ dependencies = [
  "wayland-backend",
  "wayland-client",
  "wayland-protocols",
- "wayland-protocols-wlr",
  "winit",
  "wl-clipboard-rs",
  "x11-dl",

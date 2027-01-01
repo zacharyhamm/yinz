@@ -44,8 +44,7 @@ pub enum ServerInstruction {
         reply: std::sync::mpsc::Sender<Result<yinz_types::update_client::ClientReply, String>>,
     },
     UpdateReply(ClientId, yinz_types::update_client::Reply),
-    /// A promoted native successor asks to consume its resume input or activate its
-    /// clipboard publisher lease (#257). Decided on the server loop under the receipt epoch.
+    /// Decide a promoted native successor’s request under the receipt epoch.
     NativeTransition {
         client: ClientId,
         request: yinz_types::update_client::NativeTransitionRequest,

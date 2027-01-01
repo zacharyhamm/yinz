@@ -366,6 +366,7 @@ fn native_resume_memory_clipboard_beyond_the_limit_still_records() {
 
 fn bound_input(
     root: &std::path::Path,
+    state: &serde_json::Value,
     operation: uuid::Uuid,
     source_client: ClientId,
 ) -> (
@@ -376,7 +377,6 @@ fn bound_input(
         open_input, BoundRecord, Direction, ExecutableIdentity, Executables,
     };
     let running = ExecutableIdentity::current().unwrap();
-    let state = serde_json::to_value(fixture()).unwrap();
     let mut record = BoundRecord::create_in(
         root,
         operation,
@@ -385,7 +385,7 @@ fn bound_input(
             forward: running,
             rollback: running,
         },
-        &state,
+        state,
     )
     .unwrap();
     let grant = yinz_types::update_client::NativeClaim {
@@ -420,7 +420,12 @@ fn record_entries(record: &yinz_client::update::resume::BoundRecord) -> Vec<(Str
 fn native_input_bound_record_from_the_cli_fixture_decodes_and_validates() {
     let root = tempfile::tempdir().unwrap();
     let expected = fixture();
-    let (_record, input) = bound_input(root.path(), expected.operation, expected.source_client);
+    let (_record, input) = bound_input(
+        root.path(),
+        &serde_json::to_value(&expected).unwrap(),
+        expected.operation,
+        expected.source_client,
+    );
     let decoded = NativeResume::decode_bound(&input).unwrap();
     assert!(serde_json::to_value(&decoded).unwrap() == serde_json::to_value(&expected).unwrap());
 }
@@ -436,7 +441,12 @@ fn native_input_bound_state_must_name_the_binding_operation_and_client() {
         ),
     ] {
         let root = tempfile::tempdir().unwrap();
-        let (record, input) = bound_input(root.path(), operation, client);
+        let (record, input) = bound_input(
+            root.path(),
+            &serde_json::to_value(&expected).unwrap(),
+            operation,
+            client,
+        );
         let before = record_entries(&record);
         let error = NativeResume::decode_bound(&input).err().unwrap();
         assert!(error
@@ -459,6 +469,7 @@ fn native_input_production_admission_refuses_invalid_state_and_leaves_every_entr
     // The binding names another operation than the state does.
     let (record, input) = bound_input(
         records.path(),
+        &serde_json::to_value(&expected).unwrap(),
         uuid::Uuid::from_u128(77),
         expected.source_client,
     );
@@ -476,109 +487,53 @@ fn native_input_production_admission_refuses_invalid_state_and_leaves_every_entr
     );
 }
 
-/// The leased bound state (#333): a separate fixture, so v2 and v3 stay historical.
-fn leased() -> NativeResume {
-    serde_json::from_str(include_str!(
-        "../../../src/unit/fixtures/client-resume-native-leased-state.json"
-    ))
-    .unwrap()
-}
-
 #[test]
-fn native_resume_leased_fixture_validates_only_with_desktop_clipboard_state() {
-    let state = leased();
-    #[cfg(target_os = "linux")]
-    {
-        state.validate().unwrap();
-        let lease = state.clipboard_lease.as_ref().unwrap();
-        assert_eq!(lease.operation, state.operation);
-        // The lease never travels with in-memory clipboard state.
-        let mut memory = leased();
-        memory.clipboard.memory = true;
-        assert!(memory.validate().is_err());
-        let mut elsewhere = leased();
-        elsewhere.clipboard_lease.as_mut().unwrap().operation = uuid::Uuid::from_u128(9);
-        assert!(elsewhere.validate().is_err());
-        let mut nonce = leased();
-        nonce.clipboard_lease.as_mut().unwrap().nonce = "short".into();
-        assert!(nonce.validate().is_err());
-        let mut relative = leased();
-        relative.clipboard_lease.as_mut().unwrap().endpoint = ".yl-x/l".into();
-        assert!(relative.validate().is_err());
-    }
-    #[cfg(not(target_os = "linux"))]
-    assert!(state.validate().is_err());
-    // Without a lease the state carries no field for it, as before #333.
-    let unleased = serde_json::to_value(fixture()).unwrap();
-    assert!(unleased.get("clipboard_lease").is_none());
-}
-
-/// Only #361's bound path accepts a lease; the unleased v3 path refuses it before #256's
-/// reopen could seed anything from it.
-#[test]
-fn native_resume_lease_is_accepted_only_on_the_bound_path() {
+fn native_resume_ignores_legacy_clipboard_lease_only_on_the_bound_path() {
     use yinz_runtime::{paths::PathInputs, RuntimePaths};
     let root = tempfile::tempdir().unwrap();
-    let state = leased();
-    let (record, input) = {
-        use yinz_client::update::resume::{
-            open_input, BoundRecord, Direction, ExecutableIdentity, Executables,
-        };
-        let running = ExecutableIdentity::current().unwrap();
-        let mut record = BoundRecord::create_in(
-            root.path(),
-            state.operation,
-            state.source_client,
-            Executables {
-                forward: running,
-                rollback: running,
-            },
-            &serde_json::to_value(&state).unwrap(),
-        )
-        .unwrap();
-        let grant = yinz_types::update_client::NativeClaim {
-            attempt: uuid::Uuid::from_u128(1),
-            generation: 1,
-            destination: yinz_types::session_update::ServerIdentity {
-                server_pid: 1,
-                server_instance: "test".into(),
-            },
-        };
-        let ticket = record.authorize(Direction::Forward, &grant).unwrap();
-        let input = open_input(&record.path(), &ticket).unwrap();
-        (record, input)
-    };
-    #[cfg(target_os = "linux")]
-    assert_eq!(
-        NativeResume::decode_bound(&input).unwrap().clipboard_lease,
-        state.clipboard_lease
-    );
+    let mut raw: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../src/unit/fixtures/client-resume-native-leased-state.json"
+    ))
+    .unwrap();
+    raw["settings"]["clipboard_publisher"] = true.into();
+    assert!(raw["clipboard_lease"].is_object());
+    let operation = serde_json::from_value(raw["operation"].clone()).unwrap();
+    let original = serde_json::from_value(raw["source_client"].clone()).unwrap();
+    let (record, input) = bound_input(root.path(), &raw, operation, original);
+    let decoded = NativeResume::decode_bound(&input).unwrap();
+    let current = serde_json::to_value(decoded).unwrap();
+    assert!(current.get("clipboard_lease").is_none());
+    assert!(current["settings"].get("clipboard_publisher").is_none());
+    assert_eq!(current["settings"]["system_fonts"], false);
     drop((input, record));
 
     let paths =
         std::sync::Arc::new(RuntimePaths::resolve(&PathInputs::for_root(root.path())).unwrap());
     let mut v3 = yinz_client::update::resume::NativeRecord::create(&paths).unwrap();
-    v3.write(&serde_json::to_value(&state).unwrap()).unwrap();
+    v3.write(&raw).unwrap();
     let mut refused = None;
     let _ = yinz_client::update::resume::dispatch_resume(paths, &v3.path(), |_, claim| {
         refused = Some(NativeResume::decode(&claim).is_err());
         Ok(0)
     });
     assert_eq!(refused, Some(true));
+
+    raw["unexpected"] = true.into();
+    let (_record, input) = bound_input(root.path(), &raw, operation, original);
+    assert!(NativeResume::decode_bound(&input).is_err());
 }
 
 /// The bound writer sheds an oversized desktop observation to Indeterminate on the same
-/// ladder as the v3 writer, so an observation never vetoes a publisher lease.
-#[cfg(target_os = "linux")]
+/// ladder as the v3 writer.
 #[test]
 fn native_resume_bound_writer_sheds_an_oversized_observation() {
     use yinz_client::update::resume::{open_input, Direction, ExecutableIdentity, Executables};
     let root = tempfile::tempdir().unwrap();
-    let mut state = leased();
+    let mut state = fixture();
+    state.clipboard.memory = false;
     state.clipboard.regular = ClipboardText::Text("\n".repeat(3 << 20));
     state.clipboard.primary = ClipboardText::Text("kept".into());
     let running = ExecutableIdentity::current().unwrap();
-    let lease = state.clipboard_lease.clone();
     let mut record = state
         .write_bound_in(
             root.path(),
@@ -604,7 +559,6 @@ fn native_resume_bound_writer_sheds_an_oversized_observation() {
         ClipboardText::Indeterminate
     ));
     assert!(matches!(&decoded.clipboard.primary, ClipboardText::Text(text) if text == "kept"));
-    assert_eq!(decoded.clipboard_lease, lease);
 }
 
 /// A remote window's record (#260): the host and remote settings its successor reattaches with, validated as the launcher validates them, and admitted only on the bound path.

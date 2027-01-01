@@ -1,16 +1,12 @@
 //! A successor admitted from #361's bound record (#257), once its promoted attachment's first
 //! frame is applied.
 //!
-//! The successor consumes its record only after the destination authorizes `Consume`, and
-//! activates its provisional lease claim only after it authorizes `Activate`. Each decision
-//! is taken under the session's live receipt epoch, so a retired, detached or superseded
-//! successor is refused instead. A refusal, a missing decision or a stale attempt relinquishes
-//! everything held: the record stays for a newer attempt, the lease returns to released, and
-//! the window keeps working as an ordinary participant attachment. Once consumed and (when
-//! leased) activated, the record is retired and the lease closed.
-use super::reopen::{LeaseAdmission, Reopen};
+//! The destination authorizes consumption under the session's live receipt epoch.
+//! A refusal, missing decision or stale attempt leaves the record for a newer attempt
+//! and the window keeps working as an ordinary participant attachment.
+use super::reopen::Reopen;
 use super::*;
-use yinz_client::update::resume::{Admitted, BoundRecord, NativeInput};
+use yinz_client::update::resume::{BoundRecord, NativeInput};
 use yinz_types::data::ClientId;
 use yinz_types::update_client::{
     ClientReply, NativeGrant, NativeTransition, NativeTransitionDecision, NativeTransitionRefusal,
@@ -26,16 +22,9 @@ pub(super) struct Successor {
     operation: uuid::Uuid,
     original: ClientId,
     grant: NativeGrant,
-    holder: Holder,
-    lease: LeaseAdmission,
+    input: Option<NativeInput>,
     stage: Stage,
     next_check: Instant,
-}
-
-enum Holder {
-    Input(NativeInput),
-    Admitted(Admitted),
-    Released,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,10 +56,8 @@ pub(crate) mod hooks {
     /// so a fixture holds only a process it will kill or whose loop it does not need.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum HoldPoint {
-        /// After the record was consumed, before the Activate request or the retire.
+        /// After the record was consumed, before retirement.
         AfterConsume,
-        /// After the leased publisher was adopted, before the retire and lease close.
-        AfterActivate,
         /// A source window's: right after it replied `NativePrepared`, before any launch, so a
         /// fixture can interrupt its forward while the restart is held (#260).
         SourceHeld,
@@ -97,7 +84,7 @@ pub(crate) mod hooks {
         Consumed,
         /// The consumed record was retired; `complete` when nothing of it was kept.
         Retired { complete: bool },
-        /// The successor let go of its input and lease without retiring.
+        /// The successor let go of its input without retiring.
         Relinquished { why: String },
         /// Before promotion: the successor fell back to an ordinary attachment.
         Fallback { error: String },
@@ -200,37 +187,11 @@ impl Successor {
         self.stage
     }
 
-    fn release(&mut self) {
-        match std::mem::replace(&mut self.holder, Holder::Released) {
-            Holder::Input(input) => {
-                input.relinquish();
-            },
-            Holder::Admitted(admitted) => {
-                admitted.relinquish();
-            },
-            Holder::Released => {},
-        }
-        // Dropping a provisional claim returns the lease to released, for a claimant within
-        // grace.
-        #[cfg(target_os = "linux")]
-        {
-            self.lease.provisional = None;
-        }
-    }
-
     fn authority_current(&self) -> Result<bool> {
-        match &self.holder {
-            Holder::Input(input) => input.authority_current(),
-            Holder::Admitted(admitted) => admitted.authority_current(),
-            Holder::Released => Ok(false),
-        }
-    }
-
-    fn leased(&self) -> bool {
-        #[cfg(target_os = "linux")]
-        return self.lease.provisional.is_some();
-        #[cfg(not(target_os = "linux"))]
-        false
+        self.input
+            .as_ref()
+            .context("no native successor input")?
+            .authority_current()
     }
 }
 
@@ -243,7 +204,7 @@ fn recovery(reason: NativeTransitionRefusal) -> &'static str {
         },
         NativeTransitionRefusal::Retired => {
             "no newer grant can follow for this operation; the window stays attached and the \
-             record and lease remain for a newer attempt from another destination"
+             record remains for a newer attempt from another destination"
         },
         NativeTransitionRefusal::Stage | NativeTransitionRefusal::Mismatch => {
             "the record stays for a newer attempt"
@@ -268,12 +229,7 @@ fn first_stage(now: Instant) -> Stage {
 
 impl App {
     /// Start deciding after the promoted attachment's first frame: ask to consume.
-    pub(super) fn start_successor(
-        &mut self,
-        input: NativeInput,
-        grant: NativeGrant,
-        lease: LeaseAdmission,
-    ) {
+    pub(super) fn start_successor(&mut self, input: NativeInput, grant: NativeGrant) {
         let binding = input.binding();
         let now = Instant::now();
         observe!(hooks::Observed::Promoted);
@@ -283,8 +239,7 @@ impl App {
             operation: binding.operation,
             original: binding.source_client,
             grant,
-            holder: Holder::Input(input),
-            lease,
+            input: Some(input),
             stage,
             next_check: now + AUTHORITY_POLL,
         });
@@ -349,11 +304,7 @@ impl App {
             self.successor_refused(reason);
             return;
         }
-        let result = match transition {
-            NativeTransition::Consume => self.consume_authorized(),
-            NativeTransition::Activate => self.activate_authorized(),
-        };
-        if let Err(error) = result {
+        if let Err(error) = self.consume_authorized() {
             self.successor_stopped(&format!("{error:#}"));
         }
     }
@@ -364,89 +315,25 @@ impl App {
             successor.authority_current()?,
             "a newer attempt superseded this successor before it consumed"
         );
-        let Holder::Input(input) = std::mem::replace(&mut successor.holder, Holder::Released)
-        else {
-            bail!("the native successor holds no input to consume");
-        };
-        successor.holder = Holder::Admitted(input.consume()?);
+        let input = successor
+            .input
+            .take()
+            .context("the native successor holds no input to consume")?;
+        let admitted = input.consume()?;
         observe!(hooks::Observed::Consumed);
         #[cfg(feature = "attachment-test-support")]
         hooks::hold(hooks::HoldPoint::AfterConsume);
-        if successor.leased() {
-            successor.stage = Stage::Deciding {
-                transition: NativeTransition::Activate,
-                deadline: Instant::now() + DECISION_LIMIT,
-            };
-            self.request_transition(NativeTransition::Activate);
-            return Ok(());
+        let outcome = admitted.retire();
+        if outcome.complete() {
+            log::info!("retired the native resume record");
+        } else {
+            log::warn!("kept part of the retired native resume record: {outcome:?}");
         }
-        self.retire_successor();
-        Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
-    fn activate_authorized(&mut self) -> Result<()> {
-        let successor = self.successor.as_mut().context("no native successor")?;
-        anyhow::ensure!(
-            successor.authority_current()?,
-            "a newer attempt superseded this successor before it activated"
-        );
-        let provisional = successor
-            .lease
-            .provisional
-            .take()
-            .context("the native successor holds no lease claim")?;
-        let mut clipboard = self
-            .clipboard
-            .lock()
-            .map_err(|_| anyhow!("clipboard lock poisoned"))?;
-        let desktop = clipboard
-            .desktop_identity()
-            .context("the window has no desktop identity")?;
-        // The publisher rechecks the attempt in the same turn and refuses a stale one.
-        let handle = provisional.activate(desktop.context.clone())?;
-        clipboard.adopt(handle, desktop.context);
-        drop(clipboard);
-        #[cfg(feature = "attachment-test-support")]
-        hooks::hold(hooks::HoldPoint::AfterActivate);
-        self.retire_successor();
-        Ok(())
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    fn activate_authorized(&mut self) -> Result<()> {
-        bail!("only Linux successors hold a clipboard lease")
-    }
-
-    /// Remove the consumed record's backup, marker, attempt and directory, then end the
-    /// adopted lease so ordinary Idle and Shutdown resume.
-    fn retire_successor(&mut self) {
-        let Some(successor) = self.successor.as_mut() else {
-            return;
-        };
-        if let Holder::Admitted(admitted) =
-            std::mem::replace(&mut successor.holder, Holder::Released)
-        {
-            let outcome = admitted.retire();
-            if outcome.complete() {
-                log::info!("retired the native resume record");
-            } else {
-                log::warn!("kept part of the retired native resume record: {outcome:?}");
-            }
-            observe!(hooks::Observed::Retired {
-                complete: outcome.complete()
-            });
-        }
+        observe!(hooks::Observed::Retired {
+            complete: outcome.complete()
+        });
         successor.stage = Stage::Settled { retired: true };
-        #[cfg(target_os = "linux")]
-        if let Ok(clipboard) = self.clipboard.lock()
-            && let Some(control) = clipboard.lease_control()
-        {
-            control
-                .and_then(|control| control.close_recovery(Instant::now() + DECISION_LIMIT))
-                .context("close the adopted clipboard publisher lease")
-                .non_fatal();
-        }
+        Ok(())
     }
 
     fn successor_refused(&mut self, reason: NativeTransitionRefusal) {
@@ -471,15 +358,13 @@ impl App {
     )]
     fn settle_unretired(&mut self, why: &str) {
         if let Some(successor) = self.successor.as_mut() {
-            successor.release();
+            if let Some(input) = successor.input.take() {
+                input.relinquish();
+            }
             successor.stage = Stage::Settled { retired: false };
             observe!(hooks::Observed::Relinquished {
                 why: why.to_owned()
             });
-        }
-        #[cfg(target_os = "linux")]
-        if let Ok(mut clipboard) = self.clipboard.lock() {
-            clipboard.abandon_adoption();
         }
     }
 
@@ -602,10 +487,6 @@ impl App {
             error: format!("{error:#}")
         });
         reopen.abandon();
-        #[cfg(target_os = "linux")]
-        if let Ok(mut clipboard) = self.clipboard.lock() {
-            clipboard.abandon_adoption();
-        }
         log::warn!("the native successor falls back to an ordinary attachment: {error:#}");
         if let Some((path, operation, original)) = identity {
             self.native_record = BoundRecord::adopt(&path, operation, original)

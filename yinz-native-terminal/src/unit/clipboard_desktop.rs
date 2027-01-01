@@ -704,14 +704,8 @@ fn native_paste_desktop_refused_binding_stalled_owner() {
 fn native_paste_desktop_single_format_text_fallbacks_are_paste_only() {
     let desktop = Fixture::start();
     let program = PathBuf::from(std::env::var_os("YINZ_TEST_WORKER_BINARY").unwrap());
-    let read = |context: &DesktopContext, primary, publisher| {
-        read_selection(
-            Some(context),
-            &program,
-            primary,
-            publisher,
-            Instant::now() + TIMEOUT,
-        )
+    let read = |context: &DesktopContext, primary| {
+        read_selection(Some(context), &program, primary, Instant::now() + TIMEOUT)
     };
     let x11 = DesktopContext::X11 {
         display: desktop.display.clone(),
@@ -721,16 +715,13 @@ fn native_paste_desktop_single_format_text_fallbacks_are_paste_only() {
         b"CLIPBOARD",
         Answer::Plain(b"plain".to_vec()),
     );
-    assert_eq!(text(&read(&x11, false, false)), Some("plain"));
+    assert_eq!(text(&read(&x11, false)), Some("plain"));
     assert!(matches!(
-        read(&x11, false, true),
-        ClipboardText::Indeterminate
+        desktop.read(&x11.source(), Mode::Regular, None),
+        Ok(Body::Text(ClipboardText::Indeterminate))
     ));
     own_x11(&desktop.display, b"CLIPBOARD", Answer::Plain(vec![0xff]));
-    assert!(matches!(
-        read(&x11, false, false),
-        ClipboardText::Indeterminate
-    ));
+    assert!(matches!(read(&x11, false), ClipboardText::Indeterminate));
 
     let source = Source::Wayland(desktop.wayland.clone());
     let Ok(Body::Seat(Some(seat))) = desktop.read(&source, Mode::WaylandSeat, None) else {
@@ -743,9 +734,9 @@ fn native_paste_desktop_single_format_text_fallbacks_are_paste_only() {
     };
     let uri = "file:///tmp/café";
     let _owner = desktop.own_wayland(true, "text/uri-list", OwnerData::Text(uri));
-    assert_eq!(text(&read(&wayland, true, false)), Some(uri));
+    assert_eq!(text(&read(&wayland, true)), Some(uri));
     assert!(matches!(
-        read(&wayland, true, true),
-        ClipboardText::Indeterminate
+        desktop.read(&wayland.source(), Mode::Primary, wayland.seat()),
+        Ok(Body::Text(ClipboardText::Indeterminate))
     ));
 }

@@ -603,8 +603,6 @@ const CATALOG: &[(&str, &[Entry])] = &[
                 "Open the link under the pointer in your browser or other default program."),
             on("terminal.middle_click_paste", "Middle-click paste",
                 "Paste when you press the middle mouse button."),
-            off("terminal.clipboard_publisher", "Separate clipboard process",
-                "Serve copies from a helper process, so a slow paste cannot freeze the window. Linux only."),
             entry("terminal.macos_option_as_alt", "Option as Alt",
                 Choice(&["none", "both", "left", "right"]), "none",
                 "On macOS, which Option keys act as Alt instead of typing symbols."),

@@ -121,7 +121,6 @@ fn editor_catalog_offers_every_native_terminal_field() {
         button_depth,
         open_links,
         middle_click_paste,
-        clipboard_publisher,
         remote_transport,
         quic_keep_alive_ms,
         predictive_echo,
@@ -523,10 +522,6 @@ fn editor_catalog_defaults_match_the_terminal_and_web_models() {
         (
             "terminal.predictive_echo",
             terminal.predictive_echo_enabled(),
-        ),
-        (
-            "terminal.clipboard_publisher",
-            terminal.clipboard_publisher_enabled(),
         ),
         (
             "terminal.cursor_unfocused_hollow",

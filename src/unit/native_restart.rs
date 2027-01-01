@@ -4,8 +4,8 @@
 //! coordinator worker, real source and replacement servers (this worktree's `yinz`), the
 //! production source window, a real `execve` of the published installation, the production
 //! leased entry and `open_input` with its running-image check, and the production admission
-//! and successor: provisional attachment, promotion, Consume and Activate gated on the
-//! destination's decisions, record consumption and marker reconciliation.
+//! and successor: provisional attachment, promotion, Consume gated on the
+//! destination's decision, record consumption and marker reconciliation.
 //!
 //! The display-free successor is a shim installation: the `native_restart` example ELF
 //! (`examples/native_restart/`) is staged as the native window's own installation and as that
@@ -23,7 +23,7 @@
 //! the case acts or starts a second `--resume-client` ([`Restart::defer_until_complete`]).
 //! The deferred successor's loop stays live and answers the coordinator's Commit request.
 //!
-//! The headless cases are lease-free. The Linux lease cases are in `restart_desktop.rs`.
+//! The Linux desktop cases are in `restart_desktop.rs`.
 //!
 //! Remote windows: the `native_restart_remote_*` cases attach the source to the same session through
 //! a stub `ssh` and a real relay and helper. `sequential_update_ssh_native.rs` has the cases over a

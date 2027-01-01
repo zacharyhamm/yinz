@@ -101,9 +101,7 @@ On Linux, keyboard paste always reads the regular clipboard. For
 middle-click paste from PRIMARY, see [clipboard settings](../native-terminal.md#links-and-clipboard).
 
 Yinz saves [copies made inside the session](workspace.md#select-text)
-in clipboard history. On Linux, the optional
-[clipboard publisher](../native-terminal.md#clipboard-publisher) keeps
-the window responsive if a clipboard transfer stalls.
+in clipboard history.
 
 In a native window, `Ctrl`-click to open a link. In either client,
 right-click and choose **Copy URL** or **Open URL**. Links open on the

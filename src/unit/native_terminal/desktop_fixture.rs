@@ -1,4 +1,4 @@
-//! Private headless desktops for the clipboard publisher fixtures: a headless sway in its own
+//! Private headless desktops for the clipboard fixtures: a headless sway in its own
 //! 0700 runtime directory, and optionally a rootful Xwayland on it as an independent X server.
 //! Every process is killed and reaped when the desktop is dropped.
 //!
@@ -13,30 +13,6 @@ use std::{
     process::{Child, Command, Output, Stdio},
     time::{Duration, Instant},
 };
-
-/// A child killed and reaped when dropped.
-#[allow(
-    dead_code,
-    reason = "used only by the native_terminal clipboard suites"
-)]
-pub(super) struct Owned(Child);
-
-impl Owned {
-    #[allow(
-        dead_code,
-        reason = "used only by the native_terminal clipboard suites"
-    )]
-    fn spawn(command: &mut Command) -> Self {
-        Self(command.spawn().unwrap())
-    }
-}
-
-impl Drop for Owned {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
 
 pub(super) struct Desktop {
     pub(super) runtime: PathBuf,
@@ -135,13 +111,7 @@ impl Desktop {
     /// Start a rootful Xwayland on this compositor; returns its display.
     pub(super) fn start_xwayland(&mut self) -> String {
         self.start_xwayland_with(
-            |display| {
-                yinz_native_terminal::clipboard_fixture::x11_owner(
-                    display,
-                    yinz_native_terminal::clipboard_fixture::ClipboardTarget::Regular,
-                )
-                .is_ok()
-            },
+            |display| x11rb::connect(Some(display)).is_ok(),
             yinz_test_support::default_timeout(),
         )
     }
@@ -253,24 +223,6 @@ impl Desktop {
             .success()
             .then(|| String::from_utf8(output.stdout).unwrap())
     }
-
-    /// An independent owner of `primary` or the regular selection holding `text`, until killed.
-    #[allow(
-        dead_code,
-        reason = "used only by the native_terminal clipboard suites"
-    )]
-    pub(super) fn competing_copy(&self, primary: bool, text: &str) -> Owned {
-        let mut command = self.wayland_client("wl-copy");
-        command.arg("--foreground");
-        if primary {
-            command.arg("-p");
-        }
-        command
-            .arg(text)
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit());
-        Owned::spawn(&mut command)
-    }
 }
 
 impl Drop for Desktop {
@@ -343,4 +295,169 @@ fn native_desktop_fixture_stalled_x11_readiness_is_reaped() {
         !Path::new(&format!("/proc/{xwayland}")).exists(),
         "Xwayland was killed and reaped with the desktop"
     );
+}
+
+use std::os::fd::AsFd;
+use x11rb::{
+    connection::Connection,
+    protocol::{
+        xproto::{
+            Atom, AtomEnum, ConnectionExt, CreateWindowAux, EventMask, Property, Window,
+            WindowClass,
+        },
+        Event,
+    },
+    rust_connection::RustConnection,
+};
+use yinz_native_terminal::input::clipboard::ClipboardTarget;
+use yinz_runtime::errors::prelude::*;
+
+struct X11Reader {
+    connection: RustConnection,
+    window: Window,
+    property: Atom,
+    incr: Atom,
+    utf8: Atom,
+    clipboard: Atom,
+}
+
+impl X11Reader {
+    fn connect(display: &str) -> Result<Self> {
+        let (connection, screen) =
+            x11rb::connect(Some(display)).context("connect a fixture X11 client")?;
+        let root = connection.setup().roots[screen].root;
+        let window = connection.generate_id()?;
+        connection
+            .create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                window,
+                root,
+                0,
+                0,
+                1,
+                1,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+            )?
+            .check()?;
+        let atom = |name: &[u8]| -> Result<Atom> {
+            Ok(connection.intern_atom(false, name)?.reply()?.atom)
+        };
+        Ok(Self {
+            property: atom(b"YINZ_FIXTURE_READ")?,
+            incr: atom(b"INCR")?,
+            utf8: atom(b"UTF8_STRING")?,
+            clipboard: atom(b"CLIPBOARD")?,
+            connection,
+            window,
+        })
+    }
+
+    fn selection(&self, target: ClipboardTarget) -> Atom {
+        match target {
+            ClipboardTarget::Regular => self.clipboard,
+            ClipboardTarget::Primary => AtomEnum::PRIMARY.into(),
+        }
+    }
+
+    fn next_event(&self, deadline: Instant) -> Result<Event> {
+        loop {
+            if let Some(event) = self.connection.poll_for_event()? {
+                return Ok(event);
+            }
+            anyhow::ensure!(Instant::now() < deadline, "fixture X11 client timed out");
+            use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
+            let mut fds = [PollFd::new(
+                self.connection.stream().as_fd(),
+                PollFlags::POLLIN,
+            )];
+            let timeout = PollTimeout::try_from(deadline.saturating_duration_since(Instant::now()))
+                .context("encode fixture X11 timeout")?;
+            if let Err(error) = poll(&mut fds, timeout)
+                && error != nix::errno::Errno::EINTR
+            {
+                return Err(error).context("wait for fixture X11 clipboard");
+            }
+        }
+    }
+
+    fn request(&self, target: ClipboardTarget) -> Result<()> {
+        self.connection
+            .delete_property(self.window, self.property)?;
+        self.connection.convert_selection(
+            self.window,
+            self.selection(target),
+            self.utf8,
+            self.property,
+            x11rb::CURRENT_TIME,
+        )?;
+        self.connection.flush()?;
+        Ok(())
+    }
+
+    fn take_property(&self) -> Result<x11rb::protocol::xproto::GetPropertyReply> {
+        Ok(self
+            .connection
+            .get_property(
+                true,
+                self.window,
+                self.property,
+                AtomEnum::ANY,
+                0,
+                u32::MAX / 4,
+            )?
+            .reply()?)
+    }
+
+    fn read(&self, target: ClipboardTarget, timeout: Duration) -> Result<Option<String>> {
+        let deadline = Instant::now() + timeout;
+        self.request(target)?;
+        let notify = loop {
+            if let Event::SelectionNotify(event) = self.next_event(deadline)?
+                && event.requestor == self.window
+            {
+                break event;
+            }
+        };
+        if notify.property == x11rb::NONE {
+            return Ok(None);
+        }
+        let first = self.take_property()?;
+        if first.type_ != self.incr {
+            return Ok(Some(
+                String::from_utf8(first.value).context("fixture read UTF-8")?,
+            ));
+        }
+        let mut bytes = Vec::new();
+        loop {
+            match self.next_event(deadline)? {
+                Event::PropertyNotify(event)
+                    if event.window == self.window
+                        && event.atom == self.property
+                        && event.state == Property::NEW_VALUE =>
+                {
+                    let chunk = self.take_property()?;
+                    if chunk.value.is_empty() {
+                        break;
+                    }
+                    bytes.extend_from_slice(&chunk.value);
+                },
+                _ => {},
+            }
+        }
+        Ok(Some(
+            String::from_utf8(bytes).context("fixture INCR read UTF-8")?,
+        ))
+    }
+}
+
+/// Read `target` on `display` as an independent client.
+pub(super) fn x11_read(
+    display: &str,
+    target: ClipboardTarget,
+    timeout: Duration,
+) -> Result<Option<String>> {
+    X11Reader::connect(display)?.read(target, timeout)
 }

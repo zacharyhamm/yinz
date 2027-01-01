@@ -122,7 +122,6 @@ terminal {
     macos_option_as_alt "none"
     open_links true
     middle_click_paste true
-    clipboard_publisher false
     remote_transport "ssh"
     quic_keep_alive_ms 5000
     predictive_echo false
@@ -315,6 +314,9 @@ three-second timeout and a **4 MiB** text limit. If the owner stalls or the
 text exceeds the limit, Yinz logs a warning, skips that paste and resumes
 queued input on the original connection.
 
+The Linux window serves copies itself. A copy may disappear when the
+window closes or restarts unless a desktop clipboard manager saves it.
+
 ### Session bookmarks and switching
 
 Windows sharing a data directory store [numbered shortcuts](features/sessions.md#bookmark-a-session-in-a-native-window)
@@ -471,25 +473,6 @@ A program may still echo while switching to hidden input.
 Preview text may disappear or change. A dotted underline marks slow or
 unanswered input. Even plain text may still await confirmation. Check
 the line after reconnecting. Selection and copy use confirmed text.
-
-### Clipboard publisher
-
-On Linux, set `clipboard_publisher true` to serve copies in a separate
-process so a stalled reader cannot freeze the window. The publisher
-limits copies to 4 MiB each. Oversized copies leave the previous offer
-in place. A [paste](#links-and-clipboard) waits for earlier copies to
-the same selection before reading it.
-
-On Wayland the publisher needs exactly one named seat and
-`ext-data-control-v1` or `zwlr-data-control-v1` (v2 for PRIMARY).
-An unsupported binding logs a warning and falls back to the in-process
-clipboard. Check `native clipboard binding` in the log. macOS ignores
-the setting.
-
-Closing the window releases the publisher's selections without an X11
-`SAVE_TARGETS` handoff. During a Linux [native restart](#native-restart),
-the successor can claim the same publisher through a lease. A failed
-exec lets the source reclaim it.
 
 ## Diagnostics
 
@@ -734,20 +717,19 @@ client and forward and rollback executables. Each attempt gets a fresh
 sequence and grant. Records are single-link 0600 files in a 0700
 directory, opened without following symlinks.
 
-The window prepares any Linux clipboard lease before requesting the
-30-second grant. The successor acknowledges its first repaint before
-promotion. The destination separately authorizes consumption and lease
-activation. The consumption marker reaches disk before the original
-is unlinked. Rollback uses the pinned original executable and a new
-attempt.
+The window writes the record before requesting the 30-second grant.
+The successor acknowledges its first repaint before promotion. The
+destination then authorizes consumption. The consumption marker
+reaches disk before the original is unlinked. Rollback uses the pinned
+original executable and a new attempt.
 
 ### Real-process acceptance
 
 `src/unit/native_restart.rs` drives real server migration and exec with
 the `native_restart` example as a display-free window. Test-only hooks
-hold the successor before admission, after Consume or after Activate,
+hold the successor before admission or after Consume,
 interrupt marker processing or inject an exec failure. The Linux desktop
-suite adds real windows and clipboard handoffs on private Wayland and
+suite adds real windows and clipboard checks on private Wayland and
 Xwayland displays.
 
 ```sh
@@ -760,7 +742,7 @@ Install `sway`, `Xwayland` and `wl-clipboard`. The source update fixture also
 uses `strip` from binutils.
 
 ```sh
-cargo x test -- -p yinz --test native_terminal --run-ignored only -j 4 -E 'test(/native_clipboard_publisher_/)' --no-tests fail
+cargo x test -- -p yinz --test native_terminal --run-ignored only -j 4 -E 'test(/native_clipboard_/)' --no-tests fail
 cargo x test -- -p yinz --run-ignored only -j 2 -E 'binary(yinz) & test(/^(live_update::tests::client_update_real::restart_desktop|desktop_fixture)::/)' --no-tests fail
 ```
 

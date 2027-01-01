@@ -1,4 +1,4 @@
-//! A successor admitted from #361's bound record (#257): consume and activate only on the
+//! A successor admitted from #361's bound record (#257): consume only on the
 //! destination's authorized decisions, relinquish on refusal, silence or a newer attempt,
 //! and fall back to an ordinary attachment before promotion.
 use super::*;
@@ -311,7 +311,7 @@ fn native_successor_consumes_and_retires_only_after_an_authorized_consume() {
         assert_eq!(stage(app), Some(Stage::Settled { retired: true }));
         assert!(
             !bound.path.parent().unwrap().exists(),
-            "a lease-free successor retires its record after consuming it"
+            "a successor retires its record after consuming it"
         );
         assert!(app.error.is_none() && app.sender.is_some());
     });
@@ -983,141 +983,5 @@ fn bookmark_switch_waits_for_consume() {
             }
             retry(app, &mut ordinary, next, wakes);
         });
-    }
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn bookmark_switch_waits_for_activate() {
-    use crate::input::{
-        clipboard::ClipboardTarget,
-        clipboard_context::Binding,
-        clipboard_publisher::{lease, real_publisher, test_context, PublisherHandle},
-    };
-    use yinz_client::update::resume::{
-        native_input::{BACKUP_FILE, MARKER_FILE},
-        record_recoverable, AttemptWatch,
-    };
-    for outcome in ["authorized", "expired", "refused"] {
-        let mut state = route::resume_state();
-        state.clipboard.memory = false;
-        let root = tempfile::tempdir().unwrap();
-        let (launch, served) = real_publisher(false);
-        let handle = PublisherHandle::scripted(test_context(), launch).unwrap();
-        let timeout = yinz_test_support::default_timeout();
-        handle.submit(ClipboardTarget::Regular, "initial");
-        assert_eq!(served.recv_timeout(timeout).unwrap().1, "initial");
-        let leased = handle
-            .prepare_lease(
-                state.operation,
-                Duration::from_secs(60),
-                root.path(),
-                Instant::now() + timeout,
-            )
-            .unwrap();
-        state.clipboard_lease = Some(leased.clone());
-        with_state(
-            state,
-            |local, socket| super::super::Transport::Local {
-                stream: UdsStream::from(local).into(),
-                socket,
-            },
-            |app, provisional, listener, bound, wakes| {
-                let watch =
-                    AttemptWatch::open(&bound.path, bound.operation, bound.original).unwrap();
-                let ticket = watch.current().unwrap().unwrap();
-                handle
-                    .release_for_exec(&bound.path, bound.original, Instant::now() + timeout)
-                    .unwrap();
-                app.clipboard.lock().unwrap().bind(
-                    Binding::Bound(test_context()),
-                    Some(lease::ProcessIdentity::current().unwrap()),
-                    true,
-                );
-                let mut ordinary = promote(app, provisional, &listener, bound, wakes);
-                requested(app, &mut ordinary, bound, NativeTransition::Consume);
-                decide(
-                    app,
-                    &mut ordinary,
-                    NativeTransition::Consume,
-                    Ok(()),
-                    |app| {
-                        matches!(
-                            stage(app),
-                            Some(Stage::Deciding {
-                                transition: NativeTransition::Activate,
-                                ..
-                            })
-                        )
-                    },
-                );
-                requested(app, &mut ordinary, bound, NativeTransition::Activate);
-                let dir = bound.path.parent().unwrap();
-                assert!(
-                    !bound.path.exists()
-                        && dir.join(MARKER_FILE).exists()
-                        && dir.join(BACKUP_FILE).exists()
-                );
-                app.clipboard.lock().unwrap().set("held");
-                let next = try_switch(app, &mut ordinary, bound);
-                assert!(served.try_recv().is_err());
-                assert_eq!(
-                    lease::status(&leased).unwrap().state,
-                    lease::LeaseState::Provisional(ticket.clone())
-                );
-                let retired = outcome == "authorized";
-                if outcome == "expired" {
-                    app.successor_tick(Instant::now() + Duration::from_secs(60));
-                    app.successor_decision(NativeTransitionDecision {
-                        transition: NativeTransition::Activate,
-                        result: Ok(()),
-                    });
-                } else {
-                    decide(
-                        app,
-                        &mut ordinary,
-                        NativeTransition::Activate,
-                        if retired {
-                            Ok(())
-                        } else {
-                            Err(NativeTransitionRefusal::Detached)
-                        },
-                        settled,
-                    );
-                }
-                assert_eq!(stage(app), Some(Stage::Settled { retired }));
-                if retired {
-                    assert!(!dir.exists() && !leased.endpoint.exists());
-                    assert_eq!(served.recv_timeout(timeout).unwrap().1, "held");
-                    app.clipboard.lock().unwrap().set("after");
-                    assert_eq!(served.recv_timeout(timeout).unwrap().1, "after");
-                } else {
-                    assert!(app.native_record.is_none() && !bound.path.exists());
-                    assert!(
-                        record_recoverable(&bound.path, bound.operation, bound.original).unwrap()
-                    );
-                    let adopted =
-                        BoundRecord::adopt(&bound.path, bound.operation, bound.original).unwrap();
-                    assert_eq!(adopted.executables(), bound.record.executables());
-                    adopted.wait_unclaimed(Instant::now() + timeout).unwrap();
-                    assert_eq!(watch.current().unwrap().unwrap(), ticket);
-                    let until = Instant::now() + timeout;
-                    while lease::status(&leased).unwrap().state != lease::LeaseState::Released {
-                        assert!(Instant::now() < until);
-                        std::thread::yield_now();
-                    }
-                    let desktop = lease::DesktopIdentity {
-                        context: test_context(),
-                        server: lease::ProcessIdentity::current().unwrap(),
-                    };
-                    let recovered = lease::claim(&leased, &ticket, &desktop)
-                        .unwrap()
-                        .activate(test_context())
-                        .unwrap();
-                    recovered.close_recovery(Instant::now() + timeout).unwrap();
-                }
-                retry(app, &mut ordinary, next, wakes);
-            },
-        );
     }
 }

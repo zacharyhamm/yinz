@@ -918,31 +918,20 @@ fn blur_validates_roundtrips_and_overlays() {
 }
 
 #[test]
-fn clipboard_publisher_validates_roundtrips_and_overlays() {
-    let omitted = Config::from_kdl("terminal {}", None).unwrap().terminal;
-    assert_eq!(omitted.clipboard_publisher, None);
-    assert!(!omitted.clipboard_publisher_enabled());
+fn retired_clipboard_publisher_validates_without_re_emitting() {
     for enabled in [false, true] {
         let config = Config::from_kdl(
             &format!("terminal {{ clipboard_publisher {enabled}; padding 2; }}"),
             None,
         )
         .unwrap();
-        assert_eq!(config.terminal.clipboard_publisher, Some(enabled));
-        assert_eq!(config.terminal.clipboard_publisher_enabled(), enabled);
+        assert_eq!(config.terminal.padding, Some(2.0));
         let text = config.to_string(false).unwrap();
-        let roundtrip = Config::from_kdl(&text, None).unwrap();
-        assert_eq!(roundtrip.terminal, config.terminal);
-        let inherited = Config::from_kdl("terminal { opacity 0.5; }", Some(config)).unwrap();
-        assert_eq!(inherited.terminal.clipboard_publisher, Some(enabled));
-        let overridden = Config::from_kdl(
-            &format!("terminal {{ clipboard_publisher {}; }}", !enabled),
-            Some(inherited),
-        )
-        .unwrap();
-        assert_eq!(overridden.terminal.clipboard_publisher, Some(!enabled));
-        assert_eq!(overridden.terminal.padding, Some(2.0));
-        assert_eq!(overridden.terminal.opacity, Some(0.5));
+        assert!(!text.contains("clipboard_publisher"));
+        assert_eq!(
+            Config::from_kdl(&text, None).unwrap().terminal,
+            config.terminal
+        );
     }
     for bad in [
         "clipboard_publisher",

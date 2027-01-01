@@ -3211,18 +3211,6 @@ fn checked_exec(
     )
     .unwrap();
     assert_eq!(watch.current().unwrap().as_ref(), Some(ticket));
-    #[cfg(target_os = "linux")]
-    if let Some(value) = recorded_state(&path)
-        .get("clipboard_lease")
-        .filter(|v| !v.is_null())
-    {
-        use crate::input::clipboard_publisher::lease;
-        let leased = serde_json::from_value(value.clone()).unwrap();
-        assert_eq!(
-            lease::status(&leased).unwrap().state,
-            lease::LeaseState::Released
-        );
-    }
     refuse_exec(record, exe, ticket, grant)
 }
 
@@ -3368,14 +3356,6 @@ fn abandoned_bookmark_restart_preserves_reused_record() {
     for buffered in [true, false] {
         for outcome in ["fail", "reuse", "fresh"] {
             let mut source = Source::local();
-            #[cfg(target_os = "linux")]
-            assert!(source
-                .app
-                .clipboard
-                .lock()
-                .unwrap()
-                .lease_control()
-                .is_none());
             source.app.last_measured_geometry = Some(MEASURED);
             let session = LocalSession::start(&source, "source");
             let update = Update::publish(&mut source);
@@ -3445,107 +3425,6 @@ fn abandoned_bookmark_restart_preserves_reused_record() {
             source.finish();
             assert!(!record.parent().unwrap().exists());
         }
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn publisher(source: &mut Source) -> Receiver<(crate::input::clipboard::ClipboardTarget, String)> {
-    use crate::input::clipboard_publisher::{lease, real_publisher, test_context, PublisherHandle};
-    let (launch, served) = real_publisher(false);
-    let handle = PublisherHandle::scripted(test_context(), launch).unwrap();
-    let mut clipboard = source.app.clipboard.lock().unwrap();
-    clipboard.bind(
-        crate::input::clipboard_context::Binding::Bound(test_context()),
-        Some(lease::ProcessIdentity::current().unwrap()),
-        true,
-    );
-    clipboard.adopt(handle, test_context());
-    clipboard.set("before");
-    assert_eq!(served.recv_timeout(default_timeout()).unwrap().1, "before");
-    served
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn abandoned_bookmark_restart_preserves_retry_lease() {
-    use crate::input::clipboard_publisher::lease;
-    for stage in ["start", "result", "buffered", "held"] {
-        let mut source = Source::local();
-        bookmark_key(&mut source, "b");
-        let session = LocalSession::start(&source, "next");
-        let old = move_to_session(&mut source, &session);
-        bookmark_key(&mut source, "b");
-        source.app.last_measured_geometry = Some(MEASURED);
-        let served = publisher(&mut source);
-        let update = Update::publish(&mut source);
-        update.start(&mut source, "next", None);
-        let gate = Pause::at(&mut source, stage);
-        let prior = (stage != "start").then(|| {
-            let path = gate.expect("result", true).unwrap();
-            let lease: lease::PublisherLease =
-                serde_json::from_value(recorded_state(&path)["clipboard_lease"].clone()).unwrap();
-            assert_eq!(
-                lease::status(&lease).unwrap().state,
-                lease::LeaseState::Prepared
-            );
-            if stage != "result" {
-                gate.expect("sent", true);
-            }
-            if stage == "held" {
-                assert_eq!(Update::collect(&mut source), path);
-            }
-            (path, lease)
-        });
-        let mut departed = resume_parked(&mut source, old, false, stage == "held");
-        bookmark_key(&mut source, "2");
-        if stage != "held" {
-            finish_opening(&mut source, &session);
-        } else {
-            assert_eq!(
-                departed.recv(),
-                ClientToServerMsg::HostTerminalFocusChanged { focused: true }
-            );
-            expect_geometry(&mut departed, MEASURED);
-            source.follow(departed);
-        }
-        update.start(&mut source, "next", None);
-        if stage == "result" {
-            let retry = Pause::at(&mut source, "running");
-            source.assert_live();
-            gate.go.send(()).unwrap();
-            gate.expect("sent", false);
-            retry.expect("result", true);
-            retry.expect("sent", true);
-        }
-        let path = Update::collect(&mut source);
-        let leased: lease::PublisherLease =
-            serde_json::from_value(recorded_state(&path)["clipboard_lease"].clone()).unwrap();
-        assert_eq!(
-            lease::status(&leased).unwrap().state,
-            lease::LeaseState::Prepared
-        );
-        if stage == "start" {
-            gate.go.send(()).unwrap();
-            assert!(gate.expect("result", false).is_none());
-            gate.expect("sent", false);
-        }
-        if let Some((old, lease)) = prior {
-            assert!(!old.parent().unwrap().exists());
-            assert!(!lease.endpoint.exists());
-        }
-        drain_wakes(&mut source);
-        assert_eq!(
-            lease::status(&leased).unwrap().state,
-            lease::LeaseState::Prepared
-        );
-        update.fail_generation(&mut source, 2);
-        finish_opening(&mut source, &session);
-        source.app.clipboard.lock().unwrap().set("after reclaim");
-        assert_eq!(
-            served.recv_timeout(default_timeout()).unwrap().1,
-            "after reclaim"
-        );
-        source.finish();
     }
 }
 
@@ -3950,8 +3829,6 @@ pub(super) enum Overlap {
     Staged,
     Ordering,
     Holder,
-    #[cfg(target_os = "linux")]
-    Publisher,
 }
 
 thread_local! {
@@ -4122,8 +3999,6 @@ pub(super) fn restart_overlap(case: Overlap) {
         }
         signal_complete(&mut source, woken, &[&forward, &replacement]);
     }
-    #[cfg(target_os = "linux")]
-    let _served = (case == Overlap::Publisher).then(|| publisher(&mut source));
     let path = update.prepare(&mut source, "work");
     if matches!(case, Overlap::Staged | Overlap::Ordering) {
         let parked = source.app.parked[0].pending.id;
@@ -4212,26 +4087,6 @@ pub(super) fn restart_overlap(case: Overlap) {
                     assert_eq!(peer.recv(), ClientToServerMsg::ClientExited);
                     signal();
                     a_eof();
-                });
-            },
-            #[cfg(target_os = "linux")]
-            Overlap::Publisher => {
-                use crate::input::clipboard_publisher::RELEASE_OBSERVER;
-                let (started, wait) = mpsc::channel();
-                let (release, gate) = mpsc::channel();
-                *RELEASE_OBSERVER.lock().unwrap() = Some((
-                    uuid::Uuid::parse_str(&update.operation).unwrap(),
-                    Box::new(move || {
-                        started.send(()).unwrap();
-                        gate.recv_timeout(default_timeout()).unwrap();
-                    }),
-                ));
-                scope.spawn(move || {
-                    restart_reply(&mut peer);
-                    wait.recv_timeout(default_timeout()).unwrap();
-                    signal();
-                    a_eof();
-                    release.send(()).unwrap();
                 });
             },
             _ => unreachable!(),

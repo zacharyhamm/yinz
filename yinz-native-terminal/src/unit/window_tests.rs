@@ -13586,8 +13586,8 @@ mod deferred_paste {
         let (mut app, mut peer, wakes) = deferred_app();
         let mut clipboard = Clipboard::open();
         assert!(!clipboard.in_memory_mode());
-        clipboard.serve_from(std::env::var_os("YINZ_TEST_WORKER_BINARY").unwrap().into());
-        clipboard.bind(binding, None, false);
+        clipboard.read_from(std::env::var_os("YINZ_TEST_WORKER_BINARY").unwrap().into());
+        clipboard.bind(binding);
         *app.clipboard.lock().unwrap() = clipboard;
         let finish = |app: &mut App| {
             let id = wakes

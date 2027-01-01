@@ -3542,26 +3542,18 @@ impl App {
     fn bind_clipboard(&mut self, event_loop: &ActiveEventLoop) {
         #[cfg(target_os = "linux")]
         {
-            let (binding, server) = match &self.display_env {
+            let binding = match &self.display_env {
                 Some(env) => crate::input::clipboard_context::bind_window(event_loop, env),
-                None => (
-                    crate::input::clipboard_context::Binding::Refused(
-                        "no display environment was captured before the event loop".into(),
-                    ),
-                    None,
+                None => crate::input::clipboard_context::Binding::Refused(
+                    "no display environment was captured before the event loop".into(),
                 ),
             };
             if let Ok(mut clipboard) = self.clipboard.lock() {
-                clipboard.bind(binding, server, self.settings.clipboard_publisher_enabled());
+                clipboard.bind(binding);
             }
         }
         #[cfg(not(target_os = "linux"))]
-        {
-            let _ = event_loop;
-            if self.settings.clipboard_publisher_enabled() {
-                log::info!("terminal clipboard_publisher applies only on Linux; ignoring it");
-            }
-        }
+        let _ = event_loop;
     }
 
     fn publish_initial_attachment_state(&mut self, exit: impl FnOnce()) {
@@ -4925,9 +4917,6 @@ impl App {
         self.warn_if_opaque();
         self.sync_blur();
         self.reload_background();
-        if let Ok(mut clipboard) = self.clipboard.lock() {
-            clipboard.set_publisher(self.settings.clipboard_publisher_enabled());
-        }
         if let Some(surfaces) = &self.surfaces {
             set_see_through(&surfaces.window, self.see_through());
             #[cfg(target_os = "macos")]

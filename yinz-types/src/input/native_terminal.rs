@@ -178,7 +178,7 @@ pub struct ButtonFont<'a> {
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct TerminalConfig {
     #[serde(rename = "font", alias = "font_family")]
     pub font_family: Option<String>,
@@ -271,10 +271,6 @@ pub struct TerminalConfig {
     pub button_depth: Option<ButtonDepth>,
     pub open_links: Option<bool>,
     pub middle_click_paste: Option<bool>,
-    /// Serves copies from a separate Linux clipboard publisher process instead of the
-    /// window process; unset means `false`, see
-    /// [`TerminalConfig::clipboard_publisher_enabled`]. Accepted and ignored elsewhere.
-    pub clipboard_publisher: Option<bool>,
     /// The transport of native remote windows, read on the window's machine; unset means
     /// [`RemoteTransport::Ssh`], see [`TerminalConfig::remote_transport_or_default`].
     /// Skipped when unset, so a native resume record without it keeps its bytes and an
@@ -329,6 +325,27 @@ pub struct TerminalConfig {
     /// An empty block clears inherited overrides. A blank path disables the image for one host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_background_images: Option<BTreeMap<String, String>>,
+}
+
+impl Serialize for TerminalConfig {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Self::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for TerminalConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Older windows serialized this setting even when it was unset.
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Settings {
+            #[serde(rename = "clipboard_publisher")]
+            _publisher: Option<bool>,
+            #[serde(flatten, deserialize_with = "TerminalConfig::deserialize")]
+            current: TerminalConfig,
+        }
+        Ok(Settings::deserialize(deserializer)?.current)
+    }
 }
 
 /// The font size in points when `font_size` is unset.
@@ -387,11 +404,6 @@ impl TerminalConfig {
     /// Whether fullscreen windows have a tall tab bar without a notch too; unset means `false`.
     pub fn tall_tabs_enabled(&self) -> bool {
         self.tall_tabs.unwrap_or(false)
-    }
-
-    /// Whether copies use the separate Linux clipboard publisher; unset means `false`.
-    pub fn clipboard_publisher_enabled(&self) -> bool {
-        self.clipboard_publisher.unwrap_or(false)
     }
 
     /// The effective remote transport; unset means [`RemoteTransport::Ssh`].

@@ -1,5 +1,4 @@
 //! Linux system pastes run on a worker and post [`PASTE_WAKE`] with the result.
-//! In publisher mode the worker first waits for the window's own earlier copies.
 //!
 //! A paste keeps its place among the user's input. While a read is pending, keys, mouse
 //! reports, typed text and further pastes wait in order. A paste followed by Enter
@@ -10,9 +9,7 @@ use std::collections::VecDeque;
 /// A read that returns the text to paste, or `None` after reporting why there is none.
 pub(crate) type PasteJob = Box<dyn FnOnce() -> Option<String> + Send>;
 
-/// Input held while a paste read is pending. The read is bounded by the publisher's settle
-/// deadline and the reader's deadline, so only a few seconds of input can be held; this
-/// bound covers key repeat during that time with room to spare.
+/// Leave room for key repeat until the paste reader's deadline.
 pub(super) const MAX_HELD_INPUT: usize = 4096;
 
 #[derive(Default)]

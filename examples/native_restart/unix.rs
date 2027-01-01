@@ -16,8 +16,7 @@ use yinz_native_terminal::{Reattach, RemoteSettings};
 use yinz_runtime::RuntimePaths;
 use yinz_types::input::native_terminal::RemoteTransport;
 use yinz_types::update_client::{
-    NATIVE_CLIPBOARD_PUBLISHER_SUPPORT_ARG, NATIVE_EXPECT_ARG, NATIVE_INPUT_SUPPORT_ARG,
-    NATIVE_REMOTE_TARGET_SUPPORT_ARG, RESUME_ARG,
+    NATIVE_EXPECT_ARG, NATIVE_INPUT_SUPPORT_ARG, NATIVE_REMOTE_TARGET_SUPPORT_ARG, RESUME_ARG,
 };
 
 /// The real `yinz` that serves every invocation the shim does not handle itself.
@@ -106,7 +105,6 @@ fn hold(point: &str) {
 fn hold_point(point: HoldPoint) {
     let name = match point {
         HoldPoint::AfterConsume => "after-consume",
-        HoldPoint::AfterActivate => "after-activate",
         HoldPoint::SourceHeld => "source-held",
         HoldPoint::BeforePromotion => "before-promotion",
     };
@@ -150,24 +148,8 @@ fn interrupted() {
     die();
 }
 
-/// The clipboard publisher lease a bound record carries, if any.
-fn record_lease(record: &std::path::Path) -> Option<serde_json::Value> {
-    fn find(value: &serde_json::Value) -> Option<serde_json::Value> {
-        match value {
-            serde_json::Value::Object(map) => map
-                .get("clipboard_lease")
-                .cloned()
-                .or_else(|| map.values().find_map(find)),
-            serde_json::Value::Array(items) => items.iter().find_map(find),
-            _ => None,
-        }
-    }
-    find(&serde_json::from_slice(&std::fs::read(record).ok()?).ok()?)
-}
-
 fn launched(launch: &Launch) {
     report(serde_json::json!({
-        "lease": record_lease(&launch.record),
         "event": "launch",
         "pid": pid(),
         "record": launch.record,
@@ -183,9 +165,6 @@ pub(super) fn main() {
     let code = match args.first().and_then(|arg| arg.to_str()) {
         Some(RESUME_ARG) => resume_entry(&args[1..]),
         Some(NATIVE_INPUT_SUPPORT_ARG) => print_report(resume::support_report(true)),
-        Some(NATIVE_CLIPBOARD_PUBLISHER_SUPPORT_ARG) => {
-            print_report(resume::publisher_support_report(cfg!(target_os = "linux")))
-        },
         Some(NATIVE_REMOTE_TARGET_SUPPORT_ARG) => {
             print_report(resume::remote_target_support_report(true))
         },

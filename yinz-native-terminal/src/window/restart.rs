@@ -1,17 +1,17 @@
 //! The source window's side of a native in-place update restart (#257).
 //!
 //! Restart is two-phase, so the destination's 30 s attempt lifetime starts only after the
-//! slow source work. `Restart{native}` captures the window, prepares the Linux publisher lease
-//! (#333) and writes #361's bound record pinned to the forward image (the prepared
-//! installation) and the rollback image (the running one), probes them, and replies
+//! slow source work. `Restart{native}` captures the window and writes #361's bound record
+//! pinned to the forward image (the prepared installation) and the rollback image
+//! (the running one), probes them, and replies
 //! `NativePrepared{record}`. The coordinator then obtains a destination grant and sends
 //! `NativeLaunch{grant}`: the window authorizes a forward attempt, waits briefly for a
-//! superseded holder, replies `Restarting`, releases the lease, detaches and execs the pinned
+//! superseded holder, replies `Restarting`, detaches and execs the pinned
 //! image's leased `--resume-client` entry.
 //!
-//! The window never acknowledges a replacement it could not start. On any failure it ends
-//! its lease (held copies go out in their order), keeps the record when a newer attempt can
-//! still use it, and reconnects to the restart target. A window on a session of this machine only
+//! The window never acknowledges a replacement it could not start. On failure it keeps
+//! the record if a newer attempt can use it and reconnects to the restart target.
+//! A window on a session of this machine only
 //! attaches to the target, at the tab and pane that the coordinator asked for, and never starts one
 //! that has ended; a window on an SSH host reconnects through recovery, which only attaches too. That
 //! opening advertises the native participant revision, so the reconnected window stays an
@@ -33,15 +33,14 @@ use yinz_types::update_client::{
     ClientReply, ClientRequest, NativeGrant, NativeRestart, NATIVE_RESUME_REVISION,
 };
 
-/// Capture, lease preparation, record write and probes, from receipt of the restart. Inside
+/// Capture, record write and probes, from receipt of the restart. Inside
 /// the server's 30 s pending-request window, before any grant exists.
 pub(super) const PREPARE_LIMIT: Duration = Duration::from_secs(20);
 /// How long a prepared window waits for its launch: the destination's grant issue timeout
 /// plus round trips.
 pub(super) const HOLD_LIMIT: Duration = Duration::from_secs(10);
 /// From receipt of the launch to exec, so at least 25 s of the destination's 30 s attempt
-/// remain for the successor. Only a clipboard lease release that takes most of this can exceed
-/// it, by the [`DETACH_FLOOR`] and [`TUNNEL_CLOSE_LIMIT`] that still follow.
+/// remain for the successor.
 pub(super) const LAUNCH_LIMIT: Duration = Duration::from_secs(5);
 /// How long a launch waits for a superseded holder to release the record.
 const UNCLAIMED_LIMIT: Duration = Duration::from_secs(2);
@@ -61,13 +60,6 @@ const DEPARTURE_POLL: Duration = Duration::from_millis(10);
 /// What a remote window's reconnect reports after an exec failed, once its forward was
 /// released for that exec: a neutral line that names no SSH failure.
 const FORWARD_RELEASED: &str = "the forward was released for the native restart";
-/// How long a released lease waits for its claimant: the successor's admission budget plus
-/// a recovery attempt.
-#[cfg(target_os = "linux")]
-const LEASE_GRACE: Duration = Duration::from_secs(60);
-/// A single bounded lease exchange off the restart path (cancel, close).
-#[cfg(target_os = "linux")]
-const LEASE_STEP: Duration = Duration::from_secs(2);
 /// How often the event loop looks at a capture or preparation that has no wake of its own.
 const POLL: Duration = Duration::from_millis(10);
 /// Refusal codes that leave the record usable by a newer attempt.
@@ -352,22 +344,12 @@ impl Drop for Revoke {
 pub(super) struct Prepared<R = BoundRecord> {
     record: R,
     forward: PinnedExecutable,
-    lease: Lease,
 }
 
 /// A failed preparation, with the pre-existing record it leaves usable.
 struct Failure {
     error: anyhow::Error,
     kept: Option<BoundRecord>,
-}
-
-/// The window's publisher lease steps for one restart.
-#[derive(Default)]
-struct Lease {
-    #[cfg(target_os = "linux")]
-    control: Option<crate::input::clipboard_publisher::LeaseControl>,
-    #[cfg(target_os = "linux")]
-    prepared: Option<crate::input::clipboard_publisher::lease::PublisherLease>,
 }
 
 fn discard_record(record: BoundRecord) {
@@ -393,26 +375,19 @@ struct Job {
     revoked: Arc<AtomicBool>,
     request: Request,
     root: PathBuf,
-    lease: Lease,
     deadline: Instant,
 }
 
 impl Job {
     /// Reuse the window's own record, or adopt the named one, when it is pinned to this
-    /// executable. Otherwise prepare the lease and write a fresh record; a fresh record
-    /// replaces whatever the window kept from an earlier restart.
+    /// executable. Otherwise replace any retained record with a fresh one.
     fn run(self) -> std::result::Result<Prepared<Option<BoundRecord>>, Failure> {
-        #[cfg_attr(
-            not(target_os = "linux"),
-            expect(unused_mut, reason = "Linux publisher lease")
-        )]
         let Self {
-            mut state,
+            state,
             retained,
             revoked,
             request,
             root,
-            mut lease,
             deadline,
         } = self;
         let fail = |error| Failure { error, kept: None };
@@ -420,10 +395,6 @@ impl Job {
         let remote = state.remote.is_some();
         if revoked.load(Ordering::Acquire) {
             return Err(fail(anyhow!("restart preparation was cancelled")));
-        }
-        #[cfg(target_os = "linux")]
-        if let Some(control) = &mut lease.control {
-            control.reserve(revoked.clone(), deadline).map_err(fail)?;
         }
         let own = retained == Some(forward.identity());
         let mut record = None;
@@ -436,30 +407,6 @@ impl Job {
         }
         let fresh = !own && record.is_none();
         if fresh {
-            #[cfg(target_os = "linux")]
-            if let Some(control) = &lease.control {
-                use crate::input::clipboard_publisher::lease::Refusal;
-                match control.prepare_lease(request.id, LEASE_GRACE, &root, deadline) {
-                    Ok(prepared) => lease.prepared = Some(prepared),
-                    Err(error)
-                        if matches!(
-                            error.downcast_ref::<Refusal>(),
-                            Some(
-                                Refusal::Busy
-                                    | Refusal::TimedOut
-                                    | Refusal::Unavailable
-                                    | Refusal::Mismatch
-                            )
-                        ) =>
-                    {
-                        return Err(fail(error))
-                    },
-                    Err(error) => log::info!(
-                        "continuing the native restart without a clipboard lease: {error:#}"
-                    ),
-                }
-                state.clipboard_lease = lease.prepared.clone();
-            }
             let rollback = ExecutableIdentity::current().map_err(fail)?;
             record = Some(
                 state
@@ -473,45 +420,22 @@ impl Job {
                     .map_err(fail)?,
             );
         }
-        if let Err(error) = probe(&forward, &lease, remote, deadline) {
+        if let Err(error) = probe(&forward, remote, deadline) {
             return Err(Failure {
                 error,
                 kept: if fresh { None } else { record },
             });
         }
-        Ok(Prepared {
-            record,
-            forward,
-            lease,
-        })
+        Ok(Prepared { record, forward })
     }
 }
 
-/// The forward image must admit this record revision, and both images must serve a lease
-/// before one is released. A remote window's forward image must also admit its remote target
-/// (#260), or it would refuse the record only after the window detached.
-fn probe(forward: &PinnedExecutable, lease: &Lease, remote: bool, deadline: Instant) -> Result<()> {
+/// Check the record revision and any remote target support before detaching.
+fn probe(forward: &PinnedExecutable, remote: bool, deadline: Instant) -> Result<()> {
     forward.check_support()?;
     if remote {
         forward.check_remote_target_support()?;
     }
-    #[cfg(target_os = "linux")]
-    if lease.prepared.is_some() {
-        forward.check_publisher_lease_support()?;
-        #[cfg(not(test))]
-        let running = Path::new("/proc/self/exe");
-        #[cfg(test)]
-        let running = &PathBuf::from(
-            std::env::var_os("YINZ_TEST_WORKER_BINARY").context("missing test worker")?,
-        )
-        .canonicalize()
-        .context("resolve test worker")?;
-        PinnedExecutable::open(running)
-            .context("pin the running image")?
-            .check_publisher_lease_support()?;
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = lease;
     anyhow::ensure!(
         Instant::now() < deadline,
         "the native restart preparation timed out"
@@ -540,10 +464,6 @@ fn log_cleanup(what: &str, outcome: yinz_client::update::resume::CleanupOutcome)
 fn refusal_text(error: &anyhow::Error) -> String {
     if let Some(input) = input_error(error) {
         return format!("{}: {error:#}", input.code());
-    }
-    #[cfg(target_os = "linux")]
-    if let Some(refusal) = crate::input::clipboard_publisher::lease::refusal(error) {
-        return format!("clipboard lease {refusal:?}: {error:#}");
     }
     format!("{error:#}")
 }
@@ -785,11 +705,7 @@ impl App {
                 deadline,
                 mut revoke,
             } => match result.try_recv() {
-                Ok(Ok(Prepared {
-                    record,
-                    forward,
-                    lease,
-                })) => {
+                Ok(Ok(Prepared { record, forward })) => {
                     let record = match record {
                         Some(record) => {
                             if let Some(previous) = self.native_record.take() {
@@ -806,7 +722,6 @@ impl App {
                                 restart.request.record.as_ref() == Some(&r.path())
                                     && r.executables().forward == forward.identity()
                             }) else {
-                                drop(lease);
                                 self.fail_restart(
                                     restart.request,
                                     anyhow!("the retained restart record changed"),
@@ -819,11 +734,7 @@ impl App {
                         },
                     };
                     revoke.0 = None;
-                    let prepared = Prepared {
-                        record,
-                        forward,
-                        lease,
-                    };
+                    let prepared = Prepared { record, forward };
                     let record = prepared.record.path();
                     let token = restart.request.token.clone();
                     match self.send_update_reply(token, Ok(ClientReply::NativePrepared { record }))
@@ -880,17 +791,6 @@ impl App {
         state: NativeResume,
         deadline: Instant,
     ) -> Result<Stage> {
-        #[cfg_attr(not(target_os = "linux"), expect(unused_mut, reason = "Linux leases"))]
-        let mut lease = Lease::default();
-        #[cfg(target_os = "linux")]
-        {
-            lease.control = self
-                .clipboard
-                .lock()
-                .map_err(|_| anyhow!("clipboard lock poisoned"))?
-                .lease_control()
-                .transpose()?;
-        }
         let root = self.paths.tmp_dir().to_owned();
         yinz_runtime::shared::ensure_secure_dir(&root)
             .context("prepare native resume temporary root")?;
@@ -905,7 +805,6 @@ impl App {
             revoked: revoked.clone(),
             request: request.clone(),
             root,
-            lease,
             deadline,
         };
         let (send, result) = mpsc::channel();
@@ -962,10 +861,9 @@ impl App {
         }
     }
 
-    /// End an unfinished stage without a reply: cancel its lease and keep its record.
+    /// End an unfinished stage without a reply: keep its record.
     fn abandon_stage(&mut self, stage: Stage, keep: bool) {
         if let Stage::Held { prepared, .. } = stage {
-            drop(prepared.lease);
             if keep {
                 self.keep_record(Some(prepared.record));
             } else {
@@ -974,7 +872,7 @@ impl App {
         }
     }
 
-    /// Refuse the restart (unless already replied), end its lease, keep or discard its record
+    /// Refuse the restart (unless already replied), keep or discard its record
     /// and reconnect to the restart target as a participant.
     fn fail_restart(
         &mut self,
@@ -1006,7 +904,6 @@ impl App {
                 .non_fatal();
         }
         if let Some(prepared) = prepared {
-            drop(prepared.lease);
             if replied || retryable(&error) {
                 self.keep_record(Some(prepared.record));
             } else {
@@ -1191,7 +1088,7 @@ impl App {
     }
 
     // The scoped worker borrows only launch state. A signal must close all forwards before
-    // joining it, even when the record or the publisher is still waiting for its peer.
+    // joining it, even when the record is still waiting for its peer.
     fn launch_step<T: Send>(&mut self, task: impl FnOnce() -> Result<T> + Send) -> Result<T> {
         std::thread::scope(|scope| {
             let (send, done) = mpsc::channel();
@@ -1296,24 +1193,6 @@ impl App {
             self.fail_restart(request, error, Some(prepared), true);
             return Ok(());
         }
-        #[cfg(target_os = "linux")]
-        let released = match (&prepared.lease.control, &prepared.lease.prepared) {
-            (Some(control), Some(_)) => {
-                let path = prepared.record.path();
-                match self.launch_step(|| control.release_for_exec(&path, original, deadline)) {
-                    Err(_) if self.stop_if_cancelled() => {
-                        self.keep_record(Some(prepared.record));
-                        return Ok(());
-                    },
-                    Ok(()) => true,
-                    Err(error) => {
-                        self.fail_restart(request, error, Some(prepared), true);
-                        return Ok(());
-                    },
-                }
-            },
-            _ => false,
-        };
         if !self.stop_if_cancelled() {
             self.evict_bookmarks(|_| true, Instant::now() + DETACH_WRITE_LIMIT, 0);
         }
@@ -1328,10 +1207,6 @@ impl App {
             self.teardowns.join();
         }
         if self.stop_if_cancelled() {
-            #[cfg(target_os = "linux")]
-            if released {
-                self.reclaim_lease(&prepared, &ticket);
-            }
             self.keep_record(Some(prepared.record));
             return Ok(());
         }
@@ -1339,10 +1214,6 @@ impl App {
             .context("close inherited descriptors on exec")
             .non_fatal();
         if self.stop_if_cancelled() {
-            #[cfg(target_os = "linux")]
-            if released {
-                self.reclaim_lease(&prepared, &ticket);
-            }
             self.keep_record(Some(prepared.record));
             return Ok(());
         }
@@ -1351,12 +1222,7 @@ impl App {
         log::error!("native restart exec failed: {error:#}");
         #[cfg(feature = "attachment-test-support")]
         self.restart_failures.push(format!("{error:#}"));
-        #[cfg(target_os = "linux")]
-        if released {
-            self.reclaim_lease(&prepared, &ticket);
-        }
-        let Prepared { record, lease, .. } = prepared;
-        drop(lease);
+        let record = prepared.record;
         if retryable(&error) {
             self.keep_record(Some(record));
         } else {
@@ -1449,37 +1315,6 @@ impl App {
             #[cfg(test)]
             peer_wait: OBSERVE_CLOSE.take(),
         })
-    }
-
-    /// After a failed exec: claim the released publisher back for the attempt this window
-    /// authorized, activate it and end the lease, so later copies reach it. No copy is held
-    /// here: a copy held since preparation refuses the release (`NewerWrite`), and the release,
-    /// exec and this reclaim run in one turn of the window thread.
-    #[cfg(target_os = "linux")]
-    fn reclaim_lease(&mut self, prepared: &Prepared, ticket: &AttemptTicket) {
-        use crate::input::clipboard_publisher::lease;
-        let Some(leased) = &prepared.lease.prepared else {
-            return;
-        };
-        let reclaimed = (|| -> Result<()> {
-            let mut clipboard = self
-                .clipboard
-                .lock()
-                .map_err(|_| anyhow!("clipboard lock poisoned"))?;
-            let desktop = clipboard
-                .desktop_identity()
-                .context("the window has no desktop identity")?;
-            let handle =
-                lease::claim(leased, ticket, &desktop)?.activate(desktop.context.clone())?;
-            clipboard.adopt(handle, desktop.context);
-            clipboard
-                .lease_control()
-                .context("the reclaimed publisher has no controller")??
-                .close_recovery(Instant::now() + LEASE_STEP)
-        })();
-        reclaimed
-            .context("reclaim the released clipboard publisher")
-            .non_fatal();
     }
 
     /// Closing the window discards a record no launch claimed.

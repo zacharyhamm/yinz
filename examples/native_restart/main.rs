@@ -15,16 +15,16 @@
 //! - `--resume-client ...` runs the production `resume::entry` (argument parsing, `open_input`
 //!   with its running-image check) and admits through the production admission: the
 //!   surface-free successor (`headless`) or `admit_native_input` with a winit window (`desktop`).
-//! - `--native-resume-support` and `--native-clipboard-publisher-support` print the production
+//! - The resume and remote target probes print the production
 //!   reports in-process, so the launcher's exact-report and identity checks apply to the shim.
-//! - Everything else (participant helpers, version queries, the clipboard publisher) is
+//! - Everything else (participant helpers, version queries) is
 //!   exec-forwarded with unchanged arguments to the real `yinz` named by
 //!   `YINZ_TEST_NATIVE_RESTART_YINZ`.
 //!
 //! Progress goes to stdout as one JSON object per line, flushed before any exec.
 //! `YINZ_TEST_NATIVE_RESTART_HOLDS` arms ordering points by attempt sequence, as a comma list of
 //! `point@sequence` (or `point@*`): `pre-admission` (before the entry, example-only),
-//! `before-consume` (the non-blocking consume deferral), `after-consume`, `after-activate`,
+//! `before-consume` (the non-blocking consume deferral), `after-consume`,
 //! and `interrupt-consume` (killed after the consumption marker, before the unlink). Each held
 //! point waits for one unbuffered stdin byte, so a byte meant for an exec'd image is never
 //! consumed early. The hooks it arms are compiled only with `attachment-test-support`.

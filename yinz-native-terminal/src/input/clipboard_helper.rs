@@ -711,17 +711,14 @@ pub(crate) fn read_selection(
     context: Option<&super::clipboard_context::DesktopContext>,
     executable: &std::path::Path,
     primary: bool,
-    publisher: bool,
     deadline: Instant,
 ) -> ClipboardText {
     let program = ReaderProgram::new(executable);
     // The reader inherits display names but never the window's WAYLAND_SOCKET.
     let source = context.map_or_else(|| Source::from_env(None), |ctx| ctx.source());
     let mode = match (context, primary) {
-        (Some(_), false) if !publisher => Mode::PasteRegular,
-        (Some(_), true) if !publisher => Mode::PastePrimary,
-        (Some(_), false) => Mode::Regular,
-        (Some(_), true) => Mode::Primary,
+        (Some(_), false) => Mode::PasteRegular,
+        (Some(_), true) => Mode::PastePrimary,
         (None, false) => Mode::ArboardRegular,
         (None, true) => Mode::ArboardPrimary,
     };

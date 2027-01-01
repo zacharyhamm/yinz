@@ -12,8 +12,6 @@ pub mod input {
     pub(crate) mod clipboard_context;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) mod clipboard_helper;
-    #[cfg(target_os = "linux")]
-    pub(crate) mod clipboard_publisher;
     pub mod composer;
     pub mod composition;
     pub mod keyboard;
@@ -145,15 +143,6 @@ pub fn clipboard_reader_main(args: ReaderArgs) -> anyhow::Result<()> {
     input::clipboard_helper::run(args)
 }
 
-#[cfg(target_os = "linux")]
-pub const CLIPBOARD_PUBLISHER_ARG: &str = input::clipboard_publisher::ARG;
-
-/// The opt-in Linux clipboard publisher process, controlled through its stdin socket.
-#[cfg(target_os = "linux")]
-pub fn clipboard_publisher_main() -> anyhow::Result<()> {
-    input::clipboard_publisher::run()
-}
-
 /// Reopen a migrated graphical window from its private native record (#256).
 ///
 /// The record names an attach-only target. This probes that session and connects only to
@@ -228,8 +217,8 @@ pub fn reopen_native(
 /// present the current attempt's grant to the live session's provisional socket. Nothing
 /// here creates or restores a session. Before promotion a refusal falls back to an ordinary
 /// participant attachment and leaves the record for a newer attempt; after promotion the
-/// record is consumed, and the lease activated, only on the destination's authorized
-/// decisions. An invalid state is refused before anything is consumed.
+/// record is consumed only with the destination's authorization. Invalid state is refused
+/// before anything is consumed.
 ///
 /// A record naming a remote target is refused here: only [`admit_native_input_with`], given the
 /// launcher's [`RemoteHooks`], reaches a remote host and handles signals.
@@ -545,7 +534,7 @@ pub mod restart_fixture {
 
     /// Admit a verified bound input exactly as [`crate::admit_native_input`] does, then run
     /// the production successor without a surface: reopen, provisional attachment, promotion,
-    /// and Consume/Activate gated on the destination's decisions. A refusal before the window
+    /// and Consume gated on the destination's decision. A refusal before the window
     /// would open is returned instead of shown.
     pub fn admit_surface_free(
         paths: std::sync::Arc<yinz_runtime::RuntimePaths>,
@@ -565,13 +554,11 @@ pub mod restart_fixture {
     }
 }
 
-/// Independent clients, raw publisher drivers and the surface-free window driver for the
-/// private graphical clipboard publisher fixtures.
+/// Desktop clients and the surface-free window driver for clipboard tests.
 #[cfg(all(target_os = "linux", feature = "attachment-test-support"))]
 pub mod clipboard_fixture {
     pub use crate::input::clipboard::ClipboardTarget;
-    pub use crate::input::clipboard_publisher::fixture_clients::*;
-    pub use crate::window::live_clipboard::LiveClipboard;
+    pub use crate::window::live_clipboard::*;
 }
 
 #[cfg(feature = "attachment-test-support")]

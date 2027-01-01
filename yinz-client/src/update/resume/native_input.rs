@@ -98,9 +98,7 @@ pub fn support_report(native: bool) -> Result<String> {
     ))
 }
 
-/// The exact Linux clipboard publisher lease support this executable reports for
-/// [`NATIVE_CLIPBOARD_PUBLISHER_SUPPORT_ARG`]. Only a Linux build with the native terminal
-/// serves and claims publisher leases (#333); every other build refuses the probe.
+/// Older Linux launchers require this exact report to send a bound record with a lease.
 pub fn publisher_support_report(supported: bool) -> Result<String> {
     anyhow::ensure!(
         supported,
@@ -217,8 +215,7 @@ pub enum NativeInputError {
     /// that predates the probe, a build without native resume, another record or entry revision,
     /// or a probe that crashed. The report says which.
     UnsupportedExecutable(ProbeReport),
-    /// The executable's publisher lease probe did not print this build's exact report, so it
-    /// cannot claim a Linux clipboard publisher lease. Lease-free launches are unaffected.
+    /// The executable did not print the exact legacy Linux probe response.
     UnsupportedPublisher(ProbeReport),
     /// The executable's remote-target probe did not print this build's exact report, so it
     /// cannot admit a remote window's record (#260). Local launches are unaffected.
@@ -1011,9 +1008,7 @@ fn verify_record(
     Ok(binding)
 }
 
-/// A read-only view of a record's current attempt, for a process that orders its own
-/// authority by #361's attempts without holding any claim: the Linux clipboard publisher
-/// (#333) accepts a lease claim or activation only for the current attempt.
+/// A read-only view of a record’s current attempt without holding a claim.
 ///
 /// It pins the record directory like [`BoundRecord::adopt`] and verifies the same record. It
 /// never takes the directory lock, an entry claim, or writes anything, so it never contends
@@ -1408,12 +1403,7 @@ impl PinnedExecutable {
         )
     }
 
-    /// Run the executable's clipboard publisher lease probe and require this build's exact
-    /// report, then the unchanged identity. A launcher that carries a publisher lease calls it
-    /// for both the forward and the rollback image before it releases the publisher. A
-    /// mismatch is the typed [`NativeInputError::UnsupportedPublisher`]. The input probe of
-    /// [`Self::check_support`] is unchanged, so lease-free launches of images without the
-    /// publisher lease keep working.
+    /// Check the exact response and image identity as an older Linux launcher would.
     pub fn check_publisher_lease_support(&self) -> Result<()> {
         self.exact_probe(
             NATIVE_CLIPBOARD_PUBLISHER_SUPPORT_ARG,

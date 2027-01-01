@@ -385,6 +385,9 @@ pub(crate) fn from_kdl(block: &KdlNode) -> Result<TerminalConfig, ConfigError> {
             ));
         }
     }
+    if object.remove("clipboard_publisher").is_some() {
+        log::warn!("terminal clipboard_publisher is retired and has no effect");
+    }
     let config: TerminalConfig = serde_json::from_value(object.into())
         .map_err(|error| kdl_parsing_error!(error.to_string(), block))?;
     // opacity is range-checked at its node above.
