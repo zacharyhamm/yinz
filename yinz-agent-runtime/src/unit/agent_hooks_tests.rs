@@ -1462,6 +1462,62 @@ fn codex_session_usage_replaces_counts_across_turns_and_resume() {
 }
 
 #[test]
+fn codex_worker_saves_verified_usage_for_root_stop_at_eof() {
+    let (_file, mut hook) = fixture(&format!("{META}{AUTO}{TOKEN_COUNT}"));
+    hook["agent_id"] = json!("worker");
+    let (reports, cursor) = codex_reports(&hook.to_string(), None).unwrap();
+    assert!(serde_json::from_str::<Value>(&reports[0]).unwrap()["session_usage"].is_null());
+
+    hook.as_object_mut().unwrap().remove("agent_id");
+    hook["hook_event_name"] = json!("Stop");
+    let cursor = serde_json::from_str(&serde_json::to_string(&cursor).unwrap()).unwrap();
+    let (reports, _) = codex_reports(&hook.to_string(), cursor).unwrap();
+    let root = AgentHook::from_json(&reports[0]).unwrap();
+    assert_eq!(root.session_usage().unwrap().total_tokens, 150);
+}
+
+#[test]
+fn codex_priced_stop_survives_a_lagging_transcript() {
+    let (mut file, mut hook) = fixture(&format!("{META}{AUTO}{TOKEN_COUNT}"));
+    let (_, cursor) = codex_reports(&hook.to_string(), None).unwrap();
+    let next = TOKEN_COUNT.replace("120", "220").replace("150", "250");
+    write!(file, "{}", next.trim_end()).unwrap();
+    hook["hook_event_name"] = json!("Stop");
+    hook["session_usage"] = json!({"total_tokens":250,
+        "cost":{"micros":4200,"currency":"USD","estimated":false}});
+    let expected = AgentHook::from_json(&hook.to_string()).unwrap();
+    let (direct, raw) = parse_hook_event("codex", hook.to_string()).unwrap();
+    assert_eq!(direct.session_usage(), expected.session_usage());
+    let (reports, cursor) = codex_reports(&hook.to_string(), cursor).unwrap();
+    for report in [&raw, &reports[0]] {
+        assert_eq!(
+            AgentHook::from_json(report).unwrap().session_usage(),
+            expected.session_usage()
+        );
+    }
+
+    hook.as_object_mut().unwrap().remove("session_usage");
+    let cursor = serde_json::from_str(&serde_json::to_string(&cursor).unwrap()).unwrap();
+    let (reports, cursor) = codex_reports(&hook.to_string(), cursor).unwrap();
+    assert_eq!(
+        AgentHook::from_json(&reports[0]).unwrap().session_usage(),
+        expected.session_usage()
+    );
+    writeln!(file).unwrap();
+    let (reports, cursor) = codex_reports(&hook.to_string(), cursor).unwrap();
+    let caught_up = AgentHook::from_json(&reports[0]).unwrap();
+    let usage = caught_up.session_usage().unwrap();
+    assert_eq!(usage.input_tokens, Some(220));
+    assert_eq!(usage.cost.as_ref().unwrap().micros, 4200);
+
+    write!(file, "{}", next.replace("220", "320").replace("250", "350")).unwrap();
+    let (reports, _) = codex_reports(&hook.to_string(), cursor).unwrap();
+    let later = AgentHook::from_json(&reports[0]).unwrap();
+    assert_eq!(later.session_usage().unwrap().total_tokens, 350);
+    assert!(later.session_usage().unwrap().cost.is_none());
+}
+
+#[test]
 fn codex_session_usage_requires_a_verified_root_and_cumulative_counts() {
     for (record, fields) in [
         (TOKEN_COUNT.to_owned(), json!({"session_id":"other"})),

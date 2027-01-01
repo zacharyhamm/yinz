@@ -136,6 +136,24 @@ fn token_usage(payload: &Value) -> Option<SessionUsage> {
     )
 }
 
+fn latest_usage(mut incoming: SessionUsage, saved: Option<SessionUsage>) -> SessionUsage {
+    if let Some(saved) = saved {
+        if saved.total_tokens > incoming.total_tokens {
+            return saved;
+        }
+        if saved.total_tokens == incoming.total_tokens {
+            incoming.cost = incoming.cost.or(saved.cost);
+            if incoming.input_tokens.is_none() {
+                return SessionUsage {
+                    cost: incoming.cost,
+                    ..saved
+                };
+            }
+        }
+    }
+    incoming
+}
+
 /// A restart without a cursor replays the same provider ids and offsets.
 #[derive(Default, Serialize, Deserialize)]
 pub struct TranscriptCursor {
@@ -198,7 +216,11 @@ pub(super) fn read(
         })
         .unwrap_or_default();
     let mut usage = cursor.usage;
-    let root = !hook.is_worker() && !session.trim().is_empty();
+    let valid_session = !session.trim().is_empty();
+    // A Stop can arrive before its cumulative count has been flushed.
+    if let Some(native) = hook.session_usage() {
+        usage = Some(latest_usage(native.clone(), usage));
+    }
     let mut skipping = cursor.skipping;
     let mut turn = cursor.turn;
     let mut context = cursor.settings;
@@ -273,9 +295,10 @@ pub(super) fn read(
                 }
             },
             Some("event_msg") => match payload["type"].as_str() {
-                Some("token_count") if root => {
+                // Workers advance the same verified transcript cursor as the root.
+                Some("token_count") if valid_session => {
                     if let Some(snapshot) = token_usage(payload) {
-                        usage = Some(snapshot);
+                        usage = Some(latest_usage(snapshot, usage));
                     }
                 },
                 Some("task_started") => {
@@ -329,12 +352,10 @@ pub(super) fn read(
             _ => {},
         }
     }
-    if root && let Some(snapshot) = &mut usage {
-        if let Some(native) = hook.session_usage()
-            && native.total_tokens == snapshot.total_tokens
-        {
-            snapshot.cost.clone_from(&native.cost);
-        }
+    if valid_session
+        && !hook.is_worker()
+        && let Some(snapshot) = &usage
+    {
         raw["session_usage"] = json!(snapshot);
     }
     Some((
