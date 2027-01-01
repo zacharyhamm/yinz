@@ -11,6 +11,7 @@ fn status(mode: &ModeInfo) -> StatusSnapshot<'_> {
         counts: AgentCounts::default(),
         time: "00:00",
         date: "Mon",
+        session_usage: None,
         usage: None,
         usage_stale: false,
         copied: None,
@@ -290,6 +291,51 @@ fn mode_tiles_are_buttons_and_the_current_mode_looks_pressed() {
         {
             let (label, _) = tile_label(target);
             assert!(row.contains(&format!("{label} ")), "{label}: {row:?}");
+        }
+    }
+}
+
+#[test]
+fn session_fields_round_and_fit_both_widths() {
+    assert_eq!(compact_tokens(0), "0 tok");
+    assert_eq!(compact_tokens(999_950), "1.0M tok");
+    assert_eq!(compact_tokens(u64::MAX), "18.4E tok");
+    let mut cost = SessionCost {
+        micros: 0,
+        currency: "EUR".into(),
+        estimated: false,
+    };
+    assert_eq!(compact_cost(&cost), "0.00 EUR");
+    cost.estimated = true;
+    cost.micros = 1;
+    assert_eq!(compact_cost(&cost), "~<0.01 EUR");
+    cost.micros = 1_235_000;
+    let session = SessionUsage {
+        total_tokens: 12_550,
+        input_tokens: Some(12_000),
+        output_tokens: Some(550),
+        cached_input_tokens: Some(500),
+        reasoning_tokens: Some(50),
+        cost: Some(cost),
+    };
+    let mode = ModeInfo::default();
+    let bar = Bar {
+        mode: &mode,
+        tab: None,
+        arrow: "",
+        dimmed: false,
+    };
+    let mut state = status(&mode);
+    state.session_usage = Some(&session);
+    state.usage = Some(WeeklyUsage::Percent(72));
+    for expected in [
+        "◔ 72% 12.6k tok ~1.24 EUR   00:00",
+        "◔ 72% 12.6k tok   00:00",
+        "◔ 72%   00:00",
+    ] {
+        let width = grid_width(expected);
+        for (legacy, cols) in [(width, 100), (100, width)] {
+            assert_eq!(sanitize(&bar.status(&state, legacy, cols).ansi), expected);
         }
     }
 }

@@ -154,6 +154,19 @@ Send subagent follow-ups to the parent.
 `Alt+a` activates the latest pending notification and `Alt+u` returns.
 You can also [reply from a browser or phone](web.md).
 
+### Session usage
+
+The single-line adaptive status bar follows each client's focused agent.
+For example, `◔ 72% 12.6k tok ~1.24 USD` means 72% of the weekly quota
+remains, the current session has used about 12,600 tokens and its estimated
+cost is 1.24 USD. The `~` marks a provider estimate. Costs round to two
+decimal places. A positive cost that would round to zero shows as `<0.01`.
+
+Session totals appear when the live agent reports them, including through
+plugin providers without account quotas. Unknown costs are omitted. The bar
+hides session usage when focus is unclear, you switch to a shell or the
+session ends. On narrow bars, cost disappears first, then tokens.
+
 ### Provider quotas
 
 Yinz uses the server's `CODEX_HOME` and `CLAUDE_CONFIG_DIR`, which can

@@ -4,6 +4,7 @@ use std::{borrow::Cow, ops::Range};
 
 use yinz_plugin_sdk::{
     types::{
+        agent::{SessionCost, SessionUsage},
         data::{
             BareKey, CopyDestination, InputMode, KeyModifier, KeyWithModifier, ModeInfo,
             PaletteColor, StyleDeclaration, TabInfo,
@@ -50,6 +51,7 @@ pub struct StatusSnapshot<'a> {
     pub counts: AgentCounts,
     pub time: &'a str,
     pub date: &'a str,
+    pub session_usage: Option<&'a SessionUsage>,
     pub usage: Option<WeeklyUsage>,
     pub usage_stale: bool,
     pub copied: Option<CopyDestination>,
@@ -110,6 +112,32 @@ pub fn render(snapshot: &StatusSnapshot<'_>, rows: usize, cols: usize) -> Status
         frame.floating = floating;
     }
     frame
+}
+
+fn compact_tokens(total: u64) -> String {
+    if total < 1000 {
+        return format!("{total} tok");
+    }
+    let mut scale = 1000_u128;
+    for unit in ["k", "M", "G", "T", "P", "E"] {
+        let tenths = (u128::from(total) * 10 + scale / 2) / scale;
+        if tenths < 10_000 {
+            return format!("{}.{}{unit} tok", tenths / 10, tenths % 10);
+        }
+        scale *= 1000;
+    }
+    unreachable!("u64 token totals fit in exatokens")
+}
+
+fn compact_cost(cost: &SessionCost) -> String {
+    let mark = if cost.estimated { "~" } else { "" };
+    let cents = (u128::from(cost.micros) + 5000) / 10000;
+    let amount = if cost.micros > 0 && cents == 0 {
+        "<0.01".to_owned()
+    } else {
+        format!("{}.{:02}", cents / 100, cents % 100)
+    };
+    format!("{mark}{amount} {}", cost.currency)
 }
 
 fn display_mode(mode: &ModeInfo) -> Cow<'_, ModeInfo> {
@@ -1078,11 +1106,18 @@ impl Bar<'_> {
         }
         let time = strip_control_characters(state.time);
         let date = strip_control_characters(state.date);
-        for (with_time, with_date, with_usage) in [
-            (true, true, true),
-            (true, false, true),
-            (true, false, false),
-            (false, false, false),
+        let tokens = state.session_usage.map(|u| compact_tokens(u.total_tokens));
+        let cost = state
+            .session_usage
+            .and_then(|u| u.cost.as_ref())
+            .map(compact_cost);
+        for (with_time, with_date, with_usage, fields) in [
+            (true, true, true, 2),
+            (true, false, true, 2),
+            (true, false, true, 1),
+            (true, false, true, 0),
+            (true, false, false, 0),
+            (false, false, false, 0),
         ] {
             let mut line = counts_line.clone();
             if let Some(usage) = state.usage.filter(|_| with_usage) {
@@ -1095,6 +1130,16 @@ impl Bar<'_> {
                 };
                 let text = format!("◔ {usage}{}", if state.usage_stale { " stale" } else { "" });
                 line.add(part(&text, if state.usage_stale { dim } else { clock }));
+            }
+            for field in [tokens.as_ref(), cost.as_ref()]
+                .into_iter()
+                .take(fields)
+                .flatten()
+            {
+                if line.len > 0 {
+                    line.add(part(" ", dim));
+                }
+                line.add(part(field, clock));
             }
             if with_time {
                 if line.len > 0 {

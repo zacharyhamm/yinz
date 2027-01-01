@@ -696,6 +696,7 @@ fn status_snapshot<'a>(
         counts: AgentCounts::default(),
         time: "00:00",
         date: "Mon Dec 14",
+        session_usage: None,
         usage: None,
         usage_stale: false,
         copied: None,
@@ -944,6 +945,11 @@ fn rust_status_cells_and_hit_regions_fit() {
             );
         }
 
+        let session = serde_json::from_value(json!({
+            "total_tokens": 12500,
+            "cost": {"micros": 50, "currency": "USD", "estimated": true}
+        }))
+        .unwrap();
         for usage in [
             None,
             Some(WeeklyUsage::Unknown),
@@ -956,6 +962,7 @@ fn rust_status_cells_and_hit_regions_fit() {
                     waiting: 3,
                     idle: 4,
                 };
+                state.session_usage = Some(&session);
                 state.usage = usage;
                 state.usage_stale = matches!(usage, Some(WeeklyUsage::Percent(_)));
                 check_status(&state, 1, cols);

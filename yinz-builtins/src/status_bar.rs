@@ -9,6 +9,7 @@ use std::{collections::BTreeMap, time::Instant};
 use yinz_plugin_sdk::{
     palette::{self, Message, Reply},
     types::{
+        agent::{AgentState, SessionUsage},
         data::{
             CopyDestination, EventType, KeyModifier, MessageToPlugin, ModeInfo, Mouse, PaneId,
             PaneManifest, PipeSource, SessionInfo, TabInfo,
@@ -27,7 +28,7 @@ struct View {
     tabs: Vec<TabInfo>,
     panes: PaneManifest,
     quota_key: Option<String>,
-    session_usage: Option<yinz_plugin_sdk::types::agent::SessionUsage>,
+    session_usage: Option<SessionUsage>,
     frame: StatusFrame,
     segments: Vec<StatusSegmentView>,
     rows: usize,
@@ -247,6 +248,7 @@ impl View {
                 counts: bar.stream.counts,
                 time: &self.time,
                 date: &self.date,
+                session_usage: self.session_usage.as_ref(),
                 usage: usage.map(|u| u.0),
                 usage_stale: usage.is_some_and(|u| u.1),
                 copied: bar.copied,
@@ -295,7 +297,16 @@ impl View {
     fn update_focus(&mut self, host: &mut Host<'_>) -> bool {
         let pane = self.focused_terminal(host);
         let key = pane.map(|pane| pane.id.legacy_parts().0.to_string());
-        let usage = pane.and_then(|pane| pane.process.session_usage.clone());
+        let usage = pane.and_then(|pane| {
+            let process = &pane.process;
+            if process.exited
+                || process.is_held
+                || process.agent.as_ref()?.state == AgentState::Exited
+            {
+                return None;
+            }
+            process.session_usage.clone()
+        });
         let changed = self.session_usage != usage;
         self.session_usage = usage;
         self.quota_key = key;

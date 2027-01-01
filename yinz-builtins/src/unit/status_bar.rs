@@ -660,6 +660,15 @@ fn weekly_usage_renders_between_counts_and_clock_and_clears() {
     status.tab();
     let panes = |focused: &[u32]| {
         let entries = [1, 2, 3].map(|id| yinz_types::data::PaneInfo {
+            process: yinz_types::data::PaneInfoProcess {
+                agent: Some(
+                    serde_json::from_value(json!({"kind":"demo-agent","state":"Busy"})).unwrap(),
+                ),
+                session_usage: Some(
+                    serde_json::from_value(json!({"total_tokens":id * 100})).unwrap(),
+                ),
+                ..Default::default()
+            },
             id: yinz_types::pane_id::PaneId::from_legacy(id, false),
             focus: yinz_types::data::PaneInfoFocus {
                 is_focused: focused.contains(&id),
@@ -707,12 +716,12 @@ fn weekly_usage_renders_between_counts_and_clock_and_clears() {
     focus(&mut status, A, 1);
     focus(&mut status, peer.clone(), 2);
     assert!(status.count_message(42, 1, payload.clone()));
-    assert!(sanitize(&status.frame(peer.clone(), 1, 200)).contains("◔ 41% stale"));
-    assert!(!status.render(1, 200).contains("stale"));
+    assert!(sanitize(&status.frame(peer.clone(), 1, 200)).contains("◔ 41% stale 200 tok"));
+    assert!(status.render(1, 200).contains("◔ 72% 100 tok"));
     assert!(focus(&mut status, peer.clone(), 1));
     assert!(focus(&mut status, A, 2));
-    assert!(sanitize(&status.frame(peer, 1, 200)).contains("◔ 72%"));
-    assert!(status.render(1, 200).contains("◔ 41% stale"));
+    assert!(sanitize(&status.frame(peer, 1, 200)).contains("◔ 72% 100 tok"));
+    assert!(status.render(1, 200).contains("◔ 41% stale 200 tok"));
     status
         .bar
         .expect_refused(PluginCommand::GetFocusedPaneInfo, "timeout")
@@ -725,6 +734,7 @@ fn weekly_usage_renders_between_counts_and_clock_and_clears() {
             .render_requested
     );
     assert!(!status.render(1, 200).contains("◔"));
+    assert!(!status.render(1, 200).contains(" tok"));
     assert!(focus(&mut status, A, 1));
     status.bar.verify().unwrap();
     let mut inactive = payload.clone();
@@ -1191,22 +1201,42 @@ fn session_usage_refreshes_without_quota_and_clears_on_replacement() {
         ..Default::default()
     };
     pane.focus.is_focused = true;
-    for (session, usage) in [
+    for (session, usage, expected) in [
         (
             "one",
             json!({"total_tokens":10,"cost":{"micros":50,"currency":"USD","estimated":false}}),
+            "10 tok <0.01 USD",
         ),
-        ("one", json!({"total_tokens":20})),
-        ("two", Value::Null),
+        ("one", json!({"total_tokens":20}), "20 tok"),
+        ("two", Value::Null, ""),
+        ("two", json!({"total_tokens":30}), "30 tok"),
     ] {
         pane.process.agent = Some(serde_json::from_value(json!({"kind":"demo-agent","state":yinz_types::agent::AgentState::Busy,"session_id":session})).unwrap());
         pane.process.session_usage = serde_json::from_value(usage).unwrap();
         let update = json!({"PaneUpdate":{"panes":{"0":[pane]}}});
         assert!(status.event(update.clone()));
-        assert_eq!(
-            status.bar.plugin().views[&(1, None)].session_usage,
-            pane.process.session_usage
-        );
+        let frame = status.render(1, 200);
+        assert_eq!(frame.contains(" tok"), !expected.is_empty());
+        assert!(frame.contains(expected), "{frame}");
+        assert_eq!(frame.contains("USD"), expected.contains("USD"));
         assert!(!status.event(update));
     }
+    status.event(json!({"TabUpdate":[TabInfo {active:true,position:yinz_types::internal_ids::TabPosition::new(1),..Default::default()}]}));
+    assert!(!status.render(1, 200).contains(" tok"));
+    status.tab();
+    assert!(status.render(1, 200).contains("30 tok"));
+
+    // Even a retained snapshot must disappear on exit or return to a shell.
+    pane.process.exited = true;
+    assert!(status.event(json!({"PaneUpdate":{"panes":{"0":[pane]}}})));
+    assert!(!status.render(1, 200).contains(" tok"));
+    pane.process.exited = false;
+    pane.process.process_serial = Some(2);
+    pane.process.session_usage = serde_json::from_value(json!({"total_tokens":40})).unwrap();
+    assert!(status.event(json!({"PaneUpdate":{"panes":{"0":[pane]}}})));
+    assert!(status.render(1, 200).contains("40 tok"));
+    pane.process.agent = None;
+    assert!(status.event(json!({"PaneUpdate":{"panes":{"0":[pane]}}})));
+    assert!(!status.render(1, 200).contains(" tok"));
+    status.bar.verify().unwrap();
 }
