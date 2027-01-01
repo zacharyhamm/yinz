@@ -119,7 +119,10 @@ impl Clipboard {
         };
         log::info!(
             "native clipboard binding {}",
-            serde_json::json!({ "context": context, "refused": refused })
+            serde_json::json!({
+                "context": serde_json::to_value(&context).unwrap_or_default(),
+                "refused": refused,
+            })
         );
         self.context = context;
     }

@@ -8419,8 +8419,7 @@ fn errors_logged_during(run: impl FnOnce()) -> Vec<String> {
     logged_during(log::Level::Error, run)
 }
 
-/// Log lines of exactly this level, a warning or an error, emitted on the calling thread while
-/// `run` runs.
+/// Info, warning or error lines of exactly this level emitted on the calling thread.
 #[cfg(unix)]
 pub(super) fn logged_during(level: log::Level, run: impl FnOnce()) -> Vec<String> {
     use std::cell::RefCell;
@@ -8431,7 +8430,7 @@ pub(super) fn logged_during(level: log::Level, run: impl FnOnce()) -> Vec<String
     struct Capture;
     impl log::Log for Capture {
         fn enabled(&self, metadata: &log::Metadata) -> bool {
-            metadata.level() <= log::Level::Warn
+            metadata.level() <= log::Level::Info
         }
         fn log(&self, record: &log::Record) {
             if self.enabled(record.metadata()) {
@@ -8447,7 +8446,7 @@ pub(super) fn logged_during(level: log::Level, run: impl FnOnce()) -> Vec<String
     static INSTALL: std::sync::Once = std::sync::Once::new();
     INSTALL.call_once(|| log::set_logger(&Capture).expect("no other logger in this test binary"));
     // Without a level the macros drop every line.
-    log::set_max_level(log::LevelFilter::Warn);
+    log::set_max_level(log::LevelFilter::Info);
     CAPTURED.set(Some(Vec::new()));
     run();
     let lines = CAPTURED.take().unwrap().into_iter();
@@ -13533,6 +13532,29 @@ fn native_resurrection_staged_switch_prepares_its_own_held_checkpoint() {
         assert!(app.sender.is_some());
         assert_eq!(app.args.session_name.as_ref(), Some(launch));
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn clipboard_binding_logs_null_for_a_non_utf8_wayland_socket() {
+    use crate::input::clipboard_context::{Binding, DesktopContext};
+    use crate::input::clipboard_helper::WaylandSeat;
+    use std::os::unix::ffi::OsStrExt;
+
+    let context = DesktopContext::Wayland {
+        socket: std::ffi::OsStr::from_bytes(b"/tmp/run-\xff/wayland-0").into(),
+        seat: WaylandSeat {
+            global: 7,
+            name: "seat0".into(),
+        },
+        primary: true,
+    };
+    let mut clipboard = Clipboard::in_memory();
+    let lines = logged_during(log::Level::Info, || clipboard.bind(Binding::Bound(context)));
+    assert_eq!(
+        lines,
+        [r#"native clipboard binding {"context":null,"refused":null}"#]
+    );
 }
 
 /// A paste read off the window thread keeps its place among the user's input: keys, typed
