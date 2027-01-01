@@ -10,11 +10,12 @@ use crate::panes::nested_session_modal::GuestModalShortcuts;
 use crate::panes::{FloatingPanes, FrameColorOverride, PaneId, TiledPanes};
 use crate::pty::VteBytes;
 use crate::route::NotificationEnd;
+use crate::thread_bus::ThreadSenders;
 use crate::ui::{
     loading_indication::LoadingIndication,
     pane_boundaries_frame::{FrameParams, PaneFrame, ScaledTitle},
 };
-use crate::{ClientId, PluginId};
+use crate::{ClientId, PluginId, PtyWriteInstruction};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
@@ -27,6 +28,7 @@ use yinz_types::data::{
     RegexHighlight,
 };
 use yinz_types::geometry::Direction;
+use yinz_types::in_band_resize::InBandResize;
 use yinz_types::input::command::RunCommand;
 use yinz_types::input::layout::{Run, RunPluginLocation};
 use yinz_types::internal_ids::SessionName;
@@ -56,6 +58,7 @@ macro_rules! resize_pty {
                         size.width_in_pixels,
                         size.height_in_pixels,
                     ))
+                    .and_then(|()| $pane.report_pty_size(size, &$senders))
                     .with_context(err_context)
             },
             PaneId::Plugin(ref pid) => {
@@ -98,6 +101,8 @@ pub struct SharedRenderState {
 /// Terminal replies, host queries, and output side effects.
 pub trait TerminalPaneIo {
     fn drain_messages_to_pty(&mut self) -> Vec<Vec<u8>>;
+    /// Mode 2048. The PTY writer sends its reports, so they are not among the drained messages.
+    fn in_band_resize(&self) -> &InBandResize;
     /// Learned source palettes to retain in the pane's supervisor.
     fn update_detected_agent_theme(
         &mut self,
@@ -595,6 +600,24 @@ pub trait Pane: TiledGridPane {
     fn pty_size(&self, shared_cell: Option<SizeInPixels>) -> TerminalSize {
         let (cols, rows) = self.logical_size();
         TerminalSize::of_cells(cols, rows, self.pty_cell(shared_cell))
+    }
+    /// Have the PTY writer report the size in-band, if the program asked for that. It follows
+    /// `resize_pty!`, so that the writer reports a size only after the PTY has it.
+    fn report_pty_size(&self, size: TerminalSize, senders: &ThreadSenders) -> Result<()> {
+        let (PaneId::Terminal(terminal_id), Some(terminal)) = (self.pid(), self.terminal()) else {
+            return Ok(());
+        };
+        let in_band_resize = terminal.in_band_resize();
+        if !in_band_resize.is_enabled() {
+            return Ok(());
+        }
+        senders
+            .send_to_pty_writer(PtyWriteInstruction::ReportPtySize {
+                terminal_id,
+                size,
+                in_band_resize: in_band_resize.downgrade(),
+            })
+            .context("request in-band size report")
     }
     /// Size a terminal pane's grid by `density` instead of by its visible rectangle, or return
     /// it to ordinary sizing. Returns whether that changed anything; the caller resizes the PTY.

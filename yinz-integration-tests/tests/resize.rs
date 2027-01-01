@@ -2,6 +2,7 @@
 
 use insta::assert_snapshot;
 use yinz_cli::args::CliAction;
+use yinz_integration_tests::kitty_protocol::setup_kitty_host;
 use yinz_integration_tests::{
     claim_first_terminal_and_wait_for_prompt, col, keys, normalized,
     split_down_and_wait_for_prompt, split_right_and_wait_for_prompt, start_yinz, FakePtyHandle,
@@ -468,5 +469,63 @@ fn resize_decrease_in_normal_mode() {
             && pane_two_header_column(grid_snapshot).is_some_and(|column| column > initial_boundary)
     });
     assert_snapshot!(normalized(&grid_snapshot));
+    yinz.quit();
+}
+
+/// Everything the program read since `seen`, once that ends with the report of the PTY's size.
+fn read_in_band_report(terminal: &FakePtyHandle, seen: &mut usize, what: &str) -> String {
+    let start = *seen;
+    let stdin = terminal.wait_for_stdin(what, |stdin| stdin.len() > start && stdin.ends_with(b"t"));
+    *seen = stdin.len();
+    let read = String::from_utf8(stdin[start..].to_vec()).unwrap();
+    let expected = String::from_utf8(terminal.in_band_size_report().unwrap()).unwrap();
+    assert_eq!(read, expected, "{what}");
+    read
+}
+
+#[test]
+fn in_band_resize_reports_match_the_pty_size() {
+    let mut yinz = start_yinz();
+    let terminal = claim_first_terminal_and_wait_for_prompt(&yinz);
+    setup_kitty_host(&yinz, &terminal);
+    let mut seen = terminal.stdin_bytes().len();
+
+    terminal.output(b"\x1b[?2048h");
+    let initial = read_in_band_report(&terminal, &mut seen, "report on enabling the mode");
+    assert!(!initial.contains(";0;0t"), "{initial:?} has no pixel size");
+
+    split_right_and_wait_for_prompt(&yinz);
+    let narrower = read_in_band_report(&terminal, &mut seen, "report after a split");
+    assert_ne!(narrower, initial);
+
+    let before = terminal.size();
+    yinz.send_stdin(b"\x1b[6;24;10t");
+    terminal.wait_for_cell_size(10, 24);
+    read_in_band_report(&terminal, &mut seen, "report after a cell size change");
+    assert_eq!(terminal.size(), before);
+
+    yinz.run_cli_action(CliAction::Resize {
+        resize: Resize::Increase,
+        direction: Some(Direction::Right),
+        pane_id: Some(format!("terminal_{}", terminal.terminal_id())),
+    });
+    read_in_band_report(&terminal, &mut seen, "report after a pane resize");
+
+    // A reset turns the mode off silently. The reply shows that it was handled.
+    terminal.output(b"\x1bc\x1b[?2048$p");
+    let stdin = terminal.wait_for_stdin("mode query reply", |stdin| stdin.ends_with(b"$y"));
+    assert_eq!(stdin[seen..], *b"\x1b[?2048;2$y");
+    seen = stdin.len();
+    let before = terminal.size().unwrap();
+    yinz.run_cli_action(CliAction::Resize {
+        resize: Resize::Decrease,
+        direction: Some(Direction::Right),
+        pane_id: Some(format!("terminal_{}", terminal.terminal_id())),
+    });
+    terminal.wait_for_size("resize without the mode", |cols, rows| {
+        (cols, rows) != before
+    });
+    terminal.output(b"\x1b[?2048h");
+    read_in_band_report(&terminal, &mut seen, "report on enabling the mode again");
     yinz.quit();
 }

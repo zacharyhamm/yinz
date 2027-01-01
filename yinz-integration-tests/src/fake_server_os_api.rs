@@ -57,7 +57,9 @@ impl NonBlockingClientSender {
 }
 
 /// The last resize each fake pty was told about, mirroring the real server's cache.
-type CachedResizes = Arc<Mutex<Option<BTreeMap<TerminalId, (u16, u16)>>>>;
+type CachedResizes = Arc<Mutex<Option<BTreeMap<TerminalId, CachedResize>>>>;
+/// Columns, rows and the pixel width and height, if they are known.
+type CachedResize = (u16, u16, Option<(u16, u16)>);
 
 #[derive(Clone, Default)]
 pub struct FakeServerOsApi {
@@ -171,12 +173,12 @@ impl TerminalIo for FakeServerOsApi {
         width_in_pixels: Option<u16>,
         height_in_pixels: Option<u16>,
     ) -> Result<()> {
-        self.shared_ptys
-            .set_pixel_size(id, width_in_pixels.zip(height_in_pixels));
+        let pixels = width_in_pixels.zip(height_in_pixels);
         if let Some(cached_resizes) = self.cached_resizes.lock().unwrap().as_mut() {
-            cached_resizes.insert(id, (cols, rows));
+            cached_resizes.insert(id, (cols, rows, pixels));
             return Ok(());
         }
+        self.shared_ptys.set_pixel_size(id, pixels);
         self.shared_ptys.set_size(id, cols, rows);
         Ok(())
     }
@@ -189,12 +191,13 @@ impl TerminalIo for FakeServerOsApi {
     fn apply_cached_resizes(&mut self) -> Vec<(TerminalId, u16, u16)> {
         let cached_resizes = self.cached_resizes.lock().unwrap().take();
         let cached_resizes = cached_resizes.unwrap_or_default();
-        for (terminal_id, (cols, rows)) in &cached_resizes {
+        for (terminal_id, (cols, rows, pixels)) in &cached_resizes {
+            self.shared_ptys.set_pixel_size(*terminal_id, *pixels);
             self.shared_ptys.set_size(*terminal_id, *cols, *rows);
         }
         cached_resizes
             .into_iter()
-            .map(|(terminal_id, (cols, rows))| (terminal_id, cols, rows))
+            .map(|(terminal_id, (cols, rows, _))| (terminal_id, cols, rows))
             .collect()
     }
     fn write_to_tty_stdin(&self, terminal_id: TerminalId, buf: &[u8]) -> Result<usize> {

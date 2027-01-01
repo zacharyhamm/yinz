@@ -348,6 +348,7 @@ impl Tab {
                     .send_to_screen(ScreenInstruction::RequestStateUpdateForPlugins)
                     .context("publish parsed program status")?;
             }
+            let report_owed = terminal_output.in_band_resize().is_report_owed();
             let messages_to_pty = terminal_output.drain_messages_to_pty();
             let agent_theme_updates = terminal_output.drain_agent_theme_updates();
             let forwarded_queries = terminal_output.drain_forwarded_queries();
@@ -374,6 +375,15 @@ impl Tab {
                     .send_to_pty_writer(PtyWriteInstruction::RetainAgentTheme(pid, event))
                     .context("send learned agent palette to supervisor")
                     .non_fatal();
+            }
+            // Ahead of the replies: a program may end its probing with a query that every terminal
+            // answers.
+            if report_owed && let Some(pane) = self.get_pane_with_id(PaneId::Terminal(pid)) {
+                pane.report_pty_size(
+                    pane.pty_size(*self.character_cell_size.borrow()),
+                    &self.senders,
+                )
+                .with_context(err_context)?;
             }
             for message in messages_to_pty {
                 self.write_to_pane_id_without_preprocessing(message, PaneId::Terminal(pid))

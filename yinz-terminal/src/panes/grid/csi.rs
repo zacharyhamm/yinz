@@ -479,6 +479,9 @@ impl Grid {
                     2031 => {
                         self.color_palette_notification_enabled = false;
                     },
+                    2048 => {
+                        self.in_band_resize.reset();
+                    },
                     _ => {},
                 };
             }
@@ -593,6 +596,9 @@ impl Grid {
                     2031 => {
                         self.color_palette_notification_enabled = true;
                     },
+                    2048 => {
+                        self.in_band_resize.enable();
+                    },
                     _ => {},
                 }
             }
@@ -629,6 +635,7 @@ impl Grid {
             2004 => self.bracketed_paste_mode,
             2026 => return 2, // Yinz synchronises its own frames.
             2031 => self.color_palette_notification_enabled,
+            2048 => self.in_band_resize.is_enabled(),
             _ => return 0,
         };
         if set {

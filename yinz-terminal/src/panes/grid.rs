@@ -65,6 +65,7 @@ use std::num::NonZeroU32;
 use std::ops::Range;
 use std::str;
 
+use yinz_types::in_band_resize::InBandResize;
 use yinz_types::pane_size::SizeInPixels;
 use yinz_types::position::Position;
 use yinz_types::style::Palette;
@@ -1040,6 +1041,7 @@ pub struct Grid {
     /// `ScreenInstruction::HostTerminalThemeChanged`) are pushed onto
     /// `pending_messages_to_pty` for this pane.
     color_palette_notification_enabled: bool,
+    in_band_resize: InBandResize,
     pub(crate) search_results: SearchResult,
     pending_clipboard_updates: Vec<String>,
     program_status_revision: u64,
@@ -1425,6 +1427,7 @@ impl Grid {
             mouse_tracking: MouseTracking::default(),
             focus_event_tracking: false,
             color_palette_notification_enabled: false,
+            in_band_resize: InBandResize::default(),
             frame_cell_size: character_cell_size.clone(),
             character_cell_size,
             search_results: Default::default(),
@@ -4355,6 +4358,10 @@ impl Grid {
     pub fn take_pending_messages_to_pty(&mut self) -> Vec<Vec<u8>> {
         std::mem::take(&mut self.pending_messages_to_pty)
     }
+    /// Mode 2048, which the PTY writer answers once the PTY has its size.
+    pub fn in_band_resize(&self) -> &InBandResize {
+        &self.in_band_resize
+    }
     pub fn take_pending_agent_theme_updates(
         &mut self,
     ) -> Vec<yinz_types::agent::theme::AgentThemeEvent> {
@@ -4510,6 +4517,7 @@ impl Grid {
         self.bracketed_paste_mode = false;
         self.insert_mode = false;
         self.color_palette_notification_enabled = false;
+        self.in_band_resize.reset();
         self.origin_mode = false;
         self.disable_linewrap = false;
         self.new_line_mode = false;

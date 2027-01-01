@@ -14,6 +14,7 @@ pub mod cli;
 pub mod codex_terminal_colors;
 pub mod diagnostics;
 pub mod envs;
+pub mod in_band_resize;
 pub mod json_bridge;
 pub mod pane_declaration;
 pub mod text;

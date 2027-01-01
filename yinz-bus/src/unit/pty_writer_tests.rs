@@ -50,6 +50,7 @@ struct MockServerOsApi {
     write_log: WriteLog,
     cached_resizes: CachedResizes,
     applied_resizes: Arc<Mutex<Vec<(TerminalId, u16, u16)>>>,
+    resizes_fail: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl MockServerOsApi {
@@ -59,6 +60,7 @@ impl MockServerOsApi {
             write_log: Arc::new(Mutex::new(Vec::new())),
             cached_resizes: Arc::new(Mutex::new(None)),
             applied_resizes: Arc::new(Mutex::new(Vec::new())),
+            resizes_fail: Default::default(),
         }
     }
     fn set_behavior(&self, terminal_id: TerminalId, behavior: WriteBehavior) {
@@ -101,6 +103,8 @@ impl TerminalIo for MockServerOsApi {
     ) -> Result<()> {
         if let Some(cached) = self.cached_resizes.lock().unwrap().as_mut() {
             cached.insert(id, (cols, rows));
+        } else if self.resizes_fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(anyhow!("simulated resize error"));
         } else {
             self.applied_resizes.lock().unwrap().push((id, cols, rows));
         }
@@ -110,6 +114,7 @@ impl TerminalIo for MockServerOsApi {
         *self.cached_resizes.lock().unwrap() = Some(BTreeMap::new());
     }
     fn apply_cached_resizes(&mut self) -> Vec<(TerminalId, u16, u16)> {
+        let fail = self.resizes_fail.load(std::sync::atomic::Ordering::SeqCst);
         let resizes: Vec<_> = self
             .cached_resizes
             .lock()
@@ -117,6 +122,7 @@ impl TerminalIo for MockServerOsApi {
             .take()
             .unwrap_or_default()
             .into_iter()
+            .filter(|_| !fail)
             .map(|(id, (cols, rows))| (id, cols, rows))
             .collect();
         self.applied_resizes.lock().unwrap().extend(&resizes);
@@ -935,4 +941,247 @@ fn layout_hint_outside_a_screen_turn_does_not_leave_the_writer_caching() {
         matches!(messages.as_slice(), [ResizePty(..)]),
         "{messages:?}"
     );
+}
+
+/// A running writer with one terminal whose program may use in-band resize.
+struct InBandSession {
+    mock: MockServerOsApi,
+    sender: SenderWithContext<PtyWriteInstruction>,
+    mode: yinz_types::in_band_resize::InBandResize,
+    /// Kept open, because the writer acknowledges placements.
+    _placements: channels::Receiver<(
+        crate::pty::PtyInstruction,
+        yinz_types::diagnostics::ErrorContext,
+    )>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl InBandSession {
+    const TERMINAL: TerminalId = TerminalId::new(1);
+
+    fn start() -> Self {
+        let mock = MockServerOsApi::new();
+        let (mut bus, sender) = make_test_bus(mock.clone());
+        let (pty_tx, placements) = channels::unbounded();
+        bus.senders.to_pty = Some(SenderWithContext::new(pty_tx));
+        Self {
+            mock,
+            sender,
+            _placements: placements,
+            mode: Default::default(),
+            worker: Some(std::thread::spawn(move || pty_writer_main(bus).unwrap())),
+        }
+    }
+
+    fn size(cols: u16, rows: u16) -> TerminalSize {
+        TerminalSize {
+            cols,
+            rows,
+            width_in_pixels: Some(cols * 8),
+            height_in_pixels: Some(rows * 20),
+        }
+    }
+
+    fn send(&self, instruction: PtyWriteInstruction) {
+        self.sender.send(instruction).unwrap();
+    }
+
+    fn report(&self, cols: u16, rows: u16) {
+        self.send(PtyWriteInstruction::ReportPtySize {
+            terminal_id: Self::TERMINAL,
+            size: Self::size(cols, rows),
+            in_band_resize: self.mode.downgrade(),
+        });
+    }
+
+    /// What `resize_pty!` sends for a pane with the mode on.
+    fn resize(&self, cols: u16, rows: u16) {
+        let size = Self::size(cols, rows);
+        self.send(PtyWriteInstruction::ResizePty(
+            Self::TERMINAL,
+            cols,
+            rows,
+            size.width_in_pixels,
+            size.height_in_pixels,
+        ));
+        self.report(cols, rows);
+    }
+
+    fn redraw(&self, cols: u16, rows: u16) {
+        let size = Self::size(cols, rows);
+        self.send(PtyWriteInstruction::RedrawPty(
+            Self::TERMINAL,
+            cols,
+            rows,
+            size.width_in_pixels,
+            size.height_in_pixels,
+        ));
+        self.report(cols, rows);
+    }
+
+    /// The reports since the last call, once the writer is done with all it was sent.
+    fn reports(&self) -> String {
+        let (completion, barrier) = tokio::sync::oneshot::channel();
+        self.send(PtyWriteInstruction::Write(
+            b"|".to_vec(),
+            Self::TERMINAL,
+            Some(NotificationEnd::new(completion)),
+        ));
+        assert!(barrier.blocking_recv().unwrap().error_message.is_none());
+        let written = self.mock.get_written_bytes(Self::TERMINAL);
+        self.mock.write_log.lock().unwrap().clear();
+        let written = String::from_utf8(written).unwrap();
+        written.strip_suffix('|').unwrap().to_owned()
+    }
+
+    fn fail_resizes(&self, fail: bool) {
+        self.mock
+            .resizes_fail
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Drop for InBandSession {
+    fn drop(&mut self) {
+        let _ = self.sender.send(PtyWriteInstruction::Exit);
+        let result = self.worker.take().unwrap().join();
+        if !std::thread::panicking() {
+            result.unwrap();
+        }
+    }
+}
+
+#[test]
+fn in_band_resize_batch_reports_only_its_last_size_after_applying_it() {
+    let session = InBandSession::start();
+    session.resize(80, 24);
+    assert_eq!(session.reports(), "", "the mode is off");
+    session.mode.enable();
+    session.report(80, 24);
+    assert_eq!(session.reports(), "\x1b[48;24;80;480;640t");
+
+    session.send(PtyWriteInstruction::StartCachingResizes);
+    session.resize(90, 25);
+    session.resize(100, 30);
+    assert_eq!(session.reports(), "", "the PTY does not have the size yet");
+    session.send(PtyWriteInstruction::ApplyCachedResizes);
+    assert_eq!(session.reports(), "\x1b[48;30;100;600;800t");
+
+    // A batch that ends where it started changes nothing.
+    session.send(PtyWriteInstruction::StartCachingResizes);
+    session.resize(90, 25);
+    session.resize(100, 30);
+    session.send(PtyWriteInstruction::ApplyCachedResizes);
+    assert_eq!(session.reports(), "");
+}
+
+#[test]
+fn in_band_resize_request_during_a_batch_waits_for_it() {
+    let session = InBandSession::start();
+    session.send(PtyWriteInstruction::StartCachingResizes);
+    session.resize(90, 25);
+    session.mode.enable();
+    session.report(90, 25);
+    assert_eq!(session.reports(), "");
+    session.send(PtyWriteInstruction::ApplyCachedResizes);
+    assert_eq!(session.reports(), "\x1b[48;25;90;500;720t");
+}
+
+#[test]
+fn in_band_resize_reset_or_closed_terminal_drops_the_waiting_report() {
+    for closed in [false, true] {
+        let mut session = InBandSession::start();
+        session.mode.enable();
+        session.resize(80, 24);
+        assert_eq!(session.reports(), "\x1b[48;24;80;480;640t");
+        session.send(PtyWriteInstruction::StartCachingResizes);
+        session.resize(90, 25);
+        assert_eq!(session.reports(), "");
+        if closed {
+            session.mode = Default::default();
+        } else {
+            session.mode.reset();
+        }
+        session.send(PtyWriteInstruction::ApplyCachedResizes);
+        assert_eq!(session.reports(), "");
+    }
+}
+
+#[test]
+fn in_band_resize_never_reports_the_size_that_forces_a_redraw() {
+    let session = InBandSession::start();
+    session.mode.enable();
+    session.resize(80, 24);
+    assert_eq!(session.reports(), "\x1b[48;24;80;480;640t");
+    session.redraw(80, 24);
+    assert_eq!(session.reports(), "");
+
+    session.send(PtyWriteInstruction::StartCachingResizes);
+    session.resize(70, 20);
+    session.redraw(70, 20);
+    session.resize(60, 20);
+    assert_eq!(session.reports(), "");
+    session.send(PtyWriteInstruction::ApplyCachedResizes);
+    assert_eq!(session.reports(), "\x1b[48;20;60;400;480t");
+    assert_eq!(
+        session.mock.applied_resizes.lock().unwrap()[1..],
+        [(79, 24), (80, 24), (70, 20), (69, 20), (70, 20), (60, 20)].map(|(cols, rows)| (
+            InBandSession::TERMINAL,
+            cols,
+            rows
+        ))
+    );
+}
+
+#[test]
+fn in_band_resize_reports_only_sizes_that_reached_the_pty() {
+    for batched in [false, true] {
+        let session = InBandSession::start();
+        session.mode.enable();
+        session.resize(80, 24);
+        assert_eq!(session.reports(), "\x1b[48;24;80;480;640t");
+        let resize = |cols, rows| {
+            if batched {
+                session.send(PtyWriteInstruction::StartCachingResizes);
+            }
+            session.resize(cols, rows);
+            if batched {
+                session.send(PtyWriteInstruction::ApplyCachedResizes);
+            }
+            session.reports()
+        };
+        // A collapsed pane's PTY keeps its size, which answers a new request.
+        assert_eq!(resize(80, 0), "");
+        session.mode.enable();
+        session.report(80, 0);
+        assert_eq!(session.reports(), "\x1b[48;24;80;480;640t");
+
+        session.fail_resizes(true);
+        assert_eq!(resize(90, 25), "");
+        session.fail_resizes(false);
+        assert_eq!(resize(90, 25), "\x1b[48;25;90;500;720t");
+    }
+}
+
+#[test]
+fn in_band_resize_reports_the_size_a_new_terminal_was_placed_at() {
+    let session = InBandSession::start();
+    // A closed pane leaves its size behind, and the next one with its ID starts collapsed.
+    session.resize(80, 24);
+    session.send(PtyWriteInstruction::StartCachingResizes);
+    session.send(PtyWriteInstruction::TerminalPlaced {
+        terminal_id: InBandSession::TERMINAL,
+        generation: 1,
+        placement: Some((
+            InBandSession::size(70, 1),
+            yinz_types::internal_ids::TabId::new(0),
+        )),
+    });
+    session.resize(70, 0);
+    session.send(PtyWriteInstruction::ApplyCachedResizes);
+    // The mode is shared with the writer, which must be done with the resizes before.
+    assert_eq!(session.reports(), "");
+    session.mode.enable();
+    session.report(70, 0);
+    assert_eq!(session.reports(), "\x1b[48;1;70;20;560t");
 }

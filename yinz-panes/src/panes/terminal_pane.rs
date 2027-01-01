@@ -318,6 +318,9 @@ impl TerminalPaneIo for TerminalPane {
     fn drain_messages_to_pty(&mut self) -> Vec<Vec<u8>> {
         self.grid.take_pending_messages_to_pty()
     }
+    fn in_band_resize(&self) -> &yinz_types::in_band_resize::InBandResize {
+        self.grid.in_band_resize()
+    }
     fn update_detected_agent_theme(
         &mut self,
         state: Option<yinz_types::agent::theme::DetectedAgentTheme>,

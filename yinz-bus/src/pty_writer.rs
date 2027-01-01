@@ -1,6 +1,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
+use yinz_types::in_band_resize::WeakInBandResize;
 use yinz_types::internal_ids::TerminalId;
+use yinz_types::pane_size::TerminalSize;
 
 use yinz_runtime::channels;
 use yinz_runtime::errors::prelude::*;
@@ -33,6 +35,13 @@ pub enum PtyWriteInstruction {
     RetainAgentTheme(TerminalId, yinz_types::agent::theme::AgentThemeEvent),
     RedrawPty(TerminalId, u16, u16, Option<u16>, Option<u16>),
     ResizePty(TerminalId, u16, u16, Option<u16>, Option<u16>),
+    /// Report the size to a program that asked for in-band resize, once the PTY has it.
+    ReportPtySize {
+        terminal_id: TerminalId,
+        /// The pane's size, for a PTY that this writer has not resized yet.
+        size: TerminalSize,
+        in_band_resize: WeakInBandResize,
+    },
     TerminalPlaced {
         terminal_id: TerminalId,
         generation: u64,
@@ -75,9 +84,114 @@ impl Drop for PendingWrite {
     }
 }
 
+type PendingWrites = HashMap<TerminalId, VecDeque<PendingWrite>>;
+
+fn queue_write(
+    pending: &mut PendingWrites,
+    terminal_id: TerminalId,
+    bytes: Vec<u8>,
+    mut completion: Option<NotificationEnd>,
+) {
+    let queue = pending.entry(terminal_id).or_default();
+    let queued: usize = queue
+        .iter()
+        .map(|w| w.bytes.len().saturating_sub(w.offset))
+        .sum();
+    if queued + bytes.len() > MAX_PENDING_BYTES {
+        log::error!(
+            "dropping write buffer for terminal {} \
+             ({} + {} bytes exceeds {} limit)",
+            terminal_id,
+            queued,
+            bytes.len(),
+            MAX_PENDING_BYTES,
+        );
+        let error = "PTY write queue overflow".to_owned();
+        for write in queue.iter_mut() {
+            write.fail(&error);
+        }
+        if let Some(completion) = &mut completion {
+            completion.set_error_message(error.clone());
+        }
+        queue.clear();
+    } else {
+        queue.push_back(PendingWrite {
+            bytes,
+            offset: 0,
+            _completion: completion.take_if(|completion| !completion.completes_when_queued()),
+        });
+        // Interactive input is answered here: its client must not wait for a
+        // program to read.
+        drop(completion);
+    }
+}
+
+/// The sizes that PTYs really have, and the in-band reports waiting for a resize batch.
+#[derive(Default)]
+struct PtySizes {
+    /// `None` after a failed resize. A terminal that an earlier server sized has no entry.
+    applied: HashMap<TerminalId, Option<TerminalSize>>,
+    batched: HashMap<TerminalId, TerminalSize>,
+    reports: HashMap<TerminalId, (TerminalSize, WeakInBandResize)>,
+}
+
+impl PtySizes {
+    fn record(&mut self, terminal_id: TerminalId, size: TerminalSize, succeeded: bool) {
+        // A collapsed pane's PTY keeps the size it had.
+        if size.is_positive() {
+            self.applied.insert(terminal_id, succeeded.then_some(size));
+        }
+    }
+
+    /// A new PTY starts with the size it was placed at, unless a resize came first.
+    fn placed(&mut self, placement: &crate::pty::PtyInstruction) {
+        use crate::pty::PtyInstruction;
+        use crate::route::ManagedPlacementDecision;
+        let (terminal_id, size) = match placement {
+            PtyInstruction::TerminalPlaced {
+                terminal_id,
+                placement: Some((size, _)),
+                ..
+            }
+            | PtyInstruction::ManagedTerminalPlaced {
+                terminal_id,
+                decision: ManagedPlacementDecision::Accepted { size, .. },
+                ..
+            } => (*terminal_id, *size),
+            _ => return,
+        };
+        let applied = self.applied.entry(terminal_id).or_default();
+        *applied = applied.or(Some(size));
+    }
+
+    fn apply_batch(&mut self, os_input: &mut dyn crate::os_input_output::ServerOsApi) {
+        let applied = os_input.apply_cached_resizes();
+        for (terminal_id, size) in std::mem::take(&mut self.batched) {
+            let succeeded = applied.contains(&(terminal_id, size.cols, size.rows));
+            self.record(terminal_id, size, succeeded);
+        }
+    }
+
+    fn send_reports(&mut self, pending: &mut PendingWrites) {
+        for (terminal_id, (requested, in_band_resize)) in self.reports.drain() {
+            let size = match self.applied.get(&terminal_id) {
+                Some(applied) => *applied,
+                None => Some(requested),
+            };
+            if let Some(size) = size
+                && let Some(in_band_resize) = in_band_resize.upgrade()
+                && let Some(report) = in_band_resize.report(size)
+            {
+                queue_write(pending, terminal_id, report, None);
+            }
+        }
+    }
+}
+
 pub fn pty_writer_main(bus: Bus<PtyWriteInstruction>) -> Result<()> {
     let err_context = || "failed to write to pty".to_string();
-    let mut pending: HashMap<TerminalId, VecDeque<PendingWrite>> = HashMap::new();
+    let mut pending = PendingWrites::new();
+    let mut sizes = PtySizes::default();
     let mut caching = false;
     let mut placements = Vec::new();
     let mut migration_barriers: Vec<(
@@ -129,40 +243,8 @@ pub fn pty_writer_main(bus: Bus<PtyWriteInstruction>) -> Result<()> {
                         })
                         .context("acknowledge cancelled startup writes")?;
                 },
-                PtyWriteInstruction::Write(bytes, terminal_id, mut completion) => {
-                    let queue = pending.entry(terminal_id).or_default();
-                    let queued: usize = queue
-                        .iter()
-                        .map(|w| w.bytes.len().saturating_sub(w.offset))
-                        .sum();
-                    if queued + bytes.len() > MAX_PENDING_BYTES {
-                        log::error!(
-                            "dropping write buffer for terminal {} \
-                             ({} + {} bytes exceeds {} limit)",
-                            terminal_id,
-                            queued,
-                            bytes.len(),
-                            MAX_PENDING_BYTES,
-                        );
-                        let error = "PTY write queue overflow".to_owned();
-                        for write in queue.iter_mut() {
-                            write.fail(&error);
-                        }
-                        if let Some(completion) = &mut completion {
-                            completion.set_error_message(error.clone());
-                        }
-                        queue.clear();
-                    } else {
-                        queue.push_back(PendingWrite {
-                            bytes,
-                            offset: 0,
-                            _completion: completion
-                                .take_if(|completion| !completion.completes_when_queued()),
-                        });
-                        // Interactive input is answered here: its client must not wait for a
-                        // program to read.
-                        drop(completion);
-                    }
+                PtyWriteInstruction::Write(bytes, terminal_id, completion) => {
+                    queue_write(&mut pending, terminal_id, bytes, completion);
                 },
                 PtyWriteInstruction::ResizePty(
                     terminal_id,
@@ -180,21 +262,46 @@ pub fn pty_writer_main(bus: Bus<PtyWriteInstruction>) -> Result<()> {
                             height_in_pixels,
                         )
                         .with_context(err_context);
+                    let size = TerminalSize {
+                        cols: columns,
+                        rows,
+                        width_in_pixels,
+                        height_in_pixels,
+                    };
+                    if caching {
+                        sizes.batched.insert(terminal_id, size);
+                    } else {
+                        sizes.record(terminal_id, size, resize_result.is_ok());
+                    }
                     resize_result.non_fatal();
+                },
+                PtyWriteInstruction::ReportPtySize {
+                    terminal_id,
+                    size,
+                    in_band_resize,
+                } => {
+                    sizes.reports.insert(terminal_id, (size, in_band_resize));
                 },
                 PtyWriteInstruction::RedrawPty(id, cols, rows, width, height) => {
                     if caching {
-                        os_input.apply_cached_resizes();
+                        sizes.apply_batch(os_input);
                     }
                     let nudge = if cols == 1 { 2 } else { cols.saturating_sub(1) };
                     os_input
                         .set_terminal_size_using_terminal_id(id, nudge, rows, None, None)
                         .context("nudge pane size for redraw")
                         .non_fatal();
-                    os_input
+                    let restored = os_input
                         .set_terminal_size_using_terminal_id(id, cols, rows, width, height)
-                        .context("restore pane size after redraw")
-                        .non_fatal();
+                        .context("restore pane size after redraw");
+                    let size = TerminalSize {
+                        cols,
+                        rows,
+                        width_in_pixels: width,
+                        height_in_pixels: height,
+                    };
+                    sizes.record(id, size, restored.is_ok());
+                    restored.non_fatal();
                     if caching {
                         os_input.cache_resizes();
                     }
@@ -210,6 +317,8 @@ pub fn pty_writer_main(bus: Bus<PtyWriteInstruction>) -> Result<()> {
                     generation,
                     decision,
                 } => {
+                    // The ID may have belonged to a closed pane.
+                    sizes.applied.remove(&terminal_id);
                     placements.push(crate::pty::PtyInstruction::ManagedTerminalPlaced {
                         terminal_id,
                         generation,
@@ -221,6 +330,8 @@ pub fn pty_writer_main(bus: Bus<PtyWriteInstruction>) -> Result<()> {
                     generation,
                     placement,
                 } => {
+                    // The ID may have belonged to a closed pane.
+                    sizes.applied.remove(&terminal_id);
                     placements.push(crate::pty::PtyInstruction::TerminalPlaced {
                         terminal_id,
                         generation,
@@ -242,7 +353,7 @@ pub fn pty_writer_main(bus: Bus<PtyWriteInstruction>) -> Result<()> {
                     caching = true;
                 },
                 PtyWriteInstruction::ApplyCachedResizes => {
-                    os_input.apply_cached_resizes();
+                    sizes.apply_batch(os_input);
                     caching = false;
                 },
                 PtyWriteInstruction::Exit => {
@@ -253,10 +364,12 @@ pub fn pty_writer_main(bus: Bus<PtyWriteInstruction>) -> Result<()> {
 
         if !caching {
             for placement in placements.drain(..) {
+                sizes.placed(&placement);
                 bus.senders
                     .send_to_pty(placement)
                     .context("acknowledge terminal placement after resizing")?;
             }
+            sizes.send_reports(&mut pending);
         }
 
         // Drain pending writes — one pass across all terminals.

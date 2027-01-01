@@ -972,6 +972,16 @@ impl FakePtyHandle {
         })
     }
 
+    /// The report of in-band resize (mode 2048) that matches the PTY's window size.
+    pub fn in_band_size_report(&self) -> Option<Vec<u8>> {
+        self.shared_ptys.read(|registry| {
+            let terminal = registry.fake_pty_states.get(&self.terminal_id)?;
+            let (cols, rows) = terminal.size?;
+            let (width, height) = terminal.pixel_size.unwrap_or_default();
+            Some(format!("\x1b[48;{rows};{cols};{height};{width}t").into_bytes())
+        })
+    }
+
     pub fn size_history(&self) -> Vec<(u16, u16)> {
         self.shared_ptys.read(|fake_pty_registry| {
             fake_pty_registry

@@ -1417,6 +1417,7 @@ mod crop_to_size;
 mod highlights;
 mod host_capabilities;
 mod hyperlinks;
+mod in_band_resize;
 mod kitty_animation;
 mod kitty_graphics;
 mod kitty_properties;

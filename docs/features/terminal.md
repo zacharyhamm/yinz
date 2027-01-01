@@ -113,6 +113,8 @@ URLs in visible text. Check the address if a program split it across lines.
 - Shells and fullscreen programs can use scrollback, alternate screens,
   truecolor, styled underlines, cursor styles, mouse reporting and
   synchronized output. Enhanced keyboard reporting depends on the client.
+- Programs that enable in-band resize (mode 2048) read their pane's new size
+  from their input. The pixel size is 0 until Yinz knows the cell size.
 - For inline images, programs can use Kitty graphics or Sixel. A native
   window negotiates support with the server. In a traditional terminal,
   the outer emulator's capabilities matter too.
