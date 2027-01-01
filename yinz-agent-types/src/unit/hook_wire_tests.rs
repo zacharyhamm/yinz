@@ -120,6 +120,18 @@ fn a_repeated_known_key_is_rejected_at_text_ingress() {
 }
 
 #[test]
+fn repeated_session_usage_does_not_mask_duplicate_control_fields() {
+    let fields = r#""session_usage":null,"session_usage":{"total_tokens":1},"session_usage":{"total_tokens":2}"#;
+    let text = format!(r#"{{"hook_event_name":"Stop",{fields},"session_id":"a"}}"#);
+    let hook = AgentHook::from_json(&text).unwrap();
+    assert!(hook.session_usage().is_none());
+    assert_eq!(hook.session_id(), "a");
+    let duplicate =
+        format!(r#"{{"hook_event_name":"Stop",{fields},"session_id":"a","session_id":"b"}}"#);
+    assert!(AgentHook::from_json(&duplicate).is_err());
+}
+
+#[test]
 fn values_deserialize_as_text_does() {
     for fixture in fixtures() {
         let flat = serde_json::from_value::<HookEvent>(fixture.flat.clone())

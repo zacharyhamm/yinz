@@ -5,8 +5,8 @@
 //! `Deserialize` delegate to it, so every JSON serializer reads and writes
 //! exactly the bytes the flat struct does: its key order, its explicit `null`s for the fields it
 //! always writes, its skipped defaults, the `tool_call_id` and `isError` input aliases, unknown
-//! keys dropped, a repeated known key rejected as a duplicate field, and serde's own error text
-//! and positions. Deserializing gives the canonical model of what the flat struct read: the
+//! keys dropped, repeated control fields rejected and repeated usage discarded. Serde reports errors
+//! with positions. Deserializing gives the canonical model of what the flat struct read: the
 //! model [`AgentHook::from_flat`] builds from the JSON the flat struct writes.
 //!
 //! - Text ingress is [`AgentHook::from_json`], which parses the text once.
@@ -26,6 +26,10 @@ use super::hook_model::{
     ToolPayload,
 };
 use super::CapturedMessage;
+use serde::de::{
+    value::{MapAccessDeserializer, SeqAccessDeserializer},
+    DeserializeSeed, IgnoredAny, IntoDeserializer, MapAccess, SeqAccess, Visitor,
+};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
@@ -289,19 +293,81 @@ impl Serialize for AgentHook {
     }
 }
 
+// Keep serde's duplicate checks for control fields. Only telemetry may fail independently.
+struct HookFields<M> {
+    map: M,
+    seen_usage: bool,
+    duplicate_usage: bool,
+}
+
+impl<'de, M: MapAccess<'de>> MapAccess<'de> for &mut HookFields<M> {
+    type Error = M::Error;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, Self::Error> {
+        while let Some(key) = self.map.next_key::<String>()? {
+            if key == "session_usage" {
+                if self.seen_usage {
+                    self.map.next_value::<IgnoredAny>()?;
+                    self.duplicate_usage = true;
+                    continue;
+                }
+                self.seen_usage = true;
+            }
+            return seed.deserialize(key.into_deserializer()).map(Some);
+        }
+        Ok(None)
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.map.next_value_seed(seed)
+    }
+}
+
+struct HookVisitor;
+
+impl<'de> Visitor<'de> for HookVisitor {
+    type Value = AgentHook;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("struct HookEvent")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<AgentHook, M::Error> {
+        let mut fields = HookFields {
+            map,
+            seen_usage: false,
+            duplicate_usage: false,
+        };
+        let mut event = HookEvent::deserialize(MapAccessDeserializer::new(&mut fields))?;
+        if fields.duplicate_usage {
+            event.session_usage = None;
+        }
+        Ok(AgentHook::from(&event))
+    }
+
+    fn visit_seq<S: SeqAccess<'de>>(self, seq: S) -> Result<AgentHook, S::Error> {
+        HookEvent::deserialize(SeqAccessDeserializer::new(seq)).map(|event| AgentHook::from(&event))
+    }
+}
+
 impl<'de> Deserialize<'de> for AgentHook {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        HookEvent::deserialize(deserializer).map(|event| AgentHook::from(&event))
+        deserializer.deserialize_struct("HookEvent", &[], HookVisitor)
     }
 }
 
 impl AgentHook {
     /// The one text-ingress parser: flat hook JSON into the model, parsed once.
     ///
-    /// Accepts and rejects exactly what the flat struct does, with serde's own error, so a
-    /// caller can still report its line and column.
+    /// Repeated usage invalidates only the snapshot. Other errors retain their line and column.
     pub fn from_json(json: &str) -> serde_json::Result<AgentHook> {
-        serde_json::from_str::<HookEvent>(json).map(|event| AgentHook::from(&event))
+        serde_json::from_str(json)
     }
 
     /// The canonical hook named `hook_event_name` and carrying nothing else: what parsing

@@ -69,7 +69,7 @@
 //!
 //! The boundary is stated for an already-parsed object, not for hook text. Parsing text into a
 //! `Map` keeps the last of a repeated key, while [`AgentHook::from_json`] rejects a repeated
-//! known key as a duplicate field. Text ingress therefore uses `from_json`, never `from_flat`.
+//! known key except session_usage, where repetition discards the snapshot.
 //!
 //! Rejections name the field and never quote its value: hook values are attacker-influenced
 //! and may hold secrets.

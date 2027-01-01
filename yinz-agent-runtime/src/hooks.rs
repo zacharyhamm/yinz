@@ -66,8 +66,8 @@ pub fn parse_hook_event(kind: &str, json: String) -> serde_json::Result<(AgentHo
     if let Some(capture) = &capture {
         event.tool_mut().tool_capture = HookField::Set(capture.clone().into());
     }
-    let mut raw: Value = match serde_json::from_str(&json) {
-        Ok(value) => value,
+    let (mut raw, recovered) = match serde_json::from_str::<Value>(&json) {
+        Ok(value) => (value, false),
         Err(error) => {
             // A price such as 1e400 can pass the hook parser but exceed Value's range.
             let mut fields: std::collections::BTreeMap<String, &serde_json::value::RawValue> =
@@ -75,16 +75,20 @@ pub fn parse_hook_event(kind: &str, json: String) -> serde_json::Result<(AgentHo
             if fields.remove("session_usage").is_none() {
                 return Err(error);
             }
-            let mut value = serde_json::to_value(fields)?;
-            if let Some(usage) = event.session_usage() {
-                value["session_usage"] = serde_json::to_value(usage)?;
-            }
-            json = serde_json::to_string(&value)?;
-            value
+            (serde_json::to_value(fields)?, true)
         },
     };
-    if capture.is_some() || raw.get("tool_capture").is_some() {
+    let write_capture = capture.is_some() || raw.get("tool_capture").is_some();
+    if write_capture {
         raw["tool_capture"] = serde_json::to_value(&capture)?;
+    }
+    if recovered || write_capture {
+        // Value keeps the last duplicate key, which can revive rejected counts or prices.
+        if let Some(usage) = event.session_usage() {
+            raw["session_usage"] = serde_json::to_value(usage)?;
+        } else if let Some(fields) = raw.as_object_mut() {
+            fields.remove("session_usage");
+        }
         json = serde_json::to_string(&raw)?;
     }
     if kind == "codex" {

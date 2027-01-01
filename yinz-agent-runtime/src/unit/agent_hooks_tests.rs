@@ -1472,6 +1472,43 @@ fn session_usage_survives_forwarding_and_broadcast_pruning() {
 }
 
 #[test]
+fn session_usage_duplicates_do_not_change_stop_or_revive_rejected_values() {
+    for (fields, total) in [
+        (
+            r#""session_usage":{"total_tokens":1},"session_usage":{"total_tokens":2}"#,
+            None,
+        ),
+        (
+            r#""session_usage":{"total_tokens":1,"total_tokens":2}"#,
+            None,
+        ),
+        (
+            r#""session_usage":{"total_tokens":7,"cost":{"micros":-1,"micros":20,"currency":"USD","estimated":true}}"#,
+            Some(7),
+        ),
+    ] {
+        for capture in ["", r#""tool_capture":null,"#] {
+            let raw =
+                format!(r#"{{"hook_event_name":"Stop","session_id":"demo-42",{capture}{fields}}}"#);
+            let (hook, raw) = parse_hook_event("demo-agent", raw).unwrap();
+            assert_eq!(hook.session_usage().map(|u| u.total_tokens), total);
+            assert!(hook.session_usage().is_none_or(|u| u.cost.is_none()));
+            let actions = hook_report_actions(
+                "demo-agent",
+                yinz_types::data::PaneId::Terminal(yinz_types::internal_ids::TerminalId::new(7)),
+                &hook,
+                raw,
+            );
+            let [Action::SetPaneAgent { .. }, Action::AgentEvent(event)] = &actions[..] else {
+                panic!("{actions:?}")
+            };
+            assert_eq!(event.state, Some(AgentState::Idle));
+            assert_eq!(event.session_usage().as_ref(), hook.session_usage());
+        }
+    }
+}
+
+#[test]
 fn session_usage_extreme_price_does_not_block_stop() {
     let raw = r#"{"hook_event_name":"Stop","session_id":"root","extra":true,"session_usage":{"total_tokens":7,"cost":{"micros":1e400,"currency":"USD","estimated":true}}}"#;
     let (hook, forwarded) = parse_hook_event("demo-agent", raw.into()).unwrap();
