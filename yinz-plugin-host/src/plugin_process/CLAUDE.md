@@ -5,10 +5,15 @@ capabilities and limits. Apply supervision and permission checks to every runner
 
 ## Host authority
 
-Route all guest commands through `yinz_exports::run_plugin_command`. The
-host supplies server metadata before initialization. Preserve the initiating
-client across commands and callbacks, even on shared instances. Never
-substitute the instance's map owner.
+The host supplies server metadata before initialization. Route guest commands
+through `dispatch_scoped` to preserve the initiating client across commands
+and callbacks, even on shared instances. Never substitute the instance's
+map owner.
+
+`dispatch_scoped` calls `dispatch_command`, which routes
+`RequestPluginPermissions` to the coordinator shared by the parent and its
+workers. It passes other commands to `yinz_exports::run_guest_command`.
+`yinz_exports::run_plugin_command` is test-only.
 
 Manifest parents and workers share the prepared manifest's fixed grants,
 including an empty set. Complete requests privately in FIFO order without

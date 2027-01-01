@@ -2439,8 +2439,7 @@ and offset without querying. The subject may have disconnected. Handle
 disconnect errors on deferred queries too.
 
 Events queued during load, including a requested snapshot, precede palette
-messages queued during that load. An instance awaiting permission can still
-serve the palette before receiving those events.
+messages queued during that load.
 
 `ListClients` requires `ReadApplicationState` and captures `timezone` before
 process enrichment. Palette discovery, refresh and execution include the

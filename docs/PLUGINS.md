@@ -125,7 +125,7 @@ or `plugins log`.
 
 | Field | Meaning |
 |---|---|
-| `state` | `loading`, `awaiting_permission`, `running` or `failed`. A running plugin can still be initializing |
+| `state` | `loading`, `running` or `failed`. A running plugin can still be initializing. Yinz retains `awaiting_permission` only for compatibility with older servers |
 | `pane` | `true`, `false` for headless or `null` pending declaration |
 | `latest_error` | Up to 8 KiB, with `[elided]` for omitted text |
 | `runner_name`, `runner_version`, `protocol_version` | Handshake details when available copies agree. A failed copy can leave others running |

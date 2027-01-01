@@ -55,7 +55,8 @@ well as the responding session. A healthy HTTP listener can return
   plugin finishes loading and publishes a nonempty site. The listener
   allows 60 active seconds to publish and retries after 1, 5 and 30
   seconds. A minute of readiness restores the retry budget. Check the
-  local session for a pending permission prompt.
+  **Application** line in `yinz web status` for publication errors. Read
+  the configured plugin's log with `yinz --session SESSION plugins log web`.
 - **Failed.** Check permissions, the local log and installed frontend
   under `plugins/builtins/web/static/`. After correcting the cause,
   reload the plugin. A deliberately stopped plugin needs `start`.
