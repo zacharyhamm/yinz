@@ -309,18 +309,33 @@ fn git_install_update_pinning_offline_and_failed_update() {
 
 #[test]
 fn failed_tag_installs_recover_through_install_and_update_and_stay_pinned() {
-    let remote = Remote::new();
     let cancel = AtomicBool::new(false);
     for update in [false, true] {
+        let mut remote = Remote::new();
         let data = tempfile::tempdir().unwrap();
-        let name = format!("late-{update}");
-        let plugin = remote.plugin(Some(GitRevision::Tag(name.clone())));
-        assert!(install(data.path(), &plugin, &[], false, &cancel).is_err());
+        let plugin = remote.plugin(Some(GitRevision::Tag("late".into())));
+        let error = install(data.path(), &plugin, &[], false, &cancel).unwrap_err();
+        assert!(
+            error.to_string().contains("Git rev-parse failed"),
+            "{error:#}"
+        );
         assert!(status(data.path(), &plugin).unwrap().is_none());
-        fixture_git(remote.directory.path(), &["tag", &name]);
+
+        // Fetch from the same repository without a second daemon connection.
+        remote.stop();
+        let source = remote.directory.path();
+        fixture_git(
+            &installation(data.path(), &plugin).join("repository.git"),
+            &["remote", "set-url", "origin", source.to_str().unwrap()],
+        );
+        fixture_git(source, &["tag", "late"]);
         let installed = install(data.path(), &plugin, &[], update, &cancel).unwrap();
-        remote.commit(&format!("(define changed \"{name}\")\n"));
-        fixture_git(remote.directory.path(), &["tag", "-f", &name]);
+        assert_eq!(
+            installed.commit,
+            Some(fixture_git(source, &["rev-parse", "late"]))
+        );
+        remote.commit("(define changed #t)\n");
+        fixture_git(source, &["tag", "-f", "late"]);
         for update in [false, true] {
             assert_eq!(
                 install(data.path(), &plugin, &[], update, &cancel).unwrap(),
