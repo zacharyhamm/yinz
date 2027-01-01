@@ -96,8 +96,15 @@ impl AgentController {
             && !hook.is_worker()
             && !matches!(report.state, AgentReportState::Unchanged)
             && match hook.hook_event_name() {
-                "SessionStart" | "UserPromptSubmit" | "PreInvocation" | "PreToolUse"
-                | "Notification" | "Elicitation" | "PermissionRequest" => false,
+                "SessionStart" | "UserPromptSubmit" | "PreInvocation" => false,
+                "PreToolUse" | "Notification" | "Elicitation" | "PermissionRequest"
+                    if self.claude.permission_waits.contains_key(&pane_id)
+                        || self.agent_controls.iter().any(|pending| {
+                            pending.pane == pane_id && pending.active_or_writing()
+                        }) =>
+                {
+                    false
+                },
                 "SessionEnd" | "Stop" | "StopFailure" | "Interrupt" => true,
                 _ => self.agent_lifecycle.contains_key(&pane_id),
             }

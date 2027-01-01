@@ -24634,14 +24634,16 @@ fn session_usage_tracks_only_the_live_plugin_conversation() {
         json!({"session_id":"one","session_usage":{
         "total_tokens":1,"cost":{"micros":1,"currency":"USD","estimated":false}}}),
     );
+    let delayed = |fields| (with_fields(&stale, fields), priced.session_usage().cloned());
     let mut published = vec![];
     for (event, expected) in [
         (priced.clone(), priced.session_usage().cloned()),
-        (stale.clone(), priced.session_usage().cloned()),
-        (
-            with_fields(&stale, json!({"hook_event_name":"PostToolUse"})),
-            priced.session_usage().cloned(),
-        ),
+        delayed(json!({"hook_event_name":"Stop"})),
+        delayed(json!({"hook_event_name":"PostToolUse"})),
+        delayed(json!({"hook_event_name":"PreToolUse"})),
+        delayed(json!({"hook_event_name":"Elicitation"})),
+        delayed(json!({"hook_event_name":"PermissionRequest"})),
+        delayed(json!({"hook_event_name":"Notification","notification_type":"elicitation_dialog"})),
         (replacement(&usage(20)), expected),
         (with_fields(&start("one"), json!({"source":"resume"})), None),
     ] {
