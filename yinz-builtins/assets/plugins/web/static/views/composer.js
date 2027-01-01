@@ -86,8 +86,10 @@ function Marked({ text, words }) {
  * A long prompt is listed by a preview, and choosing it loads the rest. Both requests belong
  * to the picker: closing its sheet or inspector tab, or switching agents, aborts them. Rows are
  * keyed by prompt, so an answer cannot put another one under a press or the focus.
+ * `target` is set where its prompt box stays in reach: text put there while a prompt loads
+ * withdraws the choice, as a new filter does.
  */
-export function PromptsPicker({ env, onPick, autofocus = true }) {
+export function PromptsPicker({ env, target = null, onPick, autofocus = true }) {
   // `query` is the filter that `error`, or else `prompts`, answers. `newest` is the last
   // unfiltered answer, which a search must not discard. `more` tells of older matches.
   const [state, setState] = useState({ query: null, prompts: [], newest: [], more: false, error: null });
@@ -96,10 +98,14 @@ export function PromptsPicker({ env, onPick, autofocus = true }) {
   const [chosen, setChosen] = useState(null);
   const input = useRef(null);
   const list = useRef(null);
+  // The prompt that loads: { controller, draft }, with the draft it was chosen over.
   const reading = useRef(null);
   // The agent can start a new conversation while a prompt loads.
   const picked = useRef(onPick);
   picked.current = onPick;
+  const box = useRef(target);
+  box.current = target;
+  const boxText = () => box.current ? env.submissions.get(box.current).draft : '';
   const query = filter.trim();
   const words = useMemo(() => wordsOf(query), [query]);
   const loading = state.query !== query;
@@ -119,7 +125,14 @@ export function PromptsPicker({ env, onPick, autofocus = true }) {
     if (!query) read();
     return () => { clearTimeout(timer); controller.abort(); };
   }, [query]);
-  useEffect(() => () => reading.current?.abort(), []);
+  useEffect(() => {
+    // Sending empties the box, which leaves nothing that the prompt could overwrite.
+    const unsubscribe = env.submissions.subscribe(() => {
+      const text = boxText();
+      if (reading.current && text.trim() && text !== reading.current.draft) withdraw();
+    });
+    return () => { unsubscribe(); reading.current?.controller.abort(); };
+  }, []);
   const shown = useMemo(() => {
     if (!loading && !state.error) return state.prompts;
     const newest = new Set(state.newest.map((p) => p.id));
@@ -130,22 +143,28 @@ export function PromptsPicker({ env, onPick, autofocus = true }) {
     });
   }, [query, state]);
 
+  function withdraw() {
+    reading.current?.controller.abort();
+    reading.current = null;
+    setChosen(null);
+  }
   function change(value) {
-    setChosen((last) => last?.error ? null : last);
+    withdraw();
     setFilter(value);
   }
   async function choose(prompt) {
     if (chosen?.id === prompt.id && !chosen.error) return;
-    reading.current?.abort();
+    withdraw();
     if (typeof prompt.text === 'string') {
       onPick(prompt.text);
       return;
     }
     const controller = new AbortController();
-    reading.current = controller;
+    reading.current = { controller, draft: boxText() };
     setChosen({ id: prompt.id });
     const r = await env.api.get(`/api/prompts/text?id=${encodeURIComponent(prompt.id)}`, { signal: controller.signal });
     if (controller.signal.aborted) return;
+    reading.current = null;
     if (r.ok && typeof r.data?.text === 'string') {
       setChosen(null);
       picked.current(r.data.text);
@@ -207,20 +226,11 @@ function PromptsSheet({ env, onPick, onClose, autofocus }) {
   <//>`;
 }
 
-// The draft that a past prompt last replaced: { key, draft, text }. Undo can bring it back
-// while the box still holds that prompt as it was.
-let replaced = null;
-
 /** Put a past prompt in the target's prompt box in place of the draft. */
 export function replaceDraft(env, target, text) {
   if (!target) return;
   insertedAt = performance.now();
-  const key = targetKey(target);
-  const draft = env.submissions.get(target)?.draft ?? '';
-  // Trying one prompt after another keeps the user's own text.
-  const own = replaced?.key === key && replaced.text === draft ? replaced.draft : draft;
-  replaced = own.trim() && own !== text ? { key, draft: own, text } : null;
-  env.submissions.setDraft(target, text);
+  env.submissions.replaceDraft(target, text);
 }
 
 /**
@@ -399,10 +409,8 @@ export function Composer({ env, live, target, enabled, onTargetChanged, desktop 
     onEdit?.();
   }
   function undoReplace(event) {
-    const { draft: own } = replaced;
-    replaced = null;
     insertedAt = performance.now();
-    env.submissions.setDraft(target, own);
+    env.submissions.undoReplace(target);
     onEdit?.();
     if (!tapped(event)) document.getElementById('composer-input')?.focus({ preventScroll: true });
   }
@@ -440,7 +448,7 @@ export function Composer({ env, live, target, enabled, onTargetChanged, desktop 
       : refusal.draft !== draft || refusal.reason !== sendProblem ? null
         : sending ? `This message is not sent yet. Press ${sendKey} again when the last one is delivered.`
           : `Not sent. ${sendProblem}`;
-  const undo = !note && !blocked && replaced && replaced.key === targetKey(target) && replaced.text === draft;
+  const undo = !note && !blocked && !!rec.replaced;
   // A failed attempt's own text returns to a blank box. Beside newer text it stays here.
   const failure = view.state === 'incompatible' || (rec?.pending && !rec.lastFailure?.text) ? null : rec?.lastFailure;
   const refused = failure?.text ? html`<p class="hint">This message was not sent. It is kept here because the prompt box has newer text.</p>

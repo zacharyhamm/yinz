@@ -87,14 +87,28 @@ export function promptProblem(text) {
   return null;
 }
 
-/** `moved` marks a draft that followed the pane to a conversation it was not written for. */
+/**
+ * `moved` marks a draft that followed the pane to a conversation it was not written for.
+ * `replaced` is { draft, text } while the box holds the past prompt `text` as it was chosen in
+ * place of the user's own `draft`. An attempt to send that prompt keeps it as its own.
+ */
 function emptyRecord(target) {
-  return { v: RECORD_VERSION, target: targetOf(target), draft: '', moved: false, pending: null, lastFailure: null, incompatible: null, adopted: null };
+  return { v: RECORD_VERSION, target: targetOf(target), draft: '', moved: false, replaced: null, pending: null, lastFailure: null, incompatible: null, adopted: null };
 }
 
-/** The draft once an undelivered attempt comes back: only a blank one takes the text. */
-function returned(text, draft) {
-  return draft.trim() ? draft : text;
+/**
+ * An undelivered attempt comes back to `rec`: only a blank draft takes its text, and with it
+ * the draft that the text had replaced.
+ */
+function takeBack(rec, { text, replaced }) {
+  if (rec.draft.trim()) return;
+  rec.draft = text;
+  rec.replaced = replaced ?? null;
+}
+
+/** A stored `replaced` that belongs to `text`, or null. */
+function storedReplaced(raw, text) {
+  return typeof raw?.draft === 'string' && raw.draft.trim() && raw.text === text ? { draft: raw.draft, text } : null;
 }
 
 /** Texts on their own lines, oldest first, without blanks and repeats. */
@@ -117,6 +131,7 @@ function normalize(raw, target) {
   const rec = emptyRecord(target);
   rec.draft = typeof raw.draft === 'string' ? raw.draft : '';
   rec.moved = raw.moved === true && rec.draft.trim() !== '';
+  rec.replaced = storedReplaced(raw.replaced, rec.draft);
   const p = raw.pending;
   if (p && typeof p === 'object' && typeof p.submission_id === 'string' && typeof p.text === 'string') {
     rec.pending = {
@@ -128,10 +143,11 @@ function normalize(raw, target) {
       created_ms: Number.isFinite(p.created_ms) ? p.created_ms : null,
       message: typeof p.message === 'string' ? p.message : null,
       not_sent: p.not_sent === true,
+      replaced: storedReplaced(p.replaced, p.text),
     };
     if (p.state === 'sending') {
       rec.pending.message = 'The page reloaded before the outcome arrived.';
-      rec.draft = returned(p.text, rec.draft);
+      takeBack(rec, rec.pending);
     }
   }
   if (raw.lastFailure && typeof raw.lastFailure === 'object') {
@@ -316,6 +332,8 @@ export function createSubmissions({ storage, api, uuid = promptUuid, now = () =>
 
   function write(rec) {
     const key = targetKey(rec.target);
+    // Every other text in the box, an edit too, ends the Undo.
+    if (rec.replaced && rec.replaced.text !== rec.draft) rec.replaced = null;
     memory.set(key, rec);
     const empty = !rec.draft && !rec.pending && !rec.incompatible && !rec.lastFailure;
     const result = empty ? storage.remove(key) : storage.set(key, JSON.stringify(rec));
@@ -382,15 +400,13 @@ export function createSubmissions({ storage, api, uuid = promptUuid, now = () =>
         }
         return rec;
       }
-      const draft = returned(text, rec.draft);
+      takeBack(rec, rec.pending);
       if (c.state === 'failed') {
         rec.pending = null;
         rec.lastFailure = { message: c.message, submission_id: id, unconfirmed: c.unconfirmed ?? null, notice: false,
-          text: joined(rec.lastFailure?.text, draft === text ? '' : text) };
-        rec.draft = draft;
+          text: joined(rec.lastFailure?.text, rec.draft === text ? '' : text) };
         return rec;
       }
-      rec.draft = draft;
       // The refusal of a retry says nothing about the attempt before it.
       rec.pending = { ...rec.pending, state: 'unknown', message: c.message, not_sent: c.state === 'incompatible' && !retry };
       if (c.state === 'incompatible') rec.incompatible = { reason: c.message, replacement: rec.incompatible?.replacement ?? null };
@@ -430,6 +446,19 @@ export function createSubmissions({ storage, api, uuid = promptUuid, now = () =>
       const rec = update(target, (r) => ({ ...r, draft, moved: r.moved && (draft.trim() !== '' || !r.draft.trim()) }));
       return { ok: !persistErrors.has(targetKey(target)), record: rec };
     },
+    /**
+     * Put a past prompt in the box in place of the draft, which `undoReplace` brings back.
+     * Trying one prompt after another keeps the user's own text.
+     */
+    replaceDraft(target, text) {
+      return update(target, (r) => {
+        const own = r.replaced?.draft ?? r.draft;
+        return { ...r, draft: text, replaced: own.trim() && own !== text ? { draft: own, text } : null };
+      });
+    },
+    undoReplace(target) {
+      return update(target, (r) => r.replaced ? { ...r, draft: r.replaced.draft } : r);
+    },
     /** Why Send is unavailable, or null. */
     sendProblem(target, { canPrompt = true, reason = null } = {}) {
       if (!validTarget(target)) return 'This agent has no complete identity.';
@@ -448,7 +477,7 @@ export function createSubmissions({ storage, api, uuid = promptUuid, now = () =>
       if (problem) return { ok: false, reason: problem };
       const before = load(target);
       if (before.moved && !confirmed) return { ok: false, held: true, reason: MOVED_TEXT };
-      const attempt = { submission_id: uuid(), text: before.draft, state: 'sending', attempts: 1, created_ms: now(), message: null };
+      const attempt = { submission_id: uuid(), text: before.draft, state: 'sending', attempts: 1, created_ms: now(), message: null, replaced: before.replaced };
       const rec = { ...before, draft: '', moved: false, pending: attempt, lastFailure: keptFailure(before.lastFailure) };
       if (!write(rec)) {
         // Never send without a durable safety record; keep the draft visible.
@@ -464,7 +493,8 @@ export function createSubmissions({ storage, api, uuid = promptUuid, now = () =>
     async retry(target, { seen = null } = {}) {
       const rec = load(target);
       if (!rec.pending || rec.pending.state !== 'unknown' || rec.incompatible) return { ok: false, reason: 'Nothing to retry.' };
-      const attempt = { ...rec.pending, state: 'sending', attempts: rec.pending.attempts + 1, message: null };
+      const attempt = { ...rec.pending, state: 'sending', attempts: rec.pending.attempts + 1, message: null,
+        replaced: rec.draft === rec.pending.text ? rec.replaced : rec.pending.replaced };
       // The id is already durable; a failed state write is harmless.
       write({ ...rec, draft: rec.draft === attempt.text ? '' : rec.draft, pending: attempt });
       emit(target);
@@ -487,12 +517,10 @@ export function createSubmissions({ storage, api, uuid = promptUuid, now = () =>
      * which the panel that offers this does not show.
      */
     discard(target) {
-      return update(target, (r) => r.incompatible ? { ...emptyRecord(target), draft: r.draft === r.pending?.text ? '' : r.draft } : {
-        ...r,
-        draft: r.pending?.state === 'sending' ? returned(r.pending.text, r.draft) : r.draft,
-        pending: null,
-        lastFailure: keptFailure(r.lastFailure),
-        adopted: null,
+      return update(target, (r) => {
+        if (r.incompatible) return { ...emptyRecord(target), draft: r.draft === r.pending?.text ? '' : r.draft, replaced: r.replaced };
+        if (r.pending?.state === 'sending') takeBack(r, r.pending);
+        return { ...r, pending: null, lastFailure: keptFailure(r.lastFailure), adopted: null };
       });
     },
     /** Drop a record shown while its agent is unavailable, with every text it shows. */
@@ -571,7 +599,7 @@ export function createSubmissions({ storage, api, uuid = promptUuid, now = () =>
       const moved = !last?.text.startsWith('/') || (!attempt && (last.at === null || now() - last.at > COMMAND_FOLLOW_MS));
       const next = load(newTarget);
       if (next.draft.trim() || next.pending || next.incompatible || next.lastFailure?.text) return false;
-      if (!write({ ...next, draft: old.draft, moved, lastFailure: keptFailure(old.lastFailure) })) {
+      if (!write({ ...next, draft: old.draft, moved, replaced: old.replaced, lastFailure: keptFailure(old.lastFailure) })) {
         write(next);
         return false;
       }
@@ -636,8 +664,10 @@ export function createSubmissions({ storage, api, uuid = promptUuid, now = () =>
      * The original record is kept (marked adopted) until the user discards it.
      */
     adopt(oldTarget, newTarget) {
-      const text = savedText(load(oldTarget));
-      this.setDraft(newTarget, joined(text, load(newTarget).draft));
+      const old = load(oldTarget);
+      this.setDraft(newTarget, joined(savedText(old), load(newTarget).draft));
+      // Only a past prompt that is the whole new draft can still be undone.
+      if (old.replaced) update(newTarget, (r) => ({ ...r, replaced: r.replaced ?? old.replaced }));
       update(oldTarget, (r) => ({ ...r, adopted: targetOf(newTarget) }));
       return load(newTarget);
     },

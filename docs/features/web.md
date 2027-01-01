@@ -130,7 +130,8 @@ messages while working. **Queued** means the agent may pick it up later.
 | **Not sent** | Put the failed message back in the prompt box to edit or resend it. |
 | **Check message** | The message may have arrived. Inspect Timeline and Term before choosing **Retry same submission**. |
 
-Drafts and pending messages survive reloads in the same tab.
+Drafts and pending messages survive reloads in the same tab, and so does
+a draft that **Undo** can bring back.
 **Closing the tab loses them**, even on remembered devices.
 See [retry behavior](../WEB.md#prompt-safety) and
 [conversation changes](../WEB.md#target-changes).

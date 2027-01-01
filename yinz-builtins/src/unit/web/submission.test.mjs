@@ -1135,3 +1135,95 @@ test('discarding a slash command before its reply restores the next conversation
     assert.deepEqual(texts(t), ['/clear']);
   }
 });
+
+// A past prompt takes the place of the draft, which Undo brings back until the prompt is edited or sent.
+
+const undoable = (subs, target = A) => subs.get(target).replaced?.draft ?? null;
+
+/** A box that holds the past prompt `first` in place of the user's own words. */
+function chosen(target = A) {
+  const t = setup();
+  t.subs.setDraft(target, 'my own words');
+  t.subs.replaceDraft(target, 'another prompt');
+  t.subs.replaceDraft(target, 'first');
+  return t;
+}
+
+test('the replaced draft is kept for each target and survives a reload', () => {
+  const t = chosen();
+  t.subs.replaceDraft(NEW_ID, 'first');
+  const again = reload(t).subs;
+  assert.deepEqual([undoable(again), undoable(again, NEW_ID)], ['my own words', null], 'a blank box had nothing to replace');
+  again.undoReplace(A);
+  assert.deepEqual([again.get(A).draft, undoable(again)], ['my own words', null]);
+  again.undoReplace(A);
+  assert.equal(again.get(A).draft, 'my own words', 'a second Undo changes nothing');
+});
+
+test('editing the prompt ends its Undo, also when the edit is taken back', () => {
+  const { subs } = chosen();
+  subs.setDraft(A, 'first!');
+  subs.setDraft(A, 'first');
+  assert.equal(undoable(subs), null);
+});
+
+test('an undelivered prompt returns with its Undo, and a delivered one ends it', async () => {
+  for (const reply of [refusedReply('uuid-1'), new TypeError('lost'), response(409, { error: { code: 'target_changed' } })]) {
+    const t = chosen();
+    const held = t.fetch.hold();
+    const sending = t.subs.send(A);
+    await flush();
+    assert.equal(undoable(t.subs), null, 'the prompt is on its way');
+    assert.equal(undoable(reload(t).subs), 'my own words', 'a reload takes the prompt back');
+    if (reply instanceof Error) held.reject(reply); else held.resolve(reply);
+    await sending;
+    assert.deepEqual([t.subs.get(A).draft, undoable(t.subs)], ['first', 'my own words']);
+  }
+  const t = chosen();
+  t.fetch.push(ok('submitted', 'uuid-1'));
+  await t.subs.send(A);
+  t.subs.setDraft(A, 'first');
+  assert.equal(undoable(t.subs), null, 'the same words typed again');
+});
+
+test('a retry and a discard on the way return the prompt with its Undo', async () => {
+  const t = chosen();
+  t.fetch.push(new TypeError('lost'));
+  await t.subs.send(A);
+  const held = t.fetch.hold();
+  const retrying = t.subs.retry(A);
+  await flush();
+  assert.deepEqual([t.subs.get(A).draft, undoable(t.subs)], ['', null]);
+  t.subs.discard(A);
+  assert.deepEqual([t.subs.get(A).draft, undoable(t.subs)], ['first', 'my own words']);
+  held.resolve(ok('submitted', 'uuid-1'));
+  await retrying;
+});
+
+test('a prompt chosen while the same one is on its way keeps its own Undo', async () => {
+  const t = chosen();
+  const held = t.fetch.hold();
+  const sending = t.subs.send(A);
+  await flush();
+  t.subs.setDraft(A, 'newer words');
+  t.subs.replaceDraft(A, 'first');
+  held.resolve(ok('submitted', 'uuid-1'));
+  await sending;
+  assert.equal(undoable(t.subs), 'newer words');
+});
+
+test('the replaced draft goes with the prompt to a new conversation', () => {
+  const followed = chosen();
+  assert.equal(followed.subs.followDraft(A, A2), true);
+  assert.deepEqual([undoable(reload(followed).subs, A2), undoable(followed.subs)], ['my own words', null]);
+
+  const adopted = chosen();
+  adopted.subs.markIncompatible(A, { reason: 'moved' });
+  adopted.subs.adopt(A, A2);
+  assert.equal(undoable(adopted.subs, A2), 'my own words');
+
+  const beside = chosen();
+  beside.subs.setDraft(A2, 'text of the new conversation');
+  beside.subs.adopt(A, A2);
+  assert.equal(undoable(beside.subs, A2), null, 'Undo would drop the other text');
+});

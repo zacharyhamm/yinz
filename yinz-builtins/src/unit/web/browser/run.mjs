@@ -11031,6 +11031,109 @@ async function pastPromptsByTouch(open) {
   check(await valueOf(page, '#composer-input') === 'A draft to replace' && fx.count('/api/agent/prompt') === 0, 'a closed sheet changed the draft');
 }
 
+/** Undo is kept for each agent, over a reload and a new conversation, until the prompt is sent. */
+async function pastPromptUndoLasts(open) {
+  const { page, fx } = await openComposer(open);
+  const draftIs = (text, what) => until(what, async () => await valueOf(page, '#composer-input') === text, NAVIGATION_TIMEOUT);
+  const choose = async (text) => {
+    if (!await exists(page, '#prompts-filter')) await page.click('#composer-prompts');
+    await page.locator('#inspector-panel-prompts .prompt-item', { hasText: text }).click();
+    await draftIs(text, `${text} replaces the draft`);
+  };
+  const openAgent = async (id, run) => {
+    await page.locator(`${cardSelector(id)} .agent-open-area`).click();
+    await until(`${id} is open`, async () => hashOf(page).includes(`run=${run}`) && await page.locator('#composer-input').isEnabled());
+  };
+  await page.keyboard.type('Words for the first agent');
+  await choose('Run the tests');
+  await page.locator('#composer-undo').waitFor();
+  await page.reload();
+  await draftIs('Run the tests', 'the prompt after a reload');
+  await page.locator('#composer-undo').waitFor();
+
+  await openAgent('live:dev:8', 'run-8');
+  await draftIs('', 'the other agent has its own box');
+  check(!await exists(page, '#composer-undo'), 'Undo of another agent');
+  await choose('Commit the change');
+  await openAgent(AGENT_ID, 'run-7');
+  await draftIs('Run the tests', 'the first agent keeps its prompt');
+  await page.click('#composer-undo');
+  await draftIs('Words for the first agent', 'Undo after a prompt for another agent');
+
+  // A refused prompt comes back with its Undo. A delivered one does not, even when typed again.
+  await choose('Run the tests');
+  await idle(page);
+  await holdPrompt(page, fx, () => page.click('#composer-send'));
+  await draftIs('', 'the prompt is on its way');
+  await answerPrompt(fx, 'rejected', { message: 'busy' });
+  await draftIs('Run the tests', 'the refused prompt comes back');
+  await page.locator('#composer-undo').waitFor();
+  await holdPrompt(page, fx, () => page.click('#composer-send'));
+  await answerPrompt(fx, 'submitted');
+  await until('delivered', async () => !await exists(page, '#submission-sending'));
+  await page.focus('#composer-input');
+  await page.keyboard.type('Run the tests');
+  await idle(page);
+  check(!await exists(page, '#composer-undo'), 'Undo came back after the prompt was sent');
+
+  await page.fill('#composer-input', 'Words before the new conversation');
+  await choose('Commit the change');
+  await until('the prompt box has the focus', async () => await activeId(page) === 'composer-input');
+  fx.retarget = true;
+  await until('the new conversation', () => hashOf(page).includes('run-7b'));
+  await draftIs('Commit the change', 'the prompt follows');
+  await page.click('#composer-undo');
+  await draftIs('Words before the new conversation', 'Undo in the new conversation');
+}
+
+/** Another choice, a new filter or text in the prompt box withdraws a prompt that still loads. */
+async function pastPromptWithdrawn(open) {
+  const { page, fx } = await openComposer(open);
+  const panel = '#inspector-panel-prompts';
+  fx.prompts = [{ id: 1, text: 'Run the tests', description: 'tests' }, LONG_PROMPT];
+  await page.click('#composer-prompts');
+  const long = page.locator(`${panel} .prompt-item`, { hasText: 'Plan the migration' });
+  const short = page.locator(`${panel} .prompt-item`, { hasText: 'Run the tests' });
+  const statusIs = (text) => until(`status ${text}`, async () => await textOf(page, `${panel} .prompts-status`) === text);
+  const load = async () => {
+    fx.fail.set('/api/prompts/text', { mode: 'hold', times: 1 });
+    await long.click();
+    await until('the text is on its way', () => fx.held.length === 1);
+    await statusIs('Loading the prompt…');
+    return fx.held.shift();
+  };
+  let held = await load();
+  await short.click();
+  await heldAborted(held, 'another choice aborts the prompt that loads');
+  await statusIs('2 prompts');
+  check(await valueOf(page, '#composer-input') === 'Run the tests' && !await long.getAttribute('aria-busy'), 'the first choice still loads');
+
+  held = await load();
+  await page.fill('#composer-input', 'my new words');
+  await heldAborted(held, 'typing aborts the prompt that loads');
+  await statusIs('2 prompts');
+  check(await valueOf(page, '#composer-input') === 'my new words', 'the prompt overwrote newer text');
+
+  held = await load();
+  await page.fill('#prompts-filter', 'tests');
+  await heldAborted(held, 'a new filter aborts the prompt that loads');
+  await statusIs('1 match');
+  check(await activeId(page) === 'prompts-filter' && await valueOf(page, '#composer-input') === 'my new words', 'a withdrawn prompt took the focus or the draft');
+
+  await page.click('#prompts-clear');
+  fx.fail.set('/api/prompts/text', { mode: 'reply', times: 1, status: 404, body: { error: { code: 'not_found', message: 'This prompt is no longer stored.' } } });
+  await long.click();
+  await textUntil(page, `${panel} .error-text`, 'This prompt is no longer stored.', 'a prompt that is gone');
+  await short.click();
+  await until('the error leaves with the next choice', async () => !await exists(page, `${panel} .error-text`));
+  // Sending the draft leaves the choice alone: the prompt fills the empty box.
+  held = await load();
+  await page.click('#composer-send');
+  await until('the draft is sent', () => sentTexts(fx).length === 1);
+  await held.fulfill({ status: 200, json: { text: LONG_TEXT } });
+  await until('the whole prompt arrives', async () => await valueOf(page, '#composer-input') === LONG_TEXT);
+}
+
 async function workbenchAgentSwitch(open) {
   const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
   await holdPastGetTimeout(page);
@@ -17190,6 +17293,8 @@ async function main() {
   await scenario('inspector workbench: Prompts filter and insertion', workbenchPrompts);
   await scenario('past prompts: replacing a draft, Undo and the keyboard', pastPromptReplaces);
   await scenario('past prompts: the phone sheet by touch', pastPromptsByTouch);
+  await scenario('past prompts: Undo for each agent, after a reload, a send and a new conversation', pastPromptUndoLasts);
+  await scenario('past prompts: a loading prompt is withdrawn', pastPromptWithdrawn);
   await scenario('inspector workbench: agent switch clears and aborts', workbenchAgentSwitch);
   await scenario('inspector workbench: tier handoff at 719px and 720px', workbenchTierHandoff);
   await scenario('inspector workbench: phone sheets below 720px', workbenchPhoneSheets);

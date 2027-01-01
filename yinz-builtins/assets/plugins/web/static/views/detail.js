@@ -2300,7 +2300,7 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
     : html`<${KeysPad} env=${env} target=${currentRef} state=${keysPad} setState=${setKeysPad} lock=${keysLock}
       onTargetGone=${onTargetGone} modes=${true} disabled=${!actions} reason=${actions ? null : unavailableReason} />`;
   const promptsTab = () => promptsSheet ? sheetNote('Past prompts are open in a sheet.')
-    : promptable ? html`<${PromptsPicker} env=${env} onPick=${pickPrompt} />`
+    : promptable ? html`<${PromptsPicker} env=${env} target=${currentRef} onPick=${pickPrompt} />`
     : connecting ? html`<${Loading} label="Loading past prompts…" />`
     : html`<p class="composer-reason" id="prompts-unavailable">${!actions ? unavailableReason
       : (typeof live?.prompt_unavailable === 'string' && live.prompt_unavailable) || 'Prompting is unavailable for this agent.'}</p>`;
