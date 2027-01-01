@@ -90,13 +90,14 @@ impl AgentController {
             return Ok(ReportDecision::Ignore);
         }
         // Archive late state changes before they replace the pane record and discard its usage.
-        // After a direct pane replacement, the first activity hook can still bind a lifecycle.
+        // Tool starts and dialogs can reveal a new target to pending prompts and permission waits.
         if let Some(event) = &report.event
             && let Some(hook) = hook
             && !hook.is_worker()
             && !matches!(report.state, AgentReportState::Unchanged)
             && match hook.hook_event_name() {
-                "SessionStart" | "UserPromptSubmit" | "PreInvocation" => false,
+                "SessionStart" | "UserPromptSubmit" | "PreInvocation" | "PreToolUse"
+                | "Notification" | "Elicitation" | "PermissionRequest" => false,
                 "SessionEnd" | "Stop" | "StopFailure" | "Interrupt" => true,
                 _ => self.agent_lifecycle.contains_key(&pane_id),
             }
