@@ -51,7 +51,7 @@ pub struct News {
 
 enum Task {
     Show(Views),
-    Return,
+    Focus(bool),
     Presented(u64),
 }
 
@@ -81,9 +81,11 @@ impl Apps {
         self.tell(Task::Show(panes));
     }
 
-    /// The user came back to this window. It takes back the apps that other windows took over.
-    pub fn returned(&self) {
-        self.tell(Task::Return);
+    /// Set whether the user is in this window. It then takes the apps in its visible panes from
+    /// other windows, now and when a pane or an app appears. Otherwise it gets only those that no
+    /// other window shows. At first the user is elsewhere.
+    pub fn focus(&self, focused: bool) {
+        self.tell(Task::Focus(focused));
     }
 
     /// The last picture that came over `connection` is on the screen. The app can draw again.
@@ -114,6 +116,7 @@ fn read(
     let mut reader = Reader {
         sockets,
         watching: false,
+        focused: false,
         panes: BTreeMap::new(),
         unsupported: BTreeSet::new(),
         failure: None,
@@ -140,6 +143,8 @@ struct Reader {
     sockets: PathBuf,
     /// A new socket in the directory is noticed.
     watching: bool,
+    /// The user is in this window.
+    focused: bool,
     /// Every visible pane, and every hidden one with a connection.
     panes: BTreeMap<String, Pane>,
     /// Panes whose app speaks another version. A new app in the pane gets a new chance.
@@ -169,7 +174,7 @@ struct Connection {
     greeted: bool,
     /// What the app was told last. None before anything.
     told: Option<Request>,
-    /// The app sent a picture that the window has not presented.
+    /// The app sent a picture that the window has not answered.
     owed: bool,
 }
 
@@ -189,19 +194,53 @@ impl Reader {
     fn perform(&mut self, task: Task) {
         match task {
             Task::Show(views) => self.show(views),
-            Task::Return => self.find_apps(),
-            Task::Presented(number) => {
-                let owing = self.panes.iter_mut().find_map(|(name, pane)| {
-                    let connection = pane.connection.as_mut()?;
-                    (connection.number == number).then(|| (name.clone(), connection))
-                });
-                // Otherwise the connection ended meanwhile.
-                if let Some((name, connection)) = owing {
-                    connection.owed = false;
-                    let sent = Request::Presented.send(&connection.socket);
-                    self.check(&name, sent);
+            Task::Focus(focused) => {
+                self.focused = focused;
+                if focused {
+                    self.take_apps();
+                    self.find_apps();
                 }
             },
+            Task::Presented(number) => {
+                let name = self.panes.iter().find_map(|(name, pane)| {
+                    let connection = pane.connection.as_ref()?;
+                    (connection.number == number).then(|| name.clone())
+                });
+                // Otherwise the connection ended meanwhile.
+                if let Some(name) = name {
+                    self.answer(&name);
+                }
+            },
+        }
+    }
+
+    /// Take every app in a visible pane from the window that has it. One that has not greeted yet
+    /// is taken when it does.
+    fn take_apps(&mut self) {
+        for name in self.panes.keys().cloned().collect::<Vec<_>>() {
+            let connection = self
+                .panes
+                .get(&name)
+                .and_then(|pane| pane.connection.as_ref())
+                .filter(|connection| matches!(connection.told, Some(Request::Show(_))));
+            if let Some(connection) = connection {
+                let sent = Request::Take.send(&connection.socket);
+                self.check(&name, sent);
+            }
+        }
+    }
+
+    /// Tell the app that the window is done with its last picture, once for each.
+    fn answer(&mut self, name: &str) {
+        let owing = self
+            .panes
+            .get_mut(name)
+            .and_then(|pane| pane.connection.as_mut())
+            .filter(|connection| connection.owed);
+        if let Some(connection) = owing {
+            connection.owed = false;
+            let sent = Request::Presented.send(&connection.socket);
+            self.check(name, sent);
         }
     }
 
@@ -405,18 +444,22 @@ impl Reader {
             self.end(name);
             return PostAction::Remove;
         }
-        let picture = match Update::read(packet) {
-            Ok(Update::Picture(picture)) if !connection.owed => {
-                connection.owed = true;
-                Ok(Some(picture))
+        let update = match Update::read(packet) {
+            Ok(Update::Picture(_)) if connection.owed => {
+                Err(anyhow!("a picture before the last one was shown"))
             },
-            Ok(Update::Picture(_)) => Err(anyhow!("a picture before the last one was shown")),
-            Ok(Update::NoPicture) => Ok(None),
-            Err(error) => Err(error),
+            update => update,
         };
-        match picture {
-            Ok(picture) => {
-                self.report(name, number, picture);
+        match update {
+            Ok(Update::Picture(picture)) => {
+                connection.owed = true;
+                self.report(name, number, Some(picture));
+                PostAction::Continue
+            },
+            Ok(Update::NoPicture) => {
+                self.report(name, number, None);
+                // A picture that was taken back will not be on the screen.
+                self.answer(name);
                 PostAction::Continue
             },
             Err(error) => {
@@ -436,14 +479,18 @@ impl Reader {
             return;
         };
         let request = pane.view.map_or(Request::Hide, Request::Show);
-        // The first request takes the app from another window, which only a visible pane may do.
+        // The app need not know of a window before its pane is visible.
         if connection.told == Some(request)
             || (connection.told.is_none() && request == Request::Hide)
         {
             return;
         }
-        let sent = request.send(&connection.socket);
+        let appears = pane.view.is_some() && !matches!(connection.told, Some(Request::Show(_)));
+        let mut sent = request.send(&connection.socket);
         connection.told = Some(request);
+        if appears && self.focused {
+            sent = sent.and_then(|()| Request::Take.send(&connection.socket));
+        }
         self.check(name, sent);
     }
 

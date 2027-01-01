@@ -1,7 +1,8 @@
 //! Real Wayland and X11 windows copy through the session before and after exec.
 //! An independent desktop client reads each new OSC 52 copy.
 //!
-//! `pane_app_follows_a_real_window` shows an app that `yinz open` runs in a pane (#1393).
+//! `pane_app_follows_a_real_window` and `pane_app_stays_in_the_focused_window` show apps that
+//! `yinz open` runs in panes (#1393).
 //!
 //! S1 is the source update (#259), on a rootful Xwayland. The window's installation starts
 //! unprepared ([`Stage::Source`]): the coordinator streams it the stripped, marked real `yinz`
@@ -10,12 +11,12 @@
 //! `/proc/<pid>/exe` and the desktop: the test types into its window with XTEST and reads the
 //! window's pixels with GetImage.
 //!
-//! Run with (Linux, `sway`, `Xwayland` and `wl-clipboard` on PATH):
+//! Run with (Linux, `sway`, `Xwayland`, `wl-clipboard` and `wtype` on PATH):
 //! `cargo x test -- -p yinz --run-ignored only -j 2
 //!  -E 'binary(yinz) & test(/^(live_update::tests::client_update_real::restart_desktop|desktop_fixture)::/)'
 //!  --no-tests fail`
 
-use super::native_restart::{shim_binary, Restart, Stage};
+use super::native_restart::{shim_binary, Proc, Restart, Stage};
 use super::*;
 use crate::desktop_fixture::Desktop;
 use crate::live_update::journal::Phase;
@@ -84,13 +85,22 @@ impl Case {
 
     /// Show another workspace of the desktop.
     fn workspace(&self, name: &str) {
+        self.sway(&format!("workspace {name}"));
+    }
+
+    fn focus(&self, window: &Proc) {
+        self.sway(&format!("[pid={}] focus", window.pid()));
+    }
+
+    /// Run a command of the desktop.
+    fn sway(&self, run: &str) {
         let control = fs::read_dir(&self.desktop.runtime)
             .unwrap()
             .map(|entry| entry.unwrap().path())
             .find(|path| path.to_string_lossy().contains("sway-ipc."))
             .expect("sway's control socket");
         let mut command = self.desktop.wayland_client("swaymsg");
-        command.env("SWAYSOCK", control).args(["workspace", name]);
+        command.env("SWAYSOCK", control).args(["--", run]);
         let output = crate::desktop_fixture::bounded_output(&mut command, Duration::from_secs(10));
         assert!(output.status.success(), "{output:?}");
     }
@@ -365,6 +375,77 @@ fn pane_app_follows_a_real_window() {
     assert!(after.count > still.count, "{still:?} then {after:?}");
     app.goes_on(window, after);
     assert_eq!(support(window, 1), None);
+}
+
+/// A keyboard that nobody types on. Without one, the desktop gives no window the focus.
+struct Keyboard(Child);
+
+impl Keyboard {
+    fn plug_in(desktop: &Desktop) -> Self {
+        let mut command = desktop.wayland_client("wtype");
+        // It keeps its keyboard while it waits to go on.
+        command.args(["-s", "3600000"]);
+        Self(command.spawn().expect("start wtype"))
+    }
+}
+
+impl Drop for Keyboard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Two windows show the same tab, and only the desktop tells them which one the user is in. What
+/// the user does there never gives an app to the other window, until the user goes to it.
+#[test]
+#[ignore = "needs headless sway and wtype"]
+fn pane_app_stays_in_the_focused_window() {
+    use super::pane_apps::OpenApp;
+    let case = Case::start(
+        "app-focus",
+        Backend::Wayland,
+        Stage::Release(&shim_binary()),
+    );
+    let _keyboard = Keyboard::plug_in(&case.desktop);
+    let restart = &case.restart;
+    let front = &restart.source;
+    let open = |name| OpenApp::start(&restart.fixture, restart.fixture.command(), SESSION, name);
+    let app = open("app");
+    let shown = app.goes_on(front, app.picture(front, None, |_| true));
+
+    // A window that opens without the focus hears nothing about it.
+    case.sway("no_focus [app_id=\"yinz\"]");
+    let (mut behind, _) = restart.fresh_window("behind", "");
+    app.wait_for_windows(2);
+    let shown = app.goes_on(front, shown);
+    assert!(behind.named("app").is_empty());
+
+    // Both windows find a new app at the same time.
+    let next = open("next");
+    next.wait_for_windows(2);
+    next.goes_on(front, next.picture(front, None, |_| true));
+
+    // Both windows hide and show the panes of the apps.
+    let fullscreen = || {
+        let toggle = ["action", "toggle-fullscreen", "--pane-id", "0"];
+        restart
+            .fixture
+            .success(&[&["--session", SESSION], &toggle[..]].concat());
+    };
+    let mut shown = app.goes_on(front, shown);
+    for _ in 0..3 {
+        fullscreen();
+        app.hides();
+        fullscreen();
+        shown = app.goes_on(front, shown);
+    }
+
+    case.focus(&behind);
+    let shown = app.goes_on(&behind, shown);
+    app.leaves(front);
+    behind.kill();
+    app.goes_on(front, shown);
 }
 
 /// A pane's pid, from the file its script writes when it starts.

@@ -23,6 +23,7 @@ pub(super) struct PaneApps {
     apps: Connections,
     /// What the apps know about the visible panes.
     shown: Vec<(Reference, View)>,
+    /// What the apps' thread knows about the window's focus.
     focused: bool,
     /// The latest picture of every connected app.
     pictures: BTreeMap<String, Latest>,
@@ -98,6 +99,7 @@ impl App {
             return Vec::new();
         }
         let cell = self.cache.metrics();
+        let focused = self.user_is_here();
         let panes = &self.state.geometry().panes;
         self.state
             .pane_associations()
@@ -107,18 +109,27 @@ impl App {
                 let view = View {
                     width: u32::from(pane.content_cols()).saturating_mul(cell.width),
                     height: u32::from(pane.content_rows()).saturating_mul(cell.height),
-                    focused: self.focused && pane.focused(),
+                    focused: focused && pane.focused(),
                 };
                 (view.width > 0 && view.height > 0).then_some((source.supervisor, view))
             })
             .collect()
     }
 
+    /// Whether the desktop has given this window the focus. `focused` alone is also true for a new
+    /// window that opened behind another one and has not heard of any focus.
+    fn user_is_here(&self) -> bool {
+        self.focused
+            && self
+                .surfaces
+                .as_ref()
+                .is_none_or(|surfaces| surfaces.window.has_focus())
+    }
+
     /// Tell the apps what changed for their panes since the last turn of the event loop.
     pub(super) fn follow_pane_apps(&mut self) {
         let shown = self.visible_app_panes();
-        let returned = self.focused && !self.pane_apps.focused;
-        self.pane_apps.focused = self.focused;
+        let focused = self.user_is_here();
         if matches!(self.pane_apps.apps, Connections::None) && !shown.is_empty() {
             self.start_pane_apps();
         }
@@ -130,8 +141,10 @@ impl App {
             let panes = shown.iter().map(|(pane, view)| (name(pane), *view));
             apps.show(panes.collect());
         }
-        if returned {
-            apps.returned();
+        // After the panes, so that an app that comes here gets its space here at once.
+        if focused != self.pane_apps.focused {
+            apps.focus(focused);
+            self.pane_apps.focused = focused;
         }
         if changed {
             self.pane_apps.shown = shown;

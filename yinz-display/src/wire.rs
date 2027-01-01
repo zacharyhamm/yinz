@@ -45,19 +45,22 @@ pub struct View {
 /// From the window to the app.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Request {
-    /// The pane is visible. The first of these makes this window the one that shows the app.
+    /// The pane is visible. The window gets the app if no other window shows it.
     Show(View),
     /// The pane is not visible, so the app has nothing to draw for.
     Hide,
-    /// The last picture is on the screen. The app can draw the next one.
+    /// The last picture is on the screen, or was taken back before. The app can draw the next
+    /// one. Each picture is answered once.
     Presented,
+    /// The user is in this window, so it gets the app from the one that has it.
+    Take,
 }
 
 /// From the app to the window.
 #[derive(PartialEq, Eq, Debug)]
 pub(crate) enum Update {
     Picture(Picture),
-    /// The app has no window, or an empty one.
+    /// The app has no window, or an empty one, or another window of Yinz shows it.
     NoPicture,
 }
 
@@ -164,6 +167,7 @@ impl Request {
             }) => message(1, [width, height, focused.into()]),
             Self::Hide => message(2, [0; 3]),
             Self::Presented => message(3, [0; 3]),
+            Self::Take => message(4, [0; 3]),
         };
         send(socket, &message, None)
     }
@@ -179,6 +183,7 @@ impl Request {
             }),
             (2, _) => Self::Hide,
             (3, _) => Self::Presented,
+            (4, _) => Self::Take,
             (kind, _) => bail!("unknown request {kind}"),
         })
     }

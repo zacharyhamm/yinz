@@ -113,13 +113,14 @@ pub(crate) struct Display {
     /// The space that the app's pane has, or had when it was last visible.
     view: View,
     pane: Visibility,
-    /// The connection that shows the app, or did last.
-    viewer: Option<Viewer>,
+    /// The windows that asked for the app. The last one has it, and the one before it had it
+    /// last.
+    windows: Vec<Viewer>,
     /// How many connections there were.
     connections: u64,
-    /// The viewer may not have the latest picture.
+    /// The window that has the app may not have the latest picture.
     stale: bool,
-    /// Callbacks of commits that the viewer has not been sent.
+    /// Callbacks of commits that this window has not been sent.
     frames: Vec<WlCallback>,
     /// A timer runs that answers `frames`.
     frame_ends: bool,
@@ -224,7 +225,7 @@ impl Display {
                 focused: true,
             },
             pane: Visibility::Unknown,
-            viewer: None,
+            windows: Vec::new(),
             connections: 0,
             stale: false,
             frames: Vec::new(),
@@ -259,58 +260,107 @@ impl Display {
     /// Do what a window asks for.
     fn hear(&mut self, connection: &mut viewer::Connection) -> PostAction {
         let heard = connection.hear();
-        let shows = self
-            .viewer
-            .as_ref()
-            .is_some_and(|viewer| viewer.number == connection.number);
-        if connection.asked && !shows {
-            // Another window replaced this one.
+        let window = self
+            .windows
+            .iter()
+            .position(|window| window.number == connection.number);
+        if connection.asked && window.is_none() {
+            // This side ended the connection.
             return PostAction::Remove;
         }
-        match heard {
-            Heard::Nothing => {},
-            Heard::End => {
-                if shows {
-                    self.lose_viewer();
-                }
+        match (heard, window) {
+            (Heard::End, _) => {
+                self.lose(connection.number);
                 return PostAction::Remove;
             },
-            Heard::Request(Request::Show(view)) => {
-                if !shows {
-                    self.end_viewer();
-                    connection.asked = true;
-                    self.viewer = Some(Viewer::new(connection.number, connection.socket.clone()));
-                    self.stale = true;
-                }
-                self.view = view;
-                self.set_visible(Visibility::Shown);
+            (Heard::Request(Request::Show(view)), Some(window)) => {
+                self.windows[window].view = Some(view);
+                self.settle();
             },
-            Heard::Request(Request::Hide) if shows => self.set_visible(Visibility::Hidden),
-            Heard::Request(Request::Presented) if shows => self.presented(),
-            Heard::Request(Request::Hide | Request::Presented) => {},
+            (Heard::Request(Request::Show(view)), None) => {
+                connection.asked = true;
+                let window = Viewer::new(connection.number, connection.socket.clone(), view);
+                // Behind every other window, until the user comes to this one.
+                self.windows.insert(0, window);
+                self.stale = true;
+                self.settle();
+            },
+            (Heard::Request(Request::Hide), Some(window)) => {
+                self.windows[window].view = None;
+                self.settle();
+            },
+            (Heard::Request(Request::Take), Some(window))
+                if self.windows[window].view.is_some() =>
+            {
+                self.give_to(window);
+                self.settle();
+            },
+            (Heard::Request(Request::Presented), Some(window)) => {
+                let window = &mut self.windows[window];
+                window.ready = true;
+                let frames = std::mem::take(&mut window.frames);
+                self.answer(frames);
+            },
+            (Heard::Nothing | Heard::Request(_), _) => {},
         }
         PostAction::Continue
     }
 
-    /// The window is gone. The app waits for the next one.
-    fn lose_viewer(&mut self) {
-        self.end_viewer();
-        self.set_visible(Visibility::Hidden);
-    }
-
-    fn end_viewer(&mut self) {
-        if let Some(mut viewer) = self.viewer.take() {
-            viewer.dismiss();
-            self.frames.append(&mut viewer.frames);
+    /// Let a window that shows the pane have the app, if there is one, and tell the app about its
+    /// space there. Without one, the app waits for the next.
+    fn settle(&mut self) {
+        // The one that has the app is the last, so it keeps it while it shows the pane.
+        if let Some(shown) = self
+            .windows
+            .iter()
+            .rposition(|window| window.view.is_some())
+        {
+            self.give_to(shown);
+        }
+        match self.windows.last().and_then(|window| window.view) {
+            Some(view) => {
+                self.view = view;
+                self.set_visible(Visibility::Shown);
+            },
+            None => self.set_visible(Visibility::Hidden),
         }
     }
 
-    fn presented(&mut self) {
-        if let Some(viewer) = &mut self.viewer {
-            viewer.ready = true;
-            let frames = std::mem::take(&mut viewer.frames);
-            self.answer(frames);
+    /// Give the app to this one of the windows.
+    fn give_to(&mut self, window: usize) {
+        if window + 1 == self.windows.len() {
+            return;
         }
+        let window = self.windows.remove(window);
+        if let Some(mut last) = self.windows.pop() {
+            self.frames.append(&mut last.frames);
+            match last.withdraw() {
+                Ok(()) => self.windows.push(last),
+                Err(error) => {
+                    log::warn!("lost a window of {}: {error:#}", self.app.name());
+                    last.dismiss();
+                },
+            }
+        }
+        self.windows.push(window);
+        self.stale = true;
+    }
+
+    /// A window is gone. If it had the app, the app goes to another one that shows the pane.
+    fn lose(&mut self, number: u64) {
+        let Some(window) = self
+            .windows
+            .iter()
+            .position(|window| window.number == number)
+        else {
+            // It only looked whether an app runs here.
+            return;
+        };
+        let mut window = self.windows.remove(window);
+        window.dismiss();
+        self.frames.append(&mut window.frames);
+        self.stale = true;
+        self.settle();
     }
 
     /// Tell the app about its space and its visibility.
@@ -366,28 +416,30 @@ impl Display {
         }
     }
 
-    /// Whether the window waits for a picture.
+    /// Whether the window that has the app waits for a picture.
     fn is_asked(&self) -> bool {
-        self.pane == Visibility::Shown && self.viewer.as_ref().is_some_and(|viewer| viewer.ready)
+        self.pane == Visibility::Shown && self.windows.last().is_some_and(|window| window.ready)
     }
 
     /// Send the window the latest picture if it waits for one, and see that no callback waits for
     /// a picture that will not come.
     pub(crate) fn advance(&mut self) {
-        if self.is_asked() && std::mem::take(&mut self.stale) {
+        // Again if that window is lost and another one gets the app.
+        while self.is_asked() && std::mem::take(&mut self.stale) {
             let scene = self.scene();
-            if let Some(viewer) = &mut self.viewer
-                && let Err(error) = viewer.send(&scene, &mut self.frames)
+            if let Some(window) = self.windows.last_mut()
+                && let Err(error) = window.send(&scene, &mut self.frames)
             {
                 log::warn!("lost the window of {}: {error:#}", self.app.name());
-                self.lose_viewer();
+                let number = window.number;
+                self.lose(number);
             }
         }
         if self.closing
-            && let Some(viewer) = &mut self.viewer
+            && let Some(window) = self.windows.last_mut()
         {
             // The app may need its callbacks to close, and the window may be gone by then.
-            self.frames.append(&mut viewer.frames);
+            self.frames.append(&mut window.frames);
         }
         self.answer_later();
     }

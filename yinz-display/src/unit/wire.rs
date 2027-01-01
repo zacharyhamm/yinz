@@ -32,6 +32,7 @@ fn requests_arrive_as_they_were_sent() {
         }),
         Request::Hide,
         Request::Presented,
+        Request::Take,
     ] {
         request.send(&window).unwrap();
         let packet = receive(&app).unwrap().unwrap();

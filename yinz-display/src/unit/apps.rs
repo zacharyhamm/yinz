@@ -173,9 +173,10 @@ fn an_ended_connection_waits_for_the_user_or_a_new_app() {
     window.settle(&[(PANE, moved)]);
     assert!(listener.accept().unwrap().is_none());
 
-    window.apps.returned();
+    window.apps.focus(true);
     drop(App::greeted(&listener));
     assert!(window.news().picture.is_none());
+    window.apps.focus(false);
     window.show(&[]);
     window.show(&[(PANE, VIEW)]);
     let app = App::greeted(&listener);
@@ -190,6 +191,7 @@ fn an_ended_connection_waits_for_the_user_or_a_new_app() {
 
 #[test]
 fn an_app_of_another_version_is_left_alone_until_it_restarts() {
+    let logged = crate::tests::log_lines();
     let window = Window::new();
     let listener = window.app(PANE);
     window.show(&[(PANE, VIEW)]);
@@ -197,8 +199,16 @@ fn an_app_of_another_version_is_left_alone_until_it_restarts() {
     greet(&app.0, VERSION + 1).unwrap();
     app.assert_ended();
     assert!(window.news().picture.is_none());
+    let advice = format!(
+        "another version of Yinz started the app in pane {PANE}. Restart the app to show it in \
+         this window. (The app uses version {} of the connection, and this window version \
+         {VERSION}.)",
+        VERSION + 1
+    );
+    let logged = logged.get();
+    assert!(logged.contains(&advice), "{logged:#?}");
 
-    window.apps.returned();
+    window.apps.focus(true);
     window.show(&[]);
     window.settle(&[(PANE, VIEW)]);
     assert!(listener.accept().unwrap().is_none());
@@ -206,6 +216,75 @@ fn an_app_of_another_version_is_left_alone_until_it_restarts() {
     drop(listener);
     let listener = window.app(PANE);
     assert_eq!(App::greeted(&listener).request(), Request::Show(VIEW));
+}
+
+/// The app decides which window has it, so a window only says when the user is there.
+#[test]
+fn a_window_takes_apps_only_while_the_user_is_there() {
+    let window = Window::new();
+    let (first, second) = (window.app(PANE), window.app(OTHER));
+    window.show(&[(PANE, VIEW)]);
+    let app = App::greeted(&first);
+    assert_eq!(app.request(), Request::Show(VIEW));
+    // Behind another window, the pane that comes back takes nothing.
+    window.show(&[]);
+    window.show(&[(PANE, VIEW)]);
+    assert_eq!(app.request(), Request::Hide);
+    assert_eq!(app.request(), Request::Show(VIEW));
+
+    // The user comes, and another pane and its app appear.
+    window.apps.focus(true);
+    assert_eq!(app.request(), Request::Take);
+    window.show(&[(PANE, VIEW), (OTHER, VIEW)]);
+    let other = App::greeted(&second);
+    assert_eq!(other.request(), Request::Show(VIEW));
+    assert_eq!(other.request(), Request::Take);
+    // A change of a visible pane does not take the app again.
+    let moved = View { width: 65, ..VIEW };
+    window.show(&[(PANE, moved), (OTHER, VIEW)]);
+    window.show(&[(OTHER, VIEW)]);
+    window.show(&[(PANE, VIEW), (OTHER, VIEW)]);
+    for expected in [
+        Request::Show(moved),
+        Request::Hide,
+        Request::Show(VIEW),
+        Request::Take,
+    ] {
+        assert_eq!(app.request(), expected);
+    }
+
+    // Nor does a hidden pane when the user comes back.
+    window.show(&[(OTHER, VIEW)]);
+    window.apps.focus(false);
+    window.apps.focus(true);
+    assert_eq!(app.request(), Request::Hide);
+    assert_eq!(other.request(), Request::Take);
+    window.show(&[(PANE, VIEW), (OTHER, VIEW)]);
+    assert_eq!(app.request(), Request::Show(VIEW));
+}
+
+#[test]
+fn a_picture_that_was_taken_back_is_answered_once() {
+    let window = Window::new();
+    let listener = window.app(PANE);
+    window.show(&[(PANE, VIEW)]);
+    let app = App::greeted(&listener);
+    assert_eq!(app.request(), Request::Show(VIEW));
+    let mut outbox = Outbox::default();
+    let picture = Picture::new(2, 1, vec![1, 2]);
+    outbox.send(&app.0, Some(&picture)).unwrap();
+    outbox.send(&app.0, None).unwrap();
+    let news = window.news();
+    assert!(news.picture.is_some());
+    assert!(window.news().picture.is_none());
+    assert_eq!(app.request(), Request::Presented);
+    // The window had drawn it before it heard of that.
+    window.apps.presented(news.connection);
+    window.show(&[]);
+    assert_eq!(app.request(), Request::Hide);
+    // The app can send the next one.
+    outbox.send(&app.0, Some(&picture)).unwrap();
+    assert!(window.news().picture.is_some());
 }
 
 #[test]

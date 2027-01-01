@@ -31,7 +31,7 @@ fn app() {
 }
 
 /// Everything logged by this process. Tests can share it, so each looks for its own lines.
-fn log_lines() -> &'static Watched<Vec<String>> {
+pub(crate) fn log_lines() -> &'static Watched<Vec<String>> {
     struct Lines(Watched<Vec<String>>);
     impl log::Log for Lines {
         fn enabled(&self, _: &log::Metadata) -> bool {
@@ -109,7 +109,8 @@ fn left(sockets: &TempDir) -> Vec<PathBuf> {
     left
 }
 
-/// The real window's end, with the app's pane in it.
+/// The real window's end, with the app's pane in it. The user is there, unless the test says
+/// otherwise.
 struct Window {
     apps: Apps,
     /// The size of every picture that came, or none.
@@ -119,8 +120,10 @@ struct Window {
 
 impl Window {
     fn new(sockets: &Path) -> Self {
+        let apps = Apps::start(sockets.to_owned(), || true).unwrap();
+        apps.focus(true);
         Self {
-            apps: Apps::start(sockets.to_owned(), || true).unwrap(),
+            apps,
             history: Vec::new(),
             picture: None,
         }
@@ -212,6 +215,27 @@ impl Peer {
             .iter()
             .all(|pixel| *pixel == frame_pixel(count)));
         (count, picture.width(), picture.height())
+    }
+
+    /// Answer each picture at once, until one has this size. An older one can come first, and
+    /// the app can have been elsewhere in between.
+    fn draws(&self, app: &mut Opened, size: (usize, usize)) {
+        loop {
+            if let Update::Picture(picture) = Update::read(self.packet(app)).unwrap() {
+                self.ask(Request::Presented);
+                if (picture.width(), picture.height()) == size {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// The app is in this window and stays. At most one picture waits from before, as each of
+    /// them waits for an answer.
+    fn has_app(&self, app: &mut Opened, size: (usize, usize)) {
+        for _ in 0..3 {
+            self.draws(app, size);
+        }
     }
 
     /// The app has sent nothing that this has not read.
@@ -432,35 +456,104 @@ fn an_app_follows_the_size_and_visibility_of_its_pane() {
 }
 
 #[test]
-fn one_window_at_a_time_shows_an_app() {
-    let mut app = open_part("frames");
-    let (mut first, mut second) = (app.window(), app.window());
+fn an_app_is_in_the_window_that_the_user_is_in() {
+    let sockets = tempfile::tempdir().unwrap();
+    let [mut first, mut second] = [(); 2].map(|()| Window::new(&app_sockets(&sockets)));
+    second.apps.focus(false);
     first.show((64, 48));
-    app.wait_in(&mut first, "the first window", |window| {
-        (window.size() == Some((64, 48))).then_some(())
-    });
-    let ended = |window: &Window| (window.history.last() == Some(&None)).then_some(());
     second.show((80, 20));
+    wait_until("a window to watch", || app_sockets(&sockets).is_dir());
+    // Both windows find the new app, in any order.
+    let mut app = open_part_in("frames", sockets);
+    let shows = |window: &Window, size| (window.size() == Some(size)).then_some(());
+    let ended = |window: &Window| (window.history.last() == Some(&None)).then_some(());
+    app.wait_in(&mut first, "the user's window", |window| {
+        shows(window, (64, 48))
+    });
+
+    first.apps.focus(false);
+    second.apps.focus(true);
     app.wait_in(&mut second, "the second window", |window| {
-        (window.size() == Some((80, 20))).then_some(())
+        shows(window, (80, 20))
     });
     app.wait_in(&mut first, "the first window to lose the app", ended);
 
     // A change in the first window does not take the app back. The user's return does.
     first.show((50, 50));
-    first.apps.returned();
+    second.apps.focus(false);
+    first.apps.focus(true);
     app.wait_in(&mut first, "the first window to take the app", |window| {
-        (window.size() == Some((50, 50))).then_some(())
+        shows(window, (50, 50))
     });
     app.wait_in(&mut second, "the second window to lose the app", ended);
 
-    // So does the pane, when it appears again.
-    second.hide();
-    second.show((80, 20));
-    app.wait_in(&mut second, "the second window to take the app", |window| {
-        (window.size() == Some((80, 20))).then_some(())
+    // The app does not wait for the user when its window goes.
+    drop(first);
+    app.wait_in(&mut second, "the window that is left", |window| {
+        shows(window, (80, 20))
     });
-    app.wait_in(&mut first, "the first window to lose it again", ended);
+}
+
+/// Each step in every order that two windows can take it.
+#[test]
+fn a_window_behind_another_gets_only_an_app_that_no_other_shows() {
+    let mut app = open_part("frames");
+    app.wait_for_line("env: drew 1 at 1280x720");
+    let (front, behind) = (Peer::connect(&mut app), Peer::connect(&mut app));
+    let come = || {
+        front.show(64, 48, true);
+        front.ask(Request::Take);
+    };
+
+    // The window behind finds a new app first, and loses it before it has drawn the picture.
+    behind.show(80, 20, false);
+    assert_eq!(behind.frame(&mut app), (1, 1280, 720));
+    come();
+    assert_eq!(
+        Update::read(behind.packet(&mut app)).unwrap(),
+        Update::NoPicture
+    );
+    front.has_app(&mut app, (64, 48));
+    // It has to answer that picture before it gets another one.
+    front.ask(Request::Hide);
+    behind.show(81, 20, false);
+    app.wait_for_line("env: asked for 81x20");
+    behind.assert_quiet();
+    behind.ask(Request::Presented);
+    behind.has_app(&mut app, (81, 20));
+    come();
+    front.has_app(&mut app, (64, 48));
+
+    // Another pane fills the tab in both windows for a while.
+    for [front_hides_first, front_shows_first] in
+        [[true, true], [true, false], [false, true], [false, false]]
+    {
+        if front_hides_first {
+            front.ask(Request::Hide);
+            behind.ask(Request::Hide);
+        } else {
+            behind.ask(Request::Hide);
+            front.ask(Request::Hide);
+        }
+        if front_shows_first {
+            come();
+            behind.show(80, 20, false);
+        } else {
+            behind.show(80, 20, false);
+            come();
+        }
+        front.has_app(&mut app, (64, 48));
+    }
+
+    drop(front);
+    behind.has_app(&mut app, (80, 20));
+    // A new window that opens behind this one waits as well.
+    let next = Peer::connect(&mut app);
+    next.show(70, 30, false);
+    behind.has_app(&mut app, (80, 20));
+    next.assert_quiet();
+    behind.ask(Request::Hide);
+    next.has_app(&mut app, (70, 30));
 }
 
 #[test]

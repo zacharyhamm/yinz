@@ -18,6 +18,8 @@ pub(super) struct OpenApp {
     /// The pane, as the command line names it.
     pane: String,
     sockets: PathBuf,
+    /// What the app says about its window.
+    log: PathBuf,
 }
 
 /// One picture of an app in a window.
@@ -82,6 +84,7 @@ impl OpenApp {
             sockets: fixture
                 .socket()
                 .with_file_name(yinz_runtime::session_socket::APP_SOCKET_DIR),
+            log: PathBuf::from(format!("{}.log", file.display())),
         }
     }
 
@@ -94,6 +97,20 @@ impl OpenApp {
         let status = fs::read_to_string(format!("/proc/{}/status", self.app)).unwrap();
         let parent = status.lines().find_map(|line| line.strip_prefix("PPid:"));
         Pid::from_raw(parent.unwrap().trim().parse().unwrap())
+    }
+
+    /// Wait until this many windows are connected to the app. Only one of them has it.
+    pub(super) fn wait_for_windows(&self, count: usize) {
+        let socket = self.socket().display().to_string();
+        until("the windows to connect", || {
+            let sockets = fs::read_to_string("/proc/net/unix").unwrap();
+            // The state of a connected socket, and its path. The app's ends have one.
+            let connected = sockets.lines().filter(|line| {
+                let mut fields = line.split_whitespace().skip(5);
+                fields.next() == Some("03") && fields.nth(1) == Some(socket.as_str())
+            });
+            (connected.count() == count).then_some(())
+        });
     }
 
     fn runs(&self) -> bool {
@@ -159,8 +176,18 @@ impl OpenApp {
         }
     }
 
+    /// Wait until the app hears that no window shows it. While its pane hides in one window after
+    /// the other, it can be in each of them.
+    pub(super) fn hides(&self) {
+        until("the app to hide", || {
+            let log = fs::read_to_string(&self.log).ok()?;
+            let asked = log.lines().rfind(|line| line.starts_with("asked for"))?;
+            asked.ends_with(" suspended").then_some(())
+        });
+    }
+
     /// Wait until `window` has nothing of the app to show.
-    fn leaves(&self, window: &Proc) {
+    pub(super) fn leaves(&self, window: &Proc) {
         let what = format!("the window to lose the app in {}", self.reference);
         window.events.wait_until(&what, TIMEOUT, |events| {
             let last = events.iter().rev().find_map(|event| self.shown(event))?;
@@ -200,7 +227,8 @@ fn pane_app_goes_on_through_an_update() {
     assert_eq!(support(&restart.source, 1), None, "after the restart");
 }
 
-/// The app starts before its window, loses it, and another window takes over from the next one.
+/// The app starts before its window, loses it, and another window takes over from the next one
+/// until it closes.
 #[test]
 fn pane_app_goes_on_when_windows_come_and_go() {
     let mut restart = Restart::start("", 0);
@@ -230,10 +258,12 @@ fn pane_app_goes_on_when_windows_come_and_go() {
     let (window, _) = restart.fresh_window("attached-again", "");
     let shown = app.goes_on(&window, smaller);
 
-    let (other, _) = restart.fresh_window("other", "");
+    let (mut other, _) = restart.fresh_window("other", "");
     let shown = app.goes_on(&other, shown);
     app.leaves(&window);
-    app.goes_on(&other, shown);
+    let shown = app.goes_on(&other, shown);
+    other.kill();
+    app.goes_on(&window, shown);
 }
 
 /// A window connects by the pane and not by the name of its session.

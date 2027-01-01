@@ -1,7 +1,7 @@
-//! The app's side of its window: which pictures the window has, and what it waits for.
+//! The app's side of a window: which pictures the window has, and what it waits for.
 use crate::{
     picture::Picture,
-    wire::{self, Outbox, Request, VERSION},
+    wire::{self, Outbox, Request, View, VERSION},
 };
 use smithay::{
     reexports::{
@@ -62,11 +62,13 @@ impl Sent {
     }
 }
 
-/// The window that shows the app.
+/// A window that asked for the app. Only one of them has it.
 pub(crate) struct Viewer {
     /// Which connection this is.
     pub(crate) number: u64,
     socket: Rc<OwnedFd>,
+    /// The space of the app's pane in this window. None while the pane is hidden there.
+    pub(crate) view: Option<View>,
     outbox: Outbox,
     sent: Sent,
     /// The window has a picture, rather than nothing.
@@ -78,10 +80,11 @@ pub(crate) struct Viewer {
 }
 
 impl Viewer {
-    pub(crate) fn new(number: u64, socket: Rc<OwnedFd>) -> Self {
+    pub(crate) fn new(number: u64, socket: Rc<OwnedFd>, view: View) -> Self {
         Self {
             number,
             socket,
+            view: Some(view),
             outbox: Outbox::default(),
             sent: Sent::default(),
             has_picture: false,
@@ -120,7 +123,17 @@ impl Viewer {
         Ok(())
     }
 
-    /// End the connection of a window that another one replaces.
+    /// Take the picture back, as another window gets the app. The window still answers a
+    /// picture that it has not presented.
+    pub(crate) fn withdraw(&mut self) -> anyhow::Result<()> {
+        self.sent = Sent::default();
+        if std::mem::take(&mut self.has_picture) {
+            self.outbox.send(&self.socket, None)?;
+        }
+        Ok(())
+    }
+
+    /// End the connection.
     pub(crate) fn dismiss(&self) {
         // The window may have gone already.
         if let Err(error) = shutdown(&self.socket, Shutdown::Both) {
@@ -129,7 +142,7 @@ impl Viewer {
     }
 }
 
-/// A connection from a window, which may not show the app yet, or not any more.
+/// A connection from a window, which may not have asked for the app yet.
 pub(crate) struct Connection {
     pub(crate) number: u64,
     pub(crate) socket: Rc<OwnedFd>,

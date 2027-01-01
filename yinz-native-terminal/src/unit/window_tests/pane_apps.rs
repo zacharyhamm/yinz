@@ -151,6 +151,7 @@ enum Request {
     Show(View),
     Hide,
     Presented,
+    Take,
 }
 
 fn retry<T>(what: &str, mut call: impl FnMut() -> nix::Result<T>) -> T {
@@ -250,6 +251,7 @@ impl Link {
             }),
             2 => Request::Hide,
             3 => Request::Presented,
+            4 => Request::Take,
             kind => panic!("unknown request {kind}"),
         })
     }
@@ -326,6 +328,7 @@ fn an_app_draws_the_next_picture_after_the_window_drew() {
     window.show(&[(Some(PANE), pane(PANE_FOCUSED))]);
     let (app, asked) = listener.asked();
     assert_eq!(asked, Request::Show(window.view(16, 2, true)));
+    assert_eq!(app.request(), Some(Request::Take), "the user is here");
 
     window.present(false);
     assert!(!window.draws());
@@ -361,6 +364,13 @@ fn an_app_draws_the_next_picture_after_the_window_drew() {
     );
     assert_eq!(app.request(), Some(Request::Presented));
 
+    // The user comes back to the window, which takes the app from any other one.
+    window.app.set_focused(true).unwrap();
+    window.app.follow_pane_apps();
+    assert_eq!(app.request(), Some(Request::Take));
+    window.app.set_focused(false).unwrap();
+    window.app.follow_pane_apps();
+
     // The pane's text comes back without the app.
     drop(app);
     window.receive();
@@ -368,6 +378,7 @@ fn an_app_draws_the_next_picture_after_the_window_drew() {
     window.app.follow_pane_apps();
     let (app, asked) = listener.asked();
     assert_eq!(asked, Request::Show(window.view(16, 2, false)));
+    assert_eq!(app.request(), Some(Request::Take));
 
     // Nor does an error window show it.
     window

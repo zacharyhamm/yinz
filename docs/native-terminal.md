@@ -55,9 +55,9 @@ Windows and apps find each other as follows.
   local session look there. The pane must be detachable, which
   `detachable_panes` allows by default. Without the socket, the app runs
   unseen and the log says why.
-- **One window.** The window that connected last has the app. An earlier one
-  gets it back when you focus that window again or bring the pane back into
-  view.
+- **One window.** When several windows show the pane, the one that you focus
+  takes the app and keeps it until you focus another. If it closes or no
+  longer shows the pane, a window that still does gets the app.
 - **Pace.** The app draws its next picture after the window has drawn a
   frame with the last one. It waits while no window shows the pane.
 - **Updates.** A running app keeps the `yinz open` it started with. If an
@@ -811,8 +811,8 @@ cargo x test -- -p yinz -E 'test(/pane_app_/)' --no-tests fail
 ```
 
 The Linux clipboard and restart suites start private headless desktops.
-Install `sway`, `Xwayland` and `wl-clipboard`. The source update fixture also
-uses `strip` from binutils.
+Install `sway`, `Xwayland`, `wl-clipboard` and `wtype`. The source update
+fixture also uses `strip` from binutils.
 
 ```sh
 cargo x test -- -p yinz --test native_terminal --run-ignored only -j 4 -E 'test(/native_clipboard_/)' --no-tests fail
