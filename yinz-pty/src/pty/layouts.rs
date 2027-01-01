@@ -535,10 +535,15 @@ impl Pty {
             }
         }
 
-        for deferred in self.start_layout_panes(panes)? {
-            self.defer_spawn(SpawnJob::Terminal(deferred))?;
-        }
-        Ok(())
+        let deferred = self.start_layout_panes(panes).inspect_err(|_| {
+            self.discard_layout_panes(
+                new_tab_pane_ids
+                    .iter()
+                    .chain(&new_tab_floating_pane_ids)
+                    .map(|(id, _)| *id),
+            );
+        })?;
+        self.defer_layout_spawns(deferred)
     }
 
     /// Spawn the panes a layout asks for, one slot at a time. The first slot
@@ -731,8 +736,14 @@ impl Pty {
             self.discard_layout_plugins(plugin_ids_to_close);
             return Err(error).with_context(err_context);
         }
-        for deferred in deferred_spawns {
-            self.defer_spawn(SpawnJob::Terminal(deferred))?;
+        self.defer_layout_spawns(deferred_spawns)
+    }
+
+    fn defer_layout_spawns(&mut self, spawns: Vec<PendingTerminalSpawn>) -> Result<()> {
+        let mut remaining = spawns.into_iter();
+        while let Some(spawn) = remaining.next() {
+            self.defer_spawn(SpawnJob::Terminal(spawn))
+                .inspect_err(|_| self.discard_deferred_spawns(remaining.as_slice()))?;
         }
         Ok(())
     }

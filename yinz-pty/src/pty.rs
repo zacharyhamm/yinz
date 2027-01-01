@@ -762,15 +762,6 @@ impl Pty {
     /// the pty thread has every other pane's input to serve meanwhile; the
     /// worker sends `SpawnResolved` back when it is done.
     fn defer_spawn(&mut self, mut job: SpawnJob) -> Result<()> {
-        let os_input = self
-            .bus
-            .os_input
-            .as_ref()
-            .context("no OS I/O interface found")?
-            .box_clone();
-        let default_editor = self.default_editor.clone();
-        let senders = self.bus.senders.clone();
-        let (placement_tx, placement_rx) = std::sync::mpsc::channel();
         let (terminal_id, generation) = match &mut job {
             SpawnJob::Terminal(pending) => {
                 pending.generation = self.next_rerun_generation;
@@ -784,6 +775,28 @@ impl Pty {
                 (id, pending.generation)
             },
         };
+        let action = match &job {
+            SpawnJob::Terminal(pending) => pending.terminal_action.clone(),
+            SpawnJob::Rerun(pending) => TerminalAction::RunCommand(pending.run_command.clone()),
+        };
+        let mut fail = |pty: &mut Self, error: &anyhow::Error| {
+            if let SpawnJob::Rerun(pending) = &mut job
+                && let Some(completion) = pending.completion_tx.as_mut()
+            {
+                completion.set_error_message(format!("{error:#}"));
+            }
+            pty.fail_start(terminal_id, error);
+        };
+        let os_input = self
+            .bus
+            .os_input
+            .as_ref()
+            .map(|os| os.box_clone())
+            .context("no OS I/O interface found")
+            .inspect_err(|error| fail(self, error))?;
+        let default_editor = self.default_editor.clone();
+        let senders = self.bus.senders.clone();
+        let (placement_tx, placement_rx) = std::sync::mpsc::channel();
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.awaiting_placement.insert(
             terminal_id,
@@ -793,67 +806,45 @@ impl Pty {
                 cancelled: cancelled.clone(),
             },
         );
-        if let Err(error) =
-            self.bus
-                .senders
-                .send_to_screen(ScreenInstruction::ConfirmTerminalPlacement(
-                    terminal_id,
-                    generation,
-                ))
-        {
-            self.close_pane(PaneId::Terminal(terminal_id))
-                .context("release unplaced terminal")?;
-            // Shutdown joins Screen before stopping PTY. A queued start may reach us
-            // after Screen has exited, including while this bounded send was waiting.
-            // Keep the required send and release its resources before cancelling; an
-            // unexpected screen disconnect outside shutdown still ends the session.
-            if self
-                .bus
-                .senders
+        let placement = senders
+            .send_to_screen(ScreenInstruction::ConfirmTerminalPlacement(
+                terminal_id,
+                generation,
+            ))
+            .context("request terminal placement dimensions");
+        // Shutdown joins Screen before stopping PTY. A queued start may reach us
+        // after Screen has exited, including while this bounded send was waiting.
+        if placement.is_err()
+            && senders
                 .to_screen
                 .as_ref()
                 .is_some_and(|sender| sender.is_shutting_down())
-            {
-                log::debug!("cancelled terminal {terminal_id} placement during session shutdown");
-                return Ok(());
-            }
-            return Err(error).context("request terminal placement dimensions");
+        {
+            self.close_pane(PaneId::Terminal(terminal_id))
+                .context("release unplaced terminal")?;
+            log::debug!("cancelled terminal {terminal_id} placement during session shutdown");
+            return Ok(());
         }
-        match &job {
-            SpawnJob::Terminal(pending) => {
-                self.pending_terminal_spawns
-                    .insert(pending.terminal_id, pending.generation);
-                self.reruns.insert(
-                    pending.terminal_id,
-                    RerunState {
-                        generation: pending.generation,
-                        queued: VecDeque::new(),
-                    },
-                );
-                if let TerminalAction::RunCommand(command) = &pending.terminal_action {
-                    send_remote_status(
-                        &senders,
-                        pending.terminal_id,
-                        command,
-                        resolving_status(&command.target),
-                    )?;
-                }
-            },
-            SpawnJob::Rerun(pending) => {
-                if let PaneId::Terminal(terminal_id) = pending.pane_id {
-                    send_remote_status(
-                        &senders,
-                        terminal_id,
-                        &pending.run_command,
-                        resolving_status(&pending.run_command.target),
-                    )?;
-                }
-            },
+        let ready = placement.and_then(|()| match &action {
+            TerminalAction::RunCommand(command) => send_remote_status(
+                &senders,
+                terminal_id,
+                command,
+                resolving_status(&command.target),
+            ),
+            TerminalAction::OpenFile(_) => Ok(()),
+        });
+        ready.inspect_err(|error| fail(self, error))?;
+        if matches!(job, SpawnJob::Terminal(_)) {
+            self.pending_terminal_spawns.insert(terminal_id, generation);
+            self.reruns.insert(
+                terminal_id,
+                RerunState {
+                    generation,
+                    queued: VecDeque::new(),
+                },
+            );
         }
-        let action = match &job {
-            SpawnJob::Terminal(pending) => pending.terminal_action.clone(),
-            SpawnJob::Rerun(pending) => TerminalAction::RunCommand(pending.run_command.clone()),
-        };
         let launch = match &job {
             SpawnJob::Terminal(_) => senders.launches.gate(terminal_id),
             SpawnJob::Rerun(_) => None,
@@ -1026,22 +1017,22 @@ impl Pty {
             if self.pending_terminal_spawns.get(&terminal_id) != Some(&pending.generation)
                 || gate.snapshot().revoked.is_some()
             {
-                if let Err(error) = &spawned
-                    && let Some(completion) = self.pending_start_completions.get_mut(&terminal_id)
-                {
-                    completion.set_error_message(format!("command failed to start: {error:#}"));
-                }
-                drop(spawned);
-                self.bus
+                let failure = spawned.err();
+                let close = self
+                    .bus
                     .senders
                     .send_to_screen(ScreenInstruction::ClosePane(
                         PaneId::Terminal(terminal_id),
                         None,
                         None,
                         None,
-                    ))
-                    .non_fatal();
-                return self.close_pane(PaneId::Terminal(terminal_id));
+                    ));
+                if let Some(error) = failure {
+                    self.fail_start(terminal_id, &error.context("command failed to start"));
+                } else {
+                    self.close_pane(PaneId::Terminal(terminal_id))?;
+                }
+                return close.context("close revoked agent pane");
             }
         } else if self.pending_terminal_spawns.get(&terminal_id) != Some(&pending.generation) {
             if spawned.is_ok() {
@@ -1063,12 +1054,6 @@ impl Pty {
             .map(|state| state.queued)
             .unwrap_or_default();
         let mut keep_pane = true;
-        let mut completion = self.pending_start_completions.remove(&terminal_id);
-        if let Err(error) = &spawned
-            && let Some(completion) = completion.as_mut()
-        {
-            completion.set_error_message(format!("command failed to start: {error:#}"));
-        }
         match spawned {
             Ok(spawned) => {
                 let deferred = matches!(&pending.terminal_action,
@@ -1076,14 +1061,30 @@ impl Pty {
                 if deferred {
                     self.bus
                         .senders
-                        .send_to_screen(ScreenInstruction::RemotePaneReady(terminal_id))?;
+                        .send_to_screen(ScreenInstruction::RemotePaneReady(terminal_id))
+                        .inspect_err(|error| self.fail_start(terminal_id, error))?;
                 }
                 self.start_spawned_terminal(&pending.terminal_action, spawned);
+                let mut completion = self.pending_start_completions.remove(&terminal_id);
                 if !deferred {
-                    self.announce_pane_opened(terminal_id, &pending.terminal_action)?;
+                    self.announce_pane_opened(terminal_id, &pending.terminal_action)
+                        .inspect_err(|error| {
+                            if let Some(completion) = completion.as_mut() {
+                                completion.set_exit_status(1);
+                                completion.set_error_message(format!("{error:#}"));
+                            }
+                        })?;
+                }
+                if let Some(completion) = completion.as_mut() {
+                    completion.confirm();
                 }
             },
             Err(error) => {
+                let mut completion = self.pending_start_completions.remove(&terminal_id);
+                if let Some(completion) = completion.as_mut() {
+                    completion.set_exit_status(1);
+                    completion.set_error_message(format!("command failed to start: {error:#}"));
+                }
                 if let TerminalAction::RunCommand(command) = pending.terminal_action
                     && (command.shows_start_failure() || command.defers_spawn())
                 {
@@ -1113,7 +1114,8 @@ impl Pty {
                             None,
                             None,
                             None,
-                        ))?;
+                        ))
+                        .inspect_err(|error| self.fail_start(terminal_id, error))?;
                     self.close_pane(PaneId::Terminal(terminal_id))?;
                     keep_pane = false;
                 }
@@ -1140,17 +1142,18 @@ impl Pty {
             .clear_terminal_id(terminal_id)
             .context("release failed terminal startup")
             .non_fatal();
-        self.pending_write_cancellations
-            .insert(terminal_id, generation);
-        self.reruns
-            .insert(terminal_id, RerunState { generation, queued });
         self.bus
             .senders
             .send_to_pty_writer(PtyWriteInstruction::CancelWrites {
                 terminal_id,
                 generation,
             })
-            .context("cancel writes for failed terminal startup")
+            .context("cancel writes for failed terminal startup")?;
+        self.pending_write_cancellations
+            .insert(terminal_id, generation);
+        self.reruns
+            .insert(terminal_id, RerunState { generation, queued });
+        Ok(())
     }
 
     fn startup_writes_cancelled(&mut self, terminal_id: TerminalId, generation: u64) -> Result<()> {
@@ -1177,7 +1180,6 @@ impl Pty {
     /// cannot name anyone else's pane.
     ///
     /// Leave a stale request unconfirmed so its waiter hears about the closure.
-    /// The PTY thread treats returned errors as fatal.
     pub(crate) fn handle_rerun_spawned(
         &mut self,
         pending: PendingRerun,
@@ -1390,7 +1392,8 @@ impl Pty {
                     None,
                     None,
                 ))
-                .context("close rejected terminal placement")?;
+                .context("close rejected terminal placement")
+                .inspect_err(|error| self.fail_start(terminal_id, error))?;
             return self.close_pane(PaneId::Terminal(terminal_id));
         };
         if let Some(completion) = self.pending_start_completions.get_mut(&terminal_id) {
@@ -1494,7 +1497,18 @@ impl Pty {
         send_pane_error_to_screen(&self.bus.senders, terminal_id, message, command)
     }
 
-    /// Reserve and place a pane, then let its worker start with the assigned size.
+    /// Take the startup reply before close_pane can replace the cause with a cancellation.
+    fn fail_start(&mut self, terminal_id: TerminalId, error: &anyhow::Error) {
+        let completion = self.pending_start_completions.remove(&terminal_id);
+        self.close_pane(PaneId::Terminal(terminal_id))
+            .context("release failed terminal reservation")
+            .non_fatal();
+        if let Some(mut completion) = completion {
+            completion.set_exit_status(1);
+            completion.set_error_message(format!("{error:#}"));
+        }
+    }
+
     fn start_agent_reservation(
         &mut self,
         terminal_id: TerminalId,
@@ -1502,10 +1516,12 @@ impl Pty {
         mut completion: NotificationEnd,
     ) -> Result<()> {
         let Some(gate) = self.bus.senders.launches.gate(terminal_id) else {
+            completion.set_exit_status(1);
             completion.set_error_message("launch reservation does not exist".into());
             return Ok(());
         };
         if !gate.request_start() {
+            completion.set_exit_status(1);
             completion.set_error_message("launch reservation revoked or already started".into());
             return Ok(());
         }
@@ -1534,7 +1550,17 @@ impl Pty {
         });
         let client_or_tab_index = pending.client_or_tab_index;
         let terminal_action = self.prepare_terminal_action(terminal_action, client_or_tab_index);
-        let terminal_id = self.reserve_terminal_id()?;
+        let terminal_id = self.reserve_terminal_id().inspect_err(|error| {
+            // Managed launches already carry tab metadata, so answer_after leaves them alone.
+            if let Some(completion) = pending.completion_tx.as_mut()
+                && let Some(gate) = &completion.launch
+            {
+                gate.revoke(LaunchReason::PlacementRevoked);
+                gate.cleaned();
+                completion.set_exit_status(1);
+                completion.set_error_message(format!("{error:#}"));
+            }
+        })?;
         let starts_held = matches!(&terminal_action, TerminalAction::RunCommand(command) if command.hold_on_start);
         let completes_after_start = !starts_held
             && match &terminal_action {
@@ -1549,7 +1575,9 @@ impl Pty {
         if completes_after_start && let Some(Run::Command(command)) = &mut invoked_with {
             command.project_directory = None;
         }
-        if wait_for_start && let Some(completion) = pending.completion_tx.take() {
+        // Placement carries a pane ID, so even an undelivered placement can look
+        // successful. Keep our half through the handoff, or through startup if requested.
+        if let Some(completion) = pending.completion_tx.take() {
             let (placement, startup) = completion.split_for_startup();
             pending.completion_tx = Some(placement);
             self.pending_start_completions.insert(terminal_id, startup);
@@ -1576,18 +1604,23 @@ impl Pty {
         // notify their originating plugin only once the worker has started them.
         if !completes_after_start && invoked_with.is_some() {
             self.announce_pane_opened(terminal_id, &terminal_action)
-                .with_context(err_context)?;
+                .with_context(err_context)
+                .inspect_err(|error| self.fail_start(terminal_id, error))?;
         }
         self.bus
             .senders
             .send_to_screen(pending.screen_instruction(terminal_id, invoked_with, starts_held))
-            .with_context(err_context)?;
+            .with_context(err_context)
+            .inspect_err(|error| self.fail_start(terminal_id, error))?;
         if !starts_held {
             self.defer_spawn(SpawnJob::Terminal(PendingTerminalSpawn {
                 terminal_id,
                 terminal_action,
                 generation: 0,
             }))?;
+        }
+        if !wait_for_start {
+            self.pending_start_completions.remove(&terminal_id);
         }
         Ok(())
     }
@@ -1745,25 +1778,20 @@ impl Pty {
             self.pending_start_completions
                 .insert(terminal_id, completion);
         }
-        let opened = self
-            .bus
+        self.bus
             .senders
             .send_to_screen(ScreenInstruction::OpenInPlaceEditor(
                 PaneId::Terminal(terminal_id),
                 client_tab_index_or_pane_id,
             ))
-            .and_then(|()| {
-                self.defer_spawn(SpawnJob::Terminal(PendingTerminalSpawn {
-                    terminal_id,
-                    terminal_action,
-                    generation: 0,
-                }))
-            })
-            .with_context(err_context);
-        if opened.is_err() {
-            self.remove_scrollback_dump(terminal_id);
-        }
-        opened
+            .with_context(err_context)
+            .inspect_err(|error| self.fail_start(terminal_id, error))?;
+        self.defer_spawn(SpawnJob::Terminal(PendingTerminalSpawn {
+            terminal_id,
+            terminal_action,
+            generation: 0,
+        }))
+        .with_context(err_context)
     }
 
     /// Delete the scrollback dump the editor in this pane was opened on, if it has one.
@@ -1862,6 +1890,7 @@ impl Pty {
                         },
                         _ => "pane closed during command startup",
                     };
+                    completion.set_exit_status(1);
                     completion.set_error_message(message.into());
                 }
                 // Queued requests drop unconfirmed, as do late worker results.
@@ -2131,13 +2160,7 @@ impl Drop for Pty {
     }
 }
 
-/// A pane that could not be started, told apart from a failure that should end
-/// the session — and where to put the message.
-///
-/// Everything the pty thread can show the user instead of dying on comes through
-/// here: a command that is not there, and a pane on another machine that could
-/// not be opened at all. Both name the terminal id they were reserved under, and
-/// anything else is a failure this thread has no pane to blame it on.
+/// Startup failures that identify the pane where their message belongs.
 fn pane_start_failure(err: &anyhow::Error) -> Option<(TerminalId, String)> {
     match err.downcast_ref::<YinzError>()? {
         YinzError::CommandNotFound {

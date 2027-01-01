@@ -269,18 +269,7 @@ fn contain<T>(
     what: &str,
     work: impl FnOnce(&mut Screen) -> Result<T>,
 ) -> Result<Option<T>> {
-    let error = match yinz_bus::route::answer_after(|| work(screen)) {
-        Ok(done) => return Ok(Some(done)),
-        Err(error) => error,
-    };
-    if yinz_bus::thread_bus::WorkerGone::caused(&error) {
-        return Err(error).with_context(|| format!("failed to handle {what}"));
-    }
-    screen.fail_adoption_in_progress(&error);
-    Err::<(), _>(error)
-        .with_context(|| format!("failed to handle {what}"))
-        .non_fatal();
-    Ok(None)
+    yinz_bus::thread_bus::contain_request(screen, what, work, Screen::fail_adoption_in_progress)
 }
 
 /// Whether `event` reports for an attachment the session has already retired, and so is

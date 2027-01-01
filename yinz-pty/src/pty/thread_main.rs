@@ -8,6 +8,7 @@ use crate::os_input_output::ReleasedPane;
 use crate::plugins::PluginInstruction;
 use crate::screen::{ScreenInstruction, TabTarget};
 use crate::ServerInstruction;
+use std::ops::ControlFlow;
 use yinz_bus::pty::{
     FillPluginCwdRequest, PendingSpawn, PtyInstruction, PtyNewTabRequest, PtyOverrideLayoutRequest,
 };
@@ -21,37 +22,52 @@ use yinz_types::input::layout::Layout;
 pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
     pty.register_child_state_callback();
     pty.register_agent_report_callback();
-    loop {
-        let (event, mut err_ctx) = pty.bus.recv().expect("failed to receive event on channel");
+    while let Ok((event, mut err_ctx)) = pty.bus.recv() {
         yinz_runtime::errors::add_call(&mut err_ctx, ContextType::Pty((&event).into()));
+        let label: &'static str = (&event).into();
+        let flow = yinz_bus::thread_bus::contain_request(
+            &mut pty,
+            label,
+            |pty| pty.dispatch(event, &layout),
+            |_, _| {},
+        )?;
+        if flow.is_some_and(|flow| flow.is_break()) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+impl Pty {
+    fn dispatch(&mut self, event: PtyInstruction, layout: &Layout) -> Result<ControlFlow<()>> {
         match event {
             PtyInstruction::StartAgentReservation {
                 terminal_id,
                 command,
                 completion,
             } => {
-                pty.start_agent_reservation(terminal_id, command, completion)?;
+                self.start_agent_reservation(terminal_id, command, completion)?;
             },
-            PtyInstruction::SessionMigration(request) => pty.session_migration(request),
+            PtyInstruction::SessionMigration(request) => self.session_migration(request),
             PtyInstruction::StartupWritesCancelled {
                 terminal_id,
                 generation,
             } => {
-                pty.startup_writes_cancelled(terminal_id, generation)?;
+                self.startup_writes_cancelled(terminal_id, generation)?;
             },
             PtyInstruction::ManagedTerminalPlaced {
                 terminal_id,
                 generation,
                 decision,
             } => {
-                pty.managed_terminal_placed(terminal_id, generation, decision)?;
+                self.managed_terminal_placed(terminal_id, generation, decision)?;
             },
             PtyInstruction::TerminalPlaced {
                 terminal_id,
                 generation,
                 placement,
             } => {
-                pty.terminal_placed(terminal_id, generation, placement)?;
+                self.terminal_placed(terminal_id, generation, placement)?;
             },
             PtyInstruction::SpawnTerminal(
                 terminal_action,
@@ -62,7 +78,7 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                 completion_tx,
                 set_blocking,
             ) => {
-                pty.spawn_pane(
+                self.spawn_pane(
                     terminal_action,
                     PendingPaneSpawn {
                         pane_title: name,
@@ -78,10 +94,10 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
             },
             PtyInstruction::SpawnResolved(resolved) => match resolved {
                 PendingSpawn::Terminal(pending, spawned) => {
-                    pty.handle_terminal_spawned(pending, spawned)?;
+                    self.handle_terminal_spawned(pending, spawned)?;
                 },
                 PendingSpawn::Rerun(pending, spawned) => {
-                    pty.handle_rerun_spawned(*pending, spawned)?;
+                    self.handle_rerun_spawned(*pending, spawned)?;
                 },
             },
             PtyInstruction::SpawnInPlaceTerminal(
@@ -91,7 +107,7 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                 client_id_tab_index_or_pane_id,
                 completion_tx,
             ) => {
-                pty.spawn_pane(
+                self.spawn_pane(
                     terminal_action,
                     PendingPaneSpawn {
                         pane_title: name,
@@ -107,7 +123,7 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                 client_tab_index_or_pane_id,
                 completion_tx,
             ) => {
-                pty.open_scrollback_editor(
+                self.open_scrollback_editor(
                     scrollback_dump,
                     line_number,
                     client_tab_index_or_pane_id,
@@ -115,13 +131,13 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                 )?;
             },
             PtyInstruction::UpdateActivePane(pane_id, client_id) => {
-                pty.set_active_pane(pane_id, client_id);
+                self.set_active_pane(pane_id, client_id);
             },
             PtyInstruction::RemoveClient(client_id) => {
-                pty.remove_client(client_id);
+                self.remove_client(client_id);
             },
             PtyInstruction::GoToTab(tab_index, client_id) => {
-                pty.bus
+                self.bus
                     .senders
                     .send_to_screen(ScreenInstruction::GoToTab {
                         tab: TabTarget::Number(tab_index),
@@ -152,7 +168,7 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                     tab_index
                 );
 
-                pty.spawn_terminals_for_layout(
+                self.spawn_terminals_for_layout(
                     cwd,
                     tab_layout.unwrap_or_else(|| layout.new_tab().0),
                     floating_panes_layout,
@@ -165,8 +181,7 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                     client_id,
                     completion_tx,
                 )
-                .with_context(err_context)
-                .non_fatal();
+                .with_context(err_context)?;
             },
             PtyInstruction::OverrideLayout(request) => {
                 let PtyOverrideLayoutRequest {
@@ -189,30 +204,30 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                     client_id,
                     completion_tx,
                 };
-                pty.finish_layout_override(pending)?;
+                self.finish_layout_override(pending)?;
             },
             PtyInstruction::ClosePane(id, _completion_tx) => {
-                pty.close_pane(id)
+                self.close_pane(id)
                     .and_then(|_| {
-                        pty.bus
+                        self.bus
                             .senders
                             .send_to_server(ServerInstruction::UnblockInputThread)
                     })
                     .with_context(|| format!("failed to close pane {:?}", id))?;
             },
             PtyInstruction::CloseDepartedPane(id) => {
-                pty.close_departed_pane(id)
+                self.close_departed_pane(id)
                     .and_then(|_| {
-                        pty.bus
+                        self.bus
                             .senders
                             .send_to_server(ServerInstruction::UnblockInputThread)
                     })
                     .with_context(|| format!("failed to close departed pane {id:?}"))?;
             },
             PtyInstruction::CloseTab(ids) => {
-                pty.close_tab(ids)
+                self.close_tab(ids)
                     .and_then(|_| {
-                        pty.bus
+                        self.bus
                             .senders
                             .send_to_server(ServerInstruction::UnblockInputThread)
                     })
@@ -227,18 +242,18 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                 deadline,
             } => {
                 let released = if let Some(held) = held {
-                    pty.drain_held_reader_for_warp(terminal_id, deadline)
+                    self.drain_held_reader_for_warp(terminal_id, deadline)
                         .map(|_| ReleasedPaneForWarp {
                             run_command: held.command.clone(),
                             pane: ReleasedPane::Held(held),
                         })
                         .map_err(|e| format!("{e:#}"))
                 } else {
-                    release_pane_for_warp(&mut pty, terminal_id, &to_session, deadline)
+                    release_pane_for_warp(self, terminal_id, &to_session, deadline)
                 };
                 // Screen hears about this either way: it has a pane sitting in
                 // limbo and has to either send it on or put it back.
-                let _ = pty
+                let _ = self
                     .bus
                     .senders
                     .send_to_screen(ScreenInstruction::PaneReleasedForWarp {
@@ -261,7 +276,7 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                     let result = group
                         .validate_pane_group()
                         .map_err(|e| anyhow!("{e}"))
-                        .and_then(|_| pty.adopt_tab(&group))
+                        .and_then(|_| self.adopt_tab(&group))
                         .and_then(|adopted| {
                             let terminals = adopted
                                 .tiled
@@ -270,7 +285,7 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                                 .zip(group.tiled_panes.iter().chain(&group.floating_panes))
                                 .map(|(adopted, pane)| (adopted.terminal_id, pane.held.is_some()))
                                 .collect();
-                            pty.bus
+                            self.bus
                                 .senders
                                 .send_to_screen(ScreenInstruction::AdoptedTabReady {
                                     payload: group,
@@ -282,12 +297,12 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                                     hold,
                                 })
                                 .context("failed to place adopted pane group")
-                                .map_err(|error| pty.return_failed_adoption(terminals, error))
+                                .map_err(|error| self.return_failed_adoption(terminals, error))
                         });
                     if let Err(error) = result {
                         let _ = response_channel.send(Err(error));
                     }
-                    continue;
+                    return Ok(ControlFlow::Continue(()));
                 }
                 // Answered as soon as the supervisor is attached: this session owns
                 // it from then on, so the caller must not roll back. Screen checks
@@ -295,9 +310,9 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                 // `hold`. The payload, which carries the pane's whole scrollback,
                 // moves into the Screen instruction rather than being cloned.
                 let held = payload.held.is_some();
-                let result = pty.adopt_terminal(&payload).and_then(|adopted| {
+                let result = self.adopt_terminal(&payload).and_then(|adopted| {
                     let terminal_id = adopted.terminal_id;
-                    pty.bus
+                    self.bus
                         .senders
                         .send_to_screen(ScreenInstruction::AdoptedPaneReady {
                             hold,
@@ -314,13 +329,13 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                         .map_err(|error| {
                             let failure = yinz_types::data::WarpAdoptionFailure {
                                 message: format!("{error:#}"),
-                                replay: pty
+                                replay: self
                                     .warp_recovery
                                     .remove(&terminal_id)
                                     .into_iter()
                                     .collect(),
                             };
-                            pty.give_back_adopted(terminal_id, held);
+                            self.give_back_adopted(terminal_id, held);
                             anyhow::Error::new(failure)
                         })
                 });
@@ -332,11 +347,10 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                 terminal_ids,
                 deadline,
             } => {
-                let released =
-                    release_tab_with_held_for_warp(&mut pty, terminal_ids, held, deadline);
+                let released = release_tab_with_held_for_warp(self, terminal_ids, held, deadline);
                 // Screen hears about this either way: it has a tab full of panes
                 // in limbo and has to either send them on or put them back.
-                let _ = pty
+                let _ = self
                     .bus
                     .senders
                     .send_to_screen(ScreenInstruction::TabReleasedForWarp {
@@ -350,12 +364,12 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                 why,
                 recovery,
             } => {
-                strand_pane_after_warp(&pty, terminal_id, run_command, &why, recovery);
+                strand_pane_after_warp(self, terminal_id, run_command, &why, recovery);
             },
             PtyInstruction::WarpReplayFinished(id) => {
-                pty.warp_recovery.remove(&id);
-                if !pty.migration_readers_paused
-                    && let Some(control) = pty.reader_controls.get(&id)
+                self.warp_recovery.remove(&id);
+                if !self.migration_readers_paused
+                    && let Some(control) = self.reader_controls.get(&id)
                 {
                     control.resume();
                 }
@@ -368,9 +382,9 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                 hold: _hold,
             } => {
                 if let Some(claim) = claim {
-                    pty.adopted_tabs.remove(&claim);
+                    self.adopted_tabs.remove(&claim);
                 }
-                let error = pty.return_failed_adoption(terminals, anyhow!(reason));
+                let error = self.return_failed_adoption(terminals, anyhow!(reason));
                 let _ = placed.send(Err(error));
             },
             PtyInstruction::GiveBackAdoptedTerminal {
@@ -380,7 +394,7 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                 placed,
             } => {
                 // A live pane that already closed on its own has nothing to give back.
-                if held || pty.task_handles.contains_key(&terminal_id) {
+                if held || self.task_handles.contains_key(&terminal_id) {
                     let error = if recovery.is_empty() {
                         anyhow!("the adopted pane could not be placed, so it was closed")
                     } else {
@@ -392,9 +406,13 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                     log::error!("adopted pane {terminal_id}: {error}");
                     let error = anyhow::Error::new(yinz_types::data::WarpAdoptionFailure {
                         message: format!("{error:#}"),
-                        replay: pty.warp_recovery.remove(&terminal_id).into_iter().collect(),
+                        replay: self
+                            .warp_recovery
+                            .remove(&terminal_id)
+                            .into_iter()
+                            .collect(),
                     });
-                    pty.give_back_adopted(terminal_id, held);
+                    self.give_back_adopted(terminal_id, held);
                     // Told only now, so an adopter that rolls back finds the
                     // supervisor already released.
                     if let Some(placed) = placed {
@@ -408,7 +426,7 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                 hold,
                 response_channel,
             } => {
-                let result = match pty.adopt_tab(&payload) {
+                let result = match self.adopt_tab(&payload) {
                     Ok(adopted) => {
                         let terminals = adopted
                             .tiled
@@ -417,7 +435,7 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                             .zip(payload.tiled_panes.iter().chain(&payload.floating_panes))
                             .map(|(adopted, pane)| (adopted.terminal_id, pane.held.is_some()))
                             .collect();
-                        pty.bus
+                        self.bus
                             .senders
                             .send_to_screen(ScreenInstruction::AdoptedTabReady {
                                 is_rollback: hold.is_some(),
@@ -428,7 +446,7 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                                 adopted: Box::new(adopted),
                                 client_id,
                             })
-                            .map_err(|error| pty.return_failed_adoption(terminals, error))
+                            .map_err(|error| self.return_failed_adoption(terminals, error))
                     },
                     Err(e) => Err(e),
                 };
@@ -437,10 +455,10 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                 }
             },
             PtyInstruction::ClaimAdoptedTab { claim, terminals } => {
-                pty.adopted_tabs.insert(claim, terminals);
+                self.adopted_tabs.insert(claim, terminals);
             },
             PtyInstruction::ReRunCommandInPane(pane_id, run_command, completion_tx) => {
-                pty.request_rerun(pane_id, run_command, completion_tx)?;
+                self.request_rerun(pane_id, run_command, completion_tx)?;
             },
             PtyInstruction::DropToShellInPane {
                 pane_id,
@@ -455,35 +473,33 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                     cwd: working_dir,
                     ..Default::default()
                 };
-                pty.request_rerun(pane_id, run_command, completion_tx)?;
+                self.request_rerun(pane_id, run_command, completion_tx)?;
             },
             PtyInstruction::DumpLayout(mut session_layout_metadata, client_id, completion_tx) => {
                 let err_context = || "Failed to dump layout".to_string();
-                pty.populate_session_layout_metadata(&mut session_layout_metadata);
+                self.populate_session_layout_metadata(&mut session_layout_metadata);
                 match session_serialization::serialize_session_layout(
                     session_layout_metadata.into(),
                 ) {
                     Ok((kdl_layout, _pane_contents)) => {
-                        pty.bus
+                        self.bus
                             .senders
                             .send_to_server(ServerInstruction::Log(
                                 vec![kdl_layout],
                                 client_id,
                                 completion_tx,
                             ))
-                            .with_context(err_context)
-                            .non_fatal();
+                            .with_context(err_context)?;
                     },
                     Err(e) => {
-                        pty.bus
+                        self.bus
                             .senders
                             .send_to_server(ServerInstruction::Log(
                                 vec![e.to_owned()],
                                 client_id,
                                 completion_tx,
                             ))
-                            .with_context(err_context)
-                            .non_fatal();
+                            .with_context(err_context)?;
                     },
                 }
             },
@@ -493,16 +509,15 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                 completion_tx,
             ) => {
                 let err_context = || "Failed to dump layout".to_string();
-                pty.populate_session_layout_metadata(&mut session_layout_metadata);
-                pty.bus
+                self.populate_session_layout_metadata(&mut session_layout_metadata);
+                self.bus
                     .senders
                     .send_to_server(ServerInstruction::Log(
                         vec![session_layout_metadata.list_clients_metadata()],
                         client_id,
                         completion_tx,
                     ))
-                    .with_context(err_context)
-                    .non_fatal();
+                    .with_context(err_context)?;
             },
             PtyInstruction::DumpLayoutToPlugin {
                 mut session_layout_metadata,
@@ -512,9 +527,9 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
             } => {
                 trace.mark("pty metadata");
                 let err_context = || "Failed to dump layout".to_string();
-                pty.populate_session_layout_metadata(&mut session_layout_metadata);
+                self.populate_session_layout_metadata(&mut session_layout_metadata);
                 trace.mark("plugin queued");
-                pty.bus
+                self.bus
                     .senders
                     .send_to_plugin(PluginInstruction::DumpLayoutToPlugin {
                         session_layout_metadata,
@@ -522,8 +537,7 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                         response_channel,
                         trace,
                     })
-                    .with_context(err_context)
-                    .non_fatal();
+                    .with_context(err_context)?;
             },
             PtyInstruction::ListClientsToPlugin(
                 mut session_layout_metadata,
@@ -532,8 +546,8 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                 generation,
             ) => {
                 let err_context = || "Failed to dump layout".to_string();
-                pty.populate_session_layout_metadata(&mut session_layout_metadata);
-                pty.bus
+                self.populate_session_layout_metadata(&mut session_layout_metadata);
+                self.bus
                     .senders
                     .send_to_plugin(PluginInstruction::ListClientsToPlugin(
                         session_layout_metadata,
@@ -541,22 +555,21 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                         client_id,
                         generation,
                     ))
-                    .with_context(err_context)
-                    .non_fatal();
+                    .with_context(err_context)?;
             },
             PtyInstruction::ReportPluginCwd(plugin_id, cwd) => {
-                pty.plugin_cwds.insert(plugin_id, cwd);
+                self.plugin_cwds.insert(plugin_id, cwd);
             },
             PtyInstruction::LogLayoutToHd(mut session_layout_metadata) => {
                 let err_context = || "Failed to dump layout".to_string();
-                pty.populate_session_layout_metadata(&mut session_layout_metadata);
-                if session_layout_metadata.is_dirty() || pty.layout_reported {
+                self.populate_session_layout_metadata(&mut session_layout_metadata);
+                if session_layout_metadata.is_dirty() || self.layout_reported {
                     match session_serialization::serialize_session_layout(
                         session_layout_metadata.into(),
                     ) {
                         Ok(kdl_layout_and_pane_contents) => {
-                            pty.layout_reported = true;
-                            pty.bus
+                            self.layout_reported = true;
+                            self.bus
                                 .senders
                                 .send_to_background_jobs(BackgroundJob::ReportLayoutInfo(
                                     kdl_layout_and_pane_contents,
@@ -576,15 +589,16 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                 ending,
                 mut completion_tx, // Dropped at end to signal completion
             } => {
-                pty.populate_session_layout_metadata(&mut session_layout_metadata);
+                self.populate_session_layout_metadata(&mut session_layout_metadata);
                 // As for `LogLayoutToHd`: a session that was never changed is not worth restoring.
-                if ending && !session_layout_metadata.is_dirty() && !pty.layout_reported {
-                    continue;
+                if ending && !session_layout_metadata.is_dirty() && !self.layout_reported {
+                    return Ok(ControlFlow::Continue(()));
                 }
                 // The requester learns whether the checkpoint was published, or why not.
                 let report_failure = |completion: &mut Option<yinz_bus::route::NotificationEnd>,
                                       error: String| {
                     if let Some(completion) = completion.as_mut() {
+                        completion.set_exit_status(1);
                         completion.set_error_message(error);
                     }
                 };
@@ -592,8 +606,8 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                     session_layout_metadata.into(),
                 ) {
                     Ok(kdl_and_files) => {
-                        pty.layout_reported = true;
-                        let checkpoint = &pty.bus.senders.session_checkpoint;
+                        self.layout_reported = true;
+                        let checkpoint = &self.bus.senders.session_checkpoint;
                         let written = if ending {
                             checkpoint.write_last(session_name, session_info, &kdl_and_files)
                         } else {
@@ -609,7 +623,7 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                                     .unwrap_or_default()
                                     .as_millis()
                                     as u64;
-                                let _ = pty.bus.senders.send_to_plugin(
+                                let _ = self.bus.senders.send_to_plugin(
                                     PluginInstruction::UpdateSessionSaveTime(timestamp_millis),
                                 );
                             },
@@ -622,7 +636,7 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                             },
                         }
 
-                        let _ = pty.bus.senders.send_to_background_jobs(
+                        let _ = self.bus.senders.send_to_background_jobs(
                             BackgroundJob::ReportLayoutInfo(kdl_and_files),
                         );
                     },
@@ -643,7 +657,7 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                 size,
                 completion_tx,
             } => {
-                pty.bus
+                self.bus
                     .senders
                     .send_to_plugin(PluginInstruction::Reload(
                         should_float,
@@ -656,7 +670,7 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                     .context("forward plugin reload after queued pane closures")?;
             },
             PtyInstruction::ResolveOverlayTabCwd { id, client_id, cwd } => {
-                pty.resolve_overlay_tab_cwd(id, client_id, cwd)?;
+                self.resolve_overlay_tab_cwd(id, client_id, cwd)?;
             },
             PtyInstruction::FillPluginCwd(request) => {
                 let FillPluginCwdRequest {
@@ -676,7 +690,7 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                     completion_tx,
                     overlay_placement,
                 } = *request;
-                pty.fill_plugin_cwd(
+                self.fill_plugin_cwd(
                     should_float,
                     should_be_open_in_place,
                     close_replaced_pane,
@@ -699,43 +713,43 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                 post_command_discovery_hook,
                 client_id: _,
             } => {
-                pty.reconfigure(default_editor, post_command_discovery_hook);
+                self.reconfigure(default_editor, post_command_discovery_hook);
             },
             PtyInstruction::SendSigintToPaneId(pane_id) => {
-                pty.send_sigint_to_pane(pane_id);
+                self.send_sigint_to_pane(pane_id);
             },
             PtyInstruction::SendSigkillToPaneId(pane_id) => {
-                pty.send_sigkill_to_pane(pane_id);
+                self.send_sigkill_to_pane(pane_id);
             },
             PtyInstruction::ResumeSuspendedPane(pane_id) => {
-                pty.resume_suspended_pane(pane_id);
+                self.resume_suspended_pane(pane_id);
             },
             PtyInstruction::GetPanePid {
                 pane_id,
                 response_channel,
             } => {
-                let response = pty.get_pane_pid(pane_id);
+                let response = self.get_pane_pid(pane_id);
                 let _ = response_channel.send(response);
             },
             PtyInstruction::GetPaneRunningCommand {
                 pane_id,
                 response_channel,
             } => {
-                let response = pty.get_pane_running_command(pane_id);
+                let response = self.get_pane_running_command(pane_id);
                 let _ = response_channel.send(response);
             },
             PtyInstruction::GetPaneCwd {
                 pane_id,
                 response_channel,
             } => {
-                let response = pty.get_pane_cwd(pane_id);
+                let response = self.get_pane_cwd(pane_id);
                 let _ = response_channel.send(response);
             },
             PtyInstruction::GetPanesMetadata {
                 pane_ids,
                 response_channel,
             } => {
-                let response = pty.get_panes_metadata(&pane_ids);
+                let response = self.get_panes_metadata(&pane_ids);
                 let _ = response_channel.send(response);
             },
             PtyInstruction::GetPaneGitProbe {
@@ -744,18 +758,18 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                 cwd,
                 response_channel,
             } => {
-                let response = pty.get_pane_git_probe(pane_id, &cwd, refresh_token.as_deref());
+                let response = self.get_pane_git_probe(pane_id, &cwd, refresh_token.as_deref());
                 let _ = response_channel.send(response);
             },
-            PtyInstruction::PollAgentThemes => pty.poll_agent_themes(),
+            PtyInstruction::PollAgentThemes => self.poll_agent_themes(),
             PtyInstruction::UpdateAndReportCwds => {
-                pty.update_and_report_cwds();
+                self.update_and_report_cwds();
             },
             PtyInstruction::NotifyCwdFromOsc7(terminal_id, path) => {
-                pty.notify_cwd_from_osc7(terminal_id, path);
+                self.notify_cwd_from_osc7(terminal_id, path);
             },
-            PtyInstruction::Exit => break,
+            PtyInstruction::Exit => return Ok(ControlFlow::Break(())),
         }
+        Ok(ControlFlow::Continue(()))
     }
-    Ok(())
 }

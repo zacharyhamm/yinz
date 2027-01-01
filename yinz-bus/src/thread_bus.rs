@@ -78,6 +78,28 @@ impl WorkerGone {
     }
 }
 
+/// Answer and log a failed request without stopping the worker. Losing another session
+/// worker is fatal. Only request-local failures need the caller's recovery step.
+pub fn contain_request<S, T>(
+    state: &mut S,
+    what: &str,
+    work: impl FnOnce(&mut S) -> Result<T>,
+    on_failure: impl FnOnce(&mut S, &anyhow::Error),
+) -> Result<Option<T>> {
+    let error = match crate::route::answer_after(|| work(state)) {
+        Ok(done) => return Ok(Some(done)),
+        Err(error) => error,
+    };
+    if WorkerGone::caused(&error) {
+        return Err(error).with_context(|| format!("failed to handle {what}"));
+    }
+    on_failure(state, &error);
+    Err::<(), _>(error)
+        .with_context(|| format!("failed to handle {what}"))
+        .non_fatal();
+    Ok(None)
+}
+
 /// A container for senders to the different threads in yinz on the server side
 #[derive(Default, Clone)]
 pub struct ThreadSenders {

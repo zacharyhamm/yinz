@@ -1543,7 +1543,7 @@ fn suspended_sandbox_and_remote_reruns_use_the_worker() {
     }
 }
 
-fn rerun_completion() -> (
+fn request_completion() -> (
     Option<NotificationEnd>,
     tokio::sync::oneshot::Receiver<yinz_bus::route::ActionCompletionResult>,
 ) {
@@ -1551,7 +1551,7 @@ fn rerun_completion() -> (
     (Some(NotificationEnd::new(tx)), rx)
 }
 
-fn assert_rerun_failed(result: yinz_bus::route::ActionCompletionResult, reason: &str) {
+fn assert_request_failed(result: yinz_bus::route::ActionCompletionResult, reason: &str) {
     assert_eq!(result.exit_status, Some(1), "{result:?}");
     assert!(
         result
@@ -1575,14 +1575,14 @@ fn closing_a_pane_mid_transport_tears_down_the_late_spawn() {
     let (pty_tx, pty_rx) = channels::unbounded();
     pty.bus.senders.to_pty = Some(SenderWithContext::new(pty_tx));
 
-    let (completion, mut active) = rerun_completion();
+    let (completion, mut active) = request_completion();
     pty.request_rerun(PaneId::Terminal(TERMINAL_41), ssh_command(), completion)
         .unwrap();
     place_launches(&mut pty);
     os_api.transport_started.wait();
     // A rerun asked for while the spawn is off-thread is parked behind it; it must go
     // with the pane rather than being started against a closed one.
-    let (completion, mut queued) = rerun_completion();
+    let (completion, mut queued) = request_completion();
     pty.request_rerun(PaneId::Terminal(TERMINAL_41), ssh_command(), completion)
         .unwrap();
     assert_eq!(pty.reruns[&TerminalId::new(41)].queued.len(), 1);
@@ -1590,12 +1590,12 @@ fn closing_a_pane_mid_transport_tears_down_the_late_spawn() {
         .close_pane(PaneId::Terminal(crate::TerminalId::new(41)))
         .is_ok());
     let closed_at = os_api.cleared_terminal_ids.lock().unwrap().len();
-    assert_rerun_failed(queued.try_recv().unwrap(), "closed");
+    assert_request_failed(queued.try_recv().unwrap(), "closed");
     os_api.transport_release.wait();
 
     let (pending, spawned) = resolved_rerun(&pty_rx);
     pty.handle_rerun_spawned(pending, spawned).unwrap();
-    assert_rerun_failed(active.try_recv().unwrap(), "closed");
+    assert_request_failed(active.try_recv().unwrap(), "closed");
 
     assert_eq!(
         os_api.cleared_terminal_ids.lock().unwrap()[closed_at..],
@@ -1620,7 +1620,7 @@ fn a_failed_spawn_for_a_closed_pane_does_not_fail_the_pty_thread() {
     let (pty_tx, pty_rx) = channels::unbounded();
     pty.bus.senders.to_pty = Some(SenderWithContext::new(pty_tx));
 
-    let (completion, mut late) = rerun_completion();
+    let (completion, mut late) = request_completion();
     pty.request_rerun(PaneId::Terminal(TERMINAL_41), ssh_command(), completion)
         .unwrap();
     place_launches(&mut pty);
@@ -1634,7 +1634,7 @@ fn a_failed_spawn_for_a_closed_pane_does_not_fail_the_pty_thread() {
     let (pending, spawned) = resolved_rerun(&pty_rx);
     pty.handle_rerun_spawned(pending, spawned)
         .expect("a stale failure must not reach the pty thread");
-    assert_rerun_failed(late.try_recv().unwrap(), "closed");
+    assert_request_failed(late.try_recv().unwrap(), "closed");
 
     assert!(
         os_api.cleared_terminal_ids.lock().unwrap()[closed_at..].is_empty(),
@@ -1897,6 +1897,44 @@ fn layout_handoffs_after_screen_shutdown_close_panes_without_starting_remote_com
             .collect();
         assert_eq!(unloaded, vec![PluginId::new(100), PluginId::new(101)]);
     }
+}
+
+#[test]
+fn losing_screen_after_layout_handoff_releases_all_unstarted_terminals() {
+    let os = MockOsApi::new();
+    let (mut pty, _plugins, _) = make_pty_with_screen_receiver(os.clone());
+    // Accept the layout, then disconnect before accepting the first placement request.
+    let (tx, rx) = channels::bounded(0);
+    pty.bus.senders.to_screen = Some(SenderWithContext::new(tx));
+    let screen = std::thread::spawn(move || {
+        let (instruction, _) = rx
+            .recv_timeout(yinz_test_support::default_timeout())
+            .unwrap();
+        assert!(matches!(instruction, ScreenInstruction::ApplyLayout(_)));
+    });
+    let result = pty.spawn_terminals_for_layout(
+        None,
+        failing_three_slot_layout(),
+        vec![],
+        Some(TerminalAction::RunCommand(RunCommand::default())),
+        HashMap::new(),
+        None,
+        TabId::new(0),
+        false,
+        true,
+        CLIENT_1,
+        None,
+    );
+    screen.join().unwrap();
+    assert!(yinz_bus::thread_bus::WorkerGone::caused(
+        &result.unwrap_err()
+    ));
+    assert_eq!(
+        *os.cleared_terminal_ids.lock().unwrap(),
+        [TerminalId::new(0), TerminalId::new(1), TerminalId::new(2)]
+    );
+    assert!(pty.awaiting_placement.is_empty());
+    assert!(pty.spawn_workers.is_empty());
 }
 
 /// A layout that fails part-way through must not leave the panes it already
@@ -5517,6 +5555,7 @@ fn local_spawn_failure_closes_or_holds_the_placed_pane_and_completes_agent_contr
             }
         }
         let result = result.blocking_recv().unwrap();
+        assert_eq!(result.exit_status, Some(1));
         assert!(result.error_message.unwrap().contains("failed to start"));
         assert_eq!(
             result.affected_pane_id,
@@ -5812,8 +5851,8 @@ fn a_queued_rerun_reports_its_own_failure_after_the_previous_start_succeeds() {
     let (mut pty, _plugins, _screen) = make_pty_with_screen_receiver(os.clone());
     let (tx, rx) = channels::unbounded();
     pty.bus.senders.to_pty = Some(SenderWithContext::new(tx));
-    let (first, mut started) = rerun_completion();
-    let (second, mut failed) = rerun_completion();
+    let (first, mut started) = request_completion();
+    let (second, mut failed) = request_completion();
     pty.request_rerun(pane, RunCommand::default(), first)
         .unwrap();
     pty.request_rerun(pane, RunCommand::default(), second)
@@ -5828,14 +5867,10 @@ fn a_queued_rerun_reports_its_own_failure_after_the_previous_start_succeeds() {
     place_launches(&mut pty);
     let (pending, spawned) = resolved_rerun(&rx);
     pty.handle_rerun_spawned(pending, spawned).unwrap();
-    assert_rerun_failed(failed.try_recv().unwrap(), "injected rerun failure");
+    assert_request_failed(failed.try_recv().unwrap(), "injected rerun failure");
 }
 
-#[test]
-fn drop_to_shell_and_immediate_rerun_refusals_reach_their_waiters() {
-    let os = MockOsApi::new();
-    os.fail_rerun_of(TERMINAL_41);
-    let (mut pty, _plugins, screen) = make_pty_with_screen_receiver(os);
+fn pty_queue(pty: &mut Pty) -> SenderWithContext<PtyInstruction> {
     let (tx, rx) = channels::unbounded();
     let sender = SenderWithContext::new(tx);
     let mut bus = Bus::new(
@@ -5849,10 +5884,136 @@ fn drop_to_shell_and_immediate_rerun_refusals_reach_their_waiters() {
         pty.bus.os_input.take(),
     );
     bus.senders = pty.bus.senders.clone();
-    bus.senders.to_pty = Some(sender.clone());
     pty.bus = bus;
-    let (shell, shell_result) = rerun_completion();
-    let (plugin, plugin_result) = rerun_completion();
+    sender
+}
+
+#[test]
+fn failed_reservation_answers_the_caller_and_keeps_other_panes_alive() {
+    let os = MockOsApi::new();
+    *os.fail_reservations.lock().unwrap() = true;
+    let (mut pty, _plugins, _screen) = make_pty_with_screen_receiver(os);
+    let pid = ProcessId::new(100);
+    set_active_terminal(&mut pty, TERMINAL_41, pid);
+    let sender = pty_queue(&mut pty);
+    let (completion, mut result) = request_completion();
+    sender
+        .send(PtyInstruction::SpawnTerminal(
+            Some(TerminalAction::RunCommand(RunCommand::default())),
+            None,
+            NewPanePlacement::default(),
+            false,
+            ClientTabIndexOrPaneId::ClientId(CLIENT_1),
+            completion,
+            false,
+        ))
+        .unwrap();
+    let (response_channel, reply) = channels::bounded(1);
+    sender
+        .send(PtyInstruction::GetPanePid {
+            pane_id: PaneId::Terminal(TERMINAL_41),
+            response_channel,
+        })
+        .unwrap();
+    drop(sender);
+    let thread = std::thread::spawn(move || pty_thread_main(pty, Box::default()));
+    let exit = thread.join().unwrap();
+    assert_request_failed(result.try_recv().unwrap(), "injected reservation failure");
+    assert!(matches!(reply.try_recv(), Ok(GetPanePidResponse::Ok(id)) if id == pid));
+    exit.unwrap();
+}
+
+#[test]
+fn failed_placement_releases_only_its_own_reservation_and_answers_both_startup_paths() {
+    use yinz_bus::agent_launch::LaunchGate;
+
+    for held in [false, true] {
+        let os = MockOsApi::new();
+        let (mut pty, _plugins, _screen) = make_pty_with_screen_receiver(os.clone());
+        // A missing sender is a local setup error, unlike a disconnected worker.
+        pty.bus.senders.to_screen = None;
+        let (other, mut other_reply) = tokio::sync::oneshot::channel();
+        pty.pending_start_completions
+            .insert(TERMINAL_41, NotificationEnd::new(other));
+        let gate = Arc::new(LaunchGate::new("failed-placement".into(), false));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut completion = NotificationEnd::new(tx);
+        completion.launch = Some(gate.clone());
+        let command = RunCommand {
+            hold_on_start: held,
+            ..Default::default()
+        };
+        let error = pty
+            .spawn_pane(
+                Some(TerminalAction::RunCommand(command)),
+                pending_control_agent(completion),
+            )
+            .unwrap_err();
+        assert!(!yinz_bus::thread_bus::WorkerGone::caused(&error));
+        let result = async_runtime()
+            .block_on(async {
+                tokio::time::timeout(yinz_test_support::default_timeout(), rx).await
+            })
+            .unwrap()
+            .unwrap();
+        assert_request_failed(result, "failed to get screen sender");
+        let state = gate.snapshot();
+        assert_eq!(state.revoked, Some(LaunchReason::PlacementRevoked));
+        assert!(state.cleanup_confirmed);
+        assert_eq!(
+            *os.cleared_terminal_ids.lock().unwrap(),
+            [state.allocated.unwrap()]
+        );
+        assert_eq!(pty.pending_start_completions.len(), 1);
+        assert!(pty.pending_start_completions.contains_key(&TERMINAL_41));
+        assert!(matches!(
+            other_reply.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+    }
+}
+
+#[test]
+fn lost_screen_ends_the_pty_thread_and_releases_the_editor() {
+    let os = MockOsApi::new();
+    let (mut pty, _plugins, screen) = make_pty_with_screen_receiver(os.clone());
+    drop(screen);
+    let sender = pty_queue(&mut pty);
+    let dump = write_scrollback_dump();
+    let (completion, mut reply) = request_completion();
+    sender
+        .send(PtyInstruction::OpenInPlaceEditor(
+            dump.clone(),
+            None,
+            ClientTabIndexOrPaneId::ClientId(CLIENT_1),
+            completion,
+        ))
+        .unwrap();
+    sender.send(PtyInstruction::Exit).unwrap();
+    let thread = std::thread::spawn(move || pty_thread_main(pty, Box::default()));
+    let error = thread.join().unwrap().unwrap_err();
+    assert!(yinz_bus::thread_bus::WorkerGone::caused(&error));
+    assert!(format!("{error:#}").contains("OpenInPlaceEditor"));
+    assert_request_failed(
+        reply.try_recv().unwrap(),
+        "failed to send message to screen",
+    );
+    assert_eq!(
+        *os.cleared_terminal_ids.lock().unwrap(),
+        [TerminalId::new(0)]
+    );
+    assert!(!dump.exists());
+}
+
+#[test]
+fn drop_to_shell_and_immediate_rerun_refusals_reach_their_waiters() {
+    let os = MockOsApi::new();
+    os.fail_rerun_of(TERMINAL_41);
+    let (mut pty, _plugins, screen) = make_pty_with_screen_receiver(os);
+    let sender = pty_queue(&mut pty);
+    pty.bus.senders.to_pty = Some(sender.clone());
+    let (shell, shell_result) = request_completion();
+    let (plugin, plugin_result) = request_completion();
     sender
         .send(PtyInstruction::ReRunCommandInPane(
             PaneId::Plugin(PluginId::new(7)),
@@ -5879,8 +6040,8 @@ fn drop_to_shell_and_immediate_rerun_refusals_reach_their_waiters() {
     sender.send(PtyInstruction::Exit).unwrap();
     thread.join().unwrap();
     let (plugin, shell) = results.unwrap();
-    assert_rerun_failed(plugin, "cannot respawn plugin");
-    assert_rerun_failed(shell, "injected rerun failure");
+    assert_request_failed(plugin, "cannot respawn plugin");
+    assert_request_failed(shell, "injected rerun failure");
     assert!(pane_messages(&drain_screen(&screen)).is_empty());
 }
 
@@ -5903,7 +6064,7 @@ fn a_rerun_that_cannot_start_shows_the_reason_and_holds_the_pane_again() {
     let (tx, rx) = channels::unbounded();
     pty.bus.senders.to_pty = Some(SenderWithContext::new(tx));
     let mut rerun = |command: &RunCommand| {
-        let (completion, mut result) = rerun_completion();
+        let (completion, mut result) = request_completion();
         pty.request_rerun(pane, command.clone(), completion)
             .unwrap();
         place_launches(&mut pty);
@@ -5917,7 +6078,7 @@ fn a_rerun_that_cannot_start_shows_the_reason_and_holds_the_pane_again() {
     // The second attempt fails in the same way.
     for _ in 0..2 {
         let (shown, result) = rerun(&command);
-        assert_rerun_failed(result, "injected rerun failure");
+        assert_request_failed(result, "injected rerun failure");
         assert_eq!(
             pane_messages(&shown).get(&id).map(String::as_str),
             Some("injected rerun failure"),
@@ -5953,7 +6114,7 @@ fn a_rerun_that_cannot_start_shows_the_reason_and_holds_the_pane_again() {
         hold_on_close: false,
         ..command
     });
-    assert_rerun_failed(result, "injected rerun failure");
+    assert_request_failed(result, "injected rerun failure");
     assert!(pane_messages(&shown).is_empty(), "{shown:?}");
 }
 
@@ -6847,6 +7008,41 @@ fn a_held_scrollback_editor_given_back_keeps_its_dump() {
 }
 
 #[test]
+fn a_failed_managed_start_reports_the_spawn_error_before_closing() {
+    let os = MockOsApi::new();
+    let (mut pty, _plugins, _screen) = make_pty_with_screen_receiver(os.clone());
+    let gate = Arc::new(yinz_bus::agent_launch::LaunchGate::new(
+        "failed-start".into(),
+        false,
+    ));
+    gate.allocated(TERMINAL_41);
+    pty.bus
+        .senders
+        .launches
+        .gates
+        .lock()
+        .unwrap()
+        .insert(TERMINAL_41, gate.clone());
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    pty.pending_start_completions
+        .insert(TERMINAL_41, NotificationEnd::new(tx));
+    pty.pending_terminal_spawns.insert(TERMINAL_41, 1);
+    pty.handle_terminal_spawned(
+        PendingTerminalSpawn {
+            terminal_id: TERMINAL_41,
+            generation: 1,
+            terminal_action: TerminalAction::RunCommand(RunCommand::default()),
+        },
+        Err(anyhow!("injected launch failure")),
+    )
+    .unwrap();
+    assert_request_failed(rx.try_recv().unwrap(), "injected launch failure");
+    assert_eq!(gate.snapshot().revoked, Some(LaunchReason::ExecFailed));
+    assert!(gate.snapshot().cleanup_confirmed);
+    assert_eq!(*os.cleared_terminal_ids.lock().unwrap(), [TERMINAL_41]);
+}
+
+#[test]
 fn agent_reservation_placement_disconnect_cancels_only_during_shutdown() {
     use yinz_bus::agent_launch::LaunchGate;
     use yinz_types::agent::launch::LaunchReason;
@@ -6909,15 +7105,12 @@ fn agent_reservation_placement_disconnect_cancels_only_during_shutdown() {
         assert!(pty.pending_terminal_spawns.is_empty());
         assert!(pty.reruns.is_empty());
         assert!(pty.spawn_workers.is_empty());
-        assert!(received
-            .try_recv()
-            .unwrap()
-            .error_message
-            .unwrap()
-            .contains("pane closed during command startup"));
+        let reply = received.try_recv().unwrap();
         if shutdown_before_send || shutdown_during_send {
+            assert_request_failed(reply, "pane closed during command startup");
             result.expect("cancel startup and let the PTY thread finish queued shutdown work");
         } else {
+            assert_request_failed(reply, "request terminal placement dimensions");
             let error = result.expect_err("an unexpected screen disconnect must remain fatal");
             assert!(format!("{error:#}").contains("request terminal placement dimensions"));
         }
@@ -7207,6 +7400,7 @@ fn save_session_reports_whether_its_checkpoint_was_published() {
                 matches!(instruction, PluginInstruction::UpdateSessionSaveTime(_))
             });
         if fail {
+            assert_eq!(result.exit_status, Some(1));
             let error = result
                 .error_message
                 .expect("a failed save reports its error");
