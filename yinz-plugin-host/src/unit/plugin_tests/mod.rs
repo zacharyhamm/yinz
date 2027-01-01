@@ -369,35 +369,35 @@ fn owned_services(
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             runner_probe::REQUESTS.set(requests);
             let generation = crate::pin_generation(&data_dir).unwrap();
-            plugin_thread_main(
-                plugin_bus,
+            plugin_thread_main(crate::PluginThreadConfig {
+                bus: plugin_bus,
                 data_dir,
                 generation,
                 data_access,
-                Box::default(),
-                Some(layout_dir),
-                Some(user_plugin_dir),
-                None,
-                vec![],
-                vec![],
-                default_shell,
+                layout: Box::default(),
+                layout_dir: Some(layout_dir),
+                user_plugin_dir: Some(user_plugin_dir),
+                site_plugin_dir: None,
+                available_layouts: vec![],
+                available_layout_errors: vec![],
+                path_to_default_shell: default_shell,
                 yinz_cwd,
                 session_env_vars,
-                default_shell_action,
+                default_shell: default_shell_action,
                 plugin_aliases,
-                initial,
-                std::env::vars_os,
-                InputMode::Normal,
-                Keybinds::default(),
-                Default::default(),
+                runners: initial,
+                server_environment: std::env::vars_os,
+                default_mode: InputMode::Normal,
+                default_keybinds: Keybinds::default(),
+                background_plugins: Default::default(),
                 hooks,
-                Default::default(), // context_menu
+                context_menu: Default::default(),
                 initiating_client_id,
-                crate::ServerSession::Fixed("yinz-test".into()),
+                server_session: crate::ServerSession::Fixed("yinz-test".into()),
                 update_operation,
-                None, // web
-                &|_, _| {},
-            )
+                web: None,
+                on_notification: &|_, _| {},
+            })
             .expect("TEST")
         })
         .unwrap();
@@ -475,35 +475,35 @@ fn owned_server(
             let _scope = rv::enter(producer, "plugin");
             crate::plugin_bridge::TEST_EXECUTOR_THREADS.with(|fixed| fixed.set(executor_threads));
             let generation = crate::pin_generation(&data_dir).unwrap();
-            plugin_thread_main(
-                plugin_bus,
+            plugin_thread_main(crate::PluginThreadConfig {
+                bus: plugin_bus,
                 data_dir,
                 generation,
                 data_access,
-                Box::default(),
-                None,
-                None,
-                None,
-                vec![],
-                vec![],
-                default_shell,
+                layout: Box::default(),
+                layout_dir: None,
+                user_plugin_dir: None,
+                site_plugin_dir: None,
+                available_layouts: vec![],
+                available_layout_errors: vec![],
+                path_to_default_shell: default_shell,
                 yinz_cwd,
                 session_env_vars,
-                default_shell_action,
-                PluginAliases::default(),
-                Default::default(),
-                std::env::vars_os,
-                InputMode::Normal,
-                Keybinds::default(),
-                Default::default(),
-                Default::default(), // hooks
-                Default::default(), // context_menu
+                default_shell: default_shell_action,
+                plugin_aliases: PluginAliases::default(),
+                runners: Default::default(),
+                server_environment: std::env::vars_os,
+                default_mode: InputMode::Normal,
+                default_keybinds: Keybinds::default(),
+                background_plugins: Default::default(),
+                hooks: Default::default(),
+                context_menu: Default::default(),
                 initiating_client_id,
-                crate::ServerSession::Fixed("yinz-test".into()),
-                None,
-                None, // web
-                &|_, _| {},
-            )
+                server_session: crate::ServerSession::Fixed("yinz-test".into()),
+                update_operation: None,
+                web: None,
+                on_notification: &|_, _| {},
+            })
             .expect("TEST");
         })
         .unwrap();
@@ -592,35 +592,35 @@ fn owned_pty_and_layout(
             let _scope = rv::enter(producer, "plugin");
             crate::plugin_bridge::TEST_EXECUTOR_THREADS.with(|fixed| fixed.set(executor_threads));
             let generation = crate::pin_generation(&data_dir).unwrap();
-            plugin_thread_main(
-                plugin_bus,
+            plugin_thread_main(crate::PluginThreadConfig {
+                bus: plugin_bus,
                 data_dir,
                 generation,
                 data_access,
                 layout,
-                Some(layout_dir),
-                Some(user_plugin_dir),
-                None,
-                vec![],
-                vec![],
-                default_shell,
+                layout_dir: Some(layout_dir),
+                user_plugin_dir: Some(user_plugin_dir),
+                site_plugin_dir: None,
+                available_layouts: vec![],
+                available_layout_errors: vec![],
+                path_to_default_shell: default_shell,
                 yinz_cwd,
                 session_env_vars,
-                default_shell_action,
-                PluginAliases::default(),
-                Default::default(),
-                std::env::vars_os,
-                InputMode::Normal,
-                Keybinds::default(),
-                Default::default(),
-                Default::default(), // hooks
-                Default::default(), // context_menu
+                default_shell: default_shell_action,
+                plugin_aliases: PluginAliases::default(),
+                runners: Default::default(),
+                server_environment: std::env::vars_os,
+                default_mode: InputMode::Normal,
+                default_keybinds: Keybinds::default(),
+                background_plugins: Default::default(),
+                hooks: Default::default(),
+                context_menu: Default::default(),
                 initiating_client_id,
-                crate::ServerSession::Fixed("yinz-test".into()),
-                None,
-                None, // web
-                &|_, _| {},
-            )
+                server_session: crate::ServerSession::Fixed("yinz-test".into()),
+                update_operation: None,
+                web: None,
+                on_notification: &|_, _| {},
+            })
             .expect("TEST")
         })
         .unwrap();
@@ -695,35 +695,35 @@ fn owned_jobs(
             let _scope = rv::enter(producer, "plugin");
             crate::plugin_bridge::TEST_EXECUTOR_THREADS.with(|fixed| fixed.set(executor_threads));
             let generation = crate::pin_generation(&data_dir).unwrap();
-            plugin_thread_main(
-                plugin_bus,
+            plugin_thread_main(crate::PluginThreadConfig {
+                bus: plugin_bus,
                 data_dir,
                 generation,
                 data_access,
-                Box::default(),
-                None,
-                None,
-                None,
-                vec![],
-                vec![],
-                default_shell,
+                layout: Box::default(),
+                layout_dir: None,
+                user_plugin_dir: None,
+                site_plugin_dir: None,
+                available_layouts: vec![],
+                available_layout_errors: vec![],
+                path_to_default_shell: default_shell,
                 yinz_cwd,
                 session_env_vars,
-                default_shell_action,
-                PluginAliases::default(),
-                Default::default(),
-                std::env::vars_os,
-                InputMode::Normal,
-                Keybinds::default(),
-                Default::default(),
-                Default::default(), // hooks
-                Default::default(), // context_menu
+                default_shell: default_shell_action,
+                plugin_aliases: PluginAliases::default(),
+                runners: Default::default(),
+                server_environment: std::env::vars_os,
+                default_mode: InputMode::Normal,
+                default_keybinds: Keybinds::default(),
+                background_plugins: Default::default(),
+                hooks: Default::default(),
+                context_menu: Default::default(),
                 initiating_client_id,
-                crate::ServerSession::Fixed("yinz-test".into()),
-                None,
-                None, // web
-                &|_, _| {},
-            )
+                server_session: crate::ServerSession::Fixed("yinz-test".into()),
+                update_operation: None,
+                web: None,
+                on_notification: &|_, _| {},
+            })
             .expect("TEST")
         })
         .unwrap();

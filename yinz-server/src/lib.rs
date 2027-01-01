@@ -2469,8 +2469,8 @@ fn init_session(
                 data_dir.clone(),
                 yinz_bus::global_async_runtime::get_tokio_runtime().handle(),
             );
-            plugin_thread_main(
-                plugin_bus,
+            plugin_thread_main(plugins::PluginThreadConfig {
+                bus: plugin_bus,
                 data_dir,
                 generation,
                 data_access,
@@ -2486,18 +2486,20 @@ fn init_session(
                 default_shell,
                 plugin_aliases,
                 runners,
-                std::env::vars_os,
+                server_environment: std::env::vars_os,
                 default_mode,
                 default_keybinds,
                 background_plugins,
                 hooks,
                 context_menu,
-                client_id,
-                plugin_session,
+                initiating_client_id: client_id,
+                server_session: plugin_session,
                 update_operation,
-                web_params,
-                &|session, notification| push_notifications.notify(session, notification),
-            )
+                web: web_params,
+                on_notification: &|session, notification| {
+                    push_notifications.notify(session, notification)
+                },
+            })
             .fatal()
         }
     })?);

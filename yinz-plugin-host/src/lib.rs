@@ -64,9 +64,9 @@ pub use yinz_types::pane_id::PaneId;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    ops::ControlFlow,
     path::PathBuf,
     sync::Arc,
-    time::{Duration, Instant},
 };
 
 use yinz_bus::route::NotificationEnd;
@@ -89,7 +89,10 @@ use plugin_bridge::PluginBridge;
 use plugin_panes::{PaneRequest, ShowPane};
 mod cli_data;
 mod clipboard_history;
+mod configuration;
+mod session_update;
 mod update_quiescence;
+mod web_and_palette;
 
 use yinz_runtime::errors::prelude::*;
 use yinz_types::diagnostics::ContextType;
@@ -144,121 +147,196 @@ fn assign_worker(bridge: &mut PluginBridge, pin: Arc<plugin_authoring::worker::P
     bridge.worker_image = Some(pin);
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn plugin_thread_main(
-    bus: Bus<PluginInstruction>,
-    data_dir: PathBuf,
-    PinnedGeneration(_builtin_generation, worker_generation): PinnedGeneration,
-    data_access: Arc<DataAccess>,
-    mut layout: Box<Layout>,
-    layout_dir: Option<PathBuf>,
-    user_plugin_dir: Option<PathBuf>,
-    site_plugin_dir: Option<PathBuf>,
-    available_layouts: Vec<LayoutInfo>,
-    available_layout_errors: Vec<LayoutWithError>,
-    path_to_default_shell: PathBuf,
-    yinz_cwd: PathBuf,
-    session_env_vars: std::collections::BTreeMap<String, String>,
-    default_shell: Option<TerminalAction>,
-    mut plugin_aliases: PluginAliases,
-    runners: yinz_config::config::PluginRunners,
-    server_environment: fn() -> std::env::VarsOs,
-    default_mode: InputMode,
-    default_keybinds: Keybinds,
-    background_plugins: BTreeSet<RunPluginOrAlias>,
-    // Both are replaced wholesale by `PluginInstruction::Reconfigure`, so a config reload changes
-    // which plugin owns a hook point and what a right-click offers without a restart.
-    mut hooks: Hooks,
-    mut context_menu: ContextMenu,
-    // the client id that started the session,
-    // we need it here because the thread's own list of connected clients might not yet be updated
-    // on session start when we need to load the background plugins, and so we must have an
-    // explicit client_id that has started the session
-    initiating_client_id: ClientId,
-    // How plugins learn the session's name. The server passes `ServerSession::Shared`, so a
-    // rename reaches plugins loaded after it.
+pub struct PluginThreadConfig<'a> {
+    pub bus: Bus<PluginInstruction>,
+    pub data_dir: PathBuf,
+    pub generation: PinnedGeneration,
+    pub data_access: Arc<DataAccess>,
+    pub layout: Box<Layout>,
+    pub layout_dir: Option<PathBuf>,
+    pub user_plugin_dir: Option<PathBuf>,
+    pub site_plugin_dir: Option<PathBuf>,
+    pub available_layouts: Vec<LayoutInfo>,
+    pub available_layout_errors: Vec<LayoutWithError>,
+    pub path_to_default_shell: PathBuf,
+    pub yinz_cwd: PathBuf,
+    pub session_env_vars: BTreeMap<String, String>,
+    pub default_shell: Option<TerminalAction>,
+    pub plugin_aliases: PluginAliases,
+    pub runners: yinz_config::config::PluginRunners,
+    pub server_environment: fn() -> std::env::VarsOs,
+    pub default_mode: InputMode,
+    pub default_keybinds: Keybinds,
+    pub background_plugins: BTreeSet<RunPluginOrAlias>,
+    pub hooks: Hooks,
+    pub context_menu: ContextMenu,
+    /// Startup plugins load before the first AddClient arrives.
+    pub initiating_client_id: ClientId,
+    /// How plugins learn the session's name. The server passes `ServerSession::Shared`, so a
+    /// rename reaches plugins loaded after it.
+    pub server_session: ServerSession,
+    pub update_operation: Option<String>,
+    /// `Some` only when the session's `web { }` block enables the mobile web interface.
+    pub web: Option<yinz_bus::web::WebPluginParams>,
+    /// The server owns external delivery; the plugin host only publishes resolved events.
+    pub on_notification: &'a dyn Fn(String, &yinz_types::notifications::NotificationResolution),
+}
+
+struct PluginThread<'a> {
+    // Draining saves the first unrelated instruction for the next iteration.
+    queued: Option<(PluginInstruction, ErrorContext)>,
+    update_reports: update_quiescence::DeferredReports,
+    update_readiness: Option<update_quiescence::Readiness>,
+    native_tasks: update_quiescence::NativeTasks,
+    update_pause: Option<update_quiescence::Quiescence>,
+    clipboard_writer: yinz_runtime::channels::SenderWithContext<clipboard_history::Message>,
+    _data_watch_poller: yinz_storage::plugin_data_store::DataWatchPoller,
+    web_requests: web_requests::WebRequests,
+    plugin_bridge: PluginBridge,
+    palette_data: Arc<DataAccess>,
+    web_host: web_host::WebHost,
+    shutdown_receive: tokio::sync::mpsc::Receiver<()>,
+    shutdown_send: tokio::sync::mpsc::Sender<()>,
+    session_started: bool,
+    notification_policy_initialized: bool,
+    notification_policy: Option<PluginId>,
+    on_notification: &'a dyn Fn(String, &yinz_types::notifications::NotificationResolution),
     server_session: ServerSession,
-    update_operation: Option<String>,
-    // `Some` only when the session's `web { }` block enables the mobile web interface.
-    web: Option<yinz_bus::web::WebPluginParams>,
-    // The server owns external delivery; the plugin host only publishes resolved events.
-    on_notification: &dyn Fn(String, &yinz_types::notifications::NotificationResolution),
-) -> Result<()> {
+    initiating_client_id: ClientId,
+    context_menu: ContextMenu,
+    hooks: Hooks,
+    server_environment: fn() -> std::env::VarsOs,
+    plugin_aliases: PluginAliases,
+    yinz_cwd: PathBuf,
+    layout: Box<Layout>,
+    _builtin_generation: yinz_runtime::builtin_generation::SessionGeneration,
+    bus: Bus<PluginInstruction>,
+}
+
+pub fn plugin_thread_main(mut config: PluginThreadConfig<'_>) -> Result<()> {
     info!("Plugin main thread starts");
-    let mut notification_policy = None;
-    let yinz_data_dir = data_dir.clone();
-    layout.populate_plugin_aliases_in_layout(&plugin_aliases);
+    let PinnedGeneration(builtin_generation, worker_generation) = config.generation;
+    config
+        .layout
+        .populate_plugin_aliases_in_layout(&config.plugin_aliases);
 
     // use this channel to ensure that tasks spawned from this thread terminate before exiting
     // https://tokio.rs/tokio/topics/shutdown#waiting-for-things-to-finish-shutting-down
-    let (shutdown_send, mut shutdown_receive) = tokio::sync::mpsc::channel::<()>(1);
+    let (shutdown_send, shutdown_receive) = tokio::sync::mpsc::channel::<()>(1);
 
-    let web_host = web_host::WebHost::new(web.as_ref().map(|params| params.site.clone()));
-    let palette_data = data_access.clone();
+    let web_host = web_host::WebHost::new(config.web.as_ref().map(|params| params.site.clone()));
+    let palette_data = config.data_access.clone();
     let mut plugin_bridge = PluginBridge::new(
-        bus.senders.clone(),
-        yinz_data_dir,
-        data_access,
-        path_to_default_shell,
-        yinz_cwd.clone(),
-        session_env_vars,
-        default_shell,
-        layout_dir,
-        user_plugin_dir.clone(),
-        available_layouts,
-        available_layout_errors,
-        default_mode,
-        default_keybinds,
-        plugin_aliases.clone(),
-        server_session.clone(),
+        config.bus.senders.clone(),
+        config.data_dir.clone(),
+        config.data_access,
+        config.path_to_default_shell,
+        config.yinz_cwd.clone(),
+        config.session_env_vars,
+        config.default_shell,
+        config.layout_dir,
+        config.user_plugin_dir.clone(),
+        config.available_layouts,
+        config.available_layout_errors,
+        config.default_mode,
+        config.default_keybinds,
+        config.plugin_aliases.clone(),
+        config.server_session.clone(),
     )?;
     assign_worker(&mut plugin_bridge, worker_generation);
-    plugin_bridge.replace_registry(runner_registry::RunnerRegistry(runners, server_environment));
-    plugin_bridge.set_log_selection(&plugin_aliases, user_plugin_dir, site_plugin_dir);
+    plugin_bridge.replace_registry(runner_registry::RunnerRegistry(
+        config.runners,
+        config.server_environment,
+    ));
+    plugin_bridge.set_log_selection(
+        &config.plugin_aliases,
+        config.user_plugin_dir,
+        config.site_plugin_dir,
+    );
     plugin_bridge.publish_plugin_search_directories()?;
     // The background plugins below and the first layout's plugins are loaded for the first
     // client before its `AddClient`, and must share its attachment token.
-    plugin_bridge.reserve_client(initiating_client_id);
+    plugin_bridge.reserve_client(config.initiating_client_id);
     plugin_bridge.web = web_host.clone();
-    let mut web_requests = web_requests::WebRequests::new(web, &web_host);
-    let _data_watch_poller = plugin_bridge.start_data_watch_polling()?;
+    let web_requests = web_requests::WebRequests::new(config.web, &web_host);
+    let data_watch_poller = plugin_bridge.start_data_watch_polling()?;
     let clipboard_writer = clipboard_history::start_worker(
-        Arc::new(PluginDataStore::new(&data_dir)),
-        bus.senders.clone(),
+        Arc::new(PluginDataStore::new(&config.data_dir)),
+        config.bus.senders.clone(),
         shutdown_send.clone(),
     );
     // Migration resumes an existing session; its startup side effects already ran.
     // Notification policy is local to this plugin thread and still needs initialization.
-    let mut session_started = update_operation.is_some();
-    let mut notification_policy_initialized = false;
-    let mut update_pause = update_operation
+    let session_started = config.update_operation.is_some();
+    let update_pause = config
+        .update_operation
         .map(|operation| {
             update_quiescence::Quiescence::initial(operation, &plugin_bridge, &clipboard_writer)
         })
         .transpose()?;
     web_host.paused(update_pause.is_some());
-    let native_tasks = update_quiescence::NativeTasks::default();
-    let mut update_readiness: Option<update_quiescence::Readiness> = None;
-    let mut update_reports = update_quiescence::DeferredReports::default();
 
     plugin_bridge
-        .reconcile_background_plugins(background_plugins, initiating_client_id)
+        .reconcile_background_plugins(config.background_plugins, config.initiating_client_id)
         .context("reconcile startup background plugins")
         .non_fatal();
-    // The one message `drain_updates` pulled off the bus that was not an `Update`; it is
-    // handled by the next iteration, in the order it arrived.
-    let mut queued: Option<(PluginInstruction, ErrorContext)> = None;
+
+    let mut thread = PluginThread {
+        bus: config.bus,
+        plugin_bridge,
+        _builtin_generation: builtin_generation,
+        _data_watch_poller: data_watch_poller,
+        layout: config.layout,
+        yinz_cwd: config.yinz_cwd,
+        plugin_aliases: config.plugin_aliases,
+        server_environment: config.server_environment,
+        hooks: config.hooks,
+        context_menu: config.context_menu,
+        initiating_client_id: config.initiating_client_id,
+        server_session: config.server_session,
+        on_notification: config.on_notification,
+        session_started,
+        notification_policy_initialized: false,
+        notification_policy: None,
+        web_host,
+        web_requests,
+        palette_data,
+        clipboard_writer,
+        update_pause,
+        update_readiness: None,
+        update_reports: update_quiescence::DeferredReports::default(),
+        native_tasks: update_quiescence::NativeTasks::default(),
+        shutdown_send,
+        shutdown_receive,
+        queued: None,
+    };
     loop {
-        if update_readiness
-            .as_mut()
-            .is_some_and(|readiness| readiness.poll(&plugin_bridge))
-        {
-            update_readiness = None;
-        }
-        let (event, mut err_ctx) = match queued.take() {
+        thread.poll_update_readiness();
+        let (event, err_ctx) = match thread.queued.take() {
             Some(next) => next,
-            None => bus.recv().expect("failed to receive event on channel"),
+            None => thread
+                .bus
+                .recv()
+                .expect("failed to receive event on channel"),
         };
+        if thread.dispatch(event, err_ctx)?.is_break() {
+            break;
+        }
+    }
+    thread.shutdown();
+    Ok(())
+}
+
+impl PluginThread<'_> {
+    fn dispatch(
+        &mut self,
+        event: PluginInstruction,
+        mut err_ctx: ErrorContext,
+    ) -> Result<ControlFlow<()>> {
+        let bus = &self.bus;
+        let plugin_bridge = &mut self.plugin_bridge;
+        let plugin_aliases = &self.plugin_aliases;
+        let shutdown_send = &self.shutdown_send;
         // The completion handles of reloads collapsed into this one. Dropping one is what
         // answers the CLI waiting on it, so the `Reload` arm joins them onto its own handle
         // (`NotificationEnd::join`): every path answers them together with the survivor and with
@@ -268,10 +346,10 @@ pub fn plugin_thread_main(
         let mut collapsed_reload_completions: Vec<NotificationEnd> = vec![];
         let event = match event {
             PluginInstruction::Update(updates) => {
-                PluginInstruction::Update(drain_updates(&bus, updates, &mut queued))
+                PluginInstruction::Update(drain_updates(bus, updates, &mut self.queued))
             },
             reload @ (PluginInstruction::Reload(..) | PluginInstruction::ReloadPluginByUrl(..)) => {
-                let (reload, completions) = drain_reloads(&bus, reload, &mut queued);
+                let (reload, completions) = drain_reloads(bus, reload, &mut self.queued);
                 collapsed_reload_completions = completions;
                 reload
             },
@@ -301,8 +379,8 @@ pub fn plugin_thread_main(
                         Some(cwd) => plugin.with_initial_cwd(Some(cwd)),
                         None => plugin,
                     };
-                    yinz_runtime::plugin_location::validate_binding(&plugin, &plugin_aliases)?;
-                    plugin.populate_run_plugin_if_needed(&plugin_aliases);
+                    yinz_runtime::plugin_location::validate_binding(&plugin, plugin_aliases)?;
+                    plugin.populate_run_plugin_if_needed(plugin_aliases);
                     let cwd = plugin.get_initial_cwd();
                     let (plugin_id, _) = plugin_bridge.load_plugin(
                         &plugin.get_run_plugin(),
@@ -317,7 +395,7 @@ pub fn plugin_thread_main(
                     )?;
                     bus.senders.send_to_pty(PtyInstruction::ReportPluginCwd(
                         plugin_id,
-                        cwd.unwrap_or_else(|| yinz_cwd.clone()),
+                        cwd.unwrap_or_else(|| self.yinz_cwd.clone()),
                     ))?;
                     Ok::<_, anyhow::Error>((plugin_id, plugin))
                 })()
@@ -376,10 +454,10 @@ pub fn plugin_thread_main(
                         skip_cache,
                     },
                     client_id,
-                    &mut plugin_bridge,
-                    &bus,
-                    &plugin_aliases,
-                    &yinz_cwd,
+                    plugin_bridge,
+                    bus,
+                    plugin_aliases,
+                    &self.yinz_cwd,
                 )
             },
             PluginInstruction::LoadIntoSlot {
@@ -395,10 +473,10 @@ pub fn plugin_thread_main(
                     skip_cache: false,
                 },
                 client_id,
-                &mut plugin_bridge,
-                &bus,
-                &plugin_aliases,
-                &yinz_cwd,
+                plugin_bridge,
+                bus,
+                plugin_aliases,
+                &self.yinz_cwd,
             ),
             PluginInstruction::RunHook {
                 point,
@@ -411,42 +489,45 @@ pub fn plugin_thread_main(
                     pane_id,
                     payload,
                     client_id,
-                    &hooks,
-                    &mut plugin_bridge,
-                    &bus,
-                    &plugin_aliases,
-                    &shutdown_send,
+                    &self.hooks,
+                    plugin_bridge,
+                    bus,
+                    plugin_aliases,
+                    shutdown_send,
                 );
             },
             PluginInstruction::RequestContextMenu { context, client_id } => {
                 request_context_menu(
                     *context,
                     client_id,
-                    &hooks,
-                    &context_menu,
-                    &mut plugin_bridge,
-                    &plugin_aliases,
-                    &bus,
-                    &shutdown_send,
+                    &self.hooks,
+                    &self.context_menu,
+                    plugin_bridge,
+                    plugin_aliases,
+                    bus,
+                    shutdown_send,
                 );
             },
             PluginInstruction::LoadBackgroundPlugin(run_plugin_or_alias, client_id) => {
                 load_background_plugin(
                     run_plugin_or_alias,
-                    &mut plugin_bridge,
-                    &bus,
-                    &plugin_aliases,
+                    plugin_bridge,
+                    bus,
+                    plugin_aliases,
                     client_id,
                 );
             },
             PluginInstruction::Update(mut updates) => {
                 for (_, _, event) in &updates {
                     if let yinz_types::data::Event::NotificationResolved(notification) = event {
-                        on_notification(bus.senders.session.current().to_string(), notification);
+                        (self.on_notification)(
+                            bus.senders.session.current().to_string(),
+                            notification,
+                        );
                     }
                 }
-                if update_pause.is_some() {
-                    update_reports.retain(&mut updates);
+                if self.update_pause.is_some() {
+                    self.update_reports.retain(&mut updates);
                 }
                 plugin_bridge.update_plugins(updates, shutdown_send.clone())?;
             },
@@ -454,7 +535,7 @@ pub fn plugin_thread_main(
                 plugin_bridge.layout_import_input(client, shutdown_send.clone())?;
             },
             PluginInstruction::RecordClipboard(entry) => {
-                clipboard_writer
+                self.clipboard_writer
                     .send(clipboard_history::Message::Record(entry))
                     .context("enqueue clipboard history entry")
                     .non_fatal();
@@ -464,126 +545,15 @@ pub fn plugin_thread_main(
             },
             PluginInstruction::CheckLoads(plugins) => plugin_bridge.check_loads(plugins),
             PluginInstruction::QuiesceForUpdate { operation, reply } => {
-                if let Some(pause) = &update_pause {
-                    if pause.operation == operation {
-                        pause.reply_when_ready(reply);
-                    } else {
-                        let _ = reply.send(Err(format!(
-                            "plugins are paused for update {}",
-                            pause.operation
-                        )));
-                    }
-                } else {
-                    match update_quiescence::Quiescence::begin(
-                        operation,
-                        &plugin_bridge,
-                        &clipboard_writer,
-                        &native_tasks,
-                    ) {
-                        Ok(pause) => {
-                            pause.reply_when_ready(reply);
-                            web_host.paused(true);
-                            update_pause = Some(pause);
-                        },
-                        Err(error) => {
-                            let _ = reply.send(Err(format!("{error:#}")));
-                        },
-                    }
-                }
+                self.quiesce_for_update(operation, reply)
             },
             PluginInstruction::ResumeAfterUpdate { operation, reply } => {
-                if update_pause
-                    .as_ref()
-                    .is_some_and(|pause| pause.operation != operation)
-                {
-                    let _ = reply.send(Err("plugins are paused for a different update".into()));
-                } else if let Some(readiness) = &mut update_readiness {
-                    if readiness.operation == operation {
-                        readiness.add_reply(reply);
-                    } else {
-                        let _ =
-                            reply.send(Err("plugins are resuming for a different update".into()));
-                    }
-                } else {
-                    plugin_bridge.update_plugins(update_reports.take(), shutdown_send.clone())?;
-                    update_readiness = Some(update_quiescence::Readiness::new(
-                        operation,
-                        &plugin_bridge,
-                        reply,
-                    ));
-                    web_host.paused(false);
-                    if let Some(pause) = update_pause.take() {
-                        pause.resume();
-                    }
-                    web_requests.activate(&mut plugin_bridge, initiating_client_id);
-                    let senders = bus.senders.clone();
-                    yinz_bus::global_async_runtime::get_tokio_runtime().spawn(async move {
-                        tokio::time::sleep(Duration::from_secs(60)).await;
-                        let _ = senders.send_to_plugin(PluginInstruction::UpdateReadiness);
-                    });
-                }
+                self.resume_after_update(operation, reply)?
             },
-            PluginInstruction::UpdateReadiness => {},
-            PluginInstruction::PaletteAgent(request) => {
-                if update_pause.is_some() {
-                    bus.senders.send_to_screen(ScreenInstruction::CommandPalette(yinz_bus::command_palette::Instruction::AgentReply {
-                        client: request.client, opening: request.opening, step: request.step,
-                        reply: Err("session update has paused agent actions; retry after reconnect".into()),
-                    })).non_fatal();
-                    continue;
-                }
-                let native_task = native_tasks.start();
-                let senders = bus.senders.clone();
-                let data = palette_data.clone();
-                let shutdown = shutdown_send.clone();
-                yinz_bus::global_async_runtime::get_tokio_runtime().spawn_blocking(move || {
-                    let _shutdown = shutdown;
-                    let _native_task = native_task;
-                    yinz_exports::palette_agents::handle(*request, &senders, &data);
-                });
-            },
-            PluginInstruction::Web(yinz_bus::web::WebInstruction::Activate) => {
-                // Paused clocks and starts resume once through ResumeAfterUpdate.
-                if update_pause.is_none() {
-                    web_requests.activate(&mut plugin_bridge, initiating_client_id);
-                }
-            },
-            PluginInstruction::Web(yinz_bus::web::WebInstruction::Request { request, reply }) => {
-                if update_pause.is_some() {
-                    reply.send(yinz_types::web::WebReply::Unavailable {
-                        reason: "session update in progress".into(),
-                        retry_after_s: 5,
-                    });
-                    continue;
-                }
-                web_requests.request(
-                    &mut plugin_bridge,
-                    request,
-                    reply,
-                    initiating_client_id,
-                    shutdown_send.clone(),
-                );
-            },
-            PluginInstruction::Web(yinz_bus::web::WebInstruction::AgentView(call)) => {
-                web_agent_tasks::dispatch(
-                    *call,
-                    web_host.clone(),
-                    update_pause.is_some(),
-                    &native_tasks,
-                    bus.senders.clone(),
-                    palette_data.clone(),
-                    shutdown_send.clone(),
-                );
-            },
-            PluginInstruction::PaletteAgentLabels(request) => {
-                let senders = bus.senders.clone();
-                let data = palette_data.clone();
-                let shutdown = shutdown_send.clone();
-                yinz_bus::global_async_runtime::get_tokio_runtime().spawn_blocking(move || {
-                    let _shutdown = shutdown;
-                    yinz_exports::palette_agents::labels(request, &senders, &data);
-                });
-            },
+            PluginInstruction::UpdateReadiness => self.update_readiness_wakeup(),
+            PluginInstruction::PaletteAgent(request) => self.palette_agent(request),
+            PluginInstruction::Web(instruction) => self.web(instruction),
+            PluginInstruction::PaletteAgentLabels(request) => self.palette_agent_labels(request),
             PluginInstruction::ActivateContextMenuEntry {
                 request_id,
                 client_id,
@@ -601,7 +571,7 @@ pub fn plugin_thread_main(
                 );
             },
             PluginInstruction::StatusSegmentsChanged => {
-                plugin_bridge.refresh_status_segments(&shutdown_send);
+                plugin_bridge.refresh_status_segments(shutdown_send);
             },
             PluginInstruction::ActivateStatusSegment {
                 owner,
@@ -638,11 +608,11 @@ pub fn plugin_thread_main(
             },
             PluginInstruction::PluginEvent(plugin_id, client_id, generation, event) => {
                 let events = drain_plugin_events(
-                    &bus,
+                    bus,
                     plugin_id,
                     generation,
                     vec![(client_id, event, None)],
-                    &mut queued,
+                    &mut self.queued,
                 );
                 plugin_bridge.plugin_replies(
                     plugin_id,
@@ -653,11 +623,11 @@ pub fn plugin_thread_main(
             },
             PluginInstruction::PluginReply(plugin_id, client_id, generation, event, reply) => {
                 let events = drain_plugin_events(
-                    &bus,
+                    bus,
                     plugin_id,
                     generation,
                     vec![(client_id, event, Some(reply))],
-                    &mut queued,
+                    &mut self.queued,
                 );
                 plugin_bridge.plugin_replies(
                     plugin_id,
@@ -700,15 +670,15 @@ pub fn plugin_thread_main(
                 );
                 if let Err(error) = yinz_runtime::plugin_location::validate_binding(
                     &run_plugin_or_alias,
-                    &plugin_aliases,
+                    plugin_aliases,
                 ) {
                     if let Some(completion) = completion_tx.as_mut() {
                         completion.set_error_message(error.to_string());
                     }
                     log::error!("Cannot reload plugin: {error}");
-                    continue;
+                    return Ok(ControlFlow::Continue(()));
                 }
-                run_plugin_or_alias.populate_run_plugin_if_needed(&plugin_aliases);
+                run_plugin_or_alias.populate_run_plugin_if_needed(plugin_aliases);
                 // Every waiter, collapsed ones included, hears why nothing was reloaded: a
                 // dropped handle reports success.
                 let failure = match run_plugin_or_alias.get_run_plugin() {
@@ -785,12 +755,12 @@ pub fn plugin_thread_main(
             PluginInstruction::ReloadPluginByUrl(mut run_plugin_or_alias) => {
                 if let Err(error) = yinz_runtime::plugin_location::validate_binding(
                     &run_plugin_or_alias,
-                    &plugin_aliases,
+                    plugin_aliases,
                 ) {
                     log::error!("Cannot reload plugin: {error}");
-                    continue;
+                    return Ok(ControlFlow::Continue(()));
                 }
-                run_plugin_or_alias.populate_run_plugin_if_needed(&plugin_aliases);
+                run_plugin_or_alias.populate_run_plugin_if_needed(plugin_aliases);
                 match run_plugin_or_alias.get_run_plugin() {
                     Some(run_plugin) => match plugin_bridge.reload_plugin(&run_plugin) {
                         Ok(()) => {},
@@ -838,7 +808,7 @@ pub fn plugin_thread_main(
                     let started_at = std::time::Instant::now();
                     log::info!("attach trace: plugin thread client_id={client_id} AddClient begin");
                     let result = plugin_bridge.add_client(client_id);
-                    plugin_bridge.refresh_status_segments(&shutdown_send);
+                    plugin_bridge.refresh_status_segments(shutdown_send);
                     log::info!(
                         "attach trace: plugin thread client_id={client_id} AddClient finished after {:?} ({})",
                         started_at.elapsed(),
@@ -849,20 +819,20 @@ pub fn plugin_thread_main(
                         .with_context(|| format!("add client {client_id} to plugins"))
                         .non_fatal();
                 }
-                if !notification_policy_initialized {
-                    notification_policy_initialized = true;
-                    if hooks.get(HookPoint::Notification).is_some() {
-                        notification_policy = load_notification_policy(
-                            &hooks,
+                if !self.notification_policy_initialized {
+                    self.notification_policy_initialized = true;
+                    if self.hooks.get(HookPoint::Notification).is_some() {
+                        self.notification_policy = load_notification_policy(
+                            &self.hooks,
                             client_id,
-                            &mut plugin_bridge,
-                            &bus,
-                            &plugin_aliases,
+                            plugin_bridge,
+                            bus,
+                            plugin_aliases,
                         );
                     }
                 }
-                if !session_started {
-                    session_started = true;
+                if !self.session_started {
+                    self.session_started = true;
                     // The session is up, in the sense that matters to a plugin: the thread
                     // exists, its background plugins are loading, and there is a client to
                     // load the hook plugin for. The screen may not have its first tab yet -
@@ -871,19 +841,19 @@ pub fn plugin_thread_main(
                     run_hook(
                         HookPoint::SessionStart,
                         None,
-                        session_start_payload(&server_session, client_id),
+                        session_start_payload(&self.server_session, client_id),
                         client_id,
-                        &hooks,
-                        &mut plugin_bridge,
-                        &bus,
-                        &plugin_aliases,
-                        &shutdown_send,
+                        &self.hooks,
+                        plugin_bridge,
+                        bus,
+                        plugin_aliases,
+                        shutdown_send,
                     );
                 }
             },
             PluginInstruction::RemoveClient(client_id) => {
                 plugin_bridge.remove_client(client_id);
-                plugin_bridge.refresh_status_segments(&shutdown_send);
+                plugin_bridge.refresh_status_segments(shutdown_send);
             },
             PluginInstruction::ResolveAgentEventProjects {
                 version,
@@ -914,7 +884,7 @@ pub fn plugin_thread_main(
                     .as_mut()
                     .is_some_and(|tx| tx.cancel_if_layout_closed(tab_id))
                 {
-                    continue;
+                    return Ok(ControlFlow::Continue(()));
                 }
                 let startup_started = std::time::Instant::now();
                 log::info!("startup: plugin NewTab tab={tab_id:?} client={client_id} begin");
@@ -930,15 +900,15 @@ pub fn plugin_thread_main(
                 };
 
                 let mut plugin_ids = yinz_bus::plugins::LayoutPlugins::new();
-                let tiled = tab_layout.get_or_insert_with(|| layout.new_tab().0);
+                let tiled = tab_layout.get_or_insert_with(|| self.layout.new_tab().0);
                 let mut floating_panes_layout =
-                    floating_panes_layout.unwrap_or_else(|| layout.new_tab().1);
+                    floating_panes_layout.unwrap_or_else(|| self.layout.new_tab().1);
 
                 if let Err(error) = prepare_tab_plugins(
                     tiled,
                     &mut floating_panes_layout,
                     initial_panes.as_deref().unwrap_or_default(),
-                    &plugin_aliases,
+                    plugin_aliases,
                     cwd.as_deref(),
                 ) {
                     let error = format!("{error:#}");
@@ -957,7 +927,7 @@ pub fn plugin_thread_main(
                         ))
                         .context("release rejected layout")
                         .non_fatal();
-                    continue;
+                    return Ok(ControlFlow::Continue(()));
                 }
 
                 let extracted_run_instructions = tiled.extract_run_instructions();
@@ -1035,7 +1005,7 @@ pub fn plugin_thread_main(
                 completion_tx,
             ) => {
                 if let Err(error) = tab_layouts.iter().try_for_each(|(_, tab)| {
-                    yinz_runtime::plugin_location::validate_override(tab, &plugin_aliases)
+                    yinz_runtime::plugin_location::validate_override(tab, plugin_aliases)
                 }) {
                     log::error!("{error}");
                     if let Some(mut tx) = completion_tx {
@@ -1056,7 +1026,7 @@ pub fn plugin_thread_main(
                         )))
                         .context("release rejected override")
                         .non_fatal();
-                    continue;
+                    return Ok(ControlFlow::Continue(()));
                 }
                 // 1. Prefer connected clients over CLI clients
                 let requester = client_id;
@@ -1075,9 +1045,9 @@ pub fn plugin_thread_main(
                     // Populate plugin aliases in layouts
                     tab_layout_info
                         .tiled_layout
-                        .populate_plugin_aliases_in_layout(&plugin_aliases);
+                        .populate_plugin_aliases_in_layout(plugin_aliases);
                     tab_layout_info.floating_layouts.iter_mut().for_each(|f| {
-                        f.populate_plugin_aliases(&plugin_aliases);
+                        f.populate_plugin_aliases(plugin_aliases);
                     });
 
                     // Extract run instructions from tiled layout
@@ -1225,7 +1195,7 @@ pub fn plugin_thread_main(
                     );
                 }
                 if events.contains(&EventType::StatusSegments) {
-                    plugin_bridge.refresh_status_segments(&shutdown_send);
+                    plugin_bridge.refresh_status_segments(shutdown_send);
                 }
                 if events.contains(&EventType::CellPixelSizeChanged) {
                     bus.senders
@@ -1288,8 +1258,8 @@ pub fn plugin_thread_main(
             ) => {
                 populate_session_layout_metadata(
                     &mut session_layout_metadata,
-                    &plugin_bridge,
-                    &plugin_aliases,
+                    plugin_bridge,
+                    plugin_aliases,
                     None,
                     None,
                 );
@@ -1306,8 +1276,8 @@ pub fn plugin_thread_main(
             ) => {
                 populate_session_layout_metadata(
                     &mut session_layout_metadata,
-                    &plugin_bridge,
-                    &plugin_aliases,
+                    plugin_bridge,
+                    plugin_aliases,
                     None,
                     None,
                 );
@@ -1326,8 +1296,8 @@ pub fn plugin_thread_main(
                 trace.mark("plugin metadata");
                 populate_session_layout_metadata(
                     &mut session_layout_metadata,
-                    &plugin_bridge,
-                    &plugin_aliases,
+                    plugin_bridge,
+                    plugin_aliases,
                     Some(plugin_id),
                     Some(&trace),
                 );
@@ -1382,8 +1352,8 @@ pub fn plugin_thread_main(
             ) => {
                 populate_session_layout_metadata(
                     &mut session_layout_metadata,
-                    &plugin_bridge,
-                    &plugin_aliases,
+                    plugin_bridge,
+                    plugin_aliases,
                     // Cached plugin metadata does not lock the guest. Keep its pane so
                     // clients focused on the requesting plugin remain in the listing.
                     None,
@@ -1420,14 +1390,19 @@ pub fn plugin_thread_main(
                 reply,
             } => {
                 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-                plugin_tests::runner_probe::inspect(&plugin_bridge, &hooks, notification_policy);
+                plugin_tests::runner_probe::inspect(
+                    plugin_bridge,
+                    &self.hooks,
+                    self.notification_policy,
+                );
                 let list = request.operation == yinz_types::cli::PluginOperation::List;
                 let result = plugin_bridge
                     .plugin_request(request, client_id)
                     .map(|mut response| {
                         if list {
-                            response.hooks =
-                                Some(plugin_bridge::background_plugins::hook_bindings(&hooks));
+                            response.hooks = Some(
+                                plugin_bridge::background_plugins::hook_bindings(&self.hooks),
+                            );
                         }
                         response
                     })
@@ -1440,14 +1415,14 @@ pub fn plugin_thread_main(
                     .non_fatal();
             },
             PluginInstruction::DataRequest { request, reply } => {
-                if update_pause.is_some()
+                if self.update_pause.is_some()
                     && matches!(request, yinz_types::cli::DataRequest::Apply { .. })
                 {
                     let _ = reply.send(Err(
                         "session update has paused plugin data mutations; retry after reconnect"
                             .into(),
                     ));
-                    continue;
+                    return Ok(ControlFlow::Continue(()));
                 }
                 let _ = reply.send(
                     plugin_bridge
@@ -1464,8 +1439,8 @@ pub fn plugin_thread_main(
             PluginInstruction::LogLayoutToHd(mut session_layout_metadata) => {
                 populate_session_layout_metadata(
                     &mut session_layout_metadata,
-                    &plugin_bridge,
-                    &plugin_aliases,
+                    plugin_bridge,
+                    plugin_aliases,
                     None,
                     None,
                 );
@@ -1542,9 +1517,9 @@ pub fn plugin_thread_main(
                             &name,
                             &payload,
                             &args,
-                            &bus,
-                            &mut plugin_bridge,
-                            &plugin_aliases,
+                            bus,
+                            plugin_bridge,
+                            plugin_aliases,
                             floating_pane_coordinates,
                             Some(focus_plugin),
                             !is_eof,
@@ -1690,9 +1665,9 @@ pub fn plugin_thread_main(
                                 &name,
                                 &payload,
                                 &args,
-                                &bus,
-                                &mut plugin_bridge,
-                                &plugin_aliases,
+                                bus,
+                                plugin_bridge,
+                                plugin_aliases,
                                 floating_pane_coordinates,
                                 None,
                                 true,
@@ -1754,7 +1729,7 @@ pub fn plugin_thread_main(
                         .compact_launch(source_plugin_id, source, message, shutdown_send.clone())
                         .context("dispatch compact tooltip")
                         .non_fatal();
-                    continue;
+                    return Ok(ControlFlow::Continue(()));
                 }
                 let skip_cache = message
                     .new_plugin_args
@@ -1793,9 +1768,9 @@ pub fn plugin_thread_main(
                             &message.message_name,
                             &message.message_payload,
                             &Some(message.message_args),
-                            &bus,
-                            &mut plugin_bridge,
-                            &plugin_aliases,
+                            bus,
+                            plugin_bridge,
+                            plugin_aliases,
                             floating_pane_coordinates,
                             message.new_plugin_args.and_then(|n| n.should_focus),
                             true,
@@ -1875,113 +1850,14 @@ pub fn plugin_thread_main(
                 let outcomes = plugin_bridge.release_plugin_instance_pipes(plugin_id, instance_id);
                 plugin_bridge.send_pipe_outcomes(outcomes);
             },
-            PluginInstruction::ReplacePluginRunners(table) => {
-                plugin_bridge
-                    .replace_registry(runner_registry::RunnerRegistry(table, server_environment));
-            },
-            PluginInstruction::ConfigWritten(client) => {
-                if client == ClientId::NONE || bus.senders.session.owns_attachment(client) {
-                    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-                    plugin_tests::runner_probe::WRITES
-                        .set(plugin_tests::runner_probe::WRITES.get() + 1);
-                    plugin_bridge
-                        .update_plugins(
-                            vec![(None, None, Event::ConfigWasWrittenToDisk)],
-                            shutdown_send.clone(),
-                        )
-                        .non_fatal();
-                }
-            },
+            PluginInstruction::ReplacePluginRunners(table) => self.replace_plugin_runners(table),
+            PluginInstruction::ConfigWritten(client) => self.config_written(client),
             PluginInstruction::UpdateKeybinds(client_id, keybinds) => {
-                if client_id == ClientId::NONE || bus.senders.session.owns_attachment(client_id) {
-                    plugin_bridge
-                        .update_keybinds(client_id, Some(keybinds))
-                        .non_fatal();
-                }
+                self.update_keybinds(client_id, keybinds)
             },
-            PluginInstruction::Reconfigure {
-                plugin_aliases: new_aliases,
-                client_id,
-                keybinds,
-                default_mode,
-                default_shell,
-                layout_dir,
-                user_plugin_dir,
-                site_plugin_dir,
-                hooks: new_hooks,
-                context_menu: new_context_menu,
-                was_written_to_disk,
-            } => {
-                if client_id != ClientId::NONE && !bus.senders.session.owns_attachment(client_id) {
-                    continue;
-                }
-                // Wholesale rather than merged: `Hooks` and `ContextMenu` are both "what the
-                // configuration says", and the config layer has already done the merging. A hook
-                // bound here that is not loaded is not a problem - `run_hook` loads on demand, and
-                // `request_context_menu` answers that one click from the configuration while it
-                // starts.
-                let notification_binding_changed = hooks.get(HookPoint::Notification)
-                    != new_hooks.get(HookPoint::Notification)
-                    || plugin_aliases != new_aliases;
-                plugin_aliases = new_aliases;
-                plugin_bridge.set_log_selection(
-                    &plugin_aliases,
-                    user_plugin_dir.clone(),
-                    site_plugin_dir,
-                );
-                plugin_bridge
-                    .reconfigure(
-                        client_id,
-                        keybinds,
-                        default_mode,
-                        default_shell,
-                        layout_dir,
-                        user_plugin_dir,
-                    )
-                    .non_fatal();
-                plugin_bridge
-                    .publish_plugin_search_directories()
-                    .non_fatal();
-                if notification_binding_changed
-                    && (hooks.get(HookPoint::Notification).is_some()
-                        || new_hooks.get(HookPoint::Notification).is_some())
-                {
-                    if let Some(plugin_id) = notification_policy.take() {
-                        plugin_bridge.unload_plugin(plugin_id).non_fatal();
-                    }
-                    notification_policy = load_notification_policy(
-                        &new_hooks,
-                        client_id,
-                        &mut plugin_bridge,
-                        &bus,
-                        &plugin_aliases,
-                    );
-                }
-                hooks = new_hooks;
-                context_menu = new_context_menu;
-                // reconfigure resends InitialKeybinds; the screen also sends ModeUpdate.
-                if was_written_to_disk {
-                    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-                    plugin_tests::runner_probe::WRITES
-                        .set(plugin_tests::runner_probe::WRITES.get() + 1);
-                    let updates = vec![(None, None, Event::ConfigWasWrittenToDisk)];
-                    plugin_bridge
-                        .update_plugins(updates, shutdown_send.clone())
-                        .non_fatal();
-                }
-            },
+            instruction @ PluginInstruction::Reconfigure { .. } => self.reconfigure(instruction),
             PluginInstruction::FailedToWriteConfigToDisk { file_path, reason } => {
-                let updates = vec![(
-                    None,
-                    None,
-                    Event::FailedToWriteConfigToDisk {
-                        file_path: file_path.map(|f| f.display().to_string()),
-                        reason,
-                    },
-                )];
-                plugin_bridge
-                    .update_plugins(updates, shutdown_send.clone())
-                    .non_fatal();
+                self.failed_to_write_config(file_path, reason)
             },
             PluginInstruction::ChangePluginHostDir(
                 new_host_folder,
@@ -2083,8 +1959,8 @@ pub fn plugin_thread_main(
             } => {
                 let mut completion = Some(completion);
                 let loaded = load_plugin_in_place_of(
-                    &mut plugin_bridge,
-                    &plugin_aliases,
+                    plugin_bridge,
+                    plugin_aliases,
                     &plugin_url,
                     configuration,
                     cwd,
@@ -2174,8 +2050,7 @@ pub fn plugin_thread_main(
                     .non_fatal();
             },
             PluginInstruction::DetectPluginConfigChanges(new_plugins) => {
-                plugin_bridge
-                    .detect_and_notify_plugin_config_changes(&new_plugins, shutdown_send.clone())?;
+                self.detect_plugin_config_changes(&new_plugins)?
             },
             PluginInstruction::HighlightClicked {
                 plugin_id,
@@ -2194,67 +2069,10 @@ pub fn plugin_thread_main(
                 let updates = vec![(Some(plugin_id), Some(client_id), event)];
                 plugin_bridge.update_plugins(updates, shutdown_send.clone())?;
             },
-            PluginInstruction::Exit => {
-                #[cfg(test)]
-                reply_verifier::mark("plugin exit");
-                if update_pause.is_some() {
-                    // The destination has already restored persisted state.
-                    // Retiring source instances must not run deferred callbacks
-                    // or BeforeClose writes after that handoff.
-                    plugin_bridge.cancel_all_plugins();
-                    if let Some(pause) = &update_pause {
-                        pause.retire(&plugin_bridge).non_fatal();
-                    }
-                    update_pause.take();
-                }
-                break;
-            },
+            PluginInstruction::Exit => return Ok(self.exit()),
         }
+        Ok(ControlFlow::Continue(()))
     }
-    info!("Plugin main thread exits");
-
-    // first drop our sender, then call recv.
-    // once all senders are dropped or the timeout is reached, recv will return an error, that we ignore
-    //
-    // One deadline, `EXIT_TIMEOUT` from now, for this wait and the cleanup after it. The thread
-    // has `PLUGIN_THREAD_EXIT_TIMEOUT` in all before its join is abandoned, and a separate
-    // budget for each step used to add up to exactly that: the join gave up on a thread about
-    // to exit.
-    //
-    // An in-flight job is what holds a `shutdown_send` clone. It gets `EXIT_GRACE` to finish
-    // on its own — a job that is merely in progress when the exit arrives (the plugin whose
-    // key sent the quit, say) has its work to complete, and must not be trapped mid-way — and
-    // only one that has not finished by then is a runaway, which is cancelled and given the
-    // same again to reach its next check of the token. Either way at least `EXIT_GRACE` of the
-    // budget is left for `cleanup`.
-    let deadline = Instant::now() + EXIT_TIMEOUT;
-    plugin_bridge.cancel_builds();
-    drop(clipboard_writer);
-    drop(shutdown_send);
-    let runtime = yinz_bus::global_async_runtime::get_tokio_runtime();
-    runtime.block_on(async {
-        if tokio::time::timeout(EXIT_GRACE, shutdown_receive.recv())
-            .await
-            .is_ok()
-        {
-            return;
-        }
-        log::warn!(
-            "plugin jobs still running {EXIT_GRACE:?} after the exit was requested; cancelling \
-             them"
-        );
-        plugin_bridge.cancel_all_plugins();
-        if let Err(err) = tokio::time::timeout(EXIT_GRACE, shutdown_receive.recv()).await {
-            log::error!("timeout waiting for plugin tasks to finish: {}", err);
-        }
-    });
-
-    plugin_bridge.cleanup(deadline);
-    plugin_bridge.wait_for_cleanup(deadline);
-    #[cfg(test)]
-    reply_verifier::returning("plugin cleanup");
-
-    Ok(())
 }
 
 /// Resolve every launch before the first plugin is started. The PTY thread
@@ -2923,15 +2741,6 @@ pub(crate) fn load_plugin_in_place_of(
     )?;
     Ok(plugin_id)
 }
-
-/// The plugin thread's whole budget for exiting: the wait for in-flight jobs and the unloads
-/// after it. Must leave room inside `PLUGIN_THREAD_EXIT_TIMEOUT`, which is how long the server
-/// waits for the thread before leaving it behind.
-const EXIT_TIMEOUT: Duration = Duration::from_secs(3);
-/// How long an in-flight job gets to finish on its own at exit before it is cancelled; the
-/// same again is then allowed for the cancel to take. Three of these fit in `EXIT_TIMEOUT`,
-/// the third being the unloads.
-const EXIT_GRACE: Duration = Duration::from_secs(1);
 
 /// How many queued `Update` messages one pass merges before letting the other instruction
 /// kinds through. A wheel flood is a few hundred messages at most; anything past that is
