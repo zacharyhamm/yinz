@@ -26,11 +26,20 @@ const LOG_MAX_BYTES: u64 = 1024 * 1024 * 16; // 16 MiB per log
 
 /// Send this process's log to `paths`' log file, rolling it at 16 MiB.
 pub fn configure_logger(paths: &RuntimePaths) -> Result<()> {
+    configure_logger_at(paths, paths.log_file())
+}
+
+/// Use a separate file for a process that must own its rotation.
+pub fn configure_logger_at(paths: &RuntimePaths, path: &Path) -> Result<()> {
+    anyhow::ensure!(
+        path.parent() == Some(paths.log_dir()),
+        "invalid log directory"
+    );
     for directory in [paths.tmp_dir(), paths.log_dir()] {
         atomic_create_dir(directory)
             .with_context(|| format!("prepare log directory {}", directory.display()))?;
     }
-    let log_file = rotating_log(paths)?;
+    let log_file = rotating_log(path)?;
 
     let config = Config::builder()
         .appender(Appender::builder().build("logFile", Box::new(log_file)))
@@ -58,12 +67,11 @@ impl Roll for PrivateLogRoller {
     }
 }
 
-fn rotating_log(paths: &RuntimePaths) -> Result<RollingFileAppender> {
-    let path = paths.log_file();
+fn rotating_log(path: &Path) -> Result<RollingFileAppender> {
     atomic_create_file(path).with_context(|| format!("prepare log file {}", path.display()))?;
 
     let trigger = SizeTrigger::new(LOG_MAX_BYTES);
-    let archive = paths.log_dir().join("yinz.log.old.{}");
+    let archive = path.with_added_extension("old.{}");
     let pattern = archive
         .to_str()
         .context("log rotation needs a UTF-8 path")?;

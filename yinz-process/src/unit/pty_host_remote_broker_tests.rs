@@ -25,13 +25,52 @@ use yinz_types::input::command::RunCommand;
 use crate::pty_host::remote::protocol::{try_decode_frame, write_control, Frame};
 
 #[test]
+fn startup_failures_and_pane_thread_panics_reach_the_broker_log() {
+    if yinz_test_support::reexec_test() {
+        return;
+    }
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let paths =
+        yinz_runtime::RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(root.path()))
+            .unwrap();
+    std::fs::create_dir_all(paths.socket_dir()).unwrap();
+    std::fs::write(broker_socket_path(paths.socket_dir()), "occupied").unwrap();
+    let error = serve_forever(&paths).unwrap_err();
+    assert!(format!("{error:#}").contains("not a socket"));
+    let pane = thread::Builder::new()
+        .name("remote-pane".into())
+        .spawn(|| panic!("pane thread failed"))
+        .unwrap();
+    assert!(pane.join().is_err());
+    let records = std::fs::read_to_string(broker_log_file(&paths)).unwrap();
+    for expected in [
+        "broker startup failed",
+        "not a socket",
+        "remote-pane",
+        "pane thread failed",
+    ] {
+        assert!(records.contains(expected), "{records}");
+    }
+}
+
+#[test]
+fn malformed_control_frames_do_not_echo_rejected_values() {
+    let frame = Frame::Control(br#"{"Spawn":{"terminal_id":"private-value"}}"#.to_vec());
+    let error = decode_request(&frame).unwrap_err();
+    assert!(!format!("{error:#}").contains("private-value"));
+}
+
+#[test]
 fn startup_reuses_a_healthy_listener_without_replacing_its_socket() {
     let root = tempfile::tempdir().unwrap();
     let socket = root.path().join("broker");
     // Older brokers have no ownership claim, but must still be preserved.
     let _listener = UnixListener::bind(&socket).unwrap();
     let inode = std::fs::metadata(&socket).unwrap().ino();
-    ensure_socket(&socket, |_| panic!("the broker is already listening")).unwrap();
+    ensure_socket(&socket, &socket.with_extension("log"), |_| {
+        panic!("the broker is already listening")
+    })
+    .unwrap();
     assert!(bind_broker(&socket).is_err());
     assert_eq!(std::fs::metadata(&socket).unwrap().ino(), inode);
     await_socket(&socket).unwrap();
@@ -42,7 +81,7 @@ fn startup_binds_a_missing_socket_and_releases_ownership_on_shutdown() {
     let root = tempfile::tempdir().unwrap();
     let socket = root.path().join("private/broker");
     let mut broker = None;
-    ensure_socket(&socket, |path| {
+    ensure_socket(&socket, &socket.with_extension("log"), |path| {
         broker = bind_broker(path)?;
         Ok(())
     })
@@ -105,7 +144,7 @@ fn startup_reclaims_a_crashed_owners_socket() {
     assert!(contender.unwrap().is_none());
     assert!(socket.exists());
     let mut replacement = None;
-    ensure_socket(&socket, |path| {
+    ensure_socket(&socket, &socket.with_extension("log"), |path| {
         replacement = bind_broker(path)?;
         Ok(())
     })
@@ -122,7 +161,7 @@ fn concurrent_startups_leave_one_listener_and_one_owner() {
     thread::scope(|scope| {
         for _ in 0..8 {
             scope.spawn(|| {
-                ensure_socket(&socket, |path| {
+                ensure_socket(&socket, &socket.with_extension("log"), |path| {
                     // Every probe must see the missing socket before any daemon can bind.
                     contenders.wait();
                     if let Some(broker) = bind_broker(path)? {
@@ -170,13 +209,15 @@ fn startup_and_wait_are_bounded_when_an_owned_backlog_is_full() {
     }
     assert!(queued.len() < 8, "failed to fill the listen backlog");
     let started = Instant::now();
-    assert!(ensure_socket(&socket, |path| {
-        // BSD may still refuse after retries, but the owner prevents replacement.
-        assert!(refused, "a timeout must not spawn a broker");
-        assert!(bind_broker(path)?.is_none());
-        Ok(())
-    })
-    .is_err());
+    assert!(
+        ensure_socket(&socket, &socket.with_extension("log"), |path| {
+            // BSD may still refuse after retries, but the owner prevents replacement.
+            assert!(refused, "a timeout must not spawn a broker");
+            assert!(bind_broker(path)?.is_none());
+            Ok(())
+        })
+        .is_err()
+    );
     assert!(await_socket(&socket).is_err());
     assert!(started.elapsed() >= IPC_CONNECT_TIMEOUT);
     assert!(started.elapsed() < Duration::from_secs(30));
@@ -187,7 +228,10 @@ fn startup_and_wait_are_bounded_when_an_owned_backlog_is_full() {
     for _ in &queued {
         listener.accept().unwrap();
     }
-    ensure_socket(&socket, |_| panic!("draining restored the broker")).unwrap();
+    ensure_socket(&socket, &socket.with_extension("log"), |_| {
+        panic!("draining restored the broker")
+    })
+    .unwrap();
     listener.accept().unwrap();
     await_socket(&socket).unwrap();
     assert_eq!(std::fs::metadata(&socket).unwrap().ino(), inode);
@@ -199,7 +243,8 @@ fn startup_preserves_non_socket_paths_and_releases_a_failed_claim() {
     let socket = root.path().join("broker");
     std::fs::write(&socket, "keep me").unwrap();
     let inode = std::fs::metadata(&socket).unwrap().ino();
-    assert!(ensure_socket(&socket, |path| bind_broker(path).map(|_| ())).is_err());
+    let log = socket.with_extension("log");
+    assert!(ensure_socket(&socket, &log, |path| bind_broker(path).map(|_| ())).is_err());
     let error = bind_broker(&socket).err().unwrap();
     assert!(format!("{error:#}").contains("not a socket"));
     assert_eq!(std::fs::read_to_string(&socket).unwrap(), "keep me");
@@ -217,7 +262,9 @@ fn startup_and_wait_preserve_sockets_on_permission_errors() {
     let _listener = UnixListener::bind(&socket).unwrap();
     let inode = std::fs::metadata(&socket).unwrap().ino();
     std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o000)).unwrap();
-    let startup = ensure_socket(&socket, |_| panic!("permission denied is not absence"));
+    let startup = ensure_socket(&socket, &socket.with_extension("log"), |_| {
+        panic!("permission denied is not absence")
+    });
     let waiting = await_socket(&socket);
     std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     for result in [startup, waiting] {

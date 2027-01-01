@@ -130,6 +130,7 @@ fn secure_socket_with(
 
 /// The argv flag that turns this binary into a supervisor.
 pub const PTY_HOST_FLAG: &str = "--pty-host";
+const BROKER_PANE_FLAG: &str = "--broker-pane";
 
 /// The pane's stable supervisor id, inherited by everything running inside it.
 ///

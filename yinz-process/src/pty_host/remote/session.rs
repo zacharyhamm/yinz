@@ -1132,7 +1132,9 @@ pub fn orphan_timeout() -> Duration {
                 // treated as "unset" rather than obeyed.
                 Ok(secs) if secs > 0 => Duration::from_secs(secs),
                 _ => {
-                    log::warn!("ignoring {ORPHAN_TIMEOUT_ENV}={secs:?}: expected a positive number of seconds");
+                    log::warn!(
+                        "ignoring {ORPHAN_TIMEOUT_ENV}: expected a positive number of seconds"
+                    );
                     ORPHAN_TIMEOUT
                 },
             }

@@ -216,7 +216,10 @@ pub fn run_pty_host(label: String) -> ! {
             std::process::exit(1);
         },
     };
-    if let Err(error) = yinz_runtime::logging::configure_logger(&paths) {
+    // Logging starts before the Spawn message identifies a broker's pane.
+    if let Err(error) = yinz_runtime::logging::configure_logger(&paths)
+        && std::env::args().nth(3).as_deref() != Some(super::BROKER_PANE_FLAG)
+    {
         eprintln!("{error:#}");
         std::process::exit(1);
     }
@@ -479,14 +482,18 @@ pub fn serve(mut control: UnixStream, config: ServeConfig) -> Result<()> {
             send_fd(&control, master_fd).context("failed to hand off the pty master")?;
         },
         Err(e) => {
+            let kind = classify_spawn_failure(&e);
             let _ = write_msg(
                 &mut control,
                 &HostToServerMsg::SpawnFailed {
-                    kind: classify_spawn_failure(&e),
+                    kind,
                     message: format!("{e:#}"),
                 },
             );
             cleanup_socket(&ctx.sockets, &ctx.host_id);
+            if ctx.broker_pane.is_some() {
+                return Err(anyhow!("remote pane spawn failed: {kind:?}"));
+            }
             return Err(e);
         },
     }

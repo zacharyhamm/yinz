@@ -78,7 +78,6 @@ fn log_creation_refuses_symlinks_without_editing_their_targets() {
 #[test]
 fn a_full_log_rotates_and_resumes_with_private_permissions() {
     use crate::paths::PathInputs;
-    use log4rs::append::Append;
     use nix::sys::stat::{umask, Mode};
 
     // xtask runs tests with a private umask, unlike a typical interactive shell.
@@ -90,11 +89,20 @@ fn a_full_log_rotates_and_resumes_with_private_permissions() {
     let dir = tempfile::tempdir().unwrap();
     let paths = RuntimePaths::resolve(&PathInputs::for_root(dir.path())).unwrap();
     atomic_create_dir(paths.log_dir()).unwrap();
-    let log = paths.log_file();
+    for name in ["yinz.log", "pty-broker-v9.log"] {
+        let log = paths.log_dir().join(name);
+        let archive = paths.log_dir().join(format!("{name}.old.0"));
+        check_rotation(&log, &archive);
+    }
+}
+
+fn check_rotation(log: &Path, archive: &Path) {
+    use log4rs::append::Append;
+
     // Pre-fill the log before building the appender so it also has to
     // account for the previous process's writes.
     open_log_file(log).unwrap().set_len(LOG_MAX_BYTES).unwrap();
-    let appender = rotating_log(&paths).unwrap();
+    let appender = rotating_log(log).unwrap();
     appender
         .append(&log::Record::builder().args(format_args!("rotate")).build())
         .unwrap();
@@ -106,11 +114,10 @@ fn a_full_log_rotates_and_resumes_with_private_permissions() {
         )
         .unwrap();
 
-    let archive = paths.log_dir().join("yinz.log.old.0");
     assert!(archive.metadata().unwrap().len() >= LOG_MAX_BYTES);
     assert!(log.metadata().unwrap().len() < LOG_MAX_BYTES);
     assert!(fs::read_to_string(log).unwrap().contains("after rotation"));
-    for path in [log, &archive] {
+    for path in [log, archive] {
         assert_eq!(
             path.metadata().unwrap().permissions().mode() & 0o777,
             0o600,

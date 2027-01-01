@@ -357,6 +357,9 @@ pub fn spawn(mut params: SpawnParams<'_>) -> Result<PendingHost> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    if params.broker_pane.is_some() {
+        command.arg(super::BROKER_PANE_FLAG);
+    }
     unsafe {
         command.pre_exec(move || -> std::io::Result<()> {
             place_control_fd(host_raw)?;
@@ -846,7 +849,7 @@ fn attach_on(params: &AttachParams<'_>, control: UnixStream) -> Result<PendingAt
         if let HostToServerMsg::AttachRefused { reason, message } = reply {
             return Err(AttachRefusedError { reason, message }.into());
         }
-        return Err(anyhow!("expected AttachAck, got {reply:?}"));
+        return Err(anyhow!("expected AttachAck from the pty-host"));
     };
     if protocol_version != PROTOCOL_VERSION {
         return Err(anyhow!(
@@ -1070,7 +1073,7 @@ fn query_on(stream: &mut (impl std::io::Read + std::io::Write)) -> Result<HostSt
     write_msg(stream, &ServerToHostMsg::Query).context("failed to send Query")?;
     match read_msg::<HostToServerMsg, _>(stream).context("failed to read Status")? {
         Some(HostToServerMsg::Status(status)) => Ok(status),
-        Some(other) => Err(anyhow!("expected Status, got {other:?}")),
+        Some(_) => Err(anyhow!("expected Status from the pty-host")),
         None => Err(anyhow!("pty-host closed the connection without replying")),
     }
 }

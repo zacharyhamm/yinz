@@ -164,10 +164,20 @@ pub(super) fn borrow_fd(fd: std::os::unix::io::RawFd) -> std::mem::ManuallyDrop<
 }
 
 fn read_control(reader: &mut UnixStream) -> Result<Option<ServerToBrokerMsg>> {
-    match protocol::read_frame(reader)? {
-        None => Ok(None),
-        Some(frame @ Frame::Control(_)) => frame.decode_control().map(Some),
-        Some(other) => Err(anyhow!("expected a control frame, got {other:?}")),
+    protocol::read_frame(reader)?
+        .as_ref()
+        .map(decode_request)
+        .transpose()
+}
+
+fn decode_request(frame: &Frame) -> Result<ServerToBrokerMsg> {
+    match frame {
+        // Serde errors can quote the rejected value.
+        Frame::Control(_) => frame
+            .decode_control()
+            .map_err(|_| anyhow!("failed to decode a remote control frame")),
+        Frame::Input(_) => Err(anyhow!("expected a control frame, got Input")),
+        Frame::Output(_) => Err(anyhow!("expected a control frame, got Output")),
     }
 }
 
@@ -267,7 +277,7 @@ pub(super) fn serve_connection(
             pane_token,
             question,
         } => return serve_question(&mut reader, &wire, registry, &pane_token, question),
-        other => return Err(anyhow!("expected a spawn or a resume, got {other:?}")),
+        other => bail!("expected a spawn or a resume, got {}", other.kind()),
     };
 
     if questions {
@@ -449,7 +459,7 @@ fn handshake(reader: &mut UnixStream, wire: &Wire) -> Result<ServerFeatures> {
         permissions,
     } = hello
     else {
-        return Err(anyhow!("expected a hello, got {hello:?}"));
+        return Err(anyhow!("expected a hello, got {}", hello.kind()));
     };
 
     // Acknowledged before the version is judged, and deliberately so: this ack is
@@ -645,7 +655,7 @@ pub(crate) fn resolve_default_shell(
     Some(arg0)
 }
 
-/// Tell the server why its pane cannot start, and fail with the same error.
+/// Tell the server why its pane cannot start. Only the kind is safe to log here.
 ///
 /// Closing the connection without a word would look like a link that failed. The server then
 /// replaces the link, which disconnects every other pane it has on this machine.
@@ -668,7 +678,7 @@ fn refuse_spawn<T>(wire: &Wire, e: anyhow::Error) -> Result<T> {
             message: format!("{e:#}"),
         },
     )?;
-    Err(e)
+    Err(anyhow!("remote pane spawn failed: {kind:?}"))
 }
 
 fn start_pane(
@@ -1035,9 +1045,7 @@ fn git_refresh_interval() -> std::time::Duration {
         Ok(secs) => match secs.parse::<u64>() {
             Ok(secs) if secs > 0 => std::time::Duration::from_secs(secs),
             _ => {
-                log::warn!(
-                    "ignoring {GIT_REFRESH_ENV}={secs:?}: expected a positive number of seconds"
-                );
+                log::warn!("ignoring {GIT_REFRESH_ENV}: expected a positive number of seconds");
                 GIT_REFRESH_INTERVAL
             },
         },
@@ -1347,8 +1355,7 @@ fn pump_frames(
                 return Err(anyhow!("a server sent an output frame to a broker"));
             },
             Frame::Control(_) => {
-                let msg: ServerToBrokerMsg = frame.decode_control()?;
-                match msg {
+                match decode_request(&frame)? {
                     ServerToBrokerMsg::Resize { size, temporary } => {
                         session
                             .resize(
@@ -1391,7 +1398,7 @@ fn pump_frames(
                     // A second hello, spawn or resume on a live pane means the
                     // peer is confused, but the pane is fine; say so and carry on.
                     other => {
-                        log::warn!("unexpected message on a live remote pane: {other:?}");
+                        log::warn!("unexpected message on a live remote pane: {}", other.kind());
                     },
                 }
             },
@@ -1715,13 +1722,19 @@ pub fn broker_socket_path(sockets: &std::path::Path) -> std::path::PathBuf {
     ))
 }
 
+fn broker_log_file(paths: &yinz_runtime::RuntimePaths) -> std::path::PathBuf {
+    paths
+        .log_dir()
+        .join(format!("pty-broker-v{REMOTE_PROTOCOL_VERSION}.log"))
+}
+
 /// `yinz --pty-broker ensure` — make sure a broker is up and say where.
 ///
 /// Prints one JSON line and exits. Output is the contract with `ssh::bootstrap`,
 /// so it goes to stdout and nothing else may.
 pub fn ensure(paths: &yinz_runtime::RuntimePaths) -> Result<()> {
     let socket = broker_socket_path(paths.socket_dir());
-    ensure_socket(&socket, spawn_detached_broker)?;
+    ensure_socket(&socket, &broker_log_file(paths), spawn_detached_broker)?;
 
     println!(
         "{}",
@@ -1736,12 +1749,14 @@ pub fn ensure(paths: &yinz_runtime::RuntimePaths) -> Result<()> {
 
 fn ensure_socket(
     socket: &std::path::Path,
+    log_file: &std::path::Path,
     start: impl FnOnce(&std::path::Path) -> Result<()>,
 ) -> Result<()> {
     check_socket_path_length(socket, 0)?;
     if !broker_is_reachable(socket)? {
         start(socket)?;
-        await_socket(socket)?;
+        await_socket(socket)
+            .with_context(|| format!("check the broker log at {}", log_file.display()))?;
     }
     Ok(())
 }
@@ -1803,6 +1818,26 @@ fn await_socket(socket: &std::path::Path) -> Result<()> {
 
 /// `yinz --pty-broker serve` — the daemon itself.
 pub fn serve_forever(paths: &yinz_runtime::RuntimePaths) -> Result<()> {
+    if yinz_runtime::logging::configure_logger_at(paths, &broker_log_file(paths)).is_ok() {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            // Formatted panic messages can contain the request that triggered them.
+            let message = info
+                .payload()
+                .downcast_ref::<&str>()
+                .copied()
+                .unwrap_or("dynamic message omitted");
+            let location = info
+                .location()
+                .map_or_else(|| "unknown location".to_owned(), ToString::to_string);
+            log::error!("broker panicked at {location}: {message}");
+            previous(info);
+        }));
+    }
+    run_broker(paths).inspect_err(|error| log::error!("broker startup failed: {error:#}"))
+}
+
+fn run_broker(paths: &yinz_runtime::RuntimePaths) -> Result<()> {
     let socket = broker_socket_path(paths.socket_dir());
     let Some((_ownership, listener)) = bind_broker(&socket)? else {
         return Ok(());

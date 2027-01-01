@@ -55,6 +55,13 @@ impl Machine {
         broker_socket_path(&self.sockets())
     }
 
+    fn log_dir(&self) -> PathBuf {
+        self.root
+            .path()
+            .join(format!("yinz-{}", nix::unistd::Uid::current()))
+            .join("yinz-log")
+    }
+
     /// End the broker with no chance to say goodbye.
     fn kill_broker(&mut self) {
         self.root.request("stop");
@@ -234,6 +241,95 @@ impl Pane {
         let (_, pid) = self.output.split_once("pid=").unwrap();
         pid.split_once('.').unwrap().0.parse().unwrap()
     }
+}
+
+#[test]
+fn the_broker_logs_rejections_without_recording_pane_contents() {
+    let machine = Machine::new("600");
+    let log = machine
+        .log_dir()
+        .join(format!("pty-broker-v{REMOTE_PROTOCOL_VERSION}.log"));
+    let spawn = ServerToBrokerMsg::Spawn {
+        cmd: RunCommand {
+            command: "/missing/private-command".into(),
+            args: vec!["private-argument".into()],
+            ..Default::default()
+        },
+        initial_size: None,
+        env: vec![("LANG".into(), "private-locale".into())],
+        terminal_id: 1,
+        owner: None,
+    };
+    let connect = || UnixStream::connect(machine.broker_socket()).unwrap();
+    write_control(&mut connect(), &spawn).unwrap();
+    let input = b"private-input";
+    write_input(&mut connect(), input).unwrap();
+    wait_for("the rejected handshakes", || {
+        let records = std::fs::read_to_string(&log).unwrap();
+        records.contains("expected a hello, got Spawn")
+            && records.contains("expected a control frame, got Input")
+    });
+    assert!(!machine.log_dir().join("yinz.log").exists());
+
+    let mut peer = Pane::connect(&machine.broker_socket());
+    write_control(&mut peer.socket, &spawn).unwrap();
+    let BrokerToServerMsg::SpawnFailed { message, .. } = peer.message() else {
+        panic!("expected a spawn failure");
+    };
+    assert!(message.contains("private-command"), "{message}");
+    let mut pane = Pane::open(&machine, ECHO);
+    write_control(&mut pane.socket, &spawn).unwrap();
+    wait_for("the failed spawn and unexpected live request", || {
+        let records = std::fs::read_to_string(&log).unwrap();
+        records.contains("spawn failed: CommandNotFound")
+            && records.contains("unexpected message on a live remote pane: Spawn")
+    });
+    let records = std::fs::read_to_string(log).unwrap();
+    assert!(!records.contains("private-"), "{records}");
+    assert!(!records.contains(&format!("{input:?}")), "{records}");
+}
+
+#[test]
+fn ensure_prints_only_one_json_line() {
+    let machine = Machine::new("600");
+    let root = machine.root.path();
+    let output = std::process::Command::new(std::env::var_os("YINZ_TEST_WORKER_BINARY").unwrap())
+        .args(["--pty-broker", "ensure"])
+        .env_clear()
+        .env("HOME", root)
+        .env("TMPDIR", root)
+        .env("YINZ_SOCKET_DIR", root)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.ends_with('\n') && stdout.lines().count() == 1,
+        "{stdout:?}"
+    );
+    let endpoint: yinz_server::pty_host::remote::ssh::BrokerEndpoint =
+        serde_json::from_str(&stdout).unwrap();
+    assert_eq!(Path::new(&endpoint.socket), machine.broker_socket());
+    assert_eq!(endpoint.protocol_version, REMOTE_PROTOCOL_VERSION);
+    assert_eq!(endpoint.yinz_version, yinz_runtime::consts::VERSION);
+}
+
+#[test]
+fn a_remote_pane_works_when_neither_process_can_create_logs() {
+    let mut machine = Machine {
+        root: broker_fixture::Fixture::new(),
+        orphan_timeout: "600",
+    };
+    // A file blocks directory creation even as root or if startup repairs permissions.
+    let dir = machine.log_dir();
+    std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+    std::fs::write(&dir, b"keep").unwrap();
+    machine.start_broker();
+    let mut pane = Pane::open(&machine, ECHO);
+    pane.read_until("pid=");
+    pane.type_line("hello");
+    pane.read_until("got:hello.");
+    assert_eq!(std::fs::read(dir).unwrap(), b"keep");
 }
 
 #[test]

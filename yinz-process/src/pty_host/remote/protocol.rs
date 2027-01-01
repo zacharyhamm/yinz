@@ -295,6 +295,28 @@ pub enum ServerToBrokerMsg {
     },
 }
 
+impl ServerToBrokerMsg {
+    pub(super) fn kind(&self) -> &'static str {
+        match self {
+            Self::GetGitProbe { .. } => "GetGitProbe",
+            Self::Hello { .. } => "Hello",
+            Self::Spawn { .. } => "Spawn",
+            Self::Resize { .. } => "Resize",
+            Self::SignalChild(_) => "SignalChild",
+            Self::AgentTheme(_) => "AgentTheme",
+            Self::Terminate => "Terminate",
+            Self::Resume { .. } => "Resume",
+            Self::Release => "Release",
+            Self::ListPanes => "ListPanes",
+            Self::AgentReport { .. } => "AgentReport",
+            Self::CheckHolder { .. } => "CheckHolder",
+            Self::Pong => "Pong",
+            Self::OpenQuestion { .. } => "OpenQuestion",
+            Self::AnswerQuestion { .. } => "AnswerQuestion",
+        }
+    }
+}
+
 /// What a broker found out about the session attached to a pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HolderCheck {
