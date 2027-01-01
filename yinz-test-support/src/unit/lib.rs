@@ -35,10 +35,10 @@ fn the_python_fixture_still_runs_after_path_is_cleared() {
 #[test]
 fn returns_immediately_when_the_condition_already_holds() {
     let watched = Watched::new(vec![1, 2, 3]);
-    let started = Instant::now();
-    let found = watched.wait_until("three items", PATIENT, |v| (v.len() == 3).then_some(v[2]));
+    let found = watched.wait_until("three items", Duration::ZERO, |v| {
+        (v.len() == 3).then_some(v[2])
+    });
     assert_eq!(found, 3);
-    assert!(started.elapsed() < SHORT, "should not have waited at all");
 }
 
 #[test]
