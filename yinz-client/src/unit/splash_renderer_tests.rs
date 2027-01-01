@@ -504,6 +504,16 @@ fn screensaver_footer_centers_details_and_truncates_unicode_without_controls() {
     assert!(output.contains("Server: 2 on remote"));
     assert!(output.contains("\x1b[24;34H"));
     assert!(output.ends_with("press any key\x1b[m"));
+    let mut footer = Vec::new();
+    renderer.paint(
+        Some((size, footer_rows, "client", "界ab")),
+        |row, col, ch, _| {
+            if row == 22 {
+                footer.push((col, ch));
+            }
+        },
+    );
+    assert_eq!(footer, [(38, '界'), (40, 'a'), (41, 'b')]);
     assert_eq!(footer_text("a界界b", 5), "a界…");
     assert_eq!(footer_text("a\u{0301}界b", 3), "a\u{0301}…");
     assert_eq!(footer_text("a\n\r\t\x1b\x07\u{009b}b", 10), "ab");
@@ -602,8 +612,10 @@ fn bouncing_glyphs_render_in_both_themes_without_the_quote_or_clipped_surfaces()
         for direction in DIRECTIONS {
             for millis in (0..16000).step_by(250) {
                 let time = Duration::from_millis(millis);
-                let frame = dark.bouncing_frame(size, time, direction, 3);
-                let light_frame = light.bouncing_frame(size, time, direction, 3);
+                dark.project_bouncing(size, time, direction, 3);
+                light.project_bouncing(size, time, direction, 3);
+                let frame = dark.output();
+                let light_frame = light.output();
                 assert_eq!(
                     ansi.replace_all(&frame, ""),
                     ansi.replace_all(&light_frame, "")

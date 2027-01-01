@@ -108,19 +108,11 @@ pub(crate) fn renderer(
     options: &Options,
 ) -> Option<renderer::Renderer> {
     let stage = renderer::Stage::new(size)?;
-    Some(renderer_for_stage(stage, config, options))
-}
-
-pub(crate) fn renderer_for_stage(
-    stage: renderer::Stage,
-    config: &Config,
-    options: &Options,
-) -> renderer::Renderer {
     let (style, accent) = splash_style(config, options);
-    renderer::Renderer::new(stage, style, accent)
+    Some(renderer::Renderer::new(stage, style, accent))
 }
 
-fn splash_style(
+pub(crate) fn splash_style(
     config: &Config,
     options: &Options,
 ) -> (yinz_types::style::StyleDeclaration, PaletteColor) {
@@ -157,7 +149,7 @@ impl StartupArtwork {
         &mut self,
         size: Size,
         elapsed: Duration,
-        mut glyph: impl FnMut(usize, usize, char, [u8; 3]),
+        glyph: impl FnMut(usize, usize, char, [u8; 3]),
     ) -> Option<[u8; 3]> {
         let stage = renderer::Stage::new(size)?;
         let renderer = self
@@ -167,18 +159,7 @@ impl StartupArtwork {
             renderer.resize(stage);
         }
         renderer.project_logo(elapsed);
-        for (row, col, ch, color) in renderer.logo_cells() {
-            if let Some(color) = color {
-                glyph(row, col, ch, color);
-            }
-        }
-        let color = renderer.quote_color();
-        for (row, col, line) in renderer.positioned_quote() {
-            for (offset, ch) in line.chars().enumerate() {
-                glyph(row, col + offset, ch, color);
-            }
-        }
-        Some(renderer.background_color())
+        Some(renderer.paint(None, glyph))
     }
 }
 

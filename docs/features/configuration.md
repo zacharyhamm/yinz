@@ -139,8 +139,16 @@ notification_timeout 8
 screensaver false
 ```
 
-`screensaver` controls the idle animation. Use `disable_splash_screen` for
-the startup animation. See the [annotated defaults](../../yinz-config/assets/config/default.kdl)
+The native window and terminal client start the screensaver after 60 seconds
+without input. Set `screensaver_idle_timeout 120` to wait two minutes or
+`screensaver false` to turn it off. Both settings go at the top level of
+`config.kdl`. The native window picks up saved changes while open.
+
+Mouse activity postpones the screensaver. Once it starts, the first key
+or paste wakes the session without sending that input to it.
+`disable_splash_screen` controls only the startup animation.
+
+See the [annotated defaults](../../yinz-config/assets/config/default.kdl)
 and [layout examples](workspace.md#save-and-reuse-layouts) for more.
 
 For shell integration, `yinz setup --generate-completion zsh` prints

@@ -238,12 +238,13 @@ const CATALOG: &[(&str, &[Entry])] = &[
                 "Show curly and colored underlines from programs. Turn off if they look wrong."),
             entry("support_kitty_graphics_protocol", "Images in panes", Boolean, "Automatic",
                 "Show Kitty images from programs, if your terminal can. After turning it on, save and attach again."),
-            on("screensaver", "Screensaver", "Show an animation when there is no input for a while.")
-                .when(timing::NEXT_CLIENT),
+            on("screensaver", "Screensaver",
+                "Show an animation when idle. In other terminals, reattach after saving.")
+                .when(timing::OPEN_WINDOWS),
             entry("screensaver_idle_timeout", "Screensaver delay (seconds)",
                 Number(Some(1), Some(u32::MAX as u64)), "60",
-                "Time without input before the animation starts.")
-                .when(timing::NEXT_CLIENT),
+                "Time without input before the animation starts. In other terminals, reattach after saving.")
+                .when(timing::OPEN_WINDOWS),
             off("disable_splash_screen", "Skip startup animation",
                 "Open the session at once, without the Yinz logo.")
                 .when(timing::NEXT_CLIENT),

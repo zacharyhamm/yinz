@@ -1,7 +1,7 @@
 use super::geometry::{Sample, GLYPHS};
 use super::outlines::OUTLINES;
 use std::time::Duration;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use yinz_types::colors::{eightbit_to_rgb, PaletteColor};
 use yinz_types::pane_size::Size;
 use yinz_types::style::StyleDeclaration;
@@ -215,7 +215,7 @@ impl Renderer {
         self.output()
     }
 
-    pub(super) fn project_logo(&mut self, elapsed: Duration) {
+    pub fn project_logo(&mut self, elapsed: Duration) {
         self.dots.fill(Dot::default());
         let width = OUTLINES
             .iter()
@@ -242,13 +242,13 @@ impl Renderer {
         }
     }
 
-    pub fn bouncing_frame(
+    pub fn project_bouncing(
         &mut self,
         size: Size,
         elapsed: Duration,
         direction: Direction,
         footer_rows: usize,
-    ) -> String {
+    ) {
         let (stage, offset) = bouncing_stage(size, elapsed, direction, footer_rows);
         if self.stage != stage {
             self.resize(stage);
@@ -262,14 +262,13 @@ impl Renderer {
         for sample in &GLYPHS[letter].samples {
             self.project(sample, 0.0, sin, cos, scale, turn, 2.0, offset);
         }
-        self.output()
     }
 
-    pub(super) fn background_color(&self) -> [u8; 3] {
+    fn background_color(&self) -> [u8; 3] {
         self.background.map(|c| c.round() as u8)
     }
 
-    pub(super) fn quote_color(&self) -> [u8; 3] {
+    fn quote_color(&self) -> [u8; 3] {
         ensure_contrast(
             self.foreground.map(|c| c.round() as u8),
             self.background_luminance,
@@ -277,7 +276,7 @@ impl Renderer {
         )
     }
 
-    pub(super) fn positioned_quote(&self) -> impl Iterator<Item = (usize, usize, &str)> {
+    fn positioned_quote(&self) -> impl Iterator<Item = (usize, usize, &str)> {
         self.quote.iter().enumerate().map(|(row, line)| {
             (
                 self.stage.top + self.stage.rows + row,
@@ -287,7 +286,7 @@ impl Renderer {
         })
     }
 
-    pub(super) fn logo_cells(&self) -> impl Iterator<Item = (usize, usize, char, Option<[u8; 3]>)> {
+    fn logo_cells(&self) -> impl Iterator<Item = (usize, usize, char, Option<[u8; 3]>)> {
         (0..self.stage.rows).flat_map(move |row| {
             (0..self.stage.cols).map(move |col| {
                 let mut dots = [Dot::default(); 8];
@@ -320,7 +319,7 @@ impl Renderer {
         })
     }
 
-    fn output(&self) -> String {
+    pub fn output(&self) -> String {
         let [r, g, b] = self.background_color();
         let mut output = format!("\x1b[m\x1b[48;2;{r};{g};{b}m\x1b[2J\x1b[H");
         for (row, col, ch, color) in self.logo_cells() {
@@ -351,6 +350,24 @@ impl Renderer {
         client: &str,
         server: &str,
     ) {
+        let [r, g, b] = self.quote_color();
+        let [br, bg, bb] = self.background_color();
+        Self::footer(size, footer_rows, client, server, |row, col, text| {
+            output.push_str(&format!(
+                "\x1b[{};{}H\x1b[48;2;{br};{bg};{bb}m\x1b[38;2;{r};{g};{b}m{text}\x1b[m",
+                row + 1,
+                col + 1,
+            ));
+        });
+    }
+
+    fn footer(
+        size: Size,
+        footer_rows: usize,
+        client: &str,
+        server: &str,
+        mut draw: impl FnMut(usize, usize, &str),
+    ) {
         let lines: &[&str] = match footer_rows.min(size.rows) {
             0 => &[],
             1 => &["press any key"],
@@ -359,26 +376,41 @@ impl Renderer {
         };
         for (offset, line) in lines.iter().enumerate() {
             let line = footer_text(line, size.cols.saturating_sub(2));
-            self.append_footer_line(output, size, size.rows - lines.len() + offset + 1, &line);
+            if !line.is_empty() {
+                draw(
+                    size.rows - lines.len() + offset,
+                    (size.cols - line.width()) / 2,
+                    &line,
+                );
+            }
         }
     }
 
-    fn append_footer_line(&self, output: &mut String, size: Size, row: usize, text: &str) {
-        let width = text.width();
-        if text.is_empty() {
-            return;
+    /// Projected cells for graphical clients, in zero-based terminal coordinates.
+    pub fn paint(
+        &self,
+        footer: Option<(Size, usize, &str, &str)>,
+        mut glyph: impl FnMut(usize, usize, char, [u8; 3]),
+    ) -> [u8; 3] {
+        for (row, col, ch, color) in self.logo_cells() {
+            if let Some(color) = color {
+                glyph(row, col, ch, color);
+            }
         }
-        let [r, g, b] = ensure_contrast(
-            self.foreground.map(|channel| channel.round() as u8),
-            self.background_luminance,
-            self.highlight,
-        );
-        let [br, bg, bb] = self.background.map(|channel| channel.round() as u8);
-        output.push_str(&format!(
-            "\x1b[{};{}H\x1b[48;2;{br};{bg};{bb}m\x1b[38;2;{r};{g};{b}m{text}\x1b[m",
-            row,
-            (size.cols - width) / 2 + 1,
-        ));
+        let color = self.quote_color();
+        let mut draw = |row, mut col, line: &str| {
+            for ch in line.chars() {
+                glyph(row, col, ch, color);
+                col += ch.width().unwrap_or(0);
+            }
+        };
+        for (row, col, line) in self.positioned_quote() {
+            draw(row, col, line);
+        }
+        if let Some((size, rows, client, server)) = footer {
+            Self::footer(size, rows, client, server, draw);
+        }
+        self.background_color()
     }
 
     fn project(

@@ -1,4 +1,4 @@
-//! Per-client idle state shared with the input thread; terminal writes stay in the client loop.
+//! Shared screensaver artwork and the terminal client’s idle loop.
 use crate::os_input_output::ClientOsApi;
 use crate::splash::{
     self,
@@ -12,10 +12,12 @@ use std::time::{Duration, Instant};
 use yinz_config::config::Config;
 use yinz_key_codec::vendored::termwiz::input::InputEvent;
 use yinz_runtime::errors::prelude::*;
+use yinz_types::colors::PaletteColor;
 use yinz_types::input::options::{
     Options, DEFAULT_SCREENSAVER, DEFAULT_SCREENSAVER_IDLE_TIMEOUT_SECS,
 };
 use yinz_types::pane_size::Size;
+use yinz_types::style::StyleDeclaration;
 
 const LOOP_PAUSE: Duration = Duration::from_secs(3);
 const ORIGINAL_LOOPS: u32 = 3;
@@ -58,46 +60,50 @@ pub(crate) fn record_input(
     Ok(std::mem::take(&mut state.sleeping))
 }
 
-pub(crate) struct Screensaver {
-    pub activity: SharedActivity,
-    timeout: Duration,
-    config: Config,
-    options: Options,
-    renderer: Option<Renderer>,
-    started: Instant,
-    next_frame: Instant,
-    restoring: bool,
-    last_size: Option<Size>,
-    cycle: Option<u128>,
-    direction: Option<Direction>,
-    client_identity: String,
-    server_identity: String,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Settings {
+    pub timeout: Duration,
+    style: StyleDeclaration,
+    accent: PaletteColor,
 }
 
-impl Screensaver {
-    pub fn new(config: &Config, options: &Options) -> Option<Self> {
+impl Settings {
+    pub fn configured(config: &Config, options: &Options) -> Option<Self> {
         if !options.screensaver.unwrap_or(DEFAULT_SCREENSAVER) {
             return None;
         }
-        let now = Instant::now();
+        let (style, accent) = splash::splash_style(config, options);
         Some(Self {
-            activity: Arc::new(Mutex::new(Activity {
-                last_input: now,
-                sleeping: false,
-            })),
             timeout: Duration::from_secs(u64::from(
                 options
                     .screensaver_idle_timeout
                     .unwrap_or(DEFAULT_SCREENSAVER_IDLE_TIMEOUT_SECS)
                     .max(1),
             )),
-            config: config.clone(),
-            options: options.clone(),
+            style,
+            accent,
+        })
+    }
+}
+
+/// The same projection, timing and footer serve both the ANSI and graphical clients.
+pub struct Animation {
+    settings: Settings,
+    size: Size,
+    stage: Option<(Stage, usize)>,
+    renderer: Option<Renderer>,
+    cycle: Option<u128>,
+    direction: Option<Direction>,
+    client_identity: String,
+}
+
+impl Animation {
+    pub fn new(settings: Settings) -> Self {
+        Self {
+            settings,
+            size: Size::default(),
+            stage: None,
             renderer: None,
-            started: now,
-            next_frame: now,
-            restoring: false,
-            last_size: None,
             cycle: None,
             direction: None,
             client_identity: identity_line(
@@ -105,17 +111,133 @@ impl Screensaver {
                 yinz_runtime::consts::VERSION,
                 &yinz_runtime::host_identity::host_display_name(),
             ),
-            server_identity: identity_line("Server", "", ""),
+        }
+    }
+
+    pub fn settings(&self) -> Settings {
+        self.settings
+    }
+
+    /// Change colors without moving the bouncing letter or restarting the cycle.
+    pub fn reconfigure(&mut self, settings: Settings) {
+        self.settings = settings;
+        self.renderer = None;
+    }
+
+    /// Remember the previous launch direction across idle periods.
+    pub fn reset(&mut self) {
+        self.renderer = None;
+        self.cycle = None;
+    }
+
+    // Laying out the quotation is only necessary when the grid changes.
+    fn stage(&mut self, size: Size) -> Option<(Stage, usize)> {
+        if self.size != size {
+            self.size = size;
+            self.stage = Stage::screensaver(size);
+        }
+        self.stage
+    }
+
+    pub fn fits(&mut self, size: Size) -> bool {
+        self.stage(size).is_some()
+    }
+
+    /// Emit visible cells and return the background and time to the next frame.
+    pub fn paint(
+        &mut self,
+        size: Size,
+        elapsed: Duration,
+        server: &str,
+        glyph: impl FnMut(usize, usize, char, [u8; 3]),
+    ) -> Option<([u8; 3], Duration)> {
+        let (stage, rows) = self.stage(size)?;
+        let (renderer, client, delay) = self.project(size, stage, rows, elapsed);
+        Some((
+            renderer.paint(Some((size, rows, client, server)), glyph),
+            delay,
+        ))
+    }
+
+    fn project(
+        &mut self,
+        size: Size,
+        stage: Stage,
+        footer_rows: usize,
+        elapsed: Duration,
+    ) -> (&Renderer, &str, Duration) {
+        let renderer = self
+            .renderer
+            .get_or_insert_with(|| Renderer::new(stage, self.settings.style, self.settings.accent));
+        let (cycle, phase) = animation_phase(elapsed);
+        let direction = match (self.cycle, self.direction) {
+            (Some(active), Some(direction)) if active == cycle => direction,
+            _ => {
+                // Select only for the observed cycle, including after missed cycles.
+                let direction = Direction::random_after(self.direction);
+                self.direction = Some(direction);
+                self.cycle = Some(cycle);
+                direction
+            },
+        };
+        let delay = match phase {
+            Phase::Original(time) => {
+                if renderer.stage != stage {
+                    renderer.resize(stage);
+                }
+                renderer.project_logo(time.min(splash::DURATION));
+                if time < splash::DURATION {
+                    splash::FRAME_INTERVAL.min(splash::DURATION - time)
+                } else {
+                    splash::DURATION + LOOP_PAUSE - time
+                }
+            },
+            Phase::Bouncing(time) => {
+                renderer.project_bouncing(size, time, direction, footer_rows);
+                splash::FRAME_INTERVAL.min(BOUNCE_DURATION - time)
+            },
+        };
+        (renderer, &self.client_identity, delay)
+    }
+}
+
+pub fn server_identity(version: &str, host: &str) -> String {
+    identity_line("Server", version, host)
+}
+
+pub(crate) struct Screensaver {
+    pub activity: SharedActivity,
+    animation: Animation,
+    started: Instant,
+    next_frame: Instant,
+    restoring: bool,
+    server_identity: String,
+}
+
+impl Screensaver {
+    pub fn new(config: &Config, options: &Options) -> Option<Self> {
+        let settings = Settings::configured(config, options)?;
+        let now = Instant::now();
+        Some(Self {
+            activity: Arc::new(Mutex::new(Activity {
+                last_input: now,
+                sleeping: false,
+            })),
+            animation: Animation::new(settings),
+            started: now,
+            next_frame: now,
+            restoring: false,
+            server_identity: server_identity("", ""),
         })
     }
 
     pub fn set_server_identity(&mut self, version: &str, host: &str) {
-        self.server_identity = identity_line("Server", version, host);
+        self.server_identity = server_identity(version, host);
         self.next_frame = Instant::now();
     }
 
     pub fn active(&self) -> bool {
-        self.renderer.is_some()
+        self.animation.renderer.is_some()
     }
 
     pub fn repaint_complete(&mut self) {
@@ -138,35 +260,32 @@ impl Screensaver {
         if !eligible {
             state.last_input = now;
             state.sleeping = false;
-            self.renderer = None;
-            self.cycle = None;
+            self.animation.reset();
             self.restoring = false;
             return Ok(false);
         }
         let size = os.get_terminal_size();
-        let stage = Stage::screensaver(size);
+        let resized = self.animation.size != size;
+        let stage = self.animation.stage(size);
         if self.active() && (!state.sleeping || stage.is_none()) {
             state.sleeping = false;
             state.last_input = now;
-            self.renderer = None;
-            self.cycle = None;
+            self.animation.reset();
             self.restoring = true;
             return Ok(true);
         }
-        if self.restoring || stage.is_none() {
+        let Some((stage, footer_rows)) = stage.filter(|_| !self.restoring) else {
             state.last_input = now;
             return Ok(false);
-        }
-        let mut activated = false;
-        if self.renderer.is_none()
-            && now.saturating_duration_since(state.last_input) >= self.timeout
-        {
-            self.renderer = stage
-                .map(|(stage, _)| splash::renderer_for_stage(stage, &self.config, &self.options));
-            state.sleeping = self.renderer.is_some();
+        };
+        let activated = !self.active();
+        if activated {
+            if now.saturating_duration_since(state.last_input) < self.animation.settings.timeout {
+                return Ok(false);
+            }
+            state.sleeping = true;
             self.started = now;
             self.next_frame = now;
-            activated = state.sleeping;
         }
         drop(state);
         if activated {
@@ -178,55 +297,28 @@ impl Screensaver {
             )
             .context("hide graphics for screensaver")?;
         }
-        if let (Some(renderer), Some((stage, footer_rows))) = (&mut self.renderer, stage) {
-            let resized = self.last_size != Some(size);
-            if resized || now >= self.next_frame {
-                let elapsed = now.saturating_duration_since(self.started);
-                let (cycle, phase) = animation_phase(elapsed);
-                let direction = match (self.cycle, self.direction) {
-                    (Some(active), Some(direction)) if active == cycle => direction,
-                    _ => {
-                        // Select only for the observed cycle, including after missed cycles.
-                        let direction = Direction::random_after(self.direction);
-                        self.direction = Some(direction);
-                        self.cycle = Some(cycle);
-                        direction
-                    },
-                };
-                let mut output = match phase {
-                    Phase::Original(time) => {
-                        if renderer.stage != stage {
-                            renderer.resize(stage);
-                        }
-                        renderer.frame(time.min(splash::DURATION))
-                    },
-                    Phase::Bouncing(time) => {
-                        renderer.bouncing_frame(size, time, direction, footer_rows)
-                    },
-                };
-                renderer.append_screensaver_footer(
-                    &mut output,
-                    size,
-                    footer_rows,
-                    &self.client_identity,
-                    &self.server_identity,
-                );
-                write_synchronised(
-                    &mut *os.get_stdout_writer(),
-                    sync,
-                    format!("\x1b[?25l{output}").as_bytes(),
-                )
-                .context("draw idle screensaver")?;
-                self.last_size = Some(size);
-                let delay = match phase {
-                    Phase::Original(time) if time < splash::DURATION => {
-                        splash::FRAME_INTERVAL.min(splash::DURATION - time)
-                    },
-                    Phase::Original(time) => splash::DURATION + LOOP_PAUSE - time,
-                    Phase::Bouncing(time) => splash::FRAME_INTERVAL.min(BOUNCE_DURATION - time),
-                };
-                self.next_frame = now + delay;
-            }
+        if resized || now >= self.next_frame {
+            let (renderer, client, delay) = self.animation.project(
+                size,
+                stage,
+                footer_rows,
+                now.saturating_duration_since(self.started),
+            );
+            let mut output = renderer.output();
+            renderer.append_screensaver_footer(
+                &mut output,
+                size,
+                footer_rows,
+                client,
+                &self.server_identity,
+            );
+            write_synchronised(
+                &mut *os.get_stdout_writer(),
+                sync,
+                format!("\x1b[?25l{output}").as_bytes(),
+            )
+            .context("draw idle screensaver")?;
+            self.next_frame = now + delay;
         }
         Ok(false)
     }
@@ -246,7 +338,7 @@ impl Screensaver {
         Ok(Some(
             state
                 .last_input
-                .checked_add(self.timeout)
+                .checked_add(self.animation.settings.timeout)
                 .unwrap_or(now + Duration::from_secs(60)),
         ))
     }

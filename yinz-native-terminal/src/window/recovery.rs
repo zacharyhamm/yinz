@@ -643,6 +643,7 @@ impl PendingSwitch {
         let started = RemoteOpening::start(app, prepare, host, Default::default(), id, deadline)?;
         Ok(Self {
             handshake: started.handshake,
+            server_identity: String::new(),
             id,
             deadline,
             destination: name,
@@ -787,6 +788,7 @@ impl PendingSwitch {
     ) -> Self {
         Self {
             handshake: started.handshake,
+            server_identity: String::new(),
             id,
             deadline,
             destination: name,

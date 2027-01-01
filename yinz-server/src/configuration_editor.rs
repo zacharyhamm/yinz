@@ -107,7 +107,12 @@ pub(crate) fn saves_window_settings(edit: &Edit) -> bool {
             .iter()
             .map(|patch| &patch.path)
             .chain(&edit.reset)
-            .any(|path| path.first().is_some_and(|root| root == "terminal"))
+            .any(|path| {
+                matches!(
+                    path.first().map(String::as_str),
+                    Some("terminal" | "screensaver" | "screensaver_idle_timeout")
+                )
+            })
 }
 
 /// Refuse values that the parser takes but that a later start of Yinz or a session cannot use.

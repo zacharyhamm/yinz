@@ -144,7 +144,7 @@ pub fn unidentified_text(press: &Press) -> Option<String> {
     }
 }
 
-pub fn leaves_the_accent_pending(press: &Press) -> bool {
+pub(crate) fn is_modifier(press: &Press) -> bool {
     matches!(
         press.logical,
         Key::Named(
@@ -156,14 +156,23 @@ pub fn leaves_the_accent_pending(press: &Press) -> bool {
                 | NamedKey::Meta
                 | NamedKey::Hyper
                 | NamedKey::Fn
-                | NamedKey::FnLock
                 | NamedKey::Symbol
-                | NamedKey::SymbolLock
-                | NamedKey::CapsLock
-                | NamedKey::NumLock
-                | NamedKey::ScrollLock
         )
     )
+}
+
+pub fn leaves_the_accent_pending(press: &Press) -> bool {
+    is_modifier(press)
+        || matches!(
+            press.logical,
+            Key::Named(
+                NamedKey::FnLock
+                    | NamedKey::SymbolLock
+                    | NamedKey::CapsLock
+                    | NamedKey::NumLock
+                    | NamedKey::ScrollLock
+            )
+        )
 }
 
 pub fn leftover_accent(press: &Press) -> Option<String> {

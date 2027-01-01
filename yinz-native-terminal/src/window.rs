@@ -58,6 +58,7 @@ use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 use winit::raw_window_handle::HasWindowHandle;
 use winit::window::{Fullscreen, Window, WindowAttributes, WindowId};
 use yinz_cli::args::{CliArgs, TerminalArgs};
+use yinz_client::screensaver::Settings as ScreensaverSettings;
 use yinz_client::update::Updates;
 use yinz_config::config::Config;
 use yinz_ipc::ipc::{ClientToServerMsg, ExitReason, PixelDimensions, ServerToClientMsg};
@@ -207,6 +208,7 @@ struct App {
     updates: Option<Updates>,
     endpoint: session::Endpoint,
     handshake: session::Handshake,
+    server_identity: String,
     surfaces: Option<Surfaces>,
     wake_reader: ReaderWake,
     paths: Arc<yinz_runtime::RuntimePaths>,
@@ -276,6 +278,7 @@ struct App {
     #[cfg(target_os = "macos")]
     pacing_monitor: Option<winit::monitor::MonitorHandle>,
     splash: Option<splash::Splash>,
+    screensaver: Option<splash::Screensaver>,
     awaiting_live_presentation: bool,
     cursor_trail: CursorTrail,
     trail_mesh: TrailMesh,
@@ -615,6 +618,7 @@ fn attachment_end(
 
 struct PendingSwitch {
     handshake: session::Handshake,
+    server_identity: String,
     id: u64,
     deadline: Instant,
     destination: String,
@@ -802,6 +806,7 @@ impl PendingSwitch {
             .context("start native session switch")?;
         Ok(Self {
             handshake: app.opening_handshake(&session::Endpoint::Local),
+            server_identity: String::new(),
             id,
             deadline,
             destination,
@@ -882,6 +887,7 @@ impl PendingSwitch {
             self.deadline,
             self.write_timeout(),
         )? {
+            splash::record_server(&message, &mut self.server_identity);
             return Ok(StagedUpdate::Waiting);
         }
         match message {
@@ -1785,6 +1791,7 @@ fn needs_font_refresh(active: &FontOptions, requested: &FontOptions, cache: &Gly
 
 pub(crate) struct PreparedReload {
     env: yinz_types::envs::EnvironmentVariables,
+    screensaver: Option<ScreensaverSettings>,
     middle_click_target: ClipboardTarget,
     settings: TerminalConfig,
     paints: Paints,
@@ -1822,6 +1829,7 @@ impl PreparedReload {
         };
         Ok(Self {
             paints: paints_for(&config, &options),
+            screensaver: ScreensaverSettings::configured(&config, &options),
             middle_click_target: middle_click_target(&options),
             env: config.env,
             settings: config.terminal,
@@ -2717,6 +2725,8 @@ impl App {
             ),
             awaiting_live_presentation: splash.is_some(),
             splash,
+            screensaver: ScreensaverSettings::configured(&config, &options)
+                .map(splash::Screensaver::new),
             inventory_env: Arc::new(config.env),
             updates: None,
             reopen: None,
@@ -2743,6 +2753,7 @@ impl App {
             active_fonts,
             font_reload: None,
             handshake: Default::default(),
+            server_identity: String::new(),
             endpoint: Default::default(),
             connection_geometry: ConnectionGeometry::new(opening_size, now),
             last_measured_geometry: None,
@@ -3591,8 +3602,8 @@ impl App {
         };
         let previous_metrics = self.cache.metrics();
         let fonts_replaced = !matches!(replacement, FontUpdate::Unchanged);
-        if fonts_replaced && let Some(splash) = &mut self.splash {
-            splash.invalidate();
+        if fonts_replaced {
+            self.invalidate_artwork();
         }
         apply_fonts(
             &mut self.active_fonts,
@@ -4753,6 +4764,8 @@ impl App {
             && self.settings == config.terminal
             && *self.inventory_env == config.env
             && self.middle_click_target == middle_click_target(&options)
+            && self.screensaver.as_ref().map(splash::Screensaver::settings)
+                == ScreensaverSettings::configured(&config, &options)
             && self.paints == paints_for(&config, &options)
         {
             return Ok(());
@@ -4875,13 +4888,18 @@ impl App {
             self.inventory_env = Arc::new(reload.env.clone());
         }
         self.middle_click_target = reload.middle_click_target;
+        if self.screensaver.as_ref().map(splash::Screensaver::settings) != reload.screensaver {
+            match (&mut self.screensaver, reload.screensaver) {
+                (Some(saver), Some(settings)) => saver.reload(settings),
+                (_, next) => self.screensaver = next.map(splash::Screensaver::new),
+            }
+            self.pacer.schedule();
+        }
         self.tabs = Default::default();
         if matches!(reload.update, FontUpdate::Unchanged) {
             self.mark_pane_scenes();
         } else {
-            if let Some(splash) = &mut self.splash {
-                splash.invalidate();
-            }
+            self.invalidate_artwork();
             self.forget_pane_glyphs();
         }
         reload.apply(
@@ -4965,7 +4983,10 @@ impl App {
             self.connection_geometry.first_frame_deadline,
             self.write_timeout,
         ) {
-            Ok(true) => return Ok(()),
+            Ok(true) => {
+                splash::record_server(&message, &mut self.server_identity);
+                return Ok(());
+            },
             Ok(false) => {},
             Err(error) => return self.opening_writes.retain(error, self.session_label()),
         }
@@ -5635,6 +5656,10 @@ impl App {
         self.messages = Some(pending.messages);
         self.sender = pending.sender;
         self.handshake = pending.handshake;
+        self.server_identity = pending.server_identity;
+        if let Some(saver) = &mut self.screensaver {
+            saver.reset();
+        }
         self.indexed_startup = None;
         self.renamed_from = None;
         let machine = self.endpoint.machine();
@@ -5919,17 +5944,17 @@ impl App {
             margins.extend(self.band_fill(band, size, origin));
         }
         margins.extend(self.button_margins(band, size, origin));
-        let splash = self.splash_scene(
-            Instant::now(),
-            geometry.map(|geometry| geometry.grid),
-            size,
-            origin,
-        );
+        let now = Instant::now();
+        let grid = geometry.map(|geometry| geometry.grid);
+        let splash = self.splash_scene(now, grid, size, origin);
         let notice = if splash.is_none() {
             self.switch_overlay(size, band.map_or(origin, Band::notice_origin))
         } else {
             None
         };
+        let splash = splash.or_else(|| {
+            self.screensaver_scene(now, grid, size, origin, side.is_some() || notice.is_some())
+        });
         let focus = if splash.is_none() && notice.is_none() {
             self.focus_outline(Instant::now())
         } else {
@@ -6233,12 +6258,17 @@ impl App {
                 self.discard_ime = matches!(event, winit::event::Ime::Preedit(..));
             },
             WindowEvent::Ime(event) if pane_ready => {
+                if matches!(&event, winit::event::Ime::Preedit(text, _) if !text.is_empty()) {
+                    self.record_activity(now, false);
+                }
                 // winit can send an empty preedit immediately before a commit in this batch.
                 self.empty_preedit =
                     matches!(&event,winit::event::Ime::Preedit(text,_) if text.is_empty());
                 match self.composition.ime(event) {
                     Reaction::Commit(chars) => {
-                        self.type_text(chars)?;
+                        if !chars.is_empty() && !self.record_activity(now, true) {
+                            self.type_text(chars)?;
+                        }
                         self.composition_changed(now);
                     },
                     Reaction::Redraw => self.composition_changed(now),
@@ -6270,6 +6300,7 @@ impl App {
                 )?;
             },
             WindowEvent::CursorMoved { position, .. } => {
+                self.record_activity(now, false);
                 self.pointer = (position.x, position.y);
                 if !pane_ready {
                     self.last_mouse = None;
@@ -6284,6 +6315,7 @@ impl App {
                 }
             },
             WindowEvent::MouseInput { state, button, .. } => {
+                self.record_activity(now, false);
                 let pressed = state == ElementState::Pressed;
                 let was_local =
                     button == MouseButton::Left && std::mem::take(&mut self.local_left_press);
@@ -6370,6 +6402,7 @@ impl App {
                 }
             },
             WindowEvent::MouseWheel { delta, .. } if pane_ready => {
+                self.record_activity(now, false);
                 let metrics = self.cache.metrics();
                 let (x, y) = self
                     .scroll
@@ -6516,6 +6549,14 @@ impl App {
     ) -> Result<()> {
         if self.recovery_blocks_input() {
             self.recovery_key(press, repeat, now);
+            return Ok(());
+        }
+        // Wait for the complete shortcut so the wake event cannot paste into a pane.
+        if self.record_activity(now, !keyboard::is_modifier(press)) {
+            if let Some(key) = physical {
+                self.pane_keys.remove(&key);
+                self.overlay_consumed_keys.insert(key);
+            }
             return Ok(());
         }
         let escape = press.logical == Key::Named(NamedKey::Escape);
@@ -6712,7 +6753,7 @@ impl App {
         self.paste_from(ClipboardTarget::Regular)
     }
     fn paste_from(&mut self, target: ClipboardTarget) -> Result<()> {
-        if !self.pane_ready() {
+        if !self.pane_ready() || self.record_activity(Instant::now(), true) {
             return Ok(());
         }
         if self.paste_worker.pending() {
@@ -6942,10 +6983,10 @@ impl App {
     }
 
     /// Schedules the draws whose time has come without a frame or event behind them: the
-    /// splash's next step, a retry of a glyph atlas overflow, predicted text that got no answer,
+    /// next startup or idle frame, a retry of a glyph atlas overflow, unanswered predictive text,
     /// and a recovery overlay or contact notice whose text has changed since the last draw.
     fn schedule_due_redraws(&mut self, now: Instant) {
-        let splash = self.splash.as_ref().and_then(splash::Splash::wake_at);
+        let artwork = self.artwork_wake();
         let recovery_stale = self.recovery_overlay(now) != self.drawn_recovery;
         let contact_stale = self.contact_overlay(now) != self.drawn_contact;
         let prediction_overdue = self.mark_overdue_prediction(now);
@@ -6960,7 +7001,7 @@ impl App {
         if recovery_stale
             || contact_stale
             || prediction_overdue
-            || [splash, self.cache.retry_at(), self.pane_glyphs_retry_at()]
+            || [artwork, self.cache.retry_at(), self.pane_glyphs_retry_at()]
                 .into_iter()
                 .flatten()
                 .any(|at| at <= now)
@@ -6985,7 +7026,7 @@ impl App {
         [
             self.next_blink,
             self.bookmark_wake(),
-            future(self.splash.as_ref().and_then(splash::Splash::wake_at)),
+            future(self.artwork_wake()),
             future(self.cache.retry_at()),
             future(self.pane_glyphs_retry_at()),
             future(self.focus_expiry()),

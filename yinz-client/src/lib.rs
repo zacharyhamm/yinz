@@ -20,7 +20,7 @@ mod keyboard_parser;
 mod nested_reannounce;
 mod render_budget;
 mod router;
-mod screensaver;
+pub mod screensaver;
 pub mod splash;
 mod startup;
 mod startup_signals;

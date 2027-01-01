@@ -4292,6 +4292,21 @@ fn a_saved_terminal_edit_makes_open_windows_read_their_settings_again() {
     assert_eq!(window(), Some(13.3));
     assert_eq!(told(Permanent, vec![], vec![field()], false), (true, true));
     assert_eq!(window(), None);
+    for (name, value) in [
+        ("screensaver", json!(false)),
+        ("screensaver_idle_timeout", json!(90)),
+    ] {
+        let edit = set(&[name], value);
+        assert_eq!(
+            told(Session, vec![edit.clone()], vec![], false),
+            (false, false)
+        );
+        assert_eq!(told(Permanent, vec![edit], vec![], false), (true, true));
+        assert_eq!(
+            told(Permanent, vec![], vec![path(&[name])], false),
+            (true, true)
+        );
+    }
     assert!(!dir.path().join("config.kdl").exists());
 }
 

@@ -536,6 +536,7 @@ impl App {
             sender: self.sender.take(),
             messages,
             handshake: std::mem::take(&mut self.handshake),
+            server_identity: std::mem::take(&mut self.server_identity),
             mouse_mode: self.mouse_mode,
             remote: self.park_forward(),
             deadline: now,

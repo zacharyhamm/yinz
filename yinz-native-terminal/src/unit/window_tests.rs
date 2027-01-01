@@ -210,6 +210,7 @@ fn stage_test_switch(
     let (tx, messages) = reader_queue();
     app.pending_switch = Some(PendingSwitch {
         handshake: session::Handshake::Selected(Default::default(), None),
+        server_identity: String::new(),
         id,
         deadline: now + FIRST_FRAME_TIMEOUT,
         destination: "destination".into(),
@@ -296,6 +297,7 @@ pub(super) fn begin_test_switch(
         |_, id, _, destination| {
             Ok(PendingSwitch {
                 handshake: session::Handshake::Selected(Default::default(), None),
+                server_identity: String::new(),
                 id,
                 deadline: now + FIRST_FRAME_TIMEOUT,
                 destination,
@@ -4754,7 +4756,17 @@ fn render_negotiation_staged_host_query_replies_on_destination_before_promotion(
     let events = stage_test_switch(&mut app, 1, now, Ok(("destination".into(), target)));
     app.pending_switch.as_mut().unwrap().handshake = Default::default();
     app.receive_switch(1, now).unwrap();
-    events.send(Ok(advertisement(Some(1)))).unwrap();
+    let mut connected = advertisement(Some(1));
+    if let ServerToClientMsg::Connected {
+        server_version,
+        server_host,
+        ..
+    } = &mut connected
+    {
+        *server_version = "1.2".into();
+        *server_host = "build-host".into();
+    }
+    events.send(Ok(connected)).unwrap();
     app.receive_switch(1, now).unwrap();
     let Some((ClientToServerMsg::NativeRenderRequest(caps::Request::Offer(offer)), _)) =
         target_peer.recv_client_msg().msg()
@@ -4786,12 +4798,14 @@ fn render_negotiation_staged_host_query_replies_on_destination_before_promotion(
     }
     app.send(ClientToServerMsg::Text("source input".into()))
         .unwrap();
+    assert!(app.server_identity.is_empty());
     assert!(
         matches!(source_peer.recv_client_msg().msg(), Some((ClientToServerMsg::Text(text), _)) if text == "source input")
     );
     events.send(Ok(destination_frame())).unwrap();
     app.receive_switch(1, now).unwrap();
     assert_eq!(app.connection_id, 1);
+    assert_eq!(app.server_identity, "Server: 1.2 on build-host");
 }
 
 #[test]
@@ -13351,6 +13365,9 @@ mod remote_restart;
 #[path = "window_tests/remote_switch.rs"]
 mod remote_switch;
 #[cfg(unix)]
+#[path = "window_tests/screensaver.rs"]
+mod screensaver;
+#[cfg(unix)]
 #[path = "window_tests/session_commit.rs"]
 mod session_commit;
 #[cfg(all(unix, feature = "attachment-test-support"))]
@@ -14047,9 +14064,14 @@ fn disabled_startup_splash_forwards_modifiers_before_first_frame() {
 #[cfg(unix)]
 #[test]
 fn startup_splash_skips_duration_bounded_captures() {
-    let app = startup_app(Default::default(), Some(1), Options::default());
+    let mut app = startup_app(Default::default(), Some(1), Options::default());
     assert!(app.splash.is_none());
     assert!(app.pane_ready());
+    let grid = Size { rows: 24, cols: 80 };
+    assert!(app
+        .screensaver_scene(Instant::now(), Some(grid), (800, 600), (0, 0), false)
+        .is_none());
+    assert_eq!(app.artwork_wake(), None);
 }
 
 /// A focused App on a five-row screen painted by `paint`, its scene settled and its pacer

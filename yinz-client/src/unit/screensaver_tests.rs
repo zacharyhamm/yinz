@@ -443,10 +443,10 @@ fn direction_is_selected_once_per_observed_cycle_and_survives_frames_and_resizes
     let os = FakeClientOsApi::new();
     let small = os.clone().with_terminal_size(Size { rows: 10, cols: 28 });
     let start = saver.activity.lock().unwrap().last_input + Duration::from_secs(60);
-    assert_eq!(saver.direction, None);
+    assert_eq!(saver.animation.direction, None);
     saver.tick(&os, None, start, true).unwrap();
-    let first = saver.direction.unwrap();
-    assert_eq!(saver.cycle, Some(0));
+    let first = saver.animation.direction.unwrap();
+    assert_eq!(saver.animation.cycle, Some(0));
     // Include a redundant tick, original-loop boundaries, delayed bouncing entry,
     // letter changes, and a late frame near the end of the bounce.
     for millis in [0, 25, 50, 4000, 8000, 13500, 16000, 20000, 71999] {
@@ -454,27 +454,27 @@ fn direction_is_selected_once_per_observed_cycle_and_survives_frames_and_resizes
         saver.tick(&os, None, now, true).unwrap();
         saver.tick(&small, None, now, true).unwrap();
         saver.tick(&os, None, now, true).unwrap();
-        assert_eq!(saver.direction, Some(first));
-        assert_eq!(saver.cycle, Some(0));
+        assert_eq!(saver.animation.direction, Some(first));
+        assert_eq!(saver.animation.cycle, Some(0));
     }
     saver
         .tick(&os, None, start + Duration::from_secs(72), true)
         .unwrap();
-    let second = saver.direction.unwrap();
+    let second = saver.animation.direction.unwrap();
     assert_horizontal_reversal(first, second);
-    assert_eq!(saver.cycle, Some(1));
+    assert_eq!(saver.animation.cycle, Some(1));
     // Skip an even number of boundaries: replaying them would incorrectly preserve
     // the horizontal sign. Select once against the last direction actually shown.
     saver
         .tick(&small, None, start + Duration::from_secs(3 * 72 + 18), true)
         .unwrap();
-    let third = saver.direction.unwrap();
+    let third = saver.animation.direction.unwrap();
     assert_horizontal_reversal(second, third);
-    assert_eq!(saver.cycle, Some(3));
+    assert_eq!(saver.animation.cycle, Some(3));
     saver
         .tick(&os, None, start + Duration::from_secs(3 * 72 + 22), true)
         .unwrap();
-    assert_eq!(saver.direction, Some(third));
+    assert_eq!(saver.animation.direction, Some(third));
 }
 
 #[test]
@@ -484,7 +484,7 @@ fn dismissal_and_ineligibility_clear_the_cycle_but_retain_direction_history() {
         let os = FakeClientOsApi::new();
         let start = saver.activity.lock().unwrap().last_input + Duration::from_secs(60);
         saver.tick(&os, None, start, true).unwrap();
-        let previous = saver.direction.unwrap();
+        let previous = saver.animation.direction.unwrap();
         let wake = start + Duration::from_secs(13);
         let needs_repaint = match cause {
             "input" => {
@@ -500,15 +500,15 @@ fn dismissal_and_ineligibility_clear_the_cycle_but_retain_direction_history() {
         };
         assert_eq!(needs_repaint, cause != "eligibility");
         assert!(!saver.active());
-        assert_eq!(saver.cycle, None);
-        assert_eq!(saver.direction, Some(previous));
+        assert_eq!(saver.animation.cycle, None);
+        assert_eq!(saver.animation.direction, Some(previous));
         saver.repaint_complete();
         saver
             .tick(&os, None, wake + Duration::from_secs(60), true)
             .unwrap();
         assert!(saver.active());
-        assert_eq!(saver.cycle, Some(0));
-        assert_horizontal_reversal(previous, saver.direction.unwrap());
+        assert_eq!(saver.animation.cycle, Some(0));
+        assert_horizontal_reversal(previous, saver.animation.direction.unwrap());
     }
 }
 
