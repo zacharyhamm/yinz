@@ -1,6 +1,8 @@
 mod background;
 mod close_completed;
 mod composer;
+mod delivery;
+use delivery::DeliveryStage;
 pub mod dispatch;
 mod events;
 mod handoff;
@@ -236,7 +238,6 @@ struct Pending {
     input_revision: u64,
     prompt: Option<PromptObservation>,
     command: bool,
-    command_enter_sent: bool,
     submission_id: Option<String>,
     clear: bool,
     steering: bool,
@@ -246,8 +247,7 @@ struct Pending {
     abandoned: bool,
     blocks_steering: bool,
     resolved: bool,
-    delivery: Option<tokio::sync::oneshot::Receiver<yinz_bus::route::ActionCompletionResult>>,
-    enter_at: Option<Instant>,
+    stage: DeliveryStage,
     submit_key: KeyWithModifier,
     submit_delay: Duration,
     /// When Yinz last wrote this claim's prompt or Enter, on the pane input clock that
@@ -264,8 +264,6 @@ struct Pending {
     /// acknowledges it when it takes it up, possibly much later or never, so the claim keeps
     /// observing its own submit but neither blocks nor is ended by other prompts.
     queued: bool,
-    /// `delivery` tracks the submit key of a queued prompt, not its text.
-    submit_receipt: bool,
     /// Admitted during a wait that left the prompt editor usable: the report that began it.
     /// A later report may have opened a dialog, which must never receive the submit key.
     waiting_report: Option<Instant>,
@@ -274,8 +272,6 @@ struct Pending {
     command_resets: bool,
     /// Sends exactly the reset command that a plugin provider declares.
     declared_reset: bool,
-    /// When a delivered declared reset is answered although the agent reported nothing.
-    settle_at: Option<Instant>,
     /// Written after a declared reset whose new conversation was not reported. The prompt may
     /// follow the agent into that conversation once.
     after_reset: bool,
@@ -336,8 +332,7 @@ impl Pending {
         self.abandoned
             && !self.command
             && !self.resolved
-            && self.delivery.is_none()
-            && self.enter_at.is_none()
+            && !self.stage.input_pending()
             && (self.queued || self.abandon != Some(AgentOutcome::NeedsInput))
             && self
                 .prompt
@@ -350,7 +345,7 @@ impl Pending {
     fn abandon(&mut self, outcome: AgentOutcome, blocks_steering: bool, reason: &str) {
         self.client = None;
         self.deadline = None;
-        self.enter_at = None;
+        self.stage.cancel_enter();
         self.abandoned = true;
         self.blocks_steering = blocks_steering;
         self.abandon = Some(outcome);
@@ -360,7 +355,7 @@ impl Pending {
             self.pane,
             self.kind,
             self.prompt.as_ref().is_some_and(PromptObservation::acknowledged),
-            self.delivery.is_some(),
+            self.stage.writing(),
         );
     }
 
@@ -375,7 +370,7 @@ impl Pending {
             if self.awaits_take_up() {
                 return None;
             }
-            if !prompt.acknowledged() || self.delivery.is_some() || self.enter_at.is_some() {
+            if !prompt.acknowledged() || self.stage.input_pending() {
                 Some(NotReadyReason::PendingSubmission)
             } else if self.kind == "claude" && !self.blocks_steering {
                 None
@@ -470,13 +465,7 @@ impl AgentController {
                     pending
                         .deadline
                         .map(|deadline| deadline.saturating_duration_since(now)),
-                    pending
-                        .enter_at
-                        .map(|enter| enter.saturating_duration_since(now)),
-                    pending.delivery.as_ref().map(|_| Duration::from_millis(10)),
-                    pending
-                        .settle_at
-                        .map(|settle| settle.saturating_duration_since(now)),
+                    pending.stage.wake_in(now),
                 ]
             })
             .flatten()
@@ -671,7 +660,7 @@ impl AgentController {
                         && !pending.resolved
                         && !pending.clear
                         && !pending.queued
-                        && (pending.delivery.is_none() || outcome == AgentOutcome::Failed)
+                        && (!pending.stage.writing() || outcome == AgentOutcome::Failed)
                         && matches!(
                             outcome,
                             AgentOutcome::TimedOut

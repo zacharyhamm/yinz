@@ -22,7 +22,7 @@ impl super::AgentController {
         let kind = pending.kind.clone();
         let command = pending.command;
         let (tx, rx) = tokio::sync::oneshot::channel();
-        pending.delivery = Some(rx);
+        pending.stage = DeliveryStage::WritingText(rx);
         self.agent_controls.push(pending);
         // Codex reads quickly typed text followed by a paste as one burst, and an empty
         // paste there discards the typed command, so a bare command is only typed.
@@ -108,9 +108,7 @@ impl super::AgentController {
             Some("provider does not support clearing; clear the composer manually, then use recover --confirm-empty")
         } else if self.parked_on(pane)
             || self.agent_controls.iter().any(|pending| {
-                pending.pane == pane
-                    && pending.prompt.is_some()
-                    && (!pending.abandoned || pending.delivery.is_some())
+                pending.pane == pane && pending.prompt.is_some() && pending.active_or_writing()
             })
         {
             Some("a submission or paste write is still in flight")
@@ -353,8 +351,7 @@ impl super::AgentController {
                 pending.pane == pane
                     && pending.prompt.as_ref().is_some_and(|prompt| {
                         (!prompt.acknowledged() && !pre_submit_dialog && !pending.queued)
-                            || pending.delivery.is_some()
-                            || pending.enter_at.is_some()
+                            || pending.stage.input_pending()
                             || pending.input_revision != revision
                             || pending.kind != status.agent.kind
                             || pending.conversation != status.agent.session_id
@@ -800,7 +797,6 @@ impl super::AgentController {
             input_revision: host.agent_input_revision(pane),
             prompt: (!web_command).then_some(observation),
             command: web_command,
-            command_enter_sent: false,
             submission_id: Some(submission_id),
             clear: reset,
             steering,
@@ -810,8 +806,7 @@ impl super::AgentController {
             abandoned: false,
             blocks_steering: false,
             resolved: false,
-            delivery: None,
-            enter_at: None,
+            stage: DeliveryStage::None,
             submit_key,
             submit_delay,
             last_write_at: None,
@@ -819,13 +814,11 @@ impl super::AgentController {
             abandon: None,
             accept_steered,
             queued: false,
-            submit_receipt: false,
             waiting_report: (status.agent.state == AgentState::Waiting)
                 .then(|| self.agent_lifecycle.get(&pane).map(|l| l.last_report))
                 .flatten(),
             command_resets,
             declared_reset,
-            settle_at: None,
             after_reset,
             mid_turn,
             beside_turn: None,

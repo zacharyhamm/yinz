@@ -56,9 +56,10 @@ impl super::AgentController {
             .is_some_and(|quiet| now >= quiet)
             && !self.agent_draft_clears.contains_key(&pane)
             && !self.newer_prompt_unacknowledged(pane)
-            && !self.agent_controls.iter().any(|other| {
-                other.pane == pane && (other.delivery.is_some() || other.enter_at.is_some())
-            })
+            && !self
+                .agent_controls
+                .iter()
+                .any(|other| other.pane == pane && other.stage.input_pending())
             && !self.background_pending(pane)
             && self.agent_status(host, pane, None).is_some_and(|status| {
                 status.status_available

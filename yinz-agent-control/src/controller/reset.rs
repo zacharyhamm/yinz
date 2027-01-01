@@ -29,7 +29,7 @@ pub(super) fn outcome(
     host: &impl AgentHost,
     pending: &Pending,
     status: Option<&AgentStatus>,
-    now: Instant,
+    settled: bool,
 ) -> Option<AgentOutcome> {
     if status.is_none() && host.tab_for_pane(pending.pane).is_none() {
         return Some(AgentOutcome::TargetClosed);
@@ -37,10 +37,7 @@ pub(super) fn outcome(
     if !same_conversation(pending, status) {
         return Some(AgentOutcome::TargetChanged);
     }
-    pending
-        .settle_at
-        .is_some_and(|settle| now >= settle)
-        .then_some(AgentOutcome::CommandSent)
+    settled.then_some(AgentOutcome::CommandSent)
 }
 
 fn same_conversation(pending: &Pending, status: Option<&AgentStatus>) -> bool {
@@ -106,7 +103,7 @@ impl super::AgentController {
     /// Remember that a reset answered with `target_changed` was delivered. The same outcome
     /// answers a reset that never left the composer.
     pub(super) fn note_reported_reset(&mut self, pending: &Pending) {
-        if pending.settle_at.is_some()
+        if matches!(pending.stage, DeliveryStage::SettlingReset(_))
             && let Some(id) = &pending.submission_id
         {
             self.reported_resets.insert(pending.pane, id.clone());

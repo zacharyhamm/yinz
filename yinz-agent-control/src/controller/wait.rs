@@ -11,11 +11,7 @@ impl super::AgentController {
     ) {
         self.agent_clear_inputs
             .retain(|_, input| now < input.deadline);
-        if !self
-            .agent_controls
-            .iter()
-            .any(|pending| !pending.abandoned || pending.delivery.is_some())
-        {
+        if !self.agent_controls.iter().any(Pending::active_or_writing) {
             return;
         }
         let mut keep = Vec::new();
@@ -49,73 +45,17 @@ impl super::AgentController {
                     pending.input_revision = to;
                 }
             }
-            if pending.abandoned && pending.delivery.is_none() {
+            if !pending.active_or_writing() {
                 keep.push(pending);
                 continue;
             }
-            let mut delivery_error = None;
-            let mut command_delivered = false;
-            let mut steered = false;
-            if let Some(delivery) = &mut pending.delivery {
-                match delivery.try_recv() {
-                    Ok(result) => {
-                        pending.delivery = None;
-                        delivery_error = result.error_message;
-                        command_delivered = pending.command_enter_sent && delivery_error.is_none();
-                        let submitted = std::mem::take(&mut pending.submit_receipt);
-                        if submitted && pending.declared_reset && delivery_error.is_none() {
-                            let settle = now + reset::SETTLE;
-                            pending.settle_at = Some(
-                                pending
-                                    .deadline
-                                    .map_or(settle, |deadline| deadline.min(settle)),
-                            );
-                        }
-                        steered = submitted
-                            && !pending.declared_reset
-                            && delivery_error.is_none()
-                            && pending
-                                .prompt
-                                .as_ref()
-                                .is_some_and(|prompt| !prompt.acknowledged());
-                        if !submitted
-                            && !pending.command_enter_sent
-                            && delivery_error.is_none()
-                            && !pending.abandoned
-                            && (pending.command
-                                || pending
-                                    .prompt
-                                    .as_ref()
-                                    .is_some_and(|prompt| !prompt.acknowledged()))
-                        {
-                            pending.enter_at = Some(now + pending.submit_delay);
-                        }
-                    },
-                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {},
-                    Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-                        pending.delivery = None;
-                        delivery_error = Some("paste writer disconnected".into());
-                    },
-                }
-            }
-            if delivery_error.is_some() && pending.queued {
-                // The submit key failed, so the working agent never received this prompt.
-                pending.queued = false;
-                pending.submit_receipt = false;
-                pending.submitted_revision = None;
-                if let Some(submission) = pending
-                    .submission_id
-                    .as_deref()
-                    .and_then(|id| self.submission_mut(pending.pane, id))
-                {
-                    submission.steered = false;
-                }
-            }
-            if pending.resolved && pending.delivery.is_none() {
+            let (write_outcome, mut message) =
+                DeliveryStage::finish_write(&mut pending, self, now).unzip();
+            if pending.resolved && !pending.stage.writing() {
                 continue;
             }
             if pending.abandoned {
-                if pending.settle_at.is_some() {
+                if matches!(pending.stage, DeliveryStage::SettlingReset(_)) {
                     // The caller is gone or was answered before the submit key's receipt.
                     self.release_abandoned_reset(host, &pending);
                 } else {
@@ -131,24 +71,18 @@ impl super::AgentController {
                 .and_then(|id| self.submission(pending.pane, id))
                 .and_then(|submission| submission.result.as_ref());
             let mut outcome = match &status {
-                _ if command_delivered => {
-                    delivery_error = Some("Command sent to the agent. Acceptance and completion are not verified; check pane output for errors or dialogs. Available commands depend on the provider.".into());
-                    Some(AgentOutcome::CommandSent)
-                },
-                _ if steered && !pending.abandoned => {
-                    delivery_error = Some(STEERED_MESSAGE.into());
-                    Some(AgentOutcome::Steered)
-                },
-                _ if pending.settle_at.is_some() => {
-                    let outcome = reset::outcome(host, &pending, status.as_ref(), now);
+                _ if write_outcome.is_some() => write_outcome,
+                _ if let DeliveryStage::SettlingReset(until) = pending.stage => {
+                    let outcome = reset::outcome(host, &pending, status.as_ref(), now >= until);
                     if outcome == Some(AgentOutcome::CommandSent) {
-                        delivery_error = Some(reset::SENT_MESSAGE.into());
+                        message = Some(reset::SENT_MESSAGE.into());
                     }
                     outcome
                 },
                 _ if submission_result.is_some() => submission_result.map(|result| result.outcome),
-                _ if delivery_error.is_some() => Some(AgentOutcome::Failed),
-                _ if pending.command_enter_sent && pending.deadline.is_some_and(|d| now < d) => {
+                _ if pending.awaiting_command_delivery()
+                    && pending.deadline.is_some_and(|d| now < d) =>
+                {
                     None
                 },
                 None if host.tab_for_pane(pending.pane).is_none() => {
@@ -220,7 +154,7 @@ impl super::AgentController {
                 {
                     // The reply's message is the final text of the turn that made it idle.
                     if pending.until == AgentState::Idle {
-                        delivery_error = self
+                        message = self
                             .agent_lifecycle
                             .get(&pending.pane)
                             .and_then(|lifecycle| lifecycle.last_message.clone());
@@ -252,139 +186,20 @@ impl super::AgentController {
                 },
                 _ => None,
             };
-            // Steering shares the PTY with running work. Its submit delay starts at
-            // paste delivery and must not be extended by unrelated background output.
-            let working = status.as_ref().is_some_and(|status| {
-                status.agent.state == AgentState::Busy && pending.mid_turn.accepted()
-            });
-            if working && pending.enter_at.is_some() && !pending.clear {
-                pending.steering = true;
-            }
-            if pending.kind == "claude"
-                && !pending.steering
-                && let (Some(enter), Some(output)) =
-                    (pending.enter_at, host.last_output(pending.pane))
+            let turn_behind_idle = behind_idle.contains(&pending.pane);
+            if outcome.is_none()
+                && let Some((result, detail)) = DeliveryStage::submit_if_due(
+                    &mut pending,
+                    self,
+                    host,
+                    status.as_ref(),
+                    now,
+                    turn_behind_idle,
+                    &mut advances,
+                )
             {
-                pending.enter_at = Some(enter.max(output + Duration::from_millis(100)));
-            }
-            if status.is_none() && pending.after_reset && pending.enter_at.is_some() {
-                // Between two conversations. Press the submit key once the new one starts.
-                pending.enter_at = Some(now + pending.submit_delay.max(Duration::from_millis(50)));
-            }
-            if outcome.is_none() && pending.enter_at.is_some_and(|enter| now >= enter) {
-                pending.enter_at = None;
-                if pending.command
-                    || pending
-                        .prompt
-                        .as_ref()
-                        .is_some_and(|prompt| !prompt.acknowledged())
-                {
-                    // A dialog that opened after the text was typed must not be answered.
-                    let editor_open_in_wait = pending.waiting_report.is_some()
-                        && pending.waiting_report
-                            == self
-                                .agent_lifecycle
-                                .get(&pending.pane)
-                                .map(|lifecycle| lifecycle.last_report)
-                        && crate::providers::visible_composer(host, pending.pane, &pending.kind);
-                    let mid_turn = status.as_ref().is_some_and(|status| {
-                        (working && !pending.clear)
-                            // The agent has a turn, or queued text to take up first, although
-                            // it reports idle.
-                            || (pending.mid_turn.declared()
-                                && status.agent.state == AgentState::Idle
-                                && behind_idle.contains(&pending.pane))
-                            || (status.agent.state == AgentState::Waiting && editor_open_in_wait)
-                    });
-                    if status
-                        .as_ref()
-                        .is_none_or(|status| status.agent.state != AgentState::Idle && !mid_turn)
-                        || (Provider::for_kind(&pending.kind).reports_before_conversation()
-                            && pending.conversation.is_none()
-                            && !providers::startup_composer(
-                                host,
-                                pending.pane,
-                                &pending.kind,
-                                false,
-                            ))
-                    {
-                        outcome = Some(AgentOutcome::Interrupted);
-                    } else {
-                        let submit = if pending.command {
-                            let (tx, rx) = tokio::sync::oneshot::channel();
-                            pending.delivery = Some(rx);
-                            pending.command_enter_sent = true;
-                            host.write_key(
-                                pending.pane,
-                                pending.submit_key.clone(),
-                                Some(yinz_bus::route::NotificationEnd::new(tx)),
-                            )
-                        } else {
-                            pending.queued = mid_turn;
-                            if mid_turn {
-                                pending.beside_turn = self
-                                    .agent_lifecycle
-                                    .get(&pending.pane)
-                                    .and_then(|lifecycle| lifecycle.closeout_turn.clone());
-                            }
-                            let receipt = (pending.declared_reset
-                                || (mid_turn && pending.accept_steered && !pending.wait))
-                                .then(|| {
-                                    let (tx, rx) = tokio::sync::oneshot::channel();
-                                    pending.delivery = Some(rx);
-                                    pending.submit_receipt = true;
-                                    yinz_bus::route::NotificationEnd::new(tx)
-                                });
-                            host.write_key(pending.pane, pending.submit_key.clone(), receipt)
-                        };
-                        match submit {
-                            Err(error) => {
-                                // The text is still in the editor; nothing was submitted.
-                                pending.queued = false;
-                                if std::mem::take(&mut pending.submit_receipt) {
-                                    pending.delivery = None;
-                                }
-                                delivery_error = Some(error.to_string());
-                                outcome = Some(AgentOutcome::Failed);
-                            },
-                            _ => {
-                                let revision = host.agent_input_revision(pending.pane);
-                                advances.push((pending.pane, pending.input_revision, revision));
-                                pending.input_revision = revision;
-                                pending.submitted_revision = Some(revision);
-                                if pending.queued
-                                    && let Some(submission) = pending
-                                        .submission_id
-                                        .clone()
-                                        .as_deref()
-                                        .and_then(|id| self.submission_mut(pending.pane, id))
-                                {
-                                    submission.steered = true;
-                                }
-                                pending.last_write_at = Some(
-                                    host.agent_input_at(pending.pane)
-                                        .unwrap_or_else(Instant::now),
-                                );
-                                if pending.clear
-                                    && let (Some(conversation), Some(deadline)) =
-                                        (&pending.conversation, pending.deadline)
-                                {
-                                    self.agent_clear_inputs.insert(
-                                        pending.pane,
-                                        ClearInput {
-                                            kind: pending.kind.clone(),
-                                            conversation: conversation.clone(),
-                                            input_revision: pending.input_revision,
-                                            deadline,
-                                            session_ended: false,
-                                            declared: pending.declared_reset,
-                                        },
-                                    );
-                                }
-                            },
-                        }
-                    }
-                }
+                outcome = Some(result);
+                message = detail;
             }
             if let Some(outcome) = outcome {
                 if outcome == AgentOutcome::CommandSent {
@@ -415,7 +230,7 @@ impl super::AgentController {
                     host,
                     &pending,
                     outcome,
-                    delivery_error,
+                    message,
                     if retain_claim {
                         pending.not_ready_reason()
                     } else if pending.prompt.is_none() {
@@ -590,7 +405,7 @@ impl super::AgentController {
             if parent
                 && event.hook == "UserPromptSubmit"
                 && pending.abandoned
-                && pending.delivery.is_none()
+                && !pending.stage.writing()
                 && pending.prompt.as_ref().is_some_and(|prompt| {
                     prompt.acknowledged() && hook.is_some_and(|hook| !prompt.acknowledges(hook))
                 })
@@ -723,7 +538,7 @@ impl super::AgentController {
             self.record_submission(&pending, interrupted);
             match outcome {
                 Some(AgentOutcome::Submitted) => {
-                    pending.enter_at = None;
+                    pending.stage.cancel_enter();
                     if !pending.wait {
                         self.finish_agent_control(
                             host,
@@ -740,7 +555,7 @@ impl super::AgentController {
                     pending.resolved =
                         matches!(outcome, AgentOutcome::Completed | AgentOutcome::Failed)
                             || (positive_interrupt && event.hook == "Stop");
-                    let retain_claim = pending.delivery.is_some()
+                    let retain_claim = pending.stage.writing()
                         || (!pending.resolved
                             && matches!(
                                 outcome,
@@ -787,7 +602,7 @@ impl super::AgentController {
                             "provider hook left the turn unresolved",
                         );
                         keep.push(pending);
-                    } else if pending.delivery.is_some() && pending.resolved {
+                    } else if pending.stage.writing() && pending.resolved {
                         pending.abandon(outcome, true, "resolved with a write still in flight");
                         keep.push(pending);
                     }
@@ -866,7 +681,7 @@ impl super::AgentController {
                     .prompt
                     .as_ref()
                     .is_some_and(|prompt| !prompt.acknowledged())
-                    && (pending.delivery.is_some() || pending.enter_at.is_some())
+                    && pending.stage.input_pending()
                 {
                     self.finish_agent_control(
                         host,
@@ -944,7 +759,6 @@ impl super::AgentController {
             input_revision: host.agent_input_revision(pane),
             prompt: None,
             command: false,
-            command_enter_sent: false,
             submission_id: Some(submission_id),
             clear: false,
             steering: false,
@@ -954,8 +768,7 @@ impl super::AgentController {
             abandoned: false,
             blocks_steering: false,
             resolved: false,
-            delivery: None,
-            enter_at: None,
+            stage: DeliveryStage::None,
             submit_key: KeyWithModifier::new(BareKey::Enter),
             submit_delay: Duration::ZERO,
             last_write_at: None,
@@ -963,11 +776,9 @@ impl super::AgentController {
             abandon: None,
             accept_steered: false,
             queued: false,
-            submit_receipt: false,
             waiting_report: None,
             command_resets: false,
             declared_reset: false,
-            settle_at: None,
             after_reset: false,
             mid_turn: MidTurn::Refused,
             beside_turn: None,
@@ -1006,7 +817,6 @@ impl super::AgentController {
             input_revision: host.agent_input_revision(pane),
             prompt: None,
             command: false,
-            command_enter_sent: false,
             submission_id: None,
             clear: false,
             steering: false,
@@ -1016,8 +826,7 @@ impl super::AgentController {
             abandoned: false,
             blocks_steering: false,
             resolved: false,
-            delivery: None,
-            enter_at: None,
+            stage: DeliveryStage::None,
             submit_key: KeyWithModifier::new(BareKey::Enter),
             submit_delay: Duration::ZERO,
             last_write_at: None,
@@ -1025,11 +834,9 @@ impl super::AgentController {
             abandon: None,
             accept_steered: false,
             queued: false,
-            submit_receipt: false,
             waiting_report: None,
             command_resets: false,
             declared_reset: false,
-            settle_at: None,
             after_reset: false,
             mid_turn: MidTurn::Refused,
             beside_turn: None,

@@ -17,7 +17,7 @@ impl super::AgentController {
             || self.agent_controls.iter().any(|pending| {
                 pending.pane == pane
                     && (pending.prompt.is_some() || pending.command)
-                    && (!pending.abandoned || pending.delivery.is_some())
+                    && pending.active_or_writing()
             });
         // An empty pin recovers only a pane that reports no session.
         // Codex binds at startup, before its first turn; Muse binds later.

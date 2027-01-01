@@ -167,9 +167,10 @@ impl super::AgentController {
     fn partial_agent_input(&self, pane: PaneId) -> bool {
         self.agent_draft_clears.contains_key(&pane)
             || self.agent_clear_inputs.contains_key(&pane)
-            || self.agent_controls.iter().any(|p| {
-                p.pane == pane && (p.delivery.is_some() || p.enter_at.is_some() || p.clear)
-            })
+            || self
+                .agent_controls
+                .iter()
+                .any(|p| p.pane == pane && (p.stage.input_pending() || p.clear))
     }
 
     fn agent_tracking_snapshot(
@@ -262,7 +263,7 @@ impl super::AgentController {
                 && !self
                     .agent_controls
                     .iter()
-                    .any(|pending| pending.pane == pane && pending.delivery.is_some()),
+                    .any(|pending| pending.pane == pane && pending.stage.writing()),
         })
     }
 

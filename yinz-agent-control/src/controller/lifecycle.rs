@@ -452,7 +452,7 @@ impl super::AgentController {
         for pending in std::mem::take(&mut self.agent_controls) {
             // A command may reset/switch the conversation before its submit-write receipt.
             // No further input is allowed; retain only the delivery wait across this edge.
-            if pending.pane == pane && pending.command_enter_sent {
+            if pending.pane == pane && pending.awaiting_command_delivery() {
                 keep.push(pending);
                 continue;
             }
@@ -487,7 +487,7 @@ impl super::AgentController {
                 moved.contains(&submission.id)
                     || self.agent_controls.iter().any(|pending| {
                         pending.pane == pane
-                            && pending.command_enter_sent
+                            && pending.awaiting_command_delivery()
                             && pending.submission_id.as_deref() == Some(submission.id.as_str())
                     })
             });
