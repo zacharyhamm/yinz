@@ -176,8 +176,12 @@ pub struct MouseEvent {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PixelMouseEvent {
-    pub x_pixels: u16,
-    pub y_pixels: u16,
+    pub event_type: MouseEventType,
+    /// From 1, and outside the window when the host reports that.
+    pub x_pixels: i32,
+    pub y_pixels: i32,
+    /// The cell width and height the host had when it sent the report.
+    pub cell: (u16, u16),
     pub mouse_buttons: MouseButtons,
     pub modifiers: Modifiers,
 }
@@ -771,7 +775,9 @@ fn decode_mouse_modifiers(p0: u8) -> Modifiers {
     modifiers
 }
 
-/// Try to parse an SGR mouse sequence from the buffer.
+/// Try to parse an SGR mouse sequence from the buffer: `CSI < b ; x ; y M`, or `m`. An SGR-Pixels
+/// report (mode 1016) looks the same, so the client, which knows the mode, appends the cell width
+/// and height to those: `CSI < b ; x ; y ; w ; h M`.
 /// Returns Some((InputEvent, bytes_consumed)) on success.
 /// Returns None if the buffer does not contain a complete SGR mouse sequence.
 fn parse_sgr_mouse(buf: &[u8]) -> Option<(InputEvent, usize)> {
@@ -786,30 +792,49 @@ fn parse_sgr_mouse(buf: &[u8]) -> Option<(InputEvent, usize)> {
     let control = rest[term_pos];
     let params_str = std::str::from_utf8(&rest[..term_pos]).ok()?;
 
-    let mut parts = params_str.splitn(3, ';');
+    let mut parts = params_str.split(';');
     let p0: u8 = parts.next()?.parse().ok()?;
     // Extended button numbers must not alias an ordinary press after masking.
     if p0 & 0x80 != 0 {
         return None;
     }
-    let x = parts.next()?.parse().ok()?;
-    let y = parts.next()?.parse().ok()?;
+    let x = parts.next()?;
+    let y = parts.next()?;
+    let cell = match (parts.next(), parts.next(), parts.next()) {
+        (None, ..) => None,
+        (Some(width), Some(height), None) => {
+            let cell: (u16, u16) = (width.parse().ok()?, height.parse().ok()?);
+            if cell.0 == 0 || cell.1 == 0 {
+                return None;
+            }
+            Some(cell)
+        },
+        _ => return None,
+    };
 
     let (event_type, mouse_buttons) = decode_mouse_button(control, p0)?;
     let modifiers = decode_mouse_modifiers(p0);
 
     let consumed = 3 + term_pos + 1; // \x1b[< + params + M/m
 
-    Some((
-        InputEvent::Mouse(MouseEvent {
+    let event = match cell {
+        Some(cell) => InputEvent::PixelMouse(PixelMouseEvent {
             event_type,
-            x,
-            y,
+            x_pixels: x.parse().ok()?,
+            y_pixels: y.parse().ok()?,
+            cell,
             mouse_buttons,
             modifiers,
         }),
-        consumed,
-    ))
+        None => InputEvent::Mouse(MouseEvent {
+            event_type,
+            x: x.parse().ok()?,
+            y: y.parse().ok()?,
+            mouse_buttons,
+            modifiers,
+        }),
+    };
+    Some((event, consumed))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

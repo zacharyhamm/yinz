@@ -781,3 +781,287 @@ fn client_loop_never_waits_on_a_stalled_input_thread_and_its_messages_still_arri
     input_tx.send(InputInstruction::Exit).unwrap();
     input_thread.join().unwrap();
 }
+
+mod pixel_mouse {
+    use super::*;
+    use crate::os_input_output::{DISABLE_PIXEL_MOUSE, ENABLE_PIXEL_MOUSE};
+    use crate::stdin_ansi_parser::StdinAnsiParser;
+    use yinz_key_codec::vendored::termwiz::input::InputParser;
+
+    const SUPPORTED: &str = "\x1b[?1016;2$y";
+    const ON: &str = "\x1b[?1016;1$y";
+    const CELL: &str = "\x1b[6;18;9t";
+
+    /// A client whose host terminal sends these bytes. The fake terminal has 80x24 cells.
+    struct Client {
+        os: FakeClientOsApi,
+        handler: InputHandler,
+        parser: StdinAnsiParser,
+        keys: InputParser,
+        input: SenderWithContext<InputInstruction>,
+        seen: usize,
+    }
+
+    impl Client {
+        fn new() -> Self {
+            let os = FakeClientOsApi::new().capturing_stdout();
+            let (client_tx, _client_rx) = channels::unbounded();
+            let (input, input_rx) = channels::unbounded();
+            let nested = NestedReannounce::spawn(Box::new(os.clone()), "pixel-mouse".into());
+            nested.stop();
+            let handler = InputHandler::new(
+                Box::new(os.clone()),
+                CommandIsExecuting::new(),
+                Options::default(),
+                SenderWithContext::new(client_tx),
+                input_rx,
+                input_control_channel().1,
+                nested,
+            );
+            Self {
+                os,
+                handler,
+                parser: StdinAnsiParser::new(),
+                keys: InputParser::new(),
+                input: SenderWithContext::new(input),
+                seen: 0,
+            }
+        }
+
+        /// A client whose host reports pixels in cells of 9x18.
+        fn in_pixels() -> Self {
+            let mut client = Self::new();
+            client.host(&[CELL, SUPPORTED, ON].concat());
+            client
+        }
+
+        fn run(&mut self, instructions: Vec<InputInstruction>) {
+            for instruction in instructions {
+                self.input.send(instruction).unwrap();
+            }
+            self.input.send(InputInstruction::Exit).unwrap();
+            self.handler.should_exit = false;
+            self.handler.handle_input();
+        }
+
+        /// The mouse messages that these bytes of the host cause.
+        fn host(&mut self, bytes: &str) -> Vec<ClientToServerMsg> {
+            let output = self.parser.feed(bytes.as_bytes());
+            let mut instructions = vec![InputInstruction::AnsiStdinInstructions(output.replies)];
+            instructions.extend(
+                self.keys
+                    .parse_as_vec(&output.residue, true)
+                    .into_iter()
+                    .map(|event| InputInstruction::KeyEvent(event, Vec::new())),
+            );
+            self.run(instructions);
+            self.sent()
+        }
+
+        fn sent(&mut self) -> Vec<ClientToServerMsg> {
+            let sent = self.os.sent_messages();
+            let new = sent[std::mem::replace(&mut self.seen, sent.len())..].to_vec();
+            new.into_iter()
+                .filter(|message| {
+                    !matches!(message, ClientToServerMsg::TerminalPixelDimensions { .. })
+                })
+                .collect()
+        }
+
+        fn stdout(&self) -> String {
+            String::from_utf8(self.os.stdout_bytes()).unwrap()
+        }
+    }
+
+    fn motion(line: i32, column: u16) -> MouseEvent {
+        MouseEvent::new_buttonless_motion(Position::new(line, column))
+    }
+
+    fn at(event: MouseEvent, place: (u16, u16)) -> ClientToServerMsg {
+        ClientToServerMsg::Mouse {
+            event,
+            offset: PointerOffset::new(place, (9, 18)).unwrap(),
+        }
+    }
+
+    fn in_cells(event: MouseEvent) -> ClientToServerMsg {
+        ClientToServerMsg::Action {
+            action: Action::MouseEvent { event },
+            terminal_id: None,
+            client_id: None,
+            is_cli_client: false,
+        }
+    }
+
+    #[test]
+    fn mouse_positions_in_pixels_stay_inside_the_grid() {
+        let mut client = Client::in_pixels();
+        for (x, y, expected) in [
+            (1, 1, at(motion(0, 0), (0, 0))),
+            // Some hosts count from 0.
+            (0, 0, at(motion(0, 0), (0, 0))),
+            (9, 18, at(motion(0, 0), (8, 17))),
+            (10, 19, at(motion(1, 1), (0, 0))),
+            (720, 432, at(motion(23, 79), (8, 17))),
+            // The host's padding belongs to no cell.
+            (721, 432, in_cells(motion(23, 79))),
+            (720, 433, in_cells(motion(23, 79))),
+            (70_000, 70_000, in_cells(motion(23, 79))),
+        ] {
+            // A release lets the next motion through.
+            client.host("\x1b[<0;1;1m");
+            assert_eq!(
+                client.host(&format!("\x1b[<35;{x};{y}M")),
+                [expected],
+                "{x};{y}"
+            );
+        }
+        let press = MouseEvent::new_left_press_event(Position::new(23, 79));
+        assert_eq!(
+            client.host("\x1b[<0;720;432M"),
+            [at(press, (8, 17))],
+            "a click keeps its offset"
+        );
+    }
+
+    #[test]
+    fn a_mouse_outside_the_window_sends_only_what_a_drag_needs() {
+        let mut client = Client::in_pixels();
+        for report in ["\x1b[<35;-1;40M", "\x1b[<0;40;-1M", "\x1b[<64;-5;-5M"] {
+            assert_eq!(client.host(report), [], "{report:?}");
+        }
+        client.host("\x1b[<0;1;1M");
+        let held = MouseEvent::new_left_motion_event(Position::new(2, 0));
+        for _ in 0..2 {
+            // The server scrolls a selection once for each of these.
+            assert_eq!(client.host("\x1b[<32;-1;40M"), [in_cells(held)]);
+        }
+        let release = MouseEvent::new_left_release_event(Position::new(2, 0));
+        assert_eq!(client.host("\x1b[<0;-1;40m"), [in_cells(release)]);
+    }
+
+    #[test]
+    fn mouse_motion_inside_a_cell_is_sent_only_while_the_server_wants_it() {
+        let mut client = Client::in_pixels();
+        assert_eq!(client.host("\x1b[<35;1;1M").len(), 1);
+        assert_eq!(client.host("\x1b[<35;2;1M\x1b[<35;9;18M"), []);
+        // A click that slips by a pixel is no drag.
+        assert_eq!(client.host("\x1b[<0;2;2M\x1b[<32;3;2M").len(), 1);
+        assert_eq!(
+            client.host("\x1b[<0;3;2m\x1b[<35;4;2M\x1b[<35;5;2M").len(),
+            2,
+            "the first motion after a release restores the hover"
+        );
+
+        client.run(vec![InputInstruction::SetPixelMotion(true)]);
+        let pixel = |event, place| {
+            ClientToServerMsg::PixelMotion(PixelMotion::Cell {
+                event,
+                offset: PointerOffset::new(place, (9, 18)).unwrap(),
+            })
+        };
+        assert_eq!(
+            client.host("\x1b[<35;6;2M\x1b[<35;10;2M"),
+            [pixel(motion(0, 0), (5, 1)), at(motion(0, 1), (0, 1))]
+        );
+        let first = Position::new(0, 1);
+        let held = MouseEvent::new_left_motion_event(first);
+        assert_eq!(
+            client.host("\x1b[<0;10;2M\x1b[<32;11;2M\x1b[<32;12;2M"),
+            [
+                at(MouseEvent::new_left_press_event(first), (0, 1)),
+                at(held, (1, 1)),
+                pixel(held, (2, 1))
+            ]
+        );
+        client.run(vec![InputInstruction::SetPixelMotion(false)]);
+        assert_eq!(client.host("\x1b[<32;13;2M"), []);
+    }
+
+    #[test]
+    fn a_new_attachment_forgets_that_the_mouse_was_wanted_in_pixels() {
+        let mut client = Client::in_pixels();
+        let recovery = crate::remote_recovery::Recovery::new(
+            "host".into(),
+            CommandIsExecuting::new(),
+            &Default::default(),
+            &Default::default(),
+        );
+        client
+            .os
+            .set_remote_recovery(Some(recovery.control.clone()))
+            .unwrap();
+        let wants = |client: &mut Client| {
+            let stamp = recovery.control.stamp();
+            client.run(vec![InputInstruction::FromGeneration(
+                stamp,
+                Box::new(InputInstruction::SetPixelMotion(true)),
+            )]);
+        };
+        wants(&mut client);
+        assert!(client.handler.pixel_mouse.motion_wanted);
+        recovery.control.lost(0, "EOF".into());
+        recovery.control.replacing();
+        recovery.control.repainted();
+        client.host("x");
+        assert!(!client.handler.pixel_mouse.motion_wanted);
+        wants(&mut client);
+        client.host("x");
+        assert!(client.handler.pixel_mouse.motion_wanted);
+    }
+
+    #[test]
+    fn pixel_mouse_reports_need_host_support_and_a_cell_size() {
+        for replies in [
+            vec![CELL],
+            vec![SUPPORTED],
+            vec![CELL, "\x1b[?1016;0$y"],
+            vec!["\x1b[?1016;4$y", CELL],
+            vec!["\x1b[6;0;0t", SUPPORTED],
+        ] {
+            let mut client = Client::new();
+            for reply in &replies {
+                client.host(reply);
+            }
+            assert!(!client.stdout().contains(ENABLE_PIXEL_MOUSE), "{replies:?}");
+            let press = MouseEvent::new_left_press_event(Position::new(4, 3));
+            assert_eq!(client.host("\x1b[<0;4;5M"), [in_cells(press)]);
+        }
+        for replies in [[CELL, SUPPORTED], [SUPPORTED, CELL]] {
+            let mut client = Client::new();
+            for reply in replies {
+                client.host(reply);
+            }
+            assert!(client.stdout().ends_with(ENABLE_PIXEL_MOUSE), "{replies:?}");
+            client.host(&[ON, CELL].concat());
+            assert_eq!(client.stdout().matches(ENABLE_PIXEL_MOUSE).count(), 1);
+        }
+        // Left on by an earlier program, it would make every cell report wrong.
+        let mut client = Client::new();
+        client.host(ON);
+        client.host(ON);
+        assert_eq!(client.stdout(), DISABLE_PIXEL_MOUSE);
+    }
+
+    #[test]
+    fn a_mouse_toggle_leaves_pixel_reports_off_until_the_mouse_is_back() {
+        let mut client = Client::in_pixels();
+        let toggle = |client: &mut Client| {
+            client
+                .handler
+                .dispatch_action(Action::ToggleMouseMode, None);
+        };
+        toggle(&mut client);
+        assert!(client.stdout().ends_with(DISABLE_PIXEL_MOUSE));
+        assert!(!client.handler.mouse_mode_active);
+        // Its own answer and a new cell size do not turn it on again.
+        client.handler.options.mouse_mode = Some(false);
+        client.host(&[SUPPORTED, CELL].concat());
+        assert!(client.stdout().ends_with(DISABLE_PIXEL_MOUSE));
+        toggle(&mut client);
+        assert!(client.stdout().ends_with(ENABLE_PIXEL_MOUSE));
+        client.handler.options.mouse_mode = Some(true);
+        client.handler.set_configured_mouse_mode(false);
+        assert!(client.stdout().ends_with(DISABLE_PIXEL_MOUSE));
+    }
+}

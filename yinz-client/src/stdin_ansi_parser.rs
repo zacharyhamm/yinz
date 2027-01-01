@@ -19,8 +19,8 @@ pub use seq_scan::PendingPartial;
 use color_prefix::ColorPrefix;
 use interruption::Interruption;
 use seq_scan::{
-    apc_status, csi_status, marker_match, osc_status, MarkerMatch, SeqStatus,
-    PARTIAL_BUFFER_CAP_BYTES, PASTE_END_MARKER, PASTE_START_MARKER,
+    apc_status, csi_status, marker_match, osc_status, sgr_mouse_len, MarkerMatch, SeqStatus,
+    PARTIAL_BUFFER_CAP_BYTES, PASTE_END_MARKER, PASTE_START_MARKER, SGR_MOUSE_INTRODUCER,
 };
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -519,6 +519,53 @@ impl TerminalQueries {
     }
 }
 
+/// How the host writes mouse reports at the current place in its input stream.
+///
+/// Cell and pixel reports look the same. The client asks for the mode again after each switch,
+/// and the host answers in the order it handles its input and ours, so each report before that
+/// answer has the old encoding and each one after it the new one.
+#[derive(Default)]
+struct HostMouse {
+    pixels: bool,
+    pixels_supported: bool,
+    cell: Option<(u16, u16)>,
+}
+
+impl HostMouse {
+    fn observe(&mut self, report: &HostReply) {
+        match report {
+            HostReply::PixelMouse { supported, active } => {
+                self.pixels = *active;
+                self.pixels_supported = *supported;
+            },
+            HostReply::PixelDimensions(dimensions) => {
+                let cell = dimensions.character_cell_size.and_then(|cell| {
+                    let side = |n: usize| u16::try_from(n).ok().filter(|n| *n != 0);
+                    Some((side(cell.width)?, side(cell.height)?))
+                });
+                self.cell = cell.or(self.cell);
+            },
+            _ => {},
+        }
+    }
+
+    /// Append the cell size to a pixel report, for `parse_sgr_mouse`. `None` drops it: kitty
+    /// sets bit 8 of the button when the pointer leaves the window, without a position.
+    fn mark_pixels(&self, report: &[u8]) -> Option<Vec<u8>> {
+        let (end, params) = report[SGR_MOUSE_INTRODUCER.len()..].split_last()?;
+        let mut params = params.split(|byte| *byte == b';');
+        let button: u32 = std::str::from_utf8(params.next()?).ok()?.parse().ok()?;
+        if button > u8::MAX.into() || params.count() != 2 {
+            return None;
+        }
+        let (width, height) = self.cell?;
+        let mut marked = report[..report.len() - 1].to_vec();
+        marked.extend_from_slice(format!(";{width};{height}").as_bytes());
+        marked.push(*end);
+        Some(marked)
+    }
+}
+
 /// Continuous host-reply parser. Lives for the whole client session.
 pub struct StdinAnsiParser {
     inner: InputParser,
@@ -543,6 +590,7 @@ pub struct StdinAnsiParser {
     recovery_partial: Option<RecoveryPartial>,
     startup_kitty_probe: StartupKittyProbe,
     partial_apc: Vec<u8>,
+    host_mouse: HostMouse,
 }
 
 impl std::fmt::Debug for StdinAnsiParser {
@@ -574,7 +622,13 @@ impl StdinAnsiParser {
             recovery_partial: None,
             startup_kitty_probe: StartupKittyProbe::NotSent,
             partial_apc: Vec::new(),
+            host_mouse: HostMouse::default(),
         }
+    }
+
+    /// Whether the host answered that it can report the mouse in pixels.
+    pub(crate) fn pixel_mouse_supported(&self) -> bool {
+        self.host_mouse.pixels_supported
     }
 
     pub(crate) fn clipboard_drain_deadline(&self) -> Option<Instant> {
@@ -898,7 +952,12 @@ impl StdinAnsiParser {
                         },
                         _ => {
                             if let Some(reply) = HostReply::from_csi_report(&raw) {
+                                // Panes are told that the mode is unknown.
+                                let own = matches!(reply, HostReply::PixelMouse { .. });
                                 out.replies.push(reply);
+                                if own {
+                                    continue;
+                                }
                             }
                             if self.barriers.retired != 0 || self.barriers.waiting.is_some() {
                                 continue;
@@ -1181,7 +1240,10 @@ impl StdinAnsiParser {
 
     fn is_recovery_prefix(&self, bytes: &[u8], boundary: InputBoundary) -> bool {
         self.is_query_prefix(bytes)
-            || (boundary != InputBoundary::Idle && PASTE_START_MARKER.starts_with(bytes))
+            || (boundary != InputBoundary::Idle
+                && (PASTE_START_MARKER.starts_with(bytes)
+                    || bytes.starts_with(SGR_MOUSE_INTRODUCER)
+                        && matches!(csi_status(bytes), SeqStatus::NeedMore)))
             || (self.preserves_host_observations(boundary)
                 && (HOST_COLOR_HEADERS.iter().any(|h| h.starts_with(bytes))
                     || matches!(csi_status(bytes), SeqStatus::NeedMore)))
@@ -1202,40 +1264,45 @@ impl StdinAnsiParser {
                     boundary,
                 }) => {
                     prefix.push(byte);
-                    self.recovery_partial =
-                        if boundary != InputBoundary::Idle && prefix == PASTE_START_MARKER {
-                            Some(RecoveryPartial::Paste(0))
-                        } else if let Some(kind) = self.partial_osc_kind(&prefix, boundary) {
-                            Some(RecoveryPartial::Osc(PartialOsc::new(
-                                prefix, kind, boundary,
-                            )))
-                        } else if boundary != InputBoundary::Recovery
-                            && matches!(csi_status(&prefix), SeqStatus::Complete(_))
-                        {
-                            prefix.extend_from_slice(&bytes[i + 1..]);
-                            return Cow::Owned(prefix);
-                        } else if self.barriers.outstanding != 0
-                            && byte == b'c'
-                            && matches!(csi_status(&prefix), SeqStatus::Complete(_))
-                        {
-                            self.observe_barrier();
-                            None
-                        } else if matches!(csi_status(&prefix), SeqStatus::Complete(_))
-                            && let Some(report) = HostReply::from_csi_report(&prefix)
-                        {
-                            replies.push(report);
-                            None
-                        } else if self.is_recovery_prefix(&prefix, boundary) {
-                            Some(RecoveryPartial::Prefix {
-                                bytes: prefix,
-                                fresh_at,
-                                boundary,
-                            })
-                        } else {
-                            let mut keyboard = prefix.split_off(fresh_at);
-                            keyboard.extend_from_slice(&bytes[i + 1..]);
-                            return Cow::Owned(keyboard);
-                        };
+                    self.recovery_partial = if boundary != InputBoundary::Idle
+                        && prefix == PASTE_START_MARKER
+                    {
+                        Some(RecoveryPartial::Paste(0))
+                    } else if let Some(kind) = self.partial_osc_kind(&prefix, boundary) {
+                        Some(RecoveryPartial::Osc(PartialOsc::new(
+                            prefix, kind, boundary,
+                        )))
+                    } else if boundary != InputBoundary::Recovery
+                        && matches!(csi_status(&prefix), SeqStatus::Complete(_))
+                    {
+                        prefix.extend_from_slice(&bytes[i + 1..]);
+                        return Cow::Owned(prefix);
+                    } else if self.barriers.outstanding != 0
+                        && byte == b'c'
+                        && matches!(csi_status(&prefix), SeqStatus::Complete(_))
+                    {
+                        self.observe_barrier();
+                        None
+                    } else if matches!(csi_status(&prefix), SeqStatus::Complete(_))
+                        && let Some(report) = HostReply::from_csi_report(&prefix)
+                    {
+                        self.host_mouse.observe(&report);
+                        replies.push(report);
+                        None
+                    } else if boundary != InputBoundary::Idle && sgr_mouse_len(&prefix).is_some() {
+                        // It began before the boundary, so nothing after it may type it.
+                        None
+                    } else if self.is_recovery_prefix(&prefix, boundary) {
+                        Some(RecoveryPartial::Prefix {
+                            bytes: prefix,
+                            fresh_at,
+                            boundary,
+                        })
+                    } else {
+                        let mut keyboard = prefix.split_off(fresh_at);
+                        keyboard.extend_from_slice(&bytes[i + 1..]);
+                        return Cow::Owned(keyboard);
+                    };
                 },
                 Some(RecoveryPartial::Osc(mut osc)) => {
                     let retained = osc.kind != OscKind::Clipboard;
@@ -1460,10 +1527,27 @@ impl StdinAnsiParser {
             }
             // Whitelisted CSI report: ESC [ <params>* <intermediates>* <final>
             if rest.len() >= 2 && rest[0] == 0x1b && rest[1] == b'[' {
+                if self.host_mouse.pixels
+                    && let Some(len) = sgr_mouse_len(rest)
+                {
+                    out.extend(
+                        self.host_mouse
+                            .mark_pixels(&rest[..len])
+                            .into_iter()
+                            .flatten(),
+                    );
+                    i += len;
+                    continue;
+                }
                 match csi_status(rest) {
                     SeqStatus::Complete(len) => {
-                        if rest[len - 1] == b'u' {
-                            replies.extend(HostReply::from_csi_report(&rest[..len]));
+                        // `feed` already reported the other replies. Here they are in order
+                        // with the mouse reports.
+                        if let Some(reply) = HostReply::from_csi_report(&rest[..len]) {
+                            self.host_mouse.observe(&reply);
+                            if rest[len - 1] == b'u' {
+                                replies.push(reply);
+                            }
                         }
                         i += len;
                         continue;

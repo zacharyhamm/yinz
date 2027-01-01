@@ -1043,6 +1043,8 @@ message CliAssets {
   bool supports_remote_session_listing = 39;
   // Bookmark 1 is reserved for a local session on this client.
   bool supports_reserved_local_bookmark = 40;
+  // The client handles ServerToClientMsg.set_pixel_motion. Older clients omit it.
+  bool supports_pixel_motion = 41;
 }
 
 message LayoutInfo {

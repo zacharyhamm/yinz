@@ -367,6 +367,24 @@ impl Tab {
         })
     }
 
+    /// Whether the pane that holds this client's drag, or else the one under its pointer, wants
+    /// motion inside a cell.
+    pub fn pointer_wants_pixels(&mut self, event: &MouseEvent, client: ClientId) -> Result<bool> {
+        if self.layout_drag_owner().is_some() {
+            return Ok(false);
+        }
+        let pane = match self.grid_gesture_pane(client, event) {
+            Some(id) => Some(id),
+            None => MouseHandler::get_pane_at(self, &event.position, false)
+                .context("find the pane under the pointer")?
+                .map(|pane| pane.pid()),
+        };
+        Ok(pane
+            .and_then(|id| self.get_pane_with_id(id))
+            .and_then(|pane| pane.terminal())
+            .is_some_and(|terminal| terminal.wants_pixel_motion()))
+    }
+
     pub fn terminal_mouse_owner(&self, client: ClientId, button: MouseButton) -> Option<PaneId> {
         self.terminal_mouse_presses
             .get(&(client, button))

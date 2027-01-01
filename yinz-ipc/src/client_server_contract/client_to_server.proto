@@ -16,6 +16,8 @@ message ClientToServerMsg {
     bool pointer_left = 56;
     // Requested by a visible connection tooltip in a native navigation frame.
     QuicStatsMsg quic_stats = 57;
+    // Sent only while ServerToClientMsg.set_pixel_motion is on.
+    PixelMotionMsg pixel_motion = 58;
     bool query_session_run = 51;
     TopRowCutoutMsg top_row_cutout = 49;
     string native_transition_json = 48;
@@ -132,6 +134,29 @@ message ActionMsg {
   optional uint32 terminal_id = 2;
   optional uint32 client_id = 3;
   bool is_cli_client = 4;
+  // Where in its cell the pointer of a MouseEvent action is. Older peers omit and ignore it.
+  optional PointerOffsetMsg pointer_offset = 5;
+}
+
+// Pixels from the top-left corner of a cell, with the cell size they were measured in.
+message PointerOffsetMsg {
+  uint32 dx = 1;
+  uint32 dy = 2;
+  uint32 cell_width = 3;
+  uint32 cell_height = 4;
+}
+
+// Motion inside the cell of the last mouse report.
+message PixelMotionMsg {
+  oneof pointer {
+    CellPointerMsg cell = 1;
+    PaneMouseMsg pane = 2;
+  }
+}
+
+message CellPointerMsg {
+  MouseEvent event = 1;
+  PointerOffsetMsg offset = 2;
 }
 
 message KeyMsg {

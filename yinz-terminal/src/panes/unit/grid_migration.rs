@@ -1055,3 +1055,24 @@ fn leaving_a_migrated_alternate_screen_gives_a_new_width_its_tab_stops() {
         }
     }
 }
+
+#[test]
+fn a_pixel_mouse_request_survives_a_server_update() {
+    let asked = grid(b"\x1b[?1003;1006;1016h").migration_state().unwrap();
+    let mut restored = grid(b"");
+    restored.restore_migration_state(asked.clone()).unwrap();
+    assert!(restored.wants_pixel_motion());
+    // Nothing else in the saved state changes, so older servers read it, and theirs has no
+    // such request.
+    let never = grid(b"\x1b[?1003;1006h").migration_state().unwrap();
+    let mut older = asked;
+    older
+        .as_object_mut()
+        .unwrap()
+        .remove("pixel_mouse_requested")
+        .expect("the request is saved");
+    assert_eq!(older, never);
+    let mut restored = grid(b"\x1b[?1016h");
+    restored.restore_migration_state(older).unwrap();
+    assert!(!restored.wants_pixel_motion());
+}

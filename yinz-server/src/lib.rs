@@ -1139,6 +1139,17 @@ fn publish_screen_output(
                 log::warn!("client {client} is too old to open URLs; update it");
             }
         },
+        ServerInstruction::SetPixelMotion(client, enabled) => {
+            let supported = session_state
+                .read()
+                .to_anyhow()
+                .context("check pixel motion support")?
+                .pixel_motion_clients
+                .contains(&client);
+            if supported {
+                publish(client, ServerToClientMsg::SetPixelMotion { enabled })?;
+            }
+        },
         ServerInstruction::RepaintComplete(client) => {
             publish(client, ServerToClientMsg::RepaintComplete)?
         },
@@ -1467,6 +1478,8 @@ pub(crate) struct SessionState {
     session_request_clients: HashSet<ClientId>,
     /// Attached clients that advertised `CliAssets::supports_open_url`.
     open_url_clients: HashSet<ClientId>,
+    /// Attached clients that advertised `CliAssets::supports_pixel_motion`.
+    pixel_motion_clients: HashSet<ClientId>,
     session_requests: PendingSessionRequests,
     update_requests: update::PendingRequests,
     update_client_assets: HashMap<ClientId, CliAssets>,
@@ -1507,6 +1520,7 @@ impl SessionState {
             forwards_in_flight: HashMap::new(),
             session_request_clients: HashSet::new(),
             open_url_clients: HashSet::new(),
+            pixel_motion_clients: HashSet::new(),
             session_requests: HashMap::new(),
             update_requests: Default::default(),
             update_client_assets: HashMap::new(),
@@ -1672,6 +1686,7 @@ impl SessionState {
     fn forget_session_requests(&mut self, client: ClientId) {
         self.session_request_clients.remove(&client);
         self.open_url_clients.remove(&client);
+        self.pixel_motion_clients.remove(&client);
         self.session_requests
             .retain(|(owner, _), PendingSessionRequest { sender, .. }| {
                 if *owner == client {
@@ -1822,6 +1837,14 @@ impl SessionState {
             self.open_url_clients.insert(client_id);
         } else {
             self.open_url_clients.remove(&client_id);
+        }
+    }
+    /// Record that an attached client handles `ServerToClientMsg::SetPixelMotion`.
+    fn set_pixel_motion_support(&mut self, client_id: ClientId, supported: bool) {
+        if supported && self.interactive_clients.contains(&client_id) {
+            self.pixel_motion_clients.insert(client_id);
+        } else {
+            self.pixel_motion_clients.remove(&client_id);
         }
     }
     fn supports_session_requests(&self, client_id: &ClientId) -> bool {

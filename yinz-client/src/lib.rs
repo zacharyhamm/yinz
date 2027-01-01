@@ -106,6 +106,7 @@ pub(crate) enum ClientInstruction {
     UserActivity,
     RepaintComplete,
     SetMouseMode(bool),
+    SetPixelMotion(bool),
     /// Server asked us to forward `query_bytes` to the host terminal and
     /// collect the reply bytes into the window identified by `token`.
     ForwardQueryToHost {
@@ -163,6 +164,9 @@ impl From<ServerToClientMsg> for ClientInstruction {
             ServerToClientMsg::QueryTerminalSize => ClientInstruction::QueryTerminalSize,
             ServerToClientMsg::RenamedSession { name } => ClientInstruction::RenamedSession(name),
             ServerToClientMsg::SetMouseMode { enabled } => ClientInstruction::SetMouseMode(enabled),
+            ServerToClientMsg::SetPixelMotion { enabled } => {
+                ClientInstruction::SetPixelMotion(enabled)
+            },
             ServerToClientMsg::ClipboardUpdate { content } => {
                 ClientInstruction::ClipboardUpdate(content)
             },
@@ -507,6 +511,8 @@ impl ClientInfo {
 pub(crate) enum InputInstruction {
     FromGeneration((u64, bool), Box<InputInstruction>),
     SetMouseMode(bool),
+    /// Whether the server wants pointer motion inside a cell.
+    SetPixelMotion(bool),
     KeyEvent(InputEvent, Vec<u8>),
     KeyWithModifierEvent(KeyWithModifier, Vec<u8>, bool), // bool = is_kitty_keyboard_protocol
     AnsiStdinInstructions(Vec<AnsiStdinInstruction>),
@@ -1258,6 +1264,7 @@ fn run_client(
             .context("discard the rest of a timed-out clipboard reply")
             .non_fatal();
     }
+    let pixel_mouse_supported = stdin_ansi_parser.lock().unwrap().pixel_mouse_supported();
     terminal_input.release(&stdin_ansi_parser);
     let signals_stopped = signal_listener.stop();
     let queries_stopped = query_thread
@@ -1297,6 +1304,10 @@ fn run_client(
         info!("{}", outcome.exit_msg);
         teardown.restore(&*os_input, &outcome.exit_msg);
     } else {
+        // The next attachment asks for pixel reports itself, once it knows the cell size.
+        if pixel_mouse_supported {
+            os_input.set_pixel_mouse(false).non_fatal();
+        }
         let mut stdout = os_input.get_stdout_writer();
         stdout
             .write_all(CLEAR_SCREEN.as_bytes())

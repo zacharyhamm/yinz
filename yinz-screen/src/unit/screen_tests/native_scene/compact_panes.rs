@@ -2489,3 +2489,28 @@ fn navigation_metadata_binds_hits_to_rendered_grid_and_rejects_stale_positions()
     assert!(stale.non_navigation_plugins.is_empty());
     assert!(stale.bars.is_empty());
 }
+
+#[test]
+fn a_mouse_offset_over_scaled_text_is_in_the_panes_own_cells() {
+    let mut scene = Scene::compact();
+    let mut mouse = scene.at((3, 3), MouseEvent::new_buttonless_motion);
+    mouse.dx += 2;
+    mouse.dy += 5;
+    let expected = yinz_types::pointer::PointerOffset::new((2, 5), COMPACT).unwrap();
+    scene.screen.pane_mouse(NATIVE, mouse);
+    assert_eq!(
+        scene.screen.pointer_offset(NATIVE),
+        Some((Some(PANE), expected))
+    );
+    scene.to_plugins.try_iter().for_each(drop);
+    // Motion in pixels moves the offset and is no event for the plugin.
+    mouse.dx -= 1;
+    let motion = yinz_types::pointer::PixelMotion::Pane(mouse);
+    scene.screen.pixel_motion(NATIVE, motion);
+    let expected = yinz_types::pointer::PointerOffset::new((1, 5), COMPACT).unwrap();
+    assert_eq!(
+        scene.screen.pointer_offset(NATIVE),
+        Some((Some(PANE), expected))
+    );
+    assert!(scene.to_plugins.try_iter().next().is_none());
+}

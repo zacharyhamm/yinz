@@ -72,6 +72,7 @@ use yinz_types::input::native_terminal::{
 use yinz_types::input::options::Options;
 use yinz_types::mouse::{MouseEvent, MouseEventType};
 use yinz_types::pane_size::{Size, SizeInPixels};
+use yinz_types::pointer::PixelMotion;
 use yinz_types::position::Position;
 use yinz_types::structured_render::{PaneTextSize, TextScale};
 use yinz_types::update_client;
@@ -272,6 +273,8 @@ struct App {
     selection: LocalSelection,
     scaled: compact_panes::ScaledPanes,
     mouse_mode: bool,
+    /// The session wants pointer motion inside a cell. Each attachment says so again.
+    pixel_motion: bool,
     focused: bool,
     pacer: Pacer,
     refresh_millihertz: Option<u32>,
@@ -635,6 +638,8 @@ struct PendingSwitch {
     sender: Option<AttachedSender>,
     messages: ReaderMessages,
     mouse_mode: bool,
+    /// The session wants pointer motion inside a cell. Each attachment says so again.
+    pixel_motion: bool,
     reload: bool,
     /// A notification of this session arrived in the background. The window passes it on.
     attention: bool,
@@ -823,6 +828,7 @@ impl PendingSwitch {
             sender: None,
             messages,
             mouse_mode: true,
+            pixel_motion: false,
             reload: false,
             attention: false,
             restart: None,
@@ -946,6 +952,10 @@ impl PendingSwitch {
             ServerToClientMsg::Exit { exit_reason } => Err(session::switch_exit_error(exit_reason)),
             ServerToClientMsg::SetMouseMode { enabled } => {
                 self.mouse_mode = enabled;
+                Ok(StagedUpdate::Waiting)
+            },
+            ServerToClientMsg::SetPixelMotion { enabled } => {
+                self.pixel_motion = enabled;
                 Ok(StagedUpdate::Waiting)
             },
             ServerToClientMsg::ConfigFileUpdated => {
@@ -2806,6 +2816,7 @@ impl App {
             selection: LocalSelection::default(),
             scaled: compact_panes::ScaledPanes::default(),
             mouse_mode: true,
+            pixel_motion: false,
             focused: true,
             pacer: Pacer::new(None),
             refresh_millihertz: None,
@@ -4632,8 +4643,9 @@ impl App {
 
     /// Sends a session mouse event. Pointer events arrive per pixel, but the session takes
     /// reports per cell, like the TTY client and xterm: a motion repeating the last report's
-    /// cell, buttons and modifiers is dropped (#467). Held-button motion past the grid is
-    /// always sent.
+    /// cell, buttons and modifiers is dropped (#467), unless the session wants motion in pixels.
+    /// Then it is sent as [`PixelMotion`], which is no mouse event. Held-button motion past the
+    /// grid is always sent.
     fn mouse(&mut self, kind: MouseEventType, wheel: (bool, bool, bool, bool)) -> Result<()> {
         let window = self.surfaces.as_ref().map_or((0, 0), Surfaces::size);
         self.mouse_at(kind, wheel, window)
@@ -4691,8 +4703,23 @@ impl App {
         // drag selection one step per held-button motion beyond the pane, with no timer of its
         // own. Dropping those motions as repeats would stall the scroll after one step.
         let edge_drag = (event.left || event.right || event.middle) && self.pointer_past_grid();
+        // Past the grid the pointer is in no cell.
+        let offset = (!self.pointer_past_grid())
+            .then(|| self.pointer_offset(pointer, origin, (row, col)))
+            .flatten();
         if kind == MouseEventType::Motion && !edge_drag && self.last_mouse == Some(reported) {
-            return Ok(());
+            // Behind a pending paste it could only crowd out input that matters.
+            if !self.pixel_motion || self.paste_worker.pending() {
+                return Ok(());
+            }
+            let Some(offset) = offset else {
+                return Ok(());
+            };
+            let motion = match precise {
+                Some(m) => PixelMotion::Pane(m),
+                None => PixelMotion::Cell { event, offset },
+            };
+            return self.send_input(ClientToServerMsg::PixelMotion(motion));
         }
         if let Some(m) = precise {
             let previewing = self.focus_expiry().is_some();
@@ -4700,10 +4727,13 @@ impl App {
             if previewing || self.focus_expiry().is_some() {
                 self.pacer.schedule();
             }
+        } else if let Some(offset) = offset {
+            self.send_input(ClientToServerMsg::Mouse { event, offset })?;
         } else {
             self.action(Action::MouseEvent { event })?;
         }
-        // A press holds its cell until the pointer leaves it, as in xterm. The server clears
+        // A press holds its cell until the pointer leaves it, as in xterm, except for motion in
+        // pixels, whose first report after a press is an ordinary one. The server clears
         // hover on presses and pane-consumed scrolls and restores it only from a later motion,
         // so a release or wheel step lets the next motion through even in the same cell.
         // Success does not prove delivery: a lost attachment or held opening drops writes, so a
@@ -4714,7 +4744,7 @@ impl App {
         self.last_mouse = match kind {
             _ if dropped => None,
             MouseEventType::Motion => Some(reported),
-            MouseEventType::Press if !wheel => Some(reported),
+            MouseEventType::Press if !wheel && !self.pixel_motion => Some(reported),
             _ => None,
         };
         Ok(())
@@ -5089,6 +5119,7 @@ impl App {
                 self.mouse_mode = enabled;
                 self.last_mouse = None;
             },
+            ServerToClientMsg::SetPixelMotion { enabled } => self.pixel_motion = enabled,
             ServerToClientMsg::ForwardQueryToHost {
                 token, query_bytes, ..
             } => {
@@ -5683,6 +5714,7 @@ impl App {
         self.composition = Composition::new();
         self.empty_preedit = false;
         self.mouse_mode = pending.mouse_mode;
+        self.pixel_motion = pending.pixel_motion;
         // The adopted attachment holds no pointer state for this client.
         self.last_mouse = None;
         // A failed restart's reconnect says the window was not updated and how to recover, as

@@ -484,6 +484,9 @@ pub enum ScreenInstruction {
     TerminalPixelDimensions(ClientId, PixelDimensions),
     PaneMetrics(ClientId, yinz_types::structured_render::PaneMetrics),
     PaneMouse(ClientId, yinz_types::structured_render::PaneMouse),
+    /// Where in its cell the client's pointer is. It precedes the mouse event it belongs to, or
+    /// comes alone for motion inside a cell. It is not a mouse event itself.
+    PixelMotion(ClientId, yinz_types::pointer::PixelMotion),
     /// The text size a native window wants for the pane it has focused.
     PaneTextSize(ClientId, yinz_types::structured_render::PaneTextSize),
     /// The top-row columns the client's display cutout hides, if any.

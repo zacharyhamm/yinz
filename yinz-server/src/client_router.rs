@@ -991,6 +991,28 @@ pub(crate) fn route_thread_main(
                     else {
                         return Ok(false);
                     };
+                    // The offset goes ahead to the screen, and the event takes the route of one
+                    // without an offset.
+                    let instruction = match instruction {
+                        ClientToServerMsg::Mouse { event, offset } => {
+                            if let Some(senders) = &senders {
+                                senders
+                                    .send_to_screen(ScreenInstruction::PixelMotion(
+                                        client_id,
+                                        yinz_types::pointer::PixelMotion::Cell { event, offset },
+                                    ))
+                                    .context("route pointer offset")
+                                    .non_fatal();
+                            }
+                            ClientToServerMsg::Action {
+                                action: Action::MouseEvent { event },
+                                terminal_id: None,
+                                client_id: None,
+                                is_cli_client: false,
+                            }
+                        },
+                        instruction => instruction,
+                    };
                     if senders.as_ref().is_some_and(|senders| {
                         senders
                             .session_update_quiesced
@@ -1635,6 +1657,19 @@ pub(crate) fn route_thread_main(
                                 retry_queue
                             )
                             .with_context(err_context)?;
+                        },
+                        ClientToServerMsg::Mouse { .. } => {
+                            unreachable!("mouse offset already separated")
+                        },
+                        ClientToServerMsg::PixelMotion(motion) => {
+                            // Only the newest place matters, so it is not worth a retry.
+                            if let Some(senders) = &senders {
+                                senders
+                                    .send_to_screen(ScreenInstruction::PixelMotion(
+                                        client_id, motion,
+                                    ))
+                                    .with_context(err_context)?;
+                            }
                         },
                         ClientToServerMsg::PaneTextSize(choice) => {
                             send_to_screen_or_retry_queue!(

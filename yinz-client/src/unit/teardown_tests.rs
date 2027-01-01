@@ -250,6 +250,42 @@ mod claiming_the_terminal {
     }
 
     #[test]
+    fn every_teardown_turns_pixel_mouse_reports_off() {
+        let off = |written: &str| {
+            let last = |mode: &str| written.rfind(mode);
+            last("\x1b[?1016l") > last("\x1b[?1016h") && last("\x1b[?1016l").is_some()
+        };
+        let written = |terminal: &RecordingTerminal| -> String {
+            let events = terminal.events();
+            let text = events.iter().filter_map(|event| match event {
+                Event::Wrote(text) => Some(text.as_str()),
+                _ => None,
+            });
+            text.collect()
+        };
+        let exits: [fn(&RecordingTerminal); 3] = [
+            |terminal| {
+                ClientTeardown::new(24, true).restore_with_sync(
+                    &mut terminal.get_stdout_writer(),
+                    || {},
+                    None,
+                    &AtomicU8::new(0),
+                )
+            },
+            |terminal| crate::terminal_escapes::restore_for_panic(terminal, || {}),
+            |terminal| terminal.disable_mouse().unwrap(),
+        ];
+        for (index, exit) in exits.into_iter().enumerate() {
+            let terminal = RecordingTerminal::default();
+            crate::os_input_output::write_pixel_mouse(&mut terminal.get_stdout_writer(), true)
+                .unwrap();
+            exit(&terminal);
+            assert!(off(&written(&terminal)), "exit {index}");
+        }
+        assert!(crate::terminal_escapes::CLEAR_CLIENT_TERMINAL_ATTRIBUTES.contains("\x1b[?1016l"));
+    }
+
+    #[test]
     fn raw_mode_is_on_before_anything_is_written() {
         let mut terminal = RecordingTerminal::default();
         claim_terminal(&mut terminal, true, false, false);

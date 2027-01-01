@@ -292,6 +292,7 @@ impl App {
             timezone: yinz_runtime::client_time::capture_timezone(),
             retains_source_on_switch: true,
             supports_open_url: true,
+            supports_pixel_motion: true,
             ..Default::default()
         }
     }

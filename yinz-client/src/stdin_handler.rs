@@ -572,6 +572,7 @@ fn build_startup_query_string(
     // <ESC>]11;?<ESC>\ => get background color
     // <ESC>]10;?<ESC>\ => get foreground color
     // <ESC>[?2026$p => get synchronised output mode
+    // <ESC>[?1016$p => ask whether the host can report the mouse in pixels
     // <ESC>_Ga=q,...<ESC>\ => probe kitty graphics support (omitted when the
     // protocol is disabled), answered by capable terminals only; the trailing
     // Primary DA provisionally reports no support when the probe is still
@@ -589,7 +590,7 @@ fn build_startup_query_string(
         ""
     };
     format!(
-        "{}\u{1b}]11;?\u{1b}\u{5c}\u{1b}]10;?\u{1b}\u{5c}\u{1b}[?2026$p{}{}\u{1b}[c",
+        "{}\u{1b}]11;?\u{1b}\u{5c}\u{1b}]10;?\u{1b}\u{5c}\u{1b}[?2026$p\u{1b}[?1016$p{}{}\u{1b}[c",
         PIXEL_SIZE_QUERY, kitty_keyboard_query, kitty_graphics_probe
     )
 }

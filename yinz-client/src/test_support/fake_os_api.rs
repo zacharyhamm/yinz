@@ -29,6 +29,7 @@ pub struct FakeClientOsApi {
     stdout_error: Option<io::ErrorKind>,
     stdout_error_on: Option<Vec<u8>>,
     stdin: Option<Vec<u8>>,
+    terminal_input: Option<Vec<u8>>,
     pub sent_to_server: Watched<Vec<ClientToServerMsg>>,
     /// Every mouse-reporting change, `true` for enable, in order.
     pub mouse_modes: Watched<Vec<bool>>,
@@ -49,6 +50,7 @@ impl Default for FakeClientOsApi {
             stdout_error: None,
             stdout_error_on: None,
             stdin: None,
+            terminal_input: None,
             sent_to_server: Watched::default(),
             mouse_modes: Watched::default(),
             from_server: Arc::new(Mutex::new(VecDeque::new())),
@@ -105,6 +107,12 @@ impl FakeClientOsApi {
 
     pub fn with_stdin(mut self, bytes: Vec<u8>) -> Self {
         self.stdin = Some(bytes);
+        self
+    }
+
+    /// What the host terminal sends before its input ends.
+    pub fn with_terminal_input(mut self, bytes: Vec<u8>) -> Self {
+        self.terminal_input = Some(bytes);
         self
     }
 
@@ -216,6 +224,9 @@ impl TtyControl for FakeClientOsApi {
         self.mouse_modes.lock().push(false);
         Ok(())
     }
+    fn set_pixel_mouse(&self, enabled: bool) -> anyhow::Result<()> {
+        crate::os_input_output::write_pixel_mouse(&mut *self.get_stdout_writer(), enabled)
+    }
 }
 
 impl StdioAccess for FakeClientOsApi {
@@ -239,7 +250,7 @@ impl StdioAccess for FakeClientOsApi {
         self.stdin.is_none()
     }
     fn read_from_stdin(&mut self) -> Result<Vec<u8>, &'static str> {
-        Err("Session ended")
+        self.terminal_input.take().ok_or("Session ended")
     }
 }
 

@@ -23,6 +23,7 @@ use yinz_types::keys::KeyModifier;
 use yinz_types::keys::KeyWithModifier;
 use yinz_types::pane_size::Size;
 use yinz_types::pane_size::SizeInPixels;
+use yinz_types::pointer::PixelMotion;
 use yinz_types::render_negotiation::{
     AttachmentGeneration, Request, PANE_GRIDS, PANE_TEXT_SCALES, PANE_TITLES,
 };
@@ -200,6 +201,14 @@ pub enum ClientToServerMsg {
     },
     PaneMetrics(yinz_types::structured_render::PaneMetrics),
     PaneMouse(yinz_types::structured_render::PaneMouse),
+    /// A mouse event with the pointer's place in its cell. On the wire it is an
+    /// `Action::MouseEvent` with one more field, so an older server handles it by cell.
+    Mouse {
+        event: yinz_types::mouse::MouseEvent,
+        offset: yinz_types::pointer::PointerOffset,
+    },
+    /// Only while [`ServerToClientMsg::SetPixelMotion`] asks for it.
+    PixelMotion(PixelMotion),
     /// The text size this window wants for the pane it has focused.
     PaneTextSize(yinz_types::structured_render::PaneTextSize),
     /// The top-row columns a native window's display cutout hides, or `None`
@@ -461,6 +470,11 @@ pub enum ServerToClientMsg {
     },
     RepaintComplete,
     SetMouseMode {
+        enabled: bool,
+    },
+    /// Whether the pane under the pointer, or the one that holds its drag, wants motion inside
+    /// a cell. Only for clients with `CliAssets::supports_pixel_motion`.
+    SetPixelMotion {
         enabled: bool,
     },
     PaneRenderUpdate {
@@ -1104,6 +1118,7 @@ where
                     match &mut msg {
                         ClientToServerMsg::PaneMetrics(_)
                         | ClientToServerMsg::PaneMouse(_)
+                        | ClientToServerMsg::PixelMotion(PixelMotion::Pane(_))
                         | ClientToServerMsg::QuicStats(_)
                         | ClientToServerMsg::PaneTextSize(_) => return Ok(None),
                         ClientToServerMsg::NativeRenderRequest(Request::Offer(o)) => {
@@ -1146,7 +1161,8 @@ where
                         ClientToServerMsg::Action {
                             action: yinz_types::input::actions::Action::MouseEvent { .. },
                             ..
-                        }
+                        } | ClientToServerMsg::Mouse { .. }
+                            | ClientToServerMsg::PixelMotion(PixelMotion::Cell { .. })
                     )
                 {
                     return Ok(None);
@@ -1155,6 +1171,7 @@ where
                     msg,
                     ClientToServerMsg::PaneMetrics(_)
                         | ClientToServerMsg::PaneMouse(_)
+                        | ClientToServerMsg::PixelMotion(PixelMotion::Pane(_))
                         | ClientToServerMsg::QuicStats(_)
                         | ClientToServerMsg::PaneTextSize(_)
                 ) && (!grids || tag.is_none() || negotiation.received_offer.get() != Some(&true))

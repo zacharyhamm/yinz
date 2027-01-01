@@ -269,6 +269,7 @@ impl Screen {
         if self.core.grid_press_epochs.contains_key(&client_id) {
             self.interrupt_grid_gesture(client_id);
         }
+        self.core.pointers.remove(&client_id);
         self.forget_text_size_requests(client_id);
         self.retire_tooltips(Some(client_id));
         self.core.focus_before_web_mutation.remove(&client_id);

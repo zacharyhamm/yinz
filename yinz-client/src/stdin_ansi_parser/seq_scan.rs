@@ -115,6 +115,17 @@ pub(super) fn apc_status(buf: &[u8]) -> SeqStatus {
     SeqStatus::NeedMore
 }
 
+pub(super) const SGR_MOUSE_INTRODUCER: &[u8] = b"\x1b[<";
+
+/// The length of the complete SGR mouse report at the head of `buf`.
+pub(super) fn sgr_mouse_len(buf: &[u8]) -> Option<usize> {
+    let params = buf.strip_prefix(SGR_MOUSE_INTRODUCER)?;
+    let end = params
+        .iter()
+        .position(|byte| !matches!(byte, b'0'..=b'9' | b';' | b'-'))?;
+    matches!(params[end], b'M' | b'm').then_some(SGR_MOUSE_INTRODUCER.len() + end + 1)
+}
+
 fn is_keyboard_flags(params: &[u8]) -> bool {
     params
         .strip_prefix(b"?")

@@ -69,6 +69,10 @@ impl SwitchFrame {
                 pending.mouse_mode = enabled;
                 return Ok(None);
             },
+            ServerToClientMsg::SetPixelMotion { enabled } => {
+                pending.pixel_motion = enabled;
+                return Ok(None);
+            },
             ServerToClientMsg::ConfigFileUpdated => {
                 pending.reload = true;
                 return Ok(None);
@@ -538,6 +542,7 @@ impl App {
             handshake: std::mem::take(&mut self.handshake),
             server_identity: std::mem::take(&mut self.server_identity),
             mouse_mode: self.mouse_mode,
+            pixel_motion: self.pixel_motion,
             remote: self.park_forward(),
             deadline: now,
             opening: None,

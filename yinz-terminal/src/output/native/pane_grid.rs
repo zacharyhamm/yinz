@@ -1,4 +1,5 @@
 use super::*;
+use yinz_types::pointer::PointerOffset;
 use yinz_types::position::Position;
 
 /// The columns and rows of tab space a native client's window shows.
@@ -235,6 +236,8 @@ pub struct PaneHit {
     /// or the one holding the client's gesture. The position can lie outside the grid, past the
     /// last whole cell or wherever a gesture goes.
     pub local: Option<(PaneId, Position)>,
+    /// Where in its cell the pointer is: a cell of the pane in `local`, or else of the frame.
+    pub offset: Option<PointerOffset>,
 }
 
 impl NativeRenderState {
@@ -365,7 +368,21 @@ impl NativeRenderState {
             let (column, line) = grids.project(&s.geometry, m, m.token)?;
             Some((target?, Position::new(line, column.max(0) as u16)))
         };
-        Some(PaneHit { target, local })
+        let offset = match &local {
+            Some((pane, _)) => s
+                .tokens
+                .get(pane)
+                .and_then(|token| grids.offset(&s.geometry, m, *token)),
+            None => cell.and_then(|c| {
+                let side = |n: usize| u16::try_from(n).ok();
+                PointerOffset::new((m.dx, m.dy), (side(c.width)?, side(c.height)?))
+            }),
+        };
+        Some(PaneHit {
+            target,
+            local,
+            offset,
+        })
     }
 }
 impl GridState {

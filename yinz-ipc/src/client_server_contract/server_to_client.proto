@@ -7,6 +7,9 @@ message ServerToClientMsg {
   reserved 11, 17, 19;
   optional bytes attachment_generation = 38;
   oneof message {
+    // Whether to report pointer motion inside a cell. Sent only to clients that set
+    // CliAssets.supports_pixel_motion.
+    bool set_pixel_motion = 45;
     // Sent only to clients that set CliAssets.supports_open_url.
     string open_url = 44;
     string session_run = 43;

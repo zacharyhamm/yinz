@@ -3940,3 +3940,55 @@ fn a_key_whose_layout_is_missing_opens_nothing_and_changes_only_the_mode() {
         assert_eq!(heard.len(), 4, "{heard:?}");
     }
 }
+
+#[test]
+fn a_mouse_offset_reaches_the_screen_ahead_of_its_ordinary_event() {
+    use yinz_types::mouse::MouseEvent;
+    use yinz_types::pointer::{PixelMotion, PointerOffset};
+    let event = MouseEvent::new_left_press_event(yinz_types::position::Position::new(3, 4));
+    let offset = PointerOffset::new((5, 6), (8, 16)).unwrap();
+    let motion = PixelMotion::Cell { event, offset };
+    let action = ClientToServerMsg::Action {
+        action: Action::MouseEvent { event },
+        terminal_id: None,
+        client_id: None,
+        is_cli_client: false,
+    };
+    // Everything the screen and the plugins get, except the offset.
+    let route = |message: ClientToServerMsg| {
+        let (session, threads) = paused_session();
+        let session = Arc::new(RwLock::new(Some(session)));
+        let state = Arc::new(RwLock::new(SessionState::new()));
+        let os = CapturingOs::default();
+        route_messages(
+            &session,
+            &state,
+            &os,
+            &threads.to_server,
+            CLIENT_1,
+            vec![message],
+        );
+        let mut offsets = vec![];
+        let mut rest = vec![];
+        for (instruction, _) in threads.screen_receiver.try_iter() {
+            match instruction {
+                ScreenInstruction::PixelMotion(CLIENT_1, motion) => {
+                    assert!(rest.is_empty(), "the offset goes first");
+                    offsets.push(motion);
+                },
+                other => rest.push(<&'static str>::from(&other)),
+            }
+        }
+        (offsets, rest, threads.plugin_receiver.try_iter().count())
+    };
+    let (none, screen, plugins) = route(action);
+    assert!(none.is_empty());
+    assert!(!screen.is_empty() && plugins > 0);
+    assert_eq!(
+        route(ClientToServerMsg::Mouse { event, offset }),
+        (vec![motion], screen.clone(), plugins)
+    );
+    let (offsets, screen, plugins) = route(ClientToServerMsg::PixelMotion(motion));
+    assert_eq!((offsets, plugins), (vec![motion], 0));
+    assert!(!screen.contains(&"MouseEvent"), "{screen:?}");
+}

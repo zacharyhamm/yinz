@@ -7,6 +7,7 @@ use crate::render::cursor_trail::{TrailGrid, TrailPane};
 use crate::render::renderer::{PaneLayer, PanePass};
 use crate::render::scene::{cut_out, CellRect, HeldOut, Rect};
 use crate::text::font::{CellAdjust, CellMetrics};
+use yinz_types::pointer::PointerOffset;
 use yinz_types::structured_render::{PaneMetrics, PaneMouse, ScaledCells, TextScale};
 
 /// The grid containing the cursor, positioned relative to the frame.
@@ -840,21 +841,51 @@ impl App {
         pointer: (f64, f64),
     ) -> Option<PaneMouse> {
         let grids = self.state.pane_grids.as_ref()?;
-        let cell = self.cache.metrics();
         let (row, col) = (event.position.line() as usize, event.position.column());
-        let offset = |v: f64, o: i32, i: usize, w: u32| {
-            ((v - f64::from(o)) as usize)
-                .saturating_sub(i * w as usize)
-                .min(w as usize - 1) as u16
-        };
+        let (dx, dy) = self.pixels_in_cell(pointer, origin, (row, col));
         Some(PaneMouse {
             epoch: grids.metrics.epoch,
             revision: grids.metrics.revision,
             token: grids.target(self.state.geometry(), col as u16, row as u16),
-            dx: offset(pointer.0, origin.0, col, cell.width),
-            dy: offset(pointer.1, origin.1, row, cell.height),
+            dx,
+            dy,
             event,
         })
+    }
+
+    /// The pointer's pixels from the top-left corner of a cell of the frame, up to its last ones.
+    fn pixels_in_cell(
+        &self,
+        pointer: (f64, f64),
+        origin: (i32, i32),
+        (row, col): (usize, usize),
+    ) -> (u16, u16) {
+        let cell = self.cache.metrics();
+        let offset = |v: f64, o: i32, i: usize, w: u32| {
+            ((v - f64::from(o)) as usize)
+                .saturating_sub(i * w as usize)
+                .min((w as usize).saturating_sub(1)) as u16
+        };
+        (
+            offset(pointer.0, origin.0, col, cell.width),
+            offset(pointer.1, origin.1, row, cell.height),
+        )
+    }
+
+    pub(super) fn pointer_offset(
+        &self,
+        pointer: (f64, f64),
+        origin: (i32, i32),
+        cell: (usize, usize),
+    ) -> Option<PointerOffset> {
+        let metrics = self.cache.metrics();
+        PointerOffset::new(
+            self.pixels_in_cell(pointer, origin, cell),
+            (
+                u16::try_from(metrics.width).ok()?,
+                u16::try_from(metrics.height).ok()?,
+            ),
+        )
     }
 
     /// The surface and cell under the pointer. Popups, frames and header rows belong to the frame.

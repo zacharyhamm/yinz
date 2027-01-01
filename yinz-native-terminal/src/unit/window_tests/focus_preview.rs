@@ -464,7 +464,8 @@ fn paste_and_held_enter_precede_a_click_even_on_timeout() {
             for kind in [MouseEventType::Press, MouseEventType::Release] {
                 let event = match next() {
                     ClientToServerMsg::PaneMouse(m) if grid => m.event,
-                    ClientToServerMsg::Action {
+                    ClientToServerMsg::Mouse { event, .. }
+                    | ClientToServerMsg::Action {
                         action: Action::MouseEvent { event },
                         ..
                     } if !grid => event,

@@ -1169,7 +1169,8 @@ fn sent_mouse(app: &mut App, peer: &mut Peer) -> Vec<MouseEvent> {
     let mut events = Vec::new();
     loop {
         match peer.receive() {
-            ClientToServerMsg::Action {
+            ClientToServerMsg::Mouse { event, .. }
+            | ClientToServerMsg::Action {
                 action: Action::MouseEvent { event },
                 ..
             } => events.push(event),
@@ -1589,10 +1590,11 @@ fn local_link_and_canceled_drag_consume_motion_and_release() {
         MouseEventType::Motion,
         MouseEventType::Release,
     ] {
-        let ClientToServerMsg::Action {
+        let (ClientToServerMsg::Mouse { event, .. }
+        | ClientToServerMsg::Action {
             action: Action::MouseEvent { event },
             ..
-        } = peer.receive()
+        }) = peer.receive()
         else {
             panic!("expected a session mouse event");
         };
@@ -1750,7 +1752,7 @@ fn native_capture_private_selection_survives_mouse_mode_and_pane_focus_changes()
     ] {
         point_at(&mut app, 0, anchor);
         assert!(
-            matches!(peer.receive(), ClientToServerMsg::Action { action: Action::MouseEvent { event }, .. } if event.event_type == MouseEventType::Motion)
+            matches!(peer.receive(), ClientToServerMsg::Mouse { event, .. } if event.event_type == MouseEventType::Motion)
         );
         left_button(&mut app, ElementState::Pressed);
         point_at(&mut app, 0, head);
@@ -1811,10 +1813,11 @@ fn native_capture_private_selection_survives_mouse_mode_and_pane_focus_changes()
         MouseEventType::Press,
         MouseEventType::Release,
     ] {
-        let ClientToServerMsg::Action {
+        let (ClientToServerMsg::Mouse { event, .. }
+        | ClientToServerMsg::Action {
             action: Action::MouseEvent { event },
             ..
-        } = peer.receive()
+        }) = peer.receive()
         else {
             panic!("expected mouse input in the second pane");
         };
@@ -2027,13 +2030,7 @@ fn native_capture_private_round_trip_after_reload_and_attachment_change() {
     );
     app.mouse_mode = true;
     left_button(&mut app, ElementState::Pressed);
-    assert!(matches!(
-        source.receive(),
-        ClientToServerMsg::Action {
-            action: Action::MouseEvent { .. },
-            ..
-        }
-    ));
+    assert!(matches!(source.receive(), ClientToServerMsg::Mouse { .. }));
     app.mouse_mode = false;
     left_button(&mut app, ElementState::Released);
     assert!(capture_private(&mut app, &id, &current, true, false)
@@ -2435,7 +2432,8 @@ fn pasted(peer: &mut IpcReceiverWithContext<ClientToServerMsg>) -> String {
         match peer.recv_client_msg().msg() {
             Some((ClientToServerMsg::Paste(chars), _)) => return chars,
             Some((
-                ClientToServerMsg::Action {
+                ClientToServerMsg::Mouse { .. }
+                | ClientToServerMsg::Action {
                     action: Action::MouseEvent { .. },
                     ..
                 },
@@ -2907,4 +2905,190 @@ fn local_config_reload_keeps_pending_fonts() {
     pump_wakes(&mut app, &wakes, "original font refresh", |app| {
         app.settings.padding == Some(11.0)
     });
+}
+
+/// The mouse messages sent so far, with everything that says where in the cell the pointer was.
+fn sent_pointer(app: &mut App, peer: &mut Peer) -> Vec<ClientToServerMsg> {
+    peer.message(
+        app,
+        ServerToClientMsg::UpdateRequest(Request {
+            token: MOUSE_SENTINEL.into(),
+            request: poll("no-such-update-job"),
+        }),
+    );
+    let mut sent = Vec::new();
+    loop {
+        match peer.receive() {
+            ClientToServerMsg::UpdateReply(reply) if reply.token == MOUSE_SENTINEL => return sent,
+            message => sent.push(message),
+        }
+    }
+}
+
+#[test]
+fn mouse_events_carry_their_offset_in_the_cell_without_pane_grids() {
+    use crate::emulation::screen_buffer::TermSize;
+    use yinz_types::pointer::PointerOffset;
+    let (mut app, mut peer) = open_local(CliArgs::default(), cli_window);
+    let metrics = app.cache.metrics();
+    let cell = (metrics.width as u16, metrics.height as u16);
+    let TermSize { rows, cols } = app.state.size();
+    let corner = at(rows as i32 - 1, cols as u16 - 1);
+    let (right, bottom) = (
+        cols as f64 * f64::from(metrics.width),
+        rows as f64 * f64::from(metrics.height),
+    );
+    point_at_pixel(&mut app, 2.0, 3.0);
+    point_at_pixel(&mut app, right - 1.0, bottom - 1.0);
+    left_button(&mut app, ElementState::Pressed);
+    left_button(&mut app, ElementState::Released);
+    let offset = |place| PointerOffset::new(place, cell).unwrap();
+    let last = offset((cell.0 - 1, cell.1 - 1));
+    assert_eq!(
+        sent_pointer(&mut app, &mut peer),
+        [
+            (MouseEvent::new_buttonless_motion(at(0, 0)), offset((2, 3))),
+            (MouseEvent::new_buttonless_motion(corner), last),
+            (MouseEvent::new_left_press_event(corner), last),
+            (MouseEvent::new_left_release_event(corner), last),
+        ]
+        .map(|(event, offset)| ClientToServerMsg::Mouse { event, offset })
+    );
+    // Past the grid the pointer is in no cell, and a drag still says that it moves.
+    left_button(&mut app, ElementState::Pressed);
+    sent_pointer(&mut app, &mut peer);
+    for past in [1.0, 2.0] {
+        point_at_pixel(&mut app, right - 1.0, bottom + past);
+        assert_eq!(
+            sent_pointer(&mut app, &mut peer),
+            [ClientToServerMsg::Action {
+                action: Action::MouseEvent {
+                    event: MouseEvent::new_left_motion_event(corner)
+                },
+                terminal_id: None,
+                client_id: None,
+                is_cli_client: false,
+            }]
+        );
+    }
+}
+
+#[test]
+fn mouse_motion_inside_a_cell_is_sent_only_while_the_session_wants_it() {
+    use yinz_types::pointer::{PixelMotion, PointerOffset};
+    let (mut app, mut peer) = open_local(CliArgs::default(), cli_window);
+    let metrics = app.cache.metrics();
+    let cell = (metrics.width as u16, metrics.height as u16);
+    let offset = |dx| PointerOffset::new((dx, 0), cell).unwrap();
+    let hover = MouseEvent::new_buttonless_motion(at(0, 0));
+    for x in [1., 2., 3.] {
+        point_at_pixel(&mut app, x, 0.);
+    }
+    assert_eq!(sent_pointer(&mut app, &mut peer).len(), 1);
+    peer.message(
+        &mut app,
+        ServerToClientMsg::SetPixelMotion { enabled: true },
+    );
+    point_at_pixel(&mut app, 2., 0.);
+    left_button(&mut app, ElementState::Pressed);
+    for x in [3., 4.] {
+        point_at_pixel(&mut app, x, 0.);
+    }
+    let held = MouseEvent::new_left_motion_event(at(0, 0));
+    assert_eq!(
+        sent_pointer(&mut app, &mut peer),
+        [
+            ClientToServerMsg::PixelMotion(PixelMotion::Cell {
+                event: hover,
+                offset: offset(2)
+            }),
+            ClientToServerMsg::Mouse {
+                event: MouseEvent::new_left_press_event(at(0, 0)),
+                offset: offset(2)
+            },
+            // The first motion after a press is an ordinary one.
+            ClientToServerMsg::Mouse {
+                event: held,
+                offset: offset(3)
+            },
+            ClientToServerMsg::PixelMotion(PixelMotion::Cell {
+                event: held,
+                offset: offset(4)
+            }),
+        ]
+    );
+    peer.message(
+        &mut app,
+        ServerToClientMsg::SetPixelMotion { enabled: false },
+    );
+    point_at_pixel(&mut app, 5., 0.);
+    assert!(sent_pointer(&mut app, &mut peer).is_empty());
+}
+
+#[test]
+fn mouse_motion_inside_a_pane_grid_cell_keeps_its_target() {
+    use yinz_types::pointer::PixelMotion;
+    use yinz_types::{render_negotiation as caps, structured_render::*};
+    let (mut app, mut peer) = open_local(CliArgs::default(), cli_window);
+    let mut offer = caps::Offer::reader(None);
+    offer.features |= caps::PANE_GRIDS;
+    app.state.negotiate(offer.select(None).unwrap(), None);
+    let mut frame = FrameBuilder::new(3, 1, 1);
+    frame.set_full_repaint(true);
+    frame.push_geometry(&GeometryRecord {
+        panes: vec![PaneRect {
+            cols: 3,
+            rows: 1,
+            ..Default::default()
+        }],
+    });
+    frame.push_pane_grids(&PaneGrids {
+        metrics: PaneMetrics {
+            epoch: 1,
+            revision: 1,
+            normal: (8, 20),
+            scaled: ScaledCells::compact((6, 16)),
+        },
+        panes: vec![PaneGrid {
+            token: 7,
+            size: (4, 1),
+            scale: TextScale::COMPACT,
+            cells: vec![WireCell::BLANK; 4],
+            ..Default::default()
+        }],
+    });
+    app.state.apply_frame(&frame.finish()).unwrap();
+    point_at_pixel(&mut app, 1., 0.);
+    point_at_pixel(&mut app, 2., 0.);
+    assert!(matches!(
+        sent_pointer(&mut app, &mut peer)[..],
+        [ClientToServerMsg::PaneMouse(PaneMouse { dx: 1, .. })]
+    ));
+    peer.message(
+        &mut app,
+        ServerToClientMsg::SetPixelMotion { enabled: true },
+    );
+    point_at_pixel(&mut app, 3., 4.);
+    // The next cell of the pane's own grid is an ordinary motion.
+    point_at_pixel(&mut app, 6., 4.);
+    let sent = sent_pointer(&mut app, &mut peer);
+    assert!(
+        matches!(
+            sent[..],
+            [
+                ClientToServerMsg::PixelMotion(PixelMotion::Pane(PaneMouse {
+                    token: 7,
+                    dx: 3,
+                    dy: 4,
+                    ..
+                })),
+                ClientToServerMsg::PaneMouse(PaneMouse {
+                    token: 7,
+                    dx: 6,
+                    ..
+                }),
+            ]
+        ),
+        "{sent:?}"
+    );
 }

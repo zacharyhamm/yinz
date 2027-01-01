@@ -1701,6 +1701,9 @@ pub struct CliAssets {
     /// Bookmark 1 is reserved for a local session on this client.
     #[prost(bool, tag="40")]
     pub supports_reserved_local_bookmark: bool,
+    /// The client handles ServerToClientMsg.set_pixel_motion. Older clients omit it.
+    #[prost(bool, tag="41")]
+    pub supports_pixel_motion: bool,
 }
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -3964,7 +3967,7 @@ impl ThemeHue {
 pub struct ClientToServerMsg {
     #[prost(bytes="vec", optional, tag="46")]
     pub attachment_generation: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
-    #[prost(oneof="client_to_server_msg::Message", tags="52, 53, 54, 55, 56, 57, 51, 49, 48, 47, 45, 42, 43, 40, 41, 38, 37, 33, 34, 36, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 35, 44, 11, 39, 12, 32, 13, 16, 17, 18, 19, 20, 22, 23, 28, 24, 50, 25, 27, 29, 30, 31")]
+    #[prost(oneof="client_to_server_msg::Message", tags="52, 53, 54, 55, 56, 57, 58, 51, 49, 48, 47, 45, 42, 43, 40, 41, 38, 37, 33, 34, 36, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 35, 44, 11, 39, 12, 32, 13, 16, 17, 18, 19, 20, 22, 23, 28, 24, 50, 25, 27, 29, 30, 31")]
     pub message: ::core::option::Option<client_to_server_msg::Message>,
 }
 /// Nested message and enum types in `ClientToServerMsg`.
@@ -3987,6 +3990,9 @@ pub mod client_to_server_msg {
         /// Requested by a visible connection tooltip in a native navigation frame.
         #[prost(message, tag="57")]
         QuicStats(super::QuicStatsMsg),
+        /// Sent only while ServerToClientMsg.set_pixel_motion is on.
+        #[prost(message, tag="58")]
+        PixelMotion(super::PixelMotionMsg),
         #[prost(bool, tag="51")]
         QuerySessionRun(bool),
         #[prost(message, tag="49")]
@@ -4182,6 +4188,48 @@ pub struct ActionMsg {
     pub client_id: ::core::option::Option<u32>,
     #[prost(bool, tag="4")]
     pub is_cli_client: bool,
+    /// Where in its cell the pointer of a MouseEvent action is. Older peers omit and ignore it.
+    #[prost(message, optional, tag="5")]
+    pub pointer_offset: ::core::option::Option<PointerOffsetMsg>,
+}
+/// Pixels from the top-left corner of a cell, with the cell size they were measured in.
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PointerOffsetMsg {
+    #[prost(uint32, tag="1")]
+    pub dx: u32,
+    #[prost(uint32, tag="2")]
+    pub dy: u32,
+    #[prost(uint32, tag="3")]
+    pub cell_width: u32,
+    #[prost(uint32, tag="4")]
+    pub cell_height: u32,
+}
+/// Motion inside the cell of the last mouse report.
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PixelMotionMsg {
+    #[prost(oneof="pixel_motion_msg::Pointer", tags="1, 2")]
+    pub pointer: ::core::option::Option<pixel_motion_msg::Pointer>,
+}
+/// Nested message and enum types in `PixelMotionMsg`.
+pub mod pixel_motion_msg {
+    #[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Pointer {
+        #[prost(message, tag="1")]
+        Cell(super::CellPointerMsg),
+        #[prost(message, tag="2")]
+        Pane(super::PaneMouseMsg),
+    }
+}
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CellPointerMsg {
+    #[prost(message, optional, tag="1")]
+    pub event: ::core::option::Option<MouseEvent>,
+    #[prost(message, optional, tag="2")]
+    pub offset: ::core::option::Option<PointerOffsetMsg>,
 }
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -4506,7 +4554,7 @@ impl PaneTextSizeChoice {
 pub struct ServerToClientMsg {
     #[prost(bytes="vec", optional, tag="38")]
     pub attachment_generation: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
-    #[prost(oneof="server_to_client_msg::Message", tags="44, 43, 42, 39, 40, 41, 36, 35, 34, 32, 33, 31, 30, 29, 28, 23, 24, 25, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 26, 14, 15, 16, 18, 20, 21, 22, 27, 37")]
+    #[prost(oneof="server_to_client_msg::Message", tags="45, 44, 43, 42, 39, 40, 41, 36, 35, 34, 32, 33, 31, 30, 29, 28, 23, 24, 25, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 26, 14, 15, 16, 18, 20, 21, 22, 27, 37")]
     pub message: ::core::option::Option<server_to_client_msg::Message>,
 }
 /// Nested message and enum types in `ServerToClientMsg`.
@@ -4514,6 +4562,10 @@ pub mod server_to_client_msg {
     #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Oneof)]
     pub enum Message {
+        /// Whether to report pointer motion inside a cell. Sent only to clients that set
+        /// CliAssets.supports_pixel_motion.
+        #[prost(bool, tag="45")]
+        SetPixelMotion(bool),
         /// Sent only to clients that set CliAssets.supports_open_url.
         #[prost(string, tag="44")]
         OpenUrl(::prost::alloc::string::String),

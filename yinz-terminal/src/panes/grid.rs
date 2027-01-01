@@ -1035,6 +1035,8 @@ pub struct Grid {
     ring_bell: bool,
     scrollback_buffer_lines: usize,
     mouse_mode: MouseMode,
+    /// The program set mode 1016, whatever encoding it gets.
+    pixel_mouse_requested: bool,
     mouse_tracking: MouseTracking,
     focus_event_tracking: bool,
     /// Has the app in this pane subscribed to host color-palette theme
@@ -1427,6 +1429,7 @@ impl Grid {
             ring_bell: false,
             scrollback_buffer_lines: 0,
             mouse_mode: MouseMode::default(),
+            pixel_mouse_requested: false,
             mouse_tracking: MouseTracking::default(),
             focus_event_tracking: false,
             color_palette_notification_enabled: false,
@@ -4408,6 +4411,10 @@ impl Grid {
     pub fn new_line_mode(&self) -> bool {
         self.new_line_mode
     }
+    /// Whether the program tracks the mouse and asked for its position in pixels (mode 1016).
+    pub fn wants_pixel_motion(&self) -> bool {
+        self.pixel_mouse_requested && self.mouse_tracking != MouseTracking::Off
+    }
     pub fn mouse_tracking(&self) -> &MouseTracking {
         &self.mouse_tracking
     }
@@ -4537,6 +4544,7 @@ impl Grid {
         self.changed_colors = None;
         self.sixel_scrolling = false;
         self.mouse_mode = MouseMode::NoEncoding;
+        self.pixel_mouse_requested = false;
         self.mouse_tracking = MouseTracking::Off;
         self.focus_event_tracking = false;
         self.cursor_is_hidden = false;

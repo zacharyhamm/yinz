@@ -17,6 +17,7 @@ pub mod envs;
 pub mod in_band_resize;
 pub mod json_bridge;
 pub mod pane_declaration;
+pub mod pointer;
 pub mod text;
 pub mod text_input;
 pub mod ui_components;

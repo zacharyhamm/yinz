@@ -33,6 +33,11 @@ pub enum HostReply {
     /// Whether the keyboard flags this client pushed took effect.
     KittyKeyboardSupport(bool),
     SixelSupport(bool),
+    /// DECRPM reply for SGR-Pixels mouse reports (mode 1016).
+    PixelMouse {
+        supported: bool,
+        active: bool,
+    },
 }
 
 /// Retained alias for the pre-refactor type name used by other modules in
@@ -74,7 +79,7 @@ impl HostReply {
     ///
     /// Recognised final bytes: `t` (pixel-dims reply, `CSI 4/6 ; H ; W t`),
     /// `y` (DECRPM reply to `CSI ?2026$p` — sync-output support
-    /// advertisement), `u` (reply to `CSI ? u`, with the keyboard flags in effect).
+    /// advertisement — or to `CSI ?1016$p`, pixel mouse reports), `u` (reply to `CSI ? u`, with the keyboard flags in effect).
     pub fn from_csi_report(raw: &[u8]) -> Option<HostReply> {
         let s = std::str::from_utf8(raw).ok()?;
         lazy_static! {
@@ -82,6 +87,8 @@ impl HostReply {
             static ref PIX_RE: Regex = Regex::new(r"^\u{1b}\[(\d+);(\d+);(\d+)t$").unwrap();
             // <ESC>[?2026;Ny — DECRPM reply for sync-output (VT mode 2026)
             static ref SYNC_RE: Regex = Regex::new(r"^\u{1b}\[\?2026;([0-4])\$y$").unwrap();
+            // <ESC>[?1016;N$y — DECRPM reply for SGR-Pixels mouse reports
+            static ref PIXEL_MOUSE_RE: Regex = Regex::new(r"^\u{1b}\[\?1016;([0-4])\$y$").unwrap();
             // <ESC>[?997;1n (dark) / <ESC>[?997;2n (light) — DSR 997 reply
             // to CSI ?996n, or unsolicited host-theme notification when
             // CSI ?2031h is enabled.
@@ -123,6 +130,13 @@ impl HostReply {
                 1..=3 => Some(HostReply::SynchronizedOutput(Some(SyncOutput::Csi))),
                 _ => Some(HostReply::SynchronizedOutput(None)),
             };
+        }
+        if let Some(caps) = PIXEL_MOUSE_RE.captures(s) {
+            // 1 is set, 2 reset and 3 permanently set. 0 is unknown and 4 permanently reset.
+            return Some(HostReply::PixelMouse {
+                supported: matches!(&caps[1], "1" | "2" | "3"),
+                active: matches!(&caps[1], "1" | "3"),
+            });
         }
         if let Some(caps) = THEME_RE.captures(s) {
             let mode = match &caps[1] {

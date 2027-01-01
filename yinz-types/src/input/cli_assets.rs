@@ -43,6 +43,9 @@ pub struct CliAssets {
     /// attachment on that message.
     #[serde(default)]
     pub supports_open_url: bool,
+    /// The client handles `ServerToClientMsg::SetPixelMotion`. Older clients leave it false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_pixel_motion: bool,
     /// Client update requests are sent only after this independent capability is advertised.
     #[serde(default)]
     pub supports_in_place_update: bool,

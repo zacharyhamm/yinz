@@ -1357,3 +1357,39 @@ fn the_final_save_is_asked_for_before_the_last_client_is_removed() {
         assert_eq!(received, expected);
     }
 }
+
+#[test]
+fn only_clients_that_can_read_it_are_asked_for_pixel_mouse_motion() {
+    let mut state = SessionState::new();
+    let [able, older, gone] = [(); 3].map(|()| state.new_client().unwrap());
+    state.interactive_clients.extend([able, older, gone]);
+    state.set_pixel_motion_support(able, true);
+    state.set_pixel_motion_support(older, false);
+    state.set_pixel_motion_support(gone, true);
+    state.remove_client(gone);
+    assert_eq!(state.pixel_motion_clients, [able].into());
+    let state = Arc::new(RwLock::new(state));
+    let capture = crate::capturing_os::CapturingOs::default();
+    let mut os: Box<dyn ServerOsApi> = Box::new(capture.clone());
+    for client in [able, older, gone] {
+        for wanted in [true, false] {
+            publish_screen_output(
+                ServerInstruction::SetPixelMotion(client, wanted),
+                &mut os,
+                &state,
+                &Arc::new(RwLock::new(None)),
+                &mut HashMap::new(),
+            )
+            .unwrap();
+        }
+    }
+    assert_eq!(
+        *capture.server_to_client_messages.lock(),
+        HashMap::from([(
+            able,
+            [true, false]
+                .map(|enabled| ServerToClientMsg::SetPixelMotion { enabled })
+                .to_vec()
+        )])
+    );
+}

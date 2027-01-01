@@ -443,6 +443,8 @@ pub trait TerminalPaneOps: TerminalPaneIo {
     ) -> Option<AdjustedInput>;
     fn supports_bracketed_paste(&self) -> bool;
     fn terminal_emulator_wants_mouse(&self) -> bool;
+    /// Whether the program wants pointer motion inside a cell.
+    fn wants_pixel_motion(&self) -> bool;
     fn is_alternate_mode_active(&self) -> bool;
     fn mouse_event(&self, event: &MouseEvent, client_id: ClientId) -> Option<String>;
     fn mouse_left_click(&self, position: &Position, is_held: bool) -> Option<String>;

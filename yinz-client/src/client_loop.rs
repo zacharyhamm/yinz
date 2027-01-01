@@ -546,6 +546,12 @@ impl ClientLoop<'_, '_> {
                     .context("updating mouse mode")
                     .non_fatal();
             },
+            ClientInstruction::SetPixelMotion(enabled) => {
+                self.send_input_control
+                    .send(InputInstruction::SetPixelMotion(enabled).with_server_generation(origin))
+                    .context("updating pixel motion")
+                    .non_fatal();
+            },
             ClientInstruction::RenamedSession(name) => {
                 self.sessions.rename(name.into_string());
             },

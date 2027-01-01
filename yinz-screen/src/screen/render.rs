@@ -430,6 +430,8 @@ impl Screen {
     pub(crate) fn render_to_clients_traced(&mut self, trace_attach: bool) -> Result<()> {
         // this method does the actual rendering and is triggered by a debounced BackgroundJob (see
         // the render method for more details)
+        // The pane under a resting pointer can change, or what its program asks for.
+        self.sync_all_pixel_motion();
         // A change of rendered layers can precede the next tab or pane report.
         if self.core.bus.senders.session.status_targets.watched() {
             self.report_status_targets()?;

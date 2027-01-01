@@ -476,6 +476,11 @@ impl Grid {
                     1006 => {
                         self.mouse_mode = MouseMode::NoEncoding;
                     },
+                    // Only recorded: the program still gets cell reports, and DECRQM still says
+                    // that the mode is unknown.
+                    1016 => {
+                        self.pixel_mouse_requested = false;
+                    },
                     2031 => {
                         self.color_palette_notification_enabled = false;
                     },
@@ -595,6 +600,9 @@ impl Grid {
                     },
                     1006 => {
                         self.mouse_mode = MouseMode::Sgr;
+                    },
+                    1016 => {
+                        self.pixel_mouse_requested = true;
                     },
                     2031 => {
                         self.color_palette_notification_enabled = true;

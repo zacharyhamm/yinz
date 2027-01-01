@@ -511,6 +511,7 @@ impl<'a> Sessions<'a> {
                 supports_session_requests: true,
                 supports_session_management: true,
                 supports_open_url: true,
+                supports_pixel_motion: true,
                 supports_in_place_update: true,
                 supports_source_update: true,
                 over_ssh: Some(true),

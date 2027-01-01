@@ -40,7 +40,10 @@ pub(crate) fn record_input(
         instruction,
         InputInstruction::KeyWithModifierEvent(..)
             | InputInstruction::KeyEvent(
-                InputEvent::Key(_) | InputEvent::Mouse(_) | InputEvent::Paste(_),
+                InputEvent::Key(_)
+                    | InputEvent::Mouse(_)
+                    | InputEvent::PixelMouse(_)
+                    | InputEvent::Paste(_),
                 _
             )
     ) {
@@ -53,7 +56,7 @@ pub(crate) fn record_input(
     state.last_input = now;
     if matches!(
         instruction,
-        InputInstruction::KeyEvent(InputEvent::Mouse(_), _)
+        InputInstruction::KeyEvent(InputEvent::Mouse(_) | InputEvent::PixelMouse(_), _)
     ) {
         return Ok(false);
     }

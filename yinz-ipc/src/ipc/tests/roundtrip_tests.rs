@@ -144,6 +144,8 @@ fn server_client_contract() {
             test_client_messages();
             pane_grid_reports_and_mouse_roundtrip();
             compact_pane_text_size_round_trips_and_rejects_unknown_choices();
+            a_mouse_offset_is_one_more_field_of_the_action_an_older_server_reads();
+            pixel_motion_and_its_mouse_request_round_trip();
             test_server_messages();
             test_native_update_messages();
 
@@ -1033,6 +1035,7 @@ fn test_client_messages() {
             supports_session_management: true,
             supports_bookmark_manager: true,
             supports_remote_session_listing: true,
+            supports_pixel_motion: true,
             supports_reserved_local_bookmark: true,
             supports_open_url: true,
             supports_in_place_update: true,
@@ -1079,6 +1082,7 @@ fn test_client_messages() {
             supports_session_management: true,
             supports_bookmark_manager: true,
             supports_remote_session_listing: true,
+            supports_pixel_motion: true,
             supports_reserved_local_bookmark: true,
             supports_open_url: true,
             supports_in_place_update: true,
@@ -1199,6 +1203,7 @@ fn test_client_messages() {
             supports_session_management: true,
             supports_bookmark_manager: true,
             supports_remote_session_listing: true,
+            supports_pixel_motion: true,
             supports_reserved_local_bookmark: true,
             supports_open_url: true,
             supports_in_place_update: true,
@@ -6952,6 +6957,7 @@ fn client_capabilities_keep_their_independent_wire_tags() {
     check(&[0xa0, 2, 1], |a| a.supports_session_management = true); // 36
     check(&[0xb8, 2, 1], |a| a.supports_remote_session_listing = true); // 39
     check(&[0xc0, 2, 1], |a| a.supports_reserved_local_bookmark = true); // 40
+    check(&[0xc8, 2, 1], |a| a.supports_pixel_motion = true); // 41
 }
 
 #[test]
@@ -6995,6 +7001,7 @@ fn attach_without_session_request_capability_decodes_as_unsupported() {
     assert!(!older.supports_bookmark_manager);
     assert!(!older.supports_reserved_local_bookmark);
     assert!(!older.supports_open_url);
+    assert!(!older.supports_pixel_motion);
     assert!(!older.supports_source_update);
     assert!(older.native_update.is_none() && older.native_resume.is_none());
     let first = ProtoClientToServerMsg::try_from(ClientToServerMsg::FirstClientConnected {
@@ -7037,6 +7044,7 @@ fn attach_without_session_request_capability_decodes_as_unsupported() {
     assert!(!json.supports_remote_session_listing);
     assert!(!json.supports_reserved_local_bookmark);
     assert!(!json.supports_open_url);
+    assert!(!json.supports_pixel_motion);
     assert!(!json.supports_in_place_update);
     assert!(!json.supports_source_update);
     assert!(json.native_update.is_none() && json.native_resume.is_none());
@@ -8081,4 +8089,81 @@ fn explicit_default_shell_rejects_ambiguous_programs_and_targets() {
         command_or_plugin_type: Some(wire::command_or_plugin::CommandOrPluginType::Command(valid)),
     };
     assert!(CommandOrPlugin::try_from(slot).is_err());
+}
+
+#[test]
+fn a_mouse_offset_is_one_more_field_of_the_action_an_older_server_reads() {
+    use crate::client_server_contract::client_server_contract::{
+        client_to_server_msg::Message, ClientToServerMsg as ProtoClientToServerMsg,
+        PointerOffsetMsg,
+    };
+    use yinz_types::pointer::PointerOffset;
+
+    let event = MouseEvent::new_left_press_event(Position::new(3, 9));
+    let action = ClientToServerMsg::Action {
+        action: Action::MouseEvent { event },
+        terminal_id: None,
+        client_id: None,
+        is_cli_client: false,
+    };
+    let mouse = ClientToServerMsg::Mouse {
+        event,
+        offset: PointerOffset::new((6, 15), (7, 16)).unwrap(),
+    };
+    test_client_roundtrip!(mouse.clone());
+    test_client_roundtrip!(action.clone());
+
+    let sent = |offset: Option<PointerOffsetMsg>| {
+        let mut proto = ProtoClientToServerMsg::try_from(mouse.clone()).unwrap();
+        let Some(Message::Action(msg)) = &mut proto.message else {
+            panic!("a mouse event must stay an action on the wire");
+        };
+        assert!(msg.pointer_offset.is_some());
+        msg.pointer_offset = offset;
+        proto
+    };
+    // Without the field it is byte for byte what older clients send.
+    let older = ProtoClientToServerMsg::try_from(action.clone()).unwrap();
+    assert_eq!(sent(None).encode_to_vec(), older.encode_to_vec());
+    // An offset that fits no cell costs the offset, never the click.
+    for (dx, dy, cell_width, cell_height) in [
+        (7, 0, 7, 16),
+        (0, 16, 7, 16),
+        (0, 0, 0, 0),
+        (0, 0, 65_543, 16),
+        (0, 0, 4097, 16),
+    ] {
+        let proto = sent(Some(PointerOffsetMsg {
+            dx,
+            dy,
+            cell_width,
+            cell_height,
+        }));
+        assert_eq!(ClientToServerMsg::try_from(proto).unwrap(), action);
+    }
+}
+
+#[test]
+fn pixel_motion_and_its_mouse_request_round_trip() {
+    use yinz_types::pointer::{PixelMotion, PointerOffset};
+    use yinz_types::structured_render::PaneMouse;
+
+    let event = MouseEvent::new_buttonless_motion(Position::new(3, 9));
+    test_client_roundtrip!(ClientToServerMsg::PixelMotion(PixelMotion::Cell {
+        event,
+        offset: PointerOffset::new((0, 0), (1, 1)).unwrap(),
+    }));
+    test_client_roundtrip!(ClientToServerMsg::PixelMotion(PixelMotion::Pane(
+        PaneMouse {
+            epoch: 2,
+            revision: 3,
+            token: 4,
+            dx: 5,
+            dy: 6,
+            event,
+        }
+    )));
+    for enabled in [false, true] {
+        test_server_roundtrip!(ServerToClientMsg::SetPixelMotion { enabled });
+    }
 }

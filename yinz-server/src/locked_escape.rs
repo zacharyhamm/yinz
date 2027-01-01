@@ -98,6 +98,7 @@ pub(crate) fn prepare_input(
         ClientToServerMsg::Key { .. }
             | ClientToServerMsg::Paste(_)
             | ClientToServerMsg::Text(_)
+            | ClientToServerMsg::Mouse { .. }
             | ClientToServerMsg::Action {
                 is_cli_client: false,
                 ..

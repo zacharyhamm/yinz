@@ -3301,3 +3301,80 @@ fn a_terminal_without_the_keyboard_protocol_reports_nothing_and_does_not_delay_t
         .iter()
         .any(|reply| matches!(reply, HostReply::KittyGraphicsSupport(false))));
 }
+
+const PIXEL_MOUSE_ON: &str = "\x1b[?1016;1$y";
+const PIXEL_MOUSE_OFF: &str = "\x1b[?1016;2$y";
+
+#[test]
+fn mouse_reports_take_the_encoding_in_effect_where_they_are_in_the_stream() {
+    let stream = [
+        "\x1b[6;18;9t",
+        "\x1b[<35;4;5M",
+        PIXEL_MOUSE_ON,
+        "\x1b[<0;40;50M",
+        "\x1b[6;20;10t",
+        "\x1b[<0;40;50m",
+        PIXEL_MOUSE_OFF,
+        "\x1b[<35;6;7M",
+    ]
+    .concat();
+    let expected = "\x1b[<35;4;5M\x1b[<0;40;50;9;18M\x1b[<0;40;50;10;20m\x1b[<35;6;7M";
+    for at in 0..stream.len() {
+        let mut parser = StdinAnsiParser::new();
+        let (mut replies, mut residue) = feed_once(&mut parser, &stream.as_bytes()[..at]);
+        let (more, rest) = feed_once(&mut parser, &stream.as_bytes()[at..]);
+        replies.extend(more);
+        residue.extend(rest);
+        assert_eq!(
+            String::from_utf8(residue).unwrap(),
+            expected,
+            "split at {at}"
+        );
+        let modes: Vec<_> = replies
+            .iter()
+            .filter_map(|reply| match reply {
+                HostReply::PixelMouse { supported, active } => Some((*supported, *active)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(modes, [(true, true), (true, false)], "split at {at}");
+        assert!(parser.pixel_mouse_supported());
+    }
+}
+
+#[test]
+fn a_pixel_mouse_report_without_a_usable_position_types_nothing() {
+    let mut parser = StdinAnsiParser::new();
+    // Without a cell size the pixels have no cell.
+    let (_, residue) = feed_once(
+        &mut parser,
+        format!("{PIXEL_MOUSE_ON}\x1b[<0;40;50M").as_bytes(),
+    );
+    assert!(residue.is_empty(), "{residue:?}");
+    feed_once(&mut parser, b"\x1b[6;18;9t");
+    // kitty reports that the pointer left the window as button 256 and more.
+    for report in ["\x1b[<291;40;50M", "\x1b[<256;0;0m", "\x1b[<35;40M"] {
+        let (_, residue) = feed_once(&mut parser, format!("{report}x").as_bytes());
+        assert_eq!(residue, b"x", "{report:?}");
+    }
+}
+
+#[test]
+fn hosts_without_pixel_mouse_reports_keep_cell_reports() {
+    for value in [0, 4] {
+        let mut parser = StdinAnsiParser::new();
+        let (replies, residue) = feed_once(
+            &mut parser,
+            format!("\x1b[6;18;9t\x1b[?1016;{value}$y\x1b[<0;4;5M").as_bytes(),
+        );
+        assert_eq!(residue, b"\x1b[<0;4;5M");
+        assert!(replies.iter().any(|reply| matches!(
+            reply,
+            HostReply::PixelMouse {
+                supported: false,
+                active: false
+            }
+        )));
+        assert!(!parser.pixel_mouse_supported());
+    }
+}

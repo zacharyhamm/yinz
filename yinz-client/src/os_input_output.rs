@@ -29,7 +29,25 @@ fn resize_delay(last: Option<time::Instant>, now: time::Instant) -> time::Durati
 pub(crate) const ENABLE_MOUSE_SUPPORT: &str =
     "\u{1b}[?1000h\u{1b}[?1002h\u{1b}[?1003h\u{1b}[?1015h\u{1b}[?1006h";
 pub(crate) const DISABLE_MOUSE_SUPPORT: &str =
-    "\u{1b}[?1006l\u{1b}[?1015l\u{1b}[?1003l\u{1b}[?1002l\u{1b}[?1000l";
+    "\u{1b}[?1016l\u{1b}[?1006l\u{1b}[?1015l\u{1b}[?1003l\u{1b}[?1002l\u{1b}[?1000l";
+
+/// Pixel reports, and the query whose answer shows where in the input they start.
+pub(crate) const ENABLE_PIXEL_MOUSE: &str = "\u{1b}[?1016h\u{1b}[?1016$p";
+/// Back to cell reports. Resetting 1016 leaves some hosts without any extended encoding, so this
+/// sets 1006 again.
+pub(crate) const DISABLE_PIXEL_MOUSE: &str = "\u{1b}[?1016l\u{1b}[?1006h\u{1b}[?1016$p";
+
+pub(crate) fn write_pixel_mouse(stdout: &mut dyn io::Write, enabled: bool) -> Result<()> {
+    let sequence = if enabled {
+        ENABLE_PIXEL_MOUSE
+    } else {
+        DISABLE_PIXEL_MOUSE
+    };
+    stdout
+        .write_all(sequence.as_bytes())
+        .and_then(|()| stdout.flush())
+        .context("switch the mouse report encoding")
+}
 
 pub enum SignalEvent {
     Resize,
@@ -129,6 +147,11 @@ pub trait TtyControl {
     fn load_palette(&self) -> Palette;
     fn enable_mouse(&self) -> Result<()>;
     fn disable_mouse(&self) -> Result<()>;
+    /// Report the mouse in pixels or in cells while it is enabled. The host answers with the
+    /// mode in effect, so this is only for a terminal whose input is still read.
+    fn set_pixel_mouse(&self, _enabled: bool) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Terminal bytes and their transport generation/eligibility at consumption.
@@ -519,6 +542,10 @@ impl TtyControl for ClientOsInputOutput {
     fn disable_mouse(&self) -> Result<()> {
         let mut stdout = self.get_stdout_writer();
         disable_mouse_support(&mut *stdout)
+    }
+
+    fn set_pixel_mouse(&self, enabled: bool) -> Result<()> {
+        write_pixel_mouse(&mut *self.get_stdout_writer(), enabled)
     }
 }
 

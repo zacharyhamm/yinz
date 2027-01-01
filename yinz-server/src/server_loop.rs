@@ -515,6 +515,7 @@ impl ServerLoop {
             output @ (ServerInstruction::ClipboardUpdate(_)
             | ServerInstruction::DesktopNotification(_)
             | ServerInstruction::OpenUrl(..)
+            | ServerInstruction::SetPixelMotion(..)
             | ServerInstruction::RepaintComplete(_)
             | ServerInstruction::Render(Some(_))) => {
                 publish_screen_output(
@@ -1323,6 +1324,7 @@ impl ServerLoop {
         let (over_ssh, over_quic) = opening_client_connection(&cli_assets);
         let supports_session_requests = cli_assets.supports_session_requests;
         let supports_open_url = cli_assets.supports_open_url;
+        let supports_pixel_motion = cli_assets.supports_pixel_motion;
         // A replacement server is opened with its source's saved startup assets,
         // which say how the source was created, not who is opening this server.
         let creates_detached = cli_assets.creates_detached && cli_assets.update_target.is_none();
@@ -1510,6 +1512,7 @@ impl ServerLoop {
                 .to_anyhow()
                 .context("record what the first client opens")?;
             state.set_open_url_support(client_id, supports_open_url);
+            state.set_pixel_motion_support(client_id, supports_pixel_motion);
             // Before the tabs are opened, so before any of them can ask.
             state.opening_asks_to_run = opening_asks_to_run(&layout, force);
         }
@@ -1658,6 +1661,7 @@ impl ServerLoop {
         }
         let supports_session_requests = cli_assets.supports_session_requests;
         let supports_open_url = cli_assets.supports_open_url;
+        let supports_pixel_motion = cli_assets.supports_pixel_motion;
         let runtime_config_options = if restored_update.is_some() {
             config.options.clone()
         } else {
@@ -1722,6 +1726,7 @@ impl ServerLoop {
                 .context("access server session state")?;
             state.attach_interactive(client_id, supports_session_requests);
             state.set_open_url_support(client_id, supports_open_url);
+            state.set_pixel_motion_support(client_id, supports_pixel_motion);
             state.recognize_resumed(client_id);
         }
 

@@ -1520,6 +1520,39 @@ fn private_mode_queries_report_each_stored_mode_after_set_and_reset() {
 }
 
 #[test]
+fn a_pixel_mouse_request_is_recorded_without_changing_the_reports() {
+    use yinz_types::mouse::MouseEvent;
+    let mut grid = new_grid_for_forwarding_test();
+    let press = MouseEvent::new_left_press_event(Position::new(2, 3));
+    feed_bytes(&mut grid, b"\x1b[?1016h");
+    assert!(!grid.wants_pixel_motion(), "nothing tracks the mouse yet");
+    feed_bytes(&mut grid, b"\x1b[?1003h\x1b[?1006h");
+    assert!(grid.wants_pixel_motion());
+    assert_eq!(
+        grid.mouse_event_signal(&press).as_deref(),
+        Some("\x1b[<0;4;3M")
+    );
+    feed_bytes(&mut grid, b"\x1b[?1016$p");
+    assert_eq!(
+        grid.pending_messages_to_pty,
+        [b"\x1b[?1016;0$y".to_vec()],
+        "no pane gets pixel reports"
+    );
+    feed_bytes(&mut grid, b"\x1b[?1016l");
+    assert!(!grid.wants_pixel_motion());
+    assert_eq!(
+        grid.mouse_event_signal(&press).as_deref(),
+        Some("\x1b[<0;4;3M")
+    );
+    for reset in ["\x1bc", "\x1b[?1003l"] {
+        feed_bytes(&mut grid, b"\x1b[?1003;1016h");
+        assert!(grid.wants_pixel_motion());
+        feed_bytes(&mut grid, reset.as_bytes());
+        assert!(!grid.wants_pixel_motion(), "{reset:?}");
+    }
+}
+
+#[test]
 fn private_mode_queries_reply_locally_in_parameter_order() {
     let mut grid = new_grid_for_forwarding_test();
     feed_bytes(

@@ -1181,6 +1181,9 @@ impl TerminalPaneOps for TerminalPane {
     fn terminal_emulator_wants_mouse(&self) -> bool {
         *self.grid.mouse_tracking() != crate::panes::grid::MouseTracking::Off
     }
+    fn wants_pixel_motion(&self) -> bool {
+        self.grid.wants_pixel_motion()
+    }
     fn is_alternate_mode_active(&self) -> bool {
         self.grid.is_alternate_mode_active()
     }

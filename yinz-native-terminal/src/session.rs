@@ -711,6 +711,7 @@ pub(crate) fn forwarded(
             retains_source_on_switch: !args.headless,
             defer_cli_switch: args.headless || limits.staged_until.is_some(),
             supports_open_url: true,
+            supports_pixel_motion: true,
             supports_session_requests: interactive(args),
             supports_session_management: interactive(args),
             supports_bookmark_manager: interactive(args),

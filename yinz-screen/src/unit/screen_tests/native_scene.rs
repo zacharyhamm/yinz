@@ -2241,3 +2241,108 @@ fn pane_grid_move_owner_and_interruption() {
         }
     }
 }
+
+/// The requests for pixel motion sent to `NATIVE` since the last call.
+fn pixel_motion_requests(rx: &channels::Receiver<(ServerInstruction, ErrorContext)>) -> Vec<bool> {
+    rx.try_iter()
+        .filter_map(|(instruction, _)| match instruction {
+            ServerInstruction::SetPixelMotion(NATIVE, wanted) => Some(wanted),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn pixel_mouse_motion_is_wanted_over_a_pane_that_asked_for_it() {
+    use yinz_types::position::Position;
+    let (mut screen, rx) = screen_with_layout(SIZE, side_by_side(), 2);
+    screen.set_client_size(NATIVE, SIZE).unwrap();
+    let right = SIZE.cols - 5;
+    let hover = |screen: &mut Screen, column: usize| {
+        let event = MouseEvent::new_buttonless_motion(Position::new(5, column as u16));
+        screen.handle_mouse_event(event, NATIVE);
+        pixel_motion_requests(&rx)
+    };
+    assert!(hover(&mut screen, 5).is_empty());
+    print(&mut screen, 1, "\x1b[?1003;1006;1016h");
+    // The program asks while the pointer rests there.
+    screen.render_to_clients().unwrap();
+    assert_eq!(pixel_motion_requests(&rx), [true]);
+    assert!(hover(&mut screen, 6).is_empty(), "told once");
+    assert_eq!(hover(&mut screen, right), [false]);
+    assert_eq!(hover(&mut screen, 5), [true]);
+    // A drag belongs to the pane it began in.
+    let at = |column: usize| Position::new(5, column as u16);
+    screen.handle_mouse_event(MouseEvent::new_left_press_event(at(5)), NATIVE);
+    screen.handle_mouse_event(MouseEvent::new_left_motion_event(at(right)), NATIVE);
+    assert!(pixel_motion_requests(&rx).is_empty());
+    screen.handle_mouse_event(MouseEvent::new_left_release_event(at(right)), NATIVE);
+    assert_eq!(pixel_motion_requests(&rx), [false]);
+    hover(&mut screen, 5);
+    screen.pointer_left(NATIVE);
+    assert_eq!(pixel_motion_requests(&rx), [false]);
+    hover(&mut screen, 5);
+    print(&mut screen, 1, "\x1b[?1016l");
+    screen.render_to_clients().unwrap();
+    assert_eq!(pixel_motion_requests(&rx), [false]);
+}
+
+#[test]
+fn pixel_mouse_motion_reaches_neither_panes_nor_plugins_nor_renders() {
+    use yinz_types::pointer::{PixelMotion, PointerOffset};
+    use yinz_types::position::Position;
+    let mut screen = create_non_mirrored_screen(SIZE);
+    let rx = screen_wired_to_server(&mut screen);
+    let (tx, writes) = channels::unbounded();
+    screen.core.bus.senders.to_pty_writer = Some(SenderWithContext::new(tx));
+    apply_test_layout(&mut screen, side_by_side(), 2);
+    screen.set_client_size(NATIVE, SIZE).unwrap();
+    let (tx, plugins) = channels::unbounded();
+    screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(tx));
+    // A program gets hover reports while its pane has the focus.
+    tab(&mut screen)
+        .focus_pane_with_id(terminal(1), false, false, NATIVE)
+        .unwrap();
+    print(&mut screen, 1, "\x1b[?1003;1006;1016h");
+    let event = MouseEvent::new_buttonless_motion(Position::new(5, 5));
+    let offset = |dx| PointerOffset::new((dx, 3), (8, 16)).unwrap();
+    let motion = |dx| PixelMotion::Cell {
+        event,
+        offset: offset(dx),
+    };
+    screen.pixel_motion(NATIVE, motion(1));
+    screen.handle_mouse_event(event, NATIVE);
+    assert_eq!(screen.pointer_offset(NATIVE), Some((None, offset(1))));
+    let reports = writes
+        .try_iter()
+        .filter(|(message, _)| matches!(message, PtyWriteInstruction::Write(..)))
+        .count();
+    assert_eq!(reports, 1);
+    screen.render_to_clients().unwrap();
+    plugins.try_iter().for_each(drop);
+    rx.try_iter().for_each(drop);
+
+    for dx in 2..6 {
+        screen.pixel_motion(NATIVE, motion(dx));
+        assert_eq!(screen.pointer_offset(NATIVE), Some((None, offset(dx))));
+    }
+    assert!(writes.try_iter().next().is_none());
+    assert!(plugins.try_iter().next().is_none());
+    assert!(rx.try_iter().next().is_none());
+    // An event without an offset does not keep the one of an earlier cell.
+    let next = MouseEvent::new_buttonless_motion(Position::new(5, 6));
+    screen.handle_mouse_event(next, NATIVE);
+    assert_eq!(screen.pointer_offset(NATIVE), None);
+}
+
+#[test]
+fn a_departed_clients_mouse_is_forgotten() {
+    use yinz_types::position::Position;
+    let (mut screen, _rx) = screen_with_layout(SIZE, side_by_side(), 2);
+    let event = MouseEvent::new_buttonless_motion(Position::new(5, 5));
+    screen.handle_mouse_event(event, NATIVE);
+    assert!(screen.core.pointers.contains_key(&NATIVE));
+    screen.remove_client(NATIVE).unwrap();
+    screen.handle_mouse_event(event, NATIVE);
+    assert!(screen.core.pointers.is_empty());
+}

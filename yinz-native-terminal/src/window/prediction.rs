@@ -74,6 +74,7 @@ impl App {
                 | ClientToServerMsg::Text(_)
                 | ClientToServerMsg::Paste(_)
                 | ClientToServerMsg::PaneMouse(_)
+                | ClientToServerMsg::Mouse { .. }
                 | ClientToServerMsg::Action { .. }
         ) && self
             .prediction

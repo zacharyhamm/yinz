@@ -218,6 +218,7 @@ fn stage_test_switch(
         sender: None,
         messages,
         mouse_mode: true,
+        pixel_motion: false,
         reload: false,
         attention: false,
         restart: None,
@@ -305,6 +306,7 @@ pub(super) fn begin_test_switch(
                 sender: None,
                 messages,
                 mouse_mode: true,
+                pixel_motion: false,
                 reload: false,
                 attention: false,
                 restart: None,
@@ -4544,9 +4546,7 @@ fn render_negotiation_first_repaint_enables_pane_input_and_recording() {
         mouse(&mut app, MouseButton::Left, state);
         assert!(matches!(
             peer.recv_client_msg().msg(),
-            Some((ClientToServerMsg::Action {
-                action: Action::MouseEvent { event }, ..
-            }, _)) if event.event_type == expected && event.left && !event.right && !event.middle
+            Some((ClientToServerMsg::Mouse { event, .. }, _)) if event.event_type == expected && event.left && !event.right && !event.middle
         ));
     }
     let mut exited = false;
@@ -15249,4 +15249,33 @@ fn check_font_reload(scanner: bool) {
             .count(),
         1
     );
+}
+
+#[test]
+fn a_new_attachment_starts_without_the_pixel_mouse_motion_of_the_last_one() {
+    for asks in [false, true] {
+        let now = Instant::now();
+        let mut app = switch_app(Default::default());
+        let (source, _source_peer) = switch_peer();
+        app.sender = Some(source);
+        app.handle_message(
+            ServerToClientMsg::SetPixelMotion { enabled: true },
+            || panic!(),
+        )
+        .unwrap();
+        assert!(app.pixel_motion);
+        let (sender, _peer) = switch_peer();
+        let messages = stage_test_switch(&mut app, 7, now, Ok(("destination".into(), sender)));
+        app.receive_switch(7, now).unwrap();
+        if asks {
+            messages
+                .send(Ok(ServerToClientMsg::SetPixelMotion { enabled: true }))
+                .unwrap();
+            app.receive_switch(7, now).unwrap();
+        }
+        messages.send(Ok(destination_frame())).unwrap();
+        app.receive_switch(7, now).unwrap();
+        assert_eq!(app.connection_id, 7);
+        assert_eq!(app.pixel_motion, asks);
+    }
 }

@@ -420,7 +420,9 @@ impl Predictor {
             },
             // These can move the focus or the program's cursor. Even plain motion can, with
             // `focus_follows_mouse`.
-            ClientToServerMsg::PaneMouse(_) | ClientToServerMsg::Action { .. } => {
+            ClientToServerMsg::PaneMouse(_)
+            | ClientToServerMsg::Mouse { .. }
+            | ClientToServerMsg::Action { .. } => {
                 self.keep_drawn();
                 self.end_run();
                 if is_motion(message) {
@@ -1275,6 +1277,7 @@ fn change(key: &KeyWithModifier) -> Option<Change> {
 fn is_motion(message: &ClientToServerMsg) -> bool {
     let event = match message {
         ClientToServerMsg::PaneMouse(mouse) => &mouse.event,
+        ClientToServerMsg::Mouse { event, .. } => event,
         ClientToServerMsg::Action {
             action: Action::MouseEvent { event },
             ..
@@ -1310,7 +1313,9 @@ fn can_redirect(message: &ClientToServerMsg) -> bool {
                     .all(|modifier| *modifier == KeyModifier::Shift);
             !enter && change(key).is_none()
         },
-        ClientToServerMsg::PaneMouse(_) | ClientToServerMsg::Action { .. } => !is_motion(message),
+        ClientToServerMsg::PaneMouse(_)
+        | ClientToServerMsg::Mouse { .. }
+        | ClientToServerMsg::Action { .. } => !is_motion(message),
         // Text and pastes only have to show up first. Other messages are no input.
         _ => false,
     }

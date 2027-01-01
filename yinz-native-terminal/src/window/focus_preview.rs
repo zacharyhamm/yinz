@@ -131,7 +131,8 @@ impl App {
             ClientToServerMsg::PaneMouse(m) if m.event.event_type == MouseEventType::Press => {
                 Input::Press(*m)
             },
-            ClientToServerMsg::Action {
+            ClientToServerMsg::Mouse { event, .. }
+            | ClientToServerMsg::Action {
                 action: Action::MouseEvent { event },
                 ..
             } if event.event_type == MouseEventType::Press
@@ -156,6 +157,7 @@ impl App {
                 Input::Hover(*m)
             },
             ClientToServerMsg::PaneMouse(_)
+            | ClientToServerMsg::Mouse { .. }
             | ClientToServerMsg::Action { .. }
             | ClientToServerMsg::Text(_)
             | ClientToServerMsg::Paste(_) => Input::Other,

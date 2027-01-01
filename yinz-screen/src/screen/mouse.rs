@@ -5,6 +5,7 @@ use crate::plugins::PluginInstruction;
 use crate::tab::MouseButton;
 use crate::ClientId;
 use yinz_types::mouse::{MouseEvent, MouseEventType};
+use yinz_types::pointer::{PixelMotion, PointerOffset};
 use {yinz_types::data::Event, yinz_types::data::EventType};
 
 use crate::ui::damage::CellRect;
@@ -19,7 +20,119 @@ pub(super) struct GridSurfaces {
     menu: Option<Vec<CellRect>>,
     palette: bool,
 }
+
+/// What a client last reported about its pointer.
+#[derive(Default)]
+pub(super) struct Pointer {
+    event: Option<MouseEvent>,
+    /// Where in its cell the pointer is, in the cells of `pane` if that pane's text is scaled.
+    offset: Option<PointerOffset>,
+    /// The pane whose own grid `offset` was measured in.
+    pane: Option<crate::panes::PaneId>,
+    /// The client was told to report motion inside a cell.
+    wants_pixels: bool,
+}
+
 impl Screen {
+    /// Where in its cell this client's pointer is, and the pane whose own cells that is measured
+    /// in. Without a pane it is in the cells of the frame.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "pixel selection and pane pixel reports will read it"
+        )
+    )]
+    pub(super) fn pointer_offset(
+        &self,
+        client: ClientId,
+    ) -> Option<(Option<crate::panes::PaneId>, PointerOffset)> {
+        let pointer = self.core.pointers.get(&client)?;
+        Some((pointer.pane, pointer.offset?))
+    }
+
+    fn record_pointer(
+        &mut self,
+        client: ClientId,
+        event: MouseEvent,
+        offset: Option<PointerOffset>,
+        pane: Option<crate::panes::PaneId>,
+    ) {
+        // A departed client's last reports can still arrive.
+        if !self.core.active_tab_ids.contains_key(&client) {
+            return;
+        }
+        let pointer = self.core.pointers.entry(client).or_default();
+        pointer.event = Some(event);
+        pointer.offset = offset;
+        pointer.pane = pane;
+    }
+
+    pub(super) fn pixel_motion(&mut self, client: ClientId, motion: PixelMotion) {
+        match motion {
+            PixelMotion::Cell { event, offset } => {
+                self.record_pointer(client, event, Some(offset), None)
+            },
+            // A report that missed its frame says nothing about the current one.
+            PixelMotion::Pane(m) => {
+                let Some(hit) = self.grid_hit(client, m) else {
+                    return;
+                };
+                self.record_pointer(client, m.event, hit.offset, hit.local.map(|(pane, _)| pane));
+            },
+        }
+        self.sync_pixel_motion(client);
+    }
+
+    pub(super) fn sync_all_pixel_motion(&mut self) {
+        let clients: Vec<_> = self.core.pointers.keys().copied().collect();
+        for client in clients {
+            self.sync_pixel_motion(client);
+        }
+    }
+
+    /// Tell the client when what it should report about motion inside a cell changes.
+    fn sync_pixel_motion(&mut self, client: ClientId) {
+        let wants = self.pointer_wants_pixels(client);
+        let Some(pointer) = self.core.pointers.get_mut(&client) else {
+            return;
+        };
+        if std::mem::replace(&mut pointer.wants_pixels, wants) != wants {
+            self.core
+                .bus
+                .senders
+                .send_to_server(crate::ServerInstruction::SetPixelMotion(client, wants))
+                .context("request pixel motion")
+                .non_fatal();
+        }
+    }
+
+    fn pointer_wants_pixels(&mut self, client: ClientId) -> bool {
+        let Some(mut event) = self
+            .core
+            .pointers
+            .get(&client)
+            .and_then(|pointer| pointer.event)
+        else {
+            return false;
+        };
+        if self.palette.palette_captures_mouse(client)
+            || self.palette.command_palette_is_open(client)
+            || self.menus.context_menu_is_open(client)
+            || self.notification_browser_is_visible(client)
+            || self.notices.notification_mouse_captures.contains(&client)
+        {
+            return false;
+        }
+        if let Some((_, presentation)) = self.core.client_presentations.get(&client) {
+            let (x, y) = presentation.offset();
+            event.position = event.position.relative_to(y, x);
+        }
+        self.get_active_tab_mut(client)
+            .and_then(|tab| tab.pointer_wants_pixels(&event, client))
+            .unwrap_or(false)
+    }
+
     /// Copy this client's selection.
     pub(super) fn copy_selection(&mut self, client_id: ClientId) -> Result<()> {
         if self.copy_palette_selection(client_id) {
@@ -221,7 +334,9 @@ impl Screen {
             })
             .context("notify plugins of native mouse")
             .non_fatal();
+        self.record_pointer(client, m.event, hit.offset, hit.local.map(|(pane, _)| pane));
         self.route_mouse(m.event, client, hit.local);
+        self.sync_pixel_motion(client);
         // A notification press can switch tabs before it takes screen capture.
         if !release
             && let Some(button) = button
@@ -240,6 +355,20 @@ impl Screen {
     }
     /// End the client's hover, because its pointer is over none of what it is shown. Gestures go on.
     pub(super) fn pointer_left(&mut self, client_id: ClientId) {
+        // A held button keeps its pane, and the client reports its motion outside as well.
+        if let Some(pointer) = self.core.pointers.get_mut(&client_id)
+            && pointer
+                .event
+                .is_none_or(|event| !(event.left || event.middle || event.right))
+        {
+            pointer.event = None;
+            pointer.offset = None;
+            pointer.pane = None;
+            self.sync_pixel_motion(client_id);
+        }
+        self.leave_panes(client_id);
+    }
+    fn leave_panes(&mut self, client_id: ClientId) {
         if self
             .get_active_tab_mut(client_id)
             .is_ok_and(|tab| tab.mouse_leave(client_id))
@@ -248,7 +377,17 @@ impl Screen {
         }
     }
     pub fn handle_mouse_event(&mut self, event: MouseEvent, client_id: ClientId) {
-        self.route_mouse(event, client_id, None)
+        // `PixelMotion` comes first for an event that has an offset.
+        let measured = self
+            .core
+            .pointers
+            .get(&client_id)
+            .is_some_and(|pointer| pointer.event == Some(event) && pointer.pane.is_none());
+        if !measured {
+            self.record_pointer(client_id, event, None, None);
+        }
+        self.route_mouse(event, client_id, None);
+        self.sync_pixel_motion(client_id);
     }
     fn route_mouse(
         &mut self,
@@ -299,7 +438,7 @@ impl Screen {
         if outside && is_bare_motion {
             // Relative columns saturate at zero, which would turn the left gutter
             // into a hit on the leftmost pane. Leave without disturbing gestures.
-            self.pointer_left(client_id);
+            self.leave_panes(client_id);
             return;
         }
         // A client descended into a nested guest has handed that pane its keys; alt+mouse

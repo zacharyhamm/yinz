@@ -289,6 +289,7 @@ fn exchange(
         let expected = CliAssets {
             defer_cli_switch: true,
             supports_open_url: true,
+            supports_pixel_motion: true,
             over_ssh: Some(true),
             terminal_window_size: Size {
                 rows: 40,

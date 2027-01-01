@@ -51,7 +51,7 @@ pub const ENTER_KITTY_KEYBOARD_MODE: &str = "\u{1b}[>1u";
 pub const ENTER_KITTY_KEYBOARD_MODE_WITH_MODIFIERS: &str = "\u{1b}[>15u";
 /// Pop one entry off the flag stack, whichever of the two above pushed it.
 pub const EXIT_KITTY_KEYBOARD_MODE: &str = "\u{1b}[<1u";
-pub const CLEAR_CLIENT_TERMINAL_ATTRIBUTES: &str = "\u{1b}[?1l\u{1b}=\u{1b}[r\u{1b}[?1000l\u{1b}[?1002l\u{1b}[?1003l\u{1b}[?1005l\u{1b}[?1006l\u{1b}[?12l";
+pub const CLEAR_CLIENT_TERMINAL_ATTRIBUTES: &str = "\u{1b}[?1l\u{1b}=\u{1b}[r\u{1b}[?1000l\u{1b}[?1002l\u{1b}[?1003l\u{1b}[?1005l\u{1b}[?1006l\u{1b}[?1016l\u{1b}[?12l";
 /// Subscribe to host color-palette theme notifications (CSI 2031). Hosts
 /// that support it begin emitting unsolicited DSR 997 reports on theme
 /// change after this is sent.

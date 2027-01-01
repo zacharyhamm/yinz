@@ -71,6 +71,8 @@ pub enum ServerInstruction {
     DesktopNotification(HashMap<ClientId, String>),
     /// Open a URL on this client's machine.
     OpenUrl(ClientId, String),
+    /// Whether this client should report pointer motion inside a cell.
+    SetPixelMotion(ClientId, bool),
     RepaintComplete(ClientId),
     UnblockInputThread,
     ClientExit(ClientId, Option<NotificationEnd>),

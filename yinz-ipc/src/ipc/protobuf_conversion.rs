@@ -72,6 +72,9 @@ use {
     crate::client_server_contract::client_server_contract::UnblockInputThreadMsg,
     crate::client_server_contract::client_server_contract::WarpPlacement as ProtobufWarpPlacement,
     crate::client_server_contract::client_server_contract::{
+        pixel_motion_msg, CellPointerMsg, PixelMotionMsg, PointerOffsetMsg,
+    },
+    crate::client_server_contract::client_server_contract::{
         CutoutColumnsMsg, PaneMetricsMsg, PaneMouseMsg, PaneTextSizeChoice, PaneTextSizeMsg,
         TopRowCutoutMsg,
     },
@@ -85,6 +88,10 @@ use {
     yinz_types::data::HostTerminalThemeMode,
     yinz_types::data::InputMode,
     yinz_types::data::PaneId,
+    yinz_types::{
+        pointer::{PixelMotion, PointerOffset},
+        structured_render::PaneMouse,
+    },
 };
 
 /// Converts `ClientToServerMsg` to its protobuf representation.
@@ -198,14 +205,7 @@ impl TryFrom<ClientToServerMsg> for ProtoClientToServerMsg {
                 })
             },
             ClientToServerMsg::PaneMouse(m) => {
-                client_to_server_msg::Message::PaneMouse(PaneMouseMsg {
-                    epoch: m.epoch,
-                    revision: m.revision,
-                    token: m.token,
-                    dx: m.dx.into(),
-                    dy: m.dy.into(),
-                    event: Some(m.event.try_into().context("encode pane mouse")?),
-                })
+                client_to_server_msg::Message::PaneMouse(m.try_into()?)
             },
             ClientToServerMsg::PaneTextSize(choice) => {
                 use yinz_types::structured_render::PaneTextSize;
@@ -292,7 +292,34 @@ impl TryFrom<ClientToServerMsg> for ProtoClientToServerMsg {
                 terminal_id: terminal_id.map(|id| id.get()),
                 client_id: client_id.map(|id| id.get()),
                 is_cli_client,
+                pointer_offset: None,
             }),
+            ClientToServerMsg::Mouse { event, offset } => {
+                client_to_server_msg::Message::Action(ActionMsg {
+                    action: Some(
+                        yinz_types::input::actions::Action::MouseEvent { event }
+                            .try_into()
+                            .context("encode mouse event")?,
+                    ),
+                    terminal_id: None,
+                    client_id: None,
+                    is_cli_client: false,
+                    pointer_offset: Some(offset.into()),
+                })
+            },
+            ClientToServerMsg::PixelMotion(motion) => {
+                client_to_server_msg::Message::PixelMotion(PixelMotionMsg {
+                    pointer: Some(match motion {
+                        PixelMotion::Cell { event, offset } => {
+                            pixel_motion_msg::Pointer::Cell(CellPointerMsg {
+                                event: Some(event.try_into().context("encode pixel motion")?),
+                                offset: Some(offset.into()),
+                            })
+                        },
+                        PixelMotion::Pane(m) => pixel_motion_msg::Pointer::Pane(m.try_into()?),
+                    }),
+                })
+            },
             ClientToServerMsg::Text(text) => client_to_server_msg::Message::Text(text),
             ClientToServerMsg::Paste(text) => client_to_server_msg::Message::Paste(text),
             ClientToServerMsg::Key {
@@ -564,22 +591,20 @@ impl TryFrom<ProtoClientToServerMsg> for ClientToServerMsg {
                 Ok(ClientToServerMsg::PaneMetrics(report))
             },
             Some(client_to_server_msg::Message::PaneMouse(m)) => {
-                anyhow::ensure!(
-                    m.epoch != 0 && m.dx < 4096 && m.dy < 4096,
-                    "invalid pane mouse"
-                );
-                Ok(ClientToServerMsg::PaneMouse(
-                    yinz_types::structured_render::PaneMouse {
-                        epoch: m.epoch,
-                        revision: m.revision,
-                        token: m.token,
-                        dx: m.dx as u16,
-                        dy: m.dy as u16,
-                        event: m
-                            .event
-                            .context("missing pane mouse")?
-                            .try_into()
-                            .context("decode pane mouse")?,
+                Ok(ClientToServerMsg::PaneMouse(m.try_into()?))
+            },
+            Some(client_to_server_msg::Message::PixelMotion(m)) => {
+                Ok(ClientToServerMsg::PixelMotion(
+                    match m.pointer.context("missing pixel motion")? {
+                        pixel_motion_msg::Pointer::Cell(m) => PixelMotion::Cell {
+                            event: m
+                                .event
+                                .context("missing pixel motion event")?
+                                .try_into()
+                                .context("decode pixel motion")?,
+                            offset: m.offset.context("missing pointer offset")?.try_into()?,
+                        },
+                        pixel_motion_msg::Pointer::Pane(m) => PixelMotion::Pane(m.try_into()?),
                     },
                 ))
             },
@@ -689,17 +714,33 @@ impl TryFrom<ProtoClientToServerMsg> for ClientToServerMsg {
                         .try_into()?,
                 })
             },
-            Some(client_to_server_msg::Message::Action(action)) => Ok(ClientToServerMsg::Action {
-                action: action
+            Some(client_to_server_msg::Message::Action(msg)) => {
+                let action: yinz_types::input::actions::Action = msg
                     .action
                     .ok_or_else(|| anyhow!("Missing action"))?
-                    .try_into()?,
-                terminal_id: action
-                    .terminal_id
-                    .map(yinz_types::internal_ids::TerminalId::new),
-                client_id: action.client_id.map(ClientId::new),
-                is_cli_client: action.is_cli_client,
-            }),
+                    .try_into()?;
+                // The offset describes this client's own pointer. Without a usable one the
+                // event still names its cell.
+                if let (yinz_types::input::actions::Action::MouseEvent { event }, Some(offset)) =
+                    (&action, msg.pointer_offset)
+                    && !msg.is_cli_client
+                    && msg.client_id.is_none()
+                    && let Ok(offset) = offset.try_into()
+                {
+                    return Ok(ClientToServerMsg::Mouse {
+                        event: *event,
+                        offset,
+                    });
+                }
+                Ok(ClientToServerMsg::Action {
+                    action,
+                    terminal_id: msg
+                        .terminal_id
+                        .map(yinz_types::internal_ids::TerminalId::new),
+                    client_id: msg.client_id.map(ClientId::new),
+                    is_cli_client: msg.is_cli_client,
+                })
+            },
             Some(client_to_server_msg::Message::Text(text)) => Ok(ClientToServerMsg::Text(text)),
             Some(client_to_server_msg::Message::Paste(text)) => Ok(ClientToServerMsg::Paste(text)),
             Some(client_to_server_msg::Message::Key(key)) => Ok(ClientToServerMsg::Key {
@@ -1046,6 +1087,9 @@ impl From<ServerToClientMsg> for ProtoServerToClientMsg {
                     name: name.to_string(),
                 })
             },
+            ServerToClientMsg::SetPixelMotion { enabled } => {
+                server_to_client_msg::Message::SetPixelMotion(enabled)
+            },
             ServerToClientMsg::SetMouseMode { enabled } => {
                 server_to_client_msg::Message::SetMouseMode(enabled)
             },
@@ -1312,6 +1356,9 @@ impl TryFrom<ProtoServerToClientMsg> for ServerToClientMsg {
                     name: renamed.name.into(),
                 })
             },
+            Some(server_to_client_msg::Message::SetPixelMotion(enabled)) => {
+                Ok(ServerToClientMsg::SetPixelMotion { enabled })
+            },
             Some(server_to_client_msg::Message::SetMouseMode(enabled)) => {
                 Ok(ServerToClientMsg::SetMouseMode { enabled })
             },
@@ -1487,6 +1534,64 @@ impl TryFrom<crate::client_server_contract::client_server_contract::ColorRegiste
     }
 }
 
+impl From<PointerOffset> for PointerOffsetMsg {
+    fn from(offset: PointerOffset) -> Self {
+        Self {
+            dx: offset.dx.into(),
+            dy: offset.dy.into(),
+            cell_width: offset.cell_width.into(),
+            cell_height: offset.cell_height.into(),
+        }
+    }
+}
+
+impl TryFrom<PointerOffsetMsg> for PointerOffset {
+    type Error = anyhow::Error;
+    fn try_from(m: PointerOffsetMsg) -> Result<Self> {
+        let pair = |a: u32, b: u32| Some((u16::try_from(a).ok()?, u16::try_from(b).ok()?));
+        pair(m.dx, m.dy)
+            .zip(pair(m.cell_width, m.cell_height))
+            .and_then(|(at, cell)| PointerOffset::new(at, cell))
+            .context("pointer offset outside its cell")
+    }
+}
+
+impl TryFrom<PaneMouse> for PaneMouseMsg {
+    type Error = anyhow::Error;
+    fn try_from(m: PaneMouse) -> Result<Self> {
+        Ok(Self {
+            epoch: m.epoch,
+            revision: m.revision,
+            token: m.token,
+            dx: m.dx.into(),
+            dy: m.dy.into(),
+            event: Some(m.event.try_into().context("encode pane mouse")?),
+        })
+    }
+}
+
+impl TryFrom<PaneMouseMsg> for PaneMouse {
+    type Error = anyhow::Error;
+    fn try_from(m: PaneMouseMsg) -> Result<Self> {
+        anyhow::ensure!(
+            m.epoch != 0 && m.dx < 4096 && m.dy < 4096,
+            "invalid pane mouse"
+        );
+        Ok(Self {
+            epoch: m.epoch,
+            revision: m.revision,
+            token: m.token,
+            dx: m.dx as u16,
+            dy: m.dy as u16,
+            event: m
+                .event
+                .context("missing pane mouse")?
+                .try_into()
+                .context("decode pane mouse")?,
+        })
+    }
+}
+
 impl From<yinz_types::input::cli_assets::CliAssets>
     for crate::client_server_contract::client_server_contract::CliAssets
 {
@@ -1515,6 +1620,7 @@ impl From<yinz_types::input::cli_assets::CliAssets>
             supports_remote_session_listing: cli_assets.supports_remote_session_listing,
             supports_reserved_local_bookmark: cli_assets.supports_reserved_local_bookmark,
             supports_open_url: cli_assets.supports_open_url,
+            supports_pixel_motion: cli_assets.supports_pixel_motion,
             checked_native_layout: cli_assets.checked_native_layout,
             retains_source_on_switch: cli_assets.retains_source_on_switch,
             defer_cli_switch: cli_assets.defer_cli_switch,
@@ -1587,6 +1693,7 @@ impl TryFrom<crate::client_server_contract::client_server_contract::CliAssets>
             supports_remote_session_listing: cli_assets.supports_remote_session_listing,
             supports_reserved_local_bookmark: cli_assets.supports_reserved_local_bookmark,
             supports_open_url: cli_assets.supports_open_url,
+            supports_pixel_motion: cli_assets.supports_pixel_motion,
             checked_native_layout: cli_assets.checked_native_layout,
             retains_source_on_switch: cli_assets.retains_source_on_switch,
             defer_cli_switch: cli_assets.defer_cli_switch,

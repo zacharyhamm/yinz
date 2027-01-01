@@ -9,6 +9,7 @@ use yinz_key_codec::vendored::termwiz::input::InputEvent;
 use yinz_key_codec::vendored::termwiz::input::Modifiers;
 use yinz_key_codec::vendored::termwiz::input::MouseButtons;
 use yinz_key_codec::vendored::termwiz::input::MouseEvent as TermwizMouseEvent;
+use yinz_key_codec::vendored::termwiz::input::PixelMouseEvent;
 use yinz_runtime::channels::SenderWithContext;
 use yinz_runtime::channels::OPENCALLS;
 use yinz_runtime::channels::{self, Receiver, RecvError, Select, TryRecvError};
@@ -16,7 +17,9 @@ use yinz_runtime::errors::prelude::*;
 use yinz_types::diagnostics::ContextType;
 use yinz_types::diagnostics::ErrorContext;
 use yinz_types::keys::KeyWithModifier;
-use yinz_types::mouse::MouseEvent;
+use yinz_types::mouse::{MouseEvent, MouseEventType};
+use yinz_types::pane_size::Size;
+use yinz_types::pointer::{PixelMotion, PointerOffset};
 use yinz_types::position::Position;
 use {
     yinz_ipc::ipc::ClientToServerMsg, yinz_ipc::ipc::ExitReason, yinz_ipc::nested_session,
@@ -119,14 +122,71 @@ struct InputHandler {
     receive_input_control: Option<Receiver<(InputInstruction, ErrorContext)>>,
     mouse_mode_active: bool,
     held_buttons: Vec<MouseButtons>,
+    pixel_mouse: PixelMouse,
+    /// The transport generation that `pixel_mouse.motion_wanted` belongs to.
+    server_generation: Option<u64>,
     nested_reannounce: NestedReannounce,
+}
+
+/// What decides whether the host reports the mouse in pixels, and which of its motion is sent.
+#[derive(Default)]
+struct PixelMouse {
+    supported: bool,
+    cell_known: bool,
+    /// Pixel reports were asked for since the mouse was last enabled.
+    enabled: bool,
+    /// The mode was found on before this client asked for it, and was turned off once.
+    cleared: bool,
+    /// The server wants motion inside a cell.
+    motion_wanted: bool,
+    /// The motion that would repeat what was last sent.
+    last: Option<MouseEvent>,
+}
+
+/// The cell of a pixel report, and the place in it. Positions past the grid go to its nearest
+/// cell and have no place in it. `None` if the pointer is outside the window and holds nothing.
+fn locate_pixels(
+    report: PixelMouseEvent,
+    size: Size,
+) -> Option<(TermwizMouseEvent, Option<PointerOffset>)> {
+    let axis = |pixel: i32, cell: u16, cells: usize| {
+        let last = u16::try_from(cells.saturating_sub(1)).unwrap_or(u16::MAX - 1);
+        // Pixels count from 1, but some hosts count from 0.
+        let Ok(pixel) = u32::try_from(pixel) else {
+            return (0, None);
+        };
+        let pixel = pixel.saturating_sub(1);
+        match u16::try_from(pixel / u32::from(cell)) {
+            Ok(index) if index <= last => (index, Some((pixel % u32::from(cell)) as u16)),
+            _ => (last, None),
+        }
+    };
+    let outside = report.x_pixels < 0 || report.y_pixels < 0;
+    if outside
+        && (report.event_type == MouseEventType::Press
+            || report.event_type == MouseEventType::Motion && report.mouse_buttons.is_empty())
+    {
+        return None;
+    }
+    let (x, dx) = axis(report.x_pixels, report.cell.0, size.cols);
+    let (y, dy) = axis(report.y_pixels, report.cell.1, size.rows);
+    Some((
+        TermwizMouseEvent {
+            event_type: report.event_type,
+            x: x + 1,
+            y: y + 1,
+            mouse_buttons: report.mouse_buttons,
+            modifiers: report.modifiers,
+        },
+        dx.zip(dy)
+            .and_then(|at| PointerOffset::new(at, report.cell)),
+    ))
 }
 
 pub(crate) fn from_termwiz(
     mut event: TermwizMouseEvent,
     held: &mut Vec<MouseButtons>,
 ) -> Option<MouseEvent> {
-    use yinz_types::mouse::MouseEventType;
     let mut buttons = event.mouse_buttons;
     // The decoder consumes SGR wheel releases as buttonless reports. A
     // generic release has its own flag and must still end a drag.
@@ -189,6 +249,8 @@ impl InputHandler {
             receive_input_control: Some(receive_input_control),
             mouse_mode_active: false,
             held_buttons: Vec::new(),
+            pixel_mouse: PixelMouse::default(),
+            server_generation: None,
             nested_reannounce,
         }
     }
@@ -200,6 +262,7 @@ impl InputHandler {
         if self.options.mouse_mode.unwrap_or(true) {
             self.os_input.enable_mouse().non_fatal();
             self.mouse_mode_active = true;
+            self.update_pixel_mouse();
         }
         loop {
             if self.should_exit {
@@ -234,6 +297,11 @@ impl InputHandler {
                         );
                         let current = control.stamp();
                         self.os_input.pin_input_generation(current.0);
+                        if self.server_generation.replace(current.0) != Some(current.0) {
+                            // Another attachment asks again for what it wants.
+                            self.pixel_mouse.motion_wanted = false;
+                            self.pixel_mouse.last = None;
+                        }
                         let offline = !current.1 || stamp.is_some_and(|stamp| !stamp.1);
                         if offline && is_cancel_key(&instruction) {
                             control.cancel();
@@ -282,7 +350,16 @@ impl InputHandler {
                                 self.handle_key(&key, raw_bytes, false);
                             }
                         },
+                        InputEvent::PixelMouse(report) => {
+                            let size = self.os_input.get_terminal_size();
+                            if let Some((report, offset)) = locate_pixels(report, size)
+                                && let Some(event) = from_termwiz(report, &mut self.held_buttons)
+                            {
+                                self.handle_pixel_mouse_event(event, offset);
+                            }
+                        },
                         InputEvent::Mouse(mouse_event) => {
+                            self.pixel_mouse.last = None;
                             if let Some(event) = from_termwiz(mouse_event, &mut self.held_buttons) {
                                 self.handle_mouse_event(&event);
                             }
@@ -348,6 +425,9 @@ impl InputHandler {
                     self.os_input
                         .send_to_server(ClientToServerMsg::ModifiersHeld { modifiers });
                 },
+                Ok((InputInstruction::SetPixelMotion(wanted), _error_context)) => {
+                    self.pixel_mouse.motion_wanted = wanted;
+                },
                 Ok((InputInstruction::SetMouseMode(enabled), _error_context)) => {
                     self.set_configured_mouse_mode(enabled);
                 },
@@ -363,20 +443,37 @@ impl InputHandler {
     }
     fn set_configured_mouse_mode(&mut self, enabled: bool) {
         if enabled != self.options.mouse_mode.unwrap_or(true) {
-            let result = if enabled {
-                self.os_input.enable_mouse()
-            } else {
-                self.os_input.disable_mouse()
-            };
-            if result.is_ok() {
-                self.mouse_mode_active = enabled;
-                if !enabled {
-                    self.held_buttons.clear();
-                }
-            }
+            let result = self.switch_mouse_mode(enabled);
             result.context("updating configured mouse mode").non_fatal();
         }
         self.options.mouse_mode = Some(enabled);
+    }
+
+    fn switch_mouse_mode(&mut self, enabled: bool) -> Result<()> {
+        if enabled {
+            self.os_input.enable_mouse()?;
+        } else {
+            // First, so that its answer marks the end of pixel reports.
+            if std::mem::take(&mut self.pixel_mouse.enabled) {
+                self.os_input.set_pixel_mouse(false).non_fatal();
+            }
+            self.os_input.disable_mouse()?;
+            self.held_buttons.clear();
+        }
+        self.pixel_mouse.last = None;
+        self.mouse_mode_active = enabled;
+        self.update_pixel_mouse();
+        Ok(())
+    }
+
+    /// Ask for pixel reports once the host is known to have them and its cell size is known.
+    fn update_pixel_mouse(&mut self) {
+        let pixels = &mut self.pixel_mouse;
+        if self.mouse_mode_active && pixels.supported && pixels.cell_known && !pixels.enabled {
+            let result = self.os_input.set_pixel_mouse(true);
+            pixels.enabled = result.is_ok();
+            result.context("enable pixel mouse reports").non_fatal();
+        }
     }
 
     fn handle_key(
@@ -395,7 +492,26 @@ impl InputHandler {
     }
     fn handle_stdin_ansi_instruction(&mut self, ansi_stdin_instructions: AnsiStdinInstruction) {
         match ansi_stdin_instructions {
+            AnsiStdinInstruction::PixelMouse { supported, active } => {
+                self.pixel_mouse.supported = supported;
+                self.update_pixel_mouse();
+                // An earlier program left it on, and without a cell size it is of no use.
+                if active
+                    && !self.pixel_mouse.enabled
+                    && self.mouse_mode_active
+                    && !std::mem::replace(&mut self.pixel_mouse.cleared, true)
+                {
+                    self.os_input.set_pixel_mouse(false).non_fatal();
+                }
+            },
             AnsiStdinInstruction::PixelDimensions(mut pixel_dimensions) => {
+                if pixel_dimensions
+                    .character_cell_size
+                    .is_some_and(|cell| cell.width != 0 && cell.height != 0)
+                {
+                    self.pixel_mouse.cell_known = true;
+                    self.update_pixel_mouse();
+                }
                 if pixel_dimensions.text_area_size.is_some() {
                     pixel_dimensions.text_area_grid_size = Some(self.os_input.get_terminal_size());
                 }
@@ -473,6 +589,42 @@ impl InputHandler {
             None => {
                 log::debug!("dropping undecodable nested session frame from host");
             },
+        }
+    }
+    /// Hosts report motion per cell or per pixel. Send the motion that a cell host would report,
+    /// and the rest only while the server wants it and never as a mouse event.
+    fn handle_pixel_mouse_event(&mut self, event: MouseEvent, offset: Option<PointerOffset>) {
+        if event.event_type == MouseEventType::Motion {
+            // The server scrolls a selection one step per motion past the grid.
+            let past_grid = offset.is_none() && (event.left || event.middle || event.right);
+            if !past_grid && self.pixel_mouse.last == Some(event) {
+                if let Some(offset) = offset
+                    && self.pixel_mouse.motion_wanted
+                {
+                    self.os_input.send_to_server(ClientToServerMsg::PixelMotion(
+                        PixelMotion::Cell { event, offset },
+                    ));
+                }
+                return;
+            }
+            self.pixel_mouse.last = Some(event);
+        } else {
+            // As in a cell host, a press holds its cell, so a click that slips by a pixel is no
+            // drag. A wheel step has no button.
+            let held = event.left || event.middle || event.right;
+            let holds = event.event_type == MouseEventType::Press
+                && held
+                && !self.pixel_mouse.motion_wanted;
+            self.pixel_mouse.last = holds.then_some(MouseEvent {
+                event_type: MouseEventType::Motion,
+                ..event
+            });
+        }
+        match offset {
+            Some(offset) => self
+                .os_input
+                .send_to_server(ClientToServerMsg::Mouse { event, offset }),
+            None => self.handle_mouse_event(&event),
         }
     }
     fn handle_mouse_event(&mut self, mouse_event: &MouseEvent) {
@@ -566,14 +718,7 @@ impl InputHandler {
                     .wait_until_input_thread_is_unblocked();
             },
             Action::ToggleMouseMode => {
-                if self.mouse_mode_active {
-                    self.os_input.disable_mouse().non_fatal();
-                    self.mouse_mode_active = false;
-                    self.held_buttons.clear();
-                } else {
-                    self.os_input.enable_mouse().non_fatal();
-                    self.mouse_mode_active = true;
-                }
+                self.switch_mouse_mode(!self.mouse_mode_active).non_fatal();
             },
             _ => self.os_input.send_to_server(ClientToServerMsg::Action {
                 action,

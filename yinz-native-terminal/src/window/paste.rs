@@ -174,7 +174,7 @@ impl App {
         // A second paste can leave a window report queued after its mouse report drains.
         let waiting = held.iter().rev().any(|(connection, entry)| match entry {
             Held::Window(_)
-            | Held::Input(ClientToServerMsg::PaneMouse(_))
+            | Held::Input(ClientToServerMsg::PaneMouse(_) | ClientToServerMsg::Mouse { .. })
             | Held::Input(ClientToServerMsg::Action {
                 action: Action::MouseEvent { .. },
                 ..

@@ -178,10 +178,13 @@ impl Log {
             .iter()
             .filter(|event| match event {
                 Event::Up(Client::PaneMouse(_)) => true,
-                Event::Up(Client::Action {
-                    action: Action::MouseEvent { .. },
-                    ..
-                }) => panic!("negotiated window sent a legacy mouse action"),
+                Event::Up(
+                    Client::Mouse { .. }
+                    | Client::Action {
+                        action: Action::MouseEvent { .. },
+                        ..
+                    },
+                ) => panic!("negotiated window sent a legacy mouse action"),
                 _ => false,
             })
             .count()
@@ -574,6 +577,7 @@ fn assert_forwarded_opening(opening: &Client, size: Size, window: bool) {
     );
     let expected = CliAssets {
         supports_open_url: true,
+        supports_pixel_motion: true,
         over_ssh: Some(true),
         terminal_window_size: size,
         host_terminal_env: yinz_runtime::host_terminal_env::host_terminal_env_with_overrides(
@@ -1252,6 +1256,7 @@ fn forwarded_window_round_trips_input_host_replies_resize_and_effects() {
                         | Client::Paste(_)
                         | Client::HostTerminalFocusChanged { .. }
                         | Client::PaneMouse(_)
+                        | Client::Mouse { .. }
                         | Client::Action { .. }
                 )
             )),

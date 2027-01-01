@@ -1,4 +1,5 @@
 use super::*;
+use crate::pointer::PointerOffset;
 use serde::{Deserialize, Serialize};
 
 pub const MAX_GRID_CELLS: usize = 512 * 1024;
@@ -392,6 +393,18 @@ impl PaneGrids {
     /// wherever the pointer is. A drag held in a pane keeps projecting onto it past its edges;
     /// `local` decides whether a pointer is over the pane at all.
     pub fn project(&self, g: &GeometryRecord, m: PaneMouse, token: u64) -> Option<(i32, i32)> {
+        self.measure(g, m, token).map(|(at, _)| at)
+    }
+    /// Where in a cell of pane `token`'s own grid the pointer is, for the cell `project` names.
+    pub fn offset(&self, g: &GeometryRecord, m: PaneMouse, token: u64) -> Option<PointerOffset> {
+        self.measure(g, m, token).map(|(_, offset)| offset)
+    }
+    fn measure(
+        &self,
+        g: &GeometryRecord,
+        m: PaneMouse,
+        token: u64,
+    ) -> Option<((i32, i32), PointerOffset)> {
         let a = self.metrics;
         if token == 0
             || m.epoch != a.epoch
@@ -412,12 +425,13 @@ impl PaneGrids {
             return None;
         }
         let axis = |n: i32, d: u16, w: u16, b: u16| {
-            (n * i32::from(w) + i32::from(d)).div_euclid(i32::from(b))
+            let pixel = n * i32::from(w) + i32::from(d);
+            let b = i32::from(b);
+            (pixel.div_euclid(b), pixel.rem_euclid(b) as u16)
         };
-        Some((
-            axis(x - i32::from(r.content_x()), m.dx, a.normal.0, cell.0),
-            axis(y - i32::from(r.content_y()), m.dy, a.normal.1, cell.1),
-        ))
+        let (column, dx) = axis(x - i32::from(r.content_x()), m.dx, a.normal.0, cell.0);
+        let (line, dy) = axis(y - i32::from(r.content_y()), m.dy, a.normal.1, cell.1);
+        Some(((column, line), PointerOffset::new((dx, dy), cell)?))
     }
     pub(super) fn fits(&self, g: &GeometryRecord, cols: u16, rows: u16) -> bool {
         self.panes.len() == g.panes.len()

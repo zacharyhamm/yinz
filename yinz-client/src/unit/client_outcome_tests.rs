@@ -990,3 +990,53 @@ fn a_resize_before_the_signal_listener_registers_is_reported_once() {
         assert!(sizes_reported_after_startup(|_| {}, reconnect).is_empty());
     }
 }
+
+#[test]
+fn leaving_a_session_turns_pixel_mouse_reports_off() {
+    use crate::os_input_output::ENABLE_PIXEL_MOUSE;
+    use yinz_test_support::default_timeout;
+
+    if yinz_test_support::reexec_test() {
+        return;
+    }
+    for switch in [true, false] {
+        let os = FakeClientOsApi::new()
+            .capturing_stdout()
+            .with_terminal_input(b"\x1b[6;18;9t\x1b[?1016;2$y".to_vec());
+        let (done, completion) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn({
+            let os = os.clone();
+            move || done.send(run_client(os, Default::default())).unwrap()
+        });
+        os.stdout_attempts
+            .wait_until("pixel mouse reports", default_timeout(), |writes| {
+                let written = writes.concat();
+                String::from_utf8_lossy(&written)
+                    .contains(ENABLE_PIXEL_MOUSE)
+                    .then_some(())
+            });
+        if switch {
+            os.queue_from_server(ServerToClientMsg::SwitchSession {
+                connect_to_session: SessionConnection {
+                    name: Some("next-session".into()),
+                    ..Default::default()
+                },
+            });
+        }
+        os.queue_from_server(ServerToClientMsg::Exit {
+            exit_reason: ExitReason::Normal,
+        });
+        let outcome = completion.recv_timeout(default_timeout()).unwrap();
+        worker.join().unwrap();
+        assert_eq!(outcome.reconnect_to_session.is_some(), switch);
+        let written = String::from_utf8(os.stdout_bytes()).unwrap();
+        let (on, off) = (
+            written.rfind("\x1b[?1016h").unwrap(),
+            written.rfind("\x1b[?1016l").unwrap(),
+        );
+        assert!(off > on, "switch: {switch}, {written:?}");
+        // After a switch the mouse stays on, so it still needs its cell encoding.
+        let cells = written.rfind("\x1b[?1006h").is_some_and(|at| at > off);
+        assert_eq!(cells, switch, "{written:?}");
+    }
+}

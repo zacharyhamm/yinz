@@ -353,3 +353,64 @@ fn unsupported_mouse_reports_cannot_wrap_into_clicks_or_consume_the_next_key() {
         }
     }
 }
+
+#[test]
+fn a_mouse_report_with_a_cell_size_is_in_pixels() {
+    let pixels = |event_type, x_pixels, y_pixels, mouse_buttons| {
+        InputEvent::PixelMouse(PixelMouseEvent {
+            event_type,
+            x_pixels,
+            y_pixels,
+            cell: (9, 18),
+            mouse_buttons,
+            modifiers: Modifiers::NONE,
+        })
+    };
+    for (bytes, expected) in [
+        (
+            "\x1b[<0;720;432;9;18M",
+            pixels(MouseEventType::Press, 720, 432, MouseButtons::LEFT),
+        ),
+        (
+            "\x1b[<0;70000;1;9;18m",
+            pixels(MouseEventType::Release, 70_000, 1, MouseButtons::LEFT),
+        ),
+        (
+            "\x1b[<35;-3;0;9;18M",
+            pixels(MouseEventType::Motion, -3, 0, MouseButtons::NONE),
+        ),
+    ] {
+        for at in 0..bytes.len() {
+            let mut parser = InputParser::new();
+            let mut events = parser.parse_as_vec(&bytes.as_bytes()[..at], true);
+            events.extend(parser.parse_as_vec(&bytes.as_bytes()[at..], true));
+            assert_eq!(
+                events,
+                std::slice::from_ref(&expected),
+                "{bytes:?} split at {at}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_mouse_report_needs_a_position_and_a_whole_cell_size() {
+    for params in [
+        "0;5;6;9",
+        "0;5;6;0;18",
+        "0;5;6;9;0",
+        "0;5;6;9;18;1",
+        "0;5;6;70000;18",
+        "0;-5;6",
+        "0;5;;9;18",
+        "256;5;6;9;18",
+    ] {
+        let events = InputParser::new().parse_as_vec(format!("\x1b[<{params}M").as_bytes(), false);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, InputEvent::Mouse(_) | InputEvent::PixelMouse(_))),
+            "{params}: {events:?}"
+        );
+    }
+}
