@@ -6,6 +6,9 @@ use crate::text::font::CellChange;
 use glutin::prelude::*;
 use std::num::NonZeroU32;
 
+#[path = "../unit/image_texture_tests.rs"]
+mod image_texture_tests;
+
 fn first_usable_device<T>(attempts: impl Iterator<Item = Result<T>>) -> T {
     let mut failures = Vec::new();
     for (index, attempt) in attempts.enumerate() {

@@ -94,6 +94,43 @@ fn scale_rgba_bilinear_gradient() {
 }
 
 #[test]
+fn scale_rgba_matches_direct_bilinear_sampling() {
+    // Compare every channel, including alpha, through row reuse, skipped source
+    // rows, fractional edges and the boundary between horizontal blocks.
+    for (w, h, dw, dh) in [
+        (1, 7, 9, 2),
+        (6, 1, 2, 10),
+        (7, 5, 11, 13),
+        (11, 17, 3, 5),
+        (26, 9, 1025, 14),
+        (1041, 8, 513, 3),
+        (17, 27, 1025, 1025), // can span worker bands
+    ] {
+        let src: Vec<_> = (0..w * h * 4).map(|i| (i * 71 + i / 3) as u8).collect();
+        let out = scale_rgba(&src, w, h, dw, dh);
+        assert_eq!(out.len(), dw * dh * 4);
+        for y in 0..dh {
+            let fy = ((y as f64 + 0.5) * h as f64 / dh as f64 - 0.5).max(0.0);
+            let y0 = fy.floor() as usize;
+            let y1 = (y0 + 1).min(h - 1);
+            for x in 0..dw {
+                let fx = ((x as f64 + 0.5) * w as f64 / dw as f64 - 0.5).max(0.0);
+                let x0 = fx.floor() as usize;
+                let x1 = (x0 + 1).min(w - 1);
+                for c in 0..4 {
+                    let at = |x: usize, y: usize| src[(y * w + x) * 4 + c] as f64;
+                    let blend = |a, b, t: f64| (1.0 - t) * a + t * b;
+                    let a = blend(at(x0, y0), at(x1, y0), fx.fract());
+                    let b = blend(at(x0, y1), at(x1, y1), fx.fract());
+                    let expected = blend(a, b, fy.fract()).round() as u8;
+                    assert_eq!(out[(y * dw + x) * 4 + c], expected, "({x},{y}) channel {c}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn crop_rgba_extracts_sub_rect() {
     let src = raster(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
     let out = crop_rgba(&src, 4, 4, 1, 1, 2, 2);

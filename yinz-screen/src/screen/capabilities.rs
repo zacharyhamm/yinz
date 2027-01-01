@@ -578,15 +578,16 @@ impl Screen {
                             self.fit_unseen_tabs_to_cutouts();
                         }
                         let root = root.filter(|_| agreement.media & caps::SHARED != 0);
+                        let budget = if root.is_some() {
+                            MediaBudget::shared_viewer()
+                        } else {
+                            MediaBudget::viewer()
+                        };
                         // Every negotiated viewer gets its own budget, drawn on by shared
                         // staging and by chunked transfer buffers and assembled images.
                         self.core.native_render_clients.insert(
                             client,
-                            NativeRenderState::negotiated(
-                                agreement.clone(),
-                                root,
-                                Some(MediaBudget::viewer()),
-                            ),
+                            NativeRenderState::negotiated(agreement.clone(), root, Some(budget)),
                         );
                         Decision::Selected(agreement)
                     },

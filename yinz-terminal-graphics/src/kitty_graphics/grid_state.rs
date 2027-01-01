@@ -1,6 +1,9 @@
-use super::parser::{DecodedImage, KittyCommand, KittyError, KittyErrorCode, MAX_RELATIVE_DEPTH};
+use super::parser::{
+    DecodedImage, KittyCommand, KittyError, KittyErrorCode, KittyFormat, MAX_RELATIVE_DEPTH,
+};
 use super::store::{InternalImageId, KittyImageStore, ScaledImageKey, DEFAULT_FRAME_GAP_MS};
 use crate::frame_scale::FrameScale;
+use crate::parallel;
 use crate::sixel::PixelRect;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -649,6 +652,7 @@ impl KittyGrid {
         image: DecodedImage,
     ) -> Result<u32, KittyError> {
         let (_, internal) = self.resolve_display_target(command)?;
+        let overwrite = command.frame_overwrites() || image.format == KittyFormat::Rgb24;
         let (frame_rgba, frame_width, frame_height) = KittyImageStore::normalize_to_rgba(image);
         let mut store = self.kitty_image_store.borrow_mut();
         let stored = store
@@ -661,36 +665,43 @@ impl KittyGrid {
         {
             return Err(enoent(command, "no such frame"));
         }
-        // The canvas the payload is drawn onto: a copy of the base frame, or the background colour.
-        let mut canvas = match command.base_frame() {
-            Some(base) => stored
-                .frame_rgba(base)
-                .ok_or_else(|| enoent(command, "no such base frame"))?
-                .to_vec(),
-            None => match edit {
-                // Editing a frame in place patches what is already there.
-                Some(edit) => stored
-                    .frame_rgba(edit)
-                    .ok_or_else(|| enoent(command, "no such frame"))?
-                    .to_vec(),
-                None => background_canvas(command.frame_background(), image_width, image_height),
-            },
-        };
+        // Check the base even when a full overwrite won't need its pixels. An
+        // edit without an explicit base patches the target frame itself.
+        let base = command
+            .base_frame()
+            .or(edit)
+            .map(|frame| {
+                stored
+                    .frame_rgba(frame)
+                    .ok_or_else(|| enoent(command, "no such base frame"))
+            })
+            .transpose()?;
         let (dest_x, dest_y) = (command.source_x as usize, command.source_y as usize);
         let (data_w, data_h) = (frame_width as usize, frame_height as usize);
-        if dest_x + data_w > image_width || dest_y + data_h > image_height {
+        if dest_x.saturating_add(data_w) > image_width
+            || dest_y.saturating_add(data_h) > image_height
+        {
             return Err(einval(command, "frame data does not fit inside the image"));
         }
-        blit_rgba(
-            &mut canvas,
-            image_width,
-            (dest_x, dest_y),
-            &frame_rgba,
-            (data_w, data_h),
-            (0, 0),
-            (data_w, data_h),
-            command.frame_overwrites(),
-        );
+        let canvas = if overwrite && (data_w, data_h) == (image_width, image_height) {
+            frame_rgba
+        } else {
+            let mut canvas = match base {
+                Some(pixels) => pixels.to_vec(),
+                None => background_canvas(command.frame_background(), image_width, image_height),
+            };
+            blit_rgba(
+                &mut canvas,
+                image_width,
+                (dest_x, dest_y),
+                &frame_rgba,
+                (data_w, data_h),
+                (0, 0),
+                (data_w, data_h),
+                overwrite,
+            );
+            canvas
+        };
         let gap_ms = match command.frame_gap_ms() {
             0 => DEFAULT_FRAME_GAP_MS,
             gap_ms => gap_ms,
@@ -748,12 +759,10 @@ impl KittyGrid {
         let dest_frame = command.base_frame().unwrap_or(1);
         let source = stored
             .frame_rgba(source_frame)
-            .ok_or_else(|| enoent(command, "no such source frame"))?
-            .to_vec();
-        let mut dest = stored
+            .ok_or_else(|| enoent(command, "no such source frame"))?;
+        let dest = stored
             .frame_rgba(dest_frame)
-            .ok_or_else(|| enoent(command, "no such destination frame"))?
-            .to_vec();
+            .ok_or_else(|| enoent(command, "no such destination frame"))?;
         // Spec: `w` and `h` default to the whole frame. Every offset is checked rather than
         // clamped - a client that sends a rectangle running off the edge has a bug, and silently
         // composing a different rectangle than it asked for would hide it.
@@ -780,11 +789,12 @@ impl KittyGrid {
                 ));
             }
         }
+        let mut dest = dest.to_vec();
         blit_rgba(
             &mut dest,
             image_width,
             dest_origin,
-            &source,
+            source,
             (image_width, image_height),
             source_origin,
             (width, height),
@@ -2350,36 +2360,43 @@ fn blit_rgba(
     overwrite: bool,
 ) {
     let (width, height) = size;
+    let width = width
+        .min(src_size.0.saturating_sub(src_origin.0))
+        .min(dest_width.saturating_sub(dest_origin.0));
+    let src = src.as_chunks::<4>().0;
+    let dest = dest.as_chunks_mut::<4>().0;
     for row in 0..height {
         let src_row = src_origin.1 + row;
         let dest_row = dest_origin.1 + row;
         if src_row >= src_size.1 {
             break;
         }
-        for column in 0..width {
-            let src_column = src_origin.0 + column;
-            let dest_column = dest_origin.0 + column;
-            if src_column >= src_size.0 || dest_column >= dest_width {
-                break;
-            }
-            let src_index = (src_row * src_size.0 + src_column) * 4;
-            let dest_index = (dest_row * dest_width + dest_column) * 4;
-            if src_index + 4 > src.len() || dest_index + 4 > dest.len() {
-                break;
-            }
-            if overwrite {
-                dest[dest_index..dest_index + 4].copy_from_slice(&src[src_index..src_index + 4]);
+        let from = src_row * src_size.0 + src_origin.0;
+        let to = dest_row * dest_width + dest_origin.0;
+        let count = width
+            .min(src.len().saturating_sub(from))
+            .min(dest.len().saturating_sub(to));
+        if count == 0 {
+            break;
+        }
+        let from = &src[from..from + count];
+        let to = &mut dest[to..to + count];
+        if overwrite {
+            to.copy_from_slice(from);
+            continue;
+        }
+        for (pixel, dest) in from.iter().zip(to) {
+            let alpha = u32::from(pixel[3]);
+            if alpha == 255 {
+                *dest = *pixel;
                 continue;
             }
-            let alpha = src[src_index + 3] as u32;
             for channel in 0..3 {
-                let over = src[src_index + channel] as u32;
-                let under = dest[dest_index + channel] as u32;
-                dest[dest_index + channel] =
-                    ((over * alpha + under * (255 - alpha)) / 255).min(255) as u8;
+                let over = u32::from(pixel[channel]);
+                let under = u32::from(dest[channel]);
+                dest[channel] = ((over * alpha + under * (255 - alpha)) / 255) as u8;
             }
-            dest[dest_index + 3] =
-                (alpha + (dest[dest_index + 3] as u32) * (255 - alpha) / 255).min(255) as u8;
+            dest[3] = (alpha + u32::from(dest[3]) * (255 - alpha) / 255) as u8;
         }
     }
 }
@@ -2411,33 +2428,78 @@ pub fn crop_rgba(
     out
 }
 
+/// Source neighbours and the weight of the second one, sampling at pixel centres.
+fn sample_at(index: usize, source: usize, destination: usize) -> (usize, usize, f64) {
+    let position = ((index as f64 + 0.5) * source as f64 / destination as f64 - 0.5).max(0.0);
+    let first = position as usize;
+    (first, (first + 1).min(source - 1), position - first as f64)
+}
+
 pub fn scale_rgba(src: &[u8], src_w: usize, src_h: usize, dst_w: usize, dst_h: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(dst_w * dst_h * 4);
     if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
-        return out;
+        return Vec::new();
     }
-    for dy in 0..dst_h {
-        let fy = (dy as f64 + 0.5) * (src_h as f64) / (dst_h as f64) - 0.5;
-        let y0 = fy.floor().max(0.0).min((src_h - 1) as f64) as usize;
-        let y1 = std::cmp::min(y0 + 1, src_h - 1);
-        let ty = (fy - y0 as f64).clamp(0.0, 1.0);
-        for dx in 0..dst_w {
-            let fx = (dx as f64 + 0.5) * (src_w as f64) / (dst_w as f64) - 0.5;
-            let x0 = fx.floor().max(0.0).min((src_w - 1) as f64) as usize;
-            let x1 = std::cmp::min(x0 + 1, src_w - 1);
-            let tx = (fx - x0 as f64).clamp(0.0, 1.0);
-            for channel in 0..4 {
-                let p00 = src[(y0 * src_w + x0) * 4 + channel] as f64;
-                let p10 = src[(y0 * src_w + x1) * 4 + channel] as f64;
-                let p01 = src[(y1 * src_w + x0) * 4 + channel] as f64;
-                let p11 = src[(y1 * src_w + x1) * 4 + channel] as f64;
-                let value =
-                    (1.0 - ty) * ((1.0 - tx) * p00 + tx * p10) + ty * ((1.0 - tx) * p01 + tx * p11);
-                out.push(value.round().clamp(0.0, 255.0) as u8);
+    let src = src.as_chunks::<4>().0;
+    let mut out = vec![0; dst_w * dst_h * 4];
+    let dst = out.as_chunks_mut::<4>().0;
+    // Large resizes can occupy the screen thread for an entire refresh.
+    let bands = parallel::workers(dst.len(), 1024 * 1024).min(dst_h);
+    let height = dst_h.div_ceil(bands);
+    let rows = dst.chunks_mut(height * dst_w).enumerate();
+    parallel::for_each(rows, bands, |(index, band)| {
+        scale_rows(src, (src_w, src_h), band, (dst_w, dst_h), index * height);
+    });
+    out
+}
+
+fn scale_rows(
+    src: &[[u8; 4]],
+    (src_w, src_h): (usize, usize),
+    dst: &mut [[u8; 4]],
+    (dst_w, dst_h): (usize, usize),
+    first_row: usize,
+) {
+    // Reuse the horizontal samples across rows. Bound the scratch space even for
+    // an extremely wide, short placement that still fits the image quota.
+    const BLOCK: usize = 512;
+    for start in (0..dst_w).step_by(BLOCK) {
+        let end = (start + BLOCK).min(dst_w);
+        let columns: Vec<_> = (start..end).map(|x| sample_at(x, src_w, dst_w)).collect();
+        let mut rows: [Vec<_>; 2] = std::array::from_fn(|_| vec![[0.0; 4]; columns.len()]);
+        let mut cached = [None; 2];
+        for (y, row) in dst.chunks_exact_mut(dst_w).enumerate() {
+            let (top, bottom, ty) = sample_at(first_row + y, src_h, dst_h);
+            // Adjacent source rows always use different slots. While enlarging an
+            // image, several destination rows can share one or both of them.
+            for sy in [top, bottom] {
+                let slot = sy % 2;
+                if cached[slot] == Some(sy) {
+                    continue;
+                }
+                cached[slot] = Some(sy);
+                let source = &src[sy * src_w..(sy + 1) * src_w];
+                for (pixel, &(left, right, tx)) in rows[slot].iter_mut().zip(&columns) {
+                    let (a, b) = (source[left], source[right]);
+                    *pixel = std::array::from_fn(|c| (1.0 - tx) * a[c] as f64 + tx * b[c] as f64);
+                }
+            }
+            // Double both weights once per row. The result is in half-channel
+            // units (0..=510), so truncating and rounding up is exactly round()
+            // for these nonnegative values. Signed conversion and a flat channel
+            // loop let the compiler use packed operations across pixels.
+            let bottom_weight = 2.0 * ty;
+            let top_weight = 2.0 - bottom_weight;
+            for ((channel, a), b) in row[start..end]
+                .as_flattened_mut()
+                .iter_mut()
+                .zip(rows[top % 2].as_flattened())
+                .zip(rows[bottom % 2].as_flattened())
+            {
+                let halves = (top_weight * a + bottom_weight * b) as i16;
+                *channel = ((halves + 1) >> 1) as u8;
             }
         }
     }
-    out
 }
 
 #[cfg(test)]

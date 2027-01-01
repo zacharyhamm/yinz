@@ -669,7 +669,7 @@ fn compressed_transmissions_decode_to_exact_original_and_scaled_pixels() {
             chunk.scaled_px = Some((30, 40));
             pixels
         } else {
-            parts.0.borrow().get(internal).unwrap().rgba.clone()
+            parts.0.borrow().get(internal).unwrap().rgba.to_vec()
         };
         let frame = run_kitty_frame(&parts, vec![chunk], None);
         let mut parser = KittyCommandParser::new();

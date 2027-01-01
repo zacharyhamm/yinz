@@ -427,6 +427,61 @@ fn stored_image() -> SixelImage {
     SixelImage::new(b"\x1bPq\"1;1;16;12#1;2;100;0;0#1!16~-!16~\x1b\\").unwrap()
 }
 
+#[test]
+fn large_sixel_crops_keep_bands_in_order_across_worker_boundaries() {
+    let mut image = stored_image();
+    image.pixels = (0..727)
+        .map(|y| {
+            vec![
+                Pixel {
+                    on: true,
+                    color: (y / 6) as u16
+                };
+                773
+            ]
+        })
+        .collect();
+    // Both the offset and the last partial band are significant.
+    let expected = image.serialize_range(3, 2, 769, 725);
+    let mut store = SixelImageStore::default();
+    let id = store.insert_image(image, &[]).unwrap();
+    assert_eq!(store.serialize_image(id, 3, 2, 769, 725).unwrap(), expected);
+}
+
+#[test]
+fn sixel_bands_match_the_reference_encoder_for_crops_gaps_and_palette_changes() {
+    for mut image in [
+        stored_image(),
+        SixelImage::new(b"\x1bP2;1q#5;2;42;18;23#5!16~-!16~\x1b\\").unwrap(),
+        SixelImage::new(b"\x1bP0;1q\"2;3;16;12#2;1;180;50;75#2!16~-!16~\x1b\\").unwrap(),
+    ] {
+        // Six colours in a column, repeated masks, blank rows and a ragged edge.
+        for (y, row) in image.pixels.iter_mut().enumerate() {
+            for (x, pixel) in row.iter_mut().enumerate() {
+                pixel.on = (x + y) % 7 != 0 && !(4..9).contains(&x) && y > 0;
+                pixel.color = if x < 3 { 47 } else { (y * 37 + x / 4) as u16 };
+            }
+            if y >= 6 {
+                row.truncate(8 + y % 3);
+            }
+        }
+        let mut store = SixelImageStore::default();
+        let id = store.insert_image(image.clone(), &[]).unwrap();
+        for x in [0, 1, 6, 10] {
+            for y in [0, 2, 6, 8] {
+                for height in 1..=12 - y {
+                    let width = 16 - x;
+                    assert_eq!(
+                        store.serialize_image(id, x, y, width, height).unwrap(),
+                        image.serialize_range(x, y, width, height),
+                        "crop at ({x}, {y}), {width}x{height}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn finish_image(grid: &mut SixelGrid, body: &[u8], x: usize, y: usize) -> Option<(usize, usize)> {
     grid.start_image(None, vec![], vec![]);
     for byte in body {
@@ -457,11 +512,11 @@ fn image_accounting_includes_spare_pixel_capacity_and_palette_storage() {
     let id = store.insert_image(image, &[]).unwrap();
     let retained = store.retain_image(id).unwrap();
     store.remove_pixels_from_image(id, PixelRect::new(0, 0, 6, 8));
-    assert!(
-        image_storage_bytes(&store.sixel_images[&id].image).unwrap()
-            + image_storage_bytes(&store.sixel_images[&retained].image).unwrap()
-            <= bytes
-    );
+    let actual = |id| {
+        let image = &store.sixel_images[&id].image;
+        raster_bytes(&image.pixels, image.header.color_registers.len()).unwrap()
+    };
+    assert!(actual(id) + actual(retained) <= bytes);
     assert_eq!(store.reserved_bytes, bytes);
 }
 

@@ -25,8 +25,11 @@ const TOKEN_LEN: usize = 16;
 pub const SHARED_MEDIA_MIN_BYTES: usize = 256 * 1024;
 /// The largest decoded image either peer stages or reads, equal to the Kitty decode limit.
 pub const MAX_SHARED_IMAGE_BYTES: usize = 104_857_600;
-/// Entries one viewer may retain at once, across its active and retired streams.
+/// Maximum outstanding chunked transfers, also enforced by the receiving terminal.
 pub const VIEWER_MEDIA_ENTRIES: usize = 32;
+/// Shared files need no transfer slot or open descriptor. Leave room for two
+/// frames of a 4K surface split into 256-pixel tiles, under the same byte cap.
+pub const VIEWER_SHARED_ENTRIES: usize = 256;
 /// Bytes one viewer may retain at once, across its active and retired streams.
 pub const VIEWER_MEDIA_BYTES: usize = 128 * 1024 * 1024;
 
@@ -112,9 +115,13 @@ impl MediaBudget {
         }))
     }
 
-    /// The production per-viewer budget.
+    /// The production budget for a viewer without a shared root.
     pub fn viewer() -> Self {
         Self::new(VIEWER_MEDIA_ENTRIES, VIEWER_MEDIA_BYTES)
+    }
+
+    pub fn shared_viewer() -> Self {
+        Self::new(VIEWER_SHARED_ENTRIES, VIEWER_MEDIA_BYTES)
     }
 
     fn used(&self) -> MutexGuard<'_, MediaUsage> {
@@ -126,12 +133,22 @@ impl MediaBudget {
     }
 
     pub fn try_reserve(&self, bytes: usize) -> std::result::Result<MediaLease, Refusal> {
+        self.reserve(bytes, self.0.limit.entries)
+    }
+
+    /// A failed shared file write can fall back to chunking. Even a local
+    /// viewer may only assemble the usual number of transfers at once.
+    pub fn try_reserve_transfer(&self, bytes: usize) -> std::result::Result<MediaLease, Refusal> {
+        self.reserve(bytes, self.0.limit.entries.min(VIEWER_MEDIA_ENTRIES))
+    }
+
+    fn reserve(&self, bytes: usize, entries: usize) -> std::result::Result<MediaLease, Refusal> {
         let limit = self.0.limit;
         if bytes > limit.bytes.min(MAX_SHARED_IMAGE_BYTES) || limit.entries == 0 {
             return Err(Refusal::TooLarge);
         }
         let mut used = self.used();
-        if used.entries >= limit.entries {
+        if used.entries >= entries {
             return Err(Refusal::Entries);
         }
         if bytes > limit.bytes - used.bytes {
@@ -222,7 +239,8 @@ impl MediaRoot {
                 && metadata.len() == len as u64,
             "invalid native media owner, mode, type or length"
         );
-        let mut bytes = Vec::new();
+        // Room for the expected pixels and the extra byte that detects growth.
+        let mut bytes = Vec::with_capacity(len + 1);
         file.take(len as u64 + 1)
             .read_to_end(&mut bytes)
             .context("copy native media")?;
@@ -259,7 +277,8 @@ impl MediaRoot {
         Ok(tokens[TOKEN_LEN..].to_vec())
     }
 
-    fn create_file(&self, prefix: &str) -> Result<MediaFile> {
+    // Only the name and lease live until ACK. Close the descriptor after writing.
+    fn create_file(&self, prefix: &str) -> Result<(MediaFile, File)> {
         for _ in 0..32 {
             let suffix = Alphanumeric.sample_string(&mut rand::rng(), 6);
             let basename = format!("{prefix}{suffix}");
@@ -271,12 +290,14 @@ impl MediaRoot {
                 Mode::S_IRUSR | Mode::S_IWUSR,
             ) {
                 Ok(fd) => {
-                    return Ok(MediaFile {
-                        root: self.clone(),
-                        basename,
-                        file: fd.into(),
-                        _lease: None,
-                    })
+                    return Ok((
+                        MediaFile {
+                            root: self.clone(),
+                            basename,
+                            _lease: None,
+                        },
+                        fd.into(),
+                    ))
                 },
                 Err(Errno::EEXIST) => continue,
                 Err(error) => {
@@ -296,20 +317,17 @@ impl MediaRoot {
             lease.bytes(),
             bytes.len()
         );
-        let mut image = self
+        let (mut image, mut file) = self
             .create_file(IMAGE_PREFIX)
             .context("create native image")?;
         image._lease = Some(lease);
         // The server's umask can differ from the client that created the probe.
-        let metadata = image
-            .file
-            .metadata()
-            .context("inspect staged native image")?;
+        let metadata = file.metadata().context("inspect staged native image")?;
         ensure!(
             metadata.mode() & 0o777 == 0o600,
             "staged native image requires mode 0600"
         );
-        image.file.write_all(bytes).context("stage native image")?;
+        file.write_all(bytes).context("stage native image")?;
         Ok(image)
     }
 }
@@ -319,7 +337,6 @@ impl MediaRoot {
 pub struct MediaFile {
     root: MediaRoot,
     basename: String,
-    file: File,
     // Fields drop after `Drop::drop` unlinks the file, so the budget never covers less
     // than what is on disk.
     _lease: Option<MediaLease>,
@@ -356,19 +373,14 @@ impl Probe {
     }
 
     fn create_in(root: MediaRoot) -> Result<Self> {
-        let mut probe = root
+        let (probe, mut file) = root
             .create_file(PROBE_PREFIX)
             .context("create native media probe")?;
         let challenge = uuid::Uuid::new_v4().into_bytes();
         let expected = uuid::Uuid::new_v4().into_bytes();
-        probe
-            .file
-            .write_all(&challenge)
+        file.write_all(&challenge)
             .context("write native challenge")?;
-        probe
-            .file
-            .write_all(&expected)
-            .context("write native response")?;
+        file.write_all(&expected).context("write native response")?;
         let offer = MediaProof {
             root: root
                 .path

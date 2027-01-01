@@ -21,6 +21,58 @@ in 4096-byte base64 chunks. Startup checks both images reach the output.
 | `frame` | Ingest, render and serialize | Input bytes |
 | `render_only` | Render and serialize | Serialized bytes |
 
+### Native image animation
+
+Use the animation group to measure the server work for one 110×50 pane
+with 8×20-pixel cells. It alternates two RGBA images from local files
+and keeps one native viewer attached. Each iteration reads the image,
+updates the grid, serializes a native frame, stages the shared file and
+acknowledges the frame. Setup checks the placement and every output pixel.
+
+```sh
+cargo x bench -- kitty_animation --save-baseline before
+# After changing the render path
+cargo x bench -- kitty_animation --baseline before
+```
+
+| Measurement | Update | Displayed size |
+| --- | --- | --- |
+| `native_size` | Replace an 880×1000 image with explicit cell dimensions | 880×1000 |
+| `upscale` | Replace a 616×700 image in the same placement | 880×1000 |
+| `frame_edit` | Overwrite the current animation frame | 880×1000 |
+
+At 60 Hz, frames arrive 16.67 ms apart. The benchmark excludes the
+render timer, socket transport, client and GPU. To check smoothness, also
+run a fixed-rate producer in a native window. On Wayland, count new
+`wl_surface.attach` buffers on the window surface over a steady interval
+and check the 95th percentile and longest gap between submissions.
+A producer's write rate can stay high while the window skips frames.
+For example, run this inside the pane with Terminal Graphics Kit installed.
+It exercises both single-image and tiled updates at a fixed resolution.
+
+```sh
+tg bench --workload=motion --transport=shm --dynamic-resolution=off --duration=6 --json
+```
+
+Check the surface size and `scales` in the result. A compressed inline
+transmission can have a small `pixel_share` even at full resolution. For
+tiled workloads, also check a native recording for incomplete frames.
+During full-surface replacement, the new images should cover the whole
+surface each time.
+
+## Measure Sixel animation
+
+```sh
+cargo x bench -- sixel_animation --save-baseline before
+# After changing the render path
+cargo x bench -- sixel_animation --baseline before
+```
+
+This measures parsing, grid updates and ANSI output for an 880×960
+Sixel animation in a 110×50 pane. Each six-row band has three interleaved
+colors. The two frames alternate in place and the benchmark checks the
+encoded color planes before timing.
+
 ## Independent native frame compression
 
 Run from the worktree root to print CSV for Zstandard levels -1, 1 and 3.

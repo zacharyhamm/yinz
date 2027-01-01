@@ -372,6 +372,9 @@ impl TerminalPaneIo for TerminalPane {
     fn take_screen_replaced(&mut self) -> bool {
         self.grid.take_screen_replaced()
     }
+    fn take_image_update(&mut self) -> bool {
+        self.grid.take_image_update()
+    }
 }
 
 impl PaneGeometry for TerminalPane {

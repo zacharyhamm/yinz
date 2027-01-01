@@ -396,6 +396,23 @@ fn the_echo_of_typed_input_gets_one_prompt_pass() {
 }
 
 #[test]
+fn a_completed_image_advances_an_already_waiting_render() {
+    // The worker uses a paused clock and synchronizes after each request.
+    // Both requests are pending before the clock passes the new deadline.
+    let worker = Worker::new();
+    worker.send(BackgroundJob::RenderToClients);
+    worker.advance(3);
+    assert_eq!(worker.render_passes(), 0);
+    worker.pacing.image_updated();
+    worker.send(BackgroundJob::RenderToClients);
+    worker.advance(2);
+    assert_eq!(worker.render_passes(), 1);
+    worker.finish_pass();
+    worker.advance(10);
+    assert_eq!(worker.render_passes(), 0);
+}
+
+#[test]
 fn a_redraw_in_two_parts_gets_one_pass() {
     // `clear; ls` in a loop: nobody typed, and the listing follows the clear after a pause.
     let worker = Worker::new();

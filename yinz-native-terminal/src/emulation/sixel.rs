@@ -294,6 +294,11 @@ impl Sixels {
                 return true;
             };
             revisions += 1;
+            // Full replacements can retire the old chunk immediately. Erasing
+            // it first would copy and clear pixels still held by a scene.
+            if overlap == origin {
+                return false;
+            }
             chunk.erase(overlap, origin, revisions);
             chunk.painted > 0
         });
@@ -463,22 +468,20 @@ impl RasterPixels {
     }
 
     fn into_image(self, width: usize, height: usize) -> Image {
-        let mut pixels = Vec::with_capacity(width * height * 4);
-        for row in 0..height {
-            let painted = self.rows.get(row);
-            for column in 0..width {
-                let pixel = painted
-                    .and_then(|row| row.get(column))
-                    .copied()
-                    .unwrap_or(self.background);
-                pixels.extend_from_slice(&pixel);
-            }
+        // A raster declaration can arrive after the pixels. Clip each
+        // painted row to the final width and fill only the unpainted tail.
+        let mut pixels = Vec::with_capacity(width * height);
+        for row in self.rows.into_iter().take(height) {
+            let end = pixels.len() + width;
+            pixels.extend_from_slice(&row[..width.min(row.len())]);
+            pixels.resize(end, self.background);
         }
+        pixels.resize(width * height, self.background);
 
         Image {
             width: width as u32,
             height: height as u32,
-            pixels,
+            pixels: pixels.into_flattened(),
         }
     }
 }

@@ -66,8 +66,11 @@ fn oversized_sixel_dcs_is_discarded_and_terminal_output_recovers() {
     });
     feed_bytes(&mut grid, b"\x1bPq\"1;1;1;99999~ignored\x1b\\recovered");
     assert_eq!(grid.sixel_grid.sixel_image_store.borrow().image_count(), 0);
+    assert!(!grid.take_image_update());
     assert_eq!(viewport_texts(&grid)[0].trim_end(), "recovered");
     feed_bytes(&mut grid, b"\x1bPq~\x1b\\");
+    assert!(grid.take_image_update());
+    assert!(!grid.take_image_update());
     assert_eq!(grid.sixel_grid.sixel_image_store.borrow().image_count(), 1);
     let (_, _, chunks, _) = grid.render(0, 0, &Style::default()).unwrap().unwrap();
     assert_eq!(chunks.len(), 1);

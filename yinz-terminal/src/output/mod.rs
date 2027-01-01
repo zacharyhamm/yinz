@@ -741,6 +741,13 @@ pub struct KittyChunkKey {
 /// An image as the host holds it: the internal image and the crop/size variant it was transmitted as.
 pub type HostImageKey = (InternalImageId, Option<ScaledImageKey>);
 
+fn host_image_key(chunk: &KittyImageChunk) -> HostImageKey {
+    (
+        chunk.internal_image_id,
+        chunk.scaled_px.map(|_| chunk.variant_key),
+    )
+}
+
 #[derive(Debug, Clone)]
 pub struct HostPlacementRecord {
     pub host_image_id: u32,
@@ -943,13 +950,17 @@ fn serialize_kitty_frame(kitty_input: KittyFrameInput, out: &mut String) -> Resu
             .context(err_context)?;
             host_state.live_placements.remove(&key);
         }
+        if current.len() > 1 {
+            let missing = current
+                .values()
+                .map(host_image_key)
+                .filter(|key| !host_state.transmitted.contains_key(key));
+            kitty_image_store
+                .prepare_encodings(missing)
+                .context("failed to compress kitty images")?;
+        }
         for (key, chunk) in current {
-            let variant = if chunk.scaled_px.is_some() {
-                Some(chunk.variant_key)
-            } else {
-                None
-            };
-            let image_key = (chunk.internal_image_id, variant);
+            let image_key @ (_, variant) = host_image_key(&chunk);
             let host_image_id = match host_state.transmitted.get(&image_key) {
                 Some(record) => record.host_image_id,
                 None => {
@@ -1820,20 +1831,27 @@ impl Output {
                 .values()
                 .any(|placements| !placements.is_empty())
     }
-    /// Whether a client in this frame still has a freed image on its host. Only those clients'
-    /// deletes are serialized; a client held back from this frame pays its own with the next
-    /// frame it is in, and must not make this one dirty for everybody else meanwhile.
+    /// A freed image or a pane that lost its last visible placement can need a delete
+    /// even when no text changed. A client held back from this frame pays its own
+    /// deletes on its next pass and must not make this one dirty for everybody else.
     pub fn has_pending_kitty_host_deletes(&self) -> bool {
         let kitty_image_store = self.kitty_image_store.borrow();
         let kitty_host_state = self.kitty_host_state.borrow();
         self.client_character_chunks
             .keys()
-            .filter_map(|client_id| kitty_host_state.get(client_id))
-            .any(|host_state| {
+            .filter_map(|client| kitty_host_state.get(client).map(|state| (client, state)))
+            .any(|(client, host_state)| {
                 host_state
                     .transmitted
                     .keys()
                     .any(|(internal_id, _)| kitty_image_store.get(*internal_id).is_none())
+                    || self.client_kitty_chunks.get(client).is_some_and(|panes| {
+                        host_state
+                            .live_placements
+                            .keys()
+                            .chain(host_state.held.keys())
+                            .any(|key| panes.get(&key.pane_id).is_some_and(Vec::is_empty))
+                    })
             })
     }
     pub fn has_rendered_assets(&self) -> bool {

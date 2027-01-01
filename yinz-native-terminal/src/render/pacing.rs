@@ -23,7 +23,7 @@ pub enum Decision {
 
 pub struct Pacer {
     interval: Duration,
-    last_draw: Option<Instant>,
+    last_tick: Option<Instant>,
     pending: bool,
 }
 
@@ -31,7 +31,7 @@ impl Pacer {
     pub fn new(millihertz: Option<u32>) -> Self {
         Self {
             interval: interval_of(millihertz),
-            last_draw: None,
+            last_tick: None,
             pending: false,
         }
     }
@@ -50,14 +50,21 @@ impl Pacer {
 
     pub fn drawn(&mut self, at: Instant) {
         self.pending = false;
-        self.last_draw = Some(at);
+        // A swap finishes a little after its deadline. Keep the cadence of the
+        // display instead of adding that work to every refresh interval. If the
+        // next tick is already closer, restart here to avoid a catch-up burst.
+        let due = self.last_tick.map(|last| last + self.interval);
+        self.last_tick = Some(
+            due.filter(|&tick| tick <= at && at - tick < self.interval / 2)
+                .unwrap_or(at),
+        );
     }
 
     pub fn decide(&self, now: Instant) -> Decision {
         if !self.pending {
             return Decision::Idle;
         }
-        let Some(last) = self.last_draw else {
+        let Some(last) = self.last_tick else {
             return Decision::Now;
         };
         let due = last + self.interval;

@@ -66,6 +66,21 @@ impl NativeRenderState {
 }
 
 impl Output {
+    /// A portable client can lose its last placement before the image has
+    /// finished uploading. In that case there is no host image to delete, but
+    /// a text-free pass still needs to cancel the transfer.
+    pub fn has_pending_kitty_cancels(&self, client: ClientId, state: &NativeRenderState) -> bool {
+        !state.transfers.is_empty()
+            && self.client_kitty_chunks.get(&client).is_some_and(|panes| {
+                state.transfers.iter().any(|transfer| {
+                    transfer
+                        .waiting
+                        .iter()
+                        .any(|(pane, _)| panes.get(pane).is_some_and(Vec::is_empty))
+                })
+            })
+    }
+
     /// Drop everything this pass composed for a native client, before anything is serialized, so
     /// that its state keeps describing what it last received. Returns whether what it shows is
     /// now out of date, which lasts until its next frame. Set its geometry first, as for a frame.

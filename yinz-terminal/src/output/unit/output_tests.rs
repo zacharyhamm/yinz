@@ -2214,6 +2214,29 @@ fn kitty_capability_gating_suppresses_all_apc() {
 }
 
 #[test]
+fn kitty_losing_the_last_visible_placement_needs_no_text_damage() {
+    let parts = create_test_kitty_parts();
+    let internal = store_test_kitty_image(&parts.0, 30, 40);
+    run_kitty_frame(&parts, vec![kitty_chunk(internal, 1, 0, 0)], None);
+
+    let client = ClientId::new(1);
+    let mut output = create_test_kitty_output(&parts);
+    output.add_clients(
+        &create_test_clients(1),
+        Rc::new(RefCell::new(LinkHandler::new())),
+        None,
+    );
+    let pane = |id| PaneId::Terminal(TerminalId::new(id));
+    output.add_kitty_image_chunks_to_client(client, pane(2), vec![], None);
+    assert!(!output.is_dirty(), "pane 1 has not rendered");
+    output.add_kitty_image_chunks_to_client(client, pane(1), vec![], None);
+    assert!(output.is_dirty(), "pane 1 now has no visible placement");
+    let frame = output.serialize().unwrap().remove(&client).unwrap();
+    assert!(frame.contains("a=d,q=2,d=i,"));
+    assert!(!frame.contains("d=I"), "the image data is still live");
+}
+
+#[test]
 fn is_dirty_with_kitty_chunks_and_pending_deletes() {
     let parts = create_test_kitty_parts();
     let internal = store_test_kitty_image(&parts.0, 30, 40);

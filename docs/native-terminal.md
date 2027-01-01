@@ -664,7 +664,7 @@ Full repaints supply every mapping in use. Deltas send changed entries.
 | Outstanding frames | Four or the bytes acknowledged in 200 ms, clamped to 32–256 KiB. Checked before building a frame, so one frame can exceed the byte allowance. |
 | Portable chunked media per frame | Initially 64 KiB. Adapts to 500 ms of acknowledged traffic, clamped to 16 KiB–2 MiB. If an ACK takes longer and the estimated 500 ms budget is below 64 KiB, use 200 ms of traffic for the next allowance. Sixel is excluded. |
 | Shared media allowance | 8 MiB per frame. |
-| Staged transfers and files | 32 entries and 128 MiB. One image may occupy up to 100 MiB. |
+| Staged transfers and files | 128 MiB total, up to 100 MiB per image. A viewer with a proven shared directory can retain 256 entries. Chunked transfers use only the first 32 slots. |
 
 When a viewer exhausts the media budget, images wait. If all viewers
 are behind, the screen defers rendering that tab. Clipboard messages

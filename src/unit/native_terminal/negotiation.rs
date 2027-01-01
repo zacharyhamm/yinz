@@ -2178,7 +2178,7 @@ fn live_graphical_driver() {
 // Shared-media budgets and cleanup through the real server, observed in the fixture's TMPDIR.
 
 const REPLACEMENT_BYTES: u64 = 2048 * 2048 * 4;
-const VIEWER_ENTRIES: usize = yinz_runtime::native_media::VIEWER_MEDIA_ENTRIES;
+const VIEWER_ENTRIES: usize = yinz_runtime::native_media::VIEWER_SHARED_ENTRIES;
 const VIEWER_BYTES: u64 = yinz_runtime::native_media::VIEWER_MEDIA_BYTES as u64;
 
 /// Staged image files and their sizes. A file unlinked mid-listing is skipped.

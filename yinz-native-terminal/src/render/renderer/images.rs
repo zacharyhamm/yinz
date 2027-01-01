@@ -5,10 +5,12 @@ use crate::render::renderer::GLYPH_STRIDE;
 use crate::render::scene::{ImageKey, ImageQuad};
 use anyhow::{anyhow, Result};
 use glow::HasContext;
+use std::collections::HashMap;
 
 pub(super) struct ImageTexture {
     pub(super) texture: glow::Texture,
     pub(super) revision: u64,
+    size: (u32, u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,31 +100,53 @@ impl Renderer {
     }
 
     pub(super) fn sync_images(&mut self, images: &[ImageQuad], resident: &[ImageKey]) {
-        let stale: Vec<ImageKey> = self
+        // Replacement frames often retire a whole set of tiles and upload
+        // matching sizes under new IDs. Reuse only storage retired on this pass.
+        // A hidden but resident image must keep its pixels.
+        let mut retired = HashMap::<_, Vec<_>>::new();
+        for (_, image) in self
             .images
-            .keys()
-            .copied()
-            .filter(|key| resident.binary_search(key).is_err())
-            .collect();
-        for key in stale {
-            if let Some(image) = self.images.remove(&key) {
-                unsafe { self.gl.delete_texture(image.texture) };
-            }
+            .extract_if(|key, _| resident.binary_search(key).is_err())
+        {
+            retired.entry(image.size).or_default().push(image);
         }
-
         for quad in images {
             let current = self.images.get(&quad.key).map(|image| image.revision);
             if current == Some(quad.revision) {
                 continue;
             }
-            match self.upload_image(quad) {
-                Ok(image) => {
-                    if let Some(previous) = self.images.insert(quad.key, image) {
-                        unsafe { self.gl.delete_texture(previous.texture) };
-                    }
-                },
-                Err(e) => report!("image upload failed: {}", e),
+            if let Some(old) = self.images.remove(&quad.key) {
+                retired.entry(old.size).or_default().push(old);
             }
+            let size = (quad.image.width, quad.image.height);
+            if let Some(mut image) = retired.get_mut(&size).and_then(Vec::pop) {
+                unsafe {
+                    self.gl.bind_texture(glow::TEXTURE_2D, Some(image.texture));
+                    self.gl.tex_sub_image_2d(
+                        glow::TEXTURE_2D,
+                        0,
+                        0,
+                        0,
+                        size.0 as i32,
+                        size.1 as i32,
+                        glow::RGBA,
+                        glow::UNSIGNED_BYTE,
+                        glow::PixelUnpackData::Slice(Some(&quad.image.pixels)),
+                    );
+                }
+                image.revision = quad.revision;
+                self.images.insert(quad.key, image);
+            } else {
+                match self.upload_image(quad) {
+                    Ok(image) => {
+                        self.images.insert(quad.key, image);
+                    },
+                    Err(e) => report!("image upload failed: {}", e),
+                }
+            }
+        }
+        for image in retired.into_values().flatten() {
+            unsafe { self.gl.delete_texture(image.texture) };
         }
     }
 
@@ -153,6 +177,7 @@ impl Renderer {
             Ok(ImageTexture {
                 texture,
                 revision: quad.revision,
+                size: (quad.image.width, quad.image.height),
             })
         }
     }

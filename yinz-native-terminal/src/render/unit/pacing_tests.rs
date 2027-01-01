@@ -48,6 +48,35 @@ fn a_draw_inside_the_interval_waits_for_the_boundary_and_no_longer() {
 }
 
 #[test]
+fn continuous_drawing_does_not_accumulate_render_time() {
+    for hz in [60, 144] {
+        let mut pacer = Pacer::new(Some(hz * 1000));
+        let start = Instant::now();
+        pacer.drawn(start);
+        let mut presented = start;
+        for tick in 1..=hz {
+            pacer.schedule();
+            let due = start + pacer.interval() * tick;
+            assert_eq!(pacer.decide(presented), Decision::At(due));
+            assert_eq!(pacer.decide(due), Decision::Now);
+            presented = due + Duration::from_micros(500 + 500 * u64::from(tick % 4));
+            pacer.drawn(presented);
+        }
+    }
+}
+
+#[test]
+fn after_a_stall_the_next_draw_waits_a_fresh_interval() {
+    let mut pacer = at_sixty();
+    let start = Instant::now();
+    pacer.drawn(start);
+    let late = start + pacer.interval() * 2 - Duration::from_micros(100);
+    pacer.drawn(late);
+    pacer.schedule();
+    assert_eq!(pacer.decide(late), Decision::At(late + pacer.interval()));
+}
+
+#[test]
 fn many_scheduled_frames_between_two_draws_produce_one_draw() {
     let mut pacer = at_sixty();
     let start = Instant::now();
