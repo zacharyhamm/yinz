@@ -218,6 +218,13 @@ export { canonical, evidenceDigest } from "./canonical.ts";
 export const hasContinuityContract = (version?: number) =>
   version === 2 || version === 3;
 
+/** A UX review dispatched with the technical review, before its result exists. */
+export function besideTechnical(
+  task: { role: string; before: { codeReview?: unknown } },
+) {
+  return task.role === "review_ux" && !task.before.codeReview;
+}
+
 export type AssignmentTask = {
   id: string;
   behaviorName: string;
@@ -726,7 +733,17 @@ export function validateEvidence(assignment: Assignment, raw: unknown) {
   if (payload.role === "implement" && state.repairReviewBase) {
     state.repairReviewBase.result = payload.evidence.commit;
   }
-  const next = payload.role === "implement"
+  // A UX review dispatched beside the technical one cannot build on its result
+  // yet. Import applies it to the state the technical review produced.
+  const beside = payload.role === "review_ux" && besideTechnical(assignment);
+  if (
+    beside &&
+    (payload.evidence.planVersion !== state.plan?.version ||
+      state.approval?.planVersion !== state.plan.version)
+  ) {
+    throw new Error("UX review requires the current approved plan");
+  }
+  const next = payload.role === "implement" || beside
     ? state
     : transition(state, payload.role, payload.evidence);
   // Replay the contract that accepted the receipt. Legacy transitions did not

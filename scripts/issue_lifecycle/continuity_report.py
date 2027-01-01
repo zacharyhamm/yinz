@@ -66,7 +66,11 @@ def normalize(export):
                 task = (record["content"].get(kind) or {}).get("assignment")
                 if task and task.get("contractVersion") in CONTINUITY_CONTRACTS and task.get("round"):
                     reserved.append(task)
-        tasks = unique(reserved + [r["content"] for r in records if r["specName"] == "agent-task"], lambda t: t["id"])
+        # A UX review starts beside the technical one and later becomes the current task.
+        parallel = [r["content"]["task"] for r in records
+                    if r["specName"] == "parallel-review" and r["content"].get("task")]
+        tasks = unique(reserved + parallel + [r["content"] for r in records if r["specName"] == "agent-task"],
+                       lambda t: t["id"])
         rounds = next((r["content"]["records"] for r in reversed(records) if r["name"] == "rounds"), [])
         recorded = {r["assignmentId"] for r in rounds}
         rounds = rounds + [t["round"] for t in tasks if t.get("round") and t["id"] not in recorded]

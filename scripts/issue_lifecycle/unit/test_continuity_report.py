@@ -98,6 +98,24 @@ class ContinuityReportTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "dispatch snapshot"):
             normalize(export())
 
+    def test_parallel_review_counts_once_as_it_becomes_the_current_task(self):
+        before = {"issue": {"digest": "a"}}
+        ux = {"id": "ux", "role": "review_ux", "createdAt": "2026-11-01T01:00:00Z", "before": before, "status": "running"}
+        technical = {**ux, "id": "technical", "role": "review_code"}
+
+        def record(name, version, minute, content):
+            return {"modelName": "issue", "name": name, "specName": name, "version": version,
+                    "createdAt": f"2026-11-01T01:{minute:02}:00Z", "content": content}
+
+        records = [record("parallel-review", 1, 0, {"task": ux}), record("agent-task", 1, 1, technical),
+                   record("agent-task", 2, 2, {**ux, "status": "completed"}), record("parallel-review", 2, 3, {}),
+                   record("state", 1, 4, {"phase": "done", "issue": {"digest": "a"}})]
+        assignments = normalize({"limited": False, "results": records})["issues"][0]["assignments"]
+        self.assertEqual(sorted(a["id"] for a in assignments), ["technical", "ux"])
+        # One that never became the current task is still an assignment.
+        assignments = normalize({"limited": False, "results": [records[0], records[-1]]})["issues"][0]["assignments"]
+        self.assertEqual([a["id"] for a in assignments], ["ux"])
+
     def test_reserved_assignment_carries_original_round_before_journal_projection(self):
         for version in (2, 3):
             with self.subTest(contractVersion=version):

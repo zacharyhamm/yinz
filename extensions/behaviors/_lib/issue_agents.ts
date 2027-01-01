@@ -181,6 +181,9 @@ export const AgentTaskSchema = z.object({
   // Tasks saved before snapshots moved out keep `before` (and `next`) inline.
   before: StateSchema.optional(),
   beforeDigest: Digest.optional(),
+  // A UX review dispatched beside the technical one: the state its evidence
+  // applies to, which is `before` plus the imported technical review.
+  importDigest: Digest.optional(),
   next: StateSchema.optional(),
   // The imported state, by digest; set once the accepted receipt is applying.
   nextDigest: Digest.optional(),
@@ -263,6 +266,10 @@ export async function loadSnapshot(
 /** The digest of the state a task was dispatched against. */
 export function taskBeforeDigest(task: Task): string {
   return task.beforeDigest ?? stateDigest(task.before!);
+}
+/** The digest of the state a task's evidence can be imported into. */
+export function taskImportDigest(task: Task): string {
+  return task.importDigest ?? taskBeforeDigest(task);
 }
 /** The digest of the state a task imported, once known. */
 export function taskNextDigest(task: Task): string | undefined {
@@ -530,6 +537,12 @@ export async function assertNoPendingAgent(context: Context) {
       `Pane task ${task.behaviorName} is unresolved; use resume-agent, or an explicitly requested rollback/restart-agent`,
     );
   }
+  const beside = await parallelReview(context);
+  if (beside && beside.id !== task?.id) {
+    throw new Error(
+      `Parallel UX review ${beside.behaviorName} is unresolved; run drive to finish it, or an explicitly requested rollback`,
+    );
+  }
   return state;
 }
 
@@ -559,6 +572,121 @@ async function saveTask(context: Context, task: Task) {
   await appendReservedRound(context, task);
   await recordRoundOutcomes(context, task);
   return saved;
+}
+
+const PARALLEL_REVIEW = "parallel-review";
+/**
+ * The UX review running beside the technical review in `agent-task`. It moves
+ * to `agent-task` once the technical review is imported, so every recovery
+ * command acts on it there. The slot is empty otherwise.
+ */
+export const ParallelReviewSchema = z.object({
+  task: AgentTaskSchema.optional(),
+}).strict();
+
+export async function parallelReview(
+  context: Pick<Context, "readResource">,
+): Promise<Task | undefined> {
+  const raw = await context.readResource(PARALLEL_REVIEW);
+  return raw == null ? undefined : ParallelReviewSchema.parse(raw).task;
+}
+
+function writeParallelReview(context: Context, task?: Task) {
+  return context.writeResource(
+    PARALLEL_REVIEW,
+    PARALLEL_REVIEW,
+    task ? { task: persistedTask(task) } : {},
+  );
+}
+
+/** Saves a UX review before its worker launches. */
+export async function reserveParallelReview(context: Context, task: Task) {
+  await invalidateHandoff(context);
+  const saved = await writeParallelReview(context, task);
+  await appendReservedRound(context, task);
+  return saved;
+}
+
+/** Whether both assignments review the same commit and state at matching scopes. */
+export function reviewsTogether(
+  state: LifecycleState,
+  technical: Task,
+  ux: Task,
+): boolean {
+  const [code, other] = [technical.continuity, ux.continuity];
+  if (
+    taskBeforeDigest(technical) !== taskBeforeDigest(ux) ||
+    technical.reviewCommit !== ux.reviewCommit ||
+    !code?.baseline || code.baseline.mergeBase !== other?.baseline?.mergeBase
+  ) return false;
+  // After a failed gate, UX reviews only the repair if the technical review
+  // starts from the same commit. Otherwise it waits for the technical result.
+  return !state.repairReviewBase || other.scope?.kind !== "delta" ||
+    (code.scope?.kind === "delta" && code.scope.base === other.scope.base);
+}
+
+/**
+ * Archives a parallel review that no longer applies. Evidence is accepted only
+ * from a task in a slot, so its worker can no longer submit.
+ */
+export async function retireParallelReview(
+  context: Context,
+  supersededBy: string,
+) {
+  const task = await parallelReview(context);
+  if (!task) return [];
+  return [
+    await context.writeResource(
+      "agent-task",
+      `agent-task-${task.id}`,
+      persistedTask({
+        ...task,
+        status: "superseded",
+        cleanup: undefined,
+        supersededBy,
+      }),
+    ),
+    await writeParallelReview(context),
+  ];
+}
+
+/** Lets the parallel UX review submit and import on top of this technical result. */
+async function bindParallelReview(
+  context: Context,
+  technical: Task,
+  importDigest: string,
+) {
+  const ux = technical.role === "review_code"
+    ? await parallelReview(context)
+    : undefined;
+  if (
+    ux && taskBeforeDigest(ux) === taskBeforeDigest(technical) &&
+    ux.reviewCommit === technical.reviewCommit &&
+    ux.importDigest !== importDigest
+  ) await writeParallelReview(context, { ...ux, importDigest });
+}
+
+/**
+ * Once `agent-task` is settled, moves the parallel review there if its technical
+ * review was imported. A discarded technical review leaves it waiting for the
+ * next one. Returns the written handles, or none if nothing changed.
+ */
+export async function advanceParallelReview(
+  context: Context,
+  state: LifecycleState,
+) {
+  const ux = await parallelReview(context);
+  if (!ux) return [];
+  const raw = await context.readResource("agent-task");
+  const current = raw == null ? undefined : AgentTaskSchema.parse(raw);
+  // An interrupted move already saved the task in its new slot.
+  if (current?.id === ux.id) return [await writeParallelReview(context)];
+  const digest = stateDigest(state);
+  if (ux.importDigest === digest) {
+    return [await saveTask(context, ux), await writeParallelReview(context)];
+  }
+  if (taskBeforeDigest(ux) === digest) return [];
+  return retireParallelReview(context, current?.id ?? ux.id);
 }
 
 /** What the reviewer covers: the whole feature, or only a repair diff. */
@@ -756,6 +884,7 @@ export function taskPrompt(
         `Read ${join(references, "review.md")} and ${
           join(references, "dimensions.md")
         } before reviewing.`,
+        "The technical and UX reviewers can work in this checkout at the same time. Keep scratch files and build output out of the source tree, leave the checkout clean, and never stop a process you did not start. A build may wait for the other reviewer's build. If submission reports that the checkout is not clean, check git status, wait for the other reviewer to clean up and submit again.",
         "Follow the shared evidence and severity standards. Medium requires a demonstrated defect: give the concrete trigger in mechanism, consequence in description and supporting evidence in evidence. Optional improvements are low. Leave resolution unset for a newly reported defect: a proposed fix is not a resolution. Use resolution only for a concern verified fixed or otherwise supported as resolved. Preserve finding IDs and supported dispositions; reopening a disposed concern requires new evidence and an explanation of why its disposition no longer holds. Historical evidence is not current approval. Follow AGENTS.md focused-test selection; do not run unfiltered full suites.",
         "Use the original issue and supported user workflows as the boundary. Group variants of one root cause and check them together. Stop once these obligations and direct regressions are covered. Do not turn adjacent subsystems, speculative combinations or unrelated pre-existing defects into new requirements. Preserve concrete regressions even when the symptom is in a caller.",
         continuity?.scope?.kind === "delta"
@@ -1058,7 +1187,7 @@ async function validateResultFreshness(
       "Agenda requirements changed while the pane task ran; its result is stale",
     );
   }
-  if (stateDigest(current) !== taskBeforeDigest(task)) {
+  if (stateDigest(current) !== taskImportDigest(task)) {
     throw new Error(
       "Lifecycle changed while the pane task ran; inspect its result before recording new evidence",
     );
@@ -1152,9 +1281,13 @@ async function applyResult(
   const projection = event == null
     ? undefined
     : z.object({ action: z.string(), state: StateSchema }).parse(event);
+  // A parallel UX receipt predates the technical result it is applied to.
+  const importedDigest = task.importDigest
+    ? task.nextDigest
+    : stateDigest(receipt.next);
   const projected = projection?.action === `agent_${task.role}_${task.id}` &&
-    canonical(projection.state) === canonical(receipt.next) &&
-    canonical(current) === canonical(receipt.next);
+    stateDigest(projection.state) === importedDigest &&
+    stateDigest(current) === importedDigest;
   if (
     task.status === "applying" && task.evidence &&
     canonical(taskReceipt(task.evidence)) === canonical(taskReceipt(receipt)) &&
@@ -1170,19 +1303,23 @@ async function applyResult(
     evidenceCommit(task, receipt),
   );
   // The receipt's state is saved as the lifecycle state; the task names it.
+  const next = task.importDigest && receipt.payload.role === "review_ux"
+    ? transition(current, "review_ux", receipt.payload.evidence)
+    : receipt.next;
   const { next: _legacyNext, ...pending } = task;
   const applying: Task = {
     ...pending,
     status: "applying",
-    nextDigest: stateDigest(receipt.next),
+    nextDigest: stateDigest(next),
     evidence: taskReceipt(receipt),
     ...(message === undefined ? {} : { message }),
   };
   await saveTask(context, applying);
+  await bindParallelReview(context, task, stateDigest(next));
   const handles = await saveState(
     context,
     `agent_${task.role}_${task.id}`,
-    receipt.next,
+    next,
     eventName,
   );
   handles.dataHandles.push(
@@ -1243,6 +1380,8 @@ export async function prepareTask(
   dependencies: IssueAgentDependencies,
   allowCompleted = false,
   expectedReviewHead?: string,
+  // The technical assignment's baseline, for a UX review that runs beside it.
+  besideBaseline?: z.infer<typeof GitBaseline>,
 ): Promise<HydratedTask> {
   if (
     state.closeout?.authorizedRequest &&
@@ -1364,7 +1503,7 @@ export async function prepareTask(
       );
     }
     if (
-      args.role === "review_ux" &&
+      args.role === "review_ux" && !(besideBaseline && !state.codeReview) &&
       (!state.codeReview || reviewedHead(state) !== commit ||
         state.implementation.head !== commit ||
         state.codeReview.planVersion !== state.plan.version)
@@ -1450,6 +1589,7 @@ export async function prepareTask(
     if (expectedReviewHead) {
       requireReviewCheckout(repo, state.implementation, expectedReviewHead);
     }
+    const technicalBaseline = state.codeReview?.baseline ?? besideBaseline;
     baseline = GitBaseline.parse(
       await dependencies.gitOperation(context, {
         action: "review-context",
@@ -1464,13 +1604,13 @@ export async function prepareTask(
             ),
           }
           : {}),
-        ...(args.role === "review_ux" && state.codeReview?.baseline &&
+        ...(args.role === "review_ux" && technicalBaseline &&
             !state.reviewReplay
-          ? { baseline: baselineIdentity(state.codeReview.baseline) }
+          ? { baseline: baselineIdentity(technicalBaseline) }
           : {}),
       }, `review-baseline-${identity.id}`),
     );
-    if (args.role === "review_ux" && !state.codeReview?.baseline) {
+    if (args.role === "review_ux" && !technicalBaseline) {
       baseline.limitations.push(
         "Legacy technical review has no captured baseline. Equivalence cannot be established; UX reviews the complete currently captured feature scope without retroactive technical reinvestigation.",
       );
@@ -1778,6 +1918,86 @@ async function promptWorker(
   }
 }
 
+/** Launches the saved task's worker or observes it again, without importing. */
+async function observeWorker(
+  context: IssueAgentContext,
+  task: Task,
+  dependencies: IssueAgentDependencies,
+  recover: boolean,
+) {
+  if (task.submission) {
+    await dependencies.submissionPreflight(context);
+    await evidenceOperation(context, task, "open", {
+      assignment: await taskAssignment(context, task),
+    });
+  }
+  if (!task.config.control) {
+    const child = recover ? await childState(context, task) : undefined;
+    if (!child || child.phase === "preflight") {
+      throw new Error(
+        "Legacy unlaunched lifecycle worker requires a restart with control identity",
+      );
+    }
+  }
+  // A controller can lose its response after the child saved completion. Read
+  // durable state first; applyResult still validates the result and receipt.
+  if (recover && task.submission) {
+    const receipt = await context.dataRepository.getContent(
+      "@yinz/issue-evidence",
+      task.submission.behaviorName,
+      "submission",
+    );
+    const accepted = receipt && SubmissionSchema.parse(
+          JSON.parse(new TextDecoder().decode(receipt)),
+        ).status === "accepted";
+    const bytes = await context.dataRepository.getContent(
+      "@yinz/agent",
+      task.behaviorName,
+      "state",
+    );
+    if (accepted && !bytes) {
+      throw new Error(
+        "Accepted evidence has no durable original worker state; inspect the original child and submission before recovery, do not launch or resend",
+      );
+    }
+    if (accepted && bytes) {
+      const child = await childState(context, task);
+      if (child.phase === "completed") return;
+    }
+  }
+  // Contracts 1 and 2 never publish: their saved prompts carry everything.
+  if (task.contractVersion === 3 && !task.assignmentFiles) {
+    throw new Error(
+      "Contract-3 task has no assignment files; inspect, then explicitly restart the worker",
+    );
+  }
+  const continuing = recover && task.continuation;
+  await promptWorker(context, task, dependencies, {
+    modelType: "@yinz/agent",
+    name: task.behaviorName,
+    method: continuing ? "continue" : recover ? "recover" : "run",
+    arguments: continuing
+      ? { id: continuing.id, prompt: continuing.prompt }
+      : { ...task.config, prompt: task.prompt },
+  });
+}
+
+/**
+ * Observes the parallel UX review until its evidence is ready to import. It
+ * writes no issue record, because the technical review may be importing.
+ */
+export async function observeParallelReview(
+  context: IssueAgentContext,
+  task: Task,
+  dependencies: IssueAgentDependencies,
+  recover: boolean,
+) {
+  await observeWorker(context, task, dependencies, recover);
+  await acceptedEvidence(context, task);
+  await completedResult(context, task);
+  return { dataHandles: [] };
+}
+
 export async function runTask(
   context: IssueAgentContext,
   task: Task,
@@ -1790,63 +2010,7 @@ export async function runTask(
   await saveTask(context, task);
   await dependencies.reportAgendaStatus(context, "in-progress");
   try {
-    if (task.submission) {
-      await dependencies.submissionPreflight(context);
-      await evidenceOperation(context, task, "open", {
-        assignment: await taskAssignment(context, task),
-      });
-    }
-    if (!task.config.control) {
-      const child = recover ? await childState(context, task) : undefined;
-      if (!child || child.phase === "preflight") {
-        throw new Error(
-          "Legacy unlaunched lifecycle worker requires a restart with control identity",
-        );
-      }
-    }
-    // A controller can lose its response after the child saved completion. Read
-    // durable state first; applyResult still validates the result and receipt.
-    if (recover && task.submission) {
-      const receipt = await context.dataRepository.getContent(
-        "@yinz/issue-evidence",
-        task.submission.behaviorName,
-        "submission",
-      );
-      const accepted = receipt && SubmissionSchema.parse(
-            JSON.parse(new TextDecoder().decode(receipt)),
-          ).status === "accepted";
-      const bytes = await context.dataRepository.getContent(
-        "@yinz/agent",
-        task.behaviorName,
-        "state",
-      );
-      if (accepted && !bytes) {
-        throw new Error(
-          "Accepted evidence has no durable original worker state; inspect the original child and submission before recovery, do not launch or resend",
-        );
-      }
-      if (accepted && bytes) {
-        const child = await childState(context, task);
-        if (child.phase === "completed") {
-          return await applyResult(context, task, dependencies);
-        }
-      }
-    }
-    // Contracts 1 and 2 never publish: their saved prompts carry everything.
-    if (task.contractVersion === 3 && !task.assignmentFiles) {
-      throw new Error(
-        "Contract-3 task has no assignment files; inspect, then explicitly restart the worker",
-      );
-    }
-    const continuing = recover && task.continuation;
-    await promptWorker(context, task, dependencies, {
-      modelType: "@yinz/agent",
-      name: task.behaviorName,
-      method: continuing ? "continue" : recover ? "recover" : "run",
-      arguments: continuing
-        ? { id: continuing.id, prompt: continuing.prompt }
-        : { ...task.config, prompt: task.prompt },
-    });
+    await observeWorker(context, task, dependencies, recover);
     return await applyResult(context, task, dependencies);
   } catch (error) {
     const saved = AgentTaskSchema.parse(
@@ -1906,6 +2070,7 @@ export async function finishRecovery(
       ),
     );
   }
+  handles.push(...await retireParallelReview(context, recovery.id));
   await dependencies.reopenAgenda(recovery.next.issue);
   handles.push(
     ...(await saveState(
@@ -2105,7 +2270,7 @@ async function finishDiscard(context: IssueAgentContext, task: Task) {
   const current = await loadState(context);
   if (
     task.status === "completed" ||
-    stateDigest(current) !== taskBeforeDigest(task)
+    stateDigest(current) !== taskImportDigest(task)
   ) {
     throw new Error(
       "Pane evidence may already be applied; cannot finish pending discard",
@@ -2231,7 +2396,7 @@ export function createAgentMethods(
               : runDirectTask(context, task, dependencies, true);
           }
           const current = await loadState(context);
-          if (stateDigest(current) !== taskBeforeDigest(task)) {
+          if (stateDigest(current) !== taskImportDigest(task)) {
             throw new Error(
               "Lifecycle changed; cannot continue a stale submission assignment",
             );
@@ -2533,12 +2698,15 @@ export function createAgentMethods(
             ].join("\n"));
           }
           const current = await loadState(context);
-          if (stateDigest(current) !== taskBeforeDigest(task)) {
+          if (stateDigest(current) !== taskImportDigest(task)) {
             const now = current as Record<string, unknown>;
-            const before = await withBefore(context, task).then(
-              (hydrated) => hydrated.before as Record<string, unknown>,
-              () => undefined,
-            );
+            // A parallel UX review's snapshot predates the technical result.
+            const before = task.importDigest
+              ? undefined
+              : await withBefore(context, task).then(
+                (hydrated) => hydrated.before as Record<string, unknown>,
+                () => undefined,
+              );
             // Digests are canonical, so a mismatch always names a changed field.
             const changed = before
               ? [

@@ -208,6 +208,10 @@ prior attempts. Never reuse standing instructions as a fresh selection.
   `restart-agent` for `implement_review_fixes` preserves selection. Legacy
   `plan_review_fixes` cannot restart. If eligible, discard it on request and
   run `drive`. Let the reviewer correct unsupported delta comparisons.
+- A [parallel UX review](../../../../docs/ISSUE_LIFECYCLE.md#parallel-reviews)
+  becomes recoverable once it is the current task. Resolve a blocked technical
+  review first, then `drive`. Discarding the technical task keeps the UX review.
+  Rollback and restart supersede it.
 - A new technical review clears UX. Rollback to `review_code` clears both
   reviews. `review_ux` retains matching technical evidence and HEAD but clears
   downstream gates. `ready` retains both reviews and same-commit verification.

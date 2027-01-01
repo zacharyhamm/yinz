@@ -82,7 +82,7 @@ and follow [recovery](references/recovery.md#inspect-the-blocker).
 | `triaging`, `classified` | Finish any saved triage task and enter planning. |
 | `planning` | Draft the plan. One reviewer corrects it and selects checks. |
 | `approved` | Prepare the claimed worktree and branch. |
-| `implementing` | Commit, probe for conflicts, run technical and UX reviews, handle findings and verify. Adopted commits enter review directly. |
+| `implementing` | Commit, probe for conflicts, run technical and UX reviews in parallel, handle findings and verify. Adopted commits enter review directly. |
 | `ready` | Wait in the merge queue, rebase, run the authorized gate and fast-forward local `main`. |
 | `merged` | Record the outcome, file follow-ups and close the Agenda item. |
 | `done` | Present completion. Clean up only on request. |
@@ -133,7 +133,8 @@ the source for blockers at either planning handoff.
 
 Separate visible [technical and UX reviewers](references/review.md)
 apply the [review dimensions](references/dimensions.md) to the same commit or
-proven clean replay. Present assessed UX paths and limits. For each pending
+proven clean replay. They [run in parallel](../../../docs/ISSUE_LIFECYCLE.md#parallel-reviews)
+in two panes, and the technical result is imported first. Present assessed UX paths and limits. For each pending
 finding show role, ID, severity, evidence, proposed fix and previous attempts.
 
 - Medium and higher findings need a decision. Pass `--repair ROLE/ID` or

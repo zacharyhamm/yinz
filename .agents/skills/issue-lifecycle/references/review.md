@@ -21,6 +21,10 @@ deferred plan findings. Apply the relevant [Yinz dimensions](dimensions.md).
   tasks and source locations, and `limitations` (possibly empty). Explain a
   no-impact judgment even if no UI files changed.
 
+Both reviewers may work in the same checkout at once. Leave tracked files,
+HEAD and the branch unchanged. Judge your role independently, without waiting
+for or reading the other review.
+
 Group variants of one root cause. Each finding needs a trigger in `mechanism`,
 a consequence in `description` and concrete source locations or observed
 behavior in `evidence`. For UX identify the affected user and interaction.

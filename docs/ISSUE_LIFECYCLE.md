@@ -157,8 +157,8 @@ these settings for future launches. Existing tasks, reserved revisions and
 
 ## Stages and evidence
 
-A new issue goes from plan to approval, implementation, technical and UX
-review, verification, merge and completion. Each `drive` resumes pending work
+A new issue goes from plan to approval, implementation, [parallel technical
+and UX review](#parallel-reviews), verification, merge and completion. Each `drive` resumes pending work
 first. It prints evidence and the next command on stderr and a JSON handoff
 on stdout. The handoff binds state, plan or commit, reviews, recovery and
 assignments. A changed binding invalidates it.
@@ -247,7 +247,8 @@ ID before sending. Missing `prompt_delivery` means unknown. The first
 prompt write, including a typed prefix, sets `started` even if it fails.
 Draft clearing and preparation markers don't count.
 
-An unresolved task blocks mutations and a second worker. Run worker commands
+An unresolved task blocks mutations and a second worker, except the
+[UX review beside a technical one](#parallel-reviews). Run worker commands
 in the foreground. Wait for the same conversation to settle before cleanup.
 Retry cleanup independently. Leave blocked, failed and superseded panes
 visible. See [recovery](../.agents/skills/issue-lifecycle/references/recovery.md#unresolved-tasks).
@@ -475,6 +476,7 @@ invocation. Elapsed time alone never makes a task stale.
 
 `status` reads durable records even while `drive` holds the issue lock.
 `workerObservation` and `diagnostics` identify inconsistent runs.
+`parallelReview` reports the same for a UX review beside the current task.
 `taskRecovery` recommends a command and reports alternatives, eligibility,
 required authorization and the last error. Commands recheck their conditions.
 Status never imports evidence or rewrites runs.
@@ -506,13 +508,33 @@ issue HEAD and a summary.
 ### Separate implementation reviews
 
 Technical review checks the change, callers, tests and each plan step.
-Independent UX review follows even if technical review found defects.
+Independent UX review runs even if technical review finds defects.
 It must explain affected paths and limitations even for no material impact.
 Apply the [review dimensions](../.agents/skills/issue-lifecycle/references/dimensions.md).
 
 Both reviews must cover the same commit or a proven replay. Replacing the
 technical review invalidates UX. UX rollback keeps matching technical evidence.
 Ready-only rollback keeps both reviews and same-commit verification.
+
+#### Parallel reviews
+
+`drive` starts both reviewers of a commit together, each in its own pane, from
+the same lifecycle state and `main` baseline. Neither sees the other's result.
+
+- The technical review is the current task. The UX review waits in
+  `parallel-review`, where its worker can submit evidence at any time.
+- `drive` imports the technical result first. It then makes the UX review the
+  current task and imports that. Recovery commands act only on the current task.
+- If technical review blocks, `drive` publishes its handoff at once. The
+  command returns when the current UX wait ends, at most one `timeoutSeconds`
+  later. The UX worker keeps running. The handoff's `parallelRef` and
+  `status.parallelReview` identify it.
+- Discarding the technical task keeps the UX review for the next technical
+  review of that commit. Rollback and restart supersede it, archive it as
+  `agent-task-<id>`, leave its pane open and refuse its later evidence.
+- UX review runs alone when only it is missing. It also follows technical
+  review when a repair after failed verification or CI gives the roles
+  different delta bases.
 
 #### Review rounds
 
@@ -525,7 +547,7 @@ for `ready`.
 
 One `implement_review_fixes` worker repairs selected findings directly.
 Its checks join the approved checks under unique log IDs. Restart preserves
-scope. Both roles review the delta, technical first. Each role compares
+scope. Both roles review the delta in parallel. Each role compares
 against its last reviewed commit or clean replay.
 
 - `scope` binds the base, changed paths and prior obligations. Failed gates
@@ -586,7 +608,7 @@ attribution. A persistent finding alone cannot date its cause.
 
 After pending tasks, `drive` reads the current probe policy before each new
 technical review. It compares clean issue HEAD with local `main`. Resuming
-a dispatched review and starting UX review skip the probe.
+a dispatched review and starting UX review alone skip the probe.
 
 - A conflict blocks before reviews or verification. The handoff names both
   commits and up to 20 JSON-escaped paths from the first conflict. See
@@ -961,6 +983,9 @@ State comparisons use canonical digests (sorted keys, SHA-256).
 - `agent-task` keeps `beforeDigest`, then `nextDigest` and the accepted
   receipt during import. The evidence submission retains the original
   assignment state once.
+- `parallel-review` holds a [UX review](#parallel-reviews) until it becomes
+  `agent-task`, then is empty. Its `importDigest` names the state that includes
+  the technical result.
 - `driver` keeps compact implementation and revision tasks. A handoff
   carries `stateDigest`, a `lifecycle` summary, `assignmentRef` and
   `implementationRef`.

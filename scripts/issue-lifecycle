@@ -17,7 +17,9 @@ from issue_lifecycle.agent import is_plugin_kind, require_prompt_kind, resolve_a
 from issue_lifecycle.decisions import (
     CHAINED, InputError, auto_merge_allowed, build_inputs, check_chain_flags, continue_to_gate,
 )
-from issue_lifecycle.observations import compact_submission, diagnose, task_recovery
+from issue_lifecycle.observations import (
+    compact_submission, diagnose, diagnose_parallel, parallel_review, task_recovery,
+)
 from issue_lifecycle.legacy_merge_bootstrap import PIN, bootstrap_status, swamp_routes, verify_pin, git as bootstrap_git
 
 
@@ -317,7 +319,7 @@ def main():
     tail = ["--repo-dir", str(control), "--no-telemetry"]
     if args.command == "status":
         result = subprocess.run([
-            "swamp", "data", "query", f"modelName == {json.dumps(name)} && (name == 'state' || name == 'agent-task' || name == 'recovery' || name == 'driver' || name == 'handoff')",
+            "swamp", "data", "query", f"modelName == {json.dumps(name)} && (name == 'state' || name == 'agent-task' || name == 'parallel-review' || name == 'recovery' || name == 'driver' || name == 'handoff')",
             "--select", "content", "--json", *tail,
         ], cwd=control, env=env, capture_output=True, text=True)
         if result.returncode:
@@ -355,6 +357,16 @@ def main():
         # Advisory: every method it names re-verifies its own conditions.
         document["taskRecovery"] = task_recovery(state, task, child, submission, rollback, document["diagnostics"])
         document["workerObservation"] = child
+        beside = parallel_review(document["results"], task)
+        if beside:
+            evidence = beside.get("submission") and compact_submission(
+                query_resource(beside["submission"]["behaviorName"], "submission", tail, control, env))
+            worker = query_resource(beside["behaviorName"], "state", tail, control, env)
+            document["parallelReview"] = {
+                "taskId": beside["id"], "role": beside["role"], "behaviorName": beside["behaviorName"],
+                "submission": evidence, "workerObservation": worker,
+                "diagnostics": diagnose_parallel(name, state, beside, worker, evidence),
+            }
         if pin:
             document["bootstrap"] = bootstrap_status(
                 Path(pin["common"]) / "yinz-lifecycle", f"{workspace}/{args.item}", manifest,

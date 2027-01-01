@@ -19,6 +19,7 @@ import {
   defaultDependencies,
   type IssueAgentContext,
   type IssueAgentDependencies,
+  ParallelReviewSchema,
   RecoverySchema,
   requireReviewCheckout,
 } from "./_lib/issue_agents.ts";
@@ -372,7 +373,7 @@ export function createRepairMethod(dependencies = defaultDependencies) {
 /** Local behavior; the issue's state and every decision are versioned Swamp data. */
 export const behavior = {
   type: "@yinz/issue-lifecycle",
-  version: "2026.12.26.1",
+  version: "2027.01.01.1",
   globalArguments: GlobalArgsSchema,
   resources: {
     rounds: {
@@ -407,6 +408,13 @@ export const behavior = {
       description:
         "Current pane assignment and its acknowledged typed Swamp evidence",
       schema: AgentTaskSchema,
+      lifetime: "infinite",
+      garbageCollection: 1000,
+    },
+    "parallel-review": {
+      description:
+        "UX review running beside the technical review in agent-task; empty otherwise",
+      schema: ParallelReviewSchema,
       lifetime: "infinite",
       garbageCollection: 1000,
     },

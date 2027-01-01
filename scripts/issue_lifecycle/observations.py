@@ -36,11 +36,16 @@ def compact_submission(submission):
 
 
 def dispatched_unchanged(state, task):
-    """Whether the lifecycle still equals the state the task was dispatched against."""
+    """Whether the lifecycle still equals the state the task's result applies to.
+
+    That is the state it was dispatched against, except for a UX review that ran
+    beside the technical one: its result applies after the technical import.
+    """
     if state is None:
         return False
-    if task.get("beforeDigest"):
-        return state_digest(state) == task["beforeDigest"]
+    expected = task.get("importDigest") or task.get("beforeDigest")
+    if expected:
+        return state_digest(state) == expected
     return json.dumps(state, sort_keys=True) == json.dumps(task.get("before"), sort_keys=True)
 
 
@@ -110,6 +115,23 @@ def diagnose(name, state, task, child, submission, runs):
                                 "identity": identity,
                                 "message": "Workflow remains recorded running although this issue is done; controller liveness is unknown.",
                                 "action": f"Inspect swamp workflow history get {run.get('runId')} --json and controller run diagnostics; leave historical status unchanged."})
+    return diagnostics
+
+
+def parallel_review(records, task):
+    """The UX review running beside the technical one, or None once it is the current task."""
+    # A rollback record also embeds a task, among other fields.
+    beside = next((record["task"] for record in records if set(record) == {"task"}), None)
+    return None if beside is None or beside.get("id") == (task or {}).get("id") else beside
+
+
+def diagnose_parallel(name, state, task, child, submission):
+    """Diagnose a parallel UX review. Recovery methods act only on the current task."""
+    diagnostics = diagnose(name, state, task, child, submission, [])
+    for entry in diagnostics:
+        if entry["code"] not in IDENTITY_CODES:
+            entry["action"] = ("Run drive; it observes this review beside the technical one, then makes it the "
+                               "current task. Recovery methods apply to it from then on.")
     return diagnostics
 
 

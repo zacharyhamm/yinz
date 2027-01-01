@@ -10,6 +10,7 @@ import { z } from "npm:zod@4.6.7";
 import {
   abortableSleep,
   acceptedEvidence,
+  advanceParallelReview,
   AgentInputSchema,
   AgentTaskSchema,
   childState,
@@ -18,11 +19,16 @@ import {
   implementationEvidence,
   type IssueAgentContext,
   type IssueAgentDependencies,
+  observeParallelReview,
+  parallelReview,
   persistedTask,
   prepareTask,
   RecoverySchema,
   requireReviewCheckout,
+  reserveParallelReview,
   resumeTask,
+  retireParallelReview,
+  reviewsTogether,
   runTask,
   taskBeforeDigest,
   taskNextDigest,
@@ -292,6 +298,8 @@ export const HandoffSchema = z.object({
   stateDigest: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   lifecycle: LifecycleSummarySchema.optional(),
   assignmentRef: AssignmentRefSchema.optional(),
+  // The UX review still running beside the technical review in assignmentRef.
+  parallelRef: AssignmentRefSchema.optional(),
   implementationRef: ImplementationRefSchema.optional(),
   // Legacy embedded records.
   state: StateSchema.optional(),
@@ -855,6 +863,11 @@ function present(
       `Worker: ${handoff.assignmentRef.role}, task ${handoff.assignmentRef.id}, behavior ${handoff.assignmentRef.behaviorName}`,
     );
   }
+  if (handoff.parallelRef) {
+    lines.push(
+      `Parallel worker: ${handoff.parallelRef.role}, task ${handoff.parallelRef.id}, behavior ${handoff.parallelRef.behaviorName}. It keeps reviewing this commit and can still submit. drive imports its evidence after the technical review. A rollback or restart discards it.`,
+    );
+  }
   lines.push(
     "The controlling agent must collect and present this result before ending its turn.",
     nextStep(handoff, state, bootstrap, automaticRounds),
@@ -971,6 +984,8 @@ async function settle(
   expected: Task,
   first: () => Promise<{ dataHandles: Handle[] }>,
   onTimeout: (task: Task) => Promise<{ dataHandles: Handle[] } | undefined>,
+  // The parallel review lives outside agent-task and is observed in its own way.
+  observeAgain?: () => Promise<{ dataHandles: Handle[] }>,
 ) {
   let attempt = first;
   while (true) {
@@ -979,7 +994,9 @@ async function settle(
       return;
     } catch (error) {
       context.signal.throwIfAborted();
-      const raw = await context.readResource("agent-task").catch(() => null);
+      const raw = observeAgain
+        ? expected
+        : await context.readResource("agent-task").catch(() => null);
       const parsed = AgentTaskSchema.safeParse(raw);
       // runTask can fail before saving its task; never judge the previous one.
       const current = parsed.success && parsed.data.id === expected.id
@@ -1028,7 +1045,7 @@ async function settle(
           context.signal,
         );
       }
-      attempt = () => resumeTask(context, dependencies);
+      attempt = observeAgain ?? (() => resumeTask(context, dependencies));
     }
   }
 }
@@ -1403,6 +1420,14 @@ async function drive(
       : RecoverySchema.parse(rawRecovery);
     const raw = await context.readResource("handoff");
     const cached = raw == null ? undefined : HandoffSchema.parse(raw);
+    const beside = await parallelReview(context);
+    const parallelRef = beside && beside.id !== assignment?.id
+      ? {
+        id: beside.id,
+        role: beside.role,
+        behaviorName: beside.behaviorName,
+      }
+      : undefined;
     const implementation = driver.implementation &&
       await currentImplementation(context, driver.implementation, state);
     const delivered = implementation && implementationEvidence(implementation);
@@ -1419,6 +1444,7 @@ async function drive(
       cached.decision === decision && cached.reason === reason &&
       handoffMatchesState(cached, state) && !cached.state &&
       handoffAssignmentId(cached) === assignment?.id &&
+      cached.parallelRef?.id === parallelRef?.id &&
       cached.recoveryId === recovery?.id &&
       JSON.stringify(cached.implementationRef) ===
         JSON.stringify(implementationRef)
@@ -1451,6 +1477,7 @@ async function drive(
             },
           }
           : {}),
+        ...(parallelRef ? { parallelRef } : {}),
         ...(implementationRef ? { implementationRef } : {}),
         ...(recovery ? { recoveryId: recovery.id } : {}),
         ...(decision === "authorize_plan_revision"
@@ -1532,6 +1559,101 @@ async function drive(
     driver = { ...driver, backgroundStall: stall };
     handles.push(await context.writeResource("driver", "driver", driver));
     return await handoff("blocked", backgroundStallReason(stall), {}, true);
+  }
+
+  // The UX review this invocation observes while the technical review runs.
+  let beside: {
+    id: string;
+    waiting: boolean;
+    stop: () => void;
+    done: Promise<void>;
+  } | undefined;
+  /**
+   * Observes the UX reviewer alongside the technical one. A failure is only
+   * logged: once the review moves to agent-task, drive observes it again and
+   * hands over the same failure with its recovery commands.
+   */
+  function observeBeside(reviewer: Task, recover: boolean) {
+    if (beside?.id === reviewer.id) return;
+    let stopped = false;
+    const observe = (again: boolean) => () =>
+      observeParallelReview(context, reviewer, dependencies, again);
+    const done = settle(
+      context,
+      dependencies,
+      budget,
+      handles,
+      reviewer,
+      observe(recover),
+      () => Promise.resolve(stopped ? { dataHandles: [] } : undefined),
+      observe(true),
+    ).then(() => {}, (error) => {
+      if (context.signal.aborted) return;
+      context.logger.info(
+        "Parallel UX review {task} needs attention after the technical review: {error}",
+        {
+          task: reviewer.id,
+          error: error instanceof Error ? error.message : String(error),
+        },
+      );
+    });
+    const observed = {
+      id: reviewer.id,
+      waiting: true,
+      stop: () => {
+        stopped = true;
+      },
+      done: done.finally(() => {
+        observed.waiting = false;
+      }),
+    };
+    beside = observed;
+  }
+  /** Stops renewing the UX observation and waits for the current one to end. */
+  async function stopBeside() {
+    const observed = beside;
+    beside = undefined;
+    if (!observed) return;
+    observed.stop();
+    if (observed.waiting && !context.signal.aborted) {
+      context.logger.info(
+        "Waiting for the current observation of parallel UX review {task} to end, at most {seconds}s",
+        { task: observed.id, seconds: driver.agent?.timeoutSeconds },
+      );
+    }
+    await observed.done;
+  }
+  /** The UX review to run beside this technical one, if their scopes allow it. */
+  async function reviewerBeside(
+    technical: Task,
+    state: LifecycleState,
+    head: string | undefined,
+  ) {
+    const waiting = await parallelReview(context);
+    if (waiting && reviewsTogether(state, technical, waiting)) {
+      return { task: waiting, recover: true };
+    }
+    if (waiting) {
+      handles.push(...await retireParallelReview(context, technical.id));
+      context.logger.info(
+        "Parallel UX review {task} covers a different commit or base. Inspect and close its pane; its evidence can no longer be imported",
+        { task: waiting.id },
+      );
+    }
+    const baseline = technical.continuity?.baseline;
+    if (!baseline) return undefined;
+    const next = await prepareTask(
+      context,
+      { ...driver.agent!, role: "review_ux" },
+      state,
+      dependencies,
+      false,
+      head,
+      baseline,
+    );
+    if (!reviewsTogether(state, technical, next)) return undefined;
+    handles.push(await reserveParallelReview(context, next));
+    return { task: next, recover: false };
   }
 
   try {
@@ -1810,6 +1932,10 @@ async function drive(
       ) {
         driver = { ...driver, assignmentId: assignment.id };
         handles.push(await context.writeResource("driver", "driver", driver));
+        const reviewer = assignment.role === "review_code"
+          ? await parallelReview(context)
+          : undefined;
+        if (reviewer) observeBeside(reviewer, true);
         const stalled = await settle(
           context,
           dependencies,
@@ -1824,6 +1950,14 @@ async function drive(
       }
 
       const state = await loadState(context);
+      // The technical review is settled. Let the current UX wait end, then
+      // continue in the task slot.
+      await stopBeside();
+      const advanced = await advanceParallelReview(context, state);
+      if (advanced.length) {
+        handles.push(...advanced);
+        continue;
+      }
       // Automatic completion can complete the Agenda item and stop before
       // saving `done`; completeAgenda is idempotent, so a merged issue may
       // already be completed in Agenda.
@@ -2299,8 +2433,12 @@ async function drive(
           expectedReviewHead,
         );
       }
+      const reviewer = role === "review_code"
+        ? await reviewerBeside(next, state, expectedReviewHead)
+        : undefined;
       driver = { ...driver, assignmentId: next.id };
       handles.push(await context.writeResource("driver", "driver", driver));
+      if (reviewer) observeBeside(reviewer.task, reviewer.recover);
       const stalled = await settle(
         context,
         dependencies,
@@ -2318,6 +2456,10 @@ async function drive(
       "blocked",
       error instanceof Error ? error.message : String(error),
     );
+  } finally {
+    // The handoff is already published. Swamp cannot end a nested observation
+    // early, so leave its reviewer working and wait out the current one.
+    await stopBeside();
   }
 }
 

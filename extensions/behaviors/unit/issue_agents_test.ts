@@ -25,6 +25,7 @@ import {
   type IssueAgentContext,
   type IssueAgentDependencies,
   RecoverySchema,
+  reviewsTogether,
   saveSnapshot,
   snapshotName,
   taskPrompt,
@@ -103,6 +104,12 @@ function taskView(
   assert(snapshot, `no saved snapshot for task ${task.id}`);
   return { ...task, before: StateSchema.parse(snapshot) };
 }
+type WorkerRunner = (
+  args: string[],
+  stdin: string | undefined,
+  signal: AbortSignal | undefined,
+  task: TaskView,
+) => ReturnType<YinzRunner>;
 type Store = {
   resources: Map<string, unknown>;
   files: Map<string, Uint8Array>;
@@ -152,10 +159,10 @@ function taskOfCall(
   return AgentTaskSchema.parse(write.value);
 }
 
-function withUx(state: LifecycleState): LifecycleState {
-  return transition(state, "review_ux", {
+function uxEvidence(state: LifecycleState, commit?: string) {
+  return {
     planVersion: state.plan!.version,
-    commit: state.implementation!.head,
+    commit,
     assessment: {
       impact: "no_material_impact",
       summary: "Fixture caller behavior and command output remain unchanged.",
@@ -163,7 +170,14 @@ function withUx(state: LifecycleState): LifecycleState {
       limitations: ["Source-based fixture assessment"],
     },
     findings: [],
-  });
+  };
+}
+function withUx(state: LifecycleState): LifecycleState {
+  return transition(
+    state,
+    "review_ux",
+    uxEvidence(state, state.implementation!.head),
+  );
 }
 
 function assert(
@@ -280,7 +294,40 @@ function harness(
   const calls: Parameters<IssueAgentContext["runModel"]>[0][] = [];
   let serial = 0;
   let childBehavior: string | undefined;
+  // Records of a worker that is not (yet) the one in agent-task.
+  const besideChildren = new Map<
+    string,
+    Map<string, Record<string, unknown>>
+  >();
   let issueLocked = false;
+  /** Both task slots, the parallel UX review last. */
+  function savedTasks() {
+    const beside = resources.get("parallel-review") as
+      | { task?: unknown }
+      | undefined;
+    return [resources.get("agent-task"), beside?.task].filter((raw) =>
+      raw != null
+    ).map((raw) => AgentTaskSchema.parse(raw));
+  }
+  function taskOfWorker(name: string | undefined) {
+    const tasks = savedTasks();
+    const task = name === undefined
+      ? tasks[0]
+      : tasks.find((saved) => saved.behaviorName === name);
+    assert(task, `no saved task for worker ${name}`);
+    return task;
+  }
+  /** One worker's durable records; a promoted review's move to `child`. */
+  function workerRecords(name: string | undefined) {
+    if (name === undefined || name === childBehavior) return child;
+    const beside = besideChildren.get(name);
+    if (!beside || taskOfWorker(name).id !== savedTasks()[0].id) return beside;
+    child.clear();
+    for (const [key, value] of beside) child.set(key, value);
+    besideChildren.delete(name);
+    childBehavior = name;
+    return child;
+  }
   const controls = {
     failEvidenceOpen: false,
     failEvidenceSupersede: false,
@@ -358,7 +405,8 @@ function harness(
     deltaPaths: undefined as string[] | undefined,
     // The feature diff body review-context captures.
     featureDiff: "fixture full feature diff",
-    agentRunner: undefined as YinzRunner | undefined,
+    // Receives the task of the pane it runs for.
+    agentRunner: undefined as WorkerRunner | undefined,
     agentId: () => "submission-1",
     agendaReads: 0,
     workStatuses: [] as string[],
@@ -369,6 +417,10 @@ function harness(
     // Each entry replaces one successful control-pane listing.
     placementFailures: [] as { code: number; stdout: string; stderr: string }[],
     afterRun: () => {},
+    // Runs as a worker call starts, so tests can hold one reviewer.
+    beforeWorker: undefined as
+      | ((task: TaskView, method: string) => Promise<void> | void)
+      | undefined,
     // Every published contract-3 task, in call order.
     publishCalls: [] as ReturnType<typeof AgentTaskSchema.parse>[],
     failPublish: undefined as string | undefined,
@@ -442,11 +494,8 @@ function harness(
           value = resources.get(resource);
         } else {
           equal(type, "@yinz/agent");
-          equal(
-            name,
-            AgentTaskSchema.parse(resources.get("agent-task")).behaviorName,
-          );
-          value = name === childBehavior ? child.get(resource) : undefined;
+          taskOfWorker(name);
+          value = workerRecords(name)?.get(resource);
         }
         return Promise.resolve(
           value == null
@@ -478,8 +527,11 @@ function harness(
         } else throw new Error(`Unexpected evidence method: ${request.method}`);
         return { ok: true };
       }
+      const worker = request.name ?? request.definition;
       if (request.method === "cleanup") {
         const task = AgentTaskSchema.parse(resources.get("agent-task"));
+        equal(worker, task.behaviorName);
+        workerRecords(worker);
         equal(task.status, "completed");
         equal(task.cleanup, "pending");
         controls.cleanupCalls++;
@@ -515,24 +567,25 @@ function harness(
           : { ok: true };
       }
       calls.push(request);
-      const fresh = request.name !== undefined &&
-        request.name !== childBehavior;
-      if (fresh) {
+      const task = taskOfWorker(worker);
+      const fresh = request.name !== undefined && !workerRecords(request.name);
+      if (fresh && task.id === savedTasks()[0].id) {
         child.clear();
         childBehavior = request.name;
-      }
+      } else if (fresh) besideChildren.set(request.name!, new Map());
+      const records = workerRecords(worker)!;
+      await controls.beforeWorker?.(taskView(resources, task), request.method);
       if (controls.agentRunner) {
-        const task = AgentTaskSchema.parse(resources.get("agent-task"));
         const agentContext: AgentContext = {
           globalArgs: task.config,
           readResource: (name) =>
-            Promise.resolve(structuredClone(child.get(name) ?? null)),
+            Promise.resolve(structuredClone(records.get(name) ?? null)),
           writeResource: (_spec, name, value) => {
             if (name === "result" && controls.failChildResultOnce) {
               controls.failChildResultOnce = false;
               return Promise.reject(new Error("child publication interrupted"));
             }
-            child.set(name, structuredClone(value));
+            records.set(name, structuredClone(value));
             return Promise.resolve({ name });
           },
         };
@@ -564,14 +617,19 @@ function harness(
                 stderr: "",
               });
             }
-            const result = await controls.agentRunner!(args, stdin, signal);
+            const result = await controls.agentRunner!(
+              args,
+              stdin,
+              signal,
+              taskView(resources, task),
+            );
             try {
               result.stdout = JSON.stringify(
                 launchReply(args, JSON.parse(result.stdout)),
               );
             } catch { /* Preserve malformed responses. */ }
             if (args[3] === "prompt" && controls.submitEvidence) {
-              await submitEvidence();
+              await submitEvidence(task.id);
             }
             return result;
           },
@@ -581,7 +639,7 @@ function harness(
         };
         try {
           if (request.method === "run") {
-            child.clear();
+            records.clear();
             await runAgent({ prompt: task.prompt }, agentContext, dependencies);
           } else if (request.method === "continue") {
             await continueAgent(
@@ -610,7 +668,7 @@ function harness(
         if (controls.stopError) {
           return { ok: false, error: { message: controls.stopError } };
         }
-        child.set("observation", {
+        records.set("observation", {
           paneId: "terminal_7",
           outcome: controls.stopOutcome ?? "ok",
           rawResponse: "{}",
@@ -619,18 +677,19 @@ function harness(
         return { ok: true };
       }
       if (request.method === "run" || (request.method === "recover" && fresh)) {
-        const task = AgentTaskSchema.parse(resources.get("agent-task"));
         equal(request.name, task.behaviorName);
         const { prompt, ...rawConfig } = request.arguments!;
         assert(typeof prompt === "string");
         const config = AgentConfigSchema.parse(rawConfig);
         const digest = await promptDigest(prompt);
-        const evidence = controls.evidenceForRole?.(taskView(resources)) ??
+        const evidence = controls.evidenceForRole?.(
+          taskView(resources, task),
+        ) ??
           controls.evidence;
         const message = typeof evidence === "string"
           ? evidence
           : JSON.stringify(evidence);
-        child.set("state", {
+        records.set("state", {
           config,
           prompt,
           promptDigest: digest,
@@ -646,7 +705,7 @@ function harness(
           updatedAt: timestamp,
           ...controls.childPatch,
         });
-        child.set("result", {
+        records.set("result", {
           session: config.session,
           kind: config.kind,
           cwd: config.cwd,
@@ -664,7 +723,7 @@ function harness(
       if (
         controls.submitEvidence &&
         ["run", "recover", "continue"].includes(request.method)
-      ) await submitEvidence();
+      ) await submitEvidence(task.id);
       controls.afterRun();
       const runError = controls.runErrorQueue.shift() ?? controls.runError;
       return runError ? { ok: false, error: { message: runError } } : {
@@ -813,10 +872,10 @@ function harness(
       submissions.set(name, records);
     }
     const saved = records;
-    const task = AgentTaskSchema.parse(resources.get("agent-task"));
+    const task = savedTasks().find((t) => t.submission?.behaviorName === name);
     return {
       ...context,
-      repoDir: task.submission?.controlDir ?? context.repoDir,
+      repoDir: task?.submission?.controlDir ?? context.repoDir,
       definition: { name },
       readResource: (key) =>
         Promise.resolve(structuredClone(saved.get(key) ?? null)),
@@ -834,14 +893,14 @@ function harness(
       now: dependencies.now,
     });
   }
-  async function submitEvidence() {
-    const task = AgentTaskSchema.parse(resources.get("agent-task"));
-    if (!task.submission) return;
+  async function submitEvidence(id?: string) {
+    const task = savedTasks().find((t) => id === undefined || t.id === id);
+    if (!task?.submission) return;
     const input = SubmitArgsSchema.parse({
       taskId: task.id,
       assignmentDigest: task.submission.assignmentDigest,
       role: task.role,
-      evidence: controls.evidenceForRole?.(taskView(resources)) ??
+      evidence: controls.evidenceForRole?.(taskView(resources, task)) ??
         controls.evidence,
     });
     await evidenceMethods().submit.execute(
@@ -849,7 +908,20 @@ function harness(
       submissionContext(task.submission.behaviorName),
     );
   }
+  /** A worker submitting after its task left both slots. */
+  async function submitRetired(task: SavedTask, evidence: unknown) {
+    await evidenceMethods().submit.execute(
+      SubmitArgsSchema.parse({
+        taskId: task.id,
+        assignmentDigest: task.submission!.assignmentDigest,
+        role: task.role,
+        evidence,
+      }),
+      submissionContext(task.submission!.behaviorName),
+    );
+  }
   return {
+    submitRetired,
     context,
     controls,
     resources,
@@ -2773,7 +2845,7 @@ function driverEvidence(task: TaskView): unknown {
       };
     case "review_ux":
       return {
-        ...withUx(task.before).uxReview,
+        ...uxEvidence(task.before, task.reviewCommit),
         priorFindings: priorImplementationFindings(task.before).filter((p) =>
           p.ref.role === "review_ux" && !p.fixed
         ).map((p) => ({
@@ -2973,10 +3045,18 @@ Deno.test("the planner drafts only the outcome, constraints and steps, and the r
 });
 
 function dispatchedRoles(h: ReturnType<typeof harness>) {
-  return h.writes.filter((write) =>
-    write.spec === "agent-task" && write.value.status === "running" &&
-    !write.value.lastError
-  )
+  const promoted = new Set<unknown>();
+  return h.writes.filter((write) => {
+    if (
+      write.spec !== "agent-task" || write.value.status !== "running" ||
+      write.value.lastError
+    ) return false;
+    // A parallel UX review is saved as it moves slots and as it resumes.
+    if (!write.value.importDigest) return true;
+    if (promoted.has(write.value.id)) return false;
+    promoted.add(write.value.id);
+    return true;
+  })
     .map((write) => write.value.role);
 }
 function result(h: ReturnType<typeof harness>) {
@@ -5808,10 +5888,10 @@ Deno.test("driver retries a preflight transport failure before launch intent", a
   const hooks = observedHarness();
   hooks.controls.evidenceForRole = driverEvidence;
   const runner = hooks.controls.agentRunner!;
-  hooks.controls.agentRunner = (args, stdin, signal) =>
+  hooks.controls.agentRunner = (args, stdin, signal, task) =>
     args[2] === "hooks"
       ? reply({ status: "not wired" })
-      : runner(args, stdin, signal);
+      : runner(args, stdin, signal, task);
   await hooks.drive.execute(
     { agent: { ...options, kind: "codex" } },
     hooks.context,
@@ -7041,8 +7121,8 @@ Deno.test("driver omits obsolete implementation summaries for replacement review
 Deno.test("every lifecycle role, plan revision, repair and restart resolves the control pane anew", async () => {
   const h = harness();
   const launched: { role: string; tab: string }[] = [];
-  h.controls.agentRunner = (args) => {
-    const task = taskView(h.resources);
+  h.controls.evidenceForRole = driverEvidence;
+  h.controls.agentRunner = (args, _stdin, _signal, task) => {
     let value: Record<string, unknown>;
     if (args[3] === "spawn") {
       equal(task.config.control, options.control);
@@ -7066,6 +7146,8 @@ Deno.test("every lifecycle role, plan revision, repair and restart resolves the 
       );
       const tab = String(h.controls.controlTab);
       launched.push({ role: task.role, tab });
+      // The control pane moves after each launch.
+      h.controls.controlTab++;
       value = {
         outcome: "ok",
         spawned: { pane_id: "terminal_7", cwd: task.config.cwd },
@@ -7073,11 +7155,6 @@ Deno.test("every lifecycle role, plan revision, repair and restart resolves the 
     } else {
       const prompt = args[3] === "prompt";
       const evidence = driverEvidence(task);
-      if (prompt) {
-        h.controls.controlTab++;
-        h.controls.evidenceForRole = undefined;
-        h.controls.evidence = evidence;
-      }
       value = {
         outcome: prompt ? "completed" : "ok",
         agents: [{
@@ -7138,15 +7215,21 @@ Deno.test("every lifecycle role, plan revision, repair and restart resolves the 
   await h.methods.restart_agent.execute(restart, h.context);
   await h.drive.execute({}, h.context);
   equal(launched.length, count + 1);
-  equal(launched.map((launch) => launch.role), [
+  // Reviewers that launch together have no order between them.
+  const roles = launched.map((launch) => launch.role);
+  for (const pair of [3, 6]) {
+    equal(roles.splice(pair, 2, "reviews", "").sort(), [
+      "review_code",
+      "review_ux",
+    ]);
+  }
+  equal(roles.filter(Boolean), [
     "plan",
     "review_plan",
     "implement",
-    "review_code",
-    "review_ux",
+    "reviews",
     "implement",
-    "review_code",
-    "review_ux",
+    "reviews",
     "review_code",
     "review_ux",
   ]);
@@ -9091,7 +9174,10 @@ Deno.test("both reviews feed one repair and both re-review its delta", async () 
     dispatchedRoles(h).filter((role) => role === "review_ux").length,
     2,
   );
-  const kinds = [...scopes.values()].map(({ role, scope }) => ({
+  const reviews = h.writes.filter((w) =>
+    w.spec === "agent-task" && w.value.status === "completed"
+  ).map((w) => scopes.get(w.value.id as string)).filter((s) => !!s);
+  const kinds = [...new Set(reviews)].map(({ role, scope }) => ({
     role,
     kind: (scope as { kind: string }).kind,
     base: (scope as { base?: string }).base,
@@ -10267,6 +10353,7 @@ Deno.test("continuity journals one reservation per assignment and keeps review a
   const journal = h.resources.get("rounds") as {
     records: {
       assignmentId: string;
+      role: string;
       predecessor?: string;
       launchCauses: { kind: string }[];
       corrections: unknown[];
@@ -10278,9 +10365,15 @@ Deno.test("continuity journals one reservation per assignment and keeps review a
   await repairs.drive.execute({}, repairs.context);
   const rounds = (repairs.resources.get("rounds") as typeof journal).records;
   equal(new Set(rounds.map((r) => r.assignmentId)).size, rounds.length);
-  assert(
-    rounds.slice(1).every((r, i) => r.predecessor === rounds[i].assignmentId),
-  );
+  // Parallel reviews follow the same assignment; every other round is a chain.
+  for (const [i, round] of rounds.entries()) {
+    const beside = i > 0 && round.predecessor === rounds[i - 1].predecessor;
+    assert(
+      beside
+        ? round.role === "review_code" && rounds[i - 1].role === "review_ux"
+        : round.predecessor === rounds[i - 1]?.assignmentId,
+    );
+  }
   const review = rounds.findLast((r) =>
     JSON.stringify(r.corrections).includes("incomplete_repair")
   );
@@ -10588,9 +10681,8 @@ function stallHarness(
     info: (message, values) => logs.push({ message, values }),
   };
   let waits = 0;
-  h.controls.agentRunner = async (args) => {
+  h.controls.agentRunner = async (args, _stdin, _signal, task) => {
     cli.push(args);
-    const task = AgentTaskSchema.parse(h.resources.get("agent-task"));
     const agent = {
       pane_id: "terminal_7",
       session: options.session,
@@ -10616,12 +10708,12 @@ function stallHarness(
     } else if (args.includes("--until") && !args.includes("--submission")) {
       value = { outcome: "ok", agents: [agent] };
     } else if (task.role !== plan.role) {
-      if (args[3] === "prompt") await h.submitEvidence();
+      if (args[3] === "prompt") await h.submitEvidence(task.id);
       value = completed;
     } else {
       const wait = args[3] === "prompt" ? 0 : ++waits;
       if (plan.submitAt === (wait === 0 ? "prompt" : wait)) {
-        await h.submitEvidence();
+        await h.submitEvidence(task.id);
       }
       const background = plan.background === "none" ||
           plan.backgroundAt?.includes(wait) === false
@@ -11039,12 +11131,12 @@ Deno.test("accept-submission refuses blank requests, other tasks, unaccepted or 
       background: ["job-1"],
       submitAt: 99,
     });
-    h.controls.agentRunner = ((runner) => (args, stdin, signal) => {
+    h.controls.agentRunner = ((runner) => (args, stdin, signal, task) => {
       // Stop the otherwise endless observation with a non-timeout failure.
       if (h.waits() >= 3 && args[3] === "wait") {
         return Promise.reject(new Error("Session disappeared"));
       }
-      return runner(args, stdin, signal);
+      return runner(args, stdin, signal, task);
     })(h.controls.agentRunner!);
     await h.drive.execute({ agent: options }, h.context);
     equal(result(h).decision, "blocked");
@@ -11454,11 +11546,345 @@ Deno.test("dispatch stores each diff once and keeps state, tasks, driver and han
   // Each worker still receives the complete diff through its assignment files.
   const review = taskOfCall(
     h,
-    h.calls.findLast((c) =>
-      c.modelType === "@yinz/agent" && c.method === "run"
+    h.calls.find((c) =>
+      c.method === "run" && taskOfCall(h, c).role === "review_ux"
     )!,
   );
-  equal(review.role, "review_ux");
   equal(assignmentText(h, review, "featureDiff"), h.controls.featureDiff);
   assert(!review.prompt.includes("large line"));
+});
+
+/** Starts both reviews at once: neither worker proceeds until the other runs. */
+function bothReviewersStart(h: ReturnType<typeof harness>) {
+  const started = new Set<string>();
+  let release = () => {};
+  const both = new Promise<void>((resolve) => release = resolve);
+  h.controls.beforeWorker = async (task) => {
+    if (task.role !== "review_code" && task.role !== "review_ux") return;
+    started.add(task.role);
+    if (started.size === 2) release();
+    await both;
+  };
+  return started;
+}
+function besideTask(h: ReturnType<typeof harness>) {
+  const { task } = h.resources.get("parallel-review") as { task?: unknown };
+  return task === undefined ? undefined : AgentTaskSchema.parse(task);
+}
+function reviewerRuns(h: ReturnType<typeof harness>, role: string) {
+  return h.calls.filter((call) =>
+    call.method === "run" && taskOfCall(h, call).role === role
+  ).length;
+}
+
+Deno.test("technical and UX reviewers of one commit run at the same time", async () => {
+  const h = harness(driverImplementing());
+  h.controls.evidenceForRole = driverEvidence;
+  // A driver that waits for the technical result first never gets past this.
+  const started = bothReviewersStart(h);
+  await h.drive.execute({ agent: options }, h.context);
+  equal([...started].sort(), ["review_code", "review_ux"]);
+  equal(result(h).decision, "authorize_merge");
+  equal(dispatchedRoles(h), ["implement", "review_code", "review_ux"]);
+  const state = await loadState(h.context);
+  equal(state.codeReview!.commit, state.uxReview!.commit);
+  equal(state.codeReview!.baseline!.main, state.uxReview!.baseline!.main);
+  equal(besideTask(h), undefined);
+  equal(h.controls.cleanupCalls, 3);
+  // Neither reviewer saw the other's conclusions.
+  const ux = taskView(h.resources);
+  equal(ux.role, "review_ux");
+  equal(ux.before.codeReview, undefined);
+  equal(ux.continuity!.reviewFingerprints, []);
+});
+
+for (const first of ["review_code", "review_ux"] as const) {
+  Deno.test(`parallel reviews import technical evidence first when ${first} finishes first`, async () => {
+    const h = harness(driverImplementing());
+    h.controls.evidenceForRole = driverEvidence;
+    let release = () => {};
+    const finished = new Promise<void>((resolve) => release = resolve);
+    const write = h.context.writeResource;
+    h.context.writeResource = async (spec, name, value) => {
+      const handle = await write(spec, name, value);
+      // The technical result is now the lifecycle state.
+      if (
+        first === "review_code" && name === "state" &&
+        (value as LifecycleState).codeReview
+      ) release();
+      return handle;
+    };
+    h.controls.beforeWorker = async (task) => {
+      if (task.role === "implement") return;
+      if (task.role !== first) return await finished;
+    };
+    if (first === "review_ux") {
+      h.controls.evidenceForRole = (task) => {
+        if (task.role === "review_ux") release();
+        return driverEvidence(task);
+      };
+    }
+    await h.drive.execute({ agent: options }, h.context);
+    equal(result(h).decision, "authorize_merge");
+    const imports = h.writes.filter((w) => w.spec === "event").map((w) =>
+      String(w.value.action)
+    ).filter((action) => action.startsWith("agent_review_"));
+    equal(imports.length, 2);
+    assert(imports[0].startsWith("agent_review_code_"));
+    assert(imports[1].startsWith("agent_review_ux_"));
+    equal(reviewerRuns(h, "review_ux"), 1);
+  });
+}
+
+Deno.test("a blocked technical review is handed over while the UX review keeps its work", async () => {
+  const h = harness(driverImplementing());
+  h.controls.evidenceForRole = (task) =>
+    task.role === "review_code" ? "bad review evidence" : driverEvidence(task);
+  await h.drive.execute({ agent: options }, h.context);
+  const blocked = result(h);
+  equal(blocked.decision, "blocked");
+  equal(blocked.assignmentRef?.role, "review_code");
+  const ux = besideTask(h)!;
+  equal(blocked.parallelRef, {
+    id: ux.id,
+    role: "review_ux",
+    behaviorName: ux.behaviorName,
+  });
+  assert(
+    blocked.presentation.includes(`Parallel worker: review_ux, task ${ux.id}`),
+  );
+  await rejects(
+    () => assertNoPendingAgent(h.context),
+    "is unresolved",
+  );
+  await h.methods.discard_agent.execute({
+    request: "Discard the malformed technical review",
+    confirmedStopped: true,
+  }, h.context);
+  // The waiting review still guards the lifecycle after the discard.
+  await rejects(
+    () => assertNoPendingAgent(h.context),
+    "Parallel UX review",
+  );
+  await rejects(
+    () =>
+      compactIssue(h.context, {
+        id: () => crypto.randomUUID(),
+        now: () => timestamp,
+      }),
+    "Parallel UX review",
+  );
+  h.controls.evidenceForRole = driverEvidence;
+  await h.drive.execute({}, h.context);
+  equal(result(h).decision, "authorize_merge");
+  equal(result(h).parallelRef, undefined);
+  equal(AgentTaskSchema.parse(h.resources.get("agent-task")).id, ux.id);
+  equal(reviewerRuns(h, "review_code"), 2);
+  equal(reviewerRuns(h, "review_ux"), 1);
+});
+
+Deno.test("a UX review that stops without evidence is recovered in the task slot", async () => {
+  const h = harness(driverImplementing());
+  let withhold = true;
+  h.controls.evidenceForRole = (task) =>
+    task.role === "review_ux" && withhold
+      ? "no usable evidence"
+      : driverEvidence(task);
+  await h.drive.execute({ agent: options }, h.context);
+  const blocked = result(h);
+  equal(blocked.decision, "blocked");
+  equal(blocked.assignmentRef?.role, "review_ux");
+  equal(blocked.parallelRef, undefined);
+  // The technical review is imported, and the same UX worker can still submit.
+  const state = await loadState(h.context);
+  assert(state.codeReview && !state.uxReview);
+  const task = AgentTaskSchema.parse(h.resources.get("agent-task"));
+  equal(task.importDigest, stateDigest(state));
+  withhold = false;
+  await h.methods.continue_agent.execute({
+    taskId: task.id,
+    request: "Submit the review you finished",
+  }, h.context);
+  assert((await loadState(h.context)).uxReview);
+  await h.drive.execute({}, h.context);
+  equal(result(h).decision, "authorize_merge");
+  equal(reviewerRuns(h, "review_ux"), 1);
+});
+
+Deno.test("a promoted UX review can be discarded and reviewed again", async () => {
+  const h = harness(driverImplementing());
+  h.controls.evidenceForRole = (task) =>
+    task.role === "review_ux" ? "no usable evidence" : driverEvidence(task);
+  await h.drive.execute({ agent: options }, h.context);
+  equal(result(h).assignmentRef?.role, "review_ux");
+  await h.methods.discard_agent.execute({
+    request: "Discard the unusable UX review",
+    confirmedStopped: true,
+  }, h.context);
+  h.controls.evidenceForRole = driverEvidence;
+  await h.drive.execute({}, h.context);
+  equal(result(h).decision, "authorize_merge");
+  equal(reviewerRuns(h, "review_code"), 1);
+  equal(reviewerRuns(h, "review_ux"), 2);
+});
+
+Deno.test("rollback and restart retire the parallel review and refuse its late evidence", async () => {
+  for (const restart of [false, true]) {
+    const h = harness(driverImplementing());
+    h.controls.evidenceForRole = (task) =>
+      task.role === "review_code" || task.role === "review_ux"
+        ? "no usable evidence"
+        : driverEvidence(task);
+    await h.drive.execute({ agent: options }, h.context);
+    const technical = AgentTaskSchema.parse(h.resources.get("agent-task"));
+    const ux = besideTask(h)!;
+    h.controls.evidenceForRole = driverEvidence;
+    const request = "Review this again from the start";
+    if (restart) {
+      await h.methods.restart_agent.execute({
+        ...options,
+        role: "review_code",
+        taskId: technical.id,
+        request,
+      }, h.context);
+    } else {
+      await h.methods.rollback.execute(
+        { step: "review_code", request },
+        h.context,
+      );
+    }
+    equal(besideTask(h), undefined);
+    const archived = AgentTaskSchema.parse(
+      h.resources.get(`agent-task-${ux.id}`),
+    );
+    equal(archived.status, "superseded");
+    await rejects(
+      () => h.submitRetired(ux, driverEvidence(taskView(h.resources, ux))),
+      "stale or different assignment",
+    );
+    await h.drive.execute({}, h.context);
+    equal(result(h).decision, "authorize_merge");
+    // The retired reviewer ran once; a new one replaces it.
+    equal(reviewerRuns(h, "review_ux"), 2);
+  }
+});
+
+Deno.test("interrupted parallel reviews resume without launching either reviewer twice", async () => {
+  // Each entry interrupts one write between launch and the UX import.
+  const points: [
+    string,
+    (name: string, value: Record<string, unknown>) => boolean,
+  ][] = [
+    [
+      "reserving UX",
+      (name, value) => name === "parallel-review" && !!value.task,
+    ],
+    [
+      "saving the technical task",
+      (name, value) =>
+        name === "agent-task" && value.role === "review_code" &&
+        value.status === "running",
+    ],
+    [
+      "binding UX to the technical result",
+      (name, value) =>
+        name === "parallel-review" &&
+        !!(value.task as { importDigest?: string } | undefined)?.importDigest,
+    ],
+    [
+      "saving the technical result",
+      (name, value) =>
+        name === "state" && !!value.codeReview && !value.uxReview,
+    ],
+    [
+      "moving UX to the task slot",
+      (name, value) =>
+        name === "agent-task" && value.role === "review_ux" &&
+        value.status === "running",
+    ],
+    [
+      "emptying the parallel slot",
+      (name, value) => name === "parallel-review" && !value.task,
+    ],
+    [
+      "saving the UX result",
+      (name, value) => name === "state" && !!value.uxReview,
+    ],
+  ];
+  for (const [label, matches] of points) {
+    const h = harness(driverImplementing());
+    h.controls.evidenceForRole = driverEvidence;
+    h.controls.failWrite = (_spec, name, value) => matches(name, value);
+    await h.drive.execute({ agent: options }, h.context);
+    assert(!h.controls.failWrite, `never reached: ${label}`);
+    // An interrupted import is retried within the same drive.
+    equal(
+      `${label}: ${result(h).decision}`,
+      `${label}: ${
+        /binding|saving the .* result/.test(label)
+          ? "authorize_merge"
+          : "blocked"
+      }`,
+    );
+    await h.drive.execute({}, h.context);
+    assert(
+      result(h).decision === "authorize_merge",
+      `${label}: ${result(h).reason}`,
+    );
+    equal(besideTask(h), undefined);
+    for (const role of ["review_code", "review_ux"]) {
+      const workers = new Set(
+        h.calls.filter((c) => c.name && taskOfCall(h, c).role === role)
+          .map((c) => c.name),
+      );
+      assert(workers.size === 1, `${label}: ${workers.size} ${role} workers`);
+    }
+  }
+});
+
+Deno.test("UX waits for the technical review when a failed gate leaves them different repair scopes", async () => {
+  const h = harness(driverImplementing());
+  h.controls.evidenceForRole = driverEvidence;
+  await h.drive.execute({ agent: options }, h.context);
+  const reviewed = await loadState(h.context);
+  const task = (role: "review_code" | "review_ux", base?: string) =>
+    AgentTaskSchema.parse({
+      ...AgentTaskSchema.parse(h.resources.get("agent-task")),
+      role,
+      continuity: {
+        ...AgentTaskSchema.parse(h.resources.get("agent-task")).continuity,
+        scope: base
+          ? { kind: "delta", base, paths: ["lib.rs"], findings: [] }
+          : { kind: "full" },
+      },
+    });
+  const gated = {
+    ...reviewed,
+    repairReviewBase: {
+      review_code: "1".repeat(64),
+      review_ux: "2".repeat(64),
+    },
+  } as LifecycleState;
+  const other = "c".repeat(40);
+  for (
+    const [state, code, ux, together] of [
+      [gated, head, head, true],
+      [gated, undefined, undefined, true],
+      [gated, head, undefined, true],
+      [gated, undefined, head, false],
+      [gated, other, head, false],
+      [reviewed, undefined, head, true],
+    ] as const
+  ) {
+    equal(
+      reviewsTogether(state, task("review_code", code), task("review_ux", ux)),
+      together,
+    );
+  }
+  assert(
+    !reviewsTogether(reviewed, task("review_code"), {
+      ...task("review_ux"),
+      reviewCommit: other,
+    }),
+  );
 });

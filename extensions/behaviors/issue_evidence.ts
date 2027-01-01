@@ -58,6 +58,7 @@ const ParentTaskSchema = z.object({
   // Tasks saved before snapshots moved out embed `before`; new ones name it.
   before: StateSchema.optional(),
   beforeDigest: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  importDigest: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   prompt: z.string().min(1),
   promptDigest: z.string(),
   request: z.string().optional(),
@@ -187,6 +188,11 @@ export function createEvidenceMethods(dependencies = evidenceDependencies) {
           // A brief draft gets its checks from the reviewer.
           assertCheckPolicy(validated.payload.evidence.checks);
         }
+        // Read the state first: the controller records a UX review's importDigest
+        // before it saves the technical result that the digest names.
+        const current = StateSchema.parse(
+          await parentResource(context, assignment, "state"),
+        );
         const task = await checkTask(context, assignment);
         const recovery = await parentResource(context, assignment, "recovery");
         if (
@@ -199,10 +205,10 @@ export function createEvidenceMethods(dependencies = evidenceDependencies) {
             "Assignment is no longer accepting evidence; controller recovery is pending",
           );
         }
-        const current = StateSchema.parse(
-          await parentResource(context, assignment, "state"),
-        );
-        if (canonical(current) !== canonical(assignment.before)) {
+        if (
+          canonical(current) !== canonical(assignment.before) &&
+          stateDigest(current) !== task.importDigest
+        ) {
           throw new Error("Lifecycle changed; submission assignment is stale");
         }
         const fresh = await dependencies.readAgenda(
@@ -366,9 +372,19 @@ async function parentTaskWithIdentity(
 ) {
   // Path checks use the injected dependency above; identity checks do not do IO
   // outside Swamp's resource API.
-  const task = ParentTaskSchema.parse(
+  // A UX review moves from the parallel slot to the task slot, in that order.
+  // Reading them in the same order never misses it.
+  const beside = z.object({ task: z.unknown().optional() }).nullable().parse(
+    await parentResource(context, assignment, "parallel-review"),
+  )?.task;
+  const named = [
     await parentResource(context, assignment, "agent-task"),
-  );
+    beside,
+  ].find((raw) => raw?.id === assignment.taskId);
+  if (!named) {
+    throw new Error("Submission belongs to a stale or different assignment");
+  }
+  const task = ParentTaskSchema.parse(named);
   const identity = await dispatchedIdentity(task, assignment);
   if (!identity) {
     throw new Error("Submission belongs to a stale or different assignment");
@@ -396,7 +412,7 @@ async function parentTaskWithIdentity(
 
 export const behavior = {
   type: "@yinz/issue-evidence",
-  version: "2026.12.26.1",
+  version: "2027.01.01.1",
   globalArguments: z.object({}).strict(),
   resources: {
     submission: {

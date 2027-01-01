@@ -9,6 +9,7 @@ import {
   AgentTaskSchema,
   type IssueAgentContext,
   loadSnapshot,
+  parallelReview,
   RecoverySchema,
   saveSnapshot,
   taskBeforeDigest,
@@ -178,6 +179,12 @@ export async function compactIssue(
     }
   }
   const taskId = task?.id;
+  const beside = await parallelReview(context);
+  if (beside && beside.id !== taskId) {
+    throw new Error(
+      `Parallel UX review ${beside.id} is unresolved; finish it with drive before compacting`,
+    );
+  }
   // Records that name a state by digest keep naming the same, compacted state.
   const renamed = stateRenames();
   let legacyDigest: string;

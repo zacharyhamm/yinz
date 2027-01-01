@@ -8,6 +8,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from issue_lifecycle.observations import (
     PENDING_ROLLBACK_METHOD, USER_REQUEST, compact_submission, completed_worker_conditions, diagnose,
+    diagnose_parallel, parallel_review,
     rejected_launch_conditions, state_digest, task_recovery, terminal_failure_conditions,
 )
 
@@ -137,6 +138,33 @@ class TaskRecoveryTests(unittest.TestCase):
         self.assertTrue(result["discard"]["lifecycleUnchanged"])
         changed = {**self.STATE, "phase": "classified"}
         self.assertFalse(self.recover(child, task, state=changed)["discard"]["lifecycleUnchanged"])
+
+    def test_parallel_review_compares_lifecycle_after_the_technical_import(self):
+        child = fixture_child("v2 rejected")
+        imported = {**self.STATE, "codeReview": {"commit": "c"}}
+        task = self.task(child, role="review_ux", importDigest=state_digest(imported))
+        del task["before"]
+        task["beforeDigest"] = state_digest(self.STATE)
+        self.assertTrue(self.recover(child, task, state=imported)["discard"]["lifecycleUnchanged"])
+        self.assertFalse(self.recover(child, task)["discard"]["lifecycleUnchanged"])
+
+    def test_parallel_review_is_reported_until_it_is_the_current_task(self):
+        child = {**fixture_child("v2 rejected"), "phase": "completed", "outcome": "completed"}
+        ux = self.task(child, id="ux", role="review_ux")
+        technical = self.task(child, id="technical", role="review_code")
+        self.assertEqual(parallel_review([self.STATE, technical, {"task": ux}], technical), ux)
+        self.assertEqual(parallel_review([{"task": ux}], None), ux)
+        rollback = {"id": "rollback", "step": "review_code", "status": "completed", "task": ux}
+        for records, task in (([technical, {}], technical), ([technical, {}, rollback], technical),
+                              ([technical], technical), ([ux, {"task": ux}], ux)):
+            self.assertIsNone(parallel_review(records, task))
+        (entry,) = diagnose_parallel("issue", self.STATE, ux, child, None)
+        self.assertEqual((entry["code"], entry["identity"]["taskId"]), ("completion_unreconciled", "ux"))
+        # resume-agent and the other recovery methods act only on the current task.
+        self.assertNotIn("resume-agent", entry["action"])
+        (missing,) = diagnose_parallel("issue", self.STATE, ux, None, None)
+        self.assertEqual(missing["code"], "child_state_missing")
+        self.assertIn("do not launch a replacement", missing["action"])
 
     def test_no_or_resolved_task_needs_no_recovery(self):
         self.assertEqual(task_recovery(self.STATE, None, None, None, None, [])["kind"], "none")

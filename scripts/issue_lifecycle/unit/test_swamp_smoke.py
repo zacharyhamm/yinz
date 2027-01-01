@@ -125,7 +125,8 @@ class SwampFixture(unittest.TestCase):
         self.xdg_state.mkdir()
         self.cargo_log = self.root / "cargo.jsonl"
         self.yinz_log = self.root / "yinz.jsonl"
-        self.yinz_state = self.root / "yinz-state.json"
+        self.yinz_panes = self.root / "yinz-panes"
+        self.yinz_panes.mkdir()
         self.env = {
             **fixture_environment(self.root, self.bin),
             "XDG_DATA_HOME": str(self.xdg_data),
@@ -138,7 +139,7 @@ class SwampFixture(unittest.TestCase):
             "CARGO_HOME": str(self.root / "cargo-home"),
             "YINZ_SMOKE_CARGO_LOG": str(self.cargo_log),
             "YINZ_SMOKE_AGENT_LOG": str(self.yinz_log),
-            "YINZ_SMOKE_AGENT_STATE": str(self.yinz_state),
+            "YINZ_SMOKE_AGENT_PANES": str(self.yinz_panes),
             "YINZ_SESSION_NAME": "smoke",
             "YINZ_PANE_ID": "0",
             "YINZ_SMOKE_CLOSEOUT_EVENTS": str(self.root / "closeout-events.jsonl"),
@@ -182,7 +183,7 @@ print(">> ci phase test: passed")
 ''')
         for program in ("claude", "codex", "muse", "pi", "agy"):
             self.stub(program, 'import sys\nraise SystemExit("A coding CLI must be launched through Yinz, never headlessly, in this smoke test")\n')
-        self.stub("yinz", '''import json, os, pathlib, subprocess, sys
+        self.stub("yinz", '''import json, os, pathlib, subprocess, sys, time
 args = sys.argv[1:]
 if args == ["action", "close-pane", "--pane-ref", "abcdef012345"]:
     with pathlib.Path(os.environ["YINZ_SMOKE_CLOSEOUT_EVENTS"]).open("a") as log:
@@ -197,12 +198,16 @@ if operation == "launch-support":
 stdin = sys.stdin.read() if operation == "prompt" else None
 with pathlib.Path(os.environ["YINZ_SMOKE_AGENT_LOG"]).open("a") as log:
     log.write(json.dumps({"args":args,"stdin":stdin,"stub":True}) + "\\n")
-state_file = pathlib.Path(os.environ["YINZ_SMOKE_AGENT_STATE"])
+# One record per pane: two reviewers run at once.
+panes_dir = pathlib.Path(os.environ["YINZ_SMOKE_AGENT_PANES"])
+def pane_file(number):
+    return panes_dir / f"{number}.json"
 if operation == "list-panes":
     assert args == ["--session", "smoke", "action", "list-panes", "--json"], args
     panes = [{"id":0,"is_plugin":False,"tab_id":int(os.environ.get("YINZ_SMOKE_CONTROL_TAB", "0"))}]
-    if state_file.exists() and not json.loads(state_file.read_text()).get("closed"):
-        panes.append({"id":17,"is_plugin":False,"tab_id":3})
+    for path in sorted(panes_dir.glob("*.json")):
+        if not json.loads(path.read_text()).get("closed"):
+            panes.append({"id":int(path.stem),"is_plugin":False,"tab_id":3})
     print(json.dumps(panes))
     sys.exit(0)
 assert args[2] == "agent", args
@@ -219,30 +224,46 @@ if operation == "spawn":
     assert marker["controller"] == {"session":"smoke","paneId":"terminal_0"}, marker
     assert marker["issue"]["itemId"] == int(os.environ.get("YINZ_SMOKE_ITEM", "1")) and marker["taskId"] and marker["behavior"].startswith("issue-agent-"), marker
     state = {"cwd":args[args.index("--cwd")+1], "kind":kind}
-    state_file.write_text(json.dumps(state))
-    response["spawned"] = {"pane_id":"terminal_17","tab_id":3,"branch":None,"cwd":state["cwd"]}
+    number = 17
+    while True:
+        try:
+            # Linking a complete record claims its number atomically.
+            claim = panes_dir / f"claim-{os.getpid()}"
+            claim.write_text(json.dumps(state))
+            os.link(claim, pane_file(number))
+            break
+        except FileExistsError:
+            number += 1
+        finally:
+            claim.unlink()
+    response["spawned"] = {"pane_id":f"terminal_{number}","tab_id":3,"branch":None,"cwd":state["cwd"]}
     response["launch"] = {"version":2,"launch_id":args[args.index("--launch-id")+1], "request_digest":"a"*64,
                           "server_instance":"smoke-server", "outcome":"started", "phase":"finished", "reason":None,
                           "process":"running", "resources":{"cleanup_pending":False}, "disposition":"available"}
 else:
-    state = json.loads(state_file.read_text())
-    response["agents"] = [{"pane_id":"terminal_17","session":"smoke","host_id":"smoke-host","tab_id":3,"is_suppressed":False,"target":"Local","agent":{"kind":state["kind"],"session_id":"smoke-conversation","state":"Idle","source":"Reported"},"cwd":state["cwd"],"branch":"main","ready":True,"status_available":True,"prompt_supported":True,"not_ready_reason":None,"readiness":None,"input_revision":None,"clear_draft_supported":False,"background":False}]
-    assert args[4] == "terminal_17", args
+    number = int(args[4].removeprefix("terminal_"))
+    conversation = f"smoke-conversation-{number}"
+    state = json.loads(pane_file(number).read_text())
+    def save():
+        update = panes_dir / f"update-{os.getpid()}"
+        update.write_text(json.dumps(state))
+        update.replace(pane_file(number))
+    response["agents"] = [{"pane_id":f"terminal_{number}","session":"smoke","host_id":"smoke-host","tab_id":3,"is_suppressed":False,"target":"Local","agent":{"kind":state["kind"],"session_id":conversation,"state":"Idle","source":"Reported"},"cwd":state["cwd"],"branch":"main","ready":True,"status_available":True,"prompt_supported":True,"not_ready_reason":None,"readiness":None,"input_revision":None,"clear_draft_supported":False,"background":False}]
     if operation == "close-completed":
-        assert args[args.index("--conversation")+1] == "smoke-conversation"
+        assert args[args.index("--conversation")+1] == conversation
         assert args[args.index("--submission")+1] == state["submission"]
         state["closed"] = True
-        state_file.write_text(json.dumps(state))
+        save()
     elif operation == "wait":
         if "--until" in args:
             assert args[args.index("--until")+1] == "idle", args
         else:
             assert args[args.index("--submission")+1] == state["submission"], args
-            assert args[args.index("--conversation")+1] == "smoke-conversation"
+            assert args[args.index("--conversation")+1] == conversation
             response.update(outcome="completed", acknowledged=True, submission_id=state["submission"], turn_id="smoke-turn", message=os.environ.get("YINZ_SMOKE_FINAL_TEXT", '{"findings":['))
     elif operation == "prompt":
         assert args[args.index("--file")+1] == "-"
-        assert args[args.index("--conversation")+1] == "smoke-conversation"
+        assert args[args.index("--conversation")+1] == conversation
         assert "--wait" in args
         # Contract 3: the prompt binds a manifest of this task's private,
         # read-only assignment files; dispatch on the target's role.
@@ -261,6 +282,14 @@ else:
             assert pathlib.Path(entry["path"]).stat().st_mode & 0o777 == 0o400, entry
         role = target["role"]
         evidence = template["evidence"]
+        together = os.environ.get("YINZ_SMOKE_REVIEWS_TOGETHER")
+        if together and role in ("review_code", "review_ux"):
+            # Each reviewer waits for the other, so a sequential drive fails here.
+            (pathlib.Path(together) / role).touch()
+            deadline = time.monotonic() + 90
+            while len(list(pathlib.Path(together).iterdir())) < 2:
+                assert time.monotonic() < deadline, "The other reviewer did not start"
+                time.sleep(0.05)
         if "Finish submission of the findings already established" in stdin:
             evidence = state["evidence"]
         elif role == "review_code":
@@ -307,17 +336,17 @@ else:
         else:
             assert role == "triage", role
             evidence = {"classification":"maintenance","summary":"Add a smoke marker; acceptance requires the marker on local main."}
-        if not os.environ.get("YINZ_SMOKE_NO_SUBMISSION"):
+        if os.environ.get("YINZ_SMOKE_NO_SUBMISSION") not in ("1", role):
             submit_env = {**os.environ, "SWAMP_LOCK_TIMEOUT_MS":"3000"}
             # Outside the source tree, as the prompt requires.
-            evidence_file = state_file.with_name("evidence-" + target["taskId"] + ".json")
+            evidence_file = panes_dir.parent / ("evidence-" + target["taskId"] + ".json")
             evidence_file.write_text(json.dumps({"role":role, "evidence":evidence}))
             submitted = subprocess.run([sys.executable, "-I", target["controlDir"] + "/scripts/issue_lifecycle/submit_evidence.py", "--task-dir", manifest["directory"], "--assignment-digest", target["assignmentDigest"], str(evidence_file)], text=True, capture_output=True, env=submit_env, timeout=60)
             assert submitted.returncode == 0, submitted.stderr + submitted.stdout
             receipt = json.loads(submitted.stdout.strip().splitlines()[-1])
             assert receipt["status"] == "accepted" and receipt["taskId"] == target["taskId"] and receipt["assignmentDigest"] == target["assignmentDigest"], receipt
         state.update(submission=args[args.index("--submission")+1], evidence=evidence, evidence_target=target)
-        state_file.write_text(json.dumps(state))
+        save()
         if os.environ.get("YINZ_SMOKE_DROP_ACK") and role == "plan":
             raise SystemExit("Lost provider response after Swamp accepted the evidence")
         response.update(outcome="completed", acknowledged=True, submission_id=state["submission"], turn_id="smoke-turn", message=os.environ.get("YINZ_SMOKE_FINAL_TEXT", '{"findings":['))
@@ -566,7 +595,7 @@ class InstalledSwampSmokeTest(SwampFixture):
         handoff = json.loads(self.lifecycle("drive", {"agent": {"session": "smoke", "kind": "claude"}}))
         self.assertEqual(handoff["decision"], "blocked")
         self.assertIn("submission_required", handoff["reason"])
-        worker = json.loads(self.yinz_state.read_text())
+        worker = json.loads((self.yinz_panes / "17.json").read_text())
         target = worker["evidence_target"]
         command = ["swamp", "behavior", "run", target["behaviorName"], "submit", "--repo-dir", str(self.repo), "--stdin", "--literal-inputs", "--json", "--no-telemetry"]
         envelope = {"taskId": target["taskId"], "assignmentDigest": target["assignmentDigest"], "role": target["role"], "evidence": worker["evidence"]}
@@ -935,15 +964,37 @@ raise SystemExit(result.returncode)
             calls = [json.loads(line) for line in self.yinz_log.read_text().splitlines()]
             return [json.loads(call["stdin"].split("Swamp submission target:\n", 1)[1].split("\n\n", 1)[0])["role"]
                     for call in calls if call["args"][3] == "prompt"]
-        self.assertEqual(roles(), ["plan", "review_plan", "review_ux", "review_code", "review_ux", "implement_review_fixes", "review_code", "review_ux"])
+        both = ["review_code", "review_ux"]
+        dispatched = roles()
+        # Reviewers of one commit start together, in no particular order.
+        self.assertEqual([*dispatched[:3], sorted(dispatched[3:5]), dispatched[5], sorted(dispatched[6:])],
+                         ["plan", "review_plan", "review_ux", both, "implement_review_fixes", both])
         replay = json.loads(self.lifecycle("drive"))
         self.assertEqual(replay["id"], clean["id"])
-        self.assertEqual(roles(), ["plan", "review_plan", "review_ux", "review_code", "review_ux", "implement_review_fixes", "review_code", "review_ux"])
-        # Repeat from technical review to exercise the visible two-role sequence.
+        self.assertEqual(roles(), dispatched)
+        # Repeat from technical review: neither reviewer finishes until both run.
         self.lifecycle("rollback", {"step": "review_code", "request": "Repeat both fixture reviews"})
+        together = self.root / "reviews-together"
+        together.mkdir()
+        self.env["YINZ_SMOKE_REVIEWS_TOGETHER"] = str(together)
+        self.env["YINZ_SMOKE_NO_SUBMISSION"] = "review_code"
+        blocked = json.loads(self.lifecycle("drive"))
+        del self.env["YINZ_SMOKE_REVIEWS_TOGETHER"]
+        del self.env["YINZ_SMOKE_NO_SUBMISSION"]
+        # The technical review needs recovery. Accepted UX evidence waits for it.
+        self.assertEqual(blocked["decision"], "blocked", blocked)
+        self.assertEqual(blocked["assignmentRef"]["role"], "review_code")
+        beside = json.loads(self.lifecycle("status"))["parallelReview"]
+        self.assertEqual((beside["taskId"], beside["role"]), (blocked["parallelRef"]["id"], "review_ux"))
+        self.assertEqual(beside["submission"]["status"], "accepted")
+        self.assertEqual([entry["code"] for entry in beside["diagnostics"]], ["completion_unreconciled"])
+        self.lifecycle("continue-agent", {"taskId": blocked["assignmentRef"]["id"], "request": "Submit your findings"})
         again = json.loads(self.lifecycle("drive"))
-        self.assertEqual(again["decision"], "authorize_merge")
-        self.assertEqual(roles()[-2:], ["review_code", "review_ux"])
+        self.assertEqual(again["decision"], "authorize_merge", again)
+        self.assertEqual(sorted(path.name for path in together.iterdir()), both)
+        # Continuing prompts the technical reviewer again; the UX review is only imported.
+        self.assertEqual(sorted(roles()[len(dispatched):]), ["review_code", *both])
+        self.assertNotIn("parallelReview", json.loads(self.lifecycle("status")))
         # A rollback asks for a full re-audit, not a delta.
         self.assertEqual(self.handoff_state(again)["codeReview"]["scope"], {"kind": "full"})
         # The standing auto-repair instruction passes the workflow's input schema.
@@ -1523,7 +1574,7 @@ os.execv({agenda!r}, [{agenda!r}, *args])
         prompts = [json.loads(line) for line in self.yinz_log.read_text().splitlines()]
         roles = [json.loads(call["stdin"].split("Swamp submission target:\n", 1)[1].split("\n\n", 1)[0])["role"]
                  for call in prompts if call["args"][3] == "prompt"]
-        self.assertEqual(roles, ["review_code", "review_ux"])
+        self.assertEqual(sorted(roles), ["review_code", "review_ux"])
         complete = json.loads(self.lifecycle("ready", flags=("--handoff", authorize["id"], "--request",
                                                              "Merge the adopted marker locally."), chain=True))
         self.assertEqual(complete["decision"], "complete", complete)

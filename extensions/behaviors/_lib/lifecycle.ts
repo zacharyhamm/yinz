@@ -2122,9 +2122,11 @@ export function reviewScope(
       state.repairReviewBase.result !== result ||
       state.repairReviewBase[role] !== archived?.fingerprint
     ) return full;
-    if (role === "review_ux") {
+    // A UX review dispatched beside the technical one has no result to compare.
+    // Drive pairs them only when both assignments have the same delta base.
+    if (role === "review_ux" && state.codeReview) {
       const code = state.codeReview;
-      if (code?.scope?.kind !== "delta" || code.commit !== result) return full;
+      if (code.scope?.kind !== "delta" || code.commit !== result) return full;
       // After a replay the two prefixes have different commit IDs. Check
       // the technical scope against its own captured repair diff.
       const technicalBase = replay
