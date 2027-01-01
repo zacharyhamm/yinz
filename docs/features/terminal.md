@@ -38,9 +38,10 @@ On a machine without a desktop, use your usual terminal or
 ## Start a graphical app in a pane
 
 On Linux, `yinz open` starts a Wayland app on a display of its own.
-A `yinz terminal` window on the same machine connects to the app and gives
-it the size of the pane. It does not draw the app yet, so the pane shows
-only the app's name.
+A `yinz terminal` window on the same machine draws the app in its pane, at
+the size of the pane. You cannot type or click in the app yet. Until the app
+has drawn that size, the pane shows only its name. It also does in a pane
+with a subtitle or pane tabs and in the windows of a remote session.
 
 ```sh
 yinz open gnome-calculator

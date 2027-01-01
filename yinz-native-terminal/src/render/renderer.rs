@@ -13,6 +13,7 @@ use crate::render::scene::{ImageKey, ImageQuad, PixelRect};
 mod atlas_upload;
 mod background;
 mod images;
+mod pictures;
 pub(crate) mod programs;
 mod rows;
 mod swipe;
@@ -20,6 +21,7 @@ mod vertices;
 
 use atlas_upload::{atlas_texture, upload_atlas, AtlasTexture};
 use images::{ImageBatch, ImageDepth, ImageTexture};
+pub use pictures::PanePicture;
 use programs::{
     attribute, draw_pass, link, premultiplied_blending, solid_pass, textured_pass, trail_pass,
     COLOR_FRAGMENT, COPY_FRAGMENT, GLYPH_FRAGMENT, GLYPH_VERTEX, SOLID_FRAGMENT, SOLID_VERTEX,
@@ -79,6 +81,8 @@ pub struct Frame<'a> {
     pub band: Option<Band>,
     pub margins: &'a [crate::render::scene::Rect],
     pub panes: Option<&'a PanePass<'a>>,
+    /// Drawn over all cells, and under everything that the window puts over its session.
+    pub pictures: &'a [PanePicture<'a>],
     pub layer: Option<&'a crate::render::scroll_animation::ScrollLayer>,
     pub trail: Option<&'a crate::render::cursor_trail::TrailMesh>,
     pub splash: Option<&'a crate::render::scene::RowScene>,
@@ -146,6 +150,8 @@ pub struct Renderer {
     color_atlas: AtlasTexture,
     /// The mask and color textures of each of [`PanePass::atlases`].
     pane_atlases: Vec<(AtlasTexture, AtlasTexture)>,
+    /// By [`PanePicture::source`].
+    pictures: HashMap<u64, pictures::PictureTexture>,
     images: HashMap<ImageKey, ImageTexture>,
     image_vertices: Vec<f32>,
     image_batches: Vec<ImageBatch>,
@@ -271,6 +277,7 @@ impl Renderer {
                 mask_atlas,
                 color_atlas,
                 pane_atlases: Vec::new(),
+                pictures: HashMap::new(),
                 images: HashMap::new(),
                 image_vertices: Vec::new(),
                 image_batches: Vec::new(),
@@ -298,6 +305,7 @@ impl Renderer {
         upload_atlas(&self.gl, &mut self.color_atlas, atlases.color);
 
         self.upload_pane_atlases(frame.panes.map_or(&[], |panes| &panes.atlases));
+        self.sync_pictures(frame.pictures);
 
         let scene_changed = self.retained != Some(scene.identity());
         let everything = scene_changed || scene.rebuilt_everything();
@@ -445,6 +453,7 @@ impl Renderer {
                 },
             }
             self.draw_bars(frame.panes, viewport);
+            self.draw_pictures(frame, viewport);
             if let Some(focus) = frame.focus {
                 self.draw_overlay(focus, &atlases, viewport, origin);
             }

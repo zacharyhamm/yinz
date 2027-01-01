@@ -6049,6 +6049,10 @@ impl App {
         if let Some(pass) = &pane_pass {
             self.cut_out_panes(pass, &mut margins, origin);
         }
+        #[cfg(target_os = "linux")]
+        let pictures = self.app_pictures();
+        #[cfg(not(target_os = "linux"))]
+        let pictures = Vec::new();
         if let Some(surfaces) = &mut surfaces {
             self.tabs.retain(&mut surfaces.renderer, size);
             let snapshot = self
@@ -6073,6 +6077,7 @@ impl App {
                     splash: splash.as_deref(),
                     layer: scrolling.then_some(&self.scroll_layer),
                     panes: pane_pass.as_ref(),
+                    pictures: &pictures,
                 },
             );
             surfaces.renderer.draw_into(None);
@@ -6090,7 +6095,7 @@ impl App {
                 );
             }
         }
-        drop(pane_pass);
+        drop((pane_pass, pictures));
         self.surfaces = surfaces;
         Ok(Some(Painted {
             tab_display,

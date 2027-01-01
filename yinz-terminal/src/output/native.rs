@@ -1929,10 +1929,17 @@ impl Output {
                 let mut wire_geometry = GeometryRecord::default();
                 let mut visible_scroll = Vec::new();
                 let mut associations = Vec::new();
+                let mut headers = Vec::new();
                 let panes = geometry.panes.into_iter().chain(popups);
                 for (index, rect) in place_geometry(panes, (cols, rows), (dx, dy)) {
                     if let Some(pane_scroll) = scroll.get(index) {
                         visible_scroll.push(*pane_scroll);
+                        if state.agreement.features & caps::PANE_HEADERS != 0
+                            && pane_scroll.header_rows > 0
+                            && let Ok(pane) = u16::try_from(wire_geometry.panes.len())
+                        {
+                            headers.push(pane);
+                        }
                         if state.agreement.features & caps::PANE_ASSOCIATIONS != 0
                             && scroll.len() == pane_count
                             && rect.selectable()
@@ -1958,6 +1965,7 @@ impl Output {
                 }
                 builder.push_geometry(&wire_geometry);
                 builder.push_pane_associations(&associations);
+                builder.push_pane_headers(&headers);
                 if scroll.len() == pane_count {
                     // Hints index the geometry, so they mean nothing to a client whose geometry
                     // (popups included, as the reader compares it) just changed or whose cells

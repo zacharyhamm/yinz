@@ -2,14 +2,17 @@
 //!
 //! A window of a local session looks for the app of every pane that it shows. It tells the app
 //! the size of the pane and whether the user types there, and takes the app's pictures. All of
-//! that runs on a thread of [`yinz_display::Apps`]. Nothing draws the pictures yet.
+//! that runs on a thread of [`yinz_display::Apps`]. Each frame draws the pictures that have
+//! exactly the size of their panes. Every other pane shows its text.
 //!
 //! Every window also finds out at its start whether this computer can run such apps, whatever
 //! session it shows. The result does not change what the window does.
 use super::*;
+use crate::render::{renderer::PanePicture, scene::PixelRect};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 use yinz_display::{Apps, Picture, View};
+use yinz_types::structured_render::PaneAssociation;
 
 /// How long a window that closes right after its start lets the check clean up after itself.
 const CHECK_LIMIT: Duration = Duration::from_millis(500);
@@ -25,8 +28,11 @@ pub(super) struct PaneApps {
     shown: Vec<(Reference, View)>,
     /// What the apps' thread knows about the window's focus.
     focused: bool,
-    /// The latest picture of every connected app.
+    /// The latest picture of every connected app. An app whose pane comes back does not send it
+    /// again.
     pictures: BTreeMap<String, Latest>,
+    /// How many pictures came.
+    received: u64,
 }
 
 /// Whether this computer can run Wayland apps, or why not. Empty while that is checked.
@@ -52,8 +58,18 @@ struct Latest {
     connection: u64,
     /// The window has drawn a frame since this came.
     presented: bool,
-    #[expect(dead_code, reason = "#1663 draws it")]
+    /// Which one of all pictures this is.
+    number: u64,
     picture: Picture,
+}
+
+/// Where a pane of the current frame has room for an app. Positions are from the grid's origin.
+struct Space {
+    /// The whole content, whatever covers it.
+    size: (u32, u32),
+    origin: (i32, i32),
+    /// What nothing covers.
+    regions: Vec<PixelRect>,
 }
 
 impl App {
@@ -88,30 +104,83 @@ impl App {
         }
     }
 
-    /// The panes that an app can be in, with their space. Only a local session has them: another
-    /// machine's panes can have the same references as this one's.
-    pub(super) fn visible_app_panes(&self) -> Vec<(Reference, View)> {
+    /// The panes of the current frame that `yinz open` can have an app in, by their index. Only a
+    /// local session has them: another machine's panes can have the same references as this
+    /// one's.
+    fn app_panes(&self) -> impl Iterator<Item = (Reference, usize)> + '_ {
         let local = matches!(self.endpoint, session::Endpoint::Local)
             && session::interactive(&self.args)
             && self.sender.is_some()
             && self.connection_geometry.received_frame;
-        if !local {
-            return Vec::new();
+        let sources = if local {
+            self.state.pane_associations()
+        } else {
+            &[]
+        };
+        sources.iter().filter_map(|source| {
+            let same = |other: &&PaneAssociation| other.supervisor == source.supervisor;
+            (sources.iter().filter(same).count() == 1)
+                .then_some((source.supervisor, usize::from(source.pane)))
+        })
+    }
+
+    /// The room for an app in this pane, which has to be drawn whole. `None` if the pane has none,
+    /// or has rows of its own above its content, or the server cannot say whether it has.
+    fn app_space(&self, pane: usize) -> Option<Space> {
+        if self.state.pane_has_header(pane)? {
+            return None;
         }
         let cell = self.cache.metrics();
+        let held = HeldOut::of(self.state.geometry(), pane)?;
+        let content = held.content.pixels(cell);
+        (!content.is_empty()).then(|| Space {
+            size: (
+                (content.right - content.left) as u32,
+                (content.bottom - content.top) as u32,
+            ),
+            origin: (content.left, content.top),
+            regions: held.regions(cell),
+        })
+    }
+
+    /// The panes that an app can be in, with their space.
+    pub(super) fn visible_app_panes(&self) -> Vec<(Reference, View)> {
         let focused = self.user_is_here();
         let panes = &self.state.geometry().panes;
-        self.state
-            .pane_associations()
-            .iter()
-            .filter_map(|source| {
-                let pane = panes.get(usize::from(source.pane))?;
+        self.app_panes()
+            .filter_map(|(reference, pane)| {
+                let (width, height) = self.app_space(pane)?.size;
                 let view = View {
-                    width: u32::from(pane.content_cols()).saturating_mul(cell.width),
-                    height: u32::from(pane.content_rows()).saturating_mul(cell.height),
-                    focused: focused && pane.focused(),
+                    width,
+                    height,
+                    focused: focused && panes.get(pane)?.focused(),
                 };
-                (view.width > 0 && view.height > 0).then_some((source.supervisor, view))
+                Some((reference, view))
+            })
+            .collect()
+    }
+
+    /// The apps in the current frame. One that has not drawn the size of its pane yet is not
+    /// there, nor is one that is covered.
+    pub(super) fn app_pictures(&self) -> Vec<PanePicture<'_>> {
+        if self.pane_apps.pictures.is_empty() {
+            return Vec::new();
+        }
+        self.app_panes()
+            .filter_map(|(reference, pane)| {
+                let latest = self.pane_apps.pictures.get(&name(&reference))?;
+                let space = self.app_space(pane)?;
+                let picture = &latest.picture;
+                let drawn = (picture.width(), picture.height());
+                let fits = drawn == (space.size.0 as usize, space.size.1 as usize);
+                (fits && !space.regions.is_empty()).then(|| PanePicture {
+                    source: latest.connection,
+                    revision: latest.number,
+                    size: space.size,
+                    pixels: picture.pixels(),
+                    origin: space.origin,
+                    regions: space.regions,
+                })
             })
             .collect()
     }
@@ -188,15 +257,20 @@ impl App {
             });
             match news.picture {
                 Some(picture) => {
+                    self.pane_apps.received += 1;
                     let latest = Latest {
                         connection: news.connection,
                         presented: false,
+                        number: self.pane_apps.received,
                         picture,
                     };
                     self.pane_apps.pictures.insert(news.pane, latest);
                 },
                 None => {
-                    self.pane_apps.pictures.remove(&news.pane);
+                    // The text of the pane has to come back.
+                    if self.pane_apps.pictures.remove(&news.pane).is_some() {
+                        self.pacer.schedule();
+                    }
                 },
             }
         }

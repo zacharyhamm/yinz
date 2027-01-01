@@ -52,6 +52,9 @@ pub const CTRL_WHEEL_TEXT_SIZE: u32 = 1 << 19;
 /// The server accepts `ClientToServerMsg::WindowVisibility` from a native window. It marks no frame
 /// content.
 pub const WINDOW_VISIBILITY: u32 = 1 << 20;
+/// Each frame lists the panes with header rows, see `structured_render::FrameView::pane_headers`.
+/// Without this a window cannot tell which panes have them. Needs frame version 4.
+pub const PANE_HEADERS: u32 = 1 << 21;
 pub const INLINE: u32 = 1;
 pub const SHARED: u32 = 2;
 /// Portable Kitty images split into ACK-paced transfer chunks. Selected only with Kitty,
@@ -78,7 +81,8 @@ const READABLE: u32 = PRODUCED
     | ECHO_REPORTS
     | QUIC_ZSTD
     | NAVIGATION
-    | CTRL_WHEEL_TEXT_SIZE;
+    | CTRL_WHEEL_TEXT_SIZE
+    | PANE_HEADERS;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaProof {
@@ -183,7 +187,7 @@ impl Offer {
             features &= !SCROLL;
         }
         if features & GEOMETRY == 0 || version < 4 {
-            features &= !(PANE_ASSOCIATIONS | PANE_GRIDS);
+            features &= !(PANE_ASSOCIATIONS | PANE_GRIDS | PANE_HEADERS);
         }
         if version < 4 {
             features &= !INPUT_ACKS;

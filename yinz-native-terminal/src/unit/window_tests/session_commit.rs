@@ -1375,6 +1375,75 @@ fn move_to_session(source: &mut Source, next: &LocalSession) -> RemotePeer {
     old
 }
 
+/// A swipe draws the session that is left once more, before the window adopts the next one.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_switch_and_its_swipe_show_an_app_only_with_its_own_session() {
+    use super::updates::pane_apps::{frame, pane, Listener, Request, OTHER, PANE};
+    use yinz_types::{render_negotiation as caps, structured_render::PANE_FOCUSED};
+    let mut offer = caps::Offer::reader(None);
+    offer.features |= caps::PANE_ASSOCIATIONS | caps::PANE_HEADERS;
+    let agreement = offer.select(None).unwrap();
+    let mut source = Source::local();
+    source.app.state.negotiate(agreement, None);
+    let listener = Listener::new(&source.app);
+    source
+        .peer
+        .send(frame((18, 2), 10, &[(Some(PANE), pane(PANE_FOCUSED))], &[]));
+    source.pump("the app's pane", |app| !app.visible_app_panes().is_empty());
+    assert!(matches!(
+        source.peer.recv(),
+        ClientToServerMsg::RenderFrameAck { seq: 10 }
+    ));
+    source.app.follow_pane_apps();
+    let (app, asked) = listener.asked();
+    let Request::Show(view) = asked else {
+        panic!("the window asked for {asked:?}");
+    };
+    app.draw((view.width, view.height), 0xff10_78dc);
+    source.pump("the app's picture", |app| !app.app_pictures().is_empty());
+    let sizes = |app: &App| -> Vec<_> {
+        let pictures = app.app_pictures();
+        pictures
+            .iter()
+            .map(|picture| (picture.source, picture.size))
+            .collect()
+    };
+    let shown = sizes(&source.app);
+    source
+        .app
+        .frame_presented(Instant::now(), false, None)
+        .unwrap();
+
+    // The next session has a pane in the same place.
+    bookmark_key(&mut source, "b");
+    assert_eq!(sizes(&source.app), shown, "the side that is left");
+    let next = LocalSession::start(&source, "next");
+    let mut peer = local_ready(&mut source, &next, "next");
+    assert_eq!(commit(&mut source, "next"), Ok(ClientReply::Complete));
+    assert!(source.app.app_pictures().is_empty(), "the side that comes");
+    source.app.follow_pane_apps();
+    peer.send(frame(
+        (18, 2),
+        10,
+        &[(Some(OTHER), pane(PANE_FOCUSED))],
+        &[],
+    ));
+    source.pump("the next session's pane", |app| {
+        !app.visible_app_panes().is_empty()
+    });
+    assert!(source.app.app_pictures().is_empty());
+    source.app.follow_pane_apps();
+    let old = source.follow(peer);
+
+    // Back by its number, which slides. The app did not draw again.
+    bookmark_key(&mut source, "b");
+    bookmark_key(&mut source, "1");
+    assert!(source.app.swipe.is_some());
+    assert_eq!(sizes(&source.app), shown);
+    drop(old);
+}
+
 fn poll_picker(source: &mut Source) -> yinz_types::session_destination::Inventory {
     let Ok(ClientReply::Inventory(list)) = ask(source, ClientRequest::Inventory("picker".into()))
     else {

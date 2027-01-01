@@ -439,3 +439,25 @@ fn navigation_metadata_needs_an_explicit_grid_offer_and_a_willing_writer() {
     offer.features &= !PANE_GRIDS;
     assert_eq!(offer.select(None).unwrap().features & NAVIGATION, 0);
 }
+
+#[test]
+fn pane_headers_need_an_explicit_offer_and_a_willing_writer() {
+    let mut offer = Offer::reader(None);
+    assert_eq!(offer.features & PANE_HEADERS, 0);
+    assert_eq!(offer.select(None).unwrap().features & PANE_HEADERS, 0);
+    offer.features |= PANE_HEADERS;
+    let agreement = offer.select(None).unwrap();
+    assert_ne!(agreement.features & PANE_HEADERS, 0);
+    assert!(offer.accepts(&agreement, None));
+    // An older server does not know the mark, and the window accepts that.
+    let older = offer
+        .intersect(&[4], READABLE & !PANE_HEADERS, None, true)
+        .unwrap();
+    assert_eq!(older.features & PANE_HEADERS, 0);
+    assert!(offer.accepts(&older, None));
+    let old_frames = offer.intersect(&[3], READABLE, None, true).unwrap();
+    assert_eq!(old_frames.features & PANE_HEADERS, 0);
+    // The marks are indices in the geometry.
+    offer.features &= !GEOMETRY;
+    assert_eq!(offer.select(None).unwrap().features & PANE_HEADERS, 0);
+}

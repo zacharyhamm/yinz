@@ -35,6 +35,7 @@ mod navigation;
 pub use navigation::*;
 const RECORD_KIND_NAVIGATION: u8 = 17;
 const RECORD_KIND_INPUT_ACK: u8 = 16;
+const RECORD_KIND_PANE_HEADERS: u8 = 18;
 const TRANSFER_CHUNK_HEADER_LEN: usize = 24;
 
 const GEOMETRY_HEADER_LEN: usize = 8;
@@ -1326,6 +1327,15 @@ impl PaneAssociation {
     }
 }
 
+/// The entries of a pane header record: at least one geometry index, in ascending order.
+fn decode_pane_headers(payload: &[u8]) -> Option<Vec<u16>> {
+    let (entries, []) = payload.as_chunks::<2>() else {
+        return None;
+    };
+    let panes: Vec<_> = entries.iter().copied().map(u16::from_le_bytes).collect();
+    (!panes.is_empty() && panes.is_sorted_by(|a, b| a < b)).then_some(panes)
+}
+
 fn record_is_decodable(version: u8, kind: u8, medium: u8, payload: &[u8]) -> bool {
     match kind {
         RECORD_KIND_CLUSTERS => {
@@ -1599,6 +1609,17 @@ impl FrameBuilder {
         );
     }
 
+    /// List the panes with header rows, by their ascending index in the geometry. Only for a client
+    /// that agreed to `render_negotiation::PANE_HEADERS`.
+    pub fn push_pane_headers(&mut self, panes: &[u16]) {
+        if panes.is_empty() {
+            return;
+        }
+        self.push_record(RECORD_KIND_PANE_HEADERS, GRAPHICS_MEDIUM_INLINE, |out| {
+            out.extend(panes.iter().flat_map(|pane| pane.to_le_bytes()))
+        });
+    }
+
     /// Say that the server has finished with the first `count` inputs of this connection. Only
     /// for a client that agreed to `render_negotiation::INPUT_ACKS`.
     pub fn push_input_ack(&mut self, count: u64) {
@@ -1681,6 +1702,7 @@ pub struct FrameView<'a> {
     pub input_ack: Option<u64>,
     pub navigation: Option<Navigation>,
     associations: Vec<PaneAssociation>,
+    headers: Vec<u16>,
 }
 
 /// Sequence of an already serialized frame, without decoding its variable-sized sections.
@@ -1771,6 +1793,7 @@ pub fn decode(buffer: &[u8]) -> Result<FrameView<'_>, DecodeError> {
     let mut input_ack = None;
     let mut navigation = None;
     let mut associations = None;
+    let mut headers = None;
     while at < graphics_end {
         let header_end = at
             .checked_add(GRAPHICS_RECORD_HEADER_LEN)
@@ -1823,6 +1846,11 @@ pub fn decode(buffer: &[u8]) -> Result<FrameView<'_>, DecodeError> {
             }
             associations =
                 Some(PaneAssociation::decode(payload).ok_or(DecodeError::BadGraphicsRecord)?);
+        } else if buffer[at] == RECORD_KIND_PANE_HEADERS {
+            if version < 4 || headers.is_some() || buffer[at + 1] != GRAPHICS_MEDIUM_INLINE {
+                return Err(DecodeError::BadGraphicsRecord);
+            }
+            headers = Some(decode_pane_headers(payload).ok_or(DecodeError::BadGraphicsRecord)?);
         } else if !record_is_decodable(version, buffer[at], buffer[at + 1], payload) {
             return Err(DecodeError::BadGraphicsRecord);
         }
@@ -1861,6 +1889,7 @@ pub fn decode(buffer: &[u8]) -> Result<FrameView<'_>, DecodeError> {
         input_ack,
         navigation: navigation.flatten(),
         associations: associations.unwrap_or_default(),
+        headers: headers.unwrap_or_default(),
     };
     let mut clusters: Option<ClusterRecord> = None;
     let mut at = cells_offset;
@@ -1889,6 +1918,13 @@ pub fn decode(buffer: &[u8]) -> Result<FrameView<'_>, DecodeError> {
         && !view
             .geometry()
             .is_some_and(|g| titles.fits(&g, view.header.cols, view.header.rows))
+    {
+        return Err(DecodeError::BadGraphicsRecord);
+    }
+    if let Some(last) = view.headers.last()
+        && !view
+            .geometry()
+            .is_some_and(|g| usize::from(*last) < g.panes.len())
     {
         return Err(DecodeError::BadGraphicsRecord);
     }
@@ -2037,6 +2073,12 @@ impl<'a> FrameView<'a> {
 
     pub fn pane_associations(&self) -> &[PaneAssociation] {
         &self.associations
+    }
+
+    /// The indices in this frame's geometry of the panes with header rows: a subtitle or pane tabs
+    /// that take the first rows of the content rect. In ascending order.
+    pub fn pane_headers(&self) -> &[u16] {
+        &self.headers
     }
 
     /// Includes records whose entries cancel when combined by `scroll`.

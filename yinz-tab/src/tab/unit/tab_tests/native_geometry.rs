@@ -457,3 +457,52 @@ fn native_capture_tab_supervisors_match_render_rectangles() {
         );
     }
 }
+
+/// A window draws an app over a pane's whole content, so it has to know which panes have rows of
+/// their own there.
+#[test]
+fn native_geometry_counts_the_subtitle_and_pane_tabs_of_each_pane() {
+    let client = ClientId::new(1);
+    let mut tab = create_tab_with_four_panes();
+    let pane = |id| PaneId::Terminal(TerminalId::new(id));
+    let headers = |tab: &mut Tab| -> Vec<_> {
+        let (geometry, scroll) = tab.native_geometry_with_scroll(client, false);
+        let mut headers: Vec<_> = geometry
+            .panes
+            .iter()
+            .zip(&scroll)
+            .map(|(rect, scroll)| {
+                let pane = tab.get_pane_with_id(scroll.pane).unwrap();
+                // The header rows are in the content rect.
+                assert_eq!(
+                    usize::from(rect.content_rows()),
+                    pane.get_content_rows() + usize::from(scroll.header_rows)
+                );
+                (scroll.pane, scroll.header_rows)
+            })
+            .collect();
+        headers.sort();
+        headers
+    };
+    let all = |rows: [u8; 4]| -> Vec<_> { (1..).map(pane).zip(rows).collect() };
+    assert_eq!(headers(&mut tab), all([0; 4]));
+    tab.set_pane_subtitle(pane(2), Some("review".into()))
+        .unwrap();
+    assert_eq!(headers(&mut tab), all([0, 1, 0, 0]));
+    let layout = yinz_types::pane_tabs::PaneTabsLayout {
+        active: 0,
+        tabs: ["First", "Second"]
+            .map(|label| yinz_types::pane_tabs::PaneTabDescriptor {
+                metadata: Default::default(),
+                label: label.into(),
+                location: "yinz:fixture-plugin-for-tests".into(),
+                initial_cwd: None,
+                configuration: Default::default(),
+            })
+            .to_vec(),
+    };
+    tab.mount_pane_tabs(pane(3), layout.clone(), 0, client)
+        .unwrap();
+    tab.mount_pane_tabs(pane(2), layout, 0, client).unwrap();
+    assert_eq!(headers(&mut tab), all([0, 2, 1, 0]));
+}

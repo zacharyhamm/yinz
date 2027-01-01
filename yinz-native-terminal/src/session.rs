@@ -903,7 +903,7 @@ impl Handshake {
                 if matches!(endpoint, Endpoint::Local)
                     && matches!(self, Self::GraphicalOpening { .. } | Self::CaptureOpening { .. })
                 {
-                    offer.features |= caps::PANE_ASSOCIATIONS;
+                    offer.features |= caps::PANE_ASSOCIATIONS | caps::PANE_HEADERS;
                 }
                 let mut tx = sender
                     .lock()

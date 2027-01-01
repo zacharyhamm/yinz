@@ -1593,3 +1593,39 @@ fn navigation_metadata_uses_only_current_hits_and_never_acknowledges_clicks_as_k
     state.negotiate(caps::Agreement::default(), None);
     assert!(state.navigation().is_none());
 }
+
+#[test]
+fn pane_headers_belong_to_their_frame_and_need_an_agreement() {
+    use yinz_types::structured_render::{GeometryRecord, PaneRect};
+    let frame = |seq, headers: &[u16]| {
+        let mut frame = FrameBuilder::new(8, 2, seq);
+        frame.set_full_repaint(true);
+        frame.push_geometry(&GeometryRecord {
+            panes: vec![PaneRect::default(); 2],
+        });
+        frame.push_pane_headers(headers);
+        frame.finish()
+    };
+    let headers = |state: &TerminalState| [0, 1].map(|pane| state.pane_has_header(pane));
+    let mut state = TerminalState::new(2, 8);
+    assert_eq!(headers(&state), [None, None], "no server said so");
+    let defaults = caps::Agreement::default();
+    state.negotiate(defaults.clone(), None);
+    assert!(
+        matches!(state.apply_frame(&frame(1, &[1])), Err(FrameError::Protocol(1, reason)) if reason.contains("unnegotiated structured section"))
+    );
+    state.apply_frame(&frame(1, &[])).unwrap();
+    assert_eq!(headers(&state), [None, None], "an older server");
+
+    state.negotiate(
+        caps::Agreement {
+            features: defaults.features | caps::PANE_HEADERS,
+            ..defaults
+        },
+        None,
+    );
+    state.apply_frame(&frame(1, &[1])).unwrap();
+    assert_eq!(headers(&state), [Some(false), Some(true)]);
+    state.apply_frame(&frame(2, &[])).unwrap();
+    assert_eq!(headers(&state), [Some(false), Some(false)]);
+}

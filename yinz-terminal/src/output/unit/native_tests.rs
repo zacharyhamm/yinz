@@ -2323,6 +2323,67 @@ fn native_resume_pane_association_tracks_clipped_geometry_and_negotiation() {
     }
 }
 
+/// The indices are those of the frame, which leaves out the panes that are outside it.
+#[test]
+fn native_pane_headers_follow_the_clipped_geometry_and_negotiation() {
+    use yinz_types::{
+        internal_ids::TerminalId,
+        render_negotiation::{PANE_ASSOCIATIONS, PANE_HEADERS},
+        structured_render::{GeometryRecord, PaneRect, PANE_SELECTABLE},
+    };
+    let client = ClientId::new(1);
+    let rect = |x| PaneRect {
+        x,
+        rows: 3,
+        cols: 3,
+        flags: PANE_SELECTABLE,
+        ..Default::default()
+    };
+    // Their columns and header rows. The second one is right of the frame.
+    let panes = [(0, 1), (20, 1), (3, 0), (6, 2)];
+    for features in [PANE_ASSOCIATIONS, PANE_ASSOCIATIONS | PANE_HEADERS] {
+        let mut output = Output::default();
+        output.client_character_chunks.insert(client, vec![]);
+        output.set_native_geometry(
+            client,
+            GeometryRecord {
+                panes: panes.iter().map(|(x, _)| rect(*x)).collect(),
+            },
+            panes
+                .iter()
+                .zip(1..)
+                .map(|((_, header_rows), id)| NativePaneScroll {
+                    header_rows: *header_rows,
+                    pane: PaneId::Terminal(TerminalId::new(id)),
+                    supervisor: Some([b'0' + id as u8; 12]),
+                    state: None,
+                })
+                .collect(),
+        );
+        let mut state = NativeRenderState::default();
+        state.agreement.features |= features;
+        let frames = output.serialize_native(
+            &mut HashMap::from([(client, state)]),
+            &HashMap::from([(client, Size { rows: 3, cols: 10 })]),
+            &HashMap::new(),
+        );
+        let frame = decode(&frames[&client]).unwrap();
+        // Copying text and restoring a session need the panes with headers too.
+        let named: Vec<_> = frame
+            .pane_associations()
+            .iter()
+            .map(|association| (association.pane, association.terminal.get()))
+            .collect();
+        assert_eq!(named, [(0, 1), (1, 3), (2, 4)]);
+        let marked: &[u16] = if features & PANE_HEADERS == 0 {
+            &[]
+        } else {
+            &[0, 2]
+        };
+        assert_eq!(frame.pane_headers(), marked);
+    }
+}
+
 mod frame_window {
     use super::super::super::native::{MAX_UNACKED_FRAMES, MAX_WINDOW_BYTES, MIN_WINDOW_BYTES};
     use super::*;

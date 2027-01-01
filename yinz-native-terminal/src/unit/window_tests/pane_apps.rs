@@ -21,18 +21,23 @@ use yinz_types::{
     internal_ids::TerminalId,
     render_negotiation as caps,
     structured_render::{
-        FrameBuilder, GeometryRecord, PaneAssociation, PaneRect, PANE_FOCUSED, PANE_SELECTABLE,
+        FrameBuilder, GeometryRecord, PaneAssociation, PaneRect, WireCell, PANE_FLOATING,
+        PANE_FOCUSED, PANE_POPUP, PANE_SELECTABLE,
     },
 };
 
-const PANE: [u8; 12] = *b"012345abcdef";
-const OTHER: [u8; 12] = *b"fedcba543210";
+pub(in crate::window::tests) const PANE: [u8; 12] = *b"012345abcdef";
+pub(in crate::window::tests) const OTHER: [u8; 12] = *b"fedcba543210";
+
+type Panes<'a> = &'a [(Option<[u8; 12]>, PaneRect)];
+/// Rectangles of cells, each as x, y, columns and rows.
+type Parts<'a> = &'a [(u32, u32, u32, u32)];
 
 /// What an app says to every window first.
 pub(super) const GREETING: &[u8] = b"yinz-app\x01\0\0\0";
 
 /// A pane of the 18 by 2 window with a border on its left and right.
-fn pane(flags: u8) -> PaneRect {
+pub(in crate::window::tests) fn pane(flags: u8) -> PaneRect {
     PaneRect {
         cols: 18,
         rows: 2,
@@ -43,11 +48,52 @@ fn pane(flags: u8) -> PaneRect {
     }
 }
 
+/// A full frame of text with these panes. Those in `headers` have rows above their content.
+pub(in crate::window::tests) fn frame(
+    (cols, rows): (u16, u16),
+    seq: u64,
+    panes: Panes<'_>,
+    headers: &[u16],
+) -> ServerToClientMsg {
+    let mut frame = FrameBuilder::new(cols, rows, seq);
+    frame.set_full_repaint(true);
+    let text = WireCell {
+        ch: 'M' as u32,
+        ..WireCell::BLANK
+    };
+    for row in 0..rows {
+        frame.push_row(row, 0, &vec![text; cols.into()]);
+    }
+    frame.push_geometry(&GeometryRecord {
+        panes: panes.iter().map(|(_, pane)| *pane).collect(),
+    });
+    let associations: Vec<_> = (0..)
+        .zip(panes)
+        .filter_map(|(pane, (supervisor, _))| {
+            Some(PaneAssociation {
+                pane,
+                terminal: TerminalId::new(4 + u32::from(pane)),
+                supervisor: (*supervisor)?,
+            })
+        })
+        .collect();
+    if !associations.is_empty() {
+        frame.push_pane_associations(&associations);
+    }
+    frame.push_pane_headers(headers);
+    ServerToClientMsg::RenderFrame {
+        frame: frame.finish(),
+    }
+}
+
 pub(super) struct Window {
     pub(super) app: App,
     pub(super) session: Peer,
     wakes: Receiver<u64>,
-    frames: u32,
+    /// In cells.
+    size: (u16, u16),
+    frames: u64,
+    agreement: caps::Agreement,
     _root: yinz_test_support::SyncedFixture,
 }
 
@@ -68,44 +114,28 @@ impl Window {
         let (wake, wakes) = mpsc::channel();
         app.wake_reader = Arc::new(move |id| wake.send(id).is_ok());
         let (mut app, mut session) = super::open(app, Host::Embedding, session::Endpoint::Local);
-        negotiate_capture(&mut app, &mut session);
+        let agreement = negotiate_capture(&mut app, &mut session);
         app.connection_geometry.received_frame = false;
         Self {
             app,
             session,
             wakes,
+            size: (18, 2),
             frames: 0,
+            agreement,
             _root: root,
         }
     }
 
     /// Show these panes, and run the end of an event loop's turn.
-    pub(super) fn show(&mut self, panes: &[(Option<[u8; 12]>, PaneRect)]) {
+    pub(super) fn show(&mut self, panes: Panes<'_>) {
+        self.show_with_headers(panes, &[]);
+    }
+
+    fn show_with_headers(&mut self, panes: Panes<'_>, headers: &[u16]) {
         self.frames += 1;
-        let mut frame = FrameBuilder::new(18, 2, self.frames.into());
-        frame.set_full_repaint(true);
-        frame.push_geometry(&GeometryRecord {
-            panes: panes.iter().map(|(_, pane)| *pane).collect(),
-        });
-        let associations: Vec<_> = (0..)
-            .zip(panes)
-            .filter_map(|(pane, (supervisor, _))| {
-                Some(PaneAssociation {
-                    pane,
-                    terminal: TerminalId::new(4 + u32::from(pane)),
-                    supervisor: (*supervisor)?,
-                })
-            })
-            .collect();
-        if !associations.is_empty() {
-            frame.push_pane_associations(&associations);
-        }
-        self.session.message(
-            &mut self.app,
-            ServerToClientMsg::RenderFrame {
-                frame: frame.finish(),
-            },
-        );
+        let frame = frame(self.size, self.frames, panes, headers);
+        self.session.message(&mut self.app, frame);
         self.app.follow_pane_apps();
     }
 
@@ -140,17 +170,88 @@ impl Window {
     fn draws(&self) -> bool {
         self.app.pacer.decide(Instant::now()) != Decision::Idle
     }
+
+    /// The sizes of the pictures in the next frame.
+    fn pictures(&self) -> Vec<(u32, u32)> {
+        let pictures = self.app.app_pictures();
+        pictures.iter().map(|picture| picture.size).collect()
+    }
+
+    /// Draw the current frame, as `App::paint` does.
+    fn shoot(&mut self, renderer: &mut crate::render::renderer::Renderer) -> Shot {
+        let app = &mut self.app;
+        let cell = app.cache.metrics();
+        let sides = app.padding_layout().margins;
+        let size = (
+            u32::from(self.size.0) * cell.width + sides.left + sides.right + 5,
+            u32::from(self.size.1) * cell.height + sides.top + sides.bottom + 7,
+        );
+        let origin = app.content_origin(size);
+        let refreshed = app.refresh_rows(Some(size)).unwrap().unwrap();
+        let pass = app.pane_pass(&refreshed.panes, size, origin, None);
+        renderer.draw_retained(
+            &app.retained,
+            app.cache.atlases(),
+            size,
+            Frame {
+                origin,
+                panes: pass.as_ref(),
+                pictures: &app.app_pictures(),
+                ..Default::default()
+            },
+        );
+        Shot {
+            pixels: crate::render::renderer::gpu_tests::read_target(renderer, size),
+            size,
+            origin,
+            cell: (cell.width, cell.height),
+        }
+    }
+}
+
+/// What a window showed.
+struct Shot {
+    pixels: Vec<u8>,
+    size: (u32, u32),
+    origin: (i32, i32),
+    cell: (u32, u32),
+}
+
+/// An app's colour. Each channel has another value, and nothing else here has this colour.
+const COLOR: u32 = 0xff_10_78_dc;
+
+impl Shot {
+    /// The app's colour is in exactly these cells.
+    #[track_caller]
+    fn assert_app_in(&self, parts: Parts<'_>, what: &str) {
+        for y in 0..self.size.1 {
+            for x in 0..self.size.0 {
+                let at = (((self.size.1 - 1 - y) * self.size.0 + x) * 4) as usize;
+                let shown = self.pixels[at..at + 4] == [0x10, 0x78, 0xdc, 0xff];
+                let cell = x
+                    .checked_sub(self.origin.0 as u32)
+                    .zip(y.checked_sub(self.origin.1 as u32))
+                    .map(|(x, y)| (x / self.cell.0, y / self.cell.1));
+                let expected = cell.is_some_and(|(col, row)| {
+                    parts.iter().any(|(x, y, cols, rows)| {
+                        (*x..x + cols).contains(&col) && (*y..y + rows).contains(&row)
+                    })
+                });
+                assert_eq!(shown, expected, "{what}: pixel ({x}, {y}), cell {cell:?}");
+            }
+        }
+    }
 }
 
 /// The socket of an app.
-pub(super) struct Listener(OwnedFd);
+pub(in crate::window::tests) struct Listener(OwnedFd);
 
 /// The app's end of one connection.
 #[derive(Debug)]
-pub(super) struct Link(OwnedFd);
+pub(in crate::window::tests) struct Link(OwnedFd);
 
 #[derive(Debug, PartialEq)]
-pub(super) enum Request {
+pub(in crate::window::tests) enum Request {
     Show(View),
     Hide,
     Presented,
@@ -168,7 +269,7 @@ fn retry<T>(what: &str, mut call: impl FnMut() -> nix::Result<T>) -> T {
 }
 
 impl Listener {
-    fn new(app: &App) -> Self {
+    pub(in crate::window::tests) fn new(app: &App) -> Self {
         Self::named(app, str::from_utf8(&PANE).unwrap())
     }
 
@@ -202,7 +303,7 @@ impl Listener {
 
     /// The connection that asks for the app, and what it asks. A window first connects to every
     /// socket once, to see whether its app still runs.
-    fn asked(&self) -> (Link, Request) {
+    pub(in crate::window::tests) fn asked(&self) -> (Link, Request) {
         loop {
             let link = retry("a connection", || self.accept());
             if link.send(GREETING, None).is_ok()
@@ -230,24 +331,40 @@ impl Link {
         )
     }
 
-    /// Send a picture of two pixels.
-    fn draw(&self, pixels: [u32; 2]) {
+    /// Send a picture of this size in one colour.
+    pub(in crate::window::tests) fn draw(&self, (width, height): (u32, u32), color: u32) {
         let flags = MFdFlags::MFD_ALLOW_SEALING | MFdFlags::MFD_CLOEXEC;
         let memory = memfd_create("test-app", flags).unwrap();
-        let bytes: Vec<u8> = pixels
-            .iter()
-            .flat_map(|pixel| pixel.to_ne_bytes())
-            .collect();
+        let bytes = color.to_ne_bytes().repeat((width * height) as usize);
         fs::File::from(memory.try_clone().unwrap())
             .write_all(&bytes)
             .unwrap();
         fcntl(&memory, FcntlArg::F_ADD_SEALS(SealFlag::F_SEAL_SHRINK)).unwrap();
-        self.send(b"\x01\x02\0\0\0\x01\0\0\0\0\0\0\0", Some(&memory))
-            .unwrap();
+        let mut message = vec![1];
+        for number in [width, height, 0] {
+            message.extend(number.to_le_bytes());
+        }
+        self.send(&message, Some(&memory)).unwrap();
+    }
+
+    /// Say that there is nothing to show, as for an app that another window has.
+    fn withdraw(&self) {
+        let mut message = [0; 13];
+        message[0] = 2;
+        self.send(&message, None).unwrap();
+    }
+
+    /// The space that the window has for the app now.
+    #[track_caller]
+    fn asked_size(&self) -> (u32, u32) {
+        match self.request() {
+            Some(Request::Show(view)) => (view.width, view.height),
+            other => panic!("expected the pane's size, got {other:?}"),
+        }
     }
 
     /// The next request. None once the window is gone.
-    fn request(&self) -> Option<Request> {
+    pub(in crate::window::tests) fn request(&self) -> Option<Request> {
         retry("a request", || self.receive())
     }
 
@@ -352,7 +469,7 @@ fn an_app_draws_the_next_picture_after_the_window_drew() {
 
     window.present(false);
     assert!(!window.draws());
-    app.draw([1, 2]);
+    app.draw((2, 1), COLOR);
     window.receive();
     assert!(window.draws(), "the app waits for a frame");
     // The splash hides the pane. Each later frame reports a picture once.
@@ -371,7 +488,7 @@ fn an_app_draws_the_next_picture_after_the_window_drew() {
 
     // A picture that came too late waits until the pane is back.
     window.present(false);
-    app.draw([3, 4]);
+    app.draw((2, 1), COLOR);
     window.receive();
     assert!(!window.draws());
     window.present(false);
@@ -408,6 +525,304 @@ fn an_app_draws_the_next_picture_after_the_window_drew() {
     assert_eq!(app.request(), Some(Request::Hide));
     drop(window.app);
     assert_eq!(app.request(), None);
+}
+
+/// A pane of whole cells at this place, without a border.
+fn area(x: u16, y: u16, cols: u16, rows: u16, flags: u8) -> PaneRect {
+    PaneRect {
+        x,
+        y,
+        cols,
+        rows,
+        flags: PANE_SELECTABLE | flags,
+        ..Default::default()
+    }
+}
+
+/// The same with a border around its content.
+fn framed(x: u16, y: u16, cols: u16, rows: u16, flags: u8) -> PaneRect {
+    PaneRect {
+        top: 1,
+        bottom: 1,
+        left: 1,
+        right: 1,
+        ..area(x, y, cols, rows, flags)
+    }
+}
+
+#[test]
+fn an_app_fills_exactly_the_visible_part_of_its_pane() {
+    // The panes in paint order, and the cells where the app is.
+    let cases: [(&str, Panes<'_>, Parts<'_>); 8] = [
+        (
+            "a plain pane beside another",
+            &[
+                (Some(PANE), area(0, 0, 15, 8, PANE_FOCUSED)),
+                (Some(OTHER), area(15, 0, 15, 8, 0)),
+            ],
+            &[(0, 0, 15, 8)],
+        ),
+        (
+            "a split that moved the pane",
+            &[
+                (Some(OTHER), area(0, 0, 15, 8, 0)),
+                (Some(PANE), area(15, 0, 15, 8, PANE_FOCUSED)),
+            ],
+            &[(15, 0, 15, 8)],
+        ),
+        (
+            "a framed pane",
+            &[(Some(PANE), framed(2, 0, 20, 7, PANE_FOCUSED))],
+            &[(3, 1, 18, 5)],
+        ),
+        (
+            "below a floating pane",
+            &[
+                (Some(PANE), area(0, 0, 30, 8, 0)),
+                (Some(OTHER), framed(10, 2, 10, 3, PANE_FLOATING)),
+            ],
+            &[(0, 0, 30, 2), (0, 2, 10, 3), (20, 2, 10, 3), (0, 5, 30, 3)],
+        ),
+        (
+            "below the command palette",
+            &[
+                (Some(PANE), framed(0, 0, 30, 8, PANE_FOCUSED)),
+                (None, area(5, 0, 20, 4, PANE_POPUP)),
+            ],
+            &[(1, 1, 4, 3), (25, 1, 4, 3), (1, 4, 28, 3)],
+        ),
+        (
+            "behind a pane that covers it",
+            &[
+                (Some(PANE), framed(0, 0, 30, 8, 0)),
+                (Some(OTHER), area(0, 0, 30, 8, PANE_FLOATING)),
+            ],
+            &[],
+        ),
+        (
+            "in the floating pane",
+            &[
+                (Some(OTHER), area(0, 0, 30, 8, 0)),
+                (Some(PANE), framed(10, 2, 12, 5, PANE_FLOATING)),
+            ],
+            &[(11, 3, 10, 3)],
+        ),
+        (
+            "a pane that fills the window",
+            &[(Some(PANE), area(0, 0, 30, 8, PANE_FOCUSED))],
+            &[(0, 0, 30, 8)],
+        ),
+    ];
+    crate::render::renderer::gpu_tests::with_renderer(|renderer| {
+        for (points, padding) in [(None, None), (Some(18.0), Some(9.0))] {
+            let mut window = Window::open();
+            window.size = (30, 8);
+            window.app.settings.font_size = points;
+            window.app.settings.padding = padding;
+            let fonts = effective_font_options(&window.app.settings, 1.0, 1.0);
+            window.app.cache = GlyphCache::new(fonts.stack(1.0).unwrap());
+            let listener = Listener::new(&window.app);
+            let mut link = None;
+            let mut drawn = None;
+            for (what, panes, parts) in cases {
+                let what = format!("{what}, {points:?} points");
+                window.show(panes);
+                let shown = window.app.visible_app_panes();
+                let (_, view) = *shown.iter().find(|(pane, _)| *pane == PANE).unwrap();
+                let size = (view.width, view.height);
+                if drawn != Some(size) {
+                    window.shoot(renderer).assert_app_in(&[], &what);
+                    let link = link.get_or_insert_with(|| listener.asked().0);
+                    link.draw(size, COLOR);
+                    window.receive();
+                    drawn = Some(size);
+                }
+                window.shoot(renderer).assert_app_in(parts, &what);
+                assert_eq!(window.pictures().is_empty(), parts.is_empty(), "{what}");
+                // Only then can the app draw again.
+                window.present(false);
+            }
+        }
+    });
+}
+
+/// A pane that changes its size quickly, with an app that answers late, or not at all.
+#[test]
+fn an_app_is_never_shown_at_another_size_than_its_pane() {
+    let mut window = Window::open();
+    window.size = (30, 8);
+    let listener = Listener::new(&window.app);
+    let wide = |cols| [(Some(PANE), area(0, 0, cols, 8, PANE_FOCUSED))];
+    window.show(&wide(10));
+    let (app, asked) = listener.asked();
+    let first = window.view(10, 8, true);
+    assert_eq!(asked, Request::Show(first));
+    assert_eq!(app.request(), Some(Request::Take));
+    assert!(window.pictures().is_empty(), "the app has drawn nothing");
+    let first = (first.width, first.height);
+    app.draw(first, COLOR);
+    window.receive();
+    assert_eq!(window.pictures(), [first]);
+    window.present(false);
+    assert_eq!(app.request(), Some(Request::Presented));
+
+    // The pane becomes wider in three steps, before the app answers.
+    let mut sizes = Vec::new();
+    for cols in [12, 20, 30] {
+        window.show(&wide(cols));
+        assert!(window.pictures().is_empty(), "{cols} columns");
+        sizes.push(app.asked_size());
+    }
+    // Each frame lets the app draw the next picture, so one of an old size does not stop it.
+    app.draw(sizes[0], COLOR);
+    window.receive();
+    assert!(window.pictures().is_empty(), "a picture for the first step");
+    assert!(window.draws());
+    window.present(false);
+    assert_eq!(app.request(), Some(Request::Presented));
+    // It skips the second step.
+    app.draw(sizes[2], COLOR);
+    window.receive();
+    assert_eq!(window.pictures(), [sizes[2]]);
+    window.present(false);
+    assert_eq!(app.request(), Some(Request::Presented));
+
+    // One that never draws the new size stays hidden, and the terminal goes on.
+    window.show(&wide(25));
+    assert_eq!(app.asked_size(), (sizes[2].0 / 30 * 25, sizes[2].1));
+    for _ in 0..3 {
+        app.draw(sizes[1], COLOR);
+        window.receive();
+        assert!(window.pictures().is_empty());
+        window.present(false);
+        assert_eq!(app.request(), Some(Request::Presented));
+    }
+    window.app.type_text("a".into()).unwrap();
+    until("the typed text", || {
+        matches!(
+            window.session.receive(),
+            ClientToServerMsg::Key { .. } | ClientToServerMsg::Action { .. }
+        )
+        .then_some(())
+    });
+    // Its picture fits again.
+    window.show(&wide(20));
+    assert_eq!(window.pictures(), [sizes[1]]);
+}
+
+#[test]
+fn the_text_of_a_pane_comes_back_when_its_app_leaves() {
+    crate::render::renderer::gpu_tests::with_renderer(|renderer| {
+        let mut window = Window::open();
+        let listener = Listener::new(&window.app);
+        window.show(&[(Some(PANE), pane(PANE_FOCUSED))]);
+        let text = window.shoot(renderer).pixels;
+        let view = window.view(16, 2, true);
+        let (app, asked) = listener.asked();
+        assert_eq!(asked, Request::Show(view));
+        let mut app = Some(app);
+        for disconnects in [false, true] {
+            let link = app.as_ref().unwrap();
+            link.draw((view.width, view.height), COLOR);
+            window.receive();
+            window
+                .shoot(renderer)
+                .assert_app_in(&[(1, 0, 16, 2)], "connected");
+            window.present(false);
+            assert!(!window.draws());
+            if disconnects {
+                app = None;
+            } else {
+                link.withdraw();
+            }
+            window.receive();
+            assert!(window.draws(), "nothing else draws the text");
+            assert!(window.pictures().is_empty());
+            assert!(window.shoot(renderer).pixels == text);
+            window.present(false);
+        }
+    });
+}
+
+#[test]
+fn a_pane_with_rows_of_its_own_above_its_content_shows_text() {
+    let mut window = Window::open();
+    let listener = Listener::new(&window.app);
+    let panes = [
+        (Some(PANE), area(0, 0, 9, 2, PANE_FOCUSED)),
+        (Some(OTHER), area(9, 0, 9, 2, 0)),
+    ];
+    let view = window.view(9, 2, true);
+    window.show(&panes);
+    let (app, asked) = listener.asked();
+    assert_eq!(asked, Request::Show(view));
+    assert_eq!(app.request(), Some(Request::Take));
+    app.draw((view.width, view.height), COLOR);
+    window.receive();
+    assert_eq!(window.pictures().len(), 1);
+
+    // A subtitle appears.
+    window.show_with_headers(&panes, &[0]);
+    assert!(window.pictures().is_empty());
+    let others = [(OTHER, window.view(9, 2, false))];
+    assert_eq!(window.app.visible_app_panes(), others);
+    assert_eq!(app.request(), Some(Request::Hide));
+    // Copying text and restoring the session still need to know the pane.
+    assert_eq!(window.app.state.pane_associations().len(), 2);
+    window.show(&panes);
+    assert_eq!(window.pictures().len(), 1);
+    assert_eq!(app.request(), Some(Request::Show(view)));
+
+    // Two panes that say the same, of which one is wrong.
+    let twice = [(Some(PANE), panes[0].1), (Some(PANE), panes[1].1)];
+    window.show(&twice);
+    assert!(window.app.visible_app_panes().is_empty());
+    assert!(window.pictures().is_empty());
+
+    // A server that is too old to say which panes have such rows.
+    window.show(&panes);
+    assert_eq!(window.pictures().len(), 1);
+    let mut older = window.agreement.clone();
+    older.features &= !caps::PANE_HEADERS;
+    window.app.state.negotiate(older, None);
+    window.show(&panes);
+    assert_eq!(window.app.state.pane_associations().len(), 2);
+    assert!(window.app.visible_app_panes().is_empty());
+    assert!(window.pictures().is_empty());
+}
+
+#[test]
+fn an_app_is_only_in_frames_of_its_own_tab_and_connection() {
+    let mut window = Window::open();
+    let listener = Listener::new(&window.app);
+    let tab = [(Some(PANE), pane(PANE_FOCUSED))];
+    window.show(&tab);
+    let (app, _) = listener.asked();
+    let view = window.view(16, 2, true);
+    app.draw((view.width, view.height), COLOR);
+    window.receive();
+    let shown = [(view.width, view.height)];
+    assert_eq!(window.pictures(), shown);
+    // Another tab, with a pane in the same place. The app does not draw again for the next frame
+    // of its own tab.
+    window.show(&[(Some(OTHER), pane(PANE_FOCUSED))]);
+    assert!(window.pictures().is_empty());
+    window.show(&tab);
+    assert_eq!(window.pictures(), shown);
+    // The window lost its session, and has no frame of the next connection yet.
+    let sender = window.app.sender.take();
+    assert!(window.pictures().is_empty());
+    window.app.sender = sender;
+    window.app.connection_geometry.received_frame = false;
+    assert!(window.pictures().is_empty());
+    window.app.connection_geometry.received_frame = true;
+    assert_eq!(window.pictures(), shown);
+    // Another machine's pane can have the same name, and recordings have no apps.
+    window.app.endpoint = session::Endpoint::Forwarded(Some("host".into()));
+    assert!(window.pictures().is_empty());
+    window.app.endpoint = session::Endpoint::Local;
+    window.app.args.record = Some("frames".into());
+    assert!(window.pictures().is_empty());
 }
 
 /// A window that takes no part in updates shows apps too.

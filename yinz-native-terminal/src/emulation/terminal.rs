@@ -282,6 +282,7 @@ pub struct TerminalState {
     ended_pane_surfaces: Vec<PaneSurface>,
     navigation: Option<structured_render::Navigation>,
     pane_associations: Vec<structured_render::PaneAssociation>,
+    pane_headers: Vec<u16>,
     geometry_stamp: u64,
     shared_media: bool,
     live: Option<(caps::Agreement, Option<Arc<MediaRoot>>)>,
@@ -320,6 +321,7 @@ impl TerminalState {
             ended_pane_surfaces: Vec::new(),
             navigation: None,
             pane_associations: Vec::new(),
+            pane_headers: Vec::new(),
             geometry_stamp: 0,
             shared_media: true,
             live: None,
@@ -342,6 +344,7 @@ impl TerminalState {
         self.navigation_attachment = Arc::new(());
         self.handled = 0;
         self.pane_associations.clear();
+        self.pane_headers.clear();
         // A new attachment starts its own transfers; nothing of the last one completes.
         self.transfers = Transfers::default();
     }
@@ -496,6 +499,13 @@ impl TerminalState {
 
     pub(crate) fn pane_associations(&self) -> &[structured_render::PaneAssociation] {
         &self.pane_associations
+    }
+
+    /// Whether a subtitle or pane tabs take the first rows of this pane's content rect. `None` if
+    /// the server cannot say.
+    pub(crate) fn pane_has_header(&self, pane: usize) -> Option<bool> {
+        self.negotiated(caps::PANE_HEADERS)
+            .then(|| self.pane_headers.iter().any(|at| usize::from(*at) == pane))
     }
 
     pub fn graphics_stamp(&self) -> GraphicsStamp {
@@ -672,6 +682,7 @@ impl TerminalState {
             // Scroll records carry no cells; the window's animation consumer reads them.
             if view.has_scroll_record() && features & caps::SCROLL == 0
                 || !view.pane_associations().is_empty() && features & caps::PANE_ASSOCIATIONS == 0
+                || !view.pane_headers().is_empty() && features & caps::PANE_HEADERS == 0
                 || geometry.is_some() && features & caps::GEOMETRY == 0
                 || features & caps::LINKS == 0
                     && (!view.links().entries.is_empty()
@@ -751,9 +762,11 @@ impl TerminalState {
             self.sixels.clear();
         }
         self.pane_associations.clear();
+        self.pane_headers.clear();
         if self.live.is_some() {
             self.pane_associations
                 .extend_from_slice(view.pane_associations());
+            self.pane_headers.extend_from_slice(view.pane_headers());
         }
         self.consume_sideband(view.sideband());
         if let Some((graphics, sixels)) = staged {

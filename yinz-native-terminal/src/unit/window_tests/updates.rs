@@ -12,7 +12,7 @@ mod compact_panes;
 #[cfg(target_os = "linux")]
 mod detached_apps;
 #[cfg(target_os = "linux")]
-mod pane_apps;
+pub(super) mod pane_apps;
 
 type Outcome = Result<ClientReply, String>;
 

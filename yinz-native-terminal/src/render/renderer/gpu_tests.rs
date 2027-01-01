@@ -8,6 +8,8 @@ use std::num::NonZeroU32;
 
 #[path = "../unit/image_texture_tests.rs"]
 mod image_texture_tests;
+#[path = "../unit/picture_tests.rs"]
+mod picture_tests;
 
 fn first_usable_device<T>(attempts: impl Iterator<Item = Result<T>>) -> T {
     let mut failures = Vec::new();

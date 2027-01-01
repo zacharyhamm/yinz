@@ -2514,3 +2514,66 @@ fn navigation_metadata_plugin_tokens_are_optional_for_older_peers() {
     assert_eq!(serde_json::to_vec(&old).unwrap(), legacy);
     assert_eq!(Navigation::decode(&bytes), Some(nav));
 }
+
+mod pane_headers {
+    use super::*;
+
+    /// A frame with this many panes and the given header records.
+    fn frame(panes: usize, records: &[(u8, &[u8])]) -> Vec<u8> {
+        let mut builder = FrameBuilder::new(4, 1, 1);
+        builder.push_geometry(&GeometryRecord {
+            panes: vec![PaneRect::default(); panes],
+        });
+        for (medium, payload) in records {
+            builder.push_record(RECORD_KIND_PANE_HEADERS, *medium, |out| {
+                out.extend_from_slice(payload)
+            });
+        }
+        builder.finish()
+    }
+
+    #[test]
+    fn pane_headers_round_trip_beside_associations() {
+        let association = PaneAssociation {
+            pane: 2,
+            terminal: crate::internal_ids::TerminalId::new(4),
+            supervisor: *b"0123456789ab",
+        };
+        for panes in [vec![], vec![2], vec![0, 1, 299]] {
+            let mut builder = FrameBuilder::new(4, 1, 1);
+            builder.push_geometry(&GeometryRecord {
+                panes: vec![PaneRect::default(); 300],
+            });
+            builder.push_pane_associations(&[association]);
+            builder.push_pane_headers(&panes);
+            let bytes = builder.finish();
+            let view = decode(&bytes).unwrap();
+            assert_eq!(view.pane_headers(), panes);
+            assert_eq!(view.pane_associations(), [association]);
+        }
+    }
+
+    #[test]
+    fn malformed_pane_headers_are_rejected() {
+        const INLINE: u8 = GRAPHICS_MEDIUM_INLINE;
+        let good = frame(2, &[(INLINE, &[0, 0, 1, 0])]);
+        assert_eq!(decode(&good).unwrap().pane_headers(), [0, 1]);
+        let mut old = good;
+        old[0] = 3;
+        assert!(decode(&old).is_err(), "version 3");
+        type Records<'a> = &'a [(u8, &'a [u8])];
+        let cases: [(&str, usize, Records<'_>); 8] = [
+            ("empty", 2, &[(INLINE, &[])]),
+            ("half an entry", 2, &[(INLINE, &[0, 0, 1])]),
+            ("twice the same", 2, &[(INLINE, &[1, 0, 1, 0])]),
+            ("descending", 2, &[(INLINE, &[1, 0, 0, 0])]),
+            ("not in the geometry", 2, &[(INLINE, &[2, 0])]),
+            ("no geometry", 0, &[(INLINE, &[0, 0])]),
+            ("two records", 2, &[(INLINE, &[0, 0]), (INLINE, &[1, 0])]),
+            ("other medium", 2, &[(GRAPHICS_MEDIUM_SHARED_FILE, &[0, 0])]),
+        ];
+        for (what, panes, records) in cases {
+            assert!(decode(&frame(panes, records)).is_err(), "{what}");
+        }
+    }
+}

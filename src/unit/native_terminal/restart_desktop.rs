@@ -37,6 +37,11 @@ struct Case {
 
 impl Case {
     fn start(label: &str, backend: Backend, stage: Stage<'_>) -> Self {
+        Self::configured(label, backend, stage, "")
+    }
+
+    /// [`Self::start`] with more lines in Yinz's configuration.
+    fn configured(label: &str, backend: Backend, stage: Stage<'_>, lines: &'static str) -> Self {
         let mut desktop = Desktop::sway(label);
         let display = (backend == Backend::X11).then(|| desktop.start_xwayland());
         let runtime = desktop.runtime.clone();
@@ -47,7 +52,11 @@ impl Case {
             "",
             0,
             stage,
-            |_| {},
+            move |fixture| {
+                let path = fixture.root.path().join("config.kdl");
+                let config = fs::read_to_string(&path).unwrap();
+                fs::write(path, format!("{config}{lines}\n")).unwrap();
+            },
             move |command: &mut Command| {
                 // The desktop's runtime directory; Yinz's own paths come from TMPDIR and
                 // YINZ_SOCKET_DIR, which stay the fixture's.
@@ -388,6 +397,14 @@ impl Keyboard {
         command.args(["-s", "3600000"]);
         Self(command.spawn().expect("start wtype"))
     }
+
+    /// Press keys on another one beside it, as the arguments of wtype.
+    fn press(&self, desktop: &Desktop, keys: &[&str]) {
+        let mut command = desktop.wayland_client("wtype");
+        command.args(keys);
+        let output = crate::desktop_fixture::bounded_output(&mut command, Duration::from_secs(10));
+        assert!(output.status.success(), "{keys:?}: {output:?}");
+    }
 }
 
 impl Drop for Keyboard {
@@ -487,6 +504,233 @@ fn detached_app_ends_with_a_real_desktop_wayland() {
 #[ignore = "needs headless sway and Xwayland"]
 fn detached_app_ends_with_a_real_desktop_x11() {
     detached_app_ends_with(Backend::X11);
+}
+
+/// Where a screenshot of the desktop has the colour of an app's picture. The pictures of the test
+/// app count in blue and green, without any red. Nothing else that large has such a colour.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct OnScreen {
+    /// How many pixels have it.
+    pixels: usize,
+    /// The smallest rectangle around them: left, top, right and bottom.
+    bounds: (usize, usize, usize, usize),
+}
+
+impl OnScreen {
+    fn size(&self) -> (u64, u64) {
+        let (left, top, right, bottom) = self.bounds;
+        ((right - left) as u64, (bottom - top) as u64)
+    }
+
+    /// Nothing covers a part of it.
+    fn whole(&self) -> bool {
+        let (width, height) = self.size();
+        self.pixels as u64 == width * height
+    }
+}
+
+impl Case {
+    /// What the screen shows of an app now.
+    fn app_on_screen(&self) -> Option<OnScreen> {
+        let mut grim = self.desktop.wayland_client("grim");
+        grim.args(["-t", "ppm", "-"]);
+        let shot = crate::desktop_fixture::bounded_output(&mut grim, Duration::from_secs(10));
+        assert!(
+            shot.status.success(),
+            "{}",
+            String::from_utf8_lossy(&shot.stderr)
+        );
+        let mut parts = shot.stdout.splitn(4, |byte| *byte == b'\n');
+        let size = str::from_utf8(parts.nth(1).unwrap()).unwrap();
+        let width: usize = size.split(' ').next().unwrap().parse().unwrap();
+        let (pixels, _) = parts.nth(1).unwrap().as_chunks::<3>();
+        let mut counts = std::collections::HashMap::new();
+        for pixel in pixels.iter().filter(|pixel| pixel[0] == 0 && pixel[1] < 64) {
+            *counts.entry(*pixel).or_insert(0) += 1;
+        }
+        let (color, _) = counts
+            .into_iter()
+            .filter(|(color, count)| color[1..] != [0, 0] && *count > 10_000)
+            .max_by_key(|(_, count)| *count)?;
+        let mut shown = OnScreen {
+            pixels: 0,
+            bounds: (usize::MAX, usize::MAX, 0, 0),
+        };
+        for (at, _) in pixels
+            .iter()
+            .enumerate()
+            .filter(|(_, pixel)| **pixel == color)
+        {
+            let (x, y) = (at % width, at / width);
+            let (left, top, right, bottom) = shown.bounds;
+            shown.pixels += 1;
+            shown.bounds = (left.min(x), top.min(y), right.max(x + 1), bottom.max(y + 1));
+        }
+        Some(shown)
+    }
+
+    fn until_screen<T>(&self, what: &str, accept: impl Fn(Option<OnScreen>) -> Option<T>) -> T {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let shown = self.app_on_screen();
+            if let Some(result) = accept(shown) {
+                return result;
+            }
+            assert!(Instant::now() < deadline, "{what}: {shown:?}");
+        }
+    }
+
+    /// Wait until the whole app is on the screen, at a size that `accept` takes.
+    fn whole_app(&self, what: &str, accept: impl Fn(OnScreen) -> bool) -> OnScreen {
+        self.until_screen(what, |shown| {
+            shown.filter(|shown| shown.whole() && accept(*shown))
+        })
+    }
+
+    fn no_app(&self, what: &str) {
+        self.until_screen(what, |shown| shown.is_none().then_some(()));
+    }
+
+    fn action(&self, action: &[&str]) {
+        let session = ["--session", SESSION, "action"];
+        self.restart
+            .fixture
+            .success(&[&session[..], action].concat());
+    }
+}
+
+/// The app is in the window where its pane is, and only in the parts that nothing covers.
+#[test]
+#[ignore = "needs headless sway, grim and wtype"]
+fn pane_app_is_drawn_in_its_pane() {
+    use super::pane_apps::OpenApp;
+    let case = Case::start(
+        "app-drawn",
+        Backend::Wayland,
+        Stage::Release(&shim_binary()),
+    );
+    let keyboard = Keyboard::plug_in(&case.desktop);
+    let restart = &case.restart;
+    let window = &restart.source;
+    let app = OpenApp::start(&restart.fixture, restart.fixture.command(), SESSION, "app");
+    let shown = app.goes_on(window, app.picture(window, None, |_| true));
+    let first = case.whole_app("the app", |screen| screen.size() == shown.size);
+
+    // The user drags the window's edge. Each screenshot has the pane's text, or the whole app at a
+    // size that the app drew. The desktop cuts off what the last frame of the window had more.
+    case.sway("[app_id=\"yinz\"] floating enable");
+    for step in 0..12 {
+        let (width, height) = (1200 - 50 * step, 420 + 20 * step);
+        case.sway(&format!(
+            "[app_id=\"yinz\"] resize set {width} {height}, move position 0 0"
+        ));
+        if let Some(screen) = case.app_on_screen() {
+            assert!(screen.whole(), "step {step}: {screen:?}");
+            let (width, height) = screen.size();
+            app.picture(window, None, |shown| {
+                shown.size.0 >= width && shown.size.1 == height
+            });
+        }
+    }
+    let small = case.whole_app("the last size", |screen| {
+        let latest = app.latest(window);
+        screen.size() != first.size() && screen.size() == latest.size
+    });
+    case.sway("[app_id=\"yinz\"] floating disable");
+    case.whole_app("the first size", |screen| screen == first);
+    assert!(small.size().0 < first.size().0);
+
+    // A floating pane covers one rectangle of it.
+    let float = ["new-pane", "--floating", "--width", "20", "--height", "6"];
+    let place = ["--x", "60", "--y", "10", "--", "sleep", "600"];
+    case.action(&[&float[..], &place].concat());
+    case.until_screen("the floating pane", |screen| {
+        screen.filter(|screen| !screen.whole() && screen.bounds == first.bounds)
+    });
+    case.action(&["toggle-floating-panes"]);
+    case.whole_app("no floating pane", |screen| screen == first);
+
+    // The command palette does too, in a pane that is large enough to be below it.
+    let fullscreen = ["toggle-fullscreen", "--pane-id", app.pane()];
+    case.action(&fullscreen);
+    let full = case.whole_app("fullscreen", |screen| screen.size().1 > first.size().1);
+    for keys in [["-M", "ctrl", "-k", "g"], ["-M", "ctrl", "-k", "o"]] {
+        keyboard.press(&case.desktop, &keys);
+    }
+    keyboard.press(&case.desktop, &["-k", "p"]);
+    case.until_screen("the command palette", |screen| {
+        screen.filter(|screen| !screen.whole() && screen.bounds == full.bounds)
+    });
+    keyboard.press(&case.desktop, &["-k", "Escape"]);
+    case.whole_app("no command palette", |screen| screen == full);
+    case.action(&fullscreen);
+    case.whole_app("no fullscreen", |screen| screen == first);
+
+    // A pane beside it takes half of its space.
+    case.action(&["new-pane", "--direction", "right", "--", "sleep", "600"]);
+    case.whole_app("the split", |screen| screen.size().0 < first.size().0);
+
+    case.action(&["new-tab"]);
+    case.no_app("another tab");
+    case.action(&["go-to-tab", "1"]);
+    case.whole_app("its tab again", |_| true);
+
+    app.end();
+    case.no_app("the app ended");
+}
+
+/// Another session in the same window never shows the app, and an update brings it back.
+#[test]
+#[ignore = "needs headless sway, grim and wtype"]
+fn pane_app_is_drawn_only_with_its_session() {
+    use super::pane_apps::OpenApp;
+    let case = Case::configured(
+        "app-switch",
+        Backend::Wayland,
+        Stage::Release(&shim_binary()),
+        "terminal { bookmark_swipe_duration 1000; }",
+    );
+    let keyboard = Keyboard::plug_in(&case.desktop);
+    let restart = &case.restart;
+    let window = &restart.source;
+    let app = OpenApp::start(&restart.fixture, restart.fixture.command(), SESSION, "app");
+    let shown = app.goes_on(window, app.picture(window, None, |_| true));
+    let first = case.whole_app("the app", |screen| screen.size() == shown.size);
+
+    let sleep = "layout { pane command=\"sleep\" { args \"600\"; }; }";
+    let create = ["attach", "--create-background", "destination"];
+    restart
+        .fixture
+        .success(&[&["--layout-string", sleep][..], &create].concat());
+    // The first session has the number 1, and the other one gets 2.
+    let bookmark = ["-M", "ctrl", "-M", "shift", "-k", "b"];
+    let number = |number| ["-M", "ctrl", "-M", "shift", "-k", number];
+    // The command moves the client that was used last.
+    keyboard.press(&case.desktop, &["-k", "a"]);
+    case.action(&["switch-session", "destination"]);
+    case.no_app("the other session");
+    keyboard.press(&case.desktop, &bookmark);
+
+    // Each slide moves the app in or out with its session. The edge of the screen can cut it off.
+    for (key, arrives) in [("1", true), ("2", false)] {
+        keyboard.press(&case.desktop, &number(key));
+        case.until_screen("the slide", |screen| {
+            let Some(screen) = screen else {
+                return (!arrives).then_some(());
+            };
+            assert!(screen.whole(), "{screen:?}");
+            let rows = |screen: OnScreen| (screen.bounds.1, screen.bounds.3);
+            assert_eq!(rows(screen), rows(first));
+            (arrives && screen == first).then_some(())
+        });
+    }
+    keyboard.press(&case.desktop, &number("1"));
+    case.whole_app("the app's session again", |screen| screen == first);
+
+    restart.coordinate(None, false);
+    window.event("promoted");
+    app.picture(window, Some("promoted"), |_| true);
+    case.whole_app("after the update", |screen| screen == first);
 }
 
 /// A pane's pid, from the file its script writes when it starts.

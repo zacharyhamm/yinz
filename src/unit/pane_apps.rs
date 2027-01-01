@@ -88,6 +88,11 @@ impl OpenApp {
         }
     }
 
+    /// Its pane, for commands of `yinz action`.
+    pub(super) fn pane(&self) -> &str {
+        &self.pane
+    }
+
     fn socket(&self) -> PathBuf {
         self.sockets.join(&self.reference)
     }
@@ -157,19 +162,25 @@ impl OpenApp {
         self.picture(window, None, |shown| shown.count > last.count + 3)
     }
 
+    /// The last picture that `window` has.
+    pub(super) fn latest(&self, window: &Proc) -> Shown {
+        let events = window.events();
+        let last = events.iter().rev().find_map(|event| self.shown(event));
+        last.flatten().expect("the window has a picture")
+    }
+
+    pub(super) fn end(&self) {
+        kill(self.app, Signal::SIGKILL).unwrap();
+    }
+
     /// Wait until `window` gets no further pictures, and return the last one. An animation at the
     /// pace of any display would send several in this time.
     pub(super) fn pauses(&self, window: &Proc) -> Shown {
-        let last = || {
-            let events = window.events();
-            let last = events.iter().rev().find_map(|event| self.shown(event));
-            last.flatten().expect("the window has a picture")
-        };
         let deadline = Instant::now() + TIMEOUT;
         loop {
-            let before = last();
+            let before = self.latest(window);
             std::thread::park_timeout(Duration::from_millis(500));
-            if last() == before {
+            if self.latest(window) == before {
                 return before;
             }
             assert!(Instant::now() < deadline, "the app never paused");
