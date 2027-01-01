@@ -9,6 +9,7 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
 };
+use yinz_builtins::PanePolicy;
 use yinz_config::plugins::PluginConfig;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::pane_declaration::PaneDeclaration;
@@ -69,8 +70,7 @@ impl Runner for Sdk {
     }
 }
 
-pub(crate) fn pane_declaration(policy: yinz_runtime::builtins::PanePolicy) -> PaneDeclaration {
-    use yinz_runtime::builtins::PanePolicy;
+pub(crate) fn pane_declaration(policy: PanePolicy) -> PaneDeclaration {
     match policy {
         PanePolicy::None => PaneDeclaration::None,
         PanePolicy::Always => PaneDeclaration::Always,

@@ -7092,6 +7092,7 @@ dependencies = [
  "vte 0.15.0",
  "x11rb",
  "yinz-agent-runtime",
+ "yinz-builtin-registry",
  "yinz-builtins",
  "yinz-bus",
  "yinz-cli",
@@ -7166,6 +7167,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "yinz-builtin-registry"
+version = "0.1.8-alpha.2"
+
+[[package]]
 name = "yinz-builtins"
 version = "0.1.8-alpha.2"
 dependencies = [
@@ -7176,6 +7181,7 @@ dependencies = [
  "serde_json",
  "strum",
  "tempfile",
+ "yinz-builtin-registry",
  "yinz-errors",
  "yinz-plugin-sdk",
  "yinz-test-support",
@@ -7342,6 +7348,7 @@ dependencies = [
  "url",
  "uuid",
  "yinz-agent-runtime",
+ "yinz-builtin-registry",
  "yinz-project-config",
  "yinz-runtime",
  "yinz-test-support",
@@ -7405,6 +7412,7 @@ dependencies = [
  "url",
  "vte 0.15.0",
  "yinz-agent-runtime",
+ "yinz-builtin-registry",
  "yinz-bus",
  "yinz-cli",
  "yinz-client",
@@ -7835,7 +7843,6 @@ dependencies = [
  "tokio",
  "uuid",
  "yinz-agent-runtime",
- "yinz-builtins",
  "yinz-errors",
  "yinz-plugin-location",
  "yinz-test-support",

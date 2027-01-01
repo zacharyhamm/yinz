@@ -1,6 +1,6 @@
 [package]
 name = "yinz-builtins"
-description = "Registry of Yinz builtin plugins"
+description = "Yinz builtin plugins and shared UI helpers"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,7 +9,6 @@ license.workspace = true
 workspace = true
 
 [features]
-builtin-sdk-fixture = []
 web-render = ["dep:yinz-tile-markdown"]
 
 [dependencies]
@@ -17,6 +16,7 @@ chrono = { workspace = true }
 project-data = { path = "../default-plugins/project-data" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+yinz-builtin-registry = { workspace = true }
 yinz-errors = { path = "../yinz-errors" }
 yinz-plugin-sdk = { path = "../yinz-plugin-sdk", default-features = false, features = ["ui"] }
 yinz-tile-markdown = { path = "../yinz-tile-markdown", optional = true }

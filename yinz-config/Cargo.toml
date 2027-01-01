@@ -10,6 +10,7 @@ workspace = true
 yinz-types = { workspace = true }
 yinz-runtime = { workspace = true }
 yinz-agent-runtime = { workspace = true }
+yinz-builtin-registry = { workspace = true }
 yinz-project-config = { workspace = true }
 anyhow = { workspace = true }
 icu_properties = { version = "2.3", default-features = false, features = ["compiled_data"] }

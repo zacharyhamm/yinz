@@ -2,7 +2,8 @@
 use super::*;
 use crate::plugin_process::client::runner::{Initialization, Payload, PostcardPolicy};
 use std::{ffi::OsString, path::PathBuf};
-use yinz_runtime::{builtins::BUILTIN_SDK_RUNNER_ARG, own_binary::VerifiedImage};
+use yinz_builtins::BUILTIN_SDK_RUNNER_ARG;
+use yinz_runtime::own_binary::VerifiedImage;
 
 pub(crate) struct RunnerSpec {
     pub path: PathBuf,

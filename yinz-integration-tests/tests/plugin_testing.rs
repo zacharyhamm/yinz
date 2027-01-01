@@ -68,7 +68,7 @@ builtin_cases! {
 }
 
 fn validate_inventory(data: &Path, cases: &[&str]) -> Result<(), String> {
-    let required: BTreeSet<_> = yinz_runtime::builtins::BUILTIN_PLUGIN_NAMES
+    let required: BTreeSet<_> = yinz_builtin_registry::BUILTIN_PLUGIN_NAMES
         .iter()
         .copied()
         // host-command has no installed files. The host_command_* tests in headless_plugins.rs

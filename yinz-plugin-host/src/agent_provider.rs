@@ -25,8 +25,7 @@ fn manifest_provider(path: &Path) -> Result<AgentProvider> {
 pub fn inspect_agent_provider(location: &str, _data_dir: &Path) -> Result<AgentProvider> {
     yinz_runtime::plugin_location::validate_path(Path::new(location))?;
     if let Some(tag) = location.strip_prefix("yinz:") {
-        yinz_runtime::builtins::lookup(tag)
-            .with_context(|| format!("unknown builtin plugin '{tag}'"))?;
+        yinz_builtins::lookup(tag).with_context(|| format!("unknown builtin plugin '{tag}'"))?;
         bail!("builtin plugin '{tag}' has no agent-provider manifest");
     }
     let _source_generation =

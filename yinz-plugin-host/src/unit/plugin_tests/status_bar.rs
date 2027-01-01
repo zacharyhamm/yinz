@@ -656,13 +656,10 @@ fn status_cell_text(cells: &StatusCells) -> String {
 }
 
 fn check_status(
-    state: &yinz_runtime::builtins::status_render::StatusSnapshot<'_>,
+    state: &yinz_builtins::status_render::StatusSnapshot<'_>,
     rows: usize,
     cols: usize,
-) -> (
-    yinz_runtime::builtins::status_render::StatusFrame,
-    Vec<StatusCells>,
-) {
+) -> (yinz_builtins::status_render::StatusFrame, Vec<StatusCells>) {
     let frame = yinz_builtins::status_render::render(state, rows, cols);
     for range in [&frame.new_pane, &frame.floating].into_iter().flatten() {
         assert!(range.start < range.end && range.end <= cols);
@@ -687,8 +684,8 @@ fn check_status(
 fn status_snapshot<'a>(
     mode: &'a ModeInfo,
     tabs: &'a [TabInfo],
-) -> yinz_runtime::builtins::status_render::StatusSnapshot<'a> {
-    use yinz_runtime::builtins::status_render::{AgentCounts, StatusSnapshot};
+) -> yinz_builtins::status_render::StatusSnapshot<'a> {
+    use yinz_builtins::status_render::{AgentCounts, StatusSnapshot};
     StatusSnapshot {
         mode_info: mode,
         tabs,
@@ -710,7 +707,7 @@ fn status_snapshot<'a>(
 
 #[test]
 fn rust_status_cells_and_hit_regions_fit() {
-    use yinz_runtime::builtins::status_render::{render, AgentCounts, StatusFrame, WeeklyUsage};
+    use yinz_builtins::status_render::{render, AgentCounts, StatusFrame, WeeklyUsage};
     use yinz_types::{geometry::Direction, tab_bar::TabGroupInfo};
 
     let switch = |input_mode| Action::SwitchToMode { input_mode };
@@ -1074,7 +1071,7 @@ fn rust_status_cells_and_hit_regions_fit() {
 
 #[test]
 fn rust_classic_fullscreen_keeps_hidden_pane_count_whole() {
-    use yinz_runtime::builtins::status_render::render;
+    use yinz_builtins::status_render::render;
     use yinz_types::data::PaletteColor::EightBit;
 
     let tabs = [TabInfo {
@@ -1125,7 +1122,7 @@ fn rust_classic_fullscreen_keeps_hidden_pane_count_whole() {
 
 #[test]
 fn rust_classic_floating_guidance_keeps_shortcuts_whole() {
-    use yinz_runtime::builtins::status_render::render;
+    use yinz_builtins::status_render::render;
     use yinz_types::{data::PaletteColor::EightBit, geometry::Direction};
 
     let mut mode = shipped(InputMode::Normal);

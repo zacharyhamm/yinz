@@ -486,7 +486,7 @@ impl Controller {
             }
         }
         if let Some(name) = path.strip_prefix("yinz:") {
-            if yinz_runtime::builtins::lookup(name).is_some() {
+            if yinz_builtins::lookup(name).is_some() {
                 return Ok(path.to_owned());
             }
             bail!("integration test requires a registered builtin: {path}");

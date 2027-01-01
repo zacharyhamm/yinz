@@ -41,8 +41,6 @@ pub const REMOTE_BOOTSTRAP_VERSION: usize = 3;
 /// with it without linking that transport.
 pub const MAX_IPC_FRAME_LEN: usize = 64 * 1024 * 1024;
 
-pub use yinz_builtins::BUILTIN_PLUGIN_NAMES;
-
 const fn system_default_data_dir() -> &'static str {
     if let Some(data_dir) = std::option_env!("PREFIX") {
         data_dir

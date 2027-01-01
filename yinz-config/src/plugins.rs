@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use yinz_runtime::builtins;
 use yinz_runtime::errors::prelude::*;
 use {
     yinz_types::input::layout::PluginUserConfiguration, yinz_types::input::layout::RunPlugin,
@@ -201,7 +200,7 @@ impl PluginConfig {
                     .map_err(|e| anyhow!(e))?;
                 source.entrypoint.clone()
             },
-            RunPluginLocation::Yinz(tag) => builtins::lookup(tag.as_str())
+            RunPluginLocation::Yinz(tag) => yinz_builtin_registry::lookup(tag.as_str())
                 .with_context(|| format!("unknown builtin {tag}"))?
                 .tag
                 .into(),

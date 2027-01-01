@@ -78,7 +78,7 @@ fn file_plugin(name: &str) -> PluginConfig {
 
 #[test]
 fn registered_builtin_tags_pass_config_validation() {
-    for &tag in yinz_runtime::consts::BUILTIN_PLUGIN_NAMES {
+    for &tag in yinz_builtin_registry::BUILTIN_PLUGIN_NAMES {
         let run = yinz_runtime::plugin_location::run_plugin_from_url_with_cwd(
             &format!("yinz:{tag}"),
             None,
@@ -112,7 +112,7 @@ fn unknown_builtin_tag_is_rejected_even_with_a_matching_file() {
 #[test]
 fn a_builtin_tag_is_never_read_from_the_user_plugin_directory() {
     let plugin_dir = tempdir().unwrap();
-    for name in yinz_runtime::consts::BUILTIN_PLUGIN_NAMES {
+    for name in yinz_builtin_registry::BUILTIN_PLUGIN_NAMES {
         fs::write(plugin_dir.path().join(name), "-- impostor").unwrap();
         fs::write(plugin_dir.path().join(format!("{name}.scm")), "-- impostor").unwrap();
         let plugin = builtin_plugin(name);
@@ -124,7 +124,7 @@ fn a_builtin_tag_is_never_read_from_the_user_plugin_directory() {
 #[test]
 fn builtin_resolution_config() {
     use crate::config::Config;
-    use yinz_runtime::builtins::lookup;
+    use yinz_builtin_registry::lookup;
     use yinz_runtime::plugin_location::run_plugin_or_alias_from_url;
 
     let dir = tempdir().unwrap();
@@ -193,8 +193,8 @@ fn builtin_resolution_config() {
     );
 
     for (alias, tag) in [("sdk", "test-fixture"), ("unbound", "test-fixture-unknown")] {
-        assert!(!yinz_runtime::builtins::BUILTIN_PLUGIN_NAMES.contains(&tag));
-        assert!(!yinz_runtime::builtins::BUILTINS
+        assert!(!yinz_builtin_registry::BUILTIN_PLUGIN_NAMES.contains(&tag));
+        assert!(!yinz_builtin_registry::BUILTINS
             .iter()
             .any(|entry| entry.tag == tag));
         match lookup(tag) {

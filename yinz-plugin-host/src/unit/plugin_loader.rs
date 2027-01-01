@@ -37,7 +37,7 @@ fn builtin_resolution_loader() {
         if exists {
             fs::write(&source, stale).unwrap();
         }
-        if yinz_runtime::builtins::lookup("test-fixture").is_some() {
+        if yinz_builtins::lookup("test-fixture").is_some() {
             let mut config = builtin_plugin("test-fixture");
             let runner = registry.select(&mut config, None).unwrap();
             let prepared = read(&config, runner.as_ref());
@@ -62,7 +62,7 @@ fn builtin_resolution_loader() {
         }
     }
 
-    for &tag in yinz_runtime::builtins::BUILTIN_PLUGIN_NAMES {
+    for &tag in yinz_builtins::BUILTIN_PLUGIN_NAMES {
         let retired = root.join(format!("{tag}.scm"));
         assert!(!retired.exists());
         for exists in [false, true] {

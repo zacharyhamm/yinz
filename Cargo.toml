@@ -26,6 +26,7 @@ sha2 = { workspace = true }
 semver = "1"
 flate2 = "1.1.9"
 tar = "0.4"
+yinz-builtin-registry = { workspace = true }
 yinz-builtins = { workspace = true, features = ["web-render"] }
 yinz-plugin-sdk = { path = "yinz-plugin-sdk" }
 signal-hook = { workspace = true }
@@ -133,6 +134,7 @@ members = [
     "yinz-plugin-authoring",
     "yinz-plugin-protocol",
     "yinz-plugin-sdk",
+    "yinz-builtin-registry",
     "yinz-builtins",
     "yinz-process",
     "yinz-process-api",
@@ -225,6 +227,7 @@ yinz-session = { path = "yinz-session", version = "0.1.8-alpha.2" }
 yinz-ipc = { path = "yinz-ipc", version = "0.1.8-alpha.2" }
 yinz-plugin-authoring = { default-features = false, path = "yinz-plugin-authoring", version = "0.1.8-alpha.2" }
 yinz-plugin-protocol = { path = "yinz-plugin-protocol", version = "0.1.8-alpha.2" }
+yinz-builtin-registry = { path = "yinz-builtin-registry", version = "0.1.8-alpha.2" }
 yinz-builtins = { path = "yinz-builtins", version = "0.1.8-alpha.2" }
 yinz-config = { path = "yinz-config", version = "0.1.8-alpha.2" }
 yinz-project-config = { path = "yinz-project-config", version = "0.1.8-alpha.2" }
@@ -374,7 +377,7 @@ assets = [
 
 [features]
 default = ["vendored_curl", "native-terminal"]
-builtin-sdk-fixture = ["yinz-runtime/builtin-sdk-fixture"]
+builtin-sdk-fixture = ["yinz-builtin-registry/builtin-sdk-fixture"]
 native-terminal = ["dep:yinz-native-terminal"]
 vendored_curl = ["dep:openssl-sys", "dep:curl-sys", "curl-sys/static-curl"]
 unstable = ["yinz-client/unstable"]

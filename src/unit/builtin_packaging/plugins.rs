@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 #[test]
 fn registered_builtins_have_sdk_factories() {
-    let names = yinz_runtime::consts::BUILTIN_PLUGIN_NAMES;
+    let names = yinz_builtins::BUILTIN_PLUGIN_NAMES;
     let registered: BTreeSet<_> = names.iter().copied().collect();
     assert_eq!(
         registered.len(),

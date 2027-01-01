@@ -81,8 +81,8 @@ fn migrated_builtins_load_through_the_real_host_dispatcher() {
     let data = tempfile::tempdir().unwrap();
     yinz_runtime::builtin_generation::install(data.path()).unwrap();
     let installed = data.path().join("plugins/builtins");
-    for &name in yinz_runtime::consts::BUILTIN_PLUGIN_NAMES {
-        let builtin = yinz_runtime::builtins::lookup(name).unwrap();
+    for &name in yinz_builtins::BUILTIN_PLUGIN_NAMES {
+        let builtin = yinz_builtins::lookup(name).unwrap();
         assert_eq!(
             crate::builtin_sdk::pane_declaration(builtin.pane),
             expected_builtin_pane(name),

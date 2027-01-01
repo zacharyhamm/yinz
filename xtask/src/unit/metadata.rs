@@ -820,6 +820,47 @@ const SDK_FORBIDDEN_PACKAGES: &[&str] = &[
 ];
 
 #[test]
+fn builtin_registry_is_a_leaf_and_only_hosts_reach_implementations() {
+    let sh = Shell::new().unwrap();
+    let _dir = sh.push_dir(crate::project_root());
+    let metadata = get_cargo_metadata(&sh).unwrap();
+    let packages = workspace_packages(&metadata).unwrap();
+    let package = |name: &str| *packages.iter().find(|p| p["name"] == name).unwrap();
+    let registry = package("yinz-builtin-registry");
+    assert_eq!(registry["dependencies"], json!([]));
+    assert_eq!(registry["features"], json!({"builtin-sdk-fixture": []}));
+    assert_eq!(
+        package("yinz")["features"]["builtin-sdk-fixture"],
+        json!(["yinz-builtin-registry/builtin-sdk-fixture"])
+    );
+    assert!(package("yinz-runtime")["features"]
+        .get("builtin-sdk-fixture")
+        .is_none());
+
+    let cargo = crate::cargo().unwrap();
+    let tree = cmd!(
+        sh,
+        "{cargo} tree --locked --workspace --all-features --invert yinz-builtins --edges normal,build --target all --prefix none --color never"
+    )
+    .read()
+    .unwrap();
+    let packages: BTreeSet<_> = tree
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    assert_eq!(
+        packages,
+        BTreeSet::from([
+            "yinz-builtins",
+            "yinz-plugin-host",
+            "yinz-server",
+            "yinz-integration-tests",
+            "yinz",
+        ])
+    );
+}
+
+#[test]
 fn resolved_yinz_builtins_graph_is_engine_free() {
     let sh = Shell::new().unwrap();
     let _dir = sh.push_dir(crate::project_root());
@@ -841,6 +882,13 @@ fn resolved_yinz_builtins_graph_is_engine_free() {
             Value::Null,
             false,
             json!(["std", "preserve_order", "float_roundtrip"]),
+        ),
+        (
+            "yinz-builtin-registry",
+            Some("yinz-builtin-registry"),
+            Value::Null,
+            true,
+            json!([]),
         ),
         (
             "yinz-errors",
@@ -913,7 +961,7 @@ fn resolved_yinz_builtins_graph_is_engine_free() {
     }
     assert_eq!(
         builtins["features"],
-        json!({"builtin-sdk-fixture": [], "web-render": ["dep:yinz-tile-markdown"]})
+        json!({"web-render": ["dep:yinz-tile-markdown"]})
     );
 
     for (edges, fixture, web) in [

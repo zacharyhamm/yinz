@@ -43,6 +43,7 @@ insta = "1.48"
 yinz-native-terminal = { path = "../yinz-native-terminal" }
 yinz-web = { workspace = true }
 zeroize = { workspace = true }
+yinz-builtin-registry = { workspace = true }
 yinz-bus = { path = "../yinz-bus" }
 url = { workspace = true }
 agent-proto = { path = "../default-plugins/agent-proto" }

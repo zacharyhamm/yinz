@@ -181,7 +181,6 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
     (
         "yinz-runtime",
         &[
-            "yinz-builtins",
             "yinz-types",
             "yinz-errors",
             "yinz-agent-runtime",
@@ -222,6 +221,7 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
     (
         "yinz-config",
         &[
+            "yinz-builtin-registry",
             "yinz-types",
             "yinz-runtime",
             "yinz-agent-runtime",
@@ -230,10 +230,12 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
         ],
     ),
     ("yinz-plugin-protocol", &["yinz-test-support", "yinz-types"]),
+    ("yinz-builtin-registry", &[]),
     (
         "yinz-builtins",
         &[
             "project-data",
+            "yinz-builtin-registry",
             "yinz-errors",
             "yinz-plugin-sdk",
             "yinz-test-support",
