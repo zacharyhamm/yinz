@@ -158,13 +158,41 @@ class TaskRecoveryTests(unittest.TestCase):
         for records, task in (([technical, {}], technical), ([technical, {}, rollback], technical),
                               ([technical], technical), ([ux, {"task": ux}], ux)):
             self.assertIsNone(parallel_review(records, task))
-        (entry,) = diagnose_parallel("issue", self.STATE, ux, child, None)
+        accepted = {"status": "accepted", "assignment": {
+            "taskId": "ux", "digest": ux.get("submission", {}).get("assignmentDigest")}}
+        (entry,) = diagnose_parallel("issue", self.STATE, ux, child, accepted)
         self.assertEqual((entry["code"], entry["identity"]["taskId"]), ("completion_unreconciled", "ux"))
         # resume-agent and the other recovery methods act only on the current task.
         self.assertNotIn("resume-agent", entry["action"])
         (missing,) = diagnose_parallel("issue", self.STATE, ux, None, None)
         self.assertEqual(missing["code"], "child_state_missing")
         self.assertIn("do not launch a replacement", missing["action"])
+
+    def test_parallel_review_reports_a_stopped_worker(self):
+        base = {**fixture_child("v2 rejected"), "phase": "waiting", "paneId": "terminal_7"}
+        ux = self.task(base, id="ux", role="review_ux")
+        for outcome in ("failed", "needs_input"):
+            child = {**base, "outcome": outcome, "failureKind": "other",
+                     "lastError": f"Agent submission has not completed: {outcome}\ndetails"}
+            (entry,) = diagnose_parallel("issue", self.STATE, ux, child, None)
+            self.assertEqual((entry["code"], entry["identity"]["taskId"]), ("worker_stopped", "ux"))
+            self.assertTrue(entry["message"].endswith(f"has not completed: {outcome}"), entry["message"])
+            self.assertIn("Inspect pane terminal_7", entry["action"])
+        working = {key: value for key, value in base.items() if key != "lastError"}
+        self.assertEqual(diagnose_parallel("issue", self.STATE, ux, working, None), [])
+        done = {**base, "phase": "completed", "outcome": "completed"}
+        self.assertEqual([entry["code"] for entry in diagnose_parallel("issue", self.STATE, ux, done, None)],
+                         ["completion_unreconciled", "worker_stopped"])
+        # Exactly the workers drive would not observe again are stopped.
+        for case in json.loads(RECOVERY_FIXTURE.read_text()):
+            child, submission = case["child"], {"status": "accepted"} if case["receiptAccepted"] else None
+            task = self.task(child, id="ux", role="review_ux")
+            if submission:
+                submission["assignment"] = {"taskId": "ux",
+                                            "digest": task.get("submission", {}).get("assignmentDigest")}
+            codes = [entry["code"] for entry in diagnose_parallel("issue", self.STATE, task, child, submission)]
+            stopped = case["expected"]["drive"] == "human"
+            self.assertEqual("worker_stopped" in codes, stopped, case["name"])
 
     def test_no_or_resolved_task_needs_no_recovery(self):
         self.assertEqual(task_recovery(self.STATE, None, None, None, None, [])["kind"], "none")

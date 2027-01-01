@@ -12,6 +12,7 @@ import {
   saveApproval,
 } from "./_lib/issue_driver.ts";
 import {
+  advanceParallelReview,
   agentMethods,
   AgentTaskSchema,
   assertNoPendingAgent,
@@ -115,8 +116,8 @@ const AdoptArgs = ActionSchemas.adopt.extend({
 const IntegrateArgs = z.object({ skipCiRequest: z.string().trim().default("") })
   .strip();
 
-function mutableState(context: Context) {
-  return assertNoPendingAgent(context);
+function mutableState(context: Context, replacesReviews = false) {
+  return assertNoPendingAgent(context, replacesReviews);
 }
 
 async function currentIssue(state: LifecycleState, allowCompleted = false) {
@@ -319,6 +320,41 @@ async function repairReason(
   return reason;
 }
 
+/** Saves a new implementation or planning round and retires a UX review left by the old one. */
+async function saveReplacing(
+  context: Context,
+  action: "repair" | "refresh",
+  next: LifecycleState,
+) {
+  // If this stops between the writes, the next drive retires the review.
+  const { dataHandles } = await saveState(context, action, next);
+  return {
+    dataHandles: [
+      ...dataHandles,
+      ...await advanceParallelReview(context, next),
+    ],
+  };
+}
+
+export function createRefreshMethod(dependencies = defaultDependencies) {
+  return {
+    kind: "update" as const,
+    description:
+      "Refresh changed Agenda requirements and invalidate decisions based on the old description",
+    arguments: Empty,
+    execute: (_args: Record<string, never>, context: Context) =>
+      dependencies.withIssue(context, async () => {
+        const state = await mutableState(context, true);
+        await requireUnfenced(context, state, dependencies.gitOperation);
+        const issue = await dependencies.readAgenda(
+          state.issue.workspace,
+          state.issue.itemId,
+        );
+        return saveReplacing(context, "refresh", refreshIssue(state, issue));
+      }),
+  };
+}
+
 export function createRepairMethod(dependencies = defaultDependencies) {
   return {
     kind: "update" as const,
@@ -327,7 +363,7 @@ export function createRepairMethod(dependencies = defaultDependencies) {
     arguments: ActionSchemas.repair.strip(),
     execute: (args: z.infer<typeof ActionSchemas.repair>, context: Context) =>
       dependencies.withIssue(context, async () => {
-        const state = await mutableState(context);
+        const state = await mutableState(context, true);
         await requireUnfenced(context, state, dependencies.gitOperation);
         if (state.attempt) {
           const raw = await dependencies.gitOperation(context, {
@@ -365,7 +401,7 @@ export function createRepairMethod(dependencies = defaultDependencies) {
         if (matchingImplementation(next, assignment, driver)) {
           next.lastFailure += `\n\nRepair request ${dependencies.id()}`;
         }
-        return saveState(context, "repair", next);
+        return saveReplacing(context, "repair", next);
       }),
   };
 }
@@ -761,22 +797,7 @@ export const behavior = {
       "ready",
       "Authorize the reviewed commit for rebase, the selected gate, and merge",
     ),
-    refresh: {
-      kind: "update",
-      description:
-        "Refresh changed Agenda requirements and invalidate decisions based on the old description",
-      arguments: Empty,
-      execute: (_args: Record<string, never>, context: Context) =>
-        withIssue(context, async () => {
-          const state = await mutableState(context);
-          await requireUnfenced(context, state);
-          const issue = await readAgenda(
-            state.issue.workspace,
-            state.issue.itemId,
-          );
-          return saveState(context, "refresh", refreshIssue(state, issue));
-        }),
-    },
+    refresh: createRefreshMethod(),
     repair: createRepairMethod(),
     integrate: {
       kind: "action",

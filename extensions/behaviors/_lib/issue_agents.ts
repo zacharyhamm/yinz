@@ -512,8 +512,15 @@ async function savedRevisions(context: Context) {
   }).parse(await context.readResource("driver") ?? {});
 }
 
-/** Returns the current state once no assignment or reservation is unresolved. */
-export async function assertNoPendingAgent(context: Context) {
+/**
+ * Returns the current state once no assignment or reservation is unresolved.
+ * A caller that replaces the reviewed commit or requirements may leave behind
+ * a parallel UX review whose technical result was never imported.
+ */
+export async function assertNoPendingAgent(
+  context: Context,
+  replacesReviews = false,
+) {
   await assertNoPendingRecovery(context);
   const raw = await context.readResource("agent-task");
   const task = raw == null ? undefined : AgentTaskSchema.parse(raw);
@@ -538,7 +545,10 @@ export async function assertNoPendingAgent(context: Context) {
     );
   }
   const beside = await parallelReview(context);
-  if (beside && beside.id !== task?.id) {
+  if (
+    beside && beside.id !== task?.id &&
+    !(replacesReviews && beside.importDigest !== stateDigest(state))
+  ) {
     throw new Error(
       `Parallel UX review ${beside.behaviorName} is unresolved; run drive to finish it, or an explicitly requested rollback`,
     );
@@ -1217,8 +1227,12 @@ async function validateResultFreshness(
       !repo.clean || repo.branch !== current.implementation.branch ||
       repo.head !== commit
     ) {
+      const beside = !repo.clean && await parallelReview(context);
       throw new Error(
-        "Pane result does not match the clean issue branch's current commit",
+        "Pane result does not match the clean issue branch's current commit" +
+          (beside && beside.id !== task.id
+            ? `. ${current.implementation.worktree} has uncommitted changes, possibly from parallel UX review ${beside.behaviorName}, which shares it. Once the worktree is clean, rerun drive to import this result`
+            : ""),
       );
     }
   }

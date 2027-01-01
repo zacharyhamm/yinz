@@ -263,6 +263,13 @@ const AssignmentRefSchema = z.object({
   role: AgentTaskSchema.shape.role,
   behaviorName: z.string(),
 }).strict();
+/** The UX review beside the technical review, as last observed. */
+const ParallelRefSchema = AssignmentRefSchema.extend({
+  // Absent from handoffs saved before drive recorded it.
+  status: z.enum(["working", "accepted", "stopped"]).optional(),
+  reason: z.string().optional(),
+  paneId: z.string().optional(),
+});
 /** The completed implementation a handoff reports. */
 const ImplementationRefSchema = z.object({
   id: z.uuid(),
@@ -299,7 +306,7 @@ export const HandoffSchema = z.object({
   lifecycle: LifecycleSummarySchema.optional(),
   assignmentRef: AssignmentRefSchema.optional(),
   // The UX review still running beside the technical review in assignmentRef.
-  parallelRef: AssignmentRefSchema.optional(),
+  parallelRef: ParallelRefSchema.optional(),
   implementationRef: ImplementationRefSchema.optional(),
   // Legacy embedded records.
   state: StateSchema.optional(),
@@ -865,7 +872,9 @@ function present(
   }
   if (handoff.parallelRef) {
     lines.push(
-      `Parallel worker: ${handoff.parallelRef.role}, task ${handoff.parallelRef.id}, behavior ${handoff.parallelRef.behaviorName}. It keeps reviewing this commit and can still submit. drive imports its evidence after the technical review. A rollback or restart discards it.`,
+      `Parallel worker: ${handoff.parallelRef.role}, task ${handoff.parallelRef.id}, behavior ${handoff.parallelRef.behaviorName}. ${
+        parallelProgress(handoff)
+      } Rollback, restart, repair or refresh discards it.`,
     );
   }
   lines.push(
@@ -873,6 +882,74 @@ function present(
     nextStep(handoff, state, bootstrap, automaticRounds),
   );
   return lines.join("\n");
+}
+
+function parallelProgress({ parallelRef, requirementsChange }: {
+  parallelRef?: Handoff["parallelRef"];
+  requirementsChange?: Handoff["requirementsChange"];
+}) {
+  if (requirementsChange) {
+    return "It reviewed the previous requirements. Its evidence can't be submitted or imported unless the previous Agenda text is restored.";
+  }
+  if (parallelRef?.status === "accepted") {
+    return "Its evidence is accepted. drive imports it after the technical review.";
+  }
+  if (parallelRef?.status === "stopped") {
+    return `It stopped: ${parallelRef.reason}. Inspect pane ${
+      parallelRef.paneId ?? "unknown"
+    }. drive makes it the current task after the technical review; recovery commands apply to it from then on.`;
+  }
+  return "It keeps reviewing this commit and can still submit. drive imports its evidence after the technical review.";
+}
+
+/**
+ * What the parallel UX review is doing. An observation still in progress is
+ * newer than the worker's saved failure, so that failure counts only after it.
+ */
+async function parallelReference(
+  context: IssueAgentContext,
+  task: Task,
+  observing: boolean,
+  failure?: unknown,
+): Promise<NonNullable<Handoff["parallelRef"]>> {
+  const child = await childState(context, task).catch((error) => {
+    failure ??= error;
+    return undefined;
+  });
+  const accepted = await acceptedEvidence(context, task).then(
+    () => true,
+    () => false,
+  );
+  const error = child?.phase === "completed" &&
+      !child.backgroundTasks.length && !accepted
+    ? new Error("its turn ended without accepted evidence")
+    : child?.lastError
+    ? new Error(child.lastError)
+    : failure;
+  const verdict = observing || error === undefined
+    ? undefined
+    : await inspectWorkerFailure(context, task, error);
+  // A busy worker, or one whose connection dropped once, may still finish.
+  const stopped = verdict?.kind === "human" ||
+    verdict?.class === "preflight" ||
+    (verdict?.class === "reobserve" && failure !== undefined);
+  const reason = (error instanceof Error ? error.message : String(error))
+    .trim().split("\n")[0].replace(/\.$/, "");
+  return {
+    id: task.id,
+    role: task.role,
+    behaviorName: task.behaviorName,
+    status: stopped ? "stopped" : accepted ? "accepted" : "working",
+    ...(stopped
+      ? {
+        reason: child?.outcome && child.outcome !== "completed" &&
+            !reason.includes(child.outcome)
+          ? `${child.outcome}: ${reason}`
+          : reason,
+      }
+      : {}),
+    ...(child?.paneId ? { paneId: child.paneId } : {}),
+  };
 }
 
 /** Facts about a correlated ordinary timeout, for logs and the background-stall bound. */
@@ -1023,7 +1100,8 @@ async function settle(
       if (verdict.kind !== "retry" || !grant?.allowed) {
         throw await workerBlocker(context, task, error, verdict, grant);
       }
-      if (verdict.class === "long_wait") {
+      // The parallel review also stops here on request, whatever the failure.
+      if (verdict.class === "long_wait" || observeAgain) {
         const stalled = await onTimeout(task);
         if (stalled) return stalled;
       }
@@ -1406,6 +1484,37 @@ async function drive(
     return true;
   }
 
+  // The handoff this invocation returns, so its parallel review can be updated.
+  let published: {
+    value: Omit<Handoff, "presentation">;
+    state: LifecycleState;
+    output: { dataHandles: Handle[] };
+  } | undefined;
+  async function publish(
+    value: Omit<Handoff, "presentation">,
+    state: LifecycleState,
+  ) {
+    const result = HandoffSchema.parse({
+      ...value,
+      presentation: present(
+        value,
+        state,
+        context.definition.name,
+        bootstrap,
+        autoRepairUsage(driver.autoRepair, state).rounds,
+      ),
+    });
+    // Publish the handle even when cached so this invocation returns a concrete result.
+    handles.push(await context.writeResource("handoff", "handoff", result));
+    context.logger.info("{handoff}", { handoff: result.presentation });
+    // Swamp requires unique output names even when a foreground invocation has
+    // written several versions of state, driver and agent-task along the way.
+    const output = published?.output ?? { dataHandles: [] };
+    output.dataHandles = uniqueHandles(handles);
+    published = { value, state, output };
+    return output;
+  }
+
   async function handoff(
     decision: Handoff["decision"],
     reason: string,
@@ -1420,13 +1529,9 @@ async function drive(
       : RecoverySchema.parse(rawRecovery);
     const raw = await context.readResource("handoff");
     const cached = raw == null ? undefined : HandoffSchema.parse(raw);
-    const beside = await parallelReview(context);
-    const parallelRef = beside && beside.id !== assignment?.id
-      ? {
-        id: beside.id,
-        role: beside.role,
-        behaviorName: beside.behaviorName,
-      }
+    const waiting = await parallelReview(context);
+    const parallelRef = waiting && waiting.id !== assignment?.id
+      ? await besideReference(waiting)
       : undefined;
     const implementation = driver.implementation &&
       await currentImplementation(context, driver.implementation, state);
@@ -1444,7 +1549,7 @@ async function drive(
       cached.decision === decision && cached.reason === reason &&
       handoffMatchesState(cached, state) && !cached.state &&
       handoffAssignmentId(cached) === assignment?.id &&
-      cached.parallelRef?.id === parallelRef?.id &&
+      JSON.stringify(cached.parallelRef) === JSON.stringify(parallelRef) &&
       cached.recoveryId === recovery?.id &&
       JSON.stringify(cached.implementationRef) ===
         JSON.stringify(implementationRef)
@@ -1488,22 +1593,7 @@ async function drive(
         ...extra,
       };
     }
-    const result = HandoffSchema.parse({
-      ...value,
-      presentation: present(
-        value,
-        state,
-        context.definition.name,
-        bootstrap,
-        autoRepairUsage(driver.autoRepair, state).rounds,
-      ),
-    });
-    // Publish the handle even when cached so this invocation returns a concrete result.
-    handles.push(await context.writeResource("handoff", "handoff", result));
-    context.logger.info("{handoff}", { handoff: result.presentation });
-    // Swamp requires unique output names even when a foreground invocation has
-    // written several versions of state, driver and agent-task along the way.
-    return { dataHandles: uniqueHandles(handles) };
+    return await publish(value, state);
   }
 
   // Ordinary timeouts observed by this invocation for the current task.
@@ -1568,16 +1658,28 @@ async function drive(
     stop: () => void;
     done: Promise<void>;
   } | undefined;
+  let besideFailure: { id: string; error: unknown } | undefined;
+  function besideReference(task: Task) {
+    return parallelReference(
+      context,
+      task,
+      beside?.id === task.id && beside.waiting,
+      besideFailure?.id === task.id ? besideFailure.error : undefined,
+    );
+  }
   /**
-   * Observes the UX reviewer alongside the technical one. A failure is only
-   * logged: once the review moves to agent-task, drive observes it again and
-   * hands over the same failure with its recovery commands.
+   * Observes the UX reviewer alongside the technical one. A failure is logged
+   * and named in a blocked technical handoff. Once the review moves to
+   * agent-task, drive observes it again and hands over its recovery commands.
    */
   function observeBeside(reviewer: Task, recover: boolean) {
     if (beside?.id === reviewer.id) return;
     let stopped = false;
+    // A stop request can also arrive during the delay before a retry.
     const observe = (again: boolean) => () =>
-      observeParallelReview(context, reviewer, dependencies, again);
+      stopped
+        ? Promise.resolve({ dataHandles: [] })
+        : observeParallelReview(context, reviewer, dependencies, again);
     const done = settle(
       context,
       dependencies,
@@ -1589,6 +1691,7 @@ async function drive(
       observe(true),
     ).then(() => {}, (error) => {
       if (context.signal.aborted) return;
+      besideFailure = { id: reviewer.id, error };
       context.logger.info(
         "Parallel UX review {task} needs attention after the technical review: {error}",
         {
@@ -1622,6 +1725,18 @@ async function drive(
       );
     }
     await observed.done;
+  }
+  /** Republishes the handoff if the UX review ended differently than it says. */
+  async function updateParallelReference() {
+    const waiting = published?.value.parallelRef &&
+      await parallelReview(context);
+    if (!published || !waiting || context.signal.aborted) return;
+    const parallelRef = await besideReference(waiting);
+    if (
+      JSON.stringify(parallelRef) ===
+        JSON.stringify(published.value.parallelRef)
+    ) return;
+    await publish({ ...published.value, parallelRef }, published.state);
   }
   /** The UX review to run beside this technical one, if their scopes allow it. */
   async function reviewerBeside(
@@ -2458,8 +2573,13 @@ async function drive(
     );
   } finally {
     // The handoff is already published. Swamp cannot end a nested observation
-    // early, so leave its reviewer working and wait out the current one.
+    // early, so leave its reviewer working and wait out the current one. The
+    // user can act on the technical review meanwhile.
+    if (published && beside?.waiting) {
+      await dependencies.reportAgendaStatus(context, "waiting", "reconcile");
+    }
     await stopBeside();
+    await updateParallelReference();
   }
 }
 

@@ -211,7 +211,7 @@ prior attempts. Never reuse standing instructions as a fresh selection.
 - A [parallel UX review](../../../../docs/ISSUE_LIFECYCLE.md#parallel-reviews)
   becomes recoverable once it is the current task. Resolve a blocked technical
   review first, then `drive`. Discarding the technical task keeps the UX review.
-  Rollback and restart supersede it.
+  Rollback, restart, `repair` and `refresh` supersede it.
 - A new technical review clears UX. Rollback to `review_code` clears both
   reviews. `review_ux` retains matching technical evidence and HEAD but clears
   downstream gates. `ready` retains both reviews and same-commit verification.

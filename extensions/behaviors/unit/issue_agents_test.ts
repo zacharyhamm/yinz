@@ -1,4 +1,4 @@
-import { createRepairMethod } from "../issue_lifecycle.ts";
+import { createRefreshMethod, createRepairMethod } from "../issue_lifecycle.ts";
 import { codeOnlyDecision } from "./fixtures/issue_review/legacy.ts";
 import { launchReply, launchSupport } from "./launch_fixtures.ts";
 import {
@@ -934,6 +934,7 @@ function harness(
     methods: createAgentMethods(dependencies),
     dependencies,
     repair: createRepairMethod(dependencies),
+    refresh: createRefreshMethod(dependencies),
     drive: createDriveMethod(dependencies, () => controls.bootstrap),
   };
 }
@@ -11649,7 +11650,10 @@ Deno.test("a blocked technical review is handed over while the UX review keeps i
     id: ux.id,
     role: "review_ux",
     behaviorName: ux.behaviorName,
+    status: "accepted",
+    paneId: "terminal_7",
   });
+  assert(blocked.presentation.includes("Its evidence is accepted"));
   assert(
     blocked.presentation.includes(`Parallel worker: review_ux, task ${ux.id}`),
   );
@@ -11887,4 +11891,251 @@ Deno.test("UX waits for the technical review when a failed gate leaves them diff
       reviewCommit: other,
     }),
   );
+});
+
+/** Runs real worker turns; `turn` replaces a reviewer's completed reply. */
+function reviewerTurns(
+  turn: (
+    task: TaskView,
+    command: string,
+  ) => Promise<Record<string, unknown> | Error | undefined>,
+) {
+  const h = harness(driverImplementing());
+  h.controls.evidenceForRole = driverEvidence;
+  h.controls.submitEvidence = false;
+  h.controls.agentRunner = async (args, _stdin, _signal, task) => {
+    if (args[3] === "spawn") {
+      return reply({
+        outcome: "ok",
+        spawned: { pane_id: "terminal_7", cwd: task.config.cwd },
+      });
+    }
+    if (args.includes("--until") && !args.includes("--submission")) {
+      return reply({ outcome: "ok", agents: [idleAgent(task)] });
+    }
+    const replaced = await turn(task, args[3]);
+    if (replaced instanceof Error) {
+      return { code: 1, stdout: "", stderr: replaced.message };
+    }
+    if (!replaced && args[3] === "prompt") await h.submitEvidence(task.id);
+    return reply({
+      outcome: "completed",
+      submission_id: "submission-1",
+      acknowledged: true,
+      prompt_delivery: "started",
+      agents: [idleAgent(task)],
+      ...replaced,
+    });
+  };
+  return h;
+}
+
+Deno.test("repair and refresh retire a UX review left waiting by a discarded technical review", async () => {
+  for (const method of ["repair", "refresh"] as const) {
+    const h = harness(driverImplementing());
+    h.controls.evidenceForRole = (task) =>
+      task.role.startsWith("review_")
+        ? "no usable evidence"
+        : driverEvidence(task);
+    await h.drive.execute({ agent: options }, h.context);
+    const ux = besideTask(h)!;
+    // An unresolved technical task still refuses both commands.
+    await rejects(() => h[method].execute({}, h.context), "Pane task");
+    await h.methods.discard_agent.execute({
+      request: "Discard the malformed technical review",
+      confirmedStopped: true,
+    }, h.context);
+    h.controls.evidenceForRole = driverEvidence;
+    if (method === "repair") {
+      h.controls.verificationSettings = () => Promise.resolve(enabledProbe);
+      h.controls.rebaseProbe = () => earlyConflict;
+    } else h.controls.agenda = { ...issue, digest: "e".repeat(64) };
+    await h.drive.execute({}, h.context);
+    const blocked = result(h);
+    equal(blocked.decision, "blocked");
+    assert(
+      blocked.reason.includes(
+        method === "repair" ? "Run repair (no input needed)" : "run refresh",
+      ),
+      blocked.reason,
+    );
+    equal(blocked.parallelRef?.id, ux.id);
+    assert(
+      blocked.presentation.includes(
+        method === "repair"
+          ? "It stopped: its turn ended without accepted evidence"
+          : "It reviewed the previous requirements",
+      ),
+      blocked.presentation,
+    );
+    await h[method].execute({}, h.context);
+    equal(besideTask(h), undefined);
+    equal(
+      AgentTaskSchema.parse(h.resources.get(`agent-task-${ux.id}`)).status,
+      "superseded",
+    );
+    await assertNoPendingAgent(h.context);
+    await rejects(
+      () => h.submitRetired(ux, driverEvidence(taskView(h.resources, ux))),
+      "stale or different assignment",
+    );
+    h.controls.rebaseProbe = () => ({ main: "b".repeat(40), status: "clean" });
+    await h.drive.execute({}, h.context);
+    equal(
+      result(h).decision,
+      method === "repair" ? "authorize_merge" : "approve_plan",
+    );
+  }
+});
+
+Deno.test("repair keeps a UX review whose technical result was imported", async () => {
+  const h = harness(driverImplementing());
+  h.controls.evidenceForRole = driverEvidence;
+  h.controls.failWrite = (_spec, name, value) =>
+    name === "agent-task" && value.role === "review_ux";
+  await h.drive.execute({ agent: options }, h.context);
+  const ux = besideTask(h)!;
+  equal(ux.importDigest, stateDigest(await loadState(h.context)));
+  await rejects(
+    () => h.repair.execute({ reason: "Fix the defect" }, h.context),
+    "Parallel UX review",
+  );
+  await h.drive.execute({}, h.context);
+  equal(result(h).decision, "authorize_merge");
+  equal(reviewerRuns(h, "review_ux"), 1);
+});
+
+Deno.test("a technical handoff reports a UX reviewer that stopped", async () => {
+  for (const outcome of ["failed", "needs_input"]) {
+    let stopped = true;
+    let releaseUx = () => {};
+    const handedOver = new Promise<void>((resolve) => releaseUx = resolve);
+    const h = reviewerTurns(async (task) => {
+      if (!stopped || !task.role.startsWith("review_")) return undefined;
+      // The UX worker stops only after the technical handoff is published.
+      if (task.role === "review_ux") await handedOver;
+      return { outcome, message: "provider login expired" };
+    });
+    const statuses: unknown[] = [];
+    const write = h.context.writeResource;
+    h.context.writeResource = async (spec, name, value) => {
+      const handle = await write(spec, name, value);
+      const ref = (value as { parallelRef?: { status?: string } }).parallelRef;
+      if (name === "handoff" && value.status === "current") {
+        statuses.push(ref?.status);
+        releaseUx();
+      }
+      return handle;
+    };
+    await h.drive.execute({ agent: options }, h.context);
+    equal(statuses, ["working", "stopped"]);
+    for (const again of [false, true]) {
+      if (again) await h.drive.execute({}, h.context);
+      const blocked = result(h);
+      equal(blocked.assignmentRef?.role, "review_code");
+      equal(blocked.parallelRef?.status, "stopped");
+      assert(blocked.parallelRef!.reason!.includes(outcome));
+      assert(
+        blocked.presentation.includes("It stopped: ") &&
+          blocked.presentation.includes("Inspect pane terminal_7") &&
+          !blocked.presentation.includes("keeps reviewing"),
+        blocked.presentation,
+      );
+    }
+    stopped = false;
+  }
+});
+
+Deno.test("a stopped UX reviewer without evidence is not reported as working", async () => {
+  const h = harness(driverImplementing());
+  h.controls.evidenceForRole = (task) =>
+    task.role.startsWith("review_")
+      ? "no usable evidence"
+      : driverEvidence(task);
+  await h.drive.execute({ agent: options }, h.context);
+  equal(result(h).parallelRef?.status, "stopped");
+  equal(
+    result(h).parallelRef?.reason,
+    "its turn ended without accepted evidence",
+  );
+});
+
+Deno.test("a dirty shared worktree names the parallel reviewer and keeps the technical evidence", async () => {
+  const h = harness(driverImplementing());
+  h.controls.evidenceForRole = driverEvidence;
+  // UX submits first, then leaves a file behind once the technical review submits.
+  let uxFinished = () => {};
+  const uxDone = new Promise<void>((resolve) => uxFinished = resolve);
+  h.controls.beforeWorker = async (task) => {
+    if (task.role === "review_code") await uxDone;
+  };
+  let reviews = 0;
+  h.controls.afterRun = () => {
+    if (taskView(h.resources).role !== "review_code") return;
+    if (++reviews === 1) uxFinished();
+    else h.controls.repo.clean = false;
+  };
+  await h.drive.execute({ agent: options }, h.context);
+  const blocked = result(h);
+  equal(blocked.decision, "blocked");
+  equal(blocked.assignmentRef?.role, "review_code");
+  assert(
+    blocked.reason.includes(
+      `/repo/issue has uncommitted changes, possibly from parallel UX review ${
+        besideTask(h)!.behaviorName
+      }`,
+    ),
+    blocked.reason,
+  );
+  h.controls.afterRun = () => {};
+  h.controls.repo.clean = true;
+  await h.drive.execute({}, h.context);
+  equal(result(h).decision, "authorize_merge");
+  equal(reviewerRuns(h, "review_code"), 1);
+  equal(reviewerRuns(h, "review_ux"), 1);
+});
+
+Deno.test("a blocked technical review marks Agenda waiting and stops renewing the UX observation", async () => {
+  const uxCalls: string[] = [];
+  let release = () => {};
+  const held = new Promise<void>((resolve) => release = resolve);
+  let observing = () => {};
+  const observed = new Promise<void>((resolve) => observing = resolve);
+  const h = reviewerTurns(async (task, command) => {
+    if (task.role === "review_code") {
+      await observed;
+      return { outcome: "failed" };
+    }
+    if (task.role !== "review_ux") return undefined;
+    uxCalls.push(command);
+    if (command === "prompt") {
+      return { outcome: "timed_out", agents: [busyAgent(task, "not_idle")] };
+    }
+    observing();
+    await held;
+    // Retryable: a fresh transport failure after the submission.
+    return new Error("Yinz connection lost");
+  });
+  let waiting = () => {};
+  const reported = new Promise<void>((resolve) => waiting = resolve);
+  const report = h.dependencies.reportAgendaStatus;
+  h.dependencies.reportAgendaStatus = async (context, status, mode) => {
+    await report(context, status, mode);
+    if (status === "waiting") waiting();
+  };
+  let returned = false;
+  const driving = h.drive.execute({ agent: options }, h.context).then(() =>
+    returned = true
+  );
+  await reported;
+  assert(!returned, "drive still waits for the UX observation");
+  equal(result(h).decision, "blocked");
+  equal(result(h).parallelRef?.status, "working");
+  release();
+  await driving;
+  equal(uxCalls, ["prompt", "wait"]);
+  equal(h.controls.sleeps, []);
+  // The worker itself did not stop; the next drive observes it again.
+  equal(result(h).parallelRef?.status, "working");
+  equal(h.controls.workStatuses.at(-1), "waiting");
 });

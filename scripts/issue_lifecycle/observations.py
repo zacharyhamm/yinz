@@ -128,10 +128,27 @@ def parallel_review(records, task):
 def diagnose_parallel(name, state, task, child, submission):
     """Diagnose a parallel UX review. Recovery methods act only on the current task."""
     diagnostics = diagnose(name, state, task, child, submission, [])
+    if any(entry["code"] in IDENTITY_CODES for entry in diagnostics):
+        return diagnostics
+    action = ("Run drive; it observes this review beside the technical one, then makes it the "
+              "current task. Recovery methods apply to it from then on.")
     for entry in diagnostics:
-        if entry["code"] not in IDENTITY_CODES:
-            entry["action"] = ("Run drive; it observes this review beside the technical one, then makes it the "
-                               "current task. Recovery methods apply to it from then on.")
+        entry["action"] = action
+    # The same stopped workers as parallelReference in _lib/issue_driver.ts.
+    child = child or {}
+    accepted = submission and submission.get("status") == "accepted"
+    error = child.get("lastError")
+    if child.get("phase") == "completed" and not child.get("backgroundTasks") and not accepted:
+        error = "its turn ended without accepted evidence"
+    # drive keeps observing a worker that task recovery would resume, once it has launched.
+    if error and (child.get("phase") == "preflight"
+                  or task_recovery(state, task, child, submission, None, [])["kind"] != "resume"):
+        diagnostics.append({"code": "worker_stopped",
+                            "message": f"Parallel UX worker stopped when last observed: {error.strip().splitlines()[0]}",
+                            "identity": {"taskId": task.get("id"), "behaviorName": task.get("behaviorName"),
+                                         "submissionId": child.get("submissionId"),
+                                         "conversationId": child.get("conversationId")},
+                            "action": f"Inspect pane {child.get('paneId') or 'unknown'} and answer any dialog there. {action}"})
     return diagnostics
 
 

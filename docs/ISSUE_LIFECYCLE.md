@@ -525,13 +525,19 @@ the same lifecycle state and `main` baseline. Neither sees the other's result.
   `parallel-review`, where its worker can submit evidence at any time.
 - `drive` imports the technical result first. It then makes the UX review the
   current task and imports that. Recovery commands act only on the current task.
-- If technical review blocks, `drive` publishes its handoff at once. The
-  command returns when the current UX wait ends, at most one `timeoutSeconds`
-  later. The UX worker keeps running. The handoff's `parallelRef` and
-  `status.parallelReview` identify it.
+- If technical review blocks, `drive` publishes its handoff and marks Agenda
+  `waiting` at once. The command returns when the current UX wait ends, at most
+  one `timeoutSeconds` later, and doesn't retry it. The UX worker keeps running.
+- The handoff's `parallelRef` identifies the UX review and its `status`:
+  `working`, `accepted` (evidence waiting for import) or `stopped` with a
+  `reason` and `paneId`. `drive` updates it when the UX wait ends.
+  `status.parallelReview` diagnoses a stopped worker as `worker_stopped`.
 - Discarding the technical task keeps the UX review for the next technical
-  review of that commit. Rollback and restart supersede it, archive it as
+  review of that commit. Rollback and restart supersede it, as do `repair` and
+  `refresh` once the technical task is settled. They archive it as
   `agent-task-<id>`, leave its pane open and refuse its later evidence.
+- The reviewers share the issue worktree. If uncommitted changes block the
+  technical import, clean the worktree and rerun `drive`.
 - UX review runs alone when only it is missing. It also follows technical
   review when a repair after failed verification or CI gives the roles
   different delta bases.
