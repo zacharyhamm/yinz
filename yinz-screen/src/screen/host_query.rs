@@ -29,6 +29,10 @@ impl Screen {
             self.answer_color_palette_mode_query_locally(pane_id);
             return STARTUP_SENTINEL_TOKEN; // sentinel: no real forward happened
         }
+        if let crate::host_query::HostQuery::PaneVisibility = query {
+            self.answer_visibility_query(pane_id);
+            return STARTUP_SENTINEL_TOKEN;
+        }
         // The host would answer with its normal cell and whole window, contradicting the PTY.
         if let Some(reply) = self.scaled_pane_pixel_reply(pane_id, &query) {
             let _ = self.resume_pane_after_forward(pane_id, reply);

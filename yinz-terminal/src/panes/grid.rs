@@ -11,6 +11,7 @@ mod read_ahead;
 mod row;
 mod selection;
 pub mod theme_input;
+mod visibility;
 mod vt;
 mod web_terminal;
 mod xtgettcap;
@@ -26,6 +27,7 @@ use row::Osc133Marker;
 use row::Osc133MarkerKind;
 pub use row::Row;
 use row::RowEdge;
+pub use visibility::{PaneVisibility, VisibilityReports};
 
 use super::kitty_graphics::diacritic_value;
 use super::kitty_graphics::KittyCommandParser;
@@ -1042,6 +1044,7 @@ pub struct Grid {
     /// `pending_messages_to_pty` for this pane.
     color_palette_notification_enabled: bool,
     in_band_resize: InBandResize,
+    visibility_reports: VisibilityReports,
     pub(crate) search_results: SearchResult,
     pending_clipboard_updates: Vec<String>,
     program_status_revision: u64,
@@ -1428,6 +1431,7 @@ impl Grid {
             focus_event_tracking: false,
             color_palette_notification_enabled: false,
             in_band_resize: InBandResize::default(),
+            visibility_reports: VisibilityReports::default(),
             frame_cell_size: character_cell_size.clone(),
             character_cell_size,
             search_results: Default::default(),
@@ -4362,6 +4366,13 @@ impl Grid {
     pub fn in_band_resize(&self) -> &InBandResize {
         &self.in_band_resize
     }
+    /// Mode 2033, which the screen answers and reports for.
+    pub fn visibility_reports(&self) -> &VisibilityReports {
+        &self.visibility_reports
+    }
+    pub fn visibility_reports_mut(&mut self) -> &mut VisibilityReports {
+        &mut self.visibility_reports
+    }
     pub fn take_pending_agent_theme_updates(
         &mut self,
     ) -> Vec<yinz_types::agent::theme::AgentThemeEvent> {
@@ -4518,6 +4529,7 @@ impl Grid {
         self.insert_mode = false;
         self.color_palette_notification_enabled = false;
         self.in_band_resize.reset();
+        self.visibility_reports = VisibilityReports::default();
         self.origin_mode = false;
         self.disable_linewrap = false;
         self.new_line_mode = false;

@@ -479,6 +479,9 @@ impl Grid {
                     2031 => {
                         self.color_palette_notification_enabled = false;
                     },
+                    2033 => {
+                        self.visibility_reports.enabled = false;
+                    },
                     2048 => {
                         self.in_band_resize.reset();
                     },
@@ -596,6 +599,9 @@ impl Grid {
                     2031 => {
                         self.color_palette_notification_enabled = true;
                     },
+                    2033 => {
+                        self.visibility_reports.enabled = true;
+                    },
                     2048 => {
                         self.in_band_resize.enable();
                     },
@@ -635,6 +641,7 @@ impl Grid {
             2004 => self.bracketed_paste_mode,
             2026 => return 2, // Yinz synchronises its own frames.
             2031 => self.color_palette_notification_enabled,
+            2033 => self.visibility_reports.enabled,
             2048 => self.in_band_resize.is_enabled(),
             _ => return 0,
         };
@@ -796,9 +803,15 @@ impl Grid {
             // Screen recognises the variant and writes the reply
             // straight to the pane's pty.
             for param in params_iter.map(|param| param[0]) {
-                if param == 996 {
-                    self.pending_forwarded_queries
-                        .push(crate::host_query::HostQuery::ColorPaletteMode);
+                match param {
+                    996 => self
+                        .pending_forwarded_queries
+                        .push(crate::host_query::HostQuery::ColorPaletteMode),
+                    // Whether anyone can see the pane, which the screen knows.
+                    998 => self
+                        .pending_forwarded_queries
+                        .push(crate::host_query::HostQuery::PaneVisibility),
+                    _ => {},
                 }
             }
         } else {

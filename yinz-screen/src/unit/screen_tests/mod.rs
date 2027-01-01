@@ -2299,6 +2299,7 @@ mod tab_projects;
 mod tabs;
 mod theme;
 mod typed_input_renders;
+mod visibility_reports;
 mod waiting_pulse;
 
 mod migration;

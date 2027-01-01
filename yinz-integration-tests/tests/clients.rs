@@ -707,3 +707,42 @@ fn compact_tooltip_follows_its_owner_across_real_tab_switches() {
     peer.quit();
     session.quit();
 }
+
+/// The event loop itself has to wake up for a report: nothing else happens in these sessions while
+/// a state settles.
+#[test]
+fn visibility_reports_reach_programs_in_an_idle_session() {
+    const VISIBLE: &[u8] = b"\x1b[?999;1n";
+    const HIDDEN: &[u8] = b"\x1b[?999;2n";
+    let mut yinz = start_yinz();
+    let terminal = claim_first_terminal_and_wait_for_prompt(&yinz);
+    let mut expected = terminal.stdin_bytes();
+    let mut expect = |what: &str, bytes: &[u8]| {
+        expected.extend_from_slice(bytes);
+        let read = terminal.wait_for_stdin(what, |stdin| stdin.len() >= expected.len());
+        assert_eq!(read, expected, "{what}");
+    };
+
+    terminal.output(b"\x1b[?2033h\x1b[?998n");
+    expect("answer to the query", VISIBLE);
+
+    yinz.send_stdin(&keys::ctrl('t'));
+    yinz.send_stdin(&keys::key('n'));
+    let second = yinz.expect_pty_spawn();
+    second.output(PROMPT);
+    expect("report after another tab opened", HIDDEN);
+
+    yinz.run_cli_action(yinz_cli::args::CliAction::GoToTab {
+        index: yinz_types::internal_ids::TabNumber::new(1),
+    });
+    expect("report after the tab came back", VISIBLE);
+
+    yinz.detach_main_client();
+    expect("report after the last client left", HIDDEN);
+
+    let returned = yinz.attach_client(TERMINAL_SIZE);
+    expect("report after a client returned", VISIBLE);
+
+    returned.quit();
+    yinz.quit();
+}

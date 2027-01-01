@@ -895,6 +895,43 @@ impl Tab {
             .collect()
     }
 
+    /// The panes that a viewer of this tab can see: those on screen, except what an expanded pane
+    /// hides entirely. One that an ordinary floating pane covers counts as seen.
+    pub fn pane_ids_in_sight(&self) -> HashSet<PaneId> {
+        let mut in_sight = self.kitty_visible_pane_ids();
+        let mut expanded = self.expanded_areas();
+        if expanded.is_empty() {
+            return in_sight;
+        }
+        // What is behind a translucent overlay shows through. Its layers count from 1.
+        for (layer, ..) in self
+            .overlay_panes
+            .translucent_layers(self.floating_layer_count(), self.background_opacity)
+        {
+            expanded.retain(|(index, _)| index + 1 != layer);
+        }
+        in_sight.retain(|id| {
+            let Some(geom) = self.get_pane_with_id(*id).map(|pane| pane.current_geom()) else {
+                return true;
+            };
+            let z_index = self.pane_z_index(*id);
+            !expanded
+                .iter()
+                .any(|(index, area)| Some(*index) > z_index && geom_holds(area, &geom))
+        });
+        in_sight
+    }
+
+    /// The terminals whose program wants to hear when its pane is hidden or shown.
+    pub fn panes_reporting_visibility(&self) -> Vec<PaneId> {
+        let mut pane_ids = self.get_all_pane_ids();
+        pane_ids.retain(|id| {
+            self.get_terminal(*id)
+                .is_some_and(|terminal| terminal.reports_visibility())
+        });
+        pane_ids
+    }
+
     /// Draw this tab's floating panes and then its overlays.
     ///
     /// The overlays go last, and with a z-index offset of the floating layer count, because
@@ -1773,6 +1810,14 @@ fn is_behind_expanded(
     expanded
         .iter()
         .any(|(index, area)| Some(*index) > z_index && rect.intersects_geom(area))
+}
+
+fn geom_holds(area: &PaneGeom, geom: &PaneGeom) -> bool {
+    let holds = |start: usize, len: usize, inner_start: usize, inner_len: usize| {
+        start <= inner_start && inner_start + inner_len <= start + len
+    };
+    holds(area.x, area.cols.as_usize(), geom.x, geom.cols.as_usize())
+        && holds(area.y, area.rows.as_usize(), geom.y, geom.rows.as_usize())
 }
 
 fn pane_bounds(rect: PaneRect) -> CellRect {

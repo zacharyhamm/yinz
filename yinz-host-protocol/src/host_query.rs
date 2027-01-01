@@ -69,6 +69,9 @@ pub enum HostQuery {
     /// wire it synthesises `\e[?997;{1|2}n` directly into the
     /// originating pane's pty.
     ColorPaletteMode,
+    /// `CSI ? 998 n` — query whether anyone can see the pane. Like
+    /// `ColorPaletteMode`, the Screen answers it and it never reaches the host.
+    PaneVisibility,
 }
 
 impl HostQuery {
@@ -102,12 +105,12 @@ impl HostQuery {
                 v.extend_from_slice(terminator.as_bytes());
                 v
             },
-            // `ColorPaletteMode` is answered locally by Yinz and never
+            // These are answered locally by Yinz and never
             // sent on the wire. Returning empty bytes keeps the call
             // total without dirtying the wire format. Callers that
-            // bypass `Screen::forward_host_query` for this variant
-            // shouldn't be calling `to_query_bytes` on it at all.
-            HostQuery::ColorPaletteMode => Vec::new(),
+            // bypass `Screen::forward_host_query` for these variants
+            // shouldn't be calling `to_query_bytes` on them at all.
+            HostQuery::ColorPaletteMode | HostQuery::PaneVisibility => Vec::new(),
         }
     }
 

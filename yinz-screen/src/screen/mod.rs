@@ -158,6 +158,7 @@ mod tab_layout;
 #[deny(clippy::let_underscore_must_use)]
 mod tabs;
 mod thread_main;
+mod visibility;
 mod warp_ops;
 mod web_agents;
 
@@ -716,6 +717,7 @@ pub(crate) struct Screen {
     warp: WarpController,
     transfer: MigrationController,
     agents: AgentController,
+    visibility: visibility::VisibilityController,
     core: ScreenCore,
 }
 
@@ -1592,6 +1594,7 @@ impl Screen {
                 pending_update_client_ready: HashMap::new(),
             },
             agents: AgentController::default(),
+            visibility: Default::default(),
             core: ScreenCore {
                 #[cfg(test)]
                 worktree_scans: Default::default(),

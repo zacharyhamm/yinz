@@ -1513,6 +1513,7 @@ impl Screen {
                         .find(|client| client.client_id == source)
                         .context("source client was not captured by this migration")?;
                     self.restore_migration_client(focus, destination, &mapping)?;
+                    self.migrated_client_returned(source);
                     self.force_client_repaint(destination);
                     self.transfer
                         .pending_update_client_ready
@@ -1741,6 +1742,7 @@ impl Screen {
         mapping: &SessionMigrationMap,
     ) -> Result<()> {
         let restoring_source = inventory.instance_id == self.core.instance_id.to_string();
+        self.await_migrated_clients(inventory);
         let mapped_tab = |id: TabId| {
             mapping
                 .tabs

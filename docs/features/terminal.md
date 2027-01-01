@@ -131,6 +131,11 @@ URLs in visible text. Check the address if a program split it across lines.
   synchronized output. Enhanced keyboard reporting depends on the client.
 - Programs that enable in-band resize (mode 2048) read their pane's new size
   from their input. The pixel size is 0 until Yinz knows the cell size.
+- Programs that enable visibility reports (mode 2033) are told when no
+  attached client shows their pane, and when one shows it again, so that
+  they can stop drawing meanwhile. Panes in other tabs, collapsed in a
+  stack, hidden or behind a fullscreen pane are not shown. A pane that
+  another floating pane covers still counts as shown.
 - For inline images, programs can use Kitty graphics or Sixel. A native
   window negotiates support with the server. In a traditional terminal,
   the outer emulator's capabilities matter too.

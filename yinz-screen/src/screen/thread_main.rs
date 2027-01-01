@@ -207,6 +207,7 @@ pub fn screen_thread_main(
             contain(&mut screen, "expire cutout waits", |screen| {
                 screen.expire_cutout_waits(Instant::now())
             })?;
+            screen.expire_visibility_waits(Instant::now());
         }
         let deadline = if !screen.migration_blocks_normal_work() {
             [
@@ -217,6 +218,7 @@ pub fn screen_thread_main(
                 screen.sync_output_deadline(),
                 screen.input_ack_deadline(),
                 screen.cutout_deadline(),
+                screen.visibility_deadline(),
             ]
             .into_iter()
             .flatten()
@@ -315,6 +317,10 @@ pub(super) fn process_instruction(
         }
     }
 
+    let output_of = match &event {
+        ScreenInstruction::PtyBytes(id, _) => Some(PaneId::Terminal(*id)),
+        _ => None,
+    };
     let event = screen.resolve_close_instruction(event);
     'instruction: {
         // An instruction naming a headless plugin's pane is answered here: it has none.
@@ -345,6 +351,10 @@ pub(super) fn process_instruction(
         .context("failed to settle shell sizes after instruction")
         .non_fatal();
     screen.revalidate_launches();
+    match output_of {
+        Some(pane_id) => screen.reconcile_visibility_after_output(pane_id, Instant::now()),
+        None => screen.reconcile_visibility(Instant::now()),
+    }
     contain(screen, "terminal placements", |screen| {
         screen.confirm_terminal_placements(&mut state.terminal_placements, &state.pending)
     })?;

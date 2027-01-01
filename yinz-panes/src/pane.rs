@@ -4,7 +4,7 @@
 
 use crate::output::{CharacterChunk, KittyImageChunk, SixelImageChunk};
 use crate::pane_tabs::PaneTabsTransfer;
-use crate::panes::grid::{FullDump, PendingNotification, UnrenderedChanges};
+use crate::panes::grid::{FullDump, PendingNotification, UnrenderedChanges, VisibilityReports};
 use crate::panes::kitty_graphics::KittyHostSupport;
 use crate::panes::nested_session_modal::GuestModalShortcuts;
 use crate::panes::{FloatingPanes, FrameColorOverride, PaneId, TiledPanes};
@@ -103,6 +103,11 @@ pub trait TerminalPaneIo {
     fn drain_messages_to_pty(&mut self) -> Vec<Vec<u8>>;
     /// Mode 2048. The PTY writer sends its reports, so they are not among the drained messages.
     fn in_band_resize(&self) -> &InBandResize;
+    /// Mode 2033 and what the program was last told.
+    fn visibility_reports_mut(&mut self) -> &mut VisibilityReports;
+    /// Whether a change of visibility can be reported now. Not while the process leaves for
+    /// another server, which would lose the report, or after it exited.
+    fn reports_visibility(&self) -> bool;
     /// Learned source palettes to retain in the pane's supervisor.
     fn update_detected_agent_theme(
         &mut self,

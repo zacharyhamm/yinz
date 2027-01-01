@@ -79,6 +79,9 @@ struct Snapshot {
     // Present while the mode is on. Older servers ignore this and send none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     in_band_resize: Option<yinz_types::in_band_resize::InBandResizeSnapshot>,
+    // Likewise, but also present once the program was told its visibility.
+    #[serde(default, skip_serializing_if = "VisibilityReports::is_unused")]
+    visibility_reports: VisibilityReports,
     search_results: SearchResult,
     notification_tracker: NotificationTracker,
     style: Style,
@@ -597,6 +600,7 @@ impl Grid {
             focus_event_tracking: self.focus_event_tracking,
             color_palette_notification_enabled: self.color_palette_notification_enabled,
             in_band_resize: self.in_band_resize.snapshot(),
+            visibility_reports: self.visibility_reports,
             search_results: self.search_results.clone(),
             notification_tracker: self.notification_tracker.clone(),
             style: self.style,
@@ -817,6 +821,7 @@ impl Grid {
         self.focus_event_tracking = state.focus_event_tracking;
         self.color_palette_notification_enabled = state.color_palette_notification_enabled;
         self.in_band_resize.restore(state.in_band_resize);
+        self.visibility_reports = state.visibility_reports;
         self.search_results = state.search_results;
         self.notification_tracker = state.notification_tracker;
         // `style` stays the receiving session's: its theme paints the pane from here on.

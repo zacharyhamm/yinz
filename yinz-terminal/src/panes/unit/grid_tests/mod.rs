@@ -1438,6 +1438,7 @@ mod scroll_region_and_forwarding;
 mod search;
 mod sixel_and_ui;
 mod synchronized_output;
+mod visibility_reports;
 mod vttest;
 mod wide_chars;
 mod wrapped_dumps;

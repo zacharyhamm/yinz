@@ -971,6 +971,8 @@ impl Screen {
             | HostQuery::ColorPaletteMode => {
                 self.application_color_reply(query).unwrap_or_default()
             },
+            // The screen answers it before anything is forwarded.
+            HostQuery::PaneVisibility => Vec::new(),
             HostQuery::ClipboardContent { .. } => query.empty_reply_bytes(),
         }
     }

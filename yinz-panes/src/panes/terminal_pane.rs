@@ -321,6 +321,12 @@ impl TerminalPaneIo for TerminalPane {
     fn in_band_resize(&self) -> &yinz_types::in_band_resize::InBandResize {
         self.grid.in_band_resize()
     }
+    fn visibility_reports_mut(&mut self) -> &mut crate::panes::VisibilityReports {
+        self.grid.visibility_reports_mut()
+    }
+    fn reports_visibility(&self) -> bool {
+        self.grid.visibility_reports().enabled && !self.warp_pending && self.is_held.is_none()
+    }
     fn update_detected_agent_theme(
         &mut self,
         state: Option<yinz_types::agent::theme::DetectedAgentTheme>,
