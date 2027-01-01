@@ -3680,7 +3680,8 @@ fn manifest_worker_terminal_failures_are_local() {
         update(&mut test, id);
         assert!(calls(&root).contains("ConfigWasWrittenToDisk"));
         test.bridge.unload_plugin(id).unwrap();
-        test.settle(id);
+        test.owner()
+            .wait(|report| report.has("plugin unregistered"));
         assert!(!test
             .receiver::<ScreenInstruction>()
             .try_iter()
