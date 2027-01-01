@@ -246,8 +246,9 @@ struct PausedThreads {
 
 /// A session under the default configuration whose threads are all paused.
 fn paused_session() -> (SessionMetaData, PausedThreads) {
+    let shutdown = channels::Shutdown::default();
     let (to_server, server_receiver) = channels::bounded(50);
-    let to_server = SenderWithContext::new(to_server);
+    let to_server = shutdown.sender(to_server);
     let (to_screen, screen_receiver) = channels::unbounded();
     let (to_plugin, plugin_receiver) = channels::unbounded();
     let (to_pty, pty_receiver) = channels::unbounded();
@@ -255,7 +256,7 @@ fn paused_session() -> (SessionMetaData, PausedThreads) {
     let (to_background_jobs, background_jobs_receiver) = channels::unbounded();
     let session = SessionMetaData {
         final_save: Default::default(),
-        shutdown: Default::default(),
+        shutdown,
         senders: ThreadSenders {
             launches: Default::default(),
             to_screen: Some(SenderWithContext::new(to_screen)),
@@ -2122,21 +2123,30 @@ fn output_sealed_during_a_reply_still_allows_the_drain_ack() {
 
 #[test]
 fn a_closed_server_queue_ends_the_route_without_an_error_exit() {
-    let (session, threads) = paused_session();
-    drop(threads.server_receiver);
-    let os = CapturingOs::default();
-    route_messages(
-        &Arc::new(RwLock::new(Some(session))),
-        &Arc::new(RwLock::new(SessionState::new())),
-        &os,
-        &threads.to_server,
-        CLIENT_1,
-        vec![
-            ClientToServerMsg::SignalQuit,
-            ClientToServerMsg::QuerySessionRun,
-        ],
-    );
-    assert!(sent_to(&os, CLIENT_1).is_empty());
+    for shutting_down in [false, true] {
+        let (session, threads) = paused_session();
+        if shutting_down {
+            session.shutdown.begin();
+        }
+        drop(threads.server_receiver);
+        let os = CapturingOs::default();
+        route_messages(
+            &Arc::new(RwLock::new(Some(session))),
+            &Arc::new(RwLock::new(SessionState::new())),
+            &os,
+            &threads.to_server,
+            CLIENT_1,
+            vec![
+                ClientToServerMsg::SignalQuit,
+                ClientToServerMsg::QuerySessionRun,
+            ],
+        );
+        let replies = sent_to(&os, CLIENT_1);
+        assert!(
+            replies.is_empty(),
+            "shutting_down={shutting_down}: {replies:?}"
+        );
+    }
 }
 
 #[test]

@@ -721,7 +721,7 @@ pub(crate) fn route_thread_main(
                     if os_input.native_drain(client_id).is_some() {
                         match instruction {
                             ClientToServerMsg::RenderFrameAck { seq } => to_server
-                                .send(ServerInstruction::NativeFrameAck(client_id, seq))
+                                .send_required(ServerInstruction::NativeFrameAck(client_id, seq))
                                 .with_context(err_context)?,
                             ClientToServerMsg::ClientExited | ClientToServerMsg::SignalQuit => {
                                 return Ok(true)
@@ -827,7 +827,9 @@ pub(crate) fn route_thread_main(
                     if is_watcher {
                         if let ClientToServerMsg::NativeRenderRequest(request) = instruction {
                             to_server
-                                .send(ServerInstruction::NativeRenderRequest(client_id, request))
+                                .send_required(ServerInstruction::NativeRenderRequest(
+                                    client_id, request,
+                                ))
                                 .with_context(err_context)?;
                             return Ok(false);
                         }
@@ -1037,10 +1039,10 @@ pub(crate) fn route_thread_main(
                             return Ok(true);
                         },
                         ClientToServerMsg::UpdateReply(reply) => {
-                            to_server.send(ServerInstruction::UpdateReply(client_id, reply)).context("route client update reply")?;
+                            to_server.send_required(ServerInstruction::UpdateReply(client_id, reply)).context("route client update reply")?;
                         },
                         ClientToServerMsg::NativeTransition(request) => {
-                            to_server.send(ServerInstruction::NativeTransition { client: client_id, request }).context("route native transition request")?;
+                            to_server.send_required(ServerInstruction::NativeTransition { client: client_id, request }).context("route native transition request")?;
                         },
                         ClientToServerMsg::SessionUpdate(request) => {
                             if senders.is_none() && !matches!(request.command, yinz_types::session_update::Command::Identity) { wait_for_session_to_be_ready(&session_data); }
@@ -1048,7 +1050,7 @@ pub(crate) fn route_thread_main(
                             os_input.send_to_client(client_id, ServerToClientMsg::SessionUpdateReply(reply)).context("answer update coordinator")?;
                         },
                         ClientToServerMsg::SessionReply(reply) => {
-                            to_server.send(ServerInstruction::SessionReply(client_id, reply)).context("route client session reply")?;
+                            to_server.send_required(ServerInstruction::SessionReply(client_id, reply)).context("route client session reply")?;
                         },
                         ClientToServerMsg::AgentControl(request) => {
                             use yinz_types::agent::control::{AgentOutcome, AgentResponse};
@@ -1546,7 +1548,7 @@ pub(crate) fn route_thread_main(
                         },
                         ClientToServerMsg::TerminalPixelDimensions { pixel_dimensions } => {
                             to_server
-                                .send(ServerInstruction::TerminalPixelDimensions {
+                                .send_required(ServerInstruction::TerminalPixelDimensions {
                                     client_id,
                                     pixel_dimensions,
                                 })
@@ -1555,7 +1557,7 @@ pub(crate) fn route_thread_main(
                         ClientToServerMsg::KittyGraphicsSupport { supported } => {
                             // A fast probe must not overtake FirstClientConnected/AttachClient.
                             to_server
-                                .send(ServerInstruction::KittyGraphicsSupport {
+                                .send_required(ServerInstruction::KittyGraphicsSupport {
                                     client_id,
                                     supported,
                                 })
@@ -1563,7 +1565,7 @@ pub(crate) fn route_thread_main(
                         },
                         ClientToServerMsg::KittyKeyboardSupport { supported } => {
                             to_server
-                                .send(ServerInstruction::KittyKeyboardSupport {
+                                .send_required(ServerInstruction::KittyKeyboardSupport {
                                     client_id,
                                     supported,
                                 })
@@ -1574,20 +1576,20 @@ pub(crate) fn route_thread_main(
                             // that it keeps its place in the queue relative to this client's own
                             // `AttachClient` and `RemoveClient` - see the instruction's own note.
                             to_server
-                                .send(ServerInstruction::SynchronizedOutputSupport {
+                                .send_required(ServerInstruction::SynchronizedOutputSupport {
                                     client_id,
                                     supported,
                                 })
                                 .with_context(err_context)?;
                         },
                         ClientToServerMsg::NativeRenderRequest(ref request) => {
-                            to_server.send(ServerInstruction::NativeRenderRequest(client_id, request.clone())).with_context(err_context)?;
+                            to_server.send_required(ServerInstruction::NativeRenderRequest(client_id, request.clone())).with_context(err_context)?;
                         },
                         ClientToServerMsg::StructuredRenderSupport { supported } => {
-                            to_server.send(ServerInstruction::StructuredRenderSupport { client_id, supported }).with_context(err_context)?;
+                            to_server.send_required(ServerInstruction::StructuredRenderSupport { client_id, supported }).with_context(err_context)?;
                         },
                         ClientToServerMsg::RenderFrameAck { seq } => {
-                            to_server.send(ServerInstruction::NativeFrameAck(client_id, seq)).with_context(err_context)?;
+                            to_server.send_required(ServerInstruction::NativeFrameAck(client_id, seq)).with_context(err_context)?;
                         },
                         ClientToServerMsg::SixelSupport { supported } => {
                             send_to_screen_or_retry_queue!(
@@ -1715,7 +1717,7 @@ pub(crate) fn route_thread_main(
                                 client_id,
                             );
                             to_server
-                                .send(new_client_instruction)
+                                .send_required(new_client_instruction)
                                 .with_context(err_context)?;
                         },
                         ClientToServerMsg::AttachClient {
@@ -1730,30 +1732,30 @@ pub(crate) fn route_thread_main(
                                 client_id,
                             );
                             to_server
-                                .send(attach_client_instruction)
+                                .send_required(attach_client_instruction)
                                 .with_context(err_context)?;
                         },
                         ClientToServerMsg::AttachWatcherClient { terminal_size } => {
                             let attach_watcher_instruction =
                                 ServerInstruction::AttachWatcherClient(client_id, terminal_size);
                             to_server
-                                .send(attach_watcher_instruction)
+                                .send_required(attach_watcher_instruction)
                                 .with_context(err_context)?;
                         },
                         ClientToServerMsg::SignalQuit => {
-                            to_server.send(ServerInstruction::SignalQuit(client_id)).with_context(err_context)?;
+                            to_server.send_required(ServerInstruction::SignalQuit(client_id)).with_context(err_context)?;
                         },
                         ClientToServerMsg::RetiredPlugin(_) | ClientToServerMsg::RetiredArrangePanesByProject => {
                             unreachable!("retired requests bypass action dispatch");
                         },
                         ClientToServerMsg::ClientExited => return Ok(true),
                         ClientToServerMsg::KillSessionWithCompletion { report_progress } => {
-                            to_server.send(ServerInstruction::KillSessionWithCompletion { client_id, report_progress })
+                            to_server.send_required(ServerInstruction::KillSessionWithCompletion { client_id, report_progress })
                                 .with_context(err_context)?;
                         },
                         ClientToServerMsg::KillSession => {
                             to_server
-                                .send(ServerInstruction::KillSession)
+                                .send_required(ServerInstruction::KillSession)
                                 .with_context(err_context)?;
                         },
                         ClientToServerMsg::QuerySessionRun => {
@@ -2085,7 +2087,7 @@ pub(crate) fn route_thread_main(
     let result = match failure {
         None => Ok(()),
         Some(error) if WorkerGone::caused(&error) => Err(error),
-        // The main loop has already gone away.
+        // Required sends expose a closed main loop even during shutdown.
         Some(error) if error.is::<SendError<(ServerInstruction, ErrorContext)>>() => Ok(()),
         Some(error) => {
             Err::<(), _>(error)
