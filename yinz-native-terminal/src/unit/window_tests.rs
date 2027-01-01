@@ -14071,6 +14071,36 @@ fn assert_blink_idle(app: &mut App, now: Instant, context: &str) {
 
 #[test]
 #[cfg(unix)]
+fn monitor_refresh_follows_the_output_without_waking_an_idle_window() {
+    let (mut app, now) = blink_app(|p| p.hidden_cursor(1, 3));
+    for (reported, nanos) in [
+        (None, 16_666_666),
+        (Some(144_000), 6_944_444),
+        (None, 6_944_444),
+        (Some(0), 6_944_444),
+        (Some(144_000), 6_944_444),
+        (Some(60_000), 16_666_666),
+        (None, 16_666_666),
+    ] {
+        app.apply_monitor_refresh(reported);
+        assert_eq!(app.pacer.interval(), Duration::from_nanos(nanos));
+        assert_blink_idle(&mut app, now, "monitor refresh");
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn monitor_refresh_retimes_a_pending_draw_from_the_last_present() {
+    let (mut app, now) = blink_app(|p| p.hidden_cursor(1, 3));
+    app.pacer.schedule();
+    app.apply_monitor_refresh(Some(144_000));
+    let due = now + Duration::from_nanos(6_944_444);
+    assert_eq!(app.pacer.decide(now), Decision::At(due));
+    assert_eq!(app.pacer.decide(due), Decision::Now);
+}
+
+#[test]
+#[cfg(unix)]
 fn blink_timer_stays_idle_when_nothing_blinks() {
     type Case = (
         &'static str,

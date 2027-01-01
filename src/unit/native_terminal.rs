@@ -1235,6 +1235,49 @@ impl WindowObservation {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires headless sway"]
+fn native_wayland_monitor_refresh() {
+    let desktop = desktop_fixture::Desktop::sway_with_config(
+        "refresh",
+        "output * mode --custom 1280x720@144Hz",
+    );
+    let fixture = NativeFixture::new();
+    let path = fixture.fixture.path().join("refresh.frames");
+    let mut command = fixture.terminal("refresh", true, &path);
+    command
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_SOCKET")
+        .env("XDG_RUNTIME_DIR", &desktop.runtime)
+        .env("WAYLAND_DISPLAY", desktop.socket());
+    fixture.capture_until(
+        "refresh",
+        &mut command,
+        &path,
+        "a mapped Wayland frame",
+        |recording| {
+            if recording.grid_and_marker(CONTENT).is_none() {
+                return false;
+            }
+            let Some(observation) = fixture.log_text().lines().rev().find_map(|line| {
+                let (_, json) = line.split_once("native window observation ")?;
+                serde_json::from_str::<serde_json::Value>(json.trim()).ok()
+            }) else {
+                return false;
+            };
+            assert_eq!(observation["backend"], "wayland");
+            if observation["output"] != true {
+                return false;
+            }
+            eprintln!("Mapped Wayland frame: {observation}");
+            assert_eq!(observation["wayland_refresh_millihertz"], 144_000);
+            assert_eq!(observation["pacer_interval_ns"], 6_944_444);
+            true
+        },
+    );
+}
+
 #[test]
 #[ignore = "requires a graphical desktop"]
 fn native_graphical_startup_fits_configured_grid() {

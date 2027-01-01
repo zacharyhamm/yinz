@@ -64,6 +64,10 @@ fn wait_for<T>(what: &str, child: &mut Child, mut ready: impl FnMut() -> Option<
 impl Desktop {
     /// A headless sway with one seat and data-control, in a short private runtime directory.
     pub(super) fn sway(label: &str) -> Self {
+        Self::sway_with_config(label, "")
+    }
+
+    pub(super) fn sway_with_config(label: &str, config_lines: &str) -> Self {
         // Unix socket paths are short, so the runtime directory lives directly in /tmp.
         let directory = tempfile::Builder::new()
             .prefix("yc-")
@@ -76,7 +80,7 @@ impl Desktop {
         )
         .unwrap();
         let config = runtime.join("sway.config");
-        fs::write(&config, "xwayland disable\n").unwrap();
+        fs::write(&config, format!("xwayland disable\n{config_lines}\n")).unwrap();
         let log = fs::File::create(runtime.join(format!("{label}-sway.log"))).unwrap();
         let mut command = Command::new("sway");
         command

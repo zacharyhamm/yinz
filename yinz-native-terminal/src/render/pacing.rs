@@ -4,13 +4,13 @@ const FALLBACK_REFRESH_MILLIHERTZ: u32 = 60_000;
 const SLOWEST_REFRESH_MILLIHERTZ: u32 = 20_000;
 const FASTEST_REFRESH_MILLIHERTZ: u32 = 500_000;
 
+pub(crate) fn usable_refresh(millihertz: Option<u32>) -> Option<u32> {
+    millihertz
+        .filter(|rate| (SLOWEST_REFRESH_MILLIHERTZ..=FASTEST_REFRESH_MILLIHERTZ).contains(rate))
+}
+
 pub fn interval_of(millihertz: Option<u32>) -> Duration {
-    let millihertz = match millihertz {
-        Some(rate) if (SLOWEST_REFRESH_MILLIHERTZ..=FASTEST_REFRESH_MILLIHERTZ).contains(&rate) => {
-            rate
-        },
-        _ => FALLBACK_REFRESH_MILLIHERTZ,
-    };
+    let millihertz = usable_refresh(millihertz).unwrap_or(FALLBACK_REFRESH_MILLIHERTZ);
     Duration::from_nanos(1_000_000_000_000 / millihertz as u64)
 }
 

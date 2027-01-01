@@ -23,7 +23,7 @@ use crate::platform::Platform;
 use crate::render::atlas::GlyphCache;
 use crate::render::bar_rows::FrameGrid;
 use crate::render::cursor_trail::{CursorTrail, TrailMesh};
-use crate::render::pacing::{Decision, Pacer};
+use crate::render::pacing::{usable_refresh, Decision, Pacer};
 use crate::render::renderer::{Band, Frame, Renderer, SwipeSide};
 use crate::render::retained::{blink_active, blink_damage, RetainedScene};
 use crate::render::scene::{
@@ -272,6 +272,9 @@ struct App {
     mouse_mode: bool,
     focused: bool,
     pacer: Pacer,
+    refresh_millihertz: Option<u32>,
+    #[cfg(target_os = "macos")]
+    pacing_monitor: Option<winit::monitor::MonitorHandle>,
     splash: Option<splash::Splash>,
     awaiting_live_presentation: bool,
     cursor_trail: CursorTrail,
@@ -2784,6 +2787,9 @@ impl App {
             mouse_mode: true,
             focused: true,
             pacer: Pacer::new(None),
+            refresh_millihertz: None,
+            #[cfg(target_os = "macos")]
+            pacing_monitor: None,
             cursor_trail: CursorTrail::default(),
             trail_mesh: TrailMesh::default(),
             scroll_animations: ScrollAnimations::default(),
@@ -3518,11 +3524,6 @@ impl App {
             glow::Context::from_loader_function_cstr(|symbol| display.get_proc_address(symbol))
         };
         let renderer = Renderer::new(gl).context("initialize GPU renderer")?;
-        self.pacer.follow_refresh(
-            window
-                .current_monitor()
-                .and_then(|monitor| monitor.refresh_rate_millihertz()),
-        );
         self.configure_pending = true;
         self.surfaces = Some(Surfaces {
             renderer,
@@ -3530,6 +3531,7 @@ impl App {
             surface,
             window,
         });
+        self.follow_monitor_refresh();
         self.refit_reopened_frame();
         // Before the first present, which commits Wayland's blur object.
         self.sync_blur();
@@ -3715,10 +3717,14 @@ impl App {
             RawWindowHandle::AppKit(_) => ("macos", None),
             _ => return,
         };
+        let monitor = window.current_monitor();
         let observation = serde_json::json!({
             "backend": backend,
             "x11_id": x11_id,
-            "output": window.current_monitor().is_some(),
+            "output": monitor.is_some(),
+            "wayland_refresh_millihertz": monitor.filter(|_| backend == "wayland")
+                .and_then(|monitor| monitor.refresh_rate_millihertz()),
+            "pacer_interval_ns": self.pacer.interval().as_nanos(),
             "scale": window.scale_factor(),
             "width": extent.width,
             "height": extent.height,
@@ -3912,6 +3918,32 @@ impl App {
         }
         let _ = now;
         self.resize()
+    }
+
+    fn follow_monitor_refresh(&mut self) {
+        let Some(surfaces) = &self.surfaces else {
+            return;
+        };
+        let monitor = surfaces.window.current_monitor();
+        #[cfg(target_os = "macos")]
+        {
+            // Winit copies the display mode and may create a display link to read the rate.
+            if self.pacing_monitor == monitor {
+                return;
+            }
+            self.pacing_monitor = monitor.clone();
+        }
+        self.apply_monitor_refresh(monitor.and_then(|monitor| monitor.refresh_rate_millihertz()));
+    }
+
+    fn apply_monitor_refresh(&mut self, millihertz: Option<u32>) {
+        // Wayland can lose its output while hidden. Keep the last interval until a usable report.
+        if let Some(rate) = usable_refresh(millihertz)
+            && self.refresh_millihertz != Some(rate)
+        {
+            self.refresh_millihertz = Some(rate);
+            self.pacer.follow_refresh(Some(rate));
+        }
     }
 
     /// Follows the band and the background image at the end of a turn of the event loop.
@@ -6105,6 +6137,15 @@ impl App {
     }
 
     fn event_at(&mut self, event: WindowEvent, now: Instant, exit: impl FnOnce()) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        if matches!(
+            event,
+            WindowEvent::Moved(_)
+                | WindowEvent::Resized(_)
+                | WindowEvent::ScaleFactorChanged { .. }
+        ) {
+            self.pacing_monitor = None;
+        }
         if let WindowEvent::ModifiersChanged(modifiers) = event {
             // A partial trackpad scroll must not count toward a text size step or vice versa.
             if wheel_resizes_text(self.modifiers) != wheel_resizes_text(modifiers.state()) {
@@ -7157,6 +7198,7 @@ impl ApplicationHandler<u64> for App {
         if event_loop.exiting() {
             return;
         }
+        self.follow_monitor_refresh();
         let now = Instant::now();
         if self.startup_error.is_some() {
             self.wait_in_startup_error(event_loop, now);
