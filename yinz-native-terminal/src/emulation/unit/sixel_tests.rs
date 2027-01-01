@@ -133,6 +133,21 @@ fn data_beyond_a_declared_raster_is_clipped_rather_than_growing_it() {
 }
 
 #[test]
+fn late_raster_size_clips_long_rows_and_pads_short_or_missing_rows() {
+    let image = decode(&sixel("#0;2;100;0;0!5@$A\"1;1;3;4")).unwrap();
+    assert_eq!((image.width, image.height, image.pixels.len()), (3, 4, 48));
+    for y in 0..4 {
+        for x in 0..3 {
+            let red = y == 0 || (y == 1 && x == 0);
+            assert_eq!(
+                pixel(&image, x, y),
+                if red { [255, 0, 0, 255] } else { [0; 4] }
+            );
+        }
+    }
+}
+
+#[test]
 fn an_oversized_raster_attribute_is_refused() {
     assert!(decode(&sixel("\"1;1;20000;20000#0;2;100;0;0@")).is_none());
 }

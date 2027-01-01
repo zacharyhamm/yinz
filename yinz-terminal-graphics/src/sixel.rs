@@ -10,6 +10,9 @@ use std::fmt::Debug;
 use crate::frame_scale::FrameScale;
 use yinz_core::pane_size::SizeInPixels;
 
+mod encode;
+use encode::Raster;
+
 const MAX_SIXEL_PIXELS: usize = 64 * 1024 * 1024;
 const MAX_SIXEL_DIMENSION: usize = 16_384;
 
@@ -572,7 +575,7 @@ impl Default for SixelLimits {
 
 #[derive(Debug, Clone)]
 struct StoredSixelImage {
-    image: Rc<SixelImage>,
+    image: Rc<Raster>,
     revision: u64,
     initially_empty: bool,
     cache: SixelImageCache,
@@ -582,23 +585,22 @@ struct StoredSixelImage {
 }
 
 fn image_storage_bytes(image: &SixelImage) -> Option<usize> {
-    let mut bytes = size_of::<SixelImage>().checked_add(2 * size_of::<usize>())?;
-    bytes = bytes.checked_add(
-        image
-            .pixels
-            .capacity()
-            .checked_mul(size_of::<Vec<Pixel>>())?,
-    )?;
-    for row in &image.pixels {
+    raster_bytes(&image.pixels, image.color_registers.len())
+}
+
+fn raster_bytes(pixels: &Vec<Vec<Pixel>>, registers: usize) -> Option<usize> {
+    let mut bytes = size_of::<Raster>().checked_add(2 * size_of::<usize>())?;
+    bytes = bytes.checked_add(pixels.capacity().checked_mul(size_of::<Vec<Pixel>>())?)?;
+    for row in pixels {
         bytes = bytes.checked_add(row.capacity().checked_mul(size_of::<Pixel>())?)?;
     }
     // Overestimate B-tree node storage per register, even for a one-entry palette.
-    bytes.checked_add(image.color_registers.len().checked_mul(256)?)
+    bytes.checked_add(registers.checked_mul(256)?)
 }
 
 /// The part `rect` of `image` drawn at `size`. Each pixel is the nearest one of the image, so there
 /// are no colors that its registers lack.
-fn resample(image: &SixelImage, rect: PixelRect, size: SizeInPixels) -> SixelImage {
+fn resample(image: &Raster, rect: PixelRect, size: SizeInPixels) -> Vec<Vec<Pixel>> {
     let (height, width) = image.pixel_size();
     let nearest = |at: usize, drawn: usize, own: usize| (2 * at + 1) * own / (2 * drawn);
     let top = rect.y as usize;
@@ -609,7 +611,7 @@ fn resample(image: &SixelImage, rect: PixelRect, size: SizeInPixels) -> SixelIma
         on: false,
         color: 0,
     };
-    let pixels = (top..(top + rect.height).min(size.height))
+    (top..(top + rect.height).min(size.height))
         .map(|y| {
             let row = &image.pixels[nearest(y, size.height, height)];
             columns
@@ -617,11 +619,7 @@ fn resample(image: &SixelImage, rect: PixelRect, size: SizeInPixels) -> SixelIma
                 .map(|x| row.get(*x).copied().unwrap_or(blank))
                 .collect()
         })
-        .collect();
-    // Only a clone keeps the image's background mode, which the crate does not expose.
-    let mut part = image.clone();
-    part.pixels = pixels;
-    part
+        .collect()
 }
 
 /// Bounds retained allocations; decoder and serialized output temporaries are separate.
@@ -678,7 +676,7 @@ impl SixelImageStore {
         self.sixel_images.insert(
             image_id,
             StoredSixelImage {
-                image: Rc::new(image),
+                image: Rc::new(Raster::new(image)),
                 revision: self.last_revision,
                 initially_empty,
                 cache: HashMap::new(),
@@ -744,12 +742,16 @@ impl SixelImageStore {
             // Blank images still need cleanup when text overwrites them.
             return stored.initially_empty;
         }
-        Rc::make_mut(&mut stored.image).cut_out(
-            pixel_rect.x,
-            pixel_rect.y as usize,
-            pixel_rect.width,
-            pixel_rect.height,
-        );
+        for row in Rc::make_mut(&mut stored.image)
+            .pixels
+            .iter_mut()
+            .skip(pixel_rect.y as usize)
+            .take(pixel_rect.height)
+        {
+            for pixel in row.iter_mut().skip(pixel_rect.x).take(pixel_rect.width) {
+                pixel.on = false;
+            }
+        }
         self.last_revision += 1;
         stored.revision = self.last_revision;
         stored.cache.retain(|(cached_rect, drawn_size), cached| {
@@ -810,12 +812,12 @@ impl SixelImageStore {
         let serialized_image = match drawn_size {
             Some(size) => {
                 let part = resample(&stored.image, rect, size);
-                let (height, width) = part.pixel_size();
-                part.serialize_range(0, 0, width, height)
+                let width = part.first().map_or(0, Vec::len);
+                stored
+                    .image
+                    .serialize(&part, PixelRect::new(0, 0, part.len(), width))
             },
-            None => stored
-                .image
-                .serialize_range(rect.x, rect.y as usize, rect.width, rect.height),
+            None => stored.image.serialize(&stored.image.pixels, rect),
         };
         if let Some(bytes) = self.cache_bytes.checked_add(serialized_image.len())
             && bytes <= self.limits.cache_bytes

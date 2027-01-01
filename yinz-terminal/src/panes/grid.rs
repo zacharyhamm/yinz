@@ -1007,6 +1007,7 @@ pub struct Grid {
     clear_viewport_before_rendering: bool,
     /// See [`Self::take_screen_replaced`].
     screen_replaced: bool,
+    image_updated: bool,
     pub(crate) width: usize,
     pub(crate) height: usize,
     pub(crate) pending_messages_to_pty: Vec<Vec<u8>>,
@@ -1400,6 +1401,7 @@ impl Grid {
             alternate_screen_state: None,
             clear_viewport_before_rendering: false,
             screen_replaced: false,
+            image_updated: false,
             active_charset: Default::default(),
             pending_messages_to_pty: vec![],
             terminal_emulator_colors,
@@ -2956,6 +2958,15 @@ impl Grid {
     /// count: it says itself when the redraw is complete.
     pub fn take_screen_replaced(&mut self) -> bool {
         std::mem::take(&mut self.screen_replaced)
+    }
+    /// A complete graphics command can be shown after a short quiet period.
+    /// Keep the signal until synchronized output releases the whole frame.
+    pub fn take_image_update(&mut self) -> bool {
+        if self.image_updated && !self.is_mid_frame() {
+            self.image_updated = false;
+            return true;
+        }
+        false
     }
     fn note_screen_replaced(&mut self) {
         self.screen_replaced |= !self.is_mid_frame();
@@ -4651,6 +4662,7 @@ impl Grid {
         if let Some((x, y)) = origin
             && let Some((height, _)) = self.sixel_grid.end_image(x, y)
         {
+            self.image_updated = true;
             if !self.sixel_scrolling {
                 self.move_cursor_down_by_pixels(height);
             }

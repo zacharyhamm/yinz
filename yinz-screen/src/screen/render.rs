@@ -1336,13 +1336,15 @@ impl Screen {
 
     /// Whether a native client has to be told something about its panes that has no row to make
     /// the output dirty: a pane grid's cursor or size, what a pane does with the mouse, or that tab
-    /// groups came or went while no bar shows them.
+    /// groups came or went while no bar shows them. A pending image upload can
+    /// also need cancelling before there is any visible image to delete.
     fn native_panes_differ(&self, output: &Output) -> bool {
         self.core
             .native_render_clients
             .iter()
             .any(|(client, state)| {
                 output.pane_grids_differ(*client, state)
+                    || output.has_pending_kitty_cancels(*client, state)
                     || self
                         .core
                         .active_tab_ids

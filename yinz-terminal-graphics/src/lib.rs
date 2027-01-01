@@ -7,4 +7,5 @@
 //! the rest of the workspace uses.
 mod frame_scale;
 pub mod kitty_graphics;
+pub mod parallel;
 pub mod sixel;

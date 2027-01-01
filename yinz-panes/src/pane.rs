@@ -121,6 +121,7 @@ pub trait TerminalPaneIo {
     fn drain_osc7_cwd(&mut self) -> Option<std::path::PathBuf>;
     /// See [`Grid::take_screen_replaced`](crate::panes::grid::Grid::take_screen_replaced).
     fn take_screen_replaced(&mut self) -> bool;
+    fn take_image_update(&mut self) -> bool;
 }
 
 /// Plugin input delivery, per-client output, and loading state.

@@ -39,6 +39,65 @@ fn session_with_a_root_image() -> KittySession {
 }
 
 #[test]
+fn image_updates_wait_for_a_complete_upload_and_the_end_of_synchronized_output() {
+    // Spec, "Chunking": m=1 means "more chunks are forthcoming".
+    let mut session = KittySession::new(10, 20);
+    let pixels = frame();
+    session.ok("a=T,f=24,s=4,v=3,i=1,C=1,m=1", &pixels[..18]);
+    assert!(!session.grid.take_image_update());
+    session.ok("m=0", &pixels[18..]);
+    assert!(session.grid.take_image_update());
+    assert!(!session.grid.take_image_update());
+    session.feed(b"\x1b[?2026h");
+    session.ok("a=f,i=1,r=1,f=24,s=4,v=3", &pixels);
+    assert!(!session.grid.take_image_update());
+    session.feed(b"\x1b[?2026l");
+    assert!(session.grid.take_image_update());
+    assert!(!session.grid.take_image_update());
+}
+
+#[test]
+fn image_updates_leave_unchanged_text_rows_alone() {
+    // "Controlling displayed image layout" allows C=1 to suppress cursor
+    // movement. A placement still needs to reach the client on a text-free pass.
+    let mut session = KittySession::new(10, 20);
+    // Populate the status row first so moving to it later creates no blank rows.
+    session.feed(b"backdrop\x1b[5;1Hold status\x1b[H");
+    session.grid.read_changes(0, 0);
+    let pixels = frame();
+    let display = "a=T,f=24,s=4,v=3,i=1,p=1,C=1";
+    for (command, data) in [
+        (display, pixels.as_slice()),
+        (display, &pixels),
+        ("a=p,i=1,p=1,C=1", &[]),
+        ("a=f,f=24,s=4,v=3,i=1", &[19; 36]),
+        ("a=a,i=1,c=2", &[]),
+        ("a=c,i=1,r=1,c=2,w=2,h=2,x=1,y=1", &[]),
+    ] {
+        session.ok(command, data);
+        let (rows, _, images) = session.grid.read_changes(0, 0);
+        assert!(rows.is_empty(), "{command} redrew text");
+        assert_eq!(images.len(), 1, "{command}");
+    }
+
+    session.feed(b"\x1b[5;1Hstatus");
+    session.ok("a=a,i=1,c=1", &[]);
+    let (rows, _, images) = session.grid.read_changes(0, 0);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].y, 4);
+    assert_eq!(images.len(), 1);
+
+    session.ok("a=d,d=i,i=1", &[]);
+    let (rows, _, images) = session.grid.read_changes(0, 0);
+    assert!(rows.is_empty() && images.is_empty());
+    session.ok(display, &pixels);
+    session.grid.read_changes(0, 0);
+    session.ok("a=t,f=24,s=4,v=3,i=1", &pixels);
+    let (rows, _, images) = session.grid.read_changes(0, 0);
+    assert!(rows.is_empty() && images.is_empty());
+}
+
+#[test]
 fn anim_transmitting_a_frame_for_an_unknown_image_reports_enoent() {
     // A frame has nowhere to live without its image, and the client needs to know that rather
     // than being told the whole feature is missing.

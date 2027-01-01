@@ -17,6 +17,31 @@ fn rgba_image(width: u32, height: u32) -> DecodedImage {
 }
 
 #[test]
+fn same_size_variants_keep_the_requested_pixels_and_quota() {
+    let mut image = rgba_image(4, 3);
+    let pixels: Vec<u8> = (0..48).collect();
+    image.bytes.clone_from(&pixels);
+    let mut store = KittyImageStore::default();
+    let id = store.store_image(image).unwrap();
+    let full = ScaledImageKey {
+        source: PixelRect::new(0, 0, 3, 4),
+        size: (4, 3),
+    };
+    let crop = ScaledImageKey {
+        source: PixelRect::new(1, 1, 2, 2),
+        size: (2, 2),
+    };
+    assert!(store.ensure_scaled_variant(id, full));
+    assert!(store.ensure_scaled_variant(id, crop));
+    assert_eq!(store.scaled_variant(id, full).unwrap(), pixels);
+    assert_eq!(
+        store.scaled_variant(id, crop).unwrap(),
+        [&pixels[20..28], &pixels[36..44]].concat()
+    );
+    assert_eq!(store.total_bytes(), 48 + 48 + 16);
+}
+
+#[test]
 fn anonymous_images_receive_distinct_monotonically_increasing_internal_ids() {
     let mut store = KittyImageStore::default();
     let id_a = store.store_image(rgba_image(2, 2)).unwrap();
@@ -181,6 +206,64 @@ fn rgb24_images_are_normalized_to_rgba_at_store_time() {
         vec![1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255]
     );
     assert_eq!(store.total_bytes(), 16);
+}
+
+#[test]
+fn host_compression_round_trips_uneven_blocks_and_incompressible_pixels() {
+    use std::io::Read;
+    let mut bytes = vec![0; 257 * 257 * 4];
+    let mut seed = 123_u32;
+    for byte in bytes.iter_mut().skip(1024) {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        *byte = (seed >> 24) as u8;
+    }
+    for workers in 1..=4 {
+        let encoded = compress_rgba(&bytes, workers).unwrap();
+        let mut decoded = Vec::new();
+        let mut decoder = flate2::read::ZlibDecoder::new(&encoded[..]);
+        decoder.read_to_end(&mut decoded).unwrap();
+        assert_eq!(decoder.total_in() as usize, encoded.len());
+        assert!(decoded == bytes);
+    }
+}
+
+#[test]
+fn preparing_many_placements_charges_each_missing_encoding_once() {
+    use std::io::Read;
+    let mut store = KittyImageStore::default();
+    let mut keys = Vec::new();
+    let side = 224;
+    for shade in 1..=5 {
+        let mut image = rgba_image(side, side);
+        image.bytes.fill(shade);
+        let id = store.store_image(image).unwrap();
+        let variant = (shade % 2 == 0).then_some(key(side as u16, side as u16));
+        if let Some(key) = variant {
+            assert!(store.ensure_scaled_variant(id, key));
+        }
+        keys.push((id, variant));
+    }
+    let pixels = store.total_bytes();
+    let previous = store.zlib_base64_for(keys[0].0, None).unwrap().unwrap();
+    store
+        .prepare_encodings(keys.iter().chain(&keys).copied())
+        .unwrap();
+    let mut size = pixels;
+    for (i, &(id, variant)) in keys.iter().enumerate() {
+        let encoded = store.zlib_base64_for(id, variant).unwrap().unwrap();
+        if i == 0 {
+            assert!(Rc::ptr_eq(&previous, &encoded));
+        }
+        size += encoded.len();
+        let compressed = base64_simd::STANDARD.decode_to_vec(&*encoded).unwrap();
+        let mut decoded = Vec::new();
+        flate2::read::ZlibDecoder::new(compressed.as_slice())
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded.len(), (side * side * 4) as usize);
+        assert!(decoded.iter().all(|&byte| byte == i as u8 + 1));
+    }
+    assert_eq!(store.total_bytes(), size);
 }
 
 #[test]

@@ -1217,6 +1217,61 @@ fn resize_accounts_for_completed_rasters_until_the_frame_is_released() {
 }
 
 #[test]
+fn overwriting_a_whole_frame_still_checks_its_base_and_bounds() {
+    // "Transferring animation frame data": c names the base frame and X=1
+    // replaces the pixels, including those with transparent source alpha.
+    let mut model = Model::new();
+    model.ok("a=t,f=32,s=2,v=2,i=1", &[255; 16]);
+    let pixels = [12, 23, 34, 0].repeat(4);
+    let edit = "a=f,f=32,s=2,v=2,i=1,r=1,X=1";
+    assert_eq!(
+        model.err(&format!("{edit},c=2"), &pixels).code,
+        KittyErrorCode::Enoent
+    );
+    assert_eq!(
+        model.err(&format!("{edit},x=1"), &pixels).code,
+        KittyErrorCode::Einval
+    );
+    let id = model.kitty.pane_image_id_map()[&1];
+    assert_eq!(
+        model.store.borrow().get(id).unwrap().displayed_rgba(),
+        &[255; 16]
+    );
+    model.ok(&format!("{edit},c=1"), &pixels);
+    assert_eq!(
+        model.store.borrow().get(id).unwrap().displayed_rgba(),
+        pixels
+    );
+}
+
+#[test]
+fn frame_patches_blend_or_overwrite_only_the_requested_rectangle() {
+    // "Transferring animation frame data": x and y locate the frame data,
+    // and the default composition mode alpha-blends onto the base.
+    let mut model = Model::new();
+    let base = [0, 0, 255, 255].repeat(6);
+    model.ok("a=t,f=32,s=3,v=2,i=1", &base);
+    let id = model.kitty.pane_image_id_map()[&1];
+    let data = [
+        255, 0, 0, 128, 7, 8, 9, 255, 10, 20, 30, 0, 255, 255, 0, 128,
+    ];
+    let patch = "a=f,f=32,i=1,s=2,v=2,x=1,c=1";
+    model.ok(patch, &data);
+    model.ok(&format!("{patch},X=1"), &data);
+    let store = model.store.borrow();
+    let image = store.get(id).unwrap();
+    assert_eq!(image.displayed_rgba(), base);
+    let mut blended = base.clone();
+    blended[4..12].copy_from_slice(&[128, 0, 127, 255, 7, 8, 9, 255]);
+    blended[20..24].copy_from_slice(&[128, 128, 127, 255]);
+    assert_eq!(image.frame_rgba(2).unwrap(), blended);
+    let mut overwritten = base;
+    overwritten[4..12].copy_from_slice(&data[..8]);
+    overwritten[16..24].copy_from_slice(&data[8..]);
+    assert_eq!(image.frame_rgba(3).unwrap(), overwritten);
+}
+
+#[test]
 fn editing_and_composing_the_displayed_frame_refreshes_the_same_crop() {
     // Spec: "If an image with the same id and placement id already exists, it must be replaced."
     for displayed in [1, 2] {

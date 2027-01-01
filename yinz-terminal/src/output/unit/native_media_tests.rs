@@ -193,7 +193,7 @@ mod budget {
     }
 
     impl Wire {
-        fn check(&mut self, cleared: bool, records: &[GraphicsRecord]) {
+        fn check(&mut self, cleared: bool, records: &[GraphicsRecord], root: &MediaRoot) {
             if cleared {
                 self.incomplete.clear();
                 self.shown.clear();
@@ -257,9 +257,15 @@ mod budget {
                         self.images.insert(*host_id, self.first_bytes[&id]);
                     },
                     GraphicsRecord::Residency {
+                        id,
                         medium: GraphicsMedium::SharedFile,
+                        byte_len,
+                        data,
                         ..
-                    } => {},
+                    } => {
+                        let pixels = root.read_image(data, *byte_len as usize).unwrap();
+                        self.images.insert(*id, pixels[0]);
+                    },
                     GraphicsRecord::Residency { id, data, .. } => {
                         self.images.insert(*id, data[0]);
                     },
@@ -438,7 +444,7 @@ mod budget {
                     self.wire
                         .entry(id)
                         .or_default()
-                        .check(frame.cleared, &records);
+                        .check(frame.cleared, &records, &self.root);
                     for record in records {
                         match record {
                             GraphicsRecord::Residency {
@@ -496,6 +502,60 @@ mod budget {
     // Mirrors yinz_ipc::MAX_IPC_FRAME_LEN, which this crate does not depend on.
     fn yinz_ipc_frame_limit() -> usize {
         64 * 1024 * 1024
+    }
+
+    #[test]
+    fn a_local_tiled_frame_stages_all_placements_together_and_releases_on_ack() {
+        let mut scene = Scene::new();
+        let viewer = ClientId::new(1);
+        let budget = MediaBudget::shared_viewer();
+        scene.viewer(viewer, budget.clone());
+        // Several panes each contribute a grid of tiles in one controlled pass.
+        let tiles: Vec<_> = (0..54)
+            .map(|i| (scene.store(256, i + 1), u64::from(i % 18) + 1, 256))
+            .collect();
+        let frames = scene.render_panes(&[
+            (pane(1), &tiles[..18]),
+            (pane(2), &tiles[18..36]),
+            (pane(3), &tiles[36..]),
+        ]);
+        let frame = &frames[&viewer];
+        assert_eq!(frame.placements, tiles.len());
+        assert_eq!(frame.shared.len(), tiles.len());
+        assert_eq!(scene.wire[&viewer].visible(), (1..=54).collect::<Vec<_>>());
+        assert_eq!(budget.usage().bytes, tiles.len() * IMAGE);
+        assert!(scene.ack_last(viewer).is_empty());
+        assert!(frame.shared.iter().all(|path| !path.exists()));
+        assert_eq!(budget.usage(), MediaUsage::default());
+    }
+
+    #[test]
+    fn a_batch_that_cannot_fit_still_stages_in_order_and_shares_duplicate_tiles() {
+        let mut scene = Scene::new();
+        let viewer = ClientId::new(1);
+        let budget = MediaBudget::new(17, IMAGE * 17);
+        scene.viewer(viewer, budget.clone());
+        let mut tiles: Vec<_> = (1..=18)
+            .map(|i| (scene.store(256, i), u64::from(i), 256))
+            .collect();
+        tiles.push((tiles[0].0, 19, 256));
+        let frame = scene.render_one(viewer, pane(1), &tiles);
+        assert_eq!(frame.shared.len(), 17);
+        assert_eq!(frame.placements, 18);
+        assert_eq!(
+            scene.wire[&viewer].visible(),
+            [1].into_iter().chain(1..=17).collect::<Vec<_>>()
+        );
+        assert_eq!(scene.ack_last(viewer), BTreeSet::from([pane(1)]));
+        assert_eq!(budget.usage(), MediaUsage::default());
+        let retry = scene.render_one(viewer, pane(1), &tiles);
+        assert_eq!(retry.shared.len(), 1);
+        assert_eq!(
+            scene.wire[&viewer].visible(),
+            [1].into_iter().chain(1..=18).collect::<Vec<_>>()
+        );
+        assert!(scene.ack_last(viewer).is_empty());
+        assert_eq!(budget.usage(), MediaUsage::default());
     }
 
     #[test]
@@ -1054,6 +1114,32 @@ mod budget {
             assert_eq!(budgets[0].usage().bytes, IMAGE);
             image = scene.replace(image, 256, shade);
         }
+    }
+
+    #[test]
+    fn removing_an_image_mid_transfer_needs_a_frame_even_without_text_damage() {
+        let budget = MediaBudget::viewer();
+        let (mut scene, viewer) = portable_scene(budget.clone(), ALLOWANCE);
+        let image = scene.store(256, 1);
+        let frame = scene.render_one(viewer, pane(1), &[(image, 1, 256)]);
+        let [started] = frame.first_chunks()[..] else {
+            panic!("expected one started transfer: {frame:?}")
+        };
+        scene.ack_last(viewer);
+        for id in [2, 1] {
+            scene
+                .output
+                .add_kitty_image_chunks_to_client(viewer, pane(id), vec![], None);
+            assert_eq!(
+                scene
+                    .output
+                    .has_pending_kitty_cancels(viewer, &scene.states[&viewer]),
+                id == 1
+            );
+        }
+        assert_eq!(scene.render_one(viewer, pane(1), &[]).cancels, [started]);
+        scene.ack_last(viewer);
+        assert_eq!(budget.usage(), MediaUsage::default());
     }
 
     #[test]

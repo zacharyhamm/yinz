@@ -10,6 +10,7 @@
 //!    mutates the `Grid`, marking lines dirty in the pane's `OutputBuffer`.
 //! 2. `Pane::render` - `Grid::render` reads the dirty lines back out as `CharacterChunk`s.
 //! 3. `Output::serialize` - the chunks for every pane become one ANSI string per client.
+//!    The animation benchmark uses the local native frame and shared image path instead.
 //!
 //! `Screen` is private to yinz-screen (its only export is `screen_thread_main`), and yinz-server
 //! does not depend on yinz-tab, so this builds the same fleet-of-panes-into-one-`Output` shape
@@ -343,6 +344,10 @@ struct PaneFleet {
 
 impl PaneFleet {
     fn new(pane_count: usize) -> Self {
+        Self::with_surface(pane_count, SURFACE)
+    }
+
+    fn with_surface(pane_count: usize, surface: Size) -> Self {
         let sixel_image_store = Rc::new(RefCell::new(SixelImageStore::default()));
         let kitty_image_store = Rc::new(RefCell::new(KittyImageStore::default()));
         let character_cell_size = Rc::new(RefCell::new(None));
@@ -350,7 +355,7 @@ impl PaneFleet {
         let terminal_emulator_colors = Rc::new(RefCell::new(Palette::default()));
         let terminal_emulator_color_codes = Rc::new(RefCell::new(HashMap::new()));
 
-        let panes = tile(pane_count)
+        let panes = tile(pane_count, surface)
             .into_iter()
             .enumerate()
             .map(|(index, geom)| {
@@ -418,6 +423,10 @@ impl PaneFleet {
     }
 
     fn frame_with_panel(&mut self, opacity: Option<u8>) -> HashMap<yinz_server::ClientId, String> {
+        self.collect_output(opacity).serialize().unwrap()
+    }
+
+    fn collect_output(&mut self, opacity: Option<u8>) -> Output {
         let mut output = Output::new(
             self.sixel_image_store.clone(),
             self.character_cell_size.clone(),
@@ -528,7 +537,7 @@ impl PaneFleet {
             }
             output.finish_translucent_composition();
         }
-        output.serialize().unwrap()
+        output
     }
 
     /// A fresh `OutputBuffer` has `should_update_all_lines = true`, so an unwarmed first frame
@@ -546,9 +555,9 @@ impl PaneFleet {
     }
 }
 
-/// Split [`SURFACE`] into `n` roughly-square panes, distributing the remainder over the leading
+/// Split the surface into `n` roughly-square panes, distributing the remainder over the leading
 /// rows/columns so the tiling covers the surface exactly.
-fn tile(n: usize) -> Vec<PaneGeom> {
+fn tile(n: usize, surface: Size) -> Vec<PaneGeom> {
     assert!(n > 0, "a fleet needs at least one pane");
     let cols_count = (n as f64).sqrt().ceil() as usize;
     let rows_count = n.div_ceil(cols_count);
@@ -557,12 +566,12 @@ fn tile(n: usize) -> Vec<PaneGeom> {
     let mut placed = 0;
     let mut y = 0;
     for row in 0..rows_count {
-        let height = SURFACE.rows / rows_count + usize::from(row < SURFACE.rows % rows_count);
+        let height = surface.rows / rows_count + usize::from(row < surface.rows % rows_count);
         // the last row takes whatever panes are left rather than a full stripe
         let in_this_row = cols_count.min(n - placed);
         let mut x = 0;
         for col in 0..in_this_row {
-            let width = SURFACE.cols / in_this_row + usize::from(col < SURFACE.cols % in_this_row);
+            let width = surface.cols / in_this_row + usize::from(col < surface.cols % in_this_row);
             geoms.push(PaneGeom {
                 x,
                 y,
@@ -758,6 +767,157 @@ fn bench_kitty_graphics(c: &mut Criterion) {
     group.finish();
 }
 
+/// A local application replaces a cell-sized placement or edits its displayed
+/// frame. A reusable file exercises the same range read as POSIX shared memory
+/// without having to recreate a shared memory object on each iteration.
+fn bench_kitty_animation(c: &mut Criterion) {
+    use yinz_runtime::native_media::{MediaBudget, MediaRoot};
+    use yinz_terminal::output::{NativePaneScroll, NativeRenderState};
+    use yinz_terminal::panes::kitty_graphics::test_support::{apc_b64, unmarked_temp_file};
+    use yinz_types::render_negotiation::{Agreement, CHUNKED, INLINE, SHARED};
+    use yinz_types::structured_render::{
+        decode, GeometryRecord, GraphicsMedium, GraphicsRecord, PaneRect,
+    };
+
+    const SIZE: Size = Size {
+        cols: 110,
+        rows: 50,
+    };
+    let mut group = c.benchmark_group("kitty_animation");
+    let dir = tempfile::tempdir().unwrap();
+    let root = MediaRoot::open(dir.path()).unwrap();
+    for (name, width, height, edit) in [
+        ("native_size", 880, 1000, false),
+        ("upscale", 616, 700, false),
+        ("frame_edit", 880, 1000, true),
+    ] {
+        let mut fleet = PaneFleet::with_surface(1, SIZE);
+        *fleet.character_cell_size.borrow_mut() = Some(SizeInPixels {
+            width: 8,
+            height: 20,
+        });
+        let pane = fleet.panes[0].pid();
+        let agreement = Agreement {
+            media: INLINE | SHARED | CHUNKED,
+            ..Agreement::default()
+        };
+        let viewer = NativeRenderState::negotiated(
+            agreement,
+            Some(root.clone()),
+            Some(MediaBudget::shared_viewer()),
+        );
+        let mut states = HashMap::from([(CLIENT_ID, viewer)]);
+        let sizes = HashMap::from([(CLIENT_ID, SIZE)]);
+        let files = [1, 2].map(|value| unmarked_temp_file(&vec![value; width * height * 4]));
+        let upload = |control: &str, file: &[u8]| {
+            let mut bytes = b"\x1b[H".to_vec();
+            bytes.extend(apc_b64(
+                &format!("{control},i=1,t=f,s={width},v={height},q=2"),
+                file,
+            ));
+            [bytes]
+        };
+        let display = "a=T,p=1,c=110,r=50,C=1";
+        let action = if edit {
+            fleet.ingest(&upload(display, &files[1].payload()));
+            "a=f,r=1,X=1"
+        } else {
+            display
+        };
+        let commands = files.each_ref().map(|file| upload(action, &file.payload()));
+        let mut iteration = 0;
+        let mut frame = |check: bool| {
+            let index = iteration % commands.len();
+            iteration += 1;
+            fleet.ingest(&commands[index]);
+            let mut output = fleet.collect_output(None);
+            output.set_native_geometry(
+                CLIENT_ID,
+                GeometryRecord {
+                    panes: vec![PaneRect {
+                        cols: SIZE.cols as u16,
+                        rows: SIZE.rows as u16,
+                        ..PaneRect::default()
+                    }],
+                },
+                vec![NativePaneScroll {
+                    pane,
+                    header_rows: 0,
+                    supervisor: None,
+                    state: None,
+                }],
+            );
+            let bytes = output
+                .serialize_native(&mut states, &sizes, &HashMap::new())
+                .remove(&CLIENT_ID)
+                .unwrap();
+            if check {
+                let records = decode(&bytes).unwrap().graphics();
+                let pixels = records
+                    .iter()
+                    .find_map(|record| match record {
+                        GraphicsRecord::Residency {
+                            width: 880,
+                            height: 1000,
+                            medium: GraphicsMedium::SharedFile,
+                            data,
+                            ..
+                        } => Some(root.read_image(data, 880 * 1000 * 4).unwrap()),
+                        _ => None,
+                    })
+                    .expect("missing native image");
+                assert!(pixels.iter().all(|&byte| byte == index as u8 + 1));
+                assert!(records
+                    .iter()
+                    .any(|r| matches!(r, GraphicsRecord::Placement { .. })));
+            }
+            let viewer = states.get_mut(&CLIENT_ID).unwrap();
+            viewer.acknowledge(viewer.seq);
+            bytes
+        };
+        frame(true);
+        frame(true);
+        group.bench_function(name, |b| b.iter(|| frame(false)));
+    }
+    group.finish();
+}
+
+/// Three interleaved colour planes in each six-row band. DECSDM keeps successive
+/// images at the same origin, so each replaces its predecessor.
+fn bench_sixel_animation(c: &mut Criterion) {
+    let mut fleet = PaneFleet::with_surface(
+        1,
+        Size {
+            cols: 110,
+            rows: 50,
+        },
+    );
+    *fleet.character_cell_size.borrow_mut() = Some(SizeInPixels {
+        width: 8,
+        height: 20,
+    });
+    fleet
+        .sixel_host_capabilities
+        .borrow_mut()
+        .insert(CLIENT_ID, true);
+    let frames = ["#1!880H$#2!880Q$#3!880c", "#1!880c$#2!880H$#3!880Q"].map(|band| {
+        let bands = [band; 160].join("-");
+        let bytes = format!("\x1b[?80h\x1bP0;1q\"1;1;880;960{bands}\x1b\\").into_bytes();
+        let frame = [bytes];
+        fleet.ingest(&frame);
+        assert!(fleet.frame()[&CLIENT_ID].contains(&bands));
+        frame
+    });
+    let mut iteration = 0;
+    c.bench_function("sixel_animation/frame", |b| {
+        b.iter(|| {
+            fleet.ingest(&frames[iteration % frames.len()]);
+            iteration += 1;
+            fleet.frame()
+        });
+    });
+}
+
 fn bench_panel(c: &mut Criterion) {
     let mut group = c.benchmark_group("panel");
     for &panes in &[1, 4, 16] {
@@ -853,6 +1013,8 @@ criterion_group!(
     bench_frame,
     bench_render_only,
     bench_kitty_graphics,
+    bench_kitty_animation,
+    bench_sixel_animation,
     bench_panel,
     bench_panel_text
 );

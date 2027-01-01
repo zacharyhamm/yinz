@@ -712,7 +712,7 @@ fn read_range(
         if start > 0 {
             file.seek(std::io::SeekFrom::Start(start))?;
         }
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(length as usize);
         Read::by_ref(&mut file)
             .take(length)
             .read_to_end(&mut bytes)?;

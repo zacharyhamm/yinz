@@ -19,6 +19,31 @@ fn staged(directory: &Path) -> Vec<PathBuf> {
 }
 
 #[test]
+fn local_files_have_more_slots_but_share_the_byte_limit_and_transfer_limit() {
+    let budget = MediaBudget::shared_viewer();
+    let mut leases: Vec<_> = (0..VIEWER_MEDIA_ENTRIES)
+        .map(|_| budget.try_reserve_transfer(SHARED_MEDIA_MIN_BYTES).unwrap())
+        .collect();
+    assert_eq!(
+        budget.try_reserve_transfer(1).unwrap_err(),
+        Refusal::Entries
+    );
+    for _ in VIEWER_MEDIA_ENTRIES..VIEWER_SHARED_ENTRIES {
+        leases.push(budget.try_reserve(SHARED_MEDIA_MIN_BYTES).unwrap());
+    }
+    assert_eq!(budget.try_reserve(1).unwrap_err(), Refusal::Entries);
+    drop(leases);
+    assert_eq!(budget.usage(), MediaUsage::default());
+    let _image = budget.try_reserve(MAX_SHARED_IMAGE_BYTES).unwrap();
+    assert_eq!(
+        budget
+            .try_reserve_transfer(VIEWER_MEDIA_BYTES - MAX_SHARED_IMAGE_BYTES + 1)
+            .unwrap_err(),
+        Refusal::Bytes
+    );
+}
+
+#[test]
 fn render_negotiation_media_budget_accounts_reservations_and_releases() {
     let budget = MediaBudget::new(3, 100);
     let first = budget.try_reserve(40).unwrap();

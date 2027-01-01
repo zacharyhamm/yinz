@@ -8,6 +8,7 @@ use yinz_runtime::native_media::{
     PORTABLE_FRAME_MEDIA_MAX_BYTES, PORTABLE_FRAME_MEDIA_MIN_BYTES,
     PORTABLE_FRAME_MEDIA_START_BYTES, SHARED_MEDIA_MIN_BYTES,
 };
+use yinz_terminal_graphics::parallel;
 use yinz_types::render_negotiation as caps;
 use yinz_types::{data::PaletteColor, structured_render::*};
 
@@ -1218,9 +1219,18 @@ impl NativeRenderState {
 
     /// Reserve `len` bytes, or report the refusal once per overload episode and return
     /// how the image is withheld.
-    fn reserve(&mut self, len: usize) -> std::result::Result<MediaLease, Staging> {
+    fn reserve(
+        &mut self,
+        len: usize,
+        shared_file: bool,
+    ) -> std::result::Result<MediaLease, Staging> {
         let budget = self.budget.get_or_insert_with(MediaBudget::viewer);
-        match budget.try_reserve(len) {
+        let reservation = if shared_file {
+            budget.try_reserve(len)
+        } else {
+            budget.try_reserve_transfer(len)
+        };
+        match reservation {
             Ok(lease) => {
                 if budget.usage().entries == 1 {
                     // Nothing else is retained, so the budget had drained.
@@ -1253,7 +1263,7 @@ impl NativeRenderState {
     /// write failed.
     fn stage_file(&mut self, rgba: &[u8]) -> Option<Staging> {
         let root = self.root.clone()?;
-        let lease = match self.reserve(rgba.len()) {
+        let lease = match self.reserve(rgba.len(), true) {
             Ok(lease) => lease,
             Err(staging) => return Some(staging),
         };
@@ -1263,9 +1273,82 @@ impl NativeRenderState {
             .context("stage shared native image")
             .to_log()
             .ok()?;
+        Some(self.retain_file(file))
+    }
+
+    fn retain_file(&mut self, file: MediaFile) -> Staging {
         let path = file.path();
         self.media.push((self.seq, Retained::File(file)));
-        Some(Staging::Shared(path))
+        Staging::Shared(path)
+    }
+
+    /// Stage independent tiles concurrently only if the entire batch fits.
+    /// Otherwise the ordinary per-placement path decides which images wait
+    /// in display order. Any failed file write also takes its usual fallback.
+    fn stage_tiles(
+        &mut self,
+        store: &KittyImageStore,
+        keys: impl Iterator<Item = HostImageKey>,
+    ) -> Option<HashMap<HostImageKey, MediaFile>> {
+        let root = self.root.as_ref()?;
+        let budget = self.budget.as_ref()?;
+        if !self.transfers.is_empty() {
+            return None;
+        }
+        let mut seen = HashSet::new();
+        let mut jobs = Vec::new();
+        let mut total = 0;
+        let mut inline = self.frame_media_left;
+        for key @ (id, variant) in keys {
+            if !seen.insert(key) {
+                continue;
+            }
+            let rgba = match variant {
+                Some(variant) => store.scaled_variant(id, variant)?,
+                None => store.get(id)?.displayed_rgba(),
+            };
+            if rgba.len() < SHARED_MEDIA_MIN_BYTES {
+                // With no transfers, frame_share is the remaining inline allowance.
+                if !self.chunked() {
+                    continue;
+                }
+                if rgba.len() <= inline {
+                    inline -= rgba.len();
+                    continue;
+                }
+            }
+            total += rgba.len();
+            jobs.push((key, rgba));
+        }
+        let workers = parallel::workers(total, 4 * 1024 * 1024).min(jobs.len());
+        if workers < 2 {
+            return None;
+        }
+        let drained = budget.usage().entries == 0;
+        let leases = jobs
+            .iter()
+            .map(|(_, rgba)| budget.try_reserve(rgba.len()))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .ok()?;
+        let mut files: Vec<_> = (0..jobs.len()).map(|_| None).collect();
+        parallel::for_each(
+            jobs.into_iter().zip(leases).zip(&mut files),
+            workers,
+            |(((key, rgba), lease), result)| {
+                *result = root
+                    .write_image(rgba, lease)
+                    .context("stage native tile")
+                    .ok()
+                    .map(|file| (key, file));
+            },
+        );
+        // On any failure drop the whole batch and retry in order, including
+        // the normal logging and fallback to inline or chunked transfers.
+        let files = files.into_iter().collect::<Option<HashMap<_, _>>>()?;
+        if drained {
+            self.overloaded = false;
+        }
+        Some(files)
     }
 
     /// Choose how this frame carries `rgba`, and keep a large image available until the
@@ -1287,7 +1370,7 @@ impl NativeRenderState {
         if let Some(staging) = self.stage_file(rgba) {
             return staging;
         }
-        let lease = match self.reserve(rgba.len()) {
+        let lease = match self.reserve(rgba.len(), false) {
             Ok(lease) => lease,
             Err(staging) => return staging,
         };
@@ -2588,13 +2671,17 @@ fn flatten_kitty_frame(
                     || updated_placements.contains(&(pane_id, key.placement_uid)))
                 && !current.contains_key(key)
         }));
+        let mut tiles = if current.len() > 1 && withheld.is_empty() {
+            let missing = current
+                .values()
+                .map(host_image_key)
+                .filter(|key| !host_state.transmitted.contains_key(key));
+            state.stage_tiles(kitty_image_store, missing)
+        } else {
+            None
+        };
         for (key, chunk) in current {
-            let variant = if chunk.scaled_px.is_some() {
-                Some(chunk.variant_key)
-            } else {
-                None
-            };
-            let image_key = (chunk.internal_image_id, variant);
+            let image_key @ (_, variant) = host_image_key(&chunk);
             referenced.insert((pane_id, image_key));
             let host_image_id = match host_state.transmitted.get(&image_key) {
                 Some(record) => record.host_image_id,
@@ -2639,7 +2726,12 @@ fn flatten_kitty_frame(
                             width,
                             height,
                         };
-                        let (medium, data) = match state.stage_image(transfer, rgba) {
+                        let staging =
+                            match tiles.as_mut().and_then(|files| files.remove(&image_key)) {
+                                Some(file) => state.retain_file(file),
+                                None => state.stage_image(transfer, rgba),
+                            };
+                        let (medium, data) = match staging {
                             Staging::Shared(path) => (
                                 GraphicsMedium::SharedFile,
                                 path.to_string_lossy().into_owned().into_bytes(),

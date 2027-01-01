@@ -461,7 +461,7 @@ impl Grid {
     }
     pub(super) fn execute_kitty_command(
         &mut self,
-        command: KittyCommand,
+        mut command: KittyCommand,
     ) -> Result<(KittyReplyData, KittyApcEffect), KittyError> {
         let reply = match command.action {
             KittyAction::Query => {
@@ -486,12 +486,11 @@ impl Grid {
                     self.kitty
                         .grid
                         .delete(&command, cursor_cell, viewport_cells, scrollback_rows);
-                self.render_full_viewport();
                 self.mark_for_rerender();
                 result.map(|_| KittyReplyData::from_command(&command))
             },
             KittyAction::Frame => {
-                let image = match command.image.clone() {
+                let image = match command.image.take() {
                     Some(image) => image,
                     None => {
                         return Err(KittyError {
@@ -505,7 +504,7 @@ impl Grid {
                     },
                 };
                 let frame_number = self.kitty.grid.transmit_frame(&command, image)?;
-                self.render_full_viewport();
+                self.image_updated = true;
                 self.mark_for_rerender();
                 Ok(KittyReplyData {
                     frame_number: Some(frame_number),
@@ -520,12 +519,12 @@ impl Grid {
                 }
                 // Making a frame current, or composing onto the one that is, changes the pixels
                 // behind every placement of the image.
-                self.render_full_viewport();
+                self.image_updated = true;
                 self.mark_for_rerender();
                 Ok(KittyReplyData::from_command(&command))
             },
             KittyAction::Transmit => {
-                let image = match command.image.clone() {
+                let image = match command.image.take() {
                     Some(image) => image,
                     None => {
                         return Err(KittyError {
@@ -542,7 +541,6 @@ impl Grid {
                 match self.kitty.grid.transmit(&command, image) {
                     Ok(assigned_id) => {
                         if self.kitty.grid.placement_count() != placements_before {
-                            self.render_full_viewport();
                             self.mark_for_rerender();
                         }
                         Ok(KittyReplyData {
@@ -559,7 +557,7 @@ impl Grid {
             KittyAction::TransmitAndDisplay | KittyAction::Display => {
                 let placements_before = self.kitty.grid.placement_count();
                 let resolved = if command.action == KittyAction::TransmitAndDisplay {
-                    match command.image.clone() {
+                    match command.image.take() {
                         Some(image) => self.kitty.grid.transmit(&command, image).map(|id| {
                             let internal = *self
                                 .kitty
@@ -583,7 +581,7 @@ impl Grid {
                 };
                 let (pane_image_id, internal) = resolved?;
                 if self.kitty.grid.placement_count() != placements_before {
-                    self.render_full_viewport();
+                    // The old image was retired even if placing its replacement fails.
                     self.mark_for_rerender();
                 }
                 // A relative placement can name a virtual parent, whose position exists only as
@@ -621,7 +619,12 @@ impl Grid {
                     KittyApcEffect::Unchanged
                 };
                 self.kitty_invalidate_anchors();
-                self.render_full_viewport();
+                // read_changes collects the complete Kitty placement list independently
+                // of text damage. Updating pixels alone leaves all retained rows valid.
+                if matches!(effect, KittyApcEffect::CursorOrTextChanged) {
+                    self.render_full_viewport();
+                }
+                self.image_updated = true;
                 self.mark_for_rerender();
                 return Ok((
                     KittyReplyData {

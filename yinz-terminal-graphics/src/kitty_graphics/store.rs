@@ -1,14 +1,19 @@
 use super::parser::{DecodedImage, KittyError, KittyErrorCode, KittyFormat};
+use crate::parallel;
 use crate::sixel::PixelRect;
-use flate2::{write::ZlibEncoder, Compression};
+use bytes::Bytes;
+use flate2::{Compress, Compression, FlushCompress, Status};
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
+use std::io;
 use std::rc::Rc;
 
 pub const DEFAULT_KITTY_STORE_QUOTA_BYTES: usize = 335_544_320;
 
 /// Fitted rasters may use this part of the quota's size, in addition to the quota.
 const FITTED_QUOTA_DIVISOR: usize = 2;
+
+/// Below this size it is cheaper to compress images individually.
+const COMPRESSION_BLOCK_BYTES: usize = 512 * 1024;
 
 pub type InternalImageId = u64;
 
@@ -38,7 +43,7 @@ pub struct KittyFrame {
     /// Milliseconds to wait before moving to the next frame. Negative marks a gapless frame: base
     /// data for later frames that is never displayed on its own.
     pub gap_ms: i32,
-    pub rgba: Vec<u8>,
+    pub rgba: Bytes,
 }
 
 /// Spec, "Animation": the default gap for a frame a client adds without saying otherwise. The root
@@ -47,10 +52,12 @@ pub const DEFAULT_FRAME_GAP_MS: i32 = 40;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct KittyImage {
-    pub rgba: Vec<u8>,
+    /// Immutable frames let a native-size placement or a locked repaint keep a
+    /// snapshot without copying the whole image. Each still counts against quota.
+    pub rgba: Bytes,
     pub width: u32,
     pub height: u32,
-    pub scaled_variants: HashMap<ScaledImageKey, Vec<u8>>,
+    pub scaled_variants: HashMap<ScaledImageKey, Bytes>,
     /// Frames 2..=n. Frame 1 is [`Self::rgba`], the root image, so this is empty for the still
     /// image that every transmission starts as.
     pub frames: Vec<KittyFrame>,
@@ -69,13 +76,13 @@ pub struct KittyImage {
 impl KittyImage {
     /// The pixels of frame `frame_number`, 1-based, or `None` if there is no such frame.
     pub fn frame_rgba(&self, frame_number: u32) -> Option<&[u8]> {
+        self.frame_pixels(frame_number).map(AsRef::as_ref)
+    }
+    fn frame_pixels(&self, frame_number: u32) -> Option<&Bytes> {
         match frame_number {
             0 => None,
             1 => Some(&self.rgba),
-            n => self
-                .frames
-                .get(n as usize - 2)
-                .map(|frame| frame.rgba.as_slice()),
+            n => self.frames.get(n as usize - 2).map(|frame| &frame.rgba),
         }
     }
     /// How many frames the image has, counting the root.
@@ -85,7 +92,10 @@ impl KittyImage {
     /// The pixels currently displayed, which is the root image unless a client has moved the
     /// animation on with `a=a,c=<n>`.
     pub fn displayed_rgba(&self) -> &[u8] {
-        self.frame_rgba(self.current_frame as u32)
+        self.displayed_pixels()
+    }
+    fn displayed_pixels(&self) -> &Bytes {
+        self.frame_pixels(self.current_frame as u32)
             .unwrap_or(&self.rgba)
     }
     fn frame_bytes(&self) -> usize {
@@ -102,20 +112,20 @@ struct StoredImage {
     /// Copies of an image drawn at its own size, in the cells of a frame that has others than its
     /// grid. The image can be drawn without them, so they are not in `total_bytes` and never
     /// take the room of an image; see [`KittyImageStore::fit_rasters`].
-    fitted: HashMap<ScaledImageKey, Vec<u8>>,
+    fitted: HashMap<ScaledImageKey, Bytes>,
     /// Nobody sees this image, so its fitted rasters can go when one that is seen needs the room.
     fitted_is_hidden: bool,
     raster_revision: u64,
     pending_invalidation: bool,
     protect_unscaled: bool,
-    completed_rgba: Option<Vec<u8>>,
+    completed_rgba: Option<Bytes>,
 }
 
 impl StoredImage {
     fn new(rgba: Vec<u8>, (width, height): (u32, u32), lru_stamp: u64) -> Self {
         StoredImage {
             image: KittyImage {
-                rgba,
+                rgba: rgba.into(),
                 width,
                 height,
                 scaled_variants: HashMap::new(),
@@ -136,12 +146,22 @@ impl StoredImage {
             completed_rgba: None,
         }
     }
-    fn raster(&self, key: ScaledImageKey) -> Option<&Vec<u8>> {
+    fn raster(&self, key: ScaledImageKey) -> Option<&Bytes> {
         let required = self.image.scaled_variants.get(&key);
         required.or_else(|| self.fitted.get(&key))
     }
+    fn pixels_to_encode(&self, variant: Option<ScaledImageKey>) -> Option<&Bytes> {
+        match variant {
+            Some(key) => self.raster(key),
+            None => Some(
+                self.completed_rgba
+                    .as_ref()
+                    .unwrap_or_else(|| self.image.displayed_pixels()),
+            ),
+        }
+    }
     fn fitted_bytes(&self) -> usize {
-        self.fitted.values().map(Vec::len).sum()
+        self.fitted.values().map(Bytes::len).sum()
     }
 }
 
@@ -261,7 +281,7 @@ impl KittyImageStore {
         self.images
             .get(&id)
             .and_then(|stored| stored.raster(key))
-            .map(|bytes| bytes.as_slice())
+            .map(AsRef::as_ref)
     }
     /// Keep the fitted rasters that `drawn` names and drop the others of `images`, then make
     /// those that are missing and that there is room for.
@@ -382,25 +402,35 @@ impl KittyImageStore {
         };
         self.add_scaled_variant(id, key, bytes)
     }
-    fn scaled_variant_pixels(&self, id: InternalImageId, key: ScaledImageKey) -> Option<Vec<u8>> {
+    fn scaled_variant_pixels(&self, id: InternalImageId, key: ScaledImageKey) -> Option<Bytes> {
         let image = self.get(id)?;
         let source = key.source;
-        let cropped = super::grid_state::crop_rgba(
-            image.displayed_rgba(),
-            image.width as usize,
-            image.height as usize,
-            source.x,
-            source.y as usize,
-            source.width,
-            source.height,
-        );
-        Some(super::grid_state::scale_rgba(
+        let (width, height) = (image.width as usize, image.height as usize);
+        let cropped = if source == PixelRect::new(0, 0, height, width) {
+            image.displayed_pixels().clone()
+        } else {
+            Bytes::from(super::grid_state::crop_rgba(
+                image.displayed_rgba(),
+                width,
+                height,
+                source.x,
+                source.y as usize,
+                source.width,
+                source.height,
+            ))
+        };
+        // An explicit cell size still needs a variant for resizes, but often
+        // the application has already drawn exactly the requested pixels.
+        if key.size == (source.width, source.height) {
+            return Some(cropped);
+        }
+        Some(Bytes::from(super::grid_state::scale_rgba(
             &cropped,
             source.width,
             source.height,
             key.size.0,
             key.size.1,
-        ))
+        )))
     }
     /// Commit the post-placement live keys and its required raster only after they fit.
     pub(super) fn retain_scaled_variants(
@@ -525,33 +555,73 @@ impl KittyImageStore {
             self.remove_entry(id);
         }
     }
+    /// A pane may replace many small images in the same pass. Prepare their
+    /// missing encodings concurrently, leaving larger rasters to use all the
+    /// workers on one image. Fall back to on-demand encoding under quota pressure.
+    pub fn prepare_encodings(
+        &mut self,
+        keys: impl Iterator<Item = (InternalImageId, Option<ScaledImageKey>)>,
+    ) -> io::Result<()> {
+        let mut seen = HashSet::new();
+        let mut batch = Vec::new();
+        let mut total = 0;
+        for (id, variant) in keys {
+            let Some(stored) = self.images.get(&id) else {
+                continue;
+            };
+            if stored.base64_cache.contains_key(&variant) || !seen.insert((id, variant)) {
+                continue;
+            }
+            let Some(bytes) = stored.pixels_to_encode(variant) else {
+                continue;
+            };
+            if bytes.len() > COMPRESSION_BLOCK_BYTES {
+                continue;
+            }
+            // Bound transient worker buffers and leave room for base64
+            // even when the pixels barely compress.
+            let next = total + bytes.len();
+            if next > 16 * 1024 * 1024 || !self.has_room(next * 2) {
+                break;
+            }
+            total = next;
+            batch.push((id, variant, bytes.clone(), Ok(String::new())));
+        }
+        let workers = parallel::workers(total, COMPRESSION_BLOCK_BYTES).min(batch.len());
+        if workers > 1 {
+            parallel::for_each(batch.iter_mut(), workers, |(_, _, bytes, result)| {
+                *result = encode_pixels(bytes);
+            });
+            for (id, variant, _, result) in batch {
+                self.cache_encoding(id, variant, result?);
+            }
+        }
+        Ok(())
+    }
     pub fn zlib_base64_for(
         &mut self,
         id: InternalImageId,
         variant: Option<ScaledImageKey>,
-    ) -> std::io::Result<Option<Rc<String>>> {
-        // Shared rather than cloned: an image is megabytes of base64.
-        let encoded = {
-            let Some(stored) = self.images.get(&id) else {
-                return Ok(None);
-            };
-            if let Some(cached) = stored.base64_cache.get(&variant) {
-                return Ok(Some(cached.clone()));
-            }
-            let bytes = match variant {
-                Some(key) => match stored.raster(key) {
-                    Some(bytes) => bytes,
-                    None => return Ok(None),
-                },
-                None => stored
-                    .completed_rgba
-                    .as_deref()
-                    .unwrap_or_else(|| stored.image.displayed_rgba()),
-            };
-            let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
-            encoder.write_all(bytes)?;
-            Rc::new(base64_simd::STANDARD.encode_to_string(encoder.finish()?))
+    ) -> io::Result<Option<Rc<String>>> {
+        let Some(stored) = self.images.get(&id) else {
+            return Ok(None);
         };
+        if let Some(cached) = stored.base64_cache.get(&variant) {
+            return Ok(Some(cached.clone()));
+        }
+        let Some(bytes) = stored.pixels_to_encode(variant) else {
+            return Ok(None);
+        };
+        let encoded = encode_pixels(bytes)?;
+        Ok(Some(self.cache_encoding(id, variant, encoded)))
+    }
+    fn cache_encoding(
+        &mut self,
+        id: InternalImageId,
+        variant: Option<ScaledImageKey>,
+        encoded: String,
+    ) -> Rc<String> {
+        let encoded = Rc::new(encoded);
         // This cache is an optimization, not image data. Do not evict or reject anything merely
         // to retain a second representation of pixels that can be encoded again later.
         if self.has_room(encoded.len())
@@ -560,7 +630,7 @@ impl KittyImageStore {
             stored.base64_cache.insert(variant, encoded.clone());
             self.total_bytes += encoded.len();
         }
-        Ok(Some(encoded))
+        encoded
     }
     /// Cache the raster for a scaled placement. Returns `false` without replacing the previous
     /// raster when the new one cannot fit.
@@ -568,14 +638,15 @@ impl KittyImageStore {
         &mut self,
         id: InternalImageId,
         key: ScaledImageKey,
-        bytes: Vec<u8>,
+        bytes: impl Into<Bytes>,
     ) -> bool {
+        let bytes = bytes.into();
         let old_len = match self.images.get(&id) {
             Some(stored) => stored
                 .image
                 .scaled_variants
                 .get(&key)
-                .map(Vec::len)
+                .map(Bytes::len)
                 .unwrap_or(0),
             None => return false,
         };
@@ -608,7 +679,7 @@ impl KittyImageStore {
                 .image
                 .scaled_variants
                 .values()
-                .map(Vec::len)
+                .map(Bytes::len)
                 .sum::<usize>();
             for key in variants {
                 let Some(bytes) = key.byte_len() else {
@@ -677,6 +748,7 @@ impl KittyImageStore {
         });
         self.prepare_frame_mutation(id, displayed_changes, rgba.len(), old_len)?;
         let new_len = rgba.len();
+        let rgba = Bytes::from(rgba);
         let Some(stored) = self.images.get_mut(&id) else {
             return Ok(None);
         };
@@ -814,7 +886,7 @@ impl KittyImageStore {
         }
         Ok(Some(()))
     }
-    // Preserve unscaled completed pixels only when a successful mutation needs a copy.
+    // Preserve unscaled completed pixels only across a successful mutation.
     fn prepare_frame_mutation(
         &mut self,
         id: InternalImageId,
@@ -838,7 +910,7 @@ impl KittyImageStore {
         if snapshot_bytes > 0
             && let Some(stored) = self.images.get_mut(&id)
         {
-            stored.completed_rgba = Some(stored.image.displayed_rgba().to_vec());
+            stored.completed_rgba = Some(stored.image.displayed_pixels().clone());
             self.total_bytes += snapshot_bytes;
         }
         Ok(())
@@ -855,7 +927,7 @@ impl KittyImageStore {
             .image
             .scaled_variants
             .values()
-            .map(Vec::len)
+            .map(Bytes::len)
             .sum::<usize>()
             + Self::base64_cache_bytes(stored);
         self.fitted_bytes -= stored.fitted_bytes();
@@ -905,7 +977,7 @@ impl KittyImageStore {
                 .map(|bytes| bytes.len())
                 .sum::<usize>()
             + stored.image.frame_bytes()
-            + stored.completed_rgba.as_ref().map_or(0, Vec::len)
+            + stored.completed_rgba.as_ref().map_or(0, Bytes::len)
     }
     fn stored_image_bytes(stored: &StoredImage) -> usize {
         Self::stored_image_data_bytes(stored) + Self::base64_cache_bytes(stored)
@@ -1030,6 +1102,61 @@ impl KittyImageStore {
                 (rgba, image.width, image.height)
             },
             KittyFormat::Rgba32 | KittyFormat::Png => (image.bytes, image.width, image.height),
+        }
+    }
+}
+
+fn encode_pixels(bytes: &[u8]) -> io::Result<String> {
+    let workers = parallel::workers(bytes.len(), COMPRESSION_BLOCK_BYTES);
+    Ok(base64_simd::STANDARD.encode_to_string(compress_rgba(bytes, workers)?))
+}
+
+/// Emit one zlib stream for the host. The first block supplies the header,
+/// the last one ends the DEFLATE stream, and a sync flush between blocks
+/// lets each worker start at a byte boundary with no dictionary.
+fn compress_rgba(bytes: &[u8], workers: usize) -> io::Result<Vec<u8>> {
+    if workers == 1 {
+        return deflate_block(bytes, true, true);
+    }
+    let chunks = bytes.chunks(bytes.len().div_ceil(workers));
+    let count = chunks.len();
+    let mut blocks: Vec<_> = (0..count).map(|_| Ok(Vec::new())).collect();
+    parallel::for_each(
+        chunks.zip(&mut blocks).enumerate(),
+        workers,
+        |(i, (chunk, out))| {
+            *out = deflate_block(chunk, i == 0, i + 1 == count);
+        },
+    );
+    let blocks = blocks.into_iter().collect::<io::Result<Vec<_>>>()?;
+    let len: usize = blocks.iter().map(Vec::len).sum();
+    let mut compressed = Vec::with_capacity(len + 4);
+    for block in blocks {
+        compressed.extend_from_slice(&block);
+    }
+    // The final worker wrote raw DEFLATE, so supply the checksum for all pixels.
+    compressed.extend(simd_adler32::adler32(&bytes).to_be_bytes());
+    Ok(compressed)
+}
+
+fn deflate_block(bytes: &[u8], first: bool, last: bool) -> io::Result<Vec<u8>> {
+    let mut encoder = Compress::new(Compression::fast(), first);
+    let flush = if last {
+        FlushCompress::Finish
+    } else {
+        FlushCompress::Sync
+    };
+    let mut output = Vec::new();
+    loop {
+        output.reserve(16 * 1024);
+        let input = &bytes[encoder.total_in() as usize..];
+        let status = encoder.compress_vec(input, &mut output, flush)?;
+        if status == Status::StreamEnd
+            || (!last
+                && encoder.total_in() as usize == bytes.len()
+                && output.len() < output.capacity())
+        {
+            return Ok(output);
         }
     }
 }

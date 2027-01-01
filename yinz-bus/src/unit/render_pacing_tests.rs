@@ -78,6 +78,38 @@ fn output_nobody_typed_for_waits_the_repaint_delay() {
 }
 
 #[test]
+fn completed_images_share_a_quiet_period_and_count_upload_time_towards_the_gap() {
+    let clock = Clock::new();
+    assert!(clock.request(0));
+    assert_eq!(clock.wait(0), Some(10_000));
+    clock.pacing.image_updated();
+    assert!(!clock.request(500));
+    assert_eq!(clock.wait(500), Some(1_500));
+    assert_eq!(clock.wait(1_500), None);
+    // The first render took 7 ms. The second one can start 10 ms after the first.
+    clock.finish(8_500);
+    clock.pacing.image_updated();
+    assert!(clock.request(9_000));
+    assert_eq!(clock.wait(9_000), Some(11_500));
+    assert_eq!(clock.wait(11_500), None);
+    clock.finish(12_000);
+    // The hint lasts one pass and an independent text update waits as usual.
+    assert!(clock.request(30_000));
+    assert_eq!(clock.wait(30_000), Some(40_000));
+}
+
+#[test]
+fn a_clear_still_waits_for_the_rest_of_the_redraw_after_an_image() {
+    let clock = Clock::new();
+    clock.pacing.image_updated();
+    assert!(clock.request(0));
+    assert_eq!(clock.wait(0), Some(1_000));
+    clock.pacing.redraw_started();
+    assert_eq!(clock.wait(1_000), Some(10_000));
+    assert_eq!(clock.wait(10_000), None);
+}
+
+#[test]
 fn a_redraw_that_pauses_is_drawn_whole() {
     // A clear, or a resize, and the rest of the redraw after a pause.
     for pause in [1_500, 3_000, 6_000, 9_000] {

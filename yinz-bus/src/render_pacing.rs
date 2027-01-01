@@ -12,6 +12,7 @@ pub const REPAINT_DELAY: Duration = Duration::from_millis(10);
 /// program usually redraws in several writes, so a frame is not composed while they are still
 /// arriving.
 ///
+/// A completed image also waits for this quiet period to group neighbouring updates.
 /// Other output waits [`REPAINT_DELAY`]. A command that clears the screen and prints a few
 /// milliseconds later, or a program that redraws after a resize, would otherwise show the
 /// unfinished frame until the next pass. So does output that follows typed input but starts
@@ -37,6 +38,9 @@ struct State {
     typed: Option<Instant>,
     /// A pane on screen started over since the last pass was sent.
     redraw_started: bool,
+    /// The next pass can show a completed graphics command.
+    image_updated: bool,
+    last_sent: Option<Instant>,
     /// When the first request of a pass that was held back was made. The next request takes it.
     held_back: Option<Instant>,
 }
@@ -70,10 +74,17 @@ pub enum RenderTurn {
 impl State {
     fn deadline(&self, request: Request) -> Instant {
         let latest = request.first + REPAINT_DELAY;
-        if !request.follows_typing || self.redraw_started {
+        if self.redraw_started || (!request.follows_typing && !self.image_updated) {
             return latest;
         }
         let quiet = request.last + REPAINT_QUIET_PERIOD;
+        if self.image_updated {
+            // Count uploading the previous image towards the gap. Adding a
+            // full gap after every upload costs frames even when the next
+            // complete image is already available.
+            let next = self.last_sent.map_or(quiet, |sent| sent + REPAINT_DELAY);
+            return quiet.max(next).min(latest);
+        }
         match self.pass {
             Pass::NoneYet => quiet.min(latest),
             Pass::InFlight { .. } => latest,
@@ -101,6 +112,16 @@ impl RenderPacing {
     /// request for the same output.
     pub fn redraw_started(&self) {
         self.state().redraw_started = true;
+    }
+
+    /// A visible pane finished updating an image. If other output has already
+    /// requested a pass, its timer may now be due earlier.
+    pub fn image_updated(&self) {
+        let mut state = self.state();
+        if !state.image_updated && state.pending.is_some() {
+            self.deadline_moved_up.notify_one();
+        }
+        state.image_updated = true;
     }
 
     /// Records a request. Returns whether it is the first since the last pass was sent, and so
@@ -139,6 +160,8 @@ impl RenderPacing {
             first_request: state.pending.take().map_or(now, |request| request.first),
         };
         state.redraw_started = false;
+        state.image_updated = false;
+        state.last_sent = Some(now);
         RenderTurn::Send
     }
 
