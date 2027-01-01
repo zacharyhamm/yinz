@@ -45,14 +45,20 @@ def run_file(path):
 
 
 def run_python(files):
+    if not files:
+        files = sorted(str(path) for path in Path("scripts").glob("**/unit/test_*.py"))
+        files.append("src/unit/native_terminal/test_forward.py")
     # The opt-in smoke fixture requires a signed-in Swamp and Agenda.
     selected = [path for path in files if not path.endswith("/test_swamp_smoke.py")]
     missing = {name.split("::", 1)[0] for name in required("python")} - set(selected)
-    if missing:
-        raise SystemExit(f"Missing Python regression suites {sorted(missing)}")
+    errors = [f"Missing Python regression suites {sorted(missing)}"] if missing else []
     # Several suites change process state. Keep the original per-file isolation.
     for path in selected:
-        subprocess.run([sys.executable, "-B", "-m", "scripts.check_tool_tests", "file", path], check=True)
+        result = subprocess.run([sys.executable, "-B", "-m", "scripts.check_tool_tests", "file", path])
+        if result.returncode:
+            errors.append(f"Failed Python suite {path}")
+    if errors:
+        raise SystemExit("\n".join(errors))
 
 
 if __name__ == "__main__":
@@ -64,4 +70,4 @@ if __name__ == "__main__":
         case ["deno", report]:
             verify(required("deno"), deno_results(report))
         case _:
-            raise SystemExit("expected python FILE... or deno REPORT")
+            raise SystemExit("expected python [FILE...] or deno REPORT")

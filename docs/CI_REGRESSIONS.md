@@ -92,11 +92,28 @@ for 32-bit Linux. Run the SDK fixture separately from the
 [Firefox tests](PLUGIN_TESTING.md#builtin-web-app) to keep test plugins out
 of the production binary.
 
-The [tool test runner](../scripts/check_tool_tests.py) requires exactly one
-passing result per Python or Deno entry in [the index](ci-history.toml). A skipped or filtered test does not count.
-Update the index if a test changes its name or moves to another file.
-The legacy Git bootstrap tests check the device covered by the durability
-barrier. They require no particular filesystem type.
+`cargo x ci check` runs two tool phases. Install Python 3.12 as `python3` and
+`python3.12` and Deno 2.9 or newer as `deno` on `PATH`. Missing or outdated
+tools fail the affected phases. The gate reports each result and continues.
+
+- **Python** runs `python3 -B -m scripts.check_tool_tests python` from the
+  repository root. Each `scripts/**/unit/test_*.py` file and
+  `src/unit/native_terminal/test_forward.py` runs in a separate process.
+  The runner reports missing and failing suites together. The signed-in
+  Swamp smoke test stays separate.
+- **Deno** runs the [extension tasks](../extensions/deno.json) `check`,
+  `lint`, `fmt` and `test` from `extensions/`. Python validates the fresh
+  JUnit report in a temporary directory.
+
+All commands must succeed. The [tool test runner](../scripts/check_tool_tests.py)
+requires exactly one passing result per Python or Deno entry in
+[the index](ci-history.toml). Missing, skipped or duplicate results fail the
+phase. Update the index if a test changes its name or moves to another file.
+
+The legacy bootstrap tests require Linux x86_64, Git 2.43.0 and the checkout
+history for the pre-bootstrap helper. The bootstrap rejects newer Git versions
+before running reference-transaction hooks. The tests check the device covered
+by the durability barrier and require no particular filesystem type.
 
 For local compatibility tests, `cargo x ci previous-release --release`
 copies the production executable built by `cargo x build --release -- --locked`

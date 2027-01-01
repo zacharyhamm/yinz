@@ -348,6 +348,54 @@ fn cross() -> anyhow::Result<PathBuf> {
     }
 }
 
+fn require_tool(sh: &Shell, tool: &str, minimum: (u32, u32)) -> anyhow::Result<()> {
+    let hint = || format!("Install {tool} {}.{} on PATH", minimum.0, minimum.1);
+    let output = cmd!(sh, "{tool} --version").read().with_context(hint)?;
+    let version = output.split_whitespace().nth(1).and_then(|value| {
+        let mut parts = value.split('.');
+        Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+    });
+    anyhow::ensure!(
+        version.is_some_and(|v| v >= minimum),
+        "{} (found {output})",
+        hint()
+    );
+    Ok(())
+}
+
+fn python_tests(sh: &Shell) -> anyhow::Result<()> {
+    require_tool(sh, "python3", (3, 12))?;
+    cmd!(sh, "python3 -B -m scripts.check_tool_tests python")
+        .run()
+        .context("run Python tool tests")
+}
+
+fn deno_tests(sh: &Shell) -> anyhow::Result<()> {
+    require_tool(sh, "deno", (2, 9))?;
+    let directory = tempfile::tempdir().context("create Deno report directory")?;
+    let report = directory.path().join("deno.xml");
+    let mut passed = true;
+    {
+        let _extensions = sh.push_dir("extensions");
+        for command in [
+            cmd!(sh, "deno task check"),
+            cmd!(sh, "deno task lint"),
+            cmd!(sh, "deno task fmt"),
+            cmd!(sh, "deno task test --junit-path={report}"),
+        ] {
+            if let Err(error) = command.run() {
+                eprintln!("{error}");
+                passed = false;
+            }
+        }
+    }
+    anyhow::ensure!(passed, "Deno tasks failed");
+    require_tool(sh, "python3", (3, 11))?;
+    cmd!(sh, "python3 -B -m scripts.check_tool_tests deno {report}")
+        .run()
+        .context("verify Deno regression inventory")
+}
+
 /// Run every phase of the local merge gate so one failure cannot hide another.
 fn check(sh: &Shell) -> anyhow::Result<()> {
     let mut failed: Vec<&str> = Vec::new();
@@ -387,6 +435,20 @@ fn check(sh: &Shell) -> anyhow::Result<()> {
         eprintln!("Regression inventory: {error:#}");
     }
     record_phase(&mut failed, "regression inventory", inventory.is_ok());
+
+    {
+        let _root = sh.push_dir(crate::project_root());
+        let python = python_tests(sh);
+        if let Err(error) = &python {
+            eprintln!("Python tool tests: {error:#}");
+        }
+        record_phase(&mut failed, "python", python.is_ok());
+        let deno = deno_tests(sh);
+        if let Err(error) = &deno {
+            eprintln!("Deno tool tests: {error:#}");
+        }
+        record_phase(&mut failed, "deno", deno.is_ok());
+    }
 
     let test = crate::test::test(
         sh,

@@ -83,7 +83,11 @@ List builtins with `yinz plugins list`. Run `yinz plugins docs` for offline help
 
 - [Rust clock example](docs/PLUGINS.md#rust-clock) · [Runners](docs/PLUGIN_RUNNERS.md#configured-runner-example) · [Git plugins](docs/GIT_PLUGINS.md) · [Testing](docs/PLUGIN_TESTING.md)
 - [Port Scheme plugins](docs/PLUGIN_SDK.md#porting-scheme-plugins) · [Remove old OpenCode hooks](docs/AGENT_CLI.md#cleaning-up-an-older-opencode-installation)
-- For development, install `cargo-nextest` and Node.js 20 or newer. See `cargo x --help`, [regression checks](docs/CI_REGRESSIONS.md) and the [issue lifecycle](docs/ISSUE_LIFECYCLE.md).
+- For development, install `cargo-nextest` and Node.js 20 or newer. The
+  [local merge gate](docs/CI_REGRESSIONS.md#local-checks) also needs Python
+  3.12 as `python3` and `python3.12`, and Deno 2.9 or newer. The legacy
+  bootstrap tests require Git 2.43.0 on Linux x86_64. See `cargo x --help`
+  and the [issue lifecycle](docs/ISSUE_LIFECYCLE.md).
 
 ## Publishing a release
 

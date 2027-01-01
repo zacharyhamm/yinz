@@ -25,11 +25,46 @@ fn gate_runs_integration_and_aggregates_failures() {
 echo 'worker stripped' >> "$GATE_LOG"
 "#,
     );
-    let path = env::join_paths(
-        std::iter::once(root.path().to_path_buf())
-            .chain(env::split_paths(&env::var_os("PATH").unwrap())),
-    )
-    .unwrap();
+    // Keep the host's python3 and deno out of the missing-tools case.
+    for name in ["cp", "cat", "protoc", "rustfmt", "cargo-clippy"] {
+        std::os::unix::fs::symlink(which::which(name).unwrap(), root.path().join(name)).unwrap();
+    }
+    fs::create_dir(root.path().join("extensions")).unwrap();
+    let tools = root.path().join("tools");
+    fs::create_dir(&tools).unwrap();
+    write_warm_script(
+        &tools.join("python3"),
+        r#"
+if [ "$1" = --version ]; then
+  [ "$GATE_TOOLS" = old-python ] && echo 'Python 3.10.1' || echo 'Python 3.12.0'
+  exit 0
+fi
+[ "$PWD" -ef "$GATE_ROOT" ] && [ "$1 $2 $3" = '-B -m scripts.check_tool_tests' ] || exit 1
+echo "python $4" >> "$GATE_LOG"
+case "$4" in
+  python) [ "$#" = 4 ] && [ "$GATE_TOOLS" != python ] ;;
+  deno) [ "$(cat "$5")" = fresh ] && [ "$GATE_TOOLS" != inventory ] ;;
+  *) exit 1 ;;
+esac
+"#,
+    );
+    write_warm_script(
+        &tools.join("deno"),
+        r#"
+if [ "$1" = --version ]; then
+  [ "$GATE_TOOLS" = old-deno ] && echo 'deno 2.8.0' || echo 'deno 2.9.9'
+  exit 0
+fi
+[ "$PWD" -ef "$GATE_ROOT/extensions" ] && [ "$1" = task ] || exit 1
+echo "deno $2" >> "$GATE_LOG"
+if [ "$2" = test ]; then
+  report=${3#--junit-path=}
+  [ "$report" != "$3" ] && [ ! -e "$report" ] || exit 1
+  [ "$GATE_TOOLS" = no-report ] || echo fresh > "$report" || exit 1
+fi
+[ "$GATE_TOOLS" != "$2" ]
+"#,
+    );
     fs::create_dir_all(root.path().join(".config")).unwrap();
     fs::write(
         root.path().join(".config/regressions.toml"),
@@ -145,12 +180,24 @@ esac
 exit 0
 "#,
     );
-    for (failure, no_nextest, graph_failure) in [
-        ("0", "0", "0"),
-        ("1", "0", "0"),
-        ("0", "1", "0"),
-        ("0", "0", "1"),
+    for (failure, no_nextest, graph_failure, tool_failure) in [
+        ("0", "0", "0", ""),
+        ("1", "0", "0", ""),
+        ("0", "1", "0", ""),
+        ("0", "0", "1", ""),
+        ("0", "0", "0", "python"),
+        ("0", "0", "0", "lint"),
+        ("0", "0", "0", "no-report"),
+        ("0", "0", "0", "inventory"),
+        ("0", "0", "0", "old-python"),
+        ("0", "0", "0", "old-deno"),
+        ("0", "0", "0", "missing"),
     ] {
+        let path = if tool_failure == "missing" {
+            root.path().as_os_str().to_owned()
+        } else {
+            env::join_paths([root.path(), &tools]).unwrap()
+        };
         let log = root.path().join("calls");
         fs::write(&log, "").unwrap();
         let output = Command::new(env!("CARGO_BIN_EXE_xtask"))
@@ -173,6 +220,8 @@ exit 0
             .env("INSTA_WARNINGS_FILE", root.path().join("warnings"))
             .env("UPDATE_EXPECT", "")
             .env("GATE_LOG", &log)
+            .env("GATE_ROOT", root.path())
+            .env("GATE_TOOLS", tool_failure)
             .env("GATE_METADATA", &metadata)
             .env("GATE_FAILURE", failure)
             .env("GATE_NO_NEXTEST", no_nextest)
@@ -183,10 +232,39 @@ exit 0
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(
             output.status.success(),
-            failure == "0" && graph_failure == "0" && no_nextest == "0",
-            "{stdout}\n{stderr}"
+            failure == "0" && graph_failure == "0" && no_nextest == "0" && tool_failure.is_empty(),
+            "{tool_failure}: {stdout}\n{stderr}"
         );
         let calls = fs::read_to_string(log).unwrap();
+        let no_python = matches!(tool_failure, "old-python" | "missing");
+        let no_deno = matches!(tool_failure, "old-deno" | "missing");
+        for (phase, failed) in [
+            ("python", no_python || tool_failure == "python"),
+            ("deno", !matches!(tool_failure, "" | "python")),
+            ("integration-test", failure == "1"),
+        ] {
+            let status = if failed { "failed" } else { "passed" };
+            assert!(
+                stdout.contains(&format!(">> ci phase {phase}: {status}")),
+                "{tool_failure}: {stdout}\n{stderr}"
+            );
+        }
+        if no_python {
+            assert!(stderr.contains("Install python3 3.12"), "{stderr}");
+        } else {
+            assert!(calls.contains("python python\n"), "{calls}");
+        }
+        if no_deno {
+            assert!(stderr.contains("Install deno 2.9"), "{stderr}");
+        } else {
+            assert!(
+                calls.contains("deno check\ndeno lint\ndeno fmt\ndeno test\n"),
+                "{calls}"
+            );
+            if !no_python && tool_failure != "lint" {
+                assert!(calls.contains("python deno\n"), "{calls}");
+            }
+        }
         assert_eq!(
             calls.matches("worker stripped").count(),
             usize::from(cfg!(target_os = "linux")),

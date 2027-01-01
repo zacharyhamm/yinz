@@ -652,8 +652,12 @@ results and coverage. Cargo build directories must resolve inside the
 worktree or contain `{workspace-path-hash}`.
 
 The gate checks dependency boundaries, integration features, generated protobuf
-files, formatting, lint and the [regression inventory](CI_REGRESSIONS.md). It
-also runs unit tests, doctests and integration tests. Docker suites run separately.
+files, formatting, lint and the [regression inventory](CI_REGRESSIONS.md).
+Separate [Python and Deno phases](CI_REGRESSIONS.md#local-checks) run the
+tool tests and check required results. Install Python 3.12 and Deno 2.9 or
+newer for the gate. The legacy bootstrap tests require Git 2.43.0 on Linux
+x86_64. The gate reports each phase as passed or failed and continues through
+unit tests, doctests and integration tests. Docker suites run separately.
 
 Run `cargo x ci check` after rebase unless the user explicitly requests
 one of these exceptions for the merge. Record the request and scope.
