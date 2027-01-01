@@ -79,7 +79,7 @@ use super::claude_notifications::Evidence as NotificationEvidence;
 use super::claude_permissions::Sample as PermissionSample;
 use super::composer::ComposerReport;
 use super::tool_capture::ToolCapture;
-use super::CapturedMessage;
+use super::{CapturedMessage, SessionUsage};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -206,6 +206,8 @@ pub struct HookEnvelope {
     pub archive_only: Option<bool>,
     pub background_work: HookField<Checked<BackgroundReport>>,
     pub composer: HookField<Checked<ComposerReport>>,
+    /// Preserve malformed telemetry for flat round trips without rejecting the hook.
+    pub session_usage: HookField<Checked<Option<SessionUsage>>>,
 }
 
 /// One tool call: its identity, arguments, result and the archive's capture of it.
@@ -372,6 +374,14 @@ impl AgentHook {
             archive_only: fields.non_null("archive_only")?,
             background_work: fields.nullable_checked("background_work")?,
             composer: fields.nullable_checked("composer")?,
+            session_usage: match fields.0.shift_remove("session_usage") {
+                None => HookField::Absent,
+                Some(Value::Null) => HookField::Null,
+                Some(value) => HookField::Set(Checked {
+                    parsed: SessionUsage::parse(&value.to_string()),
+                    value,
+                }),
+            },
         };
         let tool = present(ToolPayload {
             tool_use_id: fields.nullable("tool_use_id")?,
@@ -748,6 +758,7 @@ impl HookEnvelope {
         put_option(flat, "archive_only", &self.archive_only);
         put_checked(flat, "background_work", &self.background_work);
         put_checked(flat, "composer", &self.composer);
+        put_checked(flat, "session_usage", &self.session_usage);
     }
 }
 

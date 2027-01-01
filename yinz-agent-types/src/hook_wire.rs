@@ -46,6 +46,12 @@ pub(crate) struct HookEvent {
     pub session_id: String,
     #[serde(
         default,
+        deserialize_with = "usage",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub session_usage: Option<super::SessionUsage>,
+    #[serde(
+        default,
         deserialize_with = "setting",
         skip_serializing_if = "Option::is_none"
     )]
@@ -263,6 +269,13 @@ pub(crate) struct HookEvent {
     pub messages_omitted: bool,
 }
 
+fn usage<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<super::SessionUsage>, D::Error> {
+    let raw = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+    Ok(super::SessionUsage::parse(raw.get()))
+}
+
 // A provider using structured model metadata must still be able to report its state.
 fn setting<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
     Ok(Value::deserialize(deserializer)?
@@ -383,6 +396,7 @@ impl From<&HookEvent> for AgentHook {
         let HookEvent {
             hook_event_name,
             session_id,
+            session_usage,
             model,
             effort,
             turn_id,
@@ -438,6 +452,10 @@ impl From<&HookEvent> for AgentHook {
             envelope: HookEnvelope {
                 hook_event_name: hook_event_name.clone(),
                 session_id: Some(session_id.clone()),
+                session_usage: session_usage
+                    .clone()
+                    .map(|usage| Checked::from_parsed(Some(usage)))
+                    .into(),
                 model: model.clone().map(Value::String).into(),
                 effort: effort.clone().map(Value::String).into(),
                 turn_id: skipped(turn_id),
@@ -535,6 +553,7 @@ impl From<&AgentHook> for HookEvent {
         HookEvent {
             hook_event_name: envelope.hook_event_name.clone(),
             session_id: envelope.session_id.clone().unwrap_or_default(),
+            session_usage: hook.session_usage().cloned(),
             model: settings.model,
             effort: settings.effort,
             turn_id: envelope.turn_id.get().cloned(),

@@ -19,6 +19,8 @@ pub mod claude_notifications;
 pub mod claude_permissions;
 pub mod composer;
 pub mod launch;
+mod session_usage;
+pub use session_usage::{SessionCost, SessionUsage};
 pub use yinz_core::agent_theme as theme;
 pub mod tracking;
 

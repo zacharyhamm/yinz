@@ -6647,6 +6647,28 @@ fn web_peer_guarded_agent_control_roundtrip() {
 }
 
 #[test]
+fn session_usage_report_roundtrip() {
+    use yinz_types::agent::report::{AgentReport, AgentReportState};
+    use yinz_types::agent::{AgentEvent, AgentHook};
+    use yinz_types::internal_ids::TerminalId;
+    let raw =
+        r#"{"hook_event_name":"Stop","session_id":"root","session_usage":{"total_tokens":42}}"#;
+    let hook = AgentHook::from_json(raw).unwrap();
+    let pane = TerminalId::new(7);
+    let event = AgentEvent::from_hook("demo-agent", pane, &hook, raw.into());
+    assert_eq!(event.session_usage().unwrap().total_tokens, 42);
+    test_client_roundtrip!(ClientToServerMsg::AgentReport(AgentReport {
+        report_id: "00000000-0000-4000-8000-000000000001".into(),
+        pane_id: PaneId::Terminal(pane),
+        state: AgentReportState::Unchanged,
+        event: Some(event),
+        trace: false,
+        process_id: ProcessId::new(42),
+        kind: "demo-agent".into(),
+    }));
+}
+
+#[test]
 fn agent_provider_usage_roundtrip() {
     use yinz_types::agent::control::{
         AgentRequest, AgentResponse, ProviderUsage, ProviderUsageStatus, ProviderUsageWindow,

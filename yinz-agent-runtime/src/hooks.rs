@@ -66,7 +66,23 @@ pub fn parse_hook_event(kind: &str, json: String) -> serde_json::Result<(AgentHo
     if let Some(capture) = &capture {
         event.tool_mut().tool_capture = HookField::Set(capture.clone().into());
     }
-    let mut raw: Value = serde_json::from_str(&json)?;
+    let mut raw: Value = match serde_json::from_str(&json) {
+        Ok(value) => value,
+        Err(error) => {
+            // A price such as 1e400 can pass the hook parser but exceed Value's range.
+            let mut fields: std::collections::BTreeMap<String, &serde_json::value::RawValue> =
+                serde_json::from_str(&json)?;
+            if fields.remove("session_usage").is_none() {
+                return Err(error);
+            }
+            let mut value = serde_json::to_value(fields)?;
+            if let Some(usage) = event.session_usage() {
+                value["session_usage"] = serde_json::to_value(usage)?;
+            }
+            json = serde_json::to_string(&value)?;
+            value
+        },
+    };
     if capture.is_some() || raw.get("tool_capture").is_some() {
         raw["tool_capture"] = serde_json::to_value(&capture)?;
         json = serde_json::to_string(&raw)?;

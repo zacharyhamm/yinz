@@ -793,6 +793,45 @@ files, its `path` is relative without `..`, and its `base` is `config`
 `--dest DIR` to `yinz skills install`. `--dest` also overrides a declared
 directory. The default and `--agent all` install only for built-in agents.
 
+#### Report session usage
+
+From the agent pane, send cumulative counts for the root conversation. Use
+the same kind and `session_id` across turns and resumes. Give a new or forked
+conversation its own ID. Manifest and runtime-registered providers can use
+their own kind without credentials.
+
+```sh
+yinz action agent-report --hook-json --kind demo-agent <<'JSON'
+{
+  "hook_event_name": "Stop",
+  "session_id": "demo-42",
+  "session_usage": {
+    "input_tokens": 120,
+    "output_tokens": 30,
+    "total_tokens": 150,
+    "cached_input_tokens": 80,
+    "reasoning_tokens": 10,
+    "cost": {"micros": 12500, "currency": "USD", "estimated": true}
+  }
+}
+JSON
+```
+
+Send either `total_tokens` alone or both input and output. Their sum is
+the total. A supplied total must match. Include cached tokens in input
+and reasoning tokens in output. Each optional subset must fit its parent.
+Use unsigned 64-bit JSON integers for all counts and for cost in millionths
+of a currency unit (12500 micros is USD 0.0125 here). Supply a three-letter
+uppercase currency code and set `estimated` to false for a measured charge.
+Omit cost when unpriced. Invalid cost leaves the counts usable.
+
+Read `AgentEvent::session_usage()` from the existing v1 raw hook. Replace
+the entire snapshot for that kind and root ID on each valid report, even
+when replayed. Never add snapshots. Omitted or null fields are unknown,
+while zero is a known value. Missing or invalid snapshots, worker hooks
+and hooks without a nonblank session ID leave previous usage unchanged.
+A bad report does not prevent a Stop from completing the turn.
+
 #### Report the session start
 
 [Background work](#report-background-work) and

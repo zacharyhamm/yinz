@@ -1,0 +1,85 @@
+//! A cumulative replacement for one provider's root session. Missing snapshots are no-ops.
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SessionUsage {
+    pub total_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    /// Already included in input.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cached_input_tokens: Option<u64>,
+    /// Already included in output.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost: Option<SessionCost>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionCost {
+    /// Millionths of the named currency.
+    pub micros: u64,
+    pub currency: String,
+    pub estimated: bool,
+}
+
+// Keep cost opaque until the counts have passed, even for numbers outside JSON Value's range.
+#[derive(Deserialize)]
+struct Counts<'a> {
+    total_tokens: Option<u64>,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    cached_input_tokens: Option<u64>,
+    reasoning_tokens: Option<u64>,
+    #[serde(borrow)]
+    cost: Option<&'a RawValue>,
+}
+
+impl SessionUsage {
+    pub(crate) fn parse(json: &str) -> Option<Self> {
+        if !json.trim_start().starts_with('{') {
+            return None;
+        }
+        let Counts {
+            total_tokens,
+            input_tokens,
+            output_tokens,
+            cached_input_tokens,
+            reasoning_tokens,
+            cost,
+        } = serde_json::from_str(json).ok()?;
+        let total_tokens = match (input_tokens, output_tokens, total_tokens) {
+            (Some(input), Some(output), total) => {
+                let sum = input.checked_add(output)?;
+                if total.is_some_and(|t| t != sum) {
+                    return None;
+                }
+                sum
+            },
+            (None, None, Some(total)) => total,
+            _ => return None,
+        };
+        if cached_input_tokens > input_tokens || reasoning_tokens > output_tokens {
+            return None;
+        }
+        let cost = cost
+            .filter(|raw| raw.get().starts_with('{'))
+            .and_then(|raw| serde_json::from_str::<SessionCost>(raw.get()).ok())
+            .filter(|c| {
+                c.currency.len() == 3 && c.currency.bytes().all(|b| b.is_ascii_uppercase())
+            });
+        Some(Self {
+            total_tokens,
+            input_tokens,
+            output_tokens,
+            cached_input_tokens,
+            reasoning_tokens,
+            cost,
+        })
+    }
+}

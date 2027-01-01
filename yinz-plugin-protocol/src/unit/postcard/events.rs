@@ -833,3 +833,27 @@ fn postcard_inventory_mixed_updates_and_omissions_are_role_local() -> Result<()>
     assert!(full.decode_host(&forged[4..]).is_err());
     Ok(())
 }
+
+#[test]
+fn session_usage_uses_the_v1_raw_field() -> Result<()> {
+    for raw in [
+        r#"{"hook_event_name":"Stop","session_id":"root"}"#,
+        r#"{"hook_event_name":"Stop","session_id":"root","session_usage":{"total_tokens":42}}"#,
+    ] {
+        let hook = yinz_types::agent::AgentHook::from_json(raw)?;
+        let event = Event::AgentEvent(yinz_types::agent::AgentEvent::from_hook(
+            "demo-agent",
+            TerminalId::new(7),
+            &hook,
+            raw.into(),
+        ));
+        let decoded = crate::decode_event(crate::encode_event(&event)?)?;
+        assert_eq!(decoded, event);
+        round_trip(&event, &decoded)?;
+        let Event::AgentEvent(agent) = decoded else {
+            unreachable!()
+        };
+        assert_eq!(agent.session_usage().as_ref(), hook.session_usage());
+    }
+    Ok(())
+}

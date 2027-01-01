@@ -230,6 +230,7 @@ fn every_hookevent_key_has_exactly_one_owner() {
         background_work: Some(BackgroundReport::Running {
             task_ids: vec!["task".into()],
         }),
+        session_usage: crate::SessionUsage::parse(r#"{"total_tokens":5}"#),
         composer: Some(ComposerReport {
             state: ComposerState::Empty,
             marker: Some("yz0123abcd".into()),
@@ -255,7 +256,7 @@ fn every_hookevent_key_has_exactly_one_owner() {
         panic!("a hook serializes as an object")
     };
     // Every field is set to a value its skip_serializing_if keeps.
-    assert_eq!(flat.len(), 52);
+    assert_eq!(flat.len(), 53);
     let hook = AgentHook::from_flat(flat.clone()).unwrap();
     assert!(hook.unrecognised.is_empty(), "{:?}", hook.unrecognised);
 
@@ -823,5 +824,86 @@ fn composer_reports_round_trip_and_reject_unknown_states() {
             AgentHook::try_from(flat),
             Err(HookModelError::Invalid("composer"))
         );
+    }
+}
+
+#[test]
+fn session_usage_is_checked_independently_of_stop() {
+    let stop =
+        |usage: Value| json!({"hook_event_name":"Stop","session_id":"root","session_usage":usage});
+    for invalid in [
+        Value::Null,
+        json!("bad"),
+        json!({}),
+        json!({"total_tokens":-1}),
+        json!({"total_tokens":1.5}),
+        json!({"input_tokens":u64::MAX,"output_tokens":1}),
+        json!({"input_tokens":2,"output_tokens":1,"total_tokens":4}),
+        json!({"input_tokens":2,"output_tokens":1,"cached_input_tokens":3}),
+        json!({"input_tokens":2,"output_tokens":1,"reasoning_tokens":2}),
+    ] {
+        let flat = stop(invalid);
+        assert_eq!(round_trip(&flat), flat);
+        for hook in [
+            model(&flat),
+            AgentHook::from_json(&flat.to_string()).unwrap(),
+        ] {
+            assert_eq!(hook.state_for("demo-agent"), Some(crate::AgentState::Idle));
+            assert!(hook.session_usage().is_none());
+        }
+    }
+    for cost in [
+        json!({"micros":1,"currency":"usd","estimated":true}),
+        json!({"micros":1,"currency":"USD"}),
+        json!({"micros":1,"currency":"USD","estimated":true,"unit":"cents"}),
+    ] {
+        let hook = model(&stop(json!({"total_tokens":7,"cost":cost})));
+        let usage = hook.session_usage().unwrap();
+        assert_eq!(usage.total_tokens, 7);
+        assert!(usage.cost.is_none());
+    }
+    for cost in ["-1", "0.5", "1e400", "18446744073709551616", r#""1""#] {
+        let raw = format!(
+            r#"{{"hook_event_name":"Stop","session_id":"s","session_usage":{{"total_tokens":0,"cost":{{"micros":{cost},"currency":"USD","estimated":false}}}}}}"#
+        );
+        let hook = AgentHook::from_json(&raw).unwrap();
+        assert_eq!(hook.state_for("demo-agent"), Some(crate::AgentState::Idle));
+        let usage = hook.session_usage().unwrap();
+        assert_eq!(usage.total_tokens, 0);
+        assert_eq!(usage.input_tokens, None);
+        assert_eq!(usage.cost, None);
+    }
+}
+
+#[test]
+fn session_usage_requires_a_root_and_preserves_explicit_zero() {
+    let usage = json!({"input_tokens":2,"output_tokens":0,"cached_input_tokens":1,"reasoning_tokens":0,
+        "cost":{"micros":0,"currency":"USD","estimated":false}});
+    let mut flat = json!({"hook_event_name":"Stop","session_usage":usage});
+    assert!(model(&flat).session_usage().is_none());
+    flat["session_id"] = json!("root");
+    let hook = model(&flat);
+    let report = hook.session_usage().unwrap();
+    let from_value: AgentHook = serde_json::from_value(flat.clone()).unwrap();
+    assert_eq!(from_value.session_usage(), Some(report));
+    assert_eq!(report.total_tokens, 2);
+    assert_eq!(report.output_tokens, Some(0));
+    assert_eq!(report.cost.as_ref().unwrap().micros, 0);
+    assert_eq!(hook.pruned_to(0).session_usage(), Some(report));
+    assert_eq!(hook.canonical().session_usage(), Some(report));
+    for patch in [
+        json!({"agent_id":"worker"}),
+        json!({"hook_event_name":"SubagentStop"}),
+        json!({"session_id":" "}),
+    ] {
+        let mut worker = flat.clone();
+        worker
+            .as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+        assert!(AgentHook::from_json(&worker.to_string())
+            .unwrap()
+            .session_usage()
+            .is_none());
     }
 }

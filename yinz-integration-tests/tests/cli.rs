@@ -1751,3 +1751,75 @@ fn a_new_tabs_initial_command_uses_the_server_templates_subdirectory() {
     assert_eq!(command.cwd, Some("/project/source".into()));
     yinz.quit();
 }
+
+#[test]
+fn session_usage_from_manifest_hook_stdin() {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    use yinz_types::agent::{AgentEvent, AgentState};
+    let example = include_str!("../../docs/AGENT_CLI.md")
+        .split_once("yinz action agent-report --hook-json --kind demo-agent <<'JSON'\n")
+        .unwrap()
+        .1
+        .split_once("\nJSON")
+        .unwrap()
+        .0;
+    let binary =
+        std::env::var_os("YINZ_TEST_WORKER_BINARY").expect("run via cargo x integration-test");
+    let dir = tempfile::tempdir().unwrap();
+    let mut yinz = TestRunner::new(TERMINAL_SIZE)
+        .with_config_dir(dir.path().to_owned())
+        .start();
+    let terminal = claim_first_terminal_and_wait_for_prompt(&yinz);
+    let events = yinz.stream_events(&["agent_event", "pane_update"]);
+    events.wait_for_event("PaneUpdate");
+    let mut child = Command::new(binary)
+        .args(["--session", yinz.session_name(), "--config-dir"])
+        .arg(dir.path())
+        .args([
+            "action",
+            "agent-report",
+            "--hook-json",
+            "--kind",
+            "demo-agent",
+            "--pane-id",
+            &format!("terminal_{}", terminal.terminal_id()),
+        ])
+        .env_remove("YINZ_PANE_REF")
+        .env_remove("YINZ_PANE_ID")
+        .env_remove("YINZ_REMOTE_PANE_TOKEN")
+        .env_remove("YINZ_REMOTE_CONTROL_SOCKET")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(example.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+    events.wait_for_event("AgentEvent");
+    let (_, streamed) = events
+        .streamed_events()
+        .into_iter()
+        .find(|(kind, _)| kind == "AgentEvent")
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_str(&streamed).unwrap();
+    let event: AgentEvent = serde_json::from_value(json["AgentEvent"].clone()).unwrap();
+    assert_eq!(event.kind, "demo-agent");
+    assert_eq!(event.session_id.as_deref(), Some("demo-42"));
+    assert_eq!(event.state, Some(AgentState::Idle));
+    let usage = event.session_usage().unwrap();
+    assert_eq!(usage.total_tokens, 150);
+    assert_eq!(usage.cached_input_tokens, Some(80));
+    assert_eq!(usage.reasoning_tokens, Some(10));
+    let cost = usage.cost.unwrap();
+    assert_eq!(
+        (cost.micros, cost.currency.as_str(), cost.estimated),
+        (12500, "USD", true)
+    );
+    yinz.quit();
+}

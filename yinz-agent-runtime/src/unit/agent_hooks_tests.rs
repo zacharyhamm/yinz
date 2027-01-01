@@ -1444,3 +1444,46 @@ fn codex_incremental_expired_budget_preserves_permission_and_retry_position() {
     let native = AgentHook::from_json(&reports[1]).unwrap();
     assert_eq!(native.approvals_reviewer(), Some("auto_review"));
 }
+
+#[test]
+fn session_usage_survives_forwarding_and_broadcast_pruning() {
+    for prose in ["ok".into(), "雪".repeat(OVERSIZE_CHARS)] {
+        let raw = json!({"hook_event_name":"Stop","session_id":"root",
+            "last_assistant_message":prose,"session_usage":{"total_tokens":42}})
+        .to_string();
+        let forwarded = prune_for_forward("demo-agent", raw).unwrap();
+        assert!(forwarded.len() <= HOOK_BROADCAST_MAX_BYTES);
+        let (hook, raw) = parse_hook_event("demo-agent", forwarded).unwrap();
+        let actions = hook_report_actions(
+            "demo-agent",
+            yinz_types::data::PaneId::Terminal(yinz_types::internal_ids::TerminalId::new(7)),
+            &hook,
+            raw,
+        );
+        let [Action::SetPaneAgent { .. }, Action::AgentEvent(event)] = &actions[..] else {
+            panic!("{actions:?}")
+        };
+        assert_eq!(event.state, Some(AgentState::Idle));
+        assert_eq!(event.session_usage().unwrap().total_tokens, 42);
+        let mut mismatched = event.clone();
+        mismatched.session_id = Some("other".into());
+        assert!(mismatched.session_usage().is_none());
+    }
+}
+
+#[test]
+fn session_usage_extreme_price_does_not_block_stop() {
+    let raw = r#"{"hook_event_name":"Stop","session_id":"root","extra":true,"session_usage":{"total_tokens":7,"cost":{"micros":1e400,"currency":"USD","estimated":true}}}"#;
+    let (hook, forwarded) = parse_hook_event("demo-agent", raw.into()).unwrap();
+    assert_eq!(hook.state_for("demo-agent"), Some(AgentState::Idle));
+    assert_eq!(hook.session_usage().unwrap().total_tokens, 7);
+    assert!(hook.session_usage().unwrap().cost.is_none());
+    assert_eq!(
+        serde_json::from_str::<Value>(&forwarded).unwrap()["extra"],
+        true
+    );
+    assert_eq!(
+        AgentHook::from_json(&forwarded).unwrap().session_usage(),
+        hook.session_usage()
+    );
+}

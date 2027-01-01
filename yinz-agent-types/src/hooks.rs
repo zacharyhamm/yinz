@@ -193,6 +193,15 @@ pub struct AgentEvent {
 }
 
 impl AgentEvent {
+    /// Read the cumulative root snapshot from the existing v1 raw hook field.
+    pub fn session_usage(&self) -> Option<super::SessionUsage> {
+        let hook = AgentHook::from_json(&self.raw).ok()?;
+        if hook.session_id() != self.session_id.as_deref()? || hook.hook_event_name() != self.hook {
+            return None;
+        }
+        hook.session_usage().cloned()
+    }
+
     /// Read `event` the way the record is read - one reading, so a plugin and the pane's
     /// record cannot disagree about what the event meant - and keep `json` as it arrived.
     pub fn from_hook(
@@ -797,6 +806,14 @@ impl AgentHook {
         )
     }
 
+    /// Only the root conversation can replace its cumulative usage.
+    pub fn session_usage(&self) -> Option<&super::SessionUsage> {
+        if self.is_worker() || self.session_id().trim().is_empty() {
+            return None;
+        }
+        self.envelope.session_usage.get()?.parsed().as_ref()
+    }
+
     /// A hook fired inside a subagent, or a subagent starting or stopping.
     pub fn is_worker(&self) -> bool {
         worker(self.hook_event_name(), self.agent_id())
@@ -874,6 +891,7 @@ impl AgentHook {
                     super::background::BackgroundReport::bounded,
                 ),
                 composer: rebuilt(&self.envelope.composer, Clone::clone),
+                session_usage: rebuilt(&self.envelope.session_usage, Clone::clone),
                 ..self.envelope.clone()
             },
             tool: self.tool.as_ref().and_then(|tool| {
