@@ -1957,6 +1957,20 @@ pub(super) fn session_wait_started() {
     }
 }
 
+fn router_socket() -> (
+    interprocess::local_socket::Stream,
+    IpcReceiverWithContext<ClientToServerMsg>,
+) {
+    use interprocess::local_socket::traits::Listener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("router.sock");
+    let listener = yinz_ipc::consts::ipc_bind(&path).unwrap();
+    let client = yinz_ipc::consts::ipc_connect(&path).unwrap();
+    let receiver = IpcReceiverWithContext::new(listener.accept().unwrap());
+    (client, receiver)
+}
+
 /// Routes `messages` from one client on this thread, until the client leaves.
 fn route_messages(
     session: &Arc<RwLock<Option<SessionMetaData>>>,
@@ -1966,15 +1980,10 @@ fn route_messages(
     client_id: ClientId,
     messages: Vec<ClientToServerMsg>,
 ) {
-    use interprocess::local_socket::{prelude::*, GenericFilePath, ListenerOptions};
     use yinz_ipc::ipc::IpcSenderWithContext;
 
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("router.sock");
-    let name = || path.as_path().to_fs_name::<GenericFilePath>().unwrap();
-    let listener = ListenerOptions::new().name(name()).create_sync().unwrap();
-    let mut sender =
-        IpcSenderWithContext::<ClientToServerMsg>::new(LocalSocketStream::connect(name()).unwrap());
+    let (client, receiver) = router_socket();
+    let mut sender = IpcSenderWithContext::<ClientToServerMsg>::new(client);
     for message in messages
         .into_iter()
         .chain([ClientToServerMsg::ClientExited])
@@ -1986,7 +1995,7 @@ fn route_messages(
         state.clone(),
         Box::new(os.clone()),
         to_server.clone(),
-        IpcReceiverWithContext::new(listener.accept().unwrap()),
+        receiver,
         client_id,
         Duration::from_secs(5),
     )
@@ -2038,6 +2047,156 @@ fn sent_to(os: &CapturingOs, client_id: ClientId) -> Vec<ServerToClientMsg> {
         .get(&client_id)
         .cloned()
         .unwrap_or_default()
+}
+
+// The router has returned and is the only producer in these tests.
+fn assert_only_removal(receiver: &Receiver<(ServerInstruction, ErrorContext)>, client: ClientId) {
+    assert!(matches!(
+        receiver.try_recv().unwrap().0,
+        ServerInstruction::RemoveClient(id) if id == client
+    ));
+    assert!(receiver.is_empty());
+}
+
+#[test]
+fn a_failed_reply_disconnects_only_its_client() {
+    let (session, threads) = paused_session();
+    let session = Arc::new(RwLock::new(Some(session)));
+    let state = Arc::new(RwLock::new(SessionState::new()));
+    let os = CapturingOs {
+        fail_client: Some(CLIENT_1),
+        ..Default::default()
+    };
+    let route = |client, messages| {
+        route_messages(&session, &state, &os, &threads.to_server, client, messages);
+        assert_only_removal(&threads.server_receiver, client);
+    };
+    route(
+        CLIENT_1,
+        vec![
+            ClientToServerMsg::QuerySessionRun,
+            ClientToServerMsg::SignalQuit,
+        ],
+    );
+    route(CLIENT_99, vec![ClientToServerMsg::QuerySessionRun]);
+    assert!(matches!(
+        sent_to(&os, CLIENT_99).as_slice(),
+        [
+            ServerToClientMsg::SessionRun(_),
+            ServerToClientMsg::UnblockInputThread
+        ]
+    ));
+}
+
+#[test]
+fn output_sealed_during_a_reply_still_allows_the_drain_ack() {
+    let os = CapturingOs::default();
+    let refused = os.refused.clone();
+    let shutdown = channels::Shutdown::default();
+    let (server, receiver) = channels::unbounded();
+    let to_server = shutdown.sender(server);
+    // Seal after the drain check, then end the startup wait so the router replies.
+    on_session_wait(1, move || {
+        *refused.lock() = Some((CLIENT_1, 1, Instant::now()));
+        shutdown.begin();
+    });
+    route_messages(
+        &Arc::new(RwLock::new(None)),
+        &Arc::new(RwLock::new(SessionState::new())),
+        &os,
+        &to_server,
+        CLIENT_1,
+        vec![
+            early_plugin_request(),
+            ClientToServerMsg::RenderFrameAck { seq: 1 },
+        ],
+    );
+    assert!(os.refused.lock().is_some());
+    assert!(sent_to(&os, CLIENT_1).is_empty());
+    assert!(matches!(
+        receiver.try_recv().unwrap().0,
+        ServerInstruction::NativeFrameAck(CLIENT_1, 1)
+    ));
+    assert_only_removal(&receiver, CLIENT_1);
+}
+
+#[test]
+fn a_closed_server_queue_ends_the_route_without_an_error_exit() {
+    let (session, threads) = paused_session();
+    drop(threads.server_receiver);
+    let os = CapturingOs::default();
+    route_messages(
+        &Arc::new(RwLock::new(Some(session))),
+        &Arc::new(RwLock::new(SessionState::new())),
+        &os,
+        &threads.to_server,
+        CLIENT_1,
+        vec![
+            ClientToServerMsg::SignalQuit,
+            ClientToServerMsg::QuerySessionRun,
+        ],
+    );
+    assert!(sent_to(&os, CLIENT_1).is_empty());
+}
+
+#[test]
+fn losing_the_screen_propagates_after_client_cleanup() {
+    use yinz_ipc::ipc::IpcSenderWithContext;
+
+    let (session, threads) = paused_session();
+    drop(threads.screen_receiver);
+    let (client, receiver) = router_socket();
+    IpcSenderWithContext::<ClientToServerMsg>::new(client)
+        .send_client_msg(ClientToServerMsg::RequestRepaint)
+        .unwrap();
+    let os = CapturingOs::default();
+    let error = route_thread_main(
+        Arc::new(RwLock::new(Some(session))),
+        Arc::new(RwLock::new(SessionState::new())),
+        Box::new(os.clone()),
+        threads.to_server,
+        receiver,
+        CLIENT_1,
+        ROUTER_TEST_TIMEOUT,
+    )
+    .unwrap_err();
+    assert!(WorkerGone::caused(&error));
+    assert!(sent_to(&os, CLIENT_1).is_empty());
+    assert_only_removal(&threads.server_receiver, CLIENT_1);
+}
+
+#[test]
+fn a_failure_before_dispatch_sends_an_error_exit_and_removes_the_client() {
+    let (session, threads) = paused_session();
+    let state = Arc::new(RwLock::new(SessionState::new()));
+    let poisoned = state.clone();
+    assert!(thread::spawn(move || {
+        let _guard = poisoned.write().unwrap();
+        panic!("poison the watcher lookup");
+    })
+    .join()
+    .is_err());
+    let (mut client, receiver) = router_socket();
+    send_raw_action(&mut client, RETIRED_ARRANGE);
+    drop(client);
+    let os = CapturingOs::default();
+    route_thread_main(
+        Arc::new(RwLock::new(Some(session))),
+        state,
+        Box::new(os.clone()),
+        threads.to_server,
+        receiver,
+        CLIENT_1,
+        ROUTER_TEST_TIMEOUT,
+    )
+    .unwrap();
+    assert!(matches!(
+        sent_to(&os, CLIENT_1).as_slice(),
+        [ServerToClientMsg::Exit {
+            exit_reason: ExitReason::Error(_)
+        }]
+    ));
+    assert_only_removal(&threads.server_receiver, CLIENT_1);
 }
 
 #[test]

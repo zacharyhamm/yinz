@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::{Arc, RwLock};
 use tokio::sync::oneshot;
 
-use crate::thread_bus::ThreadSenders;
+use crate::thread_bus::{ThreadSenders, WorkerGone};
 use crate::{
     os_input_output::ServerOsApi,
     panes::PaneId,
@@ -12,7 +12,11 @@ use crate::{
 };
 use std::thread;
 use std::time::{Duration, Instant};
-use yinz_runtime::{channels::SenderWithContext, errors::prelude::*};
+use yinz_runtime::{
+    channels::{SendError, SenderWithContext},
+    errors::prelude::*,
+};
+use yinz_types::diagnostics::ErrorContext;
 use yinz_types::keys::{BareKey, KeyModifier, KeyWithModifier};
 use {
     yinz_ipc::ipc::ClientToServerMsg,
@@ -586,6 +590,12 @@ pub(crate) fn route_thread_main(
     // burst of chords - see `should_report_inferred_modifiers`.
     let mut last_inferred_modifiers: Option<(BTreeSet<KeyModifier>, Instant)> = None;
     let err_context = || format!("failed to handle instruction for client {client_id}");
+    let output_sealed = |error: &anyError| {
+        matches!(
+            error.downcast_ref::<YinzError>(),
+            Some(YinzError::NativeOutputSealed { .. })
+        )
+    };
     let mut seen_cli_pipes = HashSet::new();
     let mut consecutive_malformed_messages_received = 0;
     let mut handled_inputs: u64 = 0;
@@ -608,7 +618,7 @@ pub(crate) fn route_thread_main(
         .with_context(|| format!("failed to bound the first read from client {client_id}"))
         .non_fatal();
     let opening_deadline = Instant::now() + first_message_timeout;
-    'route_loop: loop {
+    let failure = 'route_loop: loop {
         let received = match receiver
             .recv_attachment_request((!received_first_message).then_some(opening_deadline))
         {
@@ -625,7 +635,7 @@ pub(crate) fn route_thread_main(
                     )
                     .with_context(err_context)
                     .non_fatal();
-                break 'route_loop;
+                break 'route_loop None;
             },
         };
         match received {
@@ -652,17 +662,20 @@ pub(crate) fn route_thread_main(
                         )
                         .with_context(err_context)
                         .non_fatal();
-                    break 'route_loop;
+                    break 'route_loop None;
                 }
                 thread::sleep(MALFORMED_MESSAGE_BACKOFF);
                 if matches!(received, IpcRecv::Malformed) {
                     continue 'route_loop;
                 }
-                let is_watcher = session_state
+                let is_watcher = match session_state
                     .read()
                     .to_anyhow()
-                    .context("access routed session state")?
-                    .is_watcher(&client_id);
+                    .context("access routed session state")
+                {
+                    Ok(state) => state.is_watcher(&client_id),
+                    Err(error) => break 'route_loop Some(error),
+                };
                 if !is_watcher {
                     os_input.send_to_client(client_id, ServerToClientMsg::LogError {
                         lines: vec![match received {
@@ -685,7 +698,7 @@ pub(crate) fn route_thread_main(
                         );
                     }
                     // An already-classified socket retains its ordinary cleanup responsibility.
-                    break 'route_loop;
+                    break 'route_loop None;
                 }
                 consecutive_malformed_messages_received = 0;
                 yinz_runtime::errors::update_thread_ctx(&err_ctx);
@@ -2009,27 +2022,15 @@ pub(crate) fn route_thread_main(
                             thread::sleep(Duration::from_millis(5));
                         }
                         let is_counted_input = pending_instruction.is_counted_input();
-                        let should_break = match handle_instruction(
+                        match handle_instruction(
                             pending_instruction,
                             Some(&mut deferred_instructions),
                         ) {
-                            // This client has stopped reading, so its send queue is full. That ends
-                            // its connection. Any other error ends the server.
-                            Err(error)
-                                if matches!(
-                                    error.downcast_ref::<YinzError>(),
-                                    Some(YinzError::ClientTooSlow { .. })
-                                ) =>
-                            {
-                                Err::<(), _>(error)
-                                    .with_context(|| format!("disconnecting client {client_id}"))
-                                    .non_fatal();
-                                true
-                            },
-                            result => result?,
-                        };
-                        if should_break {
-                            break 'route_loop;
+                            Ok(true) => break 'route_loop None,
+                            Ok(false) => {},
+                            // Output can seal after the drain check. Keep reading frame ACKs.
+                            Err(error) if output_sealed(&error) => {},
+                            Err(error) => break 'route_loop Some(error),
                         }
                         // Counted here because `handle_instruction` returns early for input it
                         // refuses or consumes. It never parks an input, so each counts once.
@@ -2057,7 +2058,7 @@ pub(crate) fn route_thread_main(
                 // write an Exit to — leave, and let the cleanup below take the
                 // client out of the session.
                 log::info!("client {client_id} closed its connection");
-                break 'route_loop;
+                break 'route_loop None;
             },
             IpcRecv::Idle => {
                 if !received_first_message {
@@ -2065,7 +2066,7 @@ pub(crate) fn route_thread_main(
                         "client {client_id} connected but sent nothing within \
                          {first_message_timeout:?}; dropping the connection"
                     );
-                    break 'route_loop;
+                    break 'route_loop None;
                 }
                 continue 'route_loop;
             },
@@ -2074,11 +2075,34 @@ pub(crate) fn route_thread_main(
         // signal to the client that the action has finished processing and it can either exit (if
         // it's a cli client) or allow the user to perform another action (if it's an actively
         // connected user)
-        os_input
-            .send_to_client(client_id, ServerToClientMsg::UnblockInputThread)
-            .with_context(err_context)
-            .non_fatal();
-    }
+        if let Err(error) =
+            os_input.send_to_client(client_id, ServerToClientMsg::UnblockInputThread)
+            && !output_sealed(&error)
+        {
+            Err::<(), _>(error).with_context(err_context).non_fatal();
+        }
+    };
+    let result = match failure {
+        None => Ok(()),
+        Some(error) if WorkerGone::caused(&error) => Err(error),
+        // The main loop has already gone away.
+        Some(error) if error.is::<SendError<(ServerInstruction, ErrorContext)>>() => Ok(()),
+        Some(error) => {
+            Err::<(), _>(error)
+                .with_context(|| format!("disconnecting client {client_id}"))
+                .non_fatal();
+            os_input
+                .send_to_client(
+                    client_id,
+                    ServerToClientMsg::Exit {
+                        exit_reason: ExitReason::Error("Failed to process client request.".into()),
+                    },
+                )
+                .with_context(err_context)
+                .non_fatal();
+            Ok(())
+        },
+    };
     // One removal per route, queued after everything the route sent.
     session_data
         .write()
@@ -2094,7 +2118,7 @@ pub(crate) fn route_thread_main(
         .send(ServerInstruction::RemoveClient(client_id))
         .with_context(err_context)
         .non_fatal();
-    Ok(())
+    result
 }
 
 #[cfg(test)]
