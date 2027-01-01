@@ -28,7 +28,7 @@ use vte;
 use yinz_runtime::errors::prelude::*;
 use yinz_runtime::shared::make_terminal_title;
 use yinz_types::agent::control::TerminalFrame;
-use yinz_types::agent::{AgentInfo, AgentSettings, AgentSource, AgentState};
+use yinz_types::agent::{AgentInfo, AgentSettings, AgentSource, AgentState, SessionUsage};
 use yinz_types::animation::Easing;
 use yinz_types::data::PaneContents;
 use yinz_types::data::AGENT_PANE_CONTEXT;
@@ -275,6 +275,7 @@ pub struct TerminalPane {
     agent_start_cwd: Option<String>,
     launch_settings: AgentSettings,
     agent_settings: AgentSettings,
+    session_usage: Option<SessionUsage>,
     last_hook_at_ms: Option<i64>,
     pending_agent_escape_clients: HashSet<ClientId>,
     frame: HashMap<ClientId, PaneFrame>,
@@ -528,6 +529,7 @@ impl TerminalPaneOps for TerminalPane {
     }
 
     fn set_launch_command(&mut self, command: RunCommand, settings: AgentSettings) {
+        self.session_usage = None;
         self.invoked_with = Some(Run::Command(command));
         self.set_agent_info(agent_from_run(self.invoked_with.as_ref()));
         self.set_launch_settings(settings);
@@ -557,6 +559,7 @@ impl TerminalPaneOps for TerminalPane {
     }
     fn hold(&mut self, exit_status: Option<i32>, is_first_run: bool, mut run_command: RunCommand) {
         self.web_terminal = None;
+        self.session_usage = None;
         // Exit notifications travel separately from PTY bytes and can precede the
         // final provider output. Let the ordered end event reset the grid palette;
         // respawn also resets it before accepting a new process's output.
@@ -763,6 +766,7 @@ impl TerminalPaneOps for TerminalPane {
         })
     }
     fn clear_agent_session_id(&mut self) {
+        self.session_usage = None;
         self.agent_settings.clone_from(&self.launch_settings);
         self.last_hook_at_ms = None;
         self.last_agent_session_id = None;
@@ -793,6 +797,7 @@ impl TerminalPaneOps for TerminalPane {
         {
             self.web_terminal = None;
             self.last_hook_at_ms = None;
+            self.session_usage = None;
             if !AgentInfo::binds_session(self.agent.as_ref(), agent.as_ref()) {
                 self.agent_settings.clone_from(&self.launch_settings);
             }
@@ -801,6 +806,9 @@ impl TerminalPaneOps for TerminalPane {
             }
         }
         if let Some(agent) = &agent {
+            if agent.state == AgentState::Exited {
+                self.session_usage = None;
+            }
             if self.last_agent_kind.as_deref() != Some(agent.kind.as_str()) {
                 self.set_launch_settings(AgentSettings::default());
                 self.last_agent_session_id = None;
@@ -851,6 +859,21 @@ impl TerminalPaneOps for TerminalPane {
     fn set_launch_settings(&mut self, settings: AgentSettings) {
         self.agent_settings.clone_from(&settings);
         self.launch_settings = settings;
+    }
+    fn session_usage(&self) -> Option<&SessionUsage> {
+        self.session_usage.as_ref()
+    }
+    fn set_session_usage(&mut self, usage: Option<SessionUsage>) {
+        self.session_usage = usage.filter(|_| {
+            !self.is_held()
+                && self.agent.as_ref().is_some_and(|agent| {
+                    agent.state != AgentState::Exited
+                        && agent
+                            .session_id
+                            .as_ref()
+                            .is_some_and(|id| !id.trim().is_empty())
+                })
+        });
     }
     fn agent_settings(&self) -> &AgentSettings {
         &self.agent_settings
@@ -2750,6 +2773,7 @@ impl TerminalPane {
             last_agent_kind: agent.as_ref().map(|agent| agent.kind.clone()),
             last_agent_cwd: agent.as_ref().and_then(|agent| agent.cwd.clone()),
             agent_settings: launch_settings.clone(),
+            session_usage: None,
             launch_settings,
             last_hook_at_ms: None,
             last_agent_session_id: agent.as_ref().and_then(|agent| agent.session_id.clone()),
@@ -2975,6 +2999,7 @@ impl TerminalPane {
             .map(|_| AdjustedInput::ReRunCommandInThisPane)
     }
     fn reset_for_new_process(&mut self, keep_scrollback: bool) {
+        self.session_usage = None;
         // A new process starts a new byte stream, even when it inherits history.
         self.vte_parser = vte::Parser::new();
         self.parser_boundary = Default::default();

@@ -2,7 +2,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
 pub struct SessionUsage {
     pub total_tokens: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -19,7 +20,8 @@ pub struct SessionUsage {
     pub cost: Option<SessionCost>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionCost {
     /// Millionths of the named currency.
@@ -42,6 +44,14 @@ struct Counts {
 struct Pricing<'a> {
     #[serde(borrow)]
     cost: Option<&'a RawValue>,
+}
+
+impl<'de> Deserialize<'de> for SessionUsage {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Self::parse(&value.to_string())
+            .ok_or_else(|| serde::de::Error::custom("invalid session usage"))
+    }
 }
 
 impl SessionUsage {

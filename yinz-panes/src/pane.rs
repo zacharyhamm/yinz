@@ -22,7 +22,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 use yinz_ipc::nested_session::NestedSessionMessage;
 use yinz_runtime::errors::prelude::*;
-use yinz_types::agent::{AgentInfo, AgentSettings};
+use yinz_types::agent::{AgentInfo, AgentSettings, SessionUsage};
 use yinz_types::data::{
     InputMode, PaletteColor, PaneContents, PaneInfo, PaneInfoFocus, PaneInfoGeometry, PaneInfoRect,
     RegexHighlight,
@@ -378,6 +378,8 @@ pub trait TerminalPaneOps: TerminalPaneIo {
     fn set_detected_agent(&mut self, detected: bool);
     fn launch_settings(&self) -> &AgentSettings;
     fn set_launch_settings(&mut self, settings: AgentSettings);
+    fn session_usage(&self) -> Option<&SessionUsage>;
+    fn set_session_usage(&mut self, usage: Option<SessionUsage>);
     fn agent_settings(&self) -> &AgentSettings;
     fn update_agent_settings(&mut self, settings: &AgentSettings);
     fn last_hook_at_ms(&self) -> Option<i64>;
@@ -1278,6 +1280,7 @@ pub fn pane_info_for_pane(
         pane_info.process.last_hook_at_ms = terminal.last_hook_at_ms();
         pane_info.process.agent = terminal.agent_info().cloned();
         if pane_info.process.agent.is_some() {
+            pane_info.process.session_usage = terminal.session_usage().cloned();
             pane_info.process.agent_settings = terminal.agent_settings().clone();
         }
         pane_info.process.program_status = terminal.program_status();

@@ -461,6 +461,10 @@ pub struct HistoryHeader {
 }
 
 impl HistoryHeader {
+    pub fn session_usage(&self) -> Option<&yinz_types::agent::SessionUsage> {
+        self.live.as_ref()?.process.session_usage.as_ref()
+    }
+
     pub fn settings(&self) -> &AgentSettings {
         self.live
             .as_ref()

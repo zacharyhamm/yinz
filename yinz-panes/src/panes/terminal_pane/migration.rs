@@ -38,6 +38,8 @@ struct Snapshot {
     launch_settings: AgentSettings,
     #[serde(default)]
     agent_settings: AgentSettings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_usage: Option<SessionUsage>,
     last_hook_at_ms: Option<i64>,
     borderless: bool,
     exclude_from_sync: bool,
@@ -107,6 +109,7 @@ impl TerminalPane {
             agent_start_cwd: self.agent_start_cwd.clone(),
             launch_settings: self.launch_settings.clone(),
             agent_settings: self.agent_settings.clone(),
+            session_usage: self.session_usage.clone(),
             last_hook_at_ms: self.last_hook_at_ms,
             borderless: self.borderless,
             exclude_from_sync: self.exclude_from_sync,
@@ -188,6 +191,7 @@ impl TerminalPane {
         self.exclude_from_sync = state.exclude_from_sync;
         self.search_term = state.search_term;
         self.is_held = state.is_held;
+        self.set_session_usage(state.session_usage);
         self.suspended = state.suspended;
         self.banner = state.banner;
         self.has_bell_notification = state.has_bell_notification;

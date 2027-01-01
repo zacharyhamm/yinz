@@ -4775,6 +4775,16 @@
             }
           ]
         },
+        "session_usage": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SessionUsage"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "submissions": {
           "items": {
             "$ref": "#/definitions/Submission"
@@ -14681,6 +14691,16 @@
           "type": [
             "string",
             "null"
+          ]
+        },
+        "session_usage": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SessionUsage"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "target": {
@@ -27686,6 +27706,29 @@
       ],
       "type": "object"
     },
+    "SessionCost": {
+      "additionalProperties": false,
+      "properties": {
+        "currency": {
+          "type": "string"
+        },
+        "estimated": {
+          "type": "boolean"
+        },
+        "micros": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "micros",
+        "currency",
+        "estimated"
+      ],
+      "type": "object"
+    },
     "SessionDestination": {
       "oneOf": [
         {
@@ -27895,6 +27938,67 @@
     },
     "SessionName": {
       "type": "string"
+    },
+    "SessionUsage": {
+      "additionalProperties": false,
+      "properties": {
+        "cached_input_tokens": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "cost": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SessionCost"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "input_tokens": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "output_tokens": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "reasoning_tokens": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "total_tokens": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "total_tokens"
+      ],
+      "type": "object"
     },
     "SignedUnixMillis": {
       "format": "int64",

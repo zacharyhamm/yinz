@@ -206,6 +206,8 @@ impl yinz_agent_control::controller::dispatch::AgentSession for Screen {
         pane: PaneId,
         at: Option<i64>,
         settings: yinz_types::agent::AgentSettings,
+        usage: Option<&yinz_types::agent::SessionUsage>,
+        reset: bool,
     ) {
         self.with_pane(pane, |p| {
             if let Some(term) = p.terminal_mut() {
@@ -213,6 +215,17 @@ impl yinz_agent_control::controller::dispatch::AgentSession for Screen {
                     term.set_last_hook_at_ms(at);
                 }
                 term.update_agent_settings(&settings);
+                if reset {
+                    term.set_session_usage(None);
+                }
+                // A delayed cumulative report cannot roll the conversation back.
+                if let Some(usage) = usage
+                    && term
+                        .session_usage()
+                        .is_none_or(|old| old.total_tokens <= usage.total_tokens)
+                {
+                    term.set_session_usage(Some(usage.clone()));
+                }
             }
         });
     }

@@ -1181,3 +1181,32 @@ fn wide_bar_keeps_actions_beyond_one_palette_reply() {
     s.frame(A, 1, 80);
     s.bar.verify().unwrap();
 }
+
+#[test]
+fn session_usage_refreshes_without_quota_and_clears_on_replacement() {
+    let mut status = Status::new(false);
+    status.tab();
+    let mut pane = yinz_types::data::PaneInfo {
+        id: PaneId::from_legacy(7, false),
+        ..Default::default()
+    };
+    pane.focus.is_focused = true;
+    for (session, usage) in [
+        (
+            "one",
+            json!({"total_tokens":10,"cost":{"micros":50,"currency":"USD","estimated":false}}),
+        ),
+        ("one", json!({"total_tokens":20})),
+        ("two", Value::Null),
+    ] {
+        pane.process.agent = Some(serde_json::from_value(json!({"kind":"demo-agent","state":yinz_types::agent::AgentState::Busy,"session_id":session})).unwrap());
+        pane.process.session_usage = serde_json::from_value(usage).unwrap();
+        let update = json!({"PaneUpdate":{"panes":{"0":[pane]}}});
+        assert!(status.event(update.clone()));
+        assert_eq!(
+            status.bar.plugin().views[&(1, None)].session_usage,
+            pane.process.session_usage
+        );
+        assert!(!status.event(update));
+    }
+}

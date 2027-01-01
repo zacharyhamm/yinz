@@ -24543,3 +24543,101 @@ fn a_dialog_answer_is_recorded_beside_an_unacknowledged_steer() {
 
 #[path = "agent_mid_turn_providers.rs"]
 mod mid_turn_providers;
+
+#[test]
+fn session_usage_tracks_only_the_live_plugin_conversation() {
+    const KIND: &str = "demo-agent";
+    let (mut screen, _messages, _writes) = setup(KIND);
+    let (sender, plugins) = channels::unbounded();
+    screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(sender));
+    screen.core.cli_event_subscribers_present = true;
+    let start = |id| with_fields(&hook("SessionStart"), json!({"session_id":id}));
+    report_kind(&mut screen, KIND, start("one"));
+    let other = TerminalId::new(1);
+    let second = with_fields(&start("two"), json!({"session_usage":{"total_tokens":99}}));
+    let HookOutcome::Reported(agent) = hook_outcome(KIND, &second) else {
+        panic!()
+    };
+    queue_report(
+        &mut screen,
+        other,
+        KIND,
+        second,
+        AgentReportState::Set(agent),
+    );
+    let snapshot = |screen: &Screen, pane| {
+        let local = screen.get_pane_info(pane).unwrap().process.session_usage;
+        let cached = screen.core.peer_sessions_cache[&screen.core.session_name]
+            .panes
+            .panes
+            .values()
+            .flatten()
+            .find(|p| p.id == pane)
+            .unwrap();
+        assert_eq!(local, cached.process.session_usage);
+        local
+    };
+    let usage = |total| {
+        flat_hook(
+            json!({"hook_event_name":"Usage","session_id":"one","session_usage":{"total_tokens":total}}),
+        )
+    };
+    let priced = flat_hook(
+        json!({"hook_event_name":"Usage","session_id":"one","session_usage":{
+        "total_tokens":10,"cost":{"micros":50,"currency":"USD","estimated":false}}}),
+    );
+    let before = screen.get_pane_info(PANE).unwrap().process.agent;
+    report_kind(&mut screen, KIND, priced.clone());
+    assert_eq!(snapshot(&screen, PANE).unwrap().cost.unwrap().micros, 50);
+    report_kind(&mut screen, KIND, usage(20));
+    assert_eq!(screen.get_pane_info(PANE).unwrap().process.agent, before);
+    let expected = usage(20).session_usage().cloned();
+    assert!(expected.is_some());
+    for event in [
+        usage(20),
+        priced,
+        with_fields(&usage(30), json!({"agent_id":"child"})),
+        with_fields(&usage(40), json!({"session_id":"two"})),
+        with_fields(&usage(50), json!({"archive_only":true})),
+        with_fields(&hook("UserPromptSubmit"), json!({"session_id":"one"})),
+        with_fields(&start("one"), json!({"source":"compact"})),
+        with_fields(&start("one"), json!({"source":"resume"})),
+    ] {
+        report_kind(&mut screen, KIND, event);
+        assert_eq!(snapshot(&screen, PANE), expected);
+    }
+    report_kind(&mut screen, KIND, start("replacement"));
+    report_kind(&mut screen, KIND, usage(60));
+    assert!(snapshot(&screen, PANE).is_none());
+    assert_eq!(
+        snapshot(&screen, PaneId::Terminal(other))
+            .unwrap()
+            .total_tokens,
+        99
+    );
+    let mut published = vec![];
+    for (instruction, _) in plugins.try_iter() {
+        if let crate::plugins::PluginInstruction::Update(updates) = instruction {
+            for (_, _, event) in updates {
+                if let yinz_types::data::Event::PaneUpdate(manifest) = event {
+                    let pane = manifest
+                        .panes
+                        .values()
+                        .flatten()
+                        .find(|p| p.id == PANE)
+                        .unwrap();
+                    published.push(pane.process.session_usage.as_ref().map(|u| u.total_tokens));
+                }
+            }
+        }
+    }
+    published.dedup();
+    assert_eq!(published, [None, Some(10), Some(20), None]);
+
+    report_kind(&mut screen, KIND, start("one"));
+    report_kind(&mut screen, KIND, usage(5));
+    assert_eq!(snapshot(&screen, PANE).unwrap().total_tokens, 5);
+    let clear = with_fields(&start("one"), json!({"source":"clear"}));
+    report_kind(&mut screen, KIND, clear);
+    assert!(snapshot(&screen, PANE).is_none());
+}

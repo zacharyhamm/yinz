@@ -18,6 +18,7 @@ impl super::AgentController {
                 pane,
                 std::mem::take(&mut tracking.launch_settings),
                 &tracking.agent_settings,
+                tracking.session_usage.take(),
             );
         }
         let valid = same_agent
@@ -209,6 +210,7 @@ impl super::AgentController {
             agent_start_cwd: host.agent_start_cwd(pane),
             launch_settings: host.agent_launch_settings(pane),
             agent_settings: process.agent_settings,
+            session_usage: process.session_usage,
             input_revision: host.agent_input_revision(pane),
             lifecycle,
             dialog_input: self.agent_dialog_inputs.get(&pane).cloned(),
@@ -352,7 +354,7 @@ impl super::AgentController {
                     return None;
                 }
                 if cleared && !launch_settings.is_empty() {
-                    host.restore_agent_settings(pane, launch_settings, &Default::default());
+                    host.restore_agent_settings(pane, launch_settings, &Default::default(), None);
                 }
                 // The pane took the folder that the agent is in now for the start. Correct that
                 // before anything saves the pane, also when the source does not know the start.

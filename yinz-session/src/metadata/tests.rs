@@ -93,6 +93,7 @@ fn serialize_and_deserialize_session_info_with_data() {
                 last_agent_session_id: None,
                 process_serial: None,
                 agent_settings: Default::default(),
+                session_usage: None,
                 last_hook_at_ms: None,
                 is_held: false,
                 terminal_command: Some("foo".to_owned()),
@@ -144,6 +145,7 @@ fn serialize_and_deserialize_session_info_with_data() {
                 last_agent_session_id: None,
                 process_serial: None,
                 agent_settings: Default::default(),
+                session_usage: None,
                 last_hook_at_ms: None,
                 is_held: false,
                 terminal_command: None,
@@ -450,6 +452,8 @@ fn pane_hook_recency_survives_peer_metadata_and_is_optional_for_old_peers() {
             process: PaneInfoProcess {
                 process_serial: Some(42),
                 last_hook_at_ms: stamp,
+                session_usage: stamp
+                    .map(|_| serde_json::from_str(r#"{"total_tokens":42}"#).unwrap()),
                 agent_settings: yinz_types::agent::AgentSettings::new(
                     stamp.map(|_| "sonnet"),
                     stamp.map(|_| "max"),

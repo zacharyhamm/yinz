@@ -529,7 +529,13 @@ fn warp_tracking_preserves_launch_defaults_and_current_agent_settings() {
     use yinz_types::agent::AgentSettings;
     for path in ["pane", "tab", "companion"] {
         let (mut source, _held1, _held2) = setup("codex");
-        report(&mut source, hook("SessionStart"));
+        report(
+            &mut source,
+            with_fields(
+                &hook("SessionStart"),
+                json!({"session_usage":{"total_tokens":42}}),
+            ),
+        );
         let launch = AgentSettings::new(Some("gpt-5"), Some("high"));
         let term = source
             .tab_containing_pane_mut(PANE)
@@ -541,6 +547,7 @@ fn warp_tracking_preserves_launch_defaults_and_current_agent_settings() {
 
         let (mut destination, _plugins) = adopt_tracking(&mut source, path, false, true);
         let info = destination.get_pane_info(PANE).unwrap();
+        assert_eq!(info.process.session_usage.unwrap().total_tokens, 42);
         assert_eq!(
             info.process.agent_settings.summary(),
             "gpt-5 · low",

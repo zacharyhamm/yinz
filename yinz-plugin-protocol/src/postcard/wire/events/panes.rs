@@ -99,7 +99,7 @@ view!(Process<'a> => d::PaneInfoProcess {
     host: Option<&'a str>, target: Target<'a>, agent: Option<Agent<'a>>, agent_settings: Settings<'a>,
     program_status: Programs<'a>, last_agent_session_id: Option<&'a str>, process_serial: Option<u64>,
     last_hook_at_ms: Option<i64>
-});
+} private { session_usage });
 
 // Only the top-level PaneUpdate changes between delivery revisions. Both
 // keep pane tabs on V1 and the complete session manifest on V2.

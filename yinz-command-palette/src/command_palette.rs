@@ -712,6 +712,9 @@ impl CommandPalette {
     pub fn set_agent_target_lost(&mut self, lost: bool) {
         if let Some(agent) = self.frame.agent_mut() {
             agent.target_lost = lost;
+            if lost && let Some(pane) = &mut agent.header.live {
+                pane.process.session_usage = None;
+            }
         }
     }
     pub fn agent_following(&self) -> bool {

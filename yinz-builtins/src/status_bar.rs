@@ -27,6 +27,7 @@ struct View {
     tabs: Vec<TabInfo>,
     panes: PaneManifest,
     quota_key: Option<String>,
+    session_usage: Option<yinz_plugin_sdk::types::agent::SessionUsage>,
     frame: StatusFrame,
     segments: Vec<StatusSegmentView>,
     rows: usize,
@@ -258,7 +259,10 @@ impl View {
         )
     }
 
-    fn focused_terminal(&self, host: &mut Host<'_>) -> Option<String> {
+    fn focused_terminal(
+        &self,
+        host: &mut Host<'_>,
+    ) -> Option<&yinz_plugin_sdk::types::data::PaneInfo> {
         let tab = self.tabs.iter().find(|tab| tab.active)?;
         let mut candidates = self.panes.panes.get(&tab.position)?.iter().filter(|p| {
             p.focus.is_focused
@@ -285,7 +289,17 @@ impl View {
         } else {
             first
         };
-        (!pane.is_plugin()).then(|| pane.id.legacy_parts().0.to_string())
+        (!pane.is_plugin()).then_some(pane)
+    }
+
+    fn update_focus(&mut self, host: &mut Host<'_>) -> bool {
+        let pane = self.focused_terminal(host);
+        let key = pane.map(|pane| pane.id.legacy_parts().0.to_string());
+        let usage = pane.and_then(|pane| pane.process.session_usage.clone());
+        let changed = self.session_usage != usage;
+        self.session_usage = usage;
+        self.quota_key = key;
+        changed
     }
 
     fn usage(&self, stream: &Stream) -> Option<(WeeklyUsage, bool)> {
@@ -386,14 +400,12 @@ impl View {
                 let changed = self.tabs != tabs;
                 let old = self.usage(stream);
                 self.tabs = tabs;
-                self.quota_key = self.focused_terminal(host);
-                changed || old != self.usage(stream)
+                self.update_focus(host) || changed || old != self.usage(stream)
             },
             Event::PaneUpdate(panes) => {
                 let old = self.usage(stream);
                 self.panes = panes;
-                self.quota_key = self.focused_terminal(host);
-                old != self.usage(stream)
+                self.update_focus(host) || old != self.usage(stream)
             },
             Event::ModifiersHeld { modifiers, is_live } => {
                 if modifiers.contains(&KeyModifier::Alt) {

@@ -88,6 +88,7 @@ impl AgentHost for RecordingHost {
         _pane: PaneId,
         _launch: AgentSettings,
         _current: &AgentSettings,
+        _usage: Option<yinz_types::agent::SessionUsage>,
     ) {
     }
     fn agent_start_cwd(&self, _pane: PaneId) -> Option<String> {

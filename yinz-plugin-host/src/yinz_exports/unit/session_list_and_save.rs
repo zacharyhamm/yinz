@@ -14,6 +14,7 @@ fn pane_and_session_replies_only_send_agent_settings_to_builtins() {
     use super::super::queries::pane_info_reply;
     let mut pane = yinz_types::data::PaneInfo::default();
     pane.process.agent_settings = yinz_types::agent::AgentSettings::new(Some("opus"), Some("high"));
+    pane.process.session_usage = Some(serde_json::from_str(r#"{"total_tokens":42}"#).unwrap());
     for builtin in [false, true] {
         let mut session = SessionInfo::new("live".into());
         session
@@ -42,6 +43,11 @@ fn pane_and_session_replies_only_send_agent_settings_to_builtins() {
                 .as_object_mut()
                 .unwrap()
                 .remove("agent_settings")
+                .unwrap();
+            expected
+                .as_object_mut()
+                .unwrap()
+                .remove("session_usage")
                 .unwrap();
         }
         assert_eq!(direct, expected);

@@ -18,6 +18,8 @@ pub struct AgentTrackingHandoff {
     pub launch_settings: AgentSettings,
     #[serde(default, skip_serializing_if = "AgentSettings::is_empty")]
     pub agent_settings: AgentSettings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_usage: Option<super::SessionUsage>,
     pub input_revision: u64,
     /// Consumption can be unknown even when the source composer revision is zero.
     pub input_consumed: Option<bool>,

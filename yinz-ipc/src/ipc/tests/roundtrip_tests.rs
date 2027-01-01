@@ -7206,6 +7206,7 @@ fn warp_agent_tracking_roundtrip_preserves_provider_evidence() {
             agent_start_cwd: Some("/work".into()),
             launch_settings: yinz_types::agent::AgentSettings::new(Some("opus"), Some("high")),
             agent_settings: yinz_types::agent::AgentSettings::new(Some("opus"), Some("low")),
+            session_usage: Some(serde_json::from_str(r#"{"total_tokens":42}"#).unwrap()),
             input_revision: 91,
             input_consumed: None,
             lifecycle: Some(LifecycleState {

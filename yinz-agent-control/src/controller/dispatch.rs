@@ -20,6 +20,8 @@ pub trait AgentSession {
         pane: PaneId,
         at: Option<i64>,
         settings: yinz_types::agent::AgentSettings,
+        usage: Option<&yinz_types::agent::SessionUsage>,
+        reset: bool,
     );
 }
 
@@ -386,16 +388,28 @@ pub fn apply_queued_agent_report(
                     .as_millis() as i64,
             )
         };
-        let settings = if !hook.is_worker()
+        let matches_root = !hook.is_worker()
             && current.as_ref().is_some_and(|agent| {
                 agent.kind == report.kind
                     && agent.session_id.as_deref().unwrap_or_default() == hook.session_id()
-            }) {
+            });
+        let settings = if matches_root {
             hook.settings()
         } else {
             Default::default()
         };
-        session.set_last_hook(pane_id, at, settings);
+        let matching_event = matches_root
+            && report.event.as_ref().is_some_and(|event| {
+                event.kind == report.kind
+                    && PaneId::Terminal(event.pane_id) == pane_id
+                    && event.session_id.as_deref() == Some(hook.session_id())
+                    && event.hook == hook.hook_event_name()
+            });
+        let usage = hook.session_usage().filter(|_| matching_event);
+        let reset = matching_event
+            && hook.hook_event_name() == "SessionStart"
+            && hook.source() == Some("clear");
+        session.set_last_hook(pane_id, at, settings, usage, reset);
     }
     if previous != current || hook.as_ref().is_some_and(|hook| !hook.archive_only()) {
         // Publish even identical or stateless hooks, before the corresponding AgentEvent.

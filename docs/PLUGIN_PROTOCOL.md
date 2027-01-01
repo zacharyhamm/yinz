@@ -975,6 +975,11 @@ interface PaneInfo {
   is_selectable: boolean; index_in_pane_group: Record<string, Integer>; default_fg: string | null; default_bg: string | null;
   cwd: string | null; host: string | null; target: PaneTarget; agent: AgentInfo | null;
   agent_settings?: { model: string | null; effort: string | null };
+  session_usage?: {
+    total_tokens: Integer; input_tokens?: Integer; output_tokens?: Integer;
+    cached_input_tokens?: Integer; reasoning_tokens?: Integer;
+    cost?: { micros: Integer; currency: string; estimated: boolean };
+  };
 }
 
 interface ProgramStatusView {records: ProgramStatusRecord[]; current: ProgramStatusRecord | null;}
@@ -1467,7 +1472,10 @@ paths accept absent or null `pane_tabs`, `multipane`, `display_title`,
 `last_agent_session_id`, and signed `last_hook_at_ms`. The optional
 `agent_settings` carries the main agent's model and reasoning effort. Only builtin
 SDK readers receive it in pane and session-list replies, and only when at least
-one value is known. The optional unsigned
+one value is known. The same reply restriction applies to `session_usage`,
+the latest cumulative snapshot for the live root conversation. JSON pane
+updates can carry this field. Postcard pane revisions 1 and 2 omit it.
+The optional unsigned
 `process_serial` identifies successful reruns in local session manifests. It is
 absent before the first rerun and is not stored in peer checkpoints. A populated pane-tabs
 group at either pane path or in the direct `PaneTabs` reply accepts absent or

@@ -1559,6 +1559,8 @@ pub struct PaneInfoProcess {
     pub agent: Option<AgentInfo>,
     /// Launch settings updated by reports from the main agent.
     pub agent_settings: AgentSettings,
+    /// Latest cumulative usage for the live root conversation.
+    pub session_usage: Option<crate::agent::SessionUsage>,
     /// OSC presentation only; never a correlated completion or identity proof.
     pub program_status: crate::program_status::ProgramStatusView,
     /// Last reported conversation, retained after SessionEnd until a fresh restart,
@@ -1647,6 +1649,8 @@ struct PaneInfoWire {
     agent: Option<AgentInfo>,
     #[serde(default, skip_serializing_if = "AgentSettings::is_empty")]
     agent_settings: AgentSettings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_usage: Option<crate::agent::SessionUsage>,
     #[serde(
         default,
         skip_serializing_if = "crate::program_status::ProgramStatusView::is_empty"
@@ -1698,6 +1702,7 @@ impl From<PaneInfoWire> for PaneInfo {
             target,
             agent,
             agent_settings,
+            session_usage,
             program_status,
             last_hook_at_ms,
         } = wire;
@@ -1741,6 +1746,7 @@ impl From<PaneInfoWire> for PaneInfo {
                 target,
                 agent,
                 agent_settings,
+                session_usage,
                 program_status,
                 last_agent_session_id,
                 process_serial,
@@ -1802,6 +1808,7 @@ impl From<PaneInfo> for PaneInfoWire {
                     target,
                     agent,
                     agent_settings,
+                    session_usage,
                     program_status,
                     last_agent_session_id,
                     process_serial,
@@ -1851,6 +1858,7 @@ impl From<PaneInfo> for PaneInfoWire {
             target,
             agent,
             agent_settings,
+            session_usage,
             program_status,
             last_hook_at_ms,
         }

@@ -77,6 +77,7 @@ pub(super) fn project_pane(pane: &mut PaneInfo, builtin_sdk: bool) -> bool {
     // Older v1 reply readers reject unknown fields, even inside a session list.
     if !builtin_sdk {
         pane.process.agent_settings = Default::default();
+        pane.process.session_usage = None;
     }
     for index in pane.index_in_pane_group.values_mut() {
         *index = *index as u32 as usize;

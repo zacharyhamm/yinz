@@ -6088,3 +6088,33 @@ fn a_pane_moved_to_another_session_is_painted_in_the_theme_of_that_session() {
     assert_eq!(painted("\x1b[?2026h\x1b[1;1Hone"), None);
     assert_eq!(painted("\x1b[?2026l\x1b[?2026h\x1b[1;1Htwo"), own);
 }
+
+#[test]
+fn session_usage_survives_migration_but_not_exit_or_reuse() {
+    let (mut source, command) = restored_agent("saved", "/work");
+    source.set_agent_info(Some(agent_at("saved", "/work")));
+    source.set_session_usage(Some(
+        serde_json::from_str(r#"{"total_tokens":42}"#).unwrap(),
+    ));
+    let snapshot = source.migration_state().unwrap();
+    let mut target = make_terminal_pane_for_bell();
+    target.restore_migration_state(snapshot.clone()).unwrap();
+    target.set_agent_info(Some(agent_at("saved", "/elsewhere")));
+    assert_eq!(target.session_usage().unwrap().total_tokens, 42);
+    target.hold(Some(0), false, command);
+    assert!(target.session_usage().is_none());
+    let mut held = target.migration_state().unwrap();
+    held["session_usage"] = snapshot["session_usage"].clone();
+    target.restore_migration_state(held).unwrap();
+    assert!(target.session_usage().is_none());
+    source.clear_agent_session_id();
+    assert!(source.session_usage().is_none());
+    let mut legacy = snapshot;
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("session_usage")
+        .unwrap();
+    target.restore_migration_state(legacy).unwrap();
+    assert!(target.session_usage().is_none());
+}

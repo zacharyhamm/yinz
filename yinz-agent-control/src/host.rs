@@ -134,6 +134,7 @@ pub trait AgentHost {
         pane: PaneId,
         launch: AgentSettings,
         current: &AgentSettings,
+        usage: Option<yinz_types::agent::SessionUsage>,
     );
     fn write_key(
         &mut self,

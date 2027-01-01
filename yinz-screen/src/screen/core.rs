@@ -112,6 +112,7 @@ impl AgentHost for ScreenCore {
         pane: PaneId,
         launch: AgentSettings,
         current: &AgentSettings,
+        usage: Option<yinz_types::agent::SessionUsage>,
     ) {
         if let Some(term) = self
             .tab_containing_pane_mut(pane)
@@ -119,6 +120,7 @@ impl AgentHost for ScreenCore {
         {
             term.set_launch_settings(launch);
             term.update_agent_settings(current);
+            term.set_session_usage(usage);
         }
     }
     fn agent_start_cwd(&self, pane: PaneId) -> Option<String> {
