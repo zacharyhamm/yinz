@@ -195,9 +195,9 @@ if the ID is gone.
 ## Answer a permission request
 
 Yinz grants only the permissions listed in `plugin.kdl` at load time. It answers
-requests privately without a dialog or a change to `permissions.kdl`. If a request
-includes any undeclared permission, Yinz denies the whole request and keeps the
-original grants. Review what the plugin needs before editing its `permissions`
+requests privately without a dialog. If a request includes any undeclared
+permission, Yinz denies the whole request and keeps the original grants.
+Review what the plugin needs before editing its `permissions`
 declaration, for example `permissions "ReadApplicationState"`. Then reload the
 plugin with `yinz plugins reload file:tools` using your plugin's location.
 
@@ -464,7 +464,7 @@ and `CommandReplies` in `yinz plugins docs schema`.
 | `RunAction` | Its result also arrives by event. `yinz action` runs actions from the CLI. |
 | `ExecCmd` | It reports success even if nothing runs. Use the shell. |
 | Commands that open a pane near or in place of the plugin | `host-command` has no pane. |
-| `GrantPluginPermissions` | Manifest grants are fixed at load. |
+| `GrantPluginPermissions` | Yinz rejects this command because the manifest fixes permissions at load time. |
 
 `yinz plugins log host-command` records each completed command and calling
 pane without arguments. Direct plugin calls are refused. A plugin with

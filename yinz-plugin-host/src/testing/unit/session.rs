@@ -364,7 +364,6 @@ fn manifest_location_and_server_reread_preserve_the_ceiling() {
     let url = url::Url::from_file_path(&path).unwrap().to_string();
     for target in ["./plugin.kdl", &url] {
         let location = controller.location(target, &loader).unwrap();
-        controller.grant(&location).unwrap();
         let quoted = quote(&location);
         let doc: kdl::KdlDocument = format!("LaunchPlugin {quoted} {{}}").parse().unwrap();
         let Action::LaunchPlugin { plugin, .. } =
@@ -408,11 +407,6 @@ fn manifest_location_and_server_reread_preserve_the_ceiling() {
             assert!(error.contains(hint), "{target}: {error}");
         }
     }
-    assert!(!root
-        .join("cache")
-        .join(session.child.id().to_string())
-        .join("cache/permissions.kdl")
-        .exists());
     fs::rename(&path, suite.join("real")).unwrap();
     std::os::unix::fs::symlink("real", &path).unwrap();
     assert!(controller.location("./plugin.kdl", &loader).is_err());

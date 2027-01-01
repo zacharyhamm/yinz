@@ -433,9 +433,8 @@ pub fn get_session_environment_variables_plugin_command() {
     );
 
     let client_id = ClientId::new(1);
-    // Logs until disconnect rather than for a fixed number of renders: the fixture watches its
-    // host folder, where the permission cache is written, so filesystem-event renders race with
-    // the key's and the frame this test is after need not be among the first few.
+    // Keep logging until disconnect because the fixture's host folder watch can render
+    // filesystem events before the frame for the key.
     let received_screen_instructions = teardown.screen_log(screen_receiver);
 
     let plugin_should_float = Some(false);

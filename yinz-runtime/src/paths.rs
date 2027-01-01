@@ -271,7 +271,6 @@ pub struct RuntimePaths {
     xdg_data_dir: PathBuf,
     cache_dir: PathBuf,
     session_info_dir: PathBuf,
-    permissions_cache: PathBuf,
     socket_dir: PathBuf,
     tmp_dir: PathBuf,
     log_dir: PathBuf,
@@ -309,7 +308,6 @@ impl RuntimePaths {
         let session_info_dir = cache_dir
             .join(CLIENT_SERVER_CONTRACT_DIR.as_str())
             .join("session_info");
-        let permissions_cache = cache_dir.join("permissions.kdl");
         let tmp_dir = tmp_dir(inputs);
         let log_dir = tmp_dir.join("yinz-log");
         let log_file = log_dir.join("yinz.log");
@@ -323,7 +321,6 @@ impl RuntimePaths {
             xdg_data_dir: inputs.project_data_dir.clone(),
             cache_dir,
             session_info_dir,
-            permissions_cache,
             socket_dir,
             tmp_dir,
             log_dir,
@@ -394,11 +391,6 @@ impl RuntimePaths {
 
     pub fn session_info_dir(&self) -> &Path {
         &self.session_info_dir
-    }
-
-    /// `<cache>/permissions.kdl`.
-    pub fn permissions_cache(&self) -> &Path {
-        &self.permissions_cache
     }
 
     /// Local session sockets: the socket base with `cv<CLIENT_SERVER_CONTRACT_VERSION>`

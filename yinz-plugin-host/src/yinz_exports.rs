@@ -173,7 +173,6 @@ use pane_creation::{
     translate_plugin_path,
 };
 pub(crate) use permissions::check_command_permission;
-use permissions::grant_plugin_permissions;
 pub(crate) use plugins::broadcast_agent_providers;
 pub(crate) use plugins::broadcast_project_providers;
 use plugins::{
@@ -363,6 +362,11 @@ fn run_plugin_command_with<R>(
     #[cfg(test)]
     let _command = crate::reply_verifier::command(env, kind);
     let finish = |result: Result<TypedReply>| result.and_then(|reply| granted(&kind, reply));
+    if matches!(command, PluginCommand::GrantPluginPermissions { .. }) {
+        return Err(guest_error(
+            "A plugin's permissions come from its manifest and cannot be changed at runtime",
+        ));
+    }
     let permission = check_command_permission(env, &command);
     if permission.0 == PermissionStatus::Granted
         && env.surface == Surface::Headless
@@ -1191,10 +1195,9 @@ fn run_plugin_command_with<R>(
             PluginCommand::RequestPluginPermissions(_) => {
                 bail!("permission requests must go through the plugin coordinator")
             },
-            PluginCommand::GrantPluginPermissions {
-                plugin_url,
-                permissions,
-            } => grant_plugin_permissions(env, plugin_url, permissions)?,
+            PluginCommand::GrantPluginPermissions { .. } => {
+                unreachable!("rejected before permission checks")
+            },
             PluginCommand::SwitchSession(connect_to_session) => {
                 switch_session(env, connect_to_session)?
             },

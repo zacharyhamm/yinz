@@ -24,7 +24,7 @@ fn command(dir: &Path) -> Command {
         .env("XDG_CACHE_HOME", dir)
         .env("YINZ_SOCKET_DIR", socket_dir(dir))
         .env("TMPDIR", dir)
-        // Keep plugin caches and grants in one place across server restarts.
+        // Keep plugin caches in one place across server restarts.
         .env("YINZ_TEST_CACHE_DIR", dir.join("cache"))
         // SDK builtins run from the server's own verified image, not from these.
         .env_remove("YINZ_TEST_WORKER_BINARY")

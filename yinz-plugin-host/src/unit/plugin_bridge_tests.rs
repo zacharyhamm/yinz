@@ -8836,8 +8836,7 @@ fn web_publisher(test: &TestBridge) -> RunPluginOrAlias {
 }
 
 /// A custom web plugin in the bridge's data directory. The builtin app needs a verified server
-/// executable, so these tests of the host drive a Scheme plugin with a cached grant.
-
+/// executable, so these tests use a manifest plugin.
 #[test]
 fn web_startup_restored_background_publishes_before_listener_activation() {
     web_restoration(false);

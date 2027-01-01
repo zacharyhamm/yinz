@@ -148,8 +148,6 @@ impl OwnedSession {
             .stderr(fs::File::create(root.path().join("server.log")).context("create server log")?)
             .spawn()
             .context("start disposable server")?;
-        fs::write(root.path().join("server.pid"), child.id().to_string())
-            .context("record owned server pid")?;
         Ok(Self {
             root,
             child,
@@ -326,7 +324,6 @@ pub(super) struct Controller {
     rendered: bool,
     agent_requests: BTreeMap<u64, mpsc::Receiver<std::result::Result<Value, String>>>,
     next_agent_request: u64,
-    auto_grant_permissions: bool,
     plugin_responses:
         BTreeMap<String, std::result::Result<yinz_types::cli::PluginResponse, String>>,
 }
@@ -360,7 +357,6 @@ impl Controller {
             rendered: false,
             agent_requests: BTreeMap::new(),
             next_agent_request: 0,
-            auto_grant_permissions: true,
             plugin_responses: BTreeMap::new(),
         }
     }
@@ -494,28 +490,6 @@ impl Controller {
         bail!("expected registered builtin or prepared manifest: {path}. Place the fixture beside plugin.kdl and load ./plugin.kdl or its exact canonical file URL")
     }
 
-    fn grant(&self, location: &str) -> Result<()> {
-        if !self.auto_grant_permissions
-            || matches!(&self.manifest, Some(Ok(manifest)) if manifest.parser_url() == location)
-        {
-            return Ok(());
-        }
-        let pid =
-            fs::read_to_string(self.root.join("server.pid")).context("read owned server pid")?;
-        let path = self
-            .root
-            .join("cache")
-            .join(pid)
-            .join("cache/permissions.kdl");
-        fs::create_dir_all(path.parent().context("permission cache directory")?)
-            .context("create test permission cache")?;
-        let mut cache = yinz_config::permission::PermissionCache::from_path(path);
-        let key = yinz_runtime::plugin_location::parse_plugin_location(location, None)
-            .map_err(|error| anyhow!(error))?
-            .to_string();
-        cache.cache(key, self.grants.clone());
-        cache.write_to_file().context("write isolated test grants")
-    }
     fn actions(&mut self, text: &str) -> Result<()> {
         let doc: kdl::KdlDocument = text.parse().context("parse test action")?;
         for node in doc.nodes() {
@@ -609,7 +583,6 @@ impl Controller {
                     .context("canonical fixture home")?));
             },
             "start" => {
-                self.auto_grant_permissions = arg["autoGrantPermissions"] != false;
                 if self.sender.is_some() {
                     bail!("one session per integration test");
                 }
@@ -641,20 +614,15 @@ impl Controller {
                         .map(|path| self.location(path, loader))
                         .transpose()?
                         .unwrap_or_default();
-                    if !location.is_empty() {
-                        self.grant(&location)?;
-                    }
                     config.push_str(&format!("{} {};", point.as_str(), quote(&location)));
                 }
                 config.push_str(" }\n");
                 if let Some(hooks) = arg.get("hooks") {
                     for (point, path) in hooks.as_object().context("hooks must be an object")? {
-                        let hook: yinz_types::input::hooks::HookPoint =
-                            point.parse().map_err(|e| anyhow!("{e}"))?;
-                        let _ = hook;
-                        let location =
-                            self.location(path.as_str().context("hook path")?, loader)?;
-                        self.grant(&location)?;
+                        point
+                            .parse::<yinz_types::input::hooks::HookPoint>()
+                            .map_err(|e| anyhow!("{e}"))?;
+                        self.location(path.as_str().context("hook path")?, loader)?;
                     }
                 }
                 config.push_str("load_plugins clear-defaults=true { ");
@@ -669,7 +637,6 @@ impl Controller {
                                 .context("background plugin path")?,
                             loader,
                         )?;
-                        self.grant(&location)?;
                         let configuration: BTreeMap<String, String> = serde_json::from_value(
                             path.get("configuration").cloned().unwrap_or(json!({})),
                         )
@@ -750,9 +717,6 @@ impl Controller {
             "load" => {
                 let path = arg["path"].as_str().context("plugin path")?;
                 let location = self.location(path, loader)?;
-                if arg["autoGrantPermissions"] != false {
-                    self.grant(&location)?;
-                }
                 let configuration: BTreeMap<String, String> =
                     serde_json::from_value(arg.get("configuration").cloned().unwrap_or(json!({})))
                         .context("plugin configuration")?;

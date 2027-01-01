@@ -24,10 +24,10 @@ use {
     yinz_types::data::Event, yinz_types::data::EventType, yinz_types::data::HookPayload,
     yinz_types::data::InputMode, yinz_types::data::LayoutInfo, yinz_types::data::LayoutWithError,
     yinz_types::data::MessageToPlugin, yinz_types::data::OverlayPlacement,
-    yinz_types::data::PermissionType, yinz_types::input::actions::Action,
-    yinz_types::input::command::TerminalAction, yinz_types::input::keybinds::Keybinds,
-    yinz_types::input::layout::FloatingPaneLayout, yinz_types::input::layout::RunPluginOrAlias,
-    yinz_types::input::layout::TiledPaneLayout, yinz_types::input::plugins::PluginAliases,
+    yinz_types::input::actions::Action, yinz_types::input::command::TerminalAction,
+    yinz_types::input::keybinds::Keybinds, yinz_types::input::layout::FloatingPaneLayout,
+    yinz_types::input::layout::RunPluginOrAlias, yinz_types::input::layout::TiledPaneLayout,
+    yinz_types::input::plugins::PluginAliases,
 };
 
 #[derive(Clone, Debug)]
@@ -490,13 +490,6 @@ pub enum PluginInstruction {
         response_channel: crossbeam::channel::Sender<Option<u64>>,
     },
     DetectPluginConfigChanges(PluginAliases),
-    /// Grant permissions to every plugin at a location, running or not, as if the user had
-    /// answered its prompt. Sent only on behalf of a builtin - see `grant_plugin_permissions`
-    /// in `yinz_exports`.
-    GrantPermissionsToLocation {
-        plugin_url: String,
-        permissions: Vec<PermissionType>,
-    },
     /// A plugin failed to load or trapped. Runtime reports are validated against their instance
     /// generation before painting errors or disposing it.
     PluginFailed {

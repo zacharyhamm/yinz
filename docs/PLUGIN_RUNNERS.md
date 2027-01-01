@@ -611,5 +611,6 @@ A manifest grants exactly the listed permissions at load, without a
 prompt. The host checks every plugin command against those grants.
 Runtime requests for subsets, including the empty set, receive a private
 Granted result. A request containing any undeclared permission receives
-Denied for the whole request. Neither result changes the grants or writes
-to `permissions.kdl`. Cached grants cannot override a manifest.
+Denied for the whole request. Neither result changes the grants. The host
+rejects `GrantPluginPermissions` even when a builtin sends it. To change
+a plugin’s permissions, edit `plugin.kdl` and reload the plugin.

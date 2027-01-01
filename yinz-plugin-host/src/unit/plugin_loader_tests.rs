@@ -1438,17 +1438,6 @@ fn manifest_location_native_identity() {
             vec![*id]
         );
     }
-    for (index, permission) in [PermissionType::ReadFiles, PermissionType::WriteFiles]
-        .into_iter()
-        .enumerate()
-    {
-        test.bridge
-            .grant_permissions_to_location(urls[index], vec![permission])
-            .unwrap();
-        let cache = PermissionCache::from_path(test.bridge.permission_cache_path().unwrap());
-        assert!(cache.check_permissions(identities[1 - index].0.to_string(), &vec![permission]));
-        assert!(cache.get_permissions(identities[2].0.to_string()).is_none());
-    }
     let cwd = std::env::current_dir().unwrap();
     let local = tempfile::tempdir_in(&cwd).unwrap();
     symlink(&first, local.path().join("linked")).unwrap();

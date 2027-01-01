@@ -28,6 +28,46 @@ use yinz_types::input::layout::{Layout, Run, RunPluginOrAlias};
 use yinz_types::internal_ids::{PluginId, TerminalId};
 
 #[test]
+fn runtime_grants_are_refused_for_builtins_and_manifest_plugins() {
+    for grants in [
+        None,
+        Some(HashSet::new()),
+        Some(HashSet::from([PermissionType::ChangeApplicationState])),
+    ] {
+        let mut env = crate::test_env::test_env();
+        if let Some(permissions) = &grants {
+            env.plugin_config.manifest = Some(yinz_config::plugins::ManifestSelection {
+                selected: env.plugin_config.path.clone(),
+                root: ".".into(),
+                runner: Some("exec".into()),
+            });
+            env.fixed_grants = true;
+            env.set_permissions(permissions.clone());
+        } else {
+            env.plugin_config.location = yinz_types::input::layout::RunPluginLocation::Yinz(
+                yinz_types::data::PluginTag::new("layout-palette"),
+            );
+        }
+        let (sender, requests) = yinz_runtime::channels::unbounded();
+        env.senders.to_plugin = Some(yinz_runtime::channels::SenderWithContext::new(sender));
+        let command = PluginCommand::GrantPluginPermissions {
+            plugin_url: "file:test-plugin.kdl".into(),
+            permissions: vec![PermissionType::RunCommands],
+        };
+        let error = super::run_guest_command(&mut env, command, None)
+            .err()
+            .expect("runtime grant succeeded");
+        assert!(error.is::<crate::response::GuestError>());
+        assert_eq!(
+            error.to_string(),
+            "A plugin's permissions come from its manifest and cannot be changed at runtime"
+        );
+        assert_eq!(*env.permissions.lock().unwrap(), grants);
+        assert!(requests.try_recv().is_err());
+    }
+}
+
+#[test]
 fn source_session_update_requires_run_commands_permission() {
     let env = crate::test_env::test_env();
     let command = PluginCommand::UpdateYinzFromSource;
@@ -422,7 +462,7 @@ fn fs_mutation_error(env: &mut PluginEnv, command: PluginCommand) -> Option<Stri
     }
 }
 
-const PROTECTED_STATE: &str = "yinz's own configuration, permission or data state";
+const PROTECTED_STATE: &str = "yinz's own configuration, cache or data state";
 
 /// Every grant that could plausibly unlock host state, so that refusals are not a missing one.
 fn grant_every_filesystem_permission(env: &PluginEnv) {
@@ -435,167 +475,78 @@ fn grant_every_filesystem_permission(env: &PluginEnv) {
     ]));
 }
 
-/// The permission cache of the test env's paths: a scratch folder that belongs to this test
-/// process, so the guard's real writes, renames and removes can never reach the user's cache.
-fn test_owned_cache_dir() -> &'static Path {
-    static CACHE: std::sync::LazyLock<PathBuf> =
-        std::sync::LazyLock::new(|| crate::test_env::test_paths().cache_dir().to_path_buf());
-    &CACHE
-}
-
 #[test]
-fn plugins_cannot_write_the_permission_cache_or_its_lock() {
-    // Fails before any write unless the cache folder belongs to this test run. Nothing below
-    // writes into it: every write aimed at the cache is refused, and the allowed writes land
-    // in temp folders.
-    let cache_root = test_owned_cache_dir();
-    fs::create_dir_all(cache_root).unwrap();
-    let cache = crate::test_env::test_paths()
-        .permissions_cache()
-        .to_path_buf()
-        .clone();
-    let lock = cache.with_added_extension("lock");
-    let before = (fs::read(&cache).ok(), fs::read(&lock).ok());
-    // `/host` holds the cache folder, as it does when the plugin runs in `$HOME`. The test cache
-    // can itself live under the plugins' temp folder, where its absolute spelling would name
-    // the `/tmp` root instead, so it is reached through `/host` only.
-    let cache_dir = PathBuf::from("/host").join(cache_root.file_name().unwrap());
-    let host_cache = cache_dir.join("permissions.kdl");
+fn plugins_cannot_change_the_host_cache_but_can_write_their_own_cache() {
     let temp = tempfile::tempdir().unwrap();
     let mut env = crate::test_env::test_env();
-    env.plugin_cwd = cache_root.parent().unwrap().to_owned();
+    env.paths = std::sync::Arc::new(
+        yinz_runtime::RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(temp.path()))
+            .unwrap(),
+    );
+    env.plugin_cwd = temp.path().to_owned();
+    env.plugin_own_cache_dir = env.paths.cache_dir().join("plugin_cache");
     grant_every_filesystem_permission(&env);
 
-    for (path, resolution) in [
-        (host_cache.clone(), FsPathResolution::FollowSymlink),
-        (host_cache.clone(), FsPathResolution::PreserveEntry),
+    let session = env.paths.session_info_dir().join("saved");
+    fs::create_dir_all(env.paths.session_info_dir()).unwrap();
+    fs::write(&session, b"original").unwrap();
+    let host = Path::new("/host");
+    let cache = host.join(env.paths.cache_dir().strip_prefix(temp.path()).unwrap());
+    let saved = host.join(session.strip_prefix(temp.path()).unwrap());
+    let write = |path| PluginCommand::FsWrite {
+        path,
+        contents: b"new".to_vec(),
+        append: false,
+        create_dirs: true,
+    };
+    for (path, real) in [
         (
-            host_cache.with_added_extension("lock"),
-            FsPathResolution::FollowSymlink,
+            "/cache/nested/entry",
+            env.plugin_own_cache_dir.join("nested/entry"),
         ),
-        (
-            host_cache.with_added_extension("lock"),
-            FsPathResolution::PreserveEntry,
-        ),
-        // A save stages the grants in a temporary file in the cache folder, then renames it
-        // over the cache, so any other entry there can become the cache.
-        (
-            cache_dir.join(".tmpAbC123"),
-            FsPathResolution::FollowSymlink,
-        ),
-        (
-            cache_dir.join(".tmpAbC123"),
-            FsPathResolution::PreserveEntry,
-        ),
-        (
-            cache_dir.join("unrelated.txt"),
-            FsPathResolution::FollowSymlink,
-        ),
-        (
-            cache_dir.join("nested/file"),
-            FsPathResolution::FollowSymlink,
-        ),
-        // Moving the cache folder, or a folder above it, away and recreating it.
-        (cache_dir.clone(), FsPathResolution::PreserveEntry),
-        (PathBuf::from("/host"), FsPathResolution::PreserveEntry),
+        ("/host/staged", temp.path().join("staged")),
     ] {
-        let error =
-            resolve_fs_path_with_permission(&env, &path, FsIntent::Write, resolution).unwrap_err();
-        assert!(
-            error.to_string().contains(PROTECTED_STATE),
-            "{path:?}: {error:#}"
-        );
-        // Reading stays a `ReadFiles` matter.
-        assert!(
-            resolve_fs_path_with_permission(&env, &path, FsIntent::Read, resolution).is_ok(),
-            "{path:?}"
-        );
+        assert_eq!(fs_mutation_error(&mut env, write(path.into())), None);
+        assert_eq!(fs::read(real).unwrap(), b"new");
     }
-    // The plugin's own `/cache` sits inside the cache folder and stays writable.
-    env.plugin_own_cache_dir = cache_root
-        .join(format!("own-cache-test-{}", std::process::id()))
-        .join("plugin_cache");
-    for (path, resolution) in [
-        ("/cache/entry.txt", FsPathResolution::FollowSymlink),
-        ("/cache/entry.txt", FsPathResolution::PreserveEntry),
-        ("/cache/nested/entry.txt", FsPathResolution::FollowSymlink),
-    ] {
-        let result =
-            resolve_fs_path_with_permission(&env, Path::new(path), FsIntent::Write, resolution);
-        assert!(result.is_ok(), "{path}: {result:?}");
-    }
-
-    let grants = b"\"file:/evil.scm\" {\n    RunCommands\n    FullHdAccess\n}\n".to_vec();
-    let host_staging = cache_dir.join(".tmpAbC123");
     for path in [
-        host_cache.clone(),
-        host_cache.with_added_extension("lock"),
-        host_staging.clone(),
+        saved.clone(),
+        cache.join("unrelated"),
+        cache.join("nested/file"),
     ] {
-        let error = fs_mutation_error(
-            &mut env,
-            PluginCommand::FsWrite {
-                path: path.clone(),
-                contents: grants.clone(),
-                append: false,
-                create_dirs: true,
-            },
+        assert!(resolve_fs_path_with_permission(
+            &env,
+            &path,
+            FsIntent::Read,
+            FsPathResolution::FollowSymlink,
         )
-        .unwrap();
+        .is_ok());
+        let error = fs_mutation_error(&mut env, write(path.clone())).unwrap();
         assert!(error.contains(PROTECTED_STATE), "{path:?}: {error}");
     }
-    fs::create_dir_all(crate::test_env::test_paths().plugin_tmp_dir()).unwrap();
-    let plugin_tmp = tempfile::tempdir_in(crate::test_env::test_paths().plugin_tmp_dir()).unwrap();
-    let staged = plugin_tmp.path().join("staged.kdl");
-    fs::write(&staged, &grants).unwrap();
-    let virtual_tmp = PathBuf::from("/tmp").join(plugin_tmp.path().file_name().unwrap());
     for (from, to) in [
-        (virtual_tmp.join("staged.kdl"), host_cache.clone()),
-        (host_cache.clone(), virtual_tmp.join("moved.kdl")),
-        (virtual_tmp.join("staged.kdl"), host_staging.clone()),
+        (host.join("staged"), saved.clone()),
+        (saved.clone(), host.join("moved")),
+        (cache.clone(), host.join("moved")),
     ] {
+        let error = fs_mutation_error(&mut env, PluginCommand::FsRename { from, to }).unwrap();
+        assert!(error.contains(PROTECTED_STATE), "{error}");
+    }
+    for path in [saved, cache, host.to_owned()] {
         let error = fs_mutation_error(
             &mut env,
-            PluginCommand::FsRename {
-                from: from.clone(),
-                to: to.clone(),
+            PluginCommand::FsRemove {
+                path,
+                recursive: true,
             },
         )
         .unwrap();
-        assert!(
-            error.contains(PROTECTED_STATE),
-            "{from:?} -> {to:?}: {error}"
-        );
+        assert!(error.contains(PROTECTED_STATE), "{error}");
     }
-    let error = fs_mutation_error(
-        &mut env,
-        PluginCommand::FsRemove {
-            path: cache_dir.clone(),
-            recursive: true,
-        },
-    )
-    .unwrap();
-    assert!(error.contains(PROTECTED_STATE), "{error}");
-    assert_eq!((fs::read(&cache).ok(), fs::read(&lock).ok()), before);
-    assert!(!cache_root.join(".tmpAbC123").exists());
-    assert!(cache_root.is_dir());
-    assert!(staged.is_file());
-
-    env.plugin_cwd = temp.path().to_owned();
-    // An ordinary /host write still works.
-    assert_eq!(
-        fs_mutation_error(
-            &mut env,
-            PluginCommand::FsWrite {
-                path: PathBuf::from("/host/notes.txt"),
-                contents: b"notes".to_vec(),
-                append: false,
-                create_dirs: false,
-            },
-        ),
-        None
-    );
-    assert_eq!(fs::read(temp.path().join("notes.txt")).unwrap(), b"notes");
+    assert_eq!(fs::read(session).unwrap(), b"original");
+    assert_eq!(fs::read(temp.path().join("staged")).unwrap(), b"new");
+    assert!(!env.paths.cache_dir().join("unrelated").exists());
+    assert!(!env.paths.cache_dir().join("nested").exists());
 }
 
 #[test]

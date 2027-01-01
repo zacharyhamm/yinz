@@ -26,13 +26,11 @@ use {
     crate::config::KdlError, crate::config::LayoutSelections, crate::config::NotWritableIn,
     crate::config::ParsedLayer,
 };
-use {crate::permission::GrantedPermission, crate::permission::PermissionCache};
 use {
     crate::theme::FrameConfig, crate::theme::Theme, crate::theme::Themes, crate::theme::UiConfig,
 };
 use {
-    yinz_types::data::InputMode, yinz_types::data::NewPanePlacement,
-    yinz_types::data::PaletteColor, yinz_types::data::PermissionType,
+    yinz_types::data::InputMode, yinz_types::data::NewPanePlacement, yinz_types::data::PaletteColor,
 };
 use {yinz_types::input::hooks::HookPoint, yinz_types::input::hooks::Hooks};
 use {
@@ -2154,52 +2152,6 @@ impl Themes {
     }
 }
 
-impl PermissionCache {
-    pub fn from_string(raw_string: String) -> Result<GrantedPermission, ConfigError> {
-        let kdl_document: KdlDocument = raw_string.parse()?;
-
-        let mut granted_permission = GrantedPermission::default();
-
-        for node in kdl_document.nodes() {
-            if let Some(children) = node.children() {
-                let key = kdl_name!(node);
-                let permissions: Vec<PermissionType> = children
-                    .nodes()
-                    .iter()
-                    .filter_map(|p| {
-                        let v = kdl_name!(p);
-                        PermissionType::from_str(v).ok()
-                    })
-                    .collect();
-
-                granted_permission.insert(key.into(), permissions);
-            }
-        }
-
-        Ok(granted_permission)
-    }
-
-    pub fn to_string(granted: &GrantedPermission) -> String {
-        let mut kdl_doucment = KdlDocument::new();
-
-        granted.iter().for_each(|(k, v)| {
-            let mut node = KdlNode::new(k.as_str());
-            let mut children = KdlDocument::new();
-
-            let permissions: HashSet<PermissionType> = v.clone().into_iter().collect();
-            permissions.iter().for_each(|f| {
-                let n = KdlNode::new(f.to_string().as_str());
-                children.nodes_mut().push(n);
-            });
-
-            node.set_children(children);
-            kdl_doucment.nodes_mut().push(node);
-        });
-
-        kdl_doucment.fmt();
-        kdl_doucment.to_string()
-    }
-}
 #[cfg(test)]
 #[path = "./unit/mod.rs"]
 mod kdl_tests;

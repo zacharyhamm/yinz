@@ -271,7 +271,7 @@ fn reaches_folder(
 /// than it was given, whatever permissions it holds.
 ///
 /// `/host` is often `$HOME`, and an absolute path is one `FullHdAccess` grant away, so both reach:
-/// - the permission cache, its lock and the folder it is saved through.
+/// - the host cache folder, which holds session information.
 /// - the session's config folder and file, and its layout folder. Keybindings and layouts run
 ///   commands, and editing them is what `Reconfigure` and the layout commands guard.
 /// - the data folder: its installed builtins run as builtins, and `plugin-data.db` is the
@@ -312,7 +312,7 @@ fn refuse_protected_host_state(
 ) -> Result<()> {
     let refusal = || {
         anyhow!(
-            "'{}' is yinz's own configuration, permission or data state, which plugins cannot \
+            "'{}' is yinz's own configuration, cache or data state, which plugins cannot \
              change",
             path.display()
         )
@@ -409,7 +409,7 @@ fn refuse_protected_host_state(
     Ok(())
 }
 
-/// The folders and files of [`refuse_protected_host_state`] other than the permission cache.
+/// The folders and files of [`refuse_protected_host_state`].
 ///
 /// Every conventional config folder is listed, not only the one that exists: creating a
 /// missing one would make it the config folder of the next session. The session's own config
@@ -493,17 +493,8 @@ struct ProtectedState {
 impl ProtectedState {
     fn gather(env: &PluginEnv) -> Self {
         let mut state = Self::default();
-        let cache = env.paths.permissions_cache();
-        // The cache is saved under a lock beside its real path, which a symlink can move, and
-        // staged in a temporary file in its real folder before being renamed over it, so the
-        // whole folder is protected, both as configured and where the cache really is.
-        let mut cache_paths = vec![cache.with_added_extension("lock")];
-        cache_paths.extend(cache.parent().map(Path::to_path_buf));
-        if let Some(real_cache) = state.record(cache) {
-            cache_paths.push(real_cache.with_added_extension("lock"));
-            cache_paths.extend(real_cache.parent().map(Path::to_path_buf));
-        }
-        for path in cache_paths.iter().chain(&protected_host_folders(env)) {
+        state.record(env.paths.cache_dir());
+        for path in &protected_host_folders(env) {
             state.record(path);
         }
         state
@@ -512,12 +503,13 @@ impl ProtectedState {
     /// Walk `path` as the kernel does for a reader that opens it, following its symlinks one
     /// component at a time rather than canonicalizing it, so that a link inside another link's
     /// target is met, and a dangling link still says where it points. Records every existing
-    /// entry met, and returns the path with every link followed. Past a missing folder or a
-    /// dangling link it continues lexically, which is where a reader would find whatever is
-    /// later created there. A relative path is taken from the server's working directory, as
-    /// the server takes it.
-    fn record(&mut self, path: &Path) -> Option<PathBuf> {
-        let path = std::path::absolute(path).ok()?;
+    /// entry met. Past a missing folder or a dangling link it continues lexically, where a
+    /// reader would find whatever is later created there. Relative paths start at the
+    /// server's working directory.
+    fn record(&mut self, path: &Path) {
+        let Ok(path) = std::path::absolute(path) else {
+            return;
+        };
         let root_id = || fs::metadata("/").ok().map(|metadata| file_id(&metadata));
         let mut pending: VecDeque<PathStep> = path_steps(&path).collect();
         let mut real = PathBuf::from("/");
@@ -582,7 +574,6 @@ impl ProtectedState {
             self.missing
                 .push((folder, missing.iter().map(|name| fold_name(name)).collect()));
         }
-        Some(missing.iter().fold(real, |path, name| path.join(name)))
     }
 }
 

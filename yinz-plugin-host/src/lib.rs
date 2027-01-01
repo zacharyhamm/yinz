@@ -2008,14 +2008,6 @@ impl PluginThread<'_> {
                 let timestamp = *plugin_bridge.last_session_save_time.lock().unwrap();
                 let _ = response_channel.send(timestamp);
             },
-            PluginInstruction::GrantPermissionsToLocation {
-                plugin_url,
-                permissions,
-            } => {
-                plugin_bridge
-                    .grant_permissions_to_location(&plugin_url, permissions)
-                    .non_fatal();
-            },
             PluginInstruction::PluginFailed {
                 load_id,
                 plugin_id,

@@ -75,9 +75,6 @@ fn stop_yinz(channel: &mut ssh2::Channel) {
     channel
         .write_all(b"rm -rf ~/.cache/yinz/*/session_info\n")
         .unwrap();
-    channel
-        .write_all(b"rm -rf ~/.cache/yinz/permissions.kdl\n")
-        .unwrap();
 }
 
 fn start_yinz(channel: &mut ssh2::Channel, mirrored_layout: Option<&str>) {

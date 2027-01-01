@@ -46,8 +46,7 @@ impl Session {
             .unwrap()
             .into()
     }
-    fn start(&self, mut opts: Value) {
-        opts["autoGrantPermissions"] = false.into();
+    fn start(&self, opts: Value) {
         self.call("start", opts);
         self.wait("yinz-test>");
     }

@@ -35,7 +35,6 @@ use std::{
 };
 use tokio::sync::mpsc::Sender;
 use url::Url;
-use yinz_config::permission::PermissionCache;
 use yinz_runtime::owned_dir::OwnedDir;
 use yinz_storage::data_access::DataAccess;
 use yinz_types::geometry::FloatingPaneCoordinates;
@@ -3441,72 +3440,6 @@ impl PluginBridge {
                         .push((client_id, worker_name.clone(), message, payload));
                 }
             },
-        }
-        Ok(())
-    }
-    fn permission_cache_path(&self) -> Result<PathBuf> {
-        Ok(self
-            .senders
-            .context()?
-            .paths
-            .permissions_cache()
-            .to_path_buf())
-    }
-
-    /// Grant `permissions` to the plugin at `plugin_url`, on top of whatever it already has.
-    pub fn grant_permissions_to_location(
-        &mut self,
-        plugin_url: &str,
-        permissions: Vec<PermissionType>,
-    ) -> Result<()> {
-        let err_context = || format!("Failed to grant permissions to {plugin_url}");
-        let run = yinz_runtime::plugin_location::run_plugin_from_url(plugin_url)
-            .map_err(|e| anyhow!("{}", e))
-            .with_context(err_context)?;
-        let selected = self.select_plugin(&run).with_context(err_context)?;
-        let manifest_key = selected.local_manifest_key();
-        let location = if manifest_key.is_some() {
-            selected.location
-        } else {
-            self.normalize_plugin(run).location
-        };
-        let key = manifest_key.clone().unwrap_or_else(|| location.to_string());
-
-        let mut permission_cache = PermissionCache::from_path(self.permission_cache_path()?);
-        permission_cache.grant(key.clone(), permissions);
-        permission_cache.write_to_file().with_context(err_context)?;
-        let granted = permission_cache
-            .get_permissions(key)
-            .cloned()
-            .unwrap_or_default();
-
-        // Read and change each instance through the map's copy of its identity and permission
-        // set, never its guest lock, and without holding the map while normalizing (which
-        // reads the filesystem). The set is the one the runtime checks, so the grant applies
-        // to the instance's next callback.
-        let hosts = self.plugin_map.lock().unwrap().instance_hosts();
-        for (_, _, host) in hosts {
-            if host.fixed_grants || host.manifest_key != manifest_key {
-                continue;
-            }
-            if manifest_key.is_some() {
-                host.set_permissions(HashSet::from_iter(granted.clone()));
-                continue;
-            }
-            let loaded_location = match (&host.location, &host.resolved_source_path) {
-                (RunPluginLocation::File(_), Some(path)) => RunPluginLocation::File(path.clone()),
-                (location, _) => {
-                    self.normalize_plugin(RunPlugin {
-                        location: location.clone(),
-                        ..Default::default()
-                    })
-                    .location
-                },
-            };
-            if loaded_location != location {
-                continue;
-            }
-            host.set_permissions(HashSet::from_iter(granted.clone()));
         }
         Ok(())
     }

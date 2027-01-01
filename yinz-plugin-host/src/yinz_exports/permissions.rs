@@ -1,7 +1,6 @@
 //! Plugin permission policy.
 
 use crate::plugin_map::PluginEnv;
-use crate::PluginInstruction;
 use yinz_plugin_protocol::command_permission;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::data::{CommandType, EventType, PermissionStatus, PermissionType, PluginCommand};
@@ -14,28 +13,6 @@ pub(super) const LAYOUT_FILE_PERMISSIONS: [PermissionType; 3] = [
     PermissionType::RunCommands,
     PermissionType::OpenTerminalsOrPlugins,
 ];
-
-/// Grant another plugin permissions. Refused for anything but a builtin:
-/// `check_command_permission` already waves a builtin through, so the gate has to be here, and
-/// a non-builtin reaching it would be a plugin handing out authority it was never given.
-pub(super) fn grant_plugin_permissions(
-    env: &PluginEnv,
-    plugin_url: String,
-    permissions: Vec<PermissionType>,
-) -> Result<()> {
-    if !env.plugin_config.is_builtin() {
-        return Err(anyhow!(
-            "only a builtin plugin may grant permissions to another plugin; {} is not one",
-            env.name()
-        ));
-    }
-    env.senders
-        .send_to_plugin(PluginInstruction::GrantPermissionsToLocation {
-            plugin_url,
-            permissions,
-        })
-        .with_context(|| format!("failed to grant permissions from {}", env.name()))
-}
 
 pub(super) fn ensure_plugin_permissions(
     env: &PluginEnv,

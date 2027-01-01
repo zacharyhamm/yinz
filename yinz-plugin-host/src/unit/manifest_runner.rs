@@ -287,17 +287,6 @@ fn manifest_runner_grants() {
         "permissions \"ReadApplicationState\" \"ReadFiles\"",
     );
     let mut test = TestBridge::new();
-    let path = test.bridge.permission_cache_path().unwrap();
-    let grant = |test: &mut TestBridge| {
-        test.bridge
-            .grant_permissions_to_location(
-                &format!("file:{}", root.display()),
-                vec![PermissionType::ChangeApplicationState],
-            )
-            .unwrap()
-    };
-    grant(&mut test);
-    let prior = fs::read(&path).unwrap();
     let id = start(&mut test, run(&root));
     let log = calls(&root);
     for answer in ["read Granted", "empty Granted", "mixed Denied"] {
@@ -309,8 +298,6 @@ fn manifest_runner_grants() {
     }
     let expected = r#"'CloseFocus' requires 'ChangeApplicationState'; add "ChangeApplicationState" to permissions in plugin.kdl and reload the plugin"#;
     assert!(log.lines().any(|line| line == expected), "{log}");
-    assert_eq!(fs::read(path).unwrap(), prior);
-    grant(&mut test);
     let host = test
         .bridge
         .plugin_map
@@ -587,7 +574,6 @@ fn manifest_runner_configured_and_git() {
         root
     );
     let host = map.instance_hosts().pop().unwrap().2;
-    assert!(host.fixed_grants);
     assert_eq!(host.permissions(), Some(HashSet::new()));
 }
 
@@ -3199,8 +3185,6 @@ fn manifest_worker_messages_permissions_and_timer() {
         };
         let (_dir, root) = fixture("workers-jobs", &format!("{TWO}\n{grants}"));
         let mut test = TestBridge::new();
-        let cache = test.bridge.permission_cache_path().unwrap();
-        let before = fs::read(&cache).ok();
         let id = start(&mut test, run(&root));
         let workers = registry(&test);
         let (first, _, _) = workers.worker_state("first");
@@ -3334,7 +3318,6 @@ fn manifest_worker_messages_permissions_and_timer() {
         assert_eq!(log.contains("InputReceived"), granted);
         assert!(log.contains("Timer") && log.ends_with(" 2\n"), "{log}");
         assert!(!worker_log(&root, second).contains("event") && !calls(&root).contains("Timer"));
-        assert_eq!(fs::read(cache).ok(), before);
     }
 }
 

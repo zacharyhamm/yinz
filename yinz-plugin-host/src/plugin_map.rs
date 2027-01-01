@@ -66,18 +66,13 @@ pub struct PluginMap {
 /// A guest call holds its instance's lock for as long as it runs, with no time limit: only a
 /// cancellation the plugin thread delivers stops it, and the guest may itself be waiting on a
 /// synchronous query the plugin thread answers. So the plugin thread never waits for that lock.
-/// Config reloads and permission grants find and change their instances
-/// here instead, the way a resize goes through the [`ResizeSlot`].
+/// Config reloads change instances here, the way a resize goes through the [`ResizeSlot`].
 #[derive(Clone)]
 pub(crate) struct InstanceHost {
     runner: Option<Arc<(yinz_plugin_protocol::v1::Identity, u32)>>,
     manifest_tag: Option<Arc<str>>,
     /// The instance's `PluginEnv::plugin_config.location`, refreshed along with it.
     pub location: RunPluginLocation,
-    pub manifest_key: Option<String>,
-    pub fixed_grants: bool,
-    /// The instance's `PluginEnv::resolved_source_path`.
-    pub resolved_source_path: Option<PathBuf>,
     pub shared: bool,
     /// The instance's own `PluginEnv::permissions`, which its runtime and workers read.
     pub permissions: Arc<Mutex<Option<HashSet<PermissionType>>>>,
@@ -87,18 +82,6 @@ pub(crate) struct InstanceHost {
 }
 
 impl InstanceHost {
-    /// Replace the instance's permission set, which its runtime and workers check before each
-    /// command and event.
-    pub fn set_permissions(&self, permissions: HashSet<PermissionType>) {
-        if self.fixed_grants {
-            return;
-        }
-        self.permissions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .replace(permissions);
-    }
-
     /// The instance's current permission set.
     pub fn permissions(&self) -> Option<HashSet<PermissionType>> {
         self.permissions
@@ -865,9 +848,6 @@ impl PluginMap {
                         .map(|r| Arc::new((r.runner.clone(), r.version))),
                     manifest_tag: env.manifest_attempt.tag.get().cloned(),
                     location: env.plugin_config.location.clone(),
-                    manifest_key: env.plugin_config.local_manifest_key(),
-                    fixed_grants: env.fixed_grants,
-                    resolved_source_path: env.resolved_source_path.clone(),
                     shared: env.plugin_config.is_shared(),
                     permissions: env.permissions.clone(),
                     configuration: env.plugin_config.initial_userspace_configuration.clone(),
@@ -1422,8 +1402,6 @@ impl PluginEnv {
         self.tab_index.is_none() || self.surface == crate::plugin_panes::Surface::Headless
     }
 
-    /// Tests set a fixture's permissions directly; the host changes a live instance's through
-    /// its [`InstanceHost`], without the guest lock.
     #[cfg(test)]
     pub fn set_permissions(&mut self, permissions: HashSet<PermissionType>) {
         self.permissions.lock().unwrap().replace(permissions);

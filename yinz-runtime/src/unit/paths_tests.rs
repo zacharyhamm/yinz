@@ -22,10 +22,6 @@ fn the_exact_test_cache_dir_beats_the_per_process_root_and_the_platform_cache() 
     let paths = RuntimePaths::resolve(&inputs).unwrap();
     assert_eq!(paths.cache_dir(), Path::new("/shared"));
     assert_eq!(
-        paths.permissions_cache(),
-        Path::new("/shared/permissions.kdl")
-    );
-    assert_eq!(
         paths.session_info_dir(),
         Path::new("/shared")
             .join(CLIENT_SERVER_CONTRACT_DIR.as_str())
@@ -213,7 +209,6 @@ fn named_native_session_info_root_is_independent_of_generic_cache() {
         selected.join("restored")
     );
     assert_eq!(bound.cache_dir(), paths.cache_dir());
-    assert_eq!(bound.permissions_cache(), paths.permissions_cache());
     assert_eq!(bound.socket_dir(), paths.socket_dir());
 }
 
