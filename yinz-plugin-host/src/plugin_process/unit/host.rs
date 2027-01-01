@@ -1204,7 +1204,7 @@ fn typed_dispatch_preserves_guest_and_dispatch_error_text() {
     let command = json!({"GetPanePid":{"pane_id":{"Terminal":7}}});
     assert_eq!(
         callback(&mut env, command.clone()).unwrap_err().to_string(),
-        "'GetPanePid' requires 'ReadApplicationState'; request it with RequestPluginPermissions"
+        r#"'GetPanePid' requires 'ReadApplicationState'; add "ReadApplicationState" to permissions in plugin.kdl and reload the plugin"#
     );
     env.set_permissions([PermissionType::ReadApplicationState].into());
     guest_failure(
@@ -1532,7 +1532,9 @@ fn before_launch(env: &mut PluginEnv, command: &Value, permission: PermissionTyp
     let kind = command.as_object().unwrap().keys().next().unwrap();
     assert_eq!(
         callback(env, command.clone()).unwrap_err().to_string(),
-        format!("'{kind}' requires '{permission}'; request it with RequestPluginPermissions")
+        format!(
+            r#"'{kind}' requires '{permission}'; add "{permission}" to permissions in plugin.kdl and reload the plugin"#
+        )
     );
     if kind.ends_with("InNewTab") {
         assert_eq!(
@@ -2086,7 +2088,7 @@ fn callback_context_preserves_and_restores_the_acting_client() {
         assert!(
             error
                 .to_string()
-                .contains("request it with RequestPluginPermissions"),
+                .contains("to permissions in plugin.kdl and reload the plugin"),
             "{error:#}"
         );
     }

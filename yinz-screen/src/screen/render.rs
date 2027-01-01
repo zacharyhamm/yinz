@@ -2,7 +2,6 @@ use yinz_runtime::errors::prelude::*;
 use yinz_types::input::layout::{Run, RunPluginOrAlias};
 use yinz_types::internal_ids::TabId;
 
-use super::permission_modal::PermissionModalFrame;
 use super::Screen;
 use crate::background_jobs::BackgroundJob;
 use crate::output::Output;
@@ -367,8 +366,6 @@ impl Screen {
             {
                 tab.forget_host_display_state(client);
                 tab.request_client_repaint(client, true);
-                self.permissions
-                    .presentation_changed(client, presentation.offset());
             }
             if let Some(tab) = self.core.tabs.get_mut(&tab_id) {
                 tab.sync_top_cutouts(client, presentation.offset())
@@ -486,7 +483,6 @@ impl Screen {
         // incomplete reflow retries on the next frame, so it must not abort this one: the screen
         // thread treats a failed frame as fatal, and a rejected client is still on its way out.
         self.reflow_all_tabs().context(err_context).non_fatal();
-        let permission_modals = self.prepare_permission_modal_render();
         self.sync_presentations();
         if self.core.cutout_resize_pending {
             self.report_pane_state()
@@ -646,16 +642,7 @@ impl Screen {
                 .input_clients()
                 .filter(|client_id| !self.active_tab_is_deferred(*client_id))
                 .collect();
-            // The modal's cursor instruction would likewise send a held-back native client a
-            // frame every pass, past its window. The modal paints with the tab once it resumes.
-            let permission_modals = permission_modals
-                .into_iter()
-                .filter(|(client, ..)| {
-                    !(self.core.native_render_clients.contains_key(client)
-                        && self.active_tab_is_deferred(*client))
-                })
-                .collect();
-            self.render_input_overlays(&mut output, &palette_clients, permission_modals, now)
+            self.render_input_overlays(&mut output, &palette_clients, now)
                 .context(err_context)?;
 
             let pane_render_report = output.drain_pane_render_report();
@@ -1069,11 +1056,7 @@ impl Screen {
         output: &mut Output,
         now: std::time::Instant,
     ) -> Vec<(ClientId, Viewport)> {
-        output.set_input_overlay_clients(
-            self.palette
-                .input_clients()
-                .chain(self.permissions.permission_modal_clients()),
-        );
+        output.set_input_overlay_clients(self.palette.input_clients());
         // On almost every frame there is neither a toast nor a menu, so it is not worth walking
         // the client list to find out.
         if self.notices.notifications.is_empty()
@@ -1150,7 +1133,6 @@ impl Screen {
         &mut self,
         output: &mut Output,
         palette_clients: &[ClientId],
-        permission_modals: Vec<PermissionModalFrame>,
         now: std::time::Instant,
     ) -> Result<()> {
         self.render_command_palettes(output, palette_clients.iter().copied(), false)?;
@@ -1158,8 +1140,7 @@ impl Screen {
             let viewport = self.overlay_viewport(*client);
             self.render_notifications(output, viewport, *client, now)?;
         }
-        self.render_permission_modals(output, permission_modals)
-            .context("render permission modal")
+        Ok(())
     }
 
     /// The directory a client's host should be told about, if it differs from the last one.
@@ -1221,10 +1202,6 @@ impl Screen {
             || self.core.watcher_clients.contains_key(&client)
             || self.palette.command_palette_is_open(client)
             || self.menus.context_menu_is_open(client)
-            || self
-                .permissions
-                .permission_modal_clients()
-                .any(|id| id == client)
         {
             return None;
         }
@@ -1552,13 +1529,7 @@ impl Screen {
             tab.recover_client_cursor(&mut output, client);
         }
         let palette_client = self.palette.palette_owns_input(client).then_some(client);
-        let permission_modal = self.permission_modal_frame(client);
-        self.render_input_overlays(
-            &mut output,
-            palette_client.as_slice(),
-            permission_modal.into_iter().collect(),
-            now,
-        )?;
+        self.render_input_overlays(&mut output, palette_client.as_slice(), now)?;
         self.core.last_forwarded_osc7.remove(&client);
         self.forward_osc7(&mut output, client);
         self.send_native_frames(&mut output, &[client], now)?;

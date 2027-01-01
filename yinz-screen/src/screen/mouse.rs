@@ -18,7 +18,6 @@ pub(super) struct GridSurfaces {
     browser: bool,
     menu: Option<Vec<CellRect>>,
     palette: bool,
-    permission: bool,
 }
 impl Screen {
     /// Copy this client's selection.
@@ -64,7 +63,6 @@ impl Screen {
             menu: surface
                 .and_then(|s| self.menus.context_menu_cell_rect(client, s).map(|(_, r)| r)),
             palette: self.palette.command_palette_is_open(client),
-            permission: self.permissions.permission_modal_open(client),
         }
     }
     pub(super) fn interrupt_grid_gesture(&mut self, client: ClientId) {
@@ -364,7 +362,7 @@ impl Screen {
         }
     }
 
-    /// Whether a Screen-level surface (permission modal, command palette, notifications,
+    /// Whether a Screen-level surface (command palette, notifications,
     /// context menu) takes this mouse event, ahead of the client's tab.
     fn screen_surface_takes_mouse_event(
         &mut self,
@@ -372,9 +370,6 @@ impl Screen {
         overlay_event: &MouseEvent,
         client_id: ClientId,
     ) -> bool {
-        if self.permission_modal_mouse(overlay_event, client_id) {
-            return true;
-        }
         // A gesture belongs to its press target, even when it crosses a toast or
         // leaves the palette. In particular its release must not reach a pane.
         if self.palette.palette_captures_mouse(client_id) {

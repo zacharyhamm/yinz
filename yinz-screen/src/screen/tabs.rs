@@ -951,8 +951,6 @@ impl Screen {
 
     pub(super) fn active_tabs_changed(&mut self) {
         self.dismiss_stale_command_palettes();
-        self.assign_permission_modals();
-        self.permission_surfaces_changed();
     }
 
     pub(super) fn update_client_tab_focus(&mut self, client_id: ClientId, new_tab_index: TabId) {

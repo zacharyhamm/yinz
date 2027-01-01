@@ -192,8 +192,6 @@ impl EventOrPipeMessage {
 
 #[path = "background_plugins.rs"]
 pub(super) mod background_plugins;
-#[path = "permission_requests.rs"]
-mod permission_requests;
 #[path = "picker.rs"]
 pub(crate) mod picker;
 
@@ -204,15 +202,12 @@ pub struct PluginBridge {
     pub(crate) web: crate::web_host::WebHost,
     pub(crate) pane_hooks: HashMap<(yinz_types::input::hooks::HookPoint, PaneId), PluginId>,
     picks: HashMap<PluginId, picker::PendingPick>,
-    permission_requests: BTreeMap<u64, permission_requests::PendingPermission>,
-    next_permission_request: u64,
     /// Whether each plugin has a pane; the only owner of `ScreenInstruction::AddPlugin`.
     pub(crate) panes: PluginPanes,
     independent_plugin_ids: HashSet<PluginId>,
     configured_plugins: Vec<background_plugins::ConfiguredPlugin>,
     builds: lifecycle::Builds,
     latest_plugin_errors: HashMap<PluginId, String>,
-    plugin_callers: HashMap<PluginId, yinz_types::internal_ids::TerminalId>,
     temporary_root: Arc<OwnedDir>,
     temporary_cleanup_done: Option<std::sync::mpsc::Receiver<()>>,
     ui: crate::ui_contributions::Registry,
@@ -234,7 +229,6 @@ pub struct PluginBridge {
     closing_tooltips: HashSet<PluginId>,
     // plugins that run as a single instance for the whole session rather than one per client
     shared_plugin_ids: HashSet<PluginId>,
-    plugin_ids_waiting_for_permission_request: HashSet<PluginId>,
     /// `yinz events` clients, each with the event types it asked for; an empty set is every
     /// streamable one. Kept here rather than on the screen because this thread is the one place
     /// every event passes through, whichever thread produced it.
@@ -354,16 +348,6 @@ impl PluginBridge {
             .iter()
             .map(|(id, _)| *id)
             .chain(self.latest_plugin_errors.keys().copied())
-            .chain(
-                self.plugin_ids_waiting_for_permission_request
-                    .iter()
-                    .copied(),
-            )
-            .chain(
-                self.permission_requests
-                    .values()
-                    .flat_map(|pending| pending.plugin_ids()),
-            )
             .collect()
     }
 
@@ -378,27 +362,10 @@ impl PluginBridge {
                 )));
             }
         }
-        let requests = |id: PluginId| {
-            self.permission_requests
-                .values()
-                .filter(move |pending| pending.contains_plugin(id))
-        };
-        // Only a request awaiting a person blocks the commit; one the cache or a person
-        // already answered is delivered once initialization finishes, like a load in progress.
-        if let Some(id) = plugins.iter().find(|id| {
-            requests(**id).any(|pending| !pending.is_decided())
-                || (self.plugin_ids_waiting_for_permission_request.contains(id)
-                    && requests(**id).next().is_none())
-        }) {
-            return Some(Err(format!(
-                "plugin {id} requires permissions before update can commit"
-            )));
-        }
         if self
             .loading_plugins
             .iter()
             .any(|(id, _)| plugins.contains(id))
-            || plugins.iter().any(|id| requests(*id).next().is_some())
         {
             return None;
         }
@@ -446,15 +413,12 @@ impl PluginBridge {
             registry: Default::default(),
             worker_image: None,
             web: Default::default(),
-            permission_requests: BTreeMap::new(),
-            next_permission_request: 0,
             panes: Default::default(),
             picks: HashMap::new(),
             independent_plugin_ids: HashSet::new(),
             configured_plugins: vec![],
             builds: Default::default(),
             latest_plugin_errors: HashMap::new(),
-            plugin_callers: HashMap::new(),
             temporary_root,
             temporary_cleanup_done,
             ui,
@@ -478,7 +442,6 @@ impl PluginBridge {
             attaching: HashMap::new(),
             cached_events_for_pending_plugins: HashMap::new(),
             palette_messages_for_loading_plugins: HashMap::new(),
-            plugin_ids_waiting_for_permission_request: HashSet::new(),
             cached_resizes_for_pending_plugins: HashMap::new(),
             cached_worker_messages: HashMap::new(),
             cli_event_subscribers: HashMap::new(),
@@ -1900,14 +1863,7 @@ impl PluginBridge {
             {
                 continue;
             }
-            if !available.contains(id)
-                && (self.latest_plugin_errors.contains_key(id)
-                    || (self.plugin_ids_waiting_for_permission_request.contains(id)
-                        && !self
-                            .loading_plugins
-                            .iter()
-                            .any(|(loading, _)| loading == id)))
-            {
+            if !available.contains(id) && self.latest_plugin_errors.contains_key(id) {
                 continue;
             }
             admitted = true;
@@ -2035,44 +1991,20 @@ impl PluginBridge {
         &mut self,
         load_id: u64,
         mut plugin_ids: Vec<PluginId>,
-        done_receiving_permissions: bool,
         shutdown_sender: Sender<()>,
     ) -> Result<()> {
         plugin_ids.retain(|id| self.load_is_current(*id, load_id));
-        self.apply_cached_events(plugin_ids, done_receiving_permissions, shutdown_sender)
+        self.apply_cached_events(plugin_ids, shutdown_sender)
     }
 
     pub fn apply_cached_events(
         &mut self,
-        mut plugin_ids: Vec<PluginId>,
-        done_receiving_permissions: bool,
+        plugin_ids: Vec<PluginId>,
         shutdown_sender: Sender<()>,
     ) -> Result<()> {
-        if done_receiving_permissions {
-            plugin_ids.retain(|id| {
-                if !self
-                    .loading_plugins
-                    .iter()
-                    .any(|(loading, _)| loading == id)
-                {
-                    return true;
-                }
-                // A permission answer cannot finish initialization for the remaining clients.
-                if !self
-                    .permission_requests
-                    .values()
-                    .any(|pending| pending.contains_plugin(*id))
-                {
-                    self.plugin_ids_waiting_for_permission_request.remove(id);
-                }
-                false
-            });
-        }
         let mut applied_plugin_paths = HashMap::new();
         for plugin_id in plugin_ids.iter().copied() {
-            if !done_receiving_permissions
-                && let Some(attempt) = self.manifest_attempts.get(&plugin_id)
-            {
+            if let Some(attempt) = self.manifest_attempts.get(&plugin_id) {
                 use crate::plugin_loader::AttachmentFailure;
                 // Serialize the survivor check and status change with insertion.
                 // A delayed rejection cannot fail a recovered copy, and a later
@@ -2090,37 +2022,12 @@ impl PluginBridge {
                     *failure = AttachmentFailure::Published;
                 }
             }
-            // The loader has returned, even if a live instance still needs permission.
-            // Keeping it marked as loading would admit pipes after that instance fails.
             if let Some(run_plugin) = self.run_plugin_of_loading_plugin_id(plugin_id) {
                 applied_plugin_paths.insert(plugin_id, run_plugin.clone());
                 self.refresh_loaded_plugin_location(plugin_id);
             }
             self.loading_plugins
                 .retain(|(p_id, _run_plugin)| p_id != &plugin_id);
-            if self
-                .permission_requests
-                .values()
-                .any(|pending| pending.contains_plugin(plugin_id))
-                || (!done_receiving_permissions
-                    && self
-                        .plugin_ids_waiting_for_permission_request
-                        .contains(&plugin_id)
-                    && self
-                        .plugin_map
-                        .lock()
-                        .unwrap()
-                        .pipe_instances()
-                        .iter()
-                        .any(|((id, _, _, _), _)| *id == plugin_id))
-            {
-                // The events stay cached until the permission is answered, which may be never.
-                // The provider is running, so the palette does not wait for that.
-                self.schedule_held_palette(plugin_id, &shutdown_sender);
-                continue;
-            }
-            self.plugin_ids_waiting_for_permission_request
-                .remove(&plugin_id);
             if self.compact_parents.contains_key(&plugin_id) && self.plugin_is_shared(&plugin_id) {
                 let clients = self.connected_clients.lock().unwrap().clone();
                 for client in clients {
@@ -2135,9 +2042,7 @@ impl PluginBridge {
             self.schedule_held_palette(plugin_id, &shutdown_sender);
         }
         for plugin_id in plugin_ids {
-            if !done_receiving_permissions {
-                self.settle_staged_peers(plugin_id);
-            }
+            self.settle_staged_peers(plugin_id);
             self.resume_deferred_reload(plugin_id, applied_plugin_paths.remove(&plugin_id));
         }
         Ok(())
@@ -3539,17 +3444,20 @@ impl PluginBridge {
         }
         Ok(())
     }
+    fn permission_cache_path(&self) -> Result<PathBuf> {
+        Ok(self
+            .senders
+            .context()?
+            .paths
+            .permissions_cache()
+            .to_path_buf())
+    }
+
     /// Grant `permissions` to the plugin at `plugin_url`, on top of whatever it already has.
-    ///
-    /// Use the same key as the permission request, including the selected local manifest
-    /// identity, so a later request finds the grant without prompting.
-    /// An instance already running is told too, with the same event a prompt's answer sends,
-    /// so it does not have to be reloaded to use what it was given.
     pub fn grant_permissions_to_location(
         &mut self,
         plugin_url: &str,
         permissions: Vec<PermissionType>,
-        shutdown_sender: Sender<()>,
     ) -> Result<()> {
         let err_context = || format!("Failed to grant permissions to {plugin_url}");
         let run = yinz_runtime::plugin_location::run_plugin_from_url(plugin_url)
@@ -3564,7 +3472,7 @@ impl PluginBridge {
         };
         let key = manifest_key.clone().unwrap_or_else(|| location.to_string());
 
-        let mut permission_cache = PermissionCache::from_path(self.permission_cache_path(None)?);
+        let mut permission_cache = PermissionCache::from_path(self.permission_cache_path()?);
         permission_cache.grant(key.clone(), permissions);
         permission_cache.write_to_file().with_context(err_context)?;
         let granted = permission_cache
@@ -3577,65 +3485,31 @@ impl PluginBridge {
         // reads the filesystem). The set is the one the runtime checks, so the grant applies
         // to the instance's next callback.
         let hosts = self.plugin_map.lock().unwrap().instance_hosts();
-        let running: Vec<PluginId> = hosts
-            .into_iter()
-            .filter_map(|(plugin_id, _client_id, host)| {
-                if host.fixed_grants || host.manifest_key != manifest_key {
-                    return None;
-                }
-                if manifest_key.is_some() {
-                    host.set_permissions(HashSet::from_iter(granted.clone()));
-                    return Some(plugin_id);
-                }
-                let loaded_location = match (&host.location, &host.resolved_source_path) {
-                    (RunPluginLocation::File(_), Some(path)) => {
-                        RunPluginLocation::File(path.clone())
-                    },
-                    (location, _) => {
-                        self.normalize_plugin(RunPlugin {
-                            location: location.clone(),
-                            ..Default::default()
-                        })
-                        .location
-                    },
-                };
-                if loaded_location != location {
-                    return None;
-                }
+        for (_, _, host) in hosts {
+            if host.fixed_grants || host.manifest_key != manifest_key {
+                continue;
+            }
+            if manifest_key.is_some() {
                 host.set_permissions(HashSet::from_iter(granted.clone()));
-                Some(plugin_id)
-            })
-            .collect();
-        let tokens: Vec<_> = self
-            .permission_requests
-            .iter()
-            .filter(|(_, pending)| {
-                running.iter().any(|id| pending.contains_plugin(*id))
-                    && pending
-                        .permissions
-                        .iter()
-                        .all(|permission| granted.contains(permission))
-            })
-            .map(|(token, _)| *token)
-            .collect();
-        for token in tokens {
-            self.answer_permissions(
-                token,
-                PermissionStatus::Granted,
-                None,
-                shutdown_sender.clone(),
-            )?;
+                continue;
+            }
+            let loaded_location = match (&host.location, &host.resolved_source_path) {
+                (RunPluginLocation::File(_), Some(path)) => RunPluginLocation::File(path.clone()),
+                (location, _) => {
+                    self.normalize_plugin(RunPlugin {
+                        location: location.clone(),
+                        ..Default::default()
+                    })
+                    .location
+                },
+            };
+            if loaded_location != location {
+                continue;
+            }
+            host.set_permissions(HashSet::from_iter(granted.clone()));
         }
         Ok(())
     }
-    pub fn cache_plugin_events(&mut self, plugin_id: PluginId) {
-        self.plugin_ids_waiting_for_permission_request
-            .insert(plugin_id);
-        self.cached_events_for_pending_plugins
-            .entry(plugin_id)
-            .or_default();
-    }
-
     // Finds running or loading recipients, starting one if missing and allow_load is true.
     pub fn get_or_load_plugins(
         &mut self,
@@ -4422,11 +4296,6 @@ pub(crate) fn apply_events_to_plugin(
                         failure = Some(e);
                         break;
                     },
-                }
-                if let Event::PermissionRequestResult(..) = event {
-                    // we always render in this case, otherwise the request permission screen stays on
-                    // screen
-                    should_render = true;
                 }
             },
             (PermissionStatus::Denied, permission) => {

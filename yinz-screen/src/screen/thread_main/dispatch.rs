@@ -1624,14 +1624,6 @@ pub(super) fn dispatch(
         ScreenInstruction::SetTabProjects(tab_projects) => {
             tabs::set_tab_projects(screen, tab_projects)?
         },
-        ScreenInstruction::RequestPluginPermissions(plugin_id, plugin_permission) => {
-            screen.open_permission_modal(plugin_id, plugin_permission);
-            screen.render()?;
-        },
-        ScreenInstruction::CancelPluginPermission(token) => {
-            screen.cancel_permission_modal(token);
-            screen.render()?;
-        },
         ScreenInstruction::WarpPane {
             supports_companions,
             supports_held,

@@ -650,8 +650,7 @@ impl Screen {
         client: ClientId,
         choice: PaneTextSize,
     ) -> Result<()> {
-        if self.palette.palette_owns_input(client) || self.permissions.permission_modal_open(client)
-        {
+        if self.palette.palette_owns_input(client) {
             return Ok(());
         }
         let Some(pane) = self.get_active_tab(client).ok().and_then(|tab| {

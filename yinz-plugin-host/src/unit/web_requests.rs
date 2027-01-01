@@ -134,9 +134,7 @@ fn restart(fault: Option<rv::Fault>) {
             recv.recv_timeout(rv::default_timeout()).unwrap();
             if apply {
                 let (shutdown, _) = tokio::sync::mpsc::channel(1);
-                bridge
-                    .apply_cached_events(vec![id], false, shutdown)
-                    .unwrap();
+                bridge.apply_cached_events(vec![id], shutdown).unwrap();
             }
         }
     }

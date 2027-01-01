@@ -1646,7 +1646,7 @@ fn postcard_fixed_permissions_complete_privately_without_broadcasts() -> Result<
             false,
         )?;
     }
-    let results = workers.take_permission_completions(&mut env)?;
+    let results = workers.take_permission_completions()?;
     assert_eq!(
         results.iter().map(|c| c.result.clone()).collect::<Vec<_>>(),
         [Ok(PermissionStatus::Granted), Ok(PermissionStatus::Denied)]

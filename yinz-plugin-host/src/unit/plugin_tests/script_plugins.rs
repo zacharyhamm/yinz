@@ -1311,18 +1311,12 @@ pub fn a_headless_hook_receives_a_cwd_that_is_not_utf8_in_its_readable_form() {
 fn check_headless_hook(payload: HookFiring, reported: &str) {
     let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
-    let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let user_plugin_dir = tempdir().unwrap();
     let (plugin_thread_sender, screen_receiver, teardown) =
         owned_default(Some(plugin_host_folder), None);
     let client_id = ClientId::new(1);
 
-    let received_screen_instructions = teardown.grant(
-        screen_receiver,
-        cache_path,
-        &plugin_thread_sender,
-        PermissionType::ChangeApplicationState,
-    );
+    let received_screen_instructions = teardown.screen_log(screen_receiver);
 
     bind_hook(
         &plugin_thread_sender,
@@ -1369,18 +1363,12 @@ pub fn a_second_firing_reuses_the_headless_hook_instance() {
     // identity, so a different payload is the same plugin hearing again.
     let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
-    let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let user_plugin_dir = tempdir().unwrap();
     let (plugin_thread_sender, screen_receiver, teardown) =
         owned_default(Some(plugin_host_folder), None);
     let client_id = ClientId::new(1);
 
-    let received_screen_instructions = teardown.grant(
-        screen_receiver,
-        cache_path,
-        &plugin_thread_sender,
-        PermissionType::ChangeApplicationState,
-    );
+    let received_screen_instructions = teardown.screen_log(screen_receiver);
 
     bind_hook(
         &plugin_thread_sender,
@@ -1469,7 +1457,6 @@ pub fn session_start_fires_for_the_initiating_client() {
     // added, which in a real session is before any reconfigure could land.
     let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
-    let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let user_plugin_dir = tempdir().unwrap();
     let hooks = yinz_types::input::hooks::Hooks::from_data(BTreeMap::from([(
         HookPoint::SessionStart,
@@ -1480,12 +1467,7 @@ pub fn session_start_fires_for_the_initiating_client() {
     let client_id = ClientId::new(1);
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
 
-    let received_screen_instructions = teardown.grant(
-        screen_receiver,
-        cache_path,
-        &plugin_thread_sender,
-        PermissionType::ChangeApplicationState,
-    );
+    let received_screen_instructions = teardown.screen_log(screen_receiver);
     observed!(
         teardown,
         received_screen_instructions.seen("RenameTab", 1, |e| matches!(
@@ -1519,17 +1501,12 @@ pub fn session_start_fires_for_the_initiating_client() {
 pub fn a_firing_during_the_headless_hooks_load_reaches_the_loading_instance() {
     let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
-    let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let user_plugin_dir = tempdir().unwrap();
     let (plugin_thread_sender, screen_receiver, teardown) =
         owned_default(Some(plugin_host_folder), None);
     let client_id = ClientId::new(1);
 
-    // Answer each prompt by request ID, including the second plugin.
-    let received_screen_instructions =
-        teardown.answers(screen_receiver, cache_path, &plugin_thread_sender, |_| {
-            PermissionStatus::Granted
-        });
+    let received_screen_instructions = teardown.screen_log(screen_receiver);
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {

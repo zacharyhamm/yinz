@@ -741,34 +741,6 @@ fn native_scene_shows_the_desktop_notifications_of_a_session_with_only_a_window(
 }
 
 #[test]
-fn native_scene_permission_modal_is_a_focused_popup_over_a_hidden_cursor() {
-    let (mut screen, receiver, mut viewer, mut ansi) = two_pane_scene();
-    let before = viewer.cursor;
-    screen.open_permission_modal(
-        crate::PluginId::new(7),
-        yinz_types::data::PluginPermission::new(
-            "agents".into(),
-            vec![yinz_types::data::PermissionType::ReadApplicationState],
-        ),
-    );
-    render(&mut screen, &receiver, &mut [&mut viewer], Some(&mut ansi));
-    assert!(screen.permissions.permission_modal_open(NATIVE));
-    let popups = viewer.popups();
-    assert_eq!(popups.len(), 1);
-    assert_eq!(popups[0].flags, PANE_POPUP | PANE_FOCUSED);
-    assert_eq!(*viewer.geometry().last().unwrap(), popups[0]);
-    assert!(viewer.text().contains("Plugin permissions"));
-    assert_eq!(viewer.cursor, None, "the modal hides the cursor");
-
-    screen.cancel_permission_modal(0);
-    render(&mut screen, &receiver, &mut [&mut viewer], Some(&mut ansi));
-    assert!(viewer.popups().is_empty());
-    assert!(!viewer.text().contains("Plugin permissions"));
-    assert_eq!(viewer.cursor, before);
-    viewer.assert_cursor_in_focused_pane();
-}
-
-#[test]
 fn native_scene_simultaneous_native_clients_keep_their_own_focus_offsets_and_cursors() {
     let large = Size {
         cols: 100,
@@ -1070,7 +1042,6 @@ fn print_image(screen: &mut Screen, pane: u32, (x, y): (usize, usize), image: Im
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Popup {
     ContextMenu,
-    PermissionModal,
     Toast,
     Palette,
 }
@@ -1095,13 +1066,6 @@ fn open_popup(screen: &mut Screen, popup: Popup, now: Instant) {
             let items = screen.menus.context_menu.items().to_vec();
             screen.set_context_menu_items(request, items, Some(crate::PluginId::new(7)), NATIVE);
         },
-        Popup::PermissionModal => screen.open_permission_modal(
-            crate::PluginId::new(7),
-            yinz_types::data::PluginPermission::new(
-                "agents".into(),
-                vec![yinz_types::data::PermissionType::ReadApplicationState],
-            ),
-        ),
         Popup::Toast => {
             screen.core.pinned_now = Some(now);
             let mut notification = Notification::new(
@@ -1124,8 +1088,6 @@ fn close_popup(screen: &mut Screen, popup: Popup, now: Instant) {
         Popup::ContextMenu => {
             screen.close_context_menu(NATIVE);
         },
-        // The scene's only modal holds the first token.
-        Popup::PermissionModal => screen.cancel_permission_modal(0),
         Popup::Toast => {
             screen
                 .dismiss_notification(NotificationId::new(0), now)
@@ -1317,11 +1279,6 @@ fn popup_over_a_clean_image(popup: Popup, image: Image) -> String {
 #[test]
 fn native_graphics_context_menu_cuts_a_clean_kitty_placement_until_it_closes() {
     popup_over_a_clean_image(Popup::ContextMenu, Image::Kitty);
-}
-
-#[test]
-fn native_graphics_permission_modal_cuts_a_clean_kitty_placement_until_it_closes() {
-    popup_over_a_clean_image(Popup::PermissionModal, Image::Kitty);
 }
 
 #[test]

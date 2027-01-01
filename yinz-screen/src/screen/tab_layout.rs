@@ -725,7 +725,6 @@ impl Screen {
                 .with_context(|| format!("failed to lay out tab {tab_id} at {tab_size:?}"))?;
             self.core.tabs_needing_reflow.remove(&tab_id);
             tab.set_force_render();
-            self.permission_surfaces_changed();
             self.sync_nested_guest_fullscreen_state();
         }
         Ok(())

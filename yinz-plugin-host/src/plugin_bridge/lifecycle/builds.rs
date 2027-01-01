@@ -7,7 +7,7 @@ use yinz_plugin_authoring::{git, LogIdentity};
 
 pub(super) enum Purpose {
     Initial(Box<LoadingContext>),
-    Reload(Option<crate::TerminalId>),
+    Reload,
     Attach(ClientId),
 }
 
@@ -73,9 +73,7 @@ pub(in crate::plugin_bridge) struct Builds {
 impl Builds {
     pub(in crate::plugin_bridge) fn reload_build_pending(&self, id: PluginId) -> bool {
         self.pending.values().any(|p| {
-            p.attempt.id == id
-                && matches!(p.attempt.purpose, Purpose::Reload(_))
-                && p.path.is_some()
+            p.attempt.id == id && matches!(p.attempt.purpose, Purpose::Reload) && p.path.is_some()
         })
     }
 
@@ -328,7 +326,7 @@ impl PluginBridge {
         mut config: PluginConfig,
         purpose: Purpose,
     ) -> Result<()> {
-        if matches!(purpose, Purpose::Reload(_)) {
+        if matches!(purpose, Purpose::Reload) {
             // Direct ID reloads can supersede repository selection before
             // admission. No supersession is allowed once a build is queued.
             for pending in self.builds.pending.values().filter(|p| p.attempt.id == id) {
@@ -386,7 +384,7 @@ impl PluginBridge {
             );
             return Ok(());
         }
-        let result = if matches!(attempt.purpose, Purpose::Reload(_)) {
+        let result = if matches!(attempt.purpose, Purpose::Reload) {
             config.reselect_manifest(
                 [
                     self.user_plugin_dir.as_deref(),
@@ -446,7 +444,7 @@ impl PluginBridge {
                 selection.marker.get_or_insert_with(|| {
                     LogIdentity::manifest(&selection.config.location, &file.selected).marker()
                 });
-                if matches!(attempt.purpose, Purpose::Reload(_)) {
+                if matches!(attempt.purpose, Purpose::Reload) {
                     self.builds.next += 1;
                     self.log_reload_build(
                         attempt.id,
@@ -496,7 +494,7 @@ impl PluginBridge {
         if let Purpose::Attach(client) = attempt.purpose {
             self.track_attachment(attempt.id, client);
             self.show_attachment_build(attempt.id, client, None);
-        } else if matches!(attempt.purpose, Purpose::Reload(_)) {
+        } else if matches!(attempt.purpose, Purpose::Reload) {
             self.log_reload_build(attempt.id, ticket, "queued");
             // Git selection can defer joins before we know there's a build.
             // A prior handoff may already have replayed some of these clients.
@@ -623,7 +621,7 @@ impl PluginBridge {
             },
             Phase::Building(rx) => {
                 let mut selection = rx.try_recv().context("receive build result")?;
-                if matches!(pending.attempt.purpose, Purpose::Reload(_)) {
+                if matches!(pending.attempt.purpose, Purpose::Reload) {
                     let outcome = if selection.runner.is_ok() {
                         "succeeded, starting replacement"
                     } else {
@@ -740,7 +738,7 @@ impl PluginBridge {
                 self.builds.errors.insert(id, diagnostic);
                 return Ok(());
             }
-            if matches!(purpose, Purpose::Reload(_))
+            if matches!(purpose, Purpose::Reload)
                 && self.plugin_map.lock().unwrap().has_available_instance(id)
             {
                 self.builds.attach_errors.remove(&id);
@@ -754,12 +752,7 @@ impl PluginBridge {
         }
         match purpose {
             Purpose::Initial(context) => self.dispatch_initial(*context, selection),
-            Purpose::Reload(caller) => {
-                if let Some(caller) = caller {
-                    self.plugin_callers.insert(id, caller);
-                }
-                self.replace_prepared(id, selection)?;
-            },
+            Purpose::Reload => self.replace_prepared(id, selection)?,
             Purpose::Attach(client) => {
                 self.dispatch_attachment(id, client, selection);
                 // Dispatch consumes the cache unless the client or plugin vanished.

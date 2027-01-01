@@ -287,13 +287,12 @@ fn manifest_runner_grants() {
         "permissions \"ReadApplicationState\" \"ReadFiles\"",
     );
     let mut test = TestBridge::new();
-    let path = test.bridge.permission_cache_path(None).unwrap();
+    let path = test.bridge.permission_cache_path().unwrap();
     let grant = |test: &mut TestBridge| {
         test.bridge
             .grant_permissions_to_location(
                 &format!("file:{}", root.display()),
                 vec![PermissionType::ChangeApplicationState],
-                tokio::sync::mpsc::channel(1).0,
             )
             .unwrap()
     };
@@ -312,11 +311,6 @@ fn manifest_runner_grants() {
     assert!(log.lines().any(|line| line == expected), "{log}");
     assert_eq!(fs::read(path).unwrap(), prior);
     grant(&mut test);
-    assert!(test.bridge.permission_requests.is_empty());
-    assert!(!test
-        .receiver::<ScreenInstruction>()
-        .try_iter()
-        .any(|(i, _)| matches!(i, ScreenInstruction::RequestPluginPermissions(..))));
     let host = test
         .bridge
         .plugin_map
@@ -620,7 +614,7 @@ fn check_directed_and_broadcast_pipes(unsupported: &str) {
             }
             if cached {
                 for &id in &ids {
-                    test.bridge.cache_plugin_events(id);
+                    test.defer_replay(id);
                 }
             }
             test.bridge
@@ -643,7 +637,7 @@ fn check_directed_and_broadcast_pipes(unsupported: &str) {
             if cached {
                 assert!(test.pipe_outcomes().is_empty());
                 test.bridge
-                    .apply_cached_events(ids.clone(), true, shutdown.clone())
+                    .apply_cached_events(ids.clone(), shutdown.clone())
                     .unwrap();
             }
             for &id in &ids {
@@ -3205,7 +3199,7 @@ fn manifest_worker_messages_permissions_and_timer() {
         };
         let (_dir, root) = fixture("workers-jobs", &format!("{TWO}\n{grants}"));
         let mut test = TestBridge::new();
-        let cache = test.bridge.permission_cache_path(None).unwrap();
+        let cache = test.bridge.permission_cache_path().unwrap();
         let before = fs::read(&cache).ok();
         let id = start(&mut test, run(&root));
         let workers = registry(&test);
@@ -3268,9 +3262,6 @@ fn manifest_worker_messages_permissions_and_timer() {
                 .find_map(|(instruction, _)| match instruction {
                     ScreenInstruction::ListClientsToPlugin(pid, client, generation) => {
                         Some((pid, client, generation))
-                    },
-                    ScreenInstruction::RequestPluginPermissions(..) => {
-                        panic!("fixed grants prompted")
                     },
                     _ => None,
                 })
@@ -3344,11 +3335,6 @@ fn manifest_worker_messages_permissions_and_timer() {
         assert!(log.contains("Timer") && log.ends_with(" 2\n"), "{log}");
         assert!(!worker_log(&root, second).contains("event") && !calls(&root).contains("Timer"));
         assert_eq!(fs::read(cache).ok(), before);
-        assert!(test.bridge.permission_requests.is_empty());
-        assert!(!test
-            .receiver::<ScreenInstruction>()
-            .try_iter()
-            .any(|(i, _)| matches!(i, ScreenInstruction::RequestPluginPermissions(..))));
     }
 }
 
@@ -4333,12 +4319,7 @@ fn manifest_runner_rejected_attachment_without_survivor() {
         };
         let replay = |test: &mut TestBridge, load| {
             test.bridge
-                .apply_cached_events_for_load(
-                    load,
-                    vec![id],
-                    false,
-                    tokio::sync::mpsc::channel(1).0,
-                )
+                .apply_cached_events_for_load(load, vec![id], tokio::sync::mpsc::channel(1).0)
                 .unwrap();
             test.wait_for_executor(id);
         };
@@ -5079,13 +5060,11 @@ fn rejected_staged_peer(join_at_ready: bool) {
             PluginInstruction::ApplyCachedEvents {
                 load_id,
                 plugin_ids,
-                done_receiving_permissions,
             } => {
                 test.bridge
                     .apply_cached_events_for_load(
                         load_id,
                         plugin_ids,
-                        done_receiving_permissions,
                         tokio::sync::mpsc::channel(1).0,
                     )
                     .unwrap();
@@ -5340,7 +5319,6 @@ fn manifest_build_late_peer_replay_on_launch_and_replacement() {
                     PluginInstruction::ApplyCachedEvents {
                         load_id,
                         plugin_ids,
-                        done_receiving_permissions,
                     } => {
                         assert_eq!(plugin_ids, [id]);
                         if first {
@@ -5377,7 +5355,6 @@ fn manifest_build_late_peer_replay_on_launch_and_replacement() {
                             .apply_cached_events_for_load(
                                 load_id,
                                 plugin_ids,
-                                done_receiving_permissions,
                                 tokio::sync::mpsc::channel(1).0,
                             )
                             .unwrap();
@@ -5871,13 +5848,11 @@ fn manifest_build_git_deferred_reload_survives_success_and_failure() {
                 PluginInstruction::ApplyCachedEvents {
                     load_id,
                     plugin_ids,
-                    done_receiving_permissions,
                 } => {
                     test.bridge
                         .apply_cached_events_for_load(
                             load_id,
                             plugin_ids,
-                            done_receiving_permissions,
                             tokio::sync::mpsc::channel(1).0,
                         )
                         .unwrap();

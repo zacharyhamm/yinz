@@ -1,12 +1,18 @@
 //! Guest-visible replies to synchronous plugin host commands.
+#[cfg(test)]
 use serde::Serialize;
-use yinz_plugin_protocol::{encode_host_reply, reply_model, TypedReply};
+use yinz_plugin_protocol::TypedReply;
+#[cfg(test)]
+use yinz_plugin_protocol::{encode_host_reply, reply_model};
 use yinz_runtime::errors::prelude::*;
-use yinz_types::data::{CommandType, LayoutParsingError, PermissionType};
+#[cfg(test)]
+use yinz_types::data::PermissionType;
+use yinz_types::data::{CommandType, LayoutParsingError};
 
 pub(crate) const DATA_CONFLICT_MARKER: &str = "data conflict: ";
 
 /// A decoded host reply. File contents stay binary, including invalid UTF-8.
+#[cfg(test)]
 #[derive(Debug, PartialEq)]
 pub enum DecodedResponse {
     Json(serde_json::Value),
@@ -59,8 +65,8 @@ pub(crate) fn guest_success(
     Ok(success)
 }
 
+#[cfg(test)]
 pub(crate) fn granted(kind: &CommandType, reply: TypedReply) -> Result<DecodedResponse> {
-    #[cfg(test)]
     crate::reply_verifier::preflight(kind, &reply);
     // Direct callers consume the original buffer. Only the guest needs the marker.
     if let TypedReply::FsRead(bytes) = reply {
@@ -71,15 +77,14 @@ pub(crate) fn granted(kind: &CommandType, reply: TypedReply) -> Result<DecodedRe
         return Ok(DecodedResponse::Bytes(bytes));
     }
     let result = encode_host_reply(kind, reply);
-    #[cfg(test)]
     if let Ok(value) = &result {
         crate::reply_verifier::wire(kind, value);
     }
     result.map(DecodedResponse::Json)
 }
 
-/// Direct host callers receive command-specific denials. The v1 dispatcher reports
-/// missing and pending permissions before invoking a handler.
+/// Direct test callers receive command-specific denials.
+#[cfg(test)]
 pub(crate) fn denied(
     kind: CommandType,
     permission: Option<PermissionType>,

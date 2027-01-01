@@ -66,7 +66,7 @@ pub struct PluginMap {
 /// A guest call holds its instance's lock for as long as it runs, with no time limit: only a
 /// cancellation the plugin thread delivers stops it, and the guest may itself be waiting on a
 /// synchronous query the plugin thread answers. So the plugin thread never waits for that lock.
-/// A config reload, a permission grant and a permission answer find and change their instances
+/// Config reloads and permission grants find and change their instances
 /// here instead, the way a resize goes through the [`ResizeSlot`].
 #[derive(Clone)]
 pub(crate) struct InstanceHost {
@@ -106,14 +106,6 @@ impl InstanceHost {
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
-}
-
-/// An instance a permission answer reaches: see [`PluginMap::permission_instance`].
-pub(crate) struct PermissionInstance {
-    pub owner: ClientId,
-    pub runtime: Arc<Mutex<RunningPlugin>>,
-    pub host: InstanceHost,
-    pub workers: Option<Arc<crate::background_worker::Workers>>,
 }
 
 impl PluginMap {
@@ -303,24 +295,14 @@ impl PluginMap {
         }
     }
 
-    /// The live instance `instance` of `plugin`, with what a permission answer changes of it
-    /// without its guest lock.
-    pub(crate) fn permission_instance(
+    pub(crate) fn live_instance_owner(
         &self,
         plugin: PluginId,
         instance: PluginInstanceId,
-    ) -> Option<PermissionInstance> {
+    ) -> Option<ClientId> {
         self.instance_ids.iter().find_map(|(key, id)| {
-            if key.0 != plugin || *id != instance || self.availability[key].load(Ordering::Acquire)
-            {
-                return None;
-            }
-            Some(PermissionInstance {
-                owner: key.1,
-                runtime: self.plugin_assets.get(key)?.0.clone(),
-                host: self.instance_hosts.get(key)?.clone(),
-                workers: self.workers.get(key).cloned(),
-            })
+            (key.0 == plugin && *id == instance && !self.availability[key].load(Ordering::Acquire))
+                .then_some(key.1)
         })
     }
 
@@ -1188,13 +1170,6 @@ pub struct PluginEnv {
     /// Original storage identity, unaffected by source changes on reload.
     pub data_owner: url::Url,
     pub permissions: Arc<Mutex<Option<HashSet<PermissionType>>>>,
-    /// Whether this plugin has asked for permissions at all, set by `request_permission`.
-    ///
-    /// `permissions` alone cannot say: it is `None` both for a plugin whose request is still in
-    /// flight and for one that never made a request, and those two have opposite fixes - wait
-    /// for the answer, or ask in the first place. Shared by every instance of the plugin, like
-    /// `permissions` itself.
-    pub permissions_requested: Arc<AtomicBool>,
     pub senders: ThreadSenders,
     pub tab_index: Option<TabId>,
     /// The client this instance is currently acting on behalf of. For a shared plugin (one

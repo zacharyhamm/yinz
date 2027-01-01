@@ -1694,7 +1694,7 @@ pub(super) fn execute_release(
         store.save()?;
         let plugins = replacement.request(&operation, Command::FinishMigration)
             .context("migrated plugins require repair; the destination remains active and installation backups are retained");
-        // Finish can expose a permission prompt or plugin load error after the
+        // Finish can expose a plugin load error after the
         // irreversible handoff. Reconnect clients so they can repair that live
         // destination, while retaining the failed readiness obligation.
         let clients = reconnect_clients(store, source, &mut replacement);

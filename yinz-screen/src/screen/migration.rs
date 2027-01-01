@@ -1382,7 +1382,7 @@ impl Screen {
                         } else if let Some(state) = self.transfer.migration.as_mut() {
                             // The coordinator has durably committed to this
                             // owner before Finish. Keep terminals usable so a
-                            // client can repair plugin errors or permissions,
+                            // client can repair plugin load errors,
                             // retaining the receipt and backups for Finish retry.
                             state.stage = Stage::Repairing;
                         }

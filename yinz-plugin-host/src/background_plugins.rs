@@ -491,8 +491,6 @@ impl PluginBridge {
             || (self.builds.attach_errors.contains(&id) && !build_has_survivor)
         {
             PluginState::Failed
-        } else if self.plugin_ids_waiting_for_permission_request.contains(&id) {
-            PluginState::AwaitingPermission
         } else if clients.is_empty() || self.loading_plugins.iter().any(|(p, _)| *p == id) {
             PluginState::Loading
         } else {
@@ -553,12 +551,7 @@ impl PluginBridge {
             shared: self.plugin_is_shared(&id),
             clients,
             state,
-            pending_permissions: self
-                .permission_requests
-                .values()
-                .filter(|pending| pending.contains_plugin(id))
-                .flat_map(|pending| pending.permissions.iter().copied())
-                .collect(),
+            pending_permissions: vec![],
             latest_error,
             pane,
             commands: yinz_types::plugin_commands::commands_of(id),
@@ -752,21 +745,15 @@ impl PluginBridge {
                 client,
                 true,
             )?;
-            if let Some(caller) = request.caller {
-                self.plugin_callers.insert(id, caller);
-            }
             statuses.push(self.plugin_status(id, &run));
         } else {
             for id in ids {
                 match request.operation {
                     PluginOperation::Reload => {
                         if self.loading_plugins.iter().any(|(p, _)| *p == id) {
-                            if let Some(caller) = request.caller {
-                                self.plugin_callers.insert(id, caller);
-                            }
                             self.pending_plugin_id_reloads.insert(id);
                         } else {
-                            self.reload_for_caller(id, request.caller)?;
+                            self.reload_plugin_with_id(id)?;
                         }
                     },
                     PluginOperation::Stop => {
@@ -774,7 +761,6 @@ impl PluginBridge {
                         self.stop_plugin(id)?;
                         status.state = PluginState::Stopped;
                         status.clients.clear();
-                        status.pending_permissions.clear();
                         status.subscriptions.clear();
                         if let Some(permissions) = &mut status.permissions {
                             permissions.clear();

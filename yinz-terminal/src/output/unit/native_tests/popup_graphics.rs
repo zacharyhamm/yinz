@@ -1,7 +1,6 @@
-//! Kitty placements and Sixel chunks under screen popups (toasts, menus, the palette and the
-//! permission modal) in native frames. The writer cuts them for the client that sees each popup,
-//! re-cuts a pane that did not render when its client's popups change, and leaves ANSI output
-//! as it was.
+//! Kitty placements and Sixel chunks under screen popups in native frames. The writer cuts
+//! them for the client that sees each popup, re-cuts a clean pane when its popups change,
+//! and leaves ANSI output as it was.
 use super::super::output_tests::{create_test_kitty_parts, kitty_chunk, store_test_kitty_image};
 use super::*;
 use crate::panes::kitty_graphics::store::InternalImageId;
@@ -331,12 +330,11 @@ impl Scene {
 
 #[test]
 fn native_graphics_popup_cuts_images_only_for_the_client_that_sees_it() {
-    // A toast at the top right, a context menu in the middle, a permission modal over the left
-    // half and a palette covering most of the image: each is only a popup rect to the writer.
+    // Each overlay is just a popup rectangle to the writer.
     for (kind, popup) in [
         ("toast", rect(6, 0, 6, 2)),
         ("context menu", rect(3, 2, 3, 1)),
-        ("permission modal", rect(0, 0, 5, 5)),
+        ("notification browser", rect(0, 0, 5, 5)),
         ("palette", rect(3, 1, 10, 2)),
     ] {
         let mut scene = Scene::new();

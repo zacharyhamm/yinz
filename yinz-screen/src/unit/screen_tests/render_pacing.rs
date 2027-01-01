@@ -2541,34 +2541,16 @@ mod native_window {
         assert!(rendered.ansi[&OTHER_CLIENT].contains("everyone is behind"));
     }
 
-    fn open_modal(session: &mut Session) {
-        use yinz_types::data::{PermissionType, PluginPermission};
-        let mut request = PluginPermission::new(
-            "held-back.scm".into(),
-            vec![PermissionType::ReadApplicationState],
-        );
-        request.request_id = 1;
-        session
-            .paced
-            .screen
-            .open_permission_modal(crate::PluginId::new(42), request);
-        assert!(session
-            .paced
-            .screen
-            .permissions
-            .permission_modal_open(CLIENT));
-    }
-
     #[test]
-    fn a_permission_modal_waits_for_the_window_to_reopen() {
+    fn a_context_menu_waits_for_the_window_to_reopen() {
         for closed in [false, true] {
             let mut session = Session::new(true);
             let sent = session.fill();
-            open_modal(&mut session);
+            open_menu(&mut session.paced.screen, CLIENT);
             session.renders_requested();
-            session.print_deferred("under a modal");
+            session.print_deferred("under a menu");
             if closed {
-                session.paced.screen.cancel_permission_modal(1);
+                session.paced.screen.close_context_menu(CLIENT);
                 assert_eq!(session.render(), Rendered::default());
                 session.renders_requested();
             }
@@ -2576,34 +2558,32 @@ mod native_window {
             assert_eq!(session.renders_requested(), 1);
             session.render().only(CLIENT);
             let text = session.text(CLIENT);
-            assert_eq!(text.contains("held-back.scm"), !closed, "{text}");
-            assert!(text.contains("under a modal"), "{text}");
+            assert_eq!(text.contains("Copy"), !closed, "{text}");
+            assert!(text.contains("under a menu"), "{text}");
         }
     }
 
-    /// The window changes nothing for ANSI clients: one whose writer is behind is still told to
-    /// hide its cursor, and its modal paints once the writer catches up.
     #[test]
-    fn a_permission_modal_over_a_behind_ansi_client_is_unchanged() {
+    fn a_context_menu_waits_for_the_ansi_writer_to_catch_up() {
         for closed in [false, true] {
             let mut session = Session::unattached();
             session.render();
             session.set_writer(CLIENT, 1);
-            open_modal(&mut session);
-            session.print("\x1b[10;1Hunder a modal");
+            open_menu(&mut session.paced.screen, CLIENT);
+            session.print("\x1b[10;1Hunder a menu");
             let rendered = session.render();
             assert!(session.is_deferred());
-            assert_eq!(rendered.ansi[&CLIENT], "\x1b[?25l");
+            assert_eq!(rendered, Rendered::default());
             if closed {
-                session.paced.screen.cancel_permission_modal(1);
+                session.paced.screen.close_context_menu(CLIENT);
                 assert_eq!(session.render(), Rendered::default());
             }
             session.renders_requested();
             session.writer_drained(CLIENT);
             assert_eq!(session.renders_requested(), 1);
             let bytes = &session.render().ansi[&CLIENT];
-            assert_eq!(bytes.contains("held-back.scm"), !closed, "{bytes:?}");
-            assert!(bytes.contains("under a modal"), "{bytes:?}");
+            assert_eq!(bytes.contains("Copy"), !closed, "{bytes:?}");
+            assert!(bytes.contains("under a menu"), "{bytes:?}");
         }
     }
 

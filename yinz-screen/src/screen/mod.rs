@@ -145,7 +145,6 @@ mod notification_browser;
 mod notification_policy;
 mod notifications;
 mod panes;
-mod permission_modal;
 mod plugin_state;
 mod plugin_text_sizes;
 mod plugins;
@@ -594,12 +593,6 @@ struct ContextMenuController {
     context_menu_override_agent_mouse: bool,
 }
 
-struct PermissionModalController {
-    permission_modals: Vec<permission_modal::PermissionModal>,
-    permission_last_client: Option<ClientId>,
-    permission_mouse_captures: HashSet<ClientId>,
-}
-
 struct NestedSessionController {
     nested_guest_tracker: NestedGuestTracker,
     nested_ancestry: Vec<SessionName>,
@@ -717,7 +710,6 @@ use agent_control::AgentController;
 
 pub(crate) struct Screen {
     menus: ContextMenuController,
-    permissions: PermissionModalController,
     nested: NestedSessionController,
     notices: NotificationController,
     palette: command_palette::CommandPaletteController,
@@ -1541,11 +1533,6 @@ impl Screen {
                 next_context_menu_request_id: ContextMenuRequestId::new(0),
                 context_menu_on_right_click,
                 context_menu_override_agent_mouse,
-            },
-            permissions: PermissionModalController {
-                permission_modals: vec![],
-                permission_last_client: None,
-                permission_mouse_captures: HashSet::new(),
             },
             nested: NestedSessionController {
                 nested_guest_tracker: NestedGuestTracker::default(),

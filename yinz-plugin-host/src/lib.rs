@@ -1158,12 +1158,10 @@ pub fn plugin_thread_main(
             PluginInstruction::ApplyCachedEvents {
                 load_id,
                 plugin_ids,
-                done_receiving_permissions,
             } => {
                 plugin_bridge.apply_cached_events_for_load(
                     load_id,
                     plugin_ids,
-                    done_receiving_permissions,
                     shutdown_send.clone(),
                 )?;
             },
@@ -1282,32 +1280,6 @@ pub fn plugin_thread_main(
                         )
                         .non_fatal();
                 }
-            },
-            PluginInstruction::RequestPermissions {
-                plugin_id,
-                instance_id,
-                client_id,
-                permissions,
-            } => {
-                plugin_bridge.request_permissions(
-                    plugin_id,
-                    instance_id,
-                    client_id,
-                    permissions,
-                    shutdown_send.clone(),
-                )?;
-            },
-            PluginInstruction::PermissionAnswer {
-                request_id,
-                status,
-                cache_path,
-            } => {
-                plugin_bridge.answer_permissions(
-                    request_id,
-                    status,
-                    cache_path,
-                    shutdown_send.clone(),
-                )?;
             },
             PluginInstruction::DumpLayout(
                 mut session_layout_metadata,
@@ -1771,9 +1743,6 @@ pub fn plugin_thread_main(
                     )?;
                 }
             },
-            PluginInstruction::CachePluginEvents { plugin_id } => {
-                plugin_bridge.cache_plugin_events(plugin_id);
-            },
             PluginInstruction::MessageFromPlugin {
                 tooltip_source,
                 source_plugin_id,
@@ -1903,7 +1872,6 @@ pub fn plugin_thread_main(
                 instance_id,
             } => plugin_bridge.check_held_call(plugin_id, instance_id),
             PluginInstruction::ReleasePluginInstancePipes(plugin_id, instance_id) => {
-                plugin_bridge.cancel_permission_requests(plugin_id, Some(instance_id));
                 let outcomes = plugin_bridge.release_plugin_instance_pipes(plugin_id, instance_id);
                 plugin_bridge.send_pipe_outcomes(outcomes);
             },
@@ -2169,7 +2137,7 @@ pub fn plugin_thread_main(
                 permissions,
             } => {
                 plugin_bridge
-                    .grant_permissions_to_location(&plugin_url, permissions, shutdown_send.clone())
+                    .grant_permissions_to_location(&plugin_url, permissions)
                     .non_fatal();
             },
             PluginInstruction::PluginFailed {

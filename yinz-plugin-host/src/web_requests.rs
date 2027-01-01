@@ -41,7 +41,6 @@ impl WebRequests {
         let Some(params) = &self.params else {
             return;
         };
-        bridge.reconcile_web_permissions();
         let action = self.host.pulse(now);
         if let Some(id) = self.host.take_section_notice() {
             bridge.web_sections_changed(id);

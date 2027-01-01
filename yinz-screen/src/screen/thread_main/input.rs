@@ -350,9 +350,7 @@ pub(super) fn clear_scroll(screen: &mut Screen, client_id: ClientId) -> Result<(
     let Some(client_id) = screen.client_to_act_for(client_id) else {
         return Ok(());
     };
-    if screen.palette.palette_owns_input(client_id)
-        || screen.permissions.permission_modal_open(client_id)
-    {
+    if screen.palette.palette_owns_input(client_id) {
         return Ok(());
     }
     if screen

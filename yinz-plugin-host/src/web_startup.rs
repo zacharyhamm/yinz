@@ -24,7 +24,6 @@ pub(super) struct Startup {
     retry: Option<Instant>,
     stable: Option<Instant>,
     pause: Option<Instant>,
-    permission: Option<Instant>,
     observed: Instant,
     active: Instant,
 }
@@ -40,7 +39,6 @@ impl Startup {
             retry: None,
             stable: None,
             pause: None,
-            permission: None,
             observed: Instant::now(),
             active: Instant::now(),
         };
@@ -48,7 +46,7 @@ impl Startup {
         startup
     }
     fn clock(&mut self, wall: Instant) -> Instant {
-        if self.pause.is_none() && self.permission.is_none() {
+        if self.pause.is_none() {
             self.active += wall.saturating_duration_since(self.observed);
         }
         self.observed = wall;
@@ -58,8 +56,6 @@ impl Startup {
         let mut status = self.status.clone();
         if self.pause.is_some() {
             status.phase = Phase::Paused;
-        } else if self.permission.is_some() {
-            status.phase = Phase::PermissionBlocked;
         }
         self.handle.set(status);
     }
@@ -77,7 +73,6 @@ impl Startup {
         self.admitted = None;
         self.retry = None;
         self.stable = None;
-        self.permission = None;
         self.publish();
     }
     pub fn stop(&mut self) {
@@ -89,7 +84,6 @@ impl Startup {
         self.retry = None;
         self.admitted = None;
         self.stable = None;
-        self.permission = None;
         self.publish();
     }
     pub fn reserve(&mut self, id: PluginId) {
@@ -144,7 +138,6 @@ impl Startup {
         self.status.failure = Some(failure);
         self.stable = None;
         self.admitted = None;
-        self.permission = None;
         let delay = if matches!(failure, Failure::Configuration | Failure::PermissionDenied) {
             None
         } else {
@@ -173,7 +166,7 @@ impl Startup {
         if let Some(generation) = generation {
             self.status.generation = Some(generation);
         }
-        if self.pause.is_some() || self.permission.is_some() {
+        if self.pause.is_some() {
             self.publish();
             return;
         }
@@ -198,7 +191,7 @@ impl Startup {
     }
     pub fn pulse(&mut self, now: Instant) -> Action {
         let now = self.clock(now);
-        if self.pause.is_some() || self.permission.is_some() || self.stopped() {
+        if self.pause.is_some() || self.stopped() {
             return Action::None;
         }
         match self.status.phase {
@@ -243,25 +236,6 @@ impl Startup {
                     ),
                 );
             }
-        }
-        self.publish();
-    }
-    pub fn permission(&mut self, waiting: bool, now: Instant) {
-        self.clock(now);
-        // Inspect the underlying phase: the public snapshot may currently be Paused.
-        // A remaining prompt must not mask a terminal denial after update resume.
-        if waiting
-            && matches!(
-                self.status.phase,
-                Phase::Stopped | Phase::Failed | Phase::Retrying
-            )
-        {
-            return;
-        }
-        if waiting {
-            self.permission.get_or_insert(now);
-        } else {
-            self.permission = None;
         }
         self.publish();
     }

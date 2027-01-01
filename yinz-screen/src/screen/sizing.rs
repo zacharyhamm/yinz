@@ -9,7 +9,6 @@ use yinz_types::pane_size::Size;
 impl Screen {
     pub fn set_client_size(&mut self, client_id: ClientId, size: Size) -> Result<()> {
         self.core.client_sizes.insert(client_id, size);
-        self.permission_surfaces_changed();
         if self.update_pixel_dimensions(client_id, PixelDimensions::default()) {
             self.resize_pty_all_panes()
                 .context("failed to re-apply pty pixel sizes after a client resize")?;

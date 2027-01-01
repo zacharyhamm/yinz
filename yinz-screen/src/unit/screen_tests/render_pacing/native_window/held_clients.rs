@@ -1026,7 +1026,7 @@ fn bells_and_messages_survive_skipped_frames() {
 #[test]
 fn a_held_client_recovers_from_every_change_in_one_frame() {
     type Change = fn(&mut Session);
-    let changes: [(&str, Change); 12] = [
+    let changes: [(&str, Change); 11] = [
         ("layout clear", |session| {
             session
                 .tab_mut(0)
@@ -1060,7 +1060,6 @@ fn a_held_client_recovers_from_every_change_in_one_frame() {
         ("context menu", |session| {
             open_menu(&mut session.paced.screen, CLIENT)
         }),
-        ("permission modal", open_modal),
         ("palette", |session| {
             session.paced.screen.toggle_command_palette(CLIENT)
         }),

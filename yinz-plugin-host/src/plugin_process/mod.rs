@@ -1089,7 +1089,7 @@ impl PluginProcess {
         );
         loaded?;
         lock_activity(&self.activity).loaded = called;
-        // Permission prompts can hold resize events, so load's render request needs its own tick.
+        // Load's first render does not depend on a resize.
         // A headless plugin gets it too: the tick also polls the deferred work `load` started,
         // and it never renders an instance without a pane.
         self.env()
@@ -1242,15 +1242,15 @@ impl PluginProcess {
         Ok(state.map(|state| state.busy))
     }
 
-    fn permission_completions(&mut self) -> Result<Vec<crate::permissions::Completion>> {
+    fn permission_completions(&self) -> Result<Vec<crate::permissions::Completion>> {
         if self.refuses_calls() {
             return Ok(vec![]);
         }
         check_host_cancellation(self.env(), self.generation)?;
-        if let Some(workers) = self.env().workers.clone()
+        if let Some(workers) = &self.env().workers
             && workers.parent_generation == self.generation
         {
-            return workers.take_permission_completions(self.env_mut());
+            return workers.take_permission_completions();
         }
         Ok(vec![])
     }

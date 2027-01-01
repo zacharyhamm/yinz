@@ -19,7 +19,7 @@ use yinz_types::geometry::Direction;
 use yinz_types::keys::{BareKey, KeyWithModifier};
 use {
     yinz_types::data::Event, yinz_types::data::InputMode, yinz_types::data::ModeInfo,
-    yinz_types::data::PermissionStatus, yinz_types::data::PermissionType,
+    yinz_types::data::PermissionType,
 };
 
 use yinz_types::diagnostics::ErrorContext;

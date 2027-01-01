@@ -40,8 +40,8 @@ pub(super) fn set_timeout(env: &PluginEnv, secs: FractionalSeconds) {
     get_tokio_runtime().spawn(async move {
         tokio::time::sleep(duration).await;
         // This measures the host timer alone. The `Timer` event then waits on the plugin bus, in
-        // `cached_events_for_pending_plugins` while any instance of this plugin id is loading,
-        // reloading or awaiting permission, and behind earlier work on the plugin's executor or
+        // `cached_events_for_pending_plugins` while any instance of this plugin id is loading
+        // or reloading, and behind earlier work on the plugin's executor or
         // plugin worker, which can add seconds. A plugin that needs to know how long it really
         // waited reads its own clock.
         let elapsed_time = Instant::now().duration_since(start_time).as_secs_f64();

@@ -99,51 +99,6 @@ fn update_readiness_acknowledges_success_without_waiting_for_recurring_jobs() {
     );
 }
 
-#[test]
-fn update_readiness_retry_retains_permission_obligation_then_accepts_repaired_load() {
-    let mut test = TestBridge::new();
-    let plugin = PluginId::new(403);
-    test.bridge
-        .loading_plugins
-        .insert((plugin, RunPlugin::default()));
-    test.bridge
-        .plugin_ids_waiting_for_permission_request
-        .insert(plugin);
-    for _ in 0..2 {
-        let (reply, receiver) = std::sync::mpsc::channel();
-        let mut readiness =
-            crate::update_quiescence::Readiness::new("operation".into(), &test.bridge, reply);
-        assert!(
-            readiness.poll(&test.bridge),
-            "permission repair must not wait for the load it blocks"
-        );
-        assert!(receiver
-            .recv_timeout(rv::default_timeout())
-            .unwrap()
-            .unwrap_err()
-            .contains("requires permissions"));
-        // A later Finish must still see this pending request even after the
-        // loader has changed state while the user repairs the destination.
-        test.bridge.loading_plugins.clear();
-    }
-    test.bridge
-        .plugin_ids_waiting_for_permission_request
-        .remove(&plugin);
-    test.bridge
-        .loading_plugins
-        .insert((plugin, RunPlugin::default()));
-    let (reply, receiver) = std::sync::mpsc::channel();
-    let mut readiness =
-        crate::update_quiescence::Readiness::new("operation".into(), &test.bridge, reply);
-    assert!(!readiness.poll(&test.bridge));
-    test.bridge.loading_plugins.clear();
-    assert!(readiness.poll(&test.bridge));
-    assert_eq!(
-        receiver.recv_timeout(rv::default_timeout()).unwrap(),
-        Ok(())
-    );
-}
-
 thread_local! {
     pub(super) static FAIL_AGENT_PROJECT_SPAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -377,22 +332,6 @@ impl TestBridge {
                 _ => None,
             })
             .collect()
-    }
-
-    // Exercise the bridge's interactive queue with a live peer. Manifest loads
-    // normally resolve permissions privately and bypass this queue.
-    fn interactive_permissions(&self, id: PluginId, client: ClientId) {
-        let mut map = self.bridge.plugin_map.lock().unwrap();
-        let (plugin, subscriptions) = map
-            .get_running_plugin_and_subscriptions(id, client)
-            .unwrap();
-        {
-            let mut plugin = plugin.lock().unwrap();
-            let env = plugin.env_mut();
-            env.fixed_grants = false;
-            *env.permissions.lock().unwrap() = None;
-        }
-        map.insert(id, client, plugin, subscriptions);
     }
 
     fn instance_id(&self, plugin: PluginId, client: ClientId) -> PluginInstanceId {
@@ -893,10 +832,7 @@ fn old_cleanup_and_render_acknowledgements_cannot_release_a_reconnected_instance
         let release = test.hold_executor(plugin);
         let (shutdown, _) = tokio::sync::mpsc::channel(1);
         test.bridge
-            .apply_cached_events(vec![plugin], false, shutdown.clone())
-            .unwrap();
-        test.bridge
-            .apply_cached_events(vec![plugin], true, shutdown)
+            .apply_cached_events(vec![plugin], shutdown.clone())
             .unwrap();
         assert!(test.retire(plugin, old_instance).is_empty());
         assert!(test.complete(old_completions).is_empty());
@@ -913,7 +849,7 @@ fn cached_pipe_without_an_instance_fails_on_replay_or_load_failure() {
         let mut test = TestBridge::new();
         let plugin = PluginId::new(1);
         test.bridge.loading_plugins.insert((plugin, run_plugin()));
-        test.bridge.cache_plugin_events(plugin);
+        test.defer_replay(plugin);
         test.pipe(plugin, "no-instance");
         assert!(test.pipe_acknowledgements().is_empty());
         if failed {
@@ -923,7 +859,7 @@ fn cached_pipe_without_an_instance_fails_on_replay_or_load_failure() {
         } else {
             let (shutdown, _) = tokio::sync::mpsc::channel(1);
             test.bridge
-                .apply_cached_events(vec![plugin], false, shutdown)
+                .apply_cached_events(vec![plugin], shutdown)
                 .unwrap();
         }
         assert_eq!(test.pipe_failures(), ["no-instance"]);
@@ -939,7 +875,7 @@ fn load_failure_reports_each_cached_request_once_without_acknowledging() {
     let plugin = PluginId::new(1);
     let load = test.bridge.begin_plugin_load(plugin);
     test.bridge.loading_plugins.insert((plugin, run_plugin()));
-    test.bridge.cache_plugin_events(plugin);
+    test.defer_replay(plugin);
     for pipe in ["first", "second", "first"] {
         test.pipe(plugin, pipe);
     }
@@ -1148,11 +1084,11 @@ fn stale_loader_results_cannot_drop_or_replay_a_replacements_cached_pipe() {
     let old_load = test.bridge.begin_plugin_load(plugin);
     let new_load = test.bridge.begin_plugin_load(plugin);
     test.bridge.loading_plugins.insert((plugin, run_plugin()));
-    test.bridge.cache_plugin_events(plugin);
+    test.defer_replay(plugin);
     test.pipe(plugin, "replacement");
     let (shutdown, _) = tokio::sync::mpsc::channel(1);
     test.bridge
-        .apply_cached_events_for_load(old_load, vec![plugin], false, shutdown.clone())
+        .apply_cached_events_for_load(old_load, vec![plugin], shutdown.clone())
         .unwrap();
     test.bridge
         .plugin_failed(
@@ -1173,10 +1109,7 @@ fn stale_loader_results_cannot_drop_or_replay_a_replacements_cached_pipe() {
     let context = test.peer_context(1, 1, "declared");
     test.load(context).unwrap();
     test.bridge
-        .apply_cached_events_for_load(new_load, vec![plugin], false, shutdown.clone())
-        .unwrap();
-    test.bridge
-        .apply_cached_events_for_load(new_load, vec![plugin], true, shutdown)
+        .apply_cached_events_for_load(new_load, vec![plugin], shutdown)
         .unwrap();
     test.settle(plugin);
     assert_eq!(test.pipe_acknowledgements(), ["replacement"]);
@@ -1282,7 +1215,7 @@ fn detached_cached_cli_pipe_during_loading_is_acknowledged_once() {
 }
 
 #[test]
-fn detached_cached_cli_pipe_during_permission_caching_is_acknowledged_once() {
+fn detached_cached_cli_pipe_while_replay_is_pending_is_acknowledged_once() {
     detached_cached_cli_pipe(false, false);
 }
 
@@ -1292,7 +1225,7 @@ fn detached_cached_cli_pipe_unloaded_during_loading_fails_once() {
 }
 
 #[test]
-fn detached_cached_cli_pipe_unloaded_during_permission_caching_fails_once() {
+fn detached_cached_cli_pipe_unloaded_while_replay_is_pending_fails_once() {
     detached_cached_cli_pipe(false, true);
 }
 
@@ -1344,8 +1277,10 @@ fn detached_cached_cli_pipe(loading: bool, unload: bool) {
         if !loading {
             release.send(()).unwrap();
             test.finish_reload(id);
-
-            test.bridge.cache_plugin_events(id);
+            // Only the shared instance survives detach to receive a deferred pipe.
+            if shared {
+                test.defer_replay(id);
+            }
         }
         let loaded = (!loading).then(|| test.instance_id(id, owner));
         test.bridge.remove_client(owner);
@@ -1372,7 +1307,10 @@ fn detached_cached_cli_pipe(loading: bool, unload: bool) {
             )
             .unwrap();
         assert_eq!(
-            test.bridge.cached_events_for_pending_plugins[&id].len(),
+            test.bridge
+                .cached_events_for_pending_plugins
+                .get(&id)
+                .map_or(0, Vec::len),
             usize::from(shared || loading),
         );
         assert!(!plugin
@@ -1400,21 +1338,7 @@ fn detached_cached_cli_pipe(loading: bool, unload: bool) {
         }
         if !unload {
             test.settle(id);
-            test.bridge
-                .apply_cached_events(vec![id], false, shutdown.clone())
-                .unwrap();
-            if !loading && shared {
-                assert!(test
-                    .bridge
-                    .cached_events_for_pending_plugins
-                    .contains_key(&id));
-            }
-        }
-        test.bridge
-            .apply_cached_events(vec![id], true, shutdown)
-            .unwrap();
-
-        if !unload {
+            test.bridge.apply_cached_events(vec![id], shutdown).unwrap();
             test.settle(id);
             let completions: Vec<_> = plugin
                 .try_iter()
@@ -1489,9 +1413,8 @@ fn cached_cli_pipe_after_instance_removal_completes_without_unloading() {
             shown(),
         )
         .unwrap();
-    // Keep the initial loader metadata and cached events until permissions arrive.
-    test.bridge.cache_plugin_events(id);
     test.finish_reload(id);
+    test.defer_replay(id);
     assert!(test.bridge.plugin_map.lock().unwrap().contains(id, first));
     assert!(test.bridge.plugin_map.lock().unwrap().contains(id, second));
 
@@ -1533,9 +1456,7 @@ fn cached_cli_pipe_after_instance_removal_completes_without_unloading() {
         )
         .unwrap();
     assert_eq!(test.bridge.cached_events_for_pending_plugins[&id].len(), 1);
-    test.bridge
-        .apply_cached_events(vec![id], true, shutdown)
-        .unwrap();
+    test.bridge.apply_cached_events(vec![id], shutdown).unwrap();
     test.settle(id);
     let completions: Vec<_> = plugin
         .try_iter()
@@ -1663,9 +1584,8 @@ fn cached_shared_cli_pipe_after_rekey_uses_only_the_current_owner() {
             shown(),
         )
         .unwrap();
-    // Initial permissions keep the loader's owner metadata and event cache alive.
-    test.bridge.cache_plugin_events(id);
     test.finish_reload(id);
+    test.defer_replay(id);
     let instance_id = test.instance_id(id, owner);
     let request = test.bridge.pending_pipes.begin("blocked");
     test.bridge
@@ -1707,9 +1627,7 @@ fn cached_shared_cli_pipe_after_rekey_uses_only_the_current_owner() {
         &test.bridge.cached_events_for_pending_plugins[&id][0],
         EventOrPipeMessage::PipeMessage(None, _, _, _)
     ));
-    test.bridge
-        .apply_cached_events(vec![id], true, shutdown)
-        .unwrap();
+    test.bridge.apply_cached_events(vec![id], shutdown).unwrap();
     test.settle(id);
     let completions: Vec<_> = test
         .receiver::<PluginInstruction>()
@@ -1790,7 +1708,7 @@ fn cached_cli_pipe_registration_preserves_client_targets() {
             let context = test.peer_context(1, 8, "declared");
             test.load(context).unwrap();
         }
-        test.bridge.cache_plugin_events(id);
+        test.defer_replay(id);
         let (shutdown, _) = tokio::sync::mpsc::channel(1);
         test.bridge
             .pipe_messages(
@@ -1814,9 +1732,7 @@ fn cached_cli_pipe_registration_preserves_client_targets() {
                 None,
             )
             .unwrap();
-        test.bridge
-            .apply_cached_events(vec![id], true, shutdown)
-            .unwrap();
+        test.bridge.apply_cached_events(vec![id], shutdown).unwrap();
         test.settle(id);
         let completions: Vec<_> = test
             .receiver::<PluginInstruction>()
@@ -2086,7 +2002,7 @@ fn manifest_bridge_startup_instance_is_cancelled_and_recreated_on_reattach() {
     assert!(!fresh_cancel.load(Ordering::Acquire));
     let (shutdown, _) = tokio::sync::mpsc::channel(1);
     test.bridge
-        .apply_cached_events(vec![id], false, shutdown.clone())
+        .apply_cached_events(vec![id], shutdown.clone())
         .unwrap();
     test.bridge
         .update_plugins(
@@ -2327,7 +2243,7 @@ fn tagged_output_batch() {
         )
         .unwrap();
     test.bridge
-        .apply_cached_events(vec![id], false, shutdown.clone())
+        .apply_cached_events(vec![id], shutdown.clone())
         .unwrap();
     test.settle(id);
     let screen = test.receiver::<ScreenInstruction>();
@@ -2423,7 +2339,7 @@ fn cli_pipe_after_queued_rekey(outcome: &str, cached: bool) {
     test.settle(id);
     let (shutdown, _) = tokio::sync::mpsc::channel(1);
     test.bridge
-        .apply_cached_events(vec![id], false, shutdown.clone())
+        .apply_cached_events(vec![id], shutdown.clone())
         .unwrap();
     test.settle(id);
     let screen = test.receiver::<ScreenInstruction>();
@@ -2452,7 +2368,7 @@ fn cli_pipe_after_queued_rekey(outcome: &str, cached: bool) {
     started.recv_timeout(rv::default_timeout()).unwrap();
     test.bridge.remove_client(owner);
     if cached {
-        test.bridge.cache_plugin_events(id);
+        test.defer_replay(id);
     }
     let pipe_id = "rekeyed_cli_pipe";
     test.bridge
@@ -2490,9 +2406,7 @@ fn cli_pipe_after_queued_rekey(outcome: &str, cached: bool) {
         "the same loaded instance must finish under its new owner"
     );
     if cached {
-        test.bridge
-            .apply_cached_events(vec![id], true, shutdown)
-            .unwrap();
+        test.bridge.apply_cached_events(vec![id], shutdown).unwrap();
         test.settle(id);
     }
     let mut completions = vec![];
@@ -3004,12 +2918,19 @@ impl TestBridge {
         );
     }
 
+    fn defer_replay(&mut self, plugin: PluginId) {
+        self.bridge
+            .cached_events_for_pending_plugins
+            .entry(plugin)
+            .or_default();
+    }
+
     fn finish_reload(&mut self, plugin_id: PluginId) {
         self.wait_for_executor(plugin_id);
         // This harness has no plugin thread to handle the loader's ApplyCachedEvents message.
         let (shutdown_sender, _receiver) = tokio::sync::mpsc::channel(1);
         self.bridge
-            .apply_cached_events(vec![plugin_id], false, shutdown_sender)
+            .apply_cached_events(vec![plugin_id], shutdown_sender)
             .unwrap();
         self.wait_for_executor(plugin_id);
     }
@@ -3359,18 +3280,12 @@ fn deferred_url_reload_recovers_after_load_failure() {
                 PluginInstruction::ApplyCachedEvents {
                     load_id,
                     plugin_ids,
-                    done_receiving_permissions,
                 } => {
                     assert!(failure_received);
                     assert_eq!(load_id, old_load);
                     trailing_events_received = true;
                     test.bridge
-                        .apply_cached_events_for_load(
-                            load_id,
-                            plugin_ids,
-                            done_receiving_permissions,
-                            shutdown.clone(),
-                        )
+                        .apply_cached_events_for_load(load_id, plugin_ids, shutdown.clone())
                         .unwrap();
                     assert_eq!(test.bridge.run_plugin_of_loading_plugin_id(id), Some(&run));
                     assert_eq!(test.bridge.cached_events_for_pending_plugins[&id].len(), 1);
@@ -3670,7 +3585,7 @@ fn shutdown_reaches_a_client_attached_while_the_plugin_was_being_removed() {
 }
 
 #[test]
-fn attaching_a_second_client_preserves_events_queued_for_permission() {
+fn attaching_a_second_client_preserves_events_queued_during_load() {
     let mut test = TestBridge::new();
     let first = ClientId::new(1);
     let second = ClientId::new(2);
@@ -3678,7 +3593,7 @@ fn attaching_a_second_client_preserves_events_queued_for_permission() {
     let context = test.peer_context(1, 1, "events");
     let plugin = context.plugin_id;
     test.load(context).unwrap();
-    test.bridge.cache_plugin_events(plugin);
+    test.defer_replay(plugin);
     let (shutdown, _) = tokio::sync::mpsc::channel(1);
     let queue = |test: &mut TestBridge, name: &str| {
         test.bridge
@@ -3735,18 +3650,12 @@ fn attach_whose_plugin_data_cannot_be_prepared_still_attaches() {
         if let PluginInstruction::ApplyCachedEvents {
             load_id,
             plugin_ids,
-            done_receiving_permissions,
         } = instruction
         {
             finished.extend(plugin_ids.iter().copied());
             let (shutdown, _) = tokio::sync::mpsc::channel(1);
             test.bridge
-                .apply_cached_events_for_load(
-                    load_id,
-                    plugin_ids,
-                    done_receiving_permissions,
-                    shutdown,
-                )
+                .apply_cached_events_for_load(load_id, plugin_ids, shutdown)
                 .unwrap();
         }
     }
@@ -3797,17 +3706,11 @@ fn attach_rejected_by_the_executor_fails_only_the_new_clients_load() {
             PluginInstruction::ApplyCachedEvents {
                 load_id,
                 plugin_ids,
-                done_receiving_permissions,
             } => {
                 finished.extend(plugin_ids.iter().copied());
                 let (shutdown, _) = tokio::sync::mpsc::channel(1);
                 test.bridge
-                    .apply_cached_events_for_load(
-                        load_id,
-                        plugin_ids,
-                        done_receiving_permissions,
-                        shutdown,
-                    )
+                    .apply_cached_events_for_load(load_id, plugin_ids, shutdown)
                     .unwrap();
             },
             _ => {},
@@ -3844,7 +3747,7 @@ fn deferred_reload_whose_data_cannot_be_prepared_does_not_fail_the_replay() {
     let _hidden = HiddenTemporaryRoot::new(&test);
     let (shutdown, _) = tokio::sync::mpsc::channel(1);
     test.bridge
-        .apply_cached_events(vec![plugin], false, shutdown)
+        .apply_cached_events(vec![plugin], shutdown)
         .unwrap();
     assert!(test.bridge.pending_plugin_id_reloads.is_empty());
     test.finish_failed_reload(plugin);
@@ -4131,7 +4034,6 @@ fn manifest_bridge_reject_repeated_id_url_and_alias_pipes_until_explicit_reload(
             test.settle(plugin);
             assert_eq!(test.pipe_failures(), ["first"]);
             std::fs::write(&path, good).unwrap();
-            test.bridge.cache_plugin_events(plugin);
             let next_plugin = test.bridge.next_plugin_id;
             for target in [
                 format!("plugin_{plugin}"),
@@ -4225,7 +4127,7 @@ fn executor_rejection_fails_delivery_and_retirement_once() {
         let context = test.peer_context(1, 1, "declared");
         test.load(context).unwrap();
         if cached {
-            test.bridge.cache_plugin_events(plugin);
+            test.defer_replay(plugin);
         }
         test.bridge.plugin_executor.unregister_plugin(plugin);
         test.pipe(plugin, "rejected");
@@ -4233,7 +4135,7 @@ fn executor_rejection_fails_delivery_and_retirement_once() {
             assert!(test.pipe_outcomes().is_empty());
             let (shutdown, _) = tokio::sync::mpsc::channel(1);
             test.bridge
-                .apply_cached_events(vec![plugin], true, shutdown)
+                .apply_cached_events(vec![plugin], shutdown)
                 .unwrap();
         }
         let outcomes = test.pipe_outcomes();
@@ -4545,7 +4447,7 @@ fn a_shared_plugin_that_draws_its_size(
     test.settle(plugin);
     let (shutdown, _shutdown_receiver) = tokio::sync::mpsc::channel(1);
     test.bridge
-        .apply_cached_events(vec![plugin], false, shutdown)
+        .apply_cached_events(vec![plugin], shutdown)
         .unwrap();
     test.settle(plugin);
     plugin
@@ -5100,15 +5002,9 @@ fn deferred_lifecycle_reload_keeps_empty_configuration_exact() {
                 PluginInstruction::ApplyCachedEvents {
                     load_id,
                     plugin_ids,
-                    done_receiving_permissions,
                 } => {
                     test.bridge
-                        .apply_cached_events_for_load(
-                            load_id,
-                            plugin_ids,
-                            done_receiving_permissions,
-                            shutdown.clone(),
-                        )
+                        .apply_cached_events_for_load(load_id, plugin_ids, shutdown.clone())
                         .unwrap();
                 },
                 _ => {},
@@ -5383,63 +5279,6 @@ fn background_configuration_removal_respects_explicit_launches_and_stops() {
         "explicit launch retains ownership"
     );
     test.bridge.unload_plugin(id).unwrap();
-}
-
-#[test]
-fn background_permission_answers_cannot_grant_replacements_or_stopped_instances() {
-    let mut test = TestBridge::new();
-    let id = PluginId::new(1);
-    let client = ClientId::new(1);
-    let context = test.peer_context(1, 1, "idle");
-    test.load(context).unwrap();
-    test.interactive_permissions(id, client);
-    let instance = test.instance_id(id, client);
-    let (shutdown, _receiver) = tokio::sync::mpsc::channel(1);
-    test.bridge
-        .request_permissions(
-            id,
-            instance,
-            client,
-            vec![PermissionType::RunCommands],
-            shutdown.clone(),
-        )
-        .unwrap();
-    let token = *test.bridge.permission_requests.keys().next().unwrap();
-    test.bridge.reload_plugin_with_id(id).unwrap();
-    test.finish_reload(id);
-    let cache = test._dirs[0].path().join("permissions.kdl");
-    test.bridge
-        .answer_permissions(
-            token,
-            PermissionStatus::Granted,
-            Some(cache.clone()),
-            shutdown.clone(),
-        )
-        .unwrap();
-    assert!(!cache.exists());
-    test.interactive_permissions(id, client);
-    let instance = test.instance_id(id, client);
-    test.bridge
-        .request_permissions(
-            id,
-            instance,
-            client,
-            vec![PermissionType::RunCommands],
-            shutdown.clone(),
-        )
-        .unwrap();
-    let token = *test.bridge.permission_requests.keys().next().unwrap();
-    test.bridge.unload_plugin(id).unwrap();
-    test.bridge
-        .answer_permissions(
-            token,
-            PermissionStatus::Granted,
-            Some(cache.clone()),
-            shutdown,
-        )
-        .unwrap();
-    assert!(!cache.exists());
-    assert!(test.bridge.permission_requests.is_empty());
 }
 
 #[test]
@@ -5885,61 +5724,6 @@ fn background_identity_mapping_survives_other_retained_identities() {
             .is_none());
         assert!(test.bridge.run_plugin_of_plugin_id(second).is_none());
     }
-}
-
-#[test]
-fn background_permissions_coalesce_an_identity_and_retire_only_removed_instances() {
-    let mut test = TestBridge::new();
-    let first = test.peer_context(1, 1, "idle");
-    let config = first.plugin_config.clone();
-    test.load(first).unwrap();
-    let mut second = test.peer_context(2, 2, "idle");
-    second.plugin_config = config;
-    test.load(second).unwrap();
-    let (shutdown, _receiver) = tokio::sync::mpsc::channel(1);
-    for (id, client) in [
-        (PluginId::new(1), ClientId::new(1)),
-        (PluginId::new(2), ClientId::new(2)),
-    ] {
-        test.interactive_permissions(id, client);
-        let instance = test.instance_id(id, client);
-        test.bridge
-            .request_permissions(
-                id,
-                instance,
-                client,
-                vec![PermissionType::RunCommands],
-                shutdown.clone(),
-            )
-            .unwrap();
-    }
-    assert_eq!(test.bridge.permission_requests.len(), 1);
-    let token = *test.bridge.permission_requests.keys().next().unwrap();
-    test.bridge.unload_plugin(PluginId::new(1)).unwrap();
-    assert_eq!(test.bridge.permission_requests.len(), 1);
-    test.bridge
-        .answer_permissions(
-            token,
-            PermissionStatus::Granted,
-            Some(test._dirs[0].path().join("permissions.kdl")),
-            shutdown,
-        )
-        .unwrap();
-    assert!(test.bridge.permission_requests.is_empty());
-    let map = test.bridge.plugin_map.lock().unwrap();
-    let runtime = map
-        .get_running_plugin(PluginId::new(2), Some(ClientId::new(2)))
-        .unwrap();
-    assert!(runtime
-        .lock()
-        .unwrap()
-        .env()
-        .permissions
-        .lock()
-        .unwrap()
-        .as_ref()
-        .unwrap()
-        .contains(&PermissionType::RunCommands));
 }
 
 #[test]
@@ -6941,7 +6725,7 @@ fn shared_cell_pixel_size_events_keep_the_reporting_client_and_need_no_permissio
         "{rendered:?}"
     );
     // Reports that arrive during loading must keep the same client when replayed.
-    test.bridge.cache_plugin_events(id);
+    test.defer_replay(id);
     let (shutdown, _) = tokio::sync::mpsc::channel(1);
     test.bridge
         .update_plugins(
@@ -6956,9 +6740,7 @@ fn shared_cell_pixel_size_events_keep_the_reporting_client_and_need_no_permissio
             shutdown.clone(),
         )
         .unwrap();
-    test.bridge
-        .apply_cached_events(vec![id], true, shutdown)
-        .unwrap();
+    test.bridge.apply_cached_events(vec![id], shutdown).unwrap();
     test.settle(id);
     let rendered = frames(&mut test, id);
     assert!(!rendered.is_empty());
@@ -6990,7 +6772,7 @@ fn mode_updates_keep_keybinds_for_the_cli_but_do_not_queue_them() {
         .subscribe_cli_client_to_events(second, vec!["ModeUpdate".into()]);
     test.bridge
         .subscribe_cli_client_to_events(ClientId::new(3), vec!["PaneUpdate".into()]);
-    test.bridge.cache_plugin_events(plugin);
+    test.defer_replay(plugin);
     let event = Event::ModeUpdate(yinz_types::data::ModeInfo {
         keybinds: keybinds_binding('g').to_keybinds_vec(),
         ..Default::default()
@@ -7818,14 +7600,11 @@ impl HeldGuest {
 
 /// A guest call has no time limit, and only the plugin thread can deliver the cancellation that
 /// stops one, so nothing the plugin thread does may wait for an instance's guest lock. A config
-/// reload, a permission grant, a permission answer and a worker message all reach a busy
+/// reload and a worker message both reach a busy
 /// instance here without it - and what they change still lands before its next callback, with
 /// the config change reported once.
 #[test]
 fn plugin_thread_handlers_never_wait_for_a_busy_guest() {
-    busy_handlers(false);
-}
-fn busy_handlers(prompt: bool) {
     let mut test = TestBridge::new();
     let plugin = PluginId::new(1);
     let client = ClientId::new(1);
@@ -7846,7 +7625,6 @@ fn busy_handlers(prompt: bool) {
         .unwrap()
         .get_running_plugin(plugin, Some(client))
         .unwrap();
-    let instance_id = test.instance_id(plugin, client);
     let (shutdown, _shutdown_receiver) = tokio::sync::mpsc::channel(1);
 
     let busy = HeldGuest::hold(instance.clone());
@@ -7869,26 +7647,6 @@ fn busy_handlers(prompt: bool) {
             .detect_and_notify_plugin_config_changes(&aliases, shutdown.clone())
             .unwrap();
     }
-    if prompt {
-        test.bridge
-            .request_permissions(
-                plugin,
-                instance_id,
-                client,
-                vec![PermissionType::RunCommands],
-                shutdown.clone(),
-            )
-            .unwrap();
-        let token = *test.bridge.permission_requests.keys().next().unwrap();
-        test.bridge
-            .answer_permissions(
-                token,
-                PermissionStatus::Granted,
-                Some(test._dirs[0].path().join("permissions.kdl")),
-                shutdown.clone(),
-            )
-            .unwrap();
-    }
     test.bridge
         .post_messages_to_plugin_worker(
             plugin,
@@ -7903,24 +7661,6 @@ fn busy_handlers(prompt: bool) {
     );
 
     test.settle(plugin);
-    if prompt {
-        let permissions = instance
-            .lock()
-            .unwrap()
-            .env()
-            .permissions
-            .lock()
-            .unwrap()
-            .clone()
-            .unwrap_or_default();
-        assert_eq!(
-            permissions,
-            HashSet::from([
-                PermissionType::ReadApplicationState,
-                PermissionType::RunCommands
-            ])
-        );
-    }
     let drawn = frames(&mut test, plugin);
     assert_eq!(drawn.last().map(String::as_str), Some("size light/1"));
     assert!(
@@ -7983,7 +7723,7 @@ fn client_timezone_broadcast_and_subscription_replay_preserve_recipient_context(
                 .all(|frame| frame == "size 1:2:\"Asia/Kolkata\""),
             "{rendered:?}"
         );
-        test.bridge.cache_plugin_events(id);
+        test.defer_replay(id);
         test.bridge
             .client_timezone_snapshot(
                 id,
@@ -7998,7 +7738,7 @@ fn client_timezone_broadcast_and_subscription_replay_preserve_recipient_context(
             )
             .unwrap();
         test.bridge
-            .apply_cached_events(vec![id], true, shutdown.clone())
+            .apply_cached_events(vec![id], shutdown.clone())
             .unwrap();
         test.settle(id);
         assert!(frames(&mut test, id)
@@ -9665,7 +9405,7 @@ fn detached_layout_import_delivers_input_to_shared_subscriber() {
         test.settle(id);
         assert!(!running.lock().unwrap().is_unavailable());
         if cached {
-            test.bridge.cache_plugin_events(id);
+            test.defer_replay(id);
         }
         let instructions = test.receiver::<PluginInstruction>();
         let actors: Vec<_> = instructions
@@ -9680,9 +9420,7 @@ fn detached_layout_import_delivers_input_to_shared_subscriber() {
             .layout_import_input(owner, shutdown.clone())
             .unwrap();
         if cached {
-            test.bridge
-                .apply_cached_events(vec![id], true, shutdown)
-                .unwrap();
+            test.bridge.apply_cached_events(vec![id], shutdown).unwrap();
         }
         test.settle(id);
         let report = test.owner().snapshot();
@@ -9732,9 +9470,7 @@ fn live_cached_claim_order() {
             .plugin_replies(id, generation, events, shutdown.clone())
             .unwrap();
         if cached {
-            test.bridge
-                .apply_cached_events(vec![id], false, shutdown)
-                .unwrap();
+            test.bridge.apply_cached_events(vec![id], shutdown).unwrap();
         }
         let (tx, rx) = std::sync::mpsc::channel();
         test.bridge
@@ -10109,11 +9845,11 @@ fn shared_initial_keybinds_replay_respects_lifetimes() {
     session.retire_attachment(owner);
     test.bridge
         .deliver_initial_keybinds(id, owner, current_generation, true, shutdown.clone());
-    test.bridge.cache_plugin_events(id);
+    test.defer_replay(id);
     test.bridge
         .deliver_initial_keybinds(id, owner, current_generation, true, shutdown.clone());
     test.bridge
-        .apply_cached_events(vec![id], true, shutdown.clone())
+        .apply_cached_events(vec![id], shutdown.clone())
         .unwrap();
     test.settle(id);
     assert_eq!(cursors(), [(owner, Some((5, 5))), (owner, Some((5, 5)))]);
@@ -10134,10 +9870,7 @@ fn shared_initial_keybinds_replay_respects_lifetimes() {
         .unwrap()
         .env_mut()
         .set_permissions([PermissionType::ReadApplicationState].into());
-    test.bridge
-        .cached_events_for_pending_plugins
-        .entry(id)
-        .or_default();
+    test.defer_replay(id);
     test.bridge
         .update_plugins(
             vec![(
@@ -10160,9 +9893,7 @@ fn shared_initial_keybinds_replay_respects_lifetimes() {
             shutdown.clone(),
         )
         .unwrap();
-    test.bridge
-        .apply_cached_events(vec![id], false, shutdown)
-        .unwrap();
+    test.bridge.apply_cached_events(vec![id], shutdown).unwrap();
     test.settle(id);
     assert_eq!(
         cursors(),
@@ -10897,7 +10628,7 @@ fn v1_cached_pipe_refusal_and_instance_completion() {
         ..Default::default()
     };
     test.bridge.loading_plugins.insert((plugin, run));
-    test.bridge.cache_plugin_events(plugin);
+    test.defer_replay(plugin);
     test.pipe(plugin, "A");
     test.pipe(plugin, "B");
     assert!(test.bridge.pending_pipes.has_recipient(plugin));
@@ -10987,118 +10718,105 @@ fn v1_palette_capability_registration_and_delivery() {
 fn palette_requests_during_a_load_follow_the_events_the_load_cached() {
     use yinz_types::command_palette::{Context, Message, Scope};
     use yinz_types::data::PermissionType;
-    for awaiting_permission in [false, true] {
-        let mut test = TestBridge::new();
-        let client = ClientId::new(1);
-        test.connect(&[client]);
-        let (context, log) = strict_peer_with(&mut test, 65, client, false, "palette");
-        let id = context.plugin_id;
-        test.load(context).unwrap();
-        let generation = {
-            let (running, subscriptions) = test
-                .bridge
-                .plugin_map
-                .lock()
-                .unwrap()
-                .get_running_plugin_and_subscriptions(id, client)
-                .unwrap();
-            subscriptions
-                .lock()
-                .unwrap()
-                .insert(EventType::ClientTimezoneChanged);
-            let running = running.lock().unwrap();
-            *running.env().permissions.lock().unwrap() =
-                Some(HashSet::from([PermissionType::ReadApplicationState]));
-            running.generation().unwrap()
-        };
-        let instance = test.instance_id(id, client);
-        let (shutdown, _) = tokio::sync::mpsc::channel(1);
-        // The load has registered its provider and has not reported back yet.
-        test.bridge.loading_plugins.insert((id, run_plugin()));
-        test.bridge
-            .cached_events_for_pending_plugins
-            .insert(id, vec![]);
-        if awaiting_permission {
-            test.bridge
-                .plugin_ids_waiting_for_permission_request
-                .insert(id);
-        }
-        let before = wire_ops(&log).len();
-        test.bridge
-            .client_timezone_snapshot(
-                id,
-                client,
-                instance,
-                Some(generation),
-                vec![Event::ClientTimezoneChanged {
-                    client_id: client,
-                    timezone: Some("Asia/Kolkata".into()),
-                }],
-                shutdown.clone(),
-            )
+    let mut test = TestBridge::new();
+    let client = ClientId::new(1);
+    test.connect(&[client]);
+    let (context, log) = strict_peer_with(&mut test, 65, client, false, "palette");
+    let id = context.plugin_id;
+    test.load(context).unwrap();
+    let generation = {
+        let (running, subscriptions) = test
+            .bridge
+            .plugin_map
+            .lock()
+            .unwrap()
+            .get_running_plugin_and_subscriptions(id, client)
             .unwrap();
-        let owner = yinz_bus::command_palette::Owner {
-            plugin_id: id,
-            generation,
-            client_id: Some(client),
-        };
-        test.bridge.plugin_palette(
-            yinz_bus::command_palette::Delivery {
-                owner: owner.clone(),
-                client,
-                message: Message::Discover {
-                    scope: Scope {
-                        registration: "palette:1".into(),
-                        opening: 1,
-                        view: 0,
-                        revision: 1,
-                    },
-                    context: Context {
-                        client_id: client.get(),
-                        pane_id: PaneId::Terminal(yinz_types::internal_ids::TerminalId::new(1)),
-                        tab_id: 0,
-                        current_project: None,
-                        timezone: None,
-                        viewport: None,
-                    },
-                    query: String::new(),
-                    source: None,
-                },
-                active: Some(Arc::new(AtomicBool::new(true))),
-            },
+        subscriptions
+            .lock()
+            .unwrap()
+            .insert(EventType::ClientTimezoneChanged);
+        let running = running.lock().unwrap();
+        *running.env().permissions.lock().unwrap() =
+            Some(HashSet::from([PermissionType::ReadApplicationState]));
+        running.generation().unwrap()
+    };
+    let instance = test.instance_id(id, client);
+    let (shutdown, _) = tokio::sync::mpsc::channel(1);
+    // The load has registered its provider and has not reported back yet.
+    test.bridge.loading_plugins.insert((id, run_plugin()));
+    test.bridge
+        .cached_events_for_pending_plugins
+        .insert(id, vec![]);
+    let before = wire_ops(&log).len();
+    test.bridge
+        .client_timezone_snapshot(
+            id,
+            client,
+            instance,
+            Some(generation),
+            vec![Event::ClientTimezoneChanged {
+                client_id: client,
+                timezone: Some("Asia/Kolkata".into()),
+            }],
             shutdown.clone(),
-        );
-        test.settle(id);
-        assert_eq!(wire_ops(&log).len(), before, "the load is still running");
-        test.bridge
-            .apply_cached_events(vec![id], false, shutdown.clone())
-            .unwrap();
-        test.settle(id);
-        let delivered = wire_ops(&log).split_off(before);
-        if awaiting_permission {
-            // Its events wait for an answer that may never come; the palette does not.
-            assert_eq!(delivered, ["Palette"]);
-            assert_eq!(test.bridge.cached_events_for_pending_plugins[&id].len(), 1);
-        } else {
-            assert_eq!(delivered, ["Update", "Palette"]);
-        }
-        assert!(test.bridge.palette_messages_for_loading_plugins.is_empty());
-        // Once loaded, a message goes straight to the plugin, and an unload drops held ones.
-        let disconnect = || yinz_bus::command_palette::Delivery {
+        )
+        .unwrap();
+    let owner = yinz_bus::command_palette::Owner {
+        plugin_id: id,
+        generation,
+        client_id: Some(client),
+    };
+    test.bridge.plugin_palette(
+        yinz_bus::command_palette::Delivery {
             owner: owner.clone(),
             client,
-            message: Message::Disconnect,
-            active: None,
-        };
-        test.bridge.plugin_palette(disconnect(), shutdown.clone());
-        test.settle(id);
-        assert_eq!(wire_ops(&log).last().unwrap(), "Palette");
-        assert_eq!(wire_ops(&log).len(), before + delivered.len() + 1);
-        test.bridge.loading_plugins.insert((id, run_plugin()));
-        test.bridge.plugin_palette(disconnect(), shutdown);
-        test.bridge.unload_plugin(id).unwrap();
-        assert!(test.bridge.palette_messages_for_loading_plugins.is_empty());
-    }
+            message: Message::Discover {
+                scope: Scope {
+                    registration: "palette:1".into(),
+                    opening: 1,
+                    view: 0,
+                    revision: 1,
+                },
+                context: Context {
+                    client_id: client.get(),
+                    pane_id: PaneId::Terminal(yinz_types::internal_ids::TerminalId::new(1)),
+                    tab_id: 0,
+                    current_project: None,
+                    timezone: None,
+                    viewport: None,
+                },
+                query: String::new(),
+                source: None,
+            },
+            active: Some(Arc::new(AtomicBool::new(true))),
+        },
+        shutdown.clone(),
+    );
+    test.settle(id);
+    assert_eq!(wire_ops(&log).len(), before, "the load is still running");
+    test.bridge
+        .apply_cached_events(vec![id], shutdown.clone())
+        .unwrap();
+    test.settle(id);
+    let delivered = wire_ops(&log).split_off(before);
+    assert_eq!(delivered, ["Update", "Palette"]);
+    assert!(test.bridge.palette_messages_for_loading_plugins.is_empty());
+    // Once loaded, a message goes straight to the plugin, and an unload drops held ones.
+    let disconnect = || yinz_bus::command_palette::Delivery {
+        owner: owner.clone(),
+        client,
+        message: Message::Disconnect,
+        active: None,
+    };
+    test.bridge.plugin_palette(disconnect(), shutdown.clone());
+    test.settle(id);
+    assert_eq!(wire_ops(&log).last().unwrap(), "Palette");
+    assert_eq!(wire_ops(&log).len(), before + delivered.len() + 1);
+    test.bridge.loading_plugins.insert((id, run_plugin()));
+    test.bridge.plugin_palette(disconnect(), shutdown);
+    test.bridge.unload_plugin(id).unwrap();
+    assert!(test.bridge.palette_messages_for_loading_plugins.is_empty());
 }
 
 #[test]

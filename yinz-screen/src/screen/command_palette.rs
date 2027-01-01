@@ -73,10 +73,6 @@ impl CommandPaletteController {
             .iter()
             .filter_map(|(&client, state)| (!state.suspended).then_some(client))
     }
-
-    pub(super) fn take_mouse_capture(&mut self, client: ClientId) -> bool {
-        self.command_palette_mouse_captures.remove(&client)
-    }
 }
 
 #[cfg(test)]
@@ -249,9 +245,6 @@ impl Screen {
     }
 
     pub(crate) fn toggle_command_palette(&mut self, client_id: ClientId) {
-        if self.permissions.permission_modal_open(client_id) {
-            return;
-        }
         if self.close_command_palette(client_id) {
             return;
         }
@@ -337,9 +330,6 @@ impl Screen {
     }
 
     pub(crate) fn open_agents(&mut self, client_id: ClientId) {
-        if self.permissions.permission_modal_open(client_id) {
-            return;
-        }
         self.cancel_theme_preview(client_id);
         if !self.palette.command_palette_is_open(client_id) {
             self.toggle_command_palette(client_id);
@@ -365,12 +355,6 @@ impl Screen {
     /// Open the palette at the session plugin's list, replacing whatever an open palette shows.
     /// The error says why no palette is open for the client.
     pub(crate) fn open_sessions(&mut self, client_id: ClientId) -> Result<(), &'static str> {
-        if self.permissions.permission_modal_open(client_id) {
-            return Err(
-                "Cannot open the session list: a plugin permission request is open. \
-                 Answer it first.",
-            );
-        }
         self.cancel_theme_preview(client_id);
         if !self.palette.command_palette_is_open(client_id)
             && !self.create_command_palette(client_id)
@@ -437,9 +421,6 @@ impl Screen {
         toggle: bool,
         client_id: ClientId,
     ) -> bool {
-        if self.permission_modal_input(key, client_id) {
-            return true;
-        }
         let copy_key = !toggle
             && key.as_ref().is_some_and(|key| {
                 self.core.mode_info.get(&client_id).is_some_and(|mode| {

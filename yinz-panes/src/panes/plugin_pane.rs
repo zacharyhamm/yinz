@@ -735,7 +735,6 @@ impl Pane for PluginPane {
             } else {
                 vec![]
             };
-            // The normal byte handler also draws any pending permission prompt.
             self.handle_plugin_bytes(client_id, bytes);
         }
     }

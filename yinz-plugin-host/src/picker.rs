@@ -188,7 +188,7 @@ impl PluginBridge {
                     .plugin_map
                     .lock()
                     .unwrap()
-                    .permission_instance(plugin, instance)
+                    .live_instance_owner(plugin, instance)
                     .is_none()
                 {
                     return Err("picker caller was unloaded or replaced".into());
@@ -434,7 +434,7 @@ impl PluginBridge {
                 .plugin_map
                 .lock()
                 .unwrap()
-                .permission_instance(pick.caller, pick.caller_instance)
+                .live_instance_owner(pick.caller, pick.caller_instance)
                 .is_some()
         {
             self.senders

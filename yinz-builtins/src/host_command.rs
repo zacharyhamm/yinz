@@ -206,7 +206,7 @@ fn refusal(kind: CommandType) -> Option<&'static str> {
         | CommandType::OpenCommandPaneInPlaceOfPlugin => {
             "it opens a pane near or in place of the sending plugin, which has no pane"
         },
-        CommandType::GrantPluginPermissions => "the user answers permission prompts",
+        CommandType::GrantPluginPermissions => "plugin permissions are fixed by the manifest",
         _ => return None,
     })
 }

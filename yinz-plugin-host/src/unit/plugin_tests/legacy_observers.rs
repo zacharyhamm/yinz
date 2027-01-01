@@ -98,11 +98,6 @@ impl Log<ScreenInstruction> {
             describe_renders,
         )
     }
-    pub fn permissions(&self) -> Result<(), String> {
-        self.seen("permission answer", 1, |e| {
-            matches!(e, ScreenInstruction::RequestPluginPermissions(..))
-        })
-    }
 
     pub fn render(&self, text: &str) -> Result<String, String> {
         self.described(
@@ -203,18 +198,6 @@ fn detach_pty(mut event: PtyInstruction) -> PtyInstruction {
     }
 }
 
-pub(super) fn grant_if_requested(
-    permission: PermissionType,
-) -> impl Fn(&[PermissionType]) -> PermissionStatus {
-    move |requested| {
-        if requested.contains(&permission) {
-            PermissionStatus::Granted
-        } else {
-            PermissionStatus::Denied
-        }
-    }
-}
-
 impl Teardown {
     pub fn fail(self, error: String) -> ! {
         self.owner.error(error);
@@ -253,53 +236,8 @@ impl Teardown {
         self.screen_with(rx, |_| {})
     }
 
-    pub fn answers(
-        &self,
-        rx: Receiver<(ScreenInstruction, ErrorContext)>,
-        cache: PathBuf,
-        sender: &SenderWithContext<PluginInstruction>,
-        answer: impl Fn(&[PermissionType]) -> PermissionStatus + Send + 'static,
-    ) -> Log<ScreenInstruction> {
-        self.answers_with(rx, cache, sender, answer, |_| {})
-    }
-
-    // Service fixture-specific handshakes before publishing their requests.
-    pub fn answers_with(
-        &self,
-        rx: Receiver<(ScreenInstruction, ErrorContext)>,
-        cache: PathBuf,
-        sender: &SenderWithContext<PluginInstruction>,
-        answer: impl Fn(&[PermissionType]) -> PermissionStatus + Send + 'static,
-        handle: impl Fn(&ScreenInstruction) + Send + 'static,
-    ) -> Log<ScreenInstruction> {
-        let sender = sender.clone();
-        self.screen_with(rx, move |e| {
-            if let ScreenInstruction::RequestPluginPermissions(_, request) = e {
-                sender
-                    .send_required(PluginInstruction::PermissionAnswer {
-                        request_id: request.request_id,
-                        status: answer(&request.permissions),
-                        cache_path: Some(cache.clone()),
-                    })
-                    .expect("enqueue permission answer before publishing readiness");
-            } else {
-                handle(e);
-            }
-        })
-    }
-
-    pub fn grant(
-        &self,
-        rx: Receiver<(ScreenInstruction, ErrorContext)>,
-        cache: PathBuf,
-        sender: &SenderWithContext<PluginInstruction>,
-        permission: PermissionType,
-    ) -> Log<ScreenInstruction> {
-        self.answers(rx, cache, sender, grant_if_requested(permission))
-    }
-
     // Control and the outgoing service bus are distinct. Publish forwarded
-    // traffic only after enqueue, including permission answers behind cache.
+    // traffic only after enqueue.
     pub fn event_proxy(
         &self,
         events: &SenderWithContext<PluginInstruction>,

@@ -271,9 +271,7 @@ fn reaches_folder(
 /// than it was given, whatever permissions it holds.
 ///
 /// `/host` is often `$HOME`, and an absolute path is one `FullHdAccess` grant away, so both reach:
-/// - the permission cache, its lock and the folder it is saved through. `request_permission`
-///   grants whatever the cache lists without a prompt, so writing it turns `WriteFiles` into
-///   every other permission.
+/// - the permission cache, its lock and the folder it is saved through.
 /// - the session's config folder and file, and its layout folder. Keybindings and layouts run
 ///   commands, and editing them is what `Reconfigure` and the layout commands guard.
 /// - the data folder: its installed builtins run as builtins, and `plugin-data.db` is the

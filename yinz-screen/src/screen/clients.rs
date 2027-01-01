@@ -346,7 +346,6 @@ impl Screen {
         self.core.tab_history.remove(&client_id);
         self.core.pane_history.remove(&client_id);
         self.active_tabs_changed();
-        self.permissions.on_client_removed(client_id);
         self.core
             .current_pane_group
             .borrow_mut()

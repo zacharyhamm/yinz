@@ -760,7 +760,6 @@ impl PluginLoader {
         }
         env.instance_id = parent.instance_id;
         env.permissions = parent.permissions.clone();
-        env.permissions_requested = parent.permissions_requested.clone();
         env.resolved_source_path = parent.resolved_source_path.clone();
         env.workers = parent.workers.clone();
         env.input_layer_order = parent.input_layer_order.clone();
@@ -833,7 +832,6 @@ impl PluginLoader {
             plugin_config: self.plugin_config.clone(),
             data_owner: self.data_owner.clone(),
             permissions: Arc::new(Mutex::new(grants)),
-            permissions_requested: Arc::new(AtomicBool::new(false)),
             senders: self.senders.clone(),
             plugin_own_data_dir: self.plugin_own_data_dir.clone(),
             temporary_data_dir: Some(self.temporary_data_dir.clone()),

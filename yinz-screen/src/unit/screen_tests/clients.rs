@@ -1827,7 +1827,6 @@ fn a_departed_client_leaves_no_history_group_or_capture_behind() {
     let pane = PaneId::Terminal(TerminalId::new(1));
     for client in [staying, departed] {
         screen.core.pane_history.insert(client, vec![pane]);
-        screen.permissions.permission_mouse_captures.insert(client);
         screen
             .core
             .currently_marking_pane_group
@@ -1844,10 +1843,6 @@ fn a_departed_client_leaves_no_history_group_or_capture_behind() {
         screen.core.pane_history.keys().collect::<Vec<_>>(),
         vec![&staying]
     );
-    assert!(!screen
-        .permissions
-        .permission_mouse_captures
-        .contains(&departed));
     assert!(!screen
         .core
         .currently_marking_pane_group

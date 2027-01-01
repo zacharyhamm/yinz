@@ -72,7 +72,6 @@ pub(crate) fn test_env() -> PluginEnv {
             relative_path: None,
         },
         permissions: Arc::new(Mutex::new(None)),
-        permissions_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         senders: ThreadSenders {
             context: Some(test_context()),
             ..Default::default()

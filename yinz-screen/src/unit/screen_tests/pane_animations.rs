@@ -87,18 +87,13 @@ fn opening_ripple_placement_cache_and_clock_shutdown() {
     assert!(!hidden.contains("CONTENTS"));
     assert!(!screen.animations_are_live(start));
 
-    // A permission modal does not participate in pane placement or animation.
-    screen.open_permission_modal(
-        PluginId::new(7),
-        yinz_types::data::PluginPermission::new(
-            "agents".into(),
-            vec![yinz_types::data::PermissionType::ReadApplicationState],
-        ),
-    );
-    let prompt = render_frame_into(&mut screen, &server_rx, ClientId::new(1), &mut grid);
-    assert!(prompt.contains("Plugin permissions"));
+    // The command palette does not participate in pane placement or animation.
+    screen.toggle_command_palette(ClientId::new(1));
+    let palette = render_frame_into(&mut screen, &server_rx, ClientId::new(1), &mut grid);
+    assert_ne!(palette, hidden);
+    assert!(screen.palette.command_palette_is_open(ClientId::new(1)));
     assert!(!screen.animations_are_live(start));
-    screen.cancel_permission_modal(0);
+    screen.toggle_command_palette(ClientId::new(1));
     let tab = screen.core.tabs.get_mut(&TabId::new(0)).unwrap();
     tab.get_pane_with_id_mut(pane_id)
         .unwrap()

@@ -13,7 +13,7 @@ use yinz_types::pane_tabs::{PaneTabDescriptor, PaneTabsId};
 const CLIENT: ClientId = ClientId::new(1);
 const SIZE: Size = Size { rows: 10, cols: 80 };
 
-/// A plugin thread with a fake screen that grants permissions, places plugin panes opened
+/// A plugin thread with a fake screen that places plugin panes opened
 /// through actions the way the real screen asks for them, and answers the completion of each
 /// pane it is handed.
 struct Session {
@@ -41,13 +41,12 @@ impl Session {
         let screen = {
             let log = log.clone();
             let sender = sender.clone();
-            let cache = directory.path().join("permissions.kdl");
             std::thread::Builder::new()
                 .name("fake_screen_thread".into())
                 .spawn(move || loop {
                     match screen_receiver.recv_timeout(FAKE_SCREEN_RECV_TIMEOUT) {
                         Ok((instruction, _)) => {
-                            log.lock().push(fake_screen(instruction, &sender, &cache));
+                            log.lock().push(fake_screen(instruction, &sender));
                         },
                         Err(channels::RecvTimeoutError::Disconnected) => break,
                         Err(error) => panic!("fake screen gave up waiting: {error}"),
@@ -159,16 +158,8 @@ impl Drop for Session {
 fn fake_screen(
     mut instruction: ScreenInstruction,
     sender: &SenderWithContext<PluginInstruction>,
-    cache: &std::path::Path,
 ) -> ScreenInstruction {
     match &mut instruction {
-        ScreenInstruction::RequestPluginPermissions(_, permission) => {
-            let _ = sender.send(PluginInstruction::PermissionAnswer {
-                request_id: permission.request_id,
-                status: PermissionStatus::Granted,
-                cache_path: Some(cache.to_owned()),
-            });
-        },
         ScreenInstruction::NewFloatingPluginPane(request) => {
             let NewFloatingPluginPaneRequest {
                 run_plugin: run,

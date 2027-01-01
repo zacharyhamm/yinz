@@ -851,7 +851,7 @@ fn reload_of_busy_plugin_keeps_the_changed_host_folder() {
 }
 
 #[test]
-fn permission_answer_keeps_events_cached_until_every_client_is_initialized() {
+fn update_readiness_and_cached_events_wait_for_client_initialization() {
     let mut test = TestBridge::new();
     let id = PluginId::new(1);
     let first = ClientId::new(1);
@@ -859,75 +859,31 @@ fn permission_answer_keeps_events_cached_until_every_client_is_initialized() {
     test.connect(&[first, second]);
     let context = test.peer_context(1, 1, "ready");
     test.load(context).unwrap();
-    test.interactive_permissions(id, first);
+    test.defer_replay(id);
     let context = test.peer_context(1, 2, "ready");
     test.bridge.loading_plugins.insert((id, run_plugin()));
     let held = HeldLoad::start(&test, context);
-    let instance = test.instance_id(id, first);
     let (shutdown, _) = tokio::sync::mpsc::channel(1);
-    test.bridge
-        .request_permissions(
-            id,
-            instance,
-            first,
-            vec![PermissionType::RunCommands],
-            shutdown.clone(),
-        )
-        .unwrap();
     test.bridge
         .update_plugins(
             vec![(Some(id), None, Event::ConfigWasWrittenToDisk)],
             shutdown.clone(),
         )
         .unwrap();
-    let token = *test.bridge.permission_requests.keys().next().unwrap();
-    test.bridge
-        .answer_permissions(token, PermissionStatus::Denied, None, shutdown.clone())
-        .unwrap();
     assert!(test.bridge.run_plugin_of_loading_plugin_id(id).is_some());
     assert_eq!(test.bridge.cached_events_for_pending_plugins[&id].len(), 1);
-    assert!(test
-        .bridge
-        .plugin_ids_waiting_for_permission_request
-        .contains(&id));
-    assert!(test.bridge.permission_requests.contains_key(&token));
+    assert!(poll_update_readiness(&test).is_none());
     held.finish().0.unwrap();
-    test.interactive_permissions(id, second);
     test.bridge
-        .request_permissions(
-            id,
-            test.instance_id(id, second),
-            second,
-            vec![PermissionType::RunCommands],
-            shutdown.clone(),
-        )
-        .unwrap();
-    test.bridge
-        .apply_cached_events(vec![id], false, shutdown.clone())
+        .apply_cached_events(vec![id], shutdown.clone())
         .unwrap();
     test.settle(id);
     assert!(test.bridge.run_plugin_of_loading_plugin_id(id).is_none());
-    assert_eq!(test.bridge.cached_events_for_pending_plugins[&id].len(), 1);
-    let answers: Vec<_> = test
-        .receiver::<PluginInstruction>()
-        .try_iter()
-        .filter_map(|(instruction, _)| match instruction {
-            PluginInstruction::PermissionAnswer {
-                request_id,
-                status,
-                cache_path,
-            } => Some((request_id, status, cache_path)),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(answers.len(), 1);
-    for (request_id, status, cache_path) in answers {
-        test.bridge
-            .answer_permissions(request_id, status, cache_path, shutdown.clone())
-            .unwrap();
-    }
-    test.settle(id);
-    assert!(test.bridge.permission_requests.is_empty());
+    assert!(!test
+        .bridge
+        .cached_events_for_pending_plugins
+        .contains_key(&id));
+    assert_eq!(poll_update_readiness(&test), Some(Ok(())));
     let rendered = frames_by_client(&mut test, id);
     for client in [first, second] {
         assert!(
@@ -937,45 +893,6 @@ fn permission_answer_keeps_events_cached_until_every_client_is_initialized() {
     }
 }
 
-/// Starts a permission request while another client's initialization holds the plugin's
-/// executor, so the bridge must defer any answer until that load finishes. With `cache`, the
-/// request finds its permissions already granted there, as a previously accepted plugin does.
-fn request_while_initializing(
-    test: &mut TestBridge,
-    cache: Option<&std::path::Path>,
-    shutdown: &tokio::sync::mpsc::Sender<()>,
-) -> (PluginId, HeldLoad) {
-    let id = PluginId::new(1);
-    let first = ClientId::new(1);
-    test.connect(&[first, ClientId::new(2)]);
-    let context = test.peer_context(1, 1, "ready");
-    let cache_key = context.plugin_config.local_manifest_key().unwrap();
-    test.load(context).unwrap();
-    test.interactive_permissions(id, first);
-    let context = test.peer_context(1, 2, "ready");
-    test.bridge.loading_plugins.insert((id, run_plugin()));
-    let held = HeldLoad::start(test, context);
-    let instance = test.instance_id(id, first);
-    if let Some(cache) = cache {
-        let mut granted = PermissionCache::from_path(cache.to_path_buf());
-        granted.grant(cache_key, vec![PermissionType::RunCommands]);
-        granted.write_to_file().unwrap();
-    }
-    crate::plugin_bridge::permission_requests::TEST_PERMISSION_CACHE
-        .with(|path| *path.borrow_mut() = cache.map(std::path::Path::to_path_buf));
-    let requested = test.bridge.request_permissions(
-        id,
-        instance,
-        first,
-        vec![PermissionType::RunCommands],
-        shutdown.clone(),
-    );
-    crate::plugin_bridge::permission_requests::TEST_PERMISSION_CACHE
-        .with(|path| *path.borrow_mut() = None);
-    requested.unwrap();
-    (id, held)
-}
-
 fn poll_update_readiness(test: &TestBridge) -> Option<Result<(), String>> {
     let (reply, receiver) = mpsc::channel();
     let mut readiness =
@@ -983,71 +900,6 @@ fn poll_update_readiness(test: &TestBridge) -> Option<Result<(), String>> {
     readiness
         .poll(&test.bridge)
         .then(|| receiver.recv_timeout(rv::default_timeout()).unwrap())
-}
-
-#[test]
-fn update_readiness_waits_for_a_cached_permission_grant_deferred_by_initialization() {
-    let mut test = TestBridge::new();
-    let cache = test._dirs[0].path().join("permissions.kdl");
-    let (shutdown, _) = tokio::sync::mpsc::channel(1);
-    let (id, held) = request_while_initializing(&mut test, Some(&cache), &shutdown);
-    assert!(
-        !test
-            .receiver::<ScreenInstruction>()
-            .try_iter()
-            .any(|(instruction, _)| matches!(
-                instruction,
-                ScreenInstruction::RequestPluginPermissions(..)
-            )),
-        "a cached grant needs no person"
-    );
-    // The cached grant is decided, but its delivery waits for initialization.
-    assert_eq!(test.bridge.permission_requests.len(), 1);
-    assert_eq!(
-        poll_update_readiness(&test),
-        None,
-        "a decided permission answer is a load still in progress, not a repair"
-    );
-    held.finish().0.unwrap();
-    test.bridge
-        .apply_cached_events(vec![id], false, shutdown.clone())
-        .unwrap();
-    test.settle(id);
-    assert_eq!(poll_update_readiness(&test), None);
-    let answers: Vec<_> = test
-        .receiver::<PluginInstruction>()
-        .try_iter()
-        .filter_map(|(instruction, _)| match instruction {
-            PluginInstruction::PermissionAnswer {
-                request_id,
-                status,
-                cache_path,
-            } => Some((request_id, status, cache_path)),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(answers.len(), 1);
-    for (request_id, status, cache_path) in answers {
-        assert_eq!(status, PermissionStatus::Granted);
-        test.bridge
-            .answer_permissions(request_id, status, cache_path, shutdown.clone())
-            .unwrap();
-    }
-    test.settle(id);
-    assert!(test.bridge.permission_requests.is_empty());
-    assert_eq!(poll_update_readiness(&test), Some(Ok(())));
-}
-
-#[test]
-fn update_readiness_fails_promptly_while_initializing_for_a_permission_needing_a_person() {
-    let mut test = TestBridge::new();
-    let (shutdown, _) = tokio::sync::mpsc::channel(1);
-    let (_, held) = request_while_initializing(&mut test, None, &shutdown);
-    let error = poll_update_readiness(&test)
-        .expect("a person's answer must not wait for the update deadline")
-        .unwrap_err();
-    assert!(error.contains("requires permissions"), "{error}");
-    held.finish().0.unwrap();
 }
 
 #[test]
@@ -1586,15 +1438,14 @@ fn manifest_location_native_identity() {
             vec![*id]
         );
     }
-    let (shutdown, _receiver) = tokio::sync::mpsc::channel(1);
     for (index, permission) in [PermissionType::ReadFiles, PermissionType::WriteFiles]
         .into_iter()
         .enumerate()
     {
         test.bridge
-            .grant_permissions_to_location(urls[index], vec![permission], shutdown.clone())
+            .grant_permissions_to_location(urls[index], vec![permission])
             .unwrap();
-        let cache = PermissionCache::from_path(test.bridge.permission_cache_path(None).unwrap());
+        let cache = PermissionCache::from_path(test.bridge.permission_cache_path().unwrap());
         assert!(cache.check_permissions(identities[1 - index].0.to_string(), &vec![permission]));
         assert!(cache.get_permissions(identities[2].0.to_string()).is_none());
     }
@@ -2024,67 +1875,6 @@ overlay_tab_plugins {{ panel; "file:absent.wasm"; }}"#
         load_manifest(&mut test, run(0), REFUSAL);
         load_manifest(&mut test, run(1), "Failed to resolve plugin");
     }
-}
-
-#[test]
-fn manifest_location_pending_grant_retains_selected_identity() {
-    let mut test = TestBridge::new();
-    let id = PluginId::new(1);
-    let client = ClientId::new(1);
-    let context = test.peer_context(1, 1, "idle");
-    test.load(context).unwrap();
-    test.interactive_permissions(id, client);
-    // Exercise cache identity with a test instance under a manifest key.
-    let root = tempdir().unwrap();
-    let link = root.path().join("alias");
-    let first = root.path().join("a");
-    let other = root.path().join("b");
-    manifest_fixture(&first);
-    manifest_fixture(&other);
-    std::os::unix::fs::symlink(&first, &link).unwrap();
-    let url = format!("file:{}", link.display());
-    let select = || {
-        PluginConfig::from_run_plugin(
-            &yinz_runtime::plugin_location::run_plugin_from_url(&url).unwrap(),
-        )
-        .unwrap()
-    };
-    let key = select().local_manifest_key().unwrap();
-    {
-        let mut map = test.bridge.plugin_map.lock().unwrap();
-        let (plugin, subscriptions) = map
-            .get_running_plugin_and_subscriptions(id, client)
-            .unwrap();
-        plugin.lock().unwrap().env_mut().plugin_config = select();
-        map.insert(id, client, plugin, subscriptions);
-    }
-    let (shutdown, _rx) = tokio::sync::mpsc::channel(1);
-    test.bridge
-        .request_permissions(
-            id,
-            test.instance_id(id, client),
-            client,
-            vec![PermissionType::ReadFiles],
-            shutdown.clone(),
-        )
-        .unwrap();
-    let token = *test.bridge.permission_requests.keys().next().unwrap();
-    std::fs::remove_file(&link).unwrap();
-    std::os::unix::fs::symlink(&other, &link).unwrap();
-    let file = root.path().join("permissions.kdl");
-    test.bridge
-        .answer_permissions(
-            token,
-            PermissionStatus::Granted,
-            Some(file.clone()),
-            shutdown,
-        )
-        .unwrap();
-    let cache = PermissionCache::from_path(file);
-    assert!(cache.check_permissions(key, &vec![PermissionType::ReadFiles]));
-    assert!(cache
-        .get_permissions(select().local_manifest_key().unwrap())
-        .is_none());
 }
 
 #[test]

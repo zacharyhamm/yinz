@@ -14,9 +14,9 @@ use super::*;
 use crate::ClientId;
 use crate::{coalesce_hovers, drain_plugin_events, drain_reloads, drain_updates};
 use yinz_test_support::Watched;
+use yinz_types::data::Mouse;
 use yinz_types::internal_ids::TabId;
 use yinz_types::keys::{BareKey, KeyWithModifier};
-use {yinz_types::data::Mouse, yinz_types::data::PermissionStatus};
 
 const WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 
@@ -40,7 +40,6 @@ struct Harness {
 impl Harness {
     fn new() -> Self {
         let dir = tempdir().unwrap();
-        let cache_path = dir.path().join("permissions_test.kdl");
         let (to_plugin, server_receiver, screen_receiver, teardown) =
             owned_server(Some(PathBuf::from(dir.path())), None);
         let client_id = ClientId::new(1);
@@ -50,19 +49,11 @@ impl Harness {
             .name("fake_screen_thread".to_string())
             .spawn({
                 let screen = screen.clone();
-                let to_plugin = to_plugin.clone();
                 move || loop {
                     let (instruction, _) =
                         screen_receiver.recv_timeout(WAIT * 3).expect("screen Exit");
                     match instruction {
                         ScreenInstruction::Exit => break,
-                        ScreenInstruction::RequestPluginPermissions(_plugin_id, permission) => {
-                            let _ = to_plugin.send(PluginInstruction::PermissionAnswer {
-                                request_id: permission.request_id,
-                                status: PermissionStatus::Granted,
-                                cache_path: Some(cache_path.clone()),
-                            });
-                        },
                         other => screen.lock().push(other),
                     }
                 }
@@ -258,9 +249,7 @@ pub fn a_batch_of_scrolls_renders_once() {
     // the scheduler: the batch goes in as *one* `Update`, and `drain_updates` can only merge
     // adjacent `Update`s, never split one - so one instruction is one `update_plugins` call, one
     // job, one `PluginBytes`. Nothing else can produce a scroll-bearing frame either: the logger
-    // subscribes only to what this test sends, and it asks for no permissions, so the render a
-    // permission answer forces never fires. This is why the general rule against render counts
-    // (AGENTS.md) does not apply - and why the content assertion above cannot stand in for it:
+    // subscribes only to what this test sends. The content assertion alone cannot catch this:
     // the plugin logs the same twenty lines whether or not they were batched, so that assertion
     // passes on the un-batched code too. The property under test is the *absence* of the
     // nineteen intermediate frames.

@@ -24,11 +24,10 @@ use {
     yinz_types::data::Event, yinz_types::data::EventType, yinz_types::data::HookPayload,
     yinz_types::data::InputMode, yinz_types::data::LayoutInfo, yinz_types::data::LayoutWithError,
     yinz_types::data::MessageToPlugin, yinz_types::data::OverlayPlacement,
-    yinz_types::data::PermissionStatus, yinz_types::data::PermissionType,
-    yinz_types::input::actions::Action, yinz_types::input::command::TerminalAction,
-    yinz_types::input::keybinds::Keybinds, yinz_types::input::layout::FloatingPaneLayout,
-    yinz_types::input::layout::RunPluginOrAlias, yinz_types::input::layout::TiledPaneLayout,
-    yinz_types::input::plugins::PluginAliases,
+    yinz_types::data::PermissionType, yinz_types::input::actions::Action,
+    yinz_types::input::command::TerminalAction, yinz_types::input::keybinds::Keybinds,
+    yinz_types::input::layout::FloatingPaneLayout, yinz_types::input::layout::RunPluginOrAlias,
+    yinz_types::input::layout::TiledPaneLayout, yinz_types::input::plugins::PluginAliases,
 };
 
 #[derive(Clone, Debug)]
@@ -279,7 +278,6 @@ pub enum PluginInstruction {
     ApplyCachedEvents {
         load_id: u64,
         plugin_ids: Vec<PluginId>,
-        done_receiving_permissions: bool,
     },
     ApplyCachedWorkerMessages(PluginId),
     PostMessagesToPluginWorker(
@@ -329,17 +327,6 @@ pub enum PluginInstruction {
     SubscribeCliClientToEvents {
         client_id: ClientId,
         event_types: Vec<String>,
-    },
-    RequestPermissions {
-        plugin_id: PluginId,
-        instance_id: PluginInstanceId,
-        client_id: ClientId,
-        permissions: Vec<PermissionType>,
-    },
-    PermissionAnswer {
-        request_id: u64,
-        status: PermissionStatus,
-        cache_path: Option<PathBuf>,
     },
     DumpLayout(SessionLayoutMetadata, ClientId, Option<NotificationEnd>),
     ListClientsMetadata(SessionLayoutMetadata, ClientId, Option<NotificationEnd>),
@@ -396,9 +383,6 @@ pub enum PluginInstruction {
         cli_client_id: ClientId,
         plugin_and_client_id: Option<(PluginId, ClientId)>,
         notification_end: Option<NotificationEnd>,
-    },
-    CachePluginEvents {
-        plugin_id: PluginId,
     },
     MessageFromPlugin {
         tooltip_source: Option<(ClientId, PluginInstanceId, Option<u64>)>,

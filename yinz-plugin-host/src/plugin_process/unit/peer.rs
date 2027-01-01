@@ -214,6 +214,8 @@ fn ordinary_host_lifecycle() {
     let _hook = trace.observe(&path);
     let mut env = test_env();
     env.plugin_own_cache_dir = dir.path().to_owned();
+    env.fixed_grants = true;
+    env.set_permissions([PermissionType::ReadApplicationState].into());
     env.layout_dir = Some("/fixture/layouts".into());
     let (tx, rx) = yinz_runtime::channels::unbounded();
     env.senders.to_plugin = Some(yinz_runtime::channels::SenderWithContext::new(tx));
@@ -237,46 +239,13 @@ fn ordinary_host_lifecycle() {
             matches!(next(),PluginInstruction::PluginTick(p,c,g) if (p,c,g)==(id,owner,generation))
         )
     };
-    let PluginInstruction::RequestPermissions {
-        plugin_id,
-        instance_id,
-        client_id,
-        permissions,
-    } = next()
-    else {
-        panic!("missing request")
-    };
-    assert_eq!(
-        (plugin_id, instance_id, client_id),
-        (id, plugin.instance_id, owner)
-    );
-    assert_eq!(permissions, [PermissionType::ReadApplicationState]);
+    // The private completion and initial render each schedule a tick.
     tick();
-    let target = map.permission_instance(id, instance_id).unwrap();
-    assert_eq!(target.owner, owner);
-    let mut grants = target.host.permissions().unwrap_or_default();
-    grants.extend(&permissions);
-    target.host.set_permissions(grants);
-    target.workers.unwrap().permission_answer(
-        &plugin.env().senders,
-        id,
-        owner,
-        &permissions,
-        PermissionStatus::Granted,
-    );
-    assert!(plugin
-        .env()
-        .permissions
-        .lock()
-        .unwrap()
-        .as_ref()
-        .unwrap()
-        .contains(&permissions[0]));
     tick();
+    // Inject an ordinary event separately to exercise delivery alongside the private result.
     assert!(plugin
         .update(&Event::PermissionRequestResult(PermissionStatus::Granted))
         .unwrap());
-    tick();
     assert!(rx.try_recv().is_err());
     let a = ClientId::for_attachment(2, AttachmentGeneration([2; 16]));
     let b = ClientId::for_attachment(2, AttachmentGeneration([3; 16]));
@@ -293,7 +262,7 @@ fn ordinary_host_lifecycle() {
     assert_eq!(plugin.env().owner_client_id, owner);
     assert!(rx.try_recv().is_err());
     assert_eq!(
-        map.permission_instance(id, instance_id).unwrap().owner,
+        map.live_instance_owner(id, plugin.instance_id).unwrap(),
         owner
     );
     assert_eq!(plugin.render_optional(5, 40).unwrap(), None);

@@ -286,7 +286,7 @@ The host also uses [optional discovery](#manifest) before Load.
 | `Cancel` | | Unit | |
 
 Load with `initial_render` arms the first render. The host follows with
-Tick even when permission prompts hold resize events. A headless plugin
+Tick to poll deferred work and schedule rendering. A headless plugin
 never renders. The host keeps event order and renders once at the end of
 a batch if any result requested it.
 
@@ -304,9 +304,9 @@ picker callbacks for `Frame::Pending`.
 
 RetireClient releases all frames for a client with no render recipient left.
 There is no periodic tick. The host sends Tick after Load and when the
-permission coordinator accepts an answer or queues a completion for the
-parent. Use `SetTimeout` for timers. The resulting Timer event arrives via
-Update for a parent or Event for a worker.
+permission coordinator queues a completion for the parent. Use `SetTimeout`
+for timers. The resulting Timer event arrives via Update for a parent or
+Event for a worker.
 
 ## Named workers
 

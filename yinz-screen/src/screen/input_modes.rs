@@ -403,7 +403,6 @@ impl Screen {
         if self.core.restoring_attachment_mode == Some(client_id)
             || self.core.focus_before_web_mutation.contains_key(&client_id)
             || self.palette.palette_owns_input(client_id)
-            || self.permissions.permission_modal_open(client_id)
         {
             return Ok(());
         }

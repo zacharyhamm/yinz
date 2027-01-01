@@ -642,7 +642,6 @@ impl Drop for MockSession {
 }
 
 struct MockScreen {
-    render_delivery: Arc<Mutex<()>>,
     pub main_client_id: ClientId,
     pub pty_receiver: Option<Receiver<(PtyInstruction, ErrorContext)>>,
     pub pty_writer_receiver: Option<Receiver<(PtyWriteInstruction, ErrorContext)>>,
@@ -1117,13 +1116,11 @@ impl MockScreen {
 
         let _ = to_screen.send(ScreenInstruction::RecomputeTabSize(main_client_id, size));
 
-        let render_delivery = Arc::new(Mutex::new(()));
         let received_background_jobs = Watched::new(vec![]);
         std::thread::Builder::new()
             .name("background_jobs_thread".to_string())
             .spawn({
                 let to_screen = to_screen.clone();
-                let render_delivery = render_delivery.clone();
                 let received_background_jobs = received_background_jobs.clone();
                 // Like the real background-jobs thread, this one outlives the screen: it keeps
                 // receiving after `Exit` until every sender has dropped, because `teardown` does
@@ -1132,7 +1129,6 @@ impl MockScreen {
                     while let Ok((event, _err_ctx)) = background_jobs_receiver.recv() {
                         received_background_jobs.lock().push(event.clone());
                         if let BackgroundJob::RenderToClients = event {
-                            let _delivery = render_delivery.lock().unwrap();
                             let _ = to_screen.send(ScreenInstruction::RenderToClients);
                         }
                     }
@@ -1140,7 +1136,6 @@ impl MockScreen {
             })
             .unwrap();
         MockScreen {
-            render_delivery,
             main_client_id,
             pty_receiver: Some(pty_receiver),
             pty_writer_receiver: Some(pty_writer_receiver),
@@ -2240,7 +2235,6 @@ mod agent_tracking_handoff;
 mod animation_clock;
 mod application_baseline;
 mod arrange_panes;
-mod background_permissions;
 mod break_and_move_panes;
 mod break_panes_to_tab;
 mod capabilities;

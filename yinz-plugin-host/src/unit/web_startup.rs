@@ -31,18 +31,14 @@ fn web_startup_retry_boundaries_exhaustion_and_terminal_failures() {
     }
 }
 #[test]
-fn web_startup_deadline_permission_pause_and_stopped_epochs() {
+fn web_startup_deadline_pause_and_stopped_epochs() {
     let (mut startup, now) = fixture();
-    startup.permission(true, now + Duration::from_secs(20));
-    assert_eq!(startup.status().phase, Phase::PermissionBlocked);
-    assert_eq!(startup.pulse(now + Duration::from_secs(200)), Action::None);
-    startup.permission(false, now + Duration::from_secs(200));
-    startup.pause(true, now + Duration::from_secs(210));
+    startup.pause(true, now + Duration::from_secs(30));
     assert_eq!(startup.status().phase, Phase::Paused);
-    startup.pause(false, now + Duration::from_secs(310));
-    assert_eq!(startup.pulse(now + Duration::from_secs(339)), Action::None);
+    startup.pause(false, now + Duration::from_secs(130));
+    assert_eq!(startup.pulse(now + Duration::from_secs(159)), Action::None);
     assert_eq!(
-        startup.pulse(now + Duration::from_secs(340)),
+        startup.pulse(now + Duration::from_secs(160)),
         Action::Expire
     );
     startup.stop();

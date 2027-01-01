@@ -235,8 +235,6 @@ impl ScreenInstruction {
             | Self::UnsuppressPane(..)
             | Self::UnsuppressOrExpandPane(..)
             | Self::FocusPaneWithId(..)
-            | Self::CancelPluginPermission(..)
-            | Self::RequestPluginPermissions(..)
             | Self::BreakPane(..)
             | Self::BreakPaneRight(..)
             | Self::BreakPaneLeft(..)

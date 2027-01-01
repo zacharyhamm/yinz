@@ -247,38 +247,19 @@ pub fn web_request_plugin_command() {
     assert_snapshot!(format!("{:#?}", new_tab_event));
 }
 
-fn pipe_observers(
-    teardown: &teardown::Teardown,
-    server: Receiver<(ServerInstruction, ErrorContext)>,
-    screen: Receiver<(ScreenInstruction, ErrorContext)>,
-    cache: PathBuf,
-    sender: &SenderWithContext<PluginInstruction>,
-) -> (Log<ServerInstruction>, Log<ScreenInstruction>) {
-    let server = teardown.server_log(server);
-    let screen = teardown.answers(screen, cache, sender, |_| PermissionStatus::Granted);
-    (server, screen)
-}
-
 #[test]
 #[serial(plugin_tests)]
-fn pipe_permission_miss_collects_server() {
-    let dir = tempdir().unwrap();
-    let (sender, server, screen, mut teardown) = owned_server(None, None);
-    // Omit Load so no prompt can arrive, even with both readers live.
+fn pipe_render_miss_collects_server() {
+    let (_sender, server, screen, mut teardown) = owned_server(None, None);
     teardown.deadline = std::time::Instant::now();
-    let (server, screen) = pipe_observers(
-        &teardown,
-        server,
-        screen,
-        dir.path().join("permissions.kdl"),
-        &sender,
-    );
+    let server = teardown.server_log(server);
+    let screen = teardown.screen_log(screen);
     let witness = teardown.witness();
-    let error = screen.permissions().unwrap_err();
-    assert!(error.contains("action timeout waiting for 1 permission answer"));
+    let error = screen.render("missing").unwrap_err();
+    assert!(error.contains("action timeout waiting for render containing"));
     teardown.owner.error(error.clone());
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| teardown.finish()))
-        .expect_err("the owner must report the missed permission after collection");
+        .expect_err("the owner must report the missed render after collection");
 
     let report = witness.snapshot();
     assert_eq!(report.errors, [error]);
@@ -378,7 +359,7 @@ pub fn unblock_input_plugin_command() {
 pub fn block_input_plugin_command() {
     let temp_folder = tempdir().unwrap();
     let fixture = external_fixture(temp_folder.path(), &[PermissionType::ReadCliPipes]);
-    // Permission bookkeeping must not become input to the fixture's filesystem watcher.
+    // Host bookkeeping must not become input to the fixture's filesystem watcher.
     let plugin_host_folder = temp_folder.path().join("host");
     std::fs::create_dir(&plugin_host_folder).unwrap();
     let (plugin_thread_sender, server_receiver, screen_receiver, teardown) =

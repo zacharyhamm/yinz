@@ -858,7 +858,6 @@ impl PluginBridge {
                 let _ = senders.send_to_plugin(PluginInstruction::ApplyCachedEvents {
                     load_id,
                     plugin_ids: vec![plugin_id],
-                    done_receiving_permissions: false,
                 });
             },
         );
@@ -924,7 +923,6 @@ impl PluginBridge {
             cancel.store(true, Ordering::Relaxed);
         }
         clear_default_bindings(&self.senders, pid);
-        self.cancel_permission_requests(pid, None);
         {
             let mut panes = self.panes.lock().unwrap();
             let effects = panes.retire(pid, shutting_down);
@@ -932,7 +930,6 @@ impl PluginBridge {
         }
         self.independent_plugin_ids.remove(&pid);
         self.latest_plugin_errors.remove(&pid);
-        self.plugin_callers.remove(&pid);
         self.pending_plugin_id_reloads.remove(&pid);
         if let Some(run) = self
             .run_plugin_of_loading_plugin_id(pid)
@@ -1232,7 +1229,6 @@ impl PluginBridge {
             generation,
             yinz_types::web::ApplicationFailure::Initialization,
         );
-        self.cancel_permission_requests(plugin_id, instance_id);
         if let Some(attempt) = self.manifest_attempts.get(&plugin_id) {
             *attempt.attachment.lock().unwrap() = crate::plugin_loader::AttachmentFailure::None;
         }
@@ -1249,22 +1245,12 @@ impl PluginBridge {
             self.palette_messages_for_loading_plugins.remove(&plugin_id);
             self.cached_resizes_for_pending_plugins.remove(&plugin_id);
             self.loading_plugins.retain(|(id, _)| *id != plugin_id);
-            self.plugin_ids_waiting_for_permission_request
-                .remove(&plugin_id);
             self.resume_deferred_reload(plugin_id, run_plugin);
         }
         Ok(())
     }
 
     pub fn reload_plugin_with_id(&mut self, plugin_id: PluginId) -> Result<()> {
-        self.reload_for_caller(plugin_id, None)
-    }
-
-    pub(super) fn reload_for_caller(
-        &mut self,
-        plugin_id: PluginId,
-        caller: Option<crate::TerminalId>,
-    ) -> Result<()> {
         if self.tooltips.contains_key(&plugin_id) {
             return self.unload_plugin(plugin_id);
         }
@@ -1285,7 +1271,7 @@ impl PluginBridge {
             plugin_config.installed_commit = None;
             plugin_config.manifest = None;
         }
-        self.prepare_manifest(plugin_id, plugin_config, Purpose::Reload(caller))
+        self.prepare_manifest(plugin_id, plugin_config, Purpose::Reload)
     }
 
     fn replace_prepared(&mut self, plugin_id: PluginId, selection: Selection) -> Result<()> {
@@ -1346,7 +1332,6 @@ impl PluginBridge {
             map.set_load_token(plugin_id, replacement.clone());
             self.cancel_tokens.insert(plugin_id, replacement);
         }
-        self.cancel_permission_requests(plugin_id, None);
         self.senders
             .send_to_screen(ScreenInstruction::NotificationPolicyUnavailable {
                 plugin_id,
@@ -1379,8 +1364,6 @@ impl PluginBridge {
             .unwrap()
             .invalidate_generations(plugin_id);
 
-        self.plugin_ids_waiting_for_permission_request
-            .remove(&plugin_id);
         // The old cache belongs to the retiring generation. Joining clients
         // have separate tickets that must survive until replacement replay.
         if let Some(old) = self.cached_events_for_pending_plugins.remove(&plugin_id) {
@@ -1606,7 +1589,6 @@ impl PluginBridge {
             let _ = senders.send_to_plugin(PluginInstruction::ApplyCachedEvents {
                 load_id,
                 plugin_ids: vec![plugin_id],
-                done_receiving_permissions: false,
             });
         };
         let accepted = match loading_context {
@@ -1806,7 +1788,7 @@ impl PluginBridge {
             .unwrap()
             .contains(plugin_id, client_id)
         {
-            // A staged peer may still be waiting for permission-gated replay.
+            // A staged peer may still be waiting for load replay.
             if !self
                 .cached_events_for_pending_plugins
                 .contains_key(&plugin_id)
@@ -1864,11 +1846,7 @@ impl PluginBridge {
         let plugin_config = selection.config.clone();
         let client_cancel = self.reserve_client(client_id);
         let started_at = Instant::now();
-        // Started, not reset: a plugin that is already pending - still loading for its
-        // first client, or waiting on its permission prompt - has events cached that are
-        // owed to it, and a client attaching in that window used to wipe them, so a
-        // lazily-loaded hook lost the very firing that loaded it. The cache now holds until
-        // the plugin is ready, and is then applied to every client's instance.
+        // A new attachment must preserve earlier events, including the hook that started the load.
         let cache = self
             .cached_events_for_pending_plugins
             .entry(plugin_id)
@@ -1969,9 +1947,8 @@ impl PluginBridge {
                                 BackgroundJob::StopPluginLoadingAnimation(plugin_id),
                             );
                             let _ = senders.send_to_plugin(PluginInstruction::ApplyCachedEvents {
-                                        load_id,
+                                load_id,
                                 plugin_ids: vec![plugin_id],
-                                done_receiving_permissions: false,
                             });
                         },
                         Err(e) => {
@@ -2280,7 +2257,6 @@ fn finish_failed_attach(
     let _ = senders.send_to_plugin(PluginInstruction::ApplyCachedEvents {
         load_id,
         plugin_ids: vec![plugin_id],
-        done_receiving_permissions: false,
     });
 }
 

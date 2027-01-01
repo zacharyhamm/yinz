@@ -1490,42 +1490,6 @@ fn plugin_unloaded_ends_the_plugins_key_intercept() {
     assert_eq!(intercepted(&received.lock()), vec![(other, 'y')]);
 }
 
-/// Through the screen thread, the `background_permissions` way: a headless plugin's permission
-/// request is a screen modal and needs no pane of its own.
-#[test]
-fn a_paneless_plugin_still_gets_its_permission_prompt() {
-    use yinz_types::data::{PermissionType, PluginPermission};
-    let mut mock = MockScreen::new(SIZE);
-    let renders = Watched::new(vec![]);
-    let receiver = mock.server_receiver.take().unwrap();
-    let logger = log_actions_in_thread!(renders, ServerInstruction::KillSession, receiver);
-    let screen_thread = mock.run(None, vec![]);
-    mock.to_screen
-        .send(ScreenInstruction::PluginPaneless {
-            plugin_id: PLUGIN,
-            run: Box::new(headless_run()),
-            completion: None,
-        })
-        .unwrap();
-    mock.to_screen
-        .send(ScreenInstruction::RequestPluginPermissions(
-            PLUGIN,
-            PluginPermission::new(
-                "headless-permission-fixture".into(),
-                vec![PermissionType::ReadApplicationState],
-            ),
-        ))
-        .unwrap();
-
-    wait_for_settled_render(
-        &renders,
-        SIZE,
-        "a permission prompt for a plugin without a pane",
-        |frame| frame.contains("Plugin permissions"),
-    );
-    mock.teardown(vec![screen_thread, logger]);
-}
-
 /// With no client attached an `AddPlugin` waits for one. If the plugin is unloaded meanwhile, the
 /// caller hears so now, not whenever a client happens to attach.
 #[test]

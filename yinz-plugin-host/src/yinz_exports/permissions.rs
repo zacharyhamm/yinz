@@ -1,10 +1,7 @@
-//! Plugin permission policy and permission-request lifecycle.
+//! Plugin permission policy.
 
 use crate::plugin_map::PluginEnv;
 use crate::PluginInstruction;
-use std::collections::HashSet;
-use std::sync::atomic;
-use yinz_config::permission::PermissionCache;
 use yinz_plugin_protocol::command_permission;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::data::{CommandType, EventType, PermissionStatus, PermissionType, PluginCommand};
@@ -18,7 +15,7 @@ pub(super) const LAYOUT_FILE_PERMISSIONS: [PermissionType; 3] = [
     PermissionType::OpenTerminalsOrPlugins,
 ];
 
-/// Grant another plugin permissions ahead of its prompt. Refused for anything but a builtin:
+/// Grant another plugin permissions. Refused for anything but a builtin:
 /// `check_command_permission` already waves a builtin through, so the gate has to be here, and
 /// a non-builtin reaching it would be a plugin handing out authority it was never given.
 pub(super) fn grant_plugin_permissions(
@@ -38,43 +35,6 @@ pub(super) fn grant_plugin_permissions(
             permissions,
         })
         .with_context(|| format!("failed to grant permissions from {}", env.name()))
-}
-
-pub(super) fn request_permission(env: &PluginEnv, permissions: Vec<PermissionType>) -> Result<()> {
-    // Fixed requests finish privately at the coordinator, before this cache path.
-    anyhow::ensure!(!env.fixed_grants, "manifest grants are fixed at load");
-    // Before either branch: from here on this plugin is waiting for an answer, and a denial it
-    // meets in the meantime is a timing problem rather than a missing request. See
-    // [`permission_answer_pending`].
-    env.permissions_requested
-        .store(true, atomic::Ordering::SeqCst);
-    // Cached grants take effect synchronously; every answer still carries its runtime identity.
-    use yinz_types::input::layout::RunPluginLocation;
-    let key = env.plugin_config.local_manifest_key().unwrap_or_else(|| {
-        match (&env.plugin_config.location, &env.resolved_source_path) {
-            (RunPluginLocation::File(_), Some(path)) => RunPluginLocation::File(
-                yinz_runtime::common_path::source_path(path, &env.plugin_cwd),
-            ),
-            (location, _) => location.clone(),
-        }
-        .to_string()
-    });
-    if PermissionCache::from_path(env.paths.permissions_cache().to_path_buf())
-        .check_permissions(key, &permissions)
-    {
-        env.permissions
-            .lock()
-            .unwrap()
-            .get_or_insert_with(HashSet::new)
-            .extend(permissions.iter().copied());
-    }
-    env.senders
-        .send_to_plugin(PluginInstruction::RequestPermissions {
-            plugin_id: env.plugin_id,
-            instance_id: env.instance_id,
-            client_id: env.client_id,
-            permissions,
-        })
 }
 
 pub(super) fn ensure_plugin_permissions(
@@ -111,22 +71,6 @@ pub(super) fn has_permission(env: &PluginEnv, permission: PermissionType) -> boo
         .as_ref()
         .map(|granted| granted.contains(&permission))
         .unwrap_or(false)
-}
-
-/// Whether this plugin has asked for permissions and is still waiting to hear back.
-///
-/// The window is real and every plugin passes through it: the grant, cached or freshly prompted
-/// for, arrives as a `PermissionRequestResult` event, and `load` runs before any event does, so
-/// a plugin that asks in `load` is refused everything for the rest of it however long ago the
-/// permission was granted. A denial made in that window has a different fix from one made after
-/// (wait for the answer, rather than ask), and a different fix again from the one a plugin that
-/// never asked at all needs, which is why the request is tracked separately from its answer.
-pub(crate) fn permission_answer_pending(plugin_env: &PluginEnv) -> bool {
-    !plugin_env.plugin_config.is_builtin()
-        && plugin_env
-            .permissions_requested
-            .load(atomic::Ordering::SeqCst)
-        && plugin_env.permissions.lock().unwrap().is_none()
 }
 
 /// Whether `plugin_env` may run `command`, and which permission it is short of if not.

@@ -1,14 +1,12 @@
 //! One permission FIFO for the parent and all of its workers.
 use crate::plugin_map::{PluginEnv, CANCELLED_BY_HOST};
-use crate::yinz_exports::run_plugin_command;
 use crate::{background_worker, ClientId, PluginId, PluginInstruction};
 use std::collections::VecDeque;
 use std::sync::atomic::AtomicUsize;
 use std::sync::{atomic::Ordering, Arc};
 use yinz_bus::thread_bus::ThreadSenders;
 use yinz_runtime::errors::prelude::*;
-use yinz_types::data::PermissionType;
-use yinz_types::data::{PermissionStatus, PluginCommand};
+use yinz_types::data::{PermissionStatus, PermissionType};
 
 const MAX_REQUESTS: usize = 1_024;
 const MAX_COMPLETION_ID_BYTES: usize = 128;
@@ -63,7 +61,6 @@ pub(crate) struct Permissions {
     #[cfg(test)]
     pub(crate) fixed_dispatch: Option<fn(&background_worker::Workers, &Request, bool)>,
     granted: Vec<PermissionType>,
-    answer: Option<PermissionStatus>,
     completions: VecDeque<Completion>,
     outstanding: Arc<AtomicUsize>,
     stopped: bool,
@@ -116,23 +113,6 @@ impl Permissions {
         Some(request)
     }
 
-    // The host answer is recorded before its ordinary event is broadcast/replayed. Observers
-    // cannot settle a request, and a repeated broadcast cannot answer the next FIFO entry.
-    pub fn answered(&mut self, permissions: &[PermissionType], status: PermissionStatus) -> bool {
-        if self.stopped || self.answer.is_some() {
-            return false;
-        }
-        if self.active.as_ref().is_some_and(|request| {
-            request.permissions.len() == permissions.len()
-                && request.permissions.iter().all(|p| permissions.contains(p))
-        }) {
-            self.answer = Some(status);
-            true
-        } else {
-            false
-        }
-    }
-
     pub fn finish(
         &mut self,
         result: std::result::Result<PermissionStatus, String>,
@@ -144,19 +124,11 @@ impl Permissions {
         Some(Completion { request, result })
     }
 
-    pub fn take_answer(&mut self) -> Option<Completion> {
-        self.answer
-            .take()
-            .and_then(|status| self.finish(Ok(status)))
-    }
-
     pub fn forget(&mut self, generation: u64) {
         self.queue
             .retain(|request| request.generation != generation);
         self.completions
             .retain(|completion| completion.request.generation != generation);
-        // An already dispatched request still owns the next host answer, even if its
-        // worker stopped. Keep it until answered so that no sibling consumes its reply.
     }
 
     pub fn stop(&mut self) {
@@ -176,107 +148,47 @@ impl background_worker::Workers {
             .forget(generation);
     }
 
-    pub fn request_permissions(&self, env: &mut PluginEnv, request: Request) -> Result<()> {
-        let immediate = (request.generation, request.id.clone());
+    pub fn request_permissions(&self, env: &PluginEnv, request: Request) -> Result<()> {
         self.permissions.lock().to_anyhow()?.enqueue(request)?;
-        self.dispatch_permissions(env, Some(immediate))
-    }
-
-    fn dispatch_permissions(
-        &self,
-        env: &mut PluginEnv,
-        immediate: Option<(u64, String)>,
-    ) -> Result<()> {
-        let mut failure = None;
         loop {
             let request = self.permissions.lock().to_anyhow()?.next();
             let Some(request) = request else { break };
-            if env.fixed_grants || env.builtin_sdk {
-                let granted = env.builtin_sdk
-                    || env
-                        .permissions
-                        .lock()
-                        .to_anyhow()?
-                        .as_ref()
-                        .is_some_and(|fixed| request.permissions.iter().all(|p| fixed.contains(p)));
-                let status = if granted {
-                    PermissionStatus::Granted
-                } else {
-                    PermissionStatus::Denied
-                };
-                #[cfg(test)]
-                let observe = self.permissions.lock().unwrap().fixed_dispatch;
-                #[cfg(test)]
-                if let Some(observe) = observe {
-                    observe(self, &request, false);
-                }
-                // Keep the FIFO reserved until publication, without holding its
-                // mutex while waking the parent or acquiring the worker registry.
-                let completion = {
-                    let mut fifo = self.permissions.lock().to_anyhow()?;
-                    let completion = fifo.finish(Ok(status));
-                    fifo.publishing_fixed = completion.is_some();
-                    completion
-                };
-                if let Some(completion) = completion {
-                    #[cfg(test)]
-                    if let Some(observe) = observe {
-                        observe(self, &request, true);
-                    }
-                    self.complete_permission(env, completion);
-                    self.permissions.lock().to_anyhow()?.publishing_fixed = false;
-                }
-                continue;
-            }
-            // Never hold the coordinator lock across the shared command dispatcher.
-            let previous = std::mem::replace(&mut env.client_id, request.client);
-            #[cfg(test)]
-            let head = crate::reply_verifier::request("Head", (&request).into());
-            let result = run_plugin_command(
-                env,
-                PluginCommand::RequestPluginPermissions(request.permissions.clone()),
-            );
-            #[cfg(test)]
-            drop(head);
-            env.client_id = previous;
-            if let Err(error) = result {
-                let completion = self
+            let granted = env.builtin_sdk
+                || env
                     .permissions
                     .lock()
                     .to_anyhow()?
-                    .finish(Err(format!("{error:#}")));
-                if immediate.as_ref() == Some(&(request.generation, request.id)) {
-                    failure = Some(error);
-                } else if let Some(completion) = completion {
-                    self.complete_permission(env, completion);
-                }
+                    .as_ref()
+                    .is_some_and(|fixed| request.permissions.iter().all(|p| fixed.contains(p)));
+            let status = if granted {
+                PermissionStatus::Granted
             } else {
-                break;
+                PermissionStatus::Denied
+            };
+            #[cfg(test)]
+            let observe = self.permissions.lock().unwrap().fixed_dispatch;
+            #[cfg(test)]
+            if let Some(observe) = observe {
+                observe(self, &request, false);
+            }
+            // Keep the FIFO reserved until publication, without holding its
+            // mutex while waking the parent or acquiring the worker registry.
+            let completion = {
+                let mut fifo = self.permissions.lock().to_anyhow()?;
+                let completion = fifo.finish(Ok(status));
+                fifo.publishing_fixed = completion.is_some();
+                completion
+            };
+            if let Some(completion) = completion {
+                #[cfg(test)]
+                if let Some(observe) = observe {
+                    observe(self, &request, true);
+                }
+                self.complete_permission(env, completion);
+                self.permissions.lock().to_anyhow()?.publishing_fixed = false;
             }
         }
-        failure.map_or(Ok(()), Err)
-    }
-
-    /// Answer the coordinator's queue head for the instance of `plugin` owned by `owner`.
-    ///
-    /// Takes the instance's identity rather than its `PluginEnv` so the plugin thread can answer
-    /// without the instance's guest lock.
-    pub fn permission_answer(
-        &self,
-        senders: &ThreadSenders,
-        plugin: PluginId,
-        owner: ClientId,
-        permissions: &[PermissionType],
-        status: PermissionStatus,
-    ) {
-        let accepted = self
-            .permissions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .answered(permissions, status);
-        if accepted {
-            self.wake_permissions(senders, plugin, owner);
-        }
+        Ok(())
     }
 
     fn wake_permissions(&self, senders: &ThreadSenders, plugin: PluginId, owner: ClientId) {
@@ -306,12 +218,7 @@ impl background_worker::Workers {
         }
     }
 
-    pub fn take_permission_completions(&self, env: &mut PluginEnv) -> Result<Vec<Completion>> {
-        let completion = { self.permissions.lock().to_anyhow()?.take_answer() };
-        if let Some(completion) = completion {
-            self.complete_permission(env, completion);
-            self.dispatch_permissions(env, None)?;
-        }
+    pub fn take_permission_completions(&self) -> Result<Vec<Completion>> {
         Ok(self
             .permissions
             .lock()

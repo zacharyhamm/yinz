@@ -316,7 +316,7 @@ fn pane_size_given_out_by_an_earlier_load_reaches_a_viewer_still_loading() {
         }
         let (shutdown, _receiver) = tokio::sync::mpsc::channel(1);
         test.bridge
-            .apply_cached_events(vec![plugin], false, shutdown)
+            .apply_cached_events(vec![plugin], shutdown)
             .unwrap();
         if sized == "after the load" {
             test.size_pane(plugin, 40, 11);

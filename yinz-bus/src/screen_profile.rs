@@ -580,8 +580,6 @@ impl ScreenInstruction {
             | I::NewTiledPluginPane(..)
             | I::NewFloatingPluginPane(..)
             | I::StartOrReloadPluginPane(..)
-            | I::CancelPluginPermission(..)
-            | I::RequestPluginPermissions(..)
             | I::WarpTab { .. }
             | I::UpdateSessionInfos(..)
             | I::SerializeLayoutForResurrection

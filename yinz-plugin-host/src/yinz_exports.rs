@@ -107,8 +107,9 @@ pub(crate) mod web_agents;
 use crate::plugin_map::PluginEnv;
 use crate::plugin_panes::Surface;
 use crate::plugin_process::client::fits_in_frame;
-use crate::response::guest_error;
-use crate::response::{self, DecodedResponse};
+#[cfg(test)]
+use crate::response::DecodedResponse;
+use crate::response::{self, guest_error};
 use crate::PluginInstruction;
 pub(crate) use agent_control::agent_event_projects;
 pub use agent_control::control_agent;
@@ -172,8 +173,7 @@ use pane_creation::{
     translate_plugin_path,
 };
 pub(crate) use permissions::check_command_permission;
-use permissions::permission_answer_pending;
-use permissions::{grant_plugin_permissions, request_permission};
+use permissions::grant_plugin_permissions;
 pub(crate) use plugins::broadcast_agent_providers;
 pub(crate) use plugins::broadcast_project_providers;
 use plugins::{
@@ -309,10 +309,8 @@ fn call_command(env: &PluginEnv, id: String, name: String, payload: Option<Strin
         .context("failed to call a command")
 }
 
-/// Run one host command on behalf of a plugin, after checking that the plugin is permitted to.
-///
-/// This is the complete host capability surface. The runtime decodes a typed command,
-/// then this dispatcher checks permissions before invoking its handler.
+/// Run a command directly in tests and decode its reply.
+#[cfg(test)]
 pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result<DecodedResponse> {
     run_plugin_command_with(
         env,
@@ -343,23 +341,16 @@ pub(crate) fn run_guest_command(
         command,
         completion,
         response::guest_success,
-        |env, kind, permission| {
+        |_, kind, permission| {
             let permission = permission.context("permission denied")?;
-            let reason = if permission_answer_pending(env) {
-                "wait for PermissionRequestResult before calling it".into()
-            } else if env.fixed_grants {
-                format!("add \"{permission}\" to permissions in plugin.kdl and reload the plugin")
-            } else {
-                "request it with RequestPluginPermissions".into()
-            };
             Err(guest_error(format!(
-                "'{kind}' requires '{permission}'; {reason}"
+                "'{kind}' requires '{permission}'; add \"{permission}\" to permissions in plugin.kdl and reload the plugin"
             )))
         },
     )
 }
 
-// Native callers retain their historical denial values. The runner receives a
+// Direct test callers retain their historical denial values. The runner receives a
 // diagnostic on the same permission decision and keeps successes native.
 fn run_plugin_command_with<R>(
     env: &mut PluginEnv,
@@ -1197,8 +1188,8 @@ fn run_plugin_command_with<R>(
                 &new_name,
             ),
             PluginCommand::ReportPanic(crash_payload) => report_panic(env, &crash_payload),
-            PluginCommand::RequestPluginPermissions(permissions) => {
-                request_permission(env, permissions)?
+            PluginCommand::RequestPluginPermissions(_) => {
+                bail!("permission requests must go through the plugin coordinator")
             },
             PluginCommand::GrantPluginPermissions {
                 plugin_url,
