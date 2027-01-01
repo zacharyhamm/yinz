@@ -643,13 +643,8 @@ impl Screen {
             // palette that is not drawn. The palette paints with the tab once it catches up.
             let palette_clients: Vec<ClientId> = self
                 .palette
-                .command_palettes
-                .keys()
-                .copied()
-                .filter(|client_id| {
-                    self.palette.palette_owns_input(*client_id)
-                        && !self.active_tab_is_deferred(*client_id)
-                })
+                .input_clients()
+                .filter(|client_id| !self.active_tab_is_deferred(*client_id))
                 .collect();
             // The modal's cursor instruction would likewise send a held-back native client a
             // frame every pass, past its window. The modal paints with the tab once it resumes.
@@ -927,13 +922,7 @@ impl Screen {
                         .collect(),
                 );
             }
-            watcher_output.set_input_overlay_clients(
-                self.palette
-                    .command_palettes
-                    .keys()
-                    .copied()
-                    .filter(|client| self.palette.palette_owns_input(*client)),
-            );
+            watcher_output.set_input_overlay_clients(self.palette.input_clients());
             if let Some(tab) = self
                 .core
                 .tabs
@@ -1082,10 +1071,7 @@ impl Screen {
     ) -> Vec<(ClientId, Viewport)> {
         output.set_input_overlay_clients(
             self.palette
-                .command_palettes
-                .keys()
-                .copied()
-                .filter(|client| self.palette.palette_owns_input(*client))
+                .input_clients()
                 .chain(self.permissions.permission_modal_clients()),
         );
         // On almost every frame there is neither a toast nor a menu, so it is not worth walking

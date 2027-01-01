@@ -189,7 +189,7 @@ impl Screen {
             .borrow_mut()
             .remove(&client_id);
         self.core.connected_clients.borrow_mut().insert(client_id);
-        self.palette.pending_agents.entry(client_id).or_default();
+        self.palette.on_client_added(client_id);
         self.show_toasts_held_for_the_first_client(client_id)
             .with_context(|| err_context(tab_index))?;
         self.core.tab_history.insert(client_id, tab_history);

@@ -10910,7 +10910,7 @@ fn hook_flash_title_clock_with_palette_closed_and_animations_disabled() {
                 let start = Instant::now();
                 screen.core.pinned_now = Some(start);
                 report(&mut screen, hook("SessionStart"));
-                assert!(screen.palette.command_palettes.is_empty());
+                assert!(!screen.palette.has_open_palettes());
                 render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
                 assert_eq!(
                     screen.animation_clock_period(start),

@@ -675,7 +675,7 @@ impl Screen {
             new_session_infos.insert(self.core.session_name.clone(), current);
         }
         self.core.peer_sessions_cache = new_session_infos;
-        self.palette.peer_scan += 1;
+        self.palette.note_peer_scan();
         self.track_finished_agents(true);
         self.core.resurrectable_sessions_cache = resurrectable_sessions;
         self.core
@@ -694,7 +694,7 @@ impl Screen {
                 ),
             )]))
             .context("failed to update session info")?;
-        if !self.palette.command_palettes.is_empty() {
+        if self.palette.has_open_palettes() {
             self.render()
                 .context("failed to refresh palette sessions")?;
         }

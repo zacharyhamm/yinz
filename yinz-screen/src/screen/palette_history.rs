@@ -1687,7 +1687,8 @@ impl Screen {
             state.widget.back();
             state.widget.set_query(query.tokens());
             self.refresh_palette_history(client, true);
-            self.refresh_plugin_palette(client, false);
+            self.palette
+                .refresh_plugin_palette(&self.core, client, false);
             return true;
         }
         if let Outcome::Submit { id, .. } = outcome
@@ -1849,7 +1850,7 @@ impl Screen {
 #[path = "../unit/palette_history.rs"]
 mod tests;
 
-impl crate::screen::CommandPaletteController {
+impl super::CommandPaletteController {
     pub(in crate::screen) fn palette_usage_reply(
         &mut self,
         client: ClientId,

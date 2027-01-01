@@ -650,16 +650,6 @@ struct NotificationController {
     last_notification_fill: HashMap<ClientId, Vec<crate::ui::damage::CellRect>>,
 }
 
-struct CommandPaletteController {
-    peer_scan: u64,
-    pending_agents: HashMap<ClientId, command_palette::history::PendingAgents>,
-    command_palettes: HashMap<ClientId, command_palette::CommandPaletteState>,
-    command_palette_mouse_captures: HashSet<ClientId>,
-    palette_providers: command_palette::plugins::Registry,
-    theme_preview: Option<command_palette::themes::Preview>,
-    client_projects: HashMap<ClientId, command_palette::ClientProject>,
-}
-
 struct WarpController {
     /// Released metadata still owned by each outgoing transfer.
     released_metadata_bytes: HashMap<u64, usize>,
@@ -730,7 +720,7 @@ pub(crate) struct Screen {
     permissions: PermissionModalController,
     nested: NestedSessionController,
     notices: NotificationController,
-    palette: CommandPaletteController,
+    palette: command_palette::CommandPaletteController,
     warp: WarpController,
     transfer: MigrationController,
     agents: AgentController,
@@ -1588,15 +1578,7 @@ impl Screen {
                 notification_timeout_secs,
                 last_notification_fill: HashMap::new(),
             },
-            palette: CommandPaletteController {
-                peer_scan: 0,
-                pending_agents: HashMap::new(),
-                command_palettes: HashMap::new(),
-                command_palette_mouse_captures: HashSet::new(),
-                palette_providers: command_palette::plugins::Registry::default(),
-                theme_preview: None,
-                client_projects: HashMap::new(),
-            },
+            palette: Default::default(),
             warp: WarpController {
                 warped_tab_groups: HashMap::new(),
                 pending_warps: HashMap::new(),
@@ -2302,7 +2284,7 @@ impl Screen {
 
             if !layout_without_client && !self.core.active_tab_ids.contains_key(&client_id) {
                 self.core.connected_clients.borrow_mut().insert(client_id);
-                self.palette.pending_agents.entry(client_id).or_default();
+                self.palette.on_client_added(client_id);
                 self.show_toasts_held_for_the_first_client(client_id)
                     .with_context(err_context)?;
             }

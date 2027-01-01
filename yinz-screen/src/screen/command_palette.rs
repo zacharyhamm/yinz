@@ -9,7 +9,7 @@ pub(super) mod plugins;
 #[path = "palette_themes.rs"]
 pub(super) mod themes;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use yinz_bus::command_palette::{HistoryAction, ResumeScope};
 use yinz_bus::screen::ScreenInstruction;
@@ -43,6 +43,60 @@ const UNSAVED_CHANGES: &str = "This page has unsaved changes · Esc to go back";
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 /// The button that saves a theme permanently has the ID of the theme behind this.
 const SAVE_THEME: &str = "save:";
+
+#[derive(Default)]
+pub(super) struct CommandPaletteController {
+    peer_scan: u64,
+    pending_agents: HashMap<ClientId, history::PendingAgents>,
+    command_palettes: HashMap<ClientId, CommandPaletteState>,
+    command_palette_mouse_captures: HashSet<ClientId>,
+    palette_providers: plugins::Registry,
+    theme_preview: Option<themes::Preview>,
+    client_projects: HashMap<ClientId, ClientProject>,
+}
+
+impl CommandPaletteController {
+    pub(super) fn on_client_added(&mut self, client: ClientId) {
+        self.pending_agents.entry(client).or_default();
+    }
+
+    pub(super) fn note_peer_scan(&mut self) {
+        self.peer_scan += 1;
+    }
+
+    pub(super) fn has_open_palettes(&self) -> bool {
+        !self.command_palettes.is_empty()
+    }
+
+    pub(super) fn input_clients(&self) -> impl Iterator<Item = ClientId> + '_ {
+        self.command_palettes
+            .iter()
+            .filter_map(|(&client, state)| (!state.suspended).then_some(client))
+    }
+
+    pub(super) fn take_mouse_capture(&mut self, client: ClientId) -> bool {
+        self.command_palette_mouse_captures.remove(&client)
+    }
+}
+
+#[cfg(test)]
+impl CommandPaletteController {
+    pub(super) fn palettes(&self) -> &HashMap<ClientId, CommandPaletteState> {
+        &self.command_palettes
+    }
+
+    pub(super) fn state_mut(&mut self, client: ClientId) -> &mut CommandPaletteState {
+        self.command_palettes.get_mut(&client).unwrap()
+    }
+
+    pub(super) fn client_projects(&self) -> &HashMap<ClientId, ClientProject> {
+        &self.client_projects
+    }
+
+    pub(super) fn has_mouse_capture(&self, client: ClientId) -> bool {
+        self.command_palette_mouse_captures.contains(&client)
+    }
+}
 
 pub(super) struct CommandPaletteState {
     widget: CommandPalette,
@@ -202,7 +256,8 @@ impl Screen {
             return;
         }
         if self.create_command_palette(client_id) {
-            self.refresh_plugin_palette(client_id, false);
+            self.palette
+                .refresh_plugin_palette(&self.core, client_id, false);
         }
     }
 
@@ -268,7 +323,7 @@ impl Screen {
         );
         self.refresh_command_palettes();
         self.schedule_palette_agent_labels_tick(client_id);
-        self.open_plugin_palette(client_id);
+        self.palette.open_plugin_palette(client_id);
         if self.palette.command_palettes.len() == 1 {
             self.core
                 .bus
@@ -303,7 +358,8 @@ impl Screen {
         {
             state.widget.select_id(&id);
         }
-        self.refresh_plugin_palette(client_id, false);
+        self.palette
+            .refresh_plugin_palette(&self.core, client_id, false);
     }
 
     /// Open the palette at the session plugin's list, replacing whatever an open palette shows.
@@ -328,7 +384,7 @@ impl Screen {
         if let Some(state) = self.palette.command_palettes.get_mut(&client_id) {
             state.restart();
         }
-        self.launch_sessions(client_id);
+        self.palette.launch_sessions(&self.core, client_id);
         Ok(())
     }
 
@@ -473,7 +529,8 @@ impl Screen {
         let history_query_changed = query_changed && before.0 == state.widget.view();
         if changed {
             self.refresh_palette_history(client_id, history_query_changed);
-            self.refresh_plugin_palette(client_id, query_changed);
+            self.palette
+                .refresh_plugin_palette(&self.core, client_id, query_changed);
             self.refresh_prompt_picker(client_id);
         }
         self.handle_palette_outcome(client_id, outcome);
@@ -630,7 +687,8 @@ impl Screen {
     }
 
     pub(super) fn prepare_command_palette_render(&mut self) {
-        self.remove_unavailable_palette_providers();
+        self.palette
+            .remove_unavailable_palette_providers(&self.core);
         self.refresh_command_palettes();
         self.refresh_palette_history_titles();
         // Surfaces come from the screen; laying a palette out then updates its paging memo.
@@ -1692,13 +1750,7 @@ impl Screen {
     }
 
     pub(super) fn handle_palette_outcome(&mut self, client: ClientId, outcome: Outcome) {
-        if outcome == Outcome::Cancel
-            && self
-                .palette
-                .theme_preview
-                .as_ref()
-                .is_some_and(|preview| preview.client == client)
-        {
+        if outcome == Outcome::Cancel && self.palette.theme_preview_client() == Some(client) {
             self.close_command_palette(client);
             return;
         }
@@ -1708,7 +1760,10 @@ impl Screen {
         if self.agent_palette_outcome(client, &outcome) {
             return;
         }
-        if self.plugin_palette_outcome(client, &outcome) {
+        if self
+            .palette
+            .plugin_palette_outcome(&self.core, client, &outcome)
+        {
             return;
         }
         if outcome == Outcome::Dismiss {
@@ -1792,7 +1847,8 @@ impl Screen {
                     }
                 }
                 self.refresh_command_palettes();
-                self.refresh_plugin_palette(client, false);
+                self.palette
+                    .refresh_plugin_palette(&self.core, client, false);
                 return;
             },
             Builtin::Warp(source, target) => {
@@ -1815,14 +1871,16 @@ impl Screen {
                 } else if let Some(state) = self.palette.command_palettes.get_mut(&client) {
                     state.widget.set_error("Project no longer exists".into());
                 }
-                self.refresh_plugin_palette(client, false);
+                self.palette
+                    .refresh_plugin_palette(&self.core, client, false);
                 return;
             },
             Builtin::Picker(kind) => {
                 if let Some(state) = self.palette.command_palettes.get_mut(&client) {
                     state.open_picker(kind);
                 }
-                self.refresh_plugin_palette(client, false);
+                self.palette
+                    .refresh_plugin_palette(&self.core, client, false);
                 return;
             },
             Builtin::Form(kind) => {
@@ -1841,7 +1899,8 @@ impl Screen {
                             }
                         },
                     }
-                    self.refresh_plugin_palette(client, false);
+                    self.palette
+                        .refresh_plugin_palette(&self.core, client, false);
                     return;
                 }
             },
@@ -2294,7 +2353,7 @@ impl Screen {
     }
 }
 
-impl crate::screen::CommandPaletteController {
+impl CommandPaletteController {
     pub(in crate::screen) fn command_palette_is_open(&self, client_id: ClientId) -> bool {
         self.command_palettes.contains_key(&client_id)
     }
@@ -2333,9 +2392,7 @@ impl crate::screen::CommandPaletteController {
             state.agents.invalidate_labels();
         }
     }
-}
 
-impl super::CommandPaletteController {
     pub(super) fn on_client_removed(&mut self, core: &mut super::ScreenCore, client_id: ClientId) {
         self.take_command_palette(core, client_id);
         self.palette_providers
@@ -2344,9 +2401,7 @@ impl super::CommandPaletteController {
         self.client_projects.remove(&client_id);
         self.pending_agents.remove(&client_id);
     }
-}
 
-impl super::CommandPaletteController {
     fn release_palette_input(
         &self,
         senders: &yinz_bus::thread_bus::ThreadSenders,
@@ -2359,9 +2414,7 @@ impl super::CommandPaletteController {
                 .non_fatal();
         }
     }
-}
 
-impl super::CommandPaletteController {
     fn take_command_palette(
         &mut self,
         core: &mut super::ScreenCore,

@@ -92,10 +92,7 @@ impl Screen {
                 tab.update_application_baseline(baseline);
             }
         }
-        if let Some(preview) = self.palette.theme_preview.as_mut() {
-            // The preview keeps rendering its own block; cancel and save return to this one.
-            preview.original_terminal = render;
-            let client = preview.client;
+        if let Some(client) = self.palette.update_preview_baseline(render) {
             self.refresh_theme_preview(client);
         } else if self.core.style.terminal != render {
             self.set_render_terminal(render);

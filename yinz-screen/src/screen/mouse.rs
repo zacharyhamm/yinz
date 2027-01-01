@@ -423,7 +423,7 @@ impl Screen {
             self.notices.notification_mouse_captures.insert(client_id);
             return true;
         }
-        if self.palette.command_palettes.contains_key(&client_id)
+        if self.palette.command_palette_is_open(client_id)
             && surface.is_some_and(|surface| {
                 usize::try_from(overlay_event.position.line())
                     .ok()

@@ -2965,18 +2965,12 @@ fn centered_gutters_dismiss_palettes_and_capture_release() {
         let mut screen = centered_mouse_test_screen();
         let focus = screen.active_pane_id(client);
         screen.toggle_command_palette(client);
-        assert!(screen.palette.command_palettes.contains_key(&client));
+        assert!(screen.palette.command_palette_is_open(client));
         screen.handle_mouse_event(MouseEvent::new_left_press_event(position), client);
-        assert!(!screen.palette.command_palettes.contains_key(&client));
-        assert!(screen
-            .palette
-            .command_palette_mouse_captures
-            .contains(&client));
+        assert!(!screen.palette.command_palette_is_open(client));
+        assert!(screen.palette.has_mouse_capture(client));
         screen.handle_mouse_event(MouseEvent::new_left_release_event(position), client);
-        assert!(!screen
-            .palette
-            .command_palette_mouse_captures
-            .contains(&client));
+        assert!(!screen.palette.has_mouse_capture(client));
         assert_eq!(screen.active_pane_id(client), focus);
     }
 }

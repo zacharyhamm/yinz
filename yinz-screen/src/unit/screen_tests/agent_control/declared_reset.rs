@@ -665,7 +665,7 @@ fn the_palette_shows_a_reported_reset_as_sent_only_if_it_was_delivered() {
                     _ => None,
                 })
                 .collect();
-            let text = fixture.screen.palette.command_palettes[&CLIENT]
+            let text = fixture.screen.palette.palettes()[&CLIENT]
                 .widget()
                 .agent_prompt_text();
             let server = screen_wired_to_server(&mut fixture.screen);

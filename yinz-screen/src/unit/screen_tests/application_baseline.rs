@@ -103,7 +103,7 @@ impl Fixture {
         self.screen
             .command_palette_handles_input(&None, b"Change theme", false, CLIENT);
         self.key(BareKey::Enter);
-        assert!(self.screen.palette.theme_preview.is_some());
+        assert!(self.screen.palette.theme_preview_client().is_some());
     }
 
     fn key(&mut self, key: BareKey) {
@@ -567,7 +567,7 @@ fn application_baseline_theme_save_restores_render_to_baseline() {
     assert_eq!(f.screen.core.style.terminal, Some(light()));
     f.screen
         .palette_theme_saved(CLIENT, request, Ok("Theme: saved".into()));
-    assert!(f.screen.palette.theme_preview.is_none());
+    assert!(f.screen.palette.theme_preview_client().is_none());
     assert_eq!(f.screen.core.style.terminal, Some(light()));
     assert_eq!(f.screen.core.tabs[&TAB].style().terminal, Some(light()));
     assert_eq!(
@@ -582,7 +582,7 @@ fn application_baseline_theme_save_restores_render_to_baseline() {
     let request = preview_and_save_alpha(&mut f);
     f.screen
         .palette_theme_saved(CLIENT, request, Ok("Theme: saved".into()));
-    assert!(f.screen.palette.theme_preview.is_none());
+    assert!(f.screen.palette.theme_preview_client().is_none());
     assert_eq!(f.screen.core.style.terminal, Some(dark()));
     assert_eq!(f.screen.core.tabs[&TAB].style().terminal, Some(dark()));
     assert_eq!(
@@ -602,7 +602,7 @@ fn application_baseline_preview_normal_entry_keeps_baseline_terminal() {
     // A filter that matches no theme previews the viewer's own chrome.
     f.screen
         .command_palette_handles_input(&None, b"no such theme", false, CLIENT);
-    assert!(f.screen.palette.theme_preview.is_some());
+    assert!(f.screen.palette.theme_preview_client().is_some());
     assert_eq!(f.screen.core.style.colors, day);
     assert_eq!(f.screen.core.style.terminal, Some(dark()));
 }

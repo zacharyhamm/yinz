@@ -928,7 +928,7 @@ fn palette_suspends_history_and_restores_its_selection_and_cells() {
         .try_iter()
         .any(|(instruction, _)| matches!(instruction,
         PluginInstruction::NotificationClicked { payload, .. } if payload == "live")));
-    assert!(screen.palette.command_palettes.contains_key(&client));
+    assert!(screen.palette.command_palette_is_open(client));
     screen.notices.notifications.clear();
     // A click over the suspended browser must reach the palette's outside-click dismissal.
     screen.handle_mouse_event(
@@ -938,7 +938,7 @@ fn palette_suspends_history_and_restores_its_selection_and_cells() {
         )),
         client,
     );
-    assert!(!screen.palette.command_palettes.contains_key(&client));
+    assert!(!screen.palette.command_palette_is_open(client));
     assert_eq!(
         format!("{:?}", screen.notices.notification_browsers[&client]),
         saved

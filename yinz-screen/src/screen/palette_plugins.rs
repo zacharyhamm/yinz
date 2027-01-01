@@ -8,13 +8,14 @@ use std::time::Duration;
 use yinz_bus::command_palette::{Delivery, Instruction, Owner};
 use yinz_bus::plugins::PluginInstruction;
 use yinz_bus::screen::ScreenInstruction;
+use yinz_bus::thread_bus::ThreadSenders;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::command_palette::{self as wire, Command, Message, Reply, Scope, View};
 use yinz_types::data::PaneId;
 use yinz_types::input::layout::Run;
 use yinz_types::internal_ids::{ClientId, PluginId};
 
-use super::{CommandPaletteState, Screen};
+use super::{CommandPaletteController, CommandPaletteState, Screen};
 use crate::tab::Tab;
 use crate::ui::command_palette::{
     no_matches, plain_text, Entry, EntryKind, Field, Form, FormAction, Outcome, PluginSection,
@@ -63,19 +64,52 @@ impl Registry {
     }
 }
 
-// Hidden UI panes remain unsuppressed in the plugin manifest. Check the actual
-// surface both when accepting discovery results and before dispatching Enter.
-fn hidden_status_bar(core: &crate::screen::ScreenCore, client: ClientId, plugin: PluginId) -> bool {
-    core.active_tab_ids
-        .get(&client)
-        .and_then(|id| core.tabs.get(id))
-        .is_some_and(|tab| {
-            is_status_bar(tab, plugin)
-                && (tab.fullscreen_covers_ui()
-                    || !tab
-                        .kitty_visible_pane_ids()
-                        .contains(&PaneId::Plugin(plugin)))
-        })
+pub(super) trait ProviderHost {
+    fn senders(&self) -> &ThreadSenders;
+    fn client_timezone(&self, client: ClientId) -> Option<String>;
+    fn hidden_status_bar(&self, client: ClientId, plugin: PluginId) -> bool;
+    fn redraw_tabs(&mut self);
+}
+
+impl ProviderHost for crate::screen::ScreenCore {
+    fn senders(&self) -> &ThreadSenders {
+        &self.bus.senders
+    }
+
+    fn client_timezone(&self, client: ClientId) -> Option<String> {
+        self.client_timezones
+            .get(&client)
+            .and_then(|zone| zone.report().map(str::to_owned))
+    }
+
+    // Hidden UI panes remain unsuppressed in the plugin manifest. Check the actual
+    // surface both when accepting discovery results and before dispatching Enter.
+    fn hidden_status_bar(&self, client: ClientId, plugin: PluginId) -> bool {
+        self.active_tab_ids
+            .get(&client)
+            .and_then(|id| self.tabs.get(id))
+            .is_some_and(|tab| {
+                is_status_bar(tab, plugin)
+                    && (tab.fullscreen_covers_ui()
+                        || !tab
+                            .kitty_visible_pane_ids()
+                            .contains(&PaneId::Plugin(plugin)))
+            })
+    }
+
+    fn redraw_tabs(&mut self) {
+        for tab in self.tabs.values_mut() {
+            tab.set_should_clear_display_before_rendering();
+            tab.set_force_render();
+        }
+    }
+}
+
+enum ProviderEffect {
+    Unchanged,
+    Render,
+    Close(ClientId),
+    Resume(ClientId),
 }
 
 #[derive(Default)]
@@ -555,42 +589,41 @@ impl Registry {
     }
 }
 
-impl Screen {
+impl CommandPaletteController {
     /// Number a new palette's opening, which scopes its requests.
     pub(super) fn open_plugin_palette(&mut self, client: ClientId) {
-        self.palette.palette_providers.next_opening += 1;
-        if let Some(state) = self.palette.command_palettes.get_mut(&client) {
-            state.plugins.opening = self.palette.palette_providers.next_opening;
+        self.palette_providers.next_opening += 1;
+        if let Some(state) = self.command_palettes.get_mut(&client) {
+            state.plugins.opening = self.palette_providers.next_opening;
         }
     }
 
     /// Show a loading page, and replace it with the session plugin's list.
-    pub(super) fn launch_sessions(&mut self, client: ClientId) {
-        let Some(state) = self.palette.command_palettes.get_mut(&client) else {
+    pub(super) fn launch_sessions(&mut self, host: &impl ProviderHost, client: ClientId) {
+        let Some(state) = self.command_palettes.get_mut(&client) else {
             return;
         };
-        state.cancel_requests(&self.core.bus.senders, client);
-        state.discard_views_after(&self.core.bus.senders, client, 0);
+        state.cancel_requests(host.senders(), client);
+        state.discard_views_after(host.senders(), client, 0);
         state.plugins.next_view += 1;
         state
             .widget
             .open_first_page(state.plugins.next_view, SESSIONS_TITLE.into());
         state.plugins.launch = Some(Launch::default());
-        self.request_launch(client);
+        self.request_launch(host, client);
     }
 
     /// Ask the session plugin for its actions, or wait for it to register.
-    fn request_launch(&mut self, client: ClientId) {
-        let Some(state) = self.palette.command_palettes.get_mut(&client) else {
+    fn request_launch(&mut self, host: &impl ProviderHost, client: ClientId) {
+        let Some(state) = self.command_palettes.get_mut(&client) else {
             return;
         };
         if state.plugins.launch.is_none() {
             return;
         }
         // Replies and timers of an earlier attempt carry an earlier revision.
-        state.cancel_requests(&self.core.bus.senders, client);
+        state.cancel_requests(host.senders(), client);
         let provider = self
-            .palette
             .palette_providers
             .providers
             .iter()
@@ -608,19 +641,16 @@ impl Screen {
             // Closing the palette tells the providers listed here.
             state.plugins.results.entry(provider.clone()).or_default();
             state.request(
-                &self.core.bus.senders,
+                host.senders(),
                 client,
                 provider,
-                self.core
-                    .client_timezones
-                    .get(&client)
-                    .and_then(|zone| zone.report().map(str::to_owned)),
+                host.client_timezone(client),
                 None,
                 None,
             );
         } else {
             state.widget.set_pending(true);
-            let senders = self.core.bus.senders.clone();
+            let senders = host.senders().clone();
             let opening = state.plugins.opening;
             let revision = state.plugins.revision;
             crate::global_async_runtime::get_tokio_runtime().spawn(async move {
@@ -637,12 +667,17 @@ impl Screen {
                     .non_fatal();
             });
         }
-        state.sections(&self.palette.palette_providers);
+        state.sections(&self.palette_providers);
     }
 
     /// Run the session plugin's action from the actions it just sent.
-    fn execute_launch(&mut self, client: ClientId, provider: ProviderKey) {
-        let Some(state) = self.palette.command_palettes.get_mut(&client) else {
+    fn execute_launch(
+        &mut self,
+        host: &impl ProviderHost,
+        client: ClientId,
+        provider: ProviderKey,
+    ) {
+        let Some(state) = self.command_palettes.get_mut(&client) else {
             return;
         };
         let action = state.plugins.results.get(&provider).and_then(|results| {
@@ -654,13 +689,10 @@ impl Screen {
         });
         if let Some((handle, label)) = action {
             state.request(
-                &self.core.bus.senders,
+                host.senders(),
                 client,
                 provider,
-                self.core
-                    .client_timezones
-                    .get(&client)
-                    .and_then(|zone| zone.report().map(str::to_owned)),
+                host.client_timezone(client),
                 Some(Execution {
                     handle,
                     values: None,
@@ -671,12 +703,17 @@ impl Screen {
         } else {
             state.fail_launch(NO_SWITCH_SESSION.into());
         }
-        state.sections(&self.palette.palette_providers);
+        state.sections(&self.palette_providers);
     }
 
-    pub(super) fn refresh_plugin_palette(&mut self, client: ClientId, debounce: bool) {
-        self.remove_unavailable_palette_providers();
-        let Some(state) = self.palette.command_palettes.get_mut(&client) else {
+    pub(super) fn refresh_plugin_palette(
+        &mut self,
+        host: &impl ProviderHost,
+        client: ClientId,
+        debounce: bool,
+    ) {
+        self.remove_unavailable_palette_providers(host);
+        let Some(state) = self.command_palettes.get_mut(&client) else {
             return;
         };
         // Typing must not cancel the opening list or ask other providers.
@@ -686,9 +723,9 @@ impl Screen {
         {
             return;
         }
-        state.cancel_requests(&self.core.bus.senders, client);
+        state.cancel_requests(host.senders(), client);
         // Discard forward history and its closures when returning to an earlier view.
-        state.discard_views_after(&self.core.bus.senders, client, state.widget.view());
+        state.discard_views_after(host.senders(), client, state.widget.view());
         let dynamic = if let Some(nested) = state.plugins.views.get(&state.widget.view()) {
             matches!(
                 &nested.display,
@@ -701,8 +738,8 @@ impl Screen {
             state
                 .plugins
                 .results
-                .retain(|key, _| self.palette.palette_providers.providers.contains_key(key));
-            for (key, provider) in &self.palette.palette_providers.providers {
+                .retain(|key, _| self.palette_providers.providers.contains_key(key));
+            for (key, provider) in &self.palette_providers.providers {
                 if key.0.client_id.is_none_or(|owner| owner == client)
                     && !provider.unavailable.load(Ordering::Acquire)
                 {
@@ -715,14 +752,14 @@ impl Screen {
             false
         };
         state.widget.set_pending(dynamic);
-        state.sections(&self.palette.palette_providers);
+        state.sections(&self.palette_providers);
         if !dynamic {
             return;
         }
         let opening = state.plugins.opening;
         let revision = state.plugins.revision;
         if debounce {
-            let senders = self.core.bus.senders.clone();
+            let senders = host.senders().clone();
             crate::global_async_runtime::get_tokio_runtime().spawn(async move {
                 tokio::time::sleep(Duration::from_millis(150)).await;
                 senders
@@ -735,13 +772,19 @@ impl Screen {
                     .non_fatal();
             });
         } else {
-            self.discover_plugin_palette(client, opening, revision);
+            self.discover_plugin_palette(host, client, opening, revision);
         }
     }
 
-    fn discover_plugin_palette(&mut self, client: ClientId, opening: u64, revision: u64) -> bool {
-        let changed = self.remove_unavailable_palette_providers();
-        let Some(state) = self.palette.command_palettes.get_mut(&client) else {
+    fn discover_plugin_palette(
+        &mut self,
+        host: &impl ProviderHost,
+        client: ClientId,
+        opening: u64,
+        revision: u64,
+    ) -> bool {
+        let changed = self.remove_unavailable_palette_providers(host);
+        let Some(state) = self.command_palettes.get_mut(&client) else {
             return changed;
         };
         if state.plugins.opening != opening || state.plugins.revision != revision {
@@ -770,13 +813,10 @@ impl Screen {
         };
         for (provider, source) in requests {
             state.request(
-                &self.core.bus.senders,
+                host.senders(),
                 client,
                 provider,
-                self.core
-                    .client_timezones
-                    .get(&client)
-                    .and_then(|zone| zone.report().map(str::to_owned)),
+                host.client_timezone(client),
                 None,
                 source,
             );
@@ -784,14 +824,19 @@ impl Screen {
         changed
     }
 
-    pub(super) fn plugin_palette_outcome(&mut self, client: ClientId, outcome: &Outcome) -> bool {
-        let Some(state) = self.palette.command_palettes.get_mut(&client) else {
+    pub(super) fn plugin_palette_outcome(
+        &mut self,
+        host: &impl ProviderHost,
+        client: ClientId,
+        outcome: &Outcome,
+    ) -> bool {
+        let Some(state) = self.command_palettes.get_mut(&client) else {
             return false;
         };
         if *outcome == Outcome::Cancel {
-            state.cancel_requests(&self.core.bus.senders, client);
-            state.schedule_source_refresh(&self.core.bus.senders, client);
-            state.sections(&self.palette.palette_providers);
+            state.cancel_requests(host.senders(), client);
+            state.schedule_source_refresh(host.senders(), client);
+            state.sections(&self.palette_providers);
             return true;
         }
         let (id, values) = match outcome {
@@ -857,7 +902,6 @@ impl Screen {
         }
         if state.widget.busy()
             || self
-                .palette
                 .palette_providers
                 .providers
                 .get(&provider)
@@ -865,22 +909,19 @@ impl Screen {
         {
             return true;
         }
-        if hidden_status_bar(&self.core, client, provider.0.plugin_id) {
+        if host.hidden_status_bar(client, provider.0.plugin_id) {
             state
                 .widget
                 .set_error("This status action is no longer available".into());
             return true;
         }
         let label = state.widget.action_label(id);
-        state.cancel_requests(&self.core.bus.senders, client);
+        state.cancel_requests(host.senders(), client);
         state.request(
-            &self.core.bus.senders,
+            host.senders(),
             client,
             provider,
-            self.core
-                .client_timezones
-                .get(&client)
-                .and_then(|zone| zone.report().map(str::to_owned)),
+            host.client_timezone(client),
             Some(Execution {
                 handle,
                 values,
@@ -888,284 +929,218 @@ impl Screen {
             }),
             None,
         );
-        state.sections(&self.palette.palette_providers);
+        state.sections(&self.palette_providers);
         true
     }
 
-    pub(crate) fn plugin_palette_instruction(&mut self, instruction: Instruction) -> bool {
-        match instruction {
-            Instruction::AgentLabelsTick { client, opening } => {
-                self.palette_agent_labels_tick(client, opening)
-            },
-            Instruction::AgentLabels {
-                client,
-                opening,
-                revision,
-                labels,
-            } => {
-                if let Some(state) = self.palette.command_palettes.get_mut(&client) {
-                    state.agents.apply_labels(opening, revision, labels);
-                }
-                true
-            },
-            Instruction::Refresh { client, scope } => {
-                if self
-                    .palette
-                    .command_palettes
-                    .get(&client)
-                    .is_some_and(|state| {
-                        state.plugins.opening == scope.opening
-                            && state.widget.view() == scope.view
-                            && state.plugins.revision == scope.revision
-                            && !state.widget.busy()
-                    })
-                {
-                    self.refresh_plugin_palette(client, false);
-                    return true;
-                }
-                false
-            },
-            Instruction::ErrorResolved {
-                client,
-                request,
-                error,
-            } => {
-                let state = self.palette.command_palettes.get_mut(&client);
-                state.is_some_and(|state| {
-                    state.widget.resolve_execution_error(&error, &request);
-                    true
-                })
-            },
-            Instruction::AgentReply {
-                client,
-                opening,
-                step,
-                reply,
-            } => {
-                self.agent_palette_reply(client, opening, step, reply);
-                self.resume_palette_input(client);
-                true
-            },
-            Instruction::PromptLibraryLoaded {
-                client,
-                opening,
-                view,
-                prompts,
-            } => {
-                self.prompt_library_loaded(client, opening, view, prompts);
-                true
-            },
-            Instruction::PromptLibraryMatches {
-                client,
-                opening,
-                view,
-                generation,
-                matches,
-            } => {
-                self.palette
-                    .prompt_library_matches(client, opening, view, generation, matches);
-                true
-            },
-            Instruction::UsageReply {
-                client,
-                opening,
-                view,
-                usage,
-            } => {
-                self.palette
-                    .palette_usage_reply(client, opening, view, usage);
-                true
-            },
-            Instruction::HistoryTick {
-                client,
-                opening,
-                view,
-                generation,
-            } => {
-                self.palette_history_tick(client, opening, view, generation);
-                true
-            },
-            Instruction::Discover {
-                client,
-                opening,
-                revision,
-            } => self.discover_plugin_palette(client, opening, revision),
-            Instruction::Timeout {
-                owner,
-                client,
-                scope,
-            } => self.palette_reply(
-                owner,
-                client,
-                scope,
-                Err("Provider timed out after 10 seconds".into()),
-                true,
-            ),
-            Instruction::LaunchTimeout {
-                client,
-                opening,
-                revision,
-            } => {
-                let Some(state) = self
-                    .palette
-                    .command_palettes
-                    .get_mut(&client)
-                    .filter(|state| {
-                        state.plugins.launch.is_some()
-                            && state.plugins.opening == opening
-                            && state.plugins.revision == revision
-                    })
-                else {
-                    return false;
+    fn refresh_provider_view(
+        &mut self,
+        host: &impl ProviderHost,
+        client: ClientId,
+        scope: Scope,
+    ) -> bool {
+        if self.command_palettes.get(&client).is_some_and(|state| {
+            state.plugins.opening == scope.opening
+                && state.widget.view() == scope.view
+                && state.plugins.revision == scope.revision
+                && !state.widget.busy()
+        }) {
+            self.refresh_plugin_palette(host, client, false);
+            return true;
+        }
+        false
+    }
+
+    fn resolve_provider_error(
+        &mut self,
+        client: ClientId,
+        request: &Arc<AtomicBool>,
+        error: &str,
+    ) -> bool {
+        let Some(state) = self.command_palettes.get_mut(&client) else {
+            return false;
+        };
+        state.widget.resolve_execution_error(error, request);
+        true
+    }
+
+    fn provider_timed_out(
+        &mut self,
+        host: &impl ProviderHost,
+        owner: Owner,
+        client: ClientId,
+        scope: Scope,
+    ) -> ProviderEffect {
+        self.palette_reply(
+            host,
+            owner,
+            client,
+            scope,
+            Err("Provider timed out after 10 seconds".into()),
+            true,
+        )
+    }
+
+    fn launch_timed_out(&mut self, client: ClientId, opening: u64, revision: u64) -> bool {
+        let Some(state) = self.command_palettes.get_mut(&client).filter(|state| {
+            state.plugins.launch.is_some()
+                && state.plugins.opening == opening
+                && state.plugins.revision == revision
+        }) else {
+            return false;
+        };
+        state.fail_launch(SESSIONS_NOT_STARTED.into());
+        state.sections(&self.palette_providers);
+        true
+    }
+
+    fn dispose_provider(
+        &mut self,
+        host: &impl ProviderHost,
+        plugin_id: PluginId,
+        generation: u64,
+    ) -> bool {
+        let keys: Vec<_> = self
+            .palette_providers
+            .providers
+            .keys()
+            .filter(|(owner, _)| owner.plugin_id == plugin_id && owner.generation == generation)
+            .cloned()
+            .collect();
+        let mut changed = false;
+        for key in keys {
+            changed |= self.remove_palette_provider(host, &key);
+        }
+        self.palette_providers.closed.retain(|(owner, _, _), _| {
+            owner.plugin_id != plugin_id || owner.generation != generation
+        });
+        changed
+    }
+
+    fn provider_command(
+        &mut self,
+        host: &mut impl ProviderHost,
+        owner: Owner,
+        client: ClientId,
+        unavailable: Arc<AtomicBool>,
+        command: Command,
+    ) -> ProviderEffect {
+        if unavailable.load(Ordering::Acquire) || owner.client_id.is_some_and(|id| id != client) {
+            return ProviderEffect::Unchanged;
+        }
+        match command {
+            Command::Suspend { scope, suspended } => {
+                let Some(state) = self.command_palettes.get_mut(&client) else {
+                    return ProviderEffect::Unchanged;
                 };
-                state.fail_launch(SESSIONS_NOT_STARTED.into());
-                state.sections(&self.palette.palette_providers);
-                true
+                if !state
+                    .plugins
+                    .pending
+                    .iter()
+                    .any(|p| p.execution && p.provider.0 == owner && p.scope == scope)
+                {
+                    return ProviderEffect::Unchanged;
+                }
+                // Keep the server's saved mode until the palette actually closes.
+                state.set_suspended(suspended);
+                host.redraw_tabs();
+                ProviderEffect::Render
             },
-            Instruction::Dispose {
-                plugin_id,
-                generation,
+            Command::Register {
+                id,
+                title,
+                registration,
+                static_actions,
             } => {
-                let keys: Vec<_> = self
-                    .palette
+                if self
                     .palette_providers
                     .providers
-                    .keys()
-                    .filter(|(owner, _)| {
-                        owner.plugin_id == plugin_id && owner.generation == generation
-                    })
-                    .cloned()
-                    .collect();
-                let mut changed = false;
-                for key in keys {
-                    changed |= self.remove_palette_provider(&key);
-                }
-                self.palette
-                    .palette_providers
-                    .closed
-                    .retain(|(owner, _, _), _| {
-                        owner.plugin_id != plugin_id || owner.generation != generation
-                    });
-                changed
-            },
-            Instruction::Command {
-                owner,
-                client,
-                unavailable,
-                command,
-            } => {
-                if unavailable.load(Ordering::Acquire)
-                    || owner.client_id.is_some_and(|id| id != client)
+                    .iter()
+                    .any(|((existing, _), provider)| *existing == owner && provider.id == id)
                 {
-                    return false;
+                    return ProviderEffect::Unchanged;
                 }
-                match command {
-                    Command::Suspend { scope, suspended } => {
-                        let Some(state) = self.palette.command_palettes.get_mut(&client) else {
-                            return false;
-                        };
-                        if !state
-                            .plugins
-                            .pending
-                            .iter()
-                            .any(|p| p.execution && p.provider.0 == owner && p.scope == scope)
-                        {
-                            return false;
-                        }
-                        // Keep the server's saved mode until the palette actually closes.
-                        state.set_suspended(suspended);
-                        for tab in self.core.tabs.values_mut() {
-                            tab.set_should_clear_display_before_rendering();
-                            tab.set_force_render();
-                        }
-                        true
-                    },
-                    Command::Register {
+                let owning_client = owner.client_id;
+                let opens_sessions = id == SESSION_PROVIDER;
+                self.palette_providers.providers.insert(
+                    (owner, registration),
+                    Provider {
                         id,
                         title,
-                        registration,
                         static_actions,
-                    } => {
-                        if self.palette.palette_providers.providers.iter().any(
-                            |((existing, _), provider)| *existing == owner && provider.id == id,
-                        ) {
-                            return false;
-                        }
-                        let owning_client = owner.client_id;
-                        let opens_sessions = id == SESSION_PROVIDER;
-                        self.palette.palette_providers.providers.insert(
-                            (owner, registration),
-                            Provider {
-                                id,
-                                title,
-                                static_actions,
-                                unavailable,
-                            },
-                        );
-                        let clients: Vec<_> = self
-                            .palette
-                            .command_palettes
-                            .iter()
-                            .filter(|(client, state)| {
-                                owning_client.is_none_or(|owner| owner == **client)
-                                    && state.widget.is_root()
-                                    && !state.widget.busy()
-                            })
-                            .map(|(client, _)| *client)
-                            .collect();
-                        // A launch that already gave its reason still opens for a slow plugin.
-                        let launches: Vec<_> = self
-                            .palette
-                            .command_palettes
-                            .iter()
-                            .filter(|(client, state)| {
-                                opens_sessions
-                                    && owning_client.is_none_or(|owner| owner == **client)
-                                    && state.plugins.launch.is_some()
-                                    && state.plugins.pending.is_empty()
-                            })
-                            .map(|(client, _)| *client)
-                            .collect();
-                        let changed = !clients.is_empty() || !launches.is_empty();
-                        for client in clients {
-                            self.refresh_plugin_palette(client, false);
-                        }
-                        for client in launches {
-                            self.request_launch(client);
-                        }
-                        changed
+                        unavailable,
                     },
-                    Command::Unregister { registration } => {
-                        self.remove_palette_provider(&(owner, registration))
-                    },
-                    Command::Reply { scope, result } => {
-                        self.palette_reply(owner, client, scope, result, false)
-                    },
-                    Command::Close { scope } => {
-                        if let Some(state) = self.palette.command_palettes.get_mut(&client)
-                            && let Some(index) = state.plugins.pending.iter().position(|p| {
-                                p.execution && p.provider.0 == owner && p.scope == scope
-                            })
-                        {
-                            // The provider is still working, so the request is not cancelled.
-                            let pending = state.plugins.pending.remove(index);
-                            self.palette
-                                .palette_providers
-                                .closed
-                                .insert((owner, client, scope), pending.label);
-                            self.close_command_palette(client);
-                            return true;
-                        }
-                        false
-                    },
+                );
+                let clients: Vec<_> = self
+                    .command_palettes
+                    .iter()
+                    .filter(|(client, state)| {
+                        owning_client.is_none_or(|owner| owner == **client)
+                            && state.widget.is_root()
+                            && !state.widget.busy()
+                    })
+                    .map(|(client, _)| *client)
+                    .collect();
+                // A launch that already gave its reason still opens for a slow plugin.
+                let launches: Vec<_> = self
+                    .command_palettes
+                    .iter()
+                    .filter(|(client, state)| {
+                        opens_sessions
+                            && owning_client.is_none_or(|owner| owner == **client)
+                            && state.plugins.launch.is_some()
+                            && state.plugins.pending.is_empty()
+                    })
+                    .map(|(client, _)| *client)
+                    .collect();
+                let changed = !clients.is_empty() || !launches.is_empty();
+                for client in clients {
+                    self.refresh_plugin_palette(host, client, false);
                 }
+                for client in launches {
+                    self.request_launch(host, client);
+                }
+                if changed {
+                    ProviderEffect::Render
+                } else {
+                    ProviderEffect::Unchanged
+                }
+            },
+            Command::Unregister { registration } => {
+                if self.remove_palette_provider(host, &(owner, registration)) {
+                    ProviderEffect::Render
+                } else {
+                    ProviderEffect::Unchanged
+                }
+            },
+            Command::Reply { scope, result } => {
+                self.palette_reply(host, owner, client, scope, result, false)
+            },
+            Command::Close { scope } => {
+                if let Some(state) = self.command_palettes.get_mut(&client)
+                    && let Some(index) = state
+                        .plugins
+                        .pending
+                        .iter()
+                        .position(|p| p.execution && p.provider.0 == owner && p.scope == scope)
+                {
+                    // The provider is still working, so the request is not cancelled.
+                    let pending = state.plugins.pending.remove(index);
+                    self.palette_providers
+                        .closed
+                        .insert((owner, client, scope), pending.label);
+                    return ProviderEffect::Close(client);
+                }
+                ProviderEffect::Unchanged
             },
         }
     }
 
-    pub(super) fn remove_unavailable_palette_providers(&mut self) -> bool {
+    pub(super) fn remove_unavailable_palette_providers(
+        &mut self,
+        host: &impl ProviderHost,
+    ) -> bool {
         let keys: Vec<_> = self
-            .palette
             .palette_providers
             .providers
             .iter()
@@ -1174,21 +1149,20 @@ impl Screen {
             .collect();
         let mut changed = false;
         for key in keys {
-            changed |= self.remove_palette_provider(&key);
+            changed |= self.remove_palette_provider(host, &key);
         }
         changed
     }
 
-    fn remove_palette_provider(&mut self, key: &ProviderKey) -> bool {
+    fn remove_palette_provider(&mut self, host: &impl ProviderHost, key: &ProviderKey) -> bool {
         let mut changed = false;
-        self.palette.palette_providers.providers.remove(key);
-        self.palette
-            .palette_providers
+        self.palette_providers.providers.remove(key);
+        self.palette_providers
             .closed
             .retain(|(owner, _, scope), _| *owner != key.0 || scope.registration != key.1);
         let mut restored = Vec::new();
         let mut relaunched = Vec::new();
-        for (client, state) in &mut self.palette.command_palettes {
+        for (client, state) in &mut self.command_palettes {
             if !state.plugins.results.contains_key(key)
                 && !state
                     .plugins
@@ -1202,7 +1176,7 @@ impl Screen {
             changed = true;
             if let Some(results) = state.plugins.results.remove(key) {
                 state.release(
-                    &self.core.bus.senders,
+                    host.senders(),
                     *client,
                     key,
                     &Reply::Actions {
@@ -1216,11 +1190,9 @@ impl Screen {
                 .values()
                 .any(|view| view.provider == *key)
             {
-                state.cancel_requests(&self.core.bus.senders, *client);
+                state.cancel_requests(host.senders(), *client);
                 state.set_suspended(false);
-                self.core
-                    .bus
-                    .senders
+                host.senders()
                     .send_to_server(yinz_bus::ServerInstruction::SetCommandPaletteOpen(
                         *client, true,
                     ))
@@ -1229,7 +1201,7 @@ impl Screen {
                 state.widget.reset_to_root();
                 for (_, nested) in std::mem::take(&mut state.plugins.views) {
                     state.release(
-                        &self.core.bus.senders,
+                        host.senders(),
                         *client,
                         &nested.provider,
                         &Reply::View {
@@ -1248,7 +1220,7 @@ impl Screen {
                     }
                     p.active.store(false, Ordering::Release);
                     deliver(
-                        &self.core.bus.senders,
+                        host.senders(),
                         &key.0,
                         *client,
                         Message::Cancel {
@@ -1281,35 +1253,35 @@ impl Screen {
                     );
                 }
             }
-            state.sections(&self.palette.palette_providers);
+            state.sections(&self.palette_providers);
         }
         for client in restored {
-            self.refresh_plugin_palette(client, false);
+            self.refresh_plugin_palette(host, client, false);
         }
         for client in relaunched {
-            self.request_launch(client);
+            self.request_launch(host, client);
         }
         changed
     }
 
     fn palette_reply(
         &mut self,
+        host: &impl ProviderHost,
         owner: Owner,
         client: ClientId,
         scope: Scope,
         mut result: Result<Reply, String>,
         timeout: bool,
-    ) -> bool {
+    ) -> ProviderEffect {
         if !timeout
-            && let Some(label) = self.palette.palette_providers.closed.remove(&(
-                owner.clone(),
-                client,
-                scope.clone(),
-            ))
+            && let Some(label) =
+                self.palette_providers
+                    .closed
+                    .remove(&(owner.clone(), client, scope.clone()))
         {
             if let Ok(reply) = &result {
                 deliver(
-                    &self.core.bus.senders,
+                    host.senders(),
                     &owner,
                     client,
                     Message::Release {
@@ -1334,9 +1306,7 @@ impl Screen {
                     format!("{label}: {error}")
                 },
             };
-            self.core
-                .bus
-                .senders
+            host.senders()
                 .send_to_screen(ScreenInstruction::Notify(
                     message,
                     Some(yinz_types::data::PaneId::Plugin(owner.plugin_id)),
@@ -1345,12 +1315,12 @@ impl Screen {
                 ))
                 .context("notifying palette completion")
                 .non_fatal();
-            return true;
+            return ProviderEffect::Render;
         }
-        let Some(state) = self.palette.command_palettes.get_mut(&client) else {
+        let Some(state) = self.command_palettes.get_mut(&client) else {
             if let Ok(reply) = result {
                 deliver(
-                    &self.core.bus.senders,
+                    host.senders(),
                     &owner,
                     client,
                     Message::Release {
@@ -1359,7 +1329,7 @@ impl Screen {
                     None,
                 );
             }
-            return false;
+            return ProviderEffect::Unchanged;
         };
         let Some(index) =
             state.plugins.pending.iter().position(|p| {
@@ -1367,20 +1337,15 @@ impl Screen {
             })
         else {
             if let Ok(reply) = result {
-                state.release(
-                    &self.core.bus.senders,
-                    client,
-                    &(owner, scope.registration),
-                    &reply,
-                );
+                state.release(host.senders(), client, &(owner, scope.registration), &reply);
             }
-            return false;
+            return ProviderEffect::Unchanged;
         };
         let pending = state.plugins.pending.remove(index);
         pending.active.store(false, Ordering::Release);
         if timeout {
             deliver(
-                &self.core.bus.senders,
+                host.senders(),
                 &owner,
                 client,
                 Message::Cancel {
@@ -1391,14 +1356,14 @@ impl Screen {
         }
         if let Ok(Reply::Actions { actions }) = &mut result
             && !actions.is_empty()
-            && hidden_status_bar(&self.core, client, owner.plugin_id)
+            && host.hidden_status_bar(client, owner.plugin_id)
         {
             actions.clear();
         }
         if let Ok(reply) = &result
             && let Err(error) = reply.validate()
         {
-            state.release(&self.core.bus.senders, client, &pending.provider, reply);
+            state.release(host.senders(), client, &pending.provider, reply);
             result = Err(error);
         }
         if let Ok(reply) = &result
@@ -1417,7 +1382,7 @@ impl Screen {
                 })
                 .unwrap_or(&[]);
             if let Err(error) = wire::validate_table(columns, actions) {
-                state.release(&self.core.bus.senders, client, &pending.provider, reply);
+                state.release(host.senders(), client, &pending.provider, reply);
                 result = Err(error);
             }
         }
@@ -1437,9 +1402,9 @@ impl Screen {
             if state.widget.outdated() && !again {
                 // A provider can answer a new query from what it read before the action. It reads
                 // again when it gets the same query again.
-                state.release(&self.core.bus.senders, client, &pending.provider, reply);
-                self.refresh_plugin_palette(client, false);
-                return true;
+                state.release(host.senders(), client, &pending.provider, reply);
+                self.refresh_plugin_palette(host, client, false);
+                return ProviderEffect::Render;
             }
         }
         if !pending.execution
@@ -1454,9 +1419,9 @@ impl Screen {
         {
             // The provider chose these rows before the user moved to the row now highlighted.
             // Only a reply to a request that names that row can report that it is gone.
-            state.release(&self.core.bus.senders, client, &pending.provider, reply);
-            self.refresh_plugin_palette(client, false);
-            return true;
+            state.release(host.senders(), client, &pending.provider, reply);
+            self.refresh_plugin_palette(host, client, false);
+            return ProviderEffect::Render;
         }
         if pending.execution {
             // The loading page of a launch has no form for field values.
@@ -1464,7 +1429,7 @@ impl Screen {
                 && (matches!(reply, Reply::Actions { .. })
                     || (launching && matches!(reply, Reply::Fields { .. })))
             {
-                state.release(&self.core.bus.senders, client, &pending.provider, reply);
+                state.release(host.senders(), client, &pending.provider, reply);
                 result = Err(INVALID_REPLY.into());
             }
             let completed = format!("Completed: {}", pending.label);
@@ -1499,7 +1464,7 @@ impl Screen {
                         .is_some_and(|nested| nested.provider == pending.provider);
                 let returned = known && state.widget.return_to(to);
                 if returned {
-                    state.discard_views_after(&self.core.bus.senders, client, to);
+                    state.discard_views_after(host.senders(), client, to);
                 }
                 let text = (!text.is_empty()).then_some(text);
                 result = match view {
@@ -1511,9 +1476,8 @@ impl Screen {
                         if let Some(text) = text {
                             state.widget.set_notice(text);
                         }
-                        self.refresh_plugin_palette(client, false);
-                        self.resume_palette_input(client);
-                        return true;
+                        self.refresh_plugin_palette(host, client, false);
+                        return ProviderEffect::Resume(client);
                     },
                     None => {
                         notification = Some(text.unwrap_or(completed));
@@ -1522,9 +1486,7 @@ impl Screen {
                 };
             }
             if let Some(message) = notification {
-                self.core
-                    .bus
-                    .senders
+                host.senders()
                     .send_to_screen(ScreenInstruction::Notify(
                         message,
                         Some(yinz_types::data::PaneId::Plugin(owner.plugin_id)),
@@ -1556,8 +1518,7 @@ impl Screen {
                     }
                 },
                 Ok(Reply::Close) => {
-                    self.close_command_palette(client);
-                    return true;
+                    return ProviderEffect::Close(client);
                 },
                 Ok(Reply::View { view }) => {
                     state.plugins.next_view += 1;
@@ -1570,7 +1531,6 @@ impl Screen {
                     // A renewed session confirmation supersedes the armed prompt.
                     if is_confirmation(&view)
                         && self
-                            .palette
                             .palette_providers
                             .providers
                             .get(&pending.provider)
@@ -1582,7 +1542,7 @@ impl Screen {
                         let old = entry.remove();
                         state.widget.back();
                         state.release(
-                            &self.core.bus.senders,
+                            host.senders(),
                             client,
                             &pending.provider,
                             &Reply::View { view: old.display },
@@ -1679,9 +1639,8 @@ impl Screen {
                     if let Some(notice) = notice {
                         state.widget.set_notice(notice);
                     }
-                    self.refresh_plugin_palette(client, false);
-                    self.resume_palette_input(client);
-                    return true;
+                    self.refresh_plugin_palette(host, client, false);
+                    return ProviderEffect::Resume(client);
                 },
                 Err(error) if launching => state.fail_launch(error),
                 Err(error) => {
@@ -1690,7 +1649,7 @@ impl Screen {
                         .set_execution_error(&pending.label, error, pending.active)
                 },
                 Ok(reply) => {
-                    state.release(&self.core.bus.senders, client, &pending.provider, &reply);
+                    state.release(host.senders(), client, &pending.provider, &reply);
                     state.widget.set_error(INVALID_REPLY.into());
                 },
             }
@@ -1720,7 +1679,7 @@ impl Screen {
                     };
                     if let Some(old) = old {
                         deliver(
-                            &self.core.bus.senders,
+                            host.senders(),
                             &owner,
                             client,
                             Message::Release {
@@ -1738,8 +1697,8 @@ impl Screen {
                             },
                         );
                         if launching {
-                            self.execute_launch(client, pending.provider);
-                            return true;
+                            self.execute_launch(host, client, pending.provider);
+                            return ProviderEffect::Render;
                         }
                     } else if let Some(Nested {
                         display:
@@ -1758,18 +1717,18 @@ impl Screen {
                             && state.widget.drop_stale_search()
                         {
                             state.widget.set_current();
-                            self.refresh_plugin_palette(client, false);
-                            return true;
+                            self.refresh_plugin_palette(host, client, false);
+                            return ProviderEffect::Render;
                         }
                         if state.widget.outdated() {
-                            state.sections(&self.palette.palette_providers);
+                            state.sections(&self.palette_providers);
                             state.widget.set_current();
                         }
                     }
                 },
                 result => {
                     if let Ok(reply) = &result {
-                        state.release(&self.core.bus.senders, client, &pending.provider, reply);
+                        state.release(host.senders(), client, &pending.provider, reply);
                     }
                     let error = result
                         .err()
@@ -1793,9 +1752,140 @@ impl Screen {
                 },
             }
         }
-        state.schedule_source_refresh(&self.core.bus.senders, client);
-        state.sections(&self.palette.palette_providers);
-        self.resume_palette_input(client);
+        state.schedule_source_refresh(host.senders(), client);
+        state.sections(&self.palette_providers);
+        ProviderEffect::Resume(client)
+    }
+}
+
+impl Screen {
+    pub(crate) fn plugin_palette_instruction(&mut self, instruction: Instruction) -> bool {
+        let effect = match instruction {
+            Instruction::AgentLabelsTick { client, opening } => {
+                return self.palette_agent_labels_tick(client, opening);
+            },
+            Instruction::AgentLabels {
+                client,
+                opening,
+                revision,
+                labels,
+            } => {
+                if let Some(state) = self.palette.command_palettes.get_mut(&client) {
+                    state.agents.apply_labels(opening, revision, labels);
+                }
+                return true;
+            },
+            Instruction::AgentReply {
+                client,
+                opening,
+                step,
+                reply,
+            } => {
+                self.agent_palette_reply(client, opening, step, reply);
+                self.resume_palette_input(client);
+                return true;
+            },
+            Instruction::PromptLibraryLoaded {
+                client,
+                opening,
+                view,
+                prompts,
+            } => {
+                self.prompt_library_loaded(client, opening, view, prompts);
+                return true;
+            },
+            Instruction::PromptLibraryMatches {
+                client,
+                opening,
+                view,
+                generation,
+                matches,
+            } => {
+                self.palette
+                    .prompt_library_matches(client, opening, view, generation, matches);
+                return true;
+            },
+            Instruction::UsageReply {
+                client,
+                opening,
+                view,
+                usage,
+            } => {
+                self.palette
+                    .palette_usage_reply(client, opening, view, usage);
+                return true;
+            },
+            Instruction::HistoryTick {
+                client,
+                opening,
+                view,
+                generation,
+            } => {
+                self.palette_history_tick(client, opening, view, generation);
+                return true;
+            },
+            Instruction::Refresh { client, scope } => {
+                return self
+                    .palette
+                    .refresh_provider_view(&self.core, client, scope);
+            },
+            Instruction::ErrorResolved {
+                client,
+                request,
+                error,
+            } => {
+                return self
+                    .palette
+                    .resolve_provider_error(client, &request, &error);
+            },
+            Instruction::Discover {
+                client,
+                opening,
+                revision,
+            } => {
+                return self
+                    .palette
+                    .discover_plugin_palette(&self.core, client, opening, revision);
+            },
+            Instruction::LaunchTimeout {
+                client,
+                opening,
+                revision,
+            } => {
+                return self.palette.launch_timed_out(client, opening, revision);
+            },
+            Instruction::Dispose {
+                plugin_id,
+                generation,
+            } => {
+                return self
+                    .palette
+                    .dispose_provider(&self.core, plugin_id, generation);
+            },
+            Instruction::Timeout {
+                owner,
+                client,
+                scope,
+            } => self
+                .palette
+                .provider_timed_out(&self.core, owner, client, scope),
+            Instruction::Command {
+                owner,
+                client,
+                unavailable,
+                command,
+            } => self
+                .palette
+                .provider_command(&mut self.core, owner, client, unavailable, command),
+        };
+        match effect {
+            ProviderEffect::Unchanged => return false,
+            ProviderEffect::Render => {},
+            ProviderEffect::Close(client) => {
+                self.close_command_palette(client);
+            },
+            ProviderEffect::Resume(client) => self.resume_palette_input(client),
+        }
         true
     }
 

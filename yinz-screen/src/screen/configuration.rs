@@ -162,12 +162,7 @@ impl Screen {
         let should_support_arrow_fonts = !simplified_ui;
         let disable_kitty_keyboard_protocol = !support_kitty_keyboard_protocol;
 
-        if let Some(client) = self
-            .palette
-            .theme_preview
-            .as_ref()
-            .map(|preview| preview.client)
-        {
+        if let Some(client) = self.palette.theme_preview_client() {
             self.close_command_palette(client);
         }
         self.core.themes = themes;
@@ -376,12 +371,7 @@ impl Screen {
         }
         self.core.host_terminal_theme_mode = Some(mode);
         self.repaint_theme_mode(mode)?;
-        if let Some(client) = self
-            .palette
-            .theme_preview
-            .as_ref()
-            .map(|preview| preview.client)
-        {
+        if let Some(client) = self.palette.theme_preview_client() {
             self.refresh_theme_preview(client);
         }
 
@@ -404,7 +394,7 @@ impl Screen {
     /// push it into every tab and client, without announcing a mode change to anyone.
     /// Plugin panes follow it. The terminal pane palette stays on the application baseline.
     pub(super) fn repaint_theme_mode(&mut self, mode: HostTerminalThemeMode) -> Result<()> {
-        if self.palette.theme_preview.is_some() {
+        if self.palette.theme_preview_client().is_some() {
             return Ok(());
         }
         self.core.repaint_theme_mode(mode)

@@ -33,9 +33,7 @@ fn selection_screen_with_keybinds(
     assert_eq!(screen.core.mode_info[&CLIENT].mode, InputMode::Locked);
     screen
         .palette
-        .command_palettes
-        .get_mut(&CLIENT)
-        .unwrap()
+        .state_mut(CLIENT)
         .widget_mut()
         .open_text("alpha beta".into());
     (screen, receiver)
@@ -43,12 +41,7 @@ fn selection_screen_with_keybinds(
 
 fn palette_text_position(screen: &mut Screen, client: ClientId, text: &str) -> Position {
     let surface = screen.command_palette_surface(client).unwrap();
-    let widget = screen
-        .palette
-        .command_palettes
-        .get_mut(&client)
-        .unwrap()
-        .widget_mut();
+    let widget = screen.palette.state_mut(client).widget_mut();
     let layout = widget.layout(surface);
     widget
         .chunks(&layout, &screen.core.style)
@@ -86,13 +79,7 @@ fn palette_drag_uses_clipboard_setting_and_explicit_copy_including_busy_views() 
                 vec![(key.clone(), vec![Action::Copy])],
             )]);
             screen.core.copy_options.copy_on_select = automatic;
-            screen
-                .palette
-                .command_palettes
-                .get_mut(&CLIENT)
-                .unwrap()
-                .widget_mut()
-                .set_busy(busy);
+            screen.palette.state_mut(CLIENT).widget_mut().set_busy(busy);
             let renders = screen_wired_to_server(&mut screen);
             let mut grid = grid_for_render_snapshot(SIZE);
             render_frame_into(&mut screen, &renders, CLIENT, &mut grid);
@@ -164,9 +151,7 @@ fn palette_drag_captures_outside_release_and_cancelled_gestures() {
         match cancel {
             "text" => screen
                 .palette
-                .command_palettes
-                .get_mut(&CLIENT)
-                .unwrap()
+                .state_mut(CLIENT)
                 .widget_mut()
                 .open_text("changed".into()),
             "scroll" => screen.handle_mouse_event(MouseEvent::new_scroll_down_event(start), CLIENT),
@@ -177,12 +162,7 @@ fn palette_drag_captures_outside_release_and_cancelled_gestures() {
                 screen.close_command_palette(CLIENT);
             },
             "suspend" => {
-                screen
-                    .palette
-                    .command_palettes
-                    .get_mut(&CLIENT)
-                    .unwrap()
-                    .set_suspended(true);
+                screen.palette.state_mut(CLIENT).set_suspended(true);
             },
             _ => {},
         }
@@ -222,9 +202,7 @@ fn permission_modal_takes_palette_gesture_until_release() {
             screen.toggle_command_palette(CLIENT);
             screen
                 .palette
-                .command_palettes
-                .get_mut(&CLIENT)
-                .unwrap()
+                .state_mut(CLIENT)
                 .widget_mut()
                 .open_text("alpha beta".into());
             screen
@@ -237,12 +215,7 @@ fn permission_modal_takes_palette_gesture_until_release() {
                     screen.close_command_palette(CLIENT);
                     screen.toggle_command_palette(CLIENT);
                     let surface = screen.command_palette_surface(CLIENT).unwrap();
-                    let widget = screen
-                        .palette
-                        .command_palettes
-                        .get_mut(&CLIENT)
-                        .unwrap()
-                        .widget_mut();
+                    let widget = screen.palette.state_mut(CLIENT).widget_mut();
                     let layout = widget.layout(surface);
                     (0..SIZE.rows)
                         .flat_map(|row| {
@@ -335,9 +308,7 @@ fn palette_selections_belong_to_the_client_that_dragged() {
     screen.toggle_command_palette(other);
     screen
         .palette
-        .command_palettes
-        .get_mut(&other)
-        .unwrap()
+        .state_mut(other)
         .widget_mut()
         .open_text("second client".into());
     let start = palette_text_position(&mut screen, CLIENT, "alpha");
@@ -663,10 +634,10 @@ fn palette_is_private_to_each_client_and_dismisses_on_tab_change_or_disconnect()
     );
     new_tab(&mut screen, 2, TabId::new(1));
     screen.render().unwrap();
-    assert!(!screen.palette.command_palettes.contains_key(&CLIENT));
-    assert!(screen.palette.command_palettes.contains_key(&second));
+    assert!(!screen.palette.command_palette_is_open(CLIENT));
+    assert!(screen.palette.command_palette_is_open(second));
     screen.remove_client(second).unwrap();
-    assert!(screen.palette.command_palettes.is_empty());
+    assert!(!screen.palette.has_open_palettes());
 }
 
 #[test]
@@ -909,20 +880,14 @@ fn palette_focus_click_captures_release_before_terminal_mouse_reporting() {
         MouseEvent::new_left_press_event(Position::new(row as i32, col as u16)),
         CLIENT,
     );
-    assert!(!screen.palette.command_palettes.contains_key(&CLIENT));
+    assert!(!screen.palette.command_palette_is_open(CLIENT));
     assert_eq!(screen.get_active_pane_id(&CLIENT), Some(pane));
-    assert!(screen
-        .palette
-        .command_palette_mouse_captures
-        .contains(&CLIENT));
+    assert!(screen.palette.has_mouse_capture(CLIENT));
     let position = Position::new(5, 5);
     screen.handle_mouse_event(MouseEvent::new_left_motion_event(position), CLIENT);
     screen.handle_mouse_event(MouseEvent::new_left_release_event(position), CLIENT);
     assert!(pty_writer_rx.try_recv().is_err());
-    assert!(!screen
-        .palette
-        .command_palette_mouse_captures
-        .contains(&CLIENT));
+    assert!(!screen.palette.has_mouse_capture(CLIENT));
 
     // Capture ends at release, so the next click reaches the mouse-reporting app.
     screen.handle_mouse_event(MouseEvent::new_left_press_event(position), CLIENT);
@@ -960,7 +925,7 @@ fn opening_palette_closes_context_menu_and_toggle_key_closes_palette() {
         true,
         CLIENT
     ));
-    assert!(screen.palette.command_palettes.is_empty());
+    assert!(!screen.palette.has_open_palettes());
 }
 
 #[test]
@@ -1474,7 +1439,7 @@ fn palette_builtin_actions_capture_origin_and_close_before_dispatch() {
         let receiver = palette_actions_receiver(&mut screen);
         palette_search(&mut screen, query);
         palette_key(&mut screen, BareKey::Enter);
-        assert!(screen.palette.command_palettes.is_empty());
+        assert!(!screen.palette.has_open_palettes());
         assert_eq!(enqueued_palette_action(&receiver), expected, "{query}");
     }
 }
@@ -1527,7 +1492,7 @@ fn palette_rejects_directional_splits_without_losing_input() {
                         .unwrap();
                 }
                 palette_key(&mut screen, BareKey::Enter);
-                assert!(screen.palette.command_palettes.contains_key(&CLIENT));
+                assert!(screen.palette.command_palette_is_open(CLIENT));
                 assert!(receiver.try_recv().is_err(), "the palette says it");
                 let mut grid = grid_for_render_snapshot(SIZE);
                 let rendered = render_frame_into(&mut screen, &renders, CLIENT, &mut grid);
@@ -1563,7 +1528,7 @@ fn palette_rechecks_directional_splits_before_dispatch() {
             let receiver = palette_actions_receiver(&mut screen);
             palette_search(&mut screen, query);
             palette_key(&mut screen, BareKey::Enter);
-            assert!(screen.palette.command_palettes.is_empty());
+            assert!(!screen.palette.has_open_palettes());
             let action = enqueued_palette_action(&receiver);
             let origin = PaneId::Terminal(TerminalId::new(1));
             let other = PaneId::Terminal(TerminalId::new(2));
@@ -1656,7 +1621,7 @@ fn palette_dispatches_supported_pane_placements() {
                 palette_key(&mut screen, BareKey::Enter);
             }
             palette_key(&mut screen, BareKey::Enter);
-            assert!(screen.palette.command_palettes.is_empty());
+            assert!(!screen.palette.has_open_palettes());
             let ScreenInstruction::ActivateCommandPaletteAction {
                 pane_id,
                 tab_id,
@@ -2128,7 +2093,7 @@ fn palette_releases_its_input_lock_on_every_dismissal_path() {
             "disconnect" => screen.remove_client(CLIENT).unwrap(),
             _ => unreachable!(),
         }
-        assert!(screen.palette.command_palettes.is_empty(), "{dismissal}");
+        assert!(!screen.palette.has_open_palettes(), "{dismissal}");
         let lifecycle: Vec<_> = receiver
             .try_iter()
             .filter_map(|(instruction, _)| match instruction {
@@ -2256,7 +2221,7 @@ fn palette_skips_shortcut_searches_for_entries_without_actions() {
     let receiver = screen_wired_to_server(&mut screen);
     let mut grid = grid_for_render_snapshot(SIZE);
     screen.toggle_command_palette(CLIENT);
-    let lookups = screen.palette.command_palettes[&CLIENT].shortcut_lookups;
+    let lookups = screen.palette.palettes()[&CLIENT].shortcut_lookups;
 
     screen
         .core
@@ -2264,10 +2229,7 @@ fn palette_skips_shortcut_searches_for_entries_without_actions() {
         .insert("test-theme".into(), screen.core.style.colors);
     screen.core.projects.insert("test-project".into());
     render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
-    assert_eq!(
-        screen.palette.command_palettes[&CLIENT].shortcut_lookups,
-        lookups
-    );
+    assert_eq!(screen.palette.palettes()[&CLIENT].shortcut_lookups, lookups);
 
     screen.command_palette_handles_input(&None, b"Change theme", false, CLIENT);
     palette_key(&mut screen, BareKey::Enter);
@@ -2275,10 +2237,7 @@ fn palette_skips_shortcut_searches_for_entries_without_actions() {
     assert!(rendered.contains("test-theme"), "{rendered}");
     screen.close_command_palette(CLIENT);
     screen.toggle_command_palette(CLIENT);
-    assert_eq!(
-        screen.palette.command_palettes[&CLIENT].shortcut_lookups,
-        lookups
-    );
+    assert_eq!(screen.palette.palettes()[&CLIENT].shortcut_lookups, lookups);
 }
 
 #[test]
@@ -2304,7 +2263,7 @@ fn palette_shortcut_caches_use_independent_client_bindings() {
         let rendered = render_frame_into(&mut screen, &receiver, client, &mut grid);
         assert!(rendered.contains(hint), "{rendered}");
     }
-    let other_lookups = screen.palette.command_palettes[&other].shortcut_lookups;
+    let other_lookups = screen.palette.palettes()[&other].shortcut_lookups;
     screen
         .core
         .mode_info
@@ -2317,7 +2276,7 @@ fn palette_shortcut_caches_use_independent_client_bindings() {
     let rendered = render_frame_into(&mut screen, &receiver, other, &mut grid);
     assert!(rendered.contains("Alt y"), "{rendered}");
     assert_eq!(
-        screen.palette.command_palettes[&other].shortcut_lookups,
+        screen.palette.palettes()[&other].shortcut_lookups,
         other_lookups
     );
 }
@@ -2336,7 +2295,7 @@ fn palette_new_pane_keeps_default_shortcut_when_floating_panes_are_visible() {
     let rendered = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
     assert!(rendered.contains("Alt n"), "{rendered}");
     assert!(!rendered.contains("Ctrl g →"), "{rendered}");
-    let lookups = screen.palette.command_palettes[&CLIENT].shortcut_lookups;
+    let lookups = screen.palette.palettes()[&CLIENT].shortcut_lookups;
     screen
         .get_active_tab_mut(CLIENT)
         .unwrap()
@@ -2354,7 +2313,7 @@ fn palette_new_pane_keeps_default_shortcut_when_floating_panes_are_visible() {
     assert!(rendered.contains("Alt n"), "{rendered}");
     assert!(!rendered.contains("Ctrl g →"), "{rendered}");
     assert_eq!(
-        screen.palette.command_palettes[&CLIENT].shortcut_lookups,
+        screen.palette.palettes()[&CLIENT].shortcut_lookups,
         lookups + 2,
         "new-pane original and floating target changed"
     );
@@ -2410,7 +2369,7 @@ fn project_context_tracks_focus_membership_and_client_lifetime() {
         .unwrap();
     screen.reconcile_project_contexts();
     assert_eq!(
-        screen.palette.client_projects[&CLIENT].current.as_deref(),
+        screen.palette.client_projects()[&CLIENT].current.as_deref(),
         Some("beta")
     );
     palette_search(&mut screen, "Switch current project");
@@ -2429,20 +2388,20 @@ fn project_context_tracks_focus_membership_and_client_lifetime() {
         "",
     );
     assert_eq!(
-        screen.palette.client_projects[&CLIENT].current.as_deref(),
+        screen.palette.client_projects()[&CLIENT].current.as_deref(),
         Some("alpha")
     );
     assert_eq!(screen.get_active_pane_id(&CLIENT), Some(pane));
     screen.reconcile_project_contexts();
     assert_eq!(
-        screen.palette.client_projects[&CLIENT].current.as_deref(),
+        screen.palette.client_projects()[&CLIENT].current.as_deref(),
         Some("alpha")
     );
     let second = ClientId::new(2);
     screen.add_client(second).unwrap();
     screen.reconcile_project_contexts();
     assert_eq!(
-        screen.palette.client_projects[&second].current.as_deref(),
+        screen.palette.client_projects()[&second].current.as_deref(),
         Some("beta")
     );
     screen.close_command_palette(CLIENT);
@@ -2451,32 +2410,32 @@ fn project_context_tracks_focus_membership_and_client_lifetime() {
         .unwrap();
     screen.reconcile_project_contexts();
     assert_eq!(
-        screen.palette.client_projects[&CLIENT].current.as_deref(),
+        screen.palette.client_projects()[&CLIENT].current.as_deref(),
         Some("gamma")
     );
     screen.core.pane_projects.insert(other, "beta".into());
     screen.reconcile_project_contexts();
     assert_eq!(
-        screen.palette.client_projects[&CLIENT].current.as_deref(),
+        screen.palette.client_projects()[&CLIENT].current.as_deref(),
         Some("beta")
     );
     screen.core.pane_projects.clear();
     screen.reconcile_project_contexts();
     assert_eq!(
-        screen.palette.client_projects[&CLIENT].current.as_deref(),
+        screen.palette.client_projects()[&CLIENT].current.as_deref(),
         Some("beta")
     );
     screen.core.projects.remove("beta");
     screen.reconcile_project_contexts();
     assert_eq!(
-        screen.palette.client_projects[&CLIENT].current.as_deref(),
+        screen.palette.client_projects()[&CLIENT].current.as_deref(),
         Some("alpha")
     );
     screen.core.projects.clear();
     screen.reconcile_project_contexts();
-    assert_eq!(screen.palette.client_projects[&CLIENT].current, None);
+    assert_eq!(screen.palette.client_projects()[&CLIENT].current, None);
     screen.remove_client(second).unwrap();
-    assert!(!screen.palette.client_projects.contains_key(&second));
+    assert!(!screen.palette.client_projects().contains_key(&second));
 }
 
 #[test]
@@ -2508,12 +2467,12 @@ fn remembered_project_survives_empty_startup_and_explicit_switching() {
     let mut first = screen();
     first.core.last_project = LastProject::load(dir.path().into());
     first.reconcile_project_contexts();
-    assert_eq!(first.palette.client_projects[&CLIENT].current, None);
+    assert_eq!(first.palette.client_projects()[&CLIENT].current, None);
     assert_eq!(LastProject::load(dir.path().into()).name().unwrap(), "beta");
     first.core.projects = ["alpha", "beta"].map(String::from).into();
     first.reconcile_project_contexts();
     assert_eq!(
-        first.palette.client_projects[&CLIENT].current.as_deref(),
+        first.palette.client_projects()[&CLIENT].current.as_deref(),
         Some("beta")
     );
     palette_search(&mut first, "Switch current project");
@@ -2528,7 +2487,7 @@ fn remembered_project_survives_empty_startup_and_explicit_switching() {
     restarted.core.projects = projects.clone();
     restarted.reconcile_project_contexts();
     assert_eq!(
-        restarted.palette.client_projects[&CLIENT]
+        restarted.palette.client_projects()[&CLIENT]
             .current
             .as_deref(),
         Some("alpha")
@@ -2553,7 +2512,7 @@ fn remembered_project_survives_empty_startup_and_explicit_switching() {
         .insert(PaneId::Terminal(TerminalId::new(1)), "beta".into());
     known_folder.reconcile_project_contexts();
     assert_eq!(
-        known_folder.palette.client_projects[&CLIENT]
+        known_folder.palette.client_projects()[&CLIENT]
             .current
             .as_deref(),
         Some("beta")
@@ -2582,13 +2541,13 @@ fn remembered_project_yields_to_focus_and_late_discovery_without_repeated_writes
         .unwrap();
     screen.reconcile_project_contexts();
     assert_eq!(
-        screen.palette.client_projects[&CLIENT].current.as_deref(),
+        screen.palette.client_projects()[&CLIENT].current.as_deref(),
         Some("beta")
     );
     screen.core.pane_projects = [(pane, "gamma".into()), (other, "alpha".into())].into();
     screen.reconcile_project_contexts();
     assert_eq!(
-        screen.palette.client_projects[&CLIENT].current.as_deref(),
+        screen.palette.client_projects()[&CLIENT].current.as_deref(),
         Some("gamma")
     );
     assert_eq!(screen.core.last_project.name().unwrap(), "gamma");
@@ -2601,11 +2560,11 @@ fn remembered_project_yields_to_focus_and_late_discovery_without_repeated_writes
         .unwrap();
     screen.reconcile_project_contexts();
     assert_eq!(
-        screen.palette.client_projects[&CLIENT].current.as_deref(),
+        screen.palette.client_projects()[&CLIENT].current.as_deref(),
         Some("alpha")
     );
     assert_eq!(
-        screen.palette.client_projects[&second].current.as_deref(),
+        screen.palette.client_projects()[&second].current.as_deref(),
         Some("gamma")
     );
     assert_eq!(screen.core.last_project.name().unwrap(), "alpha");
@@ -2621,11 +2580,11 @@ fn remembered_project_yields_to_focus_and_late_discovery_without_repeated_writes
     screen.reconcile_project_contexts();
     assert_eq!(LastProject::load(dir.path().into()).name().unwrap(), "beta");
     assert_eq!(
-        screen.palette.client_projects[&CLIENT].current.as_deref(),
+        screen.palette.client_projects()[&CLIENT].current.as_deref(),
         Some("alpha")
     );
     assert_eq!(
-        screen.palette.client_projects[&second].current.as_deref(),
+        screen.palette.client_projects()[&second].current.as_deref(),
         Some("gamma")
     );
 }
@@ -2644,7 +2603,7 @@ fn remembered_project_fallbacks_do_not_replace_the_saved_preference() {
         screen.core.projects = ["alpha", "beta"].map(String::from).into();
         screen.reconcile_project_contexts();
         assert_eq!(
-            screen.palette.client_projects[&CLIENT].current.as_deref(),
+            screen.palette.client_projects()[&CLIENT].current.as_deref(),
             Some("alpha")
         );
         screen.reconcile_project_contexts();
@@ -2658,7 +2617,7 @@ fn remembered_project_fallbacks_do_not_replace_the_saved_preference() {
     screen.core.projects.remove("beta");
     screen.reconcile_project_contexts();
     assert_eq!(
-        screen.palette.client_projects[&CLIENT].current.as_deref(),
+        screen.palette.client_projects()[&CLIENT].current.as_deref(),
         Some("alpha")
     );
     assert_eq!(LastProject::load(dir.path().into()).name().unwrap(), "beta");
@@ -2962,7 +2921,7 @@ fn plugin_palette_rejects_obsolete_work_and_scopes_close_to_its_opening_with_sou
     screen.plugin_palette_instruction(command(Command::Close {
         scope: scope.clone(),
     }));
-    assert!(!screen.palette.command_palettes.contains_key(&CLIENT));
+    assert!(!screen.palette.command_palette_is_open(CLIENT));
     // Only the user cancels a request. This one still has its final reply to send.
     assert!(executing.load(Ordering::Acquire));
     screen.toggle_command_palette(CLIENT);
@@ -2973,7 +2932,7 @@ fn plugin_palette_rejects_obsolete_work_and_scopes_close_to_its_opening_with_sou
         scope,
         result: Ok(Reply::Close),
     }));
-    assert!(screen.palette.command_palettes.contains_key(&CLIENT));
+    assert!(screen.palette.command_palette_is_open(CLIENT));
     screen.plugin_palette_instruction(Instruction::Dispose {
         plugin_id: owner.plugin_id,
         generation: owner.generation,
@@ -3119,7 +3078,7 @@ fn plugin_palette_sections_sort_by_title_then_owner_and_timeout_independently_wi
             ..
         })
     )));
-    assert!(!screen.palette.command_palettes.contains_key(&CLIENT));
+    assert!(!screen.palette.command_palette_is_open(CLIENT));
     let snapshot = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
     assert!(!snapshot.contains(searching), "{snapshot}");
 }
@@ -3756,7 +3715,7 @@ fn root_palette_escape_cancels_discovery_and_debounce_with_source(static_actions
             screen.command_palette_handles_input(&None, b"query", false, CLIENT);
         }
         palette_key(&mut screen, BareKey::Esc);
-        assert!(!screen.palette.command_palettes.contains_key(&CLIENT));
+        assert!(!screen.palette.command_palette_is_open(CLIENT));
         assert!(!request.active.unwrap().load(Ordering::Acquire));
         assert!(requests.try_iter().any(|(instruction, _)| matches!(
             instruction,
@@ -3790,7 +3749,7 @@ fn root_palette_escape_cancels_discovery_and_debounce_with_source(static_actions
                 }],
             }),
         }));
-        assert!(!screen.palette.command_palettes.contains_key(&CLIENT));
+        assert!(!screen.palette.command_palette_is_open(CLIENT));
         assert!(!requests.try_iter().any(|(instruction, _)| matches!(
             instruction,
             PluginInstruction::PluginPalette(Delivery {
@@ -3848,7 +3807,7 @@ fn warp_palette_filters_peers_and_panes_and_revalidates_stale_selections() {
         assert!(snapshot.contains("Remote tab"), "{snapshot}");
         let saved = screen.core.peer_sessions_cache.remove(&source).unwrap();
         palette_key(&mut screen, BareKey::Enter);
-        assert!(screen.palette.command_palettes.contains_key(&CLIENT));
+        assert!(screen.palette.command_palette_is_open(CLIENT));
         let snapshot = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
         assert!(
             snapshot.contains("Source session no longer exists"),
@@ -3898,7 +3857,7 @@ fn warp_palette_filters_peers_and_panes_and_revalidates_stale_selections() {
             .focus
             .is_selectable = false;
         palette_key(&mut screen, BareKey::Enter);
-        assert!(screen.palette.command_palettes.contains_key(&CLIENT));
+        assert!(screen.palette.command_palette_is_open(CLIENT));
         screen.close_command_palette(CLIENT);
     }
 }
@@ -3952,7 +3911,7 @@ fn warp_palette_worker_captures_ordered_ids_and_stops_after_failure() {
                 .insert(0, third);
         }
         palette_key(&mut screen, BareKey::Enter);
-        assert!(!screen.palette.command_palettes.contains_key(&CLIENT));
+        assert!(!screen.palette.command_palette_is_open(CLIENT));
         // Execution returned before any server reply: screen remains available for adoption.
         screen
             .core
@@ -4497,7 +4456,7 @@ fn live_agent_focus_marker_tracks_each_client_and_excludes_peer_sessions() {
         let renders = screen_wired_to_server(&mut screen);
         let mut grid = grid_for_render_snapshot(SIZE);
         let check = |screen: &Screen, client, expected: &str| {
-            let widget = screen.palette.command_palettes[&client].widget();
+            let widget = screen.palette.palettes()[&client].widget();
             assert_eq!(widget.agent_presentations().len(), 4);
             let marked = widget
                 .agent_presentations()
@@ -4522,7 +4481,7 @@ fn live_agent_focus_marker_tracks_each_client_and_excludes_peer_sessions() {
                 );
             }
             if picker {
-                let widget = screen.palette.command_palettes[&client].widget();
+                let widget = screen.palette.palettes()[&client].widget();
                 let selected = &widget.selected_entry().unwrap().id;
                 assert!(widget.agent_presentations()[selected].focused);
                 assert!(widget.agent_picker(), "keep the agent list open");
@@ -4536,13 +4495,13 @@ fn live_agent_focus_marker_tracks_each_client_and_excludes_peer_sessions() {
         check(&screen, CLIENT, "2");
         check(&screen, other_client, "2");
         if picker {
-            let widget = screen.palette.command_palettes[&CLIENT].widget();
+            let widget = screen.palette.palettes()[&CLIENT].widget();
             let selected = &widget.selected_entry().unwrap().id;
             assert_eq!(widget.agent_presentations()[selected].pane_id, "1");
             // Reopening clears the search and selects the newly focused agent.
             screen.command_palette_handles_input(&None, b"stale search", false, CLIENT);
             screen.open_agents(CLIENT);
-            let widget = screen.palette.command_palettes[&CLIENT].widget();
+            let widget = screen.palette.palettes()[&CLIENT].widget();
             let selected = &widget.selected_entry().unwrap().id;
             assert!(widget.query().is_empty());
             assert!(widget.agent_presentations()[selected].focused);
@@ -4556,14 +4515,14 @@ fn live_agent_focus_marker_tracks_each_client_and_excludes_peer_sessions() {
             .set_pane_agent(second, None);
         let frame = render_frame_into(&mut screen, &renders, CLIENT, &mut grid);
         assert!(!frame.contains('⌖'), "{frame}");
-        assert!(screen.palette.command_palettes[&CLIENT]
+        assert!(screen.palette.palettes()[&CLIENT]
             .widget()
             .agent_presentations()
             .values()
             .all(|p| !p.focused));
         if picker {
             screen.open_agents(CLIENT);
-            let widget = screen.palette.command_palettes[&CLIENT].widget();
+            let widget = screen.palette.palettes()[&CLIENT].widget();
             assert!(widget.agent_picker());
             assert_eq!(widget.selected_entry().unwrap().id, "agent-filters");
         }
@@ -4673,9 +4632,7 @@ fn live_agent_last_replies_refresh_coalesce_and_reject_old_openings_and_runs() {
             .clone();
         screen
             .palette
-            .command_palettes
-            .get_mut(&CLIENT)
-            .unwrap()
+            .state_mut(CLIENT)
             .widget_mut()
             .select_id(&local_id);
         let before = render_frame_into(&mut screen, &renders, CLIENT, &mut grid);
@@ -4707,7 +4664,7 @@ fn live_agent_last_replies_refresh_coalesce_and_reject_old_openings_and_runs() {
         assert!(frame.contains("Current activity"), "{frame}");
         assert!(frame.contains("⌖ [1]"), "{frame}");
         assert_eq!(
-            screen.palette.command_palettes[&CLIENT]
+            screen.palette.palettes()[&CLIENT]
                 .widget()
                 .selected_entry()
                 .unwrap()
@@ -4784,12 +4741,7 @@ fn live_agent_last_replies_refresh_coalesce_and_reject_old_openings_and_runs() {
         );
 
         // The reply and resolved branch are searchable in both the root and picker.
-        let widget = screen
-            .palette
-            .command_palettes
-            .get_mut(&CLIENT)
-            .unwrap()
-            .widget_mut();
+        let widget = screen.palette.state_mut(CLIENT).widget_mut();
         widget.set_query("project:project branch:branch current run reply".into());
         assert_eq!(
             widget.selected_entry().unwrap().kind,
@@ -5126,7 +5078,7 @@ fn agent_info_focus_reports_success_when_focus_changes_or_is_already_set() {
             MouseEvent::new_left_press_event(Position::new(row as i32, col as u16)),
             CLIENT,
         );
-        assert!(!screen.palette.command_palettes.contains_key(&CLIENT));
+        assert!(!screen.palette.command_palette_is_open(CLIENT));
         if scenario == "focused while queued" {
             screen
                 .focus_pane_with_id(pane, false, false, CLIENT)
@@ -5275,7 +5227,7 @@ fn agent_info_keeps_missing_history_readable_and_rejects_replaced_identity() {
     assert!(writes[0][&CLIENT].contains(&format!("]52;c;{encoded}")));
     assert_eq!(copied_text(&plugins), [draft]);
     assert_eq!(
-        screen.palette.command_palettes[&CLIENT]
+        screen.palette.palettes()[&CLIENT]
             .widget()
             .unsent_agent_prompt(),
         Some(draft)
@@ -5787,7 +5739,7 @@ fn history_poll_generations_reject_ticks_after_search_refresh_and_event_return()
             });
             // The event reader must not reload during a local find, even if
             // a tick arrives for this view. Esc restores the event first.
-            let view = screen.palette.command_palettes[&CLIENT].widget().view();
+            let view = screen.palette.palettes()[&CLIENT].widget().view();
             palette_key(&mut screen, BareKey::Char('/'));
             screen.command_palette_handles_input(&None, b"detail", false, CLIENT);
             for generation in 0..=1 {
@@ -5801,10 +5753,7 @@ fn history_poll_generations_reject_ticks_after_search_refresh_and_event_return()
                 obsolete.push(tick);
             }
             palette_key(&mut screen, BareKey::Esc);
-            assert_eq!(
-                screen.palette.command_palettes[&CLIENT].widget().view(),
-                view
-            );
+            assert_eq!(screen.palette.palettes()[&CLIENT].widget().view(), view);
             screen.command_palette_handles_input(
                 &Some(KeyWithModifier::new(BareKey::Esc)),
                 b"",
@@ -6108,7 +6057,7 @@ fn theme_preview_initial_selection_filter_empty_and_cancel() {
     screen.command_palette_handles_input(&None, b"missing", false, CLIENT);
     assert_eq!(screen.core.style.colors, original);
     palette_key(&mut screen, BareKey::Esc);
-    assert!(screen.palette.theme_preview.is_none());
+    assert!(screen.palette.theme_preview_client().is_none());
     assert_eq!(screen.core.style.terminal, None);
     assert_eq!(screen.core.style.colors, original);
     assert!(!receiver
@@ -6143,10 +6092,7 @@ fn theme_preview_excludes_other_clients_and_restores_latest_host_report() {
         snapshot.contains("Theme picker is open in another client"),
         "{snapshot}"
     );
-    assert_eq!(
-        screen.palette.theme_preview.as_ref().unwrap().client,
-        CLIENT
-    );
+    assert_eq!(screen.palette.theme_preview_client().unwrap(), CLIENT);
     screen
         .update_host_terminal_theme_mode(HostTerminalThemeMode::Dark)
         .unwrap();
@@ -6180,7 +6126,7 @@ fn theme_preview_disconnect_reload_and_failed_save() {
         })
         .unwrap();
     screen.palette_theme_saved(CLIENT, uuid::Uuid::new_v4(), Ok("Theme: other".into()));
-    assert!(screen.palette.theme_preview.is_some());
+    assert!(screen.palette.theme_preview_client().is_some());
     screen.palette_theme_saved(CLIENT, request, Err("disk is read-only".into()));
     let mut grid = grid_for_render_snapshot(SIZE);
     let snapshot = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
@@ -6207,12 +6153,12 @@ fn theme_preview_disconnect_reload_and_failed_save() {
     screen
         .reconfigure(config, Keybinds::default(), CLIENT)
         .unwrap();
-    assert!(screen.palette.theme_preview.is_none());
+    assert!(screen.palette.theme_preview_client().is_none());
     assert_eq!(screen.core.style.colors, Styling::default());
     screen.core.themes.insert("one".into(), Styling::default());
     open_themes(&mut screen);
     screen.remove_client(CLIENT).unwrap();
-    assert!(screen.palette.theme_preview.is_none());
+    assert!(screen.palette.theme_preview_client().is_none());
 }
 
 #[test]
@@ -6245,7 +6191,7 @@ fn theme_preview_mouse_selection_toggle_and_outside_click_restore() {
         } else {
             screen.toggle_command_palette(CLIENT);
         }
-        assert!(screen.palette.theme_preview.is_none());
+        assert!(screen.palette.theme_preview_client().is_none());
         assert_eq!(screen.core.style.colors, screen.core.themes["beta"]);
     }
 }
@@ -6275,7 +6221,7 @@ fn theme_preview_cancel_invalidates_queued_save() {
 fn selected_palette_entry(screen: &Screen) -> Option<String> {
     screen
         .palette
-        .command_palettes
+        .palettes()
         .get(&CLIENT)
         .and_then(|state| state.widget().selected_entry())
         .map(|entry| entry.id.clone())
@@ -6586,7 +6532,7 @@ fn history_workers_picker_case(live: bool) {
     palette_key(&mut screen, BareKey::Enter);
     let conversation = next();
     palette_key(&mut screen, BareKey::Char('p'));
-    assert!(screen.palette.command_palettes[&CLIENT]
+    assert!(screen.palette.palettes()[&CLIENT]
         .widget()
         .agent_prompt_text()
         .is_none());
@@ -6627,12 +6573,12 @@ fn history_workers_picker_case(live: bool) {
         "{frame}"
     );
     palette_key(&mut screen, BareKey::Char('p'));
-    assert!(screen.palette.command_palettes[&CLIENT]
+    assert!(screen.palette.palettes()[&CLIENT]
         .widget()
         .agent_prompt_text()
         .is_none());
     if live {
-        let worker_view = screen.palette.command_palettes[&CLIENT].widget().view();
+        let worker_view = screen.palette.palettes()[&CLIENT].widget().view();
         loop {
             let (instruction, _) = ticks.recv_timeout(Duration::from_secs(5)).unwrap();
             if let ScreenInstruction::CommandPalette(tick @ Instruction::HistoryTick { view, .. }) =
@@ -6786,7 +6732,7 @@ fn history_navigation_keeps_live_target_only_for_the_current_run() {
         screen.plugin_palette_instruction(reply(&child, history));
         let frame = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
         assert_eq!(frame.contains("Focus"), keeps_live, "{action:?}: {frame}");
-        let view = screen.palette.command_palettes[&CLIENT].widget().view();
+        let view = screen.palette.palettes()[&CLIENT].widget().view();
         // A successful live reply schedules generation 1; an archived view stays at 0.
         for generation in 0..=1 {
             screen.plugin_palette_instruction(Instruction::HistoryTick {
@@ -6812,7 +6758,7 @@ fn history_navigation_keeps_live_target_only_for_the_current_run() {
                 }
                 palette_key(&mut screen, BareKey::Enter);
                 assert_eq!(
-                    screen.palette.command_palettes[&CLIENT]
+                    screen.palette.palettes()[&CLIENT]
                         .widget()
                         .unsent_agent_prompt(),
                     Some("parent\ndraft")
@@ -7105,7 +7051,7 @@ fn history_latest_from_archived_hit_can_backfill_the_whole_conversation() {
         });
         let frame = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
         assert_eq!(
-            screen.palette.command_palettes[&CLIENT]
+            screen.palette.palettes()[&CLIENT]
                 .widget()
                 .agent_first_revision(),
             Some(first)
@@ -7312,7 +7258,7 @@ fn history_latest_polling_case(tools: bool, worker: Option<&str>) {
         pinned.contains("Paused") && pinned.contains("Use Latest"),
         "{pinned}"
     );
-    assert!(!screen.palette.command_palettes[&CLIENT]
+    assert!(!screen.palette.palettes()[&CLIENT]
         .widget()
         .agent_following());
     let delivery = |next| HistoryAction::Conversation {
@@ -7574,7 +7520,7 @@ fn history_opens_at_tail_and_polls_before_explicit_backfill_preserving_manual_sc
         offline.contains("Offline · Retrying") && !offline.contains("Following"),
         "{offline}"
     );
-    assert!(!screen.palette.command_palettes[&CLIENT]
+    assert!(!screen.palette.palettes()[&CLIENT]
         .widget()
         .agent_following());
     let retry = next_tick();
@@ -8151,7 +8097,7 @@ fn history_navigation_case(worker: Option<&str>, search: bool, cancel: bool) {
     } else {
         screen.plugin_palette_instruction(reply(&older, rows(68..=97, true)));
         assert_eq!(
-            screen.palette.command_palettes[&CLIENT]
+            screen.palette.palettes()[&CLIENT]
                 .widget()
                 .agent_first_revision(),
             Some(68)
@@ -8507,7 +8453,7 @@ fn palette_popup_is_visible_preserves_cursor_and_restores_covered_content() {
         MouseEvent::new_left_press_event(Position::new(line as i32, col as u16)),
         CLIENT,
     );
-    assert!(screen.palette.command_palettes.contains_key(&CLIENT));
+    assert!(screen.palette.command_palette_is_open(CLIENT));
     screen
         .dismiss_notification(NotificationId::new(99), now)
         .unwrap();
@@ -9073,7 +9019,7 @@ fn native_project_names_remain_literal_in_markdown_results() {
     assert!(frame.contains(&format!("› {name}")), "{frame}");
     palette_key(&mut screen, BareKey::Enter);
     assert_eq!(
-        screen.palette.client_projects[&CLIENT].current.as_deref(),
+        screen.palette.client_projects()[&CLIENT].current.as_deref(),
         Some(name)
     );
 }
@@ -9310,7 +9256,7 @@ fn agent_info_usage_and_prompt_are_scoped_to_the_selected_agent() {
             );
             palette_key(&mut screen, BareKey::Enter); // Cancel is the default.
             assert_eq!(
-                screen.palette.command_palettes[&CLIENT]
+                screen.palette.palettes()[&CLIENT]
                     .widget()
                     .agent_prompt_text()
                     .as_deref(),
@@ -9322,7 +9268,7 @@ fn agent_info_usage_and_prompt_are_scoped_to_the_selected_agent() {
             let kept = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
             assert!(kept.contains("Draft copy requested"), "{kept}");
             assert_eq!(
-                screen.palette.command_palettes[&CLIENT]
+                screen.palette.palettes()[&CLIENT]
                     .widget()
                     .agent_prompt_text()
                     .as_deref(),
@@ -9331,7 +9277,7 @@ fn agent_info_usage_and_prompt_are_scoped_to_the_selected_agent() {
             palette_key(&mut screen, BareKey::Enter);
             palette_key(&mut screen, BareKey::Up);
             palette_key(&mut screen, BareKey::Enter);
-            assert!(!screen.palette.command_palettes.contains_key(&CLIENT));
+            assert!(!screen.palette.command_palette_is_open(CLIENT));
             continue;
         }
         let prompt_request = loop {
@@ -9491,12 +9437,7 @@ fn prompt_picker_searches_off_thread_and_fills_the_draft_without_sending() {
         ));
     };
     fn widget(screen: &Screen) -> &crate::ui::command_palette::CommandPalette {
-        screen
-            .palette
-            .command_palettes
-            .get(&CLIENT)
-            .unwrap()
-            .widget()
+        screen.palette.palettes().get(&CLIENT).unwrap().widget()
     }
     let draft = |screen: &Screen| widget(screen).agent_prompt_text();
 
@@ -9972,7 +9913,7 @@ fn screen_with_peer_agents() -> Screen {
 
 fn visible_agents(screen: &mut Screen) -> Vec<String> {
     screen.prepare_command_palette_render();
-    screen.palette.command_palettes[&CLIENT]
+    screen.palette.palettes()[&CLIENT]
         .widget()
         .visible_entry_ids()
         .into_iter()
@@ -10032,7 +9973,7 @@ fn live_agent_finished_is_specific_to_the_viewer_and_conversation() {
     };
     let finished = |screen: &mut Screen, client| {
         screen.open_agents(client);
-        screen.palette.command_palettes[&client]
+        screen.palette.palettes()[&client]
             .widget()
             .agent_presentations()
             .values()
@@ -10049,7 +9990,7 @@ fn live_agent_finished_is_specific_to_the_viewer_and_conversation() {
 
 fn finished_peers(screen: &mut Screen, client: ClientId) -> Vec<String> {
     screen.prepare_command_palette_render();
-    let widget = screen.palette.command_palettes[&client].widget();
+    let widget = screen.palette.palettes()[&client].widget();
     widget
         .agent_presentations()
         .values()
@@ -10076,7 +10017,7 @@ fn live_agent_first_run_binding_preserves_finish_and_checkpoint() {
             .set_pane_agent(pane, Some(agent.clone()));
         screen.report_pane_state().unwrap();
         screen.open_agents(CLIENT);
-        let finished = screen.palette.command_palettes[&CLIENT]
+        let finished = screen.palette.palettes()[&CLIENT]
             .widget()
             .agent_presentations()
             .values()
@@ -10139,7 +10080,7 @@ fn live_agent_first_scan_ranks_unobserved_peer_finish_before_or_after_labels() {
         screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(tx));
         screen.open_agents(CLIENT);
         let request = take_agent_labels(&rx);
-        let widget = screen.palette.command_palettes[&CLIENT].widget();
+        let widget = screen.palette.palettes()[&CLIENT].widget();
         let older = widget
             .agent_metadata()
             .iter()
@@ -10266,7 +10207,7 @@ fn live_agent_order_puts_unseen_finishes_before_questions_and_recent_prompts() {
             palette_search(&mut screen, "provider:codex");
         }
         let request = take_agent_labels(&rx);
-        let widget = screen.palette.command_palettes[&CLIENT].widget();
+        let widget = screen.palette.palettes()[&CLIENT].widget();
         let labels = widget
             .agent_metadata()
             .iter()
@@ -10287,7 +10228,7 @@ fn live_agent_order_puts_unseen_finishes_before_questions_and_recent_prompts() {
         });
         let order = |screen: &mut Screen| {
             screen.prepare_command_palette_render();
-            let widget = screen.palette.command_palettes[&CLIENT].widget();
+            let widget = screen.palette.palettes()[&CLIENT].widget();
             widget
                 .visible_entry_ids()
                 .into_iter()
@@ -10456,12 +10397,7 @@ fn live_agent_selection_and_inspect_follow_the_peer_after_socket_reuse() {
 }
 
 fn select_older_peer(screen: &mut Screen) {
-    let widget = screen
-        .palette
-        .command_palettes
-        .get_mut(&CLIENT)
-        .unwrap()
-        .widget_mut();
+    let widget = screen.palette.state_mut(CLIENT).widget_mut();
     let id = widget
         .agent_metadata()
         .iter()
@@ -10542,7 +10478,7 @@ fn peer_prompt_follows_the_verified_instance_on_submit_and_retry_or_keeps_the_dr
         if case != "rename" {
             assert!(prompt().is_none(), "{case}");
             assert_eq!(
-                screen.palette.command_palettes[&CLIENT]
+                screen.palette.palettes()[&CLIENT]
                     .widget()
                     .agent_prompt_text()
                     .as_deref(),
@@ -10709,7 +10645,7 @@ fn live_agent_selection_requires_a_new_choice_for_missing_or_ambiguous_peers() {
             .unwrap();
         screen.prepare_command_palette_render();
         assert!(screen.live_agent_focus_action(&retained).is_err(), "{case}");
-        let widget = screen.palette.command_palettes[&CLIENT].widget();
+        let widget = screen.palette.palettes()[&CLIENT].widget();
         assert!(widget.selected_entry().is_none(), "{case}");
         screen.command_palette_handles_input(
             &Some(KeyWithModifier::new(BareKey::Enter).with_ctrl_modifier()),
@@ -10718,9 +10654,7 @@ fn live_agent_selection_requires_a_new_choice_for_missing_or_ambiguous_peers() {
             CLIENT,
         );
         palette_key(&mut screen, BareKey::Enter);
-        assert!(screen.palette.command_palettes[&CLIENT]
-            .widget()
-            .agent_picker());
+        assert!(screen.palette.palettes()[&CLIENT].widget().agent_picker());
         select_older_peer(&mut screen);
     }
 }
@@ -10787,9 +10721,7 @@ fn live_agent_order_and_inspect_use_distinct_replies_for_aliased_peer_panes() {
     for (index, expected) in [(0, "newer"), (2, "older")] {
         screen
             .palette
-            .command_palettes
-            .get_mut(&CLIENT)
-            .unwrap()
+            .state_mut(CLIENT)
             .widget_mut()
             .select_id(&ids[index]);
         palette_key(&mut screen, BareKey::Enter);
@@ -11327,7 +11259,7 @@ fn open_agents_cancels_theme_preview_and_releases_other_clients() {
 
     screen.open_agents(CLIENT);
 
-    assert!(screen.palette.theme_preview.is_none());
+    assert!(screen.palette.theme_preview_client().is_none());
     assert_eq!(screen.core.style.colors, original_colors);
     assert_eq!(screen.core.style.terminal, original_terminal);
     assert_eq!(screen.core.default_mode_info.style.colors, original_colors);
@@ -11347,7 +11279,7 @@ fn open_agents_cancels_theme_preview_and_releases_other_clients() {
         false,
         other,
     );
-    assert_eq!(screen.palette.theme_preview.as_ref().unwrap().client, other);
+    assert_eq!(screen.palette.theme_preview_client().unwrap(), other);
 }
 
 #[test]
@@ -11363,10 +11295,7 @@ fn open_agents_preserves_another_clients_theme_preview() {
 
     screen.open_agents(other);
 
-    assert_eq!(
-        screen.palette.theme_preview.as_ref().unwrap().client,
-        CLIENT
-    );
+    assert_eq!(screen.palette.theme_preview_client().unwrap(), CLIENT);
     assert_eq!(screen.core.style.colors, preview_colors);
     assert_eq!(screen.core.style.terminal, preview_terminal);
     let mut grid = grid_for_render_snapshot(SIZE);
@@ -11610,10 +11539,10 @@ fn created_project_choices_replace_the_form_and_open_a_local_terminal() {
     create(&mut screen, &next);
     palette_key(&mut screen, BareKey::Esc);
     assert_eq!(
-        screen.palette.client_projects[&CLIENT].current.as_deref(),
+        screen.palette.client_projects()[&CLIENT].current.as_deref(),
         Some("new-app")
     );
-    let palette = screen.palette.command_palettes[&CLIENT].widget();
+    let palette = screen.palette.palettes()[&CLIENT].widget();
     assert!(palette.is_root(), "Esc must skip the submitted form");
     assert!(palette.form_values().is_none());
     assert_eq!(Arc::strong_count(&directory), 1);
@@ -11646,7 +11575,7 @@ fn created_project_choices_replace_the_form_and_open_a_local_terminal() {
         step: request.step,
         reply: Ok(AgentReply::OpenTerminal(project)),
     });
-    assert!(screen.palette.command_palettes.is_empty());
+    assert!(!screen.palette.has_open_palettes());
     let yinz_bus::pty::PtyInstruction::SpawnTerminal(
         Some(TerminalAction::RunCommand(command)),
         ..,
@@ -12064,7 +11993,7 @@ impl SourceView {
     }
 
     fn highlighted(&self) -> Option<String> {
-        self.screen.palette.command_palettes[&CLIENT]
+        self.screen.palette.palettes()[&CLIENT]
             .widget()
             .selected_entry()
             .map(|entry| entry.label.clone())
@@ -12309,7 +12238,7 @@ fn plugin_palette_escape_cancels_the_running_action() {
     let ticks = palette_actions_receiver(&mut view.screen);
     view.key(BareKey::Esc);
     assert!(!running.load(Ordering::Acquire));
-    assert!(view.screen.palette.command_palettes.contains_key(&CLIENT));
+    assert!(view.screen.palette.command_palette_is_open(CLIENT));
 
     let (instruction, _) = ticks
         .recv_timeout(std::time::Duration::from_secs(5))
@@ -12580,7 +12509,7 @@ impl SourceView {
     }
 
     fn launch_timeout(&self) -> yinz_bus::command_palette::Instruction {
-        self.screen.palette.command_palettes[&CLIENT].launch_timeout(CLIENT)
+        self.screen.palette.palettes()[&CLIENT].launch_timeout(CLIENT)
     }
 
     fn is_open(&self) -> bool {
@@ -12810,7 +12739,7 @@ fn open_sessions_replaces_an_open_palette() {
     let finish = |mut view: SourceView, released: &[&str]| {
         let _ = view.messages();
         view.open_sessions();
-        let query = view.screen.palette.command_palettes[&CLIENT]
+        let query = view.screen.palette.palettes()[&CLIENT]
             .widget()
             .query()
             .to_owned();
@@ -12844,7 +12773,7 @@ fn open_sessions_replaces_an_open_palette() {
         view.reply(&["work"]);
         view.assert_list("work");
         view.assert_escape_closes();
-        let untouched = &view.screen.palette.command_palettes[&other];
+        let untouched = &view.screen.palette.palettes()[&other];
         assert_eq!(untouched.widget().query(), "private query");
     };
 
@@ -12872,9 +12801,7 @@ fn open_sessions_replaces_an_open_palette() {
 
     let mut agents = SourceView::root(with_other_client());
     agents.screen.open_palette_history(CLIENT, None, None);
-    let page = agents.screen.palette.command_palettes[&CLIENT]
-        .widget()
-        .view();
+    let page = agents.screen.palette.palettes()[&CLIENT].widget().view();
     assert_ne!(page, 0);
     finish(agents, &[]);
 }
@@ -12894,7 +12821,7 @@ fn open_sessions_cancels_only_its_own_clients_theme_preview() {
 
         assert_eq!(screen.open_sessions(client), Ok(()));
 
-        assert_eq!(screen.palette.theme_preview.is_none(), cancelled);
+        assert_eq!(screen.palette.theme_preview_client().is_none(), cancelled);
         let colors = if cancelled { original } else { preview };
         assert_eq!(screen.core.style.colors, colors);
     }
@@ -13089,7 +13016,7 @@ fn open_sessions_reports_a_client_it_cannot_open_for() {
         screen.open_sessions(ClientId::new(99)),
         Err("Cannot open the session list: the client has no active pane.")
     );
-    assert!(screen.palette.command_palettes.is_empty());
+    assert!(!screen.palette.has_open_palettes());
     screen.open_permission_modal(
         PluginId::new(9),
         PluginPermission::new(

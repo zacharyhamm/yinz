@@ -199,7 +199,7 @@ impl Screen {
         for client in presented {
             self.close_command_palette(client);
             // The modal owns the interrupted gesture, even if it closes before release.
-            if self.palette.command_palette_mouse_captures.remove(&client) {
+            if self.palette.take_mouse_capture(client) {
                 self.permissions.permission_mouse_captures.insert(client);
             }
             self.close_context_menu(client);

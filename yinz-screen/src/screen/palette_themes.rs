@@ -9,14 +9,14 @@ use yinz_bus::ServerInstruction;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::style::{HostTerminalThemeMode, Styling};
 
-pub(crate) struct Preview {
-    pub(crate) client: ClientId,
+pub(super) struct Preview {
+    client: ClientId,
     original: Styling,
     /// The terminal block that plugin panes had with `original`.
     original_plugin_terminal: Option<yinz_types::style::TerminalTheme>,
     /// The pane palette to return to: the application baseline's render block, kept
     /// current by `refresh_application_baseline` while the preview is open.
-    pub(crate) original_terminal: Option<yinz_types::style::TerminalTheme>,
+    original_terminal: Option<yinz_types::style::TerminalTheme>,
     saving: Option<uuid::Uuid>,
     cancelled: Arc<AtomicBool>,
 }
@@ -83,7 +83,8 @@ impl Screen {
                 saving: None,
                 cancelled: Arc::new(AtomicBool::new(false)),
             });
-            self.refresh_plugin_palette(client, false);
+            self.palette
+                .refresh_plugin_palette(&self.core, client, false);
             self.refresh_theme_preview(client);
         }
     }
@@ -217,7 +218,21 @@ impl Screen {
     }
 }
 
-impl crate::screen::CommandPaletteController {
+impl super::CommandPaletteController {
+    pub(in crate::screen) fn theme_preview_client(&self) -> Option<ClientId> {
+        self.theme_preview.as_ref().map(|preview| preview.client)
+    }
+
+    pub(in crate::screen) fn update_preview_baseline(
+        &mut self,
+        render: Option<yinz_types::style::TerminalTheme>,
+    ) -> Option<ClientId> {
+        // The preview keeps rendering its own block; cancel and save return to this one.
+        let preview = self.theme_preview.as_mut()?;
+        preview.original_terminal = render;
+        Some(preview.client)
+    }
+
     pub(super) fn cancel_theme_preview(
         &mut self,
         core: &mut crate::screen::ScreenCore,

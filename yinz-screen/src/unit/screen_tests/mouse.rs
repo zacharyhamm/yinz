@@ -1237,11 +1237,11 @@ fn a_screen_surface_taking_a_drags_release_ends_that_drag() {
     };
     let command_palette: fn(&mut Screen, ClientId) = |screen, client| {
         screen.toggle_command_palette(client);
-        assert!(screen.palette.command_palettes.contains_key(&client));
+        assert!(screen.palette.command_palette_is_open(client));
     };
     let still_open = |screen: &Screen, surface: &str| match surface {
         "permission modal" => screen.permissions.permission_modal_open(dragging),
-        _ => screen.palette.command_palettes.contains_key(&dragging),
+        _ => screen.palette.command_palette_is_open(dragging),
     };
     for (surface, open) in [
         ("permission modal", permission_modal),

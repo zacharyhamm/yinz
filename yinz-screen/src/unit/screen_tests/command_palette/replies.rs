@@ -94,7 +94,7 @@ fn text(title: &str) -> View {
 
 impl SourceView {
     fn widget(&self) -> &crate::ui::command_palette::CommandPalette {
-        self.screen.palette.command_palettes[&CLIENT].widget()
+        self.screen.palette.palettes()[&CLIENT].widget()
     }
 
     fn type_text(&mut self, text: &str) {
@@ -939,10 +939,10 @@ fn a_double_click_beside_the_smaller_page_that_it_opens_does_not_close_the_palet
     view.show(scope, confirmation("Delete it?"));
     view.paint();
     view.click_at(last);
-    assert!(view.screen.palette.command_palettes.contains_key(&CLIENT));
+    assert!(view.screen.palette.command_palette_is_open(CLIENT));
     view.pass(500);
     view.click_at(last);
-    assert!(!view.screen.palette.command_palettes.contains_key(&CLIENT));
+    assert!(!view.screen.palette.command_palette_is_open(CLIENT));
 }
 
 #[test]

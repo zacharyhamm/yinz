@@ -967,7 +967,7 @@ impl Screen {
     }
 }
 
-impl crate::screen::CommandPaletteController {
+impl super::CommandPaletteController {
     pub(in crate::screen) fn prompt_library_matches(
         &mut self,
         client: ClientId,
