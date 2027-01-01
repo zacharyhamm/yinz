@@ -107,6 +107,27 @@ class ResourceTests(unittest.TestCase):
         for dev in (active, blocked, third):
             self.release(dev)
 
+    def test_second_merge_runs_beside_the_first_and_leaves_a_development_slot(self):
+        first = self.launch(merge=True)
+        self.phase(first)
+        second = self.launch(merge=True)
+        self.phase(second)
+        third = self.launch(merge=True)
+        self.phase(third, "waiting")
+        base = self.launch()
+        self.phase(base)
+        blocked = self.launch()
+        self.phase(blocked, "waiting")
+        # The second gate's own slot frees up without touching development slots.
+        self.release(second)
+        self.phase(third)
+        self.assertEqual(select.select([blocked.stderr], [], [], 0)[0], [])
+        # The first gate's slots return to development even while another gate runs.
+        self.release(first)
+        self.phase(blocked)
+        for process in (third, base, blocked):
+            self.release(process)
+
     def test_cancel_waiter_and_kill_supervisor_while_child_retains_slot(self):
         merge = self.launch(merge=True)
         self.phase(merge)
@@ -145,7 +166,9 @@ class ResourceTests(unittest.TestCase):
                 self.assertEqual([entry["pid"] for entry in resources.holders(["0.lock"])], [os.getpid()])
 
     def test_merge_stops_waiting_for_a_stuck_command(self):
-        for busy in (["1.lock"], ["merge.lock", "1.lock", "2.lock"]):
+        # A merge holds its gate lock, development intent and two slots, or runs beside stuck gates with none.
+        for busy, held in ((["1.lock"], 3), (["merge.lock", "1.lock", "2.lock"], 1),
+                           (["gate.lock", "second-gate.lock"], 0)):
             with (self.subTest(busy=busy), mock.patch.object(resources, "DIRECTORY", self.locks),
                   mock.patch.object(resources, "DRAIN_SECONDS", 0.2),
                   mock.patch.object(resources, "prioritize", return_value=({}, None)),
@@ -158,7 +181,7 @@ class ResourceTests(unittest.TestCase):
                     self.assertTrue(resources.try_lock(fd))
                 locks = [99]
                 with resources.scheduled("merge", lambda: None, locks):
-                    self.assertEqual(len(locks), 1 + 3 - len(busy))
+                    self.assertEqual(len(locks), 1 + held)
                 self.assertEqual(locks, [99])
                 phases = [call.kwargs["phase"] for call in report.call_args_list]
                 self.assertEqual(phases, ["waiting", "timeout", "start", "finish"])

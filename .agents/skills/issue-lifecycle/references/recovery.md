@@ -255,11 +255,16 @@ the recorded plan or `plan` to redraft. Both require approval and implementation
 
 ## Integration failures
 
-The repository lock has no FIFO guarantee. Never remove another process's
-lock or move `main` manually. Under lock a new merge normally probes local
-`main` before reserving build slots, even with focused checks or a waiver.
-After cancellation during the probe or slot wait, inspect the attempt and
-retry it explicitly with `merge`.
+Merges land in [queue order](../../../../docs/ISSUE_LIFECYCLE.md#parallel-development-and-serialized-integration).
+stderr names the merges ahead. A restart after the merge ahead fails is
+normal and needs no repair or new authorization. Never remove another
+process's lock or place, or move `main` manually. After cancellation during
+the probe or a wait, inspect the attempt and retry it explicitly with `merge`.
+
+A detached issue worktree is testing on the merge ahead. Leave it alone while
+its merge runs. If that merge was killed, the next merge or receipt check
+returns a clean worktree to its branch at the reviewed commit. It leaves
+changes and unfinished rebases for you to inspect.
 
 - **Probe conflict.** Read the receipt or handoff for both commits, escaped
   paths and omitted count. No CI log exists. The branch stays clean. Run

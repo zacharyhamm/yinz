@@ -27,8 +27,10 @@ DEFAULT_BASELINE_CHECKS = (
     ]},
     {"id": "lint", "command": ["cargo", "x", "lint"]},
 )
-TOP_LEVEL_KEYS = {"agent", "verification"}
+TOP_LEVEL_KEYS = {"agent", "merge", "verification"}
 VERIFICATION_KEYS = {"baselineChecks", "rebaseProbe"}
+# resources.py reserves build slots for at most two gates.
+CONCURRENT_GATES = (1, 2)
 
 
 def config_path(control):
@@ -49,9 +51,16 @@ def read_config(control):
     except ValueError as error:
         raise ValueError(f"Invalid JSON in {path}: {error}") from error
     if not isinstance(config, dict) or config.keys() - TOP_LEVEL_KEYS:
-        raise ValueError(f"{path} must be an object containing only optional 'agent' and 'verification'")
+        raise ValueError(f"{path} must be an object containing only optional 'agent', 'merge' and 'verification'")
     if "verification" in config:
         validate_verification(config["verification"], f"{path}: verification")
+    if "merge" in config:
+        merge = config["merge"]
+        if not isinstance(merge, dict) or merge.keys() - {"concurrentGates"}:
+            raise ValueError(f"{path}: merge must be an object with optional concurrentGates")
+        gates = merge.get("concurrentGates", 1)
+        if type(gates) is not int or gates not in CONCURRENT_GATES:
+            raise ValueError(f"{path}: merge.concurrentGates must be 1 or 2")
     return config
 
 
@@ -105,3 +114,8 @@ def verification_settings(control):
         ],
         "rebaseProbe": section.get("rebaseProbe", True),
     }
+
+
+def concurrent_gates(control):
+    """How many queued merges may run their gates at the same time."""
+    return read_config(control).get("merge", {}).get("concurrentGates", max(CONCURRENT_GATES))

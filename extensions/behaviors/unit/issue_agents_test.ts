@@ -4766,7 +4766,7 @@ Deno.test("an unavailable rebase probe is recorded without failing verification"
   });
   assert(
     result(h).presentation.includes(
-      "- rebase probe unavailable: expectedHead is not a commit (not a failure; the merge gate rebases under its lock)",
+      "- rebase probe unavailable: expectedHead is not a commit (not a failure; the merge rebases again before its gate)",
     ),
     result(h).presentation,
   );

@@ -39,7 +39,7 @@ authorized integrate handoff with no existing merge attempt, the launcher runs
 merge (rebase, selected gate, fast-forward) once, then drives again. Every other
 chained command stops at an integrate handoff, even an authorized one (for
 example decide-review on a legacy ready state, or resume-rollback to merge). A
-merge can hold the shared CI gate for hours: run ready, drive and merge in the
+merge can wait and test for hours: run ready, drive and merge in the
 background or with a long timeout, or pass --no-merge to ready or drive.
 Chained commands print progress on stderr and exactly one handoff JSON on
 stdout. adopt --request TEXT --input-file RECORD attaches the committed work in
@@ -118,7 +118,7 @@ def probe_line(probe):
         return (f"- [ ] rebase probe: conflicts with local main {probe['main']} in "
                 + ", ".join(paths[:20]) + (f" (+{more} more)" if more > 0 else ""))
     return (f"- rebase probe unavailable: {probe.get('reason')} "
-            "(not a failure; the merge gate rebases under its lock)")
+            "(not a failure; the merge rebases again before its gate)")
 
 
 def print_checklist(name, verification):
@@ -312,7 +312,7 @@ def main():
     env = local_environment()
     if pin:
         env.update(swamp_routes(manifest.parent))
-    # The shared coordinator may be occupied by a full CI gate for hours.
+    # This issue's own merge can hold its Swamp lock for hours while it waits and tests.
     env.setdefault("SWAMP_LOCK_TIMEOUT_MS", "14400000")
     tail = ["--repo-dir", str(control), "--no-telemetry"]
     if args.command == "status":

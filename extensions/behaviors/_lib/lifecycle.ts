@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "npm:zod@4.6.7";
 import {
   AdvisoryEvidence,
@@ -461,7 +462,7 @@ export const BaselineResultSchema = refineRun(
 );
 /**
  * Whether the reviewed commit would rebase onto local main without conflicts.
- * Unavailable is not a failure: the merge gate rebases under its lock.
+ * Unavailable is not a failure: the merge rebases again before its gate.
  */
 export const RebaseProbeSchema = z.object({
   main: Commit.optional(),
@@ -3155,6 +3156,11 @@ class AgendaCommandError extends Error {
     super(`Agenda exited ${code}: ${stderr}`);
   }
 
+  /** Another process had the store open, so Agenda read and changed nothing. */
+  get locked(): boolean {
+    return this.stderr.includes("Cannot lock document");
+  }
+
   missingItem(id: number): boolean {
     try {
       const { error } = JSON.parse(this.stderr);
@@ -3166,7 +3172,27 @@ class AgendaCommandError extends Error {
   }
 }
 
+/** Run Agenda. It never waits for its own lock, so retry while it is busy. */
 export async function agendaCommand(
+  args: string[],
+  signal?: AbortSignal,
+): Promise<unknown> {
+  const deadline = Date.now() + 10_000;
+  while (true) {
+    try {
+      return await runAgenda(args, signal);
+    } catch (error) {
+      if (
+        !(error instanceof AgendaCommandError && error.locked) ||
+        Date.now() >= deadline
+      ) throw error;
+    }
+    // An abort ends the wait early. The next run reports it.
+    await sleep(50, undefined, { signal }).catch(() => {});
+  }
+}
+
+async function runAgenda(
   args: string[],
   signal?: AbortSignal,
 ): Promise<unknown> {

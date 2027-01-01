@@ -22,7 +22,7 @@ import time
 import unittest
 from unittest import mock
 import uuid
-from contextlib import contextmanager, ExitStack, redirect_stdout
+from contextlib import contextmanager, ExitStack, redirect_stderr, redirect_stdout
 
 
 RUNNER = Path(__file__).resolve().parents[1] / "git_ops.py"
@@ -82,7 +82,8 @@ print(json.dumps({"value": pathlib.Path(os.environ["YINZ_TEST_VAULT_WORKSPACE"])
         self.stub("cargo", '''import json, os, pathlib, subprocess, sys, time
 assert sys.argv[1:] == ["x", "ci", "check"]
 root = pathlib.Path(os.environ["YINZ_TEST_CONTROL"])
-branch = subprocess.check_output(["git", "branch", "--show-current"], text=True).strip()
+# A stacked merge tests on a detached HEAD. Fixture worktrees are named after their branches.
+branch = subprocess.check_output(["git", "branch", "--show-current"], text=True).strip() or pathlib.Path.cwd().name
 events = pathlib.Path(os.environ["YINZ_TEST_EVENTS"])
 def event(name):
     with events.open("a") as file:
@@ -91,8 +92,8 @@ event("start")
 if os.environ.get("YINZ_TEST_WAIT"):
     while not (root / (branch + ".release")).exists():
         time.sleep(0.01)
-if os.environ.get("YINZ_TEST_MOVE_MAIN"):
-    repo = pathlib.Path(os.environ["YINZ_TEST_MOVE_MAIN"])
+repo = pathlib.Path(os.environ.get("YINZ_TEST_MOVE_MAIN", "."))
+if os.environ.get("YINZ_TEST_MOVE_MAIN") and not (repo / "manual.txt").exists():
     (repo / "manual.txt").write_text("manual concurrent change")
     subprocess.run(["git", "-C", str(repo), "add", "manual.txt"], check=True)
     subprocess.run(["git", "-C", str(repo), "commit", "-m", "manual"], check=True)
@@ -120,6 +121,8 @@ if os.environ.get("YINZ_TEST_CI_OUTPUT"):
     sys.stdout.write(os.environ["YINZ_TEST_CI_OUTPUT"])
     sys.stdout.flush()
 event("end")
+if (root / (branch + ".fail")).exists():
+    sys.exit(3)
 sys.exit(int(os.environ.get("YINZ_TEST_CI_EXIT", "0")))
 ''')
 
@@ -723,6 +726,7 @@ raise SystemExit(subprocess.run([{real_git!r}, *args]).returncode)
         generic = "unfinished prerequisites or open child tasks"
         known = f"prerequisites: #{self.item['id']} {self.item['text']}"
         timeout = subprocess.TimeoutExpired("agenda", 2)
+        # Reading the issue itself has its own deadline, which takes the first reading of the clock.
         for replies, second_lookup_at, expected, budgets in (
             ([timeout], 11.5, generic, [2]),
             ([details, timeout], 11.5, known, [2, 0.5]),
@@ -730,7 +734,7 @@ raise SystemExit(subprocess.run([{real_git!r}, *args]).returncode)
         ):
             with self.subTest(expected=expected, budgets=budgets), \
                     mock.patch.object(git_ops, "agenda_workspace", return_value="default"), \
-                    mock.patch.object(git_ops.time, "monotonic", side_effect=[10, 10, second_lookup_at]), \
+                    mock.patch.object(git_ops.time, "monotonic", side_effect=[10, 10, 10, second_lookup_at]), \
                     mock.patch.object(git_ops, "command", side_effect=[blocked, *replies]) as command:
                 with self.assertRaisesRegex(git_ops.LifecycleError, expected):
                     git_ops.check_issue(request, self.repo)
@@ -1267,6 +1271,12 @@ os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])
         self.run_request(request, success=False)
         self.assertEqual(len(self.event_rows()), 2)
 
+    def queued(self):
+        """Labels of the live places in the merge queue, oldest first."""
+        queue = self.repo / ".git/yinz-lifecycle/merge-queue"
+        return [json.loads(path.read_text())["label"] for path in sorted(queue.glob("*.place"))
+                if git_ops.merge_queue.alive(path)]
+
     @contextmanager
     def local_scheduler(self):
         resources = git_ops.resources
@@ -1278,7 +1288,7 @@ os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])
             os.environ.pop("YINZ_LIFECYCLE_RESOURCES", None)
             yield report
 
-    def test_focused_gate_uses_one_reservation_inside_merge_lock(self):
+    def test_focused_gate_uses_one_reservation_and_leaves_the_merge_lock_free(self):
         worktree = self.branch("issue-a")
         checks = [{"id": name, "command": ["printenv", git_ops.resources.ACTIVE], "covers": ["marker"]}
                   for name in ("first", "second")]
@@ -1287,8 +1297,9 @@ os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])
         })
         with self.local_scheduler() as report:
             def observe(**fields):
-                with (self.repo / ".git/yinz-lifecycle/merge.lock").open() as lock:
-                    self.assertFalse(git_ops.resources.try_lock(lock.fileno()))
+                self.assertEqual(self.queued(), ["default:issue-a"])
+                with git_ops.merge_lock(self.repo / ".git", busy_stage="the gate"):
+                    pass
             report.side_effect = observe
             receipt = git_ops.integrate(request)
         self.assertEqual([call.kwargs["phase"] for call in report.call_args_list], ["start", "finish"])
@@ -1297,10 +1308,26 @@ os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])
                          ["merge\n", "merge\n"])
         self.assertEqual(receipt["status"], "merged")
 
-    def test_main_issue_or_worktree_changed_while_waiting_for_slots_skips_the_gate(self):
-        def move_main(_worktree):
-            self.git(self.repo, "commit", "--allow-empty", "-m", "manual")
+    def test_main_moved_while_waiting_for_slots_is_the_base_that_gets_tested(self):
+        worktree = self.branch("issue-a")
+        request = self.request(worktree)
+        with self.local_scheduler() as report, ExitStack() as holders:
+            for _ in range(2):
+                git_ops.resources.reserve("development", holders, self.fail)
 
+            def release(**fields):
+                if fields["phase"] == "waiting":
+                    self.git(self.repo, "commit", "--allow-empty", "-m", "manual")
+                    holders.close()
+
+            report.side_effect = release
+            receipt = git_ops.integrate(request)
+        self.assertEqual(self.git(self.repo, "log", "-1", "--format=%s", receipt["baseCommit"]), "manual")
+        self.assertEqual(receipt["status"], "merged")
+        self.assertNotIn("restarts", receipt)
+        self.assertEqual(len(self.event_rows()), 2, "nothing was tested on the old main")
+
+    def test_issue_or_worktree_changed_while_waiting_for_slots_skips_the_gate(self):
         def move_head(worktree):
             self.git(worktree, "commit", "--allow-empty", "-m", "unreviewed")
 
@@ -1310,8 +1337,7 @@ os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])
         checks = [{"id": "gate", "command": ["false"], "covers": ["marker"]}]
         focused = {"request": "Run it", "verificationId": str(uuid.uuid4()), "checks": checks}
         for name, change, options, message in (
-            ("issue-a", move_main, {}, "Local main changed"),
-            ("issue-b", move_main, {"focusedGate": focused}, "Local main changed"),
+            ("issue-b", move_head, {"focusedGate": focused}, "HEAD changed"),
             ("issue-c", move_head, {}, "HEAD changed"),
             ("issue-d", edit_issue, {}, "description changed"),
         ):
@@ -2294,43 +2320,310 @@ if sys.argv[4:6] == ["item", "add"]:
             self.assertIn("Guarded attempt", refused["error"])
             self.assertTrue(worktree.exists())
 
-    def test_concurrent_integrations_serialize_rebase_ci_and_merge(self):
-        first_tree = self.branch("issue-a")
-        second_tree = self.branch("issue-b")
-        first_request = self.request(first_tree)
-        second_request = self.request(second_tree)
-        first = self.start_request(first_request, {"YINZ_TEST_WAIT": "1"})
-        self.wait_for("first CI start", lambda: len(self.event_rows()) == 1)
-        second = self.start_request(second_request, {"YINZ_TEST_WAIT": "1"})
-        # Wait for an observable lock contention message, not a scheduling delay.
+    def wait_for_output(self, process, marker):
+        """Read a helper's stderr up to an observable message rather than waiting for a delay."""
         deadline = time.monotonic() + 10
         observed = b""
-        while b"Waiting for the repository merge lock\n" not in observed:
-            self.assertTrue(select.select([second.stderr], [], [], max(0, deadline - time.monotonic()))[0],
-                            f"Lock contention marker timed out: {observed!r}")
-            block = os.read(second.stderr.fileno(), 4096)
-            self.assertTrue(block, f"Helper exited before lock contention: {observed!r}")
+        while marker.encode() not in observed:
+            self.assertTrue(select.select([process.stderr], [], [], max(0, deadline - time.monotonic()))[0],
+                            f"Timed out waiting for {marker!r}: {observed!r}")
+            block = os.read(process.stderr.fileno(), 4096)
+            self.assertTrue(block, f"Helper exited before {marker!r}: {observed!r}")
             observed += block
-        self.assertEqual(len(self.event_rows()), 1)
-        (self.root / "issue-a.release").touch()
-        first_stdout, first_stderr = first.communicate(timeout=15)
-        self.assertEqual(first.returncode, 0, first_stderr)
-        first_result = json.loads(first_stdout)
-        self.wait_for("second CI start", lambda: len(self.event_rows()) == 3)
-        self.assertEqual(self.git(second_tree, "rev-parse", "HEAD^"), first_result["mergedCommit"])
-        (self.root / "issue-b.release").touch()
-        second_stdout, second_stderr = second.communicate(timeout=15)
-        self.assertEqual(second.returncode, 0, second_stderr)
-        second_result = json.loads(second_stdout)
-        self.assertEqual(second_result["baseCommit"], first_result["mergedCommit"])
-        self.assertEqual([row["branch"] for row in self.event_rows()], ["issue-a", "issue-a", "issue-b", "issue-b"])
-        self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), second_result["mergedCommit"])
 
-    def test_manual_main_movement_requires_new_attempt(self):
+    def gate_events(self, name):
+        return [row["event"] for row in self.event_rows() if row["branch"] == name]
+
+    def start_gate(self, name, *, starts=1, worktree=None):
+        """Queue a merge whose gate runs until release(), and wait for it to be running."""
+        worktree = worktree or self.branch(name)
+        request = self.request(worktree)
+        process = self.start_request(request, {"YINZ_TEST_WAIT": "1"})
+        self.wait_for(f"{name} gate", lambda: self.gate_events(name).count("start") == starts)
+        return worktree, request, process
+
+    def release(self, name, *, failing=False):
+        if failing:
+            (self.root / f"{name}.fail").touch()
+        (self.root / f"{name}.release").touch()
+
+    def finish(self, process, code=0):
+        stdout, stderr = process.communicate(timeout=15)
+        self.assertEqual(process.returncode, code, stderr)
+        return json.loads(stdout)
+
+    def assert_reviewed(self, worktree, request):
+        """The issue branch is checked out, clean and exactly as it was reviewed."""
+        self.assertEqual(self.git(worktree, "branch", "--show-current"), request["expectedBranch"])
+        self.assertEqual(self.git(worktree, "rev-parse", "HEAD"), request["expectedHead"])
+        git_ops.clean(worktree)
+
+    def assert_stacked(self, worktree, request, candidate):
+        """The worktree tests on another merge's candidate while its branch stays as reviewed."""
+        self.assertEqual(self.git(worktree, "branch", "--show-current"), "")
+        self.assertEqual(self.git(worktree, "rev-parse", "HEAD^"), candidate)
+        self.assertEqual(self.git(worktree, "rev-parse", request["expectedBranch"]), request["expectedHead"])
+
+    def test_two_gates_run_at_once_and_land_in_queue_order(self):
+        base = self.git(self.repo, "rev-parse", "main")
+        first_tree, _, first = self.start_gate("issue-a")
+        second_tree, second_request, second = self.start_gate("issue-b")
+        self.assert_stacked(second_tree, second_request, self.git(first_tree, "rev-parse", "HEAD"))
+        third_tree = self.branch("issue-c")
+        third = self.start_request(self.request(third_tree), {"YINZ_TEST_WAIT": "1"})
+        self.wait_for_output(third, "Waiting in the merge queue behind default:issue-a, default:issue-b\n")
+        # A result that arrives early waits for its turn to land.
+        self.release("issue-b")
+        self.wait_for_output(second, "Gate passed; waiting behind default:issue-a\n")
+        self.assertEqual(self.git(self.repo, "rev-parse", "main"), base)
+        self.assertEqual(self.gate_events("issue-c"), [])
+        self.release("issue-a")
+        landed = self.finish(first)
+        stacked = self.finish(second)
+        self.assertEqual((landed["baseCommit"], stacked["baseCommit"]), (base, landed["mergedCommit"]))
+        self.assertNotIn("restarts", stacked)
+        self.assertEqual(self.git(second_tree, "branch", "--show-current"), "issue-b")
+        self.assertEqual(self.git(second_tree, "rev-parse", "issue-b"), stacked["mergedCommit"])
+        self.release("issue-c")
+        last = self.finish(third)
+        self.assertEqual(last["baseCommit"], stacked["mergedCommit"])
+        self.assertEqual(self.git(self.repo, "rev-parse", "main"), last["mergedCommit"])
+        self.assertEqual([self.gate_events(name) for name in ("issue-a", "issue-b", "issue-c")], [["start", "end"]] * 3)
+        self.assertEqual(self.queued(), [])
+
+    def test_failed_merge_ahead_restarts_the_next_one_without_its_commits(self):
+        for stage in ("testing", "passed", "failed"):
+            with self.subTest(stage=stage):
+                base = self.git(self.repo, "rev-parse", "main")
+                ahead, behind = f"ahead-{stage}", f"behind-{stage}"
+                first_tree, _, first = self.start_gate(ahead)
+                second_tree, _, second = self.start_gate(behind)
+                gate = self.event_rows()[-1]["pid"]
+                if stage != "testing":
+                    self.release(behind, failing=stage == "failed")
+                    self.wait_for_output(second, f"Gate {stage}; waiting behind default:{ahead}\n")
+                    (self.root / f"{behind}.fail").unlink(missing_ok=True)
+                self.release(ahead, failing=True)
+                self.assertIn("exit 3", self.finish(first, 1)["error"])
+                self.wait_for_output(second, "Restarting the merge: the merge ahead did not land\n")
+                self.release(behind)
+                merged = self.finish(second)
+                self.assertEqual((merged["baseCommit"], merged["status"]), (base, "merged"))
+                self.assertEqual(self.git(self.repo, "log", "--format=%s", f"{base}..main"), behind)
+                self.assertFalse((self.repo / f"{ahead}.txt").exists())
+                self.assertEqual(self.git(second_tree, "rev-parse", behind), merged["mergedCommit"])
+                [restart] = merged["restarts"]
+                self.assertEqual(restart["reason"], "the merge ahead did not land")
+                self.assertEqual(restart["baseCommit"], self.git(first_tree, "rev-parse", ahead))
+                self.assertEqual(restart["ci"]["status"], {"testing": "stopped"}.get(stage, stage))
+                discarded = Path(merged["ci"]["log"]).parent
+                self.assertTrue((discarded.with_name(f"{discarded.name}-restart-1") / "ci-check.log").is_file())
+                self.assertEqual(self.gate_events(behind).count("start"), 2)
+                if stage == "testing":
+                    self.assertEqual(self.gate_events(behind).count("end"), 1, "the doomed gate was stopped")
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(gate, 0)
+
+    def test_stacked_failure_counts_only_once_the_merge_ahead_lands(self):
+        first_tree, _, first = self.start_gate("issue-a")
+        second_tree, request, second = self.start_gate("issue-b")
+        self.release("issue-b", failing=True)
+        self.wait_for_output(second, "Gate failed; waiting behind default:issue-a\n")
+        self.assertEqual(self.run_request({**request, "action": "receipt", "failedOnly": True})["status"], "missing")
+        self.release("issue-a")
+        landed = self.finish(first)
+        self.assertIn("exit 3", self.finish(second, 1)["error"])
+        receipt = self.receipt(request)
+        self.assertEqual((receipt["status"], receipt["ci"]["status"], receipt["ci"]["exitCode"]), ("failed", "failed", 3))
+        # Its base is part of main now, so repair starts from the rebased branch.
+        self.assertEqual(self.git(second_tree, "branch", "--show-current"), "issue-b")
+        self.assertEqual(self.git(second_tree, "rev-parse", "issue-b"), receipt["rebasedCommit"])
+        self.assertEqual(self.git(second_tree, "rev-parse", "issue-b^"), landed["mergedCommit"])
+        self.assertEqual(self.git(self.repo, "rev-parse", "main"), landed["mergedCommit"])
+
+    def test_conflict_with_the_merge_ahead_matters_only_if_that_lands(self):
+        for probed in (True, False):
+            for lands in (True, False):
+                with self.subTest(probed=probed, lands=lands):
+                    ahead, behind = (f"{name}-{probed}-{lands}".lower() for name in ("ahead", "behind"))
+                    trees = {name: self.branch(name) for name in (ahead, behind)}
+                    for name, worktree in trees.items():
+                        self.commit_file(worktree, "base.txt", name, "competing edit")
+                    if not probed and lands:
+                        self.disable_control_probe(trees[ahead])
+                    _, _, first = self.start_gate(ahead, worktree=trees[ahead])
+                    request = self.request(trees[behind])
+                    second = self.start_request(request, {"YINZ_TEST_WAIT": "1"})
+                    self.wait_for_output(second, f"{behind} conflicts with the merge ahead")
+                    self.wait_for_output(second, f"Waiting in the merge queue behind default:{ahead}\n")
+                    self.assertEqual(self.gate_events(behind), [])
+                    self.assert_reviewed(trees[behind], request)
+                    self.release(ahead, failing=not lands)
+                    self.finish(first, 0 if lands else 1)
+                    if not lands:
+                        self.release(behind)
+                        self.assertEqual(self.finish(second)["status"], "merged")
+                        self.assertEqual((self.repo / "base.txt").read_text(), behind)
+                        continue
+                    self.finish(second, 1)
+                    receipt = self.receipt(request)
+                    self.assertEqual((receipt["status"], receipt["baseCommit"]),
+                                     ("failed", self.git(self.repo, "rev-parse", "main")))
+                    self.assertEqual(self.gate_events(behind), [])
+                    if probed:
+                        self.assertIn('conflicts with local main', receipt["failure"])
+                        self.assert_reviewed(trees[behind], request)
+                    else:
+                        self.assertIn("UU base.txt", self.git(trees[behind], "status", "--porcelain"))
+
+    def test_cancelled_stacked_merge_leaves_its_branch_as_reviewed(self):
+        _, _, first = self.start_gate("issue-a")
+        worktree, request, second = self.start_gate("issue-b")
+        second.send_signal(signal.SIGTERM)
+        self.assertIn("cancelled", self.finish(second, 130)["error"])
+        self.assertEqual(self.receipt(request)["status"], "failed", "an interrupted gate ends the attempt")
+        self.assert_reviewed(worktree, request)
+        # With its gate finished, only the wait is cancelled and the same attempt can run again.
+        worktree, request, waiting = self.start_gate("issue-c")
+        self.release("issue-c")
+        self.wait_for_output(waiting, "Gate passed; waiting behind default:issue-a\n")
+        waiting.send_signal(signal.SIGTERM)
+        self.finish(waiting, 130)
+        self.assertEqual(self.receipt(request)["status"], "missing")
+        self.assert_reviewed(worktree, request)
+        self.assertEqual(self.queued(), ["default:issue-a"])
+        self.release("issue-a")
+        landed = self.finish(first)
+        self.assertEqual(self.run_request(request)["baseCommit"], landed["mergedCommit"])
+
+    def test_killed_stacked_merge_is_restored_before_anything_reads_its_worktree(self):
+        first_tree, _, first = self.start_gate("issue-a")
+        for name in ("receipt", "next-merge"):
+            with self.subTest(restored_by=name):
+                worktree, request, second = self.start_gate(name)
+                candidate = self.git(worktree, "rev-parse", "HEAD")
+                second.kill()
+                second.wait(timeout=10)
+                # Its gate still runs, so the place and the worktree are still in use.
+                self.assertEqual(self.receipt(request)["status"], "missing")
+                self.assert_stacked(worktree, request, self.git(first_tree, "rev-parse", "HEAD"))
+                self.assertEqual(self.queued(), ["default:issue-a", f"default:{name}"])
+                self.release(name)
+                second.communicate(timeout=10)
+                self.wait_for("the killed merge's gate", lambda: self.queued() == ["default:issue-a"])
+                self.assertEqual(self.git(worktree, "rev-parse", "HEAD"), candidate)
+                if name == "receipt":
+                    self.assertEqual(self.receipt(request)["status"], "missing")
+                else:
+                    with git_ops.queue_lock(self.repo / ".git") as directory:
+                        git_ops.clear_abandoned_places(directory)
+                self.assert_reviewed(worktree, request)
+        self.release("issue-a")
+        self.finish(first)
+        # The same attempt still has no result, so it can run again.
+        self.assertEqual(self.run_request(request)["status"], "merged")
+
+    def test_killed_merge_never_costs_later_work_in_its_worktree(self):
         worktree = self.branch("issue-a")
-        result = self.run_request(self.request(worktree), env={"YINZ_TEST_MOVE_MAIN": str(self.repo)}, success=False)
-        self.assertIn("main changed", result["error"])
-        self.assertFalse((self.repo / "issue-a.txt").exists())
+        original = self.git(worktree, "rev-parse", "HEAD")
+        competing = self.branch("competing")
+        self.commit_file(competing, "issue-a.txt", "competing", "competing edit")
+        details = {"label": "default:issue-a", "worktree": str(worktree), "branch": "issue-a", "originalCommit": original}
+
+        def abandon():
+            with git_ops.queue_lock(self.repo / ".git") as directory:
+                place = git_ops.merge_queue.join(directory, details)
+                os.close(place.fd)  # As when its process dies.
+                stderr = io.StringIO()
+                with redirect_stderr(stderr):
+                    git_ops.clear_abandoned_places(directory)
+            self.assertFalse(place.path.exists())
+            return stderr.getvalue()
+
+        self.git(worktree, "switch", "--detach", original)
+        (worktree / "issue-a.txt").write_text("edited since")
+        self.assertIn("Cannot restore", abandon())
+        self.assertEqual((worktree / "issue-a.txt").read_text(), "edited since")
+        self.git(worktree, "restore", "issue-a.txt")
+        self.assertNotEqual(subprocess.run(["git", "-C", str(worktree), "rebase", "competing"],
+                                           capture_output=True).returncode, 0)
+        (worktree / "issue-a.txt").write_text("resolved")
+        self.git(worktree, "add", "issue-a.txt")
+        self.assertIn("Cannot restore", abandon())
+        self.assertEqual((worktree / "issue-a.txt").read_text(), "resolved")
+        self.assertEqual(git_ops.unfinished_operation(worktree), "rebase-merge")
+        self.git(worktree, "rebase", "--abort")
+        self.assertIn("Returned", abandon())
+        self.assertEqual(self.git(worktree, "branch", "--show-current"), "issue-a")
+
+    def test_waived_merge_keeps_its_turn_and_nothing_stacks_on_it(self):
+        _, _, first = self.start_gate("issue-a")
+        waived = self.start_request(self.request(self.branch("waived"), skipCiRequest="Skip this test merge."))
+        self.wait_for_output(waived, "Waiting in the merge queue behind default:issue-a\n")
+        last_tree = self.branch("issue-b")
+        last = self.start_request(self.request(last_tree))
+        self.wait_for_output(last, "Waiting in the merge queue behind default:issue-a, default:waived\n")
+        self.release("issue-a")
+        landed, skipped, merged = map(self.finish, (first, waived, last))
+        self.assertEqual((skipped["baseCommit"], merged["baseCommit"]), (landed["mergedCommit"], skipped["mergedCommit"]))
+
+    def test_merge_waits_while_another_process_uses_agenda(self):
+        """Agenda refuses at once instead of waiting, and a landing merge often uses it as the next one starts."""
+        locked = "Cannot lock document (another session may be using it): lock acquisition failed"
+        busy = self.root / "agenda-busy"
+        source = (self.bin / "agenda").read_text().split("\n", 1)[1]
+        self.stub("agenda", f'''import pathlib, sys
+busy = pathlib.Path({str(busy)!r})
+if remaining := int(busy.read_text()):
+    busy.write_text(str(remaining - 1))
+    sys.exit({locked!r})
+''' + source)
+        busy.write_text("3")
+        self.assertEqual(self.run_request(self.request(self.branch("issue-a")))["status"], "merged")
+        self.assertEqual(busy.read_text(), "0")
+        busy.write_text("1")
+        with (self.local_scheduler(), mock.patch.object(git_ops, "AGENDA_LOCK_SECONDS", 0),
+              self.assertRaisesRegex(git_ops.LifecycleError, "Cannot lock document")):
+            git_ops.check_issue(self.request(self.branch("issue-b")), self.repo)
+
+    def test_one_configured_gate_serializes_rebase_ci_and_merge(self):
+        (self.repo / ".yinz").mkdir()
+        self.commit_file(self.repo, ".yinz/issue-lifecycle.json", '{"merge":{"concurrentGates":1}}', "one gate")
+        _, _, first = self.start_gate("issue-a")
+        second_tree = self.branch("issue-b")
+        request = self.request(second_tree)
+        second = self.start_request(request, {"YINZ_TEST_WAIT": "1"})
+        self.wait_for_output(second, "Waiting in the merge queue behind default:issue-a\n")
+        self.assertEqual(self.gate_events("issue-b"), [])
+        self.assert_reviewed(second_tree, request)
+        self.release("issue-a")
+        landed = self.finish(first)
+        self.release("issue-b")
+        self.assertEqual(self.finish(second)["baseCommit"], landed["mergedCommit"])
+        self.assertEqual([row["branch"] for row in self.event_rows()], ["issue-a", "issue-a", "issue-b", "issue-b"])
+
+    def test_manual_main_movement_tests_the_reviewed_commit_again(self):
+        worktree = self.branch("issue-a")
+        base = self.git(self.repo, "rev-parse", "HEAD")
+        result = self.run_request(self.request(worktree), env={"YINZ_TEST_MOVE_MAIN": str(self.repo)})
+        self.assertEqual(self.git(self.repo, "log", "--format=%s", f"{base}.."), "issue-a\nmanual")
+        [restart] = result["restarts"]
+        self.assertEqual((restart["baseCommit"], restart["reason"]), (base, "local main changed"))
+        self.assertEqual(result["status"], "merged")
+        self.assertEqual(self.git(worktree, "rev-parse", "issue-a"), result["mergedCommit"])
+
+    def test_main_that_keeps_moving_fails_the_attempt(self):
+        worktree = self.branch("issue-a")
+        move = ["git", "-C", str(self.repo), "commit", "--allow-empty", "-m", "manual"]
+        request = self.request(worktree, focusedGate={
+            "request": "Run it", "verificationId": str(uuid.uuid4()),
+            "checks": [{"id": "gate", "command": move, "covers": ["marker"]}],
+        })
+        with (self.local_scheduler(), mock.patch.object(git_ops, "RESTART_LIMIT", 2),
+              self.assertRaisesRegex(git_ops.LifecycleError, "restarted 2 times because local main changed")):
+            git_ops.integrate(request)
+        self.assertEqual(self.receipt(request)["status"], "failed")
+        self.assertEqual(self.git(worktree, "rev-parse", "issue-a"), request["expectedHead"])
 
     def test_worktree_changed_by_ci_cannot_merge(self):
         worktree = self.branch("issue-a")
@@ -2550,7 +2843,7 @@ if sys.argv[4:6] == ["item", "add"]:
         first.kill()
         first.wait(timeout=10)
         second = self.start_request(self.request(second_tree, skipCiRequest="Skip this test merge."))
-        self.assertIn("Waiting for", second.stderr.readline())
+        self.wait_for_output(second, "Waiting in the merge queue behind default:issue-a\n")
         (self.root / "issue-a.release").touch()
         first.communicate(timeout=10)
         stdout, stderr = second.communicate(timeout=10)
@@ -2667,14 +2960,13 @@ if sys.argv[4:6] == ["item", "add"]:
         main = self.run_request(winner)["mergedCommit"]
         probe = git_ops.rebase_probe
 
-        def under_lock(request):
-            with (self.repo / ".git/yinz-lifecycle/merge.lock").open() as lock:
-                self.assertFalse(git_ops.resources.try_lock(lock.fileno()))
+        def in_turn(request):
+            self.assertEqual(self.queued(), [request["issueKey"]])
             return probe(request)
 
         conflict = f"Issue {queued['expectedHead']} has rebase conflicts with local main {main}"
         names = r'''"base.txt", b'one\ntwo', b'one\rtwo', "sp ace.txt"'''
-        with mock.patch.object(git_ops, "rebase_probe", side_effect=under_lock) as observed:
+        with mock.patch.object(git_ops, "rebase_probe", side_effect=in_turn) as observed:
             failed = self.assert_before_slots_failure(queued, main, f"{conflict} in {names} (0 paths omitted)")
             observed.assert_called_once_with(queued)
 
@@ -2696,13 +2988,12 @@ if sys.argv[4:6] == ["item", "add"]:
             self.request(second, skipCiRequest=waiver), main, f"{conflict} in {names} (0 paths omitted)",
             {"status": "skipped", "command": git_ops.CI_COMMAND, "request": waiver})
 
-        # An independent writer can change main between inspect and the probe.
-        with mock.patch.object(git_ops, "rebase_probe", return_value={
-            "status": "conflicts", "main": self.git(self.repo, "rev-parse", "main^"), "paths": ["base.txt"],
-        }):
-            mismatch = self.assert_before_slots_failure(
-                self.request(second), main, "Local main changed during integration; rebase and verify a new attempt")
-            self.assertNotIn("conflicts with local main", mismatch["failure"])
+        # An independent writer can change main before the probe. Only a conflict with the current base counts.
+        stale = {"status": "conflicts", "main": self.git(self.repo, "rev-parse", "main^"), "paths": ["stale.txt"]}
+        retry = self.request(second)
+        with mock.patch.object(git_ops, "rebase_probe", side_effect=[stale, probe(retry)]) as observed:
+            self.assert_before_slots_failure(retry, main, f"{conflict} in {names} (0 paths omitted)")
+            self.assertEqual(observed.call_count, 2)
 
         with self.local_scheduler() as report:
             landed = git_ops.integrate(sibling)

@@ -90,7 +90,7 @@ function probeLine(probe: RebaseProbe) {
       probeConflictPaths(probe)
     }`;
   }
-  return `- rebase probe unavailable: ${probe.reason} (not a failure; the merge gate rebases under its lock)`;
+  return `- rebase probe unavailable: ${probe.reason} (not a failure; the merge rebases again before its gate)`;
 }
 
 type RunLine =

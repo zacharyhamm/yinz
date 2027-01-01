@@ -83,7 +83,7 @@ and follow [recovery](references/recovery.md#inspect-the-blocker).
 | `planning` | Draft the plan. One reviewer corrects it and selects checks. |
 | `approved` | Prepare the claimed worktree and branch. |
 | `implementing` | Commit, probe for conflicts, run technical and UX reviews, handle findings and verify. Adopted commits enter review directly. |
-| `ready` | Rebase onto local `main`, run the authorized gate and fast-forward under the repository lock. |
+| `ready` | Wait in the merge queue, rebase, run the authorized gate and fast-forward local `main`. |
 | `merged` | Record the outcome, file follow-ups and close the Agenda item. |
 | `done` | Present completion. Clean up only on request. |
 
@@ -170,7 +170,7 @@ runs approved checks at the reviewed commit. Reviewer checks are advisory.
   repeat approved checks at merge. Record the request. Use
   `--skip-ci-request TEXT` only for an explicit waiver for this merge.
   Never combine the two.
-- Outside locked integration a clean replay retains reviews but needs fresh
+- Outside integration a clean replay retains reviews but needs fresh
   verification and merge authorization. Conflict resolutions need review.
   For guarded legacy landings follow the [bootstrap procedure](../../../docs/ISSUE_LIFECYCLE.md#legacy-scoped-merge-bootstrap).
 

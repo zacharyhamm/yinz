@@ -773,7 +773,7 @@ export const behavior = {
     integrate: {
       kind: "action",
       description:
-        "Hold the repository merge lock across rebase, the selected merge gate, and local fast-forward",
+        "Wait in the merge queue, rebase, run the selected merge gate, and fast-forward local main in queue order",
       arguments: IntegrateArgs,
       execute: (args: z.infer<typeof IntegrateArgs>, context: Context) =>
         withIssue(context, async () => {

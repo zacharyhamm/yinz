@@ -597,9 +597,16 @@ print({json.dumps(support)!r})
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(f"{path}: verification", result.stderr)
                 self.assertEqual(len(self.calls()), dispatched)
+        for merge in ({"concurrentGates": 3}, {"concurrentGates": True}, {"gates": 1}, 2):
+            with self.subTest(merge=merge):
+                path = self.write_agent_config({"merge": merge})
+                result = self.launch("start")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"{path}: merge", result.stderr)
+                self.assertEqual(len(self.calls()), dispatched)
         self.write_agent_config({"agents": {}})
         result = self.launch("start")
-        self.assertIn("only optional 'agent' and 'verification'", result.stderr)
+        self.assertIn("only optional 'agent', 'merge' and 'verification'", result.stderr)
         self.assertEqual(len(self.calls()), dispatched)
 
     def test_drive_does_not_reread_new_issue_configuration(self):

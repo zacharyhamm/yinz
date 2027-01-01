@@ -72,7 +72,7 @@ def marker(work):
 
 
 def agenda(workspace, *args):
-    return json.loads(git_ops.command(["agenda", "--workspace", workspace, "--json", *args], Path.cwd())[1])
+    return json.loads(git_ops.agenda(["--workspace", workspace, "--json", *args], Path.cwd()))
 
 
 def unfinished_item(workspace, work, run=agenda):

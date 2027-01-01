@@ -159,11 +159,17 @@ class SwampFixture(unittest.TestCase):
         self.seed_issue()
 
     def install_workers(self):
-        self.stub("cargo", '''import json, os, pathlib, subprocess, sys
+        self.stub("cargo", '''import json, os, pathlib, subprocess, sys, time
 assert sys.argv[1:] == ["x", "ci", "check"], sys.argv
 head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
 with pathlib.Path(os.environ["YINZ_SMOKE_CARGO_LOG"]).open("a") as log:
     log.write(json.dumps({"args":sys.argv[1:],"head":head,"cwd":os.getcwd(),"stub":True}) + "\\n")
+# Gates that must overlap wait for each other, so a serialized merge fails here.
+together = int(os.environ.get("YINZ_SMOKE_CARGO_TOGETHER", "1"))
+deadline = time.monotonic() + 90
+while len(pathlib.Path(os.environ["YINZ_SMOKE_CARGO_LOG"]).read_text().splitlines()) < together:
+    assert time.monotonic() < deadline, "The other gate did not start"
+    time.sleep(0.05)
 print(">> ci phase format --check: passed")
 fail_once = os.environ.get("YINZ_SMOKE_CARGO_FAIL_ONCE")
 if fail_once and not pathlib.Path(fail_once).exists():
@@ -970,7 +976,7 @@ raise SystemExit(result.returncode)
         self.lifecycle("ready", {"commit": commit, "mergeRequest": request})
         return commit
 
-    def direct_through_reviews(self, name, findings=(), *, command=None, focused_request=None):
+    def direct_through_reviews(self, name, findings=(), *, command=None, focused_request=None, marker="marker.txt"):
         """Record triage through both reviews directly, without worker launches."""
         worktree = self.root / f"{name}-worktree"
         self.git(self.repo, "worktree", "add", "-b", f"{name}-issue", str(worktree))
@@ -978,9 +984,9 @@ raise SystemExit(result.returncode)
         self.lifecycle("triage", {"classification": "maintenance", "summary": "Add the smoke marker."})
         self.lifecycle("plan", {
             "summary": "Add the disposable fixture's marker.",
-            "steps": [{"id": "marker", "description": "Create marker.txt", "files": ["marker.txt"]}],
+            "steps": [{"id": "marker", "description": f"Create {marker}", "files": [marker]}],
             "testingStrategy": "Exercise launcher chaining with an explicit Cargo stub.",
-            "checks": [{"id": "marker", "command": command or ["grep", "-c", "smoke marker", "marker.txt"], "covers": ["marker"]}],
+            "checks": [{"id": "marker", "command": command or ["grep", "-c", "smoke marker", marker], "covers": ["marker"]}],
         })
         self.lifecycle("review-plan", {"planVersion": 1, "findings": []})
         if focused_request:
@@ -991,7 +997,7 @@ raise SystemExit(result.returncode)
         else:
             self.lifecycle("approve", {"planVersion": 1, "request": "Approve the disposable smoke fixture plan."})
         self.lifecycle("implement", {"worktree": str(worktree), "branch": f"{name}-issue"})
-        (worktree / "marker.txt").write_text("smoke marker\n")
+        (worktree / marker).write_text("smoke marker\n")
         self.git(worktree, "add", ".")
         self.git(worktree, "commit", "-m", "add smoke marker")
         commit = self.git(worktree, "rev-parse", "HEAD")
@@ -1036,7 +1042,6 @@ raise SystemExit(result.returncode)
         candidate_sources = (
             "scripts/issue-lifecycle", "scripts/issue_lifecycle/git_ops.py",
             "workflows/workflow-yinz-issue-merge.yaml", "extensions/behaviors/issue_lifecycle.ts",
-            "extensions/behaviors/merge_coordinator.ts",
         )
         for relative in candidate_sources:
             path = self.repo / relative
@@ -1446,6 +1451,41 @@ os.execv({agenda!r}, [{agenda!r}, *args])
         self.assertEqual(state["mergeAuthorization"]["request"], "Merge the disposable smoke fixture locally.")
         self.assertEqual(len(self.cargo_log.read_text().splitlines()), 1)
         self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), state["receipt"]["mergedCommit"])
+
+    def test_installed_merges_of_two_issues_test_at_once(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        base = self.git(self.repo, "rev-parse", "main")
+        commands = []
+        for name in ("first", "second"):
+            if commands:
+                captured = self.agenda("item", "add", "Add another smoke marker", "--note", self.issue_note)
+                self.item_id = captured["item"]["id"]
+                self.agenda("category", "assign", str(self.category_id), str(self.item_id))
+            self.direct_through_reviews(name, marker=f"{name}.txt")
+            authorize = json.loads(self.lifecycle("drive"))
+            self.assertEqual(authorize["decision"], "authorize_merge", authorize)
+            commands.append([
+                sys.executable, str(self.repo / "scripts/issue-lifecycle"), "--control", str(self.repo),
+                "--item", str(self.item_id), "ready", "--handoff", authorize["id"], "--request", "Merge both fixtures.",
+            ])
+
+        def merge(command):
+            return subprocess.run(command, cwd=self.repo, env={**self.env, "YINZ_SMOKE_CARGO_TOGETHER": "2"},
+                                  text=True, capture_output=True, timeout=240)
+
+        # Independent launchers and Swamp processes, as separate control panes run them.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(merge, commands))
+        # One merge's failure is usually explained by what the other one did.
+        output = "\n=====\n".join(result.stderr + result.stdout for result in results)
+        self.assertEqual([result.returncode for result in results], [0, 0], output)
+        for result in results:
+            self.assertEqual(json.loads(result.stdout)["decision"], "complete", output)
+        gates = [json.loads(line)["head"] for line in self.cargo_log.read_text().splitlines()]
+        # Each commit was tested once, on the exact history that it landed on.
+        self.assertEqual(self.git(self.repo, "rev-list", "--reverse", f"{base}..main").splitlines(), gates)
+        self.assertEqual(len(gates), 2)
 
     def test_installed_adopt_reviews_and_merges_existing_work(self):
         worktree = self.root / "finished-worktree"

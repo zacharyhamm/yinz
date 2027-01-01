@@ -667,3 +667,73 @@ Deno.test("a draft with wrong or leftover assets stays private", async () => {
     equal(calls.includes("edit"), false);
   }
 });
+
+/** A merge's place in the queue, held by the lifecycle's own Python code. */
+class QueuedMerge implements AsyncDisposable {
+  static #script = `
+import json, pathlib, sys
+sys.path.insert(0, sys.argv[1])
+import merge_queue
+directory = pathlib.Path(sys.argv[2])
+directory.mkdir(exist_ok=True)
+place = merge_queue.join(directory, {"label": sys.argv[3]})
+print("joined", flush=True)
+for line in sys.stdin:
+    print(json.dumps(place.ahead()), flush=True)
+place.leave()
+`;
+  readonly #child: Deno.ChildProcess;
+  readonly #lines: ReadableStreamDefaultReader<string>;
+  readonly #input: WritableStreamDefaultWriter<Uint8Array>;
+
+  private constructor(f: Fixture, label: string) {
+    const scripts = new URL(
+      "../../../scripts/issue_lifecycle",
+      import.meta.url,
+    );
+    this.#child = new Deno.Command("python3", {
+      args: [
+        ...["-B", "-c", QueuedMerge.#script, scripts.pathname],
+        ...[join(f.repo, ".git/yinz-lifecycle"), label],
+      ],
+      stdin: "piped",
+      stdout: "piped",
+    }).spawn();
+    this.#lines = this.#child.stdout.pipeThrough(new TextDecoderStream())
+      .getReader();
+    this.#input = this.#child.stdin.getWriter();
+  }
+  static async join(f: Fixture, label: string) {
+    const merge = new QueuedMerge(f, label);
+    equal((await merge.#lines.read()).value, "joined\n");
+    return merge;
+  }
+  async ahead() {
+    await this.#input.write(new TextEncoder().encode("\n"));
+    return JSON.parse((await this.#lines.read()).value!);
+  }
+  async [Symbol.asyncDispose]() {
+    await this.#input.close();
+    await this.#lines.cancel();
+    await this.#child.status;
+  }
+}
+
+Deno.test("a release takes its turn in the merge queue until it is tagged", async () => {
+  await using f = await Fixture.create();
+  const first = await QueuedMerge.join(f, "first");
+  const pinned = f.pin("stable");
+  pinned.catch(() => {});
+  await f.waiting.promise;
+  // Waiting for its turn, a release leaves the merge ahead free to land.
+  equal(await f.mergeIsBlocked(), false);
+  await using behind = await QueuedMerge.join(f, "behind");
+  const release = ["a release", null, null];
+  equal(await behind.ahead(), [["first", null, null], release]);
+  await first[Symbol.asyncDispose]();
+  await pinned;
+  equal(await f.mergeIsBlocked(), true);
+  equal(await behind.ahead(), [release]);
+  await f.tag();
+  equal(await behind.ahead(), []);
+});

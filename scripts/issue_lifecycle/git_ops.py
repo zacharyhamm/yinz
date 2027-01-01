@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Local Git integration for the issue lifecycle; one JSON request per process.
 
-The repository's common Git directory holds the merge lock and receipts, so
-every worktree shares merge serialization. A merge attempt holds the OS lock
-through rebase, CI, and fast-forward. Closeout uses only the worktree ownership
-guard and Git's native locks. No remote is consulted.
+The repository's common Git directory holds the merge queue, merge lock and
+receipts, so every worktree shares them. A merge attempt keeps its queue place
+through rebase, CI and fast-forward, and holds the OS lock only to land. Closeout
+uses only the worktree ownership guard and Git's native locks. No remote is consulted.
 """
 
 from __future__ import annotations
@@ -29,12 +29,13 @@ from datetime import datetime, timezone
 import uuid
 
 if __package__:
-    from . import resources
-    from .config import verification_settings as configured_verification
+    from . import merge_queue, resources
+    from .config import concurrent_gates, verification_settings as configured_verification
     from .workspace import agenda_workspace, local_environment
 else:  # Direct JSON-protocol entry point.
+    import merge_queue
     import resources
-    from config import verification_settings as configured_verification
+    from config import concurrent_gates, verification_settings as configured_verification
     from workspace import agenda_workspace, local_environment
 
 
@@ -44,6 +45,14 @@ class LifecycleError(Exception):
 
 class Cancelled(LifecycleError):
     """The caller cancelled the active operation."""
+
+
+class QueueTimeout(LifecycleError):
+    """The merge never got its turn, so the same attempt can run again."""
+
+
+class Superseded(LifecycleError):
+    """Main will not become the commit that this merge was rebased onto, so test it again."""
 
 
 class CloseoutRejected(LifecycleError):
@@ -83,10 +92,19 @@ def optional_lock_stage(request):
 
 
 _cancelled = False
+# Set while a cancelled merge restores its worktree, which must run to completion.
+_restoring = False
 _lock_fds = []
 _scoped_check_cancelled = None
 _scoped_command = None
 CI_COMMAND = ["cargo", "x", "ci", "check"]
+AGENDA_LOCK_SECONDS = 10
+QUEUE_WAIT_SECONDS = 14400
+QUEUE_POLL_SECONDS = 0.1
+# How often a running gate checks that its result can still count.
+GATE_WATCH_SECONDS = 1
+# Something other than the queue must be moving main after this many restarts.
+RESTART_LIMIT = 10
 # A hung plan check would otherwise hold the issue lock indefinitely.
 CHECK_TIMEOUT_SECONDS = 3600
 CI_LOG_NAME = "ci-check.log"
@@ -129,7 +147,7 @@ def cancel_on_signals():
 def check_cancelled():
     if _scoped_check_cancelled is not None:
         _scoped_check_cancelled()
-    if _cancelled:
+    if _cancelled and not _restoring:
         raise Cancelled("Operation cancelled; inspect the worktree before retrying")
 
 
@@ -248,12 +266,14 @@ def copy_output(source, log, log_errors):
         source.close()
 
 
-def wait_for_command(process, timeout=None):
-    """Wait for a command with inherited or separately drained output."""
+def wait_for_command(process, timeout=None, watch=None):
+    """Wait for a command with inherited or separately drained output. `watch` can raise to stop it."""
     deadline = None if timeout is None else time.monotonic() + timeout
     try:
         while True:
             check_cancelled()
+            if watch is not None:
+                watch()
             try:
                 return process.wait(timeout=0.1)
             except subprocess.TimeoutExpired:
@@ -264,11 +284,11 @@ def wait_for_command(process, timeout=None):
         raise
 
 
-def run_logged(args, cwd, log, *, timeout=None, require_complete_log=False):
+def run_logged(args, cwd, log, *, timeout=None, require_complete_log=False, watch=None):
     """Run a command, streaming its combined output to stderr and to log.
 
-    Returns the exit code. Cancellation stops the command's process group and
-    keeps the partial log.
+    Returns the exit code. Cancellation, or an error from `watch`, stops the
+    command's process group and keeps the partial log.
     """
     check_cancelled()
     with log.open("wb") as file:
@@ -286,7 +306,7 @@ def run_logged(args, cwd, log, *, timeout=None, require_complete_log=False):
         pump = threading.Thread(target=copy_output, args=(process.stdout, file, log_errors), daemon=True)
         pump.start()
         try:
-            wait_for_command(process, timeout)
+            wait_for_command(process, timeout, watch)
         finally:
             # A leftover descendant would hold the pipe, and with it the pump, open.
             try:
@@ -890,6 +910,21 @@ def digest_issue(workspace, item):
     return hashlib.sha256(encoded.encode()).hexdigest()
 
 
+def agenda(args, cwd):
+    """Run Agenda and return its output, waiting while another process uses its store.
+
+    Agenda itself refuses at once, before it reads or changes anything.
+    """
+    deadline = time.monotonic() + AGENDA_LOCK_SECONDS
+    while True:
+        try:
+            return command(["agenda", *args], cwd)[1]
+        except LifecycleError as error:
+            if "Cannot lock document" not in str(error) or time.monotonic() >= deadline:
+                raise
+        time.sleep(0.05)
+
+
 def agenda_blocker_message(repo, workspace, item_id):
     generic = "Agenda issue is blocked by unfinished prerequisites or open child tasks"
     deadline = time.monotonic() + 2
@@ -925,9 +960,7 @@ def check_issue(request, repo):
     item_id = request.get("agendaItemId")
     if isinstance(item_id, bool) or not isinstance(item_id, int) or item_id <= 0:
         raise LifecycleError("agendaItemId must be a positive integer")
-    _, output, _ = command(
-        ["agenda", "--workspace", workspace, "--json", "item", "show", str(item_id)], repo
-    )
+    output = agenda(["--workspace", workspace, "--json", "item", "show", str(item_id)], repo)
     try:
         document = json.loads(output)
         item = document["item"]
@@ -1245,6 +1278,10 @@ def receipt_action(request):
             return reconcile(repo, path)  # Check containment in local main.
     elif failed_only:
         return {"status": "missing", "attemptId": request["attemptId"]}
+    if merge_queue.dead_places(directory):
+        # A killed merge can leave this issue's worktree on its unlanded candidate.
+        with queue_lock(common, busy_stage):
+            clear_abandoned_places(directory)
     # Re-read under the lock before reporting absence or upgrading verified to merged.
     with merge_lock(common, busy_stage=busy_stage):
         if not path.is_file():
@@ -1252,9 +1289,14 @@ def receipt_action(request):
         return reconcile(repo, path)
 
 
-def check_verified_worktree(worktree, receipt):
+def current_branch(worktree):
+    """The checked-out branch, or an empty string on a detached HEAD."""
+    return git(worktree, "symbolic-ref", "--quiet", "--short", "HEAD", check=False)[1]
+
+
+def check_verified_worktree(worktree, receipt, *, detached=False):
     clean(worktree)
-    if git(worktree, "symbolic-ref", "--quiet", "--short", "HEAD")[1] != receipt["branch"]:
+    if current_branch(worktree) != ("" if detached else receipt["branch"]):
         raise LifecycleError("Issue worktree changed branches during integration")
     if git(worktree, "rev-parse", "HEAD")[1] != receipt["rebasedCommit"]:
         raise LifecycleError("Issue HEAD changed during integration")
@@ -1269,18 +1311,13 @@ def check_base(repo, receipt):
     require_same_base(git(repo, "rev-parse", "refs/heads/main")[1], receipt)
 
 
-def check_merge_probe(request, receipt):
-    probe = rebase_probe(request)
-    check_cancelled()
-    if probe["status"] != "conflicts":
-        return
-    require_same_base(probe["main"], receipt)
+def describe_conflict(probe, receipt):
     paths = ", ".join(
         path if path.startswith(("b'", 'b"')) else json.dumps(path, ensure_ascii=False)
         for path in probe["paths"]
     )
     location = f" in {paths}" if paths else ""
-    raise LifecycleError(
+    return (
         f"Issue {receipt['originalCommit']} has rebase conflicts with local main {probe['main']}"
         f"{location} ({probe.get('pathsTruncated', 0)} paths omitted)"
     )
@@ -1300,11 +1337,11 @@ def finish_merge(request, repo, worktree, path, receipt):
     return receipt
 
 
-def run_focused_gate(worktree, path, receipt):
+def run_focused_gate(worktree, path, receipt, *, detached, watch):
     ci = receipt["ci"]
     ci["status"] = "running"
     for index, check in enumerate(ci["checks"], 1):
-        check_verified_worktree(worktree, receipt)
+        check_verified_worktree(worktree, receipt, detached=detached)
         isolated_target(worktree)
         log = attempt_log(path).with_name(f"focused-check-{index}.log")
         argv = check["command"]
@@ -1314,22 +1351,399 @@ def run_focused_gate(worktree, path, receipt):
         try:
             print(f"$ {description}", file=sys.stderr, flush=True)
             outcome["exitCode"] = run_logged(
-                argv, worktree, log, timeout=CHECK_TIMEOUT_SECONDS, require_complete_log=True,
+                argv, worktree, log, timeout=CHECK_TIMEOUT_SECONDS, require_complete_log=True, watch=watch,
             )
             if outcome["exitCode"] != 0:
                 raise LifecycleError(f"exit {outcome['exitCode']}")
-            check_verified_worktree(worktree, receipt)
+            check_verified_worktree(worktree, receipt, detached=detached)
             isolated_target(worktree)
         except BaseException as error:
             outcome["failure"] = str(error) or type(error).__name__
             summary = f"{description} failed: {outcome['failure']}"
             ci.update(summary=summary, exitCode=outcome["exitCode"], log=str(log))
-            if isinstance(error, Cancelled):
+            if isinstance(error, (Cancelled, Superseded)):
                 raise
             if isinstance(error, (LifecycleError, OSError, subprocess.TimeoutExpired)):
                 raise LifecycleError(f"{summary}; log: {log}") from error
             raise
     ci["status"] = "passed"
+
+
+def queue_lock(common, busy_stage=None):
+    """Guard joining the queue and clearing abandoned places. Reading the queue needs no lock."""
+    return merge_lock(common, 60, name="merge-queue", label="merge queue", busy_stage=busy_stage)
+
+
+@contextmanager
+def restoring():
+    """Let worktree repairs finish even if the merge was cancelled."""
+    global _restoring
+    previous, _restoring = _restoring, True
+    try:
+        yield
+    finally:
+        _restoring = previous
+
+
+def put_back(worktree, receipt):
+    """Return a worktree from its candidate to the issue branch at the reviewed commit.
+
+    Git refuses if that would overwrite uncommitted changes. A commit made on a
+    detached candidate stays in the worktree's reflog.
+    """
+    if unfinished_operation(worktree) in ("rebase-merge", "rebase-apply"):
+        git(worktree, "rebase", "--abort")
+    if not current_branch(worktree):
+        git(worktree, "switch", "--no-guess", receipt["branch"])
+    elif git(worktree, "rev-parse", "HEAD")[1] == receipt.get("rebasedCommit"):
+        git(worktree, "reset", "--keep", receipt["originalCommit"])
+    check_verified_worktree(worktree, {**receipt, "rebasedCommit": receipt["originalCommit"]})
+
+
+def attach_branch(worktree, receipt):
+    """Move the issue branch from the reviewed commit to the candidate its worktree has checked out."""
+    ref = f"refs/heads/{receipt['branch']}"
+    # Fails if anything else moved the branch.
+    git(worktree, "update-ref", ref, receipt["rebasedCommit"], receipt["originalCommit"])
+    git(worktree, "symbolic-ref", "HEAD", ref)
+
+
+def clear_abandoned_places(directory):
+    """Forget merges whose processes died. The caller holds the queue lock.
+
+    A merge that died while stacked left its worktree detached on a candidate
+    that may never land. Its branch still names the reviewed commit.
+    """
+    for details in merge_queue.abandoned(directory):
+        try:
+            worktree = Path(details["worktree"]) if details.get("worktree") else None
+            if worktree is not None and worktree.is_dir() and not current_branch(worktree):
+                # Someone may have changed files or continued a rebase since the merge died.
+                clean(worktree)
+                put_back(worktree, details)
+                print(f"Returned {worktree} to {details['branch']} after its merge died", file=sys.stderr, flush=True)
+        except Cancelled:
+            raise
+        except (LifecycleError, OSError) as error:
+            print(f"Cannot restore {details['worktree']} after its merge died: {error}", file=sys.stderr, flush=True)
+
+
+class QueuedMerge:
+    """One merge attempt: wait for a turn, test a candidate and land it in queue order.
+
+    The first merge in the queue rebases its issue branch onto main. The second
+    can test at the same time, on the first one's candidate. It is then stacked:
+    its worktree has a detached HEAD, because an issue branch must never contain
+    another issue's unlanded commits. If the first merge doesn't land, the
+    second one's result means nothing, so it starts again from the reviewed commit.
+    """
+
+    def __init__(self, request, repo, common, path, state, place, *, skip, focused):
+        self.request, self.repo, self.common, self.path, self.place = request, repo, common, path, place
+        self.skip, self.focused = skip, focused
+        self.worktree = Path(state["worktree"])
+        self.gates = 1 if skip else concurrent_gates(repo)
+        self.base = state["main"]
+        self.stacked = False
+        # A candidate this branch conflicts with. Wait to see whether it lands.
+        self.unusable = None
+        # The worktree may differ from the reviewed commit.
+        self.moved = False
+        # From rebase to gate result, an interruption fails the attempt.
+        self.testing = False
+        self.restarts = []
+        self.result = {
+            "attemptId": request["attemptId"],
+            "issueKey": text_field(request, "issueKey"),
+            "issueDigest": text_field(request, "issueDigest"),
+            "agendaWorkspace": text_field(request, "agendaWorkspace"),
+            "agendaItemId": request.get("agendaItemId"),
+            "worktree": str(self.worktree),
+            "branch": request["expectedBranch"],
+            "baseCommit": self.base,
+            "originalCommit": request["expectedHead"],
+            "rebasedCommit": None,
+            "ci": self.new_ci(),
+        }
+        if history := previous_attempts(path.parent, self.result["issueKey"], request["attemptId"]):
+            self.result["previousAttempts"] = history
+
+    def new_ci(self):
+        if self.focused:
+            return {"mode": "focused", "status": "not_run", **self.focused, "outcomes": []}
+        if self.skip:
+            return {"status": "skipped", "command": CI_COMMAND, "request": self.skip}
+        return {"status": "not_run", "command": CI_COMMAND}
+
+    def run(self):
+        while True:
+            self.base, self.stacked = self.wait_for_base()
+            if self.path.exists():
+                # Another process finished this attempt first.
+                return resume_attempt(self.request, self.repo, self.common, self.path, self.skip, self.focused)
+            try:
+                try:
+                    if self.test():
+                        return self.land()
+                except Superseded as reason:
+                    self.restart(reason)
+            except BaseException as error:
+                self.fail(error)
+                raise
+
+    def main(self):
+        return git(self.repo, "rev-parse", "refs/heads/main")[1]
+
+    def next_base(self):
+        """The commit to test on now and whether it is a candidate, or None while this merge must wait."""
+        ahead = self.place.ahead()
+        if not ahead:
+            return self.main(), False
+        candidate = ahead[-1].candidate
+        # Never stack on another process running this same attempt.
+        if (len(ahead) < self.gates and candidate and candidate != self.unusable
+                and all(place.worktree != str(self.worktree) for place in ahead)):
+            return candidate, True
+        return None
+
+    def wait_for_base(self):
+        deadline = time.monotonic() + QUEUE_WAIT_SECONDS
+        shown = None
+        while (turn := self.next_base()) is None:
+            check_cancelled()
+            if time.monotonic() >= deadline:
+                raise QueueTimeout("Timed out waiting in the merge queue; retry later")
+            shown = self.show_wait("Waiting in the merge queue", shown)
+            time.sleep(QUEUE_POLL_SECONDS)
+        return turn
+
+    def show_wait(self, message, shown):
+        names = ", ".join(place.label for place in self.place.ahead())
+        if names and names != shown:
+            print(f"{message} behind {names}", file=sys.stderr, flush=True)
+        return names
+
+    def base_landed(self):
+        """True once main is this candidate's base, False while the merge ahead can still land it."""
+        ahead = self.place.ahead()
+        # Read main second: a merge advances main before it gives up its place.
+        if ahead and ahead[-1].candidate == self.base:
+            return False
+        if self.main() == self.base:
+            return True
+        raise Superseded("the merge ahead did not land" if self.stacked else "local main changed")
+
+    def test(self):
+        """Run the gate on a candidate. False means that the queue must be read again first."""
+        request, repo, worktree, result = self.request, self.repo, self.worktree, self.result
+        result.update(baseCommit=self.base, rebasedCommit=None)
+        state = inspect(request)
+        if state["branch"] != result["branch"] or state["head"] != result["originalCommit"]:
+            raise LifecycleError("Issue branch or HEAD differs from the reviewed commit")
+        isolated_target(worktree)
+        clean(worktree)
+        main_worktree(repo)
+        check_issue(request, repo)
+        # Another issue may have landed since verification. Check before reserving slots.
+        if configured_verification(repo)["rebaseProbe"]:
+            probe = rebase_probe({**request, "onto": self.base} if self.stacked else request)
+            check_cancelled()
+            if probe["status"] == "conflicts":
+                if self.stacked:
+                    return self.wait_out_conflict()
+                if probe["main"] != self.base:
+                    return False
+                raise LifecycleError(describe_conflict(probe, result))
+        # Wait for slots before the rebase, so cancelling the wait changes nothing.
+        with nullcontext() if self.skip else resources.scheduled("merge", check_cancelled, _lock_fds):
+            # Any of these may change while the merge waits.
+            if self.next_base() != (self.base, self.stacked):
+                return False
+            check_issue(request, repo)
+            check_verified_worktree(worktree, {**result, "rebasedCommit": result["originalCommit"]})
+            check_cancelled()
+            self.testing = self.moved = True
+            if not self.rebase():
+                return self.wait_out_conflict()
+            check_verified_worktree(worktree, result, detached=self.stacked)
+            isolated_target(worktree)
+            self.place.publish(result["rebasedCommit"])
+            failure = self.run_gate()
+        self.testing = False
+        if failure is None:
+            # Only preserve reusable verification for the commit and clean
+            # worktree that were checked, including changes made by CI itself.
+            check_verified_worktree(worktree, result, detached=self.stacked)
+        shown = None
+        while not self.base_landed():
+            check_cancelled()
+            shown = self.show_wait(f"Gate {'failed' if failure else 'passed'}; waiting", shown)
+            time.sleep(QUEUE_POLL_SECONDS)
+        if failure is not None:
+            raise failure
+        return True
+
+    def wait_out_conflict(self):
+        """A conflict with a candidate matters only if that candidate lands."""
+        print(f"{self.result['branch']} conflicts with the merge ahead; waiting to see whether that lands",
+              file=sys.stderr, flush=True)
+        self.unusable = self.base
+        if self.moved:
+            put_back(self.worktree, self.result)
+        self.testing = self.moved = False
+        return False
+
+    def rebase(self):
+        """Rebase onto the base. False means that a stacked rebase failed or left nothing to land."""
+        worktree, result = self.worktree, self.result
+        if self.stacked:
+            git(worktree, "switch", "--detach", result["originalCommit"])
+        try:
+            git(worktree, "rebase", "--no-autostash", self.base)
+        except Cancelled:
+            raise
+        except LifecycleError as error:
+            if not self.stacked:
+                raise  # Keep the conflict in the worktree for repair.
+            print(error, file=sys.stderr, flush=True)
+            return False
+        result["rebasedCommit"] = git(worktree, "rev-parse", "HEAD")[1]
+        if result["rebasedCommit"] != self.base:
+            return True
+        if self.stacked:
+            return False
+        raise LifecycleError("The issue branch has no changes beyond local main")
+
+    def run_gate(self):
+        """Return the gate's failure instead of raising it: it counts only if the base lands."""
+        ci = self.result["ci"]
+        next_check = 0
+
+        def watch():
+            nonlocal next_check
+            if time.monotonic() >= next_check:
+                self.base_landed()
+                next_check = time.monotonic() + GATE_WATCH_SECONDS
+
+        try:
+            if self.focused:
+                run_focused_gate(self.worktree, self.path, self.result, detached=self.stacked, watch=watch)
+            elif not self.skip:
+                log = attempt_log(self.path)
+                ci.update(status="running", log=str(log))
+                code = None
+                try:
+                    code = run_logged(CI_COMMAND, self.worktree, log, watch=watch)
+                finally:
+                    # Record what the log shows even when the gate was interrupted.
+                    ci.update(summarize_ci_log(log, code))
+                    annotate_recurrence(ci, self.path.parent, self.request["attemptId"])
+                if code:
+                    raise LifecycleError(f"{' '.join(CI_COMMAND)} failed: {ci['summary']}; log: {log}")
+                ci["status"] = "passed"
+        except (Cancelled, Superseded):
+            raise
+        except (LifecycleError, OSError) as error:
+            ci["status"] = "failed"
+            return error
+        return None
+
+    def land(self):
+        """Fast-forward main to the tested candidate, in the only step that needs the merge lock."""
+        with merge_lock(self.common) as directory:
+            require_unfenced(directory, self.request)
+            if self.main() != self.base:
+                raise Superseded("local main changed")
+            check_verified_worktree(self.worktree, self.result, detached=self.stacked)
+            if self.focused:
+                check_cancelled()
+                validate_receipt({**self.result, "status": "verified"})
+            if self.stacked:
+                attach_branch(self.worktree, self.result)
+                self.stacked = False
+            self.result["status"] = "verified"
+            save_receipt(self.path, self.result)
+            return finish_merge(self.request, self.repo, self.worktree, self.path, self.result)
+
+    def restart(self, reason):
+        """Discard this round's result and return to the reviewed commit."""
+        self.place.publish(None)
+        self.testing = False
+        ci = self.result["ci"]
+        self.restarts.append({
+            "at": now(), "reason": str(reason), "baseCommit": self.base,
+            "rebasedCommit": self.result["rebasedCommit"],
+            "ci": {**{key: ci[key] for key in ("status", "summary") if key in ci},
+                   **({"status": "stopped"} if ci["status"] == "running" else {})},
+        })
+        print(f"Restarting the merge: {reason}", file=sys.stderr, flush=True)
+        if self.moved:
+            put_back(self.worktree, self.result)
+            self.moved = False
+        logs = self.path.with_suffix("")
+        if logs.exists():
+            logs.rename(logs.with_name(f"{logs.name}-restart-{len(self.restarts)}"))
+        self.result.update(rebasedCommit=None, ci=self.new_ci(), restarts=self.restarts)
+        if len(self.restarts) >= RESTART_LIMIT:
+            raise LifecycleError(f"The merge restarted {RESTART_LIMIT} times because {reason}")
+
+    def fail(self, error):
+        """Record a failed attempt and leave its worktree ready for repair."""
+        # A verified receipt is the write-ahead record for an interrupted
+        # merge. Keep it so receipt reconciliation can determine the result.
+        if self.result.get("status") in ("verified", "merged"):
+            return
+        # The merge behind can stop its gate right away.
+        self.place.publish(None)
+        retry = isinstance(error, Cancelled) and not self.testing
+        try:
+            with restoring():
+                # A branch based on main keeps its rebase for the repair worker.
+                if self.moved and (retry or self.stacked):
+                    result = self.result
+                    landed = git(self.repo, "merge-base", "--is-ancestor", self.base, "refs/heads/main", check=False)[0] == 0
+                    if (landed and not retry and result["rebasedCommit"]
+                            and git(self.worktree, "rev-parse", "HEAD")[1] == result["rebasedCommit"]):
+                        attach_branch(self.worktree, result)
+                    else:
+                        put_back(self.worktree, result)
+        except (LifecycleError, OSError) as problem:
+            print(f"Cannot return {self.worktree} to {self.result['branch']}: {problem}", file=sys.stderr, flush=True)
+        if retry:
+            return  # Nothing changed, so the same attempt can run again.
+        ci = self.result["ci"]
+        if ci["status"] == "running" or (self.focused and ci["status"] == "passed"):
+            ci["status"] = "failed"
+        # The lifecycle rejects an empty failure, which would drop this evidence.
+        self.result.update(status="failed", failure=str(error) or type(error).__name__)
+        save_receipt(self.path, self.result)
+
+
+def resume_attempt(request, repo, common, path, skip, focused):
+    """Return an attempt that already landed, finish one that was verified, or refuse a failed one."""
+    with merge_lock(common):
+        previous = reconcile(repo, path)
+        worktree = Path(inspect(request)["worktree"])
+        identity = {
+            "issueKey": text_field(request, "issueKey"),
+            "issueDigest": text_field(request, "issueDigest"),
+            "worktree": str(worktree),
+            "branch": request["expectedBranch"],
+            "originalCommit": request["expectedHead"],
+        }
+        if any(previous.get(key) != value for key, value in identity.items()):
+            raise LifecycleError("Merge attempt belongs to different issue, worktree, or commit")
+        previous_ci = previous.get("ci", {})
+        if previous_ci.get("mode") == "focused":
+            if focused_spec(previous_ci) != focused:
+                raise LifecycleError("Focused verification changed for this merge attempt")
+        elif focused or previous_ci.get("request") != skip:
+            raise LifecycleError("The explicit CI skip request changed for this merge attempt")
+        if previous["status"] == "merged":
+            return previous
+        if previous["status"] == "failed":
+            raise LifecycleError("This attempt failed; repair the issue and create a new attempt")
+        return finish_merge(request, repo, worktree, path, previous)
 
 
 def integrate(request):
@@ -1345,117 +1759,26 @@ def integrate(request):
     focused = focused_spec(request["focusedGate"]) if "focusedGate" in request else None
     if focused and skip:
         raise LifecycleError("A focused merge cannot use a CI waiver")
-    with merge_lock(common) as directory:
-        require_unfenced(directory, request)
-        path = attempt_path(directory, request)
-        state = inspect(request)
-        worktree = Path(state["worktree"])
-        assert_owner(read_owners(directory), text_field(request, "issueKey"), str(worktree), branch)
-        if path.exists():
-            previous = reconcile(repo, path)
-            identity = {
-                "issueKey": text_field(request, "issueKey"),
-                "issueDigest": text_field(request, "issueDigest"),
-                "worktree": str(worktree),
-                "branch": branch,
-                "originalCommit": expected,
-            }
-            if any(previous.get(key) != value for key, value in identity.items()):
-                raise LifecycleError("Merge attempt belongs to different issue, worktree, or commit")
-            previous_ci = previous.get("ci", {})
-            if previous_ci.get("mode") == "focused":
-                if focused_spec(previous_ci) != focused:
-                    raise LifecycleError("Focused verification changed for this merge attempt")
-            elif focused or previous_ci.get("request") != skip:
-                raise LifecycleError("The explicit CI skip request changed for this merge attempt")
-            if previous["status"] == "merged":
-                return previous
-            if previous["status"] == "failed":
-                raise LifecycleError("This attempt failed; repair the issue and create a new attempt")
-            return finish_merge(request, repo, worktree, path, previous)
-        result = {
-            "attemptId": request["attemptId"],
-            "issueKey": text_field(request, "issueKey"),
-            "issueDigest": text_field(request, "issueDigest"),
-            "agendaWorkspace": text_field(request, "agendaWorkspace"),
-            "agendaItemId": request.get("agendaItemId"),
-            "worktree": str(worktree),
-            "branch": branch,
-            "baseCommit": state["main"],
-            "originalCommit": expected,
-            "rebasedCommit": None,
-            "ci": {"status": "skipped" if skip else "not_run", "command": CI_COMMAND},
-        }
-        if skip:
-            result["ci"]["request"] = skip
-        if focused:
-            result["ci"] = {"mode": "focused", "status": "not_run", **focused, "outcomes": []}
-        history = previous_attempts(path.parent, result["issueKey"], request["attemptId"])
-        if history:
-            result["previousAttempts"] = history
-        rebasing = False
-        try:
-            if state["branch"] != branch or state["head"] != expected:
-                raise LifecycleError("Issue branch or HEAD differs from the reviewed commit")
-            isolated_target(worktree)
-            clean(worktree)
-            main_worktree(repo)
-            check_issue(request, repo)
-            # Another issue may have landed since verification. Check before reserving slots.
-            if configured_verification(repo)["rebaseProbe"]:
-                check_merge_probe(request, result)
-            # Wait for slots before the rebase, so cancelling the wait changes nothing.
-            with nullcontext() if skip else resources.scheduled("merge", check_cancelled, _lock_fds):
-                # Any of these may change while the merge waits.
-                check_issue(request, repo)
-                check_base(repo, result)
-                check_verified_worktree(worktree, {**result, "rebasedCommit": expected})
-                check_cancelled()
-                rebasing = True
-                git(worktree, "rebase", "--no-autostash", result["baseCommit"])
-                result["rebasedCommit"] = git(worktree, "rev-parse", "HEAD")[1]
-                if result["rebasedCommit"] == result["baseCommit"]:
-                    raise LifecycleError("The issue branch has no changes beyond local main")
-                check_verified_worktree(worktree, result)
-                isolated_target(worktree)
-                if focused:
-                    run_focused_gate(worktree, path, result)
-                elif not skip:
-                    log = attempt_log(path)
-                    result["ci"].update(status="running", log=str(log))
-                    code = None
-                    try:
-                        code = run_logged(CI_COMMAND, worktree, log)
-                    finally:
-                        # Record what the log shows even when the gate was interrupted.
-                        result["ci"].update(summarize_ci_log(log, code))
-                        annotate_recurrence(result["ci"], path.parent, request["attemptId"])
-                    if code:
-                        raise LifecycleError(f"{' '.join(CI_COMMAND)} failed: {result['ci']['summary']}; log: {log}")
-                    result["ci"]["status"] = "passed"
-            # Only preserve reusable verification for the commit and clean
-            # worktree that were checked, including changes made by CI itself.
-            check_verified_worktree(worktree, result)
-            if focused:
-                check_cancelled()
-                validate_receipt({**result, "status": "verified"})
-            result["status"] = "verified"
-            save_receipt(path, result)
-            return finish_merge(request, repo, worktree, path, result)
-        except BaseException as error:
-            if isinstance(error, Cancelled) and not rebasing:
-                raise  # Nothing changed, so the same attempt can run again.
-            # A verified receipt is the write-ahead record for an interrupted
-            # merge. Keep it so receipt reconciliation can determine the result.
-            if result.get("status") not in ("verified", "merged"):
-                if result["ci"]["status"] == "running" or (
-                    focused and result["ci"]["status"] == "passed"
-                ):
-                    result["ci"]["status"] = "failed"
-                # The lifecycle rejects an empty failure, which would drop this evidence.
-                result.update(status="failed", failure=str(error) or type(error).__name__)
-                save_receipt(path, result)
-            raise
+    directory = common / "yinz-lifecycle"
+    directory.mkdir(exist_ok=True)
+    require_unfenced(directory, request)
+    path = attempt_path(directory, request)
+    state = inspect(request)
+    assert_owner(read_owners(directory), text_field(request, "issueKey"), state["worktree"], branch)
+    if path.exists():
+        return resume_attempt(request, repo, common, path, skip, focused)
+    with queue_lock(common):
+        clear_abandoned_places(directory)
+        place = merge_queue.join(directory, {
+            "label": request["issueKey"], "worktree": state["worktree"], "branch": branch, "originalCommit": expected,
+        })
+    # Commands inherit the place, so a killed merge keeps it until its gate has stopped.
+    _lock_fds.append(place.fd)
+    try:
+        return QueuedMerge(request, repo, common, path, inspect(request), place, skip=skip, focused=focused).run()
+    finally:
+        _lock_fds.remove(place.fd)
+        place.leave()
 
 
 def worktree_matches(worktree, branch, head):
@@ -1686,9 +2009,10 @@ def rebase_probe(request):
     main commit are replayed one by one with merge-tree onto unreachable
     commit-tree objects. Conflicting paths come from the first commit that
     conflicts. Read-only apart from unreachable objects: it takes no lock and
-    touches no worktree, index or ref. Any result other than a resolved main
+    touches no worktree, index or ref. `onto` replaces main with the candidate of
+    the merge ahead in the queue. Any result other than a resolved main
     hash and a completed replay is "unavailable", including a branch with merge
-    commits, which is not a failure; the merge gate's rebase under the lock
+    commits, which is not a failure; the merge's own rebase
     stays authoritative.
     """
     repo, _ = canonical_repo(text_field(request, "repoPath"))
@@ -1697,7 +2021,8 @@ def rebase_probe(request):
         raise LifecycleError("expectedHead must be a full commit hash")
     if git(repo, "cat-file", "-e", f"{head}^{{commit}}", check=False)[0]:
         raise LifecycleError("expectedHead is not a commit in this repository")
-    code, main, err = git(repo, "rev-parse", "--verify", "--quiet", "refs/heads/main^{commit}", check=False)
+    onto = request.get("onto", "refs/heads/main")
+    code, main, err = git(repo, "rev-parse", "--verify", "--quiet", f"{onto}^{{commit}}", check=False)
     if code or not re.fullmatch(OBJECT_ID, main):
         detail = (err or main or f"exit {code}").strip()
         return {"status": "unavailable", "reason": f"local main is not a commit: {detail}"[:400]}

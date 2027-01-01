@@ -1,5 +1,5 @@
 /** Version, build, tag and publish a Yinz release without GitHub's runners. @module */
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "npm:zod@4.6.7";
 
@@ -333,10 +333,80 @@ function localMain(c: Context) {
 }
 
 let mergeLock: Deno.FsFile | undefined;
+let mergePlace: { file: Deno.FsFile; path: string } | undefined;
+
+async function lockFile(c: Context, path: string, waiting?: () => void) {
+  const file = await Deno.open(path, { create: true, write: true });
+  try {
+    while (!await file.tryLock(true)) {
+      waiting?.();
+      waiting = undefined;
+      // Queued merges poll this often too.
+      await sleep(50, undefined, { signal: c.signal });
+    }
+  } catch (error) {
+    file.close();
+    throw error;
+  }
+  return file;
+}
+
+const isPlace = (name: string) => name.endsWith(".place");
+
+/** Whether a place's owner is still running, as scripts/issue_lifecycle/merge_queue.py decides it. */
+async function isLive(path: string) {
+  try {
+    using file = await Deno.open(path);
+    return !await file.tryLock(false);
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return false;
+    throw error;
+  }
+}
+
 /**
- * Wait for the lock that the issue lifecycle holds while it rebases onto and
- * advances main. Swamp runs a workflow's steps in one process, so pin takes the
- * lock and tag releases it. A run that fails in between releases it by exiting.
+ * Take the last place in the merge queue. Merges behind it wait, because a
+ * release never offers them a candidate to test on.
+ */
+async function joinMergeQueue(c: Context, directory: string) {
+  const queue = join(directory, "merge-queue");
+  await Deno.mkdir(queue, { recursive: true });
+  using _joining = await lockFile(c, join(directory, "merge-queue.lock"));
+  let last = 0;
+  for await (const { name } of Deno.readDir(queue)) {
+    if (isPlace(name)) last = Math.max(last, parseInt(name));
+  }
+  const path = join(queue, `${String(last + 1).padStart(12, "0")}.place`);
+  const hidden = `${path}.new`;
+  const file = await lockFile(c, hidden);
+  await file.truncate();
+  await file.write(new TextEncoder().encode('{"label": "a release"}'));
+  // The place appears complete and already locked.
+  await Deno.rename(hidden, path);
+  return { file, path };
+}
+
+/** Wait until every merge that joined the queue earlier has landed or left. */
+async function reachFront(c: Context, path: string, waiting: () => void) {
+  const queue = dirname(path);
+  let notify: (() => void) | undefined = waiting;
+  while (true) {
+    const names = (await Array.fromAsync(Deno.readDir(queue)))
+      .map((entry) => entry.name)
+      .filter((name) => isPlace(name) && name < basename(path));
+    const live = await Promise.all(names.map((n) => isLive(join(queue, n))));
+    if (!live.includes(true)) return;
+    notify?.();
+    notify = undefined;
+    await sleep(50, undefined, { signal: c.signal });
+  }
+}
+
+/**
+ * Wait for earlier local merges, then hold the lock that the issue lifecycle
+ * needs to advance main. Swamp runs a workflow's steps in one process, so pin
+ * takes the lock and tag releases it. A run that fails in between releases it
+ * by exiting.
  */
 async function takeMergeLock(c: Context) {
   if (mergeLock) return;
@@ -345,28 +415,31 @@ async function takeMergeLock(c: Context) {
   ]);
   const directory = join(common, "yinz-lifecycle");
   await Deno.mkdir(directory, { recursive: true });
-  const file = await Deno.open(join(directory, "merge.lock"), {
-    create: true,
-    write: true,
-  });
+  const waiting = () =>
+    c.logger.info("Waiting for a local merge to finish", {});
   try {
-    let waiting = false;
-    while (!await file.tryLock(true)) {
-      if (!waiting) c.logger.info("Waiting for a local merge to finish", {});
-      waiting = true;
-      // Queued merges poll this often too.
-      await sleep(50, undefined, { signal: c.signal });
-    }
+    mergePlace = await joinMergeQueue(c, directory);
+    await reachFront(c, mergePlace.path, waiting);
+    mergeLock = await lockFile(c, join(directory, "merge.lock"), waiting);
   } catch (error) {
-    file.close();
+    releaseMergeLock();
     throw error;
   }
-  mergeLock = file;
 }
 
 export function releaseMergeLock() {
   mergeLock?.close();
   mergeLock = undefined;
+  if (!mergePlace) return;
+  try {
+    Deno.removeSync(mergePlace.path);
+  } catch (error) {
+    // An unlocked place no longer counts, so a leftover file does no harm.
+    if (!(error instanceof Deno.errors.NotFound)) throw error;
+  } finally {
+    mergePlace.file.close();
+    mergePlace = undefined;
+  }
 }
 
 /** Local commits are pushed with the tag, so origin's main can't have others. */

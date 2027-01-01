@@ -19,7 +19,8 @@ tests need `git daemon`. Linux update tests need `strip`.
 - **For local merges**, rebase onto current local `main`, pass `cargo x ci check`
   on that commit, then fast-forward `main`. Skip CI only at the user's explicit
   request for that merge. Record the request. The [lifecycle](docs/ISSUE_LIFECYCLE.md#parallel-development-and-serialized-integration)
-  holds the repository merge lock throughout.
+  may test a merge on the one ahead of it. Every commit must still pass on the
+  exact base it lands on.
 
 ```sh
 cargo x build

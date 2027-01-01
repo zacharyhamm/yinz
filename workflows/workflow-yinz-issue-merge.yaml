@@ -1,6 +1,6 @@
 id: 4c56fcc7-8291-4671-9783-c54a3348ca30
 name: yinz-issue-merge
-description: Serialize local rebase, the selected merge gate and fast-forward through the shared merge coordinator.
+description: Wait in the repository's merge queue, run the selected merge gate on the rebased commit and fast-forward local main.
 tags: {}
 inputs:
   type: object
@@ -18,12 +18,9 @@ jobs:
       - name: rebase-check-merge
         task:
           type: behavior
-          behaviorType: "@yinz/merge-coordinator"
-          behaviorName: yinz-main-merge
-          globalArgs: {}
+          behavior: ${{ inputs.issueName }}
           methodName: integrate
           inputs:
-            issueName: ${{ inputs.issueName }}
             skipCiRequest: ${{ inputs.skipCiRequest }}
         dependsOn: []
         weight: 0

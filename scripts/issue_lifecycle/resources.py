@@ -15,7 +15,7 @@ import uuid
 DIRECTORY = Path(f"/tmp/yinz-lifecycle-resources-{os.getuid()}")
 ACTIVE = "YINZ_LIFECYCLE_RESOURCE_ACTIVE"
 WEIGHTS = {"development": 250, "merge": 1000}
-# A merge drains while holding the repository merge lock, so one stuck command must not stop every merge.
+# Later merges wait for a draining one, so one stuck command must not stop them all.
 DRAIN_SECONDS = 1800
 
 
@@ -90,7 +90,17 @@ def reserve(kind, stack, check_cancelled):
     extra = (lock_file("1.lock"), lock_file("2.lock"))
     if kind == "merge":
         deadline = time.monotonic() + DRAIN_SECONDS
-        held, busy = [], []
+        # Two merges can test at once. The first drains development work, the second has its own slot.
+        first, second = lock_file("gate.lock"), lock_file("second-gate.lock")
+        while not try_lock(first):
+            if try_lock(second):
+                return [second]
+            if time.monotonic() >= deadline:
+                busy = ["gate.lock", "second-gate.lock"]
+                report(resourceClass=kind, phase="timeout", busy=busy, holders=holders(busy))
+                return []
+            wait()
+        held, busy = [first], []
         for name, fd in zip(("merge.lock", "1.lock", "2.lock"), (intent, *extra)):
             while not (locked := try_lock(fd)) and time.monotonic() < deadline:
                 wait()

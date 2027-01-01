@@ -115,12 +115,15 @@ A server that omits the field is too old for plugin workers. If the provider
 rejects the model or effort, the task error includes Yinz's message.
 
 The Git helper reads `verification` from the same file before fresh technical
-review, conflict repair, verification and a new locked merge attempt.
+review, conflict repair, verification and a new merge attempt.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `baselineChecks` | `format` (`cargo x format --check`), `dependency-boundaries` (`cargo x test -p xtask --no-tests=warn -E 'test(=metadata::tests::current_workspace_respects_dependency_boundaries)'`), `lint` (`cargo x lint`) | Up to 16 `{id, command}` argv checks; `[]` opts out. |
-| `rebaseProbe` | `true` | Check local `main` [before fresh technical review and on eligible repair](#pre-review-conflict-check), during verification and under the merge lock before reserving build slots. Set to `false` to disable these probes. The locked rebase still runs. |
+| `rebaseProbe` | `true` | Check local `main` [before fresh technical review and on eligible repair](#pre-review-conflict-check), during verification and in the merge queue before reserving build slots. Set to `false` to disable these probes. The merge still rebases. |
+
+`merge.concurrentGates` sets how many [queued merges](#parallel-development-and-serialized-integration)
+test at once, 1 or 2. The default is 2. Use 1 if two gates overload the host.
 
 The boundary check tolerates no matches on older branches. The rebased gate
 still checks dependencies.
@@ -640,7 +643,7 @@ local `main` or an explicit rebase request in the repair reason.
 **Check freshness.** A new plan, adoption, review, repair, refresh or rollback
 to `review_ux` or earlier invalidates verification. Rolling back just `ready`
 retains it for an unchanged commit. [Integration](#parallel-development-and-serialized-integration)
-probes again under the lock because `main` may move. The actual rebase decides.
+probes again because `main` may move. The actual rebase decides.
 
 ## Development checks and the merge gate
 
@@ -697,6 +700,7 @@ Each attempt retains evidence in the shared Git directory:
 | `yinz-lifecycle/merges/<attemptId>.json` | Receipt with status, commits, CI result and failure. |
 | `yinz-lifecycle/merges/<attemptId>/ci-check.log` | Complete CI stdout/stderr, surviving terminal and Swamp output. |
 | `yinz-lifecycle/merges/<attemptId>/focused-check-<n>.log` | Output of the nth approved check at the receipt's rebased commit. |
+| `yinz-lifecycle/merges/<attemptId>-restart-<n>/` | Logs of the nth discarded gate. |
 
 A probe conflict leaves no gate log. The receipt names both commits and up
 to 100 paths from the first conflict, plus the omitted count. Unusual names
@@ -708,7 +712,8 @@ Output also streams to Swamp `merge-log-<attemptId>`. Read the receipt's
 `failedTestsTruncated` flags omissions. Missing phase markers never mean
 success. Interruption leaves partial logs and a null exit code.
 
-`previousAttempts` lists prior failures. `ci.recurringTests` identifies
+`restarts` lists discarded gates with their base, commit, reason and CI
+summary. They are not failures. `previousAttempts` lists prior failures. `ci.recurringTests` identifies
 repeated failures across issues. `mergeFailures` survives repair, rollback
 and eventual merge. `repair` adds the summary and available log to
 `lastFailure` for the implementation worker.
@@ -729,13 +734,14 @@ reuse the reservation. Leave inspection, Git, evidence and conversations
 outside the wrapper. Ordinary Cargo and the legacy bootstrap bypass admission.
 If a sandbox blocks the wrapper or its lock files, run the command directly.
 
-**Three slots per user** serve participating worktrees. Under the repository
-lock, a new merge probes for conflicts before reserving slots. A confirmed
-conflict stops it. A waiver skips admission and CI, leaving the probe policy
-intact. Otherwise the merge reserves two slots for the entire gate. The
-third remains available. After 30 minutes it logs busy locks and proceeds
-with the slots available. Cancelling during the probe or wait allows
-`merge` to resume the same attempt. Cancelling after rebase starts fails it.
+**Three slots per user** serve participating worktrees. A merge probes for
+conflicts before reserving slots. A waiver skips admission and CI, leaving
+the probe policy intact. Otherwise the first gate reserves two slots until
+it finishes. The third remains available. A second gate runs beside it
+without taking a slot, so two gates and a development command can overlap.
+After 30 minutes a merge logs busy locks and proceeds with the slots
+available. Cancelling a merge while it probes or waits allows `merge` to
+resume the same attempt. Cancelling during the rebase or gate fails it.
 
 **Diagnose contention.** Look for `lifecycle-resources` JSON on stderr or in
 Swamp logs. `waiting` reports contention, `timeout` a merge proceeding despite
@@ -759,20 +765,36 @@ it. `start` and `finish` report class, `admissionMs`, mode, weights and fallback
 ## Parallel development and serialized integration
 
 Plan, develop and review in isolated worktrees. Swamp serializes methods
-per issue. `yinz-issue-merge` uses `yinz-main-merge` to call `integrate`.
-A common Git repository lock covers the fresh probe, slot wait, rebase,
-gate and fast-forward. The queue has no guaranteed order. Independent Git
-commands can still move `main`.
+per issue. Merges and [releases](../README.md#publishing-a-release) land in the order they join the
+repository's merge queue. Two merges can test at once:
+
+- The first rebases onto local `main` and runs its gate.
+- The second rebases onto the first one's candidate and runs its gate at the
+  same time. Its worktree has a detached HEAD until it lands. The issue
+  branch stays at the reviewed commit.
+- Later merges wait. Nothing tests on a waived merge or a release.
+
+| Event | Result |
+| --- | --- |
+| The first passes | It lands. The second keeps testing and the third starts on the second's candidate. |
+| The second finishes first | It waits. Once the first lands, a pass lands without another gate and a failure goes to repair. |
+| The first fails | It goes to repair and rejoins at the back. The second discards its result and restarts on `main`. |
+| The second conflicts with the first | It keeps its place. If the first lands, the conflict goes to repair. Otherwise the second tests on `main`. |
+| `main` moves another way | Every running gate restarts. Ten restarts fail the attempt. |
+
+A restart keeps the attempt, reviews and authorization. The repository merge
+lock covers only the final check that `main` is still the tested base and the
+fast-forward. Independent Git commands can still move `main`.
 
 1. Reconcile any existing receipt. For a new attempt, validate the issue
-   and checkouts, then probe the reviewed commit against current local `main`.
-2. On conflict the branch stays attached and clean. Inspect the
+   and checkouts, join the queue, then probe the reviewed commit against its base.
+2. On conflict with `main` the branch stays attached and clean. Inspect the
    [failed receipt](#merge-gate-evidence). Run `repair` without input to pass
    the conflict to the worker. Require fresh technical and UX reviews,
    verification and merge authorization.
 3. On a clean, disabled or unavailable probe, wait for [slots](#resource-scheduling),
-   revalidate and rebase. If the real rebase stops mid-conflict, inspect the
-   retained worktree. Only fast-forward after the authorized gate succeeds
+   revalidate and rebase. If a rebase onto `main` stops mid-conflict, inspect
+   the retained worktree. Only fast-forward after the authorized gate succeeds
    or the user explicitly waives it for this merge.
 
 Completion requires local merge and `outcomeMet: true`. Otherwise keep the

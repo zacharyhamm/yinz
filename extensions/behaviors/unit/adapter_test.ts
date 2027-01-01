@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { behavior } from "../issue_lifecycle.ts";
 import {
+  agendaCommand,
   codeReviewFingerprint,
   createState,
   digestIssue,
@@ -149,18 +150,15 @@ async function tempRepo(): Promise<string> {
       new URL("../../../scripts/issue_lifecycle/git_ops.py", import.meta.url),
       join(helper, "git_backend.py"),
     );
-    await Deno.copyFile(
-      new URL("../../../scripts/issue_lifecycle/workspace.py", import.meta.url),
-      join(helper, "workspace.py"),
-    );
-    await Deno.copyFile(
-      new URL("../../../scripts/issue_lifecycle/config.py", import.meta.url),
-      join(helper, "config.py"),
-    );
-    await Deno.copyFile(
-      new URL("../../../scripts/issue_lifecycle/resources.py", import.meta.url),
-      join(helper, "resources.py"),
-    );
+    for (const module of ["config", "merge_queue", "resources", "workspace"]) {
+      await Deno.copyFile(
+        new URL(
+          `../../../scripts/issue_lifecycle/${module}.py`,
+          import.meta.url,
+        ),
+        join(helper, `${module}.py`),
+      );
+    }
     // Stub only the external vault command; exercise the real resolver and Git helper.
     const bin = join(repo, "vault-bin");
     await Deno.mkdir(bin);
@@ -781,6 +779,41 @@ Deno.test("existing lifecycle start resumes without replacing lifecycle state", 
     if (previousPath === undefined) Deno.env.delete("PATH");
     else Deno.env.set("PATH", previousPath);
     await Deno.remove(repo, { recursive: true });
+  }
+});
+
+Deno.test("Agenda commands wait while another process uses the store", async () => {
+  const bin = await Deno.makeTempDir();
+  const previousPath = Deno.env.get("PATH");
+  try {
+    const busy = join(bin, "busy");
+    await Deno.writeTextFile(
+      join(bin, "agenda"),
+      `#!/usr/bin/env python3
+import pathlib, sys
+busy = pathlib.Path(${JSON.stringify(busy)})
+if remaining := int(busy.read_text()):
+    busy.write_text(str(remaining - 1))
+    sys.exit('{"error":{"code":"operation_failed","message":"Cannot lock document (another session may be using it): lock acquisition failed"}}')
+sys.exit("Item 7 does not exist") if "7" in sys.argv else print("{}")
+`,
+    );
+    await Deno.chmod(join(bin, "agenda"), 0o755);
+    Deno.env.set("PATH", `${bin}:${previousPath ?? ""}`);
+    await Deno.writeTextFile(busy, "2");
+    equal(await agendaCommand([]), {});
+    equal(await Deno.readTextFile(busy), "0");
+    // Other failures are final, and cancelling ends the wait.
+    await rejects(() => agendaCommand(["7"]), "does not exist");
+    await Deno.writeTextFile(busy, "1000000");
+    const controller = new AbortController();
+    const waiting = agendaCommand([], controller.signal);
+    controller.abort(new Error("operator cancelled"));
+    await rejects(() => waiting, "operator cancelled");
+  } finally {
+    if (previousPath === undefined) Deno.env.delete("PATH");
+    else Deno.env.set("PATH", previousPath);
+    await Deno.remove(bin, { recursive: true });
   }
 });
 
