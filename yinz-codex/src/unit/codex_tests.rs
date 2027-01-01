@@ -1144,17 +1144,20 @@ fn routed_native_hooks_preserve_small_payloads_and_bound_large_ones() {
         Some(yinz_types::agent::control::AgentOutcome::Submitted)
     );
 
+    // Cross the native limit without archiving megabytes of prose under the one-second watchdog.
     let stop = json!({
         "hook_event_name": "Stop",
         "session_id": session,
         "turn_id": "turn-1",
-        "last_assistant_message": "done\n".repeat(500 * 1024),
+        "last_assistant_message": "done\n".repeat(60 * 1024),
+        "padding": "x".repeat(yinz_types::agent::NATIVE_HOOK_MAX_BYTES),
     })
     .to_string();
     assert!(stop.len() > yinz_types::agent::NATIVE_HOOK_MAX_BYTES);
     let forwarded = forward(&stop);
     assert!(forwarded.len() <= yinz_types::agent::HOOK_BROADCAST_MAX_BYTES);
     let hook: yinz_types::agent::AgentHook = serde_json::from_str(&forwarded).unwrap();
+    assert!(hook.message_incomplete());
     assert_eq!(hook.hook_event_name(), "Stop");
     assert_eq!(hook.session_id(), session);
     assert_eq!(hook.turn_id(), Some("turn-1"));
