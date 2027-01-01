@@ -2983,6 +2983,41 @@ plugins {{
     }
 
     #[test]
+    fn manifest_cli_selector_lookup_limits() {
+        let dir = fixture();
+        let root = dir.path();
+        let file = root.join("plugin.kdl");
+        let check = |name: &str| {
+            success(
+                cli(root, &["check", "--file", name, "--json"])
+                    .output()
+                    .unwrap(),
+            );
+        };
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(".", root.join("current")).unwrap();
+            fs::copy("/usr/bin/true", root.join("p0")).unwrap();
+            for i in 1..=40 {
+                symlink(format!("p{}", i - 1), root.join(format!("p{i}"))).unwrap();
+            }
+            fs::write(&file, "runner \"exec\"\ncommand \"./p40\"").unwrap();
+            check("plugin.kdl");
+            check("current/plugin.kdl");
+        }
+        fs::write(root.join("meta"), br#"{"kind":"demo","executable":"test"}"#).unwrap();
+        let dots = "./".repeat((nix::libc::PATH_MAX as usize - 12) / 2);
+        fs::write(
+            &file,
+            format!("runner \"exec\"\ncommand \"true\"\nagent-provider \"{dots}meta\""),
+        )
+        .unwrap();
+        check("plugin.kdl");
+        check(file.to_str().unwrap());
+    }
+
+    #[test]
     fn manifest_cli_help_and_static_build() {
         let dir = fixture();
         let root = dir.path();

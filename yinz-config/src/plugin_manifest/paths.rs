@@ -206,6 +206,19 @@ const SEARCH_ACCESS: i32 = libc::O_PATH;
 #[cfg(target_os = "macos")]
 const SEARCH_ACCESS: i32 = libc::O_SEARCH;
 
+pub(super) fn directory_at(base: BorrowedFd<'_>, path: &Path) -> io::Result<OwnedFd> {
+    let name = CString::new(path.as_os_str().as_encoded_bytes())?;
+    native::dispatch(Request {
+        fd: base.as_raw_fd(),
+        call: Call::OpenAt {
+            name: if name.is_empty() { c"." } else { &name },
+            flags: SEARCH_ACCESS | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        },
+    })
+    .map(Reply::directory)
+    .map_err(io::Error::from_raw_os_error)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Call<'a> {
     StatAt {

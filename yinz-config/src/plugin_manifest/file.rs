@@ -1,13 +1,14 @@
 //! Compose the directory, file and declaration checks for a single selection.
 use super::{
     paths::binding::{self, Binding, Mode, Pass, Refusal, Relation, Role},
-    paths::native,
+    paths::{directory_at, native},
     reader, Excerpt, ManifestPathDeclaration as Declaration, ManifestPathField as Field,
     ManifestTextError, NativePathMetadata, PluginManifest,
 };
 use std::{
     ffi::{CString, OsStr},
     fmt, io,
+    os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
@@ -445,13 +446,13 @@ fn validate(binding: &Binding<'_>, declaration: Declaration<'_>) -> Result<Valid
     let initial = binding.initial();
     let root = physical(initial.pass.pin.as_ref().unwrap_or(&initial.pass.parent))
         .expect("bound root has a physical path");
-    let parent = Path::new(OsStr::from_bytes(initial.operands.parent.as_bytes()));
-    let path = parent.join(relative);
-    match path.metadata() {
-        Ok(metadata) if !metadata.is_file() => return Err(refuse(&"not a regular file")),
+    let base = binding.parent();
+    // Let the kernel apply path and symlink limits to the declaration alone.
+    match file_type_at(base, relative, 0) {
+        Ok(kind) if kind != libc::S_IFREG => return Err(refuse(&"not a regular file")),
         Ok(_) => {},
         Err(error) if error.kind() == io::ErrorKind::NotFound && declaration.pre_build => {
-            check_output(&path, root).map_err(|e| refuse(&e))?;
+            check_output(binding, relative, root).map_err(|e| refuse(&e))?;
             return Ok(Validated::BuildOutput);
         },
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -459,7 +460,8 @@ fn validate(binding: &Binding<'_>, declaration: Declaration<'_>) -> Result<Valid
         },
         Err(error) => return Err(refuse(&error)),
     }
-    check_containment(&path, root, None).map_err(|e| refuse(&e))?;
+    let parent = file_parent(base, relative).map_err(|e| refuse(&e))?;
+    check_containment(binding, parent.as_fd(), root).map_err(|e| refuse(&e))?;
     if declaration.field() == Field::AgentProvider {
         let name = CString::new(relative.as_os_str().as_bytes()).map_err(|e| refuse(&e))?;
         let expected =
@@ -469,42 +471,72 @@ fn validate(binding: &Binding<'_>, declaration: Declaration<'_>) -> Result<Valid
     Ok(Validated::Ready)
 }
 
-fn check_containment(path: &Path, root: &Path, missing: Option<&Path>) -> io::Result<()> {
-    let resolved = match path.canonicalize() {
-        Ok(resolved) => resolved,
-        // realpath can retry from / even when the relative lookup succeeded.
-        Err(e) if path.is_relative() && e.kind() == io::ErrorKind::PermissionDenied => {
-            let mut target = missing.unwrap_or(path).to_owned();
-            if missing.is_none() {
-                // The kernel already followed this file. Bound retries if a link changes.
-                for _ in 0..40 {
-                    if !target.symlink_metadata()?.is_symlink() {
-                        break;
-                    }
-                    target = target.with_file_name(target.read_link()?);
-                }
-                if !target.symlink_metadata()?.is_file() {
-                    return Err(io::Error::other("not a regular file"));
-                }
-            }
-            let parent = binding::bind(&target, Mode::Local).map_err(|_| e)?;
-            physical(&parent.initial().pass.parent)
-                .expect("bound parent")
-                .clone()
-        },
-        Err(e) => return Err(e),
-    };
+fn file_type_at(base: BorrowedFd<'_>, path: &Path, flags: i32) -> io::Result<libc::mode_t> {
+    let name = CString::new(path.as_os_str().as_bytes())?;
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: the name is terminated and fstatat initializes stat on success.
+    if unsafe { libc::fstatat(base.as_raw_fd(), name.as_ptr(), stat.as_mut_ptr(), flags) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { stat.assume_init() }.st_mode & libc::S_IFMT)
+}
+
+// Open only directories so checking a command never requires read access to it.
+fn file_parent(base: BorrowedFd<'_>, path: &Path) -> io::Result<OwnedFd> {
+    let mut parent = directory_at(base, path.parent().expect("declared filename"))?;
+    let mut leaf = path.file_name().expect("declared filename").to_owned();
+    // The full lookup already succeeded. Bound retries if a link changes.
+    for _ in 0..=40 {
+        match file_type_at(parent.as_fd(), Path::new(&leaf), libc::AT_SYMLINK_NOFOLLOW)? {
+            libc::S_IFREG => return Ok(parent),
+            libc::S_IFLNK => {},
+            _ => return Err(io::Error::other("not a regular file")),
+        }
+        let name = CString::new(leaf.as_bytes())?;
+        let mut bytes = [0u8; libc::PATH_MAX as usize];
+        // SAFETY: readlinkat writes at most the supplied capacity, without a NUL.
+        let len = unsafe {
+            libc::readlinkat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                bytes.as_mut_ptr().cast(),
+                bytes.len(),
+            )
+        };
+        if len < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if len as usize == bytes.len() {
+            return Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG));
+        }
+        let target = Path::new(OsStr::from_bytes(&bytes[..len as usize]));
+        leaf = target
+            .file_name()
+            .ok_or_else(|| io::Error::other("not a regular file"))?
+            .to_owned();
+        parent = directory_at(
+            parent.as_fd(),
+            target.parent().expect("link target filename"),
+        )?;
+    }
+    Err(io::Error::from_raw_os_error(libc::ELOOP))
+}
+
+fn check_containment(binding: &Binding<'_>, parent: BorrowedFd<'_>, root: &Path) -> io::Result<()> {
+    let resolved = binding
+        .directory_path(parent)
+        .map_err(|_| io::Error::other("cannot resolve containing directory"))?;
     if !resolved.starts_with(root) {
         return Err(io::Error::other("outside the containment root"));
     }
     Ok(())
 }
 
-fn check_output(mut path: &Path, root: &Path) -> io::Result<()> {
+fn check_output(binding: &Binding<'_>, mut path: &Path, root: &Path) -> io::Result<()> {
     let mut longest = 0;
     let parent = loop {
         // A missing target does not make the symlink itself a build output.
-        match path.symlink_metadata() {
+        match file_type_at(binding.parent(), path, libc::AT_SYMLINK_NOFOLLOW) {
             Ok(_) => return Err(io::Error::other("dangling symlink")),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {},
             Err(e) => return Err(e),
@@ -513,18 +545,16 @@ fn check_output(mut path: &Path, root: &Path) -> io::Result<()> {
             .file_name()
             .ok_or_else(|| io::Error::other("cannot use .. through a missing directory"))?;
         longest = longest.max(name.len());
-        let parent = path.parent().expect("filename has a parent");
-        match parent.metadata() {
-            Ok(metadata) if metadata.is_dir() => break parent,
-            Ok(_) => return Err(io::Error::other("build output parent is not a directory")),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => path = parent,
+        path = path.parent().expect("filename has a parent");
+        match directory_at(binding.parent(), path) {
+            Ok(parent) => break parent,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {},
             Err(e) => return Err(e),
         }
     };
-    check_containment(parent, root, Some(path))?;
-    let parent = CString::new(parent.as_os_str().as_bytes())?;
-    // SAFETY: the directory name is NUL-terminated and lives through pathconf.
-    let limit = unsafe { libc::pathconf(parent.as_ptr(), libc::_PC_NAME_MAX) };
+    check_containment(binding, parent.as_fd(), root)?;
+    // SAFETY: the parent directory stays open throughout the query.
+    let limit = unsafe { libc::fpathconf(parent.as_raw_fd(), libc::_PC_NAME_MAX) };
     if limit <= 0 {
         return Err(io::Error::other(
             "cannot determine the maximum filename length",

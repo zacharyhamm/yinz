@@ -417,6 +417,81 @@ fn declaration_refusals_name_only_the_field_path_and_reason() {
 }
 
 #[test]
+fn declaration_byte_limit_is_independent_of_selector() {
+    let Some(t) = reader_fixture() else { return };
+    let root = t.path();
+    let path = root.join("plugin.kdl");
+    let padded = root.join("./".repeat(64)).join("plugin.kdl");
+    fs::create_dir(root.join("dir")).unwrap();
+    fs::write(root.join("dir/meta"), "data").unwrap();
+    let prefix = "./".repeat((libc::PATH_MAX as usize - 12) / 2);
+    let provider = format!("{prefix}dir/meta");
+    let source = format!(
+        "{}\nagent-provider \"{provider}\"",
+        build_source(&format!("{prefix}dir/app"))
+    );
+    fs::write(&path, source).unwrap();
+    for selected in [&path, &padded] {
+        let (file, inspection) = inspect_manifest(selected, None, None, true, |_, _| {}).unwrap();
+        assert!(inspection.pending);
+        assert_eq!(
+            inspection.provider.unwrap(),
+            (provider.clone(), b"data".to_vec())
+        );
+        assert!(file.validate_launch().is_err());
+    }
+    fs::write(root.join("dir/app"), "").unwrap();
+    read_manifest(&padded, None)
+        .unwrap()
+        .validate_launch()
+        .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn declaration_symlink_limit_is_independent_of_selector() {
+    let Some(t) = reader_fixture() else { return };
+    let root = t.path();
+    let demo = root.join("demo");
+    fs::create_dir(&demo).unwrap();
+    symlink("demo", root.join("current")).unwrap();
+    fs::create_dir(demo.join("dir")).unwrap();
+    fs::write(demo.join("dir/app"), "").unwrap();
+    symlink("dir", demo.join("p1")).unwrap();
+    for i in 2..=41 {
+        symlink(format!("p{}", i - 1), demo.join(format!("p{i}"))).unwrap();
+    }
+    let path = demo.join("plugin.kdl");
+    let alias = root.join("current/plugin.kdl");
+    for selected in [&path, &alias] {
+        fs::write(&path, build_source("p40/app")).unwrap();
+        read_manifest(selected, None)
+            .unwrap()
+            .validate_launch()
+            .unwrap();
+        fs::write(&path, build_source("p40/missing/app")).unwrap();
+        assert!(
+            inspect_manifest(selected, None, None, true, |_, _| {})
+                .unwrap()
+                .1
+                .pending
+        );
+        check_refusal(
+            selected,
+            None,
+            "p41/app",
+            &std::io::Error::from_raw_os_error(libc::ELOOP).to_string(),
+        );
+    }
+    fs::remove_file(demo.join("p1")).unwrap();
+    symlink("..", demo.join("p1")).unwrap();
+    fs::write(root.join("plugin.kdl"), "").unwrap();
+    for program in ["p40/plugin.kdl", "p40/missing/app"] {
+        check_refusal(&alias, None, program, "outside the containment root");
+    }
+}
+
+#[test]
 fn native_byte_limits() {
     let Some(t) = reader_fixture() else { return };
     let path = t.path().join("plugin.kdl");

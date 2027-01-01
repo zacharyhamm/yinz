@@ -242,6 +242,14 @@ impl<'a> Binding<'a> {
         self.parent.as_fd()
     }
 
+    pub fn directory_path(&self, fd: BorrowedFd<'_>) -> Observation<PathBuf> {
+        self.probe
+            .spell(Some(self.initial.source), &[fd])
+            .1
+            .pop()
+            .expect("one spelling per directory")
+    }
+
     /// Local selections reuse the parent. A Git proof always owns its pin,
     /// even when the two directories are identical.
     #[cfg(test)]
