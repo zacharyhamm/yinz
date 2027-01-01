@@ -3,7 +3,7 @@
 # or find the corresponding group in the external checks below.
 # Review and unverified cases earn no detection credit.
 
-[yinz.bug] # 1686
+[yinz.bug] # 1683
 hunk = [
     "6d6033946", "c9e3ada4d", "6a9366402", "8375b2bf6", "e3f663022", "750cfd2b3", "5e70e6ddc",
     "23438b636", "33dc57976", "58ceba7b6", "92779c324", "9c9ec3639", "9e7c776c7", "e0507f779",
@@ -26,8 +26,8 @@ hunk = [
     "50e493816", "6da4ab4a4", "3436893b6", "5a6929fff", "a17474fc3", "73fe094c1", "73753f94a",
     "1afbb1b84", "f4bdb9bc6", "76653e0e0", "7d8d9e9bb", "d6a9bee2a", "c832bbae5", "e8c447f19",
     "993d34e57", "482b99502", "dbedb6951", "020d7eef6", "3cd1f0f67", "3c2f043ea", "afff41998",
-    "b3cbd2718", "0d0da40fc", "f4c191637", "08985bf84", "4a3ba72c2", "c16374b15", "76a2e87f6",
-    "eb038dd05", "7149e3fe1", "ad78236e1", "40946848e", "8073093a9", "8e20c7290", "6729fc876",
+    "b3cbd2718", "0d0da40fc", "08985bf84", "4a3ba72c2", "c16374b15", "76a2e87f6",
+    "eb038dd05", "40946848e", "8073093a9", "8e20c7290", "6729fc876",
     "45b726bed", "9be52b55f", "f01e529ae", "3a5065ffe", "23e5fbdac", "c499753dd", "4f701d4e5",
     "155e92faf", "ad8cca7d9", "957bee139", "c52c1dc75", "ae65acfe0", "2c0aea855", "e175529da",
     "32aea927f", "ade495383", "007b5333c", "0d4b12b0c", "c10ce7fbc", "93df8787d", "c0591d58f",
@@ -377,8 +377,9 @@ example = ["f361a2f80", "ee02f6f88", "7e50aa9b4", "8101e8776", "652e4872b"]
 review = ["a9bca9d46", "774106940", "98024d1e2"]
 unverified = ["b1c815336"]
 
-[yinz.retired] # 354
+[yinz.retired] # 357
 retired = [
+    "f4c191637", "7149e3fe1", "ad78236e1",
     "94600474b", "a13ec27d6", "5b746e68f", "bacf21167", "dbe31c803", "3e20a4392", "4761b9ba0",
     "fcc38e51b", "b34c59367",
     "2803da1c4", "3ec7f4f09", "e03e2c6dd", "102b806db", "c46f50a14", "5845b8a29", "c401fdda8",
