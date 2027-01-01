@@ -1,4 +1,5 @@
-//! Which panes the attached clients show, and telling the programs in them (mode 2033).
+//! Which panes the attached clients and the web app show, and telling the programs in them
+//! (mode 2033).
 //!
 //! A wrong "hidden" can freeze a program, so "visible" is the answer whenever this is uncertain.
 
@@ -13,15 +14,16 @@ use yinz_runtime::errors::prelude::*;
 use yinz_types::internal_ids::TabId;
 use yinz_types::session_migration::SessionMigrationInventory;
 
-/// How long a pane stays hidden or visible before its program hears of it.
+/// How long a pane stays hidden before its program hears of it. It hears at once that its pane is
+/// shown, because it has to draw again.
 pub(super) const SETTLE_TIME: Duration = Duration::from_millis(200);
 /// How long after a live update the clients of the old server may take to come back.
 pub(super) const REATTACH_WAIT: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub(super) struct VisibilityController {
-    /// Panes that are not what their program was last told, and when to tell it.
-    unsettled: HashMap<PaneId, (PaneVisibility, Instant)>,
+    /// Hidden panes whose program still takes them for visible, and when to tell it.
+    newly_hidden: HashMap<PaneId, Instant>,
     /// Clients of the server that this one replaced, by their ids there, that are yet to return.
     /// Until they do, a pane that nobody shows may be one that they will.
     awaited_clients: HashSet<ClientId>,
@@ -30,8 +32,8 @@ pub(super) struct VisibilityController {
 }
 
 impl Screen {
-    /// The panes that at least one attached client or watcher shows. Every client's window is
-    /// taken to be on screen.
+    /// The panes that at least one attached client, watcher or browser shows. Every client's window
+    /// is taken to be on screen.
     pub(super) fn pane_ids_in_sight(&self) -> HashSet<PaneId> {
         let tabs: HashSet<TabId> = self
             .core
@@ -43,6 +45,7 @@ impl Screen {
         tabs.iter()
             .filter_map(|id| self.core.tabs.get(id))
             .flat_map(Tab::pane_ids_in_sight)
+            .chain(self.agents.web_terminal_viewed_panes())
             .collect()
     }
 
@@ -92,12 +95,14 @@ impl Screen {
         }
     }
 
-    /// Compare what each program was told with what is true now, and report what has settled.
-    /// Runs after every instruction and at [`Self::visibility_deadline`].
+    /// Compare what each program was told with what is true now. Report a shown pane at once and a
+    /// hidden one when that has settled. Runs after every instruction and at
+    /// [`Self::visibility_deadline`].
     pub(super) fn reconcile_visibility(&mut self, now: Instant) {
         if self.migration_blocks_normal_work() {
             return;
         }
+        self.agents.expire_web_terminal_views(now);
         if !self.visibility.awaited_clients.is_empty() {
             let until = *self
                 .visibility
@@ -116,8 +121,8 @@ impl Screen {
             .values()
             .flat_map(Tab::panes_reporting_visibility)
             .collect();
-        // Rebuilt from the panes that still differ, so that a return to what was told cancels.
-        let unsettled = std::mem::take(&mut self.visibility.unsettled);
+        // Rebuilt from the panes that are still hidden, so that a quick return cancels.
+        let newly_hidden = std::mem::take(&mut self.visibility.newly_hidden);
         if reporting.is_empty() {
             return;
         }
@@ -140,15 +145,18 @@ impl Screen {
                     self.record_visibility(pane_id, assumed);
                 },
                 Some(told) if told == visibility || uncertain => {},
+                Some(_) if visibility == PaneVisibility::Visible => {
+                    self.report_visibility(pane_id, visibility);
+                },
                 Some(_) => {
-                    let due = unsettled
+                    let due = newly_hidden
                         .get(&pane_id)
-                        .filter(|(pending, _)| *pending == visibility)
-                        .map_or(now + SETTLE_TIME, |(_, due)| *due);
+                        .copied()
+                        .unwrap_or(now + SETTLE_TIME);
                     if due <= now {
                         self.report_visibility(pane_id, visibility);
                     } else {
-                        self.visibility.unsettled.insert(pane_id, (visibility, due));
+                        self.visibility.newly_hidden.insert(pane_id, due);
                     }
                 },
             }
@@ -174,14 +182,15 @@ impl Screen {
 
     fn visibility_due(&self) -> Option<Instant> {
         self.visibility
-            .unsettled
+            .newly_hidden
             .values()
-            .map(|(_, due)| *due)
+            .copied()
             .chain(self.visibility.awaited_until)
+            .chain(self.agents.web_terminal_view_expiry())
             .min()
     }
 
-    /// How long until a report is due. The screen thread waits no longer than this, so that an
+    /// How long until a report may be due. The screen thread waits no longer than this, so that an
     /// idle session reports too.
     pub(super) fn visibility_deadline(&self) -> Option<Duration> {
         let due = self.visibility_due()?;

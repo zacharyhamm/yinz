@@ -1,8 +1,12 @@
-//! Visibility reports (mode 2033): a program hears when no attached client shows its pane.
+//! Visibility reports (mode 2033): a program hears when nobody watches its pane.
 
+use super::agent_control::{guarded_codex_terminal, hook, replies, report, setup, CLIENT, PANE};
 use super::*;
+use crate::screen::agent_control::Reply;
 use crate::screen::visibility::{REATTACH_WAIT, SETTLE_TIME};
 use std::time::{Duration, Instant};
+use yinz_agent_control::controller::WEB_TERMINAL_VIEW_TIME;
+use yinz_types::agent::control::WebAgentAction;
 use yinz_types::data::OverlayPlacement;
 use yinz_types::internal_ids::TabNumber;
 use yinz_types::session_migration::{SessionMigrationInventory, SessionMigrationMap};
@@ -95,16 +99,19 @@ impl Fixture {
         self.read(id)
     }
 
-    /// What the program in `id` reads once the present state has settled.
+    /// What the program in `id` reads once the present state has settled: at once that it is
+    /// visible, later that it is hidden.
     fn settled(&mut self, id: u32) -> String {
         self.settle();
-        assert_eq!(self.read(id), "", "nothing is reported before it settles");
+        let at_once = self.read(id);
+        assert!(["", VISIBLE].contains(&&*at_once), "{at_once:?}");
         self.wait(SETTLE_TIME);
-        let read = self.read(id);
+        let later = self.read(id);
+        assert!(["", HIDDEN].contains(&&*later), "{later:?}");
         self.wait(SETTLE_TIME);
         assert_eq!(self.read(id), "", "and then it is reported once");
         assert!(self.screen.visibility_deadline().is_none());
-        read
+        at_once + &later
     }
 
     fn show_tab(&mut self, number: u32, client: ClientId) {
@@ -248,6 +255,60 @@ fn visibility_reports_count_watchers_even_after_the_followed_client_left() {
     assert_eq!(fixture.query(2), HIDDEN);
     fixture.screen.remove_watcher_client(WATCHER);
     assert_eq!(fixture.settled(1), HIDDEN);
+}
+
+#[test]
+fn visibility_reports_count_browsers_that_read_the_terminal() {
+    let (screen, messages, pty) = setup("codex");
+    let (_, to_screen) = channels::unbounded();
+    let mut fixture = Fixture {
+        screen,
+        pty,
+        to_screen,
+        now: Instant::now(),
+    };
+    report(&mut fixture.screen, hook("SessionStart"));
+    fixture.feed(7, b"\x1b[?2033h");
+    fixture.screen.remove_client(CLIENT).unwrap();
+    assert_eq!(fixture.settled(7), HIDDEN);
+
+    let read = |fixture: &mut Fixture, action| {
+        fixture.screen.agent_control_at(
+            guarded_codex_terminal(action),
+            Reply::Client(CLIENT),
+            fixture.now,
+        );
+        fixture.settle();
+        replies(&messages, CLIENT).pop()
+    };
+    let frame = read(&mut fixture, WebAgentAction::Terminal { after: None })
+        .and_then(|response| response.terminal)
+        .unwrap();
+    assert_eq!(fixture.read(7), VISIBLE, "opening the terminal shows it");
+    fixture.screen.answer_visibility_query(PANE);
+    assert_eq!(fixture.read(7), VISIBLE);
+
+    // A parked read counts for as long as it is held, and its answer like any other read.
+    let held = WEB_TERMINAL_VIEW_TIME + SETTLE_TIME * 2;
+    let wait = WebAgentAction::TerminalWait {
+        after: Some(frame.cursor),
+        wait_ms: held.as_millis().try_into().unwrap(),
+    };
+    assert!(read(&mut fixture, wait).is_none(), "the read is parked");
+    fixture.wait(WEB_TERMINAL_VIEW_TIME);
+    fixture.wait(SETTLE_TIME * 2);
+    assert_eq!(fixture.read(7), "");
+    fixture.screen.refresh_agent_controls_at(fixture.now);
+    assert_eq!(replies(&messages, CLIENT).len(), 1);
+    fixture.wait(WEB_TERMINAL_VIEW_TIME - SETTLE_TIME);
+    fixture.wait(SETTLE_TIME / 2);
+    assert_eq!(fixture.read(7), "", "the next read may still come");
+    assert!(
+        fixture.screen.visibility_deadline().is_some(),
+        "an idle session wakes up when it does not"
+    );
+    fixture.wait(SETTLE_TIME / 2);
+    assert_eq!(fixture.settled(7), HIDDEN);
 }
 
 #[test]

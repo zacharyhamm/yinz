@@ -19458,7 +19458,9 @@ fn web_agents_focus_refuses_expired_peer_dispatch() {
     ));
 }
 
-fn guarded_codex_terminal(action: yinz_types::agent::control::WebAgentAction) -> AgentRequest {
+pub(super) fn guarded_codex_terminal(
+    action: yinz_types::agent::control::WebAgentAction,
+) -> AgentRequest {
     AgentRequest::WebGuarded {
         pane_id: PANE,
         expected_kind: "codex".into(),

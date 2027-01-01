@@ -135,7 +135,9 @@ URLs in visible text. Check the address if a program split it across lines.
   attached client shows their pane, and when one shows it again, so that
   they can stop drawing meanwhile. Panes in other tabs, collapsed in a
   stack, hidden or behind a fullscreen pane are not shown. A pane that
-  another floating pane covers still counts as shown.
+  another floating pane covers still counts as shown. So does an agent's
+  pane that is open in the web app's [Term or Split view](web.md#read-a-run-and-respond),
+  until shortly after you leave that view.
 - For inline images, programs can use Kitty graphics or Sixel. A native
   window negotiates support with the server. In a traditional terminal,
   the outer emulator's capabilities matter too.

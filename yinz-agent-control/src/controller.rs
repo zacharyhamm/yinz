@@ -14,6 +14,7 @@ use crate::worktrees;
 use host::AgentHost;
 pub use reports::AgentUpdate;
 use reports::ReportDecision;
+pub use request::WEB_TERMINAL_VIEW_TIME;
 mod providers;
 mod status;
 mod submissions;
@@ -826,6 +827,8 @@ pub struct AgentController {
     agent_parked_prompts: HashMap<PaneId, parked::ParkedQueue>,
     web_snapshot_deadlines: HashMap<PaneId, Instant>,
     web_terminal_waits: Vec<request::TerminalWait>,
+    /// Panes that a browser read lately, and when that stops counting as watching them.
+    web_terminal_views: HashMap<PaneId, Instant>,
     agent_draft_clears: HashMap<PaneId, DraftClear>,
     agent_terminal_claims: HashMap<PaneId, (u64, String, String)>,
     closed_agent_submissions: std::collections::VecDeque<(

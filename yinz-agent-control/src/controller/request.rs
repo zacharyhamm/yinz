@@ -25,6 +25,10 @@ pub(in crate::controller) enum Completion {
 /// Parked `TerminalWait` reads, across all panes. Beyond this, a wait is answered at once.
 pub(in crate::controller) const MAX_TERMINAL_WAITS: usize = 32;
 
+/// How long a browser counts as watching a pane after a read. Longer than the gap between two
+/// reads, also when the browser polls or reconnects.
+pub const WEB_TERMINAL_VIEW_TIME: Duration = Duration::from_secs(10);
+
 /// A `TerminalWait` read held until its pane has output past `after`, its deadline
 /// passes, the pane pauses in desktop scrollback, or the pane goes away. Release
 /// replays it as a guarded `Terminal` read, so
@@ -67,6 +71,23 @@ impl super::AgentController {
             // A guarded terminal read always completes within this turn.
             let _ = self.handle(host, request, wait.client, now);
         }
+    }
+
+    /// The panes that someone watches in the web app: with a parked read, or one not long ago.
+    pub fn web_terminal_viewed_panes(&self) -> impl Iterator<Item = PaneId> + '_ {
+        self.web_terminal_waits
+            .iter()
+            .map(|wait| wait.pane)
+            .chain(self.web_terminal_views.keys().copied())
+    }
+
+    /// When the next pane may stop being watched, unless it is read again.
+    pub fn web_terminal_view_expiry(&self) -> Option<Instant> {
+        self.web_terminal_views.values().copied().min()
+    }
+
+    pub fn expire_web_terminal_views(&mut self, now: Instant) {
+        self.web_terminal_views.retain(|_, until| *until > now);
     }
 
     pub(in crate::controller) fn web_terminal_wait_deadline(
@@ -252,6 +273,13 @@ impl super::AgentController {
                     response.submission_id = submission_id;
                     self.agent_reply(host, &client, response);
                     return None;
+                }
+                if matches!(
+                    action,
+                    WebAgentAction::Terminal { .. } | WebAgentAction::TerminalWait { .. }
+                ) {
+                    self.web_terminal_views
+                        .insert(pane_id, now + WEB_TERMINAL_VIEW_TIME);
                 }
                 web_command = matches!(&action, WebAgentAction::Prompt { text, .. } if Provider::for_kind(&expected_kind).web_command(text));
                 if matches!(
