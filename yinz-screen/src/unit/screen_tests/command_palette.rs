@@ -5167,14 +5167,14 @@ fn archive_queries_discard_stale_replies_and_resume_cannot_be_submitted_twice() 
             break *request;
         }
     };
-    let reply = |request: &yinz_bus::command_palette::AgentRequest, label: &str, action| {
+    let reply = |request: &yinz_bus::command_palette::AgentRequest, id: &str, label: &str| {
         Instruction::AgentReply {
             client: CLIENT,
             opening: request.opening,
             step: request.step,
             reply: Ok(AgentReply::History(HistoryReply::Rows {
                 archive: [(
-                    "run".into(),
+                    id.into(),
                     ArchiveColumns {
                         provider: "codex".into(),
                         settings: Default::default(),
@@ -5185,19 +5185,18 @@ fn archive_queries_discard_stale_replies_and_resume_cannot_be_submitted_twice() 
                 )]
                 .into(),
                 rows: vec![HistoryRow {
-                    id: "run".into(),
+                    id: id.into(),
                     label: label.into(),
                     description: "dev_test · /tmp/my_dir".into(),
-                    action,
+                    action: HistoryAction::Run {
+                        id: id.into(),
+                        from: None,
+                        query: String::new(),
+                    },
                 }],
                 status: "Partial results · Ended runs".into(),
             })),
         }
-    };
-    let run = HistoryAction::Run {
-        id: "recorded".into(),
-        from: None,
-        query: String::new(),
     };
     let enter = Some(KeyWithModifier::new(BareKey::Enter));
     palette_search(&mut screen, "Archived agents");
@@ -5206,10 +5205,10 @@ fn archive_queries_discard_stale_replies_and_resume_cannot_be_submitted_twice() 
     screen.command_palette_handles_input(&None, b"needle", false, CLIENT);
     let current = next();
     assert!(!old.active.load(std::sync::atomic::Ordering::Acquire));
-    screen.plugin_palette_instruction(reply(&old, "STALE ARCHIVE", run.clone()));
+    screen.plugin_palette_instruction(reply(&old, "run", "STALE ARCHIVE"));
     let snapshot = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
     assert!(!snapshot.contains("STALE ARCHIVE"));
-    screen.plugin_palette_instruction(reply(&current, "[report]: /tmp/output", run));
+    screen.plugin_palette_instruction(reply(&current, "run", "[report]: /tmp/output"));
     let snapshot = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
     for field in [
         "Title",
@@ -5231,6 +5230,39 @@ fn archive_queries_discard_stale_replies_and_resume_cannot_be_submitted_twice() 
     );
     let selected = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
     assert!(selected.contains("dev_test · /tmp/my_dir"), "{selected}");
+    // Changing the filter resets selection even if the run still matches.
+    screen.command_palette_handles_input(&None, b" provider:codex", false, CLIENT);
+    screen.plugin_palette_instruction(reply(&next(), "run", "Report"));
+    assert_eq!(
+        selected_palette_entry(&screen).as_deref(),
+        Some("history-filters")
+    );
+    palette_key(&mut screen, BareKey::Down);
+    let selected_id = selected_palette_entry(&screen).unwrap();
+    // A partial token can return ordinary text matches before the colon is typed.
+    screen.command_palette_handles_input(&None, b" sort", false, CLIENT);
+    screen.plugin_palette_instruction(reply(&next(), "other", "Other"));
+    assert_eq!(
+        selected_palette_entry(&screen).as_deref(),
+        Some("history-filters")
+    );
+    screen.command_palette_handles_input(&None, b":title", false, CLIENT);
+    let sorted = next();
+    screen.plugin_palette_instruction(reply(&current, "other", "STALE ARCHIVE"));
+    screen.plugin_palette_instruction(reply(&sorted, "run", "Report"));
+    assert_eq!(selected_palette_entry(&screen), Some(selected_id));
+
+    // A new order can put the selected run outside the result limit.
+    for _ in "title".chars() {
+        palette_key(&mut screen, BareKey::Backspace);
+    }
+    screen.command_palette_handles_input(&None, b"model", false, CLIENT);
+    screen.plugin_palette_instruction(reply(&next(), "recorded", "Other"));
+    assert_eq!(
+        selected_palette_entry(&screen).as_deref(),
+        Some("history-filters")
+    );
+    palette_key(&mut screen, BareKey::Down);
     screen.command_palette_handles_input(&enter, b"", false, CLIENT);
     let details = next();
     screen.plugin_palette_instruction(Instruction::AgentReply {

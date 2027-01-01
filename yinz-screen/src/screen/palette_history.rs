@@ -1,7 +1,7 @@
 use super::{Builtin, Screen};
 use crate::ui::command_palette::{
-    escape_literal, Entry, EntryKind, Field, Form, FormAction, Outcome, PluginSection,
-    PEER_AGENT_PREFIX, PROMPT_LIBRARY_ACTION,
+    escape_literal, CommandPalette, Entry, EntryKind, Field, Form, FormAction, Outcome,
+    PluginSection, PEER_AGENT_PREFIX, PROMPT_LIBRARY_ACTION,
 };
 use crate::ui::prompt_picker;
 use std::collections::{BTreeMap, HashMap};
@@ -548,7 +548,7 @@ fn archive_columns() -> Vec<Column> {
     .map(|(header, width)| Column {
         header: header.into(),
         width,
-        max_lines: 2,
+        max_lines: if header == "Title" { 3 } else { 2 },
         explains: width.is_none(),
     })
     .collect()
@@ -566,6 +566,7 @@ pub(super) struct Browser {
     live: Option<LiveAgent>,
     action: HistoryAction,
     rows: HashMap<String, HistoryAction>,
+    sort_selection: Option<(String, AgentQuery)>,
     generation: u64,
     history_scope: Option<(String, yinz_bus::command_palette::HistoryScope)>,
     continuation: Option<HistoryAction>,
@@ -611,6 +612,39 @@ struct PromptSubmission {
 }
 
 impl Browser {
+    // Query edits reset the widget selection before the archive starts loading.
+    pub(super) fn remember_archive_selection(&mut self, widget: &CommandPalette) {
+        if let HistoryAction::Search(query) = &self.action
+            && let Some(id) = widget.held_id()
+        {
+            self.sort_selection = self.rows.contains_key(id).then(|| {
+                let mut search = query.clone();
+                search.filters.remove("sort");
+                (id.to_owned(), search)
+            });
+        }
+    }
+
+    fn restore_archive_selection(&mut self, widget: &mut CommandPalette) {
+        let (Some((id, previous)), HistoryAction::Search(query)) =
+            (&self.sort_selection, &self.action)
+        else {
+            return;
+        };
+        let mut search = query.clone();
+        search.filters.remove("sort");
+        if search == *previous {
+            widget.select_id(id);
+        } else if search.filters == previous.filters {
+            // Until the colon arrives, a partially typed sort token is free text.
+            let (text, word) = search.text.rsplit_once(' ').unwrap_or(("", &search.text));
+            if text == previous.text && "sort".starts_with(word) {
+                return;
+            }
+        }
+        self.sort_selection = None;
+    }
+
     fn worker(&self) -> Option<&str> {
         worker_for(self.search_return.as_ref().unwrap_or(&self.action))
     }
@@ -982,6 +1016,7 @@ impl Screen {
                 live,
                 action: action.clone(),
                 rows: HashMap::new(),
+                sort_selection: None,
                 generation: 0,
                 cached_history: HashMap::new(),
                 history_scope: None,
@@ -1312,6 +1347,7 @@ impl Screen {
                     semantic: true,
                     status: Some(status),
                 }]);
+                browser.restore_archive_selection(&mut state.widget);
             },
         }
         if let Some(action) = continuation {

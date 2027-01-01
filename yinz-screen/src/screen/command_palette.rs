@@ -491,6 +491,9 @@ impl Screen {
             return;
         };
         state.agents.save_form(&state.widget);
+        if let Some(browser) = state.agents.browsers.get_mut(&state.widget.view()) {
+            browser.remember_archive_selection(&state.widget);
+        }
         let before = (
             state.widget.view(),
             state.widget.query().to_owned(),

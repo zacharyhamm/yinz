@@ -68,6 +68,7 @@ fn retained_prompt_identity_changes_with_target_but_survives_metadata_and_run_di
             query: String::new(),
         },
         rows: HashMap::new(),
+        sort_selection: None,
         generation: 0,
         cached_history: HashMap::new(),
         history_scope: None,

@@ -2001,6 +2001,62 @@ fn command_palette_sorts_filtered_archived_agents_and_opens_the_selected_run() {
 }
 
 #[test]
+fn command_palette_keeps_the_selected_archive_title_when_sorting() {
+    use agent_proto::{
+        agents::{rows, RunEntryKind},
+        store,
+    };
+    let (data, mut run) = palette_history_fixture();
+    run.entries[0].kind = RunEntryKind::Prompt;
+    for name in ["alpha", "Zulu", "Other"] {
+        run.id = format!("codex:{name}");
+        run.session_id = name.into();
+        run.entries[0].text = format!("Review deployment checklist for {name}");
+        data.plugin_data()
+            .apply(store::SHARED, &rows::run_mutations(&run, REV_ABSENT))
+            .unwrap();
+    }
+    let mut yinz = TestRunner::new(yinz_integration_tests::Size { cols: 80, rows: 24 })
+        .with_config("load_plugins clear-defaults=true {}\npane_animations false")
+        .with_layout(LayoutInfo::Stringified("layout { pane; }".into()))
+        .start();
+    yinz.expect_pty_spawn().output(PROMPT);
+    yinz.wait_until("shell ready", |s| s.contains("$"));
+    palette_query(&yinz, "Archived agents");
+    let newest = yinz.wait_until("archive table", |s| s.contains("Review deployment"));
+    for name in ["alpha", "Zulu", "Other"] {
+        assert!(newest.contains(name), "{}", newest.text);
+    }
+    yinz.send_stdin(b"\x1b[B\x1b[B\x1b[B");
+    yinz.wait_until("oldest run selected with worktree", |s| {
+        s.contains("/cwd") && s.row_of_line("Zulu") < s.row_of_line("› Review deployment")
+    });
+    yinz.send_stdin(b"\x1b[200~sort:title\x1b[201~");
+    let sorted = yinz.wait_until("sorted archive", |s| {
+        s.contains("Sorted by title") && s.contains("alpha")
+    });
+    assert!(
+        sorted.contains("› Review deployment")
+            && sorted.row_of_line("› Review deployment") < sorted.row_of_line("alpha")
+            && sorted.row_of_line("alpha") < sorted.row_of_line("Other")
+            && sorted.row_of_line("Other") < sorted.row_of_line("Zulu"),
+        "{}",
+        sorted.text
+    );
+    yinz.send_stdin(&keys::ENTER);
+    yinz.wait_until("selected run opens after sorting", |s| {
+        s.contains("Latest / Refresh") && s.contains("checklist for alpha")
+    });
+    yinz.send_stdin(&keys::ESC);
+    yinz.wait_until("back to the same sorted row", |s| {
+        s.contains("Sorted by title")
+            && s.contains("› Review deployment")
+            && s.row_of_line("› Review deployment") < s.row_of_line("alpha")
+    });
+    yinz.quit();
+}
+
+#[test]
 fn command_palette_agent_history_event_back_focus_and_archive_resume() {
     use yinz_types::data::PaneId;
     let run_id = seed_palette_history();

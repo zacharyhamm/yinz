@@ -4695,6 +4695,49 @@ fn palette_history_sorts_before_the_limit_and_keeps_hits_on_their_runs() {
 }
 
 #[test]
+fn palette_history_sorts_each_archive_column_independently() {
+    use agent_proto::agents::{rows, RunEntryKind, RunOutcome};
+    let (temp, data) = repository();
+    let mut record = recorded_run(temp.path());
+    record.entries[0].kind = RunEntryKind::Prompt;
+    for (provider, title, model, session, outcome, cwd) in [
+        ("codex", "a", Some("a"), "c", RunOutcome::Completed, "/c"),
+        ("claude", "c", Some("b"), "a", RunOutcome::Replaced, "/b"),
+        ("pi", "b", None, "b", RunOutcome::Closed, "/a"),
+    ] {
+        record.kind = provider.into();
+        record.id = format!("{provider}:archived");
+        record.entries[0].text = title.into();
+        record.settings.model = model.map(str::to_owned);
+        record.yinz_session_name = session.into();
+        record.outcome = outcome;
+        record.cwd = Some(cwd.into());
+        data.plugin_data()
+            .apply(
+                project_data::store::SHARED,
+                &rows::run_mutations(&record, REV_ABSENT),
+            )
+            .unwrap();
+    }
+    let [codex, claude, pi] = ["codex:archived", "claude:archived", "pi:archived"];
+    for (sort, expected) in [
+        ("title", [codex, pi, claude]),
+        ("provider", [claude, codex, pi]),
+        ("model", [codex, claude, pi]),
+        ("session", [claude, pi, codex]),
+        ("outcome", [pi, codex, claude]),
+        ("worktree", [pi, claude, codex]),
+    ] {
+        let rows = search_palette_history(temp.path(), &data, None, &format!("sort:{sort}"));
+        assert_eq!(
+            rows.into_iter().map(|r| r.id).collect::<Vec<_>>(),
+            expected,
+            "{sort}"
+        );
+    }
+}
+
+#[test]
 fn resume_picker_recovers_headerless_runs_in_order_with_stored_owners() {
     use agent_proto::agents::rows;
     use yinz_bus::command_palette::{HistoryAction, ResumeScope};
