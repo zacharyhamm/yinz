@@ -35,6 +35,22 @@ yinz --layout compact terminal --create review \
 On a machine without a desktop, use your usual terminal or
 [connect remotely](remote.md). See [native requirements and startup errors](../native-terminal.md).
 
+## Start a graphical app in a pane
+
+On Linux, `yinz open` starts a Wayland app on a display of its own.
+Yinz does not show the app's window yet. The pane shows only the app's
+name.
+
+```sh
+yinz open gnome-calculator
+```
+
+Everything after the app's name goes to the app. The command ends with
+the app and has its exit status. Closing the pane asks the app to close.
+The app's output goes to the [Yinz log](../native-terminal.md#diagnostics).
+If the app fails, look there for the reason.
+See [requirements and limits](../native-terminal.md#graphical-apps-in-a-pane).
+
 ## Resize text
 
 In `yinz terminal`, hold `Ctrl` and scroll up to enlarge the focused

@@ -30,6 +30,34 @@ pass overrides, use
 `yinz list-sessions` order. `--reverse` only changes the display order.
 Omit the name, `--session`, `--create` and `--remote` with an index.
 
+## Graphical apps in a pane
+
+`yinz open COMMAND [ARGS]` starts one Wayland app on a private display.
+It keeps the latest picture of the app's window in memory and draws
+nothing to the screen. The app gets no keyboard or pointer input.
+
+It needs Linux and the `native-terminal` feature. It works without a
+desktop session, but it needs the keymaps in `/usr/share/X11/xkb` from
+`xkeyboard-config` (`xkb-data` on Debian and Ubuntu). Set `XKB_CONFIG_ROOT`
+if yours are elsewhere. libxkbcommon is part of the `yinz` binary here.
+`--remote` is not supported. Run the command in a pane on that host.
+
+- **Apps.** The app must support Wayland and draw in shared memory.
+  `DISPLAY` is unset, so it cannot fall back to X11, and `XDG_SESSION_TYPE`
+  is `wayland`. An app that allows only one copy hands over to a copy that
+  already runs, on the desktop or in another pane, and the command ends.
+- **Windows.** The window is asked to be 1280 by 720 at scale 1. A second
+  window is closed and popups, such as menus, are dismissed. The log records each.
+- **Output.** What the app prints goes to the [Yinz log](#diagnostics), not
+  to the pane. If the app fails after it starts, look there for the reason.
+- **Exit.** The command exits with the app's status, or 128 plus the signal
+  that ended it. Other processes in the app's process group end with it.
+- **Close.** A closed pane, `Ctrl+c`, `Ctrl+\` (`SIGQUIT`) or `SIGTERM` asks
+  the window to close. An app without a window gets `SIGTERM`. After
+  1.5 seconds Yinz kills the app's process group.
+
+If the app cannot start, the command exits with status 1 and prints the reason.
+
 ## Switch to a session on another host
 
 In the command palette, open **Switch session** and choose **Connect to host…**.

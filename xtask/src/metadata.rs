@@ -147,6 +147,8 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
     // Low-churn identities and shared key, coordinate, geometry and value types: no workspace
     // crates.
     ("yinz-core", &[]),
+    // The display of `yinz open`. The binary passes in the paths it needs.
+    ("yinz-display", &["yinz-test-support"]),
     // The QUIC endpoints, the remote relay and the local helper: no workspace crates, so whatever runs
     // either end can link them.
     ("yinz-tunnel", &[]),
@@ -516,6 +518,7 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
 /// Plugin host tests wrap failure toasts with the screen’s notification renderer.
 const DEV_ONLY_DEPENDENCIES: &[(&str, &[&str])] = &[
     ("yinz-runtime", &["yinz-test-support"]),
+    ("yinz-display", &["yinz-test-support"]),
     ("yinz-terminal", &["yinz-test-support"]),
     ("yinz-builtins", &["yinz-test-support"]),
     (

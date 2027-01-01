@@ -4,6 +4,8 @@ Usage: yinz [OPTIONS] [COMMAND]
 
 Commands:
   terminal             Open a native GPU terminal window
+  open                 Start an app in this pane on its own Wayland display, without showing its
+                       window yet (Linux)
   update               Install the latest stable GitHub release into the current installation
   bubblewrap           Prepare a persistent project Bubblewrap environment (Linux)
   agent                Find, launch and control agents in explicit terminal panes

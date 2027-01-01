@@ -84,6 +84,23 @@ fn remote_is_global_and_routes_each_live_command_family() {
 }
 
 #[test]
+fn yinz_open_is_local_and_leaves_a_later_remote_option_to_the_app() {
+    // See the stack size above.
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let before = parse(&["yinz", "--remote", "host", "open", "gedit"]);
+            assert_eq!(before.remote.as_deref(), Some("host"));
+            assert_eq!(route(before.command.as_ref()), Route::Local);
+            let after = parse(&["yinz", "open", "gedit", "--remote", "host"]);
+            assert_eq!(after.remote, None);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
 fn remote_selection_never_uses_local_session_context() {
     let names = || vec![SessionName::new("one"), SessionName::new("two")];
     assert_eq!(

@@ -7,7 +7,8 @@ IPC, KDL configuration and protocol v1 plugins.
 
 Run `cargo x` from the root. Install the [build tools](README.md#from-source)
 and `cargo-nextest`. Web and xterm tests need Node.js 20 or newer. Git plugin
-tests need `git daemon`. Linux update tests need `strip`.
+tests need `git daemon`. Linux update tests need `strip`. In workspace-wide
+Linux runs, `yinz-display` tests need `libwayland-client`.
 
 - **Isolate builds.** Build each worktree's binary in its own real `target/`
   before testing. Never share or symlink `target/`, hardlink mutable artifacts

@@ -769,6 +769,37 @@ fn repl_is_not_a_command() {
 }
 
 #[test]
+fn yinz_open_passes_everything_after_the_app_to_it() {
+    for args in [
+        &["gedit"][..],
+        &["gedit", "--help", "--remote", "host", "-d"],
+        &["sh", "-c", "exit 7"],
+        &["app", "--", "--flag", "--"],
+    ] {
+        let parsed = try_parse_cli([&["yinz", "--debug", "open"], args].concat()).unwrap();
+        assert!(parsed.debug && parsed.remote.is_none());
+        let Some(Command::Open { command }) = parsed.command else {
+            panic!("{args:?} is not an app to open");
+        };
+        assert_eq!(command, args);
+    }
+}
+
+#[test]
+fn yinz_open_needs_an_app() {
+    use clap::error::ErrorKind;
+    for (args, expected) in [
+        (&["yinz", "open"][..], ErrorKind::MissingRequiredArgument),
+        (&["yinz", "open", "--bogus"], ErrorKind::UnknownArgument),
+        (&["yinz", "open", "--help"], ErrorKind::DisplayHelp),
+    ] {
+        let error = try_parse_cli(args).unwrap_err();
+        assert_eq!(error.kind(), expected, "{args:?}: {error}");
+        assert!(error.to_string().contains("yinz open <COMMAND> [ARGS]..."));
+    }
+}
+
+#[test]
 fn help_preserves_the_existing_cli() {
     for (args, expected) in [
         (

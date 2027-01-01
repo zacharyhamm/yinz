@@ -585,6 +585,14 @@ pub enum Command {
         }).mut_subcommand("options", native_options_help)
     )]
     Terminal(TerminalArgs),
+    /// Start an app in this pane on its own Wayland display, without showing its window yet (Linux)
+    #[clap(override_usage = "yinz open <COMMAND> [ARGS]...")]
+    Open {
+        /// The app to start, and its arguments. Options for yinz go before it
+        // One value, so that everything after the app's name belongs to the app, `--` included.
+        #[clap(required = true, trailing_var_arg = true, value_name = "COMMAND")]
+        command: Vec<OsString>,
+    },
     /// Install the latest stable GitHub release into the current installation.
     Update {
         /// Include prereleases when selecting the highest published SemVer release.

@@ -609,6 +609,16 @@ fn main() {
         }
         return;
     }
+    if let Some(Command::Open { command }) = &opts.command {
+        match open_app(paths, command) {
+            Ok(status) => std::process::exit(status),
+            Err(error) => {
+                log::error!("yinz open failed: {error:#}");
+                eprintln!("Error: {error:#}");
+                std::process::exit(1);
+            },
+        }
+    }
     if let Some(kind) = startup_kind {
         use std::io::IsTerminal;
         log::info!(
@@ -1082,6 +1092,33 @@ fn main() {
     } else {
         commands::start_client(paths, opts);
     }
+}
+
+/// Run an app on a display of its own, and return its exit status.
+#[cfg(all(target_os = "linux", feature = "native-terminal"))]
+fn open_app(
+    paths: &yinz_runtime::RuntimePaths,
+    command: &[std::ffi::OsString],
+) -> anyhow::Result<i32> {
+    let (command, args) = command.split_first().context("name an app to open")?;
+    // libxkbcommon reads the same variable.
+    let keymaps =
+        std::env::var_os("XKB_CONFIG_ROOT").unwrap_or_else(|| "/usr/share/X11/xkb".into());
+    yinz_display::run(&yinz_display::Launch {
+        command,
+        args,
+        sockets: paths.tmp_dir(),
+        keymaps: keymaps.as_ref(),
+    })
+}
+
+#[cfg(not(all(target_os = "linux", feature = "native-terminal")))]
+fn open_app(_: &yinz_runtime::RuntimePaths, _: &[std::ffi::OsString]) -> anyhow::Result<i32> {
+    anyhow::bail!(if cfg!(target_os = "linux") {
+        "yinz open is disabled in this build; rebuild with --features native-terminal"
+    } else {
+        "yinz open needs Linux, because its apps use Wayland"
+    })
 }
 
 fn start_logging(paths: &yinz_runtime::RuntimePaths) {

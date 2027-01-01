@@ -1,0 +1,28 @@
+[package]
+name = "yinz-display"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "A private Wayland display for one app in a Yinz pane (Linux)"
+
+[lints]
+workspace = true
+
+# The crate is empty on other systems. No workspace crates: `yinz open` passes in its paths.
+[target.'cfg(target_os = "linux")'.dependencies]
+anyhow = { workspace = true }
+log = { workspace = true }
+signal-hook = { workspace = true }
+# Exact, because Smithay's API changes between minor releases.
+smithay = { version = "=0.7.1", default-features = false, features = ["wayland_frontend"] }
+tempfile = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# The test app. Already locked through winit.
+libc = { workspace = true }
+wayland-client = { version = "0.31", default-features = false }
+wayland-protocols = { version = "0.32", default-features = false, features = ["client"] }
+yinz-test-support = { path = "../yinz-test-support" }
+
+[build-dependencies]
+cc = "1"

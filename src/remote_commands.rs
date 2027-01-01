@@ -115,7 +115,8 @@ fn route(command: Option<&Command>) -> Route {
         },
         Some(Command::Terminal(_)) => Route::Terminal,
         Some(
-            Command::Update { .. }
+            Command::Open { .. }
+            | Command::Update { .. }
             | Command::RemoteCommand { .. }
             | Command::RemoteSessions { .. }
             | Command::RemoteSession { .. }

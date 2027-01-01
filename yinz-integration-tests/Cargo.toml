@@ -60,3 +60,8 @@ curl-sys = { workspace = true, features = ["static-curl"] }
 # features of cc and libc that nothing else here does. Asking for them too lets the suite reuse the
 # binary's build of both.
 yinz-tunnel = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Unused in code too. Smithay asks for features of rustix and the Wayland protocols that nothing
+# else here does.
+yinz-display = { path = "../yinz-display" }
