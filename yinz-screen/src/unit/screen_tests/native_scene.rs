@@ -2384,6 +2384,63 @@ fn pixel_mouse_motion_reaches_only_the_program_that_asked_for_it() {
 }
 
 #[test]
+fn a_pixel_mouse_drag_in_the_left_gutter_stays_at_the_left_edge() {
+    use yinz_types::pointer::{PixelMotion, PointerOffset};
+    use yinz_types::position::Position;
+    let (mut screen, _rx, writes, _plugins) = pixel_mouse_screen();
+    let large = Size {
+        cols: 100,
+        rows: 26,
+    };
+    screen.set_client_size(NATIVE, large).unwrap();
+    screen.add_client(ANSI).unwrap();
+    screen.set_client_size(ANSI, SIZE).unwrap();
+    screen.resize_to_clients().unwrap();
+    screen.render_to_clients().unwrap();
+    let (x, y) = screen.core.client_presentations[&NATIVE].1.offset();
+    assert_eq!((x, y), (10, 3));
+    let pane = tab(&mut screen).get_pane_with_id(terminal(1)).unwrap();
+    assert_eq!(pane.get_content_x(), 0);
+    let row = y + pane.get_content_y() + 2;
+    let at = |column: usize| Position::new(row as i32, column as u16);
+    let offset = |dx| PointerOffset::new((dx, 3), (8, 16)).unwrap();
+    let mut send = |event, dx| {
+        screen.expect_pointer_offset(NATIVE, event, offset(dx));
+        screen.handle_mouse_event(event, NATIVE);
+    };
+    mouse_reports(&writes);
+    send(MouseEvent::new_left_press_event(at(x)), 5);
+    let report = |button: u8, x: usize, end| {
+        vec![(
+            crate::TerminalId::new(1),
+            format!("\x1b[<{button};{x};36{end}"),
+        )]
+    };
+    assert_eq!(mouse_reports(&writes), report(0, 6, 'M'));
+    for column in [x - 1, x - 2] {
+        let held = MouseEvent::new_left_motion_event(at(column));
+        send(held, 5);
+        assert_eq!(mouse_reports(&writes), report(32, 1, 'M'));
+    }
+    send(MouseEvent::new_left_release_event(at(x - 2)), 5);
+    assert_eq!(mouse_reports(&writes), report(0, 1, 'm'));
+
+    // The same holds for motion inside a cell of the gutter.
+    send(MouseEvent::new_left_press_event(at(x)), 5);
+    let held = MouseEvent::new_left_motion_event(at(x - 1));
+    send(held, 5);
+    mouse_reports(&writes);
+    screen.pixel_motion(
+        NATIVE,
+        PixelMotion::Cell {
+            event: held,
+            offset: offset(6),
+        },
+    );
+    assert_eq!(mouse_reports(&writes), report(32, 1, 'M'));
+}
+
+#[test]
 fn pixel_mouse_motion_stops_at_an_overlay() {
     use yinz_types::pointer::{PixelMotion, PointerOffset};
     use yinz_types::position::Position;

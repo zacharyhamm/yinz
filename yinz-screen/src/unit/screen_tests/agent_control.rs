@@ -19696,6 +19696,54 @@ fn web_terminal_mouse_batches_preserve_the_pending_submission() {
 }
 
 #[test]
+fn web_terminal_mouse_cells_become_the_pixels_of_a_pixel_mouse_program() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use yinz_types::agent::control::WebAgentAction;
+
+    let (mut screen, messages, writes) = setup("codex");
+    report(&mut screen, hook("SessionStart"));
+    screen.update_pixel_dimensions(
+        CLIENT,
+        yinz_ipc::ipc::PixelDimensions {
+            character_cell_size: Some(yinz_types::pane_size::SizeInPixels {
+                width: 9,
+                height: 18,
+            }),
+            ..Default::default()
+        },
+    );
+    let cells = b"\x1b[<0;76;9M\x1b[<0;76;9m".as_slice();
+    for (modes, expected) in [
+        ("\x1b[?1003;1006h", cells),
+        ("\x1b[?1003;1016h", b"\x1b[<0;680;154M\x1b[<0;680;154m"),
+    ] {
+        screen
+            .tab_containing_pane_mut(PANE)
+            .unwrap()
+            .handle_pty_bytes(TerminalId::new(7), modes.into())
+            .unwrap();
+        finish_paste(&writes);
+        // Typed or pasted bytes are never converted.
+        for (data, expected) in [
+            (
+                WebTerminalInput::Mouse {
+                    mouse: STANDARD.encode(cells),
+                },
+                expected,
+            ),
+            (WebTerminalInput::Bytes(STANDARD.encode(cells)), cells),
+        ] {
+            screen.agent_control(
+                guarded_codex_terminal(WebAgentAction::TerminalInput { data }),
+                CLIENT,
+            );
+            assert_eq!(replies(&messages, CLIENT)[0].outcome, AgentOutcome::Ok);
+            assert_eq!(finish_paste(&writes), expected, "{modes:?}");
+        }
+    }
+}
+
+#[test]
 fn web_terminal_rejects_entire_malformed_mouse_batches() {
     use base64::{engine::general_purpose::STANDARD, Engine};
     use yinz_types::agent::control::WebAgentAction;

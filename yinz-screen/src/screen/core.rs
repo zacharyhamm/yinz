@@ -235,13 +235,17 @@ impl AgentHost for ScreenCore {
     fn write_web_terminal_bytes(
         &mut self,
         pane: PaneId,
-        bytes: Vec<u8>,
+        mut bytes: Vec<u8>,
         count_input: bool,
     ) -> Result<()> {
         let enter = bytes == b"\r";
         let tab = self
             .tab_containing_pane_mut(pane)
             .context("agent pane no longer exists")?;
+        // Only mouse reports are not counted.
+        if !count_input && let Some(term) = tab.get_terminal_mut(pane) {
+            bytes = term.web_mouse_reports(bytes);
+        }
         tab.write_to_pane_id_without_preprocessing(bytes, pane)
             .context("write web terminal input")?;
         if count_input

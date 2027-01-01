@@ -120,6 +120,34 @@ fn valid_mouse_reports(mut bytes: &[u8]) -> bool {
     true
 }
 
+/// Replace the position of each SGR report in `reports`, which [`decode_terminal_bytes`] accepted.
+/// Reports in the legacy encoding stay as they are.
+pub fn map_sgr_mouse_positions(
+    mut reports: &[u8],
+    map: impl Fn(u32, u32) -> (usize, usize),
+) -> Vec<u8> {
+    let mut mapped = Vec::with_capacity(reports.len());
+    while !reports.is_empty() {
+        let sgr = reports.strip_prefix(b"\x1b[<").and_then(|fields| {
+            let (button, fields) = mouse_number(fields)?;
+            let (x, fields) = mouse_number(fields.strip_prefix(b";")?)?;
+            let (y, fields) = mouse_number(fields.strip_prefix(b";")?)?;
+            let (end, rest) = fields.split_first()?;
+            Some((button, map(x, y), char::from(*end), rest))
+        });
+        if let Some((button, (x, y), end, rest)) = sgr {
+            mapped.extend_from_slice(format!("\x1b[<{button};{x};{y}{end}").as_bytes());
+            reports = rest;
+        } else {
+            // ESC [ M and three bytes.
+            let (legacy, rest) = reports.split_at(reports.len().min(6));
+            mapped.extend_from_slice(legacy);
+            reports = rest;
+        }
+    }
+    mapped
+}
+
 /// The methods that can reach a plugin. Everything else is refused natively.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]

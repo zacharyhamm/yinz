@@ -457,6 +457,8 @@ pub trait TerminalPaneOps: TerminalPaneIo {
         offset: Option<PointerOffset>,
         client_id: ClientId,
     ) -> Option<String>;
+    /// See [`yinz_terminal::panes::grid::Grid::web_mouse_reports`].
+    fn web_mouse_reports(&self, reports: Vec<u8>) -> Vec<u8>;
     fn mouse_left_click(&self, position: &Position, is_held: bool) -> Option<String>;
     fn mouse_scroll_up(&self, position: &Position) -> Option<String>;
     fn mouse_scroll_down(&self, position: &Position) -> Option<String>;

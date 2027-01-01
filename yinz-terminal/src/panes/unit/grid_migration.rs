@@ -1057,7 +1057,7 @@ fn leaving_a_migrated_alternate_screen_gives_a_new_width_its_tab_stops() {
 }
 
 #[test]
-fn pixel_mouse_reports_survive_a_server_update_and_a_web_terminal_snapshot() {
+fn pixel_mouse_reports_survive_a_server_update_and_become_cells_in_a_web_terminal() {
     let event = yinz_types::mouse::MouseEvent::new_left_press_event(Position::new(0, 1));
     let cells = Some("\x1b[<0;2;1M");
     let original = grid(b"\x1b[?1003;1016h");
@@ -1066,10 +1066,11 @@ fn pixel_mouse_reports_survive_a_server_update_and_a_web_terminal_snapshot() {
     let mut restored = grid(b"");
     restored.restore_migration_state(saved.clone()).unwrap();
     let web = grid(original.web_terminal_snapshot().unwrap().as_bytes());
-    for copy in [&restored, &web] {
-        assert!(copy.wants_pixel_motion());
-        assert_eq!(copy.mouse_event_signal(&event, None), pixels);
-    }
+    assert!(restored.wants_pixel_motion());
+    assert_eq!(restored.mouse_event_signal(&event, None), pixels);
+    // A browser has other pixels. It reports the cell, which `web_mouse_reports` converts.
+    assert!(!web.wants_pixel_motion());
+    assert_eq!(web.mouse_event_signal(&event, None).as_deref(), cells);
     // An older server reads the state as that of mode 1006, which looks the closest.
     let sgr = grid(b"\x1b[?1003;1006h");
     assert_eq!(sgr.mouse_event_signal(&event, None).as_deref(), cells);

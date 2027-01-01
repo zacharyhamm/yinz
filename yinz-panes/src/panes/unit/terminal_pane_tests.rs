@@ -4920,6 +4920,27 @@ fn web_terminal_modes_and_live_alternate_replays_cells_and_cursor_in_xterm() {
     }));
 }
 
+#[test]
+fn web_terminal_reports_the_mouse_in_cells_to_a_pixel_mouse_program() {
+    let cells = "\x1b[<0;6;3M\x1b[<0;6;3m";
+    let replay = |before: &str, live: &str, reports: &str| {
+        let mut pane = make_web_terminal_pane(20, 4);
+        pane.handle_pty_bytes(before.into());
+        let snapshot = pane.web_terminal_frame(None).unwrap();
+        pane.handle_pty_bytes(live.into());
+        let delta = pane.web_terminal_frame(Some(&snapshot.cursor)).unwrap();
+        assert!(snapshot.snapshot && !delta.snapshot);
+        serde_json::json!({ "frames": [snapshot, delta], "reports": reports })
+    };
+    run_xterm_replay(serde_json::json!({ "mouse": [
+        replay("\x1b[?1003;1006h", "", cells),
+        replay("\x1b[?1003;1016h", "", cells),
+        replay("", "\x1b[?1003;1016h", cells),
+        replay("", "\x1b[?1006;1016;1002h", cells),
+        replay("\x1b[?1003;1016h", "\x1b[?1016l", "\x1b[M &#\x1b[M#&#"),
+    ] }));
+}
+
 fn styled_replay_step(
     pane: &TerminalPane,
     frame: &yinz_types::agent::control::TerminalFrame,

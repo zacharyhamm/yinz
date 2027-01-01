@@ -176,12 +176,13 @@ impl Grid {
             (self.bracketed_paste_mode, "\x1b[?2004h"),
             (self.disable_linewrap, "\x1b[?7l"),
             (self.insert_mode, "\x1b[4h"),
-            (matches!(self.mouse_mode, MouseMode::Sgr), "\x1b[?1006h"),
-            (matches!(self.mouse_mode, MouseMode::Utf8), "\x1b[?1005h"),
+            // A browser's pixels are not the program's. It reports cells, which
+            // `web_mouse_reports` converts.
             (
-                matches!(self.mouse_mode, MouseMode::SgrPixels),
-                "\x1b[?1016h",
+                matches!(self.mouse_mode, MouseMode::Sgr | MouseMode::SgrPixels),
+                "\x1b[?1006h",
             ),
+            (matches!(self.mouse_mode, MouseMode::Utf8), "\x1b[?1005h"),
             (self.mouse_tracking == MouseTracking::Normal, "\x1b[?1000h"),
             (
                 self.mouse_tracking == MouseTracking::ButtonEventTracking,

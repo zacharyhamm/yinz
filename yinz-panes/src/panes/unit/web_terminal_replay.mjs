@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { json } from 'node:stream/consumers';
 import { Terminal } from '../../../../yinz-builtins/assets/plugins/web/static/vendor/xterm.mjs';
 import { useNativeCharacterWidths } from '../../../../yinz-builtins/assets/plugins/web/static/views/character-width.mjs';
+import { reportMouseInCells } from '../../../../yinz-builtins/assets/plugins/web/static/views/mouse-cells.mjs';
 
 async function applyFrame(term, frame) {
   if (frame.snapshot) {
@@ -66,9 +67,27 @@ async function replayMultipart({ parts, delta, alternate, normal, colors }) {
   term.dispose();
 }
 
+// Press and release at a cell, whose pixels in the page are others.
+async function replayMouse({ frames, reports }) {
+  const term = new Terminal({ allowProposedApi: true });
+  useNativeCharacterWidths(term);
+  reportMouseInCells(term);
+  let sent = '';
+  term.onBinary((text) => { sent += text; });
+  for (const frame of frames) await applyFrame(term, frame);
+  const at = { col: 5, row: 2, x: 43, y: 39, button: 0, ctrl: false, alt: false, shift: false };
+  for (const action of [1, 0]) term._core.coreMouseService.triggerMouseEvent({ ...at, action });
+  assert.equal(sent, reports);
+  term.dispose();
+}
+
 for (const [name, value] of Object.entries(await json(process.stdin))) {
   if (name === 'multipart') {
     await replayMultipart(value);
+    continue;
+  }
+  if (name === 'mouse') {
+    for (const replay of value) await replayMouse(replay);
     continue;
   }
   if (value.steps) {

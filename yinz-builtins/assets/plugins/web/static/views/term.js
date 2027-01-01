@@ -1,4 +1,5 @@
 import { useNativeCharacterWidths } from './character-width.mjs';
+import { reportMouseInCells } from './mouse-cells.mjs';
 import { Terminal } from '../vendor/xterm.mjs';
 import { QUICK_KEYS, describeError } from '../api.js';
 import { APPLE, html, useLayoutEffect, useRef, useState, usePoller, Banner, QuickKeys, cx, responseText } from './ui.js';
@@ -320,6 +321,7 @@ export function TermPanel({ env, target, onTargetGone, desktop = false, wide = d
     registerTerminalStyles();
     const term = new Terminal({ scrollback: 2000, fontSize, theme: swampTheme, allowProposedApi: true, screenReaderMode: true });
     useNativeCharacterWidths(term);
+    reportMouseInCells(term);
     const controller = new AbortController();
     // `holding` queues input across a planned stream rollover without sending it.
     // `streamInput` is the open stream's grant to carry input. Without it, input takes

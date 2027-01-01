@@ -1574,6 +1574,23 @@ fn pixel_mouse_motion_is_wanted_only_by_modes_that_report_motion() {
 }
 
 #[test]
+fn pixel_mouse_reports_of_a_web_terminal_are_converted_from_cells() {
+    let mut grid = new_grid_for_forwarding_test();
+    // Press, drag, release and a wheel step with Ctrl, around a report in the legacy encoding.
+    let cells = b"\x1b[<0;4;3M\x1b[<32;20;10M\x1b[M !!\x1b[<0;99;0m\x1b[<80;1;1M";
+    for modes in ["\x1b[?1003h", "\x1b[?1006h"] {
+        feed_bytes(&mut grid, modes.as_bytes());
+        assert_eq!(grid.web_mouse_reports(cells.to_vec()), cells);
+    }
+    feed_bytes(&mut grid, b"\x1b[?1016h");
+    // The middle of each 8x16 cell, in the 20x10 cells of the grid.
+    assert_eq!(
+        String::from_utf8(grid.web_mouse_reports(cells.to_vec())).unwrap(),
+        "\x1b[<0;29;41M\x1b[<32;157;153M\x1b[M !!\x1b[<0;160;9m\x1b[<80;5;9M"
+    );
+}
+
+#[test]
 fn pixel_mouse_reports_count_from_one_at_the_top_left_of_the_grid() {
     use yinz_types::mouse::MouseEvent;
     use yinz_types::pointer::PointerOffset;

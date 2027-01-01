@@ -1222,6 +1222,9 @@ impl TerminalPaneOps for TerminalPane {
     ) -> Option<String> {
         self.grid.mouse_event_signal(event, offset)
     }
+    fn web_mouse_reports(&self, reports: Vec<u8>) -> Vec<u8> {
+        self.grid.web_mouse_reports(reports)
+    }
     fn mouse_left_click(&self, position: &Position, is_held: bool) -> Option<String> {
         self.grid.mouse_left_click_signal(position, is_held)
     }

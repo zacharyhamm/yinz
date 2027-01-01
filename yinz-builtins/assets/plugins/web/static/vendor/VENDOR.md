@@ -85,6 +85,8 @@ does. Committed input-only insertions use the normal input handler in screen-rea
 mode. The composition helper retains ownership through commit delivery.
 All mouse encodings emit through `onBinary` so the client can distinguish
 pointer reports from keyboard input and pasted bytes.
+`views/mouse-cells.mjs` overrides `_core.coreMouseService.activeEncoding`, which is
+not public. Check it when updating xterm.
 DECSET 1049 saves the normal cursor and starts the alternate buffer at the
 top left. Repeating it while the alternate buffer is active preserves both
 cursors. Modes 47 and 1047 still enter at the normal cursor position.

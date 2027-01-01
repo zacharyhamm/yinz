@@ -163,6 +163,20 @@ impl Grid {
             (_, _) => None,
         }
     }
+    /// A web terminal's validated reports as this grid's program expects them. The browser always
+    /// reports cells, because its pixels are those of its own font. In mode 1016 each becomes the
+    /// pixel in the middle of its cell.
+    pub fn web_mouse_reports(&self, reports: Vec<u8>) -> Vec<u8> {
+        if !matches!(self.mouse_mode, MouseMode::SgrPixels) {
+            return reports;
+        }
+        yinz_types::web::map_sgr_mouse_positions(&reports, |column, line| {
+            let mut position = Position::default();
+            position.change_column(column.saturating_sub(1) as usize);
+            position.change_line(line.saturating_sub(1) as isize);
+            self.mouse_pixels(&position, None)
+        })
+    }
     pub fn mouse_left_click_signal(&self, position: &Position, is_held: bool) -> Option<String> {
         let event = if is_held {
             MouseEvent::new_left_motion_event(*position)

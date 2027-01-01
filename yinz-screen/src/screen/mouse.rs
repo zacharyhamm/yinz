@@ -103,12 +103,12 @@ impl Screen {
         client: ClientId,
         mut event: MouseEvent,
         local: Option<(crate::panes::PaneId, yinz_types::position::Position)>,
-        offset: Option<PointerOffset>,
+        mut offset: Option<PointerOffset>,
     ) -> Result<()> {
         if !self.core.active_tab_ids.contains_key(&client) {
             return Ok(());
         }
-        let outside = self.move_into_presentation(client, &mut event);
+        let outside = self.move_into_presentation(client, &mut event, &mut offset);
         let held = event.left || event.middle || event.right;
         if outside && !held || self.screen_surface_holds_pointer(client, &event, outside) {
             return Ok(());
@@ -124,7 +124,13 @@ impl Screen {
     }
 
     /// Translate `event` into the cells of the client's tab. Returns whether it is beside them.
-    fn move_into_presentation(&self, client: ClientId, event: &mut MouseEvent) -> bool {
+    /// Left of them the column is the first one, and `offset` its left edge.
+    fn move_into_presentation(
+        &self,
+        client: ClientId,
+        event: &mut MouseEvent,
+        offset: &mut Option<PointerOffset>,
+    ) -> bool {
         let Some((_, presentation)) = self.core.client_presentations.get(&client) else {
             return false;
         };
@@ -133,6 +139,11 @@ impl Screen {
             || event.position.column() >= x + presentation.content.cols
             || event.position.line() < y as isize
             || event.position.line() >= (y + presentation.content.rows) as isize;
+        if event.position.column() < x
+            && let Some(offset) = offset
+        {
+            offset.dx = 0;
+        }
         event.position = event.position.relative_to(y, x);
         outside
     }
@@ -203,7 +214,7 @@ impl Screen {
         let at_edge = line <= 0
             || (self.core.client_sizes.get(&client))
                 .is_some_and(|size| line + 1 >= size.rows as isize);
-        let outside = self.move_into_presentation(client, &mut event);
+        let outside = self.move_into_presentation(client, &mut event, &mut None);
         if self.screen_surface_holds_pointer(client, &event, outside) {
             return WantedMotion::PerCell;
         }
@@ -491,7 +502,7 @@ impl Screen {
         mut event: MouseEvent,
         client_id: ClientId,
         local: Option<(crate::panes::PaneId, yinz_types::position::Position)>,
-        offset: Option<PointerOffset>,
+        mut offset: Option<PointerOffset>,
     ) {
         let is_bare_motion = event.event_type == MouseEventType::Motion
             && !event.left
@@ -499,7 +510,7 @@ impl Screen {
             && !event.middle
             && !event.wheel_up
             && !event.wheel_down;
-        let outside = self.move_into_presentation(client_id, &mut event);
+        let outside = self.move_into_presentation(client_id, &mut event, &mut offset);
         // Columns cannot represent negative coordinates. Use an outside row for overlay
         // hit-testing so the left gutter cannot hit an overlay touching column zero.
         // Captured gestures still receive the actual translated position below.
