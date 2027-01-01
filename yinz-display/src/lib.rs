@@ -1,19 +1,31 @@
 //! A private Wayland display for one app. `yinz open` runs it in a pane.
 //!
-//! The display draws nothing to a screen. It keeps the latest picture of the app's window.
+//! The display draws nothing to a screen. It waits at a socket for a window that shows its pane,
+//! and sends that window a picture each time the last one is on the screen. [`Apps`] is the
+//! window's end.
 #[cfg(target_os = "linux")]
 mod app;
+#[cfg(target_os = "linux")]
+mod apps;
 #[cfg(target_os = "linux")]
 mod display;
 #[cfg(target_os = "linux")]
 mod picture;
 #[cfg(target_os = "linux")]
 mod session;
+#[cfg(target_os = "linux")]
+mod socket;
+#[cfg(target_os = "linux")]
+mod viewer;
+#[cfg(target_os = "linux")]
+mod wire;
 
 #[cfg(target_os = "linux")]
 pub use {
+    apps::{Apps, News},
     picture::Picture,
-    session::{run, Launch, Session},
+    session::{check, run, Launch, Pane, Session},
+    wire::View,
 };
 
 #[cfg(all(test, target_os = "linux"))]

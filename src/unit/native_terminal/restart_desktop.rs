@@ -1,6 +1,8 @@
 //! Real Wayland and X11 windows copy through the session before and after exec.
 //! An independent desktop client reads each new OSC 52 copy.
 //!
+//! `pane_app_follows_a_real_window` shows an app that `yinz open` runs in a pane (#1393).
+//!
 //! S1 is the source update (#259), on a rootful Xwayland. The window's installation starts
 //! unprepared ([`Stage::Source`]): the coordinator streams it the stripped, marked real `yinz`
 //! and prepares and publishes it, so the exec'd successor is the real `yinz`, not the shim, and
@@ -78,6 +80,19 @@ impl Case {
             .output()
             .unwrap();
         assert!(output.status.success(), "open the copying pane: {output:?}");
+    }
+
+    /// Show another workspace of the desktop.
+    fn workspace(&self, name: &str) {
+        let control = fs::read_dir(&self.desktop.runtime)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.to_string_lossy().contains("sway-ipc."))
+            .expect("sway's control socket");
+        let mut command = self.desktop.wayland_client("swaymsg");
+        command.env("SWAYSOCK", control).args(["workspace", name]);
+        let output = crate::desktop_fixture::bounded_output(&mut command, Duration::from_secs(10));
+        assert!(output.status.success(), "{output:?}");
     }
 
     fn paste(&self) -> Option<String> {
@@ -314,6 +329,42 @@ impl X11 {
             })
             .count()
     }
+}
+
+/// The window of a desktop shows an app at the desktop's pace, which a window without a surface only
+/// imitates (#1393). A hidden window draws no frames, so the app waits as well.
+#[test]
+#[ignore = "needs headless sway"]
+fn pane_app_follows_a_real_window() {
+    use super::pane_apps::{support, OpenApp};
+    let case = Case::start("app", Backend::Wayland, Stage::Release(&shim_binary()));
+    let restart = &case.restart;
+    let window = &restart.source;
+    assert_eq!(support(window, 0), None);
+    let app = OpenApp::start(&restart.fixture, restart.fixture.command(), SESSION, "app");
+    let shown = app.goes_on(window, app.picture(window, None, |_| true));
+
+    let started = Instant::now();
+    let later = app.picture(window, None, |next| next.count > shown.count + 60);
+    let frames = later.count - shown.count;
+    let pace = started.elapsed() / u32::try_from(frames).unwrap();
+    assert!(
+        pace >= Duration::from_millis(8),
+        "{frames} pictures in {pace:?} each on a 60 Hz output"
+    );
+
+    // The user looks at another workspace of the desktop, and comes back.
+    case.workspace("2");
+    let still = app.pauses(window);
+    case.workspace("1");
+    app.goes_on(window, still);
+
+    restart.coordinate(None, false);
+    restart.source.event("promoted");
+    let after = app.picture(window, Some("promoted"), |_| true);
+    assert!(after.count > still.count, "{still:?} then {after:?}");
+    app.goes_on(window, after);
+    assert_eq!(support(window, 1), None);
 }
 
 /// A pane's pid, from the file its script writes when it starts.

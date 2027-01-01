@@ -1,5 +1,11 @@
 //! The Wayland side: the objects that the app sees, and what its requests do.
-use crate::{app::App, Picture};
+use crate::{
+    app::App,
+    picture::MAX_SIDE,
+    viewer::{self, Heard, Scene, Viewer},
+    wire::{Request, View},
+    Picture,
+};
 use anyhow::Context;
 use smithay::{
     delegate_compositor, delegate_data_device, delegate_output, delegate_seat, delegate_shm,
@@ -8,8 +14,9 @@ use smithay::{
     output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
     reexports::{
         calloop::{
+            generic::Generic,
             timer::{TimeoutAction, Timer},
-            LoopHandle,
+            Interest, LoopHandle, PostAction,
         },
         rustix::process::Signal,
         wayland_protocols::xdg::shell::server::xdg_toplevel,
@@ -38,20 +45,21 @@ use smithay::{
             SelectionHandler,
         },
         shell::xdg::{
-            PopupSurface, PositionerState, SurfaceCachedState, ToplevelSurface, XdgShellHandler,
-            XdgShellState,
+            PopupSurface, PositionerState, SurfaceCachedState, ToplevelState, ToplevelSurface,
+            XdgShellHandler, XdgShellState,
         },
         shm::{ShmHandler, ShmState},
     },
 };
 use std::{
+    os::fd::OwnedFd,
     path::Path,
     process::ExitStatus,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
-/// The size of the output, and the size that the window is asked to take.
+/// The size of the output, and the size that the app is asked to take until a pane shows it.
 const OUTPUT_SIZE: (i32, i32) = (1280, 720);
 /// Frames per thousand seconds, as Wayland counts them.
 const REFRESH: i32 = 60_000;
@@ -102,12 +110,28 @@ pub(crate) struct Display {
     timers: LoopHandle<'static, Self>,
     started: Instant,
     window: Option<ToplevelSurface>,
-    picture: Option<Picture>,
-    /// A surface changed after `picture` was drawn.
+    /// The space that the app's pane has, or had when it was last visible.
+    view: View,
+    pane: Visibility,
+    /// The connection that shows the app, or did last.
+    viewer: Option<Viewer>,
+    /// How many connections there were.
+    connections: u64,
+    /// The viewer may not have the latest picture.
     stale: bool,
-    /// Callbacks to answer when the current frame ends.
+    /// Callbacks of commits that the viewer has not been sent.
     frames: Vec<WlCallback>,
+    /// A timer runs that answers `frames`.
+    frame_ends: bool,
     closing: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Visibility {
+    /// No window has shown the app yet. It can prepare its first picture.
+    Unknown,
+    Shown,
+    Hidden,
 }
 
 /// The globals of a display, ready for an app to connect to.
@@ -125,7 +149,7 @@ impl Globals {
         // libxkbcommon would report this only on stderr.
         anyhow::ensure!(
             keymaps.is_dir(),
-            "yinz open needs the keymaps of a desktop, and {} is missing. \
+            "Wayland apps need the keymaps of a desktop, and {} is missing. \
              Install xkeyboard-config (xkb-data on Debian and Ubuntu).",
             keymaps.display()
         );
@@ -194,16 +218,126 @@ impl Display {
             timers,
             started: Instant::now(),
             window: None,
-            picture: None,
+            view: View {
+                width: OUTPUT_SIZE.0 as u32,
+                height: OUTPUT_SIZE.1 as u32,
+                focused: true,
+            },
+            pane: Visibility::Unknown,
+            viewer: None,
+            connections: 0,
             stale: false,
             frames: Vec::new(),
+            frame_ends: false,
             closing: false,
         }
     }
 
-    /// The latest picture of the window. None before the window shows anything.
-    pub(crate) fn picture(&self) -> Option<&Picture> {
-        self.picture.as_ref()
+    /// Greet a window that looks for the app.
+    pub(crate) fn meet(&mut self, socket: OwnedFd) {
+        self.connections += 1;
+        let mut connection = match viewer::Connection::new(self.connections, socket) {
+            Ok(connection) => connection,
+            Err(error) => {
+                // It only looked whether an app runs here.
+                log::debug!("could not greet a window: {error}");
+                return;
+            },
+        };
+        let source = Generic::new(
+            connection.socket.clone(),
+            Interest::READ,
+            smithay::reexports::calloop::Mode::Level,
+        );
+        if let Err(error) = self.timers.insert_source(source, move |_, _, display| {
+            Ok(display.hear(&mut connection))
+        }) {
+            log::warn!("could not listen to a window: {}", error.error);
+        }
+    }
+
+    /// Do what a window asks for.
+    fn hear(&mut self, connection: &mut viewer::Connection) -> PostAction {
+        let heard = connection.hear();
+        let shows = self
+            .viewer
+            .as_ref()
+            .is_some_and(|viewer| viewer.number == connection.number);
+        if connection.asked && !shows {
+            // Another window replaced this one.
+            return PostAction::Remove;
+        }
+        match heard {
+            Heard::Nothing => {},
+            Heard::End => {
+                if shows {
+                    self.lose_viewer();
+                }
+                return PostAction::Remove;
+            },
+            Heard::Request(Request::Show(view)) => {
+                if !shows {
+                    self.end_viewer();
+                    connection.asked = true;
+                    self.viewer = Some(Viewer::new(connection.number, connection.socket.clone()));
+                    self.stale = true;
+                }
+                self.view = view;
+                self.set_visible(Visibility::Shown);
+            },
+            Heard::Request(Request::Hide) if shows => self.set_visible(Visibility::Hidden),
+            Heard::Request(Request::Presented) if shows => self.presented(),
+            Heard::Request(Request::Hide | Request::Presented) => {},
+        }
+        PostAction::Continue
+    }
+
+    /// The window is gone. The app waits for the next one.
+    fn lose_viewer(&mut self) {
+        self.end_viewer();
+        self.set_visible(Visibility::Hidden);
+    }
+
+    fn end_viewer(&mut self) {
+        if let Some(mut viewer) = self.viewer.take() {
+            viewer.dismiss();
+            self.frames.append(&mut viewer.frames);
+        }
+    }
+
+    fn presented(&mut self) {
+        if let Some(viewer) = &mut self.viewer {
+            viewer.ready = true;
+            let frames = std::mem::take(&mut viewer.frames);
+            self.answer(frames);
+        }
+    }
+
+    /// Tell the app about its space and its visibility.
+    fn set_visible(&mut self, pane: Visibility) {
+        self.pane = pane;
+        let Some(window) = &self.window else { return };
+        window.with_pending_state(|state| self.describe(state));
+        // The first commit of the window asks for the rest.
+        if window.is_initial_configure_sent() {
+            window.send_pending_configure();
+        }
+    }
+
+    fn describe(&self, state: &mut ToplevelState) {
+        let side = |side: u32| side.min(MAX_SIDE as u32) as i32;
+        state.size = Some((side(self.view.width), side(self.view.height)).into());
+        let hidden = self.pane == Visibility::Hidden;
+        for (name, holds) in [
+            (xdg_toplevel::State::Activated, self.view.focused && !hidden),
+            (xdg_toplevel::State::Suspended, hidden),
+        ] {
+            if holds {
+                state.states.set(name);
+            } else {
+                state.states.unset(name);
+            }
+        }
     }
 
     /// Ask the app to close, and kill it if it does not.
@@ -232,73 +366,103 @@ impl Display {
         }
     }
 
-    /// Draw the window again if one of its surfaces changed.
-    pub(crate) fn redraw(&mut self) {
-        if !std::mem::take(&mut self.stale) {
-            return;
-        }
-        self.picture = self.window.as_ref().and_then(|window| {
-            let window = window.wl_surface();
-            if !window.alive() {
-                return None;
-            }
-            let mut layers = Vec::new();
-            with_surface_tree_upward(
-                window,
-                Point::from((0, 0)),
-                |surface, states, place| {
-                    // A surface without contents hides those that belong to it.
-                    if Contents::get(states).is_none() {
-                        return TraversalAction::SkipChildren;
-                    }
-                    TraversalAction::DoChildren(*place + offset(surface == window, states))
-                },
-                |surface, states, place| {
-                    if let Some(contents) = Contents::get(states) {
-                        layers.push((*place + offset(surface == window, states), contents));
-                    }
-                },
-                |_, _, _| true,
-            );
-            let geometry = with_states(window, |states| {
-                let mut cached = states.cached_state.get::<SurfaceCachedState>();
-                cached.current().geometry
-            });
-            let layers: Vec<_> = layers
-                .iter()
-                .map(|(place, contents)| (*place, contents.as_ref()))
-                .collect();
-            Picture::window(&layers, geometry)
-        });
+    /// Whether the window waits for a picture.
+    fn is_asked(&self) -> bool {
+        self.pane == Visibility::Shown && self.viewer.as_ref().is_some_and(|viewer| viewer.ready)
     }
 
-    /// Answer the callbacks of a commit when its frame ends. The app then draws the next one.
-    fn answer_later(&mut self, callbacks: Vec<WlCallback>) {
-        if callbacks.is_empty() {
-            return;
+    /// Send the window the latest picture if it waits for one, and see that no callback waits for
+    /// a picture that will not come.
+    pub(crate) fn advance(&mut self) {
+        if self.is_asked() && std::mem::take(&mut self.stale) {
+            let scene = self.scene();
+            if let Some(viewer) = &mut self.viewer
+                && let Err(error) = viewer.send(&scene, &mut self.frames)
+            {
+                log::warn!("lost the window of {}: {error:#}", self.app.name());
+                self.lose_viewer();
+            }
         }
-        let waiting = !self.frames.is_empty();
-        self.frames.extend(callbacks);
-        if waiting {
+        if self.closing
+            && let Some(viewer) = &mut self.viewer
+        {
+            // The app may need its callbacks to close, and the window may be gone by then.
+            self.frames.append(&mut viewer.frames);
+        }
+        self.answer_later();
+    }
+
+    /// The app's window as it is now. Empty without one.
+    fn scene(&self) -> Scene {
+        let Some(window) = &self.window else {
+            return Scene::default();
+        };
+        let window = window.wl_surface();
+        if !window.alive() {
+            return Scene::default();
+        }
+        let mut layers = Vec::new();
+        with_surface_tree_upward(
+            window,
+            Point::from((0, 0)),
+            |surface, states, place| {
+                // A surface without contents hides those that belong to it.
+                if Contents::get(states).is_none() {
+                    return TraversalAction::SkipChildren;
+                }
+                TraversalAction::DoChildren(*place + offset(surface == window, states))
+            },
+            |surface, states, place| {
+                if let Some(contents) = Contents::get(states) {
+                    layers.push((*place + offset(surface == window, states), contents));
+                }
+            },
+            |_, _, _| true,
+        );
+        let geometry = with_states(window, |states| {
+            let mut cached = states.cached_state.get::<SurfaceCachedState>();
+            cached.current().geometry
+        });
+        Scene { layers, geometry }
+    }
+
+    /// Whether the callbacks in `frames` have no picture to wait for.
+    fn can_answer(&self) -> bool {
+        self.closing || self.is_asked()
+    }
+
+    /// Answer the callbacks at the end of a frame if the window has what they came with. So an
+    /// app that commits without a change goes on, and no faster than a screen.
+    fn answer_later(&mut self) {
+        if self.frames.is_empty() || self.frame_ends || !self.can_answer() {
             return;
         }
         let answer = |_, _: &mut (), display: &mut Self| {
-            display.answer_frames();
+            display.frame_ends = false;
+            // Others can have come meanwhile. They wait as long as this was not their picture.
+            if display.can_answer() {
+                let frames = std::mem::take(&mut display.frames);
+                display.answer(frames);
+            }
             TimeoutAction::Drop
         };
-        if let Err(error) = self
+        match self
             .timers
             .insert_source(Timer::from_duration(FRAME), answer)
         {
-            log::warn!("could not wait for a frame to end: {error}");
-            self.answer_frames();
+            Ok(_) => self.frame_ends = true,
+            Err(error) => {
+                log::warn!("could not wait for a frame to end: {error}");
+                let frames = std::mem::take(&mut self.frames);
+                self.answer(frames);
+            },
         }
     }
 
-    fn answer_frames(&mut self) {
+    fn answer(&self, frames: Vec<WlCallback>) {
         // Wayland counts milliseconds from any start, in 32 bits that may wrap.
         let now = self.started.elapsed().as_millis() as u32;
-        for callback in self.frames.drain(..) {
+        for callback in frames {
             callback.done(now);
         }
     }
@@ -326,7 +490,7 @@ impl CompositorHandler for Display {
     }
 
     fn commit(&mut self, surface: &WlSurface) {
-        let (buffer, scale, callbacks) = with_states(surface, |states| {
+        let (buffer, scale, mut callbacks) = with_states(surface, |states| {
             let mut cached = states.cached_state.get::<SurfaceAttributes>();
             let current = cached.current();
             (
@@ -367,7 +531,7 @@ impl CompositorHandler for Display {
             }
         }
         self.stale = true;
-        self.answer_later(callbacks);
+        self.frames.append(&mut callbacks);
     }
 
     fn destroyed(&mut self, _surface: &WlSurface) {
@@ -389,10 +553,7 @@ impl XdgShellHandler for Display {
             surface.send_close();
             return;
         }
-        surface.with_pending_state(|state| {
-            state.size = Some(OUTPUT_SIZE.into());
-            state.states.set(xdg_toplevel::State::Activated);
-        });
+        surface.with_pending_state(|state| self.describe(state));
         if self.closing {
             surface.send_close();
         }

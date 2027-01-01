@@ -57,6 +57,10 @@ mod native_restart;
 mod native_switch;
 
 #[cfg(target_os = "linux")]
+#[path = "pane_apps.rs"]
+mod pane_apps;
+
+#[cfg(target_os = "linux")]
 #[path = "native_terminal/restart_desktop.rs"]
 mod restart_desktop;
 

@@ -746,7 +746,7 @@ fn validate_name_syntax(name: &str) -> Result<(), Error> {
     if name.trim().is_empty()
         || matches!(
             name,
-            "." | ".." | ".session-locks" | ".session-creation-locks"
+            "." | ".." | ".session-locks" | ".session-creation-locks" | ".apps"
         )
         || name.contains('/')
         || single_line(name) != name

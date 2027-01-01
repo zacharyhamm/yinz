@@ -19,6 +19,11 @@ use yinz_types::update_client::{
     NATIVE_EXPECT_ARG, NATIVE_INPUT_SUPPORT_ARG, NATIVE_REMOTE_TARGET_SUPPORT_ARG, RESUME_ARG,
 };
 
+/// The app that the tests open in a pane.
+#[cfg(target_os = "linux")]
+#[path = "../../yinz-display/src/unit/test_app.rs"]
+mod wayland_app;
+
 /// The real `yinz` that serves every invocation the shim does not handle itself.
 const YINZ_ENV: &str = "YINZ_TEST_NATIVE_RESTART_YINZ";
 /// `headless` (the default) or `desktop`.
@@ -139,6 +144,16 @@ fn observed(event: &Observed) {
         Observed::Screen { text } => {
             serde_json::json!({ "event": "screen", "pid": pid(), "text": text })
         },
+        Observed::App { pane, picture } => serde_json::json!({
+            "event": "app",
+            "pane": pane,
+            "size": picture.map(|(width, height, _)| [width, height]),
+            // The test app counts its pictures in their colour.
+            "count": picture.map(|(_, _, pixel)| pixel & 0x00ff_ffff),
+        }),
+        Observed::AppSupport { refusal } => {
+            serde_json::json!({ "event": "app-support", "refusal": refusal })
+        },
     };
     report(line);
 }
@@ -161,6 +176,10 @@ fn launched(launch: &Launch) {
 }
 
 pub(super) fn main() {
+    #[cfg(target_os = "linux")]
+    if let Ok(part) = std::env::var(wayland_app::PART) {
+        return wayland_app::run(&part);
+    }
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let code = match args.first().and_then(|arg| arg.to_str()) {
         Some(RESUME_ARG) => resume_entry(&args[1..]),

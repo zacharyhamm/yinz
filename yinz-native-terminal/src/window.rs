@@ -84,6 +84,8 @@ use blur::BlurState;
 mod notch;
 #[cfg(target_os = "linux")]
 mod output_scale;
+#[cfg(target_os = "linux")]
+mod pane_apps;
 mod placement;
 mod reader_queue;
 pub(crate) mod reopen;
@@ -352,6 +354,8 @@ struct App {
     blur: BlurState,
     /// The image behind a see-through fullscreen window.
     background: background::Background,
+    #[cfg(target_os = "linux")]
+    pane_apps: pane_apps::PaneApps,
     picker: Option<picker::Picker>,
     /// How this window reaches SSH hosts, as its launcher handed it over. `None` for an
     /// embedder's window and for one that only shows an error.
@@ -439,10 +443,14 @@ struct TabPaint {
 /// The wake a remote run's worker and signal handler post; connection ids never reach it.
 const REMOTE_WAKE: u64 = u64::MAX;
 
+/// The wake posted when an app in a pane sent something. Only Linux has such apps.
+const APPS_WAKE: u64 = u64::MAX - 7;
+
 /// Wakes reserved above every connection id. `dispatch_user_event` routes each to its own
 /// handler before treating an id as a connection, so two equal entries would leave one
 /// handler unreachable.
-const RESERVED_WAKES: [u64; 7] = [
+const RESERVED_WAKES: [u64; 8] = [
+    APPS_WAKE,
     CONFIG_WAKE,
     REMOTE_WAKE,
     INVENTORY_WAKE,
@@ -1177,6 +1185,8 @@ impl Runner {
         host: Host,
         start: impl FnOnce(&mut App, Host) -> Result<()>,
     ) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        app.check_app_support();
         let _watch = if app.startup_error.is_none() {
             app.watch_config()
                 .map_err(|error| log::error!("Cannot watch native configuration: {error}"))
@@ -2863,6 +2873,8 @@ impl App {
             warned_opaque: false,
             blur: BlurState::default(),
             background: Default::default(),
+            #[cfg(target_os = "linux")]
+            pane_apps: Default::default(),
             picker: None,
             hooks: None,
             picker_worker: None,
@@ -3122,6 +3134,8 @@ impl App {
         self.cancel_reopen();
         self.discard_native_record();
         self.finish_remembering_host();
+        #[cfg(target_os = "linux")]
+        self.finish_app_check();
     }
 
     /// Save the SSH host of the session on screen, for the lists that offer remembered hosts.
@@ -7232,6 +7246,11 @@ impl App {
             self.finish_background();
             return;
         }
+        if id == APPS_WAKE {
+            #[cfg(target_os = "linux")]
+            self.receive_pane_apps();
+            return;
+        }
         if id == REMOTE_WAKE {
             self.remote_wake(exit);
             return;
@@ -7296,6 +7315,8 @@ impl ApplicationHandler<u64> for App {
             return;
         }
         self.follow_monitor_refresh();
+        #[cfg(target_os = "linux")]
+        self.follow_pane_apps();
         let now = Instant::now();
         if self.startup_error.is_some() {
             self.wait_in_startup_error(event_loop, now);

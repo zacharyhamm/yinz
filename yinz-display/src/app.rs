@@ -47,6 +47,8 @@ impl App {
             // The session that Yinz runs in can be a console, SSH or X11. Qt 5 uses Wayland only
             // if this says so.
             .env("XDG_SESSION_TYPE", "wayland")
+            // Qt 6 and a desktop's own settings can still choose X11.
+            .env("QT_QPA_PLATFORM", "wayland")
             .stdin(Stdio::null())
             .stdout(writer.try_clone().context("share the app's output pipe")?)
             .stderr(writer)

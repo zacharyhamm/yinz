@@ -1,12 +1,18 @@
-use crate::{Launch, Picture, Session};
+use crate::{
+    socket::Directory,
+    wire::{self, Packet, Request, Update, View},
+    Apps, Launch, News, Pane, Picture, Session,
+};
 use std::{
+    collections::BTreeMap,
     ffi::{OsStr, OsString},
-    path::Path,
+    os::fd::OwnedFd,
+    path::{Path, PathBuf},
     sync::OnceLock,
     time::{Duration, Instant},
 };
 use tempfile::TempDir;
-use test_app::{background, CLOSED, PART, PATCH, PATCH_PLACE, PATCH_SIZE};
+use test_app::{background, frame_pixel, CLOSED, PART, PATCH, PATCH_PLACE, PATCH_SIZE};
 use yinz_test_support::{default_timeout, reexec_test_with, Watched};
 
 #[path = "test_app.rs"]
@@ -14,6 +20,7 @@ mod test_app;
 
 const KEYMAPS: &str = "/usr/share/X11/xkb";
 const WINDOW: (usize, usize) = (1280, 720);
+const PANE: &str = "abcdef012345";
 
 /// Not a test of its own: the other tests start it as their app.
 #[test]
@@ -56,20 +63,172 @@ struct Opened {
 }
 
 fn start(command: &str, args: &[OsString], keymaps: &Path) -> (anyhow::Result<Session>, TempDir) {
+    start_in(command, args, keymaps, tempfile::tempdir().unwrap())
+}
+
+fn start_in(
+    command: &str,
+    args: &[OsString],
+    keymaps: &Path,
+    sockets: TempDir,
+) -> (anyhow::Result<Session>, TempDir) {
     log_lines();
-    let sockets = tempfile::tempdir().unwrap();
     let session = Session::start(&Launch {
         command: OsStr::new(command),
         args,
         sockets: sockets.path(),
         keymaps,
+        pane: Some(Pane {
+            reference: PANE,
+            sockets: &app_sockets(&sockets),
+        }),
     });
     (session, sockets)
 }
 
+fn app_sockets(sockets: &TempDir) -> PathBuf {
+    sockets.path().join(".apps")
+}
+
+/// What the display left in its directory, other than the directory for panes.
+fn left(sockets: &TempDir) -> Vec<PathBuf> {
+    let files = |path: &Path| -> Vec<_> {
+        path.read_dir()
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.unwrap().path())
+            .collect()
+    };
+    let apps = app_sockets(sockets);
+    let mut left = files(&apps);
+    left.extend(
+        files(sockets.path())
+            .into_iter()
+            .filter(|path| *path != apps),
+    );
+    left
+}
+
+/// The real window's end, with the app's pane in it.
+struct Window {
+    apps: Apps,
+    /// The size of every picture that came, or none.
+    history: Vec<Option<(usize, usize)>>,
+    picture: Option<Picture>,
+}
+
+impl Window {
+    fn new(sockets: &Path) -> Self {
+        Self {
+            apps: Apps::start(sockets.to_owned(), || true).unwrap(),
+            history: Vec::new(),
+            picture: None,
+        }
+    }
+
+    fn show(&self, (width, height): (usize, usize)) {
+        let view = View {
+            width: width as u32,
+            height: height as u32,
+            focused: true,
+        };
+        self.apps.show(BTreeMap::from([(PANE.to_owned(), view)]));
+    }
+
+    fn hide(&self) {
+        self.apps.show(BTreeMap::new());
+    }
+
+    /// Take the pictures that came, as a window that draws each of them at once.
+    fn draw(&mut self) {
+        for News {
+            pane,
+            connection,
+            picture,
+        } in self.apps.news()
+        {
+            assert_eq!(pane, PANE);
+            if picture.is_some() {
+                self.apps.presented(connection);
+            }
+            self.history.push(
+                picture
+                    .as_ref()
+                    .map(|picture| (picture.width(), picture.height())),
+            );
+            self.picture = picture;
+        }
+    }
+
+    fn size(&self) -> Option<(usize, usize)> {
+        *self.history.last()?
+    }
+}
+
+/// A window's end without a thread, to see exactly what the app sends and when.
+struct Peer(OwnedFd);
+
+impl Peer {
+    fn connect(app: &mut Opened) -> Self {
+        let sockets = app_sockets(&app.sockets);
+        let socket = Directory::open(&sockets).unwrap().connect(PANE).unwrap();
+        let peer = Self(socket.expect("the app waits for windows"));
+        assert_eq!(peer.packet(app).greeting(), Some(wire::VERSION));
+        peer
+    }
+
+    fn ask(&self, request: Request) {
+        request.send(&self.0).unwrap();
+    }
+
+    fn show(&self, width: u32, height: u32, focused: bool) {
+        self.ask(Request::Show(View {
+            width,
+            height,
+            focused,
+        }));
+    }
+
+    fn packet(&self, app: &mut Opened) -> Packet {
+        app.wait_for("the app to send something", |_| {
+            match wire::receive(&self.0) {
+                Ok(packet) => Some(packet.expect("the app keeps this connection")),
+                Err(error) => {
+                    assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+                    None
+                },
+            }
+        })
+    }
+
+    /// The number and the size of the next picture of an animation.
+    fn frame(&self, app: &mut Opened) -> (u32, usize, usize) {
+        let Update::Picture(picture) = Update::read(self.packet(app)).unwrap() else {
+            panic!("the app's window vanished");
+        };
+        let count = picture.pixels()[0] & 0x00ff_ffff;
+        assert!(picture
+            .pixels()
+            .iter()
+            .all(|pixel| *pixel == frame_pixel(count)));
+        (count, picture.width(), picture.height())
+    }
+
+    /// The app has sent nothing that this has not read.
+    fn assert_quiet(&self) {
+        assert!(
+            matches!(wire::receive(&self.0), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+        );
+    }
+}
+
 fn open(command: &str, args: &[&str]) -> Opened {
+    open_in(command, args, tempfile::tempdir().unwrap())
+}
+
+fn open_in(command: &str, args: &[&str], sockets: TempDir) -> Opened {
     let args: Vec<_> = args.iter().map(OsString::from).collect();
-    let (session, sockets) = start(command, &args, KEYMAPS.as_ref());
+    let (session, sockets) = start_in(command, &args, KEYMAPS.as_ref(), sockets);
     Opened {
         session: session.unwrap(),
         sockets,
@@ -78,8 +237,12 @@ fn open(command: &str, args: &[&str]) -> Opened {
 
 /// Open the test app. `env` becomes the app, so the display still watches the right process.
 fn open_part(part: &str) -> Opened {
+    open_part_in(part, tempfile::tempdir().unwrap())
+}
+
+fn open_part_in(part: &str, sockets: TempDir) -> Opened {
     let binary = std::env::current_exe().unwrap();
-    open(
+    open_in(
         "env",
         &[
             &format!("{PART}={part}"),
@@ -88,10 +251,17 @@ fn open_part(part: &str) -> Opened {
             "tests::app",
             "--nocapture",
         ],
+        sockets,
     )
 }
 
 impl Opened {
+    /// End the app, and keep its directory.
+    fn end(self) -> TempDir {
+        drop(self.session);
+        self.sockets
+    }
+
     /// Run the display until `done` returns something.
     fn wait_for<T>(&mut self, what: &str, done: impl Fn(&Session) -> Option<T>) -> T {
         let deadline = Instant::now() + default_timeout();
@@ -121,8 +291,43 @@ impl Opened {
         self.wait_for("the app to exit", Session::status)
     }
 
-    fn picture(&self) -> &Picture {
-        self.session.picture().expect("the window has a picture")
+    fn window(&self) -> Window {
+        Window::new(&app_sockets(&self.sockets))
+    }
+
+    /// Run the display and a window until the window has what `done` wants.
+    fn wait_in<T>(
+        &mut self,
+        window: &mut Window,
+        what: &str,
+        done: impl Fn(&Window) -> Option<T>,
+    ) -> T {
+        let deadline = Instant::now() + default_timeout();
+        loop {
+            window.draw();
+            if let Some(result) = done(window) {
+                return result;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {what}; pictures {:?}, status {:?}, log {:#?}",
+                window.history,
+                self.session.status(),
+                log_lines().get()
+            );
+            self.session
+                .dispatch(Some(Duration::from_millis(10)))
+                .unwrap();
+        }
+    }
+}
+
+/// Wait for something outside the display.
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + default_timeout();
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::park_timeout(Duration::from_millis(5));
     }
 }
 
@@ -142,36 +347,38 @@ fn expected_pixel(x: usize, y: usize) -> u32 {
 }
 
 #[test]
-fn a_window_gets_its_size_and_keeps_an_exact_picture() {
+fn a_window_gets_an_exact_picture() {
     let mut app = open_part("window");
     app.wait_for_line("env: output (1280, 720) scale 1");
     app.wait_for_line("env: window (1280, 720)");
-    // The app has its buffer back and its frame callback. It then overwrites the buffer.
-    app.wait_for_line("env: buffer reused");
-    let picture = app.picture();
+    let mut window = app.window();
+    window.show(WINDOW);
+    let picture = app.wait_in(&mut window, "the picture", |window| window.picture.clone());
     assert_eq!((picture.width(), picture.height()), WINDOW);
     for (at, pixel) in picture.pixels().iter().enumerate() {
         let (x, y) = (at % WINDOW.0, at / WINDOW.0);
         assert_eq!(*pixel, expected_pixel(x, y), "pixel {x},{y}: {pixel:08x}");
     }
+    // The app has its buffer back and its frame callback. It then overwrites the buffer.
+    app.wait_for_line("env: buffer reused");
 
     app.session.close();
     assert_eq!(app.wait_for_exit(), CLOSED);
     drop(app.session);
-    assert_eq!(app.sockets.path().read_dir().unwrap().count(), 0);
+    assert_eq!(left(&app.sockets), [] as [PathBuf; 0]);
 }
 
 #[test]
-fn a_hidden_window_can_come_back() {
+fn a_hidden_app_window_can_come_back() {
     let mut app = open_part("hide");
-    let shown = |session: &Session| session.picture().map(|picture| picture.width());
-    assert_eq!(app.wait_for("the window", shown), WINDOW.0);
-    app.wait_for("the window to hide", |session| {
-        session.picture().is_none().then_some(())
-    });
+    let mut window = app.window();
+    window.show(WINDOW);
     // The subsurface belongs to the window, and comes back with it.
-    let width = app.wait_for("the window to come back", shown);
-    assert_eq!(width, PATCH_PLACE.0 + PATCH_SIZE.0);
+    let back = (PATCH_PLACE.0 + PATCH_SIZE.0, PATCH_PLACE.1 + PATCH_SIZE.1);
+    app.wait_in(&mut window, "the window to come back", |window| {
+        (window.size() == Some(back)).then_some(())
+    });
+    assert_eq!(window.history, [Some(WINDOW), None, Some(back)]);
 }
 
 #[test]
@@ -182,7 +389,211 @@ fn another_window_and_a_popup_are_closed() {
     app.wait_for_line("closing another window of env: a pane shows only one");
     app.wait_for_line("dismissing a popup of env: a pane shows only the window");
     assert_eq!(app.session.status(), None, "the app still runs");
-    assert_eq!((app.picture().width(), app.picture().height()), WINDOW);
+    let mut window = app.window();
+    window.show(WINDOW);
+    app.wait_in(&mut window, "the first window", |window| {
+        (window.size() == Some(WINDOW)).then_some(())
+    });
+}
+
+#[test]
+fn an_app_finds_a_window_that_was_there_first() {
+    let sockets = tempfile::tempdir().unwrap();
+    // The window creates the directory that it watches.
+    let mut window = Window::new(&app_sockets(&sockets));
+    window.show((64, 48));
+    wait_until("the window to watch", || app_sockets(&sockets).is_dir());
+    let mut app = open_part_in("frames", sockets);
+    app.wait_in(&mut window, "the picture", |window| {
+        (window.size() == Some((64, 48))).then_some(())
+    });
+}
+
+#[test]
+fn an_app_follows_the_size_and_visibility_of_its_pane() {
+    let mut app = open_part("frames");
+    app.wait_for_line("env: drew 1 at 1280x720");
+    let mut window = app.window();
+    for size in [(64, 48), (80, 20)] {
+        window.show(size);
+        app.wait_in(&mut window, "a picture of the pane's size", |window| {
+            (window.size() == Some(size)).then_some(())
+        });
+    }
+    // The last size of a hidden pane stays.
+    window.hide();
+    app.wait_for_line("env: asked for 80x20 suspended");
+    window.show((70, 30));
+    app.wait_in(
+        &mut window,
+        "a picture after the pane came back",
+        |window| (window.size() == Some((70, 30))).then_some(()),
+    );
+}
+
+#[test]
+fn one_window_at_a_time_shows_an_app() {
+    let mut app = open_part("frames");
+    let (mut first, mut second) = (app.window(), app.window());
+    first.show((64, 48));
+    app.wait_in(&mut first, "the first window", |window| {
+        (window.size() == Some((64, 48))).then_some(())
+    });
+    let ended = |window: &Window| (window.history.last() == Some(&None)).then_some(());
+    second.show((80, 20));
+    app.wait_in(&mut second, "the second window", |window| {
+        (window.size() == Some((80, 20))).then_some(())
+    });
+    app.wait_in(&mut first, "the first window to lose the app", ended);
+
+    // A change in the first window does not take the app back. The user's return does.
+    first.show((50, 50));
+    first.apps.returned();
+    app.wait_in(&mut first, "the first window to take the app", |window| {
+        (window.size() == Some((50, 50))).then_some(())
+    });
+    app.wait_in(&mut second, "the second window to lose the app", ended);
+
+    // So does the pane, when it appears again.
+    second.hide();
+    second.show((80, 20));
+    app.wait_in(&mut second, "the second window to take the app", |window| {
+        (window.size() == Some((80, 20))).then_some(())
+    });
+    app.wait_in(&mut first, "the first window to lose it again", ended);
+}
+
+#[test]
+fn an_app_outlives_its_windows_and_a_window_its_apps() {
+    let mut app = open_part("frames");
+    let mut window = app.window();
+    window.show((64, 48));
+    app.wait_in(&mut window, "the first window", |window| {
+        (window.size() == Some((64, 48))).then_some(())
+    });
+    drop(window);
+    app.wait_for_line("env: asked for 64x48 suspended");
+
+    let mut window = app.window();
+    window.show((80, 20));
+    app.wait_in(&mut window, "the next window", |window| {
+        (window.size() == Some((80, 20))).then_some(())
+    });
+    let sockets = app.end();
+    wait_until("the app to leave", || {
+        window.draw();
+        window.history.last() == Some(&None)
+    });
+    let mut app = open_part_in("frames", sockets);
+    app.wait_in(&mut window, "a new app in the pane", |window| {
+        (window.size() == Some((80, 20))).then_some(())
+    });
+}
+
+/// Sending the next picture only when the last one is on the screen keeps an app from drawing
+/// what nobody sees.
+#[test]
+fn an_app_draws_once_for_each_presented_picture() {
+    let mut app = open_part("frames");
+    app.wait_for_line("env: drew 1 at 1280x720");
+    let window = Peer::connect(&mut app);
+    window.assert_quiet();
+    window.show(64, 48, false);
+    // The picture that it had already comes first.
+    assert_eq!(window.frame(&mut app), (1, 1280, 720));
+    app.wait_for_line("env: asked for 64x48");
+    window.assert_quiet();
+    for count in 2..6 {
+        window.ask(Request::Presented);
+        assert_eq!(window.frame(&mut app), (count, 64, 48));
+    }
+
+    // A hidden app may end its frame, and then draws one more that it keeps.
+    window.ask(Request::Hide);
+    app.wait_for_line("env: asked for 64x48 suspended");
+    window.ask(Request::Presented);
+    app.wait_for_line("env: drew 6 at 64x48");
+    window.assert_quiet();
+    // A second report does not count for the next picture.
+    window.ask(Request::Presented);
+    window.show(64, 48, true);
+    assert_eq!(window.frame(&mut app), (6, 64, 48));
+    app.wait_for_line("env: asked for 64x48 active");
+    window.assert_quiet();
+}
+
+#[test]
+fn a_shown_app_goes_on_when_it_has_nothing_new() {
+    let mut app = open_part("unchanged");
+    let window = Peer::connect(&mut app);
+    window.show(1280, 720, true);
+    window.packet(&mut app);
+    window.ask(Request::Presented);
+    app.wait_for_line("env: went on without a change");
+    window.assert_quiet();
+}
+
+#[test]
+fn a_shown_app_without_contents_goes_on() {
+    let mut app = open_part("empty");
+    let window = Peer::connect(&mut app);
+    window.show(64, 48, true);
+    app.wait_for_line("env: framed without contents");
+    window.assert_quiet();
+}
+
+#[test]
+fn closing_ends_the_wait_for_a_window() {
+    for shown in [false, true] {
+        let mut app = open_part("close-after-frame");
+        app.wait_for_line("env: waiting for a frame");
+        let window = Peer::connect(&mut app);
+        if shown {
+            // The window never presents this picture.
+            window.show(64, 48, true);
+            window.packet(&mut app);
+        }
+        app.session.close();
+        assert_eq!(app.wait_for_exit(), CLOSED);
+    }
+}
+
+#[test]
+fn a_window_that_makes_no_sense_loses_the_app() {
+    let mut app = open_part("frames");
+    let window = Peer::connect(&mut app);
+    window.show(0, 48, true);
+    let gone = |app: &mut Opened, window: &Peer| {
+        app.wait_for("the connection to end", |_| {
+            matches!(wire::receive(&window.0), Ok(None)).then_some(())
+        });
+    };
+    gone(&mut app, &window);
+    // A window that only looked does not disturb the one that shows the app.
+    let window = Peer::connect(&mut app);
+    window.show(64, 48, true);
+    window.frame(&mut app);
+    drop(Peer::connect(&mut app));
+    window.ask(Request::Presented);
+    window.frame(&mut app);
+}
+
+#[test]
+fn a_second_app_in_a_pane_runs_without_a_window() {
+    let mut first = open_part("frames");
+    first.wait_for_line("env: drew 1 at 1280x720");
+    let script = "echo second; exit 4";
+    let mut second = open_in("sh", &["-c", script], first.sockets);
+    assert_eq!(second.wait_for_exit(), 4);
+    let line = format!("no window can show sh: another app is running in pane {PANE}");
+    assert!(
+        log_lines().get().contains(&line),
+        "{:#?}",
+        log_lines().get()
+    );
+    first.sockets = second.end();
+    // The first app still has its socket.
+    Peer::connect(&mut first);
 }
 
 /// GTK 4 apps exit without one.
@@ -244,12 +655,13 @@ fn an_app_finds_only_its_own_display() {
     if reexec_test_with(|test| {
         test.env("DISPLAY", ":9")
             .env("WAYLAND_SOCKET", "9")
-            .env("XDG_SESSION_TYPE", "tty");
+            .env("XDG_SESSION_TYPE", "tty")
+            .env("QT_QPA_PLATFORM", "xcb");
     }) {
         return;
     }
     let script = r#"echo "x11 ${DISPLAY-unset} socket ${WAYLAND_SOCKET-unset}"
-        echo "session $XDG_SESSION_TYPE"
+        echo "session $XDG_SESSION_TYPE qt $QT_QPA_PLATFORM"
         test -S "$WAYLAND_DISPLAY" && echo "display $WAYLAND_DISPLAY"
         stat -c 'mode %a' "${WAYLAND_DISPLAY%/*}""#;
     let mut app = open("sh", &["-c", script]);
@@ -260,7 +672,7 @@ fn an_app_finds_only_its_own_display() {
         "{lines:#?}"
     );
     assert!(
-        lines.contains(&"sh: session wayland".to_owned()),
+        lines.contains(&"sh: session wayland qt wayland".to_owned()),
         "{lines:#?}"
     );
     assert!(lines.contains(&"sh: mode 700".to_owned()), "{lines:#?}");
@@ -279,7 +691,7 @@ fn an_app_that_cannot_start_leaves_nothing_behind() {
         error.starts_with("could not start some-app: No such file"),
         "{error}"
     );
-    assert_eq!(sockets.path().read_dir().unwrap().count(), 0);
+    assert_eq!(left(&sockets), [] as [PathBuf; 0]);
 }
 
 #[test]
@@ -290,7 +702,7 @@ fn missing_keymaps_are_named_before_the_app_starts() {
     let error = format!("{:#}", session.err().unwrap());
     assert!(error.contains(keymaps.to_str().unwrap()), "{error}");
     assert!(!started.exists());
-    assert_eq!(sockets.path().read_dir().unwrap().count(), 0);
+    assert_eq!(left(&sockets), [] as [PathBuf; 0]);
 }
 
 #[test]
@@ -311,4 +723,19 @@ fn keymaps_that_do_not_load_are_named_before_the_app_starts() {
         "{error}"
     );
     assert!(!started.exists());
+}
+
+#[test]
+fn a_system_that_can_run_apps_is_recognized_without_one() {
+    let sockets = tempfile::tempdir().unwrap();
+    crate::check(sockets.path(), KEYMAPS.as_ref()).unwrap();
+    assert_eq!(left(&sockets), [] as [PathBuf; 0]);
+    let missing = sockets.path().join("missing");
+    for (sockets, keymaps) in [
+        (sockets.path(), missing.as_path()),
+        (&missing, KEYMAPS.as_ref()),
+    ] {
+        let error = format!("{:#}", crate::check(sockets, keymaps).unwrap_err());
+        assert!(error.contains(missing.to_str().unwrap()), "{error}");
+    }
 }

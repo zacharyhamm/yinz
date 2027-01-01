@@ -20,6 +20,9 @@ use yinz_types::internal_ids::{HostId, SessionName};
 /// The environment variable that pins the socket directory's base.
 pub use crate::envs::SOCKET_DIR_ENV_KEY;
 
+/// Where libxkbcommon finds keymaps, unless `XKB_CONFIG_ROOT` names another directory.
+const KEYMAP_DIR: &str = "/usr/share/X11/xkb";
+
 /// The config folder under the home directory.
 const HOME_CONFIG_LOCATION: &str = ".config/yinz";
 
@@ -54,6 +57,8 @@ pub struct PathInputs {
     pub system_config_dir: PathBuf,
     /// `<PREFIX>/share/yinz`.
     pub system_data_dir: PathBuf,
+    /// `XKB_CONFIG_ROOT`, which libxkbcommon reads too, or the directory that it uses without.
+    pub keymap_dir: PathBuf,
 }
 
 impl PathInputs {
@@ -83,12 +88,16 @@ impl PathInputs {
             project_runtime_dir: project.runtime_dir().map(Path::to_path_buf),
             system_config_dir: PathBuf::from(SYSTEM_DEFAULT_CONFIG_DIR),
             system_data_dir: Path::new(SYSTEM_DEFAULT_DATA_DIR_PREFIX).join("share/yinz"),
+            keymap_dir: std::env::var_os("XKB_CONFIG_ROOT")
+                .unwrap_or_else(|| KEYMAP_DIR.into())
+                .into(),
         })
     }
 
     /// Inputs that place every directory under `root`, with no overrides and no runtime dir: the
     /// home is `root/home`, the socket base `root/run`, the temp dir `root/tmp`, and the platform
-    /// and system directories hang off `root` as well. For tests and other isolated contexts.
+    /// and system directories hang off `root` as well, except for the system's keymaps. For tests
+    /// and other isolated contexts.
     pub fn for_root(root: &Path) -> Self {
         Self {
             test_cache_dir: None,
@@ -108,6 +117,7 @@ impl PathInputs {
             project_runtime_dir: None,
             system_config_dir: root.join("etc/yinz"),
             system_data_dir: root.join("usr/share/yinz"),
+            keymap_dir: KEYMAP_DIR.into(),
         }
     }
 }
@@ -281,6 +291,7 @@ pub struct RuntimePaths {
     terminfo: Option<OsString>,
     terminfo_dirs: Option<OsString>,
     host_id_env: Option<String>,
+    keymap_dir: PathBuf,
 }
 
 impl RuntimePaths {
@@ -339,6 +350,7 @@ impl RuntimePaths {
             terminfo: inputs.terminfo.clone(),
             terminfo_dirs: inputs.terminfo_dirs.clone(),
             host_id_env: inputs.host_id_env.clone(),
+            keymap_dir: inputs.keymap_dir.clone(),
         })
     }
 
@@ -397,6 +409,16 @@ impl RuntimePaths {
     /// appended.
     pub fn socket_dir(&self) -> &Path {
         &self.socket_dir
+    }
+
+    /// Where the graphical apps in this machine's panes wait for a window.
+    pub fn app_socket_dir(&self) -> PathBuf {
+        self.socket_dir.join(crate::session_socket::APP_SOCKET_DIR)
+    }
+
+    /// The keymaps of this system, for the keyboard that graphical apps get.
+    pub fn keymap_dir(&self) -> &Path {
+        &self.keymap_dir
     }
 
     /// `<temp>/yinz-<uid>`: the server log, pane dumps and agent markers.

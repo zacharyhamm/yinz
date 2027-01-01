@@ -142,12 +142,13 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
             "yinz-key-codec",
             "yinz-terminal",
             "yinz-test-support",
+            "yinz-display",
         ],
     ),
     // Low-churn identities and shared key, coordinate, geometry and value types: no workspace
     // crates.
     ("yinz-core", &[]),
-    // The display of `yinz open`. The binary passes in the paths it needs.
+    // The display of `yinz open`, and a window's end of it. Both pass in the paths it needs.
     ("yinz-display", &["yinz-test-support"]),
     // The QUIC endpoints, the remote relay and the local helper: no workspace crates, so whatever runs
     // either end can link them.

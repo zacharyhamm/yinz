@@ -1101,14 +1101,23 @@ fn open_app(
     command: &[std::ffi::OsString],
 ) -> anyhow::Result<i32> {
     let (command, args) = command.split_first().context("name an app to open")?;
-    // libxkbcommon reads the same variable.
-    let keymaps =
-        std::env::var_os("XKB_CONFIG_ROOT").unwrap_or_else(|| "/usr/share/X11/xkb".into());
+    let reference = std::env::var(yinz_process::pty_host::PANE_REF_ENV_KEY);
+    if reference.is_err() {
+        log::info!("no window can show the app, because it does not run in a detachable Yinz pane");
+    }
+    let sockets = paths.app_socket_dir();
     yinz_display::run(&yinz_display::Launch {
         command,
         args,
         sockets: paths.tmp_dir(),
-        keymaps: keymaps.as_ref(),
+        keymaps: paths.keymap_dir(),
+        pane: reference
+            .as_deref()
+            .ok()
+            .map(|reference| yinz_display::Pane {
+                reference,
+                sockets: &sockets,
+            }),
     })
 }
 

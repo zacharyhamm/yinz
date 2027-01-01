@@ -2,9 +2,8 @@
 use std::process::{Command, Output};
 use tempfile::TempDir;
 
-/// Run `yinz open` with files of its own. `env` is added to what the app inherits.
-fn yinz_open(app: &[&str], env: &[(&str, &str)]) -> (Output, TempDir) {
-    let directory = tempfile::tempdir().unwrap();
+/// `yinz` with files of its own in `directory`, outside a pane.
+fn command(directory: &TempDir) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_yinz"));
     for key in [
         "HOME",
@@ -16,8 +15,16 @@ fn yinz_open(app: &[&str], env: &[(&str, &str)]) -> (Output, TempDir) {
     ] {
         command.env(key, directory.path());
     }
-    let output = command
+    command
         .env_remove("XKB_CONFIG_ROOT")
+        .env_remove("YINZ_PANE_REF");
+    command
+}
+
+/// Run `yinz open` with files of its own. `env` is added to what the app inherits.
+fn yinz_open(app: &[&str], env: &[(&str, &str)]) -> (Output, TempDir) {
+    let directory = tempfile::tempdir().unwrap();
+    let output = command(&directory)
         .envs(env.iter().copied())
         .arg("open")
         .args(app)
@@ -33,7 +40,7 @@ fn text(bytes: &[u8]) -> String {
 #[cfg(all(target_os = "linux", feature = "native-terminal"))]
 mod linux {
     use super::*;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     /// The directory with this user's log, where the display also puts its socket.
     fn user_directory(directory: &TempDir) -> PathBuf {
@@ -95,6 +102,52 @@ mod linux {
             let (output, _directory) = yinz_open(&["sh", "-c", &script], &[]);
             assert_eq!(output.status.code(), Some(5), "{signal}: {output:?}");
         }
+    }
+
+    /// Run an app that lists the sockets of apps, in the pane `reference`. `prepare` gets the
+    /// directory in which a session's socket would be. Returns what the app saw, and the log.
+    fn sockets_of(reference: &str, prepare: impl FnOnce(&Path)) -> (String, String) {
+        let directory = tempfile::tempdir().unwrap();
+        let sessions = directory
+            .path()
+            .join(&*yinz_runtime::consts::CLIENT_SERVER_CONTRACT_DIR);
+        std::fs::create_dir(&sessions).unwrap();
+        prepare(&sessions);
+        let apps = sessions.join(".apps");
+        let output = command(&directory)
+            .env("YINZ_PANE_REF", reference)
+            .args(["open", "sh", "-c", "ls -ld \"$0\"/*; exit 7"])
+            .arg(&apps)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(7), "{output:?}");
+        assert_eq!(text(&output.stderr), "");
+        assert!(!apps.join(reference).exists(), "the socket stayed");
+        let log = log(&directory);
+        let seen: Vec<_> = log.lines().filter(|line| line.contains("sh: ")).collect();
+        (seen.join("\n"), log)
+    }
+
+    #[test]
+    fn yinz_open_listens_for_the_windows_of_its_pane() {
+        let (sockets, log) = sockets_of("0123456789ab", |_| {});
+        assert!(sockets.contains("sh: s"), "{sockets}");
+        assert!(sockets.contains(".apps/0123456789ab"), "{sockets}");
+        assert!(!log.contains("no window can show"), "{log}");
+    }
+
+    #[test]
+    fn yinz_open_runs_the_app_where_no_window_can_find_it() {
+        let nothing: fn(&Path) = |_| {};
+        let blocked: fn(&Path) =
+            |sessions| std::fs::write(sessions.join(".apps"), "not a directory").unwrap();
+        for (reference, prepare) in [("../escape", nothing), ("0123456789ab", blocked)] {
+            let (sockets, log) = sockets_of(reference, prepare);
+            assert!(!sockets.contains("sh: s"), "{sockets}");
+            assert!(log.contains("no window can show"), "{reference}: {log}");
+        }
+        let (_, directory) = yinz_open(&["true"], &[]);
+        assert!(log(&directory).contains("does not run in a detachable Yinz pane"));
     }
 
     #[test]

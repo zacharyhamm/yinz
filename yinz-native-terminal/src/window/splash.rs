@@ -286,6 +286,8 @@ impl App {
         }
         if !showing_artwork {
             self.remember_host();
+            #[cfg(target_os = "linux")]
+            self.pane_apps_presented();
         }
         if let Some(splash) = &mut self.splash {
             if showing_artwork {

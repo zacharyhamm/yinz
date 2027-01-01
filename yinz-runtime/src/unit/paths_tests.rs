@@ -262,6 +262,7 @@ fn session_socket_construction_rejects_names_that_are_not_session_entries() {
         "x\0y",
         ".session-locks",
         ".session-creation-locks",
+        ".apps",
         "pty-broker-v2.sock",
     ] {
         assert!(paths.socket_path(&name.into()).is_err(), "{name:?}");
@@ -270,4 +271,15 @@ fn session_socket_construction_rejects_names_that_are_not_session_entries() {
         paths.socket_path(&"my project".into()).unwrap(),
         paths.socket_dir().join("my project")
     );
+    assert_eq!(paths.app_socket_dir(), paths.socket_dir().join(".apps"));
+}
+
+#[test]
+fn keymaps_come_from_the_directory_that_was_given() {
+    let mut inputs = inputs(Path::new("/r"));
+    let paths = RuntimePaths::resolve(&inputs).unwrap();
+    assert_eq!(paths.keymap_dir(), Path::new("/usr/share/X11/xkb"));
+    inputs.keymap_dir = "/nix/xkb".into();
+    let paths = RuntimePaths::resolve(&inputs).unwrap();
+    assert_eq!(paths.keymap_dir(), Path::new("/nix/xkb"));
 }

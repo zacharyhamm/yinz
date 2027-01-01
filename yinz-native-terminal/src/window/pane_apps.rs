@@ -1,0 +1,242 @@
+//! The graphical apps that `yinz open` runs in the window's panes (#1393).
+//!
+//! A window of a local session looks for the app of every pane that it shows. It tells the app
+//! the size of the pane and whether the user types there, and takes the app's pictures. All of
+//! that runs on a thread of [`yinz_display::Apps`]. Nothing draws the pictures yet.
+//!
+//! Every window also finds out at its start whether this computer can run such apps, whatever
+//! session it shows. The result does not change what the window does.
+use super::*;
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
+use yinz_display::{Apps, Picture, View};
+
+/// How long a window that closes right after its start lets the check clean up after itself.
+const CHECK_LIMIT: Duration = Duration::from_millis(500);
+
+/// A pane's full reference, as its app's socket is named.
+pub(super) type Reference = [u8; 12];
+
+#[derive(Default)]
+pub(super) struct PaneApps {
+    support: Support,
+    apps: Connections,
+    /// What the apps know about the visible panes.
+    shown: Vec<(Reference, View)>,
+    focused: bool,
+    /// The latest picture of every connected app.
+    pictures: BTreeMap<String, Latest>,
+}
+
+/// Whether this computer can run Wayland apps, or why not. Empty while that is checked.
+type Outcome = Arc<OnceLock<Result<(), String>>>;
+
+#[derive(Default)]
+struct Support {
+    outcome: Outcome,
+    checking: Option<Receiver<()>>,
+}
+
+#[derive(Default)]
+enum Connections {
+    /// The window has shown no local pane.
+    #[default]
+    None,
+    Running(Apps),
+    /// Their thread could not start.
+    Failed,
+}
+
+struct Latest {
+    connection: u64,
+    /// The window has drawn a frame since this came.
+    presented: bool,
+    #[expect(dead_code, reason = "#1663 draws it")]
+    picture: Picture,
+}
+
+impl App {
+    /// Find out on a thread of its own whether this computer can run Wayland apps. This starts
+    /// no app, and a failure changes nothing for the window.
+    pub(super) fn check_app_support(&mut self) {
+        let support = &mut self.pane_apps.support;
+        let outcome = support.outcome.clone();
+        let paths = self.paths.clone();
+        let (done, checking) = mpsc::channel();
+        let checked = std::thread::Builder::new()
+            .name("native-app-support".into())
+            .spawn(move || {
+                let checked = yinz_display::check(paths.tmp_dir(), paths.keymap_dir());
+                record_support(&outcome, checked);
+                drop(done);
+            })
+            .context("check off the window thread whether apps can run");
+        match checked {
+            Ok(_) => support.checking = Some(checking),
+            Err(error) => record_support(&support.outcome, Err(error)),
+        }
+    }
+
+    /// Wait briefly for a check that still runs: the process exits without waiting for threads,
+    /// and that would leave the check's socket behind.
+    pub(super) fn finish_app_check(&mut self) {
+        if let Some(checking) = self.pane_apps.support.checking.take()
+            && checking.recv_timeout(CHECK_LIMIT) == Err(mpsc::RecvTimeoutError::Timeout)
+        {
+            log::warn!("closing while the check for Wayland apps still runs");
+        }
+    }
+
+    /// The panes that an app can be in, with their space. Only a local session has them: another
+    /// machine's panes can have the same references as this one's.
+    pub(super) fn visible_app_panes(&self) -> Vec<(Reference, View)> {
+        let local = matches!(self.endpoint, session::Endpoint::Local)
+            && session::interactive(&self.args)
+            && self.sender.is_some()
+            && self.connection_geometry.received_frame;
+        if !local {
+            return Vec::new();
+        }
+        let cell = self.cache.metrics();
+        let panes = &self.state.geometry().panes;
+        self.state
+            .pane_associations()
+            .iter()
+            .filter_map(|source| {
+                let pane = panes.get(usize::from(source.pane))?;
+                let view = View {
+                    width: u32::from(pane.content_cols()).saturating_mul(cell.width),
+                    height: u32::from(pane.content_rows()).saturating_mul(cell.height),
+                    focused: self.focused && pane.focused(),
+                };
+                (view.width > 0 && view.height > 0).then_some((source.supervisor, view))
+            })
+            .collect()
+    }
+
+    /// Tell the apps what changed for their panes since the last turn of the event loop.
+    pub(super) fn follow_pane_apps(&mut self) {
+        let shown = self.visible_app_panes();
+        let returned = self.focused && !self.pane_apps.focused;
+        self.pane_apps.focused = self.focused;
+        if matches!(self.pane_apps.apps, Connections::None) && !shown.is_empty() {
+            self.start_pane_apps();
+        }
+        let Connections::Running(apps) = &self.pane_apps.apps else {
+            return;
+        };
+        let changed = shown != self.pane_apps.shown;
+        if changed {
+            let panes = shown.iter().map(|(pane, view)| (name(pane), *view));
+            apps.show(panes.collect());
+        }
+        if returned {
+            apps.returned();
+        }
+        if changed {
+            self.pane_apps.shown = shown;
+            self.schedule_for_apps();
+        }
+    }
+
+    fn start_pane_apps(&mut self) {
+        let wake = self.wake_reader.clone();
+        let started = Apps::start(self.paths.app_socket_dir(), move || wake(APPS_WAKE));
+        self.pane_apps.apps = match started {
+            Ok(apps) => Connections::Running(apps),
+            Err(error) => {
+                log::error!("the apps in panes stay hidden: {error:#}");
+                Connections::Failed
+            },
+        };
+    }
+
+    /// Take what the apps sent.
+    pub(super) fn receive_pane_apps(&mut self) {
+        let Connections::Running(apps) = &self.pane_apps.apps else {
+            return;
+        };
+        for news in apps.news() {
+            #[cfg(feature = "attachment-test-support")]
+            successor::hooks::observe(successor::hooks::Observed::App {
+                pane: news.pane.clone(),
+                picture: news.picture.as_ref().map(|picture| {
+                    let first = picture.pixels().first().copied().unwrap_or_default();
+                    (picture.width(), picture.height(), first)
+                }),
+            });
+            match news.picture {
+                Some(picture) => {
+                    let latest = Latest {
+                        connection: news.connection,
+                        presented: false,
+                        picture,
+                    };
+                    self.pane_apps.pictures.insert(news.pane, latest);
+                },
+                None => {
+                    self.pane_apps.pictures.remove(&news.pane);
+                },
+            }
+        }
+        self.schedule_for_apps();
+    }
+
+    /// Draw a frame if a visible app waits for one.
+    fn schedule_for_apps(&mut self) {
+        if self.pane_apps.waiting().next().is_some() {
+            self.pacer.schedule();
+        }
+    }
+
+    /// A frame of the session is on the screen. Each app whose picture came before it can draw
+    /// the next one, so none draws more often than the window does.
+    pub(super) fn pane_apps_presented(&mut self) {
+        let waiting: Vec<_> = self.pane_apps.waiting().map(str::to_owned).collect();
+        let Connections::Running(apps) = &self.pane_apps.apps else {
+            return;
+        };
+        for pane in waiting {
+            if let Some(latest) = self.pane_apps.pictures.get_mut(&pane) {
+                latest.presented = true;
+                apps.presented(latest.connection);
+            }
+        }
+    }
+}
+
+impl PaneApps {
+    /// The visible panes with a picture that no frame followed.
+    fn waiting(&self) -> impl Iterator<Item = &str> {
+        self.shown.iter().filter_map(|(pane, _)| {
+            let (pane, latest) = self.pictures.get_key_value(name(pane).as_str())?;
+            (!latest.presented).then_some(pane.as_str())
+        })
+    }
+
+    /// Whether this computer can run Wayland apps, or why not. `None` while that is checked.
+    #[cfg_attr(
+        not(all(test, feature = "attachment-test-support")),
+        expect(dead_code, reason = "the palette of #1662 shows it")
+    )]
+    pub(super) fn support(&self) -> Option<&Result<(), String>> {
+        self.support.outcome.get()
+    }
+}
+
+/// The name of the socket of the pane's app. Frames carry only ASCII references.
+fn name(pane: &Reference) -> String {
+    String::from_utf8_lossy(pane).into_owned()
+}
+
+fn record_support(outcome: &Outcome, checked: Result<()>) {
+    let checked = outcome.get_or_init(|| checked.map_err(|error| format!("{error:#}")));
+    match checked {
+        Ok(()) => log::info!("this computer can run Wayland apps for the terminal"),
+        Err(reason) => log::warn!("the terminal cannot run Wayland apps: {reason}"),
+    }
+    #[cfg(feature = "attachment-test-support")]
+    successor::hooks::observe(successor::hooks::Observed::AppSupport {
+        refusal: checked.clone().err(),
+    });
+}

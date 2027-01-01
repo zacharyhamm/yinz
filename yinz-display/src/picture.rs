@@ -7,7 +7,7 @@ use smithay::{
 };
 
 /// The largest side of a window's picture, for an app that places its surfaces far apart.
-const MAX_SIDE: i32 = 8192;
+pub(crate) const MAX_SIDE: i32 = 8192;
 
 /// Rows of pixels from the top left corner. Each pixel is `0xAARRGGBB`, and its colours are
 /// already multiplied by its alpha.
@@ -25,6 +25,16 @@ impl std::fmt::Debug for Picture {
 }
 
 impl Picture {
+    /// `pixels` has `width * height` of them.
+    pub(crate) fn new(width: usize, height: usize, pixels: Vec<u32>) -> Self {
+        debug_assert_eq!(pixels.len(), width * height);
+        Self {
+            width,
+            height,
+            pixels,
+        }
+    }
+
     pub fn width(&self) -> usize {
         self.width
     }

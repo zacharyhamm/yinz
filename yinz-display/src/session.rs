@@ -2,7 +2,7 @@
 use crate::{
     app::{exit_code, App},
     display::{Connection, Display, Globals},
-    Picture,
+    socket::Directory,
 };
 use anyhow::{anyhow, Context};
 use smithay::reexports::{
@@ -17,10 +17,18 @@ use std::{
         fs::PermissionsExt,
         net::{UnixListener, UnixStream},
     },
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
+
+/// The pane that an app runs in.
+pub struct Pane<'a> {
+    /// The whole reference of the pane.
+    pub reference: &'a str,
+    /// The directory in which windows look for apps.
+    pub sockets: &'a Path,
+}
 
 pub struct Launch<'a> {
     /// The program, found as a shell finds it.
@@ -31,6 +39,8 @@ pub struct Launch<'a> {
     pub sockets: &'a Path,
     /// The directory from which libxkbcommon reads keymaps.
     pub keymaps: &'a Path,
+    /// Without one, no window can show the app.
+    pub pane: Option<Pane<'a>>,
 }
 
 /// Run an app until it exits, and return its exit status. A hangup, interrupt, quit or
@@ -61,29 +71,35 @@ pub fn run(launch: &Launch) -> anyhow::Result<i32> {
     session.wait()
 }
 
-/// A running app. Dropping it ends the app and removes the socket.
-pub struct Session {
-    // Dropped in this order: the app, its connections, the socket.
-    display: Display,
-    events: EventLoop<'static, Display>,
-    _socket: tempfile::TempDir,
+/// Find out whether this system can run apps, without starting one. `sockets` and `keymaps` are
+/// those of a [`Launch`].
+pub fn check(sockets: &Path, keymaps: &Path) -> anyhow::Result<()> {
+    Setup::new(sockets, keymaps).map(drop)
 }
 
-impl Session {
-    pub fn start(launch: &Launch) -> anyhow::Result<Self> {
+/// A display that is ready for an app to connect to.
+struct Setup {
+    events: EventLoop<'static, Display>,
+    clients: wayland_server::Display<Display>,
+    globals: Globals,
+    listener: UnixListener,
+    socket: PathBuf,
+    directory: tempfile::TempDir,
+}
+
+impl Setup {
+    fn new(sockets: &Path, keymaps: &Path) -> anyhow::Result<Self> {
         let events = EventLoop::try_new().context("create the display's event loop")?;
         let clients = wayland_server::Display::<Display>::new().context("create the display")?;
-        let handle = clients.handle();
-        let globals = Globals::new(&handle, launch.keymaps)?;
-
+        let globals = Globals::new(&clients.handle(), keymaps)?;
         let directory = tempfile::Builder::new()
             .prefix("open-")
             .permissions(Permissions::from_mode(0o700))
-            .tempdir_in(launch.sockets)
+            .tempdir_in(sockets)
             .with_context(|| {
                 format!(
                     "create a directory for the display in {}",
-                    launch.sockets.display()
+                    sockets.display()
                 )
             })?;
         let socket = std::path::absolute(directory.path())
@@ -94,12 +110,40 @@ impl Session {
         listener
             .set_nonblocking(true)
             .context("accept apps without waiting")?;
+        Ok(Self {
+            events,
+            clients,
+            globals,
+            listener,
+            socket,
+            directory,
+        })
+    }
+}
 
+/// A running app. Dropping it ends the app and removes the sockets.
+pub struct Session {
+    // Dropped in this order: the app, its connections and the pane's socket, its own socket.
+    display: Display,
+    events: EventLoop<'static, Display>,
+    _socket: tempfile::TempDir,
+}
+
+impl Session {
+    pub fn start(launch: &Launch) -> anyhow::Result<Self> {
+        let Setup {
+            events,
+            clients,
+            globals,
+            listener,
+            socket,
+            directory,
+        } = Setup::new(launch.sockets, launch.keymaps)?;
         let app = App::start(launch, &socket)?;
         let exit = app.exit_watch()?;
         let output = app.output_watch()?;
         let mut session = Self {
-            display: Display::new(handle, globals, app, events.handle()),
+            display: Display::new(clients.handle(), globals, app, events.handle()),
             events,
             _socket: directory,
         };
@@ -129,12 +173,38 @@ impl Session {
                 Ok(PostAction::Continue)
             },
         )?;
+        // The app is useful without a window too, such as one that plays music.
+        if let Some(pane) = &launch.pane
+            && let Err(error) = session.wait_for_windows(pane)
+        {
+            log::warn!(
+                "no window can show {}: {error:#}",
+                session.display.app.name()
+            );
+        }
         Ok(session)
     }
 
-    /// The latest picture of the app's window. None before the window shows anything.
-    pub fn picture(&self) -> Option<&Picture> {
-        self.display.picture()
+    /// Let the windows that show this pane find the app.
+    fn wait_for_windows(&mut self, pane: &Pane) -> anyhow::Result<()> {
+        let directory = Directory::open(pane.sockets)?;
+        if let Err(error) = directory.sweep() {
+            log::warn!("could not remove the sockets of ended apps: {error:#}");
+        }
+        let listener = directory.listen(pane.reference)?;
+        self.watch(listener, |listener, display| {
+            loop {
+                match listener.accept() {
+                    Ok(Some(window)) => display.meet(window),
+                    Ok(None) => break,
+                    Err(error) => {
+                        log::warn!("could not accept a window: {error}");
+                        break;
+                    },
+                }
+            }
+            PostAction::Continue
+        })
     }
 
     /// Ask the app to close, and kill it after 1.5 seconds.
@@ -154,7 +224,7 @@ impl Session {
         self.events
             .dispatch(timeout, &mut self.display)
             .context("run the app's display")?;
-        self.display.redraw();
+        self.display.advance();
         self.flush()
     }
 

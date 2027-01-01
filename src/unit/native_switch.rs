@@ -373,6 +373,29 @@ fn native_bookmark_one_opens_the_clients_local_session_from_ssh() {
     }
 }
 
+/// The window starts on another machine, so nothing local has asked for apps yet.
+#[cfg(target_os = "linux")]
+#[test]
+fn pane_app_shows_in_a_window_that_was_remote_first() {
+    use super::pane_apps::{support, OpenApp};
+    let mut machines = Machines::without_local_session("");
+    // Only a detachable pane has a reference, by which a window finds its app.
+    let config = machines.local.fixture.root.path().join("config.kdl");
+    let settings = fs::read_to_string(&config).unwrap();
+    let detachable = settings.replace("detachable_panes false", "detachable_panes true");
+    fs::write(&config, detachable).unwrap();
+    machines.local.start(WORK);
+    machines.open(Some("box-b"));
+    assert_eq!(support(machines.window(), 0), None);
+    machines.window().press("1");
+    shows(machines.window(), "READY local work");
+    let local = &machines.local;
+    let app = OpenApp::start(&local.fixture, local.command(), WORK, "app");
+    let window = machines.window();
+    let shown = app.picture(window, None, |_| true);
+    app.goes_on(window, shown);
+}
+
 /// The list has the sessions of this machine and of both remembered hosts, which share one name.
 /// The window moves from this machine to a host, to the other host and back, and what is typed
 /// reaches only the session on screen.

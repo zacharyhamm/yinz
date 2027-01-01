@@ -1,0 +1,262 @@
+//! A window's end, with an app's end that the test controls step by step. The session tests use
+//! a real app.
+use super::*;
+use crate::{
+    socket::Listener,
+    wire::{greet, Outbox, Packet},
+};
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
+use yinz_test_support::default_timeout;
+
+const PANE: &str = "abcdef012345";
+const OTHER: &str = "0123456789ab";
+/// A pane that only the harness uses.
+const LAST: &str = "ffffffffffff";
+const VIEW: View = View {
+    width: 64,
+    height: 48,
+    focused: true,
+};
+
+struct Window {
+    apps: Apps,
+    sockets: PathBuf,
+    _root: TempDir,
+}
+
+fn wait<T>(what: &str, mut done: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + default_timeout();
+    loop {
+        if let Some(result) = done() {
+            return result;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::park_timeout(Duration::from_millis(5));
+    }
+}
+
+/// An app's end of one connection.
+struct App(OwnedFd);
+
+impl App {
+    fn accept(listener: &Listener) -> Self {
+        Self(wait("a window", || listener.accept().unwrap()))
+    }
+
+    fn greeted(listener: &Listener) -> Self {
+        let app = Self::accept(listener);
+        greet(&app.0, VERSION).unwrap();
+        app
+    }
+
+    /// The first connection that asks for the app. A window also connects to every socket once
+    /// to see whether its app still runs.
+    fn asked(listener: &Listener) -> (Self, Request) {
+        loop {
+            let app = Self::accept(listener);
+            if greet(&app.0, VERSION).is_ok()
+                && let Some(packet) = app.packet()
+            {
+                return (app, Request::read(&packet).unwrap());
+            }
+        }
+    }
+
+    fn packet(&self) -> Option<Packet> {
+        wait("a packet", || match wire::receive(&self.0) {
+            Ok(packet) => Some(packet),
+            Err(error) => {
+                assert_eq!(error, Errno::WOULDBLOCK);
+                None
+            },
+        })
+    }
+
+    fn request(&self) -> Request {
+        Request::read(&self.packet().expect("the window keeps this connection")).unwrap()
+    }
+
+    fn assert_ended(&self) {
+        assert!(self.packet().is_none());
+    }
+}
+
+impl Window {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let sockets = root.path().join("apps");
+        let window = Self {
+            apps: Apps::start(sockets.clone(), || true).unwrap(),
+            sockets,
+            _root: root,
+        };
+        // The window has looked at the sockets that were there, and watches for new ones.
+        let first = window.app(LAST);
+        window.show(&[(LAST, VIEW)]);
+        App::asked(&first);
+        window
+    }
+
+    fn show(&self, panes: &[(&str, View)]) {
+        let panes = panes.iter().map(|(name, view)| ((*name).to_owned(), *view));
+        self.apps.show(panes.collect());
+    }
+
+    fn app(&self, pane: &str) -> Listener {
+        Directory::open(&self.sockets)
+            .unwrap()
+            .listen(pane)
+            .unwrap()
+    }
+
+    fn news(&self) -> News {
+        wait("news", || self.apps.news().find(|news| news.pane != LAST))
+    }
+
+    /// Wait until the window's thread has done everything that it was asked before. A pane with
+    /// an app of its own appears last, and the thread handles one request after the other.
+    fn settle(&self, panes: &[(&str, View)]) {
+        self.show(panes);
+        let last = self.app(LAST);
+        self.show(&[panes, &[(LAST, VIEW)]].concat());
+        App::accept(&last);
+    }
+}
+
+#[test]
+fn only_visible_panes_are_looked_for() {
+    let window = Window::new();
+    let (shown, hidden) = (window.app(PANE), window.app(OTHER));
+    window.show(&[(PANE, VIEW)]);
+    let app = App::greeted(&shown);
+    assert_eq!(app.request(), Request::Show(VIEW));
+
+    // A change goes out once, and a pane that leaves keeps its connection.
+    let moved = View { width: 65, ..VIEW };
+    window.show(&[(PANE, moved)]);
+    window.show(&[(PANE, moved)]);
+    window.show(&[]);
+    window.show(&[]);
+    window.show(&[(PANE, VIEW)]);
+    assert_eq!(app.request(), Request::Show(moved));
+    assert_eq!(app.request(), Request::Hide);
+    assert_eq!(app.request(), Request::Show(VIEW));
+
+    window.settle(&[(PANE, VIEW)]);
+    assert!(hidden.accept().unwrap().is_none());
+    assert!(shown.accept().unwrap().is_none());
+}
+
+#[test]
+fn a_pane_that_hides_before_the_greeting_takes_no_app() {
+    let window = Window::new();
+    let listener = window.app(PANE);
+    window.show(&[(PANE, VIEW)]);
+    let app = App::accept(&listener);
+    window.show(&[]);
+    window.settle(&[]);
+    greet(&app.0, VERSION).unwrap();
+    window.show(&[(PANE, VIEW)]);
+    // Not `Hide`, which would take the app from the window that shows it.
+    assert_eq!(app.request(), Request::Show(VIEW));
+}
+
+#[test]
+fn an_ended_connection_waits_for_the_user_or_a_new_app() {
+    let window = Window::new();
+    let listener = window.app(PANE);
+    window.show(&[(PANE, VIEW)]);
+    drop(App::greeted(&listener));
+    assert!(window.news().picture.is_none());
+    let moved = View { width: 65, ..VIEW };
+    window.settle(&[(PANE, moved)]);
+    assert!(listener.accept().unwrap().is_none());
+
+    window.apps.returned();
+    drop(App::greeted(&listener));
+    assert!(window.news().picture.is_none());
+    window.show(&[]);
+    window.show(&[(PANE, VIEW)]);
+    let app = App::greeted(&listener);
+    assert_eq!(app.request(), Request::Show(VIEW));
+
+    // The new app is there before the window hears that the old one is gone.
+    drop(listener);
+    let listener = window.app(PANE);
+    app.assert_ended();
+    assert_eq!(App::greeted(&listener).request(), Request::Show(VIEW));
+}
+
+#[test]
+fn an_app_of_another_version_is_left_alone_until_it_restarts() {
+    let window = Window::new();
+    let listener = window.app(PANE);
+    window.show(&[(PANE, VIEW)]);
+    let app = App::accept(&listener);
+    greet(&app.0, VERSION + 1).unwrap();
+    app.assert_ended();
+    assert!(window.news().picture.is_none());
+
+    window.apps.returned();
+    window.show(&[]);
+    window.settle(&[(PANE, VIEW)]);
+    assert!(listener.accept().unwrap().is_none());
+
+    drop(listener);
+    let listener = window.app(PANE);
+    assert_eq!(App::greeted(&listener).request(), Request::Show(VIEW));
+}
+
+#[test]
+fn a_picture_waits_for_the_last_one() {
+    let window = Window::new();
+    let listener = window.app(PANE);
+    window.show(&[(PANE, VIEW)]);
+    let app = App::greeted(&listener);
+    assert_eq!(app.request(), Request::Show(VIEW));
+    let mut outbox = Outbox::default();
+    let picture = Picture::new(2, 1, vec![1, 2]);
+    outbox.send(&app.0, Some(&picture)).unwrap();
+    let news = window.news();
+    assert_eq!(
+        (news.pane.as_str(), news.picture.as_ref()),
+        (PANE, Some(&picture))
+    );
+    // A report about another connection is not for this app.
+    window.apps.presented(news.connection + 1);
+    window.apps.presented(news.connection);
+    assert_eq!(app.request(), Request::Presented);
+
+    outbox.send(&app.0, None).unwrap();
+    assert!(window.news().picture.is_none());
+    outbox.send(&app.0, Some(&picture)).unwrap();
+    assert!(window.news().picture.is_some());
+    // An app that does not wait could fill the window's memory.
+    outbox.send(&app.0, Some(&picture)).unwrap();
+    assert!(window.news().picture.is_none());
+    app.assert_ended();
+}
+
+#[test]
+fn a_directory_that_was_removed_is_watched_again() {
+    let window = Window::new();
+    window.settle(&[(PANE, VIEW)]);
+    for _ in 0..2 {
+        std::fs::remove_dir_all(&window.sockets).unwrap();
+        wait("the directory", || window.sockets.is_dir().then_some(()));
+    }
+    let listener = window.app(PANE);
+    assert_eq!(App::asked(&listener).1, Request::Show(VIEW));
+}
+
+#[test]
+fn the_end_of_the_window_ends_its_connections() {
+    let window = Window::new();
+    let listener = window.app(PANE);
+    window.show(&[(PANE, VIEW)]);
+    let app = App::greeted(&listener);
+    assert_eq!(app.request(), Request::Show(VIEW));
+    drop(window.apps);
+    app.assert_ended();
+}

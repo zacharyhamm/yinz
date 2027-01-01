@@ -467,7 +467,7 @@ impl Restart {
     }
 
     /// A headless update whose window reaches the session through a QUIC tunnel.
-    fn start_remote(holds: &str) -> Self {
+    pub(super) fn start_remote(holds: &str) -> Self {
         let mut restart = Self::staged(
             "headless",
             ReleaseChannel::Prerelease,

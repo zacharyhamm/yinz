@@ -500,6 +500,8 @@ fn drive(
     failures: &Mutex<Vec<String>>,
 ) -> Result<()> {
     let mut shown = None;
+    #[cfg(target_os = "linux")]
+    app.check_app_support();
     while !stop.load(Ordering::Relaxed) {
         match wakes.recv_timeout(Duration::from_millis(10)) {
             Ok(id) => {
@@ -525,6 +527,12 @@ fn drive(
         app.recovery_tick(now, SystemTime::now());
         app.bookmark_tick(now);
         observe_and_type(app, &mut shown)?;
+        #[cfg(target_os = "linux")]
+        {
+            // Each turn stands in for a frame.
+            app.follow_pane_apps();
+            app.pane_apps_presented();
+        }
         if !app.restart_failures.is_empty() {
             let mut failures = failures.lock().unwrap_or_else(|e| e.into_inner());
             for failure in app.restart_failures.drain(..) {

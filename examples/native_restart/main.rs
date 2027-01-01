@@ -35,6 +35,10 @@
 //! `key:enter` and `key:escape` press that key to navigate the session's palette (#1130).
 //! With an armed point, stdin belongs to the holds and no line reader runs.
 //!
+//! On Linux they also report whether the window can run Wayland apps (`app-support`) and each picture
+//! of an app in a pane (`app`). With `YINZ_DISPLAY_TEST_APP` the shim is that app: the one that the
+//! tests of `yinz-display` use (#1393).
+//!
 //! A headless source window reaches SSH hosts as one of the `yinz` command does, so it can switch to
 //! their sessions. Its `ssh` is the first in the `PATH` of its configured environment.
 #[cfg(unix)]

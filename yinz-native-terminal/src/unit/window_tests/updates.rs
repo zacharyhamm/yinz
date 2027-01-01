@@ -9,6 +9,8 @@ use yinz_types::update_client::{
 };
 
 mod compact_panes;
+#[cfg(target_os = "linux")]
+mod pane_apps;
 
 type Outcome = Result<ClientReply, String>;
 

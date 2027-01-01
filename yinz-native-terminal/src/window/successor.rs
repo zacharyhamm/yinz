@@ -92,6 +92,14 @@ pub(crate) mod hooks {
         /// and blank trailing rows trimmed. Reported by the fixture driver for source windows
         /// and successors alike, never by the production successor itself.
         Screen { text: String },
+        /// The app in the pane with this reference sent a picture, by its width, height and first
+        /// pixel, or has nothing to show (#1393).
+        App {
+            pane: String,
+            picture: Option<(usize, usize, u32)>,
+        },
+        /// The window found out whether this computer can run Wayland apps, or why not (#1393).
+        AppSupport { refusal: Option<String> },
     }
 
     const UNARMED: u8 = 0;

@@ -6,6 +6,8 @@ use std::{io, path::Path};
 pub const SESSION_OWNERSHIP_DIR: &str = ".session-locks";
 /// Remote bootstraps that may create a session serialize on a per-name file here.
 pub const SESSION_CREATION_LOCK_DIR: &str = ".session-creation-locks";
+/// The sockets on which the graphical apps in panes wait for a window.
+pub const APP_SOCKET_DIR: &str = ".apps";
 
 /// The name prefix of the pty broker's socket, `pty-broker-v<N>.sock`.
 ///
@@ -35,6 +37,7 @@ pub fn validate_session_name(name: &str) -> Result<(), String> {
         || name == ".."
         || name == SESSION_OWNERSHIP_DIR
         || name == SESSION_CREATION_LOCK_DIR
+        || name == APP_SOCKET_DIR
     {
         return Err(format!("Invalid session name: \"{}\".", name));
     }

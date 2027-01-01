@@ -422,6 +422,7 @@ fn malformed_session_names_and_overflowing_tab_positions_fail_on_both_peers() ->
         json!({"SwitchSessionDestination":{"NewRemote":{"id":"id","host":"builder","name":"bad/name"}}}),
         json!({"KillSessions":[".session-locks"]}),
         json!({"RenameSession":".session-creation-locks"}),
+        json!({"RenameSession":".apps"}),
         json!({"GetSessionRun":"pty-broker-v1.sock"}),
         json!({"RenameTab":[u32::MAX,"name"]}),
         json!({"GoToTab":u32::MAX}),

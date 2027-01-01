@@ -120,6 +120,9 @@ nix = { workspace = true, features = ["fs", "process", "signal", "user", "time"]
 # The source-update desktop acceptance types into the native window with XTEST and reads its
 # drawn pixels (#259). A protocol binding for the test process only.
 x11rb = { version = "0.13", default-features = false, features = ["xtest"] }
+# The Wayland app that the `native_restart` example is for tests of apps in panes (#1393).
+wayland-client = { version = "0.31", default-features = false }
+wayland-protocols = { version = "0.32", default-features = false, features = ["client"] }
 
 [workspace]
 exclude = ["vendor/vte"]

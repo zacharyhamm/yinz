@@ -33,8 +33,9 @@ Omit the name, `--session`, `--create` and `--remote` with an index.
 ## Graphical apps in a pane
 
 `yinz open COMMAND [ARGS]` starts one Wayland app on a private display.
-It keeps the latest picture of the app's window in memory and draws
-nothing to the screen. The app gets no keyboard or pointer input.
+A terminal window that shows the pane connects to the app, tells it the
+pane's size and takes its pictures. It does not draw them yet, and the app
+gets no keyboard or pointer input.
 
 It needs Linux and the `native-terminal` feature. It works without a
 desktop session, but it needs the keymaps in `/usr/share/X11/xkb` from
@@ -42,12 +43,37 @@ desktop session, but it needs the keymaps in `/usr/share/X11/xkb` from
 if yours are elsewhere. libxkbcommon is part of the `yinz` binary here.
 `--remote` is not supported. Run the command in a pane on that host.
 
+Each terminal window checks at its start whether the machine can run such
+apps. There is nothing to turn on, and the session it opens first does not
+matter. If the check fails, the terminal works as usual and the
+[log](#diagnostics) has the reason.
+
+Windows and apps find each other as follows.
+
+- **Connection.** `yinz open` waits at a socket named after its pane, in the
+  private directory `.apps` beside the session sockets. Only windows of a
+  local session look there. The pane must be detachable, which
+  `detachable_panes` allows by default. Without the socket, the app runs
+  unseen and the log says why.
+- **One window.** The window that connected last has the app. An earlier one
+  gets it back when you focus that window again or bring the pane back into
+  view.
+- **Pace.** The app draws its next picture after the window has drawn a
+  frame with the last one. It waits while no window shows the pane.
+- **Updates.** A running app keeps the `yinz open` it started with. If an
+  updated window no longer understands it, the pane keeps its text and the
+  log says to restart the app.
+
+An app runs within these limits.
+
 - **Apps.** The app must support Wayland and draw in shared memory.
-  `DISPLAY` is unset, so it cannot fall back to X11, and `XDG_SESSION_TYPE`
-  is `wayland`. An app that allows only one copy hands over to a copy that
-  already runs, on the desktop or in another pane, and the command ends.
-- **Windows.** The window is asked to be 1280 by 720 at scale 1. A second
-  window is closed and popups, such as menus, are dismissed. The log records each.
+  `DISPLAY` is unset, so it cannot fall back to X11. `XDG_SESSION_TYPE` and
+  `QT_QPA_PLATFORM` are `wayland`. An app that allows only one copy hands
+  over to a copy that already runs, on the desktop or in another pane, and
+  the command ends.
+- **Windows.** The app's window is asked to fill the pane at scale 1, or to
+  be 1280 by 720 until a terminal window shows the pane. A second window is
+  closed and popups, such as menus, are dismissed. The log records each.
 - **Output.** What the app prints goes to the [Yinz log](#diagnostics), not
   to the pane. If the app fails after it starts, look there for the reason.
 - **Exit.** The command exits with the app's status, or 128 plus the signal
@@ -775,6 +801,13 @@ Xwayland displays.
 ```sh
 cargo x test -- -p yinz -E 'binary(yinz) & test(/^live_update::tests::client_update_real::native_restart::/)' --no-tests fail
 cargo x test -- -p yinz -E 'test(/^live_update::tests::client_update_real::native_switch::/)' --no-tests fail
+```
+
+On Linux the example is also the app that `yinz open` runs in these tests.
+They show it in such windows through updates, detaches, renames and moves.
+
+```sh
+cargo x test -- -p yinz -E 'test(/pane_app_/)' --no-tests fail
 ```
 
 The Linux clipboard and restart suites start private headless desktops.

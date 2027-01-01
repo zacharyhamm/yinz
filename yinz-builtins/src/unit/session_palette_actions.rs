@@ -1634,6 +1634,7 @@ fn session_names_are_checked_before_anything_happens() {
             "..",
             ".session-locks",
             ".session-creation-locks",
+            ".apps",
             "bad/name",
             "line\nname",
             "bell\u{7}",

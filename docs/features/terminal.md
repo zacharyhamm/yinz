@@ -38,8 +38,9 @@ On a machine without a desktop, use your usual terminal or
 ## Start a graphical app in a pane
 
 On Linux, `yinz open` starts a Wayland app on a display of its own.
-Yinz does not show the app's window yet. The pane shows only the app's
-name.
+A `yinz terminal` window on the same machine connects to the app and gives
+it the size of the pane. It does not draw the app yet, so the pane shows
+only the app's name.
 
 ```sh
 yinz open gnome-calculator
@@ -47,8 +48,10 @@ yinz open gnome-calculator
 
 Everything after the app's name goes to the app. The command ends with
 the app and has its exit status. Closing the pane asks the app to close.
-The app's output goes to the [Yinz log](../native-terminal.md#diagnostics).
-If the app fails, look there for the reason.
+The app goes on when you detach, rename the session, move the pane to
+another local session or update Yinz. Its output goes to the
+[Yinz log](../native-terminal.md#diagnostics). If the app fails, look there
+for the reason.
 See [requirements and limits](../native-terminal.md#graphical-apps-in-a-pane).
 
 ## Resize text

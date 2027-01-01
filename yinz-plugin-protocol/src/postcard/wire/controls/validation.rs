@@ -50,7 +50,7 @@ fn session_name(name: &str) -> Result<()> {
         !name.trim().is_empty()
             && !matches!(
                 name,
-                "." | ".." | ".session-locks" | ".session-creation-locks"
+                "." | ".." | ".session-locks" | ".session-creation-locks" | ".apps"
             )
             && !name.contains(['/', '\0'])
             && !(name.starts_with("pty-broker-v") && name.ends_with(".sock")),

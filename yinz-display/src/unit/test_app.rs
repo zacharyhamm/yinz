@@ -48,6 +48,11 @@ pub(super) fn background(x: usize, y: usize) -> u32 {
     0x1200_0000 | (x as u32) << 12 | y as u32
 }
 
+/// The colour of an animation's picture, which counts from 1.
+pub(super) fn frame_pixel(count: u32) -> u32 {
+    0xff00_0000 | count
+}
+
 #[derive(Default)]
 struct Seen {
     size: (i32, i32),
@@ -59,7 +64,10 @@ struct Seen {
     keymap: bool,
     second_closed: bool,
     popup_done: bool,
+    closed: bool,
     ignore_close: bool,
+    activated: bool,
+    suspended: bool,
 }
 
 /// Which window a toplevel is.
@@ -91,7 +99,7 @@ pub(super) fn run(part: &str) {
         queue,
         handle: handle.clone(),
         seen: Seen {
-            ignore_close: part == "ignore-close",
+            ignore_close: matches!(part, "ignore-close" | "close-after-frame"),
             ..Default::default()
         },
     };
@@ -102,7 +110,18 @@ pub(super) fn run(part: &str) {
     println!("output {:?} scale {}", app.seen.mode, app.seen.output_scale);
 
     let (surface, xdg_surface) = app.window(Place::First);
+    if part == "empty" {
+        // Such a commit has nothing to show, and the app waits for its callback all the same.
+        surface.frame(&app.handle, ());
+        surface.commit();
+        app.wait(|seen| seen.framed);
+        println!("framed without contents");
+        app.wait(|_| false);
+    }
     app.wait(|seen| seen.configured);
+    if part == "frames" {
+        app.animate(&surface);
+    }
     println!("window {:?}", app.seen.size);
     let pool = app.draw_with_patch(&surface);
     match part {
@@ -129,9 +148,26 @@ pub(super) fn run(part: &str) {
             app.wait(|seen| seen.popup_done);
             println!("popup dismissed");
         },
-        "hide" => {
-            // The display answers only after it has drawn, so the test sees each step.
+        "unchanged" => {
+            for _ in 0..3 {
+                app.wait(|seen| seen.framed);
+                app.seen.framed = false;
+                surface.frame(&app.handle, ());
+                surface.commit();
+            }
+            app.wait(|seen| seen.framed);
+            println!("went on without a change");
+        },
+        "close-after-frame" => {
             app.queue.roundtrip(&mut app.seen).unwrap();
+            println!("waiting for a frame");
+            app.wait(|seen| seen.closed && seen.framed);
+            std::process::exit(CLOSED);
+        },
+        "hide" => {
+            // The window has the picture then. The display answers a roundtrip only after it has
+            // sent what changed, so the test sees each step.
+            app.wait(|seen| seen.framed);
             surface.attach(None, 0, 0);
             surface.commit();
             app.queue.roundtrip(&mut app.seen).unwrap();
@@ -153,6 +189,41 @@ impl App {
             self.queue
                 .blocking_dispatch(&mut self.seen)
                 .expect("read events from the display");
+        }
+    }
+
+    /// Draw a new picture each time the last one was shown, and say what the display asks for.
+    fn animate(&mut self, surface: &WlSurface) -> ! {
+        let mut count = 0;
+        loop {
+            count += 1;
+            let (width, height) = self.seen.size;
+            surface.frame(&self.handle, ());
+            self.draw(
+                surface,
+                (width as usize, height as usize),
+                Format::Argb8888,
+                |_, _| frame_pixel(count),
+            );
+            surface.commit();
+            self.queue.roundtrip(&mut self.seen).unwrap();
+            println!("drew {count} at {width}x{height}");
+            while !std::mem::take(&mut self.seen.framed) {
+                if std::mem::take(&mut self.seen.configured) {
+                    let Seen {
+                        size: (width, height),
+                        activated,
+                        suspended,
+                        ..
+                    } = self.seen;
+                    println!(
+                        "asked for {width}x{height}{}{}",
+                        if activated { " active" } else { "" },
+                        if suspended { " suspended" } else { "" },
+                    );
+                }
+                self.queue.blocking_dispatch(&mut self.seen).unwrap();
+            }
         }
     }
 
@@ -293,11 +364,22 @@ on_event!(XdgSurface, (), |seen, surface, event, _data| {
 });
 on_event!(XdgToplevel, Place, |seen, _toplevel, event, place| {
     match event {
-        xdg_toplevel::Event::Configure { width, height, .. } if *place == Place::First => {
+        xdg_toplevel::Event::Configure {
+            width,
+            height,
+            states,
+        } if *place == Place::First => {
             seen.size = (width, height);
+            let has = |state: xdg_toplevel::State| {
+                let state = (state as u32).to_ne_bytes();
+                states.as_chunks::<4>().0.contains(&state)
+            };
+            seen.activated = has(xdg_toplevel::State::Activated);
+            seen.suspended = has(xdg_toplevel::State::Suspended);
         },
         xdg_toplevel::Event::Close if *place == Place::Second => seen.second_closed = true,
         xdg_toplevel::Event::Close if !seen.ignore_close => std::process::exit(CLOSED),
+        xdg_toplevel::Event::Close => seen.closed = true,
         _ => {},
     }
 });

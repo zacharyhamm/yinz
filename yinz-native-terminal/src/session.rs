@@ -900,7 +900,11 @@ impl Handshake {
                     .then(|| Probe::create(&native_media::directory()).ok())
                     .flatten();
                 let mut offer = caps::Offer::reader(probe.as_ref().map(|p| p.offer.clone()));
-                if matches!(self, Self::CaptureOpening { .. }) && matches!(endpoint, Endpoint::Local) { offer.features |= caps::PANE_ASSOCIATIONS; }
+                if matches!(endpoint, Endpoint::Local)
+                    && matches!(self, Self::GraphicalOpening { .. } | Self::CaptureOpening { .. })
+                {
+                    offer.features |= caps::PANE_ASSOCIATIONS;
+                }
                 let mut tx = sender
                     .lock()
                     .map_err(|_| anyhow!("native IPC sender lock poisoned"))?;

@@ -46,6 +46,8 @@ sixel-tokenizer = { version = "0.1.0", default-features = false }
 arboard = { version = "3.6", default-features = false, features = ["wayland-data-control"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# The other end of `yinz open`, and the check whether this computer can run its apps.
+yinz-display = { path = "../yinz-display" }
 mime = "0.3"
 x11rb = { version = "0.13", default-features = false }
 wl-clipboard-rs = { version = "0.9", default-features = false }
