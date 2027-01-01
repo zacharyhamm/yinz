@@ -2981,3 +2981,67 @@ pub(crate) fn test_paths() -> ObserverPaths {
         tmp_dir: tmp,
     }
 }
+
+#[test]
+fn claude_usage_counts_final_root_responses_across_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("root.jsonl");
+    let mut file = std::fs::File::create(&path).unwrap();
+    let mut row = json!({
+        "version":"2.1.296", "sessionId":"root", "type":"assistant", "isSidechain":false,
+        "message":{"id":"a","stop_reason":null,"usage":{"input_tokens":3,
+            "cache_creation_input_tokens":4,"cache_read_input_tokens":5,"output_tokens":1}}
+    });
+    writeln!(file, "{row}").unwrap();
+    row["message"]["stop_reason"] = json!("tool_use");
+    row["message"]["usage"]["output_tokens"] = json!(7);
+    writeln!(file, "{row}\n{row}").unwrap();
+    let mut native = json!({"hook_event_name":"Stop", "session_id":"root", "transcript_path":path,
+        "context_window":{"total_input_tokens":900,"total_output_tokens":100}});
+    let report = |value: &Value| {
+        let raw =
+            yinz_agent_runtime::hooks::prune_for_forward("claude", value.to_string()).unwrap();
+        AgentHook::from_json(&raw).unwrap().session_usage().cloned()
+    };
+    let first = report(&native).unwrap();
+    assert_eq!(first.total_tokens, 19);
+    assert_eq!(first.cached_input_tokens, Some(5));
+    assert_eq!(first.cost, None);
+
+    writeln!(file, "{}", json!({"type":"user","sessionId":"root"})).unwrap();
+    row["version"] = json!("2.1.325");
+    row["message"]["id"] = json!("b");
+    row["message"]["stop_reason"] = json!("end_turn");
+    writeln!(file, "{row}").unwrap();
+    row["message"]["id"] = json!("worker");
+    row["isSidechain"] = json!(true);
+    writeln!(file, "{row}").unwrap();
+    row["isSidechain"] = json!(false);
+    row["agentId"] = json!("worker");
+    writeln!(file, "{row}").unwrap();
+    row["agentId"] = Value::Null;
+    row["sessionId"] = json!("other");
+    writeln!(file, "{row}").unwrap();
+    native["hook_event_name"] = json!("SessionStart");
+    native["source"] = json!("resume");
+    let resumed = report(&native).unwrap();
+    assert_eq!(resumed.input_tokens, Some(24));
+    assert_eq!(resumed.output_tokens, Some(14));
+    assert_eq!(resumed.cached_input_tokens, Some(10));
+    native["source"] = json!("clear");
+    assert_eq!(report(&native), None);
+    native["source"] = json!("resume");
+    native["session_id"] = json!("other");
+    assert_eq!(report(&native), None);
+    native["session_id"] = json!("root");
+    native["agent_id"] = json!("worker");
+    assert_eq!(report(&native), None);
+    native["agent_id"] = Value::Null;
+
+    write!(file, "{{").unwrap();
+    assert_eq!(report(&native), None);
+    file.set_len(9 * 1024 * 1024).unwrap();
+    assert_eq!(report(&native), None);
+    native["session_usage"] = json!({"total_tokens":0});
+    assert_eq!(report(&native).unwrap().total_tokens, 0);
+}

@@ -122,3 +122,51 @@ fn a_claude_report_observes_what_its_bounded_bytes_say() {
         assert!(evidence.is_some_and(|evidence| evidence.unavailable && evidence.source.is_none()));
     }
 }
+
+#[test]
+fn claude_usage_survives_local_and_forwarded_report_bounds() {
+    use serde_json::json;
+    use yinz_agent_runtime::hooks::parse_hook_event;
+    use yinz_types::agent::{AgentEvent, HOOK_BROADCAST_MAX_BYTES};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("root.jsonl");
+    let row = json!({"type":"assistant","sessionId":"root","message":{
+        "id":"a","stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":2}
+    }});
+    std::fs::write(&path, format!("{row}\n")).unwrap();
+    for local in [true, false] {
+        let mut native = json!({"hook_event_name":"Stop","session_id":"root","prompt_id":"p",
+            "transcript_path":path,"last_assistant_message":"x".repeat(HOOK_BROADCAST_MAX_BYTES)});
+        let report = |native: &serde_json::Value| {
+            let (hook, json) = parse_hook_event("claude", native.to_string()).unwrap();
+            let mut event = AgentEvent::from_hook(
+                "claude",
+                yinz_types::internal_ids::TerminalId::new(7),
+                &hook,
+                json,
+            );
+            let observed = prepare_claude_event(&mut event, local).unwrap();
+            let usage = event.session_usage().unwrap();
+            assert!(event.raw.len() <= HOOK_BROADCAST_MAX_BYTES);
+            assert_eq!(observed.session_usage(), Some(&usage));
+            assert_eq!(observed.prompt_id(), Some("p"));
+            usage
+        };
+        let tokens = report(&native);
+        assert_eq!(tokens.total_tokens, 12);
+        assert_eq!(tokens.cost, None);
+
+        native["cost"] = json!({"total_cost_usd":0.01234});
+        native["session_usage"] = json!({"total_tokens":51});
+        let supplied = report(&native);
+        assert_eq!(supplied.total_tokens, 51);
+        let cost = supplied.cost.unwrap();
+        assert!(cost.estimated);
+        assert_eq!(cost.micros, 12340);
+
+        native["session_usage"]["cost"] = json!({"micros":100,"currency":"USD","estimated":false});
+        let measured = report(&native).cost.unwrap();
+        assert!(!measured.estimated);
+        assert_eq!(measured.micros, 100);
+    }
+}

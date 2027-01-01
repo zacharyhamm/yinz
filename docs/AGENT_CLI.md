@@ -854,6 +854,27 @@ while zero is a known value. Missing or invalid snapshots, worker hooks
 and hooks without a nonblank session ID leave previous usage unchanged.
 A bad report does not prevent a Stop from completing the turn.
 
+#### Claude Code session usage
+
+Claude Code runs with API credentials can report tokens without OAuth or
+quota data. A valid root `session_usage` takes precedence, including any
+subagent usage already counted by the provider. Otherwise, on Stop,
+StopFailure, SessionEnd and resume, the reporting host reads the matching
+root JSONL transcript. It counts each completed assistant message ID once
+across turns and tool blocks. Input includes cache writes and reads.
+`cached_input_tokens` counts reads only. Worker and sidechain rows are excluded.
+
+The fallback requires a complete file of at most 8 MiB named for the session.
+A missing, truncated or oversized file leaves the previous snapshot unchanged.
+The transcript can lag a hook, so newer responses may appear on a later report.
+A new conversation after clear or fork has its own ID.
+
+Standard [Claude hooks](https://code.claude.com/docs/en/hooks) may omit cost.
+If a wrapper forwards [status-line](https://code.claude.com/docs/en/statusline)
+`cost.total_cost_usd`, Yinz labels it as an estimate in USD. A measured
+`session_usage.cost` takes precedence. Yinz leaves your status line alone,
+ignores context-window counts and never calculates a bill from token prices.
+
 #### Report the session start
 
 [Background work](#report-background-work) and

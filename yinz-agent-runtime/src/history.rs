@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use yinz_types::agent::hook_model::{AgentHook, HookField};
-use yinz_types::agent::CapturedMessage;
+use yinz_types::agent::{CapturedMessage, SessionCost, SessionUsage};
 
 const FILE_BYTES: u64 = 8 * 1024 * 1024;
 const TOTAL_BYTES: u64 = 128 * 1024 * 1024;
@@ -284,6 +284,110 @@ fn prompt_for_report(event: &AgentHook, data: &[u8]) -> Option<String> {
         .find(|row| user(row))
         .and_then(|row| row["promptId"].as_str().or(row["uuid"].as_str()))
         .map(str::to_owned)
+}
+
+pub(crate) fn enrich_usage(event: &mut AgentHook, native: &Value) {
+    if event.is_worker() || event.session_id().trim().is_empty() {
+        return;
+    }
+    let Some(mut usage) = event.session_usage().cloned().or_else(|| {
+        match event.hook_event_name() {
+            // A detached confirmation must not overwrite the native Stop's totals or price.
+            "Stop"
+                if event
+                    .claude()
+                    .is_some_and(|c| c.turn_complete.get().is_some()) =>
+            {
+                return None
+            },
+            "Stop" | "StopFailure" | "SessionEnd" => {},
+            "SessionStart" if event.source() == Some("resume") => {},
+            _ => return None,
+        }
+        transcript_usage(Path::new(event.transcript_path()?), event.session_id())
+    }) else {
+        return;
+    };
+    // A wrapper may forward Claude's status-line estimate. Context-window counts are per request.
+    if usage.cost.is_none()
+        && let Some(usd) = native["cost"]["total_cost_usd"].as_f64()
+        && usd >= 0.0
+        && (usd * 1_000_000.0) < u64::MAX as f64
+    {
+        usage.cost = Some(SessionCost {
+            micros: (usd * 1_000_000.0).round() as u64,
+            currency: "USD".into(),
+            estimated: true,
+        });
+    }
+    event.envelope.session_usage = HookField::Set(Some(usage).into());
+}
+
+fn transcript_usage(path: &Path, session: &str) -> Option<SessionUsage> {
+    if !identifier(session) || path.file_stem()?.to_str()? != session {
+        return None;
+    }
+    let mut file = open(path)?;
+    let len = file.metadata().ok()?.len();
+    if len > FILE_BYTES {
+        return None;
+    }
+    let mut data = Vec::new();
+    Read::by_ref(&mut file)
+        .take(len)
+        .read_to_end(&mut data)
+        .ok()?;
+    if data.len() as u64 != len || data.last() != Some(&b'\n') {
+        return None;
+    }
+
+    // Claude repeats a response across content blocks. Only a final block can replace it.
+    let mut responses = std::collections::HashMap::new();
+    for line in data.split_inclusive(|byte| *byte == b'\n') {
+        let row: Value = serde_json::from_slice(line).ok()?;
+        if row["type"] != "assistant"
+            || row["sessionId"] != session
+            || row["isSidechain"] == true
+            || !row["agentId"].is_null()
+        {
+            continue;
+        }
+        let message = &row["message"];
+        if message["stop_reason"].as_str().is_none_or(str::is_empty)
+            || message["model"] == "<synthetic>"
+        {
+            continue;
+        }
+        let id = message["id"].as_str().filter(|id| !id.is_empty())?;
+        let counts = &message["usage"];
+        let cache = |key: &str| counts.get(key).map_or(Some(0), Value::as_u64);
+        let read = cache("cache_read_input_tokens")?;
+        let input = counts["input_tokens"]
+            .as_u64()?
+            .checked_add(read)?
+            .checked_add(cache("cache_creation_input_tokens")?)?;
+        responses.insert(
+            id.to_owned(),
+            (input, counts["output_tokens"].as_u64()?, read),
+        );
+    }
+    if responses.is_empty() || file.metadata().ok()?.len() != len {
+        return None;
+    }
+    let (mut input, mut output, mut cached) = (0u64, 0u64, 0u64);
+    for (i, o, read) in responses.into_values() {
+        input = input.checked_add(i)?;
+        output = output.checked_add(o)?;
+        cached = cached.checked_add(read)?;
+    }
+    Some(SessionUsage {
+        total_tokens: input.checked_add(output)?,
+        input_tokens: Some(input),
+        output_tokens: Some(output),
+        cached_input_tokens: Some(cached),
+        reasoning_tokens: None,
+        cost: None,
+    })
 }
 
 /// Native Stop and observer confirmation share Claude's prompt identity. Worker

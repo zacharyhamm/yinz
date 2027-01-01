@@ -41,31 +41,6 @@ pub fn parse_hook_event(kind: &str, json: String) -> serde_json::Result<(AgentHo
             error.column()
         ))
     })?;
-    if kind == "claude" {
-        let native: Value = serde_json::from_str(&json)?;
-        match claude_notifications::normalize(&event, &native) {
-            Some(evidence) => event.claude_mut().notifications = HookField::Set(evidence.into()),
-            None => {
-                if let Some(claude) = event.evidence.claude.as_mut() {
-                    claude.notifications = HookField::Absent;
-                }
-            },
-        }
-        super::history::enrich(&mut event);
-        let mut value: Value = serde_json::from_str(&json)?;
-        event.write_claude_enrichment(&mut value)?;
-        json = serde_json::to_string(&value)?;
-    }
-    let capture = match event.tool_capture().cloned() {
-        Some(mut capture) => {
-            capture.normalize()?;
-            Some(capture)
-        },
-        None => yinz_types::agent::tool_capture::prepare(kind, &event),
-    };
-    if let Some(capture) = &capture {
-        event.tool_mut().tool_capture = HookField::Set(capture.clone().into());
-    }
     let (mut raw, recovered) = match serde_json::from_str::<Value>(&json) {
         Ok(value) => (value, false),
         Err(error) => {
@@ -78,11 +53,34 @@ pub fn parse_hook_event(kind: &str, json: String) -> serde_json::Result<(AgentHo
             (serde_json::to_value(fields)?, true)
         },
     };
+    if kind == "claude" {
+        match claude_notifications::normalize(&event, &raw) {
+            Some(evidence) => event.claude_mut().notifications = HookField::Set(evidence.into()),
+            None => {
+                if let Some(claude) = event.evidence.claude.as_mut() {
+                    claude.notifications = HookField::Absent;
+                }
+            },
+        }
+        super::history::enrich(&mut event);
+        super::history::enrich_usage(&mut event, &raw);
+        event.write_claude_enrichment(&mut raw)?;
+    }
+    let capture = match event.tool_capture().cloned() {
+        Some(mut capture) => {
+            capture.normalize()?;
+            Some(capture)
+        },
+        None => yinz_types::agent::tool_capture::prepare(kind, &event),
+    };
+    if let Some(capture) = &capture {
+        event.tool_mut().tool_capture = HookField::Set(capture.clone().into());
+    }
     let write_capture = capture.is_some() || raw.get("tool_capture").is_some();
     if write_capture {
         raw["tool_capture"] = serde_json::to_value(&capture)?;
     }
-    if recovered || write_capture {
+    if kind == "claude" || recovered || write_capture {
         write_session_usage(&event, &mut raw)?;
         json = serde_json::to_string(&raw)?;
     }
