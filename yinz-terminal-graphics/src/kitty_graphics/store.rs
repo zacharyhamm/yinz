@@ -125,7 +125,8 @@ impl StoredImage {
     fn new(rgba: Vec<u8>, (width, height): (u32, u32), lru_stamp: u64) -> Self {
         StoredImage {
             image: KittyImage {
-                rgba: rgba.into(),
+                // Bytes keeps a Vec's spare capacity, but quota only counts the pixels.
+                rgba: rgba.into_boxed_slice().into(),
                 width,
                 height,
                 scaled_variants: HashMap::new(),
@@ -748,7 +749,7 @@ impl KittyImageStore {
         });
         self.prepare_frame_mutation(id, displayed_changes, rgba.len(), old_len)?;
         let new_len = rgba.len();
-        let rgba = Bytes::from(rgba);
+        let rgba = Bytes::from(rgba.into_boxed_slice());
         let Some(stored) = self.images.get_mut(&id) else {
             return Ok(None);
         };

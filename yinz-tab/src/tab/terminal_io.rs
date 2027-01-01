@@ -433,7 +433,9 @@ impl Tab {
                 if screen_replaced {
                     self.senders.render_pacing.redraw_started();
                 } else {
-                    self.senders.render_pacing.image_updated();
+                    self.senders
+                        .render_pacing
+                        .image_updated(Instant::now().into());
                 }
             }
         }

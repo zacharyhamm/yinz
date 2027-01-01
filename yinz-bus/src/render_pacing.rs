@@ -116,12 +116,17 @@ impl RenderPacing {
 
     /// A visible pane finished updating an image. If other output has already
     /// requested a pass, its timer may now be due earlier.
-    pub fn image_updated(&self) {
+    pub fn image_updated(&self, now: Instant) {
         let mut state = self.state();
-        if !state.image_updated && state.pending.is_some() {
-            self.deadline_moved_up.notify_one();
-        }
+        let first_image = !state.image_updated;
         state.image_updated = true;
+        if let Some(request) = &mut state.pending {
+            // The timer can wake before the render job for this image arrives.
+            request.last = request.last.max(now);
+            if first_image {
+                self.deadline_moved_up.notify_one();
+            }
+        }
     }
 
     /// Records a request. Returns whether it is the first since the last pass was sent, and so
@@ -129,7 +134,7 @@ impl RenderPacing {
     pub fn request(&self, now: Instant) -> bool {
         let mut state = self.state();
         if let Some(request) = &mut state.pending {
-            request.last = now;
+            request.last = request.last.max(now);
             return false;
         }
         let follows_typing = state

@@ -397,19 +397,26 @@ fn the_echo_of_typed_input_gets_one_prompt_pass() {
 
 #[test]
 fn a_completed_image_advances_an_already_waiting_render() {
-    // The worker uses a paused clock and synchronizes after each request.
-    // Both requests are pending before the clock passes the new deadline.
-    let worker = Worker::new();
-    worker.send(BackgroundJob::RenderToClients);
-    worker.advance(3);
-    assert_eq!(worker.render_passes(), 0);
-    worker.pacing.image_updated();
-    worker.send(BackgroundJob::RenderToClients);
-    worker.advance(2);
-    assert_eq!(worker.render_passes(), 1);
-    worker.finish_pass();
-    worker.advance(10);
-    assert_eq!(worker.render_passes(), 0);
+    for timer_first in [true, false] {
+        let worker = Worker::new();
+        let _clock = worker.runtime.enter();
+        worker.send(BackgroundJob::RenderToClients);
+        worker.advance(3);
+        assert_eq!(worker.render_passes(), 0);
+        worker.pacing.image_updated(tokio::time::Instant::now());
+        if timer_first {
+            // Drive the wake before the screen queues its request, with time still at 3 ms.
+            worker.sync();
+            assert_eq!(worker.render_passes(), 0);
+        }
+        // Both jobs have been processed before the paused clock crosses the quiet deadline.
+        worker.send(BackgroundJob::RenderToClients);
+        worker.advance(2);
+        assert_eq!(worker.render_passes(), 1);
+        worker.finish_pass();
+        worker.advance(10);
+        assert_eq!(worker.render_passes(), 0);
+    }
 }
 
 #[test]

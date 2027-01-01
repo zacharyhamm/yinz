@@ -61,14 +61,14 @@ impl Model {
     /// Run one command the way `Grid::execute_kitty_command` does, returning the image id the
     /// terminal would report back.
     fn run(&mut self, control: &str, payload: &[u8]) -> Result<Option<u32>, KittyError> {
-        let command = self.parse(control, payload)?;
+        let mut command = self.parse(control, payload)?;
         match command.action {
             KittyAction::Transmit => {
-                let image = command.image.clone().expect("transmit carries an image");
+                let image = command.image.take().expect("transmit carries an image");
                 self.kitty.transmit(&command, image).map(Some)
             },
             KittyAction::TransmitAndDisplay => {
-                let image = command.image.clone().expect("transmit carries an image");
+                let image = command.image.take().expect("transmit carries an image");
                 let id = self.kitty.transmit(&command, image)?;
                 let internal = *self
                     .kitty
@@ -97,7 +97,7 @@ impl Model {
             // asserted against the real command path in `grid_tests::kitty_spec`, not here.
             KittyAction::Query => Ok(command.image_id),
             KittyAction::Frame => {
-                let image = command.image.clone().expect("a frame carries its data");
+                let image = command.image.take().expect("a frame carries its data");
                 self.kitty.transmit_frame(&command, image).map(Some)
             },
             KittyAction::Animate => self.kitty.animate(&command).map(|_| command.image_id),
@@ -1213,6 +1213,28 @@ fn resize_accounts_for_completed_rasters_until_the_frame_is_released() {
         assert_eq!(model.store.borrow().total_bytes(), 3232);
         model.kitty.teardown();
         assert_eq!(model.store.borrow().total_bytes(), 0);
+    }
+}
+
+#[test]
+fn padded_rgba_uploads_retain_only_the_pixels_charged_to_quota() {
+    // Spec: O is "the offset from which to read". Without S each read includes later tiles.
+    let file = unmarked_temp_file(&[1, 2, 3, 255, 4, 5, 6, 0, 7, 8, 9, 255]);
+    let mut model = Model::new();
+    *model.store.borrow_mut() = KittyImageStore::with_quota(8);
+    model.ok("a=T,i=1,t=f,f=32,s=1,v=1,C=1", &file.payload());
+    model.ok("a=f,i=1,t=f,f=32,s=1,v=1,O=4,X=1", &file.payload());
+    assert_eq!(model.store.borrow().total_bytes(), 8);
+    let id = model.kitty.pane_image_id_map()[&1];
+    let mut image = model.store.borrow().get(id).unwrap().clone();
+    // Converting unique Bytes back to Vec exposes the retained capacity without copying.
+    drop(model);
+    let frame = image.frames.pop().unwrap();
+    for (rgba, pixel) in [(image.rgba, [1, 2, 3, 255]), (frame.rgba, [4, 5, 6, 0])] {
+        assert!(rgba.is_unique());
+        let bytes = Vec::from(rgba);
+        assert_eq!(bytes, pixel);
+        assert_eq!(bytes.capacity(), pixel.len());
     }
 }
 

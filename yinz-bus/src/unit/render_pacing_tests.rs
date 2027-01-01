@@ -78,17 +78,31 @@ fn output_nobody_typed_for_waits_the_repaint_delay() {
 }
 
 #[test]
+fn image_completion_starts_the_quiet_period_before_its_render_job_arrives() {
+    for (at, due) in [(3_000, 4_000), (9_500, 10_000)] {
+        let clock = Clock::new();
+        assert!(clock.request(0));
+        assert_eq!(clock.wait(0), Some(10_000));
+        clock.pacing.image_updated(clock.at(at));
+        assert_eq!(clock.wait(at), Some(due));
+        assert!(!clock.request(at));
+        assert_eq!(clock.wait(at), Some(due));
+        assert_eq!(clock.wait(due), None);
+    }
+}
+
+#[test]
 fn completed_images_share_a_quiet_period_and_count_upload_time_towards_the_gap() {
     let clock = Clock::new();
     assert!(clock.request(0));
     assert_eq!(clock.wait(0), Some(10_000));
-    clock.pacing.image_updated();
+    clock.pacing.image_updated(clock.at(500));
     assert!(!clock.request(500));
     assert_eq!(clock.wait(500), Some(1_500));
     assert_eq!(clock.wait(1_500), None);
     // The first render took 7 ms. The second one can start 10 ms after the first.
     clock.finish(8_500);
-    clock.pacing.image_updated();
+    clock.pacing.image_updated(clock.at(9_000));
     assert!(clock.request(9_000));
     assert_eq!(clock.wait(9_000), Some(11_500));
     assert_eq!(clock.wait(11_500), None);
@@ -101,7 +115,7 @@ fn completed_images_share_a_quiet_period_and_count_upload_time_towards_the_gap()
 #[test]
 fn a_clear_still_waits_for_the_rest_of_the_redraw_after_an_image() {
     let clock = Clock::new();
-    clock.pacing.image_updated();
+    clock.pacing.image_updated(clock.at(0));
     assert!(clock.request(0));
     assert_eq!(clock.wait(0), Some(1_000));
     clock.pacing.redraw_started();
