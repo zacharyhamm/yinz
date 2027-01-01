@@ -87,6 +87,19 @@ come from the available session history.
 
 Completion waits for `agent_settled`. Third-party dialogs can go undetected.
 
+### Codex session usage
+
+For API-key and subscription runs, Yinz reads the latest complete
+`token_count.info.total_token_usage` from the matching local transcript
+when a hook arrives. Each snapshot replaces the previous totals, including
+after resume. Cached input and reasoning are already included in input
+and output. Subscription quota is separate. API-key runs can report
+tokens without quota data.
+
+Codex transcript counts include no session price. Yinz forwards a valid
+cost supplied by a hook for the same total. It does not query billing
+services or estimate costs from model rates. An absent cost means unknown.
+
 ### Run `yinz` from inside a Codex agent
 
 The bridge forwards the pane reference through a shared Codex daemon.

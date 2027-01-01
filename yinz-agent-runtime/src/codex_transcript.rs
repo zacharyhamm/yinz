@@ -1,11 +1,13 @@
-//! Read Codex prose only on the reporting host. Resume at the last complete
+//! Read Codex prose and usage only on the reporting host. Resume at the last complete
 //! record delivered to this pane, retaining the turn across large tool outputs.
 use super::*;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::io::{BufRead, BufReader};
 use std::time::Instant;
-use yinz_types::agent::{message_sha256, AgentSettings, CapturedMessage, MESSAGE_STREAM_BYTES};
+use yinz_types::agent::{
+    message_sha256, AgentSettings, CapturedMessage, SessionUsage, MESSAGE_STREAM_BYTES,
+};
 
 fn verified_transcript(hook: &Value) -> Option<(File, std::fs::Metadata)> {
     let session = hook["session_id"].as_str().filter(|id| !id.is_empty())?;
@@ -119,8 +121,22 @@ fn transcript_reviewer(
     }
 }
 
-/// The installed router persists only position and turn identity after successful
-/// delivery. A restart without a cursor replays the same provider ids and offsets.
+fn token_usage(payload: &Value) -> Option<SessionUsage> {
+    let counts = &payload["info"]["total_token_usage"];
+    // Codex includes both subsets in the parent counts. Ignore last_token_usage and limits.
+    SessionUsage::parse(
+        &json!({
+            "total_tokens": counts["total_tokens"],
+            "input_tokens": counts["input_tokens"],
+            "output_tokens": counts["output_tokens"],
+            "cached_input_tokens": counts["cached_input_tokens"],
+            "reasoning_tokens": counts["reasoning_output_tokens"],
+        })
+        .to_string(),
+    )
+}
+
+/// A restart without a cursor replays the same provider ids and offsets.
 #[derive(Default, Serialize, Deserialize)]
 pub struct TranscriptCursor {
     session: String,
@@ -132,6 +148,9 @@ pub struct TranscriptCursor {
     skipping: bool,
     turn: Option<String>,
     settings: AgentSettings,
+    // Intermediate replay windows deliver only archives. Keep usage for the native hook.
+    #[serde(default, deserialize_with = "SessionUsage::deserialize_optional")]
+    pub(super) usage: Option<SessionUsage>,
     /// More complete records may be available in this snapshot.
     #[serde(skip)]
     pub more: bool,
@@ -178,6 +197,8 @@ pub(super) fn read(
             c.session == session && c.offset <= len
         })
         .unwrap_or_default();
+    let mut usage = cursor.usage;
+    let root = !hook.is_worker() && !session.trim().is_empty();
     let mut skipping = cursor.skipping;
     let mut turn = cursor.turn;
     let mut context = cursor.settings;
@@ -252,6 +273,11 @@ pub(super) fn read(
                 }
             },
             Some("event_msg") => match payload["type"].as_str() {
+                Some("token_count") if root => {
+                    if let Some(snapshot) = token_usage(payload) {
+                        usage = Some(snapshot);
+                    }
+                },
                 Some("task_started") => {
                     context = AgentSettings::default();
                     turn = payload["turn_id"]
@@ -303,6 +329,14 @@ pub(super) fn read(
             _ => {},
         }
     }
+    if root && let Some(snapshot) = &mut usage {
+        if let Some(native) = hook.session_usage()
+            && native.total_tokens == snapshot.total_tokens
+        {
+            snapshot.cost.clone_from(&native.cost);
+        }
+        raw["session_usage"] = json!(snapshot);
+    }
     Some((
         messages,
         settings,
@@ -314,6 +348,7 @@ pub(super) fn read(
             skipping,
             turn,
             settings: context,
+            usage,
             more,
         },
     ))
@@ -340,6 +375,7 @@ pub fn codex_reports_until(
 ) -> serde_json::Result<(Vec<String>, Option<TranscriptCursor>)> {
     let mut raw: Value = serde_json::from_str(json)?;
     let hook = AgentHook::from_json(json)?;
+    write_session_usage(&hook, &mut raw)?;
     let (messages, cursor, json) = match read(&hook, &mut raw, Replay::From(previous, deadline)) {
         Some((messages, settings, cursor)) => {
             // The forwarding child must not replay the transcript on top of this batch.

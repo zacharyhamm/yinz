@@ -45,7 +45,15 @@ struct Pricing<'a> {
 }
 
 impl SessionUsage {
-    pub(crate) fn parse(json: &str) -> Option<Self> {
+    /// Ignore invalid optional snapshots without rejecting the containing record.
+    pub fn deserialize_optional<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Self>, D::Error> {
+        let raw = Box::<RawValue>::deserialize(deserializer)?;
+        Ok(Self::parse(raw.get()))
+    }
+
+    pub fn parse(json: &str) -> Option<Self> {
         if !json.trim_start().starts_with('{') {
             return None;
         }

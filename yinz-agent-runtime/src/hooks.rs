@@ -83,12 +83,7 @@ pub fn parse_hook_event(kind: &str, json: String) -> serde_json::Result<(AgentHo
         raw["tool_capture"] = serde_json::to_value(&capture)?;
     }
     if recovered || write_capture {
-        // Value keeps the last duplicate key, which can revive rejected counts or prices.
-        if let Some(usage) = event.session_usage() {
-            raw["session_usage"] = serde_json::to_value(usage)?;
-        } else if let Some(fields) = raw.as_object_mut() {
-            fields.remove("session_usage");
-        }
+        write_session_usage(&event, &mut raw)?;
         json = serde_json::to_string(&raw)?;
     }
     if kind == "codex" {
@@ -116,6 +111,16 @@ pub fn parse_hook_event(kind: &str, json: String) -> serde_json::Result<(AgentHo
         return Ok((bounded.into_owned(), json));
     }
     Ok((event, json))
+}
+
+fn write_session_usage(event: &AgentHook, raw: &mut Value) -> serde_json::Result<()> {
+    // Value keeps the last duplicate key, which can revive rejected counts or prices.
+    if let Some(usage) = event.session_usage() {
+        raw["session_usage"] = serde_json::to_value(usage)?;
+    } else if let Some(fields) = raw.as_object_mut() {
+        fields.remove("session_usage");
+    }
+    Ok(())
 }
 
 fn parse_provider_hook_event(
@@ -156,6 +161,7 @@ fn parse_provider_hook_event(
         return Ok((event, json));
     }
     let mut raw: Value = serde_json::from_str(&json)?;
+    write_session_usage(&event, &mut raw)?;
     if event.tool_name() == Some("request_user_input")
         && event
             .tool_input()
@@ -179,12 +185,16 @@ fn parse_provider_hook_event(
         }
         json = serde_json::to_string(&raw)?;
     }
-    let Some((messages, settings, _)) =
+    let Some((messages, settings, cursor)) =
         codex_transcript::read(&event, &mut raw, codex_transcript::Replay::Latest)
     else {
         return Ok((event, json));
     };
     let mut changed = false;
+    if cursor.usage.is_some() && !event.is_worker() {
+        event.envelope.session_usage = HookField::Set(cursor.usage.into());
+        changed = true;
+    }
     if event.approvals_reviewer().is_none()
         && let Some(reviewer) = raw["approvals_reviewer"].as_str()
     {

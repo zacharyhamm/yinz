@@ -50,7 +50,7 @@ pub(crate) struct HookEvent {
     pub session_id: String,
     #[serde(
         default,
-        deserialize_with = "usage",
+        deserialize_with = "super::SessionUsage::deserialize_optional",
         skip_serializing_if = "Option::is_none"
     )]
     pub session_usage: Option<super::SessionUsage>,
@@ -271,13 +271,6 @@ pub(crate) struct HookEvent {
     pub assistant_messages: Vec<CapturedMessage>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub messages_omitted: bool,
-}
-
-fn usage<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<super::SessionUsage>, D::Error> {
-    let raw = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
-    Ok(super::SessionUsage::parse(raw.get()))
 }
 
 // A provider using structured model metadata must still be able to report its state.

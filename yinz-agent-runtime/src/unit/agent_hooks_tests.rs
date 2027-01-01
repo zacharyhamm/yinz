@@ -1399,9 +1399,94 @@ fn codex_incremental_marks_clipped_stops_with_or_without_backfill() {
     assert_eq!(codex_reports(&hook.to_string(), None).unwrap().0.len(), 1);
 }
 
+// Sanitized API-key rollout. No quota or session price accompanies the counts.
+const TOKEN_COUNT: &str = r#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":120,"cached_input_tokens":80,"output_tokens":30,"reasoning_output_tokens":10,"total_tokens":150},"last_token_usage":{"total_tokens":25},"model_context_window":200000},"rate_limits":null}}
+"#;
+
+#[test]
+fn codex_session_usage_replaces_counts_across_turns_and_resume() {
+    let (mut file, hook) = fixture(&format!("{META}{AUTO}{TOKEN_COUNT}{TOKEN_COUNT}"));
+    let (direct, raw) = parse_hook_event("codex", hook.to_string()).unwrap();
+    assert_eq!(direct.approvals_reviewer(), Some("auto_review"));
+    let usage = direct.session_usage().unwrap();
+    assert_eq!(usage.total_tokens, 150);
+    assert_eq!(usage.input_tokens, Some(120));
+    assert_eq!(usage.output_tokens, Some(30));
+    assert_eq!(usage.cached_input_tokens, Some(80));
+    assert_eq!(usage.reasoning_tokens, Some(10));
+    assert!(usage.cost.is_none());
+    assert_eq!(
+        AgentHook::from_json(&raw).unwrap().session_usage(),
+        Some(usage)
+    );
+
+    let (reports, cursor) = codex_reports(&hook.to_string(), None).unwrap();
+    let native = AgentHook::from_json(reports.last().unwrap()).unwrap();
+    assert_eq!(native.session_usage(), Some(usage));
+    assert_eq!(native.approvals_reviewer(), Some("auto_review"));
+    let next = TOKEN_COUNT.replace("120", "220").replace("150", "250");
+    write!(
+        file,
+        "{}{}{}",
+        AUTO.replace(r#""turn""#, r#""second""#),
+        TOKEN_COUNT.replace("120", "1"),
+        next.trim_end()
+    )
+    .unwrap();
+    let mut stop = json!({"hook_event_name":"Stop","session_id":"session","turn_id":"second",
+        "transcript_path":file.path()});
+    let (reports, cursor) = codex_reports(&stop.to_string(), cursor).unwrap();
+    assert_eq!(
+        AgentHook::from_json(&reports[0]).unwrap().session_usage(),
+        Some(usage)
+    );
+    writeln!(file).unwrap();
+    let (reports, _) = codex_reports(&stop.to_string(), cursor).unwrap();
+    let native = AgentHook::from_json(&reports[0]).unwrap();
+    assert_eq!(native.hook_event_name(), "Stop");
+    assert_eq!(native.session_usage().unwrap().total_tokens, 250);
+    stop["session_usage"] = json!({"total_tokens":250,
+        "cost":{"micros":4200,"currency":"USD","estimated":false}});
+    let (direct, raw) = parse_hook_event("codex", stop.to_string()).unwrap();
+    let priced = direct.session_usage().unwrap();
+    assert_eq!(priced.cost.as_ref().unwrap().micros, 4200);
+    assert_eq!(
+        AgentHook::from_json(&raw).unwrap().session_usage(),
+        direct.session_usage()
+    );
+    let (reports, _) = codex_reports(&stop.to_string(), None).unwrap();
+    assert_eq!(
+        AgentHook::from_json(&reports[0]).unwrap().session_usage(),
+        direct.session_usage()
+    );
+}
+
+#[test]
+fn codex_session_usage_requires_a_verified_root_and_cumulative_counts() {
+    for (record, fields) in [
+        (TOKEN_COUNT.to_owned(), json!({"session_id":"other"})),
+        (TOKEN_COUNT.to_owned(), json!({"agent_id":"worker"})),
+        (TOKEN_COUNT.replace("total_token_usage", "other"), json!({})),
+        (TOKEN_COUNT.replace("120", "null"), json!({})),
+    ] {
+        let (_file, mut hook) = fixture(&format!("{META}{AUTO}{record}"));
+        hook.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let (direct, raw) = parse_hook_event("codex", hook.to_string()).unwrap();
+        assert!(direct.session_usage().is_none());
+        let (reports, _) = codex_reports(&hook.to_string(), None).unwrap();
+        for report in [&raw, &reports[0]] {
+            let event = AgentHook::from_json(report).unwrap();
+            assert_eq!(event.hook_event_name(), "PermissionRequest");
+            assert!(event.session_usage().is_none());
+        }
+    }
+}
+
 #[test]
 fn codex_incremental_skips_oversized_tool_lines_in_resumable_windows() {
-    let (mut file, mut hook) = fixture(&format!("{META}{AUTO}"));
+    let (mut file, mut hook) = fixture(&format!("{META}{AUTO}{TOKEN_COUNT}"));
     hook["hook_event_name"] = json!("Stop");
     file.write_all(&vec![b'x'; 2 * TAIL_BYTES as usize])
         .unwrap();
@@ -1421,6 +1506,7 @@ fn codex_incremental_skips_oversized_tool_lines_in_resumable_windows() {
     let event = AgentHook::from_json(&reports[0]).unwrap();
     assert_eq!(event.assistant_messages().len(), 1);
     assert_eq!(event.assistant_messages()[0].text, "visible");
+    assert_eq!(event.session_usage().unwrap().total_tokens, 150);
 }
 
 #[test]

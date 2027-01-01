@@ -1257,6 +1257,14 @@ fn routed_native_hooks_preserve_small_payloads_and_bound_large_ones() {
             "type":"message", "role":"assistant", "content":[{"type":"output_text", "text":text}]
         }})
     };
+    writeln!(
+        transcript,
+        "{}",
+        json!({"type":"event_msg","payload":{"type":"token_count","info":{
+            "total_token_usage":{"input_tokens":40,"output_tokens":2,"total_tokens":42}
+        },"rate_limits":null}})
+    )
+    .unwrap();
     writeln!(transcript, "{}", reply("Earlier")).unwrap();
     write!(transcript, "{}", reply("Latest")).unwrap();
     let hook = json!({"hook_event_name":"Stop","session_id":session,"turn_id":"turn-1",
@@ -1274,6 +1282,9 @@ fn routed_native_hooks_preserve_small_payloads_and_bound_large_ones() {
             expected.into_iter().collect::<Vec<_>>()
         );
         assert!(!event.messages_omitted());
+        let usage = event.session_usage().unwrap();
+        assert_eq!(usage.total_tokens, 42);
+        assert!(usage.cost.is_none());
         if expected == Some("Earlier") {
             writeln!(transcript).unwrap();
         }
@@ -1298,9 +1309,11 @@ fn routed_native_hooks_preserve_small_payloads_and_bound_large_ones() {
     let native = reports.next_back().unwrap();
     assert_eq!(native.hook_event_name(), "Stop");
     assert!(native.message_incomplete());
+    assert_eq!(native.session_usage().unwrap().total_tokens, 42);
     let mut received = String::new();
     for batch in reports {
         assert!(batch.archive_only());
+        assert!(batch.session_usage().is_none());
         assert_eq!(batch.source(), Some("codex-stop"));
         received.push_str(batch.delta().unwrap());
     }
