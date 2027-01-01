@@ -1129,6 +1129,31 @@ fn mouse_button(r: &mut Remote, button: MouseButton, state: ElementState) {
 }
 
 #[test]
+fn screensaver_blocks_focus_until_a_fresh_visible_click() {
+    let mut r = pair(false);
+    r.app.endpoint = session::Endpoint::Forwarded(None);
+    r.app.mouse_mode = true;
+    frame(&mut r, 0, 0);
+    point(&mut r);
+    r.sent();
+    let now = screensaver::show_saver(&mut r.app);
+    left_button(&mut r, ElementState::Pressed);
+    left_button(&mut r, ElementState::Released);
+    r.key('x');
+    left_button(&mut r, ElementState::Pressed);
+    r.app.frame_presented(now, false, None).unwrap();
+    left_button(&mut r, ElementState::Released);
+    assert_eq!(outline(&r), None);
+    assert!(r.sent().is_empty());
+    left_button(&mut r, ElementState::Pressed);
+    left_button(&mut r, ElementState::Released);
+    assert_eq!(outline(&r), Some((9, 0)));
+    let sent = r.sent();
+    assert_eq!(sent.len(), 2);
+    assert!(sent[0].contains("Press") && sent[1].contains("Release"));
+}
+
+#[test]
 fn suppressed_presses_defer_right_until_the_hit_is_confirmed() {
     for acks in [false, true] {
         for (button, modifiers, padding) in [

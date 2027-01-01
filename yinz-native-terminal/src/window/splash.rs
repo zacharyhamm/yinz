@@ -208,17 +208,19 @@ impl App {
     }
 
     pub(super) fn record_activity(&mut self, now: Instant, wakes: bool) -> bool {
-        let Some(saver) = &mut self.screensaver else {
-            return false;
-        };
-        if saver.frames.started.is_none() {
-            if let Some(since) = &mut saver.idle_since {
+        if self.saver_display != SaverDisplay::AwaitingWake {
+            if let Some(saver) = &mut self.screensaver
+                && let Some(since) = &mut saver.idle_since
+            {
                 *since = now;
             }
             return false;
         }
         if wakes {
-            saver.reset();
+            self.saver_display = SaverDisplay::Waking;
+            if let Some(saver) = &mut self.screensaver {
+                saver.reset();
+            }
             self.pacer.schedule();
         }
         wakes
@@ -268,24 +270,29 @@ impl App {
     pub(super) fn frame_presented(
         &mut self,
         now: Instant,
-        showing_splash: bool,
+        showing_artwork: bool,
         notice: Option<&RowScene>,
     ) -> Result<()> {
+        self.saver_display = if showing_artwork && self.splash.is_none() {
+            SaverDisplay::AwaitingWake
+        } else {
+            SaverDisplay::Hidden
+        };
         self.requests
-            .prompt_presented(!showing_splash && notice.is_some() && self.swipe.is_none());
+            .prompt_presented(!showing_artwork && notice.is_some() && self.swipe.is_none());
         // A tiny surface can swap with no room to show its recovery controls.
-        if !showing_splash && notice.is_none_or(|scene| !scene.rects.is_empty()) {
+        if !showing_artwork && notice.is_none_or(|scene| !scene.rects.is_empty()) {
             self.recovery_frame_presented(now);
         }
-        if !showing_splash {
+        if !showing_artwork {
             self.remember_host();
         }
         if let Some(splash) = &mut self.splash {
-            if showing_splash {
+            if showing_artwork {
                 splash.presented(now);
             }
         } else if self.awaiting_live_presentation
-            && !showing_splash
+            && !showing_artwork
             && (notice.is_none() || self.switch_notice.is_some())
             && self.connection_geometry.received_frame
             && !self.recovery_blocks_input()

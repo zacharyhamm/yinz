@@ -279,6 +279,7 @@ struct App {
     pacing_monitor: Option<winit::monitor::MonitorHandle>,
     splash: Option<splash::Splash>,
     screensaver: Option<splash::Screensaver>,
+    saver_display: SaverDisplay,
     awaiting_live_presentation: bool,
     cursor_trail: CursorTrail,
     trail_mesh: TrailMesh,
@@ -393,6 +394,14 @@ struct App {
     write_timeout: Option<Duration>,
     /// Set when recovery ends the run, which the loop's handlers then exit.
     exit_requested: bool,
+}
+
+/// A reload or session switch can reset the animation before the front buffer changes.
+#[derive(PartialEq, Eq)]
+enum SaverDisplay {
+    Hidden,
+    AwaitingWake,
+    Waking,
 }
 
 /// What [`App::paint`] drew and the window still has to present.
@@ -2727,6 +2736,7 @@ impl App {
             splash,
             screensaver: ScreensaverSettings::configured(&config, &options)
                 .map(splash::Screensaver::new),
+            saver_display: SaverDisplay::Hidden,
             inventory_env: Arc::new(config.env),
             updates: None,
             reopen: None,
@@ -6173,6 +6183,7 @@ impl App {
             return self.startup_error_event(event, exit);
         }
         let pane_ready = self.pane_ready();
+        let saver_visible = self.saver_display != SaverDisplay::Hidden;
         match event {
             WindowEvent::CloseRequested if self.picker.is_some() || self.connecting.is_some() => {
                 self.cancel_connecting(exit);
@@ -6302,7 +6313,7 @@ impl App {
             WindowEvent::CursorMoved { position, .. } => {
                 self.record_activity(now, false);
                 self.pointer = (position.x, position.y);
-                if !pane_ready {
+                if !pane_ready || saver_visible {
                     self.last_mouse = None;
                     return Ok(());
                 }
@@ -6315,8 +6326,10 @@ impl App {
                 }
             },
             WindowEvent::MouseInput { state, button, .. } => {
-                self.record_activity(now, false);
                 let pressed = state == ElementState::Pressed;
+                let middle_paste = button == MouseButton::Middle
+                    && pressed
+                    && self.settings.middle_click_paste_enabled();
                 let was_local =
                     button == MouseButton::Left && std::mem::take(&mut self.local_left_press);
                 if button == MouseButton::Left && !pressed {
@@ -6330,7 +6343,8 @@ impl App {
                         .state
                         .negotiated(yinz_types::render_negotiation::PANE_GRIDS)
                         || self.state.pane_grids.is_some());
-                if !pane_ready && pressed {
+                self.record_activity(now, middle_paste && pane_ready);
+                if (!pane_ready || saver_visible) && pressed {
                     self.buttons_pressed_before_repaint.insert(button);
                     return Ok(());
                 }
@@ -6370,10 +6384,7 @@ impl App {
                     if self.selection_dragging() {
                         self.finish_selection();
                     }
-                } else if button == MouseButton::Middle
-                    && pressed
-                    && self.settings.middle_click_paste_enabled()
-                {
+                } else if middle_paste {
                     self.paste_from(self.middle_click_target)?;
                 } else if self.mouse_mode {
                     // Grid transitions identify one button. Motion still reports all held buttons.
@@ -6401,7 +6412,7 @@ impl App {
                     result?;
                 }
             },
-            WindowEvent::MouseWheel { delta, .. } if pane_ready => {
+            WindowEvent::MouseWheel { delta, .. } if pane_ready && !saver_visible => {
                 self.record_activity(now, false);
                 let metrics = self.cache.metrics();
                 let (x, y) = self
