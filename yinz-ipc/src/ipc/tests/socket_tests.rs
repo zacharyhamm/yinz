@@ -323,7 +323,7 @@ fn client_to_server_message_over_socket() {
 /// An attachment's envelope reader admits only the message fields it knows; a new
 /// message must be listed there as well as in the proto, or the server drops it as unreadable.
 #[test]
-fn top_row_cutout_survives_the_attachment_envelope() {
+fn cutouts_and_pixel_mouse_motion_survive_the_attachment_envelope() {
     use crate::ipc::{ProtoClientToServerMsg, ProtoServerToClientMsg};
     use prost::Message;
     use yinz_types::render_negotiation::{AttachmentGeneration, Offer, Request};
@@ -361,11 +361,17 @@ fn top_row_cutout_survives_the_attachment_envelope() {
             }),
         },
         ClientToServerMsg::TopRowCutout { columns: None },
+        ClientToServerMsg::PixelMotion(yinz_types::pointer::PixelMotion::Cell {
+            event: yinz_types::mouse::MouseEvent::new_buttonless_motion(
+                yinz_types::position::Position::new(3, 9),
+            ),
+            offset: yinz_types::pointer::PointerOffset::new((6, 15), (7, 16)).unwrap(),
+        }),
     ] {
         write_raw_client_frame(&mut peer, &tagged(message.clone()));
         match rx.recv_attachment_request(None).unwrap() {
             IpcRecv::Msg(received, _) => assert_eq!(received, message),
-            _ => panic!("the cutout was not admitted"),
+            _ => panic!("{message:?} was not admitted"),
         }
     }
 }

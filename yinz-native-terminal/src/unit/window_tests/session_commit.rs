@@ -784,7 +784,7 @@ fn a_button_held_across_a_commit_is_not_released_in_the_new_session() {
     assert!(source.app.buttons.1);
     let press = source.peer.recv();
     assert!(
-        matches!(press, ClientToServerMsg::Action { .. }),
+        matches!(press, ClientToServerMsg::Mouse { .. }),
         "{press:?}"
     );
     assert_eq!(commit(&mut source, "a"), Ok(ClientReply::Complete));

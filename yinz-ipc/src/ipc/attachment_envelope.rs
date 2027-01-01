@@ -21,8 +21,10 @@ impl Direction {
 
     fn message_wire_type(&self, field: u32) -> Option<WireType> {
         match (self, field) {
-            (Self::Client, 38 | 51 | 55 | 56) | (Self::Server, 26 | 29) => Some(WireType::Varint),
-            (Self::Client, 1..=13 | 16..=20 | 22..=25 | 27..=45 | 47..=50 | 52..=54 | 57)
+            (Self::Client, 38 | 51 | 55 | 56) | (Self::Server, 26 | 29 | 45) => {
+                Some(WireType::Varint)
+            },
+            (Self::Client, 1..=13 | 16..=20 | 22..=25 | 27..=45 | 47..=50 | 52..=54 | 57..=58)
             | (Self::Server, 1..=10 | 12..=16 | 18 | 20..=37 | 39..=44) => {
                 Some(WireType::LengthDelimited)
             },
