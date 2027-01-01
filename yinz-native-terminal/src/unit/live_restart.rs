@@ -189,7 +189,7 @@ pub(crate) fn run_resume_surface_free(
     }
     app.exit_requested |= exited;
     let failures = Mutex::new(Vec::new());
-    let driven = drive(&mut app, &wakes, &AtomicBool::new(false), &failures);
+    let driven = drive(&mut app, &wakes, &AtomicBool::new(false), &failures, true);
     app.cancel_reopen();
     app.discard_native_record();
     app.release_attachment();
@@ -332,6 +332,7 @@ impl NativeParticipant {
         let SourceOptions {
             installation,
             hooks,
+            real_exec,
             ..
         } = options;
         let stop = Arc::new(AtomicBool::new(false));
@@ -376,7 +377,13 @@ impl NativeParticipant {
                         updates.set_test_executable(installation);
                     }
                     let _ = attached.send(Ok(()));
-                    drive(&mut app, &wakes, &thread_stop, &thread_restart_failures)
+                    drive(
+                        &mut app,
+                        &wakes,
+                        &thread_stop,
+                        &thread_restart_failures,
+                        real_exec,
+                    )
                 };
                 let stopped = match run() {
                     Ok(()) if thread_stop.load(Ordering::Relaxed) => return,
@@ -498,6 +505,7 @@ fn drive(
     wakes: &mpsc::Receiver<u64>,
     stop: &AtomicBool,
     failures: &Mutex<Vec<String>>,
+    _follow_apps: bool,
 ) -> Result<()> {
     let mut shown = None;
     #[cfg(target_os = "linux")]
@@ -527,8 +535,10 @@ fn drive(
         app.recovery_tick(now, SystemTime::now());
         app.bookmark_tick(now);
         observe_and_type(app, &mut shown)?;
+        // A simulated exec parks the window forever, so its watcher would recreate
+        // .apps when the fixture removes the socket tree.
         #[cfg(target_os = "linux")]
-        {
+        if _follow_apps {
             // Each turn stands in for a frame.
             app.follow_pane_apps();
             app.pane_apps_presented();

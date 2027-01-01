@@ -1197,6 +1197,16 @@ fn full_update_coordinator_restarts_the_production_native_window() {
         journal.native_record(scenario.native),
         Some(launched.launch.record.clone())
     );
+    #[cfg(target_os = "linux")]
+    assert!(
+        !scenario
+            .fixture
+            .socket()
+            .with_file_name(yinz_runtime::session_socket::APP_SOCKET_DIR)
+            .try_exists()
+            .unwrap(),
+        "the parked window must not leave an app watcher that recreates the socket directory"
+    );
 }
 
 #[test]
