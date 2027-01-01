@@ -137,7 +137,7 @@ struct PixelMouse {
     enabled: bool,
     /// The mode was found on before this client asked for it, and was turned off once.
     cleared: bool,
-    /// The server wants motion inside a cell.
+    /// The server wants motion inside a cell, and held-button motion past the grid.
     motion_wanted: bool,
     /// The motion that would repeat what was last sent.
     last: Option<MouseEvent>,
@@ -452,6 +452,8 @@ impl InputHandler {
     fn switch_mouse_mode(&mut self, enabled: bool) -> Result<()> {
         if enabled {
             self.os_input.enable_mouse()?;
+            // That ends with mode 1006, which can take the place of pixel reports.
+            self.pixel_mouse.enabled = false;
         } else {
             // First, so that its answer marks the end of pixel reports.
             if std::mem::take(&mut self.pixel_mouse.enabled) {
@@ -595,15 +597,17 @@ impl InputHandler {
     /// and the rest only while the server wants it and never as a mouse event.
     fn handle_pixel_mouse_event(&mut self, event: MouseEvent, offset: Option<PointerOffset>) {
         if event.event_type == MouseEventType::Motion {
-            // The server scrolls a selection one step per motion past the grid.
-            let past_grid = offset.is_none() && (event.left || event.middle || event.right);
-            if !past_grid && self.pixel_mouse.last == Some(event) {
-                if let Some(offset) = offset
-                    && self.pixel_mouse.motion_wanted
-                {
+            if self.pixel_mouse.last == Some(event) {
+                if !self.pixel_mouse.motion_wanted {
+                    return;
+                }
+                if let Some(offset) = offset {
                     self.os_input.send_to_server(ClientToServerMsg::PixelMotion(
                         PixelMotion::Cell { event, offset },
                     ));
+                } else if event.left || event.middle || event.right {
+                    // The server scrolls a selection one step per motion past the grid.
+                    self.handle_mouse_event(&event);
                 }
                 return;
             }

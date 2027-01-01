@@ -29,7 +29,9 @@ pub(super) struct Pointer {
     offset: Option<PointerOffset>,
     /// The pane whose own grid `offset` was measured in.
     pane: Option<crate::panes::PaneId>,
-    /// The client was told to report motion inside a cell.
+    /// The offset of the mouse event that comes next.
+    coming: Option<(MouseEvent, PointerOffset)>,
+    /// The client was told to report motion inside a cell, and repeats past the grid.
     wants_pixels: bool,
 }
 
@@ -66,6 +68,17 @@ impl Screen {
         pointer.event = Some(event);
         pointer.offset = offset;
         pointer.pane = pane;
+    }
+
+    pub(super) fn expect_pointer_offset(
+        &mut self,
+        client: ClientId,
+        event: MouseEvent,
+        offset: PointerOffset,
+    ) {
+        if self.core.active_tab_ids.contains_key(&client) {
+            self.core.pointers.entry(client).or_default().coming = Some((event, offset));
+        }
     }
 
     pub(super) fn pixel_motion(&mut self, client: ClientId, motion: PixelMotion) {
@@ -124,12 +137,20 @@ impl Screen {
         {
             return false;
         }
+        // Motion past the grid is reported in its nearest row, where a selection may scroll.
+        let line = event.position.line();
+        let at_edge = line <= 0
+            || (self.core.client_sizes.get(&client))
+                .is_some_and(|size| line + 1 >= size.rows as isize);
         if let Some((_, presentation)) = self.core.client_presentations.get(&client) {
             let (x, y) = presentation.offset();
             event.position = event.position.relative_to(y, x);
         }
         self.get_active_tab_mut(client)
-            .and_then(|tab| tab.pointer_wants_pixels(&event, client))
+            .and_then(|tab| {
+                Ok(at_edge && tab.is_dragging_selection(client)
+                    || tab.pointer_wants_pixels(&event, client)?)
+            })
             .unwrap_or(false)
     }
 
@@ -377,16 +398,27 @@ impl Screen {
         }
     }
     pub fn handle_mouse_event(&mut self, event: MouseEvent, client_id: ClientId) {
-        // `PixelMotion` comes first for an event that has an offset.
-        let measured = self
-            .core
-            .pointers
-            .get(&client_id)
-            .is_some_and(|pointer| pointer.event == Some(event) && pointer.pane.is_none());
-        if !measured {
-            self.record_pointer(client_id, event, None, None);
+        let pointer = self.core.pointers.get_mut(&client_id);
+        let (offset, repeated) = pointer.map_or((None, false), |pointer| {
+            let coming = pointer.coming.take();
+            let offset = coming.and_then(|(of, offset)| (of == event).then_some(offset));
+            // A client that was asked for pixels repeats held-button motion past its grid.
+            let repeated = pointer.wants_pixels
+                && offset.is_none()
+                && event.event_type == MouseEventType::Motion
+                && (event.left || event.middle || event.right)
+                && pointer.event == Some(event);
+            (offset, repeated)
+        });
+        self.record_pointer(client_id, event, offset, None);
+        // Only a selection needs the repeats. A program would take each for a new drag report.
+        if !repeated
+            || self
+                .get_active_tab(client_id)
+                .is_ok_and(|tab| tab.is_dragging_selection(client_id))
+        {
+            self.route_mouse(event, client_id, None);
         }
-        self.route_mouse(event, client_id, None);
         self.sync_pixel_motion(client_id);
     }
     fn route_mouse(

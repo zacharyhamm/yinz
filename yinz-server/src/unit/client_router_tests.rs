@@ -3972,9 +3972,13 @@ fn a_mouse_offset_reaches_the_screen_ahead_of_its_ordinary_event() {
         let mut rest = vec![];
         for (instruction, _) in threads.screen_receiver.try_iter() {
             match instruction {
-                ScreenInstruction::PixelMotion(CLIENT_1, motion) => {
+                ScreenInstruction::PointerOffset(CLIENT_1, event, offset) => {
                     assert!(rest.is_empty(), "the offset goes first");
-                    offsets.push(motion);
+                    offsets.push((event, offset));
+                },
+                ScreenInstruction::PixelMotion(CLIENT_1, received) => {
+                    assert_eq!(received, motion);
+                    rest.push("PixelMotion");
                 },
                 other => rest.push(<&'static str>::from(&other)),
             }
@@ -3986,9 +3990,10 @@ fn a_mouse_offset_reaches_the_screen_ahead_of_its_ordinary_event() {
     assert!(!screen.is_empty() && plugins > 0);
     assert_eq!(
         route(ClientToServerMsg::Mouse { event, offset }),
-        (vec![motion], screen.clone(), plugins)
+        (vec![(event, offset)], screen.clone(), plugins)
     );
     let (offsets, screen, plugins) = route(ClientToServerMsg::PixelMotion(motion));
-    assert_eq!((offsets, plugins), (vec![motion], 0));
+    assert_eq!((offsets, plugins), (vec![], 0));
+    assert!(screen.contains(&"PixelMotion"), "{screen:?}");
     assert!(!screen.contains(&"MouseEvent"), "{screen:?}");
 }

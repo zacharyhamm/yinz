@@ -364,6 +364,7 @@ impl ScreenInstruction {
             | I::TerminalPixelDimensions(client, _)
             | I::PaneMetrics(client, _)
             | I::PaneMouse(client, _)
+            | I::PointerOffset(client, ..)
             | I::PixelMotion(client, _)
             | I::PaneTextSize(client, _)
             | I::TopRowCutout(client, _)

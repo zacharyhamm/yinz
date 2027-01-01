@@ -367,6 +367,14 @@ impl Tab {
         })
     }
 
+    /// Whether this client is dragging a text selection, which each motion past the edge scrolls.
+    pub fn is_dragging_selection(&self, client: ClientId) -> bool {
+        self.selecting_with_mouse_in_pane
+            .get(&client)
+            .and_then(|id| self.get_pane_with_id(*id))
+            .is_some_and(|pane| pane.terminal().is_some())
+    }
+
     /// Whether the pane that holds this client's drag, or else the one under its pointer, wants
     /// motion inside a cell.
     pub fn pointer_wants_pixels(&mut self, event: &MouseEvent, client: ClientId) -> Result<bool> {

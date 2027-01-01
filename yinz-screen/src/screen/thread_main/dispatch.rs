@@ -1015,6 +1015,9 @@ pub(super) fn dispatch(
             }
         },
         ScreenInstruction::PaneMouse(client, m) => screen.pane_mouse(client, m),
+        ScreenInstruction::PointerOffset(client, event, offset) => {
+            screen.expect_pointer_offset(client, event, offset)
+        },
         ScreenInstruction::PixelMotion(client, motion) => screen.pixel_motion(client, motion),
         ScreenInstruction::PointerLeft(client) => screen.pointer_left(client),
         ScreenInstruction::PaneTextSize(client, choice) => {

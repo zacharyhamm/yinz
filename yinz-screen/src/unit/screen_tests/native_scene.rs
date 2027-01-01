@@ -2310,7 +2310,7 @@ fn pixel_mouse_motion_reaches_neither_panes_nor_plugins_nor_renders() {
         event,
         offset: offset(dx),
     };
-    screen.pixel_motion(NATIVE, motion(1));
+    screen.expect_pointer_offset(NATIVE, event, offset(1));
     screen.handle_mouse_event(event, NATIVE);
     assert_eq!(screen.pointer_offset(NATIVE), Some((None, offset(1))));
     let reports = writes
@@ -2333,6 +2333,95 @@ fn pixel_mouse_motion_reaches_neither_panes_nor_plugins_nor_renders() {
     let next = MouseEvent::new_buttonless_motion(Position::new(5, 6));
     screen.handle_mouse_event(next, NATIVE);
     assert_eq!(screen.pointer_offset(NATIVE), None);
+}
+
+#[test]
+fn mouse_drags_past_the_grid_repeat_only_for_a_text_selection() {
+    use yinz_types::pointer::{PixelMotion, PointerOffset};
+    use yinz_types::position::Position;
+    let mut screen = create_non_mirrored_screen(SIZE);
+    let rx = screen_wired_to_server(&mut screen);
+    let (tx, writes) = channels::unbounded();
+    screen.core.bus.senders.to_pty_writer = Some(SenderWithContext::new(tx));
+    apply_test_layout(&mut screen, side_by_side(), 2);
+    screen.set_client_size(NATIVE, SIZE).unwrap();
+    // The frame leaves rows beside the pane, where a drag scrolls its selection.
+    tab(&mut screen).set_pane_frames(yinz_types::input::options::PaneFrameStyle::Full);
+    tab(&mut screen)
+        .focus_pane_with_id(terminal(1), false, false, NATIVE)
+        .unwrap();
+    let inside = Position::new(5, 5);
+    let edge = Position::new(SIZE.rows as i32 - 1, 5);
+    let press = MouseEvent::new_left_press_event(inside);
+    let held = MouseEvent::new_left_motion_event(edge);
+    let release = MouseEvent::new_left_release_event(edge);
+    let offset = PointerOffset::new((1, 3), (8, 16)).unwrap();
+    let reports = || {
+        let written = writes.try_iter();
+        written
+            .filter(|(message, _)| matches!(message, PtyWriteInstruction::Write(..)))
+            .count()
+    };
+    pixel_motion_requests(&rx);
+
+    // The selection asks for repeats at the edge row, and each of them scrolls it.
+    print(&mut screen, 1, &"line\r\n".repeat(SIZE.rows * 3));
+    screen.handle_mouse_event(press, NATIVE);
+    assert!(pixel_motion_requests(&rx).is_empty());
+    let top = Position::new(0, 5);
+    let scrolling = MouseEvent::new_left_motion_event(top);
+    screen.handle_mouse_event(scrolling, NATIVE);
+    assert_eq!(pixel_motion_requests(&rx), [true]);
+    let scrolled = |screen: &mut Screen| {
+        let pane = tab(screen).get_pane_with_id(terminal(1)).unwrap();
+        pane.terminal().unwrap().scroll_position()
+    };
+    let before = scrolled(&mut screen);
+    // Scrolling is limited to one step per interval.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while scrolled(&mut screen) == before {
+        assert!(std::time::Instant::now() < deadline, "no repeat scrolls");
+        screen.handle_mouse_event(scrolling, NATIVE);
+        std::thread::yield_now();
+    }
+    screen.handle_mouse_event(MouseEvent::new_left_release_event(top), NATIVE);
+    assert_eq!(pixel_motion_requests(&rx), [false]);
+
+    // Output waits while the pane is scrolled.
+    tab(&mut screen)
+        .scroll_active_terminal_to_bottom(NATIVE)
+        .unwrap();
+    // No report goes out from a frame.
+    tab(&mut screen).set_pane_frames(yinz_types::input::options::PaneFrameStyle::None);
+    // A program gets the one report that a cell host would cause, with or without mode 1016.
+    for (modes, wanted) in [("1002;1006", vec![]), ("1016", vec![true])] {
+        print(&mut screen, 1, &format!("\x1b[?{modes}h"));
+        screen.handle_mouse_event(press, NATIVE);
+        assert_eq!(pixel_motion_requests(&rx), wanted);
+        reports();
+        screen.expect_pointer_offset(NATIVE, held, offset);
+        screen.handle_mouse_event(held, NATIVE);
+        assert_eq!(screen.pointer_offset(NATIVE), Some((None, offset)));
+        assert_eq!(reports(), 1);
+        if wanted.is_empty() {
+            screen.handle_mouse_event(release, NATIVE);
+            continue;
+        }
+        screen.pixel_motion(
+            NATIVE,
+            PixelMotion::Cell {
+                event: held,
+                offset,
+            },
+        );
+        for _ in 0..3 {
+            screen.handle_mouse_event(held, NATIVE);
+            assert_eq!(screen.pointer_offset(NATIVE), None, "it is in no cell");
+        }
+        assert_eq!(reports(), 0);
+        screen.handle_mouse_event(release, NATIVE);
+        assert_eq!(reports(), 1);
+    }
 }
 
 #[test]

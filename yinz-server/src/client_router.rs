@@ -997,9 +997,8 @@ pub(crate) fn route_thread_main(
                         ClientToServerMsg::Mouse { event, offset } => {
                             if let Some(senders) = &senders {
                                 senders
-                                    .send_to_screen(ScreenInstruction::PixelMotion(
-                                        client_id,
-                                        yinz_types::pointer::PixelMotion::Cell { event, offset },
+                                    .send_to_screen(ScreenInstruction::PointerOffset(
+                                        client_id, event, offset,
                                     ))
                                     .context("route pointer offset")
                                     .non_fatal();

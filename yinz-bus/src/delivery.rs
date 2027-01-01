@@ -160,6 +160,7 @@ impl ScreenInstruction {
             | Self::TerminalPixelDimensions(..)
             | Self::PaneMetrics(..)
             | Self::PaneMouse(..)
+            | Self::PointerOffset(..)
             | Self::PixelMotion(..)
             | Self::PaneTextSize(..)
             | Self::TopRowCutout(..)

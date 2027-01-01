@@ -932,10 +932,18 @@ mod pixel_mouse {
         }
         client.host("\x1b[<0;1;1M");
         let held = MouseEvent::new_left_motion_event(Position::new(2, 0));
+        assert_eq!(client.host("\x1b[<32;-1;40M"), [in_cells(held)]);
+        assert_eq!(client.host("\x1b[<32;-2;40M"), [], "as from a cell host");
+        client.run(vec![InputInstruction::SetPixelMotion(true)]);
         for _ in 0..2 {
             // The server scrolls a selection once for each of these.
             assert_eq!(client.host("\x1b[<32;-1;40M"), [in_cells(held)]);
         }
+        client.run(vec![InputInstruction::SetPixelMotion(false)]);
+        // Leaving the grid from its last cell is no new motion either.
+        let corner = MouseEvent::new_left_motion_event(Position::new(23, 79));
+        assert_eq!(client.host("\x1b[<32;720;432M"), [at(corner, (8, 17))]);
+        assert_eq!(client.host("\x1b[<32;720;433M\x1b[<32;720;492M"), []);
         let release = MouseEvent::new_left_release_event(Position::new(2, 0));
         assert_eq!(client.host("\x1b[<0;-1;40m"), [in_cells(release)]);
     }
@@ -1041,6 +1049,21 @@ mod pixel_mouse {
         client.host(ON);
         client.host(ON);
         assert_eq!(client.stdout(), DISABLE_PIXEL_MOUSE);
+    }
+
+    #[test]
+    fn enabling_the_mouse_again_asks_for_pixel_mouse_reports_again() {
+        let mut client = Client::new();
+        client.handler.options.mouse_mode = Some(false);
+        client.host(&[CELL, SUPPORTED].concat());
+        client
+            .handler
+            .dispatch_action(Action::ToggleMouseMode, None);
+        assert!(client.stdout().ends_with(ENABLE_PIXEL_MOUSE));
+        client.run(vec![InputInstruction::SetMouseMode(true)]);
+        let asked = client.stdout().matches(ENABLE_PIXEL_MOUSE).count();
+        assert_eq!(asked, 2, "{:?}", client.stdout());
+        assert!(client.stdout().ends_with(ENABLE_PIXEL_MOUSE));
     }
 
     #[test]

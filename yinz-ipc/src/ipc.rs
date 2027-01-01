@@ -473,7 +473,8 @@ pub enum ServerToClientMsg {
         enabled: bool,
     },
     /// Whether the pane under the pointer, or the one that holds its drag, wants motion inside
-    /// a cell. Only for clients with `CliAssets::supports_pixel_motion`.
+    /// a cell. Also on while a text selection at the top or bottom row can scroll by repeated
+    /// motion past the grid. Only for clients with `CliAssets::supports_pixel_motion`.
     SetPixelMotion {
         enabled: bool,
     },
