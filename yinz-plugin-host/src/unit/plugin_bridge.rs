@@ -623,3 +623,35 @@ fn a_clicked_file_in_the_temporary_folder_is_the_file_that_opens() {
         opened.display()
     );
 }
+
+#[test]
+fn status_bar_session_usage_survives_builtin_delivery() {
+    use yinz_types::data::{PaneInfo, PaneManifest, TabInfo};
+
+    let _owner = crate::reply_verifier::direct();
+    let root = tempfile::tempdir().unwrap();
+    let mut bar = start_builtin(root.path(), "status-bar", ClientId::new(1), false);
+    let tab = TabInfo {
+        active: true,
+        ..Default::default()
+    };
+    let mut pane = PaneInfo {
+        id: PaneId::from_legacy(7, false),
+        ..Default::default()
+    };
+    pane.focus.is_focused = true;
+    let position = tab.position;
+    bar.update(&Event::TabUpdate(vec![tab])).unwrap();
+    for usage in [
+        serde_json::json!({"total_tokens":10,"cost":{"micros":50,"currency":"USD","estimated":false}}),
+        serde_json::json!({"total_tokens":20}),
+        serde_json::Value::Null,
+    ] {
+        pane.process.session_usage = serde_json::from_value(usage).unwrap();
+        let event = Event::PaneUpdate(PaneManifest {
+            panes: [(position, vec![pane.clone()])].into(),
+        });
+        assert!(bar.update(&event).unwrap());
+        assert!(!bar.update(&event).unwrap());
+    }
+}

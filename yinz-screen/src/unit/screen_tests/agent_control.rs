@@ -24546,11 +24546,44 @@ mod mid_turn_providers;
 
 #[test]
 fn session_usage_tracks_only_the_live_plugin_conversation() {
+    use yinz_plugin_sdk::{
+        testing::{parent, Harness},
+        Actor, PluginCommand,
+    };
+
     const KIND: &str = "demo-agent";
     let (mut screen, _messages, _writes) = setup(KIND);
     let (sender, plugins) = channels::unbounded();
     screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(sender));
-    screen.core.cli_event_subscribers_present = true;
+    let actor = Actor {
+        id: CLIENT.get(),
+        generation: None,
+    };
+    let plugin = PluginId::new(99);
+    let mut bar =
+        Harness::start(yinz_builtins::status_bar::StatusBar::default(), parent()).unwrap();
+    bar.respond_with(|command| match command {
+        PluginCommand::Subscribe(_)
+        | PluginCommand::SetSelectable(_)
+        | PluginCommand::SetTimeout(_) => Ok(json!(null)),
+        _ => Err("unavailable".into()),
+    });
+    assert!(
+        bar.load(actor.clone(), Default::default(), false)
+            .unwrap()
+            .loaded
+    );
+    for command in bar.commands() {
+        if let Some(PluginCommand::Subscribe(events)) = &command.decoded {
+            screen
+                .core
+                .background_plugin_subscriptions
+                .entry((plugin, CLIENT))
+                .or_default()
+                .extend(events);
+        }
+    }
+    screen.generate_and_report_tab_state().unwrap();
     let start = |id| with_fields(&hook("SessionStart"), json!({"session_id":id}));
     report_kind(&mut screen, KIND, start("one"));
     let other = TerminalId::new(1);
@@ -24595,7 +24628,7 @@ fn session_usage_tracks_only_the_live_plugin_conversation() {
     assert!(expected.is_some());
     for event in [
         usage(20),
-        priced,
+        priced.clone(),
         with_fields(&usage(30), json!({"agent_id":"child"})),
         with_fields(&usage(40), json!({"session_id":"two"})),
         with_fields(&usage(50), json!({"archive_only":true})),
@@ -24615,26 +24648,86 @@ fn session_usage_tracks_only_the_live_plugin_conversation() {
             .total_tokens,
         99
     );
+    screen.toggle_command_palette(CLIENT);
+    let live = screen
+        .live_palette_agents()
+        .into_iter()
+        .find(|live| live.pane.id == PANE)
+        .unwrap();
+    screen.open_palette_history(CLIENT, Some(live), None);
+    let replacement = |event: &AgentHook| with_fields(event, json!({"session_id":"replacement"}));
+    let priced = replacement(&priced);
+    let stale = with_fields(
+        &hook("Stop"),
+        json!({"session_id":"one","session_usage":{
+        "total_tokens":1,"cost":{"micros":1,"currency":"USD","estimated":false}}}),
+    );
     let mut published = vec![];
-    for (instruction, _) in plugins.try_iter() {
-        if let crate::plugins::PluginInstruction::Update(updates) = instruction {
-            for (_, _, event) in updates {
-                if let yinz_types::data::Event::PaneUpdate(manifest) = event {
+    for (event, expected) in [
+        (priced.clone(), priced.session_usage().cloned()),
+        (stale.clone(), priced.session_usage().cloned()),
+        (
+            with_fields(&stale, json!({"hook_event_name":"PostToolUse"})),
+            priced.session_usage().cloned(),
+        ),
+        (replacement(&usage(20)), expected),
+        (with_fields(&start("one"), json!({"source":"resume"})), None),
+    ] {
+        report_kind(&mut screen, KIND, event);
+        screen.prepare_command_palette_render();
+        let widget = screen.palette.palettes()[&CLIENT].widget();
+        assert_eq!(
+            widget.agent_header().unwrap().session_usage(),
+            expected.as_ref()
+        );
+        assert_eq!(snapshot(&screen, PANE), expected);
+        if expected.is_some() {
+            assert_eq!(
+                screen
+                    .get_pane_info(PANE)
+                    .unwrap()
+                    .process
+                    .agent
+                    .unwrap()
+                    .session_id
+                    .as_deref(),
+                Some("replacement")
+            );
+        }
+        for (instruction, _) in plugins.try_iter() {
+            let PluginInstruction::Update(updates) = instruction else {
+                continue;
+            };
+            for (target, client, event) in updates {
+                if target != Some(plugin) || client != Some(CLIENT) {
+                    continue;
+                }
+                if bar
+                    .update(actor.clone(), event.clone())
+                    .unwrap()
+                    .render_requested
+                    && let Event::PaneUpdate(manifest) = event
+                {
                     let pane = manifest
                         .panes
                         .values()
                         .flatten()
                         .find(|p| p.id == PANE)
                         .unwrap();
-                    published.push(pane.process.session_usage.as_ref().map(|u| u.total_tokens));
+                    published.push(pane.process.session_usage.clone());
                 }
             }
         }
+        assert_eq!(published.last().unwrap(), &expected);
     }
-    published.dedup();
-    assert_eq!(published, [None, Some(10), Some(20), None]);
+    let cycle = [
+        priced.session_usage().cloned(),
+        usage(20).session_usage().cloned(),
+        None,
+    ];
+    assert_eq!(published, [cycle.clone(), cycle].concat());
+    bar.verify().unwrap();
 
-    report_kind(&mut screen, KIND, start("one"));
     report_kind(&mut screen, KIND, usage(5));
     assert_eq!(snapshot(&screen, PANE).unwrap().total_tokens, 5);
     let clear = with_fields(&start("one"), json!({"source":"clear"}));

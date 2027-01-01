@@ -89,14 +89,21 @@ impl AgentController {
             }
             return Ok(ReportDecision::Ignore);
         }
-        // An agent or test started inside this pane inherits its `YINZ_PANE_REF`. The end of that
-        // conversation says nothing about the one in the record. Plugins still hear of it.
+        // Archive late state changes before they replace the pane record and discard its usage.
+        // After a direct pane replacement, the first activity hook can still bind a lifecycle.
         if let Some(event) = &report.event
-            && matches!(report.state, AgentReportState::Clear)
-            && hook.is_some_and(|hook| ends_other_conversation(host, pane_id, &report.kind, hook))
+            && let Some(hook) = hook
+            && !hook.is_worker()
+            && !matches!(report.state, AgentReportState::Unchanged)
+            && match hook.hook_event_name() {
+                "SessionStart" | "UserPromptSubmit" | "PreInvocation" => false,
+                "SessionEnd" | "Stop" | "StopFailure" | "Interrupt" => true,
+                _ => self.agent_lifecycle.contains_key(&pane_id),
+            }
+            && from_other_conversation(host, pane_id, &report.kind, hook)
         {
             log::debug!(
-                "agent report archived report={:?} reason=other_conversation_ended",
+                "agent report archived report={:?} reason=other_conversation",
                 report.report_id
             );
             return Ok(ReportDecision::Archive(event.clone()));
@@ -105,22 +112,17 @@ impl AgentController {
     }
 }
 
-/// Whether `hook` ends a conversation other than the one that the pane's record names. A record
-/// or a hook without a conversation id can only differ by its kind.
-fn ends_other_conversation(
+/// A record or hook without a conversation id can only differ by its kind.
+fn from_other_conversation(
     host: &impl AgentHost,
     pane: PaneId,
     kind: &str,
     hook: &AgentHook,
 ) -> bool {
-    hook.hook_event_name() == "SessionEnd"
-        && !hook.is_worker()
-        && host.pane_agent(pane).is_some_and(|agent| {
-            agent.kind != kind
-                || agent.session_id.as_deref().is_some_and(|current| {
-                    !current.is_empty()
-                        && !hook.session_id().is_empty()
-                        && current != hook.session_id()
-                })
-        })
+    host.pane_agent(pane).is_some_and(|agent| {
+        agent.kind != kind
+            || agent.session_id.as_deref().is_some_and(|current| {
+                !current.is_empty() && !hook.session_id().is_empty() && current != hook.session_id()
+            })
+    })
 }

@@ -652,6 +652,9 @@ impl CommandPalette {
             },
         );
     }
+    pub fn agent_header(&self) -> Option<&yinz_bus::command_palette::HistoryHeader> {
+        Some(&self.frame.agent()?.header)
+    }
     pub fn refresh_agent_title(
         &mut self,
         pane: yinz_types::data::PaneInfo,
