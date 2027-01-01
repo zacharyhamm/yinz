@@ -15,14 +15,15 @@ const globals = globalThis as typeof globalThis & { __yinz_pi_reporter?: Reporte
 // The queue survives runtime reloads so old reports cannot overtake new session reports.
 const shared = globals.__yinz_pi_reporter ??= { reports: Promise.resolve() };
 
+const tokenKeys = ["input", "output", "cacheRead", "cacheWrite"] as const;
+
 // Pi also supplies all-zero rates when a custom model has no pricing.
 function confirmsZeroCost(message: AssistantMessage, ctx: ExtensionContext) {
   const { usage, provider, model } = message;
-  const keys = ["input", "output", "cacheRead", "cacheWrite"] as const;
-  if (keys.every(k => usage[k] === 0)) return true;
+  if (tokenKeys.every(k => usage[k] === 0)) return true;
   if (provider === "openrouter" && model?.endsWith(":free")) return true;
   const rates = ctx.modelRegistry?.find(provider, model)?.cost;
-  return rates && keys.some(k => rates[k] > 0) && keys.every(k => !usage[k] || rates[k] === 0);
+  return rates && tokenKeys.some(k => rates[k] > 0) && tokenKeys.every(k => !usage[k] || rates[k] === 0);
 }
 
 function sessionUsage() {
@@ -32,8 +33,9 @@ function sessionUsage() {
 
   function add(message: AssistantMessage, ctx: ExtensionContext) {
     const usage = message.usage;
-    if (!usage || ![usage.input, usage.output, usage.cacheRead, usage.cacheWrite]
-      .every(n => Number.isSafeInteger(n) && n >= 0)) {
+    // Pi can finish with generated content but retain its initial zeros if no usage chunk arrived.
+    if (!usage || !tokenKeys.every(k => Number.isSafeInteger(usage[k]) && usage[k] >= 0)
+      || (message.content.length > 0 && usage.cost?.total === 0 && tokenKeys.every(k => usage[k] === 0))) {
       dollars = undefined;
       return;
     }

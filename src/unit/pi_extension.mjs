@@ -299,6 +299,19 @@ assert.deepEqual(await settle({ ...zero, provider: 'openrouter', model: 'demo:fr
   { ...counts(1), cost: cost(0) });
 assert.deepEqual(await settle({ ...zero, provider: 'custom', model: 'unknown' }), counts(2));
 assert.deepEqual(await settle(final), counts(3), 'partial cost stays unknown');
+const placeholder = { ...final, provider: 'custom', model: 'unknown',
+  usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { total: 0 } } };
+emit('session_start', { reason: 'new' });
+await next();
+assert.equal(await settle(placeholder), undefined, 'generated text without usage is not free');
+assert.deepEqual(await settle(final), counts(1));
+history = [placeholder, final].map(message => ({ type: 'message', message }));
+emit('session_start', { reason: 'reload' });
+await next();
+assert.deepEqual(await settle(final), counts(2), 'reload must not restore a partial cost');
+emit('session_start', { reason: 'new' });
+await next();
+assert.deepEqual(await settle({ ...placeholder, content: [] }), { ...counts(0), cost: cost(0) });
 history = [{ type: 'message', message: final }];
 shutdown = emit('session_shutdown', { reason: 'new' });
 assert.equal((await next()).hook_event_name, 'SessionEnd');
