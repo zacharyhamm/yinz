@@ -229,10 +229,17 @@ The host broker finds surviving supervisors through their control sockets.
 Check that `YINZ_SOCKET_DIR` is writable and short enough if startup fails.
 For startup failures, rejected connections, pane reclamation, recovery
 errors and panics, check the broker log on the remote host at
-`${TMPDIR:-/tmp}/yinz-$(id -u)/yinz-log/pty-broker-v<N>.log`.
-Use the remote protocol version from `pty-broker-v<N>.sock` for `<N>`.
-At 16 MiB the log rotates to `pty-broker-v<N>.log.old.0`. Both files
-are owner-only. The broker can still serve panes if it cannot open the log.
+`${TMPDIR:-/tmp}/yinz-$(id -u)/yinz-log/pty-broker-v<N>-<key>.log`.
+If startup times out, `ensure` gives the exact log path. Each socket has
+its own log. Use the protocol version from `pty-broker-v<N>.sock` for
+`<N>`. The key is the first 24 lowercase hex digits of the SHA-256 hash
+of the absolute socket path, without a trailing newline.
+At 16 MiB the log rotates to the same name with `.old.0` appended. Both
+files are owner-only. The broker can still serve panes if it cannot open the log.
+
+The `ensure` readiness check connects and closes before the handshake.
+The warning `peer closed before saying hello` can come from this check
+even when startup succeeded. On its own, it does not indicate a failed pane.
 
 A broker crash may lose buffered output. After a disconnect, check the
 pane's warning about input that may have been lost before resending.

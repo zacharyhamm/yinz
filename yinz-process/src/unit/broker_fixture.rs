@@ -75,6 +75,9 @@ fn guard() {
             "stop" => stop(broker.take().unwrap()),
             timeout => {
                 assert!(broker.is_none());
+                let (timeout, tmpdir) = timeout
+                    .split_once(' ')
+                    .map_or((timeout, home), |(secs, dir)| (secs, Path::new(dir)));
                 broker = Some(
                     Command::new(std::env::var_os("YINZ_TEST_WORKER_BINARY").unwrap())
                         .args(["--pty-broker", "serve"])
@@ -82,7 +85,7 @@ fn guard() {
                         .env("PATH", std::env::var_os("PATH").unwrap())
                         .env("SHELL", "/bin/sh")
                         .env("HOME", home)
-                        .env("TMPDIR", home)
+                        .env("TMPDIR", tmpdir)
                         .env("YINZ_SOCKET_DIR", home)
                         .env(super::ORPHAN_TIMEOUT_ENV, timeout)
                         .stdin(Stdio::null())

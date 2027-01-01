@@ -11,10 +11,10 @@ use std::time::{Duration, Instant};
 use nix::sys::signal::kill;
 use nix::unistd::Pid;
 use yinz_server::pty_host::client;
-use yinz_server::pty_host::remote::broker::broker_socket_path;
+use yinz_server::pty_host::remote::broker::{broker_log_file, broker_socket_path};
 use yinz_server::pty_host::remote::protocol::{
-    read_frame, write_control, write_input, BrokerToServerMsg, Frame, RemotePaneEntry,
-    ResumeRefusal, ServerToBrokerMsg, REMOTE_PROTOCOL_VERSION,
+    read_frame, write_control, write_input, write_output, BrokerToServerMsg, Frame,
+    RemotePaneEntry, ResumeRefusal, ServerToBrokerMsg, REMOTE_PROTOCOL_VERSION,
 };
 use yinz_server::pty_host::remote::session::ORPHAN_TIMEOUT_ENV;
 use yinz_types::input::command::RunCommand;
@@ -53,13 +53,6 @@ impl Machine {
 
     fn broker_socket(&self) -> PathBuf {
         broker_socket_path(&self.sockets())
-    }
-
-    fn log_dir(&self) -> PathBuf {
-        self.root
-            .path()
-            .join(format!("yinz-{}", nix::unistd::Uid::current()))
-            .join("yinz-log")
     }
 
     /// End the broker with no chance to say goodbye.
@@ -243,12 +236,77 @@ impl Pane {
     }
 }
 
+fn broker_paths(root: &Path, tmpdir: &Path) -> yinz_runtime::RuntimePaths {
+    let mut inputs = yinz_runtime::PathInputs::for_root(root);
+    inputs.socket_dir = Some(root.to_owned());
+    inputs.temp_dir = tmpdir.to_owned();
+    yinz_runtime::RuntimePaths::resolve(&inputs).unwrap()
+}
+
+#[test]
+fn brokers_with_separate_socket_roots_keep_their_failures_at_rollover() {
+    use std::io::{Read, Seek, SeekFrom};
+
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let mut a = broker_fixture::Fixture::new();
+    let mut b = broker_fixture::Fixture::new();
+    let mut blocked = broker_fixture::Fixture::new();
+    let prepare = |root: &Path| {
+        let paths = broker_paths(root, tmp.path());
+        let log = broker_log_file(&paths);
+        std::fs::create_dir_all(paths.log_dir()).unwrap();
+        std::fs::File::create(&log).unwrap().set_len(LIMIT).unwrap();
+        (
+            broker_socket_path(paths.socket_dir()),
+            log.with_added_extension("old.0"),
+        )
+    };
+    let (first, input_log) = prepare(a.path());
+    let (second, output_log) = prepare(b.path());
+    let (occupied, failure_log) = prepare(blocked.path());
+    std::fs::create_dir_all(occupied.parent().unwrap()).unwrap();
+    std::fs::write(&occupied, "occupied").unwrap();
+
+    // A connect-and-drop probe would rotate the log before we send the rejected frame.
+    let start = format!("600 {}", tmp.path().display());
+    let connect = |socket: &Path| {
+        let mut stream = None;
+        wait_for("the broker to listen", || {
+            stream = UnixStream::connect(socket).ok();
+            stream.is_some()
+        });
+        stream.unwrap()
+    };
+    a.request(&start);
+    b.request(&start);
+    let mut first = connect(&first);
+    let mut second = connect(&second);
+    blocked.request(&start);
+    wait_for("the failed start to rotate", || failure_log.exists());
+    write_input(&mut first, b"input").unwrap();
+    wait_for("the first rejection to rotate", || input_log.exists());
+    write_output(&mut second, b"output").unwrap();
+    wait_for("the second rejection to rotate", || output_log.exists());
+
+    for (archive, reason) in [
+        (failure_log, "not a socket"),
+        (input_log, "got Input"),
+        (output_log, "got Output"),
+    ] {
+        let mut file = std::fs::File::open(archive).unwrap();
+        file.seek(SeekFrom::Start(LIMIT)).unwrap();
+        let mut records = String::new();
+        file.read_to_string(&mut records).unwrap();
+        assert!(records.contains(reason), "{records}");
+    }
+}
+
 #[test]
 fn the_broker_logs_rejections_without_recording_pane_contents() {
     let machine = Machine::new("600");
-    let log = machine
-        .log_dir()
-        .join(format!("pty-broker-v{REMOTE_PROTOCOL_VERSION}.log"));
+    let paths = broker_paths(machine.root.path(), machine.root.path());
+    let log = broker_log_file(&paths);
     let spawn = ServerToBrokerMsg::Spawn {
         cmd: RunCommand {
             command: "/missing/private-command".into(),
@@ -269,7 +327,7 @@ fn the_broker_logs_rejections_without_recording_pane_contents() {
         records.contains("expected a hello, got Spawn")
             && records.contains("expected a control frame, got Input")
     });
-    assert!(!machine.log_dir().join("yinz.log").exists());
+    assert!(!paths.log_file().exists());
 
     let mut peer = Pane::connect(&machine.broker_socket());
     write_control(&mut peer.socket, &spawn).unwrap();
@@ -321,9 +379,10 @@ fn a_remote_pane_works_when_neither_process_can_create_logs() {
         orphan_timeout: "600",
     };
     // A file blocks directory creation even as root or if startup repairs permissions.
-    let dir = machine.log_dir();
+    let paths = broker_paths(machine.root.path(), machine.root.path());
+    let dir = paths.log_dir();
     std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
-    std::fs::write(&dir, b"keep").unwrap();
+    std::fs::write(dir, b"keep").unwrap();
     machine.start_broker();
     let mut pane = Pane::open(&machine, ECHO);
     pane.read_until("pid=");

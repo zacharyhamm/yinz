@@ -1722,10 +1722,20 @@ pub fn broker_socket_path(sockets: &std::path::Path) -> std::path::PathBuf {
     ))
 }
 
-fn broker_log_file(paths: &yinz_runtime::RuntimePaths) -> std::path::PathBuf {
+/// Brokers under different socket roots can share a log directory, but must rotate independently.
+pub fn broker_log_file(paths: &yinz_runtime::RuntimePaths) -> std::path::PathBuf {
+    use sha2::{Digest, Sha256};
+
+    let socket = broker_socket_path(paths.socket_dir());
+    // The directory may not exist yet, and logging must not prevent startup.
+    let absolute = std::path::absolute(&socket).unwrap_or(socket);
+    let key: String = Sha256::digest(absolute.as_os_str().as_encoded_bytes())[..12]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     paths
         .log_dir()
-        .join(format!("pty-broker-v{REMOTE_PROTOCOL_VERSION}.log"))
+        .join(format!("pty-broker-v{REMOTE_PROTOCOL_VERSION}-{key}.log"))
 }
 
 /// `yinz --pty-broker ensure` — make sure a broker is up and say where.
