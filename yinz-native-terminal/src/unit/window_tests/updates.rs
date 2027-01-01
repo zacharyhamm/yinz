@@ -3146,7 +3146,7 @@ fn window_visibility_is_followed_without_a_session() {
 
 /// X11 sends nothing for a minimized window.
 #[test]
-fn window_visibility_reads_the_minimized_state_soon_after_the_focus_went() {
+fn window_visibility_reads_the_minimized_state_while_unfocused() {
     use crate::window::visibility::WindowVisibility;
     let start = Instant::now();
     let at = |ms| start + Duration::from_millis(ms);
@@ -3161,19 +3161,17 @@ fn window_visibility_reads_the_minimized_state_soon_after_the_focus_went() {
     window.check(at(99), never);
     window.check(at(100), || Some(false));
     assert!(window.is_visible());
-    // The window manager was slower.
-    assert_eq!(window.due(), Some(at(1000)));
-    window.check(at(999), never);
-    window.check(at(1000), || Some(true));
-    assert!(!window.is_visible());
 
-    // It can come back without the focus or any event.
-    assert_eq!(window.due(), Some(at(2000)));
-    window.check(at(2000), || Some(true));
-    assert!(!window.is_visible());
-    window.check(at(3000), || Some(false));
+    // It can be minimized and come back later, without the focus or any event.
+    assert_eq!(window.due(), Some(at(1100)));
+    window.check(at(1099), never);
+    window.check(at(1100), || Some(false));
     assert!(window.is_visible());
-    assert_eq!(window.due(), None);
+    window.check(at(2100), || Some(true));
+    assert!(!window.is_visible());
+    window.check(at(3100), || Some(false));
+    assert!(window.is_visible());
+    assert_eq!(window.due(), Some(at(4100)));
 
     window.focused(false, true, start);
     window.check(at(100), || Some(true));

@@ -3,24 +3,23 @@
 //!
 //! The window counts as visible unless the platform says otherwise. macOS reports a window that is
 //! covered or minimized. X11 reports only one that is fully covered: a minimized window sends no
-//! event, so its state is read shortly after it loses focus. Wayland reports neither.
+//! event, so its state is read while the window does not have the focus. Wayland reports neither.
 
 use super::*;
 
 /// When to read the minimized state after the focus went. Window managers minimize the window and
-/// move the focus in either order, and some finish an animation first.
+/// move the focus in either order.
 const FIRST_CHECK: Duration = Duration::from_millis(100);
-const LAST_CHECK: Duration = Duration::from_secs(1);
-/// How often to read it while the window is minimized. Not every window manager unmaps such a
-/// window, and then nothing else tells that it is back without the focus.
-const RESTORE_CHECK: Duration = Duration::from_secs(1);
+/// How often to read it from then on. A window can be minimized and come back without the focus,
+/// and nothing else tells.
+const CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 pub(super) struct WindowVisibility {
     occluded: bool,
     minimized: bool,
-    /// When to read the minimized state next, and then once more.
-    checks: Option<(Instant, Option<Instant>)>,
+    /// When to read the minimized state next. Only an unfocused window needs it.
+    next_check: Option<Instant>,
 }
 
 impl WindowVisibility {
@@ -39,24 +38,22 @@ impl WindowVisibility {
         if focused {
             *self = Self::default();
         } else if checked {
-            self.checks = Some((now + FIRST_CHECK, Some(now + LAST_CHECK)));
+            self.next_check = Some(now + FIRST_CHECK);
         }
     }
 
     pub(super) fn due(&self) -> Option<Instant> {
-        self.checks.map(|(due, _)| due)
+        self.next_check
     }
 
     pub(super) fn check(&mut self, now: Instant, minimized: impl FnOnce() -> Option<bool>) {
-        let Some((_, then)) = self.checks.filter(|(due, _)| *due <= now) else {
+        if self.next_check.is_none_or(|due| due > now) {
             return;
-        };
+        }
         if let Some(minimized) = minimized() {
             self.minimized = minimized;
         }
-        self.checks = then
-            .or_else(|| self.minimized.then(|| now + RESTORE_CHECK))
-            .map(|due| (due, None));
+        self.next_check = Some(now + CHECK_INTERVAL);
     }
 }
 
