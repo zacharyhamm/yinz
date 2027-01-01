@@ -247,6 +247,22 @@ impl Setup {
         Self::from_cli_args_with(cli_args, false, paths)
     }
 
+    /// Keep the base configuration for the new-tab action even if layout or theme setup fails.
+    pub fn for_layout_action(
+        cli_args: &CliArgs,
+        paths: &RuntimePaths,
+    ) -> (Option<Config>, Option<Options>) {
+        Self::handle_setup_commands(cli_args, paths);
+        let Ok(config) = startup_stage("cli.config", || load_config(cli_args, paths)) else {
+            return (None, None);
+        };
+        let options =
+            Self::with_initial_config(cli_args, false, paths, config.clone(), paths.config())
+                .ok()
+                .map(|(_, _, options, _, _)| options);
+        (Some(config), options)
+    }
+
     /// Prepare a native connection with the same checked runtime reads as its window.
     pub fn native_connection_config(
         cli_args: &CliArgs,

@@ -1783,7 +1783,8 @@ impl Config {
     /// Validate the main file for setup without logging the same warnings again.
     pub fn check_file(path: &Path, layout_dir: Option<&Path>) -> Result<Vec<String>, ConfigError> {
         let mode = ConfigRead::Ordinary;
-        let layer = Self::read_config_layer(path, None, mode, mode.reader(), layout_dir)?;
+        let defaults = Self::from_default_assets()?;
+        let layer = Self::read_config_layer(path, Some(defaults), mode, mode.reader(), layout_dir)?;
         Ok(crate::editor::unknown_settings(&layer.document))
     }
 

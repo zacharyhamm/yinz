@@ -12,7 +12,8 @@ use yinz_types::internal_ids::SessionName;
 use yinz_types::internal_ids::TerminalId;
 
 use yinz_client::{
-    os_input_output::get_client_os_input, start_client as start_client_impl, ClientInfo,
+    os_input_output::get_client_os_input, start_client_with_local_config as start_client_impl,
+    ClientInfo,
 };
 
 use {
@@ -1126,6 +1127,10 @@ pub(crate) fn start_client(paths: &yinz_runtime::RuntimePaths, mut opts: CliArgs
             is_a_reconnect = true;
         }
 
+        let local_config = (
+            config_without_layout.clone(),
+            config_options_without_layout.clone(),
+        );
         let start_client_plan = |session_name: SessionName| {
             startup_stage("cli.validate_session_name", || {
                 assert_session_ne(paths, session_name.as_str());
@@ -1241,6 +1246,7 @@ pub(crate) fn start_client(paths: &yinz_runtime::RuntimePaths, mut opts: CliArgs
                 opts,
                 config,
                 config_options,
+                local_config,
                 client,
                 tab_number_to_focus,
                 pane_id_to_focus,
@@ -1257,6 +1263,7 @@ pub(crate) fn start_client(paths: &yinz_runtime::RuntimePaths, mut opts: CliArgs
                     opts,
                     config,
                     config_options,
+                    local_config,
                     ClientInfo::New(session_name, layout_info, new_session_cwd),
                     None,
                     None,
@@ -1282,6 +1289,7 @@ pub(crate) fn start_client(paths: &yinz_runtime::RuntimePaths, mut opts: CliArgs
                                 opts,
                                 config,
                                 config_options,
+                                local_config,
                                 client,
                                 None,
                                 None,
@@ -1298,6 +1306,7 @@ pub(crate) fn start_client(paths: &yinz_runtime::RuntimePaths, mut opts: CliArgs
                                 opts,
                                 config,
                                 config_options.clone(),
+                                local_config,
                                 ClientInfo::New(session_name.clone(), layout_info, new_session_cwd),
                                 None,
                                 None,
@@ -1323,6 +1332,7 @@ pub(crate) fn start_client(paths: &yinz_runtime::RuntimePaths, mut opts: CliArgs
                     opts,
                     config,
                     config_options,
+                    local_config,
                     ClientInfo::New(session_name, layout_info, new_session_cwd),
                     None,
                     None,
@@ -1374,10 +1384,12 @@ pub(crate) fn watch_session(
     // A remote session has its own layout: a local default layout must not stop a remote watcher.
     let setup = if crate::remote_commands::selected().is_some() {
         Setup::config_without_layout(&opts, paths)
+            .map(|local| (local.0.clone(), local.1.clone(), local))
     } else {
-        Setup::from_cli_args(&opts, paths).map(|(config, _, options, _, _)| (config, options))
+        Setup::from_cli_args(&opts, paths)
+            .map(|(config, _, options, base, base_options)| (config, options, (base, base_options)))
     };
-    let (config, config_options) = match setup {
+    let (config, config_options, local_config) = match setup {
         Ok(results) => results,
         Err(e) => {
             if let ConfigError::KdlError(error) = e {
@@ -1457,6 +1469,7 @@ pub(crate) fn watch_session(
         opts,
         config,
         config_options,
+        local_config,
         client_info,
         None,  // tab_number_to_focus
         None,  // pane_id_to_focus

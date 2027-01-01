@@ -543,7 +543,7 @@ impl InputInstruction {
 pub fn start_client(
     paths: Arc<RuntimePaths>,
     os_input: Box<dyn ClientOsApi>,
-    mut cli_args: CliArgs,
+    cli_args: CliArgs,
     config: Config,          // saved to disk (or default?)
     config_options: Options, // CLI options merged into (getting priority over) saved config options
     info: ClientInfo,
@@ -551,15 +551,8 @@ pub fn start_client(
     pane_id_to_focus: Option<yinz_types::pane_id::PaneId>,
     is_a_reconnect: bool,
     start_detached_and_exit: bool,
-    mut cancellation: Option<remote_sessions::StartupCancellation>,
+    cancellation: Option<remote_sessions::StartupCancellation>,
 ) -> ClientOutcome {
-    let mut info = info;
-    let mut tab = tab_number_to_focus;
-    let mut pane = pane_id_to_focus;
-    let mut reconnect = is_a_reconnect;
-    let mut prepared = None;
-    let mut coordinated = false;
-    let terminal_input = os_input.terminal_input();
     // Update resumes already carry the effective local configuration. Reloading
     // it here could fail after a disk edit, before we use the captured state.
     let local_config = if is_a_reconnect || cli_args.update_source_client.is_some() {
@@ -570,7 +563,7 @@ pub fn start_client(
     } else {
         session_switch::LocalConfig::load(&cli_args, &paths)
     };
-    let mut local_config = match local_config {
+    let local_config = match local_config {
         Ok(config) => config,
         Err(error) => {
             let exit_msg = format!("{error:#}");
@@ -588,6 +581,44 @@ pub fn start_client(
             };
         },
     };
+    start_client_with_local_config(
+        paths,
+        os_input,
+        cli_args,
+        config,
+        config_options,
+        (local_config.config, local_config.options),
+        info,
+        tab_number_to_focus,
+        pane_id_to_focus,
+        is_a_reconnect,
+        start_detached_and_exit,
+        cancellation,
+    )
+}
+
+/// Reuse setup's configuration without the launch layout for later session switches.
+pub fn start_client_with_local_config(
+    paths: Arc<RuntimePaths>,
+    os_input: Box<dyn ClientOsApi>,
+    mut cli_args: CliArgs,
+    config: Config,
+    config_options: Options,
+    (local_config, local_options): (Config, Options),
+    mut info: ClientInfo,
+    mut tab: Option<TabNumber>,
+    mut pane: Option<yinz_types::pane_id::PaneId>,
+    mut reconnect: bool,
+    start_detached_and_exit: bool,
+    mut cancellation: Option<remote_sessions::StartupCancellation>,
+) -> ClientOutcome {
+    let mut local_config = session_switch::LocalConfig {
+        config: local_config,
+        options: local_options,
+    };
+    let mut prepared = None;
+    let mut coordinated = false;
+    let terminal_input = os_input.terminal_input();
     loop {
         let remote_host = match &info {
             ClientInfo::Remote { host, .. } => Some(host.clone()),

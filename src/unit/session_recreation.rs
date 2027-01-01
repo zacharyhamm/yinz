@@ -399,7 +399,7 @@ fn startup_traces_identify_processes_and_stages_without_config_values() {
     let session = Session::new();
     fs::write(
         session.0.path().join("config.kdl"),
-        "detachable_panes false\nload_plugins clear-defaults=true\nenv { STARTUP_PRIVATE \"startup-config-secret\"; }\n",
+        "detachable_panes false\nmouse_mod false\nload_plugins clear-defaults=true\nenv { STARTUP_PRIVATE \"startup-config-secret\"; }\n",
     )
     .unwrap();
     session.success(&[
@@ -417,7 +417,7 @@ fn startup_traces_identify_processes_and_stages_without_config_values() {
     .unwrap();
     for stage in [
         "cli.create_directories",
-        "cli.initial_config",
+        "cli.setup",
         "cli.config",
         "cli.layout",
         "cli.themes",
@@ -451,10 +451,25 @@ fn startup_traces_identify_processes_and_stages_without_config_values() {
     ] {
         assert!(log.contains(marker), "missing {marker}: {log}");
     }
-    for line in log.lines().filter(|line| line.contains("startup trace:")) {
-        let (_, pid) = line.split_once("[pid=").expect("startup line has a PID");
-        assert!(pid.split_once(']').unwrap().0.parse::<u32>().unwrap() > 0);
+    fn pid(line: &str) -> u32 {
+        let (_, pid) = line.split_once("[pid=").expect("log line has a PID");
+        pid.split_once(']').unwrap().0.parse().unwrap()
     }
+    for line in log.lines().filter(|line| line.contains("startup trace:")) {
+        assert!(pid(line) > 0);
+    }
+    // The server and pane queries load independently. Count only the attaching client.
+    let attach = pid(log
+        .lines()
+        .find(|line| line.contains("process kind=attach "))
+        .unwrap());
+    assert_eq!(
+        log.lines()
+            .filter(|line| line.contains("unknown top-level settings") && pid(line) == attach)
+            .count(),
+        1,
+        "{log}"
+    );
     assert!(
         !log.contains("startup-config-secret"),
         "config leaked: {log}"

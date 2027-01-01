@@ -115,7 +115,8 @@ or standard input.
 `yinz setup --check` lists unknown top-level settings in the main file and
 suggests close matches, such as `mouse_mode` for `mouse_mod`. Yinz ignores
 these settings and the check still succeeds. The log also lists unknown
-settings by file, including those in `config.d`.
+settings by file, including those in `config.d`. On Unix, read the log at
+`${TMPDIR:-/tmp}/yinz-$(id -u)/yinz-log/yinz.log`.
 
 Yinz loads shipped defaults, then `config.kdl`, then `config.d/*.kdl` in
 filename order. Keep only overrides in your files. If an edit has no

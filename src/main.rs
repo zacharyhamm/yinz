@@ -753,15 +753,22 @@ fn main() {
         remote_commands::exit(0);
     }
 
-    // The setup check loads its own configuration below. Preloading it would log warnings twice.
-    if !matches!(&opts.command, Some(Command::Setup(setup)) if setup.check) {
+    // Only load for commands dispatched here. Client setup loads its own configuration.
+    let needs_action_config = match &opts.command {
+        Some(Command::Action(_) | Command::Subscribe(_) | Command::Events(_)) => true,
+        Some(Command::Sessions(
+            Sessions::Run { .. }
+            | Sessions::Plugin { .. }
+            | Sessions::Edit { .. }
+            | Sessions::Pipe { .. },
+        )) => true,
+        #[cfg(unix)]
+        Some(Command::PtyHosts(_)) => true,
+        _ => false,
+    };
+    if needs_action_config {
         let config = if remote_commands::selected().is_some() {
             remote_commands::config().cloned()
-        } else if startup_kind.is_some() {
-            startup_stage("cli.initial_config", || {
-                yinz_cli::setup::load_config(&opts, paths)
-            })
-            .ok()
         } else if matches!(opts.command.as_ref(), Some(Command::Action(action)) if matches!(action.as_ref(), CliAction::Reconfigure { .. }))
         {
             // Preflight the fragment without blocking on a non-regular saved input.
@@ -1050,8 +1057,7 @@ fn main() {
         remote_commands::exit(1);
     } else if opts.layout.is_some() || opts.layout_string.is_some() {
         if opts.session.is_some() || yinz_process::pane_context::inside_pane() {
-            let options = Setup::from_cli_args(&opts, paths).ok().map(|r| r.2);
-            let config = yinz_cli::setup::load_config(&opts, paths).ok();
+            let (config, options) = Setup::for_layout_action(&opts, paths);
             let new_layout_cli_action = CliAction::NewTab {
                 layout: opts.layout.clone(),
                 layout_string: opts.layout_string.clone(),

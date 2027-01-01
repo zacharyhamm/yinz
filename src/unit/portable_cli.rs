@@ -636,21 +636,43 @@ fn a_check_does_not_report_a_linked_configuration_as_ignored() {
 
 #[test]
 fn setup_check_reports_unknown_main_settings_and_logs_each_file_once() {
-    check_unknown_settings(&[]);
-    check_unknown_settings(&["--session", "test", "--layout-string", "layout { pane; }"]);
+    for args in [
+        &["setup", "--check"][..],
+        &[
+            "--session",
+            "test",
+            "--layout-string",
+            "layout { pane; }",
+            "setup",
+            "--check",
+        ],
+    ] {
+        let output = check_unknown_settings(args);
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let settings: Vec<_> = stdout
+            .lines()
+            .filter(|line| line.starts_with("[CONFIG FILE]"))
+            .collect();
+        assert_eq!(
+            settings,
+            [
+                r#"[CONFIG FILE]: Unknown top-level setting "mouse_mod" (did you mean "mouse_mode"?)"#,
+                r#"[CONFIG FILE]: Unknown top-level setting "totally_made_up""#,
+            ]
+        );
+    }
 }
 
-fn check_unknown_settings(args: &[&str]) {
-    use std::fs;
-
+#[test]
+fn setup_check_accepts_an_inherited_alias_after_correcting_the_setting() {
     let dir = tempfile::tempdir().unwrap();
-    let main = dir.path().join("config.kdl");
-    let extra = dir.path().join("config.d/extra.kdl");
-    fs::create_dir(extra.parent().unwrap()).unwrap();
-    fs::write(&main, "mouse_mod false\ntotally_made_up {}\n").unwrap();
-    fs::write(&extra, "keybind {}\npane_frame false\n").unwrap();
+    std::fs::write(
+        dir.path().join("config.kdl"),
+        "overlay_tab_plugins { strider; }\nmouse_mode false\n",
+    )
+    .unwrap();
     let output = command(dir.path())
-        .args(args)
         .arg("--config-dir")
         .arg(dir.path())
         .args(["setup", "--check"])
@@ -658,18 +680,46 @@ fn check_unknown_settings(args: &[&str]) {
         .unwrap();
     assert!(output.status.success(), "{output:?}");
     let stdout = String::from_utf8(output.stdout).unwrap();
-    let settings: Vec<_> = stdout
-        .lines()
-        .filter(|line| line.starts_with("[CONFIG FILE]"))
-        .collect();
-    assert_eq!(
-        settings,
-        [
-            r#"[CONFIG FILE]: Unknown top-level setting "mouse_mod" (did you mean "mouse_mode"?)"#,
-            r#"[CONFIG FILE]: Unknown top-level setting "totally_made_up""#,
-        ]
-    );
+    assert!(stdout.contains("[CONFIG FILE]: Well defined."), "{stdout}");
+}
 
+#[test]
+fn list_aliases_logs_unknown_settings_once_per_file() {
+    let output = check_unknown_settings(&["list-aliases"]);
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.lines().any(|line| line == "strider"), "{stdout}");
+}
+
+#[test]
+fn layout_action_logs_unknown_settings_once_per_file() {
+    for layout in ["layout { pane; }", "layout {"] {
+        failure(
+            check_unknown_settings(&["--session", "absent", "--layout-string", layout]),
+            "Session 'absent' not found.",
+        );
+    }
+}
+
+fn check_unknown_settings(args: &[&str]) -> Output {
+    use std::fs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("config.kdl");
+    let extra = dir.path().join("config.d/extra.kdl");
+    fs::create_dir(extra.parent().unwrap()).unwrap();
+    fs::write(
+        &main,
+        "overlay_tab_plugins { strider; }\nmouse_mod false\ntotally_made_up {}\n",
+    )
+    .unwrap();
+    fs::write(&extra, "keybind {}\npane_frame false\n").unwrap();
+    let output = command(dir.path())
+        .arg("--config-dir")
+        .arg(dir.path())
+        .args(args)
+        .output()
+        .unwrap();
     let mut logs = Vec::new();
     attachment_logs(dir.path(), &mut logs);
     let logs = String::from_utf8_lossy(&logs);
@@ -690,6 +740,7 @@ fn check_unknown_settings(args: &[&str]) {
             "{logs}"
         );
     }
+    output
 }
 
 #[test]
