@@ -1834,6 +1834,7 @@ mod client_writer_flush {
             warp_pane_metadata: false,
             warp_terminal_state: 0,
             signal_quit: false,
+            window_visibility: false,
             update_protocol: 0,
             server_version: String::new(),
             server_host: String::new(),

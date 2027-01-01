@@ -917,6 +917,8 @@ fn test_client_messages() {
         }
     ));
     test_client_roundtrip!(ClientToServerMsg::PointerLeft);
+    test_client_roundtrip!(ClientToServerMsg::WindowVisibility { visible: true });
+    test_client_roundtrip!(ClientToServerMsg::WindowVisibility { visible: false });
     test_client_roundtrip!(ClientToServerMsg::TopRowCutout {
         columns: Some(yinz_types::data::CutoutColumns {
             start: 0,
@@ -5582,6 +5584,7 @@ fn test_server_messages() {
         warp_pane_metadata: false,
         warp_terminal_state: 0,
         signal_quit: false,
+        window_visibility: false,
         update_protocol: 0,
         server_version: String::new(),
         server_host: String::new(),
@@ -5594,6 +5597,7 @@ fn test_server_messages() {
         warp_pane_metadata: true,
         warp_terminal_state: 2,
         signal_quit: true,
+        window_visibility: true,
         update_protocol: 0,
         server_version: "0.1.2-alpha.7".into(),
         server_host: "server-box".into(),
@@ -7159,6 +7163,7 @@ fn signal_quit_capability_defaults_to_false_for_older_servers() {
             ServerToClientMsg::try_from(message).unwrap(),
             ServerToClientMsg::Connected {
                 signal_quit: false,
+                window_visibility: false,
                 warp_agent_tracking: false,
                 warp_pane_metadata: false,
                 warp_terminal_state: 0,
@@ -7177,6 +7182,7 @@ fn signal_quit_capability_defaults_to_false_for_older_servers() {
         message,
         ServerToClientMsg::Connected {
             signal_quit: false,
+            window_visibility: false,
             warp_agent_tracking: false,
             warp_pane_metadata: false,
             warp_terminal_state: 0,

@@ -678,6 +678,7 @@ impl ServerLoop {
                         warp_pane_metadata: true,
                         warp_terminal_state: yinz_types::data::WARP_TERMINAL_STATE_VERSION,
                         signal_quit: true,
+                        window_visibility: true,
                         update_protocol: yinz_types::session_update::PROTOCOL_VERSION,
                         server_version: yinz_runtime::consts::VERSION.to_owned(),
                         server_host: yinz_runtime::host_identity::host_display_name(),
@@ -1148,6 +1149,15 @@ impl ServerLoop {
                             supported,
                         })
                         .context("recording the client's kitty graphics support")
+                        .non_fatal();
+                })?;
+            },
+            ServerInstruction::WindowVisibility { client_id, visible } => {
+                with_session(&self.session_data, |session| {
+                    session
+                        .senders
+                        .send_to_screen(ScreenInstruction::WindowVisibility(client_id, visible))
+                        .context("recording whether the client's window is visible")
                         .non_fatal();
                 })?;
             },

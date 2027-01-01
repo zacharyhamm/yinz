@@ -2018,6 +2018,7 @@ fn advertise_attachment(os_input: &dyn ServerOsApi, client_id: ClientId, watcher
                 warp_pane_metadata: true,
                 warp_terminal_state: yinz_types::data::WARP_TERMINAL_STATE_VERSION,
                 signal_quit: true,
+                window_visibility: true,
                 update_protocol: yinz_types::session_update::PROTOCOL_VERSION,
                 server_version: yinz_runtime::consts::VERSION.to_owned(),
                 server_host: yinz_runtime::host_identity::host_display_name(),

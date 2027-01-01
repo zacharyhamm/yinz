@@ -167,6 +167,7 @@ impl ScreenInstruction {
             | Self::PredictiveEcho(..)
             | Self::QuicStats(..)
             | Self::PointerLeft(..)
+            | Self::WindowVisibility(..)
             | Self::TerminalBackgroundColor(..)
             | Self::TerminalForegroundColor(..)
             | Self::TerminalColorRegisters(..)

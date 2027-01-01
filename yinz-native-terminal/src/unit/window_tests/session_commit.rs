@@ -4533,3 +4533,68 @@ fn blocked_parked_detach_leaves_time_for_a_healthy_peer() {
     assert!(healthy.receiver.recv_client_msg().msg().is_none());
     second.finish();
 }
+
+fn occlude(source: &mut Source, occluded: bool) {
+    source
+        .app
+        .event(WindowEvent::Occluded(occluded), || panic!())
+        .unwrap();
+}
+
+#[test]
+fn window_visibility_is_sent_to_the_session_a_switch_shows_or_returns_to() {
+    let mut source = Source::local();
+    bookmark_key(&mut source, "b");
+    // This session did not select the feature, and hears nothing.
+    occlude(&mut source, true);
+    let first = move_to_next(&mut source);
+    let hidden = ClientToServerMsg::WindowVisibility { visible: false };
+    assert_eq!(source.peer.recv(), hidden);
+    source.assert_live();
+    bookmark_key(&mut source, "b");
+
+    bookmark_key(&mut source, "1");
+    assert_eq!(source.app.session_label(), "source");
+    let mut first = first;
+    assert_eq!(
+        first.recv(),
+        ClientToServerMsg::HostTerminalFocusChanged { focused: true }
+    );
+    let mut next = source.follow(first);
+    assert_eq!(next.recv(), ClientToServerMsg::HostTerminalParked);
+    occlude(&mut source, false);
+
+    // The parked session still took the window as hidden.
+    bookmark_key(&mut source, "2");
+    assert_eq!(source.app.session_label(), "next");
+    assert_eq!(
+        next.recv(),
+        ClientToServerMsg::HostTerminalFocusChanged { focused: true }
+    );
+    let shown = ClientToServerMsg::WindowVisibility { visible: true };
+    assert_eq!(next.recv(), shown);
+    source.follow(next);
+    source.finish();
+}
+
+#[test]
+fn window_visibility_is_sent_again_after_a_reconnect() {
+    const TEST: &str =
+        "window::tests::session_commit::window_visibility_is_sent_again_after_a_reconnect";
+    if stub_ssh() {
+        return;
+    }
+    let replacements = Replacements::default();
+    let mut source = Source::on_host(TEST, Mode::Relay, &replacements);
+    occlude(&mut source, true);
+    let _first = source.reconnect(TEST, &replacements);
+    let hidden = ClientToServerMsg::WindowVisibility { visible: false };
+    assert_eq!(source.peer.recv(), hidden);
+
+    // Shown while there is no connection, so the new one has nothing to hear.
+    source.app.lose_connection("lost".into(), Instant::now());
+    occlude(&mut source, false);
+    let _second = source.reconnect_lost(TEST, &replacements);
+    source.assert_live();
+    source.finish();
+}

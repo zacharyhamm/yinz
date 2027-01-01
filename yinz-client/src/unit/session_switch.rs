@@ -395,6 +395,7 @@ fn client_loop_rename_updates_current_identity_without_cancelling_preparation() 
         nested.stop();
         let outcome = ClientLoop {
             signal_quit_supported: Default::default(),
+            window_visibility: Default::default(),
             recovery: &mut None,
             send_client_instructions: None,
             sessions: &mut sessions,
@@ -803,6 +804,7 @@ fn fatal_client_exit_reaps_preparation_children() {
         nested.stop();
         ClientLoop {
             signal_quit_supported: Default::default(),
+            window_visibility: Default::default(),
             recovery: &mut None,
             send_client_instructions: None,
             sessions: &mut sessions,
@@ -1584,6 +1586,7 @@ fn local_switch_options_exclude_the_source_layout_and_reload_without_losing_cli_
                     warp_pane_metadata: false,
                     warp_terminal_state: 0,
                     signal_quit: false,
+                    window_visibility: false,
                     update_protocol: 0,
                     server_version: String::new(),
                     server_host: String::new(),
@@ -2430,6 +2433,7 @@ exec /bin/cat "$FIXTURE/endpoint"
                         warp_pane_metadata: false,
                         warp_terminal_state: 0,
                         signal_quit: false,
+                        window_visibility: false,
                         update_protocol: 0,
                         server_version: String::new(),
                         server_host: String::new(),

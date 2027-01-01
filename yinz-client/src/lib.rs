@@ -44,7 +44,7 @@ use yinz_types::internal_ids::TabNumber;
 
 use crate::terminal_escapes::{
     announce_nested, claim_terminal, say_bye, write_seqs, ClientTeardown, CLEAR_SCREEN,
-    ENABLE_BRACKETED_PASTE, ENABLE_FOCUS_REPORTING,
+    DISABLE_VISIBILITY_REPORTS, ENABLE_BRACKETED_PASTE, ENABLE_FOCUS_REPORTING,
 };
 
 use crate::startup_signals::StartupSignalGuard;
@@ -88,6 +88,7 @@ pub(crate) enum ClientInstruction {
     Exit(ExitReason),
     Connected {
         signal_quit: bool,
+        window_visibility: bool,
         update_protocol: u32,
         server_version: String,
         server_host: String,
@@ -98,6 +99,10 @@ pub(crate) enum ClientInstruction {
     SessionRequest(yinz_types::session_destination::Request),
     UpdateRequest(yinz_types::update_client::Request),
     SetSynchronizedOutput(Option<SyncOutput>),
+    /// Whether the terminal can report its own visibility.
+    SetVisibilityReports(bool),
+    /// What the terminal reported about its own window.
+    SetWindowVisibility(bool),
     UnblockCliPipeInput(()), // String -> pipe name
     CliPipeOutput((), ()),   // String -> pipe name, String -> output
     QueryTerminalSize,
@@ -134,12 +139,14 @@ impl From<ServerToClientMsg> for ClientInstruction {
             ServerToClientMsg::UnblockInputThread => ClientInstruction::UnblockInputThread,
             ServerToClientMsg::Connected {
                 signal_quit,
+                window_visibility,
                 update_protocol,
                 server_version,
                 server_host,
                 ..
             } => ClientInstruction::Connected {
                 signal_quit,
+                window_visibility,
                 update_protocol,
                 server_version,
                 server_host,
@@ -1214,6 +1221,7 @@ fn run_client(
     }
     let mut outcome = crate::client_loop::ClientLoop {
         signal_quit_supported,
+        window_visibility: Default::default(),
         sessions: &mut sessions,
         recovery: &mut recovery,
         send_client_instructions: Some(&send_client_instructions),
@@ -1309,6 +1317,11 @@ fn run_client(
             os_input.set_pixel_mouse(false).non_fatal();
         }
         let mut stdout = os_input.get_stdout_writer();
+        // The next attachment asks again. Until it reads input, a report would be echoed.
+        stdout
+            .write_all(DISABLE_VISIBILITY_REPORTS.as_bytes())
+            .context("failed to stop visibility reports before reconnecting")
+            .non_fatal();
         stdout
             .write_all(CLEAR_SCREEN.as_bytes())
             .context("failed to clear the terminal before reconnecting")

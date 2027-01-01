@@ -2161,6 +2161,7 @@ fn attachment_reports(client: ClientId) -> Vec<ScreenInstruction> {
         I::HostTerminalThemeChanged(client, yinz_types::style::HostTerminalThemeMode::Dark),
         I::HostTerminalFocusChanged(client, true),
         I::HostTerminalParked(client, true),
+        I::WindowVisibility(client, false),
         I::NativeRenderRequest(client, Request::Withdraw),
         I::ClearMouseHelpText(client),
         I::DesktopNotificationResponse(vec![], client),

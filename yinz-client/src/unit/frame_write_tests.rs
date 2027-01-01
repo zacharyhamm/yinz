@@ -470,6 +470,7 @@ fn an_unclosed_dcs_survives_later_frames_until_its_own_end_is_flushed() {
 fn startup_and_panic_restoration_restore_input_between_flushed_output_phases() {
     use super::{ClientTeardown, END_SYNCHRONIZED_OUTPUT};
     use crate::os_input_output::DISABLE_MOUSE_SUPPORT;
+    use crate::terminal_escapes::DISABLE_VISIBILITY_REPORTS;
     use std::cell::RefCell;
     use std::rc::Rc;
     use std::sync::atomic::AtomicU8;
@@ -525,10 +526,10 @@ fn startup_and_panic_restoration_restore_input_between_flushed_output_phases() {
             if broken {
                 assert_eq!(events, "<input>");
             } else {
-                // The frame closes before mouse reports stop, and both land before raw mode is off.
+                // The frame closes before mouse reports stop, and all of it lands before raw mode is off.
                 assert!(
                     events.starts_with(&format!(
-                        "{END_SYNCHRONIZED_OUTPUT}{DISABLE_MOUSE_SUPPORT}<flush><input>"
+                        "{DISABLE_VISIBILITY_REPORTS}{END_SYNCHRONIZED_OUTPUT}{DISABLE_MOUSE_SUPPORT}<flush><input>"
                     )),
                     "{events:?}"
                 );

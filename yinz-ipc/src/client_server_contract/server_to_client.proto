@@ -84,6 +84,8 @@ message ConnectedMsg {
   string server_host = 8;
   optional uint32 native_render_revision = 9;
   optional bytes attachment_generation = 10;
+  // The server accepts ClientToServerMsg.window_visibility on this connection.
+  bool window_visibility = 12;
 }
 
 message LogMsg {

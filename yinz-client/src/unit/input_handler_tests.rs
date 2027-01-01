@@ -692,6 +692,7 @@ fn client_loop_never_waits_on_a_stalled_input_thread_and_its_messages_still_arri
             let budget = Arc::new(RenderBudget::new(100));
             let outcome = ClientLoop {
                 signal_quit_supported: Default::default(),
+                window_visibility: Default::default(),
                 recovery: &mut None,
                 send_client_instructions: None,
                 sessions: &mut crate::session_switch::Sessions::new(

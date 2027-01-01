@@ -91,6 +91,7 @@ use reader_queue::{reader_queue, ReaderMessages, ReaderSender};
 
 mod recovery;
 mod swipe;
+mod visibility;
 use recovery::{Attempt, Recovery};
 
 #[cfg(target_os = "linux")]
@@ -337,6 +338,7 @@ struct App {
     /// What the chosen GL config reports about transparency; `None` until a
     /// window exists or when the config does not say.
     config_transparency: Option<bool>,
+    window_visibility: visibility::WindowVisibility,
     /// Whether the window is on X11, where a compositing manager is checked.
     x11: bool,
     /// Whether an X11 compositing manager was running at the last check, see
@@ -2197,6 +2199,8 @@ struct ConnectionGeometry {
     cutout: Option<yinz_types::data::CutoutColumns>,
     /// Whether this connection was told about a cutout, or that there is none.
     cutout_reported: bool,
+    /// Whether the session was last told that the window is hidden; it starts as visible.
+    window_hidden: bool,
     /// Last sample sent during the current hover on this attachment.
     reported_quic_stats: Option<yinz_types::tab_bar::QuicStats>,
 }
@@ -2213,6 +2217,7 @@ impl ConnectionGeometry {
             reported: None,
             cutout: None,
             cutout_reported: false,
+            window_hidden: false,
             reported_quic_stats: None,
         }
     }
@@ -2852,6 +2857,7 @@ impl App {
             error_screen: ErrorScreen::Startup,
             transparency_available: true,
             config_transparency: None,
+            window_visibility: Default::default(),
             x11: false,
             compositing: None,
             warned_opaque: false,
@@ -3506,6 +3512,9 @@ impl App {
             .map_err(|error| anyhow!("create native terminal window: {error}"))?;
         self.config_transparency = config.supports_transparency();
         self.x11 = backend == WindowBackend::X11;
+        // A window can open minimized, and then never has the focus to lose.
+        self.window_visibility
+            .focused(false, self.x11, Instant::now());
         self.refresh_transparency_available(x11_compositing_manager);
         self.warn_if_opaque();
         let window = window.context("windowing system did not create a native window")?;
@@ -5217,6 +5226,7 @@ impl App {
         }
         if !had_frame {
             self.start_prediction()?;
+            self.sync_window_visibility()?;
         }
         self.reconcile_focus();
         self.predict_frame(applied.input_ack, received_at);
@@ -5794,6 +5804,7 @@ impl App {
         session::send_reply(sender, shown, self.write_timeout)
             .or_else(|error| self.write_failed(error))?;
         self.sync_cutout()?;
+        self.sync_window_visibility()?;
         self.sync_pane_metrics()?;
         if pending.reload {
             self.reload()?;
@@ -6210,6 +6221,18 @@ impl App {
             self.modifiers = modifiers.state();
             self.alt_keys = keyboard::AltKeys::of(&modifiers);
             return self.send_modifiers_if_ready();
+        }
+        // Followed without a session too, for the one that attaches next.
+        match &event {
+            WindowEvent::Occluded(occluded) => {
+                self.window_visibility.occluded(*occluded);
+                return self.sync_window_visibility();
+            },
+            WindowEvent::Focused(focused) => {
+                self.window_visibility.focused(*focused, self.x11, now);
+                self.sync_window_visibility()?;
+            },
+            _ => {},
         }
         if self.startup_error.is_some() {
             return self.startup_error_event(event, exit);
@@ -7077,6 +7100,7 @@ impl App {
             future(self.tabs.deadline()),
             future(self.opening.as_ref().map(OpeningGeometry::wake_at)),
             future(self.x11_fullscreen_due()),
+            future(self.window_visibility.due()),
             first_frame,
             self.capture_deadline(),
             self.pending_switch.as_ref().map(|pending| pending.deadline),
@@ -7282,6 +7306,10 @@ impl ApplicationHandler<u64> for App {
             return;
         }
         if let Err(error) = self.follow_window(now) {
+            self.fail(error, event_loop);
+            return;
+        }
+        if let Err(error) = self.check_minimized(now) {
             self.fail(error, event_loop);
             return;
         }

@@ -241,6 +241,7 @@ fn run_with_saver(
     nested.stop();
     ClientLoop {
         signal_quit_supported: Default::default(),
+        window_visibility: Default::default(),
         recovery: &mut None,
         send_client_instructions: None,
         sessions: &mut crate::session_switch::Sessions::new(
@@ -291,6 +292,7 @@ fn screensaver_drains_background_frames_and_restores_on_wake() {
             warp_pane_metadata: true,
             warp_terminal_state: 0,
             signal_quit: true,
+            window_visibility: false,
             update_protocol: 0,
             server_version: "server-build".into(),
             server_host: "remote-box".into(),
@@ -320,6 +322,7 @@ fn screensaver_drains_background_frames_and_restores_on_wake() {
             );
             tx.send(ClientInstruction::Connected {
                 signal_quit: true,
+                window_visibility: false,
                 update_protocol: 0,
                 server_version: "updated-build".into(),
                 server_host: "new-box".into(),

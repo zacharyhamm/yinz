@@ -35,6 +35,7 @@ pub fn exercise_test_destination(socket: &std::path::Path, deadline: Instant) ->
     let (input, _control) = crate::input_handler::input_control_channel();
     let mut client = ClientLoop {
         signal_quit_supported: Default::default(),
+        window_visibility: Default::default(),
         recovery: &mut None,
         send_client_instructions: None,
         sessions: &mut sessions,

@@ -3092,3 +3092,103 @@ fn mouse_motion_inside_a_pane_grid_cell_keeps_its_target() {
         "{sent:?}"
     );
 }
+
+#[test]
+fn window_visibility_is_sent_when_it_changes_and_the_session_can_take_it() {
+    use yinz_types::render_negotiation as caps;
+    for agreed in [true, false] {
+        let (mut app, mut peer) = open_local(CliArgs::default(), cli_window);
+        let mut offer = caps::Offer::reader(None);
+        if !agreed {
+            offer.features &= !caps::WINDOW_VISIBILITY;
+        }
+        app.state.negotiate(offer.select(None).unwrap(), None);
+        for (occluded, sent) in [(false, false), (true, true), (true, false), (false, true)] {
+            app.event(WindowEvent::Occluded(occluded), || panic!())
+                .unwrap();
+            if agreed && sent {
+                assert_eq!(
+                    peer.receive(),
+                    ClientToServerMsg::WindowVisibility { visible: !occluded }
+                );
+            }
+            assert!(sent_mouse(&mut app, &mut peer).is_empty());
+        }
+        // The focus shows a window that no event unobscured.
+        app.event(WindowEvent::Occluded(true), || panic!()).unwrap();
+        app.event(WindowEvent::Focused(true), || panic!()).unwrap();
+        if agreed {
+            for visible in [false, true] {
+                assert_eq!(
+                    peer.receive(),
+                    ClientToServerMsg::WindowVisibility { visible }
+                );
+            }
+        }
+        assert!(sent_mouse(&mut app, &mut peer).is_empty());
+    }
+}
+
+#[test]
+fn window_visibility_is_followed_without_a_session() {
+    let mut app = switch_app(CliArgs::default());
+    app.sender = None;
+    app.connection_geometry.received_frame = false;
+    app.event(WindowEvent::Occluded(true), || panic!()).unwrap();
+    assert!(!app.window_visibility.is_visible());
+    app.startup_error = Some("no session".into());
+    app.event(WindowEvent::Occluded(false), || panic!())
+        .unwrap();
+    assert!(app.window_visibility.is_visible());
+    app.event(WindowEvent::Occluded(true), || panic!()).unwrap();
+    assert!(!app.window_visibility.is_visible());
+}
+
+/// X11 sends nothing for a minimized window.
+#[test]
+fn window_visibility_reads_the_minimized_state_soon_after_the_focus_went() {
+    use crate::window::visibility::WindowVisibility;
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let never = || panic!("read too early");
+
+    let mut window = WindowVisibility::default();
+    window.focused(false, false, start);
+    assert_eq!(window.due(), None, "this platform reports it");
+
+    window.focused(false, true, start);
+    assert_eq!(window.due(), Some(at(100)));
+    window.check(at(99), never);
+    window.check(at(100), || Some(false));
+    assert!(window.is_visible());
+    // The window manager was slower.
+    assert_eq!(window.due(), Some(at(1000)));
+    window.check(at(999), never);
+    window.check(at(1000), || Some(true));
+    assert!(!window.is_visible());
+
+    // It can come back without the focus or any event.
+    assert_eq!(window.due(), Some(at(2000)));
+    window.check(at(2000), || Some(true));
+    assert!(!window.is_visible());
+    window.check(at(3000), || Some(false));
+    assert!(window.is_visible());
+    assert_eq!(window.due(), None);
+
+    window.focused(false, true, start);
+    window.check(at(100), || Some(true));
+    window.occluded(false);
+    assert!(window.is_visible(), "only a mapped window is unobscured");
+
+    window.focused(false, true, start);
+    window.check(at(100), || Some(true));
+    assert!(!window.is_visible());
+    window.focused(true, true, at(200));
+    assert!(window.is_visible());
+    assert_eq!(window.due(), None);
+
+    // One that cannot be read keeps what was known.
+    window.focused(false, true, start);
+    window.check(at(100), || None);
+    assert!(window.is_visible());
+}

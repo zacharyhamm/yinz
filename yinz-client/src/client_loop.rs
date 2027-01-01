@@ -9,7 +9,10 @@ use crate::os_input_output::ClientOsApi;
 use crate::render_budget::RenderBudget;
 use crate::router::SlowWarnings;
 use crate::stdin_ansi_parser::{ForwardKind, StdinAnsiParser, SyncOutput};
-use crate::terminal_escapes::{stalled_output_abandoned, write_synchronised, ClientTeardown};
+use crate::terminal_escapes::{
+    stalled_output_abandoned, write_synchronised, ClientTeardown, ENABLE_VISIBILITY_REPORTS,
+    QUERY_VISIBILITY,
+};
 use crate::{
     command_is_executing::CommandIsExecuting, input_handler::InputControlSender,
     nested_reannounce::NestedReannounce, stdin_ansi_parser, ClientInstruction, InputInstruction,
@@ -39,8 +42,17 @@ pub struct ClientOutcome {
     pub(crate) prepared_connection: Option<crate::session_switch::PreparedConnection>,
 }
 
+/// What the terminal said about its own window, and whether this connection's server can be told.
+#[derive(Default)]
+pub(crate) struct WindowVisibility {
+    accepted: bool,
+    /// `None` until the terminal reports. The server takes such a client as visible.
+    visible: Option<bool>,
+}
+
 pub(crate) struct ClientLoop<'a, 'config> {
     pub signal_quit_supported: Arc<std::sync::atomic::AtomicBool>,
+    pub window_visibility: WindowVisibility,
     pub recovery: &'a mut Option<crate::remote_recovery::Recovery>,
     pub send_client_instructions: Option<&'a SenderWithContext<ClientInstruction>>,
     pub sessions: &'a mut crate::session_switch::Sessions<'config>,
@@ -316,6 +328,8 @@ impl ClientLoop<'_, '_> {
             )? {
                 self.signal_quit_supported
                     .store(false, std::sync::atomic::Ordering::Release);
+                // The replacement may be an older server. It hears the state once it accepts it.
+                self.window_visibility.accepted = false;
                 recovery.install(self.os_input, &mut prepared)?;
                 // The router owns a shared budget clone, supplied by the startup path.
                 let router = crate::router::spawn_with_initial(
@@ -353,6 +367,15 @@ impl ClientLoop<'_, '_> {
             .send_to_server(ClientToServerMsg::SynchronizedOutputSupport {
                 supported: self.synchronised_output.is_some(),
             });
+    }
+
+    fn announce_window_visibility(&self) {
+        if self.window_visibility.accepted
+            && let Some(visible) = self.window_visibility.visible
+        {
+            self.os_input
+                .send_to_server(ClientToServerMsg::WindowVisibility { visible });
+        }
     }
 
     /// Act on one instruction. Returns whether the loop should stop.
@@ -517,6 +540,23 @@ impl ClientLoop<'_, '_> {
                     self.announce_synchronised_output();
                 }
             },
+            ClientInstruction::SetVisibilityReports(supported) => {
+                // Written here, so that nothing turns the reports on again after teardown began.
+                if supported {
+                    let mut stdout = self.os_input.get_stdout_writer();
+                    stdout
+                        .write_all(ENABLE_VISIBILITY_REPORTS.as_bytes())
+                        .and_then(|()| stdout.write_all(QUERY_VISIBILITY.as_bytes()))
+                        .and_then(|()| stdout.flush())
+                        .context("ask the host terminal for visibility reports")
+                        .non_fatal();
+                }
+            },
+            ClientInstruction::SetWindowVisibility(visible) => {
+                if self.window_visibility.visible.replace(visible) != Some(visible) {
+                    self.announce_window_visibility();
+                }
+            },
             ClientInstruction::QueryTerminalSize => {
                 self.os_input
                     .send_to_server(ClientToServerMsg::TerminalResize {
@@ -557,6 +597,7 @@ impl ClientLoop<'_, '_> {
             },
             ClientInstruction::Connected {
                 signal_quit,
+                window_visibility,
                 update_protocol,
                 server_version,
                 server_host,
@@ -567,6 +608,8 @@ impl ClientLoop<'_, '_> {
                 self.sessions.set_update_protocol(update_protocol);
                 self.signal_quit_supported
                     .store(signal_quit, std::sync::atomic::Ordering::Release);
+                self.window_visibility.accepted = window_visibility;
+                self.announce_window_visibility();
             },
             ClientInstruction::UnblockCliPipeInput(..)
             | ClientInstruction::CliPipeOutput(..)

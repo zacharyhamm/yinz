@@ -38,6 +38,21 @@ pub enum HostReply {
         supported: bool,
         active: bool,
     },
+    /// Whether the terminal reports its own visibility (DECRPM reply for mode 2033).
+    VisibilityReportsSupport(bool),
+    /// Whether the terminal's window is on screen (`CSI ? 999 ; 1|2 n`).
+    WindowVisibility(bool),
+}
+
+impl HostReply {
+    /// Replies about the client's own window. A forwarded query never asks for them, so a pane
+    /// must not receive them.
+    pub fn is_about_window_visibility(&self) -> bool {
+        matches!(
+            self,
+            HostReply::VisibilityReportsSupport(_) | HostReply::WindowVisibility(_)
+        )
+    }
 }
 
 /// Retained alias for the pre-refactor type name used by other modules in
@@ -93,6 +108,12 @@ impl HostReply {
             // to CSI ?996n, or unsolicited host-theme notification when
             // CSI ?2031h is enabled.
             static ref THEME_RE: Regex = Regex::new(r"^\u{1b}\[\?997;([12])n$").unwrap();
+            // <ESC>[?2033;Ny, DECRPM reply for visibility reports (mode 2033)
+            static ref VISIBILITY_MODE_RE: Regex =
+                Regex::new(r"^\u{1b}\[\?2033;([0-4])\$y$").unwrap();
+            // <ESC>[?999;1n (visible) / <ESC>[?999;2n (hidden), reply to CSI ?998n or a change
+            // while mode 2033 is enabled.
+            static ref VISIBILITY_RE: Regex = Regex::new(r"^\u{1b}\[\?999;([12])n$").unwrap();
         }
         if let Some(flags) = s.strip_prefix("\u{1b}[?").and_then(|s| s.strip_suffix('u')) {
             // Bit 1 is "disambiguate escape codes", which the client always asks for. A terminal
@@ -145,6 +166,13 @@ impl HostReply {
                 _ => return None,
             };
             return Some(HostReply::HostTerminalThemeChanged(mode));
+        }
+        if let Some(caps) = VISIBILITY_MODE_RE.captures(s) {
+            let supported = matches!(&caps[1], "1" | "2" | "3");
+            return Some(HostReply::VisibilityReportsSupport(supported));
+        }
+        if let Some(caps) = VISIBILITY_RE.captures(s) {
+            return Some(HostReply::WindowVisibility(&caps[1] == "1"));
         }
         None
     }

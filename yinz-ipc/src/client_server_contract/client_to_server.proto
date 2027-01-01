@@ -18,6 +18,8 @@ message ClientToServerMsg {
     QuicStatsMsg quic_stats = 57;
     // Sent only while ServerToClientMsg.set_pixel_motion is on.
     PixelMotionMsg pixel_motion = 58;
+    // Whether the client's window is on screen. Sent only to a server that advertises it.
+    bool window_visibility = 59;
     bool query_session_run = 51;
     TopRowCutoutMsg top_row_cutout = 49;
     string native_transition_json = 48;

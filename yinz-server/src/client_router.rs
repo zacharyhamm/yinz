@@ -882,6 +882,14 @@ pub(crate) fn route_thread_main(
                                 )
                                 .with_context(err_context)?;
                             },
+                            ClientToServerMsg::WindowVisibility { visible } => {
+                                to_server
+                                    .send_required(ServerInstruction::WindowVisibility {
+                                        client_id,
+                                        visible: *visible,
+                                    })
+                                    .with_context(err_context)?;
+                            },
                             ClientToServerMsg::RequestRepaint => {
                                 send_to_screen_or_retry_queue!(
                                     senders,
@@ -1596,6 +1604,14 @@ pub(crate) fn route_thread_main(
                                 .send_required(ServerInstruction::KittyGraphicsSupport {
                                     client_id,
                                     supported,
+                                })
+                                .with_context(err_context)?;
+                        },
+                        ClientToServerMsg::WindowVisibility { visible } => {
+                            to_server
+                                .send_required(ServerInstruction::WindowVisibility {
+                                    client_id,
+                                    visible,
                                 })
                                 .with_context(err_context)?;
                         },

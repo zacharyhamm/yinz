@@ -115,6 +115,7 @@ impl Peer {
             warp_agent_tracking: false,
             warp_terminal_state: 0,
             signal_quit: true,
+            window_visibility: false,
             update_protocol: 0,
             server_version: String::new(),
             server_host,

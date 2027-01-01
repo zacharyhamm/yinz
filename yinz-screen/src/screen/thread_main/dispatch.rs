@@ -1020,6 +1020,9 @@ pub(super) fn dispatch(
         },
         ScreenInstruction::PixelMotion(client, motion) => screen.pixel_motion(client, motion),
         ScreenInstruction::PointerLeft(client) => screen.pointer_left(client),
+        ScreenInstruction::WindowVisibility(client, visible) => {
+            screen.set_window_visibility(client, visible);
+        },
         ScreenInstruction::PaneTextSize(client, choice) => {
             screen.choose_pane_text_size(client, choice)?;
         },

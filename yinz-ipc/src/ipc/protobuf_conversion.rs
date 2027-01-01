@@ -229,6 +229,9 @@ impl TryFrom<ClientToServerMsg> for ProtoClientToServerMsg {
                     }),
                 })
             },
+            ClientToServerMsg::WindowVisibility { visible } => {
+                client_to_server_msg::Message::WindowVisibility(visible)
+            },
             ClientToServerMsg::PredictiveEcho { active } => {
                 client_to_server_msg::Message::PredictiveEcho(active)
             },
@@ -644,6 +647,9 @@ impl TryFrom<ProtoClientToServerMsg> for ClientToServerMsg {
                     .transpose()?;
                 Ok(ClientToServerMsg::TopRowCutout { columns })
             },
+            Some(client_to_server_msg::Message::WindowVisibility(visible)) => {
+                Ok(ClientToServerMsg::WindowVisibility { visible })
+            },
             Some(client_to_server_msg::Message::PredictiveEcho(active)) => {
                 Ok(ClientToServerMsg::PredictiveEcho { active })
             },
@@ -1044,6 +1050,7 @@ impl From<ServerToClientMsg> for ProtoServerToClientMsg {
                 warp_pane_metadata,
                 warp_terminal_state,
                 signal_quit,
+                window_visibility,
                 update_protocol,
                 server_version,
                 server_host,
@@ -1056,6 +1063,7 @@ impl From<ServerToClientMsg> for ProtoServerToClientMsg {
                 warp_pane_metadata,
                 warp_terminal_state,
                 signal_quit,
+                window_visibility,
                 update_protocol,
                 server_version,
                 server_host,
@@ -1316,6 +1324,7 @@ impl TryFrom<ProtoServerToClientMsg> for ServerToClientMsg {
                     warp_pane_metadata: msg.warp_pane_metadata,
                     warp_terminal_state: msg.warp_terminal_state,
                     signal_quit: msg.signal_quit,
+                    window_visibility: msg.window_visibility,
                     update_protocol: msg.update_protocol,
                     server_version: msg.server_version,
                     server_host: msg.server_host,

@@ -1225,6 +1225,7 @@ fn forwarded_writes_keep_the_bound_their_opener_chose() {
             warp_pane_metadata: false,
             warp_terminal_state: 0,
             signal_quit: true,
+            window_visibility: false,
             update_protocol: 0,
             server_version: String::new(),
             server_host: String::new(),
@@ -1561,6 +1562,7 @@ fn native_resurrection_locked_recheck_decides_from_the_current_endpoint() {
             warp_pane_metadata: false,
             warp_terminal_state: 0,
             signal_quit: false,
+            window_visibility: false,
             update_protocol: 0,
             server_host: String::new(),
         })

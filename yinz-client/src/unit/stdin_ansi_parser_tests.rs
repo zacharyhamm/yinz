@@ -3378,3 +3378,53 @@ fn hosts_without_pixel_mouse_reports_keep_cell_reports() {
         assert!(!parser.pixel_mouse_supported());
     }
 }
+
+#[test]
+fn window_visibility_replies_are_classified() {
+    for (code, supported) in [(0, false), (1, true), (2, true), (3, true), (4, false)] {
+        let out = StdinAnsiParser::new().feed(format!("\x1b[?2033;{code}$y").as_bytes());
+        assert!(
+            matches!(out.replies.as_slice(), [HostReply::VisibilityReportsSupport(s)] if *s == supported),
+            "{code}: {:?}",
+            out.replies
+        );
+        assert!(out.residue.is_empty());
+    }
+    for (report, visible) in [("\x1b[?999;1n", true), ("\x1b[?999;2n", false)] {
+        let mut parser = StdinAnsiParser::new();
+        let mut replies = Vec::new();
+        let mut residue = Vec::new();
+        // One byte at a time, between two keys.
+        for byte in format!("a{report}b").bytes() {
+            let out = parser.feed(&[byte]);
+            replies.extend(out.replies);
+            residue.extend(out.residue);
+        }
+        assert!(
+            matches!(replies.as_slice(), [HostReply::WindowVisibility(v)] if *v == visible),
+            "{replies:?}"
+        );
+        assert_eq!(residue, b"ab");
+    }
+    for other in [&b"\x1b[?999;3n"[..], b"\x1b[999;1n", b"\x1b[?2033;5$y"] {
+        assert!(StdinAnsiParser::new().feed(other).replies.is_empty());
+    }
+}
+
+/// They come unasked at any time, also while a pane waits for an answer from the host.
+#[test]
+fn window_visibility_replies_never_join_a_forwarded_reply() {
+    let mut parser = StdinAnsiParser::new();
+    parser.open_forward(5);
+    let out = parser.feed(
+        b"\x1b[?2033;2$y\x1b]11;rgb:aaaa/bbbb/cccc\x1b\\\x1b[?999;2n\x1b[4;720;1280t\x1b[?62c",
+    );
+    assert_eq!(out.replies.len(), 5, "{:?}", out.replies);
+    assert!(out.residue.is_empty());
+    let (token, reply) = out.completed_forward.unwrap();
+    assert_eq!(token, 5);
+    assert_eq!(
+        reply,
+        b"\x1b]11;rgb:aaaa/bbbb/cccc\x1b\\\x1b[4;720;1280t".to_vec()
+    );
+}

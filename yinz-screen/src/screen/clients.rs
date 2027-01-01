@@ -271,6 +271,7 @@ impl Screen {
         }
         self.core.pointers.remove(&client_id);
         self.forget_text_size_requests(client_id);
+        self.forget_window_visibility(client_id);
         self.retire_tooltips(Some(client_id));
         self.core.focus_before_web_mutation.remove(&client_id);
         self.notices.clear_return_target(client_id);
@@ -482,6 +483,7 @@ impl Screen {
     pub fn remove_watcher_client(&mut self, client_id: ClientId) {
         self.notices.clear_return_target(client_id);
         self.forget_text_size_requests(client_id);
+        self.forget_window_visibility(client_id);
         self.core.watcher_clients.remove(&client_id);
         self.publish_watched_source();
         self.core.sixel_probe_answers.remove(&client_id);

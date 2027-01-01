@@ -932,6 +932,20 @@ test('xterm parses split UTF-8 and escape sequences across binary updates', asyn
   }
 });
 
+test('a page hidden between two parts of a terminal snapshot reads no further', async () => {
+  const { readFrames } = await import(staticUrl('views/term.js'));
+  for (const hiddenAt of [1, 2, null]) {
+    let reads = 0;
+    const last = await readFrames({
+      read: async () => ++reads,
+      apply: async (part) => part < 3,
+      isHidden: () => reads === hiddenAt,
+    });
+    assert.equal(reads, hiddenAt ?? 3);
+    assert.equal(last, reads);
+  }
+});
+
 test('terminal typing is sent or lost a burst at a time', async () => {
   const { createTypingGate } = await import(staticUrl('views/term.js'));
   const clock = new FakeClock();

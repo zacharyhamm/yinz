@@ -315,6 +315,17 @@ to clear a default picture from an earlier file.
 If the picture doesn't appear, check the [log](#diagnostics). Windows
 that aren't fullscreen still show the desktop.
 
+### Hidden and minimized windows
+
+Programs can [hear when nobody sees their pane](features/terminal.md#what-programs-can-display).
+What counts as a hidden window depends on the platform:
+
+| Platform | Hidden |
+|---|---|
+| macOS | Fully covered, minimized or on another space |
+| X11 | Fully covered or minimized. Compositing window managers may not report a covered window. |
+| Wayland | Never. Compositors do not tell Yinz, so the window always counts as visible. |
+
 ### Cursor, keyboard and scrolling
 
 - `cursor_style` accepts `"block"`, `"bar"` or `"underline"`. Use
@@ -557,6 +568,7 @@ profiles requires a fresh attachment.
 | Pane grids | Measured cells for individual panes. Enables compact bars, text scales, pane titles and tall tabs. |
 | Input ACKs and echo reports | Track handled input and report predictive echo state. |
 | Pointer leave | End hover when the pointer leaves the window. Drags continue. |
+| Window visibility | Report when the window is hidden or minimized and when it shows again. |
 
 Input ACKs count `Key`, `Text` and `Paste` messages from 1 per
 connection, including rejected input. After 250 ms without newer

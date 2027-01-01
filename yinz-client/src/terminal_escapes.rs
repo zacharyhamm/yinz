@@ -63,6 +63,13 @@ pub const DISABLE_HOST_THEME_NOTIFY: &str = "\u{1b}[?2031l";
 /// same `CSI ? 997 ; {1|2} n` form as unsolicited notifications, so the
 /// stdin parser handles both uniformly.
 pub const QUERY_HOST_THEME: &str = "\u{1b}[?996n";
+/// Ask the host to report whether its own window is on screen (mode 2033). Sent only to a host
+/// that said it knows the mode. Reports have the form `CSI ? 999 ; {1|2} n`.
+pub const ENABLE_VISIBILITY_REPORTS: &str = "\u{1b}[?2033h";
+/// Stop the visibility reports. Harmless on hosts without them.
+pub const DISABLE_VISIBILITY_REPORTS: &str = "\u{1b}[?2033l";
+/// Ask the host whether its window is on screen now.
+pub const QUERY_VISIBILITY: &str = "\u{1b}[?998n";
 pub const CLEAR_SCREEN: &str = "\u{1b}[2J";
 /// CSI reset is harmless on hosts without synchronized output.
 pub const END_SYNCHRONIZED_OUTPUT: &str = "\u{1b}[?2026l";
@@ -152,7 +159,17 @@ pub fn claim_terminal<O>(
 
 /// A lost controlling terminal can make restoration fail in the panic hook.
 /// Report only after leaving raw mode. Panicking here would abort the client.
-pub(crate) fn restore_for_panic(tty: &(impl TtyControl + ?Sized), report: impl FnOnce()) {
+pub(crate) fn restore_for_panic(
+    tty: &(impl TtyControl + StdioAccess + ?Sized),
+    report: impl FnOnce(),
+) {
+    let mut stdout = tty.get_stdout_writer();
+    stdout
+        .write_all(DISABLE_VISIBILITY_REPORTS.as_bytes())
+        .context("stop visibility reports")
+        .non_fatal();
+    drop(stdout);
+    // This flushes both.
     tty.disable_mouse().non_fatal();
     if tty.unset_raw_mode().is_ok() {
         report();
@@ -469,11 +486,13 @@ impl ClientTeardown {
         )
     }
 
-    /// Closes any frame the host is holding back, then stops mouse reports. Written and flushed
-    /// before raw mode goes off, so no report arrives while the shell's terminal echoes it.
+    /// Stops visibility reports, closes any frame the host is holding back, then stops mouse
+    /// reports. Written and flushed before raw mode goes off, so no report arrives while the
+    /// shell's terminal echoes it.
     fn release_sequences(open_sync: u8) -> String {
         format!(
-            "{}{}{}",
+            "{}{}{}{}",
+            DISABLE_VISIBILITY_REPORTS,
             if open_sync & 2 != 0 {
                 "\x1bP=2s\x1b\\"
             } else {

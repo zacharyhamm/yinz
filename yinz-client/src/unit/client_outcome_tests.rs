@@ -235,6 +235,7 @@ fn interactive_startup_respects_splash_option_and_detached_startup_stays_quiet()
         warp_pane_metadata: false,
         warp_terminal_state: 0,
         signal_quit: true,
+        window_visibility: false,
         update_protocol: 0,
         server_version: String::new(),
         server_host: String::new(),
@@ -561,7 +562,7 @@ fn reconnect_clear_output_failure_preserves_the_session_switch() {
     if yinz_test_support::reexec_test() {
         return;
     }
-    use crate::terminal_escapes::CLEAR_SCREEN;
+    use crate::terminal_escapes::{CLEAR_SCREEN, DISABLE_VISIBILITY_REPORTS};
     use yinz_test_support::default_timeout;
 
     for error in [
@@ -594,11 +595,14 @@ fn reconnect_clear_output_failure_preserves_the_session_switch() {
         assert_eq!(outcome.exit_status, 0);
         assert_eq!(outcome.reconnect_to_session, Some(destination));
         assert!(os.raw_mode());
-        assert!(os
-            .stdout_attempts
-            .get()
-            .iter()
-            .any(|bytes| bytes == CLEAR_SCREEN.as_bytes()));
+        let attempts = os.stdout_attempts.get();
+        let written = |sequence: &str| {
+            attempts
+                .iter()
+                .position(|bytes| bytes == sequence.as_bytes())
+                .unwrap_or_else(|| panic!("{sequence:?} was not written"))
+        };
+        assert!(written(DISABLE_VISIBILITY_REPORTS) < written(CLEAR_SCREEN));
     }
 }
 
@@ -776,6 +780,7 @@ fn check_query_cleanup(error: ErrorKind, reconnect: bool, quit: bool) {
                     warp_pane_metadata: false,
                     warp_terminal_state: 0,
                     signal_quit: true,
+                    window_visibility: false,
                     update_protocol: 0,
                     server_version: String::new(),
                     server_host: String::new(),
@@ -910,6 +915,7 @@ fn render_negotiation_advertisements_preserve_ordinary_ansi() {
                 warp_pane_metadata: false,
                 warp_terminal_state: 0,
                 signal_quit: true,
+                window_visibility: false,
                 update_protocol: 0,
                 server_version: String::new(),
                 server_host: String::new(),

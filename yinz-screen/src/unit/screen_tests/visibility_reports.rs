@@ -121,6 +121,11 @@ impl Fixture {
         self.settle();
     }
 
+    fn show_window(&mut self, client: ClientId, visible: bool) {
+        self.screen.set_window_visibility(client, visible);
+        self.settle();
+    }
+
     fn tab(&mut self) -> &mut crate::tab::Tab {
         self.screen.core.tabs.get_mut(&TabId::new(0)).unwrap()
     }
@@ -255,6 +260,133 @@ fn visibility_reports_count_watchers_even_after_the_followed_client_left() {
     assert_eq!(fixture.query(2), HIDDEN);
     fixture.screen.remove_watcher_client(WATCHER);
     assert_eq!(fixture.settled(1), HIDDEN);
+}
+
+#[test]
+fn visibility_reports_follow_the_only_clients_window() {
+    let mut fixture = fixture();
+    fixture.feed(1, b"\x1b[?2033h");
+    fixture.show_window(FIRST, false);
+    assert_eq!(fixture.settled(1), HIDDEN);
+    assert_eq!(fixture.query(1), HIDDEN);
+    fixture.show_window(FIRST, true);
+    assert_eq!(fixture.settled(1), VISIBLE);
+
+    fixture.show_window(FIRST, false);
+    fixture.wait(SETTLE_TIME / 2);
+    fixture.show_window(FIRST, true);
+    assert_eq!(fixture.settled(1), "", "it was hidden only for a moment");
+}
+
+#[test]
+fn visibility_reports_need_every_window_on_a_pane_to_be_hidden() {
+    let mut fixture = fixture();
+    fixture.feed(1, b"\x1b[?2033h");
+    fixture.screen.add_client(SECOND).unwrap();
+    fixture.show_tab(1, SECOND);
+    fixture.show_window(FIRST, false);
+    assert_eq!(fixture.settled(1), "", "the second client still shows it");
+    fixture.show_tab(2, SECOND);
+    assert_eq!(fixture.settled(1), HIDDEN);
+    assert_eq!(fixture.query(2), VISIBLE);
+    fixture.show_tab(1, SECOND);
+    assert_eq!(fixture.settled(1), VISIBLE);
+    fixture.screen.remove_client(SECOND).unwrap();
+    assert_eq!(fixture.settled(1), HIDDEN, "only the hidden window is left");
+}
+
+#[test]
+fn visibility_reports_forget_the_window_of_a_client_that_left() {
+    let mut fixture = fixture();
+    fixture.feed(1, b"\x1b[?2033h");
+    fixture.show_window(FIRST, false);
+    assert_eq!(fixture.settled(1), HIDDEN);
+    fixture.screen.remove_client(FIRST).unwrap();
+    assert_eq!(fixture.settled(1), "");
+    // Another client with the same id has said nothing about its window.
+    fixture.screen.add_client(FIRST).unwrap();
+    fixture.show_tab(1, FIRST);
+    assert_eq!(fixture.settled(1), VISIBLE);
+}
+
+#[test]
+fn visibility_reports_ignore_the_window_of_a_retired_attachment() {
+    use yinz_types::render_negotiation::AttachmentGeneration;
+    let mut fixture = fixture();
+    let attachment = ClientId::for_attachment(2, AttachmentGeneration([1; 16]));
+    let attachments = fixture.screen.core.bus.senders.session.clone();
+    attachments.register_attachment(attachment);
+    // The report can come before the client has a tab.
+    fixture.show_window(attachment, false);
+    fixture.feed(1, b"\x1b[?2033h");
+    fixture.screen.add_client(attachment).unwrap();
+    fixture.show_tab(1, attachment);
+    fixture.screen.remove_client(FIRST).unwrap();
+    assert_eq!(fixture.settled(1), HIDDEN);
+
+    fixture.screen.remove_client(attachment).unwrap();
+    attachments.retire_attachment(attachment);
+    fixture.show_window(attachment, false);
+    assert!(fixture.screen.visibility.hidden_windows.is_empty());
+}
+
+#[test]
+fn visibility_reports_count_a_followed_tab_while_a_watchers_window_is_visible() {
+    let mut fixture = fixture();
+    fixture.feed(1, b"\x1b[?2033h");
+    fixture.screen.set_followed_client(FIRST).unwrap();
+    fixture.screen.add_watcher_client(WATCHER).unwrap();
+    fixture.show_window(FIRST, false);
+    assert_eq!(fixture.settled(1), "", "the watcher sees the same tab");
+    fixture.show_window(WATCHER, false);
+    assert_eq!(fixture.settled(1), HIDDEN);
+    fixture.show_window(WATCHER, true);
+    assert_eq!(fixture.settled(1), VISIBLE);
+    fixture.show_window(WATCHER, false);
+    assert_eq!(fixture.settled(1), HIDDEN);
+    fixture.screen.remove_watcher_client(WATCHER);
+    fixture.screen.add_watcher_client(WATCHER).unwrap();
+    assert_eq!(fixture.settled(1), VISIBLE, "a new watcher starts visible");
+}
+
+/// A hidden page stops reading, so its view runs out. That of another browser on the pane does not.
+#[test]
+fn visibility_reports_count_a_visible_browser_beside_a_hidden_one() {
+    const HIDDEN_PAGE: ClientId = ClientId::new(8);
+    const VISIBLE_PAGE: ClientId = ClientId::new(9);
+    let (screen, messages, pty) = setup("codex");
+    let (_, to_screen) = channels::unbounded();
+    let mut fixture = Fixture {
+        screen,
+        pty,
+        to_screen,
+        now: Instant::now(),
+    };
+    report(&mut fixture.screen, hook("SessionStart"));
+    fixture.feed(7, b"\x1b[?2033h");
+    fixture.screen.remove_client(CLIENT).unwrap();
+    assert_eq!(fixture.settled(7), HIDDEN);
+
+    let read = |fixture: &mut Fixture, page| {
+        fixture.screen.agent_control_at(
+            guarded_codex_terminal(WebAgentAction::Terminal { after: None }),
+            Reply::Client(page),
+            fixture.now,
+        );
+        fixture.settle();
+        assert!(replies(&messages, page).pop().unwrap().terminal.is_some());
+    };
+    read(&mut fixture, HIDDEN_PAGE);
+    read(&mut fixture, VISIBLE_PAGE);
+    assert_eq!(fixture.read(7), VISIBLE);
+    for _ in 0..4 {
+        fixture.wait(WEB_TERMINAL_VIEW_TIME / 2);
+        read(&mut fixture, VISIBLE_PAGE);
+        fixture.wait(SETTLE_TIME);
+        assert_eq!(fixture.read(7), "");
+    }
+    fixture.wait(WEB_TERMINAL_VIEW_TIME);
+    assert_eq!(fixture.settled(7), HIDDEN, "neither page reads any more");
 }
 
 #[test]

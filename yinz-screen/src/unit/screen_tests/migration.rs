@@ -1632,6 +1632,7 @@ fn readopt_with_attached_clients(mirrored: bool, clients: [(ClientId, usize, Inp
         ScreenInstruction::HostTerminalFocusChanged(resized, false),
         ScreenInstruction::RequestRepaint(resized),
         ScreenInstruction::HostTerminalParked(clients[1].0, true),
+        ScreenInstruction::WindowVisibility(resized, false),
         ScreenInstruction::SwitchTabNext(resized, None),
     ] {
         assert!(screen.defer_for_migration(report).is_none());
@@ -1742,6 +1743,7 @@ fn readopt_with_attached_clients(mirrored: bool, clients: [(ClientId, usize, Inp
             "HostTerminalFocusChanged",
             "RequestRepaint",
             "HostTerminalParked",
+            "WindowVisibility",
             "RecomputeTabSize"
         ]
     );

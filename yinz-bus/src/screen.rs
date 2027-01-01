@@ -502,6 +502,8 @@ pub enum ScreenInstruction {
     QuicStats(ClientId, yinz_types::tab_bar::QuicStats),
     /// The pointer is no longer over the client's window.
     PointerLeft(ClientId),
+    /// Whether the client's or watcher's window is on screen.
+    WindowVisibility(ClientId, bool),
     TerminalBackgroundColor(ClientId, String),
     TerminalForegroundColor(ClientId, String),
     TerminalColorRegisters(ClientId, Vec<(usize, String)>),

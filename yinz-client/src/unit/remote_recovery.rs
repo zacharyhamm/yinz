@@ -391,6 +391,7 @@ fn queued_stale_frames_and_session_switches_do_not_affect_the_replacement() {
             1,
             Box::new(ClientInstruction::Connected {
                 signal_quit: false,
+                window_visibility: false,
                 update_protocol: 0,
                 server_version: "replacement-build".into(),
                 server_host: "replacement-host".into(),
@@ -400,6 +401,7 @@ fn queued_stale_frames_and_session_switches_do_not_affect_the_replacement() {
             0,
             Box::new(ClientInstruction::Connected {
                 signal_quit: true,
+                window_visibility: false,
                 update_protocol: 0,
                 server_version: "stale-build".into(),
                 server_host: "stale-host".into(),
@@ -461,6 +463,7 @@ fn queued_stale_frames_and_session_switches_do_not_affect_the_replacement() {
     let signal_quit_supported = Arc::new(AtomicBool::new(true));
     let outcome = ClientLoop {
         signal_quit_supported: signal_quit_supported.clone(),
+        window_visibility: Default::default(),
         sessions: &mut sessions,
         recovery: &mut Some(recovery),
         send_client_instructions: Some(&tx),
@@ -972,4 +975,166 @@ fn recovery_reattaches_with_over_ssh_set() {
         (assets.over_ssh, assets.over_quic),
         (Some(true), Some(false))
     );
+}
+
+/// Run the client loop over `instructions`, and return what it wrote and sent about the window.
+fn window_visibility_of(mut instructions: Vec<crate::ClientInstruction>) -> (String, Vec<bool>) {
+    instructions.push(crate::ClientInstruction::Exit(
+        yinz_ipc::ipc::ExitReason::Normal,
+    ));
+    let os = crate::test_support::FakeClientOsApi::new().capturing_stdout();
+    run_window_visibility(&os, None, crate::test_support::test_paths(), instructions)
+}
+
+fn run_window_visibility(
+    os: &crate::test_support::FakeClientOsApi,
+    mut recovery: Option<Recovery>,
+    paths: Arc<yinz_runtime::RuntimePaths>,
+    instructions: Vec<crate::ClientInstruction>,
+) -> (String, Vec<bool>) {
+    use crate::{
+        client_loop::ClientLoop, nested_reannounce::NestedReannounce, render_budget::RenderBudget,
+        stdin_ansi_parser::StdinAnsiParser, terminal_escapes::ClientTeardown,
+    };
+    use yinz_runtime::channels::{self, SenderWithContext};
+    let (tx, rx) = channels::unbounded();
+    let tx = SenderWithContext::new(tx);
+    for instruction in instructions {
+        tx.send(instruction).unwrap();
+    }
+    let (input_tx, _input_rx) = crate::input_handler::input_control_channel();
+    let nested = NestedReannounce::spawn(Box::new(os.clone()), "visibility-test".into());
+    nested.stop();
+    let args = Default::default();
+    let mut config = Default::default();
+    let outcome = ClientLoop {
+        signal_quit_supported: Default::default(),
+        window_visibility: Default::default(),
+        sessions: &mut session_switch::Sessions::new(
+            paths,
+            None,
+            "target".into(),
+            &args,
+            &mut config,
+        ),
+        recovery: &mut recovery,
+        send_client_instructions: Some(&tx),
+        remote_host: None,
+        os_input: os,
+        command_is_executing: &mut CommandIsExecuting::new(),
+        stdin_ansi_parser: &Arc::new(Mutex::new(StdinAnsiParser::new())),
+        send_input_control: &input_tx,
+        nested_reannounce: &nested,
+        teardown: ClientTeardown::new(24, false),
+        synchronised_output: None,
+        render_budget: &Arc::new(RenderBudget::new(100)),
+        startup_started: Instant::now(),
+        splash: None,
+        screensaver: None,
+    }
+    .run(&rx);
+    assert_eq!(outcome.exit_status, 0);
+    let sent = os
+        .sent_messages()
+        .iter()
+        .filter_map(|message| match message {
+            ClientToServerMsg::WindowVisibility { visible } => Some(*visible),
+            _ => None,
+        })
+        .collect();
+    (String::from_utf8(os.stdout_bytes()).unwrap(), sent)
+}
+
+fn advertised(window_visibility: bool) -> yinz_ipc::ipc::ServerToClientMsg {
+    yinz_ipc::ipc::ServerToClientMsg::Connected {
+        native_render_revision: None,
+        warp_companions: false,
+        warp_held_terminals: false,
+        warp_agent_tracking: false,
+        warp_pane_metadata: false,
+        warp_terminal_state: 0,
+        signal_quit: true,
+        window_visibility,
+        update_protocol: 0,
+        server_version: String::new(),
+        server_host: String::new(),
+    }
+}
+
+fn connected(window_visibility: bool) -> crate::ClientInstruction {
+    advertised(window_visibility).into()
+}
+
+#[test]
+fn window_visibility_is_asked_only_of_a_terminal_that_knows_it() {
+    use crate::ClientInstruction::SetVisibilityReports;
+    for (supported, written) in [(true, "\x1b[?2033h\x1b[?998n"), (false, "")] {
+        let (output, sent) = window_visibility_of(vec![SetVisibilityReports(supported)]);
+        assert_eq!(output, written);
+        assert!(sent.is_empty(), "nothing is known yet: {sent:?}");
+    }
+}
+
+#[test]
+fn window_visibility_reaches_only_servers_that_accept_it() {
+    use crate::ClientInstruction::SetWindowVisibility;
+    let hidden = || SetWindowVisibility(false);
+    let shown = || SetWindowVisibility(true);
+    for (instructions, expected) in [
+        (vec![hidden(), shown()], vec![]),
+        (vec![connected(false), hidden(), shown()], vec![]),
+        // The terminal can answer before the server.
+        (vec![hidden(), connected(true)], vec![false]),
+        (
+            vec![connected(true), hidden(), hidden(), shown()],
+            vec![false, true],
+        ),
+        // Each new connection hears the state again.
+        (
+            vec![connected(true), hidden(), connected(true)],
+            vec![false, false],
+        ),
+        (vec![connected(true), connected(false), hidden()], vec![]),
+    ] {
+        let what = format!("{instructions:?}");
+        assert_eq!(window_visibility_of(instructions).1, expected, "{what}");
+    }
+}
+
+#[test]
+fn window_visibility_is_sent_again_to_a_replacement_connection() {
+    use crate::ClientInstruction::{FromServer, SetWindowVisibility};
+    let fixture = crate::session_switch::tests::SwitchFixture::new();
+    let server = fixture.serve(true);
+    let mut recovery = Recovery::new(
+        "host".into(),
+        CommandIsExecuting::new(),
+        &fixture.config().config,
+        &Default::default(),
+    );
+    recovery.rendered = true;
+    recovery.control.lost(0, "EOF".into());
+    recovery.control.reader_drained(0);
+    let os = crate::test_support::FakeClientOsApi::new().capturing_stdout();
+    // The replacement's router reads these. The first is from a build that takes no state.
+    for message in [
+        advertised(false),
+        advertised(true),
+        yinz_ipc::ipc::ServerToClientMsg::Exit {
+            exit_reason: yinz_ipc::ipc::ExitReason::Normal,
+        },
+    ] {
+        os.queue_from_server(message);
+    }
+    let (_, sent) = run_window_visibility(
+        &os,
+        Some(recovery),
+        fixture.paths.clone(),
+        vec![
+            FromServer(0, Box::new(connected(true))),
+            SetWindowVisibility(false),
+        ],
+    );
+    server.join().unwrap();
+    assert_eq!(sent, [false, false]);
 }

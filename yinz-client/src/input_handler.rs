@@ -552,6 +552,22 @@ impl InputHandler {
                     .context("failed to forward the synchronized-output answer")
                     .non_fatal();
             },
+            // The client loop turns the reports on and owns what they say: it knows whether the
+            // server of each connection can be told.
+            AnsiStdinInstruction::VisibilityReportsSupport(supported) => {
+                self.send_client_instructions
+                    .send(ClientInstruction::SetVisibilityReports(supported))
+                    .to_anyhow()
+                    .context("failed to forward the visibility-report answer")
+                    .non_fatal();
+            },
+            AnsiStdinInstruction::WindowVisibility(visible) => {
+                self.send_client_instructions
+                    .send(ClientInstruction::SetWindowVisibility(visible))
+                    .to_anyhow()
+                    .context("failed to forward the window's visibility")
+                    .non_fatal();
+            },
             AnsiStdinInstruction::HostTerminalThemeChanged(mode) => {
                 self.os_input
                     .send_to_server(ClientToServerMsg::HostTerminalThemeChanged { mode });

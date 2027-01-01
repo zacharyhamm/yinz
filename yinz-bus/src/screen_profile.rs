@@ -371,6 +371,7 @@ impl ScreenInstruction {
             | I::PredictiveEcho(client, _)
             | I::QuicStats(client, _)
             | I::PointerLeft(client)
+            | I::WindowVisibility(client, _)
             | I::TerminalBackgroundColor(client, _)
             | I::TerminalForegroundColor(client, _)
             | I::TerminalColorRegisters(client, _)

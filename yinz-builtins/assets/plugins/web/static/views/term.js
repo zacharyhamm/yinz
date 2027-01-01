@@ -61,6 +61,17 @@ export function decodeBinaryFrame(buffer, admission) {
   return message;
 }
 
+/**
+ * Reads until `apply` wants no more. A page that was hidden meanwhile stops at the frame it has:
+ * every read tells the pane's program that somebody watches it. The next read resumes there.
+ */
+export async function readFrames({ read, apply, isHidden }) {
+  for (;;) {
+    const result = await read();
+    if (!await apply(result) || isHidden()) return result;
+  }
+}
+
 const pollCodes = new Set([4400, 4403, 4429]);
 const retryCodes = new Set([1001, 1013]);
 const maxRetryMs = 30000;
@@ -279,19 +290,24 @@ export function TermPanel({ env, target, onTargetGone, desktop = false, wide = d
     key: 'term', intervalMs: env.config.poll.screen_ms, env, enabled: polling,
     run: async ({ signal }) => {
       const active = session.current;
-      for (;;) {
-        const after = active.cursor;
-        const r = await env.api.post('/api/agent/term', { agent: target, ...(after && { after }) }, { signal });
-        if (signal.aborted || session.current !== active) return r;
-        const response = r.data?.response;
-        const frame = response?.terminal;
-        if (!r.ok || response?.outcome !== 'ok' || !frame) {
-          active.pause();
-          if (r.status === 409 || response?.outcome === 'target_changed') active.targetGone();
-          return r;
-        }
-        if (await active.apply(frame, () => !signal.aborted && session.current === active) !== 'more') return r;
-      }
+      return readFrames({
+        isHidden: env.visibility.isHidden,
+        read: () => {
+          const after = active.cursor;
+          return env.api.post('/api/agent/term', { agent: target, ...(after && { after }) }, { signal });
+        },
+        apply: async (r) => {
+          if (signal.aborted || session.current !== active) return false;
+          const response = r.data?.response;
+          const frame = response?.terminal;
+          if (!r.ok || response?.outcome !== 'ok' || !frame) {
+            active.pause();
+            if (r.status === 409 || response?.outcome === 'target_changed') active.targetGone();
+            return false;
+          }
+          return await active.apply(frame, () => !signal.aborted && session.current === active) === 'more';
+        },
+      });
     },
   });
   const refreshRef = useRef(refresh);

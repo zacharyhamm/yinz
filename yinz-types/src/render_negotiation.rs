@@ -49,6 +49,9 @@ pub const NAVIGATION: u32 = 1 << 18;
 /// The window reserves Ctrl+wheel for text sizing even without pane grids. Omit it
 /// from pane resize hints.
 pub const CTRL_WHEEL_TEXT_SIZE: u32 = 1 << 19;
+/// The server accepts `ClientToServerMsg::WindowVisibility` from a native window. It marks no frame
+/// content.
+pub const WINDOW_VISIBILITY: u32 = 1 << 20;
 pub const INLINE: u32 = 1;
 pub const SHARED: u32 = 2;
 /// Portable Kitty images split into ACK-paced transfer chunks. Selected only with Kitty,
@@ -63,7 +66,8 @@ const PRODUCED: u32 = LEGACY
     | PANE_ASSOCIATIONS
     | DISPLAY_CUTOUT
     | DISPLAY_CUTOUT_ROWS
-    | POINTER_LEAVE;
+    | POINTER_LEAVE
+    | WINDOW_VISIBILITY;
 const READABLE: u32 = PRODUCED
     | PANE_GRIDS
     | COMPACT_TAB_BAR

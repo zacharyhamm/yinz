@@ -29,24 +29,48 @@ pub(super) struct VisibilityController {
     awaited_clients: HashSet<ClientId>,
     /// Set once the session runs again.
     awaited_until: Option<Instant>,
+    /// Clients and watchers whose window is hidden or minimized. One that never said so, because
+    /// it or its terminal cannot tell, counts as visible.
+    pub(super) hidden_windows: HashSet<ClientId>,
 }
 
 impl Screen {
-    /// The panes that at least one attached client, watcher or browser shows. Every client's window
-    /// is taken to be on screen.
+    /// The panes that at least one browser, or attached client or watcher with a visible window,
+    /// shows.
     pub(super) fn pane_ids_in_sight(&self) -> HashSet<PaneId> {
+        let hidden = &self.visibility.hidden_windows;
+        // Watchers see the tab of the client they follow, whether or not that client does.
+        let is_watched = self
+            .core
+            .watcher_clients
+            .keys()
+            .any(|watcher| !hidden.contains(watcher));
         let tabs: HashSet<TabId> = self
             .core
             .active_tab_ids
-            .values()
-            .copied()
-            .chain(self.watched_tab_id())
+            .iter()
+            .filter(|(client, _)| !hidden.contains(client))
+            .map(|(_, tab)| *tab)
+            .chain(self.watched_tab_id().filter(|_| is_watched))
             .collect();
         tabs.iter()
             .filter_map(|id| self.core.tabs.get(id))
             .flat_map(Tab::pane_ids_in_sight)
             .chain(self.agents.web_terminal_viewed_panes())
             .collect()
+    }
+
+    /// A report can come before the client has a tab, but not after it left: ids are reused.
+    pub(super) fn set_window_visibility(&mut self, client: ClientId, visible: bool) {
+        if visible {
+            self.visibility.hidden_windows.remove(&client);
+        } else if self.core.bus.senders.session.owns_attachment(client) {
+            self.visibility.hidden_windows.insert(client);
+        }
+    }
+
+    pub(super) fn forget_window_visibility(&mut self, client: ClientId) {
+        self.visibility.hidden_windows.remove(&client);
     }
 
     fn viewers_may_be_missing(&self) -> bool {

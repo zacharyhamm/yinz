@@ -224,6 +224,7 @@ fn the_client_loop_releases_render_pressure_on_delivery_and_terminal_failure() {
             let (input_sender, _input_receiver) = crate::input_handler::input_control_channel();
             let outcome = ClientLoop {
                 signal_quit_supported: Default::default(),
+                window_visibility: Default::default(),
                 recovery: &mut None,
                 send_client_instructions: None,
                 sessions: &mut crate::session_switch::Sessions::new(

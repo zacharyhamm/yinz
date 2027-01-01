@@ -15,7 +15,8 @@ fn render_negotiation_intersects_versions_features_and_media() {
                 | SCROLL
                 | DISPLAY_CUTOUT
                 | DISPLAY_CUTOUT_ROWS
-                | POINTER_LEAVE,
+                | POINTER_LEAVE
+                | WINDOW_VISIBILITY,
             media: INLINE | CHUNKED,
             ..Agreement::default()
         }
@@ -43,6 +44,12 @@ fn render_negotiation_intersects_versions_features_and_media() {
         .unwrap();
     assert_eq!(no_leave.features & POINTER_LEAVE, 0);
     assert!(offer.accepts(&no_leave, None));
+    // One that cannot decode the state of the window is never sent it.
+    let no_visibility = offer
+        .intersect(&[4], READABLE & !WINDOW_VISIBILITY, None, true)
+        .unwrap();
+    assert_eq!(no_visibility.features & WINDOW_VISIBILITY, 0);
+    assert!(offer.accepts(&no_visibility, None));
     // Tall tabs need pane grids, which say where the groups are.
     let tall = |features| {
         let mut offer = offer.clone();

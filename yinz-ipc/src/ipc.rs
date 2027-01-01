@@ -231,6 +231,13 @@ pub enum ClientToServerMsg {
     /// The pointer is no longer over this window, so nothing in it is hovered. Sent only to servers
     /// that select `render_negotiation::POINTER_LEAVE`.
     PointerLeft,
+    /// Whether this client's window is on screen, as far as its host terminal or window system
+    /// says. A client that never sends it counts as visible. Sent only to servers that set
+    /// `ServerToClientMsg::Connected::window_visibility` or, from a native window, select
+    /// `render_negotiation::WINDOW_VISIBILITY`.
+    WindowVisibility {
+        visible: bool,
+    },
     BackgroundColor {
         color: String,
     },
@@ -428,6 +435,9 @@ pub enum ServerToClientMsg {
         warp_terminal_state: u32,
         #[serde(default)]
         signal_quit: bool,
+        /// The server accepts `ClientToServerMsg::WindowVisibility` on this connection.
+        #[serde(default)]
+        window_visibility: bool,
         #[serde(default)]
         update_protocol: u32,
         #[serde(default)]

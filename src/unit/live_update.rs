@@ -28,6 +28,7 @@ fn reply_to_session_probe(stream: interprocess::local_socket::Stream, protocol: 
             warp_pane_metadata: false,
             warp_terminal_state: 0,
             signal_quit: false,
+            window_visibility: false,
             update_protocol: protocol,
             server_version: String::new(),
             server_host: String::new(),

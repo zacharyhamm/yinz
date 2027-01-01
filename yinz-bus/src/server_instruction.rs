@@ -197,6 +197,13 @@ pub enum ServerInstruction {
         client_id: ClientId,
         supported: bool,
     },
+    /// Whether the client's or watcher's window is on screen, ordered like
+    /// `KittyGraphicsSupport`: a client reports it as soon as the server advertises support,
+    /// which is before the screen knows the client.
+    WindowVisibility {
+        client_id: ClientId,
+        visible: bool,
+    },
     /// Whether this client's host terminal presents each frame atomically (DECSET 2026).
     ///
     /// It comes the long way round, through this loop rather than straight from the router to

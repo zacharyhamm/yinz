@@ -1,7 +1,7 @@
 use crate::terminal_escapes::{
-    ClientTeardown, DISABLE_FOCUS_REPORTING, ENABLE_FOCUS_REPORTING, END_SYNCHRONIZED_OUTPUT,
-    ENTER_KITTY_KEYBOARD_MODE, ENTER_KITTY_KEYBOARD_MODE_WITH_MODIFIERS, EXIT_ALTERNATE_SCREEN,
-    EXIT_KITTY_KEYBOARD_MODE,
+    ClientTeardown, DISABLE_FOCUS_REPORTING, DISABLE_VISIBILITY_REPORTS, ENABLE_FOCUS_REPORTING,
+    END_SYNCHRONIZED_OUTPUT, ENTER_KITTY_KEYBOARD_MODE, ENTER_KITTY_KEYBOARD_MODE_WITH_MODIFIERS,
+    EXIT_ALTERNATE_SCREEN, EXIT_KITTY_KEYBOARD_MODE,
 };
 
 #[test]
@@ -12,6 +12,7 @@ fn the_restore_sequences_unwind_everything_the_client_pushed() {
         END_SYNCHRONIZED_OUTPUT,
         crate::os_input_output::DISABLE_MOUSE_SUPPORT,
         DISABLE_FOCUS_REPORTING,
+        DISABLE_VISIBILITY_REPORTS,
         EXIT_ALTERNATE_SCREEN,
     ] {
         assert!(
@@ -120,7 +121,8 @@ fn the_focus_reporting_sequences_are_the_decset_1004_pair() {
 mod claiming_the_terminal {
     use crate::os_input_output::{StdioAccess, TtyControl, DISABLE_MOUSE_SUPPORT};
     use crate::terminal_escapes::{
-        claim_terminal, ClientTeardown, END_SYNCHRONIZED_OUTPUT, QUERY_HOST_THEME,
+        claim_terminal, ClientTeardown, DISABLE_VISIBILITY_REPORTS, END_SYNCHRONIZED_OUTPUT,
+        QUERY_HOST_THEME,
     };
     use std::io::{self, Write};
     use std::sync::{atomic::AtomicU8, Arc, Mutex};
@@ -208,12 +210,13 @@ mod claiming_the_terminal {
                 terminal.events().push(Event::Report);
             });
             let events = terminal.events();
-            assert!(matches!(&events[0], Event::Wrote(s) if s.contains(DISABLE_MOUSE_SUPPORT)));
+            assert_eq!(events[0], Event::Wrote(DISABLE_VISIBILITY_REPORTS.into()));
+            assert!(matches!(&events[1], Event::Wrote(s) if s.contains(DISABLE_MOUSE_SUPPORT)));
             if failure.is_some() {
-                assert_eq!(&events[1..], &[Event::Flushed, Event::RawModeOff]);
+                assert_eq!(&events[2..], &[Event::Flushed, Event::RawModeOff]);
             } else {
                 assert_eq!(
-                    &events[1..],
+                    &events[2..],
                     &[Event::Flushed, Event::RawModeOff, Event::Report]
                 );
             }
@@ -237,6 +240,11 @@ mod claiming_the_terminal {
         assert!(
             released.ends_with(&format!("{END_SYNCHRONIZED_OUTPUT}{DISABLE_MOUSE_SUPPORT}")),
             "got: {:?}",
+            *events
+        );
+        assert!(
+            released.contains(DISABLE_VISIBILITY_REPORTS),
+            "a report after raw mode would be echoed to the shell, got: {:?}",
             *events
         );
         assert_eq!(&events[1..3], &[Event::Flushed, Event::RawModeOff]);

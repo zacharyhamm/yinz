@@ -737,6 +737,12 @@ fn visibility_reports_reach_programs_in_an_idle_session() {
     });
     expect("report after the tab came back", VISIBLE);
 
+    // As the client's terminal reports its own window.
+    yinz.send_stdin(HIDDEN);
+    expect("report after the client's window was hidden", HIDDEN);
+    yinz.send_stdin(VISIBLE);
+    expect("report after the client's window came back", VISIBLE);
+
     yinz.detach_main_client();
     expect("report after the last client left", HIDDEN);
 

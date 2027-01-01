@@ -811,6 +811,7 @@ fn kitty_probe_routing_preserves_client_lifecycle_order() {
             ClientToServerMsg::KittyGraphicsSupport { supported: false },
             ClientToServerMsg::KittyGraphicsSupport { supported: true },
             ClientToServerMsg::KittyKeyboardSupport { supported: true },
+            ClientToServerMsg::WindowVisibility { visible: false },
             ClientToServerMsg::ClientExited,
         ] {
             sender.send_client_msg(message).unwrap();
@@ -854,6 +855,10 @@ fn kitty_probe_routing_preserves_client_lifecycle_order() {
                     ServerInstruction::KittyKeyboardSupport {
                         client_id: CLIENT_1,
                         supported: true
+                    },
+                    ServerInstruction::WindowVisibility {
+                        client_id: CLIENT_1,
+                        visible: false
                     },
                     ServerInstruction::RemoveClient(CLIENT_1),
                 ]
@@ -1047,6 +1052,9 @@ fn assert_watcher_exit(message: ClientToServerMsg) {
     sender
         .send_client_msg(ClientToServerMsg::SixelSupport { supported: true })
         .unwrap();
+    sender
+        .send_client_msg(ClientToServerMsg::WindowVisibility { visible: false })
+        .unwrap();
     sender.send_client_msg(message).unwrap();
     // An ignored exit request must fail the assertions without hanging the test.
     sender
@@ -1074,6 +1082,8 @@ fn assert_watcher_exit(message: ClientToServerMsg) {
     assert_eq!(
         os.server_to_client_messages.get().get(&watcher),
         Some(&vec![
+            // One for each of the two reports.
+            ServerToClientMsg::UnblockInputThread,
             ServerToClientMsg::UnblockInputThread,
             ServerToClientMsg::Exit {
                 exit_reason: ExitReason::Normal
@@ -1086,7 +1096,10 @@ fn assert_watcher_exit(message: ClientToServerMsg) {
         .map(|(instruction, _)| instruction)
         .collect();
     assert!(
-        matches!(instructions.as_slice(), [ServerInstruction::RemoveClient(id)] if *id == watcher),
+        matches!(instructions.as_slice(), [
+            ServerInstruction::WindowVisibility { client_id, visible: false },
+            ServerInstruction::RemoveClient(id),
+        ] if *client_id == watcher && *id == watcher),
         "{instructions:?}"
     );
     let screen: Vec<_> = threads
@@ -1410,6 +1423,7 @@ fn attachment_generation_refusal_and_replacement_have_independent_frame_one() {
                     warp_pane_metadata: false,
                     warp_terminal_state: 0,
                     signal_quit: false,
+                    window_visibility: false,
                     update_protocol: 0,
                     server_version: String::new(),
                     server_host: String::new(),
@@ -1838,6 +1852,7 @@ fn compact_pane_text_size_is_routed_in_order_under_an_agreement() {
                 warp_pane_metadata: false,
                 warp_terminal_state: 0,
                 signal_quit: false,
+                window_visibility: false,
                 update_protocol: 0,
                 server_version: String::new(),
                 server_host: String::new(),
