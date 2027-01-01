@@ -177,15 +177,20 @@ Unknown kinds, invalid selection and late or absent Ready fail startup.
 The diagnostic gives the offered and selected versions, using unknown
 for unreadable fields.
 
-Hello and Ready always use JSON. For a JSON-only runner, omit
-`yinz-postcard/1` as in the [walkthrough](#runner-walkthrough). Expect
-JSON Initialize next. No binary dependency or environment setting is needed.
+Hello and Ready always use JSON. To use JSON across host versions, omit
+both `yinz-postcard/1` and `yinz-postcard-messages/1` from Ready as in the
+[walkthrough](#runner-walkthrough). Expect JSON Initialize next.
+No binary dependency or environment setting is needed.
 
 Advertise both `yinz-postcard/1` and `yinz-postcard-messages/1` to receive
 [PostcardMessages](PLUGIN_POSTCARD.md#independent-message-selection).
-Released hosts check the first capability before the second. If either
-is missing, expect JSON Initialize. Each pipe selects independent revisions
-for individual events, commands, results and errors. Expect JSON Initialize
+Current hosts send JSON Initialize if either capability is missing.
+Released hosts check the first capability before the second. If you
+advertise only `yinz-postcard/1`, older releases may send a family offer
+(`PostcardOffer`) and wait for a reply.
+
+Each pipe selects independent revisions for individual events, commands,
+results and errors. Expect JSON Initialize
 for a shared parent advertising `pipe` and all its workers, which can reply to named commands.
 Also accept JSON Initialize from older hosts and hosts forcing JSON.
 Reply to an offer with PostcardSelection or a valid
@@ -382,7 +387,7 @@ fails startup and identifies the plugin, runner and capability.
 | `describe` | Confirm the effective pane declaration |
 | `describe-names` | Confirm the manifest worker list |
 | `agent-provider-fields/1` | Read environment templates, command declarations and mid-turn input settings in JSON [provider lists](#agent-provider-metadata) |
-| `yinz-postcard/1` | Required for Postcard negotiation. On its own this keeps the runner on JSON |
+| `yinz-postcard/1` | Required for Postcard negotiation. Alone, it selects JSON on current hosts and may trigger a family offer on older hosts |
 | `yinz-postcard-messages/1` | With `yinz-postcard/1`, accept individual message negotiation |
 
 ## Runners

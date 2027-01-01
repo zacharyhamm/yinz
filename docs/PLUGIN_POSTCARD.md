@@ -55,9 +55,10 @@ codec midstream or replay a command with an unknown outcome.
 
 The Rust SDK advertises both `yinz-postcard/1` and
 `yinz-postcard-messages/1` in Ready by default. Released hosts check
-the first capability before the second. The host sends `PostcardMessages`
-only when both are present. A runner advertising only `yinz-postcard/1`
-receives a JSON Initialize and continues on JSON v1.
+the first capability before the second. Across host versions, advertise
+both for individual messages (`PostcardMessages`) or omit both for JSON v1.
+With only `yinz-postcard/1`, current hosts send JSON Initialize, but older
+releases may send a family offer (`PostcardOffer`) and wait for a reply.
 
 Allow up to 1,536 revisions and 262,144 bytes per control payload. The opening object
 key must fit in the first 65,536 bytes, including whitespace. Check it
@@ -475,7 +476,7 @@ disposable source archive under `target/`. Allow time for a cold build.
 
 ```sh
 cargo x plugin-schema --check
-cargo x test -- -p yinz-plugin-protocol -E 'test(postcard_inventory) + test(plugin_schema_is_current)' --no-tests fail
+cargo x test -- -p yinz-plugin-protocol -E 'test(postcard_inventory) + test(plugin_schema_is_current) + test(postcard_sdk_accepts_published_message_offer)' --no-tests fail
 cargo x test -- -p yinz-plugin-host -p yinz-plugin-protocol -p yinz --no-capture -E 'test(postcard_mixed_release)' --no-tests fail
 cargo x test -- -p yinz-plugin-host -p yinz-plugin-protocol --no-capture -E 'test(postcard_binary_peers)' --no-tests fail
 ```
