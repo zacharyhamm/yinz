@@ -239,7 +239,7 @@ struct PausedThreads {
     screen_receiver: Receiver<(ScreenInstruction, ErrorContext)>,
     plugin_receiver: Receiver<(PluginInstruction, ErrorContext)>,
     server_receiver: Receiver<(ServerInstruction, ErrorContext)>,
-    _pty_receiver: Receiver<(PtyInstruction, ErrorContext)>,
+    pty_receiver: Receiver<(PtyInstruction, ErrorContext)>,
     _pty_writer_receiver: Receiver<(PtyWriteInstruction, ErrorContext)>,
     _background_jobs_receiver: Receiver<(BackgroundJob, ErrorContext)>,
 }
@@ -303,7 +303,7 @@ fn paused_session() -> (SessionMetaData, PausedThreads) {
         screen_receiver,
         plugin_receiver,
         server_receiver,
-        _pty_receiver: pty_receiver,
+        pty_receiver,
         _pty_writer_receiver: pty_writer_receiver,
         _background_jobs_receiver: background_jobs_receiver,
     };
@@ -3700,6 +3700,90 @@ fn only_input_from_a_window_completes_once_it_is_queued() {
             "{what}: {completions:?}"
         );
     }
+}
+
+#[test]
+fn failed_pane_binding_notifies_once_and_skips_only_its_remaining_non_mode_actions() {
+    use yinz_config::config::Config;
+
+    let (mut session, threads) = paused_session();
+    let config = Config::from_kdl(
+        r#"keybinds { normal { bind "Alt d" { NewPane "Right"; WriteChars "pwd"; SwitchToMode "Normal"; }; }; }"#,
+        Some(Config::from_default_assets().unwrap()),
+    )
+    .unwrap();
+    session
+        .session_configuration
+        .set_client_runtime_configuration(CLIENT_1, config);
+    session
+        .current_input_modes
+        .insert(CLIENT_1, InputMode::Normal);
+    let senders = session.senders.clone();
+    let screen = thread::spawn(move || {
+        let (mut notices, mut writes) = (vec![], vec![]);
+        loop {
+            match threads
+                .screen_receiver
+                .recv_timeout(ROUTER_TEST_TIMEOUT)
+                .unwrap()
+                .0
+            {
+                ScreenInstruction::Notify(text, ..) => notices.push(text),
+                ScreenInstruction::WriteCharacter(_, bytes, ..) => writes.push(bytes),
+                ScreenInstruction::Exit => return (notices, writes),
+                _ => {},
+            }
+        }
+    });
+    let pty = thread::spawn(move || {
+        for failure in [Some("no terminal IDs"), Some("split failed"), None] {
+            let request = threads
+                .pty_receiver
+                .recv_timeout(ROUTER_TEST_TIMEOUT)
+                .unwrap()
+                .0;
+            let PtyInstruction::SpawnTerminal(_, _, _, _, _, Some(mut completion), _) = request
+            else {
+                panic!("expected a pane request");
+            };
+            if let Some(reason) = failure {
+                completion.set_exit_status(1);
+                completion.set_error_message(reason.into());
+            } else {
+                completion.set_affected_pane_id(PaneId::Terminal(TerminalId::new(1)));
+            }
+        }
+    });
+    let server = threads.server_receiver.clone();
+    let modes = thread::spawn(move || {
+        // Both chained bindings must still finish their mode change.
+        for _ in 0..2 {
+            assert!(matches!(
+                server.recv_timeout(ROUTER_TEST_TIMEOUT).unwrap().0,
+                ServerInstruction::ChangeMode(CLIENT_1, InputMode::Normal, _)
+            ));
+        }
+    });
+    let session = Arc::new(RwLock::new(Some(session)));
+    route_messages(
+        &session,
+        &Arc::new(RwLock::new(SessionState::new())),
+        &CapturingOs::default(),
+        &threads.to_server,
+        CLIENT_1,
+        vec![
+            typed("Alt n", b"\x1bn"),
+            typed("Alt d", b"\x1bd"),
+            typed("a", b"a"),
+            typed("Alt d", b"\x1bd"),
+        ],
+    );
+    senders.send_to_screen(ScreenInstruction::Exit).unwrap();
+    pty.join().unwrap();
+    modes.join().unwrap();
+    let (notices, writes) = screen.join().unwrap();
+    assert_eq!(writes, [b"a".to_vec(), b"pwd".to_vec()]);
+    assert_eq!(notices, ["no terminal IDs", "split failed"]);
 }
 
 /// When `dev.kdl` is there.

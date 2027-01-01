@@ -198,6 +198,27 @@ fn startup_completion_waits_for_both_owners_and_keeps_screen_placement_metadata(
 }
 
 #[test]
+fn failed_placement_keeps_its_reason_and_the_startup_failure_status() {
+    for placement_first in [false, true] {
+        let (tx, rx) = oneshot::channel();
+        let (mut placement, mut startup) = NotificationEnd::new(tx).split_for_startup();
+        placement.set_error_message("no such tab".into());
+        startup.set_exit_status(1);
+        startup.set_error_message("pane closed during command startup".into());
+        if placement_first {
+            drop(placement);
+            drop(startup);
+        } else {
+            drop(startup);
+            drop(placement);
+        }
+        let result = rx.blocking_recv().unwrap();
+        assert_eq!(result.error_message.as_deref(), Some("no such tab"));
+        assert_eq!(result.exit_status, Some(1));
+    }
+}
+
+#[test]
 fn a_completion_dropped_by_a_failed_request_reports_the_failure() {
     let drop_during = |outcome: Result<(), &'static str>, say: fn(&mut NotificationEnd)| {
         let (tx, mut rx) = oneshot::channel();

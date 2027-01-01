@@ -428,6 +428,16 @@ impl Pty {
         {
             self.abandon_layout(&panes);
             self.discard_layout_plugins(plugin_ids_to_close);
+            // Screen exits before PTY. Fail the request without treating teardown as worker loss.
+            if self
+                .bus
+                .senders
+                .to_screen
+                .as_ref()
+                .is_some_and(|sender| sender.is_shutting_down())
+            {
+                return Err(anyhow!("{error} during session shutdown"));
+            }
             return Err(error).with_context(err_context);
         }
 

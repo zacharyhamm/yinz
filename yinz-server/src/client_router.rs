@@ -1314,11 +1314,10 @@ pub(crate) fn route_thread_main(
                                     }
                                     let leaves_clipboard_message =
                                         actions_leave_clipboard_message(&actions);
-                                    // The rest of a binding is meant for the layout that did not
-                                    // open. Only its mode changes still apply.
-                                    let mut layout_refused = false;
+                                    // Never send the rest of a failed binding to the old pane.
+                                    let mut only_mode_changes = false;
                                     for action in actions {
-                                        if layout_refused
+                                        if only_mode_changes
                                             && !matches!(action, Action::SwitchToMode { .. })
                                         {
                                             continue;
@@ -1327,8 +1326,15 @@ pub(crate) fn route_thread_main(
                                         if let Action::OverrideLayout { tabs, .. } = &action
                                             && tabs.is_empty()
                                         {
-                                            layout_refused = true;
+                                            only_mode_changes = true;
                                         }
+                                        let opens_terminal = matches!(action,
+                                            Action::NewPane { .. }
+                                            | Action::NewStackedPane { .. }
+                                            | Action::NewTiledPane { .. }
+                                            | Action::NewFloatingPane { .. }
+                                            | Action::NewInPlacePane { .. }
+                                        );
                                         let unresolved_layout = action.unresolved_layout().map(|layout| {
                                             (layout.to_owned(), action.unresolved_layout_dir().map(std::path::Path::to_path_buf))
                                         });
@@ -1364,8 +1370,7 @@ pub(crate) fn route_thread_main(
                                                     should_break = true;
                                                 }
                                                 if let Some((layout, original_dir)) = unresolved_layout {
-                                                    layout_refused = true;
-                                                    // Nothing else reads a key's completion.
+                                                    only_mode_changes = true;
                                                     if let Some(error) =
                                                         completion.and_then(|c| c.error_message)
                                                     {
@@ -1390,6 +1395,16 @@ pub(crate) fn route_thread_main(
                                                             reason, None, None, None,
                                                         )).with_context(err_context).non_fatal();
                                                     }
+                                                } else if opens_terminal
+                                                    && let Some(result) = completion
+                                                    && result.confirmed
+                                                    && result.affected_pane_id.is_none()
+                                                    && let Some(reason) = result.error_message
+                                                {
+                                                    only_mode_changes = true;
+                                                    senders.send_to_screen(ScreenInstruction::Notify(
+                                                        reason, None, None, None,
+                                                    )).with_context(err_context).non_fatal();
                                                 }
                                             },
                                             Err(e) => {

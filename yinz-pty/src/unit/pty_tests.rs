@@ -5889,6 +5889,75 @@ fn pty_queue(pty: &mut Pty) -> SenderWithContext<PtyInstruction> {
 }
 
 #[test]
+fn new_tab_handoff_disconnect_only_stops_the_pty_outside_shutdown() {
+    for shutting_down in [false, true] {
+        let os = MockOsApi::new();
+        let (mut pty, _plugins, _) = make_pty_with_screen_receiver(os.clone());
+        let shutdown = Shutdown::default();
+        let (screen_tx, screen_rx) = channels::bounded(0);
+        pty.bus.senders.to_screen = Some(shutdown.sender(screen_tx));
+        let pid = ProcessId::new(100);
+        set_active_terminal(&mut pty, TERMINAL_41, pid);
+        let sender = pty_queue(&mut pty);
+        let (completion_tx, mut result) = request_completion();
+        sender
+            .send(PtyInstruction::NewTab(Box::new(
+                yinz_bus::pty::PtyNewTabRequest {
+                    cwd: None,
+                    terminal_action: Some(TerminalAction::RunCommand(RunCommand::default())),
+                    tab_layout: Some(TiledPaneLayout::default()),
+                    floating_panes_layout: vec![],
+                    tab_id: TabId::new(0),
+                    plugin_ids: HashMap::new(),
+                    initial_panes: None,
+                    block_on_first_terminal: false,
+                    should_change_focus_to_new_tab: true,
+                    client_id: CLIENT_1,
+                    completion_tx,
+                },
+            )))
+            .unwrap();
+        let (response_channel, reply) = channels::bounded(1);
+        sender
+            .send(PtyInstruction::GetPanePid {
+                pane_id: PaneId::Terminal(TERMINAL_41),
+                response_channel,
+            })
+            .unwrap();
+        sender.send(PtyInstruction::Exit).unwrap();
+        let worker = std::thread::spawn(move || pty_thread_main(pty, Box::default()));
+
+        // Wait for ApplyLayout to block without accepting the handoff.
+        let mut selector = channels::Select::new();
+        selector.recv(&screen_rx);
+        selector
+            .ready_timeout(yinz_test_support::default_timeout())
+            .unwrap();
+        drop(selector);
+        if shutting_down {
+            shutdown.begin();
+        }
+        drop(screen_rx);
+        let exit = worker.join().unwrap();
+        assert_request_failed(
+            result.try_recv().unwrap(),
+            "failed to send message to screen",
+        );
+        // Layout rollback releases its reservation before Pty::drop closes the existing pane.
+        assert_eq!(
+            *os.cleared_terminal_ids.lock().unwrap(),
+            [TerminalId::new(0), TERMINAL_41]
+        );
+        if shutting_down {
+            exit.unwrap();
+            assert!(matches!(reply.try_recv(), Ok(GetPanePidResponse::Ok(id)) if id == pid));
+        } else {
+            assert!(yinz_bus::thread_bus::WorkerGone::caused(&exit.unwrap_err()));
+        }
+    }
+}
+
+#[test]
 fn failed_reservation_answers_the_caller_and_keeps_other_panes_alive() {
     let os = MockOsApi::new();
     *os.fail_reservations.lock().unwrap() = true;

@@ -302,17 +302,16 @@ impl NotificationEnd {
                 },
                 Err(error) => self.set_error_message(format!("pane placement reply lost: {error}")),
             }
+            let (status, reason) = match started {
+                Ok(started) => (started.exit_status, started.error_message),
+                Err(error) => (
+                    Some(1),
+                    Some(format!("command startup reply lost: {error}")),
+                ),
+            };
+            self.exit_status = status.or(self.exit_status);
             if self.error_message.is_none() {
-                match started {
-                    Ok(started) => {
-                        self.exit_status = started.exit_status.or(self.exit_status);
-                        self.error_message = started.error_message;
-                    },
-                    Err(error) => {
-                        self.set_exit_status(1);
-                        self.set_error_message(format!("command startup reply lost: {error}"));
-                    },
-                }
+                self.error_message = reason;
             }
             drop(self);
         });
