@@ -3,7 +3,7 @@ use super::super::*;
 
 impl AgentController {
     pub(in crate::controller) fn provisional(&self, pane: PaneId, agent: &AgentInfo) -> bool {
-        matches!(agent.kind.as_str(), "muse" | "agy")
+        Provider::for_kind(&agent.kind).reports_before_conversation()
             && agent.session_id.is_none()
             && self.has_agent_lifecycle(pane, &agent.kind, "")
     }

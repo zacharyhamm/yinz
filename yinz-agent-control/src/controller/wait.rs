@@ -299,7 +299,7 @@ impl super::AgentController {
                     if status
                         .as_ref()
                         .is_none_or(|status| status.agent.state != AgentState::Idle && !mid_turn)
-                        || (matches!(pending.kind.as_str(), "muse" | "agy")
+                        || (Provider::for_kind(&pending.kind).reports_before_conversation()
                             && pending.conversation.is_none()
                             && !providers::startup_composer(
                                 host,
@@ -528,7 +528,7 @@ impl super::AgentController {
         // Text that steers a turn also carries that turn's identity, so only the same text
         // counts as a repeat.
         let repeated = hook.is_some_and(|hook| {
-            matches!(event.kind.as_str(), "claude" | "agy")
+            Provider::for_kind(&event.kind).identifies_turn_by_prompt_id()
                 && self.agent_controls.iter().any(|pending| {
                     pending.pane == pane
                         && pending.prompt.as_ref().is_some_and(|prompt| {

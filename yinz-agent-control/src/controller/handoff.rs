@@ -25,7 +25,7 @@ impl super::AgentController {
             && tracking.lifecycle.as_ref().is_none_or(|l| {
                 l.kind == tracking.agent.kind
                     && if l.conversation.is_empty() {
-                        matches!(l.kind.as_str(), "muse" | "agy")
+                        Provider::for_kind(&l.kind).reports_before_conversation()
                             && tracking.agent.session_id.is_none()
                     } else {
                         tracking.agent.session_id.as_ref() == Some(&l.conversation)

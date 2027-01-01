@@ -284,6 +284,13 @@ fn an_unpinned_muse_prompt_rejects_conflicts_before_it_binds() {
 }
 
 #[test]
+fn agy_identifies_turns_by_prompt_but_closes_by_turn() {
+    let provider = Provider::for_kind("agy");
+    assert_eq!(provider.turn_key("turn", "prompt"), "prompt");
+    assert_eq!(provider.closeout_id("turn", "prompt"), "turn");
+}
+
+#[test]
 fn an_unpinned_agy_prompt_requires_the_matching_prompt_and_provider_id() {
     for (text, outcome) in [
         ("unrelated", AgentOutcome::Interrupted),

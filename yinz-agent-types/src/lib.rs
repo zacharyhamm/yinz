@@ -209,7 +209,7 @@ impl AgentInfo {
     /// Muse and AGY can report settings before their first turn names the conversation.
     pub fn binds_session(previous: Option<&Self>, agent: Option<&Self>) -> bool {
         previous.is_some_and(|previous| {
-            matches!(previous.kind.as_str(), "muse" | "agy")
+            control::Provider::for_kind(&previous.kind).reports_before_conversation()
                 && previous.session_id.is_none()
                 && agent
                     .is_some_and(|agent| agent.kind == previous.kind && agent.session_id.is_some())

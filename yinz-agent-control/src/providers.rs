@@ -4,109 +4,16 @@ pub mod claude_notifications;
 pub mod claude_observer;
 pub mod codex;
 use crate::host::AgentHost;
+pub use yinz_types::agent::control::Provider;
 use yinz_types::pane_id::PaneId;
 pub struct Composer {
     pub empty: bool,
     pub before_cursor: String,
 }
 use yinz_types::agent::{
-    control::{claude_prompt_text, needs_paste_lead_in, pi_prompt_text, PASTE_LEAD_IN},
+    control::{needs_paste_lead_in, PASTE_LEAD_IN},
     provider::{AgentInput, MidTurnInput},
 };
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Provider {
-    Claude,
-    Codex,
-    Agy,
-    Pi,
-    Muse,
-    Other,
-}
-
-impl Provider {
-    pub fn for_kind(kind: &str) -> Self {
-        match kind {
-            "claude" => Self::Claude,
-            "codex" => Self::Codex,
-            "agy" => Self::Agy,
-            "pi" => Self::Pi,
-            "muse" => Self::Muse,
-            _ => Self::Other,
-        }
-    }
-
-    pub(crate) fn closeout_id<T>(self, turn: T, prompt: T) -> T {
-        match self {
-            Self::Claude => prompt,
-            _ => turn,
-        }
-    }
-
-    pub fn turn_key<T>(self, turn: T, prompt: T) -> T {
-        match self {
-            Self::Claude | Self::Agy => prompt,
-            _ => turn,
-        }
-    }
-
-    pub fn incomplete_stop(self, hook: &yinz_types::agent::AgentHook) -> bool {
-        hook.hook_event_name() == "Stop"
-            && match self {
-                Self::Claude => {
-                    hook.claude()
-                        .and_then(|claude| claude.turn_complete.value())
-                        != Some(true)
-                        && !hook.is_claude_interruption()
-                },
-                Self::Agy => hook.agy().and_then(|agy| agy.turn_complete.value()) != Some(true),
-                _ => false,
-            }
-    }
-
-    pub fn web_command(self, text: &str) -> bool {
-        text.trim_start().starts_with('/')
-            || match self {
-                Self::Claude => claude_prompt_text(text).trim_start().starts_with('/'),
-                Self::Pi => pi_prompt_text(text).starts_with('/'),
-                _ => false,
-            }
-    }
-
-    pub fn trimmed(self, text: &str) -> &str {
-        match self {
-            Self::Pi => pi_prompt_text(text),
-            _ => text.trim(),
-        }
-    }
-
-    pub fn normalize(self, prompt: String) -> String {
-        match self {
-            Self::Claude => claude_prompt_text(&prompt).into_owned(),
-            _ => prompt,
-        }
-    }
-
-    /// Whether the prompt editor stays usable while a turn runs, so Enter steers the turn or
-    /// queues the text. Checked with Claude 2.1, Codex 0.179, Pi 1.0, Muse 1.5 and agy 1.6.
-    /// Plugin-registered providers declare it instead; see [`MidTurn`].
-    fn accepts_input_while_busy(self) -> bool {
-        self != Self::Other
-    }
-
-    pub fn default_submit_delay_ms(self) -> u64 {
-        match self {
-            Self::Claude => 500,
-            _ => 100,
-        }
-    }
-
-    /// Whether text without a paste is only typed. A plugin agent has such text only for its
-    /// declared reset command.
-    pub fn type_empty_paste(self) -> bool {
-        matches!(self, Self::Codex | Self::Pi | Self::Other)
-    }
-}
 
 /// What Yinz may do with a prompt while the agent's turn runs. Each prompt keeps the value it
 /// was admitted with, so a plugin that registers again cannot change it in flight.
@@ -197,8 +104,9 @@ fn pi_status_border(row: &str, columns: usize) -> bool {
 
 pub fn draft_composer(host: &impl AgentHost, pane: PaneId, kind: &str) -> Option<Composer> {
     let provider = Provider::for_kind(kind);
-    if !matches!(provider, Provider::Claude | Provider::Codex | Provider::Pi) {
-        return None;
+    match provider {
+        Provider::Claude | Provider::Codex | Provider::Pi => {},
+        Provider::Agy | Provider::Muse | Provider::Other => return None,
     }
     let (columns, contents) = host.viewport(pane, false)?;
     let (x, y) = contents.cursor?.into_tuple();
@@ -280,7 +188,7 @@ pub fn draft_composer(host: &impl AgentHost, pane: PaneId, kind: &str) -> Option
             }
             (top, bottom, 2)
         },
-        _ => return None,
+        Provider::Agy | Provider::Muse | Provider::Other => return None,
     };
     if (y == top && x < prefix) || rows[top..bottom].iter().any(separator) {
         return None;
@@ -313,7 +221,7 @@ pub fn draft_composer(host: &impl AgentHost, pane: PaneId, kind: &str) -> Option
             (hint.starts_with("Try \"") && hint.ends_with('"'))
                 || hint == "Press up to edit queued messages"
         },
-        _ => false,
+        Provider::Pi | Provider::Agy | Provider::Muse | Provider::Other => false,
     };
     let placeholder = known_hint
         && host
@@ -372,7 +280,7 @@ pub fn busy_clear(kind: &str) -> BusyClear {
         // so a longer draft takes several of these writes.
         Provider::Claude => BusyClear::Bytes([[0x15; 16], [0x0b; 16]].concat()),
         Provider::Agy => BusyClear::Keep,
-        _ => BusyClear::ClearKey,
+        Provider::Codex | Provider::Pi | Provider::Muse | Provider::Other => BusyClear::ClearKey,
     }
 }
 
@@ -380,7 +288,9 @@ pub fn busy_clear(kind: &str) -> BusyClear {
 pub fn empty_composer(host: &impl AgentHost, pane: PaneId, kind: &str) -> bool {
     match Provider::for_kind(kind) {
         Provider::Muse => startup_composer(host, pane, kind, true),
-        _ => draft_composer(host, pane, kind).is_some_and(|composer| composer.empty),
+        Provider::Claude | Provider::Codex | Provider::Agy | Provider::Pi | Provider::Other => {
+            draft_composer(host, pane, kind).is_some_and(|composer| composer.empty)
+        },
     }
 }
 
@@ -388,7 +298,9 @@ pub fn empty_composer(host: &impl AgentHost, pane: PaneId, kind: &str) -> bool {
 pub fn visible_composer(host: &impl AgentHost, pane: PaneId, kind: &str) -> bool {
     match Provider::for_kind(kind) {
         Provider::Muse => startup_composer(host, pane, kind, false),
-        _ => draft_composer(host, pane, kind).is_some(),
+        Provider::Claude | Provider::Codex | Provider::Agy | Provider::Pi | Provider::Other => {
+            draft_composer(host, pane, kind).is_some()
+        },
     }
 }
 

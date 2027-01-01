@@ -13,6 +13,9 @@ use std::{
 };
 use yinz_core::{keys::KeyWithModifier, pane_id::PaneId};
 
+mod provider;
+pub use provider::Provider;
+
 pub const MAX_PROMPT_BYTES: usize = 1024 * 1024;
 pub const MAX_TIMEOUT_MS: u64 = 86_400_000;
 
@@ -985,7 +988,7 @@ impl PromptObservation {
                     prompt.replace('\n', &input.newline),
                 ))
             }),
-            supported: builtin_prompt_supported(kind) || input.is_some(),
+            supported: Provider::for_kind(kind).supports_builtin_prompt() || input.is_some(),
             prompt_id: None,
             acknowledged: false,
             waiting_before_submit: false,
@@ -1176,8 +1179,9 @@ impl PromptObservation {
         if hook.session_id().is_empty() || event.session_id.as_deref().is_none_or(str::is_empty) {
             return Some(AgentOutcome::StatusUnavailable);
         }
+        let provider = Provider::for_kind(&self.kind);
         // Fresh Muse and AGY panes bind on the first matching submit.
-        if matches!(self.kind.as_str(), "muse" | "agy")
+        if provider.reports_before_conversation()
             && self.conversation_id.is_empty()
             && !self.acknowledged
             && event.kind == self.kind
@@ -1197,7 +1201,8 @@ impl PromptObservation {
                     return Some(AgentOutcome::Interrupted);
                 }
                 if hook.turn_id().filter(|id| !id.is_empty()).is_none()
-                    || (self.kind == "agy" && hook.prompt_id().is_none_or(str::is_empty))
+                    || (provider.identifies_turn_by_prompt_id()
+                        && hook.prompt_id().is_none_or(str::is_empty))
                 {
                     return Some(AgentOutcome::StatusUnavailable);
                 }
@@ -1244,9 +1249,7 @@ impl PromptObservation {
                 .prompt_id()
                 .filter(|id| !id.is_empty())
                 .map(str::to_owned);
-            if (!matches!(self.kind.as_str(), "claude" | "agy") && turn_id.is_none())
-                || (matches!(self.kind.as_str(), "claude" | "agy") && prompt_id.is_none())
-            {
+            if provider.turn_key(&turn_id, &prompt_id).is_none() {
                 return Some(AgentOutcome::StatusUnavailable);
             }
             if self.acknowledged {
@@ -1276,7 +1279,7 @@ impl PromptObservation {
         if hook.state_for(&event.kind) == Some(AgentState::Waiting) && hook.needs_a_person() {
             return Some(AgentOutcome::NeedsInput);
         }
-        if !matches!(self.kind.as_str(), "claude" | "agy")
+        if !provider.identifies_turn_by_prompt_id()
             && self
                 .turn_id
                 .as_deref()
@@ -1384,15 +1387,12 @@ pub fn pi_prompt_text(text: &str) -> &str {
 /// Whether `prompt` is exactly the command that starts a new conversation in place: Claude's
 /// `/clear`, Codex's or Pi's `/new`, or the one a plugin provider declares.
 pub fn is_conversation_reset(kind: &str, input: Option<&AgentInput>, prompt: &str) -> bool {
-    matches!(
-        (kind, prompt),
-        ("claude", "/clear") | ("codex" | "pi", "/new")
-    ) || input.is_some_and(|input| input.is_reset(prompt))
+    Provider::for_kind(kind).is_conversation_reset(input, prompt)
 }
 
 /// Whether the provider declares the input and hook correlation needed for safe prompting.
 pub fn supports_prompt(kind: &str) -> bool {
-    builtin_prompt_supported(kind)
+    Provider::for_kind(kind).supports_builtin_prompt()
         || super::provider::registered_provider(kind)
             .is_some_and(|provider| provider.input.is_some())
 }
@@ -1401,7 +1401,7 @@ pub fn supports_prompt(kind: &str) -> bool {
 pub fn prompt_kinds() -> Vec<String> {
     let mut kinds: Vec<String> = super::KINDS
         .iter()
-        .filter(|kind| builtin_prompt_supported(kind))
+        .filter(|kind| Provider::for_kind(kind).supports_builtin_prompt())
         .map(|kind| (*kind).to_owned())
         .chain(
             super::provider::providers()
@@ -1412,10 +1412,6 @@ pub fn prompt_kinds() -> Vec<String> {
         .collect();
     kinds.sort_unstable();
     kinds
-}
-
-fn builtin_prompt_supported(kind: &str) -> bool {
-    matches!(kind, "claude" | "codex" | "muse" | "agy" | "pi")
 }
 
 /// Commands do not produce the lifecycle acknowledgement required by prompt submission.
@@ -1429,23 +1425,7 @@ pub fn is_command_prompt(kind: &str, prompt: &str) -> bool {
 }
 
 pub fn is_command_with_input(kind: &str, input: Option<&AgentInput>, prompt: &str) -> bool {
-    if is_conversation_reset(kind, input, prompt) {
-        return false;
-    }
-    let text = if kind == "claude" {
-        claude_prompt_text(prompt)
-    } else {
-        Cow::Borrowed(prompt)
-    };
-    let text = if kind == "pi" {
-        pi_prompt_text(&text)
-    } else {
-        text.trim_start()
-    };
-    if let Some(input) = input {
-        return input.is_command_prompt(text);
-    }
-    text.starts_with('/') || (matches!(kind, "claude" | "pi") && text.starts_with('!'))
+    Provider::for_kind(kind).is_command(input, prompt)
 }
 
 /// Web commands use the interactive command parser, independently of prompt hooks.
@@ -1457,23 +1437,14 @@ pub fn web_slash_input(
     input: Option<&AgentInput>,
     text: &str,
 ) -> Result<(Vec<u8>, Vec<u8>), &'static str> {
-    if !matches!(kind, "claude" | "codex" | "pi")
-        && !input.is_some_and(|input| input.slash_commands)
-    {
+    let provider = Provider::for_kind(kind);
+    if !provider.supports_web_slash_input() && !input.is_some_and(|input| input.slash_commands) {
         return Err(
             "slash command input is unsupported for this provider; use its terminal interface",
         );
     }
-    let text = if kind == "claude" {
-        claude_prompt_text(text)
-    } else {
-        Cow::Borrowed(text)
-    };
-    let text = if kind == "pi" {
-        pi_prompt_text(&text)
-    } else {
-        text.trim()
-    };
+    let text = provider.command_text(text);
+    let text = provider.trimmed(&text);
     let end = text.find(char::is_whitespace).unwrap_or(text.len());
     if !text.starts_with('/') || end <= 1 {
         return Err("enter a slash command name, optionally followed by arguments");
@@ -1519,9 +1490,7 @@ pub const PASTE_LEAD_IN: &str = "Follow the instructions in the pasted text:";
 /// Whether a prompt is typed behind [`PASTE_LEAD_IN`]. Command prefixes must stay at the start
 /// of the input. The cutoff is loose on purpose: an inline paste still reads correctly.
 pub fn needs_paste_lead_in(kind: &str, prompt: &str) -> bool {
-    kind == "claude"
-        && !prompt.starts_with(['/', '!', '#'])
-        && (prompt.trim().contains('\n') || prompt.len() >= 500)
+    Provider::for_kind(kind).needs_paste_lead_in(prompt)
 }
 
 /// The prompt a submission carried, without pasted-content wrappers, the lead-in typed ahead of

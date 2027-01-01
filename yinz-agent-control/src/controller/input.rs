@@ -90,7 +90,8 @@ impl super::AgentController {
         else {
             return;
         };
-        let plugin = Provider::for_kind(&status.agent.kind) == Provider::Other;
+        let provider = Provider::for_kind(&status.agent.kind);
+        let plugin = provider == Provider::Other;
         let refusal = if !confirm_discard || expected_session_id.is_empty() {
             Some("clearing requires --conversation and --confirm-discard")
         } else if input_revision != host.agent_input_revision(pane) {
@@ -103,7 +104,7 @@ impl super::AgentController {
             Some("clearing requires a managed live agent with terminal input and bracketed paste enabled")
         } else if plugin && !self.composer_reported(pane, &status.agent) {
             Some("the agent's hook has not reported its composer in this conversation, so clearing could not be verified; update the hook, or clear the composer manually and use recover --confirm-empty")
-        } else if !plugin && !matches!(status.agent.kind.as_str(), "claude" | "codex" | "pi") {
+        } else if !plugin && !provider.supports_draft_clear() {
             Some("provider does not support clearing; clear the composer manually, then use recover --confirm-empty")
         } else if self.parked_on(pane)
             || self.agent_controls.iter().any(|pending| {
@@ -279,7 +280,7 @@ impl super::AgentController {
         pane: PaneId,
         status: &AgentStatus,
     ) -> bool {
-        !(matches!(status.agent.kind.as_str(), "muse" | "agy")
+        !(Provider::for_kind(&status.agent.kind).reports_before_conversation()
             && status.agent.session_id.is_none()
             && !providers::startup_composer(host, pane, &status.agent.kind, false))
     }
