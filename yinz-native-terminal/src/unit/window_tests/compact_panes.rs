@@ -7,6 +7,9 @@ use yinz_types::input::native_terminal::ButtonDepth;
 use yinz_types::render_negotiation as caps;
 use yinz_types::structured_render::*;
 
+#[path = "momentum.rs"]
+mod momentum;
+
 const URI: &str = "https://example.org/compact";
 const TOKEN: u64 = 7;
 /// The compact pane's entry; the pane beside it is entry 0.

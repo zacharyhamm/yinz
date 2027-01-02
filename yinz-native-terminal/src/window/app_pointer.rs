@@ -479,6 +479,11 @@ impl App {
         })
     }
 
+    /// Whether the session does not have the pointer because of an app.
+    pub(super) fn pointer_over_app(&self) -> bool {
+        self.app_pointer.over.is_some() || self.app_under_pointer().is_some()
+    }
+
     /// The app that is drawn where the pointer is. In the margin that is the one in the nearest
     /// cell, which is where the session has the pointer.
     fn app_under_pointer(&self) -> Option<Hit> {

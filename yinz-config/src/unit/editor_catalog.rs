@@ -116,6 +116,8 @@ fn editor_catalog_offers_every_native_terminal_field() {
         cursor_unfocused_hollow,
         smooth_scrolling,
         scroll_animation_duration,
+        scroll_momentum,
+        scroll_momentum_friction,
         bookmark_swipe,
         bookmark_swipe_duration,
         button_depth,
@@ -503,6 +505,10 @@ fn editor_catalog_defaults_match_the_terminal_and_web_models() {
             terminal.minimum_contrast_ratio(),
         ),
         ("terminal.padding", terminal.padding_sides().top),
+        (
+            "terminal.scroll_momentum_friction",
+            terminal.scroll_momentum_friction_or_default(),
+        ),
     ] {
         assert_eq!(default(name), value.to_string());
     }
@@ -517,6 +523,10 @@ fn editor_catalog_defaults_match_the_terminal_and_web_models() {
         (
             "terminal.smooth_scrolling",
             terminal.smooth_scrolling_enabled(),
+        ),
+        (
+            "terminal.scroll_momentum",
+            terminal.scroll_momentum_enabled(),
         ),
         ("terminal.bookmark_swipe", terminal.bookmark_swipe_enabled()),
         (

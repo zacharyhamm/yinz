@@ -16,6 +16,7 @@ pub mod input {
     pub mod composition;
     pub mod keyboard;
     pub mod links;
+    pub(crate) mod momentum;
     pub mod prediction;
 }
 pub mod render;

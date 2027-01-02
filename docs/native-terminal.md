@@ -259,6 +259,8 @@ terminal {
     title_font_italic true
     title_font_size 11.0
     scroll_animation_duration 100
+    scroll_momentum true
+    scroll_momentum_friction 2.0
     bookmark_swipe true
     bookmark_swipe_duration 200
     startup_mode "remember"
@@ -456,6 +458,18 @@ What counts as a hidden window depends on the platform:
 - `smooth_scrolling` animates reported scrollback movements by default.
   `scroll_animation_duration` accepts 1–1000 ms (default 100).
   Panes with their own text size jump instead of animating.
+- `scroll_momentum` keeps the scrollback moving after a trackpad flick, and
+  slows it to a stop (default true). `scroll_momentum_friction` says how quickly
+  it slows down, from 0.5 to 10 (default 2.0). Both work without
+  `smooth_scrolling`. A key, a click, another scroll or leaving the pane stops
+  the movement. Programs that read the mouse, full-screen programs, plugins and
+  apps in panes get none, and neither does a flick with `Ctrl` or `Alt` held.
+
+  | Platform | Momentum |
+  |---|---|
+  | Wayland | Yinz generates it, because compositors leave it to the application. |
+  | macOS | The system sends its own. These two settings change nothing. |
+  | X11 | None. It does not report when fingers touch or leave the trackpad. |
 
 ### Links and clipboard
 

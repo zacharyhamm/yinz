@@ -421,6 +421,37 @@ fn smooth_scrolling_settings_default_and_roundtrip() {
 }
 
 #[test]
+fn scroll_momentum_settings_default_and_roundtrip() {
+    let default = TerminalConfig::default();
+    assert!(default.scroll_momentum_enabled());
+    assert_eq!(default.scroll_momentum_friction_or_default(), 2.0);
+    // A window or server from before these settings rejects names it does not know.
+    let value = serde_json::to_value(&default).unwrap();
+    assert!(value.get("scroll_momentum").is_none());
+    assert!(value.get("scroll_momentum_friction").is_none());
+    let text = r#"{"scroll_momentum":false,"scroll_momentum_friction":4.5}"#;
+    let config: TerminalConfig = serde_json::from_str(text).unwrap();
+    assert!(!config.scroll_momentum_enabled());
+    assert_eq!(config.scroll_momentum_friction_or_default(), 4.5);
+    let value = serde_json::to_value(&config).unwrap();
+    assert_eq!(value["scroll_momentum"], false);
+    assert_eq!(value["scroll_momentum_friction"], 4.5);
+    assert_eq!(
+        serde_json::from_value::<TerminalConfig>(value).unwrap(),
+        config
+    );
+    for bad in [
+        r#"{"scroll_momentum":1}"#,
+        r#"{"scroll_momentum_friction":"2"}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<TerminalConfig>(bad).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
 fn padding_sides_prefer_side_then_shorthand_then_zero() {
     let config = TerminalConfig::default();
     assert_eq!(config.padding_sides(), PaddingSides::default());

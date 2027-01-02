@@ -213,6 +213,14 @@ fn changed_saved_terminal_settings(
         .scroll_animation_duration
         .filter(|value| *value != current.scroll_animation_duration_ms())
         .map(|_| "scroll_animation_duration");
+    let scroll_momentum = requested
+        .scroll_momentum
+        .filter(|value| *value != current.scroll_momentum_enabled())
+        .map(|_| "scroll_momentum");
+    let scroll_momentum_friction = requested
+        .scroll_momentum_friction
+        .filter(|value| *value != current.scroll_momentum_friction_or_default())
+        .map(|_| "scroll_momentum_friction");
     let bookmark_swipe = requested
         .bookmark_swipe
         .filter(|value| *value != current.bookmark_swipe_enabled())
@@ -243,6 +251,8 @@ fn changed_saved_terminal_settings(
     .chain(cursor_unfocused_hollow)
     .chain(smooth_scrolling)
     .chain(scroll_animation_duration)
+    .chain(scroll_momentum)
+    .chain(scroll_momentum_friction)
     .chain(bookmark_swipe)
     .chain(bookmark_swipe_duration)
     .chain(button_depth)
@@ -326,6 +336,10 @@ impl SavedTerminalReconfigure {
             requested
                 .scroll_animation_duration
                 .map(|_| "scroll_animation_duration"),
+            requested.scroll_momentum.map(|_| "scroll_momentum"),
+            requested
+                .scroll_momentum_friction
+                .map(|_| "scroll_momentum_friction"),
             requested.bookmark_swipe.map(|_| "bookmark_swipe"),
             requested
                 .bookmark_swipe_duration
@@ -2249,8 +2263,8 @@ fn reconcile_shadowed_settings(live: &mut Config, replayed: &Config, disk: &Conf
         notch_height, tall_tabs, minimum_contrast, opacity,
         opacity_mode, blur, startup_mode, initial_columns, initial_rows, cursor_style,
         macos_option_as_alt, cursor_blink, cursor_trail, cursor_unfocused_hollow,
-        smooth_scrolling, scroll_animation_duration, bookmark_swipe, bookmark_swipe_duration,
-        button_depth, open_links,
+        smooth_scrolling, scroll_animation_duration, scroll_momentum, scroll_momentum_friction,
+        bookmark_swipe, bookmark_swipe_duration, button_depth, open_links,
         middle_click_paste,
         remote_transport, quic_keep_alive_ms, predictive_echo, button_pressed_depth, button_edge,
         button_font, button_font_weight, button_font_italic, button_font_size, title_font,

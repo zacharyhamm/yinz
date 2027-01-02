@@ -1240,6 +1240,7 @@ impl App {
         }
         self.buttons = (false, false, false);
         self.scroll = ScrollAccumulator::default();
+        self.momentum.stop();
     }
 
     /// Enter reconnecting: show the overlay and schedule the first attempt, or stop on a

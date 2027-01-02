@@ -162,6 +162,7 @@ pub(super) const SYNONYMS: &[(&str, &[&str])] = &[
 
     ("terminal.startup_mode", &["startup"]),
     ("terminal.scroll_animation_duration", &["scroll speed"]),
+    ("terminal.scroll_momentum", &["inertia", "kinetic"]),
     ("terminal.bookmark_swipe", &["animation"]),
     ("terminal.macos_option_as_alt", &["mac", "meta key"]),
     ("terminal.predictive_echo", &["latency", "lag", "mosh"]),

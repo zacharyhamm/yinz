@@ -258,6 +258,14 @@ pub struct TerminalConfig {
     /// [`MIN_SCROLL_ANIMATION_MS`]`..=`[`MAX_SCROLL_ANIMATION_MS`]. Unset means
     /// [`DEFAULT_SCROLL_ANIMATION_MS`], see [`TerminalConfig::scroll_animation_duration_ms`].
     pub scroll_animation_duration: Option<u16>,
+    /// Whether scrollback keeps moving after a trackpad flick on Wayland, where the window has to
+    /// do that itself; unset means true, see [`TerminalConfig::scroll_momentum_enabled`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scroll_momentum: Option<bool>,
+    /// How quickly that movement slows down; KDL accepts [`MIN_SCROLL_MOMENTUM_FRICTION`]`..=`
+    /// [`MAX_SCROLL_MOMENTUM_FRICTION`]. Unset means [`DEFAULT_SCROLL_MOMENTUM_FRICTION`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scroll_momentum_friction: Option<f32>,
     /// Whether a bookmark shortcut slides a session that stayed connected into place; unset
     /// means true, see [`TerminalConfig::bookmark_swipe_enabled`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -362,6 +370,13 @@ pub const DEFAULT_BOOKMARK_SWIPE_MS: u16 = 200;
 pub const MIN_SCROLL_ANIMATION_MS: u16 = 1;
 /// Longest accepted `scroll_animation_duration` and `bookmark_swipe_duration`.
 pub const MAX_SCROLL_ANIMATION_MS: u16 = 1000;
+/// The friction of scroll momentum when `scroll_momentum_friction` is unset. The speed falls by a
+/// factor of e in one second divided by this.
+pub const DEFAULT_SCROLL_MOMENTUM_FRICTION: f32 = 2.0;
+/// Smallest accepted `scroll_momentum_friction`, for the longest glide.
+pub const MIN_SCROLL_MOMENTUM_FRICTION: f32 = 0.5;
+/// Largest accepted `scroll_momentum_friction`.
+pub const MAX_SCROLL_MOMENTUM_FRICTION: f32 = 10.0;
 
 /// Smallest accepted `minimum_contrast`; it leaves every colour unchanged.
 pub const MIN_CONTRAST: f32 = 1.0;
@@ -534,6 +549,17 @@ impl TerminalConfig {
     pub fn scroll_animation_duration_ms(&self) -> u16 {
         self.scroll_animation_duration
             .unwrap_or(DEFAULT_SCROLL_ANIMATION_MS)
+    }
+
+    /// Whether scrollback keeps moving after a trackpad flick; unset means true.
+    pub fn scroll_momentum_enabled(&self) -> bool {
+        self.scroll_momentum.unwrap_or(true)
+    }
+
+    /// The friction of that movement; unset means [`DEFAULT_SCROLL_MOMENTUM_FRICTION`].
+    pub fn scroll_momentum_friction_or_default(&self) -> f32 {
+        self.scroll_momentum_friction
+            .unwrap_or(DEFAULT_SCROLL_MOMENTUM_FRICTION)
     }
 
     /// Whether bookmark shortcuts slide between connected sessions; unset means true.

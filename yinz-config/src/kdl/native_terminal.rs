@@ -2,7 +2,8 @@ use super::*;
 use crate::kdl_parsing_error;
 use yinz_types::input::native_terminal::{
     QuicKeepAlive, TerminalConfig, MAX_BUTTON_DEPTH, MAX_CONTRAST, MAX_SCROLL_ANIMATION_MS,
-    MIN_CONTRAST, MIN_SCROLL_ANIMATION_MS,
+    MAX_SCROLL_MOMENTUM_FRICTION, MIN_CONTRAST, MIN_SCROLL_ANIMATION_MS,
+    MIN_SCROLL_MOMENTUM_FRICTION,
 };
 
 pub(crate) fn from_kdl(block: &KdlNode) -> Result<TerminalConfig, ConfigError> {
@@ -279,6 +280,7 @@ pub(crate) fn from_kdl(block: &KdlNode) -> Result<TerminalConfig, ConfigError> {
             "cursor_trail"
                 | "cursor_unfocused_hollow"
                 | "smooth_scrolling"
+                | "scroll_momentum"
                 | "bookmark_swipe"
                 | "button_font_italic"
                 | "title_font_italic"
@@ -320,6 +322,26 @@ pub(crate) fn from_kdl(block: &KdlNode) -> Result<TerminalConfig, ConfigError> {
             return Err(kdl_parsing_error!(
                 format!(
                     "terminal {name} must be a plain integer between {MIN_SCROLL_ANIMATION_MS} and {MAX_SCROLL_ANIMATION_MS} milliseconds"
+                ),
+                node
+            ));
+        }
+        if name == "scroll_momentum_friction"
+            && (node.ty().is_some()
+                || node.entries()[0].ty().is_some()
+                || !value
+                    .as_i64()
+                    .map(|value| value as f64)
+                    .or_else(|| value.as_f64())
+                    .is_some_and(|value| {
+                        (f64::from(MIN_SCROLL_MOMENTUM_FRICTION)
+                            ..=f64::from(MAX_SCROLL_MOMENTUM_FRICTION))
+                            .contains(&value)
+                    }))
+        {
+            return Err(kdl_parsing_error!(
+                format!(
+                    "terminal {name} must be a plain number from {MIN_SCROLL_MOMENTUM_FRICTION} to {MAX_SCROLL_MOMENTUM_FRICTION}"
                 ),
                 node
             ));

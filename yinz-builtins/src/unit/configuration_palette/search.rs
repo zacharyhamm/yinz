@@ -740,7 +740,7 @@ fn other_words_belong_to_something_that_exists() {
 
 /// What a user types, and a page that must be among the first four results.
 #[rustfmt::skip]
-const WORDS: [(&str, &str); 107] = [
+const WORDS: [(&str, &str); 108] = [
     ("theme", "theme"), ("theme", "themes"), ("dark mode", "theme_dark"), ("light", "theme_light"),
     ("color scheme", "theme"), ("colour", "themes"), ("colors", "category:Appearance"),
     ("transparency", "terminal.opacity"), ("transparency", "background_opacity"),
@@ -771,7 +771,7 @@ const WORDS: [(&str, &str); 107] = [
     ("disable mouse", "mouse_mode"), ("click", "mouse_mode"), ("hover", "mouse_hover_effects"),
     ("right click", "context_menu"), ("menu", "context_menu"), ("tips", "mouse_hover_tips"),
     ("scroll", "category:Panes and tabs"), ("scroll speed", "terminal.scroll_animation_duration"),
-    ("history", "scroll_buffer_size"), ("scrollback", "scroll_buffer_size"),
+    ("inertia", "terminal.scroll_momentum"), ("history", "scroll_buffer_size"), ("scrollback", "scroll_buffer_size"),
     ("vim", "scrollback_editor"), ("tabs", "category:Panes and tabs"), ("stack", "stacked_resize"),
     ("resize", "mouse_scroll_resize"), ("copy", "copy_on_select"), ("copy", "copy_command"),
     ("paste", "terminal.middle_click_paste"), ("clipboard", "copy_clipboard"),

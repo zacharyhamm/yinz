@@ -18,6 +18,7 @@ use crate::emulation::selection::LocalSelection;
 use crate::emulation::terminal::{FrameApplied, FrameError, TerminalState};
 use crate::input::clipboard::{Clipboard, ClipboardHandle, ClipboardTarget};
 use crate::input::composition::{Composition, Preedit, Reaction};
+use crate::input::momentum::{Momentum, Touch};
 use crate::input::{keyboard, links};
 use crate::platform::Platform;
 use crate::render::atlas::GlyphCache;
@@ -124,11 +125,17 @@ struct ScrollAccumulator {
 
 /// The pane that the wheel scrolls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ScrollTarget {
+pub(crate) enum ScrollTarget {
     /// The server's token of a pane, which stays the same while the pane exists.
     Pane(u64),
     /// The supervisor of a pane without a token, if it is known, and the pane's place.
     Place(Option<[u8; 12]>, [u16; 4]),
+}
+
+/// Whether the window has to keep scrolling after a flick. macOS sends that as ordinary scrolling,
+/// and X11 does not say when a swipe starts or ends.
+fn momentum_is_ours(platform: Platform, x11: bool) -> bool {
+    matches!(platform, Platform::Linux) && !x11
 }
 
 impl ScrollAccumulator {
@@ -305,6 +312,7 @@ struct App {
     display_env: Option<crate::input::clipboard_context::DisplayEnv>,
     pointer: (f64, f64),
     scroll: ScrollAccumulator,
+    momentum: Momentum,
     buttons: (bool, bool, bool),
     local_left_press: bool,
     buttons_pressed_before_repaint: HashSet<MouseButton>,
@@ -2870,6 +2878,7 @@ impl App {
             drawn_prediction: None,
             pointer: (0.0, 0.0),
             scroll: ScrollAccumulator::default(),
+            momentum: Momentum::default(),
             buttons: (false, false, false),
             local_left_press: false,
             buttons_pressed_before_repaint: HashSet::new(),
@@ -3710,6 +3719,7 @@ impl App {
             replacement,
         );
         if fonts_replaced || self.zoom != zoom || self.scale != scale {
+            self.momentum.stop();
             self.forget_pane_glyphs();
         }
         if self.cache.metrics() != previous_metrics {
@@ -4724,11 +4734,12 @@ impl App {
     /// grid is always sent.
     fn mouse(&mut self, kind: MouseEventType, wheel: (bool, bool, bool, bool)) -> Result<()> {
         let window = self.surfaces.as_ref().map_or((0, 0), Surfaces::size);
-        self.mouse_at(kind, wheel, 0, window)
+        self.mouse_at(kind, wheel, 0, window).map(|_| ())
     }
 
-    /// Scroll up by the lines that a trackpad moved, or down if they are negative.
-    fn scroll_lines(&mut self, lines: i32) -> Result<()> {
+    /// Scroll up by the lines that a trackpad moved, or down if they are negative. Returns whether
+    /// that took an event.
+    fn scroll_lines(&mut self, lines: i32) -> Result<bool> {
         let wheel = (lines > 0, lines < 0, false, false);
         if self
             .state
@@ -4736,38 +4747,39 @@ impl App {
         {
             let count = u8::try_from(lines.unsigned_abs()).context("count scrolled lines")?;
             if count == 0 {
-                return Ok(());
+                return Ok(false);
             }
             let window = self.surfaces.as_ref().map_or((0, 0), Surfaces::size);
             return self.mouse_at(MouseEventType::Press, wheel, count, window);
         }
         // This server scrolls a notch for every event.
         let notches = self.scroll.notches(lines);
+        let window = self.surfaces.as_ref().map_or((0, 0), Surfaces::size);
+        let wheel = (notches > 0, notches < 0, false, false);
+        let mut sent = false;
         for _ in 0..notches.abs() {
-            self.mouse(
-                MouseEventType::Press,
-                (notches > 0, notches < 0, false, false),
-            )?;
+            sent |= self.mouse_at(MouseEventType::Press, wheel, 0, window)?;
         }
-        Ok(())
+        Ok(sent)
     }
 
     /// What the wheel scrolls where the pointer is now.
     fn scroll_target(&self) -> Option<ScrollTarget> {
         let (row, col) = self.cell();
         let (x, y) = (u16::try_from(col).ok()?, u16::try_from(row).ok()?);
-        let geometry = self.state.geometry();
-        if let Some(grids) = &self.state.pane_grids {
-            let token = grids.target(geometry, x, y);
-            if token != 0 {
-                return Some(ScrollTarget::Pane(token));
-            }
+        let panes = &self.state.geometry().panes;
+        self.pane_scroll_target(panes.iter().rposition(|pane| pane.contains(x, y))?)
+    }
+
+    /// What the wheel scrolls over the pane with this place in the geometry.
+    fn pane_scroll_target(&self, index: usize) -> Option<ScrollTarget> {
+        let pane = self.state.geometry().panes.get(index)?;
+        if let Some(grids) = &self.state.pane_grids
+            && let Some(grid) = grids.panes.get(index)
+            && grid.token != 0
+        {
+            return Some(ScrollTarget::Pane(grid.token));
         }
-        let index = geometry
-            .panes
-            .iter()
-            .rposition(|pane| pane.contains(x, y))?;
-        let pane = &geometry.panes[index];
         let mut sources = self.state.pane_associations().iter();
         let source = sources.find(|source| usize::from(source.pane) == index);
         Some(ScrollTarget::Place(
@@ -4775,13 +4787,82 @@ impl App {
             [pane.x, pane.y, pane.cols, pane.rows],
         ))
     }
+
+    fn generates_momentum(&self) -> bool {
+        momentum_is_ours(Platform::current(), self.x11) && self.settings.scroll_momentum_enabled()
+    }
+
+    /// Stop scrolling after a flick if this event ends that, whoever gets the event.
+    fn interrupt_momentum(&mut self, event: &WindowEvent) {
+        let stops = match event {
+            WindowEvent::MouseInput { state, .. } => *state == ElementState::Pressed,
+            WindowEvent::MouseWheel { delta, .. } => {
+                matches!(delta, MouseScrollDelta::LineDelta(..))
+            },
+            WindowEvent::ModifiersChanged(held) => {
+                let held = held.state();
+                held.control_key() || held.alt_key()
+            },
+            WindowEvent::Ime(winit::event::Ime::Commit(_)) => true,
+            // winit sends empty ones on its own.
+            WindowEvent::Ime(winit::event::Ime::Preedit(text, _)) => !text.is_empty(),
+            WindowEvent::Focused(focused) => !focused,
+            WindowEvent::CursorLeft { .. }
+            | WindowEvent::Resized(_)
+            | WindowEvent::ScaleFactorChanged { .. } => true,
+            _ => false,
+        };
+        if stops {
+            self.momentum.stop();
+        }
+    }
+
+    /// Whether a scroll that no event asks for can go to the session.
+    fn session_takes_scrolling(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.pointer_over_app() {
+            return false;
+        }
+        self.pane_ready()
+            && self.startup_error.is_none()
+            && self.picker.is_none()
+            && self.connecting.is_none()
+            && self.saver_display == SaverDisplay::Hidden
+    }
+
+    /// Take the step of a glide that is due.
+    fn advance_momentum(&mut self, now: Instant) -> Result<()> {
+        if self.momentum.wake().is_none_or(|at| at > now) {
+            return Ok(());
+        }
+        if !self.session_takes_scrolling() {
+            self.momentum.stop();
+            return Ok(());
+        }
+        let target = self.scroll_target();
+        self.momentum.follow(target);
+        let Some(lines) = self.momentum.step(now, self.pacer.interval()) else {
+            return Ok(());
+        };
+        self.scroll.follow(target);
+        // The step is in lines already, as if a cell were one pixel high.
+        let (_, lines) =
+            self.scroll
+                .steps(MouseScrollDelta::PixelDelta((0.0, lines).into()), 1.0, 1.0);
+        if self.scroll_lines(lines)? {
+            self.momentum.sent(now);
+        }
+        Ok(())
+    }
+
+    /// Returns whether there was an event to send.
     fn mouse_at(
         &mut self,
         kind: MouseEventType,
         wheel: (bool, bool, bool, bool),
         wheel_lines: u8,
         window: (u32, u32),
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let origin = self.content_origin(window);
         let pointer = self.grid_pointer(window, origin);
         let (row, col) = pointer_cell(pointer, origin, self.cache.metrics(), self.state.size());
@@ -4807,10 +4888,10 @@ impl App {
         {
             let Some(g) = &self.state.pane_grids else {
                 self.last_mouse = None;
-                return Ok(());
+                return Ok(false);
             };
             let Some(m) = self.measured_pointer_at(event, origin, pointer) else {
-                return Ok(());
+                return Ok(false);
             };
             // The padding past a pane's last whole cell has no cell to hover, but a press there
             // still focuses the pane and the wheel scrolls it. A release has to end the server's
@@ -4818,7 +4899,7 @@ impl App {
             let held = event.left || event.right || event.middle;
             reported.local = match g.local(self.state.geometry(), m) {
                 Some(hit) => hit,
-                None if kind == MouseEventType::Motion && !held => return Ok(()),
+                None if kind == MouseEventType::Motion && !held => return Ok(false),
                 None => None,
             };
             reported.epoch = m.epoch;
@@ -4837,16 +4918,18 @@ impl App {
         if kind == MouseEventType::Motion && !edge_drag && self.last_mouse == Some(reported) {
             // Behind a pending paste it could only crowd out input that matters.
             if self.pixel_motion != WantedMotion::Pixels || self.paste_worker.pending() {
-                return Ok(());
+                return Ok(false);
             }
             let Some(offset) = offset else {
-                return Ok(());
+                return Ok(false);
             };
             let motion = match precise {
                 Some(m) => PixelMotion::Pane(m),
                 None => PixelMotion::Cell { event, offset },
             };
-            return self.send_input(ClientToServerMsg::PixelMotion(motion));
+            return self
+                .send_input(ClientToServerMsg::PixelMotion(motion))
+                .map(|()| true);
         }
         if let Some(m) = precise {
             let previewing = self.focus_expiry().is_some();
@@ -4873,7 +4956,7 @@ impl App {
             MouseEventType::Press if !wheel => Some(reported),
             _ => None,
         };
-        Ok(())
+        Ok(true)
     }
     fn watch_config(&self) -> std::io::Result<impl Drop + use<>> {
         let wake = self.wake_reader.clone();
@@ -5049,6 +5132,7 @@ impl App {
         let had_trail = self.cursor_trail.is_active();
         let previous_cursor = self.cursor_options();
         let previous_scroll = self.scroll_settings();
+        let previous_momentum = self.momentum_settings();
         if *self.inventory_env != reload.env {
             self.bookmark_checks.invalidate_remote();
             self.inventory_env = Arc::new(reload.env.clone());
@@ -5065,6 +5149,7 @@ impl App {
         if matches!(reload.update, FontUpdate::Unchanged) {
             self.mark_pane_scenes();
         } else {
+            self.momentum.stop();
             self.invalidate_artwork();
             self.forget_pane_glyphs();
         }
@@ -5084,6 +5169,9 @@ impl App {
         self.cursor_options_changed(previous_cursor);
         if self.cache.metrics() != previous_metrics || self.scroll_settings() != previous_scroll {
             self.cancel_scroll_animations();
+        }
+        if self.momentum_settings() != previous_momentum {
+            self.momentum.stop();
         }
         if !self.settings.bookmark_swipe_enabled() {
             self.end_swipe();
@@ -5301,10 +5389,15 @@ impl App {
         let cell_height = self.cache.metrics().height;
         let received_at = now();
         let animations = &mut self.scroll_animations;
+        let gliding = self.momentum.is_active();
+        let mut scrolled = None;
         let applied =
             match self
                 .selection
                 .apply_frame_observed(&mut self.state, frame, |before, view| {
+                    if gliding {
+                        scrolled = Some(view.scroll());
+                    }
                     animations.note_frame(before, view, settings, cell_height, received_at)
                 }) {
                 Ok(applied) => applied,
@@ -5313,6 +5406,15 @@ impl App {
                     return Err(error).context("apply native render frame");
                 },
             };
+        if let Some(scrolled) = scrolled {
+            let target = self.scroll_target();
+            let moved = target.is_some()
+                && scrolled
+                    .entries
+                    .iter()
+                    .any(|entry| self.pane_scroll_target(entry.pane.into()) == target);
+            self.momentum.note_frame(target, moved);
+        }
         #[cfg(target_os = "linux")]
         self.hide_app_text();
         self.recorder.frame(frame)?;
@@ -5370,6 +5472,13 @@ impl App {
                 self.settings.scroll_animation_duration_ms(),
             )),
         }
+    }
+
+    fn momentum_settings(&self) -> (bool, f32) {
+        (
+            self.settings.scroll_momentum_enabled(),
+            self.settings.scroll_momentum_friction_or_default(),
+        )
     }
 
     /// Stops every scroll animation; the next draw releases the rows they held out.
@@ -5901,6 +6010,7 @@ impl App {
             self.last_measured_geometry = Some(geometry);
         }
         self.cursor_trail.reset();
+        self.momentum.stop();
         self.scroll_animations.cancel();
         self.scroll_layer.clear();
         // One that this adoption begins is set once it is over.
@@ -6329,9 +6439,11 @@ impl App {
 
     #[cfg(target_os = "linux")]
     fn event_at(&mut self, event: WindowEvent, now: Instant, exit: impl FnOnce()) -> Result<()> {
+        self.interrupt_momentum(&event);
         let moved = match self.route_to_app(&event, now)? {
             app_pointer::Route::Taken => {
                 // The pointer is over an app, or has left it.
+                self.momentum.stop();
                 self.scroll = ScrollAccumulator::default();
                 return Ok(());
             },
@@ -6348,6 +6460,7 @@ impl App {
 
     #[cfg(not(target_os = "linux"))]
     fn event_at(&mut self, event: WindowEvent, now: Instant, exit: impl FnOnce()) -> Result<()> {
+        self.interrupt_momentum(&event);
         self.session_event(event, now, exit)
     }
 
@@ -6528,6 +6641,7 @@ impl App {
                 self.pointer = (position.x, position.y);
                 let target = self.scroll_target();
                 self.scroll.follow(target);
+                self.momentum.follow(target);
                 if !pane_ready || saver_visible {
                     self.last_mouse = None;
                     return Ok(());
@@ -6627,12 +6741,31 @@ impl App {
                     result?;
                 }
             },
-            WindowEvent::MouseWheel { delta, .. } if pane_ready && !saver_visible => {
+            WindowEvent::MouseWheel { delta, phase, .. } if pane_ready && !saver_visible => {
                 self.record_activity(now, false);
                 // A frame can put another pane under a pointer that stands still.
                 let target = self.scroll_target();
                 self.scroll.follow(target);
                 let metrics = self.cache.metrics();
+                if let MouseScrollDelta::PixelDelta(by) = delta
+                    && self.generates_momentum()
+                {
+                    // Alt goes from prompt to prompt, and Ctrl resizes the text.
+                    if self.modifiers.control_key() || self.modifiers.alt_key() {
+                        self.momentum.stop();
+                    } else {
+                        let touch = Touch {
+                            phase,
+                            lines: by.y / f64::from(metrics.height),
+                            at: now,
+                            target,
+                            friction: f64::from(
+                                self.settings.scroll_momentum_friction_or_default(),
+                            ),
+                        };
+                        self.momentum.touch(touch, self.pacer.interval());
+                    }
+                }
                 let (x, y) = self
                     .scroll
                     .steps(delta, metrics.width as f64, metrics.height as f64);
@@ -6664,6 +6797,7 @@ impl App {
                     self.mouse(MouseEventType::Press, (false, false, x < 0, x > 0))?;
                 }
             },
+            WindowEvent::MouseWheel { .. } => self.momentum.stop(),
             _ => {},
         }
         Ok(())
@@ -6745,6 +6879,7 @@ impl App {
         if state == ElementState::Released {
             return Ok(());
         }
+        self.momentum.stop();
         if self.picker.is_some() || self.connecting.is_some() {
             self.overlay_consumed_keys.insert(physical);
             let mut exit = false;
@@ -7264,6 +7399,7 @@ impl App {
         [
             self.next_blink,
             self.bookmark_wake(),
+            future(self.momentum.wake()),
             future(self.artwork_wake()),
             future(self.cache.retry_at()),
             future(self.pane_glyphs_retry_at()),
@@ -7529,6 +7665,10 @@ impl ApplicationHandler<u64> for App {
             return;
         }
         if self.finish_capture_if_due(now, || event_loop.exit()) {
+            return;
+        }
+        if let Err(error) = self.advance_momentum(now) {
+            self.fail(error, event_loop);
             return;
         }
         self.advance_scroll_animations(now);

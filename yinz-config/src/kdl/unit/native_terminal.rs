@@ -150,6 +150,8 @@ fn documented_native_terminal_example_loads() {
     assert_eq!(config.terminal.button_font.as_deref(), Some("Inter"));
     assert_eq!(config.terminal.title_font_italic, Some(true));
     assert_eq!(config.terminal.scroll_animation_duration, Some(100));
+    assert_eq!(config.terminal.scroll_momentum, Some(true));
+    assert_eq!(config.terminal.scroll_momentum_friction, Some(2.0));
     assert_eq!(config.terminal.cell_width, Some(1.0));
     assert_eq!(config.terminal.line_height, Some(1.0));
     assert_eq!(config.terminal.baseline_offset, Some(2));
@@ -1818,6 +1820,68 @@ fn smooth_scrolling_and_scroll_animation_duration_validate_roundtrip_and_overlay
             span.contains("scroll") && !span.starts_with("terminal"),
             "{input}: {span:?}"
         );
+    }
+}
+
+#[test]
+fn scroll_momentum_settings_validate_roundtrip_and_overlay() {
+    let unset = Config::from_kdl("terminal { padding 2; }", None).unwrap();
+    assert!(unset.terminal.scroll_momentum_enabled());
+    assert_eq!(unset.terminal.scroll_momentum_friction_or_default(), 2.0);
+    assert!(!unset.to_string(false).unwrap().contains("scroll_momentum"));
+    for (enabled, literal, friction) in [
+        (false, "0.5", 0.5),
+        (true, "3.7", 3.7),
+        (true, "4", 4.0),
+        (true, "10", 10.0),
+        (true, "10.0", 10.0),
+    ] {
+        let config = Config::from_kdl(
+            &format!(
+                "terminal {{ scroll_momentum {enabled}; scroll_momentum_friction {literal}; }}"
+            ),
+            None,
+        )
+        .unwrap();
+        assert_eq!(config.terminal.scroll_momentum, Some(enabled));
+        assert_eq!(config.terminal.scroll_momentum_friction, Some(friction));
+        let text = config.to_string(false).unwrap();
+        assert!(text.contains(&format!("scroll_momentum {enabled}")));
+        assert_eq!(
+            Config::from_kdl(&text, None).unwrap().terminal,
+            config.terminal
+        );
+        let overridden = Config::from_kdl(
+            &format!("terminal {{ scroll_momentum {}; }}", !enabled),
+            Some(config),
+        )
+        .unwrap();
+        assert_eq!(overridden.terminal.scroll_momentum, Some(!enabled));
+        assert_eq!(overridden.terminal.scroll_momentum_friction, Some(friction));
+    }
+    const BOOLEAN: &str = "terminal scroll_momentum must be a plain boolean true or false";
+    const FRICTION: &str =
+        "terminal scroll_momentum_friction must be a plain number from 0.5 to 10";
+    for (bad, expected) in [
+        ("scroll_momentum 1", BOOLEAN),
+        ("scroll_momentum \"true\"", BOOLEAN),
+        ("scroll_momentum (bool)true", BOOLEAN),
+        ("scroll_momentum_friction 0.49", FRICTION),
+        ("scroll_momentum_friction 0", FRICTION),
+        ("scroll_momentum_friction -2", FRICTION),
+        ("scroll_momentum_friction 10.1", FRICTION),
+        ("scroll_momentum_friction 1e400", FRICTION),
+        ("scroll_momentum_friction \"2\"", FRICTION),
+        ("scroll_momentum_friction true", FRICTION),
+        ("scroll_momentum_friction (f)2", FRICTION),
+        ("(f)scroll_momentum_friction 2", FRICTION),
+    ] {
+        let input = format!("terminal {{ padding 4; {bad}; }}");
+        let ConfigError::KdlError(error) = Config::from_kdl(&input, None).unwrap_err() else {
+            panic!("{input}: expected KdlError");
+        };
+        assert_eq!(error.error_message, expected, "{input}");
+        assert!(input[error.offset.unwrap()..].contains(bad), "{input}");
     }
 }
 

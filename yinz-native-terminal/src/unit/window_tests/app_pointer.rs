@@ -622,6 +622,56 @@ fn an_app_gets_buttons_wheel_and_modifiers_as_they_are() {
     desk.expect("one step to the left", &["move 9,3"], &["leave"]);
 }
 
+/// The session scrolls on after a flick until an app is where the pointer is.
+#[test]
+fn an_app_ends_scroll_momentum() {
+    let swipe = |desk: &mut Desk, start: Instant| {
+        let height = f64::from(desk.window.app.cache.metrics().height);
+        for (at, phase, lines) in [
+            (0, TouchPhase::Started, 2.0),
+            (10, TouchPhase::Moved, 2.0),
+            (20, TouchPhase::Ended, 0.0),
+        ] {
+            let app = &mut desk.window.app;
+            if phase == TouchPhase::Ended {
+                // What a frame that scrolled the pane says.
+                let target = app.scroll_target();
+                app.momentum.note_frame(target, true);
+            }
+            let event = WindowEvent::MouseWheel {
+                device_id: DeviceId::dummy(),
+                delta: MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, lines * height)),
+                phase,
+            };
+            let now = start + Duration::from_millis(at);
+            app.event_at(event, now, || panic!("the window exited"))
+                .unwrap();
+        }
+        desk.window.app.momentum.is_gliding()
+    };
+    let start = Instant::now();
+    let mut desk = Desk::open(&middle(PANE_FOCUSED));
+    desk.move_to(15, 4);
+    assert!(!swipe(&mut desk, start), "a swipe over an app");
+
+    desk.move_to(5, 4);
+    assert!(swipe(&mut desk, start));
+    desk.move_to(15, 4);
+    assert!(!desk.window.app.momentum.is_gliding(), "a move to the app");
+
+    // The app comes to a pointer that stands still, whether or not its pane has the focus.
+    for flags in [PANE_FOCUSED, 0] {
+        desk.window
+            .show(&[(Some(OTHER), area(0, 0, 30, 9, PANE_FOCUSED))]);
+        assert!(swipe(&mut desk, start));
+        desk.window.show(&middle(flags));
+        let app = &mut desk.window.app;
+        app.advance_momentum(start + Duration::from_millis(60))
+            .unwrap();
+        assert!(!app.momentum.is_gliding(), "{flags}");
+    }
+}
+
 #[test]
 fn the_pointer_leaves_the_side_that_has_it() {
     let mut desk = Desk::open(&middle(PANE_FOCUSED));
