@@ -210,17 +210,36 @@ impl Desk {
         });
     }
 
-    fn button(&mut self, state: ElementState) {
+    fn button(&mut self, button: MouseButton, state: ElementState) {
         self.event(WindowEvent::MouseInput {
             device_id: DeviceId::dummy(),
             state,
-            button: MouseButton::Left,
+            button,
         });
     }
 
     fn click(&mut self) {
-        self.button(ElementState::Pressed);
-        self.button(ElementState::Released);
+        self.click_with(MouseButton::Left);
+    }
+
+    fn click_with(&mut self, button: MouseButton) {
+        self.button(button, ElementState::Pressed);
+        self.button(button, ElementState::Released);
+    }
+
+    /// Select text of the terminal and press the shortcut that copies it.
+    fn copies(&mut self) {
+        let app = &mut self.window.app;
+        // A paste before it leaves this selection alone.
+        app.paste_worker.selection += 1;
+        app.selection.start(&app.state, 0, 0);
+        app.selection.extend(0, 5);
+        app.key_pressed(&shortcut("C"), false).unwrap();
+    }
+
+    fn has_copied(&self) -> bool {
+        let text = self.window.app.get_clipboard();
+        text.expect("the clipboard has text") != "pasted"
     }
 
     fn wheel(&mut self) {
@@ -672,27 +691,84 @@ fn shortcuts_of_the_window_do_not_wait_for_a_silent_session() {
     }
 }
 
-/// A paste that waits takes what the clipboard has then.
+/// A paste that waits takes what the clipboard has then, however long the session is silent.
 #[test]
 fn a_copy_does_not_overtake_a_paste() {
+    let insert = keyboard::Press::new(Key::Named(NamedKey::Insert), ModifiersState::SHIFT);
+    for key in [None, Some(shortcut("V")), Some(insert)] {
+        let mut desk = Desk::open(normal());
+        desk.focuses(false);
+        desk.move_to(2, 2);
+        desk.session();
+        desk.window.app.set_clipboard("pasted".into());
+        desk.click();
+        match &key {
+            Some(key) => desk.window.app.key_pressed(key, false).unwrap(),
+            None => desk.click_with(MouseButton::Middle),
+        }
+        desk.copies();
+        assert!(!desk.has_copied(), "at once: {key:?}");
+        let app = &mut desk.window.app;
+        let wake = app.app_keys_wake().expect("a time to go on");
+        app.run_overdue_shortcuts(wake).unwrap();
+        app.key_pressed_at(&shortcut("C"), false, wake).unwrap();
+        assert!(!desk.has_copied(), "in a silent session: {key:?}");
+        desk.session();
+        desk.answers();
+        desk.answers();
+        let got = desk.session();
+        assert_eq!(got.first().unwrap(), "paste pasted", "{key:?}");
+        // The middle button was released before the copy.
+        desk.answers();
+        // A paste by key takes the selection that there is in its turn with it.
+        assert_eq!(desk.has_copied(), key.is_none(), "{key:?}");
+    }
+}
+
+#[test]
+fn a_copy_does_not_wait_for_a_later_paste() {
     let mut desk = Desk::open(normal());
     desk.focuses(false);
-    desk.move_to(2, 2);
-    desk.session();
-    desk.click();
-    desk.pastes();
+    desk.window.app.set_clipboard("pasted".into());
+    desk.types(&["Ctrl p"]);
+    desk.copies();
+    desk.window.app.key_pressed(&shortcut("V"), false).unwrap();
+    assert!(!desk.has_copied(), "the key before it can lock the client");
     let app = &mut desk.window.app;
-    // Selected after the paste, which leaves it alone.
-    app.paste_worker.selection += 1;
-    app.selection.start(&app.state, 0, 0);
-    app.selection.extend(0, 5);
-    app.key_pressed(&shortcut("C"), false).unwrap();
-    desk.session();
-    desk.answers();
-    desk.answers();
-    desk.expect("the old text", &["paste pasted"], &[]);
-    let text = desk.window.app.get_clipboard();
-    assert!(text.is_some_and(|text| text != "pasted"), "the copy");
+    let wake = app.app_keys_wake().expect("a time to go on");
+    app.run_overdue_shortcuts(wake).unwrap();
+    assert!(desk.has_copied());
+}
+
+/// A switch to another session would drop the paste.
+#[test]
+fn a_bookmark_waits_for_a_paste_unless_the_session_is_silent() {
+    for silent in [false, true] {
+        let mut desk = Desk::open(normal());
+        desk.focuses(false);
+        desk.move_to(2, 2);
+        desk.session();
+        desk.window.app.set_clipboard("pasted".into());
+        desk.click();
+        desk.click_with(MouseButton::Middle);
+        assert_eq!(desk.shortcuts(), (true, false), "only the zoom");
+        if silent {
+            let app = &mut desk.window.app;
+            let wake = app.app_keys_wake().expect("a time to go on");
+            app.run_overdue_shortcuts(wake - Duration::from_secs(1))
+                .unwrap();
+            assert_eq!(desk.shortcuts_done(), (false, false), "too early");
+            desk.window.app.run_overdue_shortcuts(wake).unwrap();
+            assert_eq!(desk.shortcuts_done(), (false, true), "overdue");
+        }
+        desk.session();
+        desk.answers();
+        desk.answers();
+        desk.expect("the paste", &["paste pasted", "Release 2,2", "settle"], &[]);
+        assert_eq!(desk.shortcuts_done(), (false, false), "{silent}");
+        desk.answers();
+        assert_eq!(desk.shortcuts_done(), (false, !silent), "{silent}");
+    }
 }
 
 #[test]
@@ -801,9 +877,9 @@ fn keys_wait_after_each_one_for_a_plugin() {
 fn what_waited_is_dropped_with_the_session() {
     let mut desk = Desk::open(normal());
     desk.move_to(15, 4);
-    desk.button(ElementState::Pressed);
+    desk.button(MouseButton::Left, ElementState::Pressed);
     desk.types(&["Alt Left", "a"]);
-    desk.button(ElementState::Released);
+    desk.button(MouseButton::Left, ElementState::Released);
     desk.expect("a button is down", &["key Alt Left", "settle"], &["press"]);
     // Another connection to the session, in which the app has the focus.
     desk.window.app.connection_id += 1;

@@ -251,8 +251,8 @@ a session says starts an app or shows one of another session.
   it repeats slowly and stops when you release it.
 - **Silent session.** Bookmark, copy and zoom shortcuts of the window do not wait
   after a click. Where the app could get them in Locked mode, they wait for the
-  session for up to 1.5 seconds and then work in the window. A copy waits for a
-  paste before it.
+  session for up to 1.5 seconds and then work in the window. A bookmark shortcut
+  waits as long for a paste before it, and a copy until that paste is done.
 - **Older versions.** The session's server and the app must both have the
   [app keys feature](#app-keys). If one is older, the app gets no keys. The
   session gets all of them and discards what it does not use. An app that

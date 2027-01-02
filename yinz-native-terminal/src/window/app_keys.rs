@@ -208,18 +208,20 @@ impl App {
 
     /// Whether a shortcut that concerns only the window goes before the input that waits. It has to
     /// wait if that can put the focus in an app in Locked mode, which then gets the key. The pointer
-    /// moves the focus, but locks nothing.
-    pub(super) fn goes_first(&self, key: &WindowKey, now: Instant) -> bool {
+    /// moves the focus, but locks nothing. `after_paste` says whether a paste waits before it.
+    pub(super) fn goes_first(&self, key: &WindowKey, after_paste: bool, now: Instant) -> bool {
         if !self.awaits_app_keys() && !self.input_waits() {
             return false;
         }
         // The paste takes what the clipboard has in its turn.
-        if matches!(key, WindowKey::Copy(_)) && self.paste_worker.holds_paste() {
+        if after_paste && matches!(key, WindowKey::Copy(_)) {
             return false;
         }
+        // A switch to another session would drop it.
+        let loses_paste = after_paste && matches!(key, WindowKey::Bookmark);
         let can_be_locked =
             self.state.locked() || self.app_keys.after_key || self.paste_worker.holds_keys();
-        !can_be_locked || self.answer_is_overdue(now)
+        !(loses_paste || can_be_locked) || self.answer_is_overdue(now)
     }
 
     /// Whether the window keeps a paste to itself. Its own app has the focus, and the session's host
@@ -248,7 +250,7 @@ impl App {
             return Ok(());
         }
         if let Some(key) = self.window_key(press)
-            && self.goes_first(&key, now)
+            && self.goes_first(&key, self.paste_worker.holds_paste(), now)
         {
             return self.run_window_key(key, press, repeat, physical);
         }
@@ -522,6 +524,11 @@ fn prefix() -> KeyWithModifier {
 /// Shift+Insert, which comes before any composition.
 fn pastes_regular(press: &keyboard::Press) -> bool {
     press.logical == Key::Named(NamedKey::Insert) && press.modifiers.shift_key()
+}
+
+/// Whether this key is a paste, unless an app gets it in its turn.
+pub(super) fn can_paste(press: &keyboard::Press) -> bool {
+    pastes_regular(press) || window_shortcut(press).is_some_and(|key| key == "v")
 }
 
 /// The keys of an app for this press. Text becomes one key for each character, as in a terminal.

@@ -181,8 +181,7 @@ impl PasteWorker {
 
     #[cfg(target_os = "linux")]
     pub(super) fn holds_paste(&self) -> bool {
-        let mut held = self.held.iter();
-        held.any(|(_, held)| matches!(held, Held::Paste { .. }))
+        self.held.iter().any(|(_, held)| held.can_paste())
     }
 
     /// Whether this is a repeat of a key that waits.
@@ -258,6 +257,16 @@ impl Held {
             return matches!(input, Input::Button { pressed: false, .. } | Input::Leave);
         }
         false
+    }
+
+    /// A paste by the pointer is known as one. One by a key is found out in its turn.
+    #[cfg(target_os = "linux")]
+    fn can_paste(&self) -> bool {
+        match self {
+            Self::Paste { .. } => true,
+            Self::Press(waiting) => waiting.shortcut && app_keys::can_paste(&waiting.press),
+            _ => false,
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -516,7 +525,10 @@ impl App {
     #[cfg(target_os = "linux")]
     pub(super) fn take_window_key(&mut self, now: Instant) -> Option<(WindowKey, WaitingPress)> {
         let mut held = self.paste_worker.held.iter().enumerate();
+        let mut pastes = false;
         let (index, key) = held.find_map(|(index, (connection, held))| {
+            let after_paste = pastes;
+            pastes |= held.can_paste();
             let Held::Press(waiting) = held else {
                 return None;
             };
@@ -524,7 +536,8 @@ impl App {
                 return None;
             }
             let key = self.window_key(&waiting.press)?;
-            self.goes_first(&key, now).then_some((index, key))
+            self.goes_first(&key, after_paste, now)
+                .then_some((index, key))
         })?;
         let Some((_, Held::Press(waiting))) = self.paste_worker.held.remove(index) else {
             return None;
