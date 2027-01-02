@@ -266,6 +266,26 @@ fn set_password_pty_asks_again_and_stops_for_signals() {
     missing();
 }
 
+/// Ctrl-C discards the line before it, which the prompt may already have been told of.
+#[test]
+fn set_password_pty_stops_for_ctrl_c_right_after_a_line() {
+    let temp = tempfile::tempdir().unwrap();
+    // Each prompt has its own chance to lose the line between the wait and the read.
+    for _ in 0..40 {
+        let mut prompt = PromptProcess::new(temp.path());
+        prompt.wait("Web password: ");
+        prompt.input(b"never echoed secret\n\x03");
+        prompt.wait("Password entry cancelled");
+        assert_eq!(prompt.child.wait().unwrap().code(), Some(130));
+        prompt.restored();
+        assert!(!String::from_utf8_lossy(&prompt.output.get()).contains("never echoed secret"));
+    }
+    assert_eq!(
+        yinz_web::auth::password::read_state(temp.path()),
+        yinz_web::auth::password::PasswordState::Missing
+    );
+}
+
 #[test]
 fn custom_store_guidance_retains_quoted_data_and_config_through_provisioning() {
     use std::{

@@ -404,3 +404,21 @@ fn an_app_ends_with_the_desktop() {
     window.loses(&app);
     computer.assert_gone(&app);
 }
+
+/// The libraries of a window leave its connection to the desktop open for programs that it starts.
+#[test]
+fn an_app_holds_none_of_its_windows_descriptors() {
+    let computer = Computer::new();
+    let mut window = computer.window(owner(None, "main"));
+    let (mut desktop, connection) = UnixStream::pair().unwrap();
+    rustix::io::fcntl_setfd(&connection, rustix::io::FdFlags::empty()).unwrap();
+    let app = computer.start(&mut window, "frames");
+    drop(connection);
+    desktop.set_nonblocking(true).unwrap();
+    let end = std::io::Read::read(&mut desktop, &mut [0]);
+    assert_eq!(end.expect("the app keeps the connection open"), 0);
+    assert!(runs(app.app) && runs(app.process));
+    window.apps.close(&app.id);
+    window.loses(&app);
+    computer.assert_gone(&app);
+}

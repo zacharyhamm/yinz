@@ -1,8 +1,11 @@
 //! Strictly local password provisioning. Secrets never enter argv or remote routing.
-use nix::sys::termios::{tcgetattr, tcsetattr, LocalFlags, SetArg, Termios};
+use nix::sys::termios::{tcgetattr, tcgetsid, tcsetattr, LocalFlags, SetArg, Termios};
 use std::{
     io::{BufRead, IsTerminal, Write},
-    os::{fd::AsFd, unix::net::UnixStream},
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::{fs::OpenOptionsExt, net::UnixStream},
+    },
     path::Path,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -87,9 +90,30 @@ impl Drop for Cancellation {
     }
 }
 
+/// Opens the terminal for reads that never block. Ctrl-C discards the terminal's input, maybe just
+/// after it was reported as readable, and a signal does not end a read that waits for more.
+fn terminal_input(stdin: &std::io::Stdin) -> Result<OwnedFd> {
+    let session = nix::unistd::getsid(None).context("find this process's session")?;
+    if tcgetsid(stdin) != Ok(session) {
+        // Ctrl-C in another session's terminal does not reach this process.
+        return stdin
+            .as_fd()
+            .try_clone_to_owned()
+            .context("share the terminal");
+    }
+    // The shell shares stdin's own flags. This path also opens for another user, as under sudo.
+    let terminal = std::fs::File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_NONBLOCK)
+        .open("/dev/tty")
+        .context("open the terminal")?;
+    Ok(terminal.into())
+}
+
 /// Reads lines from the terminal without echo, and restores it when dropped.
 struct Prompt {
     stdin: std::io::Stdin,
+    input: OwnedFd,
     original: Termios,
     cancellation: Cancellation,
 }
@@ -98,6 +122,7 @@ impl Prompt {
         let stdin = std::io::stdin();
         Ok(Self {
             original: tcgetattr(&stdin).context("read terminal settings")?,
+            input: terminal_input(&stdin)?,
             cancellation: Cancellation::new()?,
             stdin,
         })
@@ -140,7 +165,7 @@ impl Prompt {
         let mut line = Zeroizing::new(Vec::with_capacity(LINE + chunk.len()));
         loop {
             let ready = yinz_sys::select::readable(
-                [self.stdin.as_fd(), self.cancellation.wake.as_fd()],
+                [self.input.as_fd(), self.cancellation.wake.as_fd()],
                 None,
             );
             match ready {
@@ -149,10 +174,10 @@ impl Prompt {
                 Ok([false, false]) | Err(rustix::io::Errno::INTR) => continue,
                 Err(error) => return Err(error).context("wait for the password"),
             }
-            let read = match nix::unistd::read(&self.stdin, chunk.as_mut_slice()) {
+            let read = match nix::unistd::read(&self.input, chunk.as_mut_slice()) {
                 Ok(0) => bail!("password entry cancelled; no files changed"),
                 Ok(read) => &chunk[..read],
-                Err(nix::errno::Errno::EINTR) => continue,
+                Err(nix::errno::Errno::EAGAIN | nix::errno::Errno::EINTR) => continue,
                 Err(error) => return Err(error).context("read password from terminal"),
             };
             line.extend_from_slice(read);
