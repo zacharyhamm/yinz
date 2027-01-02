@@ -79,6 +79,7 @@ pub fn images_of(state: &TerminalState, metrics: CellMetrics) -> Vec<ImageQuad> 
                 ImageQuad {
                     key: ImageKey::Sixel(chunk.id),
                     revision: chunk.revision,
+                    display_size: (chunk.image.width, chunk.image.height),
                     x: (chunk.cell_x as u32 * metrics.width) as i32,
                     y: (chunk.cell_y as u32 * metrics.height) as i32,
                     width: chunk.width,
@@ -102,6 +103,7 @@ pub fn images_of(state: &TerminalState, metrics: CellMetrics) -> Vec<ImageQuad> 
             ImageQuad {
                 key: ImageKey::Kitty(placement.image_id),
                 revision,
+                display_size: graphics.display_size(placement.image_id)?,
                 x: (placement.cell_x as u32 * metrics.width + placement.offset_x) as i32,
                 y: (placement.cell_y as u32 * metrics.height + placement.offset_y) as i32,
                 width: placement.source_width,

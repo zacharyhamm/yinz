@@ -36,6 +36,7 @@ pub use navigation::*;
 const RECORD_KIND_NAVIGATION: u8 = 17;
 const RECORD_KIND_INPUT_ACK: u8 = 16;
 const RECORD_KIND_PANE_HEADERS: u8 = 18;
+const GRAPHICS_KIND_DISPLAY_SIZE: u8 = 19;
 const TRANSFER_CHUNK_HEADER_LEN: usize = 24;
 
 const GEOMETRY_HEADER_LEN: usize = 8;
@@ -331,6 +332,13 @@ pub enum GraphicsRecord {
         byte_len: u32,
         data: Vec<u8>,
     },
+    /// Immediately follows a residency when the window agreed to sample its pixels
+    /// at a larger size. The following placements use this coordinate space.
+    DisplaySize {
+        id: u64,
+        width: u32,
+        height: u32,
+    },
     Placement {
         image_id: u64,
         placement_id: u64,
@@ -398,6 +406,7 @@ impl GraphicsRecord {
     fn kind(&self) -> u8 {
         match self {
             GraphicsRecord::Residency { .. } => GRAPHICS_KIND_RESIDENCY,
+            GraphicsRecord::DisplaySize { .. } => GRAPHICS_KIND_DISPLAY_SIZE,
             GraphicsRecord::Placement { .. } => GRAPHICS_KIND_PLACEMENT,
             GraphicsRecord::DeleteImage { .. } => GRAPHICS_KIND_DELETE_IMAGE,
             GraphicsRecord::DeletePlacement { .. } => GRAPHICS_KIND_DELETE_PLACEMENT,
@@ -434,6 +443,11 @@ impl GraphicsRecord {
                 put_u32(out, data.len() as u32);
                 put_u32(out, 0);
                 out.extend_from_slice(data);
+            },
+            GraphicsRecord::DisplaySize { id, width, height } => {
+                put_u64(out, *id);
+                put_u32(out, *width);
+                put_u32(out, *height);
             },
             GraphicsRecord::Placement {
                 image_id,
@@ -527,6 +541,15 @@ impl GraphicsRecord {
                     medium: GraphicsMedium::decode(medium)?,
                     byte_len: take_u32(payload, 20)?,
                     data,
+                })
+            },
+            GRAPHICS_KIND_DISPLAY_SIZE
+                if medium == GRAPHICS_MEDIUM_INLINE && payload.len() == 16 =>
+            {
+                Some(GraphicsRecord::DisplaySize {
+                    id: take_u64(payload, 0)?,
+                    width: take_u32(payload, 8)?,
+                    height: take_u32(payload, 12)?,
                 })
             },
             GRAPHICS_KIND_PLACEMENT => Some(GraphicsRecord::Placement {
@@ -1338,6 +1361,7 @@ fn decode_pane_headers(payload: &[u8]) -> Option<Vec<u16>> {
 
 fn record_is_decodable(version: u8, kind: u8, medium: u8, payload: &[u8]) -> bool {
     match kind {
+        GRAPHICS_KIND_DISPLAY_SIZE if version < 4 => false,
         RECORD_KIND_CLUSTERS => {
             version >= FIRST_VERSION_WITH_CLUSTERS && ClusterRecord::decode(payload).is_some()
         },

@@ -1983,7 +1983,7 @@ impl Grid {
         }
         let below_images = self.character_cell_size.borrow().map_or(0, |cell| {
             let sixel_images = self.sixel_grid.image_coordinates().map(|(_, rect)| rect);
-            let kitty_images = self.kitty.grid.placements().iter();
+            let kitty_images = self.kitty.grid.iter_placements();
             sixel_images
                 .chain(kitty_images.map(|placement| &placement.display_rect))
                 .map(|rect| rect.y + rect.height as isize)

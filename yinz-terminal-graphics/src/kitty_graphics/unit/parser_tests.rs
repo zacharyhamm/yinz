@@ -97,8 +97,9 @@ fn quality_pass_chunked_upload_is_bounded_and_recovers_after_overflow() {
             .pending
             .as_mut()
             .unwrap()
-            .payload_b64
-            .reserve_exact(encoded_limit + 4);
+            .payload
+            .bytes
+            .reserve_exact(encoded_limit / 4 * 3);
         for _ in 0..encoded_limit / 4096 {
             assert!(parser.parse(&chunk).is_none());
         }
@@ -547,9 +548,21 @@ mod decode_base64_props {
             }
         }
         let input = trimmed(&payload);
+        let expected = ORACLE.decode(input).ok();
+        for chunk in 1..=8 {
+            let mut pending = ChunkedPayload::default();
+            for part in payload.chunks(chunk) {
+                pending.append(part);
+            }
+            assert_eq!(
+                pending.finish(),
+                expected,
+                "chunk size {chunk}: {payload:?}"
+            );
+        }
         assert_eq!(
             decode_base64(input).ok(),
-            ORACLE.decode(input).ok(),
+            expected,
             "{:?}",
             String::from_utf8_lossy(input)
         );

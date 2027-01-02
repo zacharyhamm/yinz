@@ -3,6 +3,7 @@
 //! The library is opened at runtime rather than linked, so the terminal still starts (on its
 //! embedded fonts) where libfontconfig is missing.
 
+use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::ptr::{null_mut, NonNull};
 
@@ -17,6 +18,7 @@ type RawConfig = c_void;
 type RawPattern = c_void;
 type RawCharSet = c_void;
 type RawObjectSet = c_void;
+type RawStrList = c_void;
 
 #[repr(C)]
 struct RawFontSet {
@@ -28,6 +30,9 @@ struct RawFontSet {
 /// The functions of a loaded library, which stays loaded for as long as this value.
 pub(super) struct Api {
     config_get_fonts: unsafe extern "C" fn(*mut RawConfig, c_int) -> *const RawFontSet,
+    config_get_files: unsafe extern "C" fn(*mut RawConfig) -> *mut RawStrList,
+    str_list_next: unsafe extern "C" fn(*mut RawStrList) -> *mut u8,
+    str_list_done: unsafe extern "C" fn(*mut RawStrList),
     config_destroy: unsafe extern "C" fn(*mut RawConfig),
     init_load_config_and_fonts: unsafe extern "C" fn() -> *mut RawConfig,
     pattern_create: unsafe extern "C" fn() -> *mut RawPattern,
@@ -97,6 +102,9 @@ impl Api {
 
         Ok(Self {
             config_get_fonts: symbol!(b"FcConfigGetFonts\0"),
+            config_get_files: symbol!(b"FcConfigGetConfigFiles\0"),
+            str_list_next: symbol!(b"FcStrListNext\0"),
+            str_list_done: symbol!(b"FcStrListDone\0"),
             config_destroy: symbol!(b"FcConfigDestroy\0"),
             init_load_config_and_fonts: symbol!(b"FcInitLoadConfigAndFonts\0"),
             pattern_create: symbol!(b"FcPatternCreate\0"),
@@ -208,8 +216,10 @@ impl Api {
 pub(super) struct Config {
     api: Api,
     raw: NonNull<RawConfig>,
-    /// Each font with its coverage, in match order. Both belong to the configuration.
-    fonts: Vec<(*mut RawPattern, *const RawCharSet)>,
+    /// Fonts in match order, indexed into the distinct character sets they share.
+    /// All pointers belong to the configuration.
+    fonts: Vec<(*mut RawPattern, usize)>,
+    charsets: Vec<*const RawCharSet>,
 }
 
 // SAFETY: fontconfig ties none of its objects to a thread. This value owns the configuration and
@@ -231,6 +241,8 @@ impl Config {
     /// `raw` must be a live configuration of this library that nothing else uses.
     unsafe fn new(api: Api, raw: NonNull<RawConfig>) -> Self {
         let mut fonts = Vec::new();
+        let mut charsets = Vec::new();
+        let mut indices = HashMap::new();
         for set in [FC_SET_SYSTEM, FC_SET_APPLICATION] {
             // SAFETY: the configuration is live. The set is null or belongs to it, and nothing
             // adds a font from here on.
@@ -242,15 +254,46 @@ impl Config {
                 let pattern = unsafe { *set.fonts.add(index) };
                 if !pattern.is_null() {
                     // SAFETY: the pattern belongs to the live configuration.
-                    fonts.push((pattern, unsafe { api.coverage(pattern) }));
+                    let charset = unsafe { api.coverage(pattern) };
+                    let index = indices.entry(charset).or_insert_with(|| {
+                        charsets.push(charset);
+                        charsets.len() - 1
+                    });
+                    fonts.push((pattern, *index));
                 }
             }
         }
-        Self { api, raw, fonts }
+        Self {
+            api,
+            raw,
+            fonts,
+            charsets,
+        }
     }
 
     pub(super) fn has_fonts(&self) -> bool {
         !self.fonts.is_empty()
+    }
+
+    pub(super) fn coverage_known(&self) -> bool {
+        self.charsets.iter().all(|set| !set.is_null())
+    }
+
+    /// The files fontconfig actually loaded, including any includes.
+    pub(super) fn files(&self) -> Option<Vec<String>> {
+        // SAFETY: the configuration is live and the caller owns the returned list.
+        let files = NonNull::new(unsafe { (self.api.config_get_files)(self.raw.as_ptr()) })?;
+        let paths = std::iter::from_fn(|| {
+            // SAFETY: the iterator is live and exclusively held until str_list_done.
+            let path = NonNull::new(unsafe { (self.api.str_list_next)(files.as_ptr()) })?;
+            // SAFETY: the next name is NUL terminated. Copy it before advancing.
+            let path = unsafe { CStr::from_ptr(path.as_ptr().cast()) };
+            Some(path.to_str().ok().map(str::to_owned))
+        })
+        .collect();
+        // SAFETY: the iterator has no outstanding borrows and is released once.
+        unsafe { (self.api.str_list_done)(files.as_ptr()) };
+        paths
     }
 
     pub(super) fn pattern(&self) -> Option<Pattern<'_>> {
@@ -278,15 +321,23 @@ impl Config {
         })
     }
 
-    /// The fonts that might cover this character, if there are any.
-    pub(super) fn fonts_for(&self, character: char) -> Option<Candidates<'_>> {
-        let fonts: Vec<_> = self
-            .fonts
+    pub(super) fn coverage(&self, character: char) -> Vec<bool> {
+        self.charsets
             .iter()
-            .filter(|(_, coverage)| {
+            .map(|coverage| {
                 // SAFETY: the coverage is null or belongs to the live configuration.
                 unsafe { self.api.may_cover(*coverage, character) }
             })
+            .collect()
+    }
+
+    /// Select candidates in the original fontconfig order, even for
+    /// non-adjacent faces that share one character set.
+    pub(super) fn fonts_for(&self, coverage: &[bool]) -> Option<Candidates<'_>> {
+        let fonts: Vec<_> = self
+            .fonts
+            .iter()
+            .filter(|(_, index)| coverage[*index])
             .map(|(font, _)| *font)
             .collect();
         (!fonts.is_empty()).then_some(Candidates {

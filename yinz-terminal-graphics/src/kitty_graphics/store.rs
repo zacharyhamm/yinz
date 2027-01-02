@@ -1,9 +1,11 @@
 use super::parser::{DecodedImage, KittyError, KittyErrorCode, KittyFormat};
 use crate::parallel;
 use crate::sixel::PixelRect;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use flate2::{Compress, Compression, FlushCompress, Status};
-use std::collections::{HashMap, HashSet};
+use rustc_hash::FxHashMap;
+use std::cell::{OnceCell, RefCell};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::rc::Rc;
 
@@ -50,6 +52,43 @@ pub struct KittyFrame {
 /// frame's default is zero instead.
 pub const DEFAULT_FRAME_GAP_MS: i32 = 40;
 
+/// Reserve the entire display raster up front, but let a window sample the smaller
+/// original. A host needing expanded pixels materializes them once, within that reservation.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum ScaledRaster {
+    Ready(Bytes),
+    Upscale {
+        len: usize,
+        // A synchronized update can change the displayed frame before a repaint
+        // needs the old one. Keep its source until we exchange it for the raster.
+        source: RefCell<Bytes>,
+        pixels: OnceCell<Bytes>,
+    },
+}
+
+impl ScaledRaster {
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Ready(bytes) => bytes.len(),
+            Self::Upscale { len, .. } => *len,
+        }
+    }
+    fn pixels(&self, image: &KittyImage, key: ScaledImageKey) -> &Bytes {
+        match self {
+            Self::Ready(bytes) => bytes,
+            Self::Upscale { source, pixels, .. } => pixels.get_or_init(|| {
+                Bytes::from(super::grid_state::scale_rgba(
+                    &source.take(),
+                    image.width as usize,
+                    image.height as usize,
+                    key.size.0,
+                    key.size.1,
+                ))
+            }),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct KittyImage {
     /// Immutable frames let a native-size placement or a locked repaint keep a
@@ -57,7 +96,7 @@ pub struct KittyImage {
     pub rgba: Bytes,
     pub width: u32,
     pub height: u32,
-    pub scaled_variants: HashMap<ScaledImageKey, Bytes>,
+    pub(super) scaled_variants: HashMap<ScaledImageKey, ScaledRaster>,
     /// Frames 2..=n. Frame 1 is [`Self::rgba`], the root image, so this is empty for the still
     /// image that every transmission starts as.
     pub frames: Vec<KittyFrame>,
@@ -78,7 +117,7 @@ impl KittyImage {
     pub fn frame_rgba(&self, frame_number: u32) -> Option<&[u8]> {
         self.frame_pixels(frame_number).map(AsRef::as_ref)
     }
-    fn frame_pixels(&self, frame_number: u32) -> Option<&Bytes> {
+    pub(super) fn frame_pixels(&self, frame_number: u32) -> Option<&Bytes> {
         match frame_number {
             0 => None,
             1 => Some(&self.rgba),
@@ -103,6 +142,16 @@ impl KittyImage {
     }
 }
 
+/// A synchronized frame can still display an image after its last
+/// placement was deleted. Track that on the image itself so locking
+/// and unlocking a tiled surface need no extra set of image IDs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameProtection {
+    Unlocked,
+    ScaledOnly,
+    IncludeOriginal,
+}
+
 #[derive(Debug, Clone)]
 struct StoredImage {
     image: KittyImage,
@@ -112,12 +161,12 @@ struct StoredImage {
     /// Copies of an image drawn at its own size, in the cells of a frame that has others than its
     /// grid. The image can be drawn without them, so they are not in `total_bytes` and never
     /// take the room of an image; see [`KittyImageStore::fit_rasters`].
-    fitted: HashMap<ScaledImageKey, Bytes>,
+    fitted: HashMap<ScaledImageKey, ScaledRaster>,
     /// Nobody sees this image, so its fitted rasters can go when one that is seen needs the room.
     fitted_is_hidden: bool,
     raster_revision: u64,
     pending_invalidation: bool,
-    protect_unscaled: bool,
+    protection: FrameProtection,
     completed_rgba: Option<Bytes>,
 }
 
@@ -143,13 +192,16 @@ impl StoredImage {
             fitted_is_hidden: false,
             raster_revision: 0,
             pending_invalidation: false,
-            protect_unscaled: false,
+            protection: FrameProtection::Unlocked,
             completed_rgba: None,
         }
     }
-    fn raster(&self, key: ScaledImageKey) -> Option<&Bytes> {
+    fn variant(&self, key: ScaledImageKey) -> Option<&ScaledRaster> {
         let required = self.image.scaled_variants.get(&key);
         required.or_else(|| self.fitted.get(&key))
+    }
+    fn raster(&self, key: ScaledImageKey) -> Option<&Bytes> {
+        Some(self.variant(key)?.pixels(&self.image, key))
     }
     fn pixels_to_encode(&self, variant: Option<ScaledImageKey>) -> Option<&Bytes> {
         match variant {
@@ -162,21 +214,23 @@ impl StoredImage {
         }
     }
     fn fitted_bytes(&self) -> usize {
-        self.fitted.values().map(Bytes::len).sum()
+        self.fitted.values().map(ScaledRaster::len).sum()
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct KittyImageStore {
-    images: HashMap<InternalImageId, StoredImage>,
+    // These IDs are sequential store allocations, never client-selected keys.
+    images: FxHashMap<InternalImageId, StoredImage>,
     next_image_id: InternalImageId,
     next_lru_stamp: u64,
     quota_bytes: usize,
     total_bytes: usize,
     fitted_bytes: usize,
     next_placement_uid: u64,
-    // A locked frame can still display an image after its last placement was deleted.
-    completed_frame_images: HashSet<InternalImageId>,
+    /// Data deleted or replaced inside a synchronized update. Only the output of the last
+    /// completed frame can still name it. It uses spare store quota until the next render.
+    retired: BTreeMap<InternalImageId, StoredImage>,
 }
 
 impl Default for KittyImageStore {
@@ -188,14 +242,14 @@ impl Default for KittyImageStore {
 impl KittyImageStore {
     pub fn with_quota(quota_bytes: usize) -> Self {
         KittyImageStore {
-            images: HashMap::new(),
+            images: FxHashMap::default(),
             next_image_id: 1,
             next_lru_stamp: 0,
             quota_bytes,
             total_bytes: 0,
             fitted_bytes: 0,
             next_placement_uid: 1,
-            completed_frame_images: HashSet::new(),
+            retired: BTreeMap::new(),
         }
     }
     /// Add the images `ids` of `other` with their ids and sizes, but blank and without the frames
@@ -262,7 +316,7 @@ impl KittyImageStore {
             return Err(Self::quota_error("image exceeds storage quota"));
         }
         if let Some(old_id) = old_id {
-            self.remove_entry(old_id);
+            self.remove_with_reservation(old_id, size);
         }
         let id = self.next_image_id;
         self.next_image_id += 1;
@@ -275,12 +329,44 @@ impl KittyImageStore {
     pub fn get(&self, id: InternalImageId) -> Option<&KittyImage> {
         self.images.get(&id).map(|stored| &stored.image)
     }
+    fn for_output(&self, id: InternalImageId) -> Option<&StoredImage> {
+        self.images.get(&id).or_else(|| self.retired.get(&id))
+    }
+    /// Resolve the pixels of a rendered chunk, including a repaint during synchronized output.
+    pub fn raster_for_output(
+        &self,
+        id: InternalImageId,
+        variant: Option<ScaledImageKey>,
+        can_upscale: bool,
+    ) -> Option<(u32, u32, &[u8])> {
+        let stored = self.for_output(id)?;
+        let image = &stored.image;
+        let Some(key) = variant else {
+            return Some((image.width, image.height, stored.pixels_to_encode(None)?));
+        };
+        let raster = stored.variant(key)?;
+        if can_upscale
+            && !stored.pending_invalidation
+            && matches!(raster, ScaledRaster::Upscale { .. })
+        {
+            return Some((image.width, image.height, image.displayed_rgba()));
+        }
+        Some((
+            key.size.0 as u32,
+            key.size.1 as u32,
+            raster.pixels(image, key),
+        ))
+    }
     pub fn raster_revision(&self, id: InternalImageId) -> Option<u64> {
-        self.images.get(&id).map(|stored| stored.raster_revision)
+        self.for_output(id).map(|stored| stored.raster_revision)
+    }
+    pub fn has_scaled_variant(&self, id: InternalImageId, key: ScaledImageKey) -> bool {
+        self.for_output(id)
+            .and_then(|stored| stored.variant(key))
+            .is_some()
     }
     pub fn scaled_variant(&self, id: InternalImageId, key: ScaledImageKey) -> Option<&[u8]> {
-        self.images
-            .get(&id)
+        self.for_output(id)
             .and_then(|stored| stored.raster(key))
             .map(AsRef::as_ref)
     }
@@ -304,7 +390,7 @@ impl KittyImageStore {
             }
         }
         for &(id, key) in drawn {
-            if self.scaled_variant(id, key).is_some() {
+            if self.has_scaled_variant(id, key) {
                 continue;
             }
             let pixels = key
@@ -343,8 +429,8 @@ impl KittyImageStore {
         let mut hidden: Vec<_> = self
             .images
             .iter()
-            .filter(|(id, stored)| {
-                stored.fitted_is_hidden && !self.completed_frame_images.contains(id)
+            .filter(|(_, stored)| {
+                stored.fitted_is_hidden && stored.protection == FrameProtection::Unlocked
             })
             .map(|(id, stored)| (stored.lru_stamp, *id, stored.fitted_bytes()))
             .collect();
@@ -386,7 +472,7 @@ impl KittyImageStore {
     }
     /// Rebuild a raster invalidated by an animation frame change using its complete pixel key.
     pub fn ensure_scaled_variant(&mut self, id: InternalImageId, key: ScaledImageKey) -> bool {
-        if self.scaled_variant(id, key).is_some() {
+        if self.has_scaled_variant(id, key) {
             return true;
         }
         if !self.images.contains_key(&id) {
@@ -401,13 +487,31 @@ impl KittyImageStore {
         let Some(bytes) = self.scaled_variant_pixels(id, key) else {
             return false;
         };
-        self.add_scaled_variant(id, key, bytes)
+        self.insert_variant(id, key, bytes)
     }
-    fn scaled_variant_pixels(&self, id: InternalImageId, key: ScaledImageKey) -> Option<Bytes> {
+    fn scaled_variant_pixels(
+        &self,
+        id: InternalImageId,
+        key: ScaledImageKey,
+    ) -> Option<ScaledRaster> {
         let image = self.get(id)?;
         let source = key.source;
         let (width, height) = (image.width as usize, image.height as usize);
         let cropped = if source == PixelRect::new(0, 0, height, width) {
+            if key.size != (width, height)
+                && key.size.0 >= width
+                && key.size.1 >= height
+                && width > 0
+                && height > 0
+                && u32::try_from(key.size.0).is_ok()
+                && u32::try_from(key.size.1).is_ok()
+            {
+                return Some(ScaledRaster::Upscale {
+                    len: key.byte_len()?,
+                    source: RefCell::new(image.displayed_pixels().clone()),
+                    pixels: OnceCell::new(),
+                });
+            }
             image.displayed_pixels().clone()
         } else {
             Bytes::from(super::grid_state::crop_rgba(
@@ -423,14 +527,16 @@ impl KittyImageStore {
         // An explicit cell size still needs a variant for resizes, but often
         // the application has already drawn exactly the requested pixels.
         if key.size == (source.width, source.height) {
-            return Some(cropped);
+            return Some(ScaledRaster::Ready(cropped));
         }
-        Some(Bytes::from(super::grid_state::scale_rgba(
-            &cropped,
-            source.width,
-            source.height,
-            key.size.0,
-            key.size.1,
+        Some(ScaledRaster::Ready(Bytes::from(
+            super::grid_state::scale_rgba(
+                &cropped,
+                source.width,
+                source.height,
+                key.size.0,
+                key.size.1,
+            ),
         )))
     }
     /// Commit the post-placement live keys and its required raster only after they fit.
@@ -473,14 +579,19 @@ impl KittyImageStore {
                 .map(|(other_id, stored)| {
                     if *other_id != id
                         && stored.refcount == 0
-                        && !self.completed_frame_images.contains(other_id)
+                        && stored.protection == FrameProtection::Unlocked
                     {
                         Self::stored_image_bytes(stored)
                     } else {
                         Self::base64_cache_bytes(stored)
                     }
                 })
-                .sum();
+                .sum::<usize>()
+                + self
+                    .retired
+                    .values()
+                    .map(Self::stored_image_bytes)
+                    .sum::<usize>();
             if incoming.saturating_sub(obsolete_pixels)
                 > self
                     .quota_bytes
@@ -604,7 +715,7 @@ impl KittyImageStore {
         id: InternalImageId,
         variant: Option<ScaledImageKey>,
     ) -> io::Result<Option<Rc<String>>> {
-        let Some(stored) = self.images.get(&id) else {
+        let Some(stored) = self.for_output(id) else {
             return Ok(None);
         };
         if let Some(cached) = stored.base64_cache.get(&variant) {
@@ -641,13 +752,20 @@ impl KittyImageStore {
         key: ScaledImageKey,
         bytes: impl Into<Bytes>,
     ) -> bool {
-        let bytes = bytes.into();
+        self.insert_variant(id, key, ScaledRaster::Ready(bytes.into()))
+    }
+    fn insert_variant(
+        &mut self,
+        id: InternalImageId,
+        key: ScaledImageKey,
+        bytes: ScaledRaster,
+    ) -> bool {
         let old_len = match self.images.get(&id) {
             Some(stored) => stored
                 .image
                 .scaled_variants
                 .get(&key)
-                .map(Bytes::len)
+                .map(ScaledRaster::len)
                 .unwrap_or(0),
             None => return false,
         };
@@ -680,7 +798,7 @@ impl KittyImageStore {
                 .image
                 .scaled_variants
                 .values()
-                .map(Bytes::len)
+                .map(ScaledRaster::len)
                 .sum::<usize>();
             for key in variants {
                 let Some(bytes) = key.byte_len() else {
@@ -716,6 +834,53 @@ impl KittyImageStore {
         self.total_bytes = self.total_bytes - reclaimed + incoming;
         true
     }
+    /// Update only the changed rectangle. Invalidate derived rasters before
+    /// taking ownership so a native-size variant doesn't force a canvas copy.
+    /// A locked snapshot or overlapping source still keeps its original bytes.
+    pub(super) fn patch_frame(
+        &mut self,
+        id: InternalImageId,
+        frame: u32,
+        gap_ms: i32,
+        patch: super::grid_state::FramePatch<'_>,
+    ) -> Result<Option<u32>, KittyError> {
+        let Some(image) = self.get(id) else {
+            return Ok(None);
+        };
+        let stride = image.width as usize;
+        if frame as usize == image.current_frame {
+            if !patch.changes(image.displayed_rgba(), stride) {
+                self.set_frame_gap(id, frame, gap_ms);
+                self.touch(id);
+                return Ok(Some(frame));
+            }
+            self.prepare_frame_mutation(id, true, 0, 0)?;
+            self.invalidate_rasters(id);
+        }
+        let Some(stored) = self.images.get_mut(&id) else {
+            return Ok(None);
+        };
+        let image = &mut stored.image;
+        let (pixels, gap) = match frame {
+            0 => return Ok(None),
+            1 => (&mut image.rgba, &mut image.root_frame_gap_ms),
+            n => {
+                let Some(target) = image.frames.get_mut(n as usize - 2) else {
+                    return Ok(None);
+                };
+                (&mut target.rgba, &mut target.gap_ms)
+            },
+        };
+        let mut canvas = std::mem::take(pixels)
+            .try_into_mut()
+            .unwrap_or_else(|shared| BytesMut::from(Bytes::from(parallel::copy_pixels(&shared))));
+        patch.apply(&mut canvas, stride);
+        *pixels = canvas.freeze();
+        *gap = gap_ms;
+        self.touch(id);
+        Ok(Some(frame))
+    }
+
     /// Add `rgba` as a new frame, or replace the pixels of frame `edit` if one is named.
     ///
     /// Returns the 1-based number of the frame written, which for a new frame is the first free
@@ -896,7 +1061,10 @@ impl KittyImageStore {
         reclaimed: usize,
     ) -> Result<(), KittyError> {
         let snapshot_bytes = self.images.get(&id).map_or(0, |stored| {
-            if displayed_changes && stored.protect_unscaled && stored.completed_rgba.is_none() {
+            if displayed_changes
+                && stored.protection == FrameProtection::IncludeOriginal
+                && stored.completed_rgba.is_none()
+            {
                 stored.image.displayed_rgba().len()
             } else {
                 0
@@ -920,7 +1088,7 @@ impl KittyImageStore {
         let Some(stored) = self.images.get_mut(&id) else {
             return;
         };
-        if self.completed_frame_images.contains(&id) {
+        if stored.protection != FrameProtection::Unlocked {
             stored.pending_invalidation = true;
             return;
         }
@@ -928,7 +1096,7 @@ impl KittyImageStore {
             .image
             .scaled_variants
             .values()
-            .map(Bytes::len)
+            .map(ScaledRaster::len)
             .sum::<usize>()
             + Self::base64_cache_bytes(stored);
         self.fitted_bytes -= stored.fitted_bytes();
@@ -984,33 +1152,52 @@ impl KittyImageStore {
         Self::stored_image_data_bytes(stored) + Self::base64_cache_bytes(stored)
     }
     pub(super) fn remove_entry(&mut self, id: InternalImageId) {
-        self.completed_frame_images.remove(&id);
+        self.remove_with_reservation(id, 0);
+    }
+    fn remove_with_reservation(&mut self, id: InternalImageId, incoming: usize) {
         if let Some(stored) = self.images.remove(&id) {
-            self.total_bytes -= Self::stored_image_bytes(&stored);
-            self.fitted_bytes -= stored.fitted_bytes();
+            if stored.protection != FrameProtection::Unlocked && self.has_room(incoming) {
+                self.retired.insert(id, stored);
+            } else {
+                self.discard(stored);
+            }
         }
+    }
+    fn discard(&mut self, stored: StoredImage) {
+        self.total_bytes -= Self::stored_image_bytes(&stored);
+        self.fitted_bytes -= stored.fitted_bytes();
     }
     fn has_room(&self, incoming_bytes: usize) -> bool {
         incoming_bytes <= self.quota_bytes.saturating_sub(self.total_bytes)
     }
     pub(super) fn protect_completed_frame_image(&mut self, id: InternalImageId, unscaled: bool) {
-        self.completed_frame_images.insert(id);
         if let Some(stored) = self.images.get_mut(&id) {
-            stored.protect_unscaled |= unscaled;
+            if unscaled {
+                stored.protection = FrameProtection::IncludeOriginal;
+            } else if stored.protection == FrameProtection::Unlocked {
+                stored.protection = FrameProtection::ScaledOnly;
+            }
         }
     }
-    pub(super) fn release_completed_frame_image(&mut self, id: InternalImageId) {
-        self.completed_frame_images.remove(&id);
+    /// Only surviving images with scaled variants need their placements checked.
+    pub(super) fn release_completed_frame_image(&mut self, id: InternalImageId) -> bool {
+        if let Some(stored) = self.retired.remove(&id) {
+            self.discard(stored);
+            return false;
+        }
         if let Some(stored) = self.images.get_mut(&id) {
-            stored.protect_unscaled = false;
+            stored.protection = FrameProtection::Unlocked;
             self.total_bytes -= stored
                 .completed_rgba
                 .take()
                 .map_or(0, |pixels| pixels.len());
             if stored.pending_invalidation {
                 self.invalidate_rasters(id);
+            } else {
+                return !stored.image.scaled_variants.is_empty();
             }
         }
+        false
     }
     fn remove_base64_cache(&mut self, id: InternalImageId, variant: Option<ScaledImageKey>) {
         let removed = self
@@ -1036,6 +1223,7 @@ impl KittyImageStore {
         let removed: usize = self
             .images
             .values_mut()
+            .chain(self.retired.values_mut())
             .map(|stored| {
                 let removed = Self::base64_cache_bytes(stored);
                 stored.base64_cache.clear();
@@ -1063,22 +1251,31 @@ impl KittyImageStore {
             .filter(|(id, stored)| {
                 stored.refcount == 0
                     && Some(**id) != protected
-                    && !self.completed_frame_images.contains(id)
+                    && stored.protection == FrameProtection::Unlocked
             })
-            .map(|(_, stored)| Self::stored_image_bytes(stored))
+            .map(|(_, stored)| stored)
+            .chain(self.retired.values())
+            .map(Self::stored_image_bytes)
             .sum();
         let bytes_needed = incoming_bytes - self.quota_bytes.saturating_sub(self.total_bytes);
         if reclaimable < bytes_needed {
             return false;
         }
+        // A rejected request must leave even a deleted image available for
+        // repainting the last completed frame. Reclaim only what we need,
+        // starting with the oldest retired image before any live entries.
         while !self.has_room(incoming_bytes) {
+            if let Some((_, stored)) = self.retired.pop_first() {
+                self.discard(stored);
+                continue;
+            }
             let candidate = self
                 .images
                 .iter()
                 .filter(|(id, stored)| {
                     stored.refcount == 0
                         && Some(**id) != protected
-                        && !self.completed_frame_images.contains(id)
+                        && stored.protection == FrameProtection::Unlocked
                 })
                 .min_by_key(|(_, stored)| stored.lru_stamp)
                 .map(|(id, _)| *id);
@@ -1093,15 +1290,11 @@ impl KittyImageStore {
     /// transmission and by animation frame loading, which decode identically.
     pub fn normalize_to_rgba(image: DecodedImage) -> (Vec<u8>, u32, u32) {
         match image.format {
-            KittyFormat::Rgb24 => {
-                let pixels = image.bytes.as_chunks::<3>().0;
-                // Opaque from the start, so each pixel is a single 3-byte copy.
-                let mut rgba = vec![255; pixels.len() * 4];
-                for (rgba_pixel, pixel) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(pixels) {
-                    rgba_pixel[..3].copy_from_slice(pixel);
-                }
-                (rgba, image.width, image.height)
-            },
+            KittyFormat::Rgb24 => (
+                super::parser::expand_rgb(&image.bytes),
+                image.width,
+                image.height,
+            ),
             KittyFormat::Rgba32 | KittyFormat::Png => (image.bytes, image.width, image.height),
         }
     }

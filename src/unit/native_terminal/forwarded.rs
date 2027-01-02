@@ -1227,6 +1227,7 @@ fn forwarded_window_round_trips_input_host_replies_resize_and_effects() {
         assert_portable_offer(
             log.offer.as_ref().unwrap(),
             caps::CTRL_WHEEL_TEXT_SIZE
+                | caps::IMAGE_UPSCALING
                 | caps::PANE_GRIDS
                 | caps::COMPACT_TAB_BAR
                 | caps::PANE_TEXT_SCALES

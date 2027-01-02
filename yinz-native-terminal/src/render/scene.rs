@@ -98,6 +98,8 @@ pub enum ImageKey {
 pub struct ImageQuad {
     pub key: ImageKey,
     pub revision: u64,
+    /// Size of the full image in the pixel coordinates used for clipping and placement.
+    pub display_size: (u32, u32),
     pub x: i32,
     pub y: i32,
     pub width: u32,

@@ -23,11 +23,14 @@ in 4096-byte base64 chunks. Startup checks both images reach the output.
 
 ### Native image animation
 
-Use the animation group to measure the server work for one 110×50 pane
-with 8×20-pixel cells. It alternates two RGBA images from local files
-and keeps one native viewer attached. Each iteration reads the image,
-updates the grid, serializes a native frame, stages the shared file and
-acknowledges the frame. Setup checks the placement and every output pixel.
+The animation group measures one 110×50 pane with 8×20-pixel cells or
+one 320×90 pane with 16×32-pixel cells. It keeps one native viewer
+attached with image upscaling and shared image parts enabled. Each
+iteration updates the grid, serializes a native frame and acknowledges
+it. Pixel updates alternate between two local RGBA files and include
+reading and staging the pixels. Setup checks the placement, display
+size and transferred pixels. Moving existing images should send only
+placement changes.
 
 ```sh
 cargo x bench -- kitty_animation --save-baseline before
@@ -40,6 +43,10 @@ cargo x bench -- kitty_animation --baseline before
 | `native_size` | Replace an 880×1000 image with explicit cell dimensions | 880×1000 |
 | `upscale` | Replace a 616×700 image in the same placement | 880×1000 |
 | `frame_edit` | Overwrite the current animation frame | 880×1000 |
+| `native_5k` | Replace a 5120×2880 image | 5120×2880 |
+| `upscale_5k` | Replace a 3584×2016 image | 5120×2880 |
+| `tiled_5k` | Replace 600 separate 128×192 images in one synchronized frame | 5120×2880 |
+| `move_tiles_5k` | Shift the same 600 images by one tile and back | 5120×2880 |
 
 At 60 Hz, frames arrive 16.67 ms apart. The benchmark excludes the
 render timer, socket transport, client and GPU. To check smoothness, also
@@ -47,18 +54,31 @@ run a fixed-rate producer in a native window. On Wayland, count new
 `wl_surface.attach` buffers on the window surface over a steady interval
 and check the 95th percentile and longest gap between submissions.
 A producer's write rate can stay high while the window skips frames.
-For example, run this inside the pane with Terminal Graphics Kit installed.
-It exercises both single-image and tiled updates at a fixed resolution.
+For a direct check, cycle through numbered solid colors at 60 Hz and
+sample a vertical strip of the composited output on each refresh. Look
+for skipped numbers, blank strips or two colors in the same strip. Use
+an isolated display and exclude startup and shutdown from the count.
+
+In a large pane, try Terminal Graphics Kit at a fixed resolution and
+the notcurses demos with a repeatable random seed. Set `screensaver false`
+in the test window's KDL configuration. After 60 seconds without input
+the default screensaver can replace the visible workload while the
+program continues to report frames.
 
 ```sh
 tg bench --workload=motion --transport=shm --dynamic-resolution=off --duration=6 --json
+notcurses-demo -c
 ```
 
 Check the surface size and `scales` in the result. A compressed inline
 transmission can have a small `pixel_share` even at full resolution. For
 tiled workloads, also check a native recording for incomplete frames.
 During full-surface replacement, the new images should cover the whole
-surface each time.
+surface each time. A viewer waiting for media may keep the preceding
+complete frame. Count blank or partially replaced frames separately.
+For notcurses, compare per-scene rates with the program's render and
+write times. An inline 5000×2800 RGBA image alone sends about 71 MiB
+of base64 through the PTY before accounting for control sequences.
 
 ## Measure Sixel animation
 

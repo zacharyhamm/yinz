@@ -466,7 +466,7 @@ fn density_cell_handle_moves_images_on_both_screens_and_ignores_the_shared_cell(
         kitty: &crate::panes::kitty_graphics::KittyGrid,
     ) -> [(usize, isize); 2] {
         let (_, image) = sixel.image_coordinates().next().unwrap();
-        let placed = kitty.placements()[0].display_rect;
+        let placed = kitty.iter_placements().next().unwrap().display_rect;
         [(image.x, image.y), (placed.x, placed.y)]
     }
     let both = |grid: &Grid| {

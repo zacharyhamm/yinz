@@ -14864,7 +14864,7 @@ fn pane_grid_only_tagged_graphical_offers_opt_in_and_accept_old_agreements() {
         app.args.duration_secs = duration_secs;
         app.opening_handshake(&endpoint)
     };
-    let wheel = caps::CTRL_WHEEL_TEXT_SIZE;
+    let graphical = caps::CTRL_WHEEL_TEXT_SIZE | caps::IMAGE_UPSCALING;
     let grids = caps::PANE_GRIDS
         | caps::COMPACT_TAB_BAR
         | caps::PANE_TEXT_SCALES
@@ -14874,14 +14874,18 @@ fn pane_grid_only_tagged_graphical_offers_opt_in_and_accept_old_agreements() {
         | caps::INPUT_ACKS;
     for (tagged, mut handshake, extra_features) in [
         (true, session::Handshake::Opening, 0),
-        (false, window(None, None), wheel),
-        (true, window(Some("recording.frames".into()), None), wheel),
-        (true, window(None, Some(5)), wheel),
-        (true, window(None, None), wheel | grids),
+        (false, window(None, None), graphical),
+        (
+            true,
+            window(Some("recording.frames".into()), None),
+            graphical,
+        ),
+        (true, window(None, Some(5)), graphical),
+        (true, window(None, None), graphical | grids),
         (
             true,
             session::Handshake::CaptureOpening { input_acks: false },
-            wheel | grids,
+            graphical | grids,
         ),
     ] {
         let (sender, mut peer) = switch_peer();
@@ -14925,7 +14929,7 @@ fn pane_grid_only_tagged_graphical_offers_opt_in_and_accept_old_agreements() {
         let mut whole = caps::Offer::reader(None);
         whole.features |= extra_features;
         assert_eq!(offer, whole);
-        offer.features &= !(caps::PANE_GRIDS | caps::INPUT_ACKS | wheel);
+        offer.features &= !(caps::PANE_GRIDS | caps::INPUT_ACKS | graphical);
         server
             .send_server_msg(ServerToClientMsg::NativeRenderResult(
                 caps::Decision::Selected(offer.select(None).unwrap()),
@@ -14934,7 +14938,8 @@ fn pane_grid_only_tagged_graphical_offers_opt_in_and_accept_old_agreements() {
         assert!(receive());
         let mut state = crate::emulation::terminal::TerminalState::new(1, 1);
         handshake.begin_frames(&mut state).unwrap();
-        assert!(!state.negotiated(wheel));
+        assert!(!state.negotiated(caps::CTRL_WHEEL_TEXT_SIZE));
+        assert!(!state.negotiated(caps::IMAGE_UPSCALING));
         assert!(!state.negotiated(caps::PANE_GRIDS));
         assert!(!state.negotiated(caps::NAVIGATION));
         assert!(!state.negotiated(caps::INPUT_ACKS));

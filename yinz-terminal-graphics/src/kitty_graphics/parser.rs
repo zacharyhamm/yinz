@@ -1,6 +1,9 @@
 use std::io::{Read, Seek};
 use std::path::Path;
 
+mod uploads;
+pub use uploads::KittyUploadBatch;
+
 pub const MAX_DECODED_BYTES: usize = 104_857_600;
 const MAX_ENCODED_BYTES: usize = MAX_DECODED_BYTES.div_ceil(3) * 4;
 pub const MAX_DIMENSION: u32 = 10_000;
@@ -137,6 +140,22 @@ pub struct KittyCommand {
 }
 
 impl KittyCommand {
+    /// Exact payload needed for a raw, uncompressed image. Excess data is
+    /// discarded by the decoder, so reading it from a file is unnecessary.
+    fn raw_size(&self) -> Option<usize> {
+        let bytes = match self.format {
+            KittyFormat::Rgb24 => 3,
+            KittyFormat::Rgba32 => 4,
+            KittyFormat::Png => return None,
+        };
+        if self.compressed {
+            return None;
+        }
+        (self.pixel_width? as usize)
+            .checked_mul(self.pixel_height? as usize)?
+            .checked_mul(bytes)
+    }
+
     /// Whether this command asks for a placement positioned from another placement rather than
     /// from the cursor.
     pub fn is_relative(&self) -> bool {
@@ -187,9 +206,13 @@ impl KittyCommand {
     pub fn animation_loop_count(&self) -> Option<u32> {
         self.pixel_height.filter(|count| *count != 0)
     }
-    /// `X` under `a=f`: 1 overwrites the destination pixels, anything else alpha-blends onto them.
+    /// Replacement is X=1 for frame data, C=1 for composition. With a=c,
+    /// X is the source offset and C has no cursor movement to suppress.
     pub fn frame_overwrites(&self) -> bool {
-        self.cell_offset_x == 1
+        match self.action {
+            KittyAction::Compose => self.suppress_cursor_movement,
+            _ => self.cell_offset_x == 1,
+        }
     }
     /// `Y` under `a=f`: the 32-bit RGBA colour the parts of a new frame the data does not cover are
     /// filled with. The default, 0, is a transparent black pixel.
@@ -273,7 +296,66 @@ pub struct KittyCommandParser {
 #[derive(Debug, Clone)]
 struct PendingUpload {
     command: KittyCommand,
-    payload_b64: Vec<u8>,
+    payload: ChunkedPayload,
+}
+
+/// Decode complete quartets as they arrive. A large direct upload otherwise holds
+/// both the encoded and decoded image and stalls the screen on the last APC.
+#[derive(Debug, Clone, Default)]
+struct ChunkedPayload {
+    encoded_len: usize,
+    bytes: Vec<u8>,
+    tail: Vec<u8>,
+    padded: bool,
+    invalid: bool,
+}
+
+fn unpadded(payload: &[u8]) -> &[u8] {
+    let end = payload
+        .iter()
+        .rposition(|b| *b != b'=')
+        .map_or(0, |i| i + 1);
+    &payload[..end]
+}
+
+impl ChunkedPayload {
+    fn append(&mut self, payload: &[u8]) {
+        self.encoded_len += payload.len();
+        let mut data = unpadded(payload);
+        // Padding can straddle chunks, but nothing except padding may follow it.
+        // Report errors only with the final command, including any later q setting.
+        self.invalid |= self.padded && !data.is_empty();
+        self.padded |= data.len() != payload.len();
+        if self.invalid {
+            return;
+        }
+        let decoder = base64_simd::STANDARD_NO_PAD;
+        // decode_append itself reserves exactly one chunk. Grow geometrically instead.
+        self.bytes.reserve((data.len() + self.tail.len()) / 4 * 3);
+        if !self.tail.is_empty() {
+            let take = data.len().min(4 - self.tail.len());
+            self.tail.extend_from_slice(&data[..take]);
+            if self.tail.len() < 4 {
+                return;
+            }
+            self.invalid |= decoder.decode_append(&self.tail, &mut self.bytes).is_err();
+            self.tail.clear();
+            data = &data[take..];
+        }
+        let (body, tail) = data.split_at(data.len() / 4 * 4);
+        self.invalid |= decoder.decode_append(body, &mut self.bytes).is_err();
+        self.tail.extend_from_slice(tail);
+    }
+
+    fn finish(mut self) -> Option<Vec<u8>> {
+        if self.invalid {
+            return None;
+        }
+        base64_simd::STANDARD_NO_PAD
+            .decode_append(&self.tail, &mut self.bytes)
+            .ok()?;
+        Some(self.bytes)
+    }
 }
 
 impl KittyCommandParser {
@@ -293,55 +375,66 @@ impl KittyCommandParser {
         }
     }
     pub fn parse(&mut self, raw: &[u8]) -> Option<Result<KittyCommand, KittyError>> {
+        self.parse_in_read(raw, &[], &mut KittyUploadBatch::default())
+    }
+    /// The caller visits each complete APC in order. Only use `following` while
+    /// VTE is in ground state and start a fresh batch for each read.
+    pub fn parse_in_read<'a>(
+        &mut self,
+        raw: &[u8],
+        following: &'a [u8],
+        uploads: &mut KittyUploadBatch<'a>,
+    ) -> Option<Result<KittyCommand, KittyError>> {
+        if let Some(parsed) = uploads.next(raw) {
+            return Some(parsed);
+        }
         let (control, payload) = split_control_payload(raw);
         if self.pending.is_some() {
-            let pairs = match tokenize(control) {
-                Ok(pairs) => pairs,
-                Err(()) => {
-                    let pending = self.pending.take().unwrap();
-                    let echo = EchoFields::from_command(&pending.command);
-                    return Some(Err(
-                        echo.error(KittyErrorCode::Einval, "malformed control data")
-                    ));
-                },
-            };
-            let is_delete = pairs
-                .iter()
-                .any(|(key, value)| *key == b"a" && *value == b"d");
-            if is_delete {
+            let mut delete = false;
+            let mut malformed = false;
+            let mut invalid_more = false;
+            let mut more_chunks = false;
+            let mut quiet = None;
+            // Continuations need only m and q. A delete cancels the pending
+            // upload and is then parsed as a fresh command, with its own echo.
+            for field in control_fields(control) {
+                match field {
+                    Ok((b"a", b"d")) => delete = true,
+                    Ok((b"m", value)) => match parse_u32(value) {
+                        Some(0) => more_chunks = false,
+                        Some(1) => more_chunks = true,
+                        _ => invalid_more = true,
+                    },
+                    Ok((b"q", value)) => {
+                        if let Some(q @ 0..=2) = parse_u32(value) {
+                            quiet = Some(q as u8);
+                        }
+                    },
+                    Err(()) => malformed = true,
+                    _ => {},
+                }
+            }
+            if malformed || (invalid_more && !delete) {
+                let pending = self.pending.take().unwrap();
+                let echo = EchoFields::from_command(&pending.command);
+                return Some(Err(
+                    echo.error(KittyErrorCode::Einval, "malformed control data")
+                ));
+            }
+            if delete {
                 self.pending = None;
             } else {
-                let mut more_chunks = false;
-                for (key, value) in &pairs {
-                    if *key == b"m" {
-                        match parse_u32(value) {
-                            Some(0) => more_chunks = false,
-                            Some(1) => more_chunks = true,
-                            _ => {
-                                let pending = self.pending.take().unwrap();
-                                let echo = EchoFields::from_command(&pending.command);
-                                return Some(Err(
-                                    echo.error(KittyErrorCode::Einval, "malformed control data")
-                                ));
-                            },
-                        }
-                    }
-                }
-                for (key, value) in &pairs {
-                    if *key == b"q"
-                        && let Some(q @ 0..=2) = parse_u32(value)
-                    {
-                        self.pending.as_mut().unwrap().command.quiet = q as u8;
-                    }
-                }
                 let pending = self.pending.as_mut().unwrap();
-                if payload.len() > MAX_ENCODED_BYTES.saturating_sub(pending.payload_b64.len()) {
+                if let Some(q) = quiet {
+                    pending.command.quiet = q;
+                }
+                if payload.len() > MAX_ENCODED_BYTES.saturating_sub(pending.payload.encoded_len) {
                     let error = EchoFields::from_command(&pending.command)
                         .error(KittyErrorCode::Einval, "image too large");
                     self.pending = None;
                     return Some(Err(error));
                 }
-                pending.payload_b64.extend_from_slice(payload);
+                pending.payload.append(payload);
                 if more_chunks {
                     return None;
                 }
@@ -349,7 +442,7 @@ impl KittyCommandParser {
                 pending.command.more_chunks = false;
                 return Some(run_payload_pipeline(
                     pending.command,
-                    &pending.payload_b64,
+                    pending.payload.finish(),
                     self.keeps_files,
                 ));
             }
@@ -375,13 +468,22 @@ impl KittyCommandParser {
                         .error(KittyErrorCode::Einval, "image too large")));
                 }
                 if command.more_chunks {
+                    let mut first = ChunkedPayload::default();
+                    first.append(payload);
                     self.pending = Some(PendingUpload {
                         command,
-                        payload_b64: payload.to_vec(),
+                        payload: first,
                     });
                     None
                 } else {
-                    Some(run_payload_pipeline(command, payload, self.keeps_files))
+                    let decoded = decode_base64(unpadded(payload)).ok();
+                    if !following.is_empty()
+                        && !self.keeps_files
+                        && let Some(parsed) = uploads.read(&command, decoded.as_deref(), following)
+                    {
+                        return Some(parsed);
+                    }
+                    Some(run_payload_pipeline(command, decoded, self.keeps_files))
                 }
             },
         }
@@ -402,24 +504,18 @@ fn split_control_payload(raw: &[u8]) -> (&[u8], &[u8]) {
 }
 
 /// The `key=value` pairs of a kitty graphics control string, borrowed from it.
-type ControlPairs<'a> = Vec<(&'a [u8], &'a [u8])>;
-
-fn tokenize(control: &[u8]) -> Result<ControlPairs<'_>, ()> {
-    let mut pairs = Vec::new();
-    if control.is_empty() {
-        return Ok(pairs);
-    }
-    for segment in control.split(|b| *b == b',') {
-        if segment.is_empty() {
-            continue;
-        }
-        let eq_pos = segment.iter().position(|b| *b == b'=').ok_or(())?;
-        if eq_pos == 0 {
-            return Err(());
-        }
-        pairs.push((&segment[..eq_pos], &segment[eq_pos + 1..]));
-    }
-    Ok(pairs)
+fn control_fields(control: &[u8]) -> impl Iterator<Item = Result<(&[u8], &[u8]), ()>> {
+    control
+        .split(|&b| b == b',')
+        .filter(|segment| !segment.is_empty())
+        .map(|segment| {
+            let eq = segment
+                .iter()
+                .position(|&b| b == b'=')
+                .filter(|&i| i != 0)
+                .ok_or(())?;
+            Ok((&segment[..eq], &segment[eq + 1..]))
+        })
 }
 
 fn parse_u32(value: &[u8]) -> Option<u32> {
@@ -454,7 +550,8 @@ fn scan_echo_fields(control: &[u8]) -> EchoFields {
 
 pub fn parse_control_data(control: &[u8]) -> Result<KittyCommand, KittyError> {
     let echo = scan_echo_fields(control);
-    let pairs = tokenize(control)
+    let pairs = control_fields(control)
+        .collect::<Result<Vec<_>, _>>()
         .map_err(|_| echo.error(KittyErrorCode::Einval, "malformed control data"))?;
     let mut command = KittyCommand::default();
     for (key, value) in pairs {
@@ -708,7 +805,29 @@ fn read_range(
     if length > MAX_DECODED_BYTES as u64 {
         return Err(echo.error(KittyErrorCode::Einval, "image too large"));
     }
+    let length = length.min(command.raw_size().unwrap_or(MAX_DECODED_BYTES) as u64);
     let mut read = || -> std::io::Result<Vec<u8>> {
+        #[cfg(unix)]
+        {
+            use crate::parallel;
+            use std::os::unix::fs::FileExt;
+
+            // Large file and POSIX shared memory uploads fault in many pages. Copy
+            // disjoint ranges of the same open file without sharing its seek position.
+            let len = length as usize;
+            let workers = parallel::workers(len, 8 * 1024 * 1024);
+            if workers > 1 {
+                let mut bytes = vec![0; len];
+                let part = len.div_ceil(workers);
+                let mut results: Vec<_> = (0..workers).map(|_| Ok(())).collect();
+                let jobs = bytes.chunks_mut(part).zip(&mut results).enumerate();
+                parallel::for_each(jobs, workers, |(i, (dst, result))| {
+                    *result = file.read_exact_at(dst, start + (i * part) as u64);
+                });
+                results.into_iter().collect::<std::io::Result<()>>()?;
+                return Ok(bytes);
+            }
+        }
         if start > 0 {
             file.seek(std::io::SeekFrom::Start(start))?;
         }
@@ -786,17 +905,12 @@ pub(crate) fn decode_base64(unpadded: &[u8]) -> Result<Vec<u8>, base64_simd::Err
 
 fn run_payload_pipeline(
     mut command: KittyCommand,
-    payload_b64: &[u8],
+    decoded: Option<Vec<u8>>,
     keeps_files: bool,
 ) -> Result<KittyCommand, KittyError> {
     let echo = EchoFields::from_command(&command);
-    let trimmed_len = payload_b64
-        .iter()
-        .rposition(|b| *b != b'=')
-        .map(|pos| pos + 1)
-        .unwrap_or(0);
-    let decoded = decode_base64(&payload_b64[..trimmed_len])
-        .map_err(|_| echo.error(KittyErrorCode::Einval, "invalid base64 payload"))?;
+    let decoded =
+        decoded.ok_or_else(|| echo.error(KittyErrorCode::Einval, "invalid base64 payload"))?;
     let data = match command.medium {
         KittyMedium::Direct => decoded,
         KittyMedium::SharedMemory => {
@@ -884,12 +998,54 @@ fn run_payload_pipeline(
     Ok(command)
 }
 
+/// Expand independent runs into the final allocation. On large images even the
+/// initial writes to an RGBA canvas can take a sizeable part of one refresh.
+fn expand_rgba<const N: usize>(
+    samples: &[u8],
+    pixel: impl Fn([u8; N]) -> [u8; 4] + Sync,
+) -> Vec<u8> {
+    use crate::parallel;
+    let samples = samples.as_chunks::<N>().0;
+    let workers = parallel::workers(samples.len(), 1024 * 1024);
+    if workers == 1 {
+        return samples
+            .iter()
+            .copied()
+            .map(pixel)
+            .collect::<Vec<_>>()
+            .into_flattened();
+    }
+    let mut rgba = vec![[0; 4]; samples.len()];
+    let size = samples.len().div_ceil(workers);
+    parallel::for_each(
+        samples.chunks(size).zip(rgba.chunks_mut(size)),
+        workers,
+        |(src, dst)| {
+            for (&sample, out) in src.iter().zip(dst) {
+                *out = pixel(sample);
+            }
+        },
+    );
+    rgba.into_flattened()
+}
+
+pub(super) fn expand_rgb(bytes: &[u8]) -> Vec<u8> {
+    expand_rgba(bytes, |[r, g, b]| [r, g, b, 255])
+}
+
 fn decode_png(data: &[u8], echo: &EchoFields) -> Result<DecodedImage, KittyError> {
     let limits = png::Limits {
         bytes: MAX_DECODED_BYTES,
     };
     let mut decoder = png::Decoder::new_with_limits(std::io::Cursor::new(data), limits);
-    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let header = decoder
+        .read_header_info()
+        .map_err(|_| echo.error(KittyErrorCode::Ebadpng, "invalid png data"))?;
+    // Leave unpacking, interlacing and transparency to the decoder. For a
+    // byte per index we can expand the palette in parallel after inflation.
+    if header.color_type != png::ColorType::Indexed || header.bit_depth != png::BitDepth::Eight {
+        decoder.set_transformations(png::Transformations::normalize_to_color8());
+    }
     let mut reader = decoder
         .read_info()
         .map_err(|_| echo.error(KittyErrorCode::Ebadpng, "invalid png data"))?;
@@ -908,29 +1064,29 @@ fn decode_png(data: &[u8], echo: &EchoFields) -> Result<DecodedImage, KittyError
     buf.truncate(out.buffer_size());
     let rgba = match out.color_type {
         png::ColorType::Rgba => buf,
-        png::ColorType::Rgb => {
-            let mut rgba = Vec::with_capacity(buf.len() / 3 * 4);
-            for pixel in buf.as_chunks::<3>().0 {
-                rgba.extend_from_slice(pixel);
-                rgba.push(255);
+        png::ColorType::Rgb => expand_rgb(&buf),
+        png::ColorType::Grayscale => expand_rgba(&buf, |[g]| [g, g, g, 255]),
+        png::ColorType::GrayscaleAlpha => expand_rgba(&buf, |[g, a]| [g, g, g, a]),
+        png::ColorType::Indexed => {
+            let info = reader.info();
+            let rgb = info
+                .palette
+                .as_deref()
+                .ok_or_else(|| echo.error(KittyErrorCode::Ebadpng, "missing png palette"))?;
+            let colors = rgb.as_chunks::<3>().0;
+            // Match png's RGBA expansion. Missing entries are opaque black,
+            // missing alphas default to 255 and an overlong tRNS is ignored.
+            let alpha = info
+                .trns
+                .as_deref()
+                .filter(|a| a.len() <= colors.len())
+                .unwrap_or_default();
+            let mut palette = [[0, 0, 0, 255]; 256];
+            for (i, (&[r, g, b], entry)) in colors.iter().zip(&mut palette).enumerate() {
+                *entry = [r, g, b, alpha.get(i).copied().unwrap_or(255)];
             }
-            rgba
+            expand_rgba(&buf, |[index]| palette[usize::from(index)])
         },
-        png::ColorType::Grayscale => {
-            let mut rgba = Vec::with_capacity(buf.len() * 4);
-            for g in buf {
-                rgba.extend_from_slice(&[g, g, g, 255]);
-            }
-            rgba
-        },
-        png::ColorType::GrayscaleAlpha => {
-            let mut rgba = Vec::with_capacity(buf.len() * 2);
-            for pixel in buf.as_chunks::<2>().0 {
-                rgba.extend_from_slice(&[pixel[0], pixel[0], pixel[0], pixel[1]]);
-            }
-            rgba
-        },
-        _ => return Err(echo.error(KittyErrorCode::Ebadpng, "invalid png data")),
     };
     if rgba.len() > MAX_DECODED_BYTES {
         return Err(echo.error(KittyErrorCode::Einval, "image too large"));

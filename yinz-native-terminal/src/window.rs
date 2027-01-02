@@ -3866,7 +3866,9 @@ impl App {
         } else if self.args.record.is_none() && self.args.duration_secs.is_none() {
             session::Handshake::GraphicalOpening { input_acks }
         } else {
-            session::Handshake::GridlessOpening
+            session::Handshake::GridlessOpening {
+                recording: self.args.record.is_some(),
+            }
         }
     }
     fn sample_normal_bounds(&mut self) {
@@ -6126,7 +6128,8 @@ impl App {
     }
 
     fn draw(&mut self) -> Result<()> {
-        self.retire_swipe(Instant::now());
+        let started = Instant::now();
+        self.retire_swipe(started);
         let side = self.swipe.is_some().then_some(SwipeSide::Incoming);
         let Some(Painted {
             tab_display,
@@ -6173,7 +6176,7 @@ impl App {
                 .context("present native terminal frame")?;
             let presented = Instant::now();
             self.present_tab(tab_display);
-            self.pacer.drawn(presented);
+            self.pacer.drawn(started);
             self.frame_presented(presented, splash, notice.as_ref())?;
             if moving || self.swipe.is_some() {
                 self.pacer.schedule();

@@ -447,7 +447,7 @@ fn drive_in_runs(reads: &[&[u8]]) -> (Driven, bool) {
                 Piece::Run(run) => driven.forwarded.extend_from_slice(run),
                 Piece::Forward(bytes) => driven.forwarded.extend_from_slice(bytes.as_slice()),
                 Piece::CaptureStarted => {},
-                Piece::Captured(payload) => driven.captured.push(payload),
+                Piece::Captured(payload) => driven.captured.push(payload.into_owned()),
             }
         }
     }

@@ -101,6 +101,12 @@ impl Picture {
                 };
                 self.images.insert(id, (pixels[0], pixels.len()));
             },
+            GraphicsRecord::DisplaySize { id, .. } => {
+                assert!(
+                    self.images.contains_key(&id),
+                    "display size follows residency"
+                );
+            },
             GraphicsRecord::Placement {
                 image_id,
                 placement_id,

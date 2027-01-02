@@ -19,6 +19,86 @@ fn staged(directory: &Path) -> Vec<PathBuf> {
 }
 
 #[test]
+fn shared_images_preserve_part_order_and_validate_every_file_before_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = MediaRoot::open(dir.path()).unwrap();
+    let stage = |data: &[u8]| root.write_image(data, lease(data.len())).unwrap();
+    let a = stage(&[1, 2, 3]);
+    let b = stage(&[4, 5]);
+    let names = |a: &MediaFile, b: &MediaFile| {
+        [
+            a.path().as_os_str().as_encoded_bytes(),
+            b.path().as_os_str().as_encoded_bytes(),
+        ]
+        .join(&0)
+    };
+    let parts = names(&a, &b);
+    let first = b.path();
+    let batch = [(first.as_os_str().as_encoded_bytes(), 2), (&parts, 5)];
+    assert_eq!(
+        root.read_images(&batch, true).unwrap(),
+        [vec![4, 5], vec![1, 2, 3, 4, 5]]
+    );
+    assert!(root.read_images(&batch, false).is_err());
+    assert!(root.read_images(&[(&names(&b, &a), 5)], true).is_err());
+    assert!(root
+        .read_images(&[(&parts, MAX_SHARED_IMAGE_BYTES + 1)], true)
+        .is_err());
+    assert!(root.read_images(&[(&parts, 1)], true).is_err());
+    assert!(root
+        .read_images(&[(&[0; MAX_SHARED_PARTS], 20)], true)
+        .is_err());
+    assert!(root
+        .read_images(&[(parts.as_slice(), 5); VIEWER_SHARED_ENTRIES], true)
+        .is_err());
+    let other = tempfile::tempdir().unwrap();
+    let outside = MediaRoot::open(other.path())
+        .unwrap()
+        .write_image(&[4, 5], lease(2))
+        .unwrap();
+    assert!(root
+        .read_images(&[(&names(&a, &outside), 5)], true)
+        .is_err());
+    drop(b);
+    assert!(root.read_images(&batch, true).is_err());
+}
+
+#[test]
+fn shared_tiles_consume_exactly_one_file_with_a_bounded_number_of_images() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = MediaRoot::open(dir.path()).unwrap();
+    let image = root.write_images(&[&[1, 2], &[3, 4, 5]], lease(5)).unwrap();
+    let path = image.path();
+    let name = path.as_os_str().as_encoded_bytes();
+    let batch = [(name, 2), (&[][..], 3)];
+    assert_eq!(
+        root.read_images(&batch, true).unwrap(),
+        [vec![1, 2], vec![3, 4, 5]]
+    );
+    assert!(root.read_images(&batch, false).is_err());
+    assert!(root.read_images(&batch[1..], true).is_err());
+    for size in [0, 2, 4, usize::MAX] {
+        assert!(root.read_images(&[(name, 2), (&[], size)], true).is_err());
+    }
+    let file = root
+        .write_image(
+            &[1; MAX_IMAGES_PER_FILE + 1],
+            lease(MAX_IMAGES_PER_FILE + 1),
+        )
+        .unwrap();
+    let path = file.path();
+    let mut many = vec![(&[][..], 1); MAX_IMAGES_PER_FILE + 1];
+    many[0].0 = path.as_os_str().as_encoded_bytes();
+    assert!(root.read_images(&many, true).is_err());
+    assert!(root
+        .write_images(
+            &[&[1][..]; MAX_IMAGES_PER_FILE + 1],
+            lease(MAX_IMAGES_PER_FILE + 1)
+        )
+        .is_err());
+}
+
+#[test]
 fn local_files_have_more_slots_but_share_the_byte_limit_and_transfer_limit() {
     let budget = MediaBudget::shared_viewer();
     let mut leases: Vec<_> = (0..VIEWER_MEDIA_ENTRIES)

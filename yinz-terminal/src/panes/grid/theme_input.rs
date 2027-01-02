@@ -43,13 +43,10 @@ pub struct Marker<'a> {
 /// An empty frame leaves the incomplete candidate in the remaining input.
 /// Only accept base64 followed by the launcher's ST.
 pub fn next_marker(bytes: &[u8]) -> Option<Marker<'_>> {
-    if !bytes.contains(&b']') && !bytes.ends_with(b"\x1b") {
+    if !bytes.ends_with(b"\x1b") && memchr::memchr(b']', bytes).is_none() {
         return None;
     }
-    for (i, &byte) in bytes.iter().enumerate() {
-        if byte != 0x1b {
-            continue;
-        }
+    for i in memchr::memchr_iter(0x1b, bytes) {
         let tail = &bytes[i..];
         let partial = || Marker {
             before: &bytes[..i],

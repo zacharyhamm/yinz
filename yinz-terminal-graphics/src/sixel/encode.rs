@@ -76,17 +76,42 @@ impl Raster {
 struct BandEncoder {
     colours: Vec<Vec<(usize, u8)>>,
     active: Vec<usize>,
+    // Column boundaries of runs shared by all six rows.
+    boundaries: Vec<usize>,
 }
 
 impl BandEncoder {
     fn encode(&mut self, out: &mut String, rows: &[Vec<Pixel>], left: usize, width: usize) {
         // A column can contain at most six colours. Merge the bits directly
         // into each colour's last column instead of allocating a map per column.
-        for x in 0..width {
+        self.boundaries.clear();
+        let mut x = 0;
+        let mut row_ends = [0; 6];
+        while x < width {
+            let run = self.boundaries.len();
+            self.boundaries.push(x);
+            let mut end = width;
             for (bit, row) in rows.iter().enumerate() {
-                let Some(pixel) = row.get(left + x).filter(|p| p.on) else {
+                let Some(pixel) = row.get(left + x) else {
                     continue;
                 };
+                // A repeat needs just one mask. Shorten the run at the first
+                // change in any row, including a ragged row's right edge.
+                // Remember long runs above a row of rapidly changing pixels.
+                // Otherwise we could rescan the suffix at every column.
+                if row_ends[bit] > x {
+                    end = end.min(row_ends[bit]);
+                } else if end > x + 1 {
+                    let rest = &row[left + x + 1..row.len().min(left + end)];
+                    let same = rest
+                        .iter()
+                        .take_while(|p| p.on == pixel.on && (!p.on || p.color == pixel.color));
+                    end = x + 1 + same.count();
+                    row_ends[bit] = end;
+                }
+                if !pixel.on {
+                    continue;
+                }
                 let index = usize::from(pixel.color);
                 if index >= self.colours.len() {
                     self.colours.resize_with(index + 1, Vec::new);
@@ -96,14 +121,16 @@ impl BandEncoder {
                     self.active.push(index);
                 }
                 if let Some((last, mask)) = columns.last_mut()
-                    && *last == x
+                    && *last == run
                 {
                     *mask |= 1 << bit;
                 } else {
-                    columns.push((x, 1 << bit));
+                    columns.push((run, 1 << bit));
                 }
             }
+            x = end;
         }
+        self.boundaries.push(width);
         self.active.sort_unstable();
         for (i, colour) in self.active.drain(..).enumerate() {
             // Drop the columns when the band ends. The next band can use
@@ -115,10 +142,11 @@ impl BandEncoder {
             write!(out, "#{colour}").unwrap();
             let mut cursor = 0;
             for run in columns.chunk_by(|a, b| a.0 + 1 == b.0 && a.1 == b.1) {
-                let (x, mask) = run[0];
+                let (first, mask) = run[0];
+                let x = self.boundaries[first];
                 repeat(out, x - cursor, 0);
-                repeat(out, run.len(), mask);
-                cursor = x + run.len();
+                cursor = self.boundaries[first + run.len()];
+                repeat(out, cursor - x, mask);
             }
             repeat(out, width - cursor, 0);
         }

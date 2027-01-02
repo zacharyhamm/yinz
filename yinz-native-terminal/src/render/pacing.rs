@@ -48,10 +48,12 @@ impl Pacer {
         self.pending = true;
     }
 
+    /// Record the start of a successful draw. Uploading large textures and
+    /// waiting for the swap count toward the interval before the next draw.
     pub fn drawn(&mut self, at: Instant) {
         self.pending = false;
-        // A swap finishes a little after its deadline. Keep the cadence of the
-        // display instead of adding that work to every refresh interval. If the
+        // A redraw can arrive a little after its deadline. Keep the cadence of the
+        // display instead of adding that delay to every refresh interval. If the
         // next tick is already closer, restart here to avoid a catch-up burst.
         let due = self.last_tick.map(|last| last + self.interval);
         self.last_tick = Some(

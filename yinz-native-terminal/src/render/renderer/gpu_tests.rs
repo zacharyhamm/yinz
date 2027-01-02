@@ -126,6 +126,7 @@ fn scene(z: i32, color: [u8; 4]) -> Scene {
         images: vec![ImageQuad {
             key: ImageKey::Kitty(1),
             revision: 1,
+            display_size: (2, 1),
             x: 0,
             y: 0,
             width: 2,

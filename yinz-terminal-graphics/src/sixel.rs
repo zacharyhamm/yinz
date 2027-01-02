@@ -10,6 +10,8 @@ use std::fmt::Debug;
 use crate::frame_scale::FrameScale;
 use yinz_core::pane_size::SizeInPixels;
 
+mod decode;
+use decode::BoundedSixelDecoder;
 mod encode;
 use encode::Raster;
 
@@ -97,28 +99,10 @@ impl SixelBounds {
     }
 }
 
-#[derive(Debug, Clone)]
-struct BoundedSixelDecoder {
-    decoder: SixelDeserializer,
-    bounds: SixelBounds,
-}
-
-impl BoundedSixelDecoder {
-    fn handle_event(current: &mut Option<Self>, event: SixelEvent) {
-        if let Some(currently_parsing) = current.as_mut() {
-            if currently_parsing.bounds.advance(event).is_none() {
-                *current = None;
-            } else {
-                let _ = currently_parsing.decoder.handle_event(event);
-            }
-        }
-    }
-}
-
 /// The pixel rectangle of a stored sixel image to draw at a viewport cell, as
 /// [`SixelGrid::changed_sixel_chunks_in_viewport`] hands it to `yinz-terminal`'s output. Lives
 /// here rather than in the output so this crate needs nothing from the terminal emulator.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct SixelImageChunk {
     pub cell_x: usize,
     pub cell_y: usize,
@@ -252,14 +236,7 @@ impl SixelGrid {
         dcs_params: Vec<&[u16]>,
     ) {
         self.sixel_parser = Some(sixel_tokenizer::Parser::new());
-        let decoder = SixelDeserializer::new();
-        self.currently_parsing = Some(BoundedSixelDecoder {
-            decoder: match max_height_in_pixels {
-                Some(max_height) => decoder.max_height(max_height),
-                None => decoder,
-            },
-            bounds: SixelBounds::new(max_height_in_pixels),
-        });
+        self.currently_parsing = Some(BoundedSixelDecoder::new(max_height_in_pixels));
 
         self.handle_byte(27);
         self.handle_byte(b'P');
@@ -292,7 +269,7 @@ impl SixelGrid {
         y_pixel_coordinates: usize,
     ) -> Option<(usize, usize)> {
         self.sixel_parser = None;
-        let sixel_image = self.currently_parsing.take()?.decoder.create_image().ok()?;
+        let sixel_image = self.currently_parsing.take()?.finish()?;
         let image_pixel_size = sixel_image.pixel_size();
         let image_size_and_coordinates = PixelRect::new(
             x_pixel_coordinates,

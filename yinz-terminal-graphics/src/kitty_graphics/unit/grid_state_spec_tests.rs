@@ -98,7 +98,9 @@ impl Model {
             KittyAction::Query => Ok(command.image_id),
             KittyAction::Frame => {
                 let image = command.image.take().expect("a frame carries its data");
-                self.kitty.transmit_frame(&command, image).map(Some)
+                self.kitty
+                    .transmit_frame(&command, image)
+                    .map(|(frame, _)| Some(frame))
             },
             KittyAction::Animate => self.kitty.animate(&command).map(|_| command.image_id),
             KittyAction::Compose => self
@@ -157,8 +159,7 @@ impl Model {
     fn placement_ids(&self) -> Vec<(u32, u32)> {
         let mut ids: Vec<(u32, u32)> = self
             .kitty
-            .placements()
-            .iter()
+            .iter_placements()
             .map(|placement| (placement.image_id, placement.placement_id))
             .collect();
         ids.sort();
@@ -215,6 +216,33 @@ fn retransmitting_to_an_existing_id_replaces_the_image_and_drops_its_placements(
         "the old image's placements go with it"
     );
     assert_eq!(model.image_count(), 1, "and the old raster is released");
+}
+
+#[test]
+fn replacing_tiles_preserves_the_order_and_identity_of_surviving_placements() {
+    // Spec: "When re-transmitting image data for a specific id, the existing image and
+    // all its placements must be deleted."
+    let mut model = Model::new();
+    for id in 1..=4 {
+        model.ok(&format!("a=T,f=24,s=10,v=20,i={id},p=1"), &rgb(10, 20));
+    }
+    let first = model.kitty.placements().to_vec();
+    for id in 1..=2 {
+        model.ok(&format!("a=T,f=24,s=10,v=20,i={id},p=1"), &rgb(10, 20));
+    }
+    let current = model.kitty.placements();
+    assert_eq!(&current[..2], &first[2..]);
+    for (old, new) in first.iter().zip(&current[2..]) {
+        assert_eq!(old.image_id, new.image_id);
+        assert_ne!(old.placement_uid, new.placement_uid);
+    }
+    // Leave one fixed image under the moving tiles.
+    model.ok("a=T,f=24,s=10,v=20,i=4,p=1", &rgb(10, 20));
+    assert_eq!(model.kitty.placements()[0], first[2]);
+    assert_eq!(model.kitty.placements()[3].image_id, 4);
+    model.ok("a=p,i=3,p=2", &[]);
+    model.ok("a=t,f=24,s=10,v=20,i=3", &rgb(10, 20));
+    assert_eq!(model.placement_ids(), vec![(1, 1), (2, 1), (4, 1)]);
 }
 
 // The two positive query rules — that `a=q` stores nothing and does not replace an image with
@@ -558,6 +586,42 @@ fn re_placing_the_same_image_and_placement_id_moves_it_rather_than_duplicating_i
 }
 
 #[test]
+fn moving_a_named_placement_preserves_its_id_and_rebuilds_an_edited_raster() {
+    // Spec: "If you send two placements with the same image id and placement id the
+    // second one will replace the first."
+    let mut model = Model::new();
+    *model.store.borrow_mut() = KittyImageStore::with_quota(808);
+    model.ok("a=T,f=32,s=1,v=1,i=1,p=4,c=1,r=1", &[1, 2, 3, 255]);
+    model.ok("a=T,f=32,s=1,v=1,i=2,p=4", &[4, 5, 6, 255]);
+    let first = model.kitty.placements()[0].clone();
+    let put = "a=p,i=1,p=4,c=1,r=1";
+    model.at_cell(3, 1).ok(put, &[]);
+    assert_eq!(model.placement_ids(), vec![(1, 4), (2, 4)]);
+    assert_eq!(model.kitty.placements()[0].image_id, 2);
+    let moved = model.kitty.placements()[1].clone();
+    assert_eq!(moved.placement_uid, first.placement_uid);
+    assert_eq!(moved.display_rect.x, 3 * CELL.width);
+    assert_eq!(model.store.borrow().refcount(first.internal_id), Some(1));
+    assert_eq!(
+        model.err("a=p,i=1,p=4,c=2,r=1", &[]).code,
+        KittyErrorCode::Enospc
+    );
+    assert_eq!(model.kitty.placements()[1], moved);
+    let pixel = [8, 9, 10, 255];
+    model.ok("a=f,f=32,s=1,v=1,i=1,r=1,X=1", &pixel);
+    model.at_cell(5, 1).ok(put, &[]);
+    let store = model.store.borrow();
+    assert_eq!(store.refcount(first.internal_id), Some(1));
+    assert_eq!(
+        store
+            .scaled_variant(first.internal_id, first.variant_key)
+            .unwrap(),
+        pixel.repeat(CELL.width * CELL.height)
+    );
+    assert_eq!(store.total_bytes(), 808);
+}
+
+#[test]
 fn placements_with_different_placement_ids_coexist() {
     let mut model = Model::new();
     model.ok("a=T,f=24,s=10,v=20,i=1,p=1", &rgb(10, 20));
@@ -867,7 +931,7 @@ fn resize_replaces_variants_with_quota_credit_and_commits_geometry_only_on_succe
             height: width * 2,
         });
         model.kitty.character_cell_size_possibly_changed();
-        let p = &model.kitty.placements()[0];
+        let p = model.kitty.iter_placements().next().unwrap();
         assert_eq!(p.variant_key.size, (width, width * 2));
         assert_eq!(p.display_rect.x, 2 * width);
         let virtual_key = model.kitty.virtual_placements()[0].variant_key();
@@ -1069,6 +1133,43 @@ fn scaled_to_unscaled_replacement_releases_pixels_and_compressed_cache() {
         .zlib_base64_for(old.internal_id, Some(old.variant_key))
         .unwrap()
         .is_none());
+}
+
+#[test]
+fn unlock_keeps_only_the_remaining_sizes_of_each_image() {
+    // Spec: "Every placement is uniquely identified by the pair of the
+    // image id and the placement id."
+    let mut model = Model::new();
+    for id in 1..=2 {
+        model.ok(&format!("a=t,f=32,s=4,v=2,i={id}"), &rgba_block(4, 2));
+        for size in 1..=2 {
+            model
+                .at_cell(size * 3, id * 2)
+                .ok(&format!("a=p,i={id},p={size},c={size},r=1"), &[]);
+        }
+    }
+    let old = model.kitty.placements().to_vec();
+    let completed = model.kitty.viewport_kitty_chunks(10, 0, 20, 0, 0);
+    model.kitty.protect_completed_frame(&completed);
+    model
+        .kitty
+        .retain_placements(|p| p.placement_id == p.image_id);
+    for p in &old {
+        assert!(model
+            .store
+            .borrow()
+            .has_scaled_variant(p.internal_id, p.variant_key));
+    }
+    model.kitty.release_completed_frame();
+    for p in &old {
+        assert_eq!(
+            model
+                .store
+                .borrow()
+                .has_scaled_variant(p.internal_id, p.variant_key),
+            p.placement_id == p.image_id
+        );
+    }
 }
 
 #[test]
@@ -1291,6 +1392,122 @@ fn frame_patches_blend_or_overwrite_only_the_requested_rectangle() {
     overwritten[4..12].copy_from_slice(&data[..8]);
     overwritten[16..24].copy_from_slice(&data[8..]);
     assert_eq!(image.frame_rgba(3).unwrap(), overwritten);
+}
+
+#[test]
+fn a_displayed_patch_reuses_the_canvas_and_skips_unchanged_pixels() {
+    // "Transferring animation frame data": "the frame number to edit"
+    // selects an existing frame and alpha blending is the default.
+    let mut model = Model::new();
+    let base = [0, 0, 255, 255].repeat(6);
+    model.ok("a=t,f=32,s=3,v=2,i=1", &base);
+    let id = model.kitty.pane_image_id_map()[&1];
+    let pixels = model.store.borrow().get(id).unwrap().rgba.as_ptr();
+    let patch = "a=f,f=32,i=1,s=1,v=1,x=1,y=1,r=1";
+    model.ok(patch, &[255, 0, 0, 0]);
+    model.ok(&format!("{patch},X=1,z=50"), &[0, 0, 255, 255]);
+    assert_eq!(model.store.borrow().raster_revision(id), Some(0));
+    assert_eq!(model.store.borrow().get(id).unwrap().root_frame_gap_ms, 50);
+    model.ok(patch, &[255, 0, 0, 128]);
+    let store = model.store.borrow();
+    assert_eq!(store.raster_revision(id), Some(1));
+    let image = store.get(id).unwrap();
+    assert_eq!(image.rgba.as_ptr(), pixels);
+    let mut changed = base;
+    changed[16..20].copy_from_slice(&[128, 0, 127, 255]);
+    assert_eq!(image.displayed_rgba(), changed);
+}
+
+#[test]
+fn composition_uses_c_for_overwrite_and_x_for_the_source_offset() {
+    // "Composing animation frames": "With `C=1` it will be a simple replacement
+    // of pixels." The default is to alpha blend, even with an X offset of 1.
+    let mut model = Model::new();
+    let blue = [0, 0, 255, 255];
+    let red = [255, 0, 0, 128];
+    let base = [blue, blue, blue, [0; 4], [0, 0, 255, 128]];
+    let source = [[9, 8, 7, 0], red, red, blue, blue];
+    model.ok("a=t,f=32,s=5,v=1,i=1", base.as_flattened());
+    model.ok("a=f,f=32,s=5,v=1,i=1,X=1", source.as_flattened());
+    let id = model.kitty.pane_image_id_map()[&1];
+    model.ok("a=c,i=1,r=2,c=1,w=1,C=1", &[]);
+    model.ok("a=c,i=1,r=2,c=1,w=1,X=1,x=1", &[]);
+    model.ok("a=c,i=1,r=2,c=1,w=1,X=1,x=2,C=1", &[]);
+    // Straight RGBA keeps the source red over transparent black. A
+    // half-transparent blue destination contributes about a third of the color.
+    model.ok("a=c,i=1,r=2,c=1,w=2,X=1,x=3,C=0", &[]);
+    let store = model.store.borrow();
+    let image = store.get(id).unwrap();
+    assert_eq!(image.frame_rgba(2).unwrap(), source.as_flattened());
+    assert_eq!(
+        image.displayed_rgba(),
+        [
+            [9, 8, 7, 0],
+            [128, 0, 127, 255],
+            red,
+            red,
+            [170, 0, 85, 192]
+        ]
+        .as_flattened()
+    );
+}
+
+#[test]
+fn same_frame_composition_requires_disjoint_rectangles_and_preserves_snapshots() {
+    // "If the source and destination frames are the same and the rectangles
+    // overlap, the terminal must respond with EINVAL."
+    let mut model = Model::new();
+    let first: Vec<_> = (1..=5).flat_map(|value| [value, 0, 0, 255]).collect();
+    model.ok("a=t,f=32,s=5,v=1,i=1", &first);
+    model.ok("a=f,f=32,s=5,v=1,i=1,X=1", &first);
+    let id = model.kitty.pane_image_id_map()[&1];
+    let previous = model.store.borrow().get(id).unwrap().clone();
+    let error = model.err("a=c,i=1,r=2,c=2,x=1,w=4,h=1", &[]);
+    assert_eq!(error.code, KittyErrorCode::Einval);
+    model.ok("a=c,i=1,r=2,c=2,x=2,w=2,h=1", &[]);
+    let store = model.store.borrow();
+    let image = store.get(id).unwrap();
+    assert_eq!(previous.frame_rgba(2).unwrap(), first);
+    assert_eq!(image.frame_rgba(1).unwrap(), first);
+    assert_eq!(
+        image.frame_rgba(2).unwrap(),
+        [&first[..8], &first[..8], &first[16..]].concat()
+    );
+    assert_eq!(store.total_bytes(), 40);
+}
+
+#[test]
+fn full_width_frame_composition_respects_row_offsets_and_reuses_a_unique_canvas() {
+    // Spec: "The offset of the rectangle from the top-left corner for the source frame
+    // is specified by the X,Y keys and the destination frame by the x,y keys."
+    // "With C=1 it will be a simple replacement of pixels."
+    let mut model = Model::new();
+    let pixels: Vec<_> = (1..=12).flat_map(|n| [n, 0, 0, 255]).collect();
+    model.ok("a=t,f=32,s=2,v=6,i=1", &pixels);
+    let id = model.kitty.pane_image_id_map()[&1];
+    let before = model
+        .store
+        .borrow()
+        .get(id)
+        .unwrap()
+        .displayed_rgba()
+        .as_ptr();
+    model.ok("a=c,i=1,c=1,r=1,Y=4,y=1,w=2,h=2,C=1", &[]);
+    let mut expected = pixels.clone();
+    expected[8..24].copy_from_slice(&pixels[32..48]);
+    {
+        let store = model.store.borrow();
+        let image = store.get(id).unwrap().displayed_rgba();
+        assert_eq!(image, expected);
+        assert_eq!(image.as_ptr(), before);
+    }
+    model.ok("a=f,f=32,s=2,v=6,i=1,X=1", &pixels);
+    model.ok("a=c,i=1,c=1,r=2,Y=1,y=2,w=2,h=4,C=1", &[]);
+    expected[16..48].copy_from_slice(&pixels[8..40]);
+    assert_eq!(
+        model.store.borrow().get(id).unwrap().displayed_rgba(),
+        expected
+    );
 }
 
 #[test]
@@ -1552,7 +1769,7 @@ fn a_resized_grid_still_scrolls_the_cell_offset_away_before_the_image() {
     model.at_cell(2, 3).ok("a=p,i=1,p=1,X=7,Y=13", &[]);
     // The position, and the first image row and its offset with four rows scrolled off the top.
     let placed = |model: &Model| {
-        let rect = model.kitty.placements()[0].display_rect;
+        let rect = model.kitty.iter_placements().next().unwrap().display_rect;
         let chunk = &model.kitty.viewport_kitty_chunks(10, 4, 20, 0, 0)[0];
         ((rect.x, rect.y), chunk.source_px_y, chunk.cell_offset_y)
     };

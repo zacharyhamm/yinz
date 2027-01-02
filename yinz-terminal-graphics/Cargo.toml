@@ -19,6 +19,7 @@ bytes = { workspace = true }
 flate2 = { version = "1.1.9", default-features = false, features = ["rust_backend"] }
 memchr = { workspace = true }
 png = { version = "0.17.16", default-features = false }
+rustc-hash = "2.1.3"
 simd-adler32 = "0.3.10"
 sixel-image = { version = "0.2.1", default-features = false }
 sixel-tokenizer = { version = "0.1.0", default-features = false }

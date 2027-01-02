@@ -144,6 +144,51 @@ fn sixel_guard_preserves_transparency_and_viewport_clipping() {
 }
 
 #[test]
+fn sixel_run_fills_match_the_reference_pixels_and_header() {
+    for background in [0, 1] {
+        for max_height in [None, Some(6), Some(15)] {
+            for body in [
+                "\"1;1;47;12#1;2;22;33;44#1!47H$#2!47Q$#3!47c-!47~",
+                "#5!5~$#2!3?!6c$#3!13Q--@A#6!2B",
+                "#1!3~\"2;3;6;11$#22!6?_~-#12!9B",
+                "\"2;3;2;9#2;1;75;50;25#2!5~$#1!9H",
+                "\"1;1;8;4!2A\"3;4;6;18$#3!4~$#2!4?",
+                "#1!3?$#4!1A$#5!2B$#2!3C-!1?-",
+            ] {
+                let input = format!("\x1bP2;{background}q{body}\x1b\\");
+                let mut parser = sixel_tokenizer::Parser::new();
+                let mut actual = Some(BoundedSixelDecoder::new(max_height));
+                let mut reference = SixelDeserializer::new();
+                if let Some(height) = max_height {
+                    reference = reference.max_height(height);
+                }
+                for byte in input.as_bytes() {
+                    parser.advance(byte, |event| {
+                        BoundedSixelDecoder::handle_event(&mut actual, event);
+                        reference.handle_event(event).unwrap();
+                    });
+                }
+                let expected = reference.create_image().unwrap();
+                let actual = actual.unwrap().finish().unwrap();
+                let (height, width) = expected.pixel_size();
+                assert_eq!(actual.pixel_size(), (height, width));
+                for (row, expected) in actual.pixels.iter().zip(&expected.pixels) {
+                    assert_eq!(row.len(), expected.len(), "{input:?}");
+                    for (a, b) in row.iter().zip(expected) {
+                        assert_eq!((a.on, a.color), (b.on, b.color), "{input:?}");
+                    }
+                }
+                assert_eq!(
+                    actual.serialize_range(0, 0, width, height),
+                    expected.serialize_range(0, 0, width, height),
+                    "{input:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn sixel_bounds_cover_dependency_allocations_after_mixed_events() {
     let mut grid = SixelGrid::default();
     grid.start_image(None, vec![], vec![]);
@@ -164,7 +209,7 @@ fn sixel_bounds_cover_dependency_allocations_after_mixed_events() {
     ] {
         grid.handle_event(event);
         let current = grid.currently_parsing.as_ref().unwrap();
-        let image = current.decoder.clone().create_image().unwrap();
+        let image = current.clone().finish().unwrap();
         assert!(image.pixels.len() <= current.bounds.height, "{event:?}");
         assert!(
             image
@@ -446,6 +491,33 @@ fn large_sixel_crops_keep_bands_in_order_across_worker_boundaries() {
     let mut store = SixelImageStore::default();
     let id = store.insert_image(image, &[]).unwrap();
     assert_eq!(store.serialize_image(id, 3, 2, 769, 725).unwrap(), expected);
+}
+
+#[test]
+fn sixel_repeat_boundaries_follow_changes_in_every_row_of_a_band() {
+    let mut image = stored_image();
+    image.pixels = (0..12)
+        .map(|y| {
+            let length = 256 - y * 5;
+            (0..length)
+                .map(|x| {
+                    let run = x / [1024, 1, 13, 3, 64, 19][y % 6];
+                    Pixel {
+                        on: run % 3 != 1,
+                        color: ((run + y) % 5) as u16,
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let mut store = SixelImageStore::default();
+    let id = store.insert_image(image.clone(), &[]).unwrap();
+    for (x, y, width, height) in [(0, 0, 256, 12), (32, 3, 224, 8), (222, 1, 30, 10)] {
+        assert_eq!(
+            store.serialize_image(id, x, y, width, height).unwrap(),
+            image.serialize_range(x, y, width, height)
+        );
+    }
 }
 
 #[test]

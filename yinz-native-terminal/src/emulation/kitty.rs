@@ -395,6 +395,7 @@ pub struct Placement {
 #[derive(Clone)]
 struct Resident {
     image: Rc<Image>,
+    display_size: (u32, u32),
     revision: u64,
 }
 
@@ -428,6 +429,27 @@ impl Graphics {
         self.images.get(&id).map(|resident| resident.revision)
     }
 
+    pub fn display_size(&self, id: u64) -> Option<(u32, u32)> {
+        self.images.get(&id).map(|resident| resident.display_size)
+    }
+
+    pub(super) fn set_display_size(&mut self, id: u64, width: u32, height: u32) -> bool {
+        let Some(resident) = self.images.get_mut(&id) else {
+            return false;
+        };
+        if width < resident.image.width
+            || height < resident.image.height
+            || width
+                .checked_mul(height)
+                .and_then(|n| n.checked_mul(4))
+                .is_none_or(|len| len == 0)
+        {
+            return false;
+        }
+        resident.display_size = (width, height);
+        true
+    }
+
     pub fn resident_ids(&self) -> Vec<u64> {
         self.images.keys().copied().collect()
     }
@@ -448,6 +470,7 @@ impl Graphics {
         self.images.insert(
             id,
             Resident {
+                display_size: (image.width, image.height),
                 image: Rc::new(image),
                 revision: self.revisions,
             },
@@ -474,7 +497,10 @@ impl Graphics {
     pub fn remove_image(&mut self, id: u64) {
         self.stamp += 1;
         self.images.remove(&id);
-        self.placements.retain(|key, _| key.0 != id);
+        // Placements are already ordered by (image ID, placement ID).
+        self.placements
+            .extract_if((id, 0)..=(id, u64::MAX), |_, _| true)
+            .for_each(drop);
     }
 
     pub fn remove_placement(&mut self, image_id: u64, placement_id: u64) {

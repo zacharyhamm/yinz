@@ -55,6 +55,15 @@ pub const WINDOW_VISIBILITY: u32 = 1 << 20;
 /// Each frame lists the panes with header rows, see `structured_render::FrameView::pane_headers`.
 /// Without this a window cannot tell which panes have them. Needs frame version 4.
 pub const PANE_HEADERS: u32 = 1 << 21;
+/// A Kitty residency may be followed by a display size. Placements then address
+/// the enlarged raster while only the original pixels cross the connection.
+pub const IMAGE_UPSCALING: u32 = 1 << 22;
+/// With a proven shared directory, a shared image can span files or share one
+/// file with other images. NUL separates the paths of a split image. An empty
+/// path continues reading after the preceding single-file shared image.
+pub const SHARED_PARTS: u32 = 1 << 23;
+pub const MAX_SHARED_PARTS: usize = 6;
+pub const MAX_IMAGES_PER_FILE: usize = 64;
 pub const INLINE: u32 = 1;
 pub const SHARED: u32 = 2;
 /// Portable Kitty images split into ACK-paced transfer chunks. Selected only with Kitty,
@@ -82,7 +91,9 @@ const READABLE: u32 = PRODUCED
     | QUIC_ZSTD
     | NAVIGATION
     | CTRL_WHEEL_TEXT_SIZE
-    | PANE_HEADERS;
+    | PANE_HEADERS
+    | IMAGE_UPSCALING
+    | SHARED_PARTS;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaProof {
@@ -183,6 +194,9 @@ impl Offer {
         if features & GEOMETRY == 0 || self.media & INLINE == 0 {
             features &= !(KITTY | SIXEL);
         }
+        if features & KITTY == 0 || version < 4 {
+            features &= !IMAGE_UPSCALING;
+        }
         if features & GEOMETRY == 0 || version < 3 {
             features &= !SCROLL;
         }
@@ -209,6 +223,9 @@ impl Offer {
             .unwrap_or_default();
         if !proof_response.is_empty() {
             media |= SHARED;
+        }
+        if media & SHARED == 0 || version < 4 {
+            features &= !SHARED_PARTS;
         }
         if chunked && features & KITTY != 0 && self.media & CHUNKED != 0 {
             media |= CHUNKED;

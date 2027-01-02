@@ -854,7 +854,7 @@ impl PendingSwitch {
         }
         match self.handshake {
             session::Handshake::Opening
-            | session::Handshake::GridlessOpening
+            | session::Handshake::GridlessOpening { .. }
             | session::Handshake::GraphicalOpening { .. }
             | session::Handshake::CaptureOpening { .. } => "waiting for the session to answer",
             session::Handshake::Offered(..) => "negotiating native rendering",

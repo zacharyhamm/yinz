@@ -1,6 +1,20 @@
 use super::*;
 
 #[test]
+fn render_negotiation_image_upscaling_needs_kitty_and_an_explicit_offer() {
+    let mut offer = Offer::reader(None);
+    let legacy = offer.select(None).unwrap();
+    assert_eq!(legacy.features & IMAGE_UPSCALING, 0);
+    offer.features |= IMAGE_UPSCALING;
+    let agreed = offer.select(None).unwrap();
+    assert_ne!(agreed.features & IMAGE_UPSCALING, 0);
+    assert!(offer.accepts(&legacy, None));
+    assert!(!Offer::reader(None).accepts(&agreed, None));
+    offer.features &= !KITTY;
+    assert_eq!(offer.select(None).unwrap().features & IMAGE_UPSCALING, 0);
+}
+
+#[test]
 fn render_negotiation_intersects_versions_features_and_media() {
     let mut offer = Offer::reader(None);
     assert_eq!(offer.features & (SHIFTS | SCROLL), SHIFTS | SCROLL);
@@ -124,6 +138,14 @@ fn render_negotiation_shared_requires_the_exact_offered_challenge_response() {
     let response = vec![2; 16];
     let shared = offer.select(Some(response.clone())).unwrap();
     assert_eq!(shared.media, INLINE | SHARED | CHUNKED);
+    let mut parts = offer.clone();
+    parts.features |= SHARED_PARTS;
+    assert_eq!(parts.select(None).unwrap().features & SHARED_PARTS, 0);
+    assert!(parts.accepts(&shared, Some(&response)));
+    let selected = parts.select(Some(response.clone())).unwrap();
+    assert_ne!(selected.features & SHARED_PARTS, 0);
+    assert!(parts.accepts(&selected, Some(&response)));
+    assert!(!offer.accepts(&selected, Some(&response)));
     assert!(offer.accepts(&shared, Some(&response)));
     assert!(!offer.accepts(&shared, Some(&[3; 16])));
     assert!(!offer.accepts(&shared, None));

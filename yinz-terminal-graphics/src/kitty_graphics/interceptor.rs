@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 const MAX_CAPTURE_LEN: usize = 1_048_576;
 
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -62,7 +64,7 @@ pub enum Piece<'a> {
     Forward(ForwardBytes),
     /// `ESC _ G` is complete: flush preceding terminal bytes before capturing the payload.
     CaptureStarted,
-    Captured(Vec<u8>),
+    Captured(Cow<'a, [u8]>),
 }
 
 /// The interceptor driven over one read, in bulk where it can be. See
@@ -90,8 +92,25 @@ impl<'a> Iterator for Split<'_, 'a> {
     fn next(&mut self) -> Option<Piece<'a>> {
         while self.index < self.bytes.len() {
             if self.interceptor.is_capturing() {
-                let run = self.interceptor.capture_run(&self.bytes[self.index..]);
+                let rest = &self.bytes[self.index..];
+                let run = capture_len(rest);
+                // A complete payload in this read can go straight to the decoder.
+                // Keep split, cancelled and oversized commands on the normal path.
+                if self.interceptor.buffer.is_empty()
+                    && !self.interceptor.overflowed
+                    && run <= MAX_CAPTURE_LEN
+                    && let Some(end) = match &rest[run..] {
+                        [0x1b, b'\\', ..] => Some(2),
+                        [0x9c, ..] => Some(1),
+                        _ => None,
+                    }
+                {
+                    self.interceptor.state = State::Ground;
+                    self.index += run + end;
+                    return Some(Piece::Captured(Cow::Borrowed(&rest[..run])));
+                }
                 if run > 0 {
+                    self.interceptor.push_capture_bytes(&rest[..run]);
                     self.index += run;
                     continue;
                 }
@@ -114,11 +133,19 @@ impl<'a> Iterator for Split<'_, 'a> {
                 InterceptorResult::Forward(bytes) => return Some(Piece::Forward(bytes)),
                 InterceptorResult::Swallow => {},
                 InterceptorResult::CaptureStarted => return Some(Piece::CaptureStarted),
-                InterceptorResult::Captured(command) => return Some(Piece::Captured(command)),
+                InterceptorResult::Captured(command) => {
+                    return Some(Piece::Captured(Cow::Owned(command)))
+                },
             }
         }
         None
     }
+}
+
+/// Run before any byte that `advance_capturing` treats specially.
+fn capture_len(bytes: &[u8]) -> usize {
+    let run = memchr::memchr3(0x1b, 0x9c, 0x18, bytes).unwrap_or(bytes.len());
+    memchr::memchr(0x1a, &bytes[..run]).unwrap_or(run)
 }
 
 impl KittyApcInterceptor {
@@ -141,7 +168,7 @@ impl KittyApcInterceptor {
     pub fn is_in_ground_state(&self) -> bool {
         self.state == State::Ground
     }
-    /// Whether the interceptor is inside a graphics payload, where `capture_run` applies.
+    /// Whether the interceptor is inside a graphics payload.
     pub fn is_capturing(&self) -> bool {
         self.state == State::Capturing
     }
@@ -170,17 +197,6 @@ impl KittyApcInterceptor {
         };
         self.state = State::Ground;
         prefix
-    }
-    /// Capture payload bytes from the front of `bytes`, up to the first byte `advance` treats
-    /// specially, and return how many were consumed. Equivalent to `advance` on each of them,
-    /// which returns `Swallow` and stays in the payload, without a state-machine step per byte:
-    /// a multi-megabyte direct upload spends most of its ingest here.
-    pub fn capture_run(&mut self, bytes: &[u8]) -> usize {
-        debug_assert!(self.is_capturing());
-        let run = memchr::memchr3(0x1b, 0x9c, 0x18, bytes).unwrap_or(bytes.len());
-        let run = memchr::memchr(0x1a, &bytes[..run]).unwrap_or(run);
-        self.push_capture_bytes(&bytes[..run]);
-        run
     }
     /// Drive the interceptor over `bytes`, producing what `advance` on each byte would, but
     /// with ground-state runs and payload runs taken in one step each. What both pane kinds

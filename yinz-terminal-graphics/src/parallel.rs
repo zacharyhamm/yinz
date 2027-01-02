@@ -7,6 +7,23 @@ use std::thread;
 // producing application on machines with many CPUs.
 const MAX_WORKERS: usize = 6;
 
+pub(crate) fn copy_pixels(src: &[u8]) -> Vec<u8> {
+    let workers = workers(src.len(), 8 * 1024 * 1024);
+    if workers == 1 {
+        return src.to_vec();
+    }
+    let mut copy = vec![0; src.len()];
+    let part = src.len().div_ceil(workers);
+    for_each(
+        copy.chunks_mut(part).zip(src.chunks(part)),
+        workers,
+        |(dst, src)| {
+            dst.copy_from_slice(src);
+        },
+    );
+    copy
+}
+
 /// Use another worker for each additional `per_worker` units of input.
 pub fn workers(len: usize, per_worker: usize) -> usize {
     let jobs = len.div_ceil(per_worker).clamp(1, MAX_WORKERS);

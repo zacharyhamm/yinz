@@ -776,31 +776,42 @@ fn bench_kitty_animation(c: &mut Criterion) {
     use yinz_runtime::native_media::{MediaBudget, MediaRoot};
     use yinz_terminal::output::{NativePaneScroll, NativeRenderState};
     use yinz_terminal::panes::kitty_graphics::test_support::{apc_b64, unmarked_temp_file};
-    use yinz_types::render_negotiation::{Agreement, CHUNKED, INLINE, SHARED};
+    use yinz_types::render_negotiation::{
+        Agreement, CHUNKED, IMAGE_UPSCALING, INLINE, SHARED, SHARED_PARTS,
+    };
     use yinz_types::structured_render::{
         decode, GeometryRecord, GraphicsMedium, GraphicsRecord, PaneRect,
     };
 
-    const SIZE: Size = Size {
+    const SMALL: Size = Size {
         cols: 110,
         rows: 50,
+    };
+    const LARGE: Size = Size {
+        cols: 320,
+        rows: 90,
     };
     let mut group = c.benchmark_group("kitty_animation");
     let dir = tempfile::tempdir().unwrap();
     let root = MediaRoot::open(dir.path()).unwrap();
-    for (name, width, height, edit) in [
-        ("native_size", 880, 1000, false),
-        ("upscale", 616, 700, false),
-        ("frame_edit", 880, 1000, true),
+    for (name, size, cell, width, height, edit, (across, down)) in [
+        ("native_size", SMALL, (8, 20), 880, 1000, false, (1, 1)),
+        ("upscale", SMALL, (8, 20), 616, 700, false, (1, 1)),
+        ("frame_edit", SMALL, (8, 20), 880, 1000, true, (1, 1)),
+        ("native_5k", LARGE, (16, 32), 5120, 2880, false, (1, 1)),
+        ("upscale_5k", LARGE, (16, 32), 3584, 2016, false, (1, 1)),
+        ("tiled_5k", LARGE, (16, 32), 5120, 2880, false, (40, 15)),
     ] {
-        let mut fleet = PaneFleet::with_surface(1, SIZE);
+        let mut fleet = PaneFleet::with_surface(1, size);
         *fleet.character_cell_size.borrow_mut() = Some(SizeInPixels {
-            width: 8,
-            height: 20,
+            width: cell.0,
+            height: cell.1,
         });
+        let displayed = (size.cols * cell.0, size.rows * cell.1);
         let pane = fleet.panes[0].pid();
         let agreement = Agreement {
             media: INLINE | SHARED | CHUNKED,
+            features: Agreement::default().features | IMAGE_UPSCALING | SHARED_PARTS,
             ..Agreement::default()
         };
         let viewer = NativeRenderState::negotiated(
@@ -809,36 +820,52 @@ fn bench_kitty_animation(c: &mut Criterion) {
             Some(MediaBudget::shared_viewer()),
         );
         let mut states = HashMap::from([(CLIENT_ID, viewer)]);
-        let sizes = HashMap::from([(CLIENT_ID, SIZE)]);
+        let sizes = HashMap::from([(CLIENT_ID, size)]);
         let files = [1, 2].map(|value| unmarked_temp_file(&vec![value; width * height * 4]));
+        let (cols, rows) = (size.cols / across, size.rows / down);
+        let source = (width / across, height / down);
+        let len = source.0 * source.1 * 4;
         let upload = |control: &str, file: &[u8]| {
-            let mut bytes = b"\x1b[H".to_vec();
-            bytes.extend(apc_b64(
-                &format!("{control},i=1,t=f,s={width},v={height},q=2"),
-                file,
-            ));
-            [bytes]
+            let mut bytes = Vec::new();
+            let control = format!("{control},t=f,s={},v={},q=2", source.0, source.1);
+            if across * down == 1 {
+                bytes.extend_from_slice(b"\x1b[H");
+                bytes.extend(apc_b64(&format!("{control},i=1"), file));
+            } else {
+                // Each tile reads its own byte range. The 16 KiB PTY reads can
+                // cut a command in two even when the whole frame is synchronized.
+                bytes.extend_from_slice(b"\x1b[?2026h");
+                for i in 0..across * down {
+                    let (x, y) = (i % across * cols + 1, i / across * rows + 1);
+                    bytes.extend_from_slice(format!("\x1b[{y};{x}H").as_bytes());
+                    bytes.extend(apc_b64(
+                        &format!("{control},i={},O={},S={len}", i + 1, i * len),
+                        file,
+                    ));
+                }
+                bytes.extend_from_slice(b"\x1b[?2026l");
+            }
+            bytes
         };
-        let display = "a=T,p=1,c=110,r=50,C=1";
+        let display = format!("a=T,p=1,c={cols},r={rows},C=1");
         let action = if edit {
-            fleet.ingest(&upload(display, &files[1].payload()));
+            fleet.ingest(&[upload(&display, &files[1].payload())]);
             "a=f,r=1,X=1"
         } else {
-            display
+            &display
         };
         let commands = files.each_ref().map(|file| upload(action, &file.payload()));
-        let mut iteration = 0;
-        let mut frame = |check: bool| {
-            let index = iteration % commands.len();
-            iteration += 1;
-            fleet.ingest(&commands[index]);
+        let mut frame = |command: &[u8], expected: Option<u8>| {
+            for read in command.chunks(16 * 1024) {
+                fleet.panes[0].handle_pty_bytes(read.to_vec());
+            }
             let mut output = fleet.collect_output(None);
             output.set_native_geometry(
                 CLIENT_ID,
                 GeometryRecord {
                     panes: vec![PaneRect {
-                        cols: SIZE.cols as u16,
-                        rows: SIZE.rows as u16,
+                        cols: size.cols as u16,
+                        rows: size.rows as u16,
                         ..PaneRect::default()
                     }],
                 },
@@ -853,33 +880,79 @@ fn bench_kitty_animation(c: &mut Criterion) {
                 .serialize_native(&mut states, &sizes, &HashMap::new())
                 .remove(&CLIENT_ID)
                 .unwrap();
-            if check {
+            if let Some(expected) = expected {
                 let records = decode(&bytes).unwrap().graphics();
-                let pixels = records
+                if (width, height) != displayed {
+                    assert!(records.iter().any(|r| matches!(r,
+                        GraphicsRecord::DisplaySize { width, height, .. }
+                            if (*width as usize, *height as usize) == displayed)));
+                }
+                let images: Vec<_> = records
                     .iter()
-                    .find_map(|record| match record {
+                    .filter_map(|record| match record {
                         GraphicsRecord::Residency {
-                            width: 880,
-                            height: 1000,
+                            width,
+                            height,
                             medium: GraphicsMedium::SharedFile,
                             data,
                             ..
-                        } => Some(root.read_image(data, 880 * 1000 * 4).unwrap()),
+                        } if (*width as usize, *height as usize) == source => {
+                            Some((data.as_slice(), len))
+                        },
                         _ => None,
                     })
-                    .expect("missing native image");
-                assert!(pixels.iter().all(|&byte| byte == index as u8 + 1));
-                assert!(records
-                    .iter()
-                    .any(|r| matches!(r, GraphicsRecord::Placement { .. })));
+                    .collect();
+                assert_eq!(images.len(), across * down);
+                let pixels = root.read_images(&images, true).unwrap();
+                assert!(pixels.iter().flatten().all(|&byte| byte == expected));
+                assert_eq!(
+                    records
+                        .iter()
+                        .filter(|r| matches!(r, GraphicsRecord::Placement { .. }))
+                        .count(),
+                    across * down
+                );
             }
             let viewer = states.get_mut(&CLIENT_ID).unwrap();
             viewer.acknowledge(viewer.seq);
             bytes
         };
-        frame(true);
-        frame(true);
-        group.bench_function(name, |b| b.iter(|| frame(false)));
+        frame(&commands[0], Some(1));
+        frame(&commands[1], Some(2));
+        group.bench_function(name, |b| {
+            let mut commands = commands.iter().cycle();
+            b.iter(|| frame(commands.next().unwrap(), None))
+        });
+        if across > 1 {
+            // Rotate each row one tile and back. The same frame dimensions
+            // now exercise placement and snapshot work without raster I/O.
+            let moves = [1, 0].map(|shift| {
+                let mut bytes = b"\x1b[?2026h".to_vec();
+                for i in 0..across * down {
+                    let x = (i + shift) % across * cols + 1;
+                    let y = i / across * rows + 1;
+                    bytes.extend_from_slice(format!("\x1b[{y};{x}H").as_bytes());
+                    bytes.extend(apc_b64(
+                        &format!("a=p,p=1,c={cols},r={rows},C=1,q=2,i={}", i + 1),
+                        &[],
+                    ));
+                }
+                bytes.extend_from_slice(b"\x1b[?2026l");
+                bytes
+            });
+            for command in &moves {
+                let bytes = frame(command, None);
+                let records = decode(&bytes).unwrap().graphics();
+                assert_eq!(records.len(), across * down);
+                assert!(records
+                    .iter()
+                    .all(|r| matches!(r, GraphicsRecord::Placement { .. })));
+            }
+            group.bench_function("move_tiles_5k", |b| {
+                let mut moves = moves.iter().cycle();
+                b.iter(|| frame(moves.next().unwrap(), None))
+            });
+        }
     }
     group.finish();
 }

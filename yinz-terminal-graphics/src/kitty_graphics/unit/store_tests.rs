@@ -42,6 +42,78 @@ fn same_size_variants_keep_the_requested_pixels_and_quota() {
 }
 
 #[test]
+fn upscales_share_the_original_until_a_host_needs_the_display_pixels() {
+    // Spec: "The image will be scaled (enlarged/shrunk) as needed to fit the specified area."
+    let mut store = KittyImageStore::with_quota(68);
+    let id = store.store_image(rgba_image(1, 1)).unwrap();
+    let variant = key(4, 4);
+    assert!(store.ensure_scaled_variant(id, variant));
+    assert_eq!(store.total_bytes(), 68);
+    let (width, height, rgba) = store.raster_for_output(id, Some(variant), true).unwrap();
+    assert_eq!((width, height, rgba), (1, 1, &[0; 4][..]));
+    assert!(store.has_scaled_variant(id, variant));
+    assert!(
+        matches!(store.get(id).unwrap().scaled_variants.get(&variant),
+        Some(ScaledRaster::Upscale { pixels, .. }) if pixels.get().is_none())
+    );
+    store.protect_completed_frame_image(id, false);
+    store.write_frame(id, Some(1), vec![1; 4], 0).unwrap();
+    // A synchronized edit must not resample the previous frame on the hot path.
+    assert!(
+        matches!(store.get(id).unwrap().scaled_variants.get(&variant),
+        Some(ScaledRaster::Upscale { pixels, .. }) if pixels.get().is_none())
+    );
+    for can_upscale in [true, false] {
+        let (width, height, rgba) = store
+            .raster_for_output(id, Some(variant), can_upscale)
+            .unwrap();
+        assert_eq!((width, height, rgba), (4, 4, &[0; 64][..]));
+    }
+    assert!(
+        matches!(store.get(id).unwrap().scaled_variants.get(&variant),
+        Some(ScaledRaster::Upscale { source, .. }) if source.borrow().is_empty())
+    );
+    assert!(!store.release_completed_frame_image(id));
+    assert_eq!(store.total_bytes(), 4);
+    assert!(store.ensure_scaled_variant(id, variant));
+    assert_eq!(store.scaled_variant(id, variant).unwrap(), &[1; 64]);
+    store.protect_completed_frame_image(id, false);
+    assert!(store.release_completed_frame_image(id));
+}
+
+#[test]
+fn synchronized_replacement_can_repaint_but_never_pins_deleted_data_over_quota() {
+    // Spec: "When re-transmitting image data for a specific id, the existing image and all
+    // its placements must be deleted." Only a completed frame can still use the old raster.
+    for quota in [4, 8] {
+        let mut store = KittyImageStore::with_quota(quota);
+        let old = store.store_image(rgba_image(1, 1)).unwrap();
+        store.protect_completed_frame_image(old, true);
+        let new = store.replace_image(old, rgba_image(1, 1)).unwrap();
+        assert!(store.get(old).is_none());
+        assert_eq!(store.image_count(), 1);
+        assert_eq!(store.total_bytes(), quota);
+        assert_eq!(
+            store.raster_for_output(old, None, false).is_some(),
+            quota == 8
+        );
+        store.add_placement_ref(new);
+        if quota == 8 {
+            assert_eq!(
+                store.store_image(rgba_image(2, 1)).unwrap_err().code,
+                KittyErrorCode::Enospc
+            );
+            assert!(store.raster_for_output(old, None, false).is_some());
+            store.store_image(rgba_image(1, 1)).unwrap();
+            assert_eq!(store.total_bytes(), 8);
+            assert!(store.raster_for_output(old, None, false).is_none());
+        }
+        assert!(!store.release_completed_frame_image(old));
+        assert!(store.get(new).is_some());
+    }
+}
+
+#[test]
 fn anonymous_images_receive_distinct_monotonically_increasing_internal_ids() {
     let mut store = KittyImageStore::default();
     let id_a = store.store_image(rgba_image(2, 2)).unwrap();
@@ -580,7 +652,11 @@ impl KittyImageStoreModel {
 
     #[invariant]
     fn fitted_rasters_stay_in_their_own_room(&self, _: hegel::TestCase) {
-        let images = self.store.images.values();
+        let images = self
+            .store
+            .images
+            .values()
+            .chain(self.store.retired.values());
         let expected: usize = images.map(StoredImage::fitted_bytes).sum();
         assert_eq!(self.store.fitted_bytes, expected);
         assert!(expected <= self.store.quota_bytes / FITTED_QUOTA_DIVISOR);
@@ -606,6 +682,7 @@ impl KittyImageStoreModel {
             .store
             .images
             .values()
+            .chain(self.store.retired.values())
             .map(KittyImageStore::stored_image_bytes)
             .sum();
         assert_eq!(
@@ -844,7 +921,11 @@ fn completed_pixels_survive_edits_selection_deletion_and_repeated_locks() {
         let id = store.store_image(rgba_image(1, 1)).unwrap();
         store.write_frame(id, None, vec![1; 4], 40).unwrap();
         assert!(store.ensure_scaled_variant(id, key(2, 2)));
+        // The same image can appear at several sizes in either order. A
+        // scaled placement cannot undo protection of the original pixels.
+        store.protect_completed_frame_image(id, false);
         store.protect_completed_frame_image(id, unscaled);
+        store.protect_completed_frame_image(id, false);
         let original = store.zlib_base64_for(id, Some(key(2, 2))).unwrap().unwrap();
         let original_root = store.zlib_base64_for(id, None).unwrap().unwrap();
         for value in [2, 3] {

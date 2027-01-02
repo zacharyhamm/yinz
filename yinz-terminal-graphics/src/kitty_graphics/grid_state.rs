@@ -5,12 +5,13 @@ use super::store::{InternalImageId, KittyImageStore, ScaledImageKey, DEFAULT_FRA
 use crate::frame_scale::FrameScale;
 use crate::parallel;
 use crate::sixel::PixelRect;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use yinz_core::pane_size::SizeInPixels;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct KittyImageChunk {
     pub cell_x: usize,
     pub cell_y: usize,
@@ -254,7 +255,11 @@ pub struct KittyGrid {
     image_ids: HashMap<u32, InternalImageId>,
     anonymous_image_ids: Vec<InternalImageId>,
     image_numbers: HashMap<u32, Vec<u32>>,
-    placements: Vec<KittyPlacement>,
+    // A tiled redraw usually replaces images in display order. Removing the oldest placement
+    // must preserve the stacking order without moving every remaining tile on each upload.
+    placements: VecDeque<KittyPlacement>,
+    // Only relative placements can require a cascade on image replacement.
+    may_have_relative: bool,
     virtual_placements: Vec<VirtualPlacement>,
     /// Keeps a placeholder run's `placement_uid` stable across the rebuilds it goes through on
     /// every frame. The host-side diff in `output/mod.rs` treats a new uid as a new placement, so
@@ -359,7 +364,8 @@ impl KittyGrid {
             image_ids: HashMap::new(),
             anonymous_image_ids: Vec::new(),
             image_numbers: HashMap::new(),
-            placements: Vec::new(),
+            placements: VecDeque::new(),
+            may_have_relative: false,
             virtual_placements: Vec::new(),
             placeholder_uids: HashMap::new(),
             next_synthetic_image_id: u32::MAX,
@@ -438,14 +444,18 @@ impl KittyGrid {
     pub fn clear_anchors_stale(&mut self) {
         self.anchors_stale = false;
     }
-    pub fn placements(&self) -> &[KittyPlacement] {
-        &self.placements
+    pub fn iter_placements(&self) -> impl Iterator<Item = &KittyPlacement> {
+        self.placements.iter()
+    }
+    pub fn placements(&mut self) -> &[KittyPlacement] {
+        self.placements.make_contiguous()
     }
     pub fn placements_mut(&mut self) -> &mut [KittyPlacement] {
-        &mut self.placements
+        self.may_have_relative = true;
+        self.placements.make_contiguous()
     }
     pub fn protect_completed_frame(&mut self, chunks: &[KittyImageChunk]) {
-        let owned: HashSet<_> = self
+        let owned: FxHashSet<_> = self
             .image_ids
             .values()
             .chain(&self.anonymous_image_ids)
@@ -468,51 +478,86 @@ impl KittyGrid {
         }
     }
     pub fn release_completed_frame(&mut self) {
-        let affected: HashSet<_> = self
+        let mut store = self.kitty_image_store.borrow_mut();
+        let affected = self
             .completed_frame_keys
             .drain()
-            .map(|(id, _)| id)
+            .filter_map(|(id, _)| store.release_completed_frame_image(id).then_some(id))
             .collect();
-        let mut store = self.kitty_image_store.borrow_mut();
-        for &id in &affected {
-            store.release_completed_frame_image(id);
-        }
         drop(store);
         self.reclaim_scaled_variants(affected);
     }
     fn live_scaled_keys(
         &self,
+        store: &KittyImageStore,
         internal: InternalImageId,
         keep_placement: impl Fn(&KittyPlacement) -> bool,
         keep_virtual: impl Fn(&VirtualPlacement) -> bool,
     ) -> HashSet<ScaledImageKey> {
+        // We only need to preserve variants that already exist. Most uploads are new
+        // or unscaled, and replaced images may already have left the store at unlock.
+        if store
+            .get(internal)
+            .is_none_or(|image| image.scaled_variants.is_empty())
+        {
+            return HashSet::new();
+        }
+        self.placed_rasters(
+            |p| p.internal_id == internal && keep_placement(p),
+            |p| p.internal_id == internal && keep_virtual(p),
+        )
+        .filter_map(|(id, key)| (id == internal).then_some(key))
+        .collect()
+    }
+    fn placed_rasters(
+        &self,
+        keep_placement: impl Fn(&KittyPlacement) -> bool,
+        keep_virtual: impl Fn(&VirtualPlacement) -> bool,
+    ) -> impl Iterator<Item = (InternalImageId, ScaledImageKey)> {
         let scale = self.frame_scale();
         self.placements
             .iter()
-            .filter(|p| p.internal_id == internal && p.scaled_px.is_some() && keep_placement(p))
-            .map(|p| frame_raster(scale, p.variant_key))
+            .filter(move |p| p.scaled_px.is_some() && keep_placement(p))
+            .map(move |p| (p.internal_id, frame_raster(scale, p.variant_key)))
             .chain(
                 self.virtual_placements
                     .iter()
-                    .filter(|p| {
-                        p.internal_id == internal && p.pending_geometry.is_none() && keep_virtual(p)
-                    })
-                    .map(|p| frame_raster(scale, p.variant_key())),
+                    .filter(move |p| p.pending_geometry.is_none() && keep_virtual(p))
+                    .map(move |p| (p.internal_id, frame_raster(scale, p.variant_key()))),
             )
             // These come from chunks, which name the raster of the frame already.
             .chain(
                 self.completed_frame_keys
                     .iter()
-                    .filter(|(id, _)| *id == internal)
-                    .filter_map(|(_, key)| *key),
+                    .filter_map(|&(id, key)| Some((id, key?))),
             )
-            .collect()
     }
     fn reclaim_scaled_variants(&self, affected: HashSet<InternalImageId>) {
+        if affected.is_empty() {
+            return;
+        }
         let mut store = self.kitty_image_store.borrow_mut();
-        for internal in affected {
-            let live = self.live_scaled_keys(internal, |_| true, |_| true);
-            store.retain_scaled_variants(internal, &live, None);
+        // Unlocking a partially updated surface can leave thousands of
+        // images in place. Walk the placements once for the entire set.
+        let mut live: FxHashMap<_, HashSet<_>> = affected
+            .into_iter()
+            .filter(|&id| {
+                store
+                    .get(id)
+                    .is_some_and(|image| !image.scaled_variants.is_empty())
+            })
+            .map(|id| (id, HashSet::new()))
+            .collect();
+        if live.is_empty() {
+            return;
+        }
+        for (id, key) in self.placed_rasters(|_| true, |_| true) {
+            if let Some(keys) = live.get_mut(&id) {
+                keys.insert(key);
+            }
+        }
+        for (id, keys) in live {
+            store.retain_scaled_variants(id, &keys, None);
         }
     }
     pub fn retain_placements<F: FnMut(&KittyPlacement) -> bool>(&mut self, mut keep: F) {
@@ -527,7 +572,7 @@ impl KittyGrid {
                 store.free(placement.internal_id);
             }
         }
-        self.placements = kept;
+        self.placements = kept.into();
         drop(store);
         self.reclaim_scaled_variants(affected);
     }
@@ -569,29 +614,37 @@ impl KittyGrid {
         };
         // Store the replacement before touching its placements or pane-local ids. The store can
         // credit the old image's bytes while preflighting, then swap it only after success.
-        let internal = {
+        let (internal, single_placement) = {
             let mut store = self.kitty_image_store.borrow_mut();
+            let single_placement = old_internal.is_some_and(|id| store.refcount(id) == Some(1));
             let result = match old_internal {
                 Some(old_internal) => store.replace_image(old_internal, image),
                 None => store.store_image(image),
             };
-            result.map_err(|error| with_command_fields(error, command))?
+            (
+                result.map_err(|error| with_command_fields(error, command))?,
+                single_placement,
+            )
         };
-        if old_internal.is_some() {
+        if let Some(old_internal) = old_internal {
             self.remove_virtual_placements(|virtual_placement| {
                 virtual_placement.image_id == pane_image_id
             });
-            let mut store = self.kitty_image_store.borrow_mut();
-            let mut kept = Vec::with_capacity(self.placements.len());
-            for placement in self.placements.drain(..) {
-                if placement.image_id == pane_image_id {
-                    store.free(placement.internal_id);
-                } else {
-                    kept.push(placement);
+            // The store already removed the old ID and all its references on success.
+            if single_placement {
+                // When tiles are replaced in paint order, only fixed layers
+                // precede the next tile. Move just the shorter side of the deque.
+                if let Some(index) = self
+                    .placements
+                    .iter()
+                    .position(|p| p.internal_id == old_internal)
+                {
+                    self.placements.remove(index);
                 }
+            } else {
+                self.placements
+                    .retain(|placement| placement.image_id != pane_image_id);
             }
-            self.placements = kept;
-            drop(store);
             self.image_ids.remove(&pane_image_id);
             self.drop_image_number_references(pane_image_id);
             self.cascade_relative_deletes(true);
@@ -644,13 +697,13 @@ impl KittyGrid {
     /// Spec, "Transferring animation frame data": the frame starts as a copy of the frame named by
     /// `c`, or as a flat field of the `Y` background colour when no base is given. The payload then
     /// covers the rectangle at `x`,`y` of size `s`x`v`, either alpha-blended onto the canvas or
-    /// overwriting it when `X=1`. Returns the 1-based number of the frame written; the root image
-    /// is frame 1, so the first frame a client adds is frame 2.
+    /// overwriting it when `X=1`. Returns the 1-based number of the frame
+    /// written and whether the write targets the currently displayed frame.
     pub fn transmit_frame(
         &mut self,
         command: &KittyCommand,
         image: DecodedImage,
-    ) -> Result<u32, KittyError> {
+    ) -> Result<(u32, bool), KittyError> {
         let (_, internal) = self.resolve_display_target(command)?;
         let overwrite = command.frame_overwrites() || image.format == KittyFormat::Rgb24;
         let (frame_rgba, frame_width, frame_height) = KittyImageStore::normalize_to_rgba(image);
@@ -660,6 +713,7 @@ impl KittyGrid {
             .ok_or_else(|| enoent(command, "unknown image id"))?;
         let (image_width, image_height) = (stored.width as usize, stored.height as usize);
         let edit = command.frame_target();
+        let displayed = edit == Some(stored.current_frame as u32);
         if let Some(edit) = edit
             && stored.frame_rgba(edit).is_none()
         {
@@ -683,32 +737,35 @@ impl KittyGrid {
         {
             return Err(einval(command, "frame data does not fit inside the image"));
         }
-        let canvas = if overwrite && (data_w, data_h) == (image_width, image_height) {
-            frame_rgba
-        } else {
-            let mut canvas = match base {
-                Some(pixels) => pixels.to_vec(),
-                None => background_canvas(command.frame_background(), image_width, image_height),
-            };
-            blit_rgba(
-                &mut canvas,
-                image_width,
-                (dest_x, dest_y),
-                &frame_rgba,
-                (data_w, data_h),
-                (0, 0),
-                (data_w, data_h),
-                overwrite,
-            );
-            canvas
-        };
         let gap_ms = match command.frame_gap_ms() {
             0 => DEFAULT_FRAME_GAP_MS,
             gap_ms => gap_ms,
         };
-        store
-            .write_frame(internal, edit, canvas, gap_ms)
+        let patch = FramePatch {
+            pixels: &frame_rgba,
+            stride: data_w,
+            source: (0, 0),
+            destination: (dest_x, dest_y),
+            size: (data_w, data_h),
+            overwrite,
+        };
+        let result = if overwrite && (data_w, data_h) == (image_width, image_height) {
+            store.write_frame(internal, edit, frame_rgba, gap_ms)
+        } else if let Some(target) = edit
+            && command.base_frame().is_none_or(|n| n == target)
+        {
+            store.patch_frame(internal, target, gap_ms, patch)
+        } else {
+            let mut canvas = match base {
+                Some(pixels) => parallel::copy_pixels(pixels),
+                None => background_canvas(command.frame_background(), image_width, image_height),
+            };
+            patch.apply(&mut canvas, image_width);
+            store.write_frame(internal, edit, canvas, gap_ms)
+        };
+        result
             .map_err(|error| with_command_fields(error, command))?
+            .map(|number| (number, displayed))
             .ok_or_else(|| enoent(command, "no such frame"))
     }
     /// `a=a`: control playback. Nothing here advances the animation by itself — this terminal has
@@ -747,8 +804,8 @@ impl KittyGrid {
     ///
     /// Note the polarity is the opposite of frame loading: here `r` is the source and `c` the
     /// destination, and `x`,`y` locate the rectangle in the destination while `X`,`Y` locate it in
-    /// the source.
-    pub fn compose_frames(&mut self, command: &KittyCommand) -> Result<(), KittyError> {
+    /// the source. Returns whether the destination is the displayed frame.
+    pub fn compose_frames(&mut self, command: &KittyCommand) -> Result<bool, KittyError> {
         let (_, internal) = self.resolve_display_target(command)?;
         let mut store = self.kitty_image_store.borrow_mut();
         let stored = store
@@ -757,10 +814,11 @@ impl KittyGrid {
         let (image_width, image_height) = (stored.width as usize, stored.height as usize);
         let source_frame = command.frame_target().unwrap_or(1);
         let dest_frame = command.base_frame().unwrap_or(1);
+        let displayed = dest_frame as usize == stored.current_frame;
         let source = stored
-            .frame_rgba(source_frame)
+            .frame_pixels(source_frame)
             .ok_or_else(|| enoent(command, "no such source frame"))?;
-        let dest = stored
+        stored
             .frame_rgba(dest_frame)
             .ok_or_else(|| enoent(command, "no such destination frame"))?;
         // Spec: `w` and `h` default to the whole frame. Every offset is checked rather than
@@ -789,24 +847,45 @@ impl KittyGrid {
                 ));
             }
         }
-        let mut dest = dest.to_vec();
-        blit_rgba(
-            &mut dest,
-            image_width,
-            dest_origin,
-            source,
-            (image_width, image_height),
-            source_origin,
-            (width, height),
-            command.frame_overwrites(),
-        );
+        if source_frame == dest_frame
+            && source_origin.0.abs_diff(dest_origin.0) < width
+            && source_origin.1.abs_diff(dest_origin.1) < height
+        {
+            return Err(einval(command, "overlapping rectangles in the same frame"));
+        }
+        // Holding a reference to the destination's own buffer would force
+        // copy-on-write of the entire image, even for a one-cell move.
+        let (pixels, stride, origin) = if source_frame == dest_frame {
+            let rect = crop_rgba(
+                source,
+                image_width,
+                image_height,
+                source_origin.0,
+                source_origin.1,
+                width,
+                height,
+            );
+            (rect.into(), width, (0, 0))
+        } else {
+            (source.clone(), image_width, source_origin)
+        };
+        let patch = FramePatch {
+            pixels: &pixels,
+            stride,
+            source: origin,
+            destination: dest_origin,
+            size: (width, height),
+            overwrite: command.frame_overwrites(),
+        };
         store
-            .write_frame(internal, Some(dest_frame), dest, 0)
+            .patch_frame(internal, dest_frame, 0, patch)
             .map_err(|error| with_command_fields(error, command))?
             .ok_or_else(|| enoent(command, "no such destination frame"))?;
         drop(store);
-        self.retransmit_placements_of(internal);
-        Ok(())
+        if displayed {
+            self.retransmit_placements_of(internal);
+        }
+        Ok(displayed)
     }
     /// `d=f`/`d=F`: delete an image's animation frames, or the image itself.
     ///
@@ -971,45 +1050,11 @@ impl KittyGrid {
             width: dst_w,
             height: dst_h,
         };
-        let mut live = self.live_scaled_keys(
-            internal,
-            |p| {
-                !(pane_image_id != 0
-                    && placement_id != 0
-                    && p.image_id == pane_image_id
-                    && p.placement_id == placement_id)
-            },
-            |_| true,
-        );
         let raster = is_scaled.then(|| frame_raster(self.frame_scale(), variant_key));
-        live.extend(raster);
-        if !self
-            .kitty_image_store
-            .borrow_mut()
-            .retain_scaled_variants(internal, &live, raster)
-        {
-            return Err(enospc(command, "scaled image exceeds storage quota"));
-        }
-        let mut reused_uid: Option<u64> = None;
-        let mut affected = HashSet::new();
-        if pane_image_id != 0 && placement_id != 0 {
-            let mut store = self.kitty_image_store.borrow_mut();
-            self.placements.retain(|placement| {
-                if placement.image_id == pane_image_id && placement.placement_id == placement_id {
-                    store.remove_placement_ref(placement.internal_id);
-                    affected.insert(placement.internal_id);
-                    reused_uid = Some(placement.placement_uid);
-                    false
-                } else {
-                    true
-                }
-            });
-        }
-        let placement_uid = match reused_uid {
-            Some(uid) => uid,
-            None => self.kitty_image_store.borrow_mut().next_placement_uid(),
-        };
-        self.placements.push(KittyPlacement {
+        let placement_uid =
+            self.prepare_placement(command, pane_image_id, placement_id, internal, raster)?;
+        self.may_have_relative |= relative_to.is_some();
+        self.placements.push_back(KittyPlacement {
             image_id: pane_image_id,
             placement_id,
             placement_uid,
@@ -1042,10 +1087,6 @@ impl KittyGrid {
             is_placeholder: false,
             relative_to,
         });
-        self.kitty_image_store
-            .borrow_mut()
-            .add_placement_ref(internal);
-        self.reclaim_scaled_variants(affected);
         if relative_to.is_some() {
             // Spec, "Relative placements": "the cursor must not move after a relative position,
             // regardless of the value of the `C` key to control cursor movement". Reporting no
@@ -1053,6 +1094,67 @@ impl KittyGrid {
             return Ok(None);
         }
         Ok(Some(dest_cells))
+    }
+    /// Reserve the pixels and reference for a direct placement before appending it.
+    fn prepare_placement(
+        &mut self,
+        command: &KittyCommand,
+        image_id: u32,
+        placement_id: u32,
+        internal: InternalImageId,
+        raster: Option<ScaledImageKey>,
+    ) -> Result<u64, KittyError> {
+        let mut store = self.kitty_image_store.borrow_mut();
+        let references = if placement_id == 0 {
+            0
+        } else {
+            store.refcount(internal).unwrap_or(0)
+        };
+        let replaces = |p: &KittyPlacement| {
+            references != 0 && p.image_id == image_id && p.placement_id == placement_id
+        };
+        // Moving a single named placement keeps its reference and pixels.
+        // A frame edit may already have invalidated the raster, even at the
+        // same size. In that case rebuild it before removing the old placement.
+        let same_raster = |p: &KittyPlacement| {
+            replaces(p)
+                && !p.is_placeholder
+                && p.scaled_px
+                    .map(|_| frame_raster(self.frame_scale(), p.variant_key))
+                    == raster
+        };
+        if references == 1
+            && let Some(index) = self.placements.iter().position(same_raster)
+            && raster.is_none_or(|key| {
+                store
+                    .get(internal)
+                    .is_some_and(|image| image.scaled_variants.contains_key(&key))
+            })
+            && let Some(old) = self.placements.remove(index)
+        {
+            store.touch(internal);
+            return Ok(old.placement_uid);
+        }
+        // Count the other placements and the new one together. On failure
+        // neither the previous pixels nor the placement have been removed.
+        let mut live = self.live_scaled_keys(&store, internal, |p| !replaces(p), |_| true);
+        live.extend(raster);
+        if !store.retain_scaled_variants(internal, &live, raster) {
+            return Err(enospc(command, "scaled image exceeds storage quota"));
+        }
+        let mut reused = None;
+        if references != 0 {
+            self.placements.retain(|p| {
+                if !replaces(p) {
+                    return true;
+                }
+                store.remove_placement_ref(p.internal_id);
+                reused = Some(p.placement_uid);
+                false
+            });
+        }
+        store.add_placement_ref(internal);
+        Ok(reused.unwrap_or_else(|| store.next_placement_uid()))
     }
     /// Check a `P`/`Q` pair over against everything already placed, and turn it into the parent
     /// link the new placement will carry.
@@ -1212,6 +1314,7 @@ impl KittyGrid {
     /// them, while a lowercase one only drops the placement and leaves the image for re-display.
     fn cascade_relative_deletes(&mut self, free_image_data: bool) {
         if !self.has_relative_placements() {
+            self.may_have_relative = false;
             return;
         }
         for _ in 0..MAX_RELATIVE_DEPTH {
@@ -1231,7 +1334,10 @@ impl KittyGrid {
             let mut store = self.kitty_image_store.borrow_mut();
             let mut affected = HashSet::new();
             for index in orphaned.into_iter().rev() {
-                let placement = self.placements.remove(index);
+                let placement = self
+                    .placements
+                    .remove(index)
+                    .expect("indices removed in reverse order");
                 affected.insert(placement.internal_id);
                 if free_image_data {
                     store.free(placement.internal_id);
@@ -1244,9 +1350,7 @@ impl KittyGrid {
         }
     }
     pub fn has_relative_placements(&self) -> bool {
-        self.placements
-            .iter()
-            .any(|placement| placement.relative_to.is_some())
+        self.may_have_relative && self.placements.iter().any(|p| p.relative_to.is_some())
     }
     /// Create the prototype a `U=1` command asks for: crop the source rectangle, fit it into the
     /// `c` x `r` cell box preserving its aspect ratio. Runs share the crop and fitted-size key.
@@ -1287,6 +1391,7 @@ impl KittyGrid {
             z_index: command.z_index,
         };
         let mut live = self.live_scaled_keys(
+            &self.kitty_image_store.borrow(),
             internal,
             |p| {
                 !(p.is_placeholder && p.image_id == pane_image_id && p.placement_id == placement_id)
@@ -1372,11 +1477,12 @@ impl KittyGrid {
             }
         }
         for placement in &derived {
+            self.may_have_relative |= placement.relative_to.is_some();
             store.add_placement_ref(placement.internal_id);
         }
         drop(store);
         kept.extend(derived);
-        self.placements = kept;
+        self.placements = kept.into();
         self.reclaim_scaled_variants(affected);
     }
     /// A `placement_uid` that stays the same for as long as this run of placeholder cells does.
@@ -1573,7 +1679,7 @@ impl KittyGrid {
                     kept.push(placement);
                 }
             }
-            self.placements = kept;
+            self.placements = kept.into();
         }
         self.cascade_relative_deletes(uppercase);
         self.reclaim_scaled_variants(affected);
@@ -1682,7 +1788,7 @@ impl KittyGrid {
                     kept.push(placement);
                 }
             }
-            self.placements = kept;
+            self.placements = kept.into();
             drop(store);
             self.reclaim_scaled_variants(affected);
         }
@@ -1717,7 +1823,7 @@ impl KittyGrid {
                     kept.push(placement);
                 }
             }
-            self.placements = kept;
+            self.placements = kept.into();
             drop(store);
             self.reclaim_scaled_variants(affected);
         }
@@ -1899,7 +2005,7 @@ impl KittyGrid {
                 kept.push(placement);
             }
         }
-        self.placements = kept;
+        self.placements = kept.into();
         drop(store);
         self.reclaim_scaled_variants(affected);
     }
@@ -2058,7 +2164,7 @@ impl KittyGrid {
                 kept.push(placement);
             }
         }
-        self.placements = kept;
+        self.placements = kept.into();
         drop(store);
         self.reclaim_scaled_variants(affected);
     }
@@ -2292,9 +2398,7 @@ impl KittyGrid {
                         let store = self.kitty_image_store.borrow();
                         let raster = (placement.scaled_px.is_some()
                             || scale.is_some()
-                                && store
-                                    .scaled_variant(placement.internal_id, raster)
-                                    .is_some())
+                                && store.has_scaled_variant(placement.internal_id, raster))
                         .then_some(raster);
                         // A raster holds the source rectangle alone.
                         if raster.is_none() {
@@ -2343,62 +2447,106 @@ fn background_canvas(background: u32, width: usize, height: usize) -> Vec<u8> {
     pixel.repeat(width * height)
 }
 
-/// Draw `src`'s rectangle onto `dest`, either overwriting the destination pixels or alpha-blending
-/// onto them.
-///
-/// Both rasters are RGBA and both rectangles are the same size; the caller has already checked
-/// that they fit, so anything running past an edge here is clipped rather than wrapped.
-#[allow(clippy::too_many_arguments)]
-fn blit_rgba(
-    dest: &mut [u8],
-    dest_width: usize,
-    dest_origin: (usize, usize),
-    src: &[u8],
-    src_size: (usize, usize),
-    src_origin: (usize, usize),
+/// An RGBA rectangle already checked to fit in both the source and the destination.
+pub(super) struct FramePatch<'a> {
+    pixels: &'a [u8],
+    stride: usize,
+    source: (usize, usize),
+    destination: (usize, usize),
     size: (usize, usize),
     overwrite: bool,
-) {
-    let (width, height) = size;
-    let width = width
-        .min(src_size.0.saturating_sub(src_origin.0))
-        .min(dest_width.saturating_sub(dest_origin.0));
-    let src = src.as_chunks::<4>().0;
-    let dest = dest.as_chunks_mut::<4>().0;
-    for row in 0..height {
-        let src_row = src_origin.1 + row;
-        let dest_row = dest_origin.1 + row;
-        if src_row >= src_size.1 {
-            break;
-        }
-        let from = src_row * src_size.0 + src_origin.0;
-        let to = dest_row * dest_width + dest_origin.0;
-        let count = width
-            .min(src.len().saturating_sub(from))
-            .min(dest.len().saturating_sub(to));
-        if count == 0 {
-            break;
-        }
-        let from = &src[from..from + count];
-        let to = &mut dest[to..to + count];
-        if overwrite {
-            to.copy_from_slice(from);
-            continue;
-        }
-        for (pixel, dest) in from.iter().zip(to) {
-            let alpha = u32::from(pixel[3]);
-            if alpha == 255 {
-                *dest = *pixel;
-                continue;
-            }
-            for channel in 0..3 {
-                let over = u32::from(pixel[channel]);
-                let under = u32::from(dest[channel]);
-                dest[channel] = ((over * alpha + under * (255 - alpha)) / 255) as u8;
-            }
-            dest[3] = (alpha + u32::from(dest[3]) * (255 - alpha) / 255) as u8;
-        }
+}
+
+impl FramePatch<'_> {
+    fn rows(&self) -> impl Iterator<Item = &[[u8; 4]]> {
+        self.pixels
+            .as_chunks::<4>()
+            .0
+            .chunks_exact(self.stride.max(1))
+            .skip(self.source.1)
+            .take(self.size.1)
+            .map(|row| &row[self.source.0..self.source.0 + self.size.0])
     }
+
+    /// Stop at the first change, so a typical edit needs just a few comparisons.
+    /// A transparent overlay can be a no-op even with different source bytes.
+    pub(super) fn changes(&self, dest: &[u8], stride: usize) -> bool {
+        let rows = dest
+            .as_chunks::<4>()
+            .0
+            .chunks_exact(stride.max(1))
+            .skip(self.destination.1);
+        self.rows().zip(rows).any(|(from, row)| {
+            let to = &row[self.destination.0..self.destination.0 + self.size.0];
+            if self.overwrite {
+                from != to
+            } else {
+                from.iter()
+                    .zip(to)
+                    .any(|(&over, &under)| blend(over, under) != under)
+            }
+        })
+    }
+
+    pub(super) fn apply(&self, dest: &mut [u8], stride: usize) {
+        let (width, height) = self.size;
+        if width == 0 || height == 0 {
+            return;
+        }
+        let first = self.destination.1 * stride;
+        let rows = &mut dest.as_chunks_mut::<4>().0[first..first + stride * height];
+        // Give each worker contiguous rows. Taking a queue lock for every
+        // scanline can cost more than a row copy on large compositions.
+        let workers = parallel::workers(width * height, 1024 * 1024).min(height);
+        let group = height.div_ceil(workers);
+        parallel::for_each(
+            rows.chunks_mut(group * stride).enumerate(),
+            workers,
+            |(i, rows)| {
+                // A full-width overwrite (including a vertical scroll) is one
+                // contiguous copy per band, with no work per scanline.
+                if self.overwrite && width == stride && width == self.stride {
+                    let start = (self.source.1 + i * group) * stride;
+                    rows.copy_from_slice(
+                        &self.pixels.as_chunks::<4>().0[start..start + rows.len()],
+                    );
+                    return;
+                }
+                let source = self.rows().skip(i * group);
+                for (from, row) in source.zip(rows.chunks_exact_mut(stride)) {
+                    let to = &mut row[self.destination.0..self.destination.0 + width];
+                    if self.overwrite || from.iter().all(|p| p[3] == 255) {
+                        to.copy_from_slice(from);
+                    } else {
+                        for (&over, under) in from.iter().zip(to) {
+                            *under = blend(over, *under);
+                        }
+                    }
+                }
+            },
+        );
+    }
+}
+
+fn blend(over: [u8; 4], mut under: [u8; 4]) -> [u8; 4] {
+    let alpha = u32::from(over[3]);
+    if alpha == 0 {
+        return under;
+    }
+    if alpha == 255 || under[3] == 0 {
+        return over;
+    }
+    // Weight both colors by their visible alpha. Divide by the unrounded
+    // combined alpha to keep the frame in straight RGBA.
+    let source = alpha * 255;
+    let destination = u32::from(under[3]) * (255 - alpha);
+    let combined = source + destination;
+    for channel in 0..3 {
+        let color = u32::from(over[channel]) * source + u32::from(under[channel]) * destination;
+        under[channel] = ((color + combined / 2) / combined) as u8;
+    }
+    under[3] = ((combined + 127) / 255) as u8;
+    under
 }
 
 pub fn crop_rgba(

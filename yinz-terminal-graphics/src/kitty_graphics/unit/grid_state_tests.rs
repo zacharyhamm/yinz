@@ -140,7 +140,7 @@ fn crop_rgba_extracts_sub_rect() {
 #[test]
 fn changed_chunks_for_placement_straddling_changed_rect() {
     let mut grid = test_grid();
-    grid.placements.push(test_placement(30, 40));
+    grid.placements.push_back(test_placement(30, 40));
     let mut changed_rects = HashMap::new();
     changed_rects.insert(1, 1);
     let chunks = grid.changed_kitty_chunks_in_viewport(changed_rects, 0, 4, 0, 0);
@@ -158,8 +158,8 @@ fn changed_chunks_for_placement_straddling_changed_rect() {
 #[test]
 fn clear_visible_placements_keeps_history_resident_images() {
     let mut grid = test_grid();
-    grid.placements.push(test_placement(0, 40));
-    grid.placements.push(test_placement(400, 40));
+    grid.placements.push_back(test_placement(0, 40));
+    grid.placements.push_back(test_placement(400, 40));
     grid.clear_visible_placements(20);
     assert_eq!(grid.placement_count(), 1);
     assert_eq!(grid.placements[0].display_rect.y, 0);
@@ -168,8 +168,8 @@ fn clear_visible_placements_keeps_history_resident_images() {
 #[test]
 fn clear_all_placements_removes_history_resident_images() {
     let mut grid = test_grid();
-    grid.placements.push(test_placement(0, 40));
-    grid.placements.push(test_placement(400, 40));
+    grid.placements.push_back(test_placement(0, 40));
+    grid.placements.push_back(test_placement(400, 40));
     grid.clear_all_placements();
     assert_eq!(grid.placement_count(), 0);
 }
@@ -177,7 +177,7 @@ fn clear_all_placements_removes_history_resident_images() {
 #[test]
 fn changed_chunks_for_placement_with_top_scrolled_above_viewport() {
     let mut grid = test_grid();
-    grid.placements.push(test_placement(-20, 60));
+    grid.placements.push_back(test_placement(-20, 60));
     let chunks = grid.viewport_kitty_chunks(3, 0, 4, 0, 0);
     assert_eq!(chunks.len(), 1);
     let chunk = &chunks[0];
@@ -197,7 +197,7 @@ fn changed_chunks_shift_cell_coordinates_by_viewport_offsets() {
     let placement_x = 0usize;
     let placement_y = 30usize;
     grid.placements
-        .push(test_placement(placement_y as isize, 40));
+        .push_back(test_placement(placement_y as isize, 40));
     let mut changed_rects = HashMap::new();
     changed_rects.insert(1, 1);
     let viewport_x_offset = 5usize;
@@ -227,7 +227,7 @@ fn changed_chunks_for_scaled_placement_use_variant_space() {
     let mut placement = test_placement(0, 40);
     placement.scaled_px = Some((20, 40));
     placement.dest_cells = (2, 2);
-    grid.placements.push(placement);
+    grid.placements.push_back(placement);
     let mut changed_rects = HashMap::new();
     changed_rects.insert(1, 1);
     let chunks = grid.changed_kitty_chunks_in_viewport(changed_rects, 0, 4, 0, 0);
@@ -245,7 +245,7 @@ fn changed_chunks_propagate_emit_offsets_of_clipped_placement() {
     let mut grid = test_grid();
     let mut placement = test_placement(100, 20);
     placement.emit_y = 20;
-    grid.placements.push(placement);
+    grid.placements.push_back(placement);
     let mut changed_rects = HashMap::new();
     changed_rects.insert(5, 1);
     let chunks = grid.changed_kitty_chunks_in_viewport(changed_rects, 0, 4, 0, 0);
@@ -259,9 +259,9 @@ fn changed_chunks_propagate_emit_offsets_of_clipped_placement() {
 #[test]
 fn region_scroll_alt_full_screen_moves_and_clips_at_top() {
     let mut grid = test_grid();
-    grid.placements.push(test_placement(40, 40));
-    grid.placements.push(test_placement(0, 40));
-    grid.placements.push(test_placement(180, 20));
+    grid.placements.push_back(test_placement(40, 40));
+    grid.placements.push_back(test_placement(0, 40));
+    grid.placements.push_back(test_placement(180, 20));
     grid.apply_region_scroll(0, 200, 20, 0, 0, false);
     assert_eq!(grid.placements.len(), 3);
     assert_eq!(grid.placements[0].display_rect.y, 20);
@@ -276,9 +276,9 @@ fn region_scroll_alt_full_screen_moves_and_clips_at_top() {
 #[test]
 fn region_scroll_top_zero_non_alt_keeps_inside_and_shifts_below() {
     let mut grid = test_grid();
-    grid.placements.push(test_placement(0, 20));
-    grid.placements.push(test_placement(60, 40));
-    grid.placements.push(test_placement(160, 20));
+    grid.placements.push_back(test_placement(0, 20));
+    grid.placements.push_back(test_placement(60, 40));
+    grid.placements.push_back(test_placement(160, 20));
     grid.apply_region_scroll(40, 140, 20, 20, 40, false);
     assert_eq!(grid.placements.len(), 3);
     assert_eq!(grid.placements[0].display_rect.y, 0);
@@ -290,9 +290,9 @@ fn region_scroll_top_zero_non_alt_keeps_inside_and_shifts_below() {
 #[test]
 fn region_scroll_inner_region_moves_inside_and_clips_straddler() {
     let mut grid = test_grid();
-    grid.placements.push(test_placement(40, 20));
-    grid.placements.push(test_placement(80, 40));
-    grid.placements.push(test_placement(0, 20));
+    grid.placements.push_back(test_placement(40, 20));
+    grid.placements.push_back(test_placement(80, 40));
+    grid.placements.push_back(test_placement(0, 20));
     grid.apply_region_scroll(20, 100, 20, 0, 0, false);
     assert_eq!(grid.placements.len(), 3);
     assert_eq!(grid.placements[0].display_rect.y, 20);
@@ -306,7 +306,7 @@ fn region_scroll_inner_region_moves_inside_and_clips_straddler() {
 #[test]
 fn region_scroll_reaps_placement_scrolled_out_of_region() {
     let mut grid = test_grid();
-    grid.placements.push(test_placement(20, 20));
+    grid.placements.push_back(test_placement(20, 20));
     grid.apply_region_scroll(20, 100, 20, 0, 0, false);
     assert_eq!(grid.placements.len(), 0);
 }
@@ -314,7 +314,7 @@ fn region_scroll_reaps_placement_scrolled_out_of_region() {
 #[test]
 fn reverse_index_region_scroll_clips_bottom_of_straddler() {
     let mut grid = test_grid();
-    grid.placements.push(test_placement(40, 40));
+    grid.placements.push_back(test_placement(40, 40));
     grid.apply_region_scroll(0, 80, -20, 0, 0, false);
     assert_eq!(grid.placements.len(), 1);
     let placement = &grid.placements[0];
@@ -327,7 +327,7 @@ fn reverse_index_region_scroll_clips_bottom_of_straddler() {
 #[test]
 fn reverse_index_region_scroll_reaps_fully_below_margin() {
     let mut grid = test_grid();
-    grid.placements.push(test_placement(60, 20));
+    grid.placements.push_back(test_placement(60, 20));
     grid.apply_region_scroll(0, 80, -20, 0, 0, false);
     assert_eq!(grid.placements.len(), 0);
 }
@@ -399,7 +399,7 @@ fn unscaled_crop_origin_is_added_to_clipped_output() {
     placement.source_rect.y = 9;
     placement.emit_x = 2;
     placement.emit_y = 3;
-    grid.placements.push(placement);
+    grid.placements.push_back(placement);
     for (row, expected_y) in [(0, 12), (1, 32)] {
         let chunks = grid.changed_kitty_chunks_in_viewport(HashMap::from([(row, 1)]), 0, 4, 0, 0);
         assert_eq!(chunks.len(), 1);

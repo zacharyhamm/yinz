@@ -22,6 +22,7 @@ fn an_image_quad_samples_the_source_rectangle_it_names() {
     let quad = ImageQuad {
         key: ImageKey::Kitty(1),
         revision: 1,
+        display_size: (8, 10),
         x: 10,
         y: 20,
         width: 4,

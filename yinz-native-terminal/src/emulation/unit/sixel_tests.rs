@@ -148,6 +148,31 @@ fn late_raster_size_clips_long_rows_and_pads_short_or_missing_rows() {
 }
 
 #[test]
+fn a_second_raster_declaration_preserves_old_rows_and_clips_new_writes() {
+    let image = decode(&sixel(
+        "\"1;1;4;6#1;2;100;0;0#1!4~$\"1;1;8;3#2;2;0;100;0#2!2?!6@",
+    ))
+    .unwrap();
+    assert_eq!((image.width, image.height), (8, 3));
+    assert_eq!(pixel(&image, 1, 0), [255, 0, 0, 255]);
+    assert_eq!(pixel(&image, 2, 0), [0, 255, 0, 255]);
+    assert_eq!(pixel(&image, 7, 0), [0, 255, 0, 255]);
+    assert_eq!(pixel(&image, 3, 2), [255, 0, 0, 255]);
+    assert_eq!(pixel(&image, 4, 2), [0; 4]);
+    assert!(decode(&sixel("\"1;1;2;1@\"1;1;20000;1~")).is_none());
+}
+
+#[test]
+fn a_late_height_crop_releases_the_tall_canvas() {
+    let body = format!("\"1;1;256;600#0;2;100;0;0@{}~\"1;1;256;1", "-".repeat(99));
+    let image = decode(&sixel(&body)).unwrap();
+    assert_eq!((image.width, image.height), (256, 1));
+    assert_eq!(pixel(&image, 0, 0), [255, 0, 0, 255]);
+    assert_eq!(image.pixels.len(), 256 * 4);
+    assert!(image.pixels.capacity() <= 2 * image.pixels.len());
+}
+
+#[test]
 fn an_oversized_raster_attribute_is_refused() {
     assert!(decode(&sixel("\"1;1;20000;20000#0;2;100;0;0@")).is_none());
 }
@@ -279,6 +304,25 @@ fn a_chunk_is_anchored_at_the_cursor_cell() {
             height: 6
         }
     );
+}
+
+#[test]
+fn text_damage_before_a_replacement_only_cuts_uncovered_chunks() {
+    let mut store = store();
+    place(&mut store, 0, 0, &band(16, 4));
+    place(&mut store, 2, 0, &band(16, 4));
+    let previous = store.chunks().next().unwrap().image.clone();
+    assert!(store.execute(&sixel(&band(16, 4)), (0, 0)));
+    assert!(store.execute(&sixel(&band(8, 2)), (0, 2)));
+    store.cut_spans(&[Span::new(0, 0, 3)]);
+    assert_eq!(store.chunks().count(), 1);
+    assert_eq!(pixel(&previous, 0, 0), [255, 0, 0, 255]);
+    let remaining = store.chunks().next().unwrap();
+    assert_eq!(remaining.cell_x, 2);
+    assert_eq!(pixel(&remaining.image, 0, 0), [0; 4]);
+    assert_eq!(pixel(&remaining.image, 15, 21), [255, 0, 0, 255]);
+    store.commit(|_, _| None);
+    assert_eq!(store.chunks().count(), 3);
 }
 
 #[test]

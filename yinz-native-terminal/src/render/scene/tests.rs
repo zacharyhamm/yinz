@@ -2047,6 +2047,7 @@ fn quad_at(x: i32, y: i32, width: u32, height: u32) -> ImageQuad {
     ImageQuad {
         key: ImageKey::Kitty(1),
         revision: 0,
+        display_size: (width, height),
         x,
         y,
         width,

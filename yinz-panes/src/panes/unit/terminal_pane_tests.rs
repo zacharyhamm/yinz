@@ -2744,6 +2744,38 @@ fn theme_job_markers_clean_exit_keeps_web_deltas_and_waits_for_host_reply() {
 }
 
 #[test]
+fn kitty_file_uploads_keep_cursor_moves_and_replies_in_wire_order() {
+    use crate::panes::kitty_graphics::test_support::regular_file;
+
+    // Spec, "Image display": place images "at the current cursor position".
+    let bytes = regular_file(&[1, 2, 3, 4, 5, 6, 7, 8]);
+    let mut stream = Vec::new();
+    for (id, row, col, offset) in [(9, 2, 3, 4), (3, 4, 5, 0)] {
+        stream.extend(format!("\x1b[{row};{col}H").bytes());
+        stream.extend(apc_b64(
+            &format!("a=T,t=f,i={id},s=1,v=1,f=32,O={offset},C=1"),
+            &bytes.payload(),
+        ));
+    }
+    let mut pane = make_pane_for_ingest();
+    pane.handle_pty_bytes(stream);
+    assert_eq!(
+        pane.drain_messages_to_pty(),
+        [
+            b"\x1b_Gi=9;OK\x1b\\".to_vec(),
+            b"\x1b_Gi=3;OK\x1b\\".to_vec()
+        ]
+    );
+    let placements = pane.grid.kitty_placements();
+    assert_eq!(placements.len(), 2);
+    for (image, x, y) in [(9, 16, 21), (3, 32, 63)] {
+        let p = placements.iter().find(|p| p.image_id == image).unwrap();
+        assert_eq!((p.display_rect.x, p.display_rect.y), (x, y));
+    }
+    assert!(bytes.exists());
+}
+
+#[test]
 fn mixed_sgr_and_kitty_output_flushes_only_at_capture_boundaries() {
     let mut pane = make_pane_for_ingest();
     let mut stream = b"\x1b[31ma\x1b[m\x1b[2;3H".to_vec();

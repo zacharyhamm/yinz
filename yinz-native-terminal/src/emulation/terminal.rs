@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use yinz_runtime::native_media::{
     MediaRoot, MAX_SHARED_IMAGE_BYTES, VIEWER_MEDIA_BYTES, VIEWER_MEDIA_ENTRIES,
+    VIEWER_SHARED_ENTRIES,
 };
 use yinz_types::render_negotiation as caps;
 use yinz_types::structured_render::{
@@ -860,6 +861,47 @@ impl TerminalState {
         Ok(())
     }
 
+    /// Gather only proven local files, bounding the batch before allocating any pixels.
+    /// The records themselves still take effect in order in the staged graphics state.
+    fn shared_images(
+        records: &[GraphicsRecord],
+        agreement: &caps::Agreement,
+        root: Option<&MediaRoot>,
+    ) -> Result<Vec<Vec<u8>>, String> {
+        let mut images = Vec::new();
+        for record in records {
+            let GraphicsRecord::Residency {
+                medium: GraphicsMedium::SharedFile,
+                data,
+                width,
+                height,
+                byte_len,
+                format,
+                ..
+            } = record
+            else {
+                continue;
+            };
+            if agreement.features & caps::KITTY == 0 || agreement.media & caps::SHARED == 0 {
+                return Err("shared media was not agreed".into());
+            }
+            if *format != GRAPHICS_FORMAT_RGBA8
+                || *byte_len == 0
+                || width.checked_mul(*height).and_then(|n| n.checked_mul(4)) != Some(*byte_len)
+                || images.len() == VIEWER_SHARED_ENTRIES * caps::MAX_IMAGES_PER_FILE
+            {
+                return Err("invalid shared image".into());
+            }
+            images.push((data.as_slice(), *byte_len as usize));
+        }
+        if images.is_empty() {
+            return Ok(Vec::new());
+        }
+        root.ok_or("shared media was not agreed")?
+            .read_images(&images, agreement.features & caps::SHARED_PARTS != 0)
+            .map_err(|e| format!("read shared image: {e:#}"))
+    }
+
     fn consume_records(
         records: &[GraphicsRecord],
         graphics: &mut Graphics,
@@ -873,7 +915,14 @@ impl TerminalState {
                 image_owner(geometry, x as usize, y as usize).is_some()
             })
         };
+        let mut shared = match live {
+            Some((agreement, root, _)) => Self::shared_images(records, agreement, root)?,
+            None => Vec::new(),
+        }
+        .into_iter();
+        let mut inserted = None;
         for record in records {
+            let previous = inserted.take();
             if let Some((agreement, _, _)) = live {
                 let feature = match record {
                     GraphicsRecord::SixelChunk { .. } => caps::SIXEL,
@@ -882,6 +931,11 @@ impl TerminalState {
                 };
                 if agreement.features & feature == 0 {
                     return Err("unnegotiated graphics record".into());
+                }
+                if matches!(record, GraphicsRecord::DisplaySize { .. })
+                    && agreement.features & caps::IMAGE_UPSCALING == 0
+                {
+                    return Err("unnegotiated image display size".into());
                 }
                 let chunked = matches!(
                     record,
@@ -933,17 +987,7 @@ impl TerminalState {
                             }
                             (data.len() >= expected).then(|| data[..expected].to_vec())
                         },
-                        GraphicsMedium::SharedFile if live.is_some() => {
-                            let root = live
-                                .and_then(|(agreement, root, _)| {
-                                    root.filter(|_| agreement.media & caps::SHARED != 0)
-                                })
-                                .ok_or("shared media was not agreed")?;
-                            Some(
-                                root.read_image(data, expected)
-                                    .map_err(|e| format!("read shared image: {e:#}"))?,
-                            )
-                        },
+                        GraphicsMedium::SharedFile if live.is_some() => shared.next(),
                         GraphicsMedium::SharedFile if !shared_media => {
                             report!("refusing image {} carried in a local file", id);
                             None
@@ -985,6 +1029,16 @@ impl TerminalState {
                             pixels,
                         },
                     );
+                    inserted = Some(*id);
+                },
+                GraphicsRecord::DisplaySize { id, width, height } => {
+                    // In a replay, the preceding shared file can be gone. Do not
+                    // resize an older image with the same id or skip later records.
+                    let valid =
+                        previous == Some(*id) && graphics.set_display_size(*id, *width, *height);
+                    if !valid && live.is_some() {
+                        return Err("invalid image display size".into());
+                    }
                 },
                 GraphicsRecord::Placement {
                     image_id,

@@ -57,6 +57,30 @@ fn image_updates_wait_for_a_complete_upload_and_the_end_of_synchronized_output()
 }
 
 #[test]
+fn preparing_another_frame_does_not_present_it() {
+    // "Composing animation frames": "The source frame is specified with
+    // `r=frame number` and the destination frame as `c=frame number`."
+    let mut session = KittySession::new(10, 20);
+    session.ok("a=T,f=24,s=4,v=3,i=1,C=1", &frame());
+    let uid = session.grid.read_changes(0, 0).2[0].placement_uid;
+    assert!(session.grid.take_image_update());
+    session.grid.set_should_render(false);
+    session.ok("a=f,f=24,i=1,s=4,v=3", &frame());
+    session.ok("a=c,i=1,r=1,c=2,C=1", &[]);
+    session.ok("a=f,f=24,i=1,r=2,s=1,v=1", &[255, 0, 0]);
+    session.ok("a=a,i=1,r=2,z=20", &[]);
+    assert!(!session.grid.take_image_update());
+    assert!(!session.grid.should_render());
+    assert_eq!(session.grid.read_changes(0, 0).2[0].placement_uid, uid);
+    session.ok("a=c,i=1,r=2,c=1,C=1", &[]);
+    assert!(session.grid.take_image_update());
+    assert!(session.grid.should_render());
+    assert_ne!(session.grid.read_changes(0, 0).2[0].placement_uid, uid);
+    session.ok("a=a,i=1,c=2", &[]);
+    assert!(session.grid.take_image_update());
+}
+
+#[test]
 fn image_updates_leave_unchanged_text_rows_alone() {
     // "Controlling displayed image layout" allows C=1 to suppress cursor
     // movement. A placement still needs to reach the client on a text-free pass.

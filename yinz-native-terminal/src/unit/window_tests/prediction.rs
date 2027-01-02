@@ -1434,6 +1434,25 @@ fn a_pane_keeps_its_proof_when_its_text_size_changes() {
 }
 
 #[test]
+fn local_recordings_keep_one_shared_file_per_image_for_replay() {
+    let mut app = switch_app(CliArgs::default());
+    let endpoint = session::Endpoint::Local;
+    let parts = |app: &App| {
+        let offer = offer_of(app.opening_handshake(&endpoint), &endpoint);
+        assert!(offer.proof.is_some());
+        assert_ne!(offer.media & caps::SHARED, 0);
+        offer.features & caps::SHARED_PARTS != 0
+    };
+    assert!(parts(&app));
+    app.args.duration_secs = Some(5);
+    assert!(parts(&app));
+    app.args.record = Some("frames".into());
+    assert!(!parts(&app));
+    app.args.duration_secs = None;
+    assert!(!parts(&app));
+}
+
+#[test]
 fn navigation_metadata_is_requested_only_on_forwarded_graphical_attachments() {
     let mut app = switch_app(CliArgs::default());
     let asks = |app: &App, endpoint: &session::Endpoint| {

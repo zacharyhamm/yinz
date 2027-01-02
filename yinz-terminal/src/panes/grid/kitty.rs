@@ -11,7 +11,7 @@ use super::{
 use crate::panes::kitty_graphics::{
     format_kitty_error, format_kitty_reply, KittyAction, KittyCommand, KittyCommandParser,
     KittyError, KittyErrorCode, KittyGrid, KittyHostSupport, KittyPlacement, KittyReplyData,
-    KittyRowsBelowTheViewport, KittyVerticalAnchor, PLACEHOLDER,
+    KittyRowsBelowTheViewport, KittyUploadBatch, KittyVerticalAnchor, PLACEHOLDER,
 };
 use crate::panes::sixel::PixelRect;
 
@@ -438,11 +438,19 @@ impl Grid {
         }
     }
     pub fn handle_kitty_apc(&mut self, raw: &[u8]) -> Option<Result<KittyApcEffect, KittyError>> {
+        self.handle_kitty_apc_in_read(raw, &[], &mut KittyUploadBatch::default())
+    }
+    pub fn handle_kitty_apc_in_read<'a>(
+        &mut self,
+        raw: &[u8],
+        following: &'a [u8],
+        uploads: &mut KittyUploadBatch<'a>,
+    ) -> Option<Result<KittyApcEffect, KittyError>> {
         if !self.kitty.host_support.protocol_is_enabled() {
             return None;
         }
         self.kitty.grid.note_command_handled();
-        let parsed = self.kitty.parser.parse(raw)?;
+        let parsed = self.kitty.parser.parse_in_read(raw, following, uploads)?;
         let (result, was_query) = match parsed {
             Ok(command) => {
                 let was_query = command.action == KittyAction::Query;
@@ -503,24 +511,29 @@ impl Grid {
                         });
                     },
                 };
-                let frame_number = self.kitty.grid.transmit_frame(&command, image)?;
-                self.image_updated = true;
-                self.mark_for_rerender();
+                let (frame_number, displayed) = self.kitty.grid.transmit_frame(&command, image)?;
+                if displayed {
+                    self.image_updated = true;
+                    self.mark_for_rerender();
+                }
                 Ok(KittyReplyData {
                     frame_number: Some(frame_number),
                     ..KittyReplyData::from_command(&command)
                 })
             },
             KittyAction::Animate | KittyAction::Compose => {
-                if command.action == KittyAction::Animate {
+                let displayed = if command.action == KittyAction::Animate {
                     self.kitty.grid.animate(&command)?;
+                    command.base_frame().is_some()
                 } else {
-                    self.kitty.grid.compose_frames(&command)?;
+                    self.kitty.grid.compose_frames(&command)?
+                };
+                // An application can prepare a back buffer in several writes.
+                // Only the final copy or frame switch calls for a redraw.
+                if displayed {
+                    self.image_updated = true;
+                    self.mark_for_rerender();
                 }
-                // Making a frame current, or composing onto the one that is, changes the pixels
-                // behind every placement of the image.
-                self.image_updated = true;
-                self.mark_for_rerender();
                 Ok(KittyReplyData::from_command(&command))
             },
             KittyAction::Transmit => {

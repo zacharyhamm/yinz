@@ -763,12 +763,19 @@ pub struct HostImageRecord {
 }
 
 #[derive(Debug, Clone)]
+struct HeldPlacement {
+    shown: HostPlacementRecord,
+    /// A replacement waiting for a budget slot has no transfer to track yet.
+    deferred: Option<InternalImageId>,
+}
+
+#[derive(Debug, Clone)]
 pub struct HostKittyState {
     pub transmitted: HashMap<HostImageKey, HostImageRecord>,
     pub live_placements: HashMap<KittyChunkKey, HostPlacementRecord>,
-    /// Placements a native client still shows although they were replaced, each by the one at
-    /// its key, whose image is still on its way in chunks.
-    held: HashMap<KittyChunkKey, HostPlacementRecord>,
+    /// The picture a native client still shows, keyed by the placement that will replace it
+    /// when there is room to send its pixels or its last chunk arrives.
+    held: HashMap<KittyChunkKey, HeldPlacement>,
     /// Host images that are no longer `transmitted`, whose delete waits for `held` placements.
     freed: BTreeSet<u32>,
     next_host_image_id: u32,
@@ -864,9 +871,7 @@ fn serialize_kitty_frame(kitty_input: KittyFrameInput, out: &mut String) -> Resu
             host_display_cleared
                 || kitty_image_store.raster_revision(image_key.0) != Some(record.raster_revision)
                 || image_key.1.is_some_and(|variant| {
-                    kitty_image_store
-                        .scaled_variant(image_key.0, variant)
-                        .is_none()
+                    !kitty_image_store.has_scaled_variant(image_key.0, variant)
                 })
         })
         .map(|(image_key, record)| (*image_key, record.host_image_id))
@@ -875,10 +880,10 @@ fn serialize_kitty_frame(kitty_input: KittyFrameInput, out: &mut String) -> Resu
     for (image_key, host_id) in freed {
         write!(out, "\u{1b}_Ga=d,q=2,d=I,i={}\u{1b}\\", host_id).context(err_context)?;
         host_state.transmitted.remove(&image_key);
-        host_state
-            .live_placements
-            .retain(|_, record| record.image_key != image_key);
     }
+    host_state
+        .live_placements
+        .retain(|_, record| host_state.transmitted.contains_key(&record.image_key));
     if let Some(visible_panes) = visible_panes {
         let mut to_delete: Vec<(KittyChunkKey, u32, u32)> = host_state
             .live_placements
@@ -969,8 +974,8 @@ fn serialize_kitty_frame(kitty_input: KittyFrameInput, out: &mut String) -> Resu
                             .ensure_scaled_variant(chunk.internal_image_id, variant)
                             .then_some(variant.size),
                         None => kitty_image_store
-                            .get(chunk.internal_image_id)
-                            .map(|image| (image.width as usize, image.height as usize)),
+                            .raster_for_output(chunk.internal_image_id, None, false)
+                            .map(|(width, height, _)| (width as usize, height as usize)),
                     };
                     let (width, height) = match raster_dims {
                         Some(dims) => dims,
@@ -1841,17 +1846,18 @@ impl Output {
             .keys()
             .filter_map(|client| kitty_host_state.get(client).map(|state| (client, state)))
             .any(|(client, host_state)| {
-                host_state
-                    .transmitted
-                    .keys()
-                    .any(|(internal_id, _)| kitty_image_store.get(*internal_id).is_none())
-                    || self.client_kitty_chunks.get(client).is_some_and(|panes| {
-                        host_state
-                            .live_placements
-                            .keys()
-                            .chain(host_state.held.keys())
-                            .any(|key| panes.get(&key.pane_id).is_some_and(Vec::is_empty))
-                    })
+                host_state.transmitted.keys().any(|(internal_id, _)| {
+                    kitty_image_store.raster_revision(*internal_id).is_none()
+                }) || host_state.held.values().any(|held| {
+                    held.deferred
+                        .is_some_and(|id| kitty_image_store.raster_revision(id).is_none())
+                }) || self.client_kitty_chunks.get(client).is_some_and(|panes| {
+                    host_state
+                        .live_placements
+                        .keys()
+                        .chain(host_state.held.keys())
+                        .any(|key| panes.get(&key.pane_id).is_some_and(Vec::is_empty))
+                })
             })
     }
     pub fn has_rendered_assets(&self) -> bool {

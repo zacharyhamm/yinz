@@ -2323,6 +2323,73 @@ fn resize_retry_does_not_repeat_vertical_anchor_reprojection() {
 }
 
 #[test]
+fn synchronized_tile_replacements_repaint_the_whole_completed_frame() {
+    // Spec: "When re-transmitting image data for a specific id, the existing image and
+    // all its placements must be deleted." The host observes that change at the end of
+    // synchronized output, even if a different pane renders halfway through the update.
+    let mut session = KittySession::new(10, 20);
+    let tile = |session: &mut KittySession, id, red| {
+        session.feed(format!("\x1b[1;{id}H").as_bytes());
+        session.ok(
+            &format!("a=T,f=32,s=1,v=1,i={id},p=1,c=1,r=1,C=1"),
+            &[red, 0, 0, 255],
+        );
+    };
+    tile(&mut session, 1, 10);
+    tile(&mut session, 2, 10);
+    let completed = session
+        .grid
+        .render(0, 0, &Style::default())
+        .unwrap()
+        .unwrap()
+        .3;
+    let host = Rc::new(RefCell::new(HashMap::new()));
+    let first = kitty_host_frame(&session, completed.clone(), host.clone(), false);
+    assert_uploaded_kitty_pixels(&first, 10);
+    session.feed(b"\x1b[?2026h");
+    tile(&mut session, 1, 20);
+    let other = kitty_host_frame(&session, completed.clone(), host, false);
+    assert!(
+        !other.contains("a=d"),
+        "removed part of a locked frame: {other:?}"
+    );
+    session.grid.render_full_viewport();
+    let repaint = session
+        .grid
+        .render(0, 0, &Style::default())
+        .unwrap()
+        .unwrap()
+        .3;
+    let mut fresh = KittySession::new(10, 20);
+    fresh.feed(
+        kitty_host_frame(
+            &session,
+            repaint,
+            Rc::new(RefCell::new(HashMap::new())),
+            false,
+        )
+        .as_bytes(),
+    );
+    assert_eq!(fresh.placement_count(), 2);
+    tile(&mut session, 2, 20);
+    session.feed(b"\x1b[?2026l");
+    let next = session
+        .grid
+        .render(0, 0, &Style::default())
+        .unwrap()
+        .unwrap()
+        .3;
+    assert_kitty_host_pixels(&session, next, 20);
+    for old in completed {
+        assert!(session
+            .store
+            .borrow()
+            .raster_revision(old.internal_image_id)
+            .is_none());
+    }
+}
+
+#[test]
 fn resizing_after_deletion_or_retransmission_while_locked_keeps_survivors() {
     for retransmit in [false, true] {
         let mut session = KittySession::new(10, 20);

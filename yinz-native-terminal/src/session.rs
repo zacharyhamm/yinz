@@ -815,8 +815,10 @@ pub(crate) enum Handshake {
     /// A headless reader.
     #[default]
     Opening,
-    /// Recording and timed windows keep the headless frame vocabulary but handle mouse input.
-    GridlessOpening,
+    /// Recording and timed windows use only the outer grid.
+    GridlessOpening {
+        recording: bool,
+    },
     /// `input_acks` requests counts and reports for predictive echo.
     /// Remote navigation also requests counts independently of that setting.
     GraphicalOpening {
@@ -839,7 +841,7 @@ impl Handshake {
     /// Whether nothing was offered yet, and if so whether the offer asks for the counts.
     fn opening(&self) -> Option<bool> {
         match self {
-            Self::Opening | Self::GridlessOpening => Some(false),
+            Self::Opening | Self::GridlessOpening { .. } => Some(false),
             Self::GraphicalOpening { input_acks } | Self::CaptureOpening { input_acks } => {
                 Some(*input_acks)
             },
@@ -850,7 +852,7 @@ impl Handshake {
     pub fn timeout(&self, endpoint: &Endpoint, name: &str) -> anyhow::Error {
         match self {
             Self::Opening
-            | Self::GridlessOpening
+            | Self::GridlessOpening { .. }
             | Self::GraphicalOpening { .. }
             | Self::CaptureOpening { .. } => anyhow!(
                 "session {name:?} did not answer its native attachment within {}s; its server may \
@@ -912,7 +914,11 @@ impl Handshake {
                     offer.features |= caps::QUIC_ZSTD;
                 }
                 if !matches!(self, Self::Opening) {
-                    offer.features |= caps::CTRL_WHEEL_TEXT_SIZE;
+                    offer.features |= caps::CTRL_WHEEL_TEXT_SIZE | caps::IMAGE_UPSCALING;
+                    // Replay reads each captured residency from its own file.
+                    if probe.is_some() && !matches!(self, Self::GridlessOpening { recording: true }) {
+                        offer.features |= caps::SHARED_PARTS;
+                    }
                 }
                 if matches!(self, Self::GraphicalOpening { .. } | Self::CaptureOpening { .. })
                     && tx.tagged_viewer()

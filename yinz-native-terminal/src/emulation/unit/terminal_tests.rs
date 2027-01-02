@@ -440,6 +440,33 @@ fn a_shared_file_residency_is_read_from_the_path_it_names() {
 }
 
 #[test]
+fn replay_skips_the_display_size_of_an_unavailable_kitty_image() {
+    let mut state = TerminalState::new(6, 12);
+    state.set_shared_media(false);
+    let image = |id| residency(id, GraphicsMedium::Inline, rgba([255, 0, 0, 255], 4));
+    apply_graphics(
+        &mut state,
+        &[
+            image(9),
+            residency(9, GraphicsMedium::SharedFile, b"/unavailable".to_vec()),
+            GraphicsRecord::DisplaySize {
+                id: 9,
+                width: 20,
+                height: 20,
+            },
+            image(10),
+            GraphicsRecord::DisplaySize {
+                id: 10,
+                width: 30,
+                height: 30,
+            },
+        ],
+    );
+    assert_eq!(state.graphics().display_size(9), Some((2, 2)));
+    assert_eq!(state.graphics().display_size(10), Some((30, 30)));
+}
+
+#[test]
 fn a_shared_file_residency_is_refused_when_shared_media_is_off() {
     let directory = std::env::temp_dir();
     let path = directory.join(format!("yinz-terminal-remote-test-{}", std::process::id()));
@@ -970,6 +997,32 @@ mod transfers {
         fn pixels(&self, id: u64) -> Vec<u8> {
             self.state.graphics().image(id).unwrap().pixels.clone()
         }
+    }
+
+    #[test]
+    fn render_negotiation_display_size_requires_a_matching_residency_and_opt_in() {
+        let image = residency(1, GraphicsMedium::Inline, vec![255; 16]);
+        let scale = |id, width, height| GraphicsRecord::DisplaySize { id, width, height };
+        let mut old = Live::new(chunked());
+        old.rejects(
+            &[image.clone(), scale(1, 4, 4)],
+            "unnegotiated image display size",
+        );
+        let mut agreement = chunked();
+        agreement.features |= caps::IMAGE_UPSCALING;
+        let mut live = Live::new(agreement);
+        for bad in [
+            scale(2, 4, 4),
+            scale(1, 1, 8),
+            scale(1, 0, 1),
+            scale(1, u32::MAX, 2),
+        ] {
+            live.rejects(&[image.clone(), bad], "invalid image display size");
+            assert!(live.state.graphics().image(1).is_none());
+        }
+        live.apply(false, &[image, scale(1, 4, 4)]).unwrap();
+        live.rejects(&[scale(1, 8, 8)], "invalid image display size");
+        assert_eq!(live.state.graphics().display_size(1), Some((4, 4)));
     }
 
     #[test]

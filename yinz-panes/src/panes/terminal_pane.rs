@@ -6,7 +6,9 @@ use crate::pane::{
     AdjustedInput, ClientView, FakeCursorCells, GuestChoiceIndicator, Pane, PaneGeometry,
     SharedRenderState, TerminalPaneIo, TerminalPaneOps, TextAroundPosition, TiledGridPane,
 };
-use crate::panes::kitty_graphics::{KittyApcInterceptor, KittyHostSupport, Piece};
+use crate::panes::kitty_graphics::{
+    KittyApcInterceptor, KittyHostSupport, KittyUploadBatch, Piece,
+};
 use crate::panes::selection::Selection;
 use crate::panes::FrameColorOverride;
 use crate::panes::PaneEnvironment;
@@ -2481,6 +2483,7 @@ impl TerminalPane {
         let bytes = input.as_ref();
         let mut forwarded: Cow<'_, [u8]> = Cow::Borrowed(&[]);
         let mut pieces = self.kitty_interceptor.split(bytes);
+        let mut uploads = KittyUploadBatch::default();
         while let Some(piece) = pieces.next() {
             match piece {
                 Piece::Run(run) if forwarded.is_empty() => forwarded = Cow::Borrowed(run),
@@ -2522,8 +2525,14 @@ impl TerminalPane {
                 },
                 Piece::Captured(cmd) => {
                     self.parser_boundary.finish_kitty_command();
+                    let following = if self.parser_boundary.is_ground() {
+                        &bytes[pieces.position()..]
+                    } else {
+                        &[]
+                    };
                     if matches!(
-                        self.grid.handle_kitty_apc(&cmd),
+                        self.grid
+                            .handle_kitty_apc_in_read(&cmd, following, &mut uploads),
                         Some(Ok(KittyApcEffect::CursorOrTextChanged))
                     ) {
                         // Kitty bytes stay out of web replay. A replacement snapshot carries

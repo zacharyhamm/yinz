@@ -21,7 +21,7 @@ pub(super) fn push_solid_vertices(vertices: &mut Vec<f32>, rects: &[crate::rende
 }
 
 pub(super) fn push_image_vertices(vertices: &mut Vec<f32>, quad: &ImageQuad) {
-    let (image_width, image_height) = (quad.image.width as f32, quad.image.height as f32);
+    let (image_width, image_height) = (quad.display_size.0 as f32, quad.display_size.1 as f32);
     let (x0, y0) = (quad.x as f32, quad.y as f32);
     let (x1, y1) = (x0 + quad.width as f32, y0 + quad.height as f32);
     let (u0, v0) = (

@@ -39,6 +39,14 @@ pub(super) struct ImageBatch {
 }
 
 impl Renderer {
+    fn image_filter(quad: &ImageQuad) -> i32 {
+        if quad.display_size == (quad.image.width, quad.image.height) {
+            glow::NEAREST as i32
+        } else {
+            // Sample at pixel centres, with the same edge clamp as the server rasterizer.
+            glow::LINEAR as i32
+        }
+    }
     /// Image identifiers and revisions belong to a single server connection.
     pub fn clear_images(&mut self) {
         for (_, image) in self.images.drain() {
@@ -131,6 +139,11 @@ impl Renderer {
     fn replace_image(&self, mut image: ImageTexture, quad: &ImageQuad) -> Result<ImageTexture> {
         let (width, height) = image.size;
         self.gl.bind_texture(glow::TEXTURE_2D, Some(image.texture));
+        self.gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_MAG_FILTER,
+            Self::image_filter(quad),
+        );
         if let Err(error) =
             self.gl
                 .texture_rows(PixelFormat::Rgba, width, 0..height, &quad.image.pixels)
@@ -147,7 +160,7 @@ impl Renderer {
         self.gl.bind_texture(glow::TEXTURE_2D, Some(texture));
         for (parameter, value) in [
             (glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32),
-            (glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32),
+            (glow::TEXTURE_MAG_FILTER, Self::image_filter(quad)),
             (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32),
             (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32),
         ] {

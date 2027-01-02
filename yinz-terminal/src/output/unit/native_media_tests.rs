@@ -138,6 +138,26 @@ mod budget {
         }
     }
 
+    #[test]
+    fn repeated_passes_keep_distinct_slices_in_their_original_order() {
+        let left = KittyImageChunk {
+            source_px_width: 16,
+            ..chunk(1, 1, 64)
+        };
+        let right = KittyImageChunk {
+            source_px_x: 48,
+            cell_x: left.cell_x + 3,
+            ..left
+        };
+        let other = chunk(1, 2, 64);
+        for parts in [vec![left, other], vec![right, other, left]] {
+            for copies in 1..=2 {
+                let frame = without_repeats(parts.repeat(copies), |chunk| chunk.placement_uid);
+                assert_eq!(frame, parts);
+            }
+        }
+    }
+
     struct Scene {
         output: Output,
         states: HashMap<ClientId, NativeRenderState>,
@@ -530,6 +550,128 @@ mod budget {
     }
 
     #[test]
+    fn a_tiled_replacement_waits_for_the_previous_frames_slots_as_a_set() {
+        let mut scene = Scene::new();
+        let viewer = ClientId::new(1);
+        let budget = MediaBudget::new(22, 22 * IMAGE);
+        scene.viewer(viewer, budget.clone());
+        let mut tiles: Vec<_> = (1..=18).map(|i| (scene.store(256, 1), i, 256)).collect();
+        tiles.push((scene.store(128, 1), 19, 128));
+        let first = scene.render_one(viewer, pane(1), &tiles);
+        assert_eq!(first.placements, tiles.len());
+        for (image, uid, side) in &mut tiles {
+            *image = scene.replace(*image, *side, 2);
+            *uid += 100;
+        }
+        let waiting = scene.render_one(viewer, pane(1), &tiles);
+        assert_eq!(
+            (waiting.placements, waiting.inline, waiting.shared.len()),
+            (0, 0, 0)
+        );
+        assert_eq!(scene.wire[&viewer].visible(), vec![1; tiles.len()]);
+        // An intervening render without an ACK still has the same partial budget.
+        let waiting = scene.render_one(viewer, pane(1), &tiles);
+        assert_eq!(waiting.placements, 0);
+        assert_eq!(scene.ack(viewer, first.seq), BTreeSet::from([pane(1)]));
+        let complete = scene.render_one(viewer, pane(1), &tiles);
+        assert_eq!(complete.placements, tiles.len());
+        assert_eq!(scene.wire[&viewer].visible(), vec![2; tiles.len()]);
+        scene.ack_last(viewer);
+        assert_eq!(budget.usage(), MediaUsage::default());
+    }
+
+    #[test]
+    fn a_tiled_replacement_progresses_while_another_pane_keeps_files_in_flight() {
+        for direct_ack in [false, true] {
+            let mut scene = Scene::new();
+            let viewer = ClientId::new(1);
+            // Both 2.25 MiB tiles fit in 5 MiB, but only one fits alongside
+            // the other pane's 1 MiB file. Keep one such file past each ACK.
+            let budget = MediaBudget::new(8, 5 * 1024 * 1024);
+            scene.viewer(viewer, budget.clone());
+            let mut tiles = [(scene.store(768, 1), 1, 768), (scene.store(768, 1), 2, 768)];
+            scene.render_one(viewer, pane(2), &tiles);
+            scene.ack_last(viewer);
+            let mut other = scene.store(512, 3);
+            let first = scene.render_one(viewer, pane(1), &[(other, 1, 512)]);
+            for (image, uid, side) in &mut tiles {
+                *image = scene.replace(*image, *side, 2);
+                *uid += 100;
+            }
+            let waiting = scene.render_one(viewer, pane(2), &tiles);
+            assert_eq!(waiting.placements, 0);
+            other = scene.replace(other, 512, 4);
+            scene.render_one(viewer, pane(1), &[(other, 1, 512)]);
+            if direct_ack {
+                assert!(scene
+                    .states
+                    .get_mut(&viewer)
+                    .unwrap()
+                    .acknowledge(first.seq));
+            } else {
+                assert_eq!(scene.ack(viewer, first.seq), BTreeSet::from([pane(2)]));
+            }
+            let progress = scene.render_one(viewer, pane(2), &tiles);
+            assert_eq!(progress.placements, 1);
+            assert_eq!(scene.wire[&viewer].visible(), [1, 2, 4]);
+
+            other = scene.replace(other, 512, 5);
+            scene.render_one(viewer, pane(1), &[(other, 1, 512)]);
+            assert_eq!(scene.ack(viewer, progress.seq), BTreeSet::from([pane(2)]));
+            let complete = scene.render_one(viewer, pane(2), &tiles);
+            assert_eq!(complete.placements, 1);
+            assert_eq!(scene.wire[&viewer].visible(), [2, 2, 5]);
+            assert!(scene.ack_last(viewer).is_empty());
+            assert_eq!(budget.usage(), MediaUsage::default());
+        }
+    }
+
+    #[test]
+    fn deferred_placements_each_hold_one_matching_picture_in_reverse_key_order() {
+        let mut scene = Scene::new();
+        let viewer = ClientId::new(1);
+        scene.viewer(viewer, MediaBudget::new(3, 3 * IMAGE));
+        // All the UIDs below place a picture at the same position. The
+        // original 301 remains live until the replacement at that key waits.
+        let original = [1, 101, 301].map(|uid| (scene.store(256, 1), uid, 256));
+        scene.render_one(viewer, pane(1), &original);
+        let new = [201, 301, 401, 501].map(|uid| (scene.store(256, 2), uid, 256));
+        let frame = scene.render_one(viewer, pane(1), &new);
+        assert_eq!(frame.placements, 0);
+        assert_eq!(scene.wire[&viewer].visible(), [1, 1, 1]);
+        let hosts = scene.output.kitty_host_state.borrow();
+        let held = &hosts[&viewer].held;
+        assert_eq!(held.len(), 3);
+        for (placement_uid, previous) in [(201, 101), (301, 301), (401, 1)] {
+            let key = KittyChunkKey {
+                pane_id: pane(1),
+                placement_uid,
+                sub_index: 0,
+            };
+            assert_eq!(held[&key].shown.geometry.placement_uid, previous);
+        }
+    }
+
+    #[test]
+    fn new_tiles_fill_the_remaining_budget_without_waiting_for_unrelated_images() {
+        let mut scene = Scene::new();
+        let viewer = ClientId::new(1);
+        let budget = MediaBudget::new(20, 20 * IMAGE);
+        scene.viewer(viewer, budget.clone());
+        let other: Vec<_> = (1..=5).map(|i| (scene.store(256, 1), i, 256)).collect();
+        let new: Vec<_> = (1..=18).map(|i| (scene.store(256, 2), i, 256)).collect();
+        let first = scene.render_one(viewer, pane(1), &other);
+        let second = scene.render_one(viewer, pane(2), &new);
+        assert_eq!(second.placements, 15);
+        assert_eq!(budget.usage().entries, 20);
+        assert_eq!(scene.ack(viewer, first.seq), BTreeSet::from([pane(2)]));
+        let retry = scene.render_one(viewer, pane(2), &new);
+        assert_eq!(retry.placements, 3);
+        scene.ack_last(viewer);
+        assert_eq!(budget.usage(), MediaUsage::default());
+    }
+
+    #[test]
     fn a_batch_that_cannot_fit_still_stages_in_order_and_shares_duplicate_tiles() {
         let mut scene = Scene::new();
         let viewer = ClientId::new(1);
@@ -580,6 +722,7 @@ mod budget {
             } else {
                 // Deferred: the cells still arrive, the image waits for an ACK.
                 assert_eq!((frame.shared.len(), frame.placements), (0, 0), "{frame:?}");
+                assert_eq!(scene.wire[&viewer].visible(), [3]);
             }
             image = scene.replace(image, 256, shade);
         }
@@ -607,6 +750,61 @@ mod budget {
             (1, 1, 0)
         );
         assert!(scene.states[&viewer].deferred_panes.is_empty());
+        assert_eq!(scene.wire[&viewer].visible(), [6]);
+        assert_eq!(scene.wire[&viewer].images.len(), 1);
+    }
+
+    #[test]
+    fn deferred_redraw_keeps_a_matching_picture_only_while_it_is_needed() {
+        for change in ["ack", "hidden", "removed", "freed", "moved", "too large"] {
+            let mut scene = Scene::new();
+            let viewer = ClientId::new(1);
+            scene.viewer(viewer, MediaBudget::new(1, IMAGE));
+            let old = scene.store(256, 1);
+            scene.render_one(viewer, pane(1), &[(old, 1, 256)]);
+            let new = scene.replace(old, 256, 2);
+            scene.render_one(viewer, pane(1), &[(new, 101, 256)]);
+            // Neither an unrelated pane nor a new placement ID is a reason to flash blank.
+            scene.render_one(viewer, pane(2), &[]);
+            assert_eq!(scene.wire[&viewer].visible(), [1], "{change}");
+            match change {
+                "ack" => {
+                    assert_eq!(scene.ack_last(viewer), BTreeSet::from([pane(1)]));
+                    scene.render_one(viewer, pane(1), &[(new, 101, 256)]);
+                    assert_eq!(scene.wire[&viewer].visible(), [2]);
+                },
+                "hidden" => {
+                    scene.render_with(&[], |output, id| {
+                        output.set_kitty_visible_panes(id, HashSet::from([pane(2)]));
+                    });
+                },
+                "removed" => {
+                    scene.render_one(viewer, pane(1), &[]);
+                },
+                "freed" => {
+                    scene
+                        .output
+                        .kitty_image_store
+                        .borrow_mut()
+                        .remove_image(new);
+                    scene.render_panes(&[]);
+                },
+                "moved" => {
+                    scene.render_one(viewer, pane(1), &[(new, 102, 256)]);
+                },
+                "too large" => {
+                    let larger = scene.replace(new, 512, 3);
+                    scene.render_one(viewer, pane(1), &[(larger, 101, 512)]);
+                },
+                _ => unreachable!(),
+            }
+            if change != "ack" {
+                assert!(scene.wire[&viewer].visible().is_empty(), "{change}");
+            }
+            let hosts = scene.output.kitty_host_state.borrow();
+            assert!(hosts[&viewer].held.is_empty(), "{change}");
+            assert!(hosts[&viewer].freed.is_empty(), "{change}");
+        }
     }
 
     #[test]

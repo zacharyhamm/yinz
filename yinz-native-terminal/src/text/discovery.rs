@@ -72,7 +72,7 @@ impl Discovery {
         character: char,
     ) -> Option<(PathBuf, u32)> {
         let request = request.into();
-        match self.0.lock() {
+        match self.0.lock().as_deref_mut() {
             Ok(backend) => backend.match_codepoint(request, character),
             Err(_) => {
                 report!("the font discovery mutex was poisoned");

@@ -207,6 +207,12 @@ impl Output {
                     .iter()
                     .any(|(key, record)| !raster_is_current(&store, key, record.raster_revision))
                     || host.live_placements.keys().any(|key| gone(&key.pane_id))
+                    || host.held.iter().any(|(key, held)| {
+                        gone(&key.pane_id)
+                            || held
+                                .deferred
+                                .is_some_and(|id| store.raster_revision(id).is_none())
+                    })
             })
             || state.transfers.iter().any(|transfer| {
                 !raster_is_current(&store, &transfer.key, transfer.raster_revision)

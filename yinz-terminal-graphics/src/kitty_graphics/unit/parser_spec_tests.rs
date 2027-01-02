@@ -419,6 +419,45 @@ fn a_chunked_upload_of_a_query_is_reassembled_like_any_other() {
 }
 
 #[test]
+fn split_quartets_and_padding_are_validated_only_on_completion() {
+    // Spec: "terminals must not display anything, until the entire sequence is received and
+    // validated". Malformed data must still observe a final chunk's quiet level.
+    let mut parser = KittyCommandParser::new();
+    for data in [
+        "AQIDBA==",
+        "AQIDBA",
+        "AQIDBA====",
+        "AQI!BA==",
+        "AQIDBB==",
+        "AQIDB=A=",
+    ] {
+        let mut bytes = data.chars();
+        assert!(parser
+            .parse(&chunk(
+                "a=T,f=32,s=1,v=1,i=7,m=1",
+                &bytes.next().unwrap().to_string()
+            ))
+            .is_none());
+        for byte in bytes {
+            assert!(parser.parse(&chunk("m=1", &byte.to_string())).is_none());
+        }
+        let mut ahead = parser.read_ahead();
+        for parser in [&mut ahead, &mut parser] {
+            let result = parser.parse(&chunk("q=2,m=0", "")).unwrap();
+            if data.starts_with("AQIDBA") {
+                assert_eq!(result.unwrap().image.unwrap().bytes, [1, 2, 3, 4]);
+            } else {
+                let err = result.unwrap_err();
+                assert_eq!(
+                    (err.code, err.image_id, err.quiet),
+                    (KittyErrorCode::Einval, Some(7), 2)
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn a_chunked_upload_whose_payload_is_short_fails_only_at_the_end() {
     // The data is only validated once reassembled, so the error names the whole transfer.
     let mut parser = KittyCommandParser::new();
@@ -765,6 +804,49 @@ mod shared_memory {
     }
 
     #[test]
+    fn independent_shared_uploads_preserve_order_unlink_once_and_stop_before_queries() {
+        // Spec: "read the data from the memory object and then unlink and close it on POSIX".
+        // A subsequent upload of the same name must see the unlink. A host
+        // query can pause the read before another upload has been reached.
+        let size = 1024 * 768 * 4;
+        let first = ShmObject::new(&vec![7; size]);
+        let second = ShmObject::new(&vec![9; size]);
+        let later = ShmObject::new(&[1; 4]);
+        let command = |id, object: &ShmObject| {
+            apc_b64(
+                &format!("a=T,f=32,s=1024,v=768,i={id},t=s"),
+                &object.payload(),
+            )
+        };
+        let a = command(1, &first);
+        let b = command(2, &second);
+        let c = command(3, &first);
+        let d = apc_b64("a=T,f=32,s=1,v=1,i=4,t=s", &later.payload());
+        let mut parser = KittyCommandParser::new();
+        let mut batch = KittyUploadBatch::default();
+        let tail = [b"\x1b[6n".as_slice(), &d].concat();
+        let after_b = [c.as_slice(), &tail].concat();
+        let after_a = [b"\x1b[5;9H".as_slice(), &b, &after_b].concat();
+        for (raw, following, value) in [(&a, &after_a, 7), (&b, &after_b, 9)] {
+            let parsed = parser
+                .parse_in_read(unwrap_apc(raw), following, &mut batch)
+                .unwrap()
+                .unwrap();
+            let pixels = parsed.image.unwrap().bytes;
+            assert_eq!(pixels.len(), size);
+            assert!(pixels.iter().all(|&b| b == value));
+        }
+        assert!(!first.exists() && !second.exists());
+        let error = parser
+            .parse_in_read(unwrap_apc(&c), &tail, &mut batch)
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.code, KittyErrorCode::Ebadf);
+        assert_eq!(error.image_id, Some(3));
+        assert!(later.exists());
+    }
+
+    #[test]
     fn a_shared_memory_transfer_reads_the_object_contents() {
         // Spec, "the transmission medium": `t=s` names "a *shared memory object*, which on POSIX
         // systems is a POSIX shared memory object". It exists so a client can hand over a large
@@ -873,6 +955,53 @@ fn every_png_colour_type_is_normalised_to_rgba() {
             kind
         );
     }
+}
+
+#[test]
+fn indexed_pngs_preserve_palette_alpha_and_opaque_defaults() {
+    // Spec: "any PNG image can be transmitted directly". Packed indices and
+    // byte-sized indices must produce the same unpremultiplied pixels.
+    for (depth, samples) in [
+        (png::BitDepth::Eight, &[0, 1, 2][..]),
+        (png::BitDepth::Two, &[0b0001_1000][..]),
+    ] {
+        let mut encoded = Vec::new();
+        let mut encoder = png::Encoder::new(&mut encoded, 3, 1);
+        encoder.set_color(png::ColorType::Indexed);
+        encoder.set_depth(depth);
+        encoder.set_palette(vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        encoder.set_trns(vec![0, 123]);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(samples)
+            .unwrap();
+        let image = parse_ok("a=T,f=100", &encoded).image.unwrap();
+        assert_eq!(image.bytes, [1, 2, 3, 0, 4, 5, 6, 123, 7, 8, 9, 255]);
+    }
+}
+
+#[test]
+fn large_rgb_and_palette_expansions_keep_every_pixel_in_order() {
+    // Spec: "The terminal emulator must understand pixel data in three formats,
+    // 24-bit RGB, 32-bit RGBA and PNG". Cross the worker threshold with an
+    // odd pixel count so the final part is shorter than the others.
+    let (width, height) = (1025, 1025);
+    let image = parse_ok("a=T,f=100", &png(width, height, PngKind::Palette8))
+        .image
+        .unwrap();
+    let rgb: Vec<_> = (0..width * height)
+        .flat_map(|i| [i as u8, (2 * i) as u8, (3 * i) as u8])
+        .collect();
+    let pixels = expand_rgb(&rgb);
+    assert_eq!(pixels.len(), (width * height * 4) as usize);
+    assert!(pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(rgb.as_chunks::<3>().0)
+        .all(|(actual, &[r, g, b])| *actual == [r, g, b, 255]));
+    assert!(image.bytes == pixels);
 }
 
 #[test]

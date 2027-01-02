@@ -218,7 +218,8 @@ impl Viewer {
         let probe = Probe::create(dir.path()).unwrap();
         let root = MediaRoot::open(dir.path()).unwrap();
         let response = root.answer(&probe.offer).unwrap();
-        let offer = Offer::reader(Some(probe.offer.clone()));
+        let mut offer = Offer::reader(Some(probe.offer.clone()));
+        offer.features |= caps::SHARED_PARTS;
         let agreement = offer.select(Some(response)).unwrap();
         assert_eq!(
             agreement.media & (caps::SHARED | caps::CHUNKED),
@@ -695,6 +696,47 @@ fn kitty_image(id: u32, row: usize, col: usize, value: u8) -> Vec<u8> {
         &rgb(60, 40, value),
     ));
     bytes
+}
+
+#[test]
+fn kitty_upscaling_preserves_the_same_clips_for_old_and_new_readers() {
+    // Spec: "The image will be scaled (enlarged/shrunk) as needed to fit the specified area."
+    let mut scene = Scene::new();
+    let mut offer = Offer::reader(None);
+    offer.features |= caps::IMAGE_UPSCALING;
+    let selected = offer.select(None).unwrap();
+    assert!(offer.accepts(&selected, None));
+    scene.attach(Viewer::new(2, TAB, selected));
+    scene.feed(
+        0,
+        &kitty_apc("a=T,f=24,s=6,v=4,c=6,r=2,i=1,C=1,q=2", &rgb(6, 4, 90)),
+    );
+    scene.frame();
+    for (index, viewer) in scene.viewers.iter().enumerate() {
+        let quad = viewer.kitty_quads().pop().unwrap();
+        assert_eq!(quad.display_size, (60, 40));
+        assert_eq!((quad.width, quad.height), quad.display_size);
+        let expected = if index == 0 { (60, 40) } else { (6, 4) };
+        assert_eq!((quad.image.width, quad.image.height), expected);
+        assert_eq!(
+            scene.records[&viewer.client]
+                .iter()
+                .any(|r| matches!(r, GraphicsRecord::DisplaySize { .. })),
+            index == 1
+        );
+    }
+    for viewer in &scene.viewers {
+        scene.popups.push((viewer.client, rect(0, 0, 2, 2)));
+    }
+    scene.frame();
+    for viewer in &scene.viewers {
+        let quad = viewer.kitty_quads().pop().unwrap();
+        assert_eq!((quad.source_x, quad.width), (20, 40));
+        assert_eq!(quad.display_size, (60, 40));
+        assert!(!scene.records[&viewer.client]
+            .iter()
+            .any(|r| matches!(r, GraphicsRecord::Residency { .. })));
+    }
 }
 
 #[test]
@@ -1491,8 +1533,71 @@ fn a_consumer_with_another_cell_size_draws_session_sized_images_clipped_to_their
     assert_eq!(quads[0].height, 40, "session-sized height");
 }
 
-/// Send a frame, then check every shared viewer's media: each residency it carried names a
-/// file directly beneath that viewer's own directory, no transfer reaches it, and its
+#[test]
+fn large_kitty_file_ranges_reach_a_shared_viewer_intact_and_release_on_ack() {
+    use yinz_terminal::panes::kitty_graphics::test_support::{apc_b64, unmarked_temp_file};
+    // Spec: S is "the size of data to read from the file" and O "the offset from which to read".
+    let mut scene = Scene::new();
+    scene.attach(Viewer::shared(2, TAB));
+    let len = 1701 * 1301 * 4;
+    let mut data = vec![0; len + 12];
+    for (index, block) in data.chunks_mut(65537).enumerate() {
+        block.fill(index as u8);
+    }
+    let file = unmarked_temp_file(&data);
+    scene.feed(
+        0,
+        &apc_b64(
+            &format!("a=T,i=1,f=32,t=f,s=1701,v=1301,O=7,S={len},C=1,q=2"),
+            &file.payload(),
+        ),
+    );
+    let sent = shared_frame(&mut scene);
+    let viewer = &scene.viewers[1];
+    let expected = if std::thread::available_parallelism().is_ok_and(|n| n.get() > 1) {
+        2
+    } else {
+        1
+    };
+    assert_eq!(sent[&viewer.client].len(), expected);
+    assert_eq!(viewer.kitty_quads()[0].image.pixels, &data[7..7 + len]);
+}
+
+#[test]
+fn more_kitty_tiles_than_file_slots_arrive_complete_and_in_order() {
+    use yinz_terminal::panes::kitty_graphics::test_support::{apc_b64, unmarked_temp_file};
+    // Spec: S is "the size of data to read from the file" and O "the offset from which to read".
+    // Each tile is a separate image in a single render, with its own recognizable pixels.
+    const TILES: usize = native_media::VIEWER_SHARED_ENTRIES + 1;
+    const BYTES: usize = 64 * 64 * 4;
+    let mut data = vec![0; BYTES * TILES];
+    for (index, tile) in data.as_chunks_mut::<BYTES>().0.iter_mut().enumerate() {
+        let [lo, hi] = (index as u16).to_le_bytes();
+        tile.as_chunks_mut::<4>().0.fill([lo, hi, 7, 255]);
+    }
+    let file = unmarked_temp_file(&data);
+    let mut scene = Scene::new();
+    scene.attach(Viewer::shared(2, TAB));
+    for i in 0..TILES {
+        let control = format!(
+            "a=T,i={},f=32,t=f,s=64,v=64,O={},S={BYTES},C=1,q=2",
+            i + 1,
+            i * BYTES
+        );
+        scene.feed(0, &apc_b64(&control, &file.payload()));
+    }
+    let sent = shared_frame(&mut scene);
+    let viewer = &scene.viewers[1];
+    assert!((1..TILES).contains(&sent[&viewer.client].len()));
+    let quads = viewer.kitty_quads();
+    assert_eq!(quads.len(), TILES);
+    for (quad, expected) in quads.iter().zip(data.as_chunks::<BYTES>().0) {
+        assert!(quad.image.pixels == expected.as_slice());
+    }
+}
+
+/// Send a frame, then check every shared viewer's media: each named file is
+/// directly beneath that viewer's own directory, no transfer reaches it, and its
 /// acknowledgement removed every staged file. Returns the paths each shared viewer was sent.
 fn shared_frame(scene: &mut Scene) -> HashMap<ClientId, Vec<PathBuf>> {
     scene.frame();
@@ -1511,9 +1616,18 @@ fn shared_frame(scene: &mut Scene) -> HashMap<ClientId, Vec<PathBuf>> {
                         "viewer {}",
                         viewer.client
                     );
-                    let path = PathBuf::from(std::str::from_utf8(data).unwrap());
-                    assert_eq!(path.parent(), Some(media.path().as_path()));
-                    paths.push(path);
+                    if data.is_empty() {
+                        assert!(
+                            !paths.is_empty()
+                                && viewer.agreement.features & caps::SHARED_PARTS != 0
+                        );
+                        continue;
+                    }
+                    for path in data.split(|b| *b == 0) {
+                        let path = PathBuf::from(std::str::from_utf8(path).unwrap());
+                        assert_eq!(path.parent(), Some(media.path().as_path()));
+                        paths.push(path);
+                    }
                 },
                 GraphicsRecord::TransferChunk { .. } | GraphicsRecord::TransferCancel { .. } => {
                     panic!("viewer {} was sent a transfer: {record:?}", viewer.client)

@@ -1,7 +1,9 @@
 //! Font discovery through fontconfig, which also ranks the fonts.
 
+use std::collections::VecDeque;
 use std::ffi::{c_int, CString};
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 use crate::text::font::FaceRequest;
 
@@ -35,6 +37,7 @@ const FC_SLANT_ITALIC: c_int = 100;
 const FC_MONO: c_int = 100;
 
 const MAX_FAMILY_NAMES: c_int = 8;
+const MAX_RANKINGS: usize = 16;
 
 pub(super) fn fontconfig_weight(weight: u16) -> c_int {
     let weight = weight.clamp(FC_WEIGHTS[0].0, FC_WEIGHTS[FC_WEIGHTS.len() - 1].0);
@@ -49,7 +52,52 @@ pub(super) fn fontconfig_weight(weight: u16) -> c_int {
     FC_WEIGHTS[FC_WEIGHTS.len() - 1].1
 }
 
-pub(super) struct Fontconfig(ffi::Config);
+struct RankedFonts {
+    request: FaceRequest,
+    coverage: Vec<bool>,
+    best: (PathBuf, u32),
+}
+
+/// Even identical candidate sets can rank differently if a rule tests
+/// the requested charset. Check once per load. Stay on the ordinary match
+/// path for unreadable files, unusual XML or a possible charset reference.
+fn independent_of_charset(path: &Path) -> bool {
+    const MAX_BYTES: u64 = 1024 * 1024;
+    let mut options = std::fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let Ok(file) = options.open(path) else {
+        return false;
+    };
+    let Ok(info) = file.metadata() else {
+        return false;
+    };
+    // Fontconfig includes the directories it has scanned in this list.
+    if info.is_dir() {
+        return true;
+    }
+    let mut xml = String::new();
+    if !info.is_file()
+        || info.len() > MAX_BYTES
+        || file.take(MAX_BYTES + 1).read_to_string(&mut xml).is_err()
+        || xml.len() as u64 > MAX_BYTES
+    {
+        return false;
+    }
+    xml.make_ascii_lowercase();
+    !["charset", "&#", "<!entity", "\0"]
+        .iter()
+        .any(|token| xml.contains(token))
+}
+
+pub(super) struct Fontconfig {
+    config: ffi::Config,
+    cache: Option<VecDeque<RankedFonts>>,
+}
 
 impl Fontconfig {
     pub(super) fn load() -> Option<Self> {
@@ -80,7 +128,7 @@ impl Fontconfig {
             return None;
         };
         // Fontconfig can return a valid config even when no directory was readable.
-        config.has_fonts().then_some(Self(config))
+        Self::new(config)
     }
 
     #[cfg(test)]
@@ -88,33 +136,68 @@ impl Fontconfig {
         let config = ffi::Api::open(library_name()?)
             .ok()?
             .directory_config(directory)?;
-        config.has_fonts().then_some(Self(config))
+        Self::new(config)
+    }
+
+    fn new(config: ffi::Config) -> Option<Self> {
+        // Unknown coverage makes inclusion in the candidate list inconclusive.
+        let reusable = config.coverage_known()
+            && config.files().is_some_and(|paths| {
+                paths
+                    .iter()
+                    .all(|path| independent_of_charset(Path::new(path)))
+            });
+        let cache = reusable.then(VecDeque::new);
+        config.has_fonts().then_some(Self { config, cache })
     }
 
     pub(super) fn match_codepoint(
-        &self,
+        &mut self,
         request: FaceRequest,
         character: char,
     ) -> Option<(PathBuf, u32)> {
-        // Only score fonts that might cover the character. Fontconfig still ranks them.
-        let mut candidates = self.0.fonts_for(character)?;
-        let charset = self.0.charset(character)?;
-        let mut pattern = self.0.pattern()?;
+        // Check coverage for every character. Runs of different glyphs often
+        // have exactly the same covering faces in the same preference order.
+        // The cache belongs to this configuration and goes away on reload.
+        let coverage = self.config.coverage(character);
+        if !coverage.contains(&true) {
+            return None;
+        }
+        if let Some(cache) = &mut self.cache
+            && let Some(index) = cache
+                .iter()
+                .position(|entry| entry.request == request && entry.coverage == coverage)
+        {
+            cache.swap(0, index);
+            return Some(cache[0].best.clone());
+        }
+        let mut candidates = self.config.fonts_for(&coverage)?;
+        let charset = self.config.charset(character)?;
+        let mut pattern = self.config.pattern()?;
         pattern.add_string(c"family", c"monospace");
         add_face(&mut pattern, request);
         pattern.add_charset(c"charset", &charset);
         pattern.substitute();
-        describe(&candidates.best_match(&mut pattern)?, character)
+        let best = describe(&candidates.best_match(&mut pattern)?, character)?;
+        if let Some(cache) = &mut self.cache {
+            cache.truncate(MAX_RANKINGS - 1);
+            cache.push_front(RankedFonts {
+                request,
+                coverage,
+                best: best.clone(),
+            });
+        }
+        Some(best)
     }
 
     pub(super) fn match_emoji(&self, character: char) -> Option<(PathBuf, u32)> {
-        let charset = self.0.charset(character)?;
-        let mut pattern = self.0.pattern()?;
+        let charset = self.config.charset(character)?;
+        let mut pattern = self.config.pattern()?;
         pattern.add_string(c"family", c"emoji");
         pattern.add_bool(c"color", true);
         pattern.add_charset(c"charset", &charset);
         pattern.substitute();
-        describe(&self.0.best_match(&mut pattern)?, character)
+        describe(&self.config.best_match(&mut pattern)?, character)
     }
 
     pub(super) fn match_family(
@@ -123,11 +206,11 @@ impl Fontconfig {
         request: FaceRequest,
     ) -> Option<(PathBuf, u32)> {
         let requested = CString::new(family).ok()?;
-        let mut pattern = self.0.pattern()?;
+        let mut pattern = self.config.pattern()?;
         pattern.add_string(c"family", &requested);
         add_face(&mut pattern, request);
         pattern.substitute();
-        let matched = self.0.best_match(&mut pattern)?;
+        let matched = self.config.best_match(&mut pattern)?;
         if !answers_to(&matched, family) {
             return None;
         }
@@ -135,11 +218,11 @@ impl Fontconfig {
     }
 
     pub(super) fn monospace_families(&self) -> Vec<String> {
-        let Some(mut pattern) = self.0.pattern() else {
+        let Some(mut pattern) = self.config.pattern() else {
             return Vec::new();
         };
         pattern.add_integer(c"spacing", FC_MONO);
-        let mut families = self.0.list(&mut pattern, c"family");
+        let mut families = self.config.list(&mut pattern, c"family");
         super::scan::sort_families(&mut families);
         families
     }
@@ -184,3 +267,7 @@ fn locate(matched: &ffi::Pattern<'_>) -> Option<(PathBuf, u32)> {
 pub(super) fn face_index(index: c_int) -> u32 {
     (index as u32) & 0xffff
 }
+
+#[cfg(test)]
+#[path = "unit/fontconfig_tests.rs"]
+mod tests;

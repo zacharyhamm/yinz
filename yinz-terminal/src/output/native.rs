@@ -1,11 +1,11 @@
 //! Structured counterpart of the ANSI serializer. Both consume the same composed chunks.
 use super::*;
 use crate::panes::terminal_character::{AnsiStyledUnderline, NamedColor};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, BinaryHeap, VecDeque};
 use std::time::{Duration, Instant};
 use yinz_runtime::native_media::{
-    MediaBudget, MediaFile, MediaLease, MediaRoot, MediaUsage, Refusal, PORTABLE_FRAME_MEDIA_BYTES,
-    PORTABLE_FRAME_MEDIA_MAX_BYTES, PORTABLE_FRAME_MEDIA_MIN_BYTES,
+    MediaBudget, MediaFile, MediaLease, MediaRoot, MediaUsage, Refusal, MAX_SHARED_IMAGE_BYTES,
+    PORTABLE_FRAME_MEDIA_BYTES, PORTABLE_FRAME_MEDIA_MAX_BYTES, PORTABLE_FRAME_MEDIA_MIN_BYTES,
     PORTABLE_FRAME_MEDIA_START_BYTES, SHARED_MEDIA_MIN_BYTES,
 };
 use yinz_terminal_graphics::parallel;
@@ -223,36 +223,17 @@ struct RetainedKittyChunk {
 /// `items` without exact repeats, in order. A client that one pass renders and then repaints
 /// for itself (an attachment's targeted repaint into the same output) receives each shown
 /// pane's images twice, as identical chunks; a native frame carries each once.
-fn without_repeats<T>(items: Vec<T>, same: impl Fn(&T, &T) -> bool) -> Vec<T> {
-    let mut kept: Vec<T> = Vec::with_capacity(items.len());
-    for item in items {
-        if !kept.iter().any(|seen| same(seen, &item)) {
-            kept.push(item);
-        }
+fn without_repeats<T: Copy + Eq + std::hash::Hash, K: Ord>(
+    mut items: Vec<T>,
+    id: impl Fn(&T) -> K,
+) -> Vec<T> {
+    // A single pass often supplies whole images in order. Only allocate a set
+    // when an id might repeat, and keep distinct slices of the same image.
+    if !items.is_sorted_by(|a, b| id(a) < id(b)) {
+        let mut seen = HashSet::with_capacity(items.len());
+        items.retain(|item| seen.insert(*item));
     }
-    kept
-}
-
-fn same_sixel_chunk(a: &SixelImageChunk, b: &SixelImageChunk) -> bool {
-    (
-        a.sixel_image_id,
-        a.cell_x,
-        a.cell_y,
-        a.sixel_image_pixel_x,
-        a.sixel_image_pixel_y,
-        a.sixel_image_pixel_width,
-        a.sixel_image_pixel_height,
-        a.drawn_size,
-    ) == (
-        b.sixel_image_id,
-        b.cell_x,
-        b.cell_y,
-        b.sixel_image_pixel_x,
-        b.sixel_image_pixel_y,
-        b.sixel_image_pixel_width,
-        b.sixel_image_pixel_height,
-        b.drawn_size,
-    )
+    items
 }
 
 struct ClippedAxis {
@@ -980,7 +961,7 @@ impl CharacterChunk {
 /// Media retained for the client until the ACK of the frame that last referenced it.
 enum Retained {
     /// A staged file the client reads, unlinked on release.
-    File(#[expect(dead_code, reason = "held so its drop unlinks the file")] MediaFile),
+    File(MediaFile),
     /// The client's assembly of a transfer the frame completed, cancelled or cleared.
     Lease(MediaLease),
 }
@@ -1013,6 +994,16 @@ pub struct TransferImage {
     pub height: u32,
 }
 
+/// The file already contains this raster. Carry its dimensions along so the
+/// placement pass doesn't have to look up every tile's pixels a second time.
+struct StagedTile {
+    key: HostImageKey,
+    width: u32,
+    height: u32,
+    byte_len: u32,
+    path: Vec<u8>,
+}
+
 /// What `advance_transfer` emitted for an image this frame.
 struct Completed {
     raster_revision: u64,
@@ -1027,6 +1018,8 @@ struct Completed {
 pub enum Staging {
     /// A file staged under this viewer's budget, released by the consuming frame's ACK.
     Shared(std::path::PathBuf),
+    /// Ordered paths for a split image.
+    SharedParts(Vec<u8>),
     /// Bytes in this frame: a viewer without chunked media and without a shared root, a
     /// small image within the frame's allowance, or a failed write without chunking.
     Inline,
@@ -1263,6 +1256,25 @@ impl NativeRenderState {
     /// write failed.
     fn stage_file(&mut self, rgba: &[u8]) -> Option<Staging> {
         let root = self.root.clone()?;
+        if self.agreement.features & caps::SHARED_PARTS != 0 && rgba.len() <= MAX_SHARED_IMAGE_BYTES
+        {
+            let workers =
+                parallel::workers(rgba.len(), 8 * 1024 * 1024).min(caps::MAX_SHARED_PARTS);
+            if workers > 1 {
+                let parts: Vec<_> = rgba.chunks(rgba.len().div_ceil(workers)).collect();
+                if let Some(files) = self.stage_files(&parts, 1, workers) {
+                    let mut paths = Vec::new();
+                    for file in files {
+                        if !paths.is_empty() {
+                            paths.push(0);
+                        }
+                        paths.extend_from_slice(file.path().as_os_str().as_encoded_bytes());
+                        self.media.push((self.seq, Retained::File(file)));
+                    }
+                    return Some(Staging::SharedParts(paths));
+                }
+            }
+        }
         let lease = match self.reserve(rgba.len(), true) {
             Ok(lease) => lease,
             Err(staging) => return Some(staging),
@@ -1273,24 +1285,25 @@ impl NativeRenderState {
             .context("stage shared native image")
             .to_log()
             .ok()?;
-        Some(self.retain_file(file))
+        Some(Staging::Shared(self.retain_file(file)))
     }
 
-    fn retain_file(&mut self, file: MediaFile) -> Staging {
+    fn retain_file(&mut self, file: MediaFile) -> std::path::PathBuf {
         let path = file.path();
         self.media.push((self.seq, Retained::File(file)));
-        Staging::Shared(path)
+        path
     }
 
-    /// Stage independent tiles concurrently only if the entire batch fits.
-    /// Otherwise the ordinary per-placement path decides which images wait
-    /// in display order. Any failed file write also takes its usual fallback.
+    /// Stage independent tiles concurrently. Include small edge tiles when the whole
+    /// frame fits so they need no copies through the frame encoder and IPC queue.
     fn stage_tiles(
         &mut self,
         store: &KittyImageStore,
         keys: impl Iterator<Item = HostImageKey>,
-    ) -> Option<HashMap<HostImageKey, MediaFile>> {
-        let root = self.root.as_ref()?;
+        withheld: &mut HashMap<HostImageKey, Withheld>,
+        can_hold_previous: impl FnOnce() -> bool,
+    ) -> Option<VecDeque<StagedTile>> {
+        self.root.as_ref()?;
         let budget = self.budget.as_ref()?;
         if !self.transfers.is_empty() {
             return None;
@@ -1298,53 +1311,105 @@ impl NativeRenderState {
         let mut seen = HashSet::new();
         let mut jobs = Vec::new();
         let mut total = 0;
-        let mut inline = self.frame_media_left;
         for key @ (id, variant) in keys {
             if !seen.insert(key) {
                 continue;
             }
-            let rgba = match variant {
-                Some(variant) => store.scaled_variant(id, variant)?,
-                None => store.get(id)?.displayed_rgba(),
-            };
-            if rgba.len() < SHARED_MEDIA_MIN_BYTES {
-                // With no transfers, frame_share is the remaining inline allowance.
-                if !self.chunked() {
-                    continue;
-                }
-                if rgba.len() <= inline {
-                    inline -= rgba.len();
-                    continue;
-                }
-            }
+            let (width, height, rgba) = store.raster_for_output(
+                id,
+                variant,
+                self.agreement.features & caps::IMAGE_UPSCALING != 0,
+            )?;
             total += rgba.len();
-            jobs.push((key, rgba));
+            jobs.push((
+                StagedTile {
+                    key,
+                    width,
+                    height,
+                    byte_len: rgba.len() as u32,
+                    path: Vec::new(),
+                },
+                rgba,
+            ));
         }
-        let workers = parallel::workers(total, 4 * 1024 * 1024).min(jobs.len());
-        if workers < 2 {
+        if jobs.len() < 2 || total <= 4 * 1024 * 1024 {
             return None;
         }
+        let workers = parallel::workers(total, 4 * 1024 * 1024).min(jobs.len());
+        // Bound both file size and image count. A frame with more tiles than
+        // slots otherwise spends every ACK on the first tiles, starving the rest.
+        let mut per_file = 1;
+        if self.agreement.features & caps::SHARED_PARTS != 0 {
+            let largest = jobs.iter().map(|(_, pixels)| pixels.len()).max()?;
+            per_file = jobs
+                .len()
+                .div_ceil(workers)
+                .min(caps::MAX_IMAGES_PER_FILE)
+                .min(MAX_SHARED_IMAGE_BYTES / largest.max(1))
+                .max(1);
+        }
+        let entries = jobs.len().div_ceil(per_file);
+        let limit = budget.limit();
+        let usage = budget.usage();
+        if entries > limit.entries || total > limit.bytes {
+            // A batch too large for an empty budget must still make progress in order.
+            per_file = 1;
+            jobs.retain(|(_, rgba)| rgba.len() >= SHARED_MEDIA_MIN_BYTES);
+        } else if (entries + usage.entries > limit.entries || total + usage.bytes > limit.bytes)
+            && self.media.iter().any(|(seq, _)| *seq < self.seq)
+            && can_hold_previous()
+        {
+            // Give the previous frame a chance to release enough space for a
+            // complete replacement. On its retry, even a partial batch can go.
+            withheld.extend(
+                jobs.into_iter()
+                    .map(|(tile, _)| (tile.key, Withheld::Deferred)),
+            );
+            return None;
+        }
+        let (mut staged, pixels): (VecDeque<_>, Vec<_>) = jobs.into_iter().unzip();
+        let files = self.stage_files(&pixels, per_file, workers)?;
+        // First occurrences follow the placement loop's order. Reused images
+        // are already resident and contribute no bytes to a shared file.
+        for (tile, file) in staged.iter_mut().step_by(per_file).zip(files) {
+            tile.path = self.retain_file(file).into_os_string().into_encoded_bytes();
+        }
+        Some(staged)
+    }
+
+    /// Reserve every file before starting work. On refusal or a failed write, drop
+    /// the batch and let the ordinary path handle fallback and diagnostics.
+    fn stage_files(
+        &mut self,
+        pixels: &[&[u8]],
+        per_file: usize,
+        workers: usize,
+    ) -> Option<Vec<MediaFile>> {
+        let groups = pixels.chunks(per_file);
+        let workers = workers.min(groups.len());
+        if workers < 2 && per_file == 1 {
+            return None;
+        }
+        let root = self.root.as_ref()?;
+        let budget = self.budget.as_ref()?;
         let drained = budget.usage().entries == 0;
-        let leases = jobs
-            .iter()
-            .map(|(_, rgba)| budget.try_reserve(rgba.len()))
+        let leases = groups
+            .clone()
+            .map(|group| budget.try_reserve(group.iter().map(|bytes| bytes.len()).sum()))
             .collect::<std::result::Result<Vec<_>, _>>()
             .ok()?;
-        let mut files: Vec<_> = (0..jobs.len()).map(|_| None).collect();
+        let mut files: Vec<_> = (0..groups.len()).map(|_| None).collect();
         parallel::for_each(
-            jobs.into_iter().zip(leases).zip(&mut files),
+            groups.zip(leases).zip(&mut files),
             workers,
-            |(((key, rgba), lease), result)| {
+            |((group, lease), result)| {
                 *result = root
-                    .write_image(rgba, lease)
-                    .context("stage native tile")
-                    .ok()
-                    .map(|file| (key, file));
+                    .write_images(group, lease)
+                    .context("stage native image part")
+                    .ok();
             },
         );
-        // On any failure drop the whole batch and retry in order, including
-        // the normal logging and fallback to inline or chunked transfers.
-        let files = files.into_iter().collect::<Option<HashMap<_, _>>>()?;
+        let files = files.into_iter().collect::<Option<Vec<_>>>()?;
         if drained {
             self.overloaded = false;
         }
@@ -1556,20 +1621,7 @@ impl NativeRenderState {
         seq: u64,
     ) -> BTreeSet<PaneId> {
         if let Some(state) = active.get_mut(&owner) {
-            let (released, opened) = state.acknowledge_frames(seq);
-            let mut panes = BTreeSet::new();
-            if released || opened {
-                panes = std::mem::take(&mut state.deferred_panes);
-            }
-            if opened {
-                panes.extend(
-                    state
-                        .transfers
-                        .iter()
-                        .flat_map(|transfer| transfer.waiting.iter().map(|(pane, _)| *pane)),
-                );
-            }
-            return panes;
+            return state.acknowledge_frames(seq).unwrap_or_default();
         } else if let Some(state) = retired.get_mut(&owner) {
             state.acknowledge(seq);
         }
@@ -1579,15 +1631,14 @@ impl NativeRenderState {
     /// Release media consumed through `seq`. Duplicate, stale and future ACKs release
     /// nothing. Returns whether any media was released or the chunk window opened.
     pub fn acknowledge(&mut self, seq: u64) -> bool {
-        let (released, opened) = self.acknowledge_frames(seq);
-        released || opened
+        self.acknowledge_frames(seq).is_some()
     }
 
-    /// Returns whether media was released (by this ACK, or by an unstarted transfer since
-    /// the last accepted one), and whether pending transfers may continue.
-    fn acknowledge_frames(&mut self, seq: u64) -> (bool, bool) {
+    /// End the deferral for both direct and routed ACKs. Return the panes
+    /// to retry, or None if neither media nor the chunk window was released.
+    fn acknowledge_frames(&mut self, seq: u64) -> Option<BTreeSet<PaneId>> {
         if seq > self.seq {
-            return (false, false);
+            return None;
         }
         let previous = self.acknowledged;
         self.acknowledged = self.acknowledged.max(seq);
@@ -1610,13 +1661,41 @@ impl NativeRenderState {
             let elapsed = now.saturating_duration_since(newest.sent);
             self.media_bytes.acknowledged(newest.outstanding, elapsed);
         }
-        let retained = self.media.len();
-        self.media.retain(|(frame, _)| *frame > self.acknowledged);
-        let released = self.media.len() < retained;
-        (
-            std::mem::take(&mut self.released_unretained) || released,
-            opened,
-        )
+        // Files and completed transfers are appended in frame order. Freeing a
+        // large group of temporary files can take as long as staging it. Join
+        // before retrying deferred panes so the entire budget is available.
+        let count = self
+            .media
+            .partition_point(|(frame, _)| *frame <= self.acknowledged);
+        let released = std::mem::take(&mut self.released_unretained) || count != 0;
+        let expired = self.media.drain(..count);
+        if count > 1 {
+            let bytes = expired
+                .as_slice()
+                .iter()
+                .map(|(_, entry)| match entry {
+                    Retained::File(file) => file.image_bytes(),
+                    Retained::Lease(_) => 0,
+                })
+                .sum();
+            parallel::for_each(
+                expired,
+                parallel::workers(bytes, 8 * 1024 * 1024).min(count),
+                drop,
+            );
+        }
+        if !released && !opened {
+            return None;
+        }
+        let mut panes = std::mem::take(&mut self.deferred_panes);
+        if opened {
+            panes.extend(
+                self.transfers
+                    .iter()
+                    .flat_map(|transfer| transfer.waiting.iter().map(|(pane, _)| *pane)),
+            );
+        }
+        Some(panes)
     }
 }
 
@@ -2033,7 +2112,7 @@ impl Output {
                     );
                 }
                 let store = self.sixel_image_store.borrow();
-                sixels = without_repeats(visible, same_sixel_chunk)
+                sixels = without_repeats(visible, |chunk| chunk.sixel_image_id)
                     .into_iter()
                     .filter_map(|chunk| {
                         // A slice of whole cells can reach past its image, where it draws nothing.
@@ -2118,7 +2197,7 @@ impl Output {
                 .remove(client)
                 .unwrap_or_default()
                 .into_iter()
-                .map(|(pane, chunks)| (pane, without_repeats(chunks, |a, b| a == b)))
+                .map(|(pane, chunks)| (pane, without_repeats(chunks, |chunk| chunk.placement_uid)))
                 .collect();
             let mut rendered_panes = self
                 .client_rendered_kitty_panes
@@ -2256,7 +2335,7 @@ fn raster_is_current(store: &KittyImageStore, key: &HostImageKey, raster_revisio
     store.raster_revision(key.0) == Some(raster_revision)
         && key
             .1
-            .is_none_or(|variant| store.scaled_variant(key.0, variant).is_some())
+            .is_none_or(|variant| store.has_scaled_variant(key.0, variant))
 }
 
 /// A chunk's (row, first column, end column) in chunk space.
@@ -2552,24 +2631,22 @@ fn flatten_kitty_frame(
     // Placements the client shows that this frame takes down, unless one is held for the
     // placement that replaces it.
     let mut outgoing: BTreeMap<KittyChunkKey, HostPlacementRecord> = BTreeMap::new();
-    let freed: Vec<(HostImageKey, u32)> = host_state
-        .transmitted
-        .iter()
-        // A full repaint may erase placements without freeing host image data. Delete our
-        // old host IDs before forgetting them and transmitting replacement IDs.
-        .filter(|(image_key, record)| {
-            host_display_cleared
-                || !raster_is_current(kitty_image_store, image_key, record.raster_revision)
-        })
-        .map(|(image_key, record)| (*image_key, record.host_image_id))
-        .collect();
-    for (image_key, host_id) in freed {
-        host_state.freed.insert(host_id);
-        host_state.transmitted.remove(&image_key);
+    // A full repaint may erase placements without freeing host image data. Retire our old
+    // IDs before transmitting replacements. Scan placements once even for a whole grid of tiles.
+    host_state.transmitted.retain(|image_key, record| {
+        if host_display_cleared
+            || !raster_is_current(kitty_image_store, image_key, record.raster_revision)
+        {
+            host_state.freed.insert(record.host_image_id);
+            return false;
+        }
+        true
+    });
+    if !host_state.freed.is_empty() {
         outgoing.extend(
             host_state
                 .live_placements
-                .extract_if(|_, record| record.image_key == image_key),
+                .extract_if(|_, record| host_state.freed.contains(&record.host_image_id)),
         );
     }
     // A slow portable viewer may need many frames even for a formerly inline image.
@@ -2620,16 +2697,30 @@ fn flatten_kitty_frame(
                 .extract_if(|key, _| !visible_panes.contains(&key.pane_id)),
         );
     }
+    // A releasing ACK takes the pane out of deferred_panes. If its old picture
+    // is still held, use whatever space is available on this retry: another
+    // pane could keep the budget partly occupied across every ACK.
+    let mut retrying = HashSet::new();
     // A placement that renders again is held anew, or by the one that now replaces it.
-    outgoing.extend(host_state.held.extract_if(|key, _| {
-        rendered_panes.contains(&key.pane_id)
-            || updated_placements.contains(&(key.pane_id, key.placement_uid))
-            || chunks_by_pane.get(&key.pane_id).is_some_and(|chunks| {
-                chunks
-                    .iter()
-                    .any(|chunk| chunk.placement_uid == key.placement_uid)
+    outgoing.extend(
+        host_state
+            .held
+            .extract_if(|key, _| {
+                rendered_panes.contains(&key.pane_id)
+                    || updated_placements.contains(&(key.pane_id, key.placement_uid))
+                    || chunks_by_pane.get(&key.pane_id).is_some_and(|chunks| {
+                        chunks
+                            .iter()
+                            .any(|chunk| chunk.placement_uid == key.placement_uid)
+                    })
             })
-    }));
+            .map(|(key, held)| {
+                if held.deferred.is_some() && !state.deferred_panes.contains(&key.pane_id) {
+                    retrying.insert(key.pane_id);
+                }
+                (key, held.shown)
+            }),
+    );
     // Overlay placements update independently of their owning pane, even when fully covered.
     let mut rendered: Vec<PaneId> = rendered_panes
         .iter()
@@ -2650,47 +2741,54 @@ fn flatten_kitty_frame(
     // Images this frame could not carry, and why, so their other placements skip a second
     // attempt but still retry with their pane.
     let mut withheld: HashMap<HostImageKey, Withheld> = HashMap::new();
-    // Images each processed pane still shows, to tell a hidden waiting placement from one
-    // shown under another placement id.
+    // Record only images with a pending transfer. One pane can wait for an
+    // image under a different placement id from the one seen last frame.
     let mut referenced: HashSet<(PaneId, HostImageKey)> = HashSet::new();
     for pane_id in rendered {
-        let chunks = chunks_by_pane.remove(&pane_id).unwrap_or_default();
-        let mut by_uid: BTreeMap<u64, Vec<KittyImageChunk>> = BTreeMap::new();
-        for chunk in chunks {
-            by_uid.entry(chunk.placement_uid).or_default().push(chunk);
-        }
-        let mut current: BTreeMap<KittyChunkKey, KittyImageChunk> = BTreeMap::new();
-        for (placement_uid, mut group) in by_uid {
-            group.sort_by_key(|chunk| (chunk.cell_y, chunk.cell_x));
-            for (sub_index, chunk) in group.into_iter().enumerate() {
-                current.insert(
-                    KittyChunkKey {
-                        pane_id,
-                        placement_uid,
-                        sub_index: sub_index as u32,
-                    },
-                    chunk,
-                );
-            }
-        }
+        // Stable ordering also determines sub-indices when a placement is split by a
+        // popup. Keep it in one vector instead of building a tree and a Vec per tile.
+        let mut chunks = chunks_by_pane.remove(&pane_id).unwrap_or_default();
+        chunks.sort_by_key(|chunk| (chunk.placement_uid, chunk.cell_y, chunk.cell_x));
         outgoing.extend(host_state.live_placements.extract_if(|key, _| {
-            key.pane_id == pane_id
-                && (rendered_panes.contains(&pane_id)
+            if key.pane_id != pane_id
+                || !(rendered_panes.contains(&pane_id)
                     || updated_placements.contains(&(pane_id, key.placement_uid)))
-                && !current.contains_key(key)
+            {
+                return false;
+            }
+            let first = chunks.partition_point(|chunk| chunk.placement_uid < key.placement_uid);
+            chunks
+                .get(first + key.sub_index as usize)
+                .is_none_or(|chunk| chunk.placement_uid != key.placement_uid)
         }));
-        let mut tiles = if current.len() > 1 && withheld.is_empty() {
-            let missing = current
-                .values()
-                .map(host_image_key)
-                .filter(|key| !host_state.transmitted.contains_key(key));
-            state.stage_tiles(kitty_image_store, missing)
+        let mut previous = PreviousPlacements {
+            pane: pane_id,
+            outgoing: &mut outgoing,
+            by_area: None,
+        };
+        let mut tiles = if chunks.len() > 1 && withheld.is_empty() {
+            let missing = chunks
+                .iter()
+                .filter(|chunk| !host_state.transmitted.contains_key(&host_image_key(chunk)));
+            state.stage_tiles(
+                kitty_image_store,
+                missing.clone().map(host_image_key),
+                &mut withheld,
+                || !retrying.contains(&pane_id) && previous.can_hold(missing),
+            )
         } else {
             None
         };
-        for (key, chunk) in current {
+        let indexed = chunks
+            .chunk_by(|a, b| a.placement_uid == b.placement_uid)
+            .flat_map(|group| group.iter().copied().enumerate());
+        for (sub_index, chunk) in indexed {
+            let key = KittyChunkKey {
+                pane_id,
+                placement_uid: chunk.placement_uid,
+                sub_index: sub_index as u32,
+            };
             let image_key @ (_, variant) = host_image_key(&chunk);
-            referenced.insert((pane_id, image_key));
             let host_image_id = match host_state.transmitted.get(&image_key) {
                 Some(record) => record.host_image_id,
                 None => {
@@ -2700,50 +2798,52 @@ fn flatten_kitty_frame(
                                 state.deferred_panes.insert(pane_id);
                             },
                             Withheld::Waiting => {
+                                referenced.insert((pane_id, image_key));
                                 state.wait_for_transfer(&image_key, pane_id, chunk)
                             },
                             Withheld::Dropped => {},
                         }
-                        withhold_placement(host_state, &key, &chunk, reason, &mut outgoing);
+                        previous.withhold(host_state, &key, &chunk, reason);
                         continue;
                     }
+                    let mut revision = kitty_image_store.raster_revision(chunk.internal_image_id);
                     let mut carried = None;
-                    if !state.has_transfer(&image_key) {
+                    if let Some(tile) = tiles
+                        .as_mut()
+                        .and_then(|queue| queue.pop_front_if(|tile| tile.key == image_key))
+                    {
+                        carried = Some((
+                            GraphicsMedium::SharedFile,
+                            tile.path,
+                            tile.width,
+                            tile.height,
+                            tile.byte_len,
+                        ));
+                    } else if !state.has_transfer(&image_key) {
                         if let Some(variant) = variant {
                             kitty_image_store
                                 .ensure_scaled_variant(chunk.internal_image_id, variant);
                         }
-                        let Some(image) = kitty_image_store.get(chunk.internal_image_id) else {
+                        let Some((width, height, rgba)) = kitty_image_store.raster_for_output(
+                            chunk.internal_image_id,
+                            variant,
+                            state.agreement.features & caps::IMAGE_UPSCALING != 0,
+                        ) else {
                             continue;
-                        };
-                        let (width, height, rgba) = if let Some(variant) = variant {
-                            let Some(rgba) =
-                                kitty_image_store.scaled_variant(chunk.internal_image_id, variant)
-                            else {
-                                continue;
-                            };
-                            (variant.size.0 as u32, variant.size.1 as u32, rgba)
-                        } else {
-                            (image.width, image.height, image.displayed_rgba())
                         };
                         let transfer = TransferImage {
                             key: image_key,
-                            raster_revision: kitty_image_store
-                                .raster_revision(chunk.internal_image_id)
-                                .context("staged kitty image is missing")?,
+                            raster_revision: revision.context("staged kitty image is missing")?,
                             width,
                             height,
                         };
-                        let staging =
-                            match tiles.as_mut().and_then(|files| files.remove(&image_key)) {
-                                Some(file) => state.retain_file(file),
-                                None => state.stage_image(transfer, rgba),
-                            };
+                        let staging = state.stage_image(transfer, rgba);
                         let (medium, data) = match staging {
                             Staging::Shared(path) => (
                                 GraphicsMedium::SharedFile,
                                 path.to_string_lossy().into_owned().into_bytes(),
                             ),
+                            Staging::SharedParts(paths) => (GraphicsMedium::SharedFile, paths),
                             Staging::Inline => (GraphicsMedium::Inline, rgba.to_vec()),
                             Staging::Transfer => (GraphicsMedium::Transfer, Vec::new()),
                             staging @ (Staging::Deferred | Staging::Dropped) => {
@@ -2757,7 +2857,7 @@ fn flatten_kitty_frame(
                                     Withheld::Dropped
                                 };
                                 withheld.insert(image_key, reason);
-                                withhold_placement(host_state, &key, &chunk, reason, &mut outgoing);
+                                previous.withhold(host_state, &key, &chunk, reason);
                                 continue;
                             },
                         };
@@ -2765,7 +2865,6 @@ fn flatten_kitty_frame(
                             carried = Some((medium, data, width, height, rgba.len() as u32));
                         }
                     }
-                    let mut revision = kitty_image_store.raster_revision(chunk.internal_image_id);
                     let (medium, data, width, height, byte_len) = match carried {
                         Some(carried) => carried,
                         None => match state.advance_transfer(&image_key, out) {
@@ -2787,10 +2886,11 @@ fn flatten_kitty_frame(
                             None => {
                                 // Like a deferral, without a warning: the ACK that opens the
                                 // chunk window renders this pane again.
+                                referenced.insert((pane_id, image_key));
                                 state.wait_for_transfer(&image_key, pane_id, chunk);
                                 let reason = Withheld::Waiting;
                                 withheld.insert(image_key, reason);
-                                withhold_placement(host_state, &key, &chunk, reason, &mut outgoing);
+                                previous.withhold(host_state, &key, &chunk, reason);
                                 continue;
                             },
                         },
@@ -2806,6 +2906,15 @@ fn flatten_kitty_frame(
                         byte_len,
                         data,
                     });
+                    if let Some(variant) = variant
+                        && (width as usize, height as usize) != variant.size
+                    {
+                        out.push(GraphicsRecord::DisplaySize {
+                            id: host_image_id as u64,
+                            width: variant.size.0 as u32,
+                            height: variant.size.1 as u32,
+                        });
+                    }
                     host_state.transmitted.insert(
                         image_key,
                         HostImageRecord {
@@ -2884,20 +2993,29 @@ fn flatten_kitty_frame(
     }
     state.abandon_where(false, out, |transfer| transfer.waiting.is_empty());
     // Nothing is held for a placement that no longer waits.
-    outgoing.extend(host_state.held.extract_if(|key, _| {
-        !state
-            .transfers
-            .iter()
-            .any(|transfer| transfer.waiting.contains(&(key.pane_id, key.placement_uid)))
-    }));
+    outgoing.extend(
+        host_state
+            .held
+            .extract_if(|key, held| {
+                if let Some(id) = held.deferred {
+                    return visible_panes.is_some_and(|visible| !visible.contains(&key.pane_id))
+                        || kitty_image_store.raster_revision(id).is_none();
+                }
+                !state
+                    .transfers
+                    .iter()
+                    .any(|transfer| transfer.waiting.contains(&(key.pane_id, key.placement_uid)))
+            })
+            .map(|(key, held)| (key, held.shown)),
+    );
+    let held_images: HashSet<_> = host_state
+        .held
+        .values()
+        .map(|held| held.shown.host_image_id)
+        .collect();
     let deleted: BTreeSet<u32> = host_state
         .freed
-        .extract_if(.., |id| {
-            !host_state
-                .held
-                .values()
-                .any(|record| record.host_image_id == *id)
-        })
+        .extract_if(.., |id| !held_images.contains(id))
         .collect();
     let deletes: Vec<GraphicsRecord> = deleted
         .iter()
@@ -2917,36 +3035,102 @@ fn flatten_kitty_frame(
     Ok(())
 }
 
-/// Take down any placement shown at `key`, whose image this frame withholds, so a stale image is
-/// not left at the new geometry. While the image is on its way, one that this frame takes down
-/// from exactly the same place stays instead, so a replaced picture gives way only to a whole one.
-fn withhold_placement(
-    host_state: &mut HostKittyState,
-    key: &KittyChunkKey,
-    chunk: &KittyImageChunk,
-    reason: Withheld,
-    outgoing: &mut BTreeMap<KittyChunkKey, HostPlacementRecord>,
-) {
-    if let Some(record) = host_state.live_placements.remove(key) {
-        outgoing.insert(key.clone(), record);
+type PlacementArea = ((usize, usize), (u32, u32), (usize, usize), i32);
+
+fn placement_area(chunk: &KittyImageChunk) -> PlacementArea {
+    (
+        (chunk.cell_x, chunk.cell_y),
+        (chunk.cell_offset_x, chunk.cell_offset_y),
+        (chunk.source_px_width, chunk.source_px_height),
+        chunk.z_index,
+    )
+}
+
+/// Index only a pane that needs to hold pictures. Keep deletes in their original
+/// key order, and pick the greatest matching key even as more placements leave.
+struct PreviousPlacements<'a> {
+    pane: PaneId,
+    outgoing: &'a mut BTreeMap<KittyChunkKey, HostPlacementRecord>,
+    by_area: Option<HashMap<PlacementArea, AreaPlacements>>,
+}
+
+#[derive(Default)]
+struct AreaPlacements {
+    keys: BinaryHeap<KittyChunkKey>,
+    needed: usize,
+}
+
+impl PreviousPlacements<'_> {
+    fn areas(&mut self) -> &mut HashMap<PlacementArea, AreaPlacements> {
+        self.by_area.get_or_insert_with(|| {
+            let first = KittyChunkKey {
+                pane_id: self.pane,
+                placement_uid: 0,
+                sub_index: 0,
+            };
+            let mut areas = HashMap::<_, AreaPlacements>::new();
+            for (key, record) in self.outgoing.range(first..) {
+                if key.pane_id != self.pane {
+                    break;
+                }
+                areas
+                    .entry(placement_area(&record.geometry))
+                    .or_default()
+                    .keys
+                    .push(key.clone());
+            }
+            areas
+        })
     }
-    if reason != Withheld::Waiting {
-        return;
+
+    /// Check the batch once, without consuming the matches. A new placement
+    /// without its own previous picture must not wait for a complete batch.
+    fn can_hold<'a>(&mut self, mut missing: impl Iterator<Item = &'a KittyImageChunk>) -> bool {
+        let areas = self.areas();
+        missing.all(|chunk| {
+            let Some(area) = areas.get_mut(&placement_area(chunk)) else {
+                return false;
+            };
+            area.needed += 1;
+            area.needed <= area.keys.len()
+        })
     }
-    let area = |chunk: &KittyImageChunk| {
-        (
-            (chunk.cell_x, chunk.cell_y),
-            (chunk.cell_offset_x, chunk.cell_offset_y),
-            (chunk.source_px_width, chunk.source_px_height),
-            chunk.z_index,
-        )
-    };
-    let replaced = outgoing
-        .iter()
-        .rfind(|(old, record)| old.pane_id == key.pane_id && area(&record.geometry) == area(chunk))
-        .map(|(old, _)| old.clone());
-    if let Some(record) = replaced.and_then(|old| outgoing.remove(&old)) {
-        host_state.held.insert(key.clone(), record);
+
+    /// Take down any stale geometry at this key. Keep one outgoing picture
+    /// in exactly the same place until the replacement can be shown.
+    fn withhold(
+        &mut self,
+        host_state: &mut HostKittyState,
+        key: &KittyChunkKey,
+        chunk: &KittyImageChunk,
+        reason: Withheld,
+    ) {
+        if let Some(record) = host_state.live_placements.remove(key) {
+            if let Some(areas) = &mut self.by_area {
+                areas
+                    .entry(placement_area(&record.geometry))
+                    .or_default()
+                    .keys
+                    .push(key.clone());
+            }
+            self.outgoing.insert(key.clone(), record);
+        }
+        if reason == Withheld::Dropped {
+            return;
+        }
+        let replaced = self
+            .areas()
+            .get_mut(&placement_area(chunk))
+            .and_then(|area| area.keys.pop());
+        if let Some(record) = replaced.and_then(|old| self.outgoing.remove(&old)) {
+            host_state.held.insert(
+                key.clone(),
+                HeldPlacement {
+                    shown: record,
+                    deferred: (reason == Withheld::Deferred).then_some(chunk.internal_image_id),
+                },
+            );
+        }
     }
 }
 

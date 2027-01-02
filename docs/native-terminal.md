@@ -641,8 +641,9 @@ or `--duration-secs`.
 
 Each captured frame starts with its little-endian u32 byte length.
 Decode its payload with `yinz_types::structured_render::decode`. Inline
-and chunked images replay from the capture. A shared image's temporary
-file may disappear after acknowledgement or disconnect.
+and chunked images replay from the capture. Recordings use one temporary
+file per shared image. The file may disappear after acknowledgement or
+disconnect.
 
 ## Structured rendering protocol
 
@@ -676,6 +677,8 @@ profiles requires a fresh attachment.
 | Geometry | Visible rectangles in paint order, clipping and input ownership. |
 | Links | Cells reference a per-viewer hyperlink table. |
 | Kitty and Sixel | Independently selected. Both require geometry and inline media. |
+| Image upscaling | With Kitty and v4, enlarge whole images in the native window. |
+| Shared image parts | With proven shared media and v4, split a large raster across up to six files or pack up to 64 images per file. |
 | Row shifts | Move retained cells before replacing rows in a delta. |
 | Scroll metadata | Signed scrollback movement indexed by unchanged geometry for smooth scrolling. |
 | Pane associations | Match terminals to supervisors when capturing interactive local windows and to find the apps in panes. |
@@ -699,9 +702,23 @@ basename and first token. The server checks the file under its own pinned
 directory and returns the second token. Both peers validate the proof. A failed
 probe selects portable output. A forwarded client always offers portable media.
 
+With image upscaling (feature bit 22), a Kitty residency can carry the
+original pixels followed immediately by record 19. Its payload is the
+same image ID (`u64`) and the display width and height (`u32` each).
+Neither axis can shrink. Placements, clipping and the server's image
+quota still use display pixels. Other viewers receive the scaled raster.
+
 Shared transfers stage Kitty uploads of at least 256 KiB under a
-generated basename. The reader verifies the pinned directory, owner,
-private permissions, regular file type and exact RGBA length without
+generated basename. A batch can include smaller tiles when it fits
+the viewer's budget. With shared image parts (feature bit 23), the
+shared payload can contain ordered absolute paths separated by NUL.
+For an image of N bytes in K files, each file except the last contains
+ceil(N/K) bytes. The last carries the remainder. Every part occupies
+one file slot. Conversely, up to 64 consecutive shared images in one
+frame can occupy a single file. The first names it and each subsequent
+one has an empty path. The reader consumes their exact lengths in order.
+A split image cannot share its files. The reader verifies the pinned
+directory, owner, private permissions, regular file type and exact RGBA length without
 following symlinks. Chunked media (bit 4) splits portable uploads across
 ACK-paced frames. Smaller images travel inline when they fit. Readers
 without shared or chunked support receive whole images. A failed live
@@ -803,7 +820,12 @@ Full repaints supply every mapping in use. Deltas send changed entries.
 | Shared media allowance | 8 MiB per frame. |
 | Staged transfers and files | 128 MiB total, up to 100 MiB per image. A viewer with a proven shared directory can retain 256 entries. Chunked transfers use only the first 32 slots. |
 
-When a viewer exhausts the media budget, images wait. If all viewers
+When a viewer exhausts the media budget, images wait. A previous image
+at the same position, size and layer in the same pane can stay on screen
+until its replacement arrives. A batch of replacement tiles that fits
+an empty budget can wait together until an ACK frees space. If the
+whole batch still doesn't fit, the server sends the tiles that do.
+Moving, hiding or deleting a placement releases the old picture. If all viewers
 are behind, the screen defers rendering that tab. Clipboard messages
 and notifications still travel separately. On disconnect the server
 releases outstanding transfers. A crash can leave `yinz-native-image-*`

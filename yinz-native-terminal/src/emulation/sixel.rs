@@ -113,7 +113,8 @@ pub struct Chunk {
     pub height: u32,
     pub revision: u64,
     pub image: Rc<Image>,
-    painted: usize,
+    /// Count on the first partial erase. Replacing the whole image needs no scan.
+    painted: Option<usize>,
 }
 
 impl Chunk {
@@ -131,13 +132,22 @@ impl Chunk {
         let local_y = (overlap.y - origin.y) as usize;
         let stride = self.width as usize;
         let image = Rc::make_mut(&mut self.image);
+        let painted = self.painted.get_or_insert_with(|| {
+            image
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|pixel| pixel[3] != 0)
+                .count()
+        });
 
         for row in local_y..local_y + overlap.height as usize {
             let start = (row * stride + local_x) * 4;
             let end = start + overlap.width as usize * 4;
             for pixel in image.pixels[start..end].as_chunks_mut::<4>().0 {
                 if pixel[3] != 0 {
-                    self.painted -= 1;
+                    *painted -= 1;
                 }
                 pixel.copy_from_slice(&[0, 0, 0, 0]);
             }
@@ -241,13 +251,6 @@ impl Sixels {
     pub fn commit<'a>(&mut self, owner_at: impl Fn(usize, usize) -> Option<&'a PaneRect>) {
         let pending = std::mem::take(&mut self.pending);
         for (cell_x, cell_y, image) in pending {
-            let painted = image
-                .pixels
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .filter(|pixel| pixel[3] != 0)
-                .count();
             self.next_id += 1;
             self.revisions += 1;
             self.stamp += 1;
@@ -259,7 +262,7 @@ impl Sixels {
                 height: image.height,
                 revision: self.revisions,
                 image: Rc::new(image),
-                painted,
+                painted: None,
             };
             let rect = chunk.rect(self.cell);
             if let Some(owner) = owner_at(cell_x, cell_y) {
@@ -296,11 +299,20 @@ impl Sixels {
             revisions += 1;
             // Full replacements can retire the old chunk immediately. Erasing
             // it first would copy and clear pixels still held by a scene.
-            if overlap == origin {
+            // Text damage runs before commit. A pending replacement at the
+            // identical anchor belongs to the same pane, so it also replaces
+            // every pixel outside the visible crop.
+            if overlap == origin
+                || self.pending.iter().any(|(x, y, image)| {
+                    (*x, *y) == (chunk.cell_x, chunk.cell_y)
+                        && image.width >= chunk.width
+                        && image.height >= chunk.height
+                })
+            {
                 return false;
             }
             chunk.erase(overlap, origin, revisions);
-            chunk.painted > 0
+            chunk.painted != Some(0)
         });
         if revisions != self.revisions {
             self.stamp += 1;
@@ -346,6 +358,9 @@ impl<'a> Raster<'a> {
     }
 
     fn event(&mut self, event: SixelEvent) {
+        if self.refused {
+            return;
+        }
         match event {
             SixelEvent::Dcs {
                 transparent_background,
@@ -363,6 +378,11 @@ impl<'a> Raster<'a> {
                 ..
             } => {
                 self.refused |= !Self::valid_size(width, height);
+                if !self.refused
+                    && let Some(pixels) = &mut self.pixels
+                {
+                    pixels.declare(width, height);
+                }
                 self.declared = Some((width, height));
             },
             SixelEvent::RasterAttribute { .. } => {},
@@ -442,6 +462,8 @@ struct RasterPixels {
     registers: BTreeMap<u16, [u8; 3]>,
     color: [u8; 4],
     rows: Vec<Vec<[u8; 4]>>,
+    // A size declared before painting lets us draw into the final allocation.
+    canvas: Option<(usize, Vec<[u8; 4]>)>,
     background: [u8; 4],
 }
 
@@ -452,11 +474,42 @@ impl RasterPixels {
             registers: default_registers(),
             color: [0, 0, 0, 255],
             rows: Vec::new(),
+            canvas: None,
             background: [red, green, blue, 255],
         }
     }
 
+    fn declare(&mut self, width: usize, height: usize) {
+        if let Some((stride, canvas)) = self.canvas.take() {
+            if stride == width {
+                self.canvas = Some((stride, canvas));
+            } else {
+                // A later declaration can crop, extend, or change the stride.
+                // Preserve the old rows until the final dimensions are known.
+                self.rows = canvas.chunks(stride).map(<[_]>::to_vec).collect();
+            }
+        } else if self.rows.is_empty() {
+            // Initialize gaps as we go. In particular, avoid painting a
+            // background underneath a run which already fills the row.
+            let pixels = Vec::with_capacity(width * height);
+            self.canvas = Some((width, pixels));
+        }
+    }
+
     fn paint_run(&mut self, y: usize, start: usize, end: usize) {
+        if let Some((width, pixels)) = &mut self.canvas {
+            let offset = y * *width;
+            let (start, end) = (offset + start, offset + end);
+            if pixels.len() < start {
+                pixels.resize(start, self.background);
+            }
+            let existing = end.min(pixels.len());
+            pixels[start..existing].fill(self.color);
+            if pixels.len() < end {
+                pixels.resize(end, self.color);
+            }
+            return;
+        }
         while self.rows.len() <= y {
             self.rows.push(Vec::new());
         }
@@ -468,6 +521,19 @@ impl RasterPixels {
     }
 
     fn into_image(self, width: usize, height: usize) -> Image {
+        if let Some((_, mut canvas)) = self.canvas {
+            canvas.resize(width * height, self.background);
+            // A second declaration can crop away most of the original rows.
+            // The chunk keeps this allocation for as long as it is visible.
+            if canvas.capacity() > 2 * canvas.len() {
+                canvas.shrink_to_fit();
+            }
+            return Image {
+                width: width as u32,
+                height: height as u32,
+                pixels: canvas.into_flattened(),
+            };
+        }
         // A raster declaration can arrive after the pixels. Clip each
         // painted row to the final width and fill only the unpainted tail.
         let mut pixels = Vec::with_capacity(width * height);

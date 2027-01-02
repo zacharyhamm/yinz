@@ -15,7 +15,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
 };
-use yinz_types::render_negotiation::MediaProof;
+use yinz_types::render_negotiation::{MediaProof, MAX_IMAGES_PER_FILE, MAX_SHARED_PARTS};
 
 const PROBE_PREFIX: &str = "yinz-native-probe-";
 pub const IMAGE_PREFIX: &str = "yinz-native-image-";
@@ -221,7 +221,7 @@ impl MediaRoot {
         })
     }
 
-    fn read(&self, name: &str, prefix: &str, len: usize) -> Result<Vec<u8>> {
+    fn open_media(&self, name: &str, prefix: &str, len: usize) -> Result<File> {
         let suffix = name
             .strip_prefix(prefix)
             .context("invalid native media basename")?;
@@ -239,6 +239,11 @@ impl MediaRoot {
                 && metadata.len() == len as u64,
             "invalid native media owner, mode, type or length"
         );
+        Ok(file)
+    }
+
+    fn read(&self, name: &str, prefix: &str, len: usize) -> Result<Vec<u8>> {
+        let file = self.open_media(name, prefix, len)?;
         // Room for the expected pixels and the extra byte that detects growth.
         let mut bytes = Vec::with_capacity(len + 1);
         file.take(len as u64 + 1)
@@ -248,11 +253,7 @@ impl MediaRoot {
         Ok(bytes)
     }
 
-    pub fn read_image(&self, path: &[u8], len: usize) -> Result<Vec<u8>> {
-        ensure!(
-            len <= MAX_SHARED_IMAGE_BYTES,
-            "native image exceeds size limit"
-        );
+    fn image_name<'a>(&self, path: &'a [u8]) -> Result<&'a str> {
         let path = std::str::from_utf8(path).context("invalid native image path")?;
         let (parent, basename) = path
             .rsplit_once('/')
@@ -261,7 +262,149 @@ impl MediaRoot {
             Some(parent) == self.path.to_str(),
             "native image outside proven directory"
         );
-        self.read(basename, IMAGE_PREFIX, len)
+        Ok(basename)
+    }
+
+    pub fn read_image(&self, path: &[u8], len: usize) -> Result<Vec<u8>> {
+        ensure!(
+            len <= MAX_SHARED_IMAGE_BYTES,
+            "native image exceeds size limit"
+        );
+        self.read(self.image_name(path)?, IMAGE_PREFIX, len)
+    }
+
+    /// Copy a frame's shared images in wire order. Workers read disjoint destinations,
+    /// so neither a set of tiles nor a single large image needs a second assembly copy.
+    pub fn read_images(
+        &self,
+        images: &[(&[u8], usize)],
+        allow_parts: bool,
+    ) -> Result<Vec<Vec<u8>>> {
+        if let &[(path, len)] = images
+            && !path.contains(&0)
+        {
+            return self.read_image(path, len).map(|pixels| vec![pixels]);
+        }
+        let mut total = 0;
+        let mut files = 0;
+        let mut requests = Vec::new();
+        // Empty paths continue the preceding file. Only consecutive shared
+        // residencies in this frame can share an open file, with no seeks.
+        for group in images.chunk_by(|_, next| next.0.is_empty()) {
+            let names = group[0].0;
+            ensure!(
+                !names.is_empty() && group.len() <= MAX_IMAGES_PER_FILE,
+                "invalid shared image group"
+            );
+            let mut len = 0;
+            for &(_, size) in group {
+                ensure!(
+                    size != 0 && size <= MAX_SHARED_IMAGE_BYTES - len,
+                    "invalid shared image size"
+                );
+                len += size;
+            }
+            ensure!(
+                len <= VIEWER_MEDIA_BYTES - total,
+                "shared frame exceeds size limit"
+            );
+            total += len;
+            let paths: Vec<_> = names
+                .split(|b| *b == 0)
+                .take(MAX_SHARED_PARTS + 1)
+                .collect();
+            let count = paths.len();
+            ensure!(
+                allow_parts || (count == 1 && group.len() == 1),
+                "shared image parts were not agreed"
+            );
+            ensure!(
+                count == 1 || group.len() == 1,
+                "cannot continue a split image"
+            );
+            files += count;
+            ensure!(
+                count <= MAX_SHARED_PARTS && files <= VIEWER_SHARED_ENTRIES,
+                "too many shared image files"
+            );
+            let part_len = len.div_ceil(count);
+            ensure!(len.div_ceil(part_len) == count, "empty shared image part");
+            requests.push((paths, part_len, len, group));
+        }
+        enum Destination<'a> {
+            Images(&'a [(&'a [u8], usize)], &'a mut [Vec<u8>]),
+            Part(&'a mut [u8]),
+        }
+        let mut pixels = vec![Vec::new(); images.len()];
+        let mut rest = pixels.as_mut_slice();
+        let mut jobs = Vec::with_capacity(files);
+        for (paths, part_len, len, group) in requests {
+            let (dst, remaining) = rest.split_at_mut(group.len());
+            rest = remaining;
+            if paths.len() == 1 {
+                jobs.push((paths[0], len, Destination::Images(group, dst)));
+            } else {
+                dst[0] = vec![0; len];
+                for (path, part) in paths.into_iter().zip(dst[0].chunks_mut(part_len)) {
+                    jobs.push((path, part.len(), Destination::Part(part)));
+                }
+            }
+        }
+        let jobs = Mutex::new(jobs.into_iter());
+        let copy = || -> Result<()> {
+            loop {
+                let next = jobs.lock().unwrap_or_else(|e| e.into_inner()).next();
+                let Some((path, len, destination)) = next else {
+                    return Ok(());
+                };
+                let mut file = self.open_media(self.image_name(path)?, IMAGE_PREFIX, len)?;
+                match destination {
+                    Destination::Images(group, outputs) => {
+                        // Read each tile into its own final buffer. Only the
+                        // file is shared, so a surviving tile pins no others.
+                        for (&(_, size), dst) in group.iter().zip(outputs) {
+                            dst.reserve_exact(size);
+                            Read::by_ref(&mut file)
+                                .take(size as u64)
+                                .read_to_end(dst)
+                                .context("copy shared image")?;
+                            ensure!(dst.len() == size, "short shared image");
+                        }
+                    },
+                    Destination::Part(dst) => {
+                        file.read_exact(dst).context("copy shared image part")?
+                    },
+                }
+                ensure!(
+                    file.read(&mut [0]).context("check shared image length")? == 0,
+                    "native media changed length"
+                );
+            }
+        };
+        let workers = total
+            .div_ceil(4 * 1024 * 1024)
+            .min(files)
+            .min(MAX_SHARED_PARTS);
+        if workers > 1 {
+            let available = std::thread::available_parallelism().map_or(1, |n| n.get());
+            std::thread::scope(|scope| -> Result<()> {
+                // A failed spawn just leaves more work for the calling thread.
+                let readers: Vec<_> = (1..workers.min(available))
+                    .filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, copy).ok())
+                    .collect();
+                copy()?;
+                for reader in readers {
+                    reader
+                        .join()
+                        .map_err(|_| anyhow!("shared image reader panicked"))??;
+                }
+                Ok(())
+            })?;
+        } else {
+            copy()?;
+        }
+        drop(jobs);
+        Ok(pixels)
     }
 
     pub fn answer(&self, proof: &MediaProof) -> Result<Vec<u8>> {
@@ -294,7 +437,7 @@ impl MediaRoot {
                         MediaFile {
                             root: self.clone(),
                             basename,
-                            _lease: None,
+                            lease: None,
                         },
                         fd.into(),
                     ))
@@ -311,23 +454,38 @@ impl MediaRoot {
     /// Stage `bytes` under a lease reserved for exactly that length. On failure the
     /// partial file is unlinked and the lease returned before the error is.
     pub fn write_image(&self, bytes: &[u8], lease: MediaLease) -> Result<MediaFile> {
+        self.write_images(&[bytes], lease)
+    }
+
+    /// Stage a run of tiles without first concatenating their pixels in memory.
+    pub fn write_images(&self, images: &[&[u8]], lease: MediaLease) -> Result<MediaFile> {
         ensure!(
-            lease.bytes() == bytes.len(),
+            !images.is_empty() && images.len() <= MAX_IMAGES_PER_FILE,
+            "invalid image count"
+        );
+        let len = images
+            .iter()
+            .try_fold(0usize, |n, bytes| n.checked_add(bytes.len()))
+            .context("shared image size overflow")?;
+        ensure!(
+            lease.bytes() == len,
             "native image lease covers {} bytes, not {}",
             lease.bytes(),
-            bytes.len()
+            len
         );
         let (mut image, mut file) = self
             .create_file(IMAGE_PREFIX)
             .context("create native image")?;
-        image._lease = Some(lease);
+        image.lease = Some(lease);
         // The server's umask can differ from the client that created the probe.
         let metadata = file.metadata().context("inspect staged native image")?;
         ensure!(
             metadata.mode() & 0o777 == 0o600,
             "staged native image requires mode 0600"
         );
-        file.write_all(bytes).context("stage native image")?;
+        for bytes in images {
+            file.write_all(bytes).context("stage native image")?;
+        }
         Ok(image)
     }
 }
@@ -339,10 +497,15 @@ pub struct MediaFile {
     basename: String,
     // Fields drop after `Drop::drop` unlinks the file, so the budget never covers less
     // than what is on disk.
-    _lease: Option<MediaLease>,
+    lease: Option<MediaLease>,
 }
 
 impl MediaFile {
+    /// Size of the staged image charged to the viewer, or zero for a probe.
+    pub fn image_bytes(&self) -> usize {
+        self.lease.as_ref().map_or(0, MediaLease::bytes)
+    }
+
     pub fn path(&self) -> PathBuf {
         self.root.path.join(&self.basename)
     }
