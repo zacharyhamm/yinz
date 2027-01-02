@@ -37,6 +37,7 @@ impl Typist {
         typist.window.show(64, 48, true);
         typist.app.wait_for_line("env: has the keyboard");
         typist.app.wait_for_line("env: drew 64x48");
+        typist.window.draws(&mut typist.app, (64, 48));
         log_lines().lock().clear();
         typist
     }
@@ -242,6 +243,99 @@ fn keys_wait_for_an_app_that_has_no_window_yet() {
     typist.app.wait_for("the keys to be dropped", |session| {
         (session.waiting_keys() == 0).then_some(())
     });
+}
+
+/// The pane shows only text, as for a program in a terminal. The user ends one with these keys.
+#[test]
+fn the_user_can_end_an_app_that_no_window_has_drawn() {
+    alone!();
+    // No window shows the pane.
+    for end in ["\x03", "\x1c", "\x1b[99;5u"] {
+        let mut typist = Typist::new(open_part("keys"));
+        typist.app.wait_for_line("env: drew 1280x720");
+        typist.types("a");
+        typist.types(end);
+        assert_eq!(typist.app.wait_for_exit(), CLOSED);
+        assert_eq!(keys(), [] as [String; 0]);
+        log_lines().lock().clear();
+    }
+
+    // The app starts slowly. Wayland cannot close it before it has a window.
+    let (app, _go_on) = open_waiting_part("keys-late");
+    let mut typist = Typist::new(app);
+    typist.app.wait_for_line("env: has no window");
+    typist.window.show(64, 48, true);
+    typist.types("\x03");
+    assert_eq!(typist.app.wait_for_exit(), 128 + libc::SIGTERM);
+
+    // The pane is too small for the app.
+    let mut typist = Typist::new(open_part("minimum"));
+    typist.window.show(64, 48, true);
+    typist.window.draws(&mut typist.app, MINIMUM);
+    typist.types("\x03");
+    assert_eq!(typist.app.wait_for_exit(), CLOSED);
+}
+
+#[test]
+fn the_user_can_end_an_app_that_no_longer_fits_its_pane() {
+    alone!();
+    let mut typist = Typist::new(open_part("minimum"));
+    typist.window.show(400, 250, true);
+    typist.window.draws(&mut typist.app, (400, 250));
+    typist.app.wait_for_line("env: has the keyboard");
+    typist.types("\x03");
+    typist.gets(&["Ctrl+c"]);
+    // The pane was too small only for a while.
+    typist.window.show(64, 48, true);
+    typist.window.draws(&mut typist.app, MINIMUM);
+    typist.window.show(400, 250, true);
+    typist.window.draws(&mut typist.app, (400, 250));
+    typist.types("\x03");
+    typist.gets(&["Ctrl+c"]);
+
+    typist.window.show(64, 48, true);
+    typist.window.draws(&mut typist.app, MINIMUM);
+    // The app gets the first ones, as it could still draw the new size.
+    let mut next = Instant::now();
+    let status = typist.app.wait_for("the app to exit", |session| {
+        if next <= Instant::now() {
+            typist.keys.write_all(b"\x03").unwrap();
+            next = Instant::now() + Duration::from_millis(100);
+        }
+        session.status()
+    });
+    assert_eq!(status, CLOSED);
+}
+
+#[test]
+fn the_user_can_end_an_app_whose_windows_are_gone() {
+    alone!();
+    let asked = || {
+        log_lines()
+            .get()
+            .contains(&"asking env to close".to_owned())
+    };
+    let mut typist = Typist::focused();
+    // The window still has the pane, and the user can have typed this before they left it.
+    typist.window.ask(Request::Hide);
+    typist.app.wait_for_line("env: loses the keyboard");
+    typist.types("\x03");
+    typist.app.wait_for("the key to be dropped", |session| {
+        (session.waiting_keys() == 0).then_some(())
+    });
+    assert!(!asked());
+
+    // Another window comes soon, as during an update.
+    typist.window = Peer::connect(&mut typist.app);
+    typist.types("\x03");
+    assert_eq!(typist.app.session.waiting_keys(), 1);
+    typist.window.show(64, 48, true);
+    typist.gets(&["Ctrl+c"]);
+    assert!(!asked());
+
+    typist.window = Peer::connect(&mut typist.app);
+    typist.types("\x03");
+    assert_eq!(typist.app.wait_for_exit(), CLOSED);
 }
 
 /// An app that hangs until the file has contents, in the pane that the user is in.

@@ -1,5 +1,6 @@
 //! The keyboard. The app has it while the window says that its pane is focused. Each key comes as
-//! a whole, pressed and released, as a terminal does not say how long it is held.
+//! a whole, pressed and released, as a terminal does not say how long it is held. A user who sees
+//! no app can still end it with `Ctrl+c`.
 use super::{
     keymap::{self, Keymap},
     Contents, Display, Visibility,
@@ -16,11 +17,11 @@ use smithay::{
     wayland::compositor::with_states,
 };
 use std::time::Duration;
-use yinz_key_codec::keys::{KeyModifier, KeyWithModifier};
+use yinz_key_codec::keys::{BareKey, KeyModifier, KeyWithModifier};
 
 /// How long a key waits for the window to say that the pane is focused. The session sends a key
 /// to a pane as soon as it has the focus, and the window hears of that with its next frame.
-const SOON: Duration = Duration::from_secs(2);
+pub(super) const SOON: Duration = Duration::from_secs(2);
 
 pub(super) struct Keyboard {
     handle: KeyboardHandle<Display>,
@@ -48,9 +49,19 @@ impl Keyboard {
     }
 }
 
+/// Whether this key ends a program that leaves its terminal as it is: `Ctrl+c` or `Ctrl+\`.
+fn ends_programs(key: &KeyWithModifier) -> bool {
+    matches!(key.bare_key, BareKey::Char('c' | '\\'))
+        && key.key_modifiers.iter().eq([&KeyModifier::Ctrl])
+}
+
 impl Display {
     /// The user typed this key for the app. If the app has no window yet, the key waits for that.
     pub(super) fn type_key(&mut self, key: KeyWithModifier) {
+        if ends_programs(&key) && self.shows_text() {
+            self.close();
+            return;
+        }
         if self.keyboard.focus.is_some() {
             self.delivery.push_key(key);
             self.deliver();
@@ -69,7 +80,13 @@ impl Display {
         let last = self.keyboard.count;
         let late = move |_, _: &mut (), display: &mut Self| {
             if !display.user_is_here() {
-                display.keyboard.early.retain(|(number, _)| *number > last);
+                let early = &mut display.keyboard.early;
+                let dropped = early.extract_if(.., |(number, _)| *number <= last);
+                let ends = dropped.filter(|(_, key)| ends_programs(key)).count() > 0;
+                // A window that only hides the pane now can have shown the app when the key came.
+                if ends && display.windows.is_empty() {
+                    display.close();
+                }
             }
             TimeoutAction::Drop
         };

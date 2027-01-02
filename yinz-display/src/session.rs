@@ -19,7 +19,7 @@ use smithay::reexports::{
 use std::{
     ffi::{OsStr, OsString},
     fs::Permissions,
-    io::{ErrorKind, Write},
+    io::{ErrorKind, IsTerminal, Write},
     os::{
         fd::{AsFd, OwnedFd},
         unix::{
@@ -31,6 +31,9 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+
+/// How often to look whether a shell has brought this process to the foreground.
+const LOOK_AGAIN: Duration = Duration::from_secs(1);
 
 /// The pane that an app runs in.
 pub struct Pane<'a> {
@@ -55,17 +58,17 @@ pub struct Launch<'a> {
 
 /// Run an app until it exits, and return its exit status. A hangup, interrupt, quit or
 /// termination signal asks it to close. In a pane, the app gets the keys that the user types
-/// there. What it did not get is discarded.
+/// there while this process is in the foreground. What it did not get is discarded.
 pub fn run(launch: &Launch) -> anyhow::Result<i32> {
     let signals = take_signals()?;
     let mut session = Session::start(launch)?;
     session.close_on(signals)?;
-    let terminal = session.take_terminal();
+    let mut terminal = session.take_terminal();
     // The app runs without this line too, such as when the pane has just closed.
     if let Err(error) = writeln!(std::io::stdout(), "{}", session.display.app.name()) {
         log::warn!("could not print the app's name: {error}");
     }
-    let status = session.wait();
+    let status = session.wait_with(&mut terminal);
     let hid_text = session.display.hid_text;
     // The picture goes with the connection, and the text comes back.
     drop(session);
@@ -162,6 +165,9 @@ pub struct Session {
     _socket: Option<tempfile::TempDir>,
     /// A window can find the app by its pane.
     in_pane: bool,
+    /// Another program has the terminal, such as the shell that runs this one in the background.
+    /// It can give the terminal to this process later, and does not say so.
+    in_background: bool,
 }
 
 impl Session {
@@ -232,6 +238,7 @@ impl Session {
             events,
             _socket: directory,
             in_pane: false,
+            in_background: false,
         };
         session.watch(listener, |listener, display| {
             accept(listener, display);
@@ -278,6 +285,7 @@ impl Session {
             }
             Ok(terminal)
         });
+        self.in_background = matches!(taken, Ok(None)) && std::io::stdin().is_terminal();
         taken.unwrap_or_else(|error| {
             let app = self.display.app.name();
             log::warn!("{app} gets no keys from the terminal: {error:#}");
@@ -362,6 +370,20 @@ impl Session {
                 return Ok(status);
             }
             self.dispatch(None)?;
+        }
+    }
+
+    /// Run until the app exits. Take the terminal too if this process started in the background
+    /// and comes to the foreground.
+    fn wait_with(&mut self, terminal: &mut Option<Terminal>) -> anyhow::Result<i32> {
+        loop {
+            if let Some(status) = self.status() {
+                return Ok(status);
+            }
+            self.dispatch(self.in_background.then_some(LOOK_AGAIN))?;
+            if self.in_background && self.status().is_none() {
+                *terminal = self.take_terminal();
+            }
         }
     }
 

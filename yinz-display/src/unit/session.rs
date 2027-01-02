@@ -318,7 +318,7 @@ impl Opened {
     }
 
     /// Run the display until `done` returns something.
-    fn wait_for<T>(&mut self, what: &str, done: impl Fn(&Session) -> Option<T>) -> T {
+    fn wait_for<T>(&mut self, what: &str, mut done: impl FnMut(&Session) -> Option<T>) -> T {
         let deadline = Instant::now() + default_timeout();
         loop {
             if let Some(result) = done(&self.session) {

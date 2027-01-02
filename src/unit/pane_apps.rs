@@ -459,6 +459,8 @@ fn open_for_keys(mode: &'static str) -> (Restart, OpenApp) {
     use_window(&mut restart);
     app.focus(&restart);
     app.hears("has the keyboard", 1);
+    // Before the window has a picture of the pane's size, `Ctrl+c` would end the app.
+    app.picture(&restart.source, None, |shown| shown.size != (1280, 720));
     (restart, app)
 }
 
@@ -547,7 +549,10 @@ fn pane_app_gets_the_keys_that_are_not_for_yinz() {
     // The new pane has the focus, and its keys.
     restart.source.press("alt n");
     app.hears("loses the keyboard", 1);
-    restart.source.press("y");
+    restart.source.type_field("for the shell");
+    restart
+        .source
+        .screen_until("what was typed", |screen| screen.contains("for the shell"));
     app.focus(&restart);
     app.hears("has the keyboard", 2);
     restart.source.press("c");
@@ -566,6 +571,43 @@ fn pane_app_gets_the_keys_that_are_not_for_yinz() {
     restart.source.press("d");
     expected.push("d");
     app.got(&expected);
+}
+
+/// Only a terminal is attached, so the pane shows the app's name and the keys go nowhere.
+#[test]
+fn pane_app_that_no_window_shows_ends_with_ctrl_c() {
+    let fixture = Fixture::new();
+    let config = "detachable_panes true\nload_plugins clear-defaults=true\n\
+                  default_mode \"locked\"\nscreensaver false\n";
+    fs::write(fixture.root.path().join("config.kdl"), config).unwrap();
+    fixture.start();
+    let mut terminal = Attached::start(&fixture);
+    terminal.wait_for("READY-first");
+    let app = OpenApp::start_part(&fixture, fixture.command(), SESSION, "app", "keys");
+    app.hears("drew ", 1);
+    terminal.master.write_all(b"\x03").unwrap();
+    until("the app to end", || (!app.runs()).then_some(()));
+    assert_eq!(app.said("key "), [] as [String; 0]);
+}
+
+/// A shell started it with `&`. The app gets the keys once the user brings it back with `fg`.
+#[test]
+fn pane_app_gets_the_keys_after_fg() {
+    let mut restart = Restart::start("", 0);
+    let file = restart.fixture.root.path().join("app");
+    let line = open_line(&restart.fixture, &file, "keys");
+    let script = format!("set -m\n{line} &\nread -r line\nfg\nexec sleep 600");
+    let command = ["sh", "-c", &script].map(str::to_owned);
+    let pane = run_in_pane(restart.fixture.command(), SESSION, &command);
+    let app = OpenApp::started(&restart.fixture, &file, pane);
+    use_window(&mut restart);
+    app.focus(&restart);
+    app.hears("has the keyboard", 1);
+    restart.source.type_text("for the shell");
+    restart.source.press("a");
+    app.got(&["a"]);
+    restart.source.press("ctrl c");
+    app.got(&["a", "Ctrl+c"]);
 }
 
 #[test]

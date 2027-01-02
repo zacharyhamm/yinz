@@ -586,6 +586,9 @@ pub enum Command {
     )]
     Terminal(TerminalArgs),
     /// Start a Wayland app that a yinz terminal window on this machine draws in this pane (Linux)
+    ///
+    /// The app gets the keys of the pane, Ctrl+c included. Until a window has drawn the app, Ctrl+c
+    /// asks it to close. Closing the pane always does.
     #[clap(override_usage = "yinz open <COMMAND> [ARGS]...")]
     Open {
         /// The app to start, and its arguments. Options for yinz go before it

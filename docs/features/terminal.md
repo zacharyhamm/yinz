@@ -58,9 +58,12 @@ The app's own menus, drop-down lists and dialogs
 
 Type in the app while its pane has the focus. Yinz keeps its shortcuts, as
 with any program in a pane. In [Locked mode](configuration.md) the app gets
-those keys too. `Ctrl+c` is a key for the app. To end the app, use its own
-menu or shortcut, or close the pane. The app cannot see that you hold a key
-down, and text that you paste in the window does not reach it.
+those keys too. The app cannot see that you hold a key down, and text that you
+paste in the window does not reach it.
+
+`Ctrl+c` is a key for the app too. To end the app, use its own menu or
+shortcut, or close the pane. Until a window has drawn the app, such as during
+a slow start, `Ctrl+c` asks it to close.
 
 Everything after the app's name goes to the app. The command ends with
 the app and has its exit status. Closing the pane asks the app to close.

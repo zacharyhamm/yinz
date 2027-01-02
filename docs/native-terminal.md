@@ -56,7 +56,8 @@ the app wants. The rest of the window works as without an app.
 
 The app has the keyboard while its pane has the focus. It gets the keys that a
 terminal program in the pane would get, `Ctrl+c` included. Yinz keeps its own
-shortcuts and modes. Use Locked mode to give the app those keys too.
+shortcuts and modes. Use Locked mode to give the app those keys too. Where you
+cannot see the app, `Ctrl+c` can [end it](#end-an-app-that-you-cannot-see).
 
 - **Characters.** The app gets the character that you typed, from any layout,
   compose sequence or input method. Its own keymap is a US one, and a
@@ -76,7 +77,8 @@ shortcuts and modes. Use Locked mode to give the app those keys too.
   protocol and bracketed paste in the pane's terminal, and restores the modes
   when it ends. It leaves the terminal alone in the background of a shell, and
   outside a pane or where no window can find the app. `Ctrl+c` still asks the
-  app to close there. If `yinz open` is killed, run `reset`.
+  app to close there. After `fg` the app gets its keys within a second. If
+  `yinz open` is killed, run `reset`.
 
 It needs Linux and the `native-terminal` feature. It works without a
 desktop session, but it needs the keymaps in `/usr/share/X11/xkb` from
@@ -140,10 +142,26 @@ An app runs within these limits.
   that ended it. Other processes in the app's process group end with it.
 - **Close.** A closed pane, `SIGINT`, `SIGQUIT` or `SIGTERM` asks the app's
   window to close. An app without a window gets `SIGTERM`. After 1.5 seconds
-  Yinz kills the app's process group. Where no window shows the app, close its
-  pane to end it, as `Ctrl+c` is a key for the app.
+  Yinz kills the app's process group.
 
 If the app cannot start, the command exits with status 1 and prints the reason.
+
+### End an app that you cannot see
+
+`Ctrl+c` and `Ctrl+\` ask the app to close, as they end other programs in a
+terminal, in these cases.
+
+- **Not drawn yet.** No window has drawn the app at the size of its pane. It
+  starts slowly or has no window, its pane is too small, or only a terminal or
+  a remote window shows the session.
+- **Too small now.** A window drew the app before, but for two seconds its
+  picture has been too large for the pane.
+- **No window left.** A window drew the app before, and none that did is
+  open. The app closes two seconds after the key, unless a window shows it by
+  then.
+
+Otherwise they are keys for the app. If its pane is hidden in an open window,
+they are discarded like other keys. Closing the pane always ends the app.
 
 ## Graphical apps outside any pane
 

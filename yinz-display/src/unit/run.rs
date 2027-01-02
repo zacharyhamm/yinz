@@ -165,6 +165,54 @@ fn the_terminal_stays_as_it_is_without_a_pane() {
     assert_eq!(modes(), before);
 }
 
+/// Start another program that has the terminal, so that this process is in the background.
+fn other_program() -> std::process::Child {
+    let front = std::process::Command::new("sleep")
+        .arg("600")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let group = nix::unistd::Pid::from_raw(front.id() as i32);
+    nix::unistd::tcsetpgrp(std::io::stdin(), group).unwrap();
+    front
+}
+
+/// Bring this process to the foreground, as a shell does with `fg`.
+fn come_to_the_foreground() {
+    // Without this, only a process that has the terminal may say who has it.
+    let mut blocked = nix::sys::signal::SigSet::empty();
+    blocked.add(nix::sys::signal::SIGTTOU);
+    blocked.thread_block().unwrap();
+    nix::unistd::tcsetpgrp(std::io::stdin(), nix::unistd::getpgrp()).unwrap();
+}
+
+/// A shell started the app with `&`, and the user wants to type in it later.
+#[test]
+fn the_terminal_is_the_apps_once_it_is_in_the_foreground() {
+    alone!();
+    let terminal = terminal();
+    let mut keyboard = &terminal;
+    let before = modes();
+    let mut front = other_program();
+    let status = run(&test_app("keys"), true, |window| {
+        show(window);
+        log_has("env: has the keyboard");
+        assert_eq!(modes(), before);
+        come_to_the_foreground();
+        assert_eq!(read_until(&terminal, TAKE), TAKE);
+        keyboard.write_all(b"a\x03").unwrap();
+        for key in ["a", "Ctrl+c"] {
+            log_has(&format!("env: key {key}"));
+        }
+        end_app();
+    });
+    assert_eq!(status.unwrap(), CLOSED);
+    assert_eq!(read_until(&terminal, GIVE_BACK), GIVE_BACK);
+    assert_eq!(modes(), before);
+    front.kill().unwrap();
+    front.wait().unwrap();
+}
+
 /// The app runs in the background, and what is typed is for another program.
 #[test]
 fn the_terminal_of_another_program_is_left_alone() {
@@ -172,13 +220,7 @@ fn the_terminal_of_another_program_is_left_alone() {
     let terminal = terminal();
     let mut keyboard = &terminal;
     let before = modes();
-    let mut front = std::process::Command::new("sleep")
-        .arg("600")
-        .process_group(0)
-        .spawn()
-        .unwrap();
-    let group = nix::unistd::Pid::from_raw(front.id() as i32);
-    nix::unistd::tcsetpgrp(std::io::stdin(), group).unwrap();
+    let mut front = other_program();
     let status = run(&test_app("keys"), true, |window| {
         show(window);
         log_has("env: has the keyboard");

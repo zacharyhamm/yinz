@@ -14,7 +14,7 @@ use crate::{
 };
 use anyhow::Context;
 use delivery::Delivery;
-use keyboard::Keyboard;
+use keyboard::{Keyboard, SOON};
 use keymap::Keymap;
 use pointer::{Placed, Pointer};
 use smithay::{
@@ -153,6 +153,9 @@ pub(crate) struct Display {
     frame_ends: bool,
     /// A window got a picture of the pane's size, which hides the text of the pane.
     pub(crate) hid_text: bool,
+    /// Since when the app draws another size than the pane's, although it knows that one. None
+    /// once it has drawn the pane's size.
+    misfit: Option<Instant>,
     /// The log has a picture of another size.
     size_logged: bool,
     /// The log has a dismissed popup.
@@ -293,6 +296,7 @@ impl Display {
             frames: Vec::new(),
             frame_ends: false,
             hid_text: false,
+            misfit: None,
             size_logged: false,
             popup_logged: false,
             pointer,
@@ -580,18 +584,22 @@ impl Display {
         self.answer_later();
     }
 
-    /// The window draws a picture only if it has the pane's size. Say once if the app knows that
-    /// size and has drawn another one.
+    /// The window draws a picture only if it has the pane's size. Note if the app knows that size
+    /// and has drawn another one, and say so once.
     fn compare_size(&mut self, (width, height): (usize, usize)) {
         let pane = (self.view.width, self.view.height);
         if (width, height) == (pane.0 as usize, pane.1 as usize) {
             self.hid_text = true;
+            self.misfit = None;
             return;
         }
         let asked = Some((pane.0 as i32, pane.1 as i32).into());
         let knows = |window: &ToplevelSurface| window.current_state().size == asked;
-        if !self.size_logged && self.window.as_ref().is_some_and(knows) {
-            self.size_logged = true;
+        if !self.window.as_ref().is_some_and(knows) {
+            return;
+        }
+        self.misfit.get_or_insert_with(Instant::now);
+        if !std::mem::replace(&mut self.size_logged, true) {
             log::warn!(
                 "{} drew {width}x{height} pixels for a pane of {}x{}. The pane shows its text \
                  until the sizes match, so an app with a larger minimum size needs a larger pane.",
@@ -600,6 +608,12 @@ impl Display {
                 pane.1
             );
         }
+    }
+
+    /// Whether the user sees the pane's text and no app: no window has drawn it yet, or it has not
+    /// fitted its pane for a while. An app can need a moment to draw a new size.
+    fn shows_text(&self) -> bool {
+        !self.hid_text || self.misfit.is_some_and(|since| since.elapsed() >= SOON)
     }
 
     /// The app's window as it is now. Empty without one.

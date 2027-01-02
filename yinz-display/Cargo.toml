@@ -29,6 +29,7 @@ yinz-sys = { workspace = true }
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # The test app. Already locked through winit.
 libc = { workspace = true }
+nix = { workspace = true, features = ["signal"] }
 wayland-client = { version = "0.31", default-features = false }
 wayland-protocols = { version = "0.32", default-features = false, features = ["client", "staging", "unstable"] }
 rustix = { workspace = true, features = ["process", "stdio"] }
