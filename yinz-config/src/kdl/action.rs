@@ -450,7 +450,9 @@ pub fn to_kdl(value: &Action) -> Result<KdlNode, NotWritable> {
 }
 
 pub(crate) fn to_kdl_with(value: &Action, notes: LayoutNotes<'_>) -> Result<KdlNode, NotWritable> {
-    let node = notes.annotate(value, spell(value)?);
+    let mut node = notes.annotate(value, spell(value)?);
+    // Users choose the names of macro arguments and of plugin options.
+    crate::editor::quote_node_names(&mut node);
     match value {
         // Reading these loads a layout - the default one, or the one they name - so what they
         // read back is a property of the disk, checked against the source when the config is

@@ -53,6 +53,26 @@ fn written_actions_round_trip_or_are_refused(tc: hegel::TestCase) {
     }
 }
 
+/// The property above found that the kdl crate writes some of these names in a way that it does not
+/// read: a NUL as `\0`, and a keyword without quotes.
+#[test]
+fn a_macro_argument_can_have_any_name() {
+    let words = [
+        "", "true", "false", "null", "-1", "1", "a b", "a=b", "\\0", "\"\0\\", "r#", "\u{FEFF}",
+    ];
+    // Every character that means something to KDL, but for the byte order mark above.
+    let characters = '\0'..='\u{3000}';
+    let names = characters.map(String::from).chain(words.map(String::from));
+    let action = Action::RunMacro {
+        name: String::new(),
+        args: names.map(|name| (name, String::new())).collect(),
+    };
+    if let Err(error) = to_kdl(&action) {
+        panic!("{error}");
+    }
+    check_written_form(ActionKind::RunMacro, &action);
+}
+
 /// The fields a config line can never carry - pane and tab ids, focus flags, a plugin's
 /// identity - taken out, so that the draw lands on the shapes the deeper arms decide:
 /// direction agreement, targets, coordinates, configuration keys, plugin references.

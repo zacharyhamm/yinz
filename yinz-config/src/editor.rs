@@ -1,7 +1,7 @@
 //! Configuration palette catalog and targeted overlays. The normal KDL parser validates edits.
 use crate::config::{Config, ConfigError, ConfigRead, WriteFailure};
 use crate::kdl::OverlayResolution;
-use kdl::{KdlDocument, KdlEntry, KdlNode, KdlValue};
+use kdl::{KdlDocument, KdlEntry, KdlIdentifier, KdlNode, KdlValue};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use strum::IntoEnumIterator;
@@ -397,13 +397,13 @@ pub(crate) fn to_kdl(node: &Node, ancestors: &[&str]) -> Result<KdlNode, String>
         }
     }
     let mut result = KdlNode::new(node.name.clone());
-    quote_name(&mut result);
     for v in &node.arguments {
         result.push(value(v)?);
     }
     for (k, v) in &node.properties {
         result.insert(k.as_str(), value(v)?);
     }
+    quote_node_names(&mut result);
     if !node.children.is_empty() || takes_children(ancestors, &node.name) {
         let mut below = ancestors.to_vec();
         below.push(&node.name);
@@ -416,26 +416,44 @@ pub(crate) fn to_kdl(node: &Node, ancestors: &[&str]) -> Result<KdlNode, String>
     Ok(result)
 }
 
-/// The kdl crate writes these names without the quotes that they need.
-fn quote_name(node: &mut KdlNode) {
-    let name = node.name().value();
-    let number = name
+/// `name` in quotes if the kdl crate writes it in a way that does not read back: without the quotes
+/// that it needs, or with `\0`, which is no escape of KDL.
+fn quoted_name(name: &KdlIdentifier) -> Option<KdlIdentifier> {
+    let value = name.value();
+    let number = value
         .strip_prefix(['-', '+'])
         .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
-    if number || matches!(name, "true" | "false" | "null") {
-        let quoted = KdlValue::String(name.to_owned()).to_string();
-        node.name_mut().set_repr(quoted);
+    if !number && !value.contains('\0') && !matches!(value, "true" | "false" | "null") {
+        return None;
+    }
+    let mut quoted = name.clone();
+    quoted.set_repr(KdlValue::String(value.to_owned()).to_string());
+    Some(quoted)
+}
+
+/// Write the names of a node, its properties and its children so that they read back. For a node
+/// without formatting of its own: a property that changes loses it.
+pub(crate) fn quote_node_names(node: &mut KdlNode) {
+    if let Some(name) = quoted_name(node.name()) {
+        node.set_name(name);
+    }
+    for entry in node.entries_mut() {
+        if let Some(name) = entry.name().and_then(quoted_name) {
+            let ty = entry.ty().cloned();
+            *entry = KdlEntry::new_prop(name, entry.value().clone());
+            if let Some(ty) = ty {
+                entry.set_ty(ty);
+            }
+        }
+    }
+    if let Some(children) = node.children_mut() {
+        quote_names(children);
     }
 }
 
 /// Restore the quotes that formatting a document drops from its names.
 pub(crate) fn quote_names(document: &mut KdlDocument) {
-    for node in document.nodes_mut() {
-        quote_name(node);
-        if let Some(children) = node.children_mut() {
-            quote_names(children);
-        }
-    }
+    document.nodes_mut().iter_mut().for_each(quote_node_names);
 }
 
 /// `child` of the top-level block `root` under the name it is stored by.

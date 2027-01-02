@@ -2405,6 +2405,35 @@ fn runner_names_and_variables_may_repeat_other_block_names() {
 }
 
 #[test]
+fn macro_arguments_keep_their_names_in_a_saved_binding() {
+    let names = ["true", "null", "\0", "a\0\"b", "-1", "a b"];
+    let mut run = patch(&["RunMacro"], json!("Review")).node.unwrap();
+    run.properties = names.map(|name| (name.to_owned(), json!("x"))).into();
+    let path = ["keybinds", "normal", "bind:[\"Ctrl a\"]"];
+    let mut bind = block(&path, vec![run]);
+    let node = bind.node.as_mut().unwrap();
+    node.name = "bind".into();
+    node.arguments = vec![json!("Ctrl a")];
+
+    let base = Config::default();
+    let applied = apply(&base, std::slice::from_ref(&bind)).unwrap();
+    let text = applied.to_string(false).unwrap();
+    assert_eq!(
+        Config::from_kdl(&text, None).unwrap().keybinds,
+        applied.keybinds
+    );
+    let (managed, _) = save("", &[bind], &base);
+
+    // A later save formats the whole file again, with the bindings of an older version in it.
+    let keybinds: KdlDocument = text.parse().unwrap();
+    let keybinds = keybinds.get("keybinds").unwrap();
+    for stored in [managed, keybinds.to_string()] {
+        let (managed, config) = save(&stored, &[patch(&["mouse_mode"], json!(false))], &base);
+        assert_eq!(config.keybinds, applied.keybinds, "{managed}");
+    }
+}
+
+#[test]
 fn frame_flags_change_one_at_a_time_and_keep_an_explicit_off() {
     let corners = ["ui", "pane_frames", "rounded_corners"];
     let name = ["ui", "pane_frames", "hide_session_name"];
