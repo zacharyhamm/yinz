@@ -280,7 +280,10 @@ impl Drop for LaunchGuard {
             let _ = run.cancel.send(());
             // A worker cannot safely splice an OSC into the provider's writes.
             // Keep the exit fallback for older unsupervised readers.
-            match run.finished.recv_timeout(Duration::from_millis(150)) {
+            // A cancelled worker does at most one socket write, which `retain`
+            // bounds at 100 ms. Only a starved host, which may not schedule the
+            // worker for a while, comes near this limit.
+            match run.finished.recv_timeout(Duration::from_secs(1)) {
                 Ok(Some(reply)) => emit("yinz-agent-theme-resolved", &reply).non_fatal(),
                 Ok(None) => {},
                 Err(error) => log::warn!("agent palette cleanup: {error}"),
