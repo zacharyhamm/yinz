@@ -62,6 +62,9 @@ pub enum Command {
         forward_agent_reports: bool,
         #[serde(default)]
         destination_pane_metadata: bool,
+        /// The replacement can take the placeholder panes of apps that run on a client.
+        #[serde(default)]
+        destination_app_panes: bool,
     },
     AdoptMigration {
         snapshot: PathBuf,
@@ -187,6 +190,9 @@ pub struct Capabilities {
     pub migration: u32,
     #[serde(default)]
     pub pane_metadata: bool,
+    /// The image's servers can take the placeholder panes of apps that run on a client.
+    #[serde(default)]
+    pub app_panes: bool,
 }
 
 /// All generations on the same host and canonical installation share this identity.

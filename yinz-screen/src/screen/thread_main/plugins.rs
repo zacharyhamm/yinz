@@ -70,7 +70,7 @@ pub(super) fn list_clients_to_plugin(
 ) -> Result<()> {
     let err_context = || "Failed to dump layout".to_string();
     let session_layout_metadata =
-        screen.get_layout_metadata(Some(screen.core.default_shell.clone()), None);
+        screen.client_list_metadata(Some(screen.core.default_shell.clone()));
     screen
         .core
         .bus

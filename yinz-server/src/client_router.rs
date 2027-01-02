@@ -1713,6 +1713,15 @@ pub(crate) fn route_thread_main(
                             )
                             .with_context(err_context)?;
                         },
+                        ClientToServerMsg::AppPane(request) => {
+                            send_to_screen_or_retry_queue!(
+                                senders,
+                                ScreenInstruction::AppPane(client_id, request.clone()),
+                                ClientToServerMsg::AppPane(request),
+                                retry_queue
+                            )
+                            .with_context(err_context)?;
+                        },
                         ClientToServerMsg::PredictiveEcho { active } => {
                             send_to_screen_or_retry_queue!(
                                 senders,

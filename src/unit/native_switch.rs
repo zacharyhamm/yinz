@@ -396,6 +396,38 @@ fn pane_app_shows_in_a_window_that_was_remote_first() {
     app.goes_on(window, shown);
 }
 
+/// Both machines have a session with the same name, and the app belongs to only one of them. It is
+/// there again when the window comes back.
+#[cfg(target_os = "linux")]
+#[test]
+fn app_pane_comes_back_after_a_switch_between_machines() {
+    use super::detached_apps::{placeholders, DetachedApp};
+    let mut machines = Machines::start();
+    machines.open(Some("box-a"));
+    let mut window = machines.window.take().unwrap();
+    let app = DetachedApp::open(&machines.local.fixture, &mut window);
+    let remote = &machines.a.fixture;
+    let shown = app.shown_in(remote, WORK);
+    let last = shown.goes_on(&window, shown.picture(&window, None, |_| true));
+
+    machines.list(&machines.a);
+    choose(&mut window, &[ON_LOCAL, ON_A, ON_B]);
+    shows(&window, "READY local work");
+    shown.leaves(&window);
+    app.assert_runs();
+    assert_eq!(app.shown_in(remote, WORK).pane(), shown.pane());
+    assert_eq!(
+        placeholders(&machines.local.fixture, WORK),
+        [] as [String; 0]
+    );
+
+    machines.list(&machines.local);
+    choose(&mut window, &[ON_A, ON_B, ON_LOCAL]);
+    shown.goes_on(&window, last);
+    assert_eq!(app.shown_in(remote, WORK).pane(), shown.pane());
+    app.close(remote, WORK, &window);
+}
+
 /// The list has the sessions of this machine and of both remembered hosts, which share one name.
 /// The window moves from this machine to a host, to the other host and back, and what is typed
 /// reaches only the session on screen.

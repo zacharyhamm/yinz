@@ -2384,6 +2384,93 @@ fn native_pane_headers_follow_the_clipped_geometry_and_negotiation() {
     }
 }
 
+/// The record names the panes of this frame, which leaves out those that are outside it, and it is
+/// owed until a frame had it.
+#[test]
+fn app_pane_answers_follow_the_clipped_geometry() {
+    use crate::output::AppTerminals;
+    use yinz_types::{
+        app_pane::AppPaneId,
+        internal_ids::TerminalId,
+        structured_render::{AppPanePlace, GeometryRecord, PaneRect, PANE_SELECTABLE},
+    };
+    let client = ClientId::new(1);
+    let rect = |x, flags| PaneRect {
+        x,
+        rows: 3,
+        cols: 3,
+        flags,
+        ..Default::default()
+    };
+    let selectable = PANE_SELECTABLE;
+    let panes = [(0, selectable), (20, selectable), (3, 0), (6, selectable)];
+    let mut state = NativeRenderState::default();
+    let frame = |state: NativeRenderState| {
+        let mut output = Output::default();
+        output.client_character_chunks.insert(client, vec![]);
+        output.set_native_geometry(
+            client,
+            GeometryRecord {
+                panes: panes.iter().map(|(x, flags)| rect(*x, *flags)).collect(),
+            },
+            (1..=4)
+                .map(|id| NativePaneScroll {
+                    header_rows: 0,
+                    pane: PaneId::Terminal(TerminalId::new(id)),
+                    supervisor: None,
+                    state: None,
+                })
+                .collect(),
+        );
+        let mut states = HashMap::from([(client, state)]);
+        let frames = output.serialize_native(
+            &mut states,
+            &HashMap::from([(client, Size { rows: 3, cols: 10 })]),
+            &HashMap::new(),
+        );
+        let answer = decode(&frames[&client]).unwrap().app_panes;
+        (answer, states.remove(&client).unwrap())
+    };
+    let answer;
+    (answer, state) = frame(state);
+    assert_eq!(answer, None, "the client never asked");
+    assert!(!state.owes_app_panes());
+
+    let terminal = TerminalId::new;
+    let app = AppPaneId::new;
+    let hidden = |id| AppPanePlace::Hidden {
+        terminal: terminal(id),
+    };
+    state.set_app_panes(AppTerminals {
+        question: 3,
+        terminals: [
+            (app(1), Some(terminal(4))),
+            (app(2), Some(terminal(2))),
+            (app(3), Some(terminal(3))),
+            (app(4), Some(terminal(9))),
+            (app(5), None),
+        ]
+        .into(),
+    });
+    assert!(state.owes_app_panes());
+    let (answer, state) = frame(state);
+    let answer = answer.unwrap();
+    assert!(!state.owes_app_panes());
+    assert_eq!(answer.question, 3);
+    let visible = AppPanePlace::Visible {
+        pane: 2,
+        terminal: terminal(4),
+    };
+    let places = [
+        visible,
+        hidden(2),
+        hidden(3),
+        hidden(9),
+        AppPanePlace::Missing,
+    ];
+    assert_eq!(answer.apps, (1..).map(app).zip(places).collect());
+}
+
 mod frame_window {
     use super::super::super::native::{MAX_UNACKED_FRAMES, MAX_WINDOW_BYTES, MIN_WINDOW_BYTES};
     use super::*;

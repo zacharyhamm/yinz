@@ -22,10 +22,12 @@ use yinz_types::{
     internal_ids::TerminalId,
     render_negotiation as caps,
     structured_render::{
-        FrameBuilder, GeometryRecord, PaneAssociation, PaneRect, WireCell, PANE_FLOATING,
+        AppPanes, FrameBuilder, GeometryRecord, PaneAssociation, PaneRect, WireCell, PANE_FLOATING,
         PANE_FOCUSED, PANE_POPUP, PANE_SELECTABLE,
     },
 };
+
+use crate::window::pane_apps::Source;
 
 #[path = "app_pointer.rs"]
 mod app_pointer;
@@ -33,7 +35,7 @@ mod app_pointer;
 pub(in crate::window::tests) const PANE: [u8; 12] = *b"012345abcdef";
 pub(in crate::window::tests) const OTHER: [u8; 12] = *b"fedcba543210";
 
-type Panes<'a> = &'a [(Option<[u8; 12]>, PaneRect)];
+pub(super) type Panes<'a> = &'a [(Option<[u8; 12]>, PaneRect)];
 /// Rectangles of cells, each as x, y, columns and rows.
 type Parts<'a> = &'a [(u32, u32, u32, u32)];
 
@@ -61,6 +63,17 @@ pub(in crate::window::tests) fn frame(
     panes: Panes<'_>,
     headers: &[u16],
 ) -> ServerToClientMsg {
+    answering_frame((cols, rows), seq, panes, headers, None)
+}
+
+/// The same with what the session says about the panes of apps.
+fn answering_frame(
+    (cols, rows): (u16, u16),
+    seq: u64,
+    panes: Panes<'_>,
+    headers: &[u16],
+    answer: Option<&AppPanes>,
+) -> ServerToClientMsg {
     let mut frame = FrameBuilder::new(cols, rows, seq);
     frame.set_full_repaint(true);
     let text = WireCell {
@@ -87,6 +100,9 @@ pub(in crate::window::tests) fn frame(
         frame.push_pane_associations(&associations);
     }
     frame.push_pane_headers(headers);
+    if let Some(answer) = answer {
+        frame.push_app_panes(answer);
+    }
     ServerToClientMsg::RenderFrame {
         frame: frame.finish(),
     }
@@ -99,7 +115,9 @@ pub(super) struct Window {
     /// In cells.
     size: (u16, u16),
     frames: u64,
-    agreement: caps::Agreement,
+    pub(super) agreement: caps::Agreement,
+    /// What every frame says about the panes of apps.
+    pub(super) answer: Option<AppPanes>,
     _root: yinz_test_support::SyncedFixture,
 }
 
@@ -129,6 +147,7 @@ impl Window {
             size: (18, 2),
             frames: 0,
             agreement,
+            answer: None,
             _root: root,
         }
     }
@@ -138,15 +157,16 @@ impl Window {
         self.show_with_headers(panes, &[]);
     }
 
-    fn show_with_headers(&mut self, panes: Panes<'_>, headers: &[u16]) {
+    pub(super) fn show_with_headers(&mut self, panes: Panes<'_>, headers: &[u16]) {
         self.frames += 1;
-        let frame = frame(self.size, self.frames, panes, headers);
+        let answer = self.answer.as_ref();
+        let frame = answering_frame(self.size, self.frames, panes, headers, answer);
         self.session.message(&mut self.app, frame);
         self.app.follow_pane_apps();
     }
 
     /// A view of this many cells.
-    fn view(&self, cols: u32, rows: u32, focused: bool) -> View {
+    pub(super) fn view(&self, cols: u32, rows: u32, focused: bool) -> View {
         let cell = self.app.cache.metrics();
         View {
             width: cols * cell.width,
@@ -178,7 +198,7 @@ impl Window {
     }
 
     /// The sizes of the pictures in the next frame.
-    fn pictures(&self) -> Vec<(u32, u32)> {
+    pub(super) fn pictures(&self) -> Vec<(u32, u32)> {
         let pictures = self.app.app_pictures();
         pictures.iter().map(|picture| picture.size).collect()
     }
@@ -298,6 +318,26 @@ impl Listener {
         .unwrap();
         listen(&socket, Backlog::new(8).unwrap()).unwrap();
         Self(socket)
+    }
+
+    /// The socket of an app that runs outside any pane for this session, with its record. Returns the
+    /// app's ID too.
+    pub(super) fn recorded(
+        app: &App,
+        number: u8,
+        host: Option<&str>,
+        session: &str,
+    ) -> (String, Self) {
+        let name = format!("app-{number:016x}");
+        let listener = Self::named(app, &name);
+        let host = host.map_or("null".to_owned(), |host| format!("\"{host}\""));
+        let record =
+            format!(r#"{{"app":"{name}","program":"editor","host":{host},"session":"{session}"}}"#);
+        let directory = app.paths.app_socket_dir();
+        let unfinished = directory.join("record");
+        fs::write(&unfinished, record).unwrap();
+        fs::rename(unfinished, directory.join(format!("{name}.json"))).unwrap();
+        (name, listener)
     }
 
     /// A connection that waits.
@@ -450,14 +490,14 @@ fn apps_are_looked_for_in_the_local_panes_on_screen() {
     assert!(window.app.visible_app_panes().is_empty(), "no frame yet");
     window.show(&[(Some(PANE), pane(PANE_FOCUSED)), (Some(OTHER), pane(0))]);
     let shown = [
-        (PANE, window.view(16, 2, true)),
-        (OTHER, window.view(16, 2, false)),
+        (Source::Pane(PANE), window.view(16, 2, true)),
+        (Source::Pane(OTHER), window.view(16, 2, false)),
     ];
     assert_eq!(window.app.visible_app_panes(), shown);
     window.app.set_focused(false).unwrap();
     let behind = [
-        (PANE, window.view(16, 2, false)),
-        (OTHER, window.view(16, 2, false)),
+        (Source::Pane(PANE), window.view(16, 2, false)),
+        (Source::Pane(OTHER), window.view(16, 2, false)),
     ];
     assert_eq!(window.app.visible_app_panes(), behind);
     window.app.set_focused(true).unwrap();
@@ -679,7 +719,10 @@ fn an_app_fills_exactly_the_visible_part_of_its_pane() {
                 let what = format!("{what}, {points:?} points");
                 window.show(panes);
                 let shown = window.app.visible_app_panes();
-                let (_, view) = *shown.iter().find(|(pane, _)| *pane == PANE).unwrap();
+                let (_, view) = *shown
+                    .iter()
+                    .find(|(pane, _)| *pane == Source::Pane(PANE))
+                    .unwrap();
                 let size = (view.width, view.height);
                 if drawn != Some(size) {
                     window.shoot(renderer).assert_app_in(&[], &what);
@@ -815,7 +858,7 @@ fn a_pane_with_rows_of_its_own_above_its_content_shows_text() {
     // A subtitle appears.
     window.show_with_headers(&panes, &[0]);
     assert!(window.pictures().is_empty());
-    let others = [(OTHER, window.view(9, 2, false))];
+    let others = [(Source::Pane(OTHER), window.view(9, 2, false))];
     assert_eq!(window.app.visible_app_panes(), others);
     assert_eq!(app.request(), Some(Request::Hide));
     // Copying text and restoring the session still need to know the pane.
@@ -893,6 +936,11 @@ fn every_local_window_asks_which_panes_it_shows() {
         let agreement = negotiate_capture(&mut app, &mut session);
         let asked = agreement.features & caps::PANE_ASSOCIATIONS != 0;
         assert_eq!(asked, asks, "{:?} {duration:?}", app.endpoint);
+        // Every session can have a pane for an app of this computer.
+        for feature in [caps::PANE_HEADERS, caps::APP_PANES] {
+            let asked = agreement.features & feature != 0;
+            assert_eq!(asked, duration.is_none(), "{:?}", app.endpoint);
+        }
     }
 }
 

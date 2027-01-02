@@ -486,6 +486,7 @@ fn dispatch(
             snapshot,
             forward_agent_reports,
             destination_pane_metadata,
+            destination_app_panes,
         } => {
             remember_control_socket(&senders, state, data)
                 .context("remember update control endpoint")?;
@@ -496,6 +497,7 @@ fn dispatch(
                 client,
                 *forward_agent_reports,
                 *destination_pane_metadata,
+                *destination_app_panes,
                 Duration::from_secs(120),
             )?;
             // The complete terminal state stays in the private durable snapshot;

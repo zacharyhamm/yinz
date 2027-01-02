@@ -1112,6 +1112,7 @@ fn a_pane_warped_to_a_new_tab_fills_the_content_slot_in_either_order() {
                         command,
                         first_run: false,
                         exit_status: Some(0),
+                        app: None,
                     },
                 ));
             }

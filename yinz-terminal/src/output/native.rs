@@ -9,6 +9,8 @@ use yinz_runtime::native_media::{
     PORTABLE_FRAME_MEDIA_START_BYTES, SHARED_MEDIA_MIN_BYTES,
 };
 use yinz_terminal_graphics::parallel;
+use yinz_types::app_pane::AppPaneId;
+use yinz_types::internal_ids::TerminalId;
 use yinz_types::render_negotiation as caps;
 use yinz_types::{data::PaletteColor, structured_render::*};
 
@@ -128,6 +130,35 @@ pub struct NavigationFrame {
     pub bars: Vec<(PaneId, yinz_types::tab_bar::BarLayout)>,
 }
 
+/// The newest question of a client about the panes of its apps, and the session's answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppTerminals {
+    pub question: u64,
+    /// The terminal of each app's pane, or None if no tab has one. An app whose pane is still
+    /// being placed is left out.
+    pub terminals: BTreeMap<AppPaneId, Option<TerminalId>>,
+}
+
+impl AppTerminals {
+    /// The answer for a frame that shows none of the panes.
+    fn unplaced(&self) -> AppPanes {
+        let place = |terminal: &Option<TerminalId>| match terminal {
+            Some(terminal) => AppPanePlace::Hidden {
+                terminal: *terminal,
+            },
+            None => AppPanePlace::Missing,
+        };
+        AppPanes {
+            question: self.question,
+            apps: self
+                .terminals
+                .iter()
+                .map(|(app, terminal)| (*app, place(terminal)))
+                .collect(),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct NativeRenderState {
     pub shortcuts: Shortcuts,
@@ -194,6 +225,10 @@ pub struct NativeRenderState {
     text_sizes: HashMap<PaneId, TextScale>,
     /// The geometry the last frame carried, after the presentation offset.
     last_geometry: Option<GeometryRecord>,
+    /// Where the panes of the apps are that this client asked about.
+    app_panes: Option<AppTerminals>,
+    /// What the last frame said about them.
+    sent_app_panes: Option<AppTerminals>,
     /// Full source pane content in tab coordinates and paint order, before viewport clipping.
     pane_content: Vec<(PaneId, CellRect)>,
     /// Each pane's scrollback viewing offset as of the last frame with geometry.
@@ -1069,6 +1104,21 @@ impl NativeRenderState {
         self.size = None;
     }
 
+    /// The apps that this client asked about, and where their panes are now.
+    pub fn app_panes(&self) -> Option<&AppTerminals> {
+        self.app_panes.as_ref()
+    }
+
+    pub fn set_app_panes(&mut self, panes: AppTerminals) {
+        self.app_panes = Some(panes);
+    }
+
+    /// Whether this client does not know yet where the panes of its apps are. Nothing else in the
+    /// frame has to change for that.
+    pub fn owes_app_panes(&self) -> bool {
+        self.app_panes != self.sent_app_panes
+    }
+
     /// The wire ID for a hyperlink identity, allocating one when the identity has none. When
     /// all IDs are taken, an ID no client cell shows and no row of this frame has emitted
     /// (`used`) is retargeted; with none free the cell is sent without a link. New and
@@ -1930,6 +1980,7 @@ impl Output {
                 let mut visible_scroll = Vec::new();
                 let mut associations = Vec::new();
                 let mut headers = Vec::new();
+                let mut app_panes = state.app_panes.as_ref().map(AppTerminals::unplaced);
                 let panes = geometry.panes.into_iter().chain(popups);
                 for (index, rect) in place_geometry(panes, (cols, rows), (dx, dy)) {
                     if let Some(pane_scroll) = scroll.get(index) {
@@ -1939,6 +1990,19 @@ impl Output {
                             && let Ok(pane) = u16::try_from(wire_geometry.panes.len())
                         {
                             headers.push(pane);
+                        }
+                        if let Some(app_panes) = &mut app_panes
+                            && rect.selectable()
+                            && let PaneId::Terminal(shown) = pane_scroll.pane
+                            && let Ok(pane) = u16::try_from(wire_geometry.panes.len())
+                            && let Some(place) = app_panes.apps.values_mut().find(
+                                |place| matches!(place, AppPanePlace::Hidden { terminal } if *terminal == shown),
+                            )
+                        {
+                            *place = AppPanePlace::Visible {
+                                pane,
+                                terminal: shown,
+                            };
                         }
                         if state.agreement.features & caps::PANE_ASSOCIATIONS != 0
                             && scroll.len() == pane_count
@@ -1966,6 +2030,10 @@ impl Output {
                 builder.push_geometry(&wire_geometry);
                 builder.push_pane_associations(&associations);
                 builder.push_pane_headers(&headers);
+                if let Some(app_panes) = &app_panes {
+                    builder.push_app_panes(app_panes);
+                    state.sent_app_panes = state.app_panes.clone();
+                }
                 if scroll.len() == pane_count {
                     // Hints index the geometry, so they mean nothing to a client whose geometry
                     // (popups included, as the reader compares it) just changed or whose cells

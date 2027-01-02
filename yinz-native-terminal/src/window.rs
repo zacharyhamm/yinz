@@ -5267,6 +5267,8 @@ impl App {
             },
             ServerToClientMsg::Exit { exit_reason } => {
                 let ended = Ok(exit_reason);
+                #[cfg(target_os = "linux")]
+                self.close_apps_of_ended_session(&ended);
                 if self.resume_after_disconnect(Some(&ended)) {
                     return Ok(());
                 }

@@ -1021,3 +1021,52 @@ fn what_is_left_of_a_scroll_never_passes_an_app_or_moves_another_pane() {
     desk.wheel(part);
     assert_eq!(desk.session(), ["press up 6,4"]);
 }
+
+/// The app of a remote session, which is only a placeholder there.
+#[test]
+fn app_pane_of_a_remote_session_takes_the_pointer() {
+    use yinz_types::{
+        app_pane::AppPaneId,
+        structured_render::{AppPanePlace, AppPanes},
+    };
+    let mut window = Window::open();
+    window.size = (30, 9);
+    window.app.endpoint = session::Endpoint::Forwarded(Some("host".into()));
+    window.app.args.session_name = Some("main".into());
+    let (_, listener) = Listener::recorded(&window.app, 1, Some("host"), "main");
+    let place = AppPanePlace::Visible {
+        pane: 1,
+        terminal: TerminalId::new(5),
+    };
+    window.answer = Some(AppPanes {
+        question: 0,
+        apps: [(AppPaneId::new(1), place)].into(),
+    });
+    // The other pane has an app on the other computer.
+    let middle = |flags| middle(flags).map(|(_, pane)| (None, pane));
+    window.show(&middle(0));
+    let app = until("the app's connection", || {
+        let link = listener.accept().ok()?;
+        link.send(POINTER_GREETING, None).is_ok().then_some(link)
+    });
+    window.receive();
+    window.app.follow_pane_apps();
+    let Some(Request::Show(view)) = app.request() else {
+        panic!("expected the pane's size");
+    };
+    let mut desk = Desk {
+        window,
+        app,
+        listener,
+        size: (view.width, view.height),
+    };
+    desk.expect("the start", &[], &[]);
+    desk.move_to(15, 4);
+    desk.expect("the pane gets hover", &["move 15,4"], &[]);
+    desk.click(LEFT);
+    desk.expect("the first click", &["focus 5"], &[]);
+    desk.window.show(&middle(PANE_FOCUSED));
+    desk.expect("the app gets the pointer", &["left"], &["move 5,1"]);
+    desk.click(LEFT);
+    desk.expect("the second click", &[], &["press 0x110", "release 0x110"]);
+}

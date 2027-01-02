@@ -74,6 +74,8 @@ message UnblockInputThreadMsg {
 message ExitMsg {
   ExitReason exit_reason = 1;
   optional string payload = 2;
+  // With EXIT_REASON_NORMAL: the session itself is over, with all of its panes.
+  bool session_ended = 3;
 }
 
 message ConnectedMsg {

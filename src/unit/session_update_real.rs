@@ -593,6 +593,7 @@ fn migration_with_web(rollback: bool, web: bool) {
                 snapshot: snapshot.clone(),
                 forward_agent_reports: false,
                 destination_pane_metadata: false,
+                destination_app_panes: false,
             },
         )
         .unwrap();
@@ -853,6 +854,7 @@ fn live_update_retries_partial_source_readoption_after_transient_supervisor_fail
                 snapshot: path.clone(),
                 forward_agent_reports: false,
                 destination_pane_metadata: false,
+                destination_app_panes: false,
             },
         )
         .unwrap();
@@ -895,6 +897,7 @@ fn release(session: &Session, source: &mut Peer, operation: &str) -> PathBuf {
                 snapshot: snapshot.clone(),
                 forward_agent_reports: false,
                 destination_pane_metadata: false,
+                destination_app_panes: false,
             },
         )
         .unwrap();
@@ -1026,6 +1029,7 @@ fn live_update_preserves_sparse_terminal_identities_and_next_allocation() {
                 snapshot: snapshot.clone(),
                 forward_agent_reports: false,
                 destination_pane_metadata: false,
+                destination_app_panes: false,
             },
         )
         .unwrap();
@@ -1121,6 +1125,7 @@ fn retired_source_duplicate_update_returns_the_original_active_operation() {
                 snapshot: snapshot.clone(),
                 forward_agent_reports: false,
                 destination_pane_metadata: false,
+                destination_app_panes: false,
             },
         )
         .unwrap();
@@ -1289,6 +1294,7 @@ fn live_update_lays_out_adopted_tabs_for_the_replacement_screen() {
                 snapshot: snapshot.clone(),
                 forward_agent_reports: false,
                 destination_pane_metadata: false,
+                destination_app_panes: false,
             },
         )
         .unwrap();
@@ -1437,6 +1443,7 @@ fn live_update_preserves_layout_defaults_for_new_tabs() {
                 snapshot: snapshot.clone(),
                 forward_agent_reports: false,
                 destination_pane_metadata: false,
+                destination_app_panes: false,
             },
         )
         .unwrap();
@@ -1550,6 +1557,7 @@ fn live_update_carries_theme_directory_themes_to_the_replacement() {
                 snapshot: snapshot.clone(),
                 forward_agent_reports: false,
                 destination_pane_metadata: false,
+                destination_app_panes: false,
             },
         )
         .unwrap();
@@ -1667,6 +1675,7 @@ fn fixture_unwind_stops_retired_source_private_destination_and_adopted_panes() {
                 snapshot: snapshot.clone(),
                 forward_agent_reports: false,
                 destination_pane_metadata: false,
+                destination_app_panes: false,
             },
         )
         .unwrap();
@@ -1944,6 +1953,7 @@ fn compact_tooltip_migration(rollback: bool) {
                 snapshot: snapshot.clone(),
                 forward_agent_reports: false,
                 destination_pane_metadata: false,
+                destination_app_panes: false,
             },
         )
         .unwrap();

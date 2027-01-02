@@ -336,6 +336,10 @@ pub trait TerminalPaneOps: TerminalPaneIo {
     ) -> Option<(String, Option<yinz_types::agent::theme::AgentThemeHandoff>)>;
     fn set_warp_pending(&mut self, pending: bool);
     fn held_for_warp(&self) -> Option<yinz_types::data::HeldTerminal>;
+    /// The app of a client that this pane shows. It has no process and no command then.
+    fn app(&self) -> Option<&yinz_types::app_pane::AppPane>;
+    /// Show an app of a client from now on.
+    fn set_app(&mut self, app: yinz_types::app_pane::AppPane);
 
     // Process lifecycle
     fn set_launch_command(&mut self, command: RunCommand, settings: AgentSettings);

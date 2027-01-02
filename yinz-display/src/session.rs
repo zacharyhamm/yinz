@@ -201,7 +201,7 @@ impl Session {
         let (windows, listener, socket) = open_apps(launch.sockets)?.host(record)?;
         let app = App::start(launch.command, launch.args, &socket, true)?;
         let mut session = Self::new(setup, app, listener, None)?;
-        session.display.detach();
+        session.display.detach(windows.keeps_record());
         session.wait_for_windows(windows)?;
         if let Some(desktop) = launch.desktop {
             session.watch(desktop, |desktop, display| {

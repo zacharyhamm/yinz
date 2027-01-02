@@ -232,6 +232,24 @@ impl TryFrom<ClientToServerMsg> for ProtoClientToServerMsg {
             ClientToServerMsg::WindowVisibility { visible } => {
                 client_to_server_msg::Message::WindowVisibility(visible)
             },
+            ClientToServerMsg::AppPane(request) => {
+                use wire::app_pane_msg::Request;
+                use yinz_types::app_pane::AppPaneRequest;
+                let request = match request {
+                    AppPaneRequest::Open(pane) => Request::Open(wire::AppPaneOpenMsg {
+                        app: pane.app().to_string(),
+                        program: pane.program().to_owned(),
+                    }),
+                    AppPaneRequest::Find { question, apps } => Request::Find(wire::AppPaneFindMsg {
+                        question,
+                        apps: apps.iter().map(ToString::to_string).collect(),
+                    }),
+                    AppPaneRequest::Close(app) => Request::Close(app.to_string()),
+                };
+                client_to_server_msg::Message::AppPane(wire::AppPaneMsg {
+                    request: Some(request),
+                })
+            },
             ClientToServerMsg::PredictiveEcho { active } => {
                 client_to_server_msg::Message::PredictiveEcho(active)
             },
@@ -650,6 +668,27 @@ impl TryFrom<ProtoClientToServerMsg> for ClientToServerMsg {
             Some(client_to_server_msg::Message::WindowVisibility(visible)) => {
                 Ok(ClientToServerMsg::WindowVisibility { visible })
             },
+            Some(client_to_server_msg::Message::AppPane(msg)) => {
+                use wire::app_pane_msg::Request;
+                use yinz_types::app_pane::{AppPane, AppPaneId, AppPaneRequest, MAX_APPS};
+                let id = |app: &str| app.parse::<AppPaneId>().context("read an app's ID");
+                let request = match msg.request.context("empty request for an app's pane")? {
+                    Request::Open(open) => {
+                        AppPaneRequest::Open(AppPane::new(id(&open.app)?, &open.program))
+                    },
+                    Request::Find(find) => {
+                        if find.apps.len() > MAX_APPS {
+                            return Err(anyhow!("a window asked about {} apps", find.apps.len()));
+                        }
+                        AppPaneRequest::Find {
+                            question: find.question,
+                            apps: find.apps.iter().map(|app| id(app)).collect::<Result<_>>()?,
+                        }
+                    },
+                    Request::Close(app) => AppPaneRequest::Close(id(&app)?),
+                };
+                Ok(ClientToServerMsg::AppPane(request))
+            },
             Some(client_to_server_msg::Message::PredictiveEcho(active)) => {
                 Ok(ClientToServerMsg::PredictiveEcho { active })
             },
@@ -1034,6 +1073,7 @@ impl From<ServerToClientMsg> for ProtoServerToClientMsg {
                 server_to_client_msg::Message::UnblockInputThread(UnblockInputThreadMsg {})
             },
             ServerToClientMsg::Exit { exit_reason } => {
+                let session_ended = exit_reason == ExitReason::SessionEnded;
                 let (proto_exit_reason, payload) = match exit_reason {
                     ExitReason::Error(ref msg) => (ProtoExitReason::Error, Some(msg.clone())),
                     ExitReason::CustomExitStatus(status) => {
@@ -1044,6 +1084,7 @@ impl From<ServerToClientMsg> for ProtoServerToClientMsg {
                 server_to_client_msg::Message::Exit(ExitMsg {
                     exit_reason: proto_exit_reason as i32,
                     payload,
+                    session_ended,
                 })
             },
             ServerToClientMsg::Connected {
@@ -1315,6 +1356,7 @@ impl TryFrom<ProtoServerToClientMsg> for ServerToClientMsg {
                             .map_err(|_| anyhow!("Invalid custom exit status: {}", status_str))?;
                         ExitReason::CustomExitStatus(status)
                     },
+                    ProtoExitReason::Normal if exit.session_ended => ExitReason::SessionEnded,
                     other => other.try_into()?,
                 };
 
@@ -2322,6 +2364,8 @@ fn held_from_protobuf(
             .context("held terminal has no valid command")?,
         first_run: held.first_run,
         exit_status: held.exit_status,
+        // The pane of an app does not warp, and a session update is not sent in this form.
+        app: None,
     })
 }
 
@@ -5295,7 +5339,7 @@ impl TryFrom<ProtoPaneMetadata> for yinz_types::data::PaneMetadata {
 impl From<ExitReason> for ProtoExitReason {
     fn from(reason: ExitReason) -> Self {
         match reason {
-            ExitReason::Normal => ProtoExitReason::Normal,
+            ExitReason::Normal | ExitReason::SessionEnded => ProtoExitReason::Normal,
             ExitReason::NormalDetached => ProtoExitReason::NormalDetached,
             ExitReason::ForceDetached => ProtoExitReason::ForceDetached,
             ExitReason::CannotAttach => ProtoExitReason::CannotAttach,

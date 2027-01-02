@@ -153,6 +153,7 @@ fn releasing_the_last_tab_retains_source_server_and_durable_recovery_state() {
         deadline: std::time::Instant::now() + yinz_test_support::default_timeout(),
         forward_agent_reports: false,
         destination_pane_metadata: false,
+        destination_app_panes: false,
         reply,
     });
     assert!(screen.transfer.migration.is_some());
@@ -280,6 +281,7 @@ fn the_first_save_records_held_terminals_and_leaves_out_a_refused_address() {
         deadline: std::time::Instant::now() + yinz_test_support::default_timeout(),
         forward_agent_reports: false,
         destination_pane_metadata: false,
+        destination_app_panes: false,
         reply,
     });
     assert!(received.try_recv().is_err(), "the release goes on");
@@ -320,6 +322,7 @@ fn cancelling_preparation_releases_the_action_gate_and_rejects_late_barriers() {
         deadline: std::time::Instant::now() + yinz_test_support::default_timeout(),
         forward_agent_reports: false,
         destination_pane_metadata: false,
+        destination_app_panes: false,
         reply,
     });
     let (reply, result) = crossbeam::channel::bounded(1);
@@ -1275,6 +1278,7 @@ fn migration_preflights_wait_or_refuse_each_outstanding_transfer() {
                             snapshot: path.clone(),
                             forward_agent_reports: false,
                             destination_pane_metadata: false,
+                            destination_app_panes: false,
                             reply,
                         });
                         if blocked {
@@ -1590,6 +1594,7 @@ fn readopt_with_attached_clients(mirrored: bool, clients: [(ClientId, usize, Inp
         deadline: std::time::Instant::now() + yinz_test_support::default_timeout(),
         forward_agent_reports: false,
         destination_pane_metadata: false,
+        destination_app_panes: false,
         reply,
     });
     let addresses = tabs.map(|(_, terminal)| {
@@ -1801,6 +1806,7 @@ fn lost_terminal_is_held_once_and_not_closed_by_its_queued_exit() {
             deadline: std::time::Instant::now() + yinz_test_support::default_timeout(),
             forward_agent_reports: false,
             destination_pane_metadata: false,
+            destination_app_panes: false,
             reply,
         });
         if let Some(event) = queued {
@@ -1812,6 +1818,7 @@ fn lost_terminal_is_held_once_and_not_closed_by_its_queued_exit() {
             command: RunCommand::default(),
             first_run: false,
             exit_status: already_held.then_some(0),
+            app: None,
         };
         let address = if already_held {
             ReleasedPane::Held(held.clone())
@@ -2034,6 +2041,7 @@ fn check_mixed_slot_placement(damage: Option<StateDamage>) {
         deadline: std::time::Instant::now() + yinz_test_support::default_timeout(),
         forward_agent_reports: false,
         destination_pane_metadata: false,
+        destination_app_panes: false,
         reply,
     });
     let addresses = vec![
@@ -2499,6 +2507,7 @@ mod admission {
                         command: RunCommand::default(),
                         first_run: false,
                         exit_status: None,
+                        app: None,
                     },
                 ),
                 true,

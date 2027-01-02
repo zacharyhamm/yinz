@@ -13,7 +13,7 @@ use yinz_types::session_update::ReleaseChannel;
 /// An app that runs in a pane of its own.
 pub(super) struct OpenApp {
     app: Pid,
-    /// The pane's reference, as windows report it and as the app's socket is named.
+    /// The pane's reference or the app's ID, as windows report it and as the socket is named.
     reference: String,
     /// The pane, as the command line names it.
     pane: String,
@@ -98,6 +98,23 @@ impl OpenApp {
                 .socket()
                 .with_file_name(yinz_runtime::session_socket::APP_SOCKET_DIR),
             log: PathBuf::from(format!("{}.log", file.display())),
+        }
+    }
+
+    /// An app that windows know as `name`, for its pictures. It has no terminal.
+    pub(super) fn outside(
+        app: Pid,
+        name: &str,
+        pane: String,
+        sockets: &Path,
+        log: PathBuf,
+    ) -> Self {
+        Self {
+            app,
+            reference: name.to_owned(),
+            pane,
+            sockets: sockets.to_owned(),
+            log,
         }
     }
 

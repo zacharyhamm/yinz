@@ -836,6 +836,7 @@ fn warp_held_and_remote_native_origins() {
                 command: native_command(client),
                 first_run: true,
                 exit_status: None,
+                app: None,
             }),
             ..ordinary_pane()
         })

@@ -1313,6 +1313,19 @@ impl Pty {
             .reserve_terminal_id()
     }
 
+    /// A terminal in which nothing starts and which drops its input.
+    fn reserve_app_terminal(&mut self) -> Result<TerminalId> {
+        let terminal = self
+            .reserve_terminal_id()
+            .context("reserve a terminal for an app")?;
+        self.bus
+            .os_input
+            .as_ref()
+            .context("no OS I/O interface found")?
+            .give_terminal_to_app(terminal)?;
+        Ok(terminal)
+    }
+
     fn managed_terminal_placed(
         &mut self,
         terminal: TerminalId,

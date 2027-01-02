@@ -1639,6 +1639,9 @@ impl TerminalProcesses for ServerOsInputOutput {
         self.pty_backend.reserve_terminal_id(terminal_id)?;
         Ok(terminal_id)
     }
+    fn give_terminal_to_app(&self, terminal_id: TerminalId) -> Result<()> {
+        self.pty_backend.give_terminal_to_app(terminal_id)
+    }
     fn kill(&self, pid: ProcessId) -> Result<()> {
         self.pty_backend.kill(pid)
     }

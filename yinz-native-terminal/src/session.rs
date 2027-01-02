@@ -602,7 +602,7 @@ impl Endpoint {
 
     pub fn attachment_end(&self, name: &str, reason: &ExitReason) -> String {
         match reason {
-            ExitReason::Normal => "Attachment ended".into(),
+            ExitReason::Normal | ExitReason::SessionEnded => "Attachment ended".into(),
             ExitReason::Disconnect => format!(
                 "Attachment lost its connection to {name:?} (reattach with {})",
                 self.ansi_attach(name)
@@ -903,7 +903,14 @@ impl Handshake {
                 if matches!(endpoint, Endpoint::Local)
                     && matches!(self, Self::GraphicalOpening { .. } | Self::CaptureOpening { .. })
                 {
-                    offer.features |= caps::PANE_ASSOCIATIONS | caps::PANE_HEADERS;
+                    offer.features |= caps::PANE_ASSOCIATIONS;
+                }
+                // Apps of this computer are in the panes of remote sessions too. Only Linux has
+                // them.
+                if cfg!(target_os = "linux")
+                    && matches!(self, Self::GraphicalOpening { .. } | Self::CaptureOpening { .. })
+                {
+                    offer.features |= caps::PANE_HEADERS | caps::APP_PANES;
                 }
                 let mut tx = sender
                     .lock()

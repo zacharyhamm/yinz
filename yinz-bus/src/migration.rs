@@ -48,6 +48,7 @@ pub enum ScreenRequest {
         deadline: Instant,
         forward_agent_reports: bool,
         destination_pane_metadata: bool,
+        destination_app_panes: bool,
         reply: Reply<SessionMigrationSnapshot>,
     },
     ReadersPaused {
@@ -234,6 +235,7 @@ pub fn release_session(
     client: ClientId,
     forward_agent_reports: bool,
     destination_pane_metadata: bool,
+    destination_app_panes: bool,
     timeout: Duration,
 ) -> Result<SessionMigrationSnapshot> {
     validate_operation(operation)?;
@@ -244,6 +246,7 @@ pub fn release_session(
         deadline: Instant::now() + timeout,
         forward_agent_reports,
         destination_pane_metadata,
+        destination_app_panes,
         reply,
     })
 }

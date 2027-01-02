@@ -49,6 +49,8 @@ struct Snapshot {
     banner: Option<String>,
     has_bell_notification: bool,
     invoked_with: Option<Run>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    app: Option<AppPane>,
 }
 impl TerminalPane {
     /// Reflow restored terminal state at this pane's logical size.
@@ -119,6 +121,7 @@ impl TerminalPane {
             banner: self.banner.clone(),
             has_bell_notification: self.has_bell_notification,
             invoked_with: self.invoked_with.clone(),
+            app: self.app.clone(),
         };
         serde_json::to_value(snapshot)
             .map_err(|error| format!("encode pane migration snapshot: {error}"))
@@ -196,6 +199,7 @@ impl TerminalPane {
         self.banner = state.banner;
         self.has_bell_notification = state.has_bell_notification;
         self.invoked_with = state.invoked_with;
+        self.app = state.app;
         self.fit_restored_grid();
         self.set_should_render(true);
         self.frame.clear();

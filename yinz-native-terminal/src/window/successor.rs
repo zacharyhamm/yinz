@@ -101,9 +101,6 @@ pub(crate) mod hooks {
         /// What happened to an app outside any pane, for the window's session (#1664).
         #[cfg(target_os = "linux")]
         DetachedApp(yinz_display::Event),
-        /// The session confirmed its panes, and these apps have to close, as none is theirs.
-        #[cfg(target_os = "linux")]
-        AppsWithoutPane(Vec<String>),
         /// The window found out whether this computer can run Wayland apps, or why not (#1393).
         AppSupport { refusal: Option<String> },
     }
@@ -129,18 +126,12 @@ pub(crate) mod hooks {
         },
     }
 
-    /// What the code of the window will ask for the apps outside any pane (#1664): #1667 starts
-    /// one, and #1665 knows its pane.
+    /// An app to start outside any pane, as the window's own code will (#1662, #1667).
     #[cfg(target_os = "linux")]
     #[derive(Debug, Clone, PartialEq, Eq)]
-    pub enum AppRequest {
-        /// Start this program with these arguments.
-        Start(std::ffi::OsString, Vec<std::ffi::OsString>),
-        /// The pane of the app that the window started is open.
-        Opened(yinz_display::AppId),
-        Close(yinz_display::AppId),
-        /// The session says that it has panes for these apps, and no others.
-        Panes(std::collections::BTreeSet<yinz_display::AppId>),
+    pub struct AppRequest {
+        pub program: std::ffi::OsString,
+        pub args: Vec<std::ffi::OsString>,
     }
 
     #[cfg(target_os = "linux")]

@@ -2233,6 +2233,7 @@ mod agent_placement;
 mod agent_resume;
 mod agent_tracking_handoff;
 mod animation_clock;
+mod app_panes;
 mod application_baseline;
 mod arrange_panes;
 mod break_and_move_panes;

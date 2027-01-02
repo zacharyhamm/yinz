@@ -1,9 +1,11 @@
-//! The graphical apps that `yinz open` runs in the window's panes (#1393).
+//! The graphical apps in the window's panes: those that `yinz open` runs there (#1393), and those
+//! of this computer that a session only has a placeholder for (#1665, see `detached_apps.rs`).
 //!
-//! A window of a local session looks for the app of every pane that it shows. It tells the app
-//! the size of the pane and whether the user types there, and takes the app's pictures. All of
-//! that runs on a thread of [`yinz_display::Apps`]. Each frame draws the pictures that have
-//! exactly the size of their panes. Every other pane shows its text.
+//! A window of a local session looks for the app of every pane that it shows. In a remote session
+//! only a placeholder can have an app. The window tells the app the size of the pane and whether the
+//! user types there, and takes the app's pictures. All of that runs on a thread of
+//! [`yinz_display::Apps`]. Each frame draws the pictures that have exactly the size of their panes.
+//! Every other pane shows its text.
 //!
 //! Every window also finds out at its start whether this computer can run such apps, whatever
 //! session it shows. The result does not change what the window does.
@@ -12,20 +14,30 @@ use crate::render::{renderer::PanePicture, scene::PixelRect};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 use yinz_display::{Apps, Picture, View};
-use yinz_types::structured_render::PaneAssociation;
+use yinz_types::{
+    app_pane::AppPaneId,
+    internal_ids::TerminalId,
+    structured_render::{AppPanes, PaneAssociation},
+};
 
 /// How long a window that closes right after its start lets the check clean up after itself.
 const CHECK_LIMIT: Duration = Duration::from_millis(500);
 
-/// A pane's full reference, as its app's socket is named.
-pub(super) type Reference = [u8; 12];
+/// What a pane can show an app of. It is also what finds the app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Source {
+    /// The pane with this full reference, in which `yinz open` can run.
+    Pane([u8; 12]),
+    /// A placeholder for an app outside any pane.
+    Detached(AppPaneId),
+}
 
 #[derive(Default)]
 pub(super) struct PaneApps {
     support: Support,
     apps: Connections,
     /// What the apps know about the visible panes.
-    shown: Vec<(Reference, View)>,
+    shown: Vec<(Source, View)>,
     /// What the apps' thread knows about the window's focus.
     focused: bool,
     /// The latest picture of every connected app. An app whose pane comes back does not send it
@@ -111,23 +123,47 @@ impl App {
         }
     }
 
-    /// The panes of the current frame that `yinz open` can have an app in, by their index. Only a
-    /// local session has them: another machine's panes can have the same references as this
-    /// one's.
-    fn app_panes(&self) -> impl Iterator<Item = (Reference, usize)> + '_ {
-        let local = matches!(self.endpoint, session::Endpoint::Local)
-            && session::interactive(&self.args)
+    /// The panes of the current frame that can have an app, by their index. Only a local session
+    /// has those of `yinz open`: another machine's panes can have the same references as this
+    /// one's. A placeholder counts only if its app runs here for this session.
+    fn app_panes(&self) -> impl Iterator<Item = (Source, usize)> + '_ {
+        let attached = session::interactive(&self.args)
             && self.sender.is_some()
             && self.connection_geometry.received_frame;
+        let local = attached && matches!(self.endpoint, session::Endpoint::Local);
         let sources = if local {
             self.state.pane_associations()
         } else {
             &[]
         };
-        sources.iter().filter_map(|source| {
+        let opened = sources.iter().filter_map(|source| {
             let same = |other: &&PaneAssociation| other.supervisor == source.supervisor;
             (sources.iter().filter(same).count() == 1)
-                .then_some((source.supervisor, usize::from(source.pane)))
+                .then_some((Source::Pane(source.supervisor), usize::from(source.pane)))
+        });
+        let placeholders = self.state.app_panes().filter(|_| attached);
+        let detached = placeholders
+            .into_iter()
+            .flat_map(AppPanes::visible)
+            .filter(|(app, ..)| self.has_detached_app(*app))
+            .map(|(app, pane, _)| (Source::Detached(app), usize::from(pane)));
+        opened.chain(detached)
+    }
+
+    /// What this pane of the current frame can show an app of, and its terminal.
+    pub(super) fn pane_source(&self, pane: usize) -> Option<(Source, TerminalId)> {
+        let opened = self
+            .state
+            .pane_associations()
+            .iter()
+            .find(|source| usize::from(source.pane) == pane)
+            .map(|source| (Source::Pane(source.supervisor), source.terminal));
+        opened.or_else(|| {
+            self.state
+                .app_panes()?
+                .visible()
+                .find(|(_, at, _)| usize::from(*at) == pane)
+                .map(|(app, _, terminal)| (Source::Detached(app), terminal))
         })
     }
 
@@ -151,18 +187,18 @@ impl App {
     }
 
     /// The panes that an app can be in, with their space.
-    pub(super) fn visible_app_panes(&self) -> Vec<(Reference, View)> {
+    pub(super) fn visible_app_panes(&self) -> Vec<(Source, View)> {
         let focused = self.user_is_here();
         let panes = &self.state.geometry().panes;
         self.app_panes()
-            .filter_map(|(reference, pane)| {
+            .filter_map(|(source, pane)| {
                 let (width, height) = self.app_space(pane)?.size;
                 let view = View {
                     width,
                     height,
                     focused: focused && panes.get(pane)?.focused(),
                 };
-                Some((reference, view))
+                Some((source, view))
             })
             .collect()
     }
@@ -174,8 +210,8 @@ impl App {
             return Vec::new();
         }
         self.app_panes()
-            .filter_map(|(reference, pane)| {
-                let latest = self.pane_apps.pictures.get(&name(&reference))?;
+            .filter_map(|(source, pane)| {
+                let latest = self.pane_apps.pictures.get(&source.name())?;
                 let space = self.app_space(pane)?;
                 let drawn = (latest.picture.width(), latest.picture.height());
                 let fits = drawn == (space.size.0 as usize, space.size.1 as usize);
@@ -219,6 +255,7 @@ impl App {
         self.follow_detached_apps();
         #[cfg(feature = "attachment-test-support")]
         self.obey_app_requests();
+        self.sync_app_panes();
         // The pointer leaves an app before the app's pane does.
         self.follow_app_pointer();
         self.show_pane_apps();
@@ -236,7 +273,7 @@ impl App {
         };
         let changed = shown != self.pane_apps.shown;
         if changed {
-            let panes = shown.iter().map(|(pane, view)| (name(pane), *view));
+            let panes = shown.iter().map(|(source, view)| (source.name(), *view));
             apps.show(panes.collect());
         }
         // After the panes, so that an app that comes here gets its space here at once.
@@ -269,6 +306,7 @@ impl App {
     /// Take what the apps sent.
     pub(super) fn receive_pane_apps(&mut self) {
         self.receive_detached_apps();
+        self.sync_app_panes();
         let Connections::Running(apps) = &self.pane_apps.apps else {
             return;
         };
@@ -352,8 +390,8 @@ impl PaneApps {
 
     /// The visible panes with a picture that no frame followed.
     fn waiting(&self) -> impl Iterator<Item = &str> {
-        self.shown.iter().filter_map(|(pane, _)| {
-            let (pane, latest) = self.pictures.get_key_value(name(pane).as_str())?;
+        self.shown.iter().filter_map(|(source, _)| {
+            let (pane, latest) = self.pictures.get_key_value(source.name().as_str())?;
             (!latest.presented).then_some(pane.as_str())
         })
     }
@@ -368,9 +406,14 @@ impl PaneApps {
     }
 }
 
-/// The name of the socket of the pane's app. Frames carry only ASCII references.
-fn name(pane: &Reference) -> String {
-    String::from_utf8_lossy(pane).into_owned()
+impl Source {
+    /// The name of the app's socket. Frames carry only ASCII references.
+    fn name(&self) -> String {
+        match self {
+            Self::Pane(reference) => String::from_utf8_lossy(reference).into_owned(),
+            Self::Detached(app) => app.to_string(),
+        }
+    }
 }
 
 fn record_support(outcome: &Outcome, checked: Result<()>) {

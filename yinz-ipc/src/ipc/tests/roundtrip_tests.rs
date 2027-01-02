@@ -408,6 +408,7 @@ fn test_client_messages() {
             snapshot: "/tmp/session snapshot.json".into(),
             forward_agent_reports: true,
             destination_pane_metadata: true,
+            destination_app_panes: true,
         },
         session_update::Command::TakeAgentReports,
         session_update::Command::ReplayAgentReports { reports: vec![] },
@@ -919,6 +920,9 @@ fn test_client_messages() {
     test_client_roundtrip!(ClientToServerMsg::PointerLeft);
     test_client_roundtrip!(ClientToServerMsg::WindowVisibility { visible: true });
     test_client_roundtrip!(ClientToServerMsg::WindowVisibility { visible: false });
+    for request in app_pane_requests() {
+        test_client_roundtrip!(ClientToServerMsg::AppPane(request));
+    }
     test_client_roundtrip!(ClientToServerMsg::TopRowCutout {
         columns: Some(yinz_types::data::CutoutColumns {
             start: 0,
@@ -1589,6 +1593,7 @@ fn test_client_messages() {
                 },
                 first_run,
                 exit_status: (!first_run).then_some(17),
+                app: None,
             }),
             title: Some("saved task".into()),
             contents: Some("saved scrollback".into()),
@@ -5628,6 +5633,9 @@ fn test_server_messages() {
         output: "Error occurred\n".to_string(),
     });
     test_server_roundtrip!(ServerToClientMsg::Exit {
+        exit_reason: ExitReason::SessionEnded,
+    });
+    test_server_roundtrip!(ServerToClientMsg::Exit {
         exit_reason: ExitReason::Normal,
     });
     test_server_roundtrip!(ServerToClientMsg::Exit {
@@ -8229,4 +8237,81 @@ fn wheel_lines_are_zero_without_a_count_and_limited() {
             }
         );
     }
+}
+
+fn app_pane_requests() -> Vec<yinz_types::app_pane::AppPaneRequest> {
+    use yinz_types::app_pane::{AppPane, AppPaneId, AppPaneRequest, MAX_APPS};
+    let apps = |count: usize| (0..count as u64).map(AppPaneId::new).collect();
+    vec![
+        AppPaneRequest::Open(AppPane::new(AppPaneId::new(u64::MAX), "editor")),
+        AppPaneRequest::Close(AppPaneId::new(0)),
+        AppPaneRequest::Find {
+            question: u64::MAX,
+            apps: apps(MAX_APPS),
+        },
+        AppPaneRequest::Find {
+            question: 1,
+            apps: apps(0),
+        },
+    ]
+}
+
+/// What a window says is untrusted text. A newer window can also ask for something else.
+#[test]
+fn app_pane_requests_that_are_malformed_are_rejected() {
+    use crate::client_server_contract::client_server_contract::{
+        app_pane_msg::Request, client_to_server_msg::Message, AppPaneFindMsg, AppPaneMsg,
+        AppPaneOpenMsg, ClientToServerMsg as ProtoClientToServerMsg,
+    };
+    let read = |request| {
+        ClientToServerMsg::try_from(ProtoClientToServerMsg {
+            message: Some(Message::AppPane(AppPaneMsg { request })),
+            ..Default::default()
+        })
+    };
+    let app = || "app-0000000000000001".to_owned();
+    let find = |apps: Vec<String>| Some(Request::Find(AppPaneFindMsg { question: 1, apps }));
+    assert!(read(Some(Request::Close(app()))).is_ok());
+    assert!(read(None).is_err());
+    assert!(read(find(vec![app(); yinz_types::app_pane::MAX_APPS + 1])).is_err());
+    for wrong in ["", "app-1", "app-000000000000000G", "../0000000000000001"] {
+        let open = AppPaneOpenMsg {
+            app: wrong.into(),
+            program: "editor".into(),
+        };
+        assert!(read(Some(Request::Open(open))).is_err(), "{wrong:?}");
+        assert!(
+            read(Some(Request::Close(wrong.into()))).is_err(),
+            "{wrong:?}"
+        );
+        assert!(read(find(vec![app(), wrong.into()])).is_err(), "{wrong:?}");
+    }
+    // The name of the program is only shown.
+    let open = AppPaneOpenMsg {
+        app: app(),
+        program: "ed\u{1b}[31m\nitor".into(),
+    };
+    let Ok(ClientToServerMsg::AppPane(yinz_types::app_pane::AppPaneRequest::Open(app))) =
+        read(Some(Request::Open(open)))
+    else {
+        panic!("expected a request");
+    };
+    assert_eq!(app.program(), "ed[31mitor");
+}
+
+/// A client that does not know that a session can end reads an ordinary exit.
+#[test]
+fn app_pane_session_end_is_a_normal_exit_for_older_clients() {
+    use crate::client_server_contract::client_server_contract::{
+        server_to_client_msg::Message, ExitReason as ProtoExitReason,
+        ServerToClientMsg as ProtoServerToClientMsg,
+    };
+    let message = ProtoServerToClientMsg::from(ServerToClientMsg::Exit {
+        exit_reason: ExitReason::SessionEnded,
+    });
+    let Some(Message::Exit(exit)) = message.message else {
+        panic!("expected an exit");
+    };
+    assert_eq!(exit.exit_reason, ProtoExitReason::Normal as i32);
+    assert_eq!(exit.payload, None);
 }

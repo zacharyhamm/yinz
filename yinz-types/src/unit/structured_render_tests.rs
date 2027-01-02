@@ -2577,3 +2577,131 @@ mod pane_headers {
         }
     }
 }
+
+mod app_panes {
+    use super::*;
+    use crate::{app_pane::AppPaneId, internal_ids::TerminalId};
+
+    /// A frame with this many panes and the given records about apps.
+    fn frame(panes: usize, records: &[(u8, &[u8])]) -> Vec<u8> {
+        let mut builder = FrameBuilder::new(4, 1, 1);
+        builder.push_geometry(&GeometryRecord {
+            panes: vec![PaneRect::default(); panes],
+        });
+        for (medium, payload) in records {
+            builder.push_record(RECORD_KIND_APP_PANES, *medium, |out| {
+                out.extend_from_slice(payload)
+            });
+        }
+        builder.finish()
+    }
+
+    fn entry(app: u8, kind: u8, pane: u8, terminal: u8) -> [u8; 16] {
+        let mut entry = [0; 16];
+        (entry[0], entry[8], entry[10], entry[12]) = (app, kind, pane, terminal);
+        entry
+    }
+
+    fn payload(entries: &[[u8; 16]]) -> Vec<u8> {
+        let mut payload = 7u64.to_le_bytes().to_vec();
+        payload.extend(entries.as_flattened());
+        payload
+    }
+
+    #[test]
+    fn app_pane_places_round_trip() {
+        let terminal = TerminalId::new(70_000);
+        let places = [
+            AppPanePlace::Visible { pane: 2, terminal },
+            AppPanePlace::Hidden { terminal },
+            AppPanePlace::Missing,
+            AppPanePlace::Visible {
+                pane: 0,
+                terminal: TerminalId::new(1),
+            },
+        ];
+        for count in 0..=places.len() {
+            let panes = AppPanes {
+                question: u64::MAX,
+                apps: [9, u64::MAX - 1, 1, u64::MAX]
+                    .into_iter()
+                    .map(AppPaneId::new)
+                    .zip(places)
+                    .take(count)
+                    .collect(),
+            };
+            let mut builder = FrameBuilder::new(4, 1, 1);
+            builder.push_geometry(&GeometryRecord {
+                panes: vec![PaneRect::default(); 3],
+            });
+            builder.push_app_panes(&panes);
+            let bytes = builder.finish();
+            let view = decode(&bytes).unwrap();
+            assert_eq!(view.app_panes.as_ref(), Some(&panes));
+            let visible: Vec<_> = panes
+                .visible()
+                .map(|(app, pane, _)| (app.get(), pane))
+                .collect();
+            let expected: &[(u64, u16)] = match count {
+                0 => &[],
+                4 => &[(9, 2), (u64::MAX, 0)],
+                _ => &[(9, 2)],
+            };
+            assert_eq!(visible, expected);
+        }
+        assert_eq!(decode(&frame(1, &[])).unwrap().app_panes, None);
+    }
+
+    #[test]
+    fn app_pane_records_that_are_malformed_are_rejected() {
+        const INLINE: u8 = GRAPHICS_MEDIUM_INLINE;
+        let good = payload(&[entry(1, 0, 1, 4), entry(2, 1, 0, 5), entry(3, 2, 0, 0)]);
+        let bytes = frame(2, &[(INLINE, &good)]);
+        assert_eq!(decode(&bytes).unwrap().app_panes.unwrap().apps.len(), 3);
+        let mut old = bytes;
+        old[0] = 3;
+        assert!(decode(&old).is_err(), "version 3");
+        let mut flagged = entry(1, 1, 0, 4);
+        flagged[9] = 1;
+        let many: Vec<_> = (0..=crate::app_pane::MAX_APPS)
+            .map(|app| {
+                let mut entry = entry(0, 2, 0, 0);
+                entry[..8].copy_from_slice(&(app as u64).to_le_bytes());
+                entry
+            })
+            .collect();
+        for (what, panes, entries) in [
+            (
+                "twice the same app",
+                2,
+                &[entry(1, 2, 0, 0), entry(1, 2, 0, 0)][..],
+            ),
+            ("descending", 2, &[entry(2, 2, 0, 0), entry(1, 2, 0, 0)]),
+            (
+                "two apps in a pane",
+                2,
+                &[entry(1, 0, 1, 4), entry(2, 0, 1, 4)],
+            ),
+            ("not in the geometry", 2, &[entry(1, 0, 2, 4)]),
+            ("no geometry", 0, &[entry(1, 0, 0, 4)]),
+            ("a hidden pane's index", 2, &[entry(1, 1, 1, 4)]),
+            ("a missing pane's terminal", 2, &[entry(1, 2, 0, 4)]),
+            ("an unknown place", 2, &[entry(1, 3, 0, 0)]),
+            ("an unknown flag", 2, &[flagged]),
+            ("too many", 2, &many),
+        ] {
+            assert!(
+                decode(&frame(panes, &[(INLINE, &payload(entries))])).is_err(),
+                "{what}"
+            );
+        }
+        for (what, records) in [
+            ("no question", &[(INLINE, &good[..7])][..]),
+            ("half an entry", &[(INLINE, &good[..30])]),
+            ("two records", &[(INLINE, &good), (INLINE, &good)]),
+            ("other medium", &[(GRAPHICS_MEDIUM_SHARED_FILE, &good)]),
+        ] {
+            assert!(decode(&frame(2, records)).is_err(), "{what}");
+        }
+    }
+}

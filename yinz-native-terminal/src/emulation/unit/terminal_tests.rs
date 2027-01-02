@@ -1629,3 +1629,66 @@ fn pane_headers_belong_to_their_frame_and_need_an_agreement() {
     state.apply_frame(&frame(2, &[])).unwrap();
     assert_eq!(headers(&state), [Some(false), Some(false)]);
 }
+
+/// An answer belongs to its attachment. The next session can have other panes for the same apps.
+#[test]
+fn app_pane_answers_need_an_agreement_and_end_with_it() {
+    use yinz_types::{
+        app_pane::AppPaneId,
+        internal_ids::TerminalId,
+        structured_render::{AppPanePlace, AppPanes, GeometryRecord, PaneRect},
+    };
+    let answer = |pane| AppPanes {
+        question: 3,
+        apps: [(
+            AppPaneId::new(7),
+            AppPanePlace::Visible {
+                pane,
+                terminal: TerminalId::new(4),
+            },
+        )]
+        .into(),
+    };
+    let frame = |seq, flags, panes: Option<&AppPanes>| {
+        let mut frame = FrameBuilder::new(8, 2, seq);
+        frame.set_full_repaint(seq == 1);
+        frame.push_geometry(&GeometryRecord {
+            panes: vec![
+                PaneRect {
+                    rows: 2,
+                    cols: 8,
+                    flags,
+                    ..Default::default()
+                };
+                2
+            ],
+        });
+        if let Some(panes) = panes {
+            frame.push_app_panes(panes);
+        }
+        frame.finish()
+    };
+    let selectable = yinz_types::structured_render::PANE_SELECTABLE;
+    let defaults = caps::Agreement::default();
+    let mut state = TerminalState::new(2, 8);
+    state.negotiate(defaults.clone(), None);
+    assert!(
+        matches!(state.apply_frame(&frame(1, selectable, Some(&answer(1)))), Err(FrameError::Protocol(1, reason)) if reason.contains("unnegotiated structured section"))
+    );
+
+    let agreement = caps::Agreement {
+        features: defaults.features | caps::APP_PANES,
+        ..defaults
+    };
+    state.negotiate(agreement.clone(), None);
+    assert!(
+        state.apply_frame(&frame(1, 0, Some(&answer(1)))).is_err(),
+        "no pane that an app can be in"
+    );
+    state
+        .apply_frame(&frame(1, selectable, Some(&answer(1))))
+        .unwrap();
+    assert_eq!(state.app_panes(), Some(&answer(1)));
+    state.negotiate(agreement, None);
+    assert_eq!(state.app_panes(), None);
+}

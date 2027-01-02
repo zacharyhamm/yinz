@@ -276,6 +276,7 @@ pub(crate) fn resume_client_update(
 pub(crate) fn capabilities() -> Capabilities {
     Capabilities {
         pane_metadata: true,
+        app_panes: true,
         prerelease_update: true,
         source_binary_sha256: yinz_runtime::session_update::running_executable_digest().ok(),
         source_update: true,

@@ -1579,6 +1579,7 @@ pub(super) fn execute_release(
                 snapshot: store.journal.snapshot.clone(),
                 forward_agent_reports: true,
                 destination_pane_metadata: staged.pane_metadata,
+                destination_app_panes: staged.app_panes,
             },
         )?;
         source_forwards = released["agent_reports"].as_bool() == Some(true);

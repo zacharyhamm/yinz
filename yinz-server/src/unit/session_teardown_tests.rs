@@ -1117,9 +1117,47 @@ fn the_last_interactive_client_quitting_still_ends_the_session() {
             .get(&client)
             .map(Vec::as_slice),
         Some([ServerToClientMsg::Exit {
-            exit_reason: ExitReason::Normal
+            exit_reason: ExitReason::SessionEnded
         }])
     ));
+}
+
+/// A window closes the apps of a session that ended, so only the client that ends it may hear so.
+#[test]
+fn app_pane_windows_hear_of_an_end_only_when_the_session_ends() {
+    for watches in [false, true] {
+        let AttachingClient {
+            session,
+            state,
+            client,
+            ..
+        } = detached_session_with_attaching_client();
+        {
+            let mut state = state.write().unwrap();
+            if watches {
+                state.convert_client_to_watcher(client);
+            } else {
+                let other = state.new_client().unwrap();
+                state.attach_interactive(other, false);
+            }
+        }
+        let capture = crate::capturing_os::CapturingOs::default();
+        let mut os: Box<dyn ServerOsApi> = Box::new(capture.clone());
+
+        assert!(
+            !retire_departing_client(client, Departure::Quit, &mut os, &state, &session).unwrap()
+        );
+        assert!(matches!(
+            capture
+                .server_to_client_messages
+                .lock()
+                .get(&client)
+                .map(Vec::as_slice),
+            Some([ServerToClientMsg::Exit {
+                exit_reason: ExitReason::Normal
+            }])
+        ));
+    }
 }
 
 #[test]

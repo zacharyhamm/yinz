@@ -3980,7 +3980,7 @@ impl ThemeHue {
 pub struct ClientToServerMsg {
     #[prost(bytes="vec", optional, tag="46")]
     pub attachment_generation: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
-    #[prost(oneof="client_to_server_msg::Message", tags="52, 53, 54, 55, 56, 57, 58, 59, 51, 49, 48, 47, 45, 42, 43, 40, 41, 38, 37, 33, 34, 36, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 35, 44, 11, 39, 12, 32, 13, 16, 17, 18, 19, 20, 22, 23, 28, 24, 50, 25, 27, 29, 30, 31")]
+    #[prost(oneof="client_to_server_msg::Message", tags="52, 53, 54, 55, 56, 57, 58, 59, 60, 51, 49, 48, 47, 45, 42, 43, 40, 41, 38, 37, 33, 34, 36, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 35, 44, 11, 39, 12, 32, 13, 16, 17, 18, 19, 20, 22, 23, 28, 24, 50, 25, 27, 29, 30, 31")]
     pub message: ::core::option::Option<client_to_server_msg::Message>,
 }
 /// Nested message and enum types in `ClientToServerMsg`.
@@ -4009,6 +4009,9 @@ pub mod client_to_server_msg {
         /// Whether the client's window is on screen. Sent only to a server that advertises it.
         #[prost(bool, tag="59")]
         WindowVisibility(bool),
+        /// Sent only to a server that selects the app pane feature.
+        #[prost(message, tag="60")]
+        AppPane(super::AppPaneMsg),
         #[prost(bool, tag="51")]
         QuerySessionRun(bool),
         #[prost(message, tag="49")]
@@ -4102,6 +4105,43 @@ pub mod client_to_server_msg {
         #[prost(message, tag="31")]
         SynchronizedOutputSupport(super::SynchronizedOutputSupportMsg),
     }
+}
+/// The panes of apps that run on the client's computer. An app is named by its ID only.
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AppPaneMsg {
+    #[prost(oneof="app_pane_msg::Request", tags="1, 2, 3")]
+    pub request: ::core::option::Option<app_pane_msg::Request>,
+}
+/// Nested message and enum types in `AppPaneMsg`.
+pub mod app_pane_msg {
+    #[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Request {
+        #[prost(message, tag="1")]
+        Open(super::AppPaneOpenMsg),
+        #[prost(message, tag="2")]
+        Find(super::AppPaneFindMsg),
+        #[prost(string, tag="3")]
+        Close(::prost::alloc::string::String),
+    }
+}
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AppPaneOpenMsg {
+    #[prost(string, tag="1")]
+    pub app: ::prost::alloc::string::String,
+    /// The program's name, without its directory and arguments.
+    #[prost(string, tag="2")]
+    pub program: ::prost::alloc::string::String,
+}
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AppPaneFindMsg {
+    #[prost(uint64, tag="1")]
+    pub question: u64,
+    #[prost(string, repeated, tag="2")]
+    pub apps: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -4696,6 +4736,9 @@ pub struct ExitMsg {
     pub exit_reason: i32,
     #[prost(string, optional, tag="2")]
     pub payload: ::core::option::Option<::prost::alloc::string::String>,
+    /// With EXIT_REASON_NORMAL: the session itself is over, with all of its panes.
+    #[prost(bool, tag="3")]
+    pub session_ended: bool,
 }
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]

@@ -270,6 +270,14 @@ impl Pty {
             } else {
                 self.reserve_terminal_id()?
             };
+            if held.app.is_some() {
+                self.bus
+                    .os_input
+                    .as_ref()
+                    .context("missing app terminal backend")?
+                    .give_terminal_to_app(terminal_id)
+                    .context("give the terminal back to its app")?;
+            }
             let mut cmd = held.command.clone();
             cmd.originating_plugin = None;
             // A held pane starts nothing, so `track_launch` never sees its command.

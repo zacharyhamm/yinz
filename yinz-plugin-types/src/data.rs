@@ -3015,6 +3015,11 @@ pub struct HeldTerminal {
     pub launch_settings: AgentSettings,
     pub first_run: bool,
     pub exit_status: Option<i32>,
+    /// The app of a client that the pane shows. There is no command then, and none can start in
+    /// the pane. Only a session update sends it, to a server that said it can take it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(skip))]
+    pub app: Option<yinz_core::app_pane::AppPane>,
 }
 
 /// How to pick a remote pane back up from the broker that has been holding it.

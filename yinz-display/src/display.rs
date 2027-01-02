@@ -64,6 +64,7 @@ use smithay::{
     },
 };
 use std::{
+    cell::Cell,
     os::{fd::OwnedFd, unix::net::UnixStream},
     path::Path,
     process::ExitStatus,
@@ -170,6 +171,8 @@ pub(crate) struct Display {
     closing: bool,
     /// None for an app in a pane, which has its pane from the start.
     opening: Option<Opening>,
+    /// The session can have a pane for the app, which a window has to close if the app ends.
+    keeps_record: Rc<Cell<bool>>,
 }
 
 /// Whether an app outside any pane waits for its first pane. Until it has one, a session without a
@@ -306,18 +309,22 @@ impl Display {
             surfaces_changed: false,
             closing: false,
             opening: None,
+            keeps_record: Rc::default(),
         }
     }
 
     /// Run an app that has no pane of its own.
-    pub(crate) fn detach(&mut self) {
+    /// `keeps_record` decides whether the app's record stays when the app ends.
+    pub(crate) fn detach(&mut self, keeps_record: Rc<Cell<bool>>) {
         self.opening = Some(Opening::default());
+        self.keeps_record = keeps_record;
     }
 
     /// Greet the window that started the app, and that opens a pane for it next.
     pub(crate) fn meet_first(&mut self, socket: OwnedFd) -> anyhow::Result<()> {
         if let Some(opening) = &mut self.opening {
             opening.by = Some(self.connections + 1);
+            self.keeps_record.set(true);
         }
         self.meet(socket)
     }
@@ -387,8 +394,13 @@ impl Display {
             .iter()
             .position(|window| window.number == connection.number);
         if connection.asked && window.is_none() {
-            // This side ended the connection.
-            return PostAction::Remove;
+            // This side ended the connection. A window that is gone can still have closed the app.
+            match heard {
+                Heard::End => return PostAction::Remove,
+                Heard::Request(Request::Close) => self.close_for_window(),
+                Heard::Nothing | Heard::Request(_) => {},
+            }
+            return PostAction::Continue;
         }
         match (heard, window) {
             (Heard::End, _) => {
@@ -424,7 +436,7 @@ impl Display {
                 self.answer(frames);
             },
             (Heard::Request(Request::Opened), _) => self.finish_opening(connection.number, false),
-            (Heard::Request(Request::Close), _) => self.close(),
+            (Heard::Request(Request::Close), _) => self.close_for_window(),
             (Heard::Request(Request::Input(input)), Some(_)) => {
                 self.point(connection.number, input);
             },
@@ -519,6 +531,12 @@ impl Display {
                 state.states.unset(name);
             }
         }
+    }
+
+    /// The window knows that the session has no pane for the app.
+    fn close_for_window(&mut self) {
+        self.keeps_record.set(false);
+        self.close();
     }
 
     /// Ask the app to close, and kill it if it does not.

@@ -515,6 +515,10 @@ pub enum ScreenInstruction {
     PointerLeft(ClientId),
     /// Whether the client's or watcher's window is on screen.
     WindowVisibility(ClientId, bool),
+    /// What a native window wants of the panes of its apps.
+    AppPane(ClientId, yinz_types::app_pane::AppPaneRequest),
+    /// The terminal for an app's pane, or None if the pty thread has none.
+    AppPaneReserved(yinz_types::app_pane::AppPaneId, Option<TerminalId>),
     TerminalBackgroundColor(ClientId, String),
     TerminalForegroundColor(ClientId, String),
     TerminalColorRegisters(ClientId, Vec<(usize, String)>),

@@ -2024,7 +2024,7 @@ impl ServerLoop {
             let _ = self.os_input.send_to_client(
                 client_id,
                 ServerToClientMsg::Exit {
-                    exit_reason: ExitReason::Normal,
+                    exit_reason: ExitReason::SessionEnded,
                 },
             );
             let _ = self.os_input.remove_client(client_id);
@@ -2173,7 +2173,9 @@ impl ServerLoop {
                 Some((opening_client, message)) if *opening_client == client_id => {
                     ExitReason::Error(message.clone())
                 },
-                _ => ExitReason::Normal,
+                // Its panes go on in the session that took them.
+                _ if moved_away => ExitReason::Normal,
+                _ => ExitReason::SessionEnded,
             };
             let _ = self
                 .os_input

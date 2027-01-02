@@ -2,7 +2,7 @@
 //!
 //! This crate depends on no other workspace crate. It holds the canonical identities
 //! (`internal_ids`, including `AttachmentGeneration`, and `pane_id`), plugin pane metadata
-//! limits (`pane_metadata`), value types that contract modules share (`command`, `units`,
+//! limits (`pane_metadata`), the panes of a client's apps (`app_pane`), value types that contract modules share (`command`, `units`,
 //! `secrets`, `tab_bar`), and the style, color and agent theme models (`style`, `colors`,
 //! `agent_theme`), which sit here because `style` holds an agent theme mapping. The other agent
 //! contracts live above this crate in `yinz-agent-types`, which re-exports `agent_theme` as
@@ -14,6 +14,7 @@
 #![forbid(unsafe_code)]
 
 pub mod agent_theme;
+pub mod app_pane;
 pub mod colors;
 pub mod command;
 pub mod geometry;

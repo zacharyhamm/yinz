@@ -14872,16 +14872,22 @@ fn pane_grid_only_tagged_graphical_offers_opt_in_and_accept_old_agreements() {
         | caps::TALL_TABS
         | caps::NAVIGATION
         | caps::INPUT_ACKS;
+    // A remote session can have panes for the apps of this computer.
+    let apps = if cfg!(target_os = "linux") {
+        caps::PANE_HEADERS | caps::APP_PANES
+    } else {
+        0
+    };
     for (tagged, mut handshake, extra_features) in [
         (true, session::Handshake::Opening, 0),
-        (false, window(None, None), wheel),
+        (false, window(None, None), wheel | apps),
         (true, window(Some("recording.frames".into()), None), wheel),
         (true, window(None, Some(5)), wheel),
-        (true, window(None, None), wheel | grids),
+        (true, window(None, None), wheel | grids | apps),
         (
             true,
             session::Handshake::CaptureOpening { input_acks: false },
-            wheel | grids,
+            wheel | grids | apps,
         ),
     ] {
         let (sender, mut peer) = switch_peer();
@@ -14925,7 +14931,7 @@ fn pane_grid_only_tagged_graphical_offers_opt_in_and_accept_old_agreements() {
         let mut whole = caps::Offer::reader(None);
         whole.features |= extra_features;
         assert_eq!(offer, whole);
-        offer.features &= !(caps::PANE_GRIDS | caps::INPUT_ACKS | wheel);
+        offer.features &= !(caps::PANE_GRIDS | caps::INPUT_ACKS | wheel | apps);
         server
             .send_server_msg(ServerToClientMsg::NativeRenderResult(
                 caps::Decision::Selected(offer.select(None).unwrap()),
@@ -14938,6 +14944,8 @@ fn pane_grid_only_tagged_graphical_offers_opt_in_and_accept_old_agreements() {
         assert!(!state.negotiated(caps::PANE_GRIDS));
         assert!(!state.negotiated(caps::NAVIGATION));
         assert!(!state.negotiated(caps::INPUT_ACKS));
+        assert!(!state.negotiated(caps::PANE_HEADERS));
+        assert!(!state.negotiated(caps::APP_PANES));
     }
 }
 

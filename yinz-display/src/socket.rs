@@ -4,8 +4,9 @@
 //! lock on the directory. So a socket that refuses a connection under the lock is stale.
 //!
 //! The socket of an app outside any pane is named after the app. Its record and the socket of its
-//! display are beside it. They come and go together, under the lock, so one that is there without
-//! the other is stale as well.
+//! display are beside it. They come together, under the lock. The sockets go when the app ends. The
+//! record stays if the session can still have a pane for the app. A window of that session closes the
+//! pane, and then removes the record with [`Directory::forget`].
 use crate::record::{AppId, Owner, Record};
 use anyhow::{bail, ensure, Context};
 use smithay::reexports::rustix::{
@@ -18,6 +19,7 @@ use smithay::reexports::rustix::{
     process::geteuid,
 };
 use std::{
+    cell::Cell,
     collections::BTreeSet,
     fs::{DirBuilder, File, OpenOptions, Permissions, TryLockError},
     io::{ErrorKind, Write},
@@ -29,6 +31,7 @@ use std::{
         },
     },
     path::{Path, PathBuf},
+    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -104,8 +107,8 @@ impl Directory {
         }
     }
 
-    /// Connect to the app in a pane, or to the one with this ID. None if there is none, and what
-    /// an ended app left is removed.
+    /// Connect to the app in a pane, or to the one with this ID. None if there is none, and the
+    /// sockets that an ended app left are removed.
     pub(crate) fn connect(&self, name: &str) -> anyhow::Result<Option<OwnedFd>> {
         let path = self.path.join(name);
         let others = self.beside(name);
@@ -123,13 +126,9 @@ impl Directory {
         Ok(None)
     }
 
-    /// The files that an app has beside its socket.
+    /// The other socket that an app has beside its own.
     fn beside(&self, name: &str) -> Vec<PathBuf> {
-        AppId::parse(name).map_or_else(Vec::new, |app| {
-            [app.record(), app.display()]
-                .map(|file| self.path.join(file))
-                .into()
-        })
+        AppId::parse(name).map_or_else(Vec::new, |app| vec![self.path.join(app.display())])
     }
 
     /// The names of the files in the directory.
@@ -143,7 +142,17 @@ impl Directory {
         Ok(files)
     }
 
-    /// Remove everything that an ended app left.
+    /// Remove the record of an app that has ended and has no pane any more.
+    pub(crate) fn forget(&self, app: &AppId) -> anyhow::Result<()> {
+        ensure!(
+            self.connect(app.as_str())?.is_none(),
+            "the app {app} still runs"
+        );
+        let _lock = self.lock()?;
+        remove(&self.path.join(app.record()))
+    }
+
+    /// Remove the sockets that ended apps left.
     pub(crate) fn sweep(&self) -> anyhow::Result<()> {
         let files = self.files()?;
         let apps: BTreeSet<_> = files
@@ -183,7 +192,7 @@ impl Directory {
         Ok(Some(record))
     }
 
-    /// The records of this session's apps. One can be of an app that was killed.
+    /// The records of this session's apps. One can be of an app that has ended.
     pub(crate) fn records_of(&self, owner: &Owner) -> anyhow::Result<Vec<Record>> {
         let files = self.files()?;
         let records = files
@@ -202,7 +211,6 @@ impl Directory {
 
     /// Give the apps of one session to another, such as when the session has a new name.
     pub(crate) fn hand_over(&self, from: &Owner, to: &Owner) -> anyhow::Result<()> {
-        // An app that ends meanwhile waits for the lock, and then removes the new record.
         let _lock = self.lock()?;
         for record in self.records_of(from)? {
             self.write(&Record {
@@ -231,12 +239,13 @@ impl Directory {
     }
 
     /// Wait for windows at the socket of an app outside any pane, and for the app itself at the
-    /// other. Both are there together with the record, or not at all.
+    /// other. All three are there, or none of them.
     pub(crate) fn host(self, record: &Record) -> anyhow::Result<(Listener, UnixListener, PathBuf)> {
         let path = self.path.join(record.app.as_str());
         let display = std::path::absolute(self.path.join(record.app.display()))
             .context("locate the display's socket")?;
         let others = self.beside(record.app.as_str());
+        let kept = self.path.join(record.app.record());
         let lock = self.lock()?;
         let created = (|| {
             let (socket, identity) = create(&path)?;
@@ -249,7 +258,7 @@ impl Directory {
             Ok(created) => created,
             Err(error) => {
                 // The ID is random, so nobody else has files with this name.
-                if let Err(error) = remove_all(others.iter().chain([&path])) {
+                if let Err(error) = remove_all(others.iter().chain([&path, &kept])) {
                     log::warn!("could not remove the sockets of a failed app: {error:#}");
                 }
                 return Err(error);
@@ -262,6 +271,8 @@ impl Directory {
             identity,
             socket,
             others,
+            record: Some(kept),
+            keeps_record: Rc::default(),
         };
         Ok((windows, listener, display))
     }
@@ -284,6 +295,8 @@ impl Directory {
             identity,
             socket,
             others: Vec::new(),
+            record: None,
+            keeps_record: Rc::default(),
         })
     }
 }
@@ -309,9 +322,18 @@ pub(crate) struct Listener {
     socket: OwnedFd,
     /// What is removed together with the socket.
     others: Vec<PathBuf>,
+    /// The record of an app outside any pane.
+    record: Option<PathBuf>,
+    /// The app's session can have a pane for it, so the record is not removed with the socket.
+    keeps_record: Rc<Cell<bool>>,
 }
 
 impl Listener {
+    /// Whether the app's record stays when the app ends. At first it does not.
+    pub(crate) fn keeps_record(&self) -> Rc<Cell<bool>> {
+        self.keeps_record.clone()
+    }
+
     /// The next connection that waits, if there is one.
     pub(crate) fn accept(&self) -> Result<Option<OwnedFd>, Errno> {
         match accept_with(&self.socket, SocketFlags::CLOEXEC | SocketFlags::NONBLOCK) {
@@ -327,7 +349,8 @@ impl Listener {
         let _lock = self.directory.lock()?;
         match identity(&self.path) {
             Ok(identity) if identity == self.identity => {
-                remove_all(self.others.iter().chain([&self.path]))
+                let record = self.record.iter().filter(|_| !self.keeps_record.get());
+                remove_all(self.others.iter().chain([&self.path]).chain(record))
             },
             // Someone else removed or replaced it.
             _ => Ok(()),

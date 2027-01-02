@@ -295,6 +295,9 @@ pub(crate) enum PaneTransport {
     /// Writes accept no bytes until a local or remote transport is registered,
     /// so the PTY writer retains input and retries after startup.
     Reserved,
+    /// A pane that shows an app of a client. Nothing ever runs in it on this side, so what is
+    /// written to it is dropped, and not kept for a later start.
+    App,
     /// A pty master this server holds directly, whether it came from an
     /// in-process `openpty` or over `SCM_RIGHTS` from a local supervisor.
     /// Shared with the reader and in-flight writes so aborting a reader cannot
@@ -313,21 +316,21 @@ impl PaneTransport {
     /// own answer rather than "no fd".
     fn local_fd(&self) -> Option<Arc<OwnedFd>> {
         match self {
-            PaneTransport::Reserved | PaneTransport::Remote(..) => None,
+            PaneTransport::Reserved | PaneTransport::App | PaneTransport::Remote(..) => None,
             PaneTransport::Local(fd, _) => Some(fd.clone()),
         }
     }
 
     fn remote(&self) -> Option<&Arc<RemoteConn>> {
         match self {
-            PaneTransport::Reserved | PaneTransport::Local(..) => None,
+            PaneTransport::Reserved | PaneTransport::App | PaneTransport::Local(..) => None,
             PaneTransport::Remote(conn, _) => Some(conn),
         }
     }
 
     fn source_ref(&self) -> Option<&TerminalSourceRef> {
         match self {
-            Self::Reserved => None,
+            Self::Reserved | Self::App => None,
             Self::Local(_, reference) | Self::Remote(_, reference) => Some(reference),
         }
     }
@@ -838,7 +841,7 @@ impl UnixPtyBackend {
 
     fn resize_transport(transport: &PaneTransport, size: TerminalSize) -> Result<()> {
         match transport {
-            PaneTransport::Reserved => Ok(()),
+            PaneTransport::Reserved | PaneTransport::App => Ok(()),
             PaneTransport::Local(fd, _) => crate::pty_host::terminal::resize(
                 fd,
                 &Winsize {
@@ -939,6 +942,7 @@ impl UnixPtyBackend {
             // Local and remote panes can receive input before startup finishes.
             // Apply backpressure so the PTY writer retains it until registration.
             Some(PaneTransport::Reserved) => return Ok(0),
+            Some(PaneTransport::App) => return Ok(buf.len()),
             None => {
                 return Err(anyhow!("could not find raw file descriptor")).with_context(err_context)
             },
@@ -968,7 +972,7 @@ impl UnixPtyBackend {
             // calls this today; a remote pane says "drained" rather than
             // pretending to a synchronisation it cannot provide.
             Some(PaneTransport::Remote(..)) => Ok(()),
-            Some(PaneTransport::Reserved) => Ok(()),
+            Some(PaneTransport::Reserved | PaneTransport::App) => Ok(()),
             None => Err(anyhow!("could not find raw file descriptor")).with_context(err_context),
         }
     }
@@ -1147,6 +1151,20 @@ impl UnixPtyBackend {
         Ok(())
     }
 
+    /// Give a reserved terminal to an app of a client, so that nothing can start in it.
+    pub fn give_terminal_to_app(&self, terminal_id: TerminalId) -> Result<()> {
+        let mut transports = self
+            .terminal_id_to_transport
+            .lock()
+            .to_anyhow()
+            .context("give a terminal to an app")?;
+        match transports.get_mut(&terminal_id) {
+            Some(transport @ PaneTransport::Reserved) => *transport = PaneTransport::App,
+            _ => anyhow::bail!("terminal_{terminal_id} is not reserved"),
+        }
+        Ok(())
+    }
+
     /// Only the quiescent migration PTY thread may request an existing identity.
     /// Preserve inherited YINZ_PANE_ID and durable plugin/agent references, while
     /// keeping subsequent ordinary allocation above every restored identifier.
@@ -1261,6 +1279,10 @@ impl UnixPtyBackend {
         let removed = {
             let mut transports = self.terminal_id_to_transport.lock().to_anyhow()?;
             if rerun {
+                anyhow::ensure!(
+                    !matches!(transports.get(&terminal_id), Some(PaneTransport::App)),
+                    "terminal_{terminal_id} shows an app of a client, and nothing can start in it"
+                );
                 transports.insert(terminal_id, PaneTransport::Reserved)
             } else {
                 self.terminal_sizes.lock().to_anyhow()?.remove(&terminal_id);

@@ -236,6 +236,9 @@ pub enum ClientToServerMsg {
     WindowVisibility {
         visible: bool,
     },
+    /// The panes of the apps that this window has running. Sent only to servers that select
+    /// `render_negotiation::APP_PANES`.
+    AppPane(yinz_types::app_pane::AppPaneRequest),
     BackgroundColor {
         color: String,
     },
@@ -541,6 +544,9 @@ impl ServerToClientMsg {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum ExitReason {
     Normal,
+    /// As `Normal`, and the session itself is over, with all of its panes. Clients that do not
+    /// know it read `Normal`.
+    SessionEnded,
     NormalDetached,
     ForceDetached,
     CannotAttach,
@@ -554,7 +560,7 @@ impl ExitReason {
     /// Format a client exit using the attachment's current identity.
     pub fn message(&self, session_name: Option<&str>) -> String {
         match self {
-            Self::Normal => "Bye from Yinz!".into(),
+            Self::Normal | Self::SessionEnded => "Bye from Yinz!".into(),
             Self::NormalDetached => "Session detached".into(),
             Self::ForceDetached => {
                 "Session was detached from this client (possibly because another client connected)"

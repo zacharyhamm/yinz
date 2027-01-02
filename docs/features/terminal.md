@@ -73,6 +73,10 @@ another local session or update Yinz. Its output goes to the
 for the reason.
 See [requirements and limits](../native-terminal.md#graphical-apps-in-a-pane).
 
+A window can also show an app of its own computer in a pane of a remote
+session. Nothing starts one yet. See
+[how it works](../native-terminal.md#graphical-apps-of-a-window).
+
 ## Resize text
 
 In `yinz terminal`, hold `Ctrl` and scroll up to enlarge the focused

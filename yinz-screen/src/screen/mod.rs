@@ -123,6 +123,8 @@ use {
 
 mod agent_placement;
 mod agent_worktrees;
+mod app_pane_gaps;
+mod app_panes;
 mod application_baseline;
 mod break_panes;
 mod capabilities;
@@ -534,6 +536,17 @@ type PaneOutputSubscriber = (PluginId, ClientId, Option<u64>);
 /// The panes of a tab as a layout lists them, each with the metadata it is serialized from.
 type LayoutPanes = Vec<(PaneId, PaneLayoutMetadata)>;
 
+/// What a tab comes to in a layout.
+struct TabLayoutPanes {
+    tiled: LayoutPanes,
+    floating: LayoutPanes,
+    hide_floating_panes: bool,
+    /// The area that the tiled panes leave free, if all of them are bars.
+    free_area: Option<yinz_types::pane_size::Viewport>,
+    /// Nothing but the panes of apps would be in the tab, and no layout names those.
+    shows_only_apps: bool,
+}
+
 /// What a tab's panes are being turned into a layout for, which decides what happens to agents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LayoutPurpose {
@@ -541,11 +554,18 @@ enum LayoutPurpose {
     SessionSave,
     /// Something to read or load alongside the live session: no agent is resumed from it.
     Dump,
+    /// A list of what each client has focused, which is not a layout.
+    Clients,
     /// The panes themselves move and nothing is spawned, so each stays as it was invoked.
     Warp,
 }
 
 impl LayoutPurpose {
+    /// Whether the panes of a client's apps are left out. A layout cannot open them again.
+    fn omits_apps(self) -> bool {
+        matches!(self, LayoutPurpose::SessionSave | LayoutPurpose::Dump)
+    }
+
     fn apply_agent(
         self,
         pane: PaneLayoutMetadata,
@@ -566,7 +586,7 @@ impl LayoutPurpose {
                 });
                 pane.with_resumable_agent(agent)
             },
-            LayoutPurpose::Dump => pane.without_resume_agent(),
+            LayoutPurpose::Dump | LayoutPurpose::Clients => pane.without_resume_agent(),
             LayoutPurpose::Warp => pane,
         }
     }
@@ -718,6 +738,7 @@ pub(crate) struct Screen {
     transfer: MigrationController,
     agents: AgentController,
     visibility: visibility::VisibilityController,
+    app_panes: app_panes::AppPaneController,
     core: ScreenCore,
 }
 
@@ -1598,6 +1619,7 @@ impl Screen {
             },
             agents: AgentController::default(),
             visibility: Default::default(),
+            app_panes: Default::default(),
             core: ScreenCore {
                 #[cfg(test)]
                 worktree_scans: Default::default(),
@@ -4375,7 +4397,21 @@ impl Screen {
         default_shell: Option<PathBuf>,
         tab_index: Option<TabId>,
     ) -> SessionLayoutMetadata {
-        let mut metadata = self.layout_metadata_for(default_shell, tab_index, LayoutPurpose::Dump);
+        self.add_client_timezones(self.layout_metadata_for(
+            default_shell,
+            tab_index,
+            LayoutPurpose::Dump,
+        ))
+    }
+    /// What each client has focused, which can be the pane of an app.
+    fn client_list_metadata(&self, default_shell: Option<PathBuf>) -> SessionLayoutMetadata {
+        self.add_client_timezones(self.layout_metadata_for(
+            default_shell,
+            None,
+            LayoutPurpose::Clients,
+        ))
+    }
+    fn add_client_timezones(&self, mut metadata: SessionLayoutMetadata) -> SessionLayoutMetadata {
         metadata.set_client_timezones(
             self.core
                 .connected_clients
@@ -4424,21 +4460,24 @@ impl Screen {
 
         for (tab_index, tab) in tabs_to_process {
             let tab_is_focused = active_tab_index == Some(tab_index);
-            let (tiled_panes, floating_panes, hide_floating_panes) = self.tab_panes_for_layout(
+            let panes = self.tab_panes_for_layout(
                 *tab_index,
                 tab,
                 self.core.serialize_pane_viewport,
                 purpose,
             );
+            if panes.shows_only_apps {
+                continue;
+            }
             session_layout_metadata.add_tab(
                 tab.name().to_owned(),
                 tab_is_focused,
-                hide_floating_panes,
+                panes.hide_floating_panes,
                 tab.is_user_named(),
-                tiled_panes.into_iter().map(|(_, pane)| pane).collect(),
-                floating_panes.into_iter().map(|(_, pane)| pane).collect(),
+                panes.tiled.into_iter().map(|(_, pane)| pane).collect(),
+                panes.floating.into_iter().map(|(_, pane)| pane).collect(),
             );
-            session_layout_metadata.set_last_tab_free_area(tab.free_tiled_area());
+            session_layout_metadata.set_last_tab_free_area(panes.free_area);
             // Persist the fallback, so derived project names do not replace it on restore.
             let group = self.core.tab_group_ids.get(tab_index).and_then(|id| {
                 self.core
@@ -4485,7 +4524,7 @@ impl Screen {
         tab: &Tab,
         with_contents: bool,
         purpose: LayoutPurpose,
-    ) -> (LayoutPanes, LayoutPanes, bool) {
+    ) -> TabLayoutPanes {
         let for_warp = purpose == LayoutPurpose::Warp;
         let hide_floating_panes = !tab.are_floating_panes_visible();
         // Serialize the pane behind a scrollback editor or tooltip under the stand-in's slot.
@@ -4573,7 +4612,10 @@ impl Screen {
             }
             Some((pane_id, purpose.apply_agent(pane, p.terminal())))
         };
-        let tiled_panes: LayoutPanes = tab
+        let is_app = |pane: &dyn Pane| {
+            purpose.omits_apps() && pane.terminal().is_some_and(|term| term.app().is_some())
+        };
+        let (tiled_panes, mut slots): (Vec<_>, Vec<_>) = tab
             .get_tiled_panes()
             .map(|(pane_id, p)| {
                 let geom_override = stack_list_geoms.get(pane_id).copied();
@@ -4592,6 +4634,23 @@ impl Screen {
             } else {
                 tab.hidden_stack_list_members_for_serialization(false)
             })
+            .map(|(pane_id, p, geom)| {
+                let slot = app_pane_gaps::Slot {
+                    geom,
+                    leaves: is_app(p),
+                    is_bar: !p.selectable(),
+                };
+                ((pane_id, p), slot)
+            })
+            .unzip();
+        let free_area = app_pane_gaps::close_gaps(&mut slots).or_else(|| tab.free_tiled_area());
+        let mut shows_only_apps = slots.iter().any(|slot| slot.leaves)
+            && slots.iter().all(|slot| slot.leaves || slot.is_bar);
+        let tiled: LayoutPanes = tiled_panes
+            .into_iter()
+            .zip(slots)
+            .filter(|(_, slot)| !slot.leaves)
+            .map(|((pane_id, p), slot)| (pane_id, p, slot.geom))
             .filter_map(|(pane_id, p, mut geom)| {
                 if p.is_builtin_tab_bar() && !geom.is_stacked() {
                     geom.rows.constraint = p.configured_rows().constraint;
@@ -4599,7 +4658,8 @@ impl Screen {
                 layout_pane(pane_id, p, geom, p.borderless())
             })
             .collect();
-        let floating_panes: LayoutPanes = if for_warp {
+        let mut floating_app = false;
+        let floating: LayoutPanes = if for_warp {
             vec![]
         } else {
             tab.hidden_stack_list_members_for_serialization(true)
@@ -4611,10 +4671,26 @@ impl Screen {
                 None => (*pane_id, p.as_ref(), p.position_and_size()),
             }
         }))
+        .filter(|(_, p, _)| {
+            let is_app = is_app(*p);
+            floating_app |= is_app;
+            !is_app
+        })
         // Floating panes are never serialized as borderless.
         .filter_map(|(pane_id, p, geom)| layout_pane(pane_id, p, geom, false))
         .collect();
-        (tiled_panes, floating_panes, hide_floating_panes)
+        // A tab can also have had its only tiled pane floated, so that only bars are left.
+        let only_bars = tab
+            .get_tiled_panes()
+            .all(|(_, p)| is_app(p.as_ref()) || !p.selectable());
+        shows_only_apps = (shows_only_apps || (floating_app && only_bars)) && floating.is_empty();
+        TabLayoutPanes {
+            tiled,
+            floating,
+            hide_floating_panes,
+            free_area,
+            shows_only_apps,
+        }
     }
     fn accepts_plugin_output(&self, client_id: ClientId) -> bool {
         (self.core.bus.senders.session.owns_attachment(client_id)

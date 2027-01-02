@@ -392,6 +392,7 @@ fn migration_to_legacy_destination_rejects_live_and_dormant_pane_metadata() {
             deadline: std::time::Instant::now() + yinz_test_support::default_timeout(),
             forward_agent_reports: false,
             destination_pane_metadata: false,
+            destination_app_panes: false,
             reply,
         });
         if !dormant {
@@ -462,6 +463,7 @@ fn migration_reveals_hidden_plugin_strip_with_snapshot_time_metadata() {
         deadline: std::time::Instant::now() + yinz_test_support::default_timeout(),
         forward_agent_reports: false,
         destination_pane_metadata: true,
+        destination_app_panes: true,
         reply,
     });
     assert!(source.transfer.migration.is_some());

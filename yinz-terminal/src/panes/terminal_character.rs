@@ -1439,6 +1439,26 @@ pub fn render_first_run_banner(
     banner
 }
 
+/// What a pane says that shows an app of a client. A window on the app's computer draws the app over
+/// it, and every other viewer sees this.
+pub fn render_app_banner(columns: usize, rows: usize, style: &Style, program: &str) -> String {
+    let bold = RESET_STYLES.bold(Some(AnsiCode::On));
+    let color = RESET_STYLES
+        .foreground(Some(AnsiCode::from(
+            style.colors.text_unselected.emphasis_2,
+        )))
+        .bold(Some(AnsiCode::On));
+    let middle_row = (rows / 2).max(1);
+    let column = |text: &str| (columns.saturating_sub(text.width()) / 2 + 1).max(1);
+    let note = "This app runs on a client's computer.";
+    format!(
+        "\x1b[?25l{RESET_STYLES}\x1b[{middle_row};{}H{color}{program}\x1b[{};{}H{bold}{note}{RESET_STYLES}",
+        column(program),
+        middle_row + 2,
+        column(note),
+    )
+}
+
 #[cfg(test)]
 #[path = "./unit/terminal_character_tests.rs"]
 mod terminal_character_tests;

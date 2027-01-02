@@ -726,6 +726,7 @@ impl Screen {
                 deadline,
                 forward_agent_reports,
                 destination_pane_metadata,
+                destination_app_panes,
                 reply,
             } => {
                 let result: Result<()> = (|| {
@@ -751,6 +752,10 @@ impl Screen {
                         "another session migration is preparing"
                     );
                     let (inventory, prepared, ids, held) = self.migration_inventory(client)?;
+                    anyhow::ensure!(
+                        destination_app_panes || held.values().all(|pane| pane.app.is_none()),
+                        "destination does not support panes for apps; close them and retry"
+                    );
                     let terminals = self.core.terminal_owners(&ids, &held);
                     let document = SessionMigrationSnapshot {
                         format: SESSION_MIGRATION_FORMAT,

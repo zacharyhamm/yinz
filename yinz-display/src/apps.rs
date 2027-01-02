@@ -86,7 +86,8 @@ pub enum Event {
     /// No window is opening a pane for the app any more. From now on a session without a pane for
     /// it has lost the app.
     Settled(AppId),
-    /// The app is gone, with everything that belonged to it.
+    /// The app is gone, or had ended before the window came. The session can still have a pane for
+    /// it. Once that is closed, [`Apps::forget`] removes the last trace of the app.
     Ended(AppId),
 }
 
@@ -100,6 +101,8 @@ enum Task {
     Started(Started),
     Opened(AppId),
     Close(AppId),
+    Forget(AppId),
+    Answer(mpsc::Sender<()>),
 }
 
 /// How the start of an app ended.
@@ -209,6 +212,21 @@ impl Apps {
     /// one of the window's session.
     pub fn close(&self, app: &AppId) {
         self.tell(Task::Close(app.clone()));
+    }
+
+    /// The session has no pane for this app, which has ended. No window has to hear of it again.
+    pub fn forget(&self, app: &AppId) {
+        self.tell(Task::Forget(app.clone()));
+    }
+
+    /// Wait until the apps have what they were sent, such as before the window goes. They then act
+    /// on it without the window.
+    pub fn flush(&self, limit: Duration) {
+        let (done, answer) = mpsc::channel();
+        self.tell(Task::Answer(done));
+        if let Err(mpsc::RecvTimeoutError::Timeout) = answer.recv_timeout(limit) {
+            log::warn!("the apps could not be told everything in time");
+        }
     }
 
     /// What happened to the apps of the window's session since the last call.
@@ -412,6 +430,17 @@ impl Reader {
             },
             Task::Started(started) => self.welcome(started),
             Task::Opened(app) => self.ask(&app, Request::Opened),
+            Task::Answer(done) => {
+                // A window that no longer waits has given up.
+                let _ = done.send(());
+            },
+            Task::Forget(app) => {
+                if let Err(error) =
+                    Directory::open(&self.sockets).and_then(|apps| apps.forget(&app))
+                {
+                    self.warn(&format!("could not forget an app: {error:#}"));
+                }
+            },
             Task::Close(app) => {
                 let own = self.panes.get_mut(app.as_str()).and_then(|pane| {
                     let own = pane.own.as_mut()?;
@@ -605,8 +634,8 @@ impl Reader {
             Ok(Some(())) => {},
             Ok(None) => {
                 let own = self.panes.get_mut(name).and_then(|pane| pane.own.take());
-                // One that was killed before can have left a record.
-                if let Some(own) = own.filter(|own| own.found) {
+                // Also if it ended before this window came: its pane can still be there.
+                if let Some(own) = own {
                     self.tell_window(Event::Ended(own.app));
                 }
                 self.forget_idle();

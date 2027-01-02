@@ -12,10 +12,7 @@ use winit::{
     window::{Cursor as WindowCursor, CustomCursor},
 };
 use yinz_display::{Cursor, Input, Modifiers, Picture, Unit};
-use yinz_types::{
-    internal_ids::TerminalId,
-    structured_render::{PaneAssociation, PaneRect},
-};
+use yinz_types::{internal_ids::TerminalId, structured_render::PaneRect};
 
 #[derive(Default)]
 pub(super) struct AppPointer {
@@ -40,7 +37,7 @@ enum Side {
     /// The app in [`AppPointer::over`].
     App,
     /// The session. The pane is the one whose content the press was on.
-    Session(Option<[u8; 12]>),
+    Session(Option<pane_apps::Source>),
     /// Neither gets the rest of this press.
     Nobody,
 }
@@ -149,9 +146,7 @@ impl App {
         let side = match (holder, &hit) {
             (Some(side @ (Side::App | Side::Nobody)), _) => side,
             (Some(Side::Session(_)), Some(_)) => Side::Nobody,
-            (Some(Side::Session(_)) | None, None) => {
-                Side::Session(self.pane_under_pointer().map(|pane| pane.supervisor))
-            },
+            (Some(Side::Session(_)) | None, None) => Side::Session(self.pane_under_pointer()),
             (None, Some(hit)) if hit.focused && !hit.beside => Side::App,
             (None, Some(_)) => Side::Nobody,
         };
@@ -504,20 +499,15 @@ impl App {
         Some(Hit {
             connection: app.latest.connection,
             at,
-            terminal: self.pane_source(app.pane).map(|source| source.terminal),
+            terminal: self.pane_source(app.pane).map(|(_, terminal)| terminal),
             // A menu leaves the flag on the pane below it, and comes after that pane.
             focused: panes.iter().rposition(|pane| pane.focused()) == Some(app.pane),
             beside: self.pointer_past_grid(),
         })
     }
 
-    fn pane_source(&self, pane: usize) -> Option<&PaneAssociation> {
-        let mut sources = self.state.pane_associations().iter();
-        sources.find(|source| usize::from(source.pane) == pane)
-    }
-
     /// The pane whose content is where the pointer is. A frame is no content.
-    fn pane_under_pointer(&self) -> Option<&PaneAssociation> {
+    fn pane_under_pointer(&self) -> Option<pane_apps::Source> {
         let (row, col) = self.cell();
         let panes = &self.state.geometry().panes;
         let pane = panes
@@ -526,13 +516,14 @@ impl App {
         CellRect::content_of(&panes[pane])
             .contains(row, col)
             .then(|| self.pane_source(pane))?
+            .map(|(source, _)| source)
     }
 
     /// Whether an app is drawn in this pane.
-    fn app_drawn_in(&self, pane: [u8; 12]) -> bool {
+    fn app_drawn_in(&self, pane: pane_apps::Source) -> bool {
         self.fitting_apps().iter().any(|app| {
             let source = self.pane_source(app.pane);
-            !app.space.regions.is_empty() && source.is_some_and(|source| source.supervisor == pane)
+            !app.space.regions.is_empty() && source.is_some_and(|(source, _)| source == pane)
         })
     }
 

@@ -13,7 +13,9 @@ use crate::panes::PaneEnvironment;
 use crate::panes::{
     grid::{FullDump, Grid, KittyApcEffect, PendingNotification},
     nested_session_modal::GuestModalShortcuts,
-    terminal_character::{render_first_run_banner, TerminalCharacter, EMPTY_TERMINAL_CHARACTER},
+    terminal_character::{
+        render_app_banner, render_first_run_banner, TerminalCharacter, EMPTY_TERMINAL_CHARACTER,
+    },
 };
 use crate::pty::VteBytes;
 use crate::route::NotificationEnd;
@@ -30,6 +32,7 @@ use yinz_runtime::shared::make_terminal_title;
 use yinz_types::agent::control::TerminalFrame;
 use yinz_types::agent::{AgentInfo, AgentSettings, AgentSource, AgentState, SessionUsage};
 use yinz_types::animation::Easing;
+use yinz_types::app_pane::AppPane;
 use yinz_types::data::PaneContents;
 use yinz_types::data::AGENT_PANE_CONTEXT;
 use yinz_types::geometry::Direction;
@@ -287,6 +290,8 @@ pub struct TerminalPane {
     warp_pending: bool,
     is_held: Option<(Option<i32>, IsFirstRun, RunCommand)>, // a "held" pane means that its command has either exited and the pane is waiting for a
     // possible user instruction to be re-run, or that the command has not yet been run
+    /// The app of a client that this pane shows. No process or command ever runs in it.
+    app: Option<AppPane>,
     /// The pane's root process is stopped — `^Z` sent it `SIGTSTP`.
     ///
     /// Deliberately not a flavour of `is_held`: holding resets the grid and
@@ -517,7 +522,27 @@ impl TerminalPaneOps for TerminalPane {
     fn set_warp_pending(&mut self, pending: bool) {
         self.warp_pending = pending;
     }
+    fn app(&self) -> Option<&AppPane> {
+        self.app.as_ref()
+    }
+    fn set_app(&mut self, app: AppPane) {
+        self.pane_title = app.program().to_owned();
+        self.invoked_with = None;
+        self.app = Some(app);
+        self.grid.reset_terminal_state();
+        self.render_banner();
+        self.set_should_render(true);
+    }
     fn held_for_warp(&self) -> Option<yinz_types::data::HeldTerminal> {
+        if let Some(app) = &self.app {
+            return Some(yinz_types::data::HeldTerminal {
+                command: RunCommand::default(),
+                launch_settings: Default::default(),
+                first_run: true,
+                exit_status: None,
+                app: Some(app.clone()),
+            });
+        }
         if !self.is_held() {
             return None;
         }
@@ -529,10 +554,14 @@ impl TerminalPaneOps for TerminalPane {
             launch_settings: self.launch_settings.clone(),
             first_run: !self.exited(),
             exit_status: self.exit_status(),
+            app: None,
         })
     }
 
     fn set_launch_command(&mut self, command: RunCommand, settings: AgentSettings) {
+        if self.app.is_some() {
+            return;
+        }
         self.session_usage = None;
         self.invoked_with = Some(Run::Command(command));
         self.set_agent_info(agent_from_run(self.invoked_with.as_ref()));
@@ -562,6 +591,9 @@ impl TerminalPaneOps for TerminalPane {
         }
     }
     fn hold(&mut self, exit_status: Option<i32>, is_first_run: bool, mut run_command: RunCommand) {
+        if self.app.is_some() {
+            return;
+        }
         self.web_terminal = None;
         self.session_usage = None;
         // Exit notifications travel separately from PTY bytes and can precede the
@@ -599,7 +631,7 @@ impl TerminalPaneOps for TerminalPane {
         }
         if is_first_run {
             // Nothing has run yet, so whoever waits for the command keeps waiting.
-            self.render_first_run_banner();
+            self.render_banner();
         } else {
             self.record_finished_run(exit_status);
         }
@@ -1059,6 +1091,10 @@ impl TerminalPaneOps for TerminalPane {
         // we send back the original input
 
         self.reset_selection(client_id);
+        if self.app.is_some() {
+            // Nothing reads it, and nothing may start here.
+            return None;
+        }
         if !self.grid.bracketed_paste_mode() {
             // Yinz itself operates in bracketed paste mode, so the terminal sends these
             // instructions (bracketed paste start and bracketed paste end respectively)
@@ -2341,7 +2377,7 @@ impl Pane for TerminalPane {
         self.grid.update_theme(theme);
         if self.banner.is_some() {
             // we do this so that the banner will be updated with the new theme colors
-            self.render_first_run_banner();
+            self.render_banner();
         }
     }
     fn update_terminal_theme(&mut self, theme: Option<yinz_types::style::TerminalTheme>) {
@@ -2802,6 +2838,7 @@ impl TerminalPane {
             search_term: String::new(),
             warp_pending: false,
             is_held: None,
+            app: None,
             suspended: false,
             banner: None,
             pane_frame_color_override: None,
@@ -2869,7 +2906,7 @@ impl TerminalPane {
         self.move_jump_with_cursor(before);
         if self.banner.is_some() {
             self.grid.reset_terminal_state();
-            self.render_first_run_banner();
+            self.render_banner();
         }
         self.set_should_render(true);
     }
@@ -2906,10 +2943,14 @@ impl TerminalPane {
             self.notification_end = None;
         }
     }
-    fn render_first_run_banner(&mut self) {
+    fn render_banner(&mut self) {
         let (columns, rows) = self.logical_size();
-        let command = self.is_held.as_ref().map(|(_, _, command)| command);
-        let banner = render_first_run_banner(columns, rows, &self.style, command);
+        let banner = if let Some(app) = &self.app {
+            render_app_banner(columns, rows, &self.style, app.program())
+        } else {
+            let command = self.is_held.as_ref().map(|(_, _, command)| command);
+            render_first_run_banner(columns, rows, &self.style, command)
+        };
         self.banner = Some(banner.clone());
         self.handle_pty_bytes(banner.as_bytes().to_vec());
     }

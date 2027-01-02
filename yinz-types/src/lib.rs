@@ -2,12 +2,12 @@
 #![forbid(unsafe_code)]
 
 // Identities (`internal_ids`, `pane_id`), key, coordinate and geometry primitives, the shared
-// value types `command`, `secrets`, `tab_bar` and `units`, and the `style`, `colors` and agent
+// value types `app_pane`, `command`, `secrets`, `tab_bar` and `units`, and the `style`, `colors` and agent
 // theme models live in `yinz-core`; these re-exports keep their `yinz_types::` paths naming the
 // same items. `codex_verified_version` is exported at the `yinz_core` root by `#[macro_export]`.
 pub use yinz_core::{
-    codex_verified_version, colors, command, geometry, internal_ids, keys, kitty_placeholders,
-    pane_id, pane_size, position, secrets, style, tab_bar, units,
+    app_pane, codex_verified_version, colors, command, geometry, internal_ids, keys,
+    kitty_placeholders, pane_id, pane_size, position, secrets, style, tab_bar, units,
 };
 
 pub mod animation;

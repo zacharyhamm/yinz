@@ -3998,8 +3998,9 @@ fn floating_stack_layout_serialization_keeps_every_subject_on_the_floating_layer
         .unwrap()
         .1
         .position_and_size();
-    let (tiled, floating, _) =
-        screen.tab_panes_for_layout(tab_id, tab, true, crate::screen::LayoutPurpose::Dump);
+    let crate::screen::TabLayoutPanes {
+        tiled, floating, ..
+    } = screen.tab_panes_for_layout(tab_id, tab, true, crate::screen::LayoutPurpose::Dump);
     assert_eq!(
         tiled.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
         vec![PaneId::Terminal(TerminalId::new(9))]
@@ -4347,6 +4348,7 @@ fn warp_adopted_agent_exit_takes_precedence_over_transferred_state() {
                     command: cmd.clone(),
                     first_run: kind == "first run held",
                     exit_status: Some(3),
+                    app: None,
                 });
             let agent = AgentInfo {
                 kind: "codex".into(),
@@ -5236,6 +5238,7 @@ fn an_adopted_held_pane_restores_its_state_and_scrollback() {
                     command: cmd.clone(),
                     first_run: false,
                     exit_status: Some(17),
+                    app: None,
                 }),
                 contents: Some("RESTORED BEFORE ACK\r\n".into()),
                 ..Default::default()

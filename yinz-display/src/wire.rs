@@ -183,23 +183,24 @@ pub(crate) struct Packet {
 /// Take the next packet. None once the other end is gone. Fails with `WOULDBLOCK` if there is
 /// no packet yet.
 pub(crate) fn receive(socket: impl AsFd) -> Result<Option<Packet>, Errno> {
-    receive_up_to(64, socket)
+    match receive_up_to(64, &socket) {
+        // The other end left before it read everything. The system says so once, before what that
+        // end sent.
+        Err(Errno::CONNRESET) => receive_up_to(64, &socket),
+        received => received,
+    }
 }
 
 fn receive_up_to(longest: usize, socket: impl AsFd) -> Result<Option<Packet>, Errno> {
     let mut bytes = vec![0; longest];
     let mut space = [MaybeUninit::uninit(); FILE_SPACE];
     let mut files = RecvAncillaryBuffer::new(&mut space);
-    let received = match recvmsg(
+    let received = recvmsg(
         socket,
         &mut [IoSliceMut::new(&mut bytes)],
         &mut files,
         RecvFlags::CMSG_CLOEXEC | RecvFlags::DONTWAIT,
-    ) {
-        // It left before it read everything.
-        Err(Errno::CONNRESET) => return Ok(None),
-        received => received?,
-    };
+    )?;
     let file = files.drain().find_map(|message| match message {
         RecvAncillaryMessage::ScmRights(mut files) => files.next(),
         _ => None,

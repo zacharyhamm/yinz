@@ -130,6 +130,8 @@ struct MockOsApi {
     migration_owned: Arc<Mutex<std::collections::HashSet<TerminalId>>>,
     /// Every identity a session migration reserved, in order.
     migration_reservations: Arc<Mutex<Vec<TerminalId>>>,
+    /// The terminals that were given to apps of clients.
+    app_terminals: Arc<Mutex<Vec<TerminalId>>>,
     /// The supervisor process of each terminal whose migration address is known.
     migration_supervisors: Arc<Mutex<HashMap<TerminalId, ProcessId>>>,
     /// Terminals whose supervisor accepts a migration's attachment.
@@ -145,6 +147,7 @@ impl MockOsApi {
             terminal_source_refs: Default::default(),
             migration_owned: Default::default(),
             migration_reservations: Default::default(),
+            app_terminals: Default::default(),
             migration_supervisors: Default::default(),
             migration_reachable: Default::default(),
             supervisor_exits: Default::default(),
@@ -373,6 +376,10 @@ impl TerminalProcesses for MockOsApi {
                 ssh_options: Default::default(),
             }),
         })
+    }
+    fn give_terminal_to_app(&self, terminal_id: TerminalId) -> Result<()> {
+        self.app_terminals.lock().unwrap().push(terminal_id);
+        Ok(())
     }
     fn reserve_terminal_id(&self) -> std::result::Result<TerminalId, anyhow::Error> {
         let mut allowed = self.reservations_to_allow.lock().unwrap();
@@ -4400,6 +4407,7 @@ fn a_layout_marks_all_adopted_terminals_even_without_agent_records() {
                 command: cmd.clone(),
                 first_run: true,
                 exit_status: None,
+                app: None,
             }),
             cmd,
             agent: None,
@@ -4667,6 +4675,7 @@ fn warp_held_release_drains_final_output_before_acknowledging() {
             command: RunCommand::default(),
             first_run: false,
             exit_status: Some(0),
+            app: None,
         };
         let (ready_tx, ready_rx) = crossbeam::channel::bounded(1);
         let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
@@ -4836,6 +4845,7 @@ fn warp_revalidates_pending_restarts_before_releasing_any_pane() {
         command: RunCommand::default(),
         first_run: true,
         exit_status: None,
+        app: None,
     };
     let released = release_tab_with_held_for_warp(
         &mut pty,
@@ -4887,6 +4897,7 @@ fn launch_transaction_warp_refuses_unfinished_reservations_before_releasing_any_
                         command: RunCommand::default(),
                         first_run: true,
                         exit_status: None,
+                        app: None,
                     },
                 )])
             } else {
@@ -4960,6 +4971,7 @@ fn launch_transaction_warp_allows_finished_reservations_and_ordinary_held_panes(
                     command: RunCommand::default(),
                     first_run: false,
                     exit_status: Some(0),
+                    app: None,
                 },
             )]),
             test_warp_deadline(),
@@ -4978,6 +4990,7 @@ fn warp_adoption_failure_cleans_up_held_reservations() {
         command: RunCommand::default(),
         first_run: true,
         exit_status: None,
+        app: None,
     };
     let payload = WarpedTab {
         tiled_panes: vec![
@@ -6486,6 +6499,7 @@ fn held_migration_pane(command: &str) -> WarpedPane {
             },
             first_run: true,
             exit_status: None,
+            app: None,
         }),
         ..Default::default()
     }
@@ -6822,6 +6836,7 @@ fn warp_partial_tab_adoption_returns_buffered_output_and_rollback_prepends_it_on
                     command: RunCommand::default(),
                     first_run: true,
                     exit_status: None,
+                    app: None,
                 }),
                 control_socket: "/invalid-held.sock".into(),
                 ..Default::default()
@@ -7003,6 +7018,7 @@ fn held_scrollback_editor(dump: &std::path::Path) -> WarpedPane {
             command: scrollback_editor_command(dump),
             first_run: true,
             exit_status: None,
+            app: None,
         }),
         ..Default::default()
     }
@@ -8065,4 +8081,67 @@ fn a_cancelled_warp_claim_cannot_relaunch_the_transferred_command() {
     assert!(pty.adopted_tabs.contains_key("replacement"));
     assert!(drain_screen(&screen_rx).is_empty());
     assert!(pty.pending_terminal_spawns.is_empty());
+}
+
+/// The screen hears either way, so an app without a pane does not wait for one.
+#[test]
+fn app_pane_gets_a_terminal_without_a_process() {
+    use yinz_types::app_pane::AppPaneId;
+    let app = AppPaneId::new(7);
+    for fail in [false, true] {
+        let mock = MockOsApi::new();
+        *mock.fail_reservations.lock().unwrap() = fail;
+        let (mut pty, _plugins, screen) = make_pty_with_screen_receiver(mock.clone());
+        let (to_pty, pty_rx) = channels::unbounded();
+        let to_pty = SenderWithContext::new(to_pty);
+        let mut bus = Bus::new(
+            vec![pty_rx],
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            pty.bus.os_input.take(),
+        );
+        bus.senders = pty.bus.senders.clone();
+        pty.bus = bus;
+        let thread = std::thread::spawn(move || pty_thread_main(pty, Box::default()).unwrap());
+        to_pty.send(PtyInstruction::ReserveAppPane(app)).unwrap();
+        let (event, _) = screen
+            .recv_timeout(yinz_test_support::default_timeout())
+            .unwrap();
+        let ScreenInstruction::AppPaneReserved(named, terminal) = event else {
+            panic!("the screen heard something else");
+        };
+        assert_eq!(named, app);
+        assert_eq!(terminal.is_none(), fail);
+        assert_eq!(
+            *mock.app_terminals.lock().unwrap(),
+            terminal.into_iter().collect::<Vec<_>>()
+        );
+        to_pty.send(PtyInstruction::Exit).unwrap();
+        thread.join().unwrap();
+        assert!(mock.rerun_commands().is_empty());
+    }
+}
+
+/// An updated server gives the same terminal back to the app instead of holding a command in it.
+#[test]
+fn app_pane_keeps_its_terminal_in_a_session_update() {
+    use yinz_types::app_pane::{AppPane, AppPaneId};
+    let mock = MockOsApi::new();
+    let (mut pty, _plugins, _screen) = make_pty_with_screen_receiver(mock.clone());
+    let mut app = held_migration_pane("");
+    app.held.as_mut().unwrap().app = Some(AppPane::new(AppPaneId::new(7), "editor"));
+    let payload = WarpedTab {
+        tiled_panes: vec![app, held_migration_pane("sh")],
+        ..Default::default()
+    };
+    let adopted = pty.adopt_tab(&payload).unwrap();
+    assert_eq!(
+        *mock.app_terminals.lock().unwrap(),
+        [adopted.tiled[0].terminal_id]
+    );
+    assert!(mock.rerun_commands().is_empty());
 }

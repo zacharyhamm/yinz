@@ -156,10 +156,6 @@ fn observed(event: &Observed) {
         },
         #[cfg(target_os = "linux")]
         Observed::DetachedApp(event) => detached_app(event),
-        #[cfg(target_os = "linux")]
-        Observed::AppsWithoutPane(apps) => {
-            serde_json::json!({ "event": "apps-without-pane", "apps": apps })
-        },
     };
     report(line);
 }
@@ -181,22 +177,17 @@ fn detached_app(event: &fx::AppEvent) -> serde_json::Value {
     serde_json::json!({ "event": what, "app": app.as_str() })
 }
 
-/// The request for an app outside any pane that a stdin line makes, if it is one.
+/// The app that a stdin line starts, if it does.
 #[cfg(target_os = "linux")]
 fn app_request(kind: &str, value: &str) -> Option<fx::AppRequest> {
-    Some(match kind {
-        "app-start" => {
-            let args: Vec<String> = serde_json::from_str(value).ok()?;
-            let mut args = args.into_iter().map(OsString::from);
-            fx::AppRequest::Start(args.next()?, args.collect())
-        },
-        "app-opened" => fx::AppRequest::Opened(fx::AppId::parse(value)?),
-        "app-close" => fx::AppRequest::Close(fx::AppId::parse(value)?),
-        "app-panes" => {
-            let apps = value.split(',').filter(|app| !app.is_empty());
-            fx::AppRequest::Panes(apps.map(fx::AppId::parse).collect::<Option<_>>()?)
-        },
-        _ => return None,
+    if kind != "app-start" {
+        return None;
+    }
+    let args: Vec<String> = serde_json::from_str(value).ok()?;
+    let mut args = args.into_iter().map(OsString::from);
+    Some(fx::AppRequest {
+        program: args.next()?,
+        args: args.collect(),
     })
 }
 
@@ -406,9 +397,11 @@ fn source(args: &[OsString]) -> anyhow::Result<i32> {
         hooks: (!desktop()).then(remote_hooks),
     };
     if let Some(host) = host {
-        anyhow::ensure!(!desktop(), "a remote source window runs surface-free");
         let settings = remote_settings(transport);
         let reattach = remote_reattach(&paths, host.clone(), settings.clone());
+        if desktop() {
+            return remote_desktop_source(paths, host, session, settings, reattach);
+        }
         let participant = fx::NativeParticipant::attach_remote(
             paths, &host, &session, reattach, settings, options,
         )?;
@@ -443,6 +436,39 @@ fn watch(
         }
         std::thread::park_timeout(Duration::from_millis(20));
     }
+}
+
+/// The window of `yinz terminal --remote`. Its exec is not the seam, so no case updates it.
+fn remote_desktop_source(
+    paths: RuntimePaths,
+    host: String,
+    session: String,
+    settings: RemoteSettings,
+    reattach: Reattach,
+) -> anyhow::Result<i32> {
+    let args = yinz_cli::args::TerminalArgs {
+        session_name: Some(session.clone()),
+        ..Default::default()
+    };
+    let first = reattach.clone();
+    report(serde_json::json!({ "event": "attached", "pid": pid(), "remote": host }));
+    yinz_native_terminal::run_remote(
+        Arc::new(paths),
+        args,
+        Default::default(),
+        host,
+        Box::new(move |cancelled, _| {
+            let deadline = Instant::now() + remote_sessions::CONNECT_BUDGET;
+            first(&session, cancelled, deadline)
+        }),
+        reattach,
+        remote_hooks(),
+        Some(yinz_native_terminal::RemoteUpdates {
+            settings: Arc::new(OnceLock::from(settings)),
+        }),
+    )?;
+    report(serde_json::json!({ "event": "stopped", "status": 0 }));
+    Ok(0)
 }
 
 fn desktop_source(

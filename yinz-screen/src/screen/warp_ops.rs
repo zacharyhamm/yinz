@@ -254,6 +254,10 @@ impl Screen {
     ) -> bool {
         for tab in self.core.tabs.values_mut() {
             if let Some(terminal) = tab.get_terminal_mut(id) {
+                if let Some(app) = &held.app {
+                    terminal.set_app(app.clone());
+                    return true;
+                }
                 // Reinstating a held snapshot preserves its agent identity across the hold.
                 let agent = terminal.agent_info().cloned();
                 terminal.hold(held.exit_status, held.first_run, held.command.clone());
@@ -521,6 +525,12 @@ impl Screen {
         // stays exactly where it was.
         match self.check_tab_can_be_warped(tab_id, client_id) {
             Ok((tab_index, terminal_ids, mut prepared)) => {
+                // A session update takes them along, so the shared check does not refuse them.
+                let panes = terminal_ids.iter().map(|id| PaneId::Terminal(*id));
+                if let Err(reason) = self.refuse_app_panes(panes) {
+                    let _ = response_channel.send(Err(reason));
+                    return Ok(());
+                }
                 prepared.supports_metadata = supports_metadata;
                 if !supports_metadata && self.has_pane_metadata(&prepared.slots) {
                     let _ = response_channel
@@ -1004,6 +1014,7 @@ impl Screen {
             .find(|(_, tab)| tab.get_pane_with_id(pane_id).is_some())
             .ok_or_else(|| format!("there is no pane {pane_id:?} in this session"))?;
         let ids = tab.warp_pane_ids(Some(pane_id))?;
+        self.refuse_app_panes(ids.iter().copied())?;
         if ids.iter().any(|id| {
             tab.get_pane_with_id(*id)
                 .is_some_and(|p| p.tooltip_owner().is_some() || tab.owned_tooltip_slot(p).is_some())
@@ -1335,8 +1346,12 @@ impl Screen {
         // serialized now would be missing whatever arrives between here and the
         // release. They are read again in `take_released_tab_for_warp`, by which
         // time the screen has stopped changing.
-        let (tiled, floating, hide_floating_panes) =
-            self.tab_panes_for_layout(tab_index, tab, false, LayoutPurpose::Warp);
+        let super::TabLayoutPanes {
+            tiled,
+            floating,
+            hide_floating_panes,
+            ..
+        } = self.tab_panes_for_layout(tab_index, tab, false, LayoutPurpose::Warp);
         if transfer_ids.is_empty() && tiled.is_empty() && floating.is_empty() {
             return Err("this tab has no panes to move".into());
         }

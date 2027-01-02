@@ -1221,12 +1221,18 @@ fn forwarded_window_round_trips_input_host_replies_resize_and_effects() {
                 && log.caught_up()
         },
     );
+    // A remote session can have panes for the apps of this computer.
+    let apps = if cfg!(target_os = "linux") {
+        caps::PANE_HEADERS | caps::APP_PANES
+    } else {
+        0
+    };
     {
         let log = relay.log.lock();
         assert_forwarded_opening(log.opening.as_ref().unwrap(), opening, true);
         assert_portable_offer(
             log.offer.as_ref().unwrap(),
-            caps::CTRL_WHEEL_TEXT_SIZE
+            apps | caps::CTRL_WHEEL_TEXT_SIZE
                 | caps::PANE_GRIDS
                 | caps::COMPACT_TAB_BAR
                 | caps::PANE_TEXT_SCALES

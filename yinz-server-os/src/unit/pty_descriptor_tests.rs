@@ -34,6 +34,36 @@ fn reserved_transport_backpressures_input_until_registration_and_fails_after_clo
     assert!(backend.write_to_tty_stdin(terminal, input).is_err());
 }
 
+/// Nothing can start in it, and what is typed there is not kept for a program.
+#[test]
+fn app_pane_terminal_discards_input_and_never_gets_a_process() {
+    let backend = UnixPtyBackend::with_termios(None).unwrap();
+    let terminal = TerminalId::new(0);
+    assert!(backend.give_terminal_to_app(terminal).is_err(), "unknown");
+    backend.reserve_terminal_id(terminal).unwrap();
+    backend.give_terminal_to_app(terminal).unwrap();
+    assert!(backend.give_terminal_to_app(terminal).is_err(), "given");
+    let input = b"rm -rf /\r";
+    assert_eq!(
+        backend.write_to_tty_stdin(terminal, input).unwrap(),
+        input.len()
+    );
+    backend.tcdrain(terminal).unwrap();
+
+    assert!(backend.reserve_terminal_id(terminal).is_err());
+    assert!(backend.reserve_terminal_id_for_migration(terminal).is_err());
+    assert!(backend.reset_terminal_id(terminal).is_err());
+    assert_eq!(
+        backend.write_to_tty_stdin(terminal, input).unwrap(),
+        input.len(),
+        "a rerun changed nothing"
+    );
+
+    backend.clear_terminal_id(terminal).unwrap();
+    assert!(backend.write_to_tty_stdin(terminal, input).is_err());
+    backend.reserve_terminal_id(terminal).unwrap();
+}
+
 #[test]
 fn local_transport_and_inflight_writes_survive_reader_teardown() {
     let (socket, mut peer) = UnixStream::pair().unwrap();

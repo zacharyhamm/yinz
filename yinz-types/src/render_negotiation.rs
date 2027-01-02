@@ -58,6 +58,9 @@ pub const PANE_HEADERS: u32 = 1 << 21;
 /// The server scrolls by `mouse::MouseEvent::wheel_lines`. An older server would scroll three lines
 /// for any count. It marks no frame content.
 pub const WHEEL_LINES: u32 = 1 << 22;
+/// The server accepts `ClientToServerMsg::AppPane` from a native window, and answers in each frame
+/// with `structured_render::FrameView::app_panes`. Needs frame version 4.
+pub const APP_PANES: u32 = 1 << 23;
 pub const INLINE: u32 = 1;
 pub const SHARED: u32 = 2;
 /// Portable Kitty images split into ACK-paced transfer chunks. Selected only with Kitty,
@@ -86,7 +89,8 @@ const READABLE: u32 = PRODUCED
     | QUIC_ZSTD
     | NAVIGATION
     | CTRL_WHEEL_TEXT_SIZE
-    | PANE_HEADERS;
+    | PANE_HEADERS
+    | APP_PANES;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaProof {
@@ -191,7 +195,7 @@ impl Offer {
             features &= !SCROLL;
         }
         if features & GEOMETRY == 0 || version < 4 {
-            features &= !(PANE_ASSOCIATIONS | PANE_GRIDS | PANE_HEADERS);
+            features &= !(PANE_ASSOCIATIONS | PANE_GRIDS | PANE_HEADERS | APP_PANES);
         }
         if version < 4 {
             features &= !INPUT_ACKS;

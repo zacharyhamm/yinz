@@ -171,6 +171,8 @@ impl ScreenInstruction {
             | Self::QuicStats(..)
             | Self::PointerLeft(..)
             | Self::WindowVisibility(..)
+            | Self::AppPane(..)
+            | Self::AppPaneReserved(..)
             | Self::TerminalBackgroundColor(..)
             | Self::TerminalForegroundColor(..)
             | Self::TerminalColorRegisters(..)
@@ -369,7 +371,9 @@ impl PtyInstruction {
     pub fn delivery(&self) -> Delivery {
         match self {
             // A failed handoff must let the spawn worker tear down its terminals.
-            Self::SessionMigration(..) | Self::SpawnResolved(..) => Delivery::Required,
+            Self::SessionMigration(..) | Self::SpawnResolved(..) | Self::ReserveAppPane(..) => {
+                Delivery::Required
+            },
             Self::ManagedTerminalPlaced { .. }
             | Self::StartAgentReservation { .. }
             | Self::WarpReplayFinished(..)

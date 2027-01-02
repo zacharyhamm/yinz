@@ -68,7 +68,7 @@ fn saved_session_leaves_an_exited_agent_behind() {
 #[test]
 fn warp_manifest_gains_no_record_for_a_live_agent() {
     let screen = screen_with_agent("Busy");
-    let (tiled, _, _) = screen.tab_panes_for_layout(
+    let crate::screen::TabLayoutPanes { tiled, .. } = screen.tab_panes_for_layout(
         TAB,
         &screen.core.tabs[&TAB],
         false,

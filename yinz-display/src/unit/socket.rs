@@ -205,9 +205,10 @@ fn an_app_outside_any_pane_has_a_private_record() {
     assert_eq!(files(&path), [] as [&str; 0]);
 }
 
-/// Everything that a killed process can leave, at any point of its start and its end.
+/// Everything that a killed process can leave, at any point of its start and its end. The app's pane
+/// can still be there, so the record stays until someone knows that it is not.
 #[test]
-fn nothing_of_an_ended_app_stays() {
+fn only_the_record_of_an_ended_app_stays() {
     let (_root, path) = directory();
     let record = record(None);
     let others = [record.app.record(), record.app.display()];
@@ -229,11 +230,33 @@ fn nothing_of_an_ended_app_stays() {
         };
         leave();
         assert!(open(&path).connect(record.app.as_str()).unwrap().is_none());
-        assert_eq!(files(&path), [UNFINISHED_RECORD], "{left:?}");
+        let kept: Vec<_> = others[..1].iter().filter(|_| left[1]).collect();
+        let unfinished = UNFINISHED_RECORD.to_owned();
+        let expected: Vec<_> = [&unfinished].into_iter().chain(kept.clone()).collect();
+        assert_eq!(
+            files(&path).iter().collect::<Vec<_>>(),
+            expected,
+            "{left:?}"
+        );
         leave();
         open(&path).sweep().unwrap();
+        assert_eq!(files(&path).iter().collect::<Vec<_>>(), kept, "{left:?}");
+        open(&path).forget(&record.app).unwrap();
         assert_eq!(files(&path), [] as [&str; 0], "{left:?}");
     }
+}
+
+#[test]
+fn an_app_with_a_pane_keeps_its_record() {
+    let (_root, path) = directory();
+    let record = record(None);
+    let (windows, listener, _) = open(&path).host(&record).unwrap();
+    let keeps = windows.keeps_record();
+    keeps.set(true);
+    assert!(open(&path).forget(&record.app).is_err(), "it runs");
+    drop((windows, listener));
+    assert_eq!(files(&path), [record.app.record()]);
+    assert_eq!(open(&path).records_of(&record.owner).unwrap(), [record]);
 }
 
 #[test]

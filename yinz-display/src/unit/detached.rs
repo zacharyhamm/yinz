@@ -180,6 +180,15 @@ impl Computer {
         started.ends();
         assert_eq!(self.files(), [] as [PathBuf; 0]);
     }
+
+    /// The app ended by itself, and its session can still have a pane for it. A window that has
+    /// closed the pane removes the rest.
+    fn assert_leaves_record(&self, started: &Started, window: &Window) {
+        started.ends();
+        assert_eq!(self.files(), [self.sockets.join(started.id.record())]);
+        window.apps.forget(&started.id);
+        wait("the record to go", || self.files().is_empty().then_some(()));
+    }
 }
 
 impl Window {
@@ -323,9 +332,10 @@ fn an_app_ends_with_its_killed_process() {
     let app = computer.start(&mut window, "frames");
     kill_process(app.process, Signal::KILL).unwrap();
     window.loses(&app);
-    computer.assert_gone(&app);
+    computer.assert_leaves_record(&app, &window);
 
-    // Without a window, the next one removes what is left, of whatever session it is.
+    // Without a window, the next one removes the sockets, of whatever session it is. Only one of the
+    // app's session hears of it.
     let app = computer.start(&mut window, "frames");
     window.close();
     kill_process(app.process, Signal::KILL).unwrap();
@@ -333,12 +343,14 @@ fn an_app_ends_with_its_killed_process() {
     // the files of an app that answers.
     app.ends();
     assert_eq!(computer.files().len(), 3);
-    let next = computer.window(owner(Some("host"), "other"));
-    wait("the files to go", || {
-        computer.files().is_empty().then_some(())
+    let other = computer.window(owner(Some("host"), "other"));
+    wait("the sockets to go", || {
+        (computer.files().len() == 1).then_some(())
     });
-    assert!(!next.has_heard(&Event::Ended(app.id.clone())));
-    computer.assert_gone(&app);
+    let next = computer.window(owner(None, "main"));
+    next.loses(&app);
+    assert!(!other.has_heard(&Event::Ended(app.id.clone())));
+    computer.assert_leaves_record(&app, &next);
 }
 
 /// A second window must not think that the app lost its pane while the first one opens it.
@@ -427,7 +439,7 @@ fn an_app_ends_with_the_desktop() {
     assert!(runs(app.process), "the desktop only said something");
     drop(desktop);
     window.loses(&app);
-    computer.assert_gone(&app);
+    computer.assert_leaves_record(&app, &window);
 }
 
 /// The libraries of a window leave its connection to the desktop open for programs that it starts.

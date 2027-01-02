@@ -142,6 +142,11 @@ pub trait TerminalProcesses: Send + Sync {
             "this backend does not support reserving terminal IDs"
         ))
     }
+    /// Give a reserved identity to an app of a client. Nothing can start in it any more, and what
+    /// is written to it is dropped.
+    fn give_terminal_to_app(&self, _terminal_id: TerminalId) -> Result<()> {
+        Err(anyhow!("this backend does not support panes for apps"))
+    }
     /// Terminate the process with process ID `pid`. (SIGHUP)
     fn kill(&self, pid: ProcessId) -> Result<()>;
     /// Terminate the process with process ID `pid`. (SIGKILL)

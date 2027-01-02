@@ -36,6 +36,7 @@ pub use navigation::*;
 const RECORD_KIND_NAVIGATION: u8 = 17;
 const RECORD_KIND_INPUT_ACK: u8 = 16;
 const RECORD_KIND_PANE_HEADERS: u8 = 18;
+const RECORD_KIND_APP_PANES: u8 = 19;
 const TRANSFER_CHUNK_HEADER_LEN: usize = 24;
 
 const GEOMETRY_HEADER_LEN: usize = 8;
@@ -1327,6 +1328,106 @@ impl PaneAssociation {
     }
 }
 
+/// Where the session has the pane of an app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppPanePlace {
+    /// The pane is in this frame, at this index of its geometry.
+    Visible {
+        pane: u16,
+        terminal: crate::internal_ids::TerminalId,
+    },
+    /// The session has the pane, but this frame does not show it.
+    Hidden {
+        terminal: crate::internal_ids::TerminalId,
+    },
+    /// No tab has a pane for the app.
+    Missing,
+}
+
+/// The session's answer to the newest `AppPaneRequest::Find` of this window. An app that it asked
+/// about and that is not listed has a pane that is still on its way.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AppPanes {
+    /// The number of the question that the session had handled when it composed the frame.
+    pub question: u64,
+    pub apps: std::collections::BTreeMap<crate::app_pane::AppPaneId, AppPanePlace>,
+}
+
+impl AppPanes {
+    const ENTRY_LEN: usize = 16;
+    const VISIBLE: u8 = 0;
+    const HIDDEN: u8 = 1;
+    const MISSING: u8 = 2;
+
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.question.to_le_bytes());
+        for (app, place) in &self.apps {
+            let (kind, pane, terminal) = match place {
+                AppPanePlace::Visible { pane, terminal } => (Self::VISIBLE, *pane, terminal.get()),
+                AppPanePlace::Hidden { terminal } => (Self::HIDDEN, 0, terminal.get()),
+                AppPanePlace::Missing => (Self::MISSING, 0, 0),
+            };
+            out.extend_from_slice(&app.get().to_le_bytes());
+            out.extend_from_slice(&[kind, 0]);
+            out.extend_from_slice(&pane.to_le_bytes());
+            put_u32(out, terminal);
+        }
+    }
+
+    fn decode(payload: &[u8]) -> Option<Self> {
+        let (question, entries) = payload.split_first_chunk::<8>()?;
+        let (entries, []) = entries.as_chunks::<{ Self::ENTRY_LEN }>() else {
+            return None;
+        };
+        if entries.len() > crate::app_pane::MAX_APPS {
+            return None;
+        }
+        let mut apps = std::collections::BTreeMap::new();
+        let mut shown = std::collections::BTreeSet::new();
+        for entry in entries {
+            let app = u64::from_le_bytes(entry[..8].try_into().ok()?);
+            let app = crate::app_pane::AppPaneId::new(app);
+            let pane = u16::from_le_bytes(entry[10..12].try_into().ok()?);
+            let terminal = take_u32(entry, 12)?;
+            let place = match (entry[8], entry[9], pane, terminal) {
+                (Self::VISIBLE, 0, pane, terminal) if shown.insert(pane) => AppPanePlace::Visible {
+                    pane,
+                    terminal: crate::internal_ids::TerminalId::new(terminal),
+                },
+                (Self::HIDDEN, 0, 0, terminal) => AppPanePlace::Hidden {
+                    terminal: crate::internal_ids::TerminalId::new(terminal),
+                },
+                (Self::MISSING, 0, 0, 0) => AppPanePlace::Missing,
+                _ => return None,
+            };
+            if apps.last_key_value().is_some_and(|(last, _)| app <= *last) {
+                return None;
+            }
+            apps.insert(app, place);
+        }
+        Some(Self {
+            question: u64::from_le_bytes(*question),
+            apps,
+        })
+    }
+
+    /// The apps whose panes this frame shows, with the panes' indices in its geometry.
+    pub fn visible(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            crate::app_pane::AppPaneId,
+            u16,
+            crate::internal_ids::TerminalId,
+        ),
+    > + '_ {
+        self.apps.iter().filter_map(|(app, place)| match place {
+            AppPanePlace::Visible { pane, terminal } => Some((*app, *pane, *terminal)),
+            AppPanePlace::Hidden { .. } | AppPanePlace::Missing => None,
+        })
+    }
+}
+
 /// The entries of a pane header record: at least one geometry index, in ascending order.
 fn decode_pane_headers(payload: &[u8]) -> Option<Vec<u16>> {
     let (entries, []) = payload.as_chunks::<2>() else {
@@ -1620,6 +1721,14 @@ impl FrameBuilder {
         });
     }
 
+    /// Say where the panes of the apps are that this client asked about. Only for a client that
+    /// agreed to `render_negotiation::APP_PANES`.
+    pub fn push_app_panes(&mut self, panes: &AppPanes) {
+        self.push_record(RECORD_KIND_APP_PANES, GRAPHICS_MEDIUM_INLINE, |out| {
+            panes.encode(out)
+        });
+    }
+
     /// Say that the server has finished with the first `count` inputs of this connection. Only
     /// for a client that agreed to `render_negotiation::INPUT_ACKS`.
     pub fn push_input_ack(&mut self, count: u64) {
@@ -1703,6 +1812,8 @@ pub struct FrameView<'a> {
     pub navigation: Option<Navigation>,
     associations: Vec<PaneAssociation>,
     headers: Vec<u16>,
+    /// The panes of the apps that this client asked about. None before its first question.
+    pub app_panes: Option<AppPanes>,
 }
 
 /// Sequence of an already serialized frame, without decoding its variable-sized sections.
@@ -1794,6 +1905,7 @@ pub fn decode(buffer: &[u8]) -> Result<FrameView<'_>, DecodeError> {
     let mut navigation = None;
     let mut associations = None;
     let mut headers = None;
+    let mut app_panes = None;
     while at < graphics_end {
         let header_end = at
             .checked_add(GRAPHICS_RECORD_HEADER_LEN)
@@ -1851,6 +1963,11 @@ pub fn decode(buffer: &[u8]) -> Result<FrameView<'_>, DecodeError> {
                 return Err(DecodeError::BadGraphicsRecord);
             }
             headers = Some(decode_pane_headers(payload).ok_or(DecodeError::BadGraphicsRecord)?);
+        } else if buffer[at] == RECORD_KIND_APP_PANES {
+            if version < 4 || app_panes.is_some() || buffer[at + 1] != GRAPHICS_MEDIUM_INLINE {
+                return Err(DecodeError::BadGraphicsRecord);
+            }
+            app_panes = Some(AppPanes::decode(payload).ok_or(DecodeError::BadGraphicsRecord)?);
         } else if !record_is_decodable(version, buffer[at], buffer[at + 1], payload) {
             return Err(DecodeError::BadGraphicsRecord);
         }
@@ -1890,6 +2007,7 @@ pub fn decode(buffer: &[u8]) -> Result<FrameView<'_>, DecodeError> {
         navigation: navigation.flatten(),
         associations: associations.unwrap_or_default(),
         headers: headers.unwrap_or_default(),
+        app_panes,
     };
     let mut clusters: Option<ClusterRecord> = None;
     let mut at = cells_offset;
@@ -1925,6 +2043,16 @@ pub fn decode(buffer: &[u8]) -> Result<FrameView<'_>, DecodeError> {
         && !view
             .geometry()
             .is_some_and(|g| usize::from(*last) < g.panes.len())
+    {
+        return Err(DecodeError::BadGraphicsRecord);
+    }
+    if let Some(last) = view
+        .app_panes
+        .as_ref()
+        .and_then(|panes| panes.visible().map(|(_, pane, _)| pane).max())
+        && !view
+            .geometry()
+            .is_some_and(|g| usize::from(last) < g.panes.len())
     {
         return Err(DecodeError::BadGraphicsRecord);
     }

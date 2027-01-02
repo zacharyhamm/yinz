@@ -796,6 +796,7 @@ done
             snapshot: snapshot.clone(),
             forward_agent_reports: false,
             destination_pane_metadata: true,
+            destination_app_panes: true,
         },
     );
     let frozen: SessionMigrationInventory =

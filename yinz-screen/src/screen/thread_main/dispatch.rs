@@ -1040,6 +1040,12 @@ pub(super) fn dispatch(
         ScreenInstruction::WindowVisibility(client, visible) => {
             screen.set_window_visibility(client, visible);
         },
+        ScreenInstruction::AppPane(client, request) => {
+            screen.app_pane_request(client, request, &mut state.pending)?;
+        },
+        ScreenInstruction::AppPaneReserved(app, terminal) => {
+            screen.app_pane_reserved(app, terminal, &mut state.pending)?;
+        },
         ScreenInstruction::PaneTextSize(client, choice) => {
             screen.choose_pane_text_size(client, choice)?;
         },

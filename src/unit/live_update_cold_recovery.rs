@@ -424,6 +424,7 @@ fn held_payload() -> yinz_types::data::WarpedPane {
             command: Default::default(),
             first_run: false,
             exit_status: Some(0),
+            app: None,
         }),
         ..Default::default()
     }

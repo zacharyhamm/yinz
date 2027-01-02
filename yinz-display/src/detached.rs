@@ -85,10 +85,11 @@ impl Launcher {
         // This side would otherwise keep the process's end open.
         drop(command);
         let errors = child.stderr.take();
-        let greeting = greeting(&socket);
+        // It ends at once, whatever becomes of the app, and would be a zombie until then.
         if let Err(error) = child.wait() {
             log::warn!("could not wait for an app to detach: {error}");
         }
+        let greeting = greeting(&socket);
         if let Some(greeting) = greeting? {
             let Record { app, program, .. } = record;
             log::info!("{program} runs outside any pane as {app}");

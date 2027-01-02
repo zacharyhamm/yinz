@@ -346,6 +346,7 @@ fn local_session_remote_pane_update_and_rollback_keep_pid_and_output() {
             snapshot: path.clone(),
             forward_agent_reports: false,
             destination_pane_metadata: false,
+            destination_app_panes: false,
         },
     );
     remote_exec(&["kill", "-USR1", &pid]);
@@ -429,6 +430,7 @@ fn ssh_client_remote_session_update_keeps_terminal_and_reconnects() {
             snapshot: path.clone(),
             forward_agent_reports: false,
             destination_pane_metadata: false,
+            destination_app_panes: false,
         },
     );
     remote_exec(&["kill", "-USR1", &pid]);

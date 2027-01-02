@@ -482,12 +482,21 @@ impl Restart {
 
     /// A headless update whose window reaches the session through a QUIC tunnel.
     pub(super) fn start_remote(holds: &str) -> Self {
+        Self::start_remote_on("headless", holds, |_: &mut Command| {})
+    }
+
+    /// [`Self::start_remote`] on a `surface`, with `environment` as for [`Self::start_on`].
+    pub(super) fn start_remote_on(
+        surface: &'static str,
+        holds: &str,
+        environment: impl Fn(&mut Command) + 'static,
+    ) -> Self {
         let mut restart = Self::staged(
-            "headless",
+            surface,
             ReleaseChannel::Prerelease,
             Stage::Release(&shim_binary()),
             |_| {},
-            |_: &mut Command| {},
+            environment,
         );
         restart.remote = Some(StubHost::new(&restart.fixture.command(), "127.0.0.1"));
         restart.attach_source(holds, 0);
@@ -940,10 +949,18 @@ fn native_restart_replaces_the_window_through_a_real_exec() {
 }
 
 impl Restart {
+    pub(super) fn is_remote(&self) -> bool {
+        self.remote.is_some()
+    }
+
+    /// The tunnel helpers of this computer that run now.
+    pub(super) fn helpers(&self) -> Vec<nix::unistd::Pid> {
+        StubHost::local_ends(&self.fixture.root.socket_dir().join("client"))
+    }
+
     /// The window's one tunnel helper. Nothing else may serve it, such as an `ssh -L`.
-    fn helper(&self) -> nix::unistd::Pid {
-        let sockets = self.fixture.root.socket_dir().join("client");
-        let ends = StubHost::local_ends(&sockets);
+    pub(super) fn helper(&self) -> nix::unistd::Pid {
+        let ends = self.helpers();
         assert_eq!(ends.len(), 1, "the window has one forward: {ends:?}");
         ends[0]
     }

@@ -74,7 +74,7 @@ pub(super) fn list_clients_metadata(
     completion_tx: Option<NotificationEnd>,
 ) -> Result<()> {
     let err_context = || "Failed to dump layout".to_string();
-    let session_layout_metadata = screen.get_layout_metadata(default_shell, None);
+    let session_layout_metadata = screen.client_list_metadata(default_shell);
     screen
         .core
         .bus

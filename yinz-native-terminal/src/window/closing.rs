@@ -75,6 +75,8 @@ impl App {
 
     /// A queued exit or protocol error ends this attachment, even if another can take over.
     pub(super) fn finish_server_end(&mut self, ended: Result<ExitReason>) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        self.close_apps_of_ended_session(&ended);
         if self.resume_after_disconnect(Some(&ended)) {
             return Ok(());
         }

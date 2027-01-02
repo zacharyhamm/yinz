@@ -1346,6 +1346,7 @@ impl Screen {
             .iter()
             .any(|(client, state)| {
                 output.pane_grids_differ(*client, state)
+                    || state.owes_app_panes()
                     || output.has_pending_kitty_cancels(*client, state)
                     || self
                         .core
@@ -1385,7 +1386,8 @@ impl Screen {
                 let state = &self.core.native_render_clients[&client];
                 changed = self.navigation_frame(client, state) != state.navigation
                     || self.unforwarded_osc7(client).is_some()
-                    || self.owes_input_ack(client);
+                    || self.owes_input_ack(client)
+                    || state.owes_app_panes();
             }
             let size = self.core.client_sizes.get(&client).copied();
             let presentation = self.core.client_presentations.get(&client).map(|(_, p)| *p);

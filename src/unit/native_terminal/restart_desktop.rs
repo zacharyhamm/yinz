@@ -2,8 +2,8 @@
 //! An independent desktop client reads each new OSC 52 copy.
 //!
 //! `pane_app_follows_a_real_window` and `pane_app_stays_in_the_focused_window` show apps that
-//! `yinz open` runs in panes (#1393). `detached_app_ends_with_a_real_desktop_*` start one outside any
-//! pane and end the desktop (#1664).
+//! `yinz open` runs in panes (#1393). `detached_app_ends_with_a_real_desktop_*` start one in a process
+//! of its own and end the desktop (#1664). `app_pane_is_drawn_*` show such an app in its pane (#1665).
 //!
 //! S1 is the source update (#259), on a rootful Xwayland. The window's installation starts
 //! unprepared ([`Stage::Source`]): the coordinator streams it the stripped, marked real `yinz`
@@ -38,6 +38,24 @@ struct Case {
 impl Case {
     fn start(label: &str, backend: Backend, stage: Stage<'_>) -> Self {
         Self::configured(label, backend, stage, "")
+    }
+
+    /// A Wayland window of a session on an SSH host, which is this machine again.
+    fn remote(label: &str) -> Self {
+        let desktop = Desktop::sway(label);
+        let runtime = desktop.runtime.clone();
+        let socket = desktop.socket_name.clone();
+        let restart = Restart::start_remote_on("desktop", "", move |command| {
+            command
+                .env("XDG_RUNTIME_DIR", &runtime)
+                .env("LIBGL_ALWAYS_SOFTWARE", "1")
+                .env("WAYLAND_DISPLAY", &socket);
+        });
+        Self {
+            desktop,
+            backend: Backend::Wayland,
+            restart,
+        }
     }
 
     /// [`Self::start`] with more lines in Yinz's configuration.
@@ -477,7 +495,7 @@ fn detached_app_ends_with(backend: Backend) {
     );
     let ended = case.restart.spawn("ended", Command::new("/usr/bin/true"));
     let mut window = std::mem::replace(&mut case.restart.source, ended);
-    let app = DetachedApp::open(&case.restart, &mut window);
+    let app = DetachedApp::open(&case.restart.fixture, &mut window);
     case.restart.coordinate(None, false);
     window.event("promoted");
     app.is_found(&window, Some("promoted"));
@@ -491,7 +509,7 @@ fn detached_app_ends_with(backend: Backend) {
     drop(next);
     app.assert_runs();
     case.desktop.end();
-    app.assert_gone();
+    app.assert_leaves_its_record();
 }
 
 #[test]
@@ -591,6 +609,28 @@ impl Case {
         self.until_screen(what, |shown| shown.is_none().then_some(()));
     }
 
+    /// A floating pane covers one rectangle of the app, which is at `first`.
+    fn covers_with_a_float(&self, first: OnScreen) {
+        let float = ["new-pane", "--floating", "--width", "20", "--height", "6"];
+        let place = ["--x", "60", "--y", "10", "--", "sleep", "600"];
+        self.action(&[&float[..], &place].concat());
+        self.until_screen("the floating pane", |screen| {
+            screen.filter(|screen| !screen.whole() && screen.bounds == first.bounds)
+        });
+        self.action(&["toggle-floating-panes"]);
+        self.whole_app("no floating pane", |screen| screen == first);
+    }
+
+    /// A pane beside the app takes half of its space, and then the user looks at another tab.
+    fn splits_and_leaves_the_tab(&self, first: OnScreen) {
+        self.action(&["new-pane", "--direction", "right", "--", "sleep", "600"]);
+        self.whole_app("the split", |screen| screen.size().0 < first.size().0);
+        self.action(&["new-tab"]);
+        self.no_app("another tab");
+        self.action(&["go-to-tab", "1"]);
+        self.whole_app("its tab again", |_| true);
+    }
+
     fn action(&self, action: &[&str]) {
         let session = ["--session", SESSION, "action"];
         self.restart
@@ -640,15 +680,7 @@ fn pane_app_is_drawn_in_its_pane() {
     case.whole_app("the first size", |screen| screen == first);
     assert!(small.size().0 < first.size().0);
 
-    // A floating pane covers one rectangle of it.
-    let float = ["new-pane", "--floating", "--width", "20", "--height", "6"];
-    let place = ["--x", "60", "--y", "10", "--", "sleep", "600"];
-    case.action(&[&float[..], &place].concat());
-    case.until_screen("the floating pane", |screen| {
-        screen.filter(|screen| !screen.whole() && screen.bounds == first.bounds)
-    });
-    case.action(&["toggle-floating-panes"]);
-    case.whole_app("no floating pane", |screen| screen == first);
+    case.covers_with_a_float(first);
 
     // The command palette does too, in a pane that is large enough to be below it.
     let fullscreen = ["toggle-fullscreen", "--pane-id", app.pane()];
@@ -666,17 +698,46 @@ fn pane_app_is_drawn_in_its_pane() {
     case.action(&fullscreen);
     case.whole_app("no fullscreen", |screen| screen == first);
 
-    // A pane beside it takes half of its space.
-    case.action(&["new-pane", "--direction", "right", "--", "sleep", "600"]);
-    case.whole_app("the split", |screen| screen.size().0 < first.size().0);
-
-    case.action(&["new-tab"]);
-    case.no_app("another tab");
-    case.action(&["go-to-tab", "1"]);
-    case.whole_app("its tab again", |_| true);
-
+    case.splits_and_leaves_the_tab(first);
     app.end();
     case.no_app("the app ended");
+}
+
+/// The app is in the window exactly where its placeholder is and nothing covers it, in a local
+/// session and in one of another host.
+fn app_pane_is_drawn(mut case: Case) {
+    use super::detached_apps::DetachedApp;
+    let keyboard = Keyboard::plug_in(&case.desktop);
+    let ended = case.restart.spawn("ended", Command::new("/usr/bin/true"));
+    let mut window = std::mem::replace(&mut case.restart.source, ended);
+    let fixture = &case.restart.fixture;
+    let app = DetachedApp::open(fixture, &mut window);
+    let pane = app.shown_in(fixture, SESSION);
+    let shown = pane.goes_on(&window, pane.picture(&window, None, |_| true));
+    let first = case.whole_app("the app", |screen| screen.size() == shown.size);
+    // What the user types goes nowhere. It makes this the client that the commands below move.
+    keyboard.press(&case.desktop, &["-k", "a"]);
+    case.covers_with_a_float(first);
+    case.splits_and_leaves_the_tab(first);
+    app.assert_runs();
+    app.close(fixture, SESSION, &window);
+    case.no_app("the pane closed");
+}
+
+#[test]
+#[ignore = "needs headless sway, grim and wtype"]
+fn app_pane_is_drawn_in_a_local_session() {
+    app_pane_is_drawn(Case::start(
+        "app-pane-local",
+        Backend::Wayland,
+        Stage::Release(&shim_binary()),
+    ));
+}
+
+#[test]
+#[ignore = "needs headless sway, grim and wtype"]
+fn app_pane_is_drawn_in_a_remote_session() {
+    app_pane_is_drawn(Case::remote("app-pane-remote"));
 }
 
 /// Another session in the same window never shows the app, and an update brings it back.

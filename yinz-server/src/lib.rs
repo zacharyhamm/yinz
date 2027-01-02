@@ -963,7 +963,17 @@ fn retire_departing_client(
     {
         return Ok(false);
     }
+    let (is_watcher, ends_session) = {
+        let state = session_state
+            .read()
+            .to_anyhow()
+            .context("access server session state")?;
+        let is_watcher = state.is_watcher(&client_id);
+        let last = !is_watcher && !state.has_interactive_clients_besides(client_id);
+        (is_watcher, last && departure == Departure::Quit)
+    };
     let exit_reason = match departure {
+        Departure::Quit if ends_session => ExitReason::SessionEnded,
         Departure::Quit => ExitReason::Normal,
         // An error, so the client says why and exits non-zero.
         Departure::AttachFailed => ExitReason::Error(
@@ -971,21 +981,10 @@ fn retire_departing_client(
         ),
     };
     let _ = os_input.send_to_client(client_id, ServerToClientMsg::Exit { exit_reason });
-    let is_watcher = session_state
-        .read()
-        .to_anyhow()
-        .context("access server session state")?
-        .is_watcher(&client_id);
     if is_watcher {
         remove_watcher_client(client_id, os_input, session_state, session_data)?;
         return Ok(false);
     }
-    let ends_session = departure == Departure::Quit
-        && !session_state
-            .read()
-            .to_anyhow()
-            .context("access server session state")?
-            .has_interactive_clients_besides(client_id);
     if ends_session {
         with_session_mut(session_data, SessionMetaData::queue_final_save)?;
     }

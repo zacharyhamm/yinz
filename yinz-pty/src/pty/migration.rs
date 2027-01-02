@@ -262,6 +262,7 @@ impl Pty {
                 command: command.clone(),
                 first_run: false,
                 exit_status: None,
+                app: None,
             })
     }
 

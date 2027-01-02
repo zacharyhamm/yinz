@@ -643,6 +643,24 @@ fn an_app_outlives_its_windows_and_a_window_its_apps() {
     });
 }
 
+/// The app notices that the window is gone before it has heard all that the window said.
+#[test]
+fn a_window_that_closes_the_app_need_not_wait_for_it() {
+    let mut app = open_part("frames");
+    let (gone, next) = (Peer::connect(&mut app), Peer::connect(&mut app));
+    gone.show(64, 48, true);
+    gone.has_app(&mut app, (64, 48));
+    next.show(80, 20, false);
+    for _ in 0..4 {
+        gone.ask(Request::Input(crate::Input::Leave));
+    }
+    gone.ask(Request::Close);
+    drop(gone);
+    // Taking the picture back from the first window fails.
+    next.ask(Request::Take);
+    app.wait_for_exit();
+}
+
 /// Sending the next picture only when the last one is on the screen keeps an app from drawing
 /// what nobody sees.
 #[test]

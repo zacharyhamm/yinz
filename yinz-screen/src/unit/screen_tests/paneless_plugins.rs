@@ -2701,7 +2701,9 @@ fn compact_tooltip_is_local_across_tabs_and_absent_from_persistent_slots() {
         crate::screen::LayoutPurpose::SessionSave,
         crate::screen::LayoutPurpose::Warp,
     ] {
-        let (tiled, floating, _) = screen.tab_panes_for_layout(tab_id, tab, false, purpose);
+        let crate::screen::TabLayoutPanes {
+            tiled, floating, ..
+        } = screen.tab_panes_for_layout(tab_id, tab, false, purpose);
         assert!(floating.is_empty());
         assert_eq!(tiled.len(), 1);
     }
@@ -3130,7 +3132,8 @@ fn compact_tooltip_parked_member_blocks_direct_transfer_and_is_omitted_on_save_a
         crate::screen::LayoutPurpose::SessionSave,
         crate::screen::LayoutPurpose::Dump,
     ] {
-        let (_, floating, _) = screen.tab_panes_for_layout(tab_id, tab, false, purpose);
+        let crate::screen::TabLayoutPanes { floating, .. } =
+            screen.tab_panes_for_layout(tab_id, tab, false, purpose);
         check(floating[0].1.pane_tabs.as_ref().unwrap());
     }
     assert_eq!(tab.pane_tabs_info(id).unwrap().tabs.len(), 3);

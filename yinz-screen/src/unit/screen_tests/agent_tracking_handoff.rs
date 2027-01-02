@@ -2160,6 +2160,7 @@ fn release_for_live_update(
         deadline: Instant::now() + yinz_test_support::default_timeout(),
         forward_agent_reports: forward,
         destination_pane_metadata: false,
+        destination_app_panes: false,
         reply,
     });
     let defer = |source: &mut Screen| {

@@ -20,6 +20,8 @@ message ClientToServerMsg {
     PixelMotionMsg pixel_motion = 58;
     // Whether the client's window is on screen. Sent only to a server that advertises it.
     bool window_visibility = 59;
+    // Sent only to a server that selects the app pane feature.
+    AppPaneMsg app_pane = 60;
     bool query_session_run = 51;
     TopRowCutoutMsg top_row_cutout = 49;
     string native_transition_json = 48;
@@ -67,6 +69,26 @@ message ClientToServerMsg {
     ModifiersHeldMsg modifiers_held = 30;
     SynchronizedOutputSupportMsg synchronized_output_support = 31;
   }
+}
+
+// The panes of apps that run on the client's computer. An app is named by its ID only.
+message AppPaneMsg {
+  oneof request {
+    AppPaneOpenMsg open = 1;
+    AppPaneFindMsg find = 2;
+    string close = 3;
+  }
+}
+
+message AppPaneOpenMsg {
+  string app = 1;
+  // The program's name, without its directory and arguments.
+  string program = 2;
+}
+
+message AppPaneFindMsg {
+  uint64 question = 1;
+  repeated string apps = 2;
 }
 
 message QuicStatsMsg {

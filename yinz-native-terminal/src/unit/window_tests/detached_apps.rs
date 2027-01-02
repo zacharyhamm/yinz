@@ -1,11 +1,38 @@
 //! The window's side of the apps that run outside any pane (#1664). The app's side is made by hand,
-//! as in `pane_apps.rs`. `src/unit/detached_apps.rs` tests both real sides.
+//! as in `pane_apps.rs`. `src/unit/detached_apps.rs` tests both real sides, with a real session.
 use super::{
-    pane_apps::{Link, Listener, Request, Window, GREETING},
+    pane_apps::{pane, Link, Listener, Request, Window, GREETING},
     *,
 };
-use std::collections::BTreeSet;
+use crate::window::{detached_apps::Pane, pane_apps::Source};
 use yinz_display::AppId;
+use yinz_types::{
+    app_pane::{AppPane, AppPaneId, AppPaneRequest},
+    internal_ids::TerminalId,
+    render_negotiation::APP_PANES,
+    structured_render::{
+        AppPanePlace::{self, Missing},
+        AppPanes, PANE_FOCUSED,
+    },
+};
+
+const HIDDEN: AppPanePlace = AppPanePlace::Hidden {
+    terminal: TerminalId::new(7),
+};
+const VISIBLE: AppPanePlace = AppPanePlace::Visible {
+    pane: 0,
+    terminal: TerminalId::new(7),
+};
+
+fn answer(question: u64, apps: &[(u64, AppPanePlace)]) -> AppPanes {
+    AppPanes {
+        question,
+        apps: apps
+            .iter()
+            .map(|(app, place)| (AppPaneId::new(*app), *place))
+            .collect(),
+    }
+}
 
 const SETTLED: &[u8] = b"\x03\0\0\0\0\0\0\0\0\0\0\0\0";
 
@@ -20,15 +47,7 @@ struct FakeApp {
 
 impl FakeApp {
     fn new(window: &Window, number: u8, host: Option<&str>, session: &str) -> Self {
-        let name = format!("app-{number:016x}");
-        let listener = Listener::named(&window.app, &name);
-        let host = host.map_or("null".to_owned(), |host| format!("\"{host}\""));
-        let record =
-            format!(r#"{{"app":"{name}","program":"editor","host":{host},"session":"{session}"}}"#);
-        let directory = window.app.paths.app_socket_dir();
-        let unfinished = directory.join("record");
-        fs::write(&unfinished, record).unwrap();
-        fs::rename(unfinished, directory.join(format!("{name}.json"))).unwrap();
+        let (name, listener) = Listener::recorded(&window.app, number, host, session);
         Self {
             id: AppId::parse(&name).unwrap(),
             listener,
@@ -100,6 +119,61 @@ impl Window {
         });
     }
 
+    /// Say where the panes of apps are, in a frame that shows none of them.
+    fn answer(&mut self, question: u64, apps: &[(u64, AppPanePlace)]) {
+        self.answer = Some(answer(question, apps));
+        self.show(&[]);
+    }
+
+    /// What the session was asked about the panes of apps since the last call.
+    fn asked(&mut self) -> Vec<AppPaneRequest> {
+        self.app.action(Action::NoOp).unwrap();
+        let mut asked = Vec::new();
+        loop {
+            match self.session.receive() {
+                ClientToServerMsg::Action {
+                    action: Action::NoOp,
+                    ..
+                } => return asked,
+                ClientToServerMsg::AppPane(request) => asked.push(request),
+                _ => {},
+            }
+        }
+    }
+
+    /// The number of the last question, which is about these apps. Nothing else was asked.
+    fn question(&mut self, expected: &[u64]) -> u64 {
+        let mut asked = self.asked();
+        let Some(AppPaneRequest::Find { question, apps }) = asked.pop() else {
+            panic!("no question about {expected:?}");
+        };
+        let expected: Vec<_> = expected.iter().map(|app| AppPaneId::new(*app)).collect();
+        assert_eq!(apps, expected);
+        let questions = |request: &AppPaneRequest| matches!(request, AppPaneRequest::Find { .. });
+        assert!(asked.iter().all(questions), "{asked:?}");
+        question
+    }
+
+    /// Nothing was asked of these apps.
+    #[track_caller]
+    fn keeps(&mut self, apps: &mut [FakeApp]) {
+        self.app.follow_pane_apps();
+        let Some(running) = self.app.pane_apps.running_mut() else {
+            panic!("no apps");
+        };
+        running.flush(Duration::from_secs(30));
+        for app in apps {
+            assert_eq!(app.turn(), None);
+        }
+    }
+
+    /// Make this window the one that started the app.
+    fn start(&mut self, app: u64) {
+        let running = &mut self.app.detached_apps.running;
+        running.get_mut(&AppPaneId::new(app)).unwrap().pane = Pane::Wanted;
+        self.app.follow_pane_apps();
+    }
+
     fn rename(&mut self, name: &str) {
         let renamed = ServerToClientMsg::RenamedSession { name: name.into() };
         self.session.message(&mut self.app, renamed);
@@ -152,8 +226,10 @@ fn a_window_has_the_apps_of_its_session_on_its_host() {
     window.has(&mut apps[..1], &[(5, false)]);
 }
 
+/// The app runs until the session says, in an answer to a question of this connection, that no tab has
+/// a pane for it, and only once no window is still opening one.
 #[test]
-fn an_app_closes_only_if_its_attached_session_has_no_pane_for_it() {
+fn app_pane_that_is_gone_closes_its_app() {
     let mut window = Window::open();
     let local = || session::Endpoint::Local;
     let mut apps = [1, 2, 3].map(|number| FakeApp::new(&window, number, None, "main"));
@@ -161,36 +237,240 @@ fn an_app_closes_only_if_its_attached_session_has_no_pane_for_it() {
     window.show(&[]);
     window.attach(local(), "main");
     window.has(&mut apps, &[(1, true), (2, true), (3, false)]);
-    let none = BTreeSet::new();
-    let second = BTreeSet::from([apps[1].id.clone()]);
+    let question = window.question(&[1, 2, 3]);
+    window.answer(question, &[(1, HIDDEN)]);
+    window.answer(question, &[(1, HIDDEN), (2, HIDDEN), (3, Missing)]);
+    window.keeps(&mut apps);
+    window.answer(question, &[(1, Missing), (2, HIDDEN), (3, Missing)]);
+    assert_eq!(apps[0].request(), Request::Close);
+    // It can take a while to close, and is not asked twice.
+    window.answer(question, &[(1, Missing), (2, HIDDEN), (3, Missing)]);
+    window.keeps(&mut apps);
 
-    // The third app's pane came after the question.
-    let asked = window.app.expected_app_panes();
+    // The third one's pane came after the question.
     apps[2].settle();
     window.has(&mut apps, &[(1, true), (2, true), (3, true)]);
-    window.app.close_apps_without_pane(asked, &second);
-    assert_eq!(apps[0].request(), Request::Close);
+    let next = window.question(&[1, 2, 3]);
+    window.answer(question, &[(3, Missing)]);
+    window.keeps(&mut apps);
 
     // The session was lost after the question, and the window is back or not.
-    let asked = window.app.expected_app_panes();
-    window.attach(local(), "main");
-    window.app.close_apps_without_pane(asked, &none);
-    let asked = window.app.expected_app_panes();
+    window.answer = Some(answer(next, &[(2, Missing), (3, Missing)]));
     let sender = window.app.sender.take();
-    window.app.close_apps_without_pane(asked, &none);
     window.app.follow_pane_apps();
+    window.keeps(&mut apps);
     window.app.sender = sender;
-    // The window kept its apps meanwhile. Each of them gets only this one request.
-    window.app.opened_app_pane(&apps[1].id);
-    window.app.opened_app_pane(&apps[2].id);
-    assert_eq!(apps[1].request(), Request::Opened);
-    assert_eq!(apps[2].request(), Request::Opened);
-
-    window.app.close_detached_app(&apps[1].id);
-    assert_eq!(apps[1].request(), Request::Close);
-    let asked = window.app.expected_app_panes();
-    window.app.close_apps_without_pane(asked, &second);
+    window.attach(local(), "main");
+    window.show(&[]);
+    window.keeps(&mut apps);
+    let last = window.question(&[1, 2, 3]);
+    window.answer(last, &[(2, HIDDEN), (3, Missing)]);
     assert_eq!(apps[2].request(), Request::Close);
+    window.keeps(&mut apps[..2]);
+}
+
+/// A window that is back in the session finds the pane, or that it was closed meanwhile.
+#[test]
+fn app_pane_is_asked_for_only_once() {
+    let mut window = Window::open();
+    let mut apps = [1, 2].map(|number| FakeApp::new(&window, number, None, "main"));
+    for app in &mut apps {
+        app.settled = false;
+    }
+    window.show(&[]);
+    window.attach(session::Endpoint::Local, "main");
+    window.has(&mut apps, &[(1, false), (2, false)]);
+    window.question(&[1, 2]);
+    // As for an app that this window started.
+    window.start(1);
+    let started = window.asked();
+    let opened = AppPaneRequest::Open(AppPane::new(AppPaneId::new(1), "editor"));
+    assert_eq!(started[0], opened);
+    assert!(matches!(&started[1..], [AppPaneRequest::Find { .. }]));
+    window.app.follow_pane_apps();
+    assert_eq!(window.asked(), []);
+
+    window.attach(session::Endpoint::Local, "main");
+    let question = window.question(&[1, 2]);
+    window.answer(question, &[(1, HIDDEN)]);
+    assert_eq!(apps[0].request(), Request::Opened);
+    window.answer(question, &[(1, HIDDEN), (2, HIDDEN)]);
+    window.keeps(&mut apps);
+    // The user closed it before any window knew that the app had settled.
+    window.answer(question, &[(1, Missing), (2, Missing)]);
+    assert_eq!(apps[0].request(), Request::Close);
+
+    // The session had no pane for it, or lost the request with the connection.
+    window.start(2);
+    let started = window.asked();
+    assert!(matches!(
+        &started[..],
+        [AppPaneRequest::Open(_), AppPaneRequest::Find { .. }]
+    ));
+    window.attach(session::Endpoint::Local, "main");
+    let question = window.question(&[1, 2]);
+    window.answer(question, &[(2, Missing)]);
+    assert_eq!(apps[1].request(), Request::Close);
+    window.keeps(&mut apps);
+}
+
+/// The app can end in the window that shows it, or before this window came.
+#[test]
+fn app_pane_closes_after_its_app_and_only_then_the_record_goes() {
+    let mut window = Window::open();
+    let app = FakeApp::new(&window, 1, None, "main");
+    let record = window
+        .app
+        .paths
+        .app_socket_dir()
+        .join(format!("{}.json", app.id));
+    let mut apps = [app, FakeApp::new(&window, 2, None, "main")];
+    window.show(&[]);
+    window.attach(session::Endpoint::Local, "main");
+    window.has(&mut apps, &[(1, true), (2, true)]);
+    let question = window.question(&[1, 2]);
+    window.answer(question, &[(1, HIDDEN), (2, HIDDEN)]);
+    window.keeps(&mut apps);
+    let [app, mut other] = apps;
+    let FakeApp {
+        links, listener, ..
+    } = app;
+    drop(listener);
+    drop(links);
+    let others = std::slice::from_mut(&mut other);
+    window.has(others, &[(2, true)]);
+    // The last question is still good.
+    let close = AppPaneRequest::Close(AppPaneId::new(1));
+    assert_eq!(window.asked(), std::slice::from_ref(&close));
+    window.answer(question, &[(1, HIDDEN), (2, HIDDEN)]);
+    window.keeps(others);
+    assert_eq!(window.asked(), []);
+    assert!(record.exists());
+
+    // The next window of the session.
+    window.attach(session::Endpoint::Local, "another");
+    window.has(others, &[]);
+    window.attach(session::Endpoint::Local, "main");
+    window.has(others, &[(2, true)]);
+    let mut requests = Vec::new();
+    until("the ended app", || {
+        window.app.receive_pane_apps();
+        requests.extend(window.asked());
+        requests.contains(&close).then_some(())
+    });
+    let Some(AppPaneRequest::Find { question, apps }) = requests.pop() else {
+        panic!("unexpected {requests:?}");
+    };
+    assert_eq!(apps, [1, 2].map(AppPaneId::new));
+    assert!(record.exists());
+    window.answer(question, &[(1, Missing), (2, HIDDEN)]);
+    until("the record to go", || (!record.exists()).then_some(()));
+    window.keeps(others);
+    window.question(&[2]);
+}
+
+/// The session decides where the app is, but not which one.
+#[test]
+fn app_pane_shows_only_an_app_of_its_own_session() {
+    for (endpoint, host) in [
+        (session::Endpoint::Local, None),
+        (forwarded(Some("host")), Some("host")),
+    ] {
+        let mut window = Window::open();
+        let mut apps = [
+            FakeApp::new(&window, 1, host, "main"),
+            FakeApp::new(&window, 2, host, "another"),
+            FakeApp::new(&window, 3, Some("other"), "main"),
+        ];
+        window.show(&[]);
+        window.attach(endpoint, "main");
+        window.has(&mut apps, &[(1, true)]);
+        let question = window.question(&[1]);
+        let panes = [(None, pane(PANE_FOCUSED))];
+        for (foreign, what) in [(2, "session"), (3, "host"), (4, "unknown")] {
+            window.answer = Some(answer(question, &[(foreign, VISIBLE)]));
+            window.show(&panes);
+            assert!(window.app.visible_app_panes().is_empty(), "{what}");
+            window.keeps(&mut apps);
+        }
+
+        window.answer = Some(answer(question, &[(1, VISIBLE)]));
+        window.show(&panes);
+        let view = window.view(16, 2, true);
+        let source = Source::Detached(AppPaneId::new(1));
+        assert_eq!(window.app.visible_app_panes(), [(source, view)]);
+        assert_eq!(apps[0].request(), Request::Show(view));
+        assert_eq!(apps[0].request(), Request::Take);
+        apps[0].links[0].draw((view.width, view.height), 0xff10_78dc);
+        until("the picture", || {
+            window.app.receive_pane_apps();
+            (window.pictures() == [(view.width, view.height)]).then_some(())
+        });
+
+        // Rows of the session's own are above the content.
+        window.show_with_headers(&panes, &[0]);
+        assert!(window.pictures().is_empty());
+        assert_eq!(apps[0].request(), Request::Hide);
+        window.show(&panes);
+        assert_eq!(window.pictures().len(), 1);
+        // The next session says the same before the window has even asked it.
+        window.app.connection_id += 1;
+        assert!(window.pictures().is_empty());
+    }
+}
+
+#[test]
+fn app_pane_is_nothing_that_an_older_session_hears_of() {
+    let mut window = Window::open();
+    let mut apps = [1, 2].map(|number| FakeApp::new(&window, number, None, "main"));
+    let mut older = window.agreement.clone();
+    older.features &= !APP_PANES;
+    window.show(&[]);
+    window.app.state.negotiate(older, None);
+    window.attach(session::Endpoint::Local, "main");
+    window.has(&mut apps, &[(1, true), (2, true)]);
+    let refused = window.app.start_detached_app("true".into(), Vec::new());
+    assert!(refused
+        .unwrap_err()
+        .to_string()
+        .contains("no panes for apps"));
+    let [app, mut other] = apps;
+    let record = window
+        .app
+        .paths
+        .app_socket_dir()
+        .join(format!("{}.json", app.id));
+    drop(app);
+    until("the record to go", || {
+        window.app.receive_pane_apps();
+        (!record.exists()).then_some(())
+    });
+    window.keeps(std::slice::from_mut(&mut other));
+    assert_eq!(window.asked(), []);
+}
+
+/// The session ends with its last pane, and no window can ask it any more.
+#[test]
+fn app_pane_of_a_session_that_ended_closes_its_app() {
+    for (reason, closes) in [
+        (ExitReason::Normal, false),
+        (ExitReason::SessionEnded, true),
+    ] {
+        let mut window = Window::open();
+        let mut app = FakeApp::new(&window, 1, None, "main");
+        window.show(&[]);
+        window.attach(session::Endpoint::Local, "main");
+        window.has(std::slice::from_mut(&mut app), &[(1, true)]);
+        let exit = ServerToClientMsg::Exit {
+            exit_reason: reason,
+        };
+        let mut exited = false;
+        window.app.handle_message(exit, || exited = true).unwrap();
+        assert!(exited);
+        // The window waited until the app had the request.
+        let expected = closes.then_some(Request::Close);
+        assert_eq!(app.turn(), expected);
+    }
 }
 
 #[test]

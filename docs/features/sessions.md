@@ -85,6 +85,8 @@ yinz action warp-tab --to-session research
 A pane moves with its hidden companions and any stack list it belongs to.
 It lands in a new tab unless you add `--focused-tab` or `--floating`.
 Look up the new IDs at the destination.
+A pane that shows [an app of a window](../native-terminal.md#graphical-apps-of-a-window)
+cannot move to another session, nor can its stack or tab.
 
 Yinz warns if graphics, large snapshots or older versions force a
 [text-only transfer](../CLI_CAPABILITIES.md#pane-and-tab-transfers).

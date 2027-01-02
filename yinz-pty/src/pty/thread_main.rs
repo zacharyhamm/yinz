@@ -92,6 +92,16 @@ impl Pty {
                     },
                 )?;
             },
+            PtyInstruction::ReserveAppPane(app) => {
+                let terminal = self.reserve_app_terminal();
+                if let Err(error) = &terminal {
+                    log::error!("no terminal for the pane of {app}: {error:#}");
+                }
+                self.bus
+                    .senders
+                    .send_to_screen(ScreenInstruction::AppPaneReserved(app, terminal.ok()))
+                    .context("report the terminal of an app's pane")?;
+            },
             PtyInstruction::SpawnResolved(resolved) => match resolved {
                 PendingSpawn::Terminal(pending, spawned) => {
                     self.handle_terminal_spawned(pending, spawned)?;

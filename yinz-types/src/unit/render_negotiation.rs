@@ -485,3 +485,24 @@ fn pane_headers_need_an_explicit_offer_and_a_willing_writer() {
     offer.features &= !GEOMETRY;
     assert_eq!(offer.select(None).unwrap().features & PANE_HEADERS, 0);
 }
+
+#[test]
+fn app_pane_answers_need_an_explicit_offer_and_a_willing_writer() {
+    let mut offer = Offer::reader(None);
+    assert_eq!(offer.features & APP_PANES, 0);
+    assert_eq!(offer.select(None).unwrap().features & APP_PANES, 0);
+    offer.features |= APP_PANES;
+    let agreement = offer.select(None).unwrap();
+    assert_ne!(agreement.features & APP_PANES, 0);
+    assert!(offer.accepts(&agreement, None));
+    let older = offer
+        .intersect(&[4], READABLE & !APP_PANES, None, true)
+        .unwrap();
+    assert_eq!(older.features & APP_PANES, 0);
+    assert!(offer.accepts(&older, None));
+    let old_frames = offer.intersect(&[3], READABLE, None, true).unwrap();
+    assert_eq!(old_frames.features & APP_PANES, 0);
+    // An answer has indices in the geometry.
+    offer.features &= !GEOMETRY;
+    assert_eq!(offer.select(None).unwrap().features & APP_PANES, 0);
+}

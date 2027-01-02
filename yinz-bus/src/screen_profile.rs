@@ -286,6 +286,7 @@ impl ScreenInstruction {
             | I::ClaimAgentLaunch { .. }
             | I::RegisterAgentLaunch { .. }
             | I::WarpReplayFinished(..)
+            | I::AppPaneReserved(..)
             | I::RemotePaneReady(..)
             | I::CloseSelf(..)
             | I::ConfirmTerminalPlacement(..)
@@ -372,6 +373,7 @@ impl ScreenInstruction {
             | I::QuicStats(client, _)
             | I::PointerLeft(client)
             | I::WindowVisibility(client, _)
+            | I::AppPane(client, _)
             | I::TerminalBackgroundColor(client, _)
             | I::TerminalForegroundColor(client, _)
             | I::TerminalColorRegisters(client, _)

@@ -282,3 +282,18 @@ fn a_process_hears_which_app_it_runs() {
     };
     assert!(assign(&process, &longer).is_err());
 }
+
+/// The system reports unread packets of an end that is gone before what that end sent.
+#[test]
+fn an_end_that_left_early_is_still_heard() {
+    let (window, app) = pair();
+    settled(&app).unwrap();
+    Request::Hide.send(&window).unwrap();
+    Request::Close.send(&window).unwrap();
+    drop(window);
+    for request in [Request::Hide, Request::Close] {
+        let packet = receive(&app).unwrap().expect("a request");
+        assert_eq!(Request::read(&packet).unwrap(), request);
+    }
+    assert!(receive(&app).unwrap().is_none());
+}

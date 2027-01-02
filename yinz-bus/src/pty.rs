@@ -302,6 +302,9 @@ pub enum PtyInstruction {
         bool,                    // set_blocking
     ), // bool (if Some) is
     // should_float, String is an optional pane name
+    /// Get a terminal for the pane of a client's app. Nothing starts in it. The answer is
+    /// `ScreenInstruction::AppPaneReserved`.
+    ReserveAppPane(yinz_types::app_pane::AppPaneId),
     /// A spawn worker is done: the terminals a spawn, layout or rerun
     /// asked for are resolved and started (or failed), and the pty thread can
     /// finish the job the way it would have had the spawn been local.

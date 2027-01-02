@@ -321,6 +321,7 @@ pub(super) fn process_instruction(
         ScreenInstruction::PtyBytes(id, _) => Some(PaneId::Terminal(*id)),
         _ => None,
     };
+    let can_move_panes = super::app_panes::can_move_panes(&event);
     let event = screen.resolve_close_instruction(event);
     'instruction: {
         // An instruction naming a headless plugin's pane is answered here: it has none.
@@ -351,6 +352,9 @@ pub(super) fn process_instruction(
         .context("failed to settle shell sizes after instruction")
         .non_fatal();
     screen.revalidate_launches();
+    if can_move_panes {
+        screen.reconcile_app_panes();
+    }
     match output_of {
         Some(pane_id) => screen.reconcile_visibility_after_output(pane_id, Instant::now()),
         None => screen.reconcile_visibility(Instant::now()),

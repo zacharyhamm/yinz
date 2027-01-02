@@ -121,7 +121,8 @@ The pane shows its text, which is the app's name, in these cases.
   above its content.
 - **Older session.** The session's server is older than the window and
   cannot say which panes have header rows. [Update](features/sessions.md#update-while-programs-run) it.
-- **Windows without apps.** Windows of a remote session, `--record`,
+- **Windows without apps.** Windows of a remote session do not show the apps
+  of `yinz open`, only [their own](#graphical-apps-of-a-window). `--record`,
   `--headless` and `--duration-secs` never show apps.
 
 Where a picture is translucent, the pane's text shows through.
@@ -163,14 +164,47 @@ terminal, in these cases.
 Otherwise they are keys for the app. If its pane is hidden in an open window,
 they are discarded like other keys. Closing the pane always ends the app.
 
-## Graphical apps outside any pane
+## Graphical apps of a window
 
-A terminal window can also run an app without `yinz open`, for the session
-that it shows. Each app has the display of `yinz open`, with the same
-requirements and limits, in a detached process of its own. Only the window's
-own code can start one, and a session has no way to ask for it. No menu or
-command starts one yet, and no pane shows it. It gets no keys, as it has no
-terminal.
+A terminal window can also run an app on its own computer and show it in a
+pane of its session, which can be on another host. Each app has the display of
+`yinz open`, with the same requirements and limits, in a detached process of
+its own. No menu or command starts one yet.
+
+Only the window's own code can start an app. A window shows one only if it
+runs on the same computer for the session that the window shows. Nothing that
+a session says starts an app or shows one of another session.
+
+### The pane
+
+- **Placeholder.** The session gets a terminal pane without a process. It
+  shows the program's name and that the app runs on a client's computer.
+  Everyone without the app sees only that: terminals, windows on other
+  computers, watchers and the web app. The session discards what you type
+  there, and no key or command starts anything in the pane.
+- **Messages.** The window tells the session the app's ID and the program's
+  name, never a path, a command or arguments. Only the windows that asked for
+  an ID learn which pane it has. The session's server must be as new as the
+  window's [app pane feature](#app-panes). If it is older, no app starts there.
+- **Picture and pointer.** They follow the rules of
+  [`yinz open`](#graphical-apps-in-a-pane), in local and in remote sessions.
+  The app gets no keys yet, as nothing in its pane reads them.
+- **Return.** A window that comes back after a session switch, a lost
+  connection or an update gets the same pane. It opens no second one, nor a
+  new one for an app whose pane was closed meanwhile.
+- **Close.** When anyone closes the pane, the window asks the app to close,
+  and kills it after 1.5 seconds. That needs the session's confirmation that
+  none of its tabs has the pane. A hidden pane or a lost connection closes
+  nothing. When the app ends, its pane closes.
+- **Layouts.** Saved and dumped layouts leave the pane out, and a tab that has
+  nothing else. The panes beside it get its space there. A restored session
+  has no placeholder, so the next window closes an app that still runs.
+- **Moves.** The pane moves between tabs as any other. It cannot move to
+  another session, nor can its stack or its tab. [Update](features/sessions.md#update-while-programs-run)
+  of the session takes it along, unless the new server is too old for it. The
+  update is then refused before it changes anything.
+
+### The process
 
 - **Start.** The window starts its own program again, with its environment,
   also after an update has replaced the file. The process tells the window
@@ -184,23 +218,25 @@ terminal.
   the socket of its display and a record that only you can read. That holds
   the app's ID, the program's name and the session: its name, and the host
   as the window knows it. The app's arguments are not in the record, the log
-  or any message to a session. All three files go when the app ends. After a
-  crash, the next window or app removes them.
+  or any message to a session.
 - **Session.** Each window of the session finds its apps through their
   records, after it starts, reconnects or restarts for an update. Sessions
   with the same name on different hosts stay apart. The record follows a new
   name of the session that a window sees.
-- **Close.** When the app's pane is closed, the window asks the app to close,
-  and kills it after 1.5 seconds. The same happens when the session confirms
-  that it has no pane for the app in any tab. A lost connection says nothing
-  about the panes, nor does a pane that a window is still opening.
+- **After the end.** If the app ends while no window shows its session, the
+  record stays. The next window of the session on this computer closes the
+  pane and then removes the record.
 - **Desktop.** The app is also asked to close when the desktop of the window
   that started it ends, as at a logout.
 
 This has some limits.
 
+- If the record is lost, as after a restart of the computer, the placeholder
+  stays until you close it.
 - An app whose session you never open again runs until you close it or the
-  desktop ends. If the window had no desktop, only the former ends it.
+  desktop ends. If the window had no desktop, only the former ends it. This
+  includes a session that ends while no window shows it. The app then closes
+  with the next window of a session with that name.
 - The host is the one that the window was given, such as an SSH alias. With
   another alias for the same machine, a window does not find the apps.
 - A window that was opened through a forwarded socket and does not know its
@@ -738,6 +774,7 @@ profiles requires a fresh attachment.
 | Scroll metadata | Signed scrollback movement indexed by unchanged geometry for smooth scrolling. |
 | Pane associations | Match terminals to supervisors when capturing interactive local windows and to find the apps in panes. |
 | Pane headers | List the panes with a subtitle or pane tabs. Windows draw no app in them. |
+| App panes | Open, find and close the panes of apps that run on the viewer's computer. |
 | Display cutout and cutout rows | Reserve columns on one or more rows around a camera notch. |
 | Pane grids | Measured cells for individual panes. Enables compact bars, text scales, pane titles and tall tabs. |
 | Input ACKs and echo reports | Track handled input and report predictive echo state. |
@@ -776,11 +813,35 @@ floats can remain visible when the floating layer is hidden.
 ### Panes with header rows
 
 A subtitle or pane tabs take the first rows of a pane's content rectangle.
-A local graphical window offers `PANE_HEADERS` (bit 2097152) with geometry,
-frame v4. The server then adds record 18 to each frame that has such panes:
+A graphical window on Linux offers `PANE_HEADERS` (bit 2097152) with geometry,
+frame v4, in local and remote sessions. The server then adds record 18 to each frame that has such panes:
 their `u16` indices in this frame's geometry, in ascending order. A frame
 without the record has none. Without the feature the window cannot tell, so
 it draws no apps.
+
+### App panes
+
+The same windows offer `APP_PANES` (bit 8388608) with geometry, frame v4. They
+can then send client tag 60 with one of three requests about
+[their apps](#graphical-apps-of-a-window), each named by its ID.
+
+| Request | Effect |
+| --- | --- |
+| Open | Make the pane of an app, with the program's name. An app that has a pane, or gets one, keeps it. |
+| Find | Replace the set of at most 256 apps that the window asks about. It has a number. |
+| Close | Close the pane of an app that ended. |
+
+Record 19 has the latest answer in every frame with geometry, and a new answer
+causes a frame. It starts with the `u64` number of the last Find. Then each app has 16
+bytes, in ascending order of the IDs: the `u64` ID, the kind, a zero byte, the
+`u16` index of the pane in this frame's geometry and the `u32` terminal ID.
+Kind 0 is a visible pane. Kind 1 is one that the frame does not show, and has
+no index. Kind 2 means that no tab has one, and has neither. An app whose pane
+the session is still making is left out. Watchers get no answer.
+
+`Exit` says with `session_ended` that the session is over and not only this
+attachment. The window then closes the session's apps. Older clients read a
+normal exit.
 
 ### Scaled panes
 
@@ -969,12 +1030,12 @@ and type in it.
 cargo x test -- -p yinz -E 'test(/pane_app_/)' --no-tests fail
 ```
 
-Apps [outside any pane](#graphical-apps-outside-any-pane) have tests of
-their own. The example starts them in place of the window's code, and the
-real `yinz` is their process.
+Apps [of a window](#graphical-apps-of-a-window) have tests of their own. The
+example starts them in place of the window's code, and the real `yinz` is
+their process. Some use a session behind the test suite's stand-in for SSH.
 
 ```sh
-cargo x test -- -p yinz -E 'test(/detached_app_/)' --no-tests fail
+cargo x test -- -p yinz -E 'test(/detached_app_|app_pane_/)' --no-tests fail
 ```
 
 The Linux clipboard and restart suites start private headless desktops.

@@ -565,6 +565,7 @@ fn assert_output_and_exit_before_new_pane(restore: bool) {
                 launch_settings: Default::default(),
                 first_run: false,
                 exit_status: Some(7),
+                app: None,
             },
         ));
     } else {
