@@ -367,6 +367,8 @@ fn configuration_pages_cover_every_block_of_a_file() {
             "options" => continue,
             // A property of `load_plugins`.
             "background_plugins_cleared" => continue,
+            // The palette has pages of its own for macros.
+            "macros" => continue,
             "background_plugins" => "load_plugins",
             block => block,
         };

@@ -96,8 +96,15 @@ fn check_actions(part: usize) {
     let list = pages.open.clone();
     let templates = pages.host.borrow().inspect().actions;
     let mut names: BTreeSet<_> = templates.into_iter().map(|node| node.name).collect();
-    // The list leaves out those that do nothing, and one whose value is a whole layout.
-    for name in ["Confirm", "Deny", "ToggleMother", "OverrideLayout"] {
+    // The list leaves out those that do nothing, and those that no form can give their values:
+    // a whole layout, or the name and arguments of a macro.
+    for name in [
+        "Confirm",
+        "Deny",
+        "ToggleMother",
+        "OverrideLayout",
+        "RunMacro",
+    ] {
         assert!(names.remove(name), "{name}");
     }
     for name in names.iter().skip(part).step_by(ACTION_PARTS) {

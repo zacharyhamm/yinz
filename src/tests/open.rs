@@ -106,9 +106,13 @@ mod linux {
         }
     }
 
-    /// Run an app that lists the sockets of apps, in the pane `reference`. `prepare` gets the
-    /// directory in which a session's socket would be. Returns what the app saw, and the log.
-    fn sockets_of(reference: &str, prepare: impl FnOnce(&Path)) -> (String, String) {
+    /// Lists the sockets of apps, whose directory is `$0`.
+    const LIST: &str = r#"ls -ld "$0"/*; exit 7"#;
+
+    /// Run the shell script `app` in the pane `reference`. It gets the directory of the sockets
+    /// of apps as `$0` and the pane as `$1`. `prepare` gets the directory in which a session's
+    /// socket would be. Returns what the app saw, and the log.
+    fn sockets_of(reference: &str, app: &str, prepare: impl FnOnce(&Path)) -> (String, String) {
         let directory = tempfile::tempdir().unwrap();
         let sessions = directory
             .path()
@@ -118,8 +122,9 @@ mod linux {
         let apps = sessions.join(".apps");
         let output = command(&directory)
             .env("YINZ_PANE_REF", reference)
-            .args(["open", "sh", "-c", "ls -ld \"$0\"/*; exit 7"])
+            .args(["open", "sh", "-c", app])
             .arg(&apps)
+            .arg(reference)
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(7), "{output:?}");
@@ -132,7 +137,10 @@ mod linux {
 
     #[test]
     fn yinz_open_listens_for_the_windows_of_its_pane() {
-        let (sockets, log) = sockets_of("0123456789ab", |_| {});
+        // The app starts before its socket exists. It waits up to 30 seconds and then lists.
+        let wait =
+            r#"n=0; until [ -S "$0/$1" ] || [ $n -ge 600 ]; do n=$((n+1)); sleep 0.05; done"#;
+        let (sockets, log) = sockets_of("0123456789ab", &format!("{wait}; {LIST}"), |_| {});
         assert!(sockets.contains("sh: s"), "{sockets}");
         assert!(sockets.contains(".apps/0123456789ab"), "{sockets}");
         assert!(!log.contains("no window can show"), "{log}");
@@ -144,7 +152,7 @@ mod linux {
         let blocked: fn(&Path) =
             |sessions| std::fs::write(sessions.join(".apps"), "not a directory").unwrap();
         for (reference, prepare) in [("../escape", nothing), ("0123456789ab", blocked)] {
-            let (sockets, log) = sockets_of(reference, prepare);
+            let (sockets, log) = sockets_of(reference, LIST, prepare);
             assert!(!sockets.contains("sh: s"), "{sockets}");
             assert!(log.contains("no window can show"), "{reference}: {log}");
         }
