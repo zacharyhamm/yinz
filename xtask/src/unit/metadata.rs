@@ -350,7 +350,8 @@ fn resolved_yinz_plugin_protocol_graph_is_engine_free() {
         .find(|package| package["name"] == root)
         .unwrap();
     let declared = protocol["dependencies"].as_array().unwrap();
-    // The system-call crates stay out of a plugin: only these opt-in features link them.
+    // Only these opt-in features make the protocol link system-call crates. What the SDK links
+    // for its stdio transport is in resolved_yinz_plugin_sdk_graph_is_engine_free.
     const SYSTEM: [&str; 3] = ["libc", "nix", "rustix"];
     let system: Vec<_> = declared
         .iter()
@@ -1036,7 +1037,7 @@ fn resolved_yinz_plugin_sdk_graph_is_engine_free() {
             "markdown": ["ui", "dep:yinz-tile-markdown"],
         })
     );
-    // System calls go through these two, on the targets that have a stdio transport.
+    // The SDK calls the system through these two, on the targets that have a stdio transport.
     let (system, deps): (Vec<_>, Vec<_>) = sdk["dependencies"]
         .as_array()
         .unwrap()
@@ -1045,6 +1046,14 @@ fn resolved_yinz_plugin_sdk_graph_is_engine_free() {
         .partition(|dep| dep["name"] == "rustix" || dep["name"] == "yinz-sys");
     assert_eq!(system.len(), 2, "{system:?}");
     for dep in system {
+        let features = if dep["name"] == "rustix" {
+            json!(["std", "use-libc-auxv", "event", "stdio"])
+        } else {
+            // yinz-sys's default feature links more.
+            assert_eq!(dep["uses_default_features"], false, "{dep}");
+            json!([])
+        };
+        assert_eq!(dep["features"], features, "{dep}");
         assert_eq!(dep["kind"], Value::Null, "{dep}");
         assert_eq!(
             dep["target"],
@@ -1086,7 +1095,43 @@ fn resolved_yinz_plugin_sdk_graph_is_engine_free() {
         normal.arg("--no-default-features").read().unwrap()
     );
 
+    // Every system crate that a plugin links, and the parts of rustix it compiles.
+    const SYSTEM: [&str; 7] = [
+        "close_fds",
+        "errno",
+        "libc",
+        "linux-raw-sys",
+        "nix",
+        "rustix",
+        "yinz-sys",
+    ];
     let fmt = "{p}\t{f}";
+    for (triple, raw) in [
+        ("x86_64-unknown-linux-gnu", "linux-raw-sys"),
+        ("aarch64-apple-darwin", "errno"),
+    ] {
+        let tree = cmd!(sh, "{cargo} tree --locked -p {root} --edges normal,build --target {triple} --prefix none --format {fmt} --color never").args(["--features", "markdown"]).read().unwrap();
+        let linked: BTreeSet<_> = tree
+            .lines()
+            .filter_map(|line| line.split_whitespace().next())
+            .filter(|name| SYSTEM.contains(name))
+            .collect();
+        assert_eq!(
+            linked,
+            BTreeSet::from(["libc", raw, "rustix", "yinz-sys"]),
+            "{triple}"
+        );
+        let rustix = tree
+            .lines()
+            .find(|line| line.starts_with("rustix "))
+            .unwrap();
+        assert_eq!(
+            rustix.split_once('\t').unwrap().1.trim_end_matches(" (*)"),
+            "alloc,event,param,std,stdio,use-libc-auxv",
+            "{triple}"
+        );
+    }
+
     for (edges, flags, expected) in [
         ("normal,build", &[][..], ""),
         (

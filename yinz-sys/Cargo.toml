@@ -8,11 +8,15 @@ description = "Safe wrappers for operating-system calls that third-party crates 
 [lints]
 workspace = true
 
-# Keep this small: the plugin SDK links it.
+[features]
+default = ["full"]
+# Everything but `heap`. The plugin SDK leaves this off, so what it adds stays out of plugins.
+full = ["dep:close_fds", "rustix/fs", "rustix/process", "rustix/termios"]
+
 [target.'cfg(unix)'.dependencies]
-close_fds = "0.3.2"
+close_fds = { version = "0.3.2", optional = true }
 libc = { workspace = true }
-rustix = { workspace = true, features = ["fs", "param", "process", "termios"] }
+rustix = { workspace = true, features = ["param"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

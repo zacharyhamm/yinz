@@ -16,7 +16,8 @@ yinz-types = { path = "../yinz-types", default-features = false }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 rustix = { workspace = true, features = ["event", "stdio"] }
-yinz-sys = { workspace = true }
+# Only `heap`. The `full` feature would link more system-call crates into every plugin.
+yinz-sys = { path = "../yinz-sys", default-features = false }
 
 [features]
 test-support = ["rustix/time"]

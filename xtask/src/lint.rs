@@ -186,6 +186,53 @@ fn lints<'a>(kind: &str, args: &'a str) -> impl Iterator<Item = Suppression> + '
         .map(move |lint| Suppression { kind, lint })
 }
 
+/// The lines of the attributes in `source` that permit unsafe code in any way but
+/// `#[expect(unsafe_code, reason = "…")]`, which the compiler and clippy do not insist on.
+/// Attributes in macro bodies count too, which is why this reads text and not a syntax tree.
+fn unexplained_unsafe(source: &str) -> Vec<usize> {
+    if !source.contains("unsafe_code") {
+        return Vec::new();
+    }
+    CodeChars::new(source)
+        .filter(|(_, c)| *c == '#')
+        .filter(|(i, _)| {
+            let rest = &source[i + 1..];
+            let Some(body) = rest.strip_prefix('!').unwrap_or(rest).strip_prefix('[') else {
+                return false;
+            };
+            let body = &body[..matching_close(body, ']').unwrap_or(body.len())];
+            body.contains("unsafe_code")
+                && !syn::parse_str(body).is_ok_and(|attribute| explains_unsafe(&attribute))
+        })
+        .map(|(i, _)| source[..i].matches('\n').count() + 1)
+        .collect()
+}
+
+/// Whether `attribute` permits no unsafe code, or expects it with a reason.
+fn explains_unsafe(attribute: &syn::Meta) -> bool {
+    use syn::{punctuated::Punctuated, Expr, Lit, Meta, Token};
+    let Meta::List(list) = attribute else {
+        return true;
+    };
+    let expect = list.path.is_ident("expect");
+    let conditional = list.path.is_ident("cfg_attr");
+    if !expect && !conditional && !list.path.is_ident("allow") {
+        return true;
+    }
+    let Ok(args) = list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated) else {
+        return false;
+    };
+    if conditional {
+        return args.iter().skip(1).all(explains_unsafe);
+    }
+    let reason = args.iter().any(|arg| {
+        matches!(arg, Meta::NameValue(arg) if arg.path.is_ident("reason")
+            && matches!(&arg.value, Expr::Lit(value)
+                if matches!(&value.lit, Lit::Str(text) if !text.value().trim().is_empty())))
+    });
+    (expect && reason) || !args.iter().any(|arg| arg.path().is_ident("unsafe_code"))
+}
+
 /// `name(args)` split into its parts, when `text` is exactly one such call.
 fn call(text: &str) -> Option<(&str, &str)> {
     let (name, rest) = text.split_once('(')?;
@@ -606,6 +653,9 @@ fn check_rust_sources(tests: &std::collections::HashSet<String>) -> anyhow::Resu
         }
         for line in statements.discarded {
             statement_errors.push(format!("{path}:{line}: discarded matches! result, use assert!(matches!(...)) or use the boolean"));
+        }
+        for line in unexplained_unsafe(&source) {
+            statement_errors.push(format!("{path}:{line}: unsafe code permitted without a reason, use #[expect(unsafe_code, reason = \"...\")] (see docs/UNSAFE.md)"));
         }
         for Suppression { kind, lint } in file_level_suppressions(&source) {
             if FILE_LEVEL_ALLOWS.contains(&(path, lint.as_str())) {

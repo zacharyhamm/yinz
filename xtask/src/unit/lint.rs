@@ -91,6 +91,30 @@ fn integration_deadlines_distinguish_required_events_from_probes() {
     );
 }
 
+#[test]
+fn unsafe_code_is_only_expected_with_a_reason() {
+    let source = r##"#![cfg_attr(not(test), forbid(unsafe_code))]
+// #[allow(unsafe_code)]
+const QUOTED: &str = "#[allow(unsafe_code)]";
+#[expect(unsafe_code, reason = "no safe [call]")] fn explained() {}
+#[cfg_attr(all(unix, not(miri)), expect(unsafe_code, reason = "no safe call"))] fn sometimes() {}
+#[allow(dead_code)] fn unsafe_code() {}
+#[expect(unsafe_code)] fn no_reason() {}
+#[allow(unsafe_code)] fn allowed() {}
+#[allow(unsafe_code, reason = "no safe call")] fn allowed_with_a_reason() {}
+#[expect(
+    dead_code,
+    unsafe_code, // no safe call
+    reason = " "
+)]
+fn blank() {}
+#[cfg_attr(unix, inline, cfg_attr(test, expect(unsafe_code)))] fn nested() {}
+mod inner { #![allow(unsafe_code)] }
+macro_rules! make { () => { #[allow(unsafe_code)] fn made() {} } }
+"##;
+    assert_eq!(unexplained_unsafe(source), [7, 8, 9, 10, 16, 17, 18]);
+}
+
 fn found(source: &str) -> Vec<(&'static str, String)> {
     file_level_suppressions(source)
         .into_iter()

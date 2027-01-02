@@ -2,8 +2,9 @@
 
 Most crates contain `#![forbid(unsafe_code)]`. The workspace denies unsafe code
 everywhere else, so each use has to be allowed on its own item, with a reason.
-`cargo x lint` rejects a use that nothing allows and a block without a `SAFETY`
-comment. It does not check for a reason or how much one attribute covers.
+`cargo x lint` rejects a use that nothing allows, an `allow` or a missing reason
+in place of `#[expect(unsafe_code, reason = "…")]`, and a block without a `SAFETY`
+comment. It does not check how much one attribute covers.
 
 ## Adding an unsafe block
 
@@ -11,6 +12,7 @@ comment. It does not check for a reason or how much one attribute covers.
    calls, `bytemuck` to view values as bytes, `close_fds` for inherited descriptors.
 2. If none fits and the operation is a system or C library call, add a safe
    wrapper to [`yinz-sys`](../yinz-sys/src/lib.rs). Do not repeat it in the caller.
+   Put it behind the `full` feature unless the plugin SDK calls it.
 3. Put `#[expect(unsafe_code, reason = "…")]` on the smallest item that holds it.
    The reason says why no safe alternative fits.
 4. Write a `// SAFETY:` comment that says why the block is sound. An `unsafe fn`

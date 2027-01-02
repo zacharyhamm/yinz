@@ -5,14 +5,19 @@
 //! caller belongs at the call site, where the reason can be checked.
 #![cfg(unix)]
 
+#[cfg(feature = "full")]
 pub mod child;
 pub mod heap;
-// The plugin SDK links this crate and also builds for musl, where libc has no `statx`.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+// libc has no `statx` for musl.
+#[cfg(all(feature = "full", target_os = "linux", target_env = "gnu"))]
 pub mod linux;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "full", target_os = "macos"))]
 pub mod macos;
+#[cfg(feature = "full")]
 pub mod process;
+#[cfg(feature = "full")]
 pub mod signal;
+#[cfg(feature = "full")]
 pub mod terminal;
+#[cfg(feature = "full")]
 pub mod termios;
