@@ -180,11 +180,16 @@ impl Session {
     pub fn start(launch: &Launch) -> anyhow::Result<Self> {
         let setup = Setup::new(launch.keymaps)?;
         let socket = PrivateSocket::new(launch.sockets)?;
+        // Before the app starts, so that windows can find it from its first moment on. The app is
+        // useful without a window too, such as one that plays music.
+        let windows = launch
+            .pane
+            .as_ref()
+            .map(|pane| open_apps(pane.sockets)?.listen(pane.reference));
         let app = App::start(launch.command, launch.args, &socket.path, false)?;
         let mut session = Self::new(setup, app, socket.listener, Some(socket.directory))?;
-        // The app is useful without a window too, such as one that plays music.
-        if let Some(pane) = &launch.pane
-            && let Err(error) = session.wait_in(pane)
+        if let Some(windows) = windows
+            && let Err(error) = windows.and_then(|windows| session.wait_for_windows(windows))
         {
             log::warn!(
                 "no window can show {}: {error:#}",
@@ -271,12 +276,7 @@ impl Session {
         Ok(session)
     }
 
-    /// Let the windows that show this pane find the app.
-    fn wait_in(&mut self, pane: &Pane) -> anyhow::Result<()> {
-        let listener = open_apps(pane.sockets)?.listen(pane.reference)?;
-        self.wait_for_windows(listener)
-    }
-
+    /// Let windows find the app.
     fn wait_for_windows(&mut self, listener: Listener) -> anyhow::Result<()> {
         self.watch(listener, |listener, display| {
             loop {

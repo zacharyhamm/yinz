@@ -9,6 +9,7 @@ use std::{
         fd::AsFd,
         unix::net::{UnixListener, UnixStream},
     },
+    sync::{Arc, Weak},
 };
 use tempfile::TempDir;
 use yinz_test_support::default_timeout;
@@ -70,6 +71,8 @@ struct Computer {
 
 struct Window {
     apps: Apps,
+    /// Gone once the thread that looks for the apps has ended.
+    thread: Weak<()>,
     events: RefCell<Vec<Event>>,
 }
 
@@ -102,6 +105,14 @@ fn runs(process: Pid) -> bool {
     test_kill_process(process).is_ok()
 }
 
+impl Started {
+    fn ends(&self) {
+        wait("the app and its process to end", || {
+            (!runs(self.app) && !runs(self.process)).then_some(())
+        });
+    }
+}
+
 impl Computer {
     fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
@@ -112,10 +123,14 @@ impl Computer {
     }
 
     fn window(&self, owner: Owner) -> Window {
-        let mut apps = Apps::start(self.sockets.clone(), || true).unwrap();
+        let running = Arc::new(());
+        let thread = Arc::downgrade(&running);
+        let wake = move || Arc::strong_count(&running) > 0;
+        let mut apps = Apps::start(self.sockets.clone(), wake).unwrap();
         assert!(apps.follow(Some(owner)));
         Window {
             apps,
+            thread,
             events: RefCell::default(),
         }
     }
@@ -162,14 +177,22 @@ impl Computer {
 
     /// Nothing of this app is left.
     fn assert_gone(&self, started: &Started) {
-        wait("the app and its process to end", || {
-            (!runs(started.app) && !runs(started.process)).then_some(())
-        });
+        started.ends();
         assert_eq!(self.files(), [] as [PathBuf; 0]);
     }
 }
 
 impl Window {
+    /// Close the window, and wait until it can no longer notice the end of an app. Its thread
+    /// goes on for a moment, and would remove what a killed app left.
+    fn close(self) {
+        let Self { apps, thread, .. } = self;
+        drop(apps);
+        wait("the window's thread to end", || {
+            (thread.strong_count() == 0).then_some(())
+        });
+    }
+
     /// Wait for an event that `accept` takes, now or before.
     fn event<T>(&self, what: &str, accept: impl Fn(&Event) -> Option<T>) -> T {
         wait(what, || {
@@ -304,9 +327,11 @@ fn an_app_ends_with_its_killed_process() {
 
     // Without a window, the next one removes what is left, of whatever session it is.
     let app = computer.start(&mut window, "frames");
-    drop(window);
+    window.close();
     kill_process(app.process, Signal::KILL).unwrap();
-    wait("the app to end", || (!runs(app.app)).then_some(()));
+    // The app can end first, while the process still has its socket. The next window would leave
+    // the files of an app that answers.
+    app.ends();
     assert_eq!(computer.files().len(), 3);
     let next = computer.window(owner(Some("host"), "other"));
     wait("the files to go", || {
