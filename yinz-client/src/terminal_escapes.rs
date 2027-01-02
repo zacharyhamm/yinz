@@ -40,7 +40,7 @@ pub const ENTER_KITTY_KEYBOARD_MODE: &str = "\u{1b}[>1u";
 /// `CSI <codepoint> u`, and the codepoint kitty reports is the *unshifted* key on the layout -
 /// so `!` would arrive as `CSI 49;2u`, a `1` with Shift, and be typed into a pane as that. Flag 4
 /// adds the shifted codepoint as a sub-parameter, which is what lets
-/// [`crate::keyboard_parser::KittyKeyboardParser`] resolve the key back to the character a
+/// [`yinz_key_codec::keyboard_parser::KittyKeyboardParser`] resolve the key back to the character a
 /// terminal in the default mode would simply have sent as text.
 ///
 /// Off by default and gated behind `report_modifier_keys` all the same, because flag 8 is still

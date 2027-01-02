@@ -1,5 +1,9 @@
 //! The Wayland side: the objects that the app sees, and what its requests do.
+mod delivery;
+mod keyboard;
+mod keymap;
 mod pointer;
+mod typing;
 
 use crate::{
     app::App,
@@ -9,6 +13,9 @@ use crate::{
     Picture,
 };
 use anyhow::Context;
+use delivery::Delivery;
+use keyboard::Keyboard;
+use keymap::Keymap;
 use pointer::{Placed, Pointer};
 use smithay::{
     delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_output,
@@ -64,6 +71,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+use typing::Typing;
 
 /// The size of the output, and the size that the app is asked to take until a pane shows it.
 const OUTPUT_SIZE: (i32, i32) = (1280, 720);
@@ -150,7 +158,11 @@ pub(crate) struct Display {
     /// The log has a dismissed popup.
     popup_logged: bool,
     pointer: Pointer,
-    /// The surfaces below the pointer may have changed.
+    keyboard: Keyboard,
+    delivery: Delivery,
+    /// None for an app whose keys do not come from a terminal.
+    typing: Option<Typing>,
+    /// The surfaces of the app's window may have changed.
     surfaces_changed: bool,
     closing: bool,
     /// None for an app in a pane, which has its pane from the start.
@@ -183,6 +195,7 @@ pub(crate) struct Globals {
     data_device: DataDeviceState,
     seats: SeatState<Display>,
     pointer: Pointer,
+    keyboard: Keyboard,
 }
 
 impl Globals {
@@ -200,7 +213,8 @@ impl Globals {
         let keyboard = seat
             .add_keyboard(XkbConfig::default(), 200, 25)
             .with_context(|| format!("load a keymap from {}", keymaps.display()))?;
-        let pointer = Pointer::new(seat.add_pointer(), keyboard);
+        let keyboard = Keyboard::new(keyboard, Keymap::load()?);
+        let pointer = Pointer::new(seat.add_pointer());
         CursorShapeManagerState::new::<Display>(handle);
         let output = Output::new(
             "yinz".to_owned(),
@@ -234,6 +248,7 @@ impl Globals {
             data_device: DataDeviceState::new::<Display>(handle),
             seats,
             pointer,
+            keyboard,
         })
     }
 }
@@ -252,6 +267,7 @@ impl Display {
             data_device,
             seats,
             pointer,
+            keyboard,
         } = globals;
         Self {
             handle,
@@ -280,6 +296,9 @@ impl Display {
             size_logged: false,
             popup_logged: false,
             pointer,
+            keyboard,
+            delivery: Delivery::default(),
+            typing: None,
             surfaces_changed: false,
             closing: false,
             opening: None,
@@ -429,6 +448,7 @@ impl Display {
             None => self.set_visible(Visibility::Hidden),
         }
         self.check_pointer();
+        self.follow_focus();
     }
 
     /// Give the app to this one of the windows.
@@ -531,7 +551,9 @@ impl Display {
     pub(crate) fn advance(&mut self) {
         if std::mem::take(&mut self.surfaces_changed) {
             self.follow_surfaces();
+            self.follow_focus();
         }
+        self.resume_reading();
         self.show_cursor();
         // Again if that window is lost and another one gets the app.
         while self.is_asked() && std::mem::take(&mut self.stale) {

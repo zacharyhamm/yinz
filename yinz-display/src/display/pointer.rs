@@ -1,27 +1,20 @@
 //! The pointer over the app. It belongs to the window that has the app, and is somewhere else as
 //! soon as another window gets the app or the pane is hidden.
-use super::{Connection, Contents, Display, FRAME};
+use super::{Contents, Display, FRAME};
 use crate::{
-    input::{Cursor, Input, Modifiers, Queue, Unit},
+    input::{Cursor, Input, Modifiers, Unit},
     picture::{self, Picture},
-    wire::{self, MAX_CURSOR_SIDE},
+    wire::MAX_CURSOR_SIDE,
 };
 use smithay::{
     backend::input::{Axis, AxisSource, ButtonState},
-    input::{
-        keyboard::{KeyboardHandle, ModifiersState},
-        pointer::{
-            AxisFrame, ButtonEvent, CursorIcon, CursorImageStatus, CursorImageSurfaceData,
-            MotionEvent, PointerHandle,
-        },
+    input::pointer::{
+        AxisFrame, ButtonEvent, CursorIcon, CursorImageStatus, CursorImageSurfaceData, MotionEvent,
+        PointerHandle,
     },
     reexports::{
-        calloop::{
-            generic::Generic,
-            timer::{TimeoutAction, Timer},
-            Interest, Mode, PostAction,
-        },
-        wayland_server::{protocol::wl_surface::WlSurface, Client, Resource},
+        calloop::timer::{TimeoutAction, Timer},
+        wayland_server::protocol::wl_surface::WlSurface,
     },
     utils::{IsAlive, Logical, Point, Rectangle, SERIAL_COUNTER},
     wayland::compositor::{with_states, RegionAttributes, SurfaceAttributes},
@@ -35,21 +28,16 @@ const LINE_PARTS: f64 = 120.0;
 
 pub(super) struct Pointer {
     handle: PointerHandle<Display>,
-    keyboard: KeyboardHandle<Display>,
     /// The window that this pointer is in. None until it comes to the app.
     window: Option<u64>,
-    /// What the app has not been sent, because it does not keep up.
-    queue: Queue,
-    /// The app's socket is watched for space.
-    waits: bool,
     /// Where it is in the app's picture.
     place: Option<Point<f64, Logical>>,
     /// Where the surface below it is in the window, as the app was told.
     origin: Option<Point<f64, Logical>>,
     /// The buttons that the app saw go down.
     pressed: Vec<u32>,
-    /// The keys that the app knows of.
-    modifiers: Modifiers,
+    /// The modifiers that are held, as the window said last.
+    pub(super) modifiers: Modifiers,
     /// What the app wants it to look like.
     cursor: CursorImageStatus,
     /// The window may not have this cursor.
@@ -96,13 +84,10 @@ impl Placed {
 }
 
 impl Pointer {
-    pub(super) fn new(handle: PointerHandle<Display>, keyboard: KeyboardHandle<Display>) -> Self {
+    pub(super) fn new(handle: PointerHandle<Display>) -> Self {
         Self {
             handle,
-            keyboard,
             window: None,
-            queue: Queue::default(),
-            waits: false,
             place: None,
             origin: None,
             pressed: Vec::new(),
@@ -196,7 +181,7 @@ impl Display {
         // Otherwise the window does not know yet that another one got the app.
         if self.window_with_app() == Some(window) {
             self.pointer.window = Some(window);
-            self.pointer.queue.push(input);
+            self.delivery.push_pointer(input);
             self.deliver();
         }
     }
@@ -205,64 +190,12 @@ impl Display {
     pub(super) fn check_pointer(&mut self) {
         if self.pointer.window.is_some() && self.pointer.window != self.window_with_app() {
             self.pointer.window = None;
-            self.pointer.queue.clear();
+            self.delivery.forget_pointer();
             self.leave();
         }
     }
 
-    /// Send the app what waits for it, as long as it keeps up. Wayland ends the connection of an
-    /// app that does not read its events, and a fast mouse would take a busy app there in less
-    /// than a second.
-    fn deliver(&mut self) {
-        while !self.pointer.queue.is_empty() && self.app_keeps_up() {
-            if let Some(input) = self.pointer.queue.pop() {
-                self.perform(input);
-            }
-            // Only what has been sent counts for the next one.
-            if let Err(error) = self.handle.flush_clients() {
-                log::warn!("could not send input to {}: {error}", self.app.name());
-            }
-        }
-    }
-
-    fn client(&self) -> Option<Client> {
-        self.window.as_ref()?.wl_surface().client()
-    }
-
-    /// If not, the rest is delivered when it does.
-    fn app_keeps_up(&mut self) -> bool {
-        let Some(client) = self.client() else {
-            return true;
-        };
-        let Some(Connection { stream, .. }) = client.get_data() else {
-            return true;
-        };
-        if wire::keeps_up(stream) {
-            return true;
-        }
-        if self.pointer.waits {
-            return false;
-        }
-        // Each descriptor can be watched only once, and the display watches the other one.
-        let watched = stream.try_clone().and_then(|stream| {
-            let source = Generic::new(stream, Interest::WRITE, Mode::Level);
-            self.timers
-                .insert_source(source, |_, _, display| {
-                    display.pointer.waits = false;
-                    display.deliver();
-                    Ok(PostAction::Remove)
-                })
-                .map_err(|error| std::io::Error::other(error.error))
-        });
-        match watched {
-            Ok(_) => self.pointer.waits = true,
-            // The next input tries again.
-            Err(error) => log::warn!("could not wait for {}: {error}", self.app.name()),
-        }
-        false
-    }
-
-    fn perform(&mut self, input: Input) {
+    pub(super) fn perform(&mut self, input: Input) {
         match input {
             Input::Motion { x, y, modifiers } => {
                 self.hold(modifiers);
@@ -303,34 +236,11 @@ impl Display {
         self.started.elapsed().as_millis() as u32
     }
 
-    /// Tell the app which keys are held. It gets them without the keyboard, as Wayland allows for
-    /// the window below the pointer.
+    /// Tell the app which modifiers are held, if it does not know.
     fn hold(&mut self, modifiers: Modifiers) {
-        if self.pointer.modifiers == modifiers {
-            return;
-        }
-        let Some(client) = self.client() else {
-            return;
-        };
-        self.pointer.modifiers = modifiers;
-        let keyboard = &self.pointer.keyboard;
-        keyboard.set_modifier_state(ModifiersState {
-            shift: modifiers.shift,
-            ctrl: modifiers.ctrl,
-            alt: modifiers.alt,
-            logo: modifiers.logo,
-            ..ModifiersState::default()
-        });
-        let held = keyboard.modifier_state().serialized;
-        let serial = SERIAL_COUNTER.next_serial();
-        for keyboard in keyboard.client_keyboards(&client) {
-            keyboard.modifiers(
-                serial.into(),
-                held.depressed,
-                held.latched,
-                held.locked,
-                held.layout_effective,
-            );
+        if self.pointer.modifiers != modifiers && self.client().is_some() {
+            self.pointer.modifiers = modifiers;
+            self.tell_modifiers(modifiers, false);
         }
     }
 

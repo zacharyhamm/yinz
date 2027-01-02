@@ -5,12 +5,9 @@ use crate::{
     display::{Connection, Display, Globals},
     record::Record,
     socket::{Directory, Listener},
+    terminal::{self, Terminal},
 };
 use anyhow::{anyhow, Context};
-use nix::{
-    sys::termios::{tcflush, FlushArg},
-    unistd::{getpgrp, tcgetpgrp},
-};
 use smithay::reexports::{
     calloop::{generic::Generic, EventLoop, EventSource, Interest, Mode, PostAction},
     rustix::{
@@ -57,12 +54,13 @@ pub struct Launch<'a> {
 }
 
 /// Run an app until it exits, and return its exit status. A hangup, interrupt, quit or
-/// termination signal asks it to close. What the user typed while a window drew the app over the
-/// pane's text is discarded.
+/// termination signal asks it to close. In a pane, the app gets the keys that the user types
+/// there. What it did not get is discarded.
 pub fn run(launch: &Launch) -> anyhow::Result<i32> {
     let signals = take_signals()?;
     let mut session = Session::start(launch)?;
     session.close_on(signals)?;
+    let terminal = session.take_terminal();
     // The app runs without this line too, such as when the pane has just closed.
     if let Err(error) = writeln!(std::io::stdout(), "{}", session.display.app.name()) {
         log::warn!("could not print the app's name: {error}");
@@ -71,8 +69,10 @@ pub fn run(launch: &Launch) -> anyhow::Result<i32> {
     let hid_text = session.display.hid_text;
     // The picture goes with the connection, and the text comes back.
     drop(session);
-    if hid_text {
-        discard_typed_text();
+    match terminal {
+        Some(terminal) => drop(terminal),
+        None if hid_text => terminal::discard_typed_text(),
+        None => {},
     }
     status
 }
@@ -92,20 +92,6 @@ pub(crate) fn take_signals() -> anyhow::Result<UnixStream> {
             .with_context(|| format!("handle signal {signal}"))?;
     }
     Ok(signals)
-}
-
-/// The app gets no keys, so what the user types waits in the terminal. They could not see it
-/// there, and the shell would run it.
-fn discard_typed_text() {
-    let terminal = std::io::stdin();
-    // In the background, the text is for the program that has the terminal. Without a terminal
-    // there is none.
-    if tcgetpgrp(&terminal) != Ok(getpgrp()) {
-        return;
-    }
-    if let Err(error) = tcflush(&terminal, FlushArg::TCIFLUSH) {
-        log::warn!("could not discard what was typed over the app: {error}");
-    }
 }
 
 /// Find out whether this system can run apps, without starting one. `sockets` and `keymaps` are
@@ -174,6 +160,8 @@ pub struct Session {
     events: EventLoop<'static, Display>,
     /// None if the app's own socket goes together with the one for windows.
     _socket: Option<tempfile::TempDir>,
+    /// A window can find the app by its pane.
+    in_pane: bool,
 }
 
 impl Session {
@@ -188,13 +176,14 @@ impl Session {
             .map(|pane| open_apps(pane.sockets)?.listen(pane.reference));
         let app = App::start(launch.command, launch.args, &socket.path, false)?;
         let mut session = Self::new(setup, app, socket.listener, Some(socket.directory))?;
-        if let Some(windows) = windows
-            && let Err(error) = windows.and_then(|windows| session.wait_for_windows(windows))
-        {
-            log::warn!(
-                "no window can show {}: {error:#}",
-                session.display.app.name()
-            );
+        if let Some(windows) = windows {
+            match windows.and_then(|windows| session.wait_for_windows(windows)) {
+                Ok(()) => session.in_pane = true,
+                Err(error) => log::warn!(
+                    "no window can show {}: {error:#}",
+                    session.display.app.name()
+                ),
+            }
         }
         Ok(session)
     }
@@ -242,6 +231,7 @@ impl Session {
             display: Display::new(clients.handle(), globals, app, events.handle()),
             events,
             _socket: directory,
+            in_pane: false,
         };
         session.watch(listener, |listener, display| {
             accept(listener, display);
@@ -274,6 +264,37 @@ impl Session {
             },
         )?;
         Ok(session)
+    }
+
+    /// Send the app what the user types in this process's terminal, until the result is dropped.
+    /// The terminal stays as it is if no window can show the app, so that `Ctrl+c` still ends it.
+    fn take_terminal(&mut self) -> Option<Terminal> {
+        if !self.in_pane {
+            return None;
+        }
+        let taken = Terminal::take().and_then(|terminal| {
+            if let Some(terminal) = &terminal {
+                self.read_keys_from(terminal.input()?)?;
+            }
+            Ok(terminal)
+        });
+        taken.unwrap_or_else(|error| {
+            let app = self.display.app.name();
+            log::warn!("{app} gets no keys from the terminal: {error:#}");
+            None
+        })
+    }
+
+    /// Send the app the keys that come from this terminal, or from anything else that sends the
+    /// same bytes.
+    pub(crate) fn read_keys_from(&mut self, terminal: OwnedFd) -> anyhow::Result<()> {
+        self.display.read_keys_from(terminal)
+    }
+
+    /// How many keys the app has not been sent.
+    #[cfg(test)]
+    pub(crate) fn waiting_keys(&self) -> usize {
+        self.display.waiting_keys()
     }
 
     /// Let windows find the app.

@@ -56,9 +56,11 @@ right-click menu over an app. Click the pane's frame or another pane for that.
 The app's own menus, drop-down lists and dialogs
 [do not open yet](../native-terminal.md#graphical-apps-in-a-pane).
 
-You cannot type in the app yet. Keys go to the terminal behind it, where
-`Ctrl+c` asks the app to close. You cannot see other text that you type there,
-and Yinz discards it when the app ends.
+Type in the app while its pane has the focus. Yinz keeps its shortcuts, as
+with any program in a pane. In [Locked mode](configuration.md) the app gets
+those keys too. `Ctrl+c` is a key for the app. To end the app, use its own
+menu or shortcut, or close the pane. The app cannot see that you hold a key
+down, and text that you paste in the window does not reach it.
 
 Everything after the app's name goes to the app. The command ends with
 the app and has its exit status. Closing the pane asks the app to close.

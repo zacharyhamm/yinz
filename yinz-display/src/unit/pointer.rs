@@ -2,12 +2,12 @@
 use super::{test_app::*, *};
 use crate::{Cursor, CursorIcon, Input, Modifiers, Unit};
 
-const LEFT: u32 = 0x110;
+pub(super) const LEFT: u32 = 0x110;
 const RIGHT: u32 = 0x111;
 const MIDDLE: u32 = 0x112;
 const MOVE_PATCH: u32 = 0x113;
 const UNMAP: u32 = 0x114;
-const NONE: Modifiers = Modifiers {
+pub(super) const NONE: Modifiers = Modifiers {
     shift: false,
     ctrl: false,
     alt: false,
@@ -15,11 +15,11 @@ const NONE: Modifiers = Modifiers {
 };
 
 impl Peer {
-    fn point(&self, input: Input) {
+    pub(super) fn point(&self, input: Input) {
         self.ask(Request::Input(input));
     }
 
-    fn motion(&self, x: f64, y: f64) {
+    pub(super) fn motion(&self, x: f64, y: f64) {
         self.point(Input::Motion {
             x,
             y,
@@ -35,7 +35,7 @@ impl Peer {
         });
     }
 
-    fn click(&self, button: u32) {
+    pub(super) fn click(&self, button: u32) {
         self.button(button, true);
         self.button(button, false);
     }
@@ -76,22 +76,14 @@ impl Opened {
     }
 }
 
+/// The user is elsewhere, so the app does not have the keyboard.
 fn open_recorder() -> (Opened, Peer) {
     let mut app = open_part("pointer");
     let window = Peer::connect(&mut app);
-    window.show(1280, 720, true);
+    window.show(1280, 720, false);
     app.wait_for_line("env: ready for the pointer");
     log_lines().lock().clear();
     (app, window)
-}
-
-/// Each test looks at every line of the log.
-macro_rules! alone {
-    () => {
-        if reexec_test() {
-            return;
-        }
-    };
 }
 
 #[test]
@@ -294,14 +286,9 @@ fn only_the_window_with_the_app_moves_the_pointer() {
 #[test]
 fn a_busy_app_keeps_its_connection_and_every_click() {
     alone!();
-    let sockets = tempfile::tempdir().unwrap();
-    let go_on = tempfile::NamedTempFile::new().unwrap();
-    let mut args = part_args("busy").to_vec();
-    args.insert(0, format!("{GO_ON}={}", go_on.path().display()));
-    let args: Vec<_> = args.iter().map(String::as_str).collect();
-    let mut app = open_in("env", &args, sockets);
+    let (mut app, go_on) = open_waiting_part("busy");
     let window = Peer::connect(&mut app);
-    window.show(1280, 720, true);
+    window.show(1280, 720, false);
     app.wait_for_line("env: ready for the pointer");
     window.motion(100.0, 50.0);
     app.wait_for_line("env: busy");

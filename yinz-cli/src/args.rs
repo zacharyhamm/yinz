@@ -585,7 +585,7 @@ pub enum Command {
         }).mut_subcommand("options", native_options_help)
     )]
     Terminal(TerminalArgs),
-    /// Start a Wayland app that a yinz terminal window on this machine draws in this pane, with pointer input but no keyboard input yet (Linux)
+    /// Start a Wayland app that a yinz terminal window on this machine draws in this pane (Linux)
     #[clap(override_usage = "yinz open <COMMAND> [ARGS]...")]
     Open {
         /// The app to start, and its arguments. Options for yinz go before it

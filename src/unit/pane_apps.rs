@@ -29,23 +29,24 @@ pub(super) struct Shown {
     pub size: (u64, u64),
 }
 
-/// The arguments after `yinz` that open the app. It writes its pid and pane to `file`.
-fn open_args(file: &Path) -> Vec<String> {
+/// The arguments after `yinz` that open a part of the test app. It writes its pid and pane to
+/// `file`.
+fn open_args(file: &Path, part: &str) -> Vec<String> {
     let script = "printf '%s %s\\n' $$ \"$YINZ_PANE_REF\" > \"$0.new\" && mv \"$0.new\" \"$0\"\n\
                   exec \"$1\" > \"$0.log\" 2>&1";
     let (file, shim) = (file.display().to_string(), shim_binary());
-    let part = "YINZ_DISPLAY_TEST_APP=frames";
-    ["open", "env", part, "sh", "-c", script, &file]
+    let part = format!("YINZ_DISPLAY_TEST_APP={part}");
+    ["open", "env", &part, "sh", "-c", script, &file]
         .into_iter()
         .map(str::to_owned)
         .chain([shim.display().to_string()])
         .collect()
 }
 
-/// The command line of a shell that opens the app.
-fn open_line(fixture: &Fixture, file: &Path) -> String {
+/// The command line of a shell that opens a part of the app.
+fn open_line(fixture: &Fixture, file: &Path, part: &str) -> String {
     let yinz = fixture.binary.display().to_string();
-    let args = [yinz].into_iter().chain(open_args(file));
+    let args = [yinz].into_iter().chain(open_args(file, part));
     let quoted = args.map(|arg| format!("'{}'", arg.replace('\'', r"'\''")));
     quoted.collect::<Vec<_>>().join(" ")
 }
@@ -75,9 +76,13 @@ fn run_in_pane(mut yinz: Command, session: &str, command: &[String]) -> String {
 impl OpenApp {
     /// Open an app in a new pane of `session`, with `yinz` as the command line of `fixture`.
     pub(super) fn start(fixture: &Fixture, yinz: Command, session: &str, name: &str) -> Self {
+        Self::start_part(fixture, yinz, session, name, "frames")
+    }
+
+    fn start_part(fixture: &Fixture, yinz: Command, session: &str, name: &str, part: &str) -> Self {
         let file = fixture.root.path().join(name);
         let mut command = vec![fixture.binary.display().to_string()];
-        command.extend(open_args(&file));
+        command.extend(open_args(&file, part));
         let pane = run_in_pane(yinz, session, &command);
         Self::started(fixture, &file, pane)
     }
@@ -351,9 +356,9 @@ fn pane_app_replaces_the_socket_of_one_that_was_killed() {
     let files = ["killed", "app"].map(|name| root.join(name));
     let script = format!(
         "{}\nread -r line < '{1}'\n{2}\nread -r line < '{1}'",
-        open_line(&restart.fixture, &files[0]),
+        open_line(&restart.fixture, &files[0], "frames"),
         next.display(),
-        open_line(&restart.fixture, &files[1]),
+        open_line(&restart.fixture, &files[1], "frames"),
     );
     let command = ["sh", "-c", &script].map(str::to_owned);
     let pane = run_in_pane(restart.fixture.command(), SESSION, &command);
@@ -380,40 +385,221 @@ fn pane_app_replaces_the_socket_of_one_that_was_killed() {
     fs::write(&next, "go\n").unwrap();
 }
 
-/// The picture hides what the user types, and the shell behind it must not run that later.
+/// What was typed for the app is not for the shell behind it, which finds its terminal as it was.
 #[test]
 fn pane_app_leaves_no_typed_text_for_the_shell() {
-    let restart = Restart::start("", 0);
+    let mut restart = Restart::start("", 0);
     let root = restart.fixture.root.path();
     let (file, line) = (root.join("app"), root.join("line"));
     let script = format!(
-        "{}\necho the shell reads\nread -r line\nprintf %s \"$line\" > '{1}.new'\n\
-         mv '{1}.new' '{1}'\nexec sleep 600",
-        open_line(&restart.fixture, &file),
+        "before=$(stty -g)\n{}\ntest \"$before\" = \"$(stty -g)\" && echo the shell reads\n\
+         read -r line\nprintf %s \"$line\" > '{1}.new'\nmv '{1}.new' '{1}'\nexec sleep 600",
+        open_line(&restart.fixture, &file, "frames"),
         line.display(),
     );
     let command = ["sh", "-c", &script].map(str::to_owned);
     let pane = run_in_pane(restart.fixture.command(), SESSION, &command);
     let app = OpenApp::started(&restart.fixture, &file, pane);
-    let window = &restart.source;
+    app.goes_on(&restart.source, app.picture(&restart.source, None, first));
     // The window's focus is in another pane.
-    let type_line = |text: &str| {
-        let write = ["action", "write-chars", "--pane-id", app.pane()];
-        let line = format!("{text}\n");
-        restart
-            .fixture
-            .success(&[&["--session", SESSION], &write[..], &[line.as_str()]].concat());
-    };
-    app.goes_on(window, app.picture(window, None, first));
-    type_line("typed over the app");
-    window.screen_showing(None, &["typed over the app"]);
+    let write = ["action", "write-chars", "--pane-id", app.pane()];
+    restart.fixture.success(
+        &[
+            &["--session", SESSION],
+            &write[..],
+            &["typed over the app\n"],
+        ]
+        .concat(),
+    );
     app.end();
-    window.screen_showing(None, &["the shell reads"]);
-    type_line("typed in the shell");
+    restart.source.screen_showing(None, &["the shell reads"]);
+    use_window(&mut restart);
+    app.focus(&restart);
+    restart
+        .source
+        .screen_until("the focus", |screen| screen.contains("MY FOCUS"));
+    // A program that wants every key would get another sequence for this one.
+    restart.source.press("ctrl a");
+    restart.source.type_text("typed in the shell");
     let read = until("the shell to read a line", || {
         fs::read_to_string(&line).ok()
     });
-    assert_eq!(read, "typed in the shell");
+    assert_eq!(read, "\u{1}typed in the shell");
+}
+
+/// Type in the window, whose focus is in the first pane. Commands then move the focus of the
+/// window, and not the one of the terminal that is attached too.
+fn use_window(restart: &mut Restart) {
+    restart.source.type_text("in the window");
+    let typed = ["ECHO-first:in the window"];
+    restart.source.screen_showing(None, &typed);
+}
+
+/// A session with the command palette, whose windows start in this mode, and the app that says
+/// what its keyboard does. The user is in the app's pane.
+fn open_for_keys(mode: &'static str) -> (Restart, OpenApp) {
+    let mut restart = Restart::start_on(
+        "headless",
+        ReleaseChannel::Prerelease,
+        "",
+        0,
+        Stage::Release(&shim_binary()),
+        |fixture| {
+            let config = format!(
+                "detachable_panes true\nmirror_session false\npane_animations false\n\
+                 screensaver false\ndefault_mode \"{mode}\"\nlocked_escape_timeout_ms 5000\n\
+                 load_plugins clear-defaults=true {{ \"yinz:session-palette\" {{ shared true; }}; }}\n"
+            );
+            fs::write(fixture.root.path().join("config.kdl"), config).unwrap();
+        },
+        |_| {},
+    );
+    let (fixture, yinz) = (&restart.fixture, restart.fixture.command());
+    let app = OpenApp::start_part(fixture, yinz, SESSION, "app", "keys");
+    use_window(&mut restart);
+    app.focus(&restart);
+    app.hears("has the keyboard", 1);
+    (restart, app)
+}
+
+impl OpenApp {
+    /// Move the focus to the app's pane where the user typed last.
+    fn focus(&self, restart: &Restart) {
+        let focus = ["--session", SESSION, "action", "focus-pane-id", self.pane()];
+        restart.fixture.success(&focus);
+    }
+
+    /// What the app said, as far as it starts with this.
+    fn said(&self, start: &str) -> Vec<String> {
+        let log = fs::read_to_string(&self.log).unwrap_or_default();
+        let said = log.lines().filter_map(|line| line.strip_prefix(start));
+        said.map(|line| line.trim().to_owned()).collect()
+    }
+
+    /// Wait until the app said this for the `count`th time.
+    fn hears(&self, line: &str, count: usize) {
+        until(&format!("the app to say {line:?} {count} times"), || {
+            let said = self.said(line).len();
+            assert!(said <= count, "{said} times {line:?}");
+            (said == count).then_some(())
+        });
+    }
+
+    /// Wait until the app has got as many keys as these, and compare all of them.
+    fn got(&self, expected: &[&str]) {
+        until(&format!("the app to get {expected:?}"), || {
+            (self.said("key ").len() >= expected.len()).then_some(())
+        });
+        assert_eq!(self.said("key "), expected);
+    }
+}
+
+#[test]
+fn pane_app_gets_the_keys_that_are_not_for_yinz() {
+    let (mut restart, app) = open_for_keys("normal");
+    for key in [
+        "a",
+        "A",
+        "ctrl c",
+        "tab",
+        "enter",
+        "up",
+        "shift left",
+        "f5",
+        "ctrl delete",
+        // What a compose sequence makes, which no key of the app's keymap has.
+        "é",
+        "ctrl é",
+    ] {
+        restart.source.press(key);
+    }
+    // An input method sends several characters at once.
+    restart.source.type_field("漢字");
+    restart.source.hold("x", 3);
+    let mut expected = vec![
+        "a",
+        "Shift+A",
+        "Ctrl+c",
+        "Tab",
+        "Return",
+        "Up",
+        "Shift+Left",
+        "F5",
+        "Ctrl+Delete",
+        "eacute",
+        "Ctrl+eacute",
+        "U6F22",
+        "U5B57",
+        "x",
+        "x",
+        "x",
+        "x",
+    ];
+    app.got(&expected);
+
+    // A mode of Yinz takes all keys until it ends. The app keeps the keyboard.
+    for key in ["ctrl p", "escape", "b"] {
+        restart.source.press(key);
+    }
+    expected.push("b");
+    app.got(&expected);
+
+    // The new pane has the focus, and its keys.
+    restart.source.press("alt n");
+    app.hears("loses the keyboard", 1);
+    restart.source.press("y");
+    app.focus(&restart);
+    app.hears("has the keyboard", 2);
+    restart.source.press("c");
+    expected.push("c");
+    app.got(&expected);
+
+    // So has the command palette.
+    let palette = |screen: &str| screen.contains("Do · Project");
+    restart.source.press("ctrl alt p");
+    restart.source.screen_until("the command palette", palette);
+    restart.source.type_field("z");
+    restart.source.press("escape");
+    restart
+        .source
+        .screen_until("no command palette", |screen| !palette(screen));
+    restart.source.press("d");
+    expected.push("d");
+    app.got(&expected);
+}
+
+#[test]
+fn pane_app_gets_the_shortcuts_of_yinz_in_locked_mode() {
+    let (mut restart, app) = open_for_keys("locked");
+    // The second `g` sends the first one to the app.
+    for key in ["alt n", "ctrl p", "ctrl g", "g", "a"] {
+        restart.source.press(key);
+    }
+    let expected = ["Alt+n", "Ctrl+p", "Ctrl+g", "a"];
+    app.got(&expected);
+    for key in ["ctrl g", "alt n"] {
+        restart.source.press(key);
+    }
+    app.hears("loses the keyboard", 1);
+    app.got(&expected);
+}
+
+/// The pane changes its size several times while the user types.
+#[test]
+fn pane_app_gets_fast_typing_during_a_resize() {
+    let (mut restart, app) = open_for_keys("locked");
+    let sizes = app.said("drew ").len();
+    let letters: Vec<String> = ('a'..='z').cycle().take(600).map(String::from).collect();
+    for (count, letter) in letters.iter().enumerate() {
+        restart.source.press(letter);
+        if count % 100 == 50 {
+            let resize = ["--session", SESSION, "action", "resize", "increase", "up"];
+            restart.fixture.success(&resize);
+        }
+    }
+    let letters: Vec<_> = letters.iter().map(String::as_str).collect();
+    app.got(&letters);
+    assert!(app.said("drew ").len() > sizes, "the pane got another size");
 }
 
 /// The panes of a remote session never lead to a socket here. This host is the same machine, so

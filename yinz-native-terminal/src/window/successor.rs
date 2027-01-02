@@ -121,11 +121,12 @@ pub(crate) mod hooks {
     pub enum Input {
         /// Text through the production typed-text path, as an IME commit (#258).
         Text(String),
-        /// A press of this key without modifiers.
-        Key(winit::keyboard::NamedKey),
-        CtrlShiftEnter,
-        /// Ctrl+Shift plus a bookmark digit.
-        Bookmark(u8),
+        /// A key that is pressed, repeats this often, and is released.
+        Key {
+            key: winit::keyboard::Key,
+            modifiers: winit::keyboard::ModifiersState,
+            repeats: usize,
+        },
     }
 
     /// What the code of the window will ask for the apps outside any pane (#1664): #1667 starts

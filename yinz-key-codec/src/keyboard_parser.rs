@@ -1,9 +1,12 @@
-// for more info, please see: https://sw.kovidgoyal.net/kitty/keyboard-protocol
+//! Decoding of the kitty keyboard protocol.
+//!
+//! For more, see <https://sw.kovidgoyal.net/kitty/keyboard-protocol>.
 
-use yinz_types::keys::{BareKey, KeyModifier, KeyWithModifier};
+use yinz_core::keys::{BareKey, KeyModifier, KeyWithModifier};
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 enum KittyKeysParsingState {
+    #[default]
     Ground,
     ReceivedEscapeCharacter,
     ParsingNumber,
@@ -114,7 +117,7 @@ fn resolve_shifted(key: KeyWithModifier, shifted_key_bytes: &[u8]) -> KeyWithMod
     if !key.has_only_modifiers(&[KeyModifier::Shift]) {
         return key;
     }
-    let shifted_bare_key = yinz_key_codec::keys::bare_key_from_bytes_with_u(shifted_key_bytes);
+    let shifted_bare_key = crate::keys::bare_key_from_bytes_with_u(shifted_key_bytes);
     match (shifted_bare_key, key.bare_key) {
         (Some(shifted), _) => KeyWithModifier::new(shifted),
         // The terminal ignored `REPORT_ALTERNATE_KEYS`, or reported an empty shifted field. An
@@ -128,7 +131,7 @@ fn resolve_shifted(key: KeyWithModifier, shifted_key_bytes: &[u8]) -> KeyWithMod
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct KittyKeyboardParser {
     state: KittyKeysParsingState,
     number_bytes: Vec<u8>,
@@ -148,13 +151,7 @@ fn is_csi_final_letter(b: u8) -> bool {
 
 impl KittyKeyboardParser {
     pub fn new() -> Self {
-        KittyKeyboardParser {
-            state: KittyKeysParsingState::Ground,
-            number_bytes: vec![],
-            shifted_key_bytes: vec![],
-            modifier_bytes: vec![],
-            event_type_bytes: vec![],
-        }
+        Self::default()
     }
 
     fn reset(&mut self) {
@@ -194,11 +191,9 @@ impl KittyKeyboardParser {
                     return KittyParseOutcome::ModifierKey { modifier, event };
                 }
                 let event = self.event_kind();
-                let result = yinz_key_codec::keys::key_from_bytes_with_u(
-                    &self.number_bytes,
-                    &self.modifier_bytes,
-                )
-                .map(|k| resolve_shifted(k, &self.shifted_key_bytes));
+                let result =
+                    crate::keys::key_from_bytes_with_u(&self.number_bytes, &self.modifier_bytes)
+                        .map(|k| resolve_shifted(k, &self.shifted_key_bytes));
                 self.reset();
                 match result {
                     Some(k) => KittyParseOutcome::Complete(k, event),
@@ -207,7 +202,7 @@ impl KittyKeyboardParser {
             },
             KittyKeysParsingState::DoneParsingWithTilde => {
                 let event = self.event_kind();
-                let result = yinz_key_codec::keys::key_from_bytes_with_tilde(
+                let result = crate::keys::key_from_bytes_with_tilde(
                     &self.number_bytes,
                     &self.modifier_bytes,
                 )
@@ -225,7 +220,7 @@ impl KittyKeyboardParser {
                 match self.number_bytes.last().copied() {
                     Some(last) if is_csi_final_letter(last) => {
                         let event = self.event_kind();
-                        let result = yinz_key_codec::keys::key_from_bytes_with_no_ending_byte(
+                        let result = crate::keys::key_from_bytes_with_no_ending_byte(
                             &self.number_bytes,
                             &self.modifier_bytes,
                         );
@@ -246,9 +241,9 @@ impl KittyKeyboardParser {
                 match self.modifier_bytes.last().copied() {
                     Some(last) if is_csi_final_letter(last) => {
                         let event = self.event_kind();
-                        let last_modifier = self.modifier_bytes.pop().unwrap();
-                        let result = yinz_key_codec::keys::key_from_bytes_with_no_ending_byte(
-                            &[last_modifier],
+                        self.modifier_bytes.pop();
+                        let result = crate::keys::key_from_bytes_with_no_ending_byte(
+                            &[last],
                             &self.modifier_bytes,
                         );
                         self.reset();
@@ -268,7 +263,7 @@ impl KittyKeyboardParser {
                     Some(last) if is_csi_final_letter(last) => {
                         self.event_type_bytes.pop();
                         let event = self.event_kind();
-                        let result = yinz_key_codec::keys::key_from_bytes_with_no_ending_byte(
+                        let result = crate::keys::key_from_bytes_with_no_ending_byte(
                             &[last],
                             &self.modifier_bytes,
                         );

@@ -1,4 +1,3 @@
-use crate::keyboard_parser::{KeyEventKind, KittyKeyboardParser, KittyParseOutcome};
 use crate::os_input_output::ClientOsApi;
 use crate::stdin_ansi_parser::{HostReply, PendingPartial, StdinAnsiParser};
 use crate::InputInstruction;
@@ -10,6 +9,7 @@ const LONE_ESC_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 const PARTIAL_REPLY_FLUSH_GUARD: Duration = Duration::from_millis(1000);
 const STARTUP_KITTY_PROBE_TIMEOUT: Duration =
     Duration::from_millis(crate::stdin_ansi_parser::CLIENT_KITTY_PROBE_TIMEOUT_MS);
+use yinz_key_codec::keyboard_parser::{KeyEventKind, KittyKeyboardParser, KittyParseOutcome};
 use yinz_key_codec::vendored::termwiz::input::InputParser;
 use yinz_runtime::channels::SenderWithContext;
 use yinz_types::keys::KeyModifier;

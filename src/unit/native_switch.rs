@@ -648,7 +648,7 @@ fn native_switch_lists_a_new_host_only_after_local_confirmation() {
     machines.window().press("enter");
     prompt(machines.window());
     assert!(machines.host_a.calls().is_empty());
-    machines.window().press("ctrl-shift-enter");
+    machines.window().press("ctrl shift enter");
     machines
         .window()
         .screen_until("a failed listing", |screen| {
@@ -658,7 +658,7 @@ fn native_switch_lists_a_new_host_only_after_local_confirmation() {
     fs::remove_file(failure).unwrap();
     machines.window().press("enter");
     prompt(machines.window());
-    machines.window().press("ctrl-shift-enter");
+    machines.window().press("ctrl shift enter");
     let result = "work — box-a";
     machines
         .window()

@@ -1,7 +1,6 @@
 use super::*;
 use hegel::generators::{self, Generator};
 use std::collections::BTreeSet;
-use {yinz_types::data::BareKey, yinz_types::data::KeyModifier};
 
 #[hegel::composite]
 fn keys_with_modifiers(tc: &hegel::TestCase) -> KeyWithModifier {
@@ -73,7 +72,7 @@ fn kitty_serialization_round_trips_through_the_parser(tc: hegel::TestCase) {
     {
         return;
     }
-    let Some(serialized) = yinz_key_codec::keys::serialize_kitty(&key) else {
+    let Some(serialized) = crate::keys::serialize_kitty(&key) else {
         // Not every keycode has a Kitty encoding; nothing to check.
         return;
     };
@@ -104,7 +103,7 @@ fn kitty_serialization_round_trips_through_the_parser(tc: hegel::TestCase) {
 #[hegel::test]
 fn splitting_a_sequence_across_chunks_parses_the_same_key(tc: hegel::TestCase) {
     let key = tc.draw(keys_with_modifiers());
-    let Some(serialized) = yinz_key_codec::keys::serialize_kitty(&key) else {
+    let Some(serialized) = crate::keys::serialize_kitty(&key) else {
         return;
     };
     let bytes = serialized.as_bytes();

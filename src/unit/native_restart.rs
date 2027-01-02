@@ -180,9 +180,19 @@ impl Proc {
         self.input(&format!("field:{text}"));
     }
 
-    /// Press `key`, `enter` or `escape`, in an unheld window through the production key path.
+    /// Press `key`, such as `enter` or `ctrl p`, in an unheld window through the production key
+    /// path. A digit is a bookmark.
     pub(super) fn press(&mut self, key: &str) {
         self.input(&format!("key:{key}"));
+    }
+
+    /// Hold `key` until it has repeated this often.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(dead_code, reason = "used only by the Linux app cases")
+    )]
+    pub(super) fn hold(&mut self, key: &str, repeats: usize) {
+        self.input(&format!("hold:{repeats} {key}"));
     }
 
     /// Write an input line of the shim.

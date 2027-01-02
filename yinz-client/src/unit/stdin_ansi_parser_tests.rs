@@ -958,7 +958,7 @@ fn unsupported_or_malformed_input_does_not_wedge_subsequent_forward_reply() {
     }
 }
 
-use crate::keyboard_parser::{KittyKeyboardParser, KittyParseOutcome};
+use yinz_key_codec::keyboard_parser::{KittyKeyboardParser, KittyParseOutcome};
 use yinz_key_codec::vendored::termwiz::input::{
     InputEvent, InputParser, KeyCode, KeyEvent, Modifiers,
 };

@@ -468,20 +468,16 @@ fn observe_and_type(app: &mut App, shown: &mut Option<String>) -> Result<()> {
         }
     }
     for input in hooks::take_input() {
-        let (logical, modifiers) = match input {
+        let (logical, modifiers, repeats) = match input {
             hooks::Input::Text(text) => {
                 app.type_text(text).context("type fixture text")?;
                 continue;
             },
-            hooks::Input::Key(named) => (Key::Named(named), ModifiersState::empty()),
-            hooks::Input::CtrlShiftEnter => (
-                Key::Named(NamedKey::Enter),
-                ModifiersState::CONTROL | ModifiersState::SHIFT,
-            ),
-            hooks::Input::Bookmark(slot) => (
-                Key::Character(slot.to_string().into()),
-                ModifiersState::CONTROL | ModifiersState::SHIFT,
-            ),
+            hooks::Input::Key {
+                key,
+                modifiers,
+                repeats,
+            } => (key, modifiers, repeats),
         };
         // Dispatch above pane input so the local SSH prompt gets first refusal.
         let physical = match logical {
@@ -490,8 +486,9 @@ fn observe_and_type(app: &mut App, shown: &mut Option<String>) -> Result<()> {
             _ => PhysicalKey::Unidentified(winit::keyboard::NativeKeyCode::Unidentified),
         };
         let press = keyboard::Press::new(logical, modifiers);
-        for state in [ElementState::Pressed, ElementState::Released] {
-            app.dispatch_key(physical, state, false, false, &press, Instant::now())
+        let presses = (0..=repeats).map(|count| (ElementState::Pressed, count > 0));
+        for (state, repeat) in presses.chain([(ElementState::Released, false)]) {
+            app.dispatch_key(physical, state, false, repeat, &press, Instant::now())
                 .context("dispatch a fixture key")?;
         }
     }

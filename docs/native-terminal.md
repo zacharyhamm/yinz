@@ -54,12 +54,29 @@ the app wants. The rest of the window works as without an app.
 - **Older apps.** One that an older `yinz open` started is drawn but gets no
   pointer input. Restart it to use the pointer.
 
-The app gets no keyboard input yet. Keys go to the pane's terminal, where the
-picture hides what you type. When the app ends,
-`yinz open` discards text that no program has read, so that a shell does not
-run it. One drawn picture is enough for that, even if the pane showed its text
-again while you typed. `yinz open` keeps the text if no window has drawn the
-app or if it runs in the background of a shell.
+The app has the keyboard while its pane has the focus. It gets the keys that a
+terminal program in the pane would get, `Ctrl+c` included. Yinz keeps its own
+shortcuts and modes. Use Locked mode to give the app those keys too.
+
+- **Characters.** The app gets the character that you typed, from any layout,
+  compose sequence or input method. Its own keymap is a US one, and a
+  character that is missing there is added.
+- **Window shortcuts.** The window keeps its shortcuts in every mode: paste,
+  copy, zoom, text size and [bookmarks](features/sessions.md). What it pastes
+  does not reach the app.
+- **Whole keys.** Each key is pressed and released at once. A held key repeats
+  as in a terminal, but the app cannot see that you hold it, as games need.
+  The app gets no modifier as a key of its own, such as `Alt` for a menu, and
+  no media keys.
+- **Other keys.** Keys that you type before the app has its window wait for
+  it. If no window shows the app in the focused pane within two seconds, as in
+  a session that only a terminal is attached to, they are discarded. So is
+  everything else that the app did not get, and no shell runs it later.
+- **Terminal modes.** `yinz open` turns on raw input, the kitty keyboard
+  protocol and bracketed paste in the pane's terminal, and restores the modes
+  when it ends. It leaves the terminal alone in the background of a shell, and
+  outside a pane or where no window can find the app. `Ctrl+c` still asks the
+  app to close there. If `yinz open` is killed, run `reset`.
 
 It needs Linux and the `native-terminal` feature. It works without a
 desktop session, but it needs the keymaps in `/usr/share/X11/xkb` from
@@ -121,9 +138,10 @@ An app runs within these limits.
   to the pane. If the app fails after it starts, look there for the reason.
 - **Exit.** The command exits with the app's status, or 128 plus the signal
   that ended it. Other processes in the app's process group end with it.
-- **Close.** A closed pane, `Ctrl+c`, `Ctrl+\` (`SIGQUIT`) or `SIGTERM` asks
-  the window to close. An app without a window gets `SIGTERM`. After
-  1.5 seconds Yinz kills the app's process group.
+- **Close.** A closed pane, `SIGINT`, `SIGQUIT` or `SIGTERM` asks the app's
+  window to close. An app without a window gets `SIGTERM`. After 1.5 seconds
+  Yinz kills the app's process group. Where no window shows the app, close its
+  pane to end it, as `Ctrl+c` is a key for the app.
 
 If the app cannot start, the command exits with status 1 and prints the reason.
 
@@ -133,7 +151,8 @@ A terminal window can also run an app without `yinz open`, for the session
 that it shows. Each app has the display of `yinz open`, with the same
 requirements and limits, in a detached process of its own. Only the window's
 own code can start one, and a session has no way to ask for it. No menu or
-command starts one yet, and no pane shows it.
+command starts one yet, and no pane shows it. It gets no keys, as it has no
+terminal.
 
 - **Start.** The window starts its own program again, with its environment,
   also after an update has replaced the file. The process tells the window
@@ -925,7 +944,8 @@ cargo x test -- -p yinz -E 'test(/^live_update::tests::client_update_real::nativ
 ```
 
 On Linux the example is also the app that `yinz open` runs in these tests.
-They show it in such windows through updates, detaches, renames and moves.
+They show it in such windows through updates, detaches, renames and moves,
+and type in it.
 
 ```sh
 cargo x test -- -p yinz -E 'test(/pane_app_/)' --no-tests fail

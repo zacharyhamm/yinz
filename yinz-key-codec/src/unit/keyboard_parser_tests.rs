@@ -11,7 +11,7 @@ use super::*;
 
 #[test]
 fn fragmented_kitty_csi_u_emits_one_event() {
-    use yinz_types::keys::BareKey;
+    use yinz_core::keys::BareKey;
     let mut p = KittyKeyboardParser::new();
     let r1 = p.feed(b"\x1b[97;");
     assert!(matches!(r1, KittyParseOutcome::Incomplete));
@@ -28,7 +28,7 @@ fn fragmented_kitty_csi_u_emits_one_event() {
 
 #[test]
 fn fragmented_kitty_byte_by_byte() {
-    use yinz_types::keys::BareKey;
+    use yinz_core::keys::BareKey;
     let full = b"\x1b[97;5u"; // ctrl+a
     let mut p = KittyKeyboardParser::new();
     for &b in &full[..full.len() - 1] {
@@ -60,7 +60,7 @@ fn fragmented_kitty_byte_by_byte() {
 
 #[test]
 fn an_event_type_is_read_off_the_modifier_field() {
-    use yinz_types::keys::BareKey;
+    use yinz_core::keys::BareKey;
     let mut p = KittyKeyboardParser::new();
     match p.feed(b"\x1b[97;5:3u") {
         KittyParseOutcome::Complete(k, KeyEventKind::Release) => {
@@ -158,7 +158,7 @@ fn an_empty_shifted_field_leaves_the_primary_key_alone() {
 
 #[test]
 fn a_chord_keeps_the_base_key_and_its_shift() {
-    use yinz_types::keys::KeyModifier;
+    use yinz_core::keys::KeyModifier;
     // Ctrl+Shift+1. Flag-1 mode reports this as `CSI 49;6u` too, so resolving it to `!` would
     // move the key out from under any keybind written against it.
     let mut p = KittyKeyboardParser::new();
@@ -228,7 +228,7 @@ fn a_shifted_key_resolves_the_same_way_when_split_across_chunks() {
 
 #[test]
 fn a_bare_modifier_is_never_a_key() {
-    use yinz_types::keys::KeyModifier;
+    use yinz_core::keys::KeyModifier;
     let mut p = KittyKeyboardParser::new();
     // Left alt down, then up. Both halves of a modifier map to the same answer.
     for (bytes, expected, event) in [
@@ -273,7 +273,7 @@ fn an_event_type_survives_being_split_across_chunks() {
 
 #[test]
 fn a_letter_terminated_sequence_can_carry_an_event_type() {
-    use yinz_types::keys::BareKey;
+    use yinz_core::keys::BareKey;
     // `\x1b[1;2:3A` - shift+up, released.
     let mut p = KittyKeyboardParser::new();
     match p.feed(b"\x1b[1;2:3A") {

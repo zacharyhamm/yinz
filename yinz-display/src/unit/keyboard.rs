@@ -1,0 +1,365 @@
+//! What an app hears of the keys that the user types. The test app says every event, and the test
+//! is its window and its terminal.
+use super::{
+    pointer::{LEFT, NONE},
+    *,
+};
+use crate::{Input, Modifiers};
+use smithay::reexports::rustix::io::ioctl_fionread;
+use std::os::unix::net::UnixStream;
+
+/// An app, a window that shows it, and the end of its terminal where keys come from.
+struct Typist {
+    app: Opened,
+    window: Peer,
+    keys: UnixStream,
+    terminal: UnixStream,
+}
+
+impl Typist {
+    fn new(app: Opened) -> Self {
+        let mut app = app;
+        let (keys, terminal) = UnixStream::pair().unwrap();
+        let input = terminal.try_clone().unwrap().into();
+        app.session.read_keys_from(input).unwrap();
+        let window = Peer::connect(&mut app);
+        Self {
+            app,
+            window,
+            keys,
+            terminal,
+        }
+    }
+
+    /// The user is in the app's pane, and the app knows.
+    fn focused() -> Self {
+        let mut typist = Self::new(open_part("keys"));
+        typist.window.show(64, 48, true);
+        typist.app.wait_for_line("env: has the keyboard");
+        typist.app.wait_for_line("env: drew 64x48");
+        log_lines().lock().clear();
+        typist
+    }
+
+    /// Type this, and wait until the display has read it.
+    fn types(&mut self, bytes: &str) {
+        self.keys.write_all(bytes.as_bytes()).unwrap();
+        let terminal = &self.terminal;
+        self.app.wait_for("the keys to be read", |_| {
+            (ioctl_fionread(terminal).unwrap() == 0).then_some(())
+        });
+    }
+
+    /// The display reads what the window sent, one packet at a time.
+    fn takes_packets(&mut self) {
+        for _ in 0..4 {
+            self.app.session.dispatch(Some(Duration::ZERO)).unwrap();
+        }
+    }
+
+    /// The app hears exactly this of its keyboard after what it heard before.
+    fn hears(&mut self, expected: &[&str]) {
+        self.app.wait_for(&format!("{expected:?}"), |_| {
+            (heard(&[]).len() >= expected.len()).then_some(())
+        });
+        assert_eq!(heard(&[]), expected);
+        log_lines().lock().clear();
+    }
+
+    /// The next keys of the app are these.
+    fn gets(&mut self, expected: &[&str]) {
+        self.app.wait_for(&format!("{expected:?}"), |_| {
+            (keys().len() >= expected.len()).then_some(())
+        });
+        assert_eq!(keys(), expected);
+        log_lines().lock().clear();
+    }
+}
+
+/// What the app said, without what it drew and the lines that start with one of these.
+fn heard(without: &[&str]) -> Vec<String> {
+    let lines = log_lines().lock();
+    let said = lines.iter().filter_map(|line| line.strip_prefix("env: "));
+    said.filter(|line| !line.starts_with("drew") && !without.iter().any(|w| line.starts_with(w)))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The keys that went down in the app.
+fn keys() -> Vec<String> {
+    let lines = log_lines().lock();
+    let key = |line: &String| line.strip_prefix("env: key ").map(str::to_owned);
+    lines.iter().filter_map(key).collect()
+}
+
+#[test]
+fn the_app_gets_each_key_whole_and_the_modifiers_that_are_held() {
+    alone!();
+    let mut typist = Typist::focused();
+    typist.types("aA\x1b[99;5u");
+    typist.hears(&[
+        "holds 0",
+        "key a",
+        "up a",
+        "holds 0", // a
+        "holds 1",
+        "key Shift+A",
+        "up Shift+A",
+        "holds 0", // A
+        "holds 4",
+        "key Ctrl+c",
+        "up Ctrl+c",
+        "holds 0", // Ctrl+c
+    ]);
+
+    // The window says that the user holds Shift. That is no part of a key, and comes back.
+    typist.window.point(Input::Motion {
+        x: 10.0,
+        y: 10.0,
+        modifiers: Modifiers {
+            shift: true,
+            ..NONE
+        },
+    });
+    typist.hears(&["holds 1", "pointer: enter window 10,10"]);
+    typist.types("a漢");
+    typist.hears(&[
+        "holds 0",
+        "key a",
+        "up a",
+        "holds 1", //
+        // A new keymap starts without any.
+        "holds 0",
+        "holds 0",
+        "key U6F22",
+        "up U6F22",
+        "holds 1",
+    ]);
+    typist.window.point(Input::Leave);
+    typist.hears(&["pointer: leave window", "holds 0"]);
+}
+
+#[test]
+fn keys_arrive_with_their_names_and_modifiers() {
+    alone!();
+    let mut typist = Typist::focused();
+    typist.types("\r\t\x7f\x1b[A\x1b[1;2D\x1b[H\x1b[6~\x1b[3;5~\x1b[15~\x1b[24~");
+    typist.gets(&[
+        "Return",
+        "Tab",
+        "BackSpace",
+        "Up",
+        "Shift+Left",
+        "Home",
+        "Next",
+        "Ctrl+Delete",
+        "F5",
+        "F12",
+    ]);
+    // Keys that the keymap does not have get one. Every chord keeps its modifiers.
+    typist.types("é\x1b[233;5uЖ€\x1b[97;9u\x1bn\x1b[57376u\x1b[116;6u\x07");
+    typist.gets(&[
+        "eacute",
+        "Ctrl+eacute",
+        "Cyrillic_ZHE",
+        "EuroSign",
+        "Super+a",
+        "Alt+n",
+        "F13",
+        "Ctrl+Shift+T",
+        "Ctrl+g",
+    ]);
+    // A paste, a media key, a modifier and a lock are no keys for the app.
+    typist.types("\x1b[200~rm -rf\r\x1b[201~\x1b[57428u\x1b[57441;2u\x1b[57358ux");
+    typist.gets(&["x"]);
+    // Nothing follows this one.
+    typist.types("\x1b");
+    typist.gets(&["Escape"]);
+    typist.types("\x1b[1;");
+    typist.types("5C");
+    typist.gets(&["Ctrl+Right"]);
+}
+
+#[test]
+fn the_app_has_the_keyboard_while_the_user_is_in_its_pane() {
+    alone!();
+    let mut typist = Typist::focused();
+    typist.window.show(64, 48, false);
+    typist.hears(&["loses the keyboard"]);
+    // The window tells of the focus after the session sent the first key there.
+    typist.types("a");
+    assert_eq!(typist.app.session.waiting_keys(), 1);
+    typist.window.show(64, 48, true);
+    typist.hears(&[
+        "has the keyboard",
+        "holds 0",
+        "holds 0",
+        "key a",
+        "up a",
+        "holds 0",
+    ]);
+    // This goes to the app, as the user was there when they typed it.
+    typist.types("b");
+    typist.window.ask(Request::Hide);
+    typist.hears(&["holds 0", "key b", "up b", "holds 0", "loses the keyboard"]);
+
+    // A key for an app that no window shows does not come later.
+    typist.types("lost");
+    assert_eq!(typist.app.session.waiting_keys(), 4);
+    typist.app.wait_for("the keys to be dropped", |session| {
+        (session.waiting_keys() == 0).then_some(())
+    });
+    typist.window.show(64, 48, true);
+    typist.types("c");
+    typist.hears(&[
+        "has the keyboard",
+        "holds 0",
+        "holds 0",
+        "key c",
+        "up c",
+        "holds 0",
+    ]);
+}
+
+#[test]
+fn keys_wait_for_an_app_that_has_no_window_yet() {
+    alone!();
+    let (app, go_on) = open_waiting_part("keys-late");
+    let mut typist = Typist::new(app);
+    typist.app.wait_for_line("env: has no window");
+    typist.window.show(64, 48, true);
+    typist.types("fast\r");
+    assert_eq!(typist.app.session.waiting_keys(), 5);
+    std::fs::write(go_on.path(), "now").unwrap();
+    typist.gets(&["f", "a", "s", "t", "Return"]);
+
+    // The user can leave before the app has a window. Then nobody waits for it.
+    let (app, _go_on) = open_waiting_part("keys-late");
+    let mut typist = Typist::new(app);
+    typist.window.show(64, 48, true);
+    typist.types("lost");
+    typist.window.show(64, 48, false);
+    typist.app.wait_for("the keys to be dropped", |session| {
+        (session.waiting_keys() == 0).then_some(())
+    });
+}
+
+/// An app that hangs until the file has contents, in the pane that the user is in.
+fn busy() -> (Typist, tempfile::NamedTempFile) {
+    let (app, go_on) = open_waiting_part("keys-busy");
+    let mut typist = Typist::new(app);
+    typist.window.show(64, 48, true);
+    typist.types("!");
+    typist.app.wait_for_line("env: busy");
+    log_lines().lock().clear();
+    typist.window.motion(10.0, 10.0);
+    typist.takes_packets();
+    (typist, go_on)
+}
+
+/// Type until the app has to wait for keys, and click sometimes. Returns what it has to hear.
+fn type_and_click(typist: &mut Typist) -> Vec<String> {
+    let mut expected = Vec::new();
+    for count in 0..2_000 {
+        let key = char::from(b'a' + (count % 26) as u8);
+        typist.types(&key.to_string());
+        expected.push(format!("key {key}"));
+        if count % 10 == 0 {
+            typist.window.click(LEFT);
+            let click = ["pointer: press 0x110", "pointer: release 0x110"];
+            expected.extend(click.map(str::to_owned));
+            typist.takes_packets();
+        }
+        if count % 100 == 0 {
+            typist.window.show(64 + count / 100, 48, true);
+        }
+    }
+    assert!(typist.app.session.waiting_keys() > 0, "the app is busy");
+    expected
+}
+
+/// The keys and clicks that the app heard once it has heard this.
+fn heard_until(typist: &mut Typist, last: &str) -> Vec<String> {
+    let last = format!("env: {last}");
+    typist
+        .app
+        .wait_for(&last, |_| log_lines().lock().contains(&last).then_some(()));
+    heard(&[
+        "up",
+        "holds",
+        "goes on",
+        "pointer: enter",
+        "pointer: motion",
+    ])
+}
+
+/// The user types, clicks and resizes the pane while the app hangs. Wayland would end the
+/// connection of an app that gets everything at once.
+#[test]
+fn a_busy_app_gets_every_key_in_order_among_the_clicks() {
+    alone!();
+    let (mut typist, go_on) = busy();
+    let expected = type_and_click(&mut typist);
+    // Too much of the pointer after the last key. Only that is forgotten.
+    for count in 0..3_000 {
+        while !wire::keeps_up(&typist.window.0) {
+            typist.app.session.dispatch(Some(Duration::ZERO)).unwrap();
+        }
+        typist.window.click(0x120 + count % 2);
+    }
+    typist.takes_packets();
+    typist.types("?");
+    std::fs::write(go_on.path(), "now").unwrap();
+    let heard = heard_until(&mut typist, "key Shift+question");
+    assert_eq!(heard[..expected.len()], expected);
+    assert!(heard.len() < expected.len() + 3_000, "{}", heard.len());
+    assert_eq!(typist.app.session.status(), None, "the app still runs");
+}
+
+/// The clicks would hit something else when the pane comes back. The keys were meant for the app.
+#[test]
+fn a_busy_app_gets_every_key_from_before_its_pane_was_hidden() {
+    alone!();
+    let (mut typist, go_on) = busy();
+    let mut expected = type_and_click(&mut typist);
+    typist.window.ask(Request::Hide);
+    typist.takes_packets();
+    typist.types("?");
+    std::fs::write(go_on.path(), "now").unwrap();
+    let mut heard = heard_until(&mut typist, "loses the keyboard");
+    let clicks = |heard: &[String]| heard.iter().filter(|line| line.contains("press")).count();
+    assert!(clicks(&heard) < clicks(&expected));
+    for lines in [&mut heard, &mut expected] {
+        lines.retain(|line| line.starts_with("key"));
+    }
+    assert_eq!(heard, expected);
+}
+
+/// The terminal keeps what the app cannot take, as for any program that does not read.
+#[test]
+fn more_keys_than_can_wait_arrive_later() {
+    alone!();
+    const COUNT: usize = 20_000;
+    let (mut typist, go_on) = busy();
+    let text: String = ('a'..='z').cycle().take(COUNT).collect();
+    let (mut keys, terminal) = (&typist.keys, &typist.terminal);
+    keys.write_all(text.as_bytes()).unwrap();
+    // It stops reading at some point.
+    let left = std::cell::Cell::new(COUNT as u64);
+    typist.app.wait_for("the display to stop", |_| {
+        let before = left.replace(ioctl_fionread(terminal).unwrap());
+        (left.get() > 0 && left.get() == before).then_some(())
+    });
+    assert!(typist.app.session.waiting_keys() < COUNT / 2);
+    std::fs::write(go_on.path(), "now").unwrap();
+    typist.app.wait_for("every key", |_| {
+        let lines = log_lines().lock();
+        let keys = lines.iter().filter(|line| line.starts_with("env: key "));
+        (keys.count() == COUNT).then_some(())
+    });
+    assert_eq!(keys_text(), text);
+}
+
+fn keys_text() -> String {
+    keys().concat()
+}

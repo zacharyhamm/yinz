@@ -7262,6 +7262,7 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "x11rb",
+ "xkbcommon",
  "yinz-agent-runtime",
  "yinz-builtin-registry",
  "yinz-builtins",
@@ -7569,6 +7570,8 @@ dependencies = [
  "tempfile",
  "wayland-client",
  "wayland-protocols",
+ "xkbcommon",
+ "yinz-key-codec",
  "yinz-sys",
  "yinz-test-support",
 ]

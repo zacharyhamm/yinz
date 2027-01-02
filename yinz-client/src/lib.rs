@@ -18,7 +18,6 @@ pub use startup_signals::INTERRUPTED_EXIT_STATUS;
 mod command_is_executing;
 mod host_transport;
 mod input_handler;
-mod keyboard_parser;
 mod nested_reannounce;
 mod render_budget;
 mod router;

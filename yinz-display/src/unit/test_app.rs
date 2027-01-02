@@ -2,7 +2,10 @@
 //! `PART`. It tells the test what it saw on stdout, which the display logs.
 use std::{
     fs::File,
-    os::{fd::AsFd, unix::fs::FileExt},
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::fs::FileExt,
+    },
 };
 use wayland_client::{
     delegate_noop,
@@ -40,6 +43,7 @@ use wayland_protocols::{
         xdg_wm_base::{self, XdgWmBase},
     },
 };
+use xkbcommon::xkb;
 
 pub(super) const PART: &str = "YINZ_DISPLAY_TEST_APP";
 /// The file whose contents let a busy app go on.
@@ -84,7 +88,6 @@ struct Seen {
     framed: bool,
     mode: (i32, i32),
     output_scale: i32,
-    keymap: bool,
     second_closed: bool,
     popup_done: bool,
     closed: bool,
@@ -92,6 +95,10 @@ struct Seen {
     activated: bool,
     suspended: bool,
     pointer: PointerSeen,
+    /// What the keys do. None until the keymap comes.
+    keys: Option<xkb::State>,
+    /// A key came.
+    typed: bool,
 }
 
 /// What the part "pointer" keeps of the pointer's events.
@@ -143,9 +150,13 @@ pub(super) fn run(part: &str) {
     let _output: WlOutput = globals.bind(&handle, 2..=4, ()).unwrap();
     let seat: WlSeat = globals.bind(&handle, 1..=7, ()).unwrap();
     seat.get_keyboard(&handle, ());
-    app.wait(|seen| seen.keymap && seen.output_scale != 0);
+    app.wait(|seen| seen.keys.is_some() && seen.output_scale != 0);
     println!("output {:?} scale {}", app.seen.mode, app.seen.output_scale);
 
+    if part == "keys-late" {
+        println!("has no window");
+        wait_to_go_on();
+    }
     let (surface, xdg_surface) = app.window(Place::First);
     if part == "empty" {
         // Such a commit has nothing to show, and the app waits for its callback all the same.
@@ -159,6 +170,10 @@ pub(super) fn run(part: &str) {
     match part {
         "frames" => app.animate(&surface),
         "minimum" => app.keep_minimum(&surface),
+        "keys" | "keys-late" | "keys-busy" => {
+            seat.get_pointer(&handle, ());
+            app.record_keys(&surface, part == "keys-busy")
+        },
         "pointer" | "busy" => {
             let pointer = seat.get_pointer(&handle, ());
             let shapes: WpCursorShapeManagerV1 = globals.bind(&handle, 1..=1, ()).unwrap();
@@ -228,6 +243,50 @@ pub(super) fn run(part: &str) {
     app.wait(|_| false);
 }
 
+/// Do nothing until the test says so.
+fn wait_to_go_on() {
+    let path = std::env::var_os(GO_ON).unwrap();
+    while std::fs::read_to_string(&path)
+        .unwrap_or_default()
+        .is_empty()
+    {
+        std::thread::park_timeout(std::time::Duration::from_millis(5));
+    }
+    println!("goes on");
+}
+
+/// The state of a keyboard with this keymap, as every toolkit has one.
+fn keyboard_state(keymap: OwnedFd, size: u32) -> xkb::State {
+    let mut text = vec![0; size as usize];
+    File::from(keymap).read_exact_at(&mut text, 0).unwrap();
+    let text = String::from_utf8(text).unwrap();
+    let keymap = xkb::Keymap::new_from_string(
+        &xkb::Context::new(xkb::CONTEXT_NO_FLAGS),
+        text.trim_end_matches('\0').to_owned(),
+        xkb::KEYMAP_FORMAT_TEXT_V1,
+        xkb::KEYMAP_COMPILE_NO_FLAGS,
+    );
+    xkb::State::new(&keymap.expect("a keymap that this app can read"))
+}
+
+/// What a key types, with the modifiers that are held.
+fn key_name(state: &xkb::State, key: u32) -> String {
+    let mut name = String::new();
+    for (modifier, short) in [
+        (xkb::MOD_NAME_CTRL, "Ctrl"),
+        (xkb::MOD_NAME_ALT, "Alt"),
+        (xkb::MOD_NAME_SHIFT, "Shift"),
+        (xkb::MOD_NAME_LOGO, "Super"),
+    ] {
+        if state.mod_name_is_active(modifier, xkb::STATE_MODS_EFFECTIVE) {
+            name += short;
+            name += "+";
+        }
+    }
+    // Wayland counts keys from another number.
+    name + &xkb::keysym_get_name(state.key_get_one_sym((key + 8).into()))
+}
+
 impl App {
     fn wait(&mut self, done: impl Fn(&Seen) -> bool) {
         while !done(&self.seen) {
@@ -289,6 +348,28 @@ impl App {
         }
     }
 
+    /// Say what each key types, and draw again when the size changes. A `busy` app does not read
+    /// its events for a while after the first key.
+    fn record_keys(&mut self, surface: &WlSurface, mut busy: bool) -> ! {
+        self.seen.pointer.surfaces = vec![(surface.clone(), "window")];
+        loop {
+            if std::mem::take(&mut self.seen.configured) {
+                let (width, height) = self.seen.size;
+                let size = (width as usize, height as usize);
+                self.draw(surface, size, Format::Argb8888, |_, _| PATCH);
+                surface.commit();
+                self.queue.flush().unwrap();
+                println!("drew {width}x{height}");
+            }
+            if busy && self.seen.typed {
+                busy = false;
+                println!("busy");
+                wait_to_go_on();
+            }
+            self.queue.blocking_dispatch(&mut self.seen).unwrap();
+        }
+    }
+
     /// Say what the pointer does over a window with a shadow and a subsurface. Each click on
     /// another button asks for another cursor. A `busy` app does not read its events for a while
     /// after the pointer came.
@@ -328,15 +409,8 @@ impl App {
                 continue;
             };
             if busy {
-                // Until the test says so, by ending the program that waits.
                 println!("busy");
-                let mut go_on = String::new();
-                let path = std::env::var_os(GO_ON).unwrap();
-                while go_on.is_empty() {
-                    std::thread::park_timeout(std::time::Duration::from_millis(5));
-                    go_on = std::fs::read_to_string(&path).unwrap_or_default();
-                }
-                println!("goes on");
+                wait_to_go_on();
                 self.queue.roundtrip(&mut self.seen).unwrap();
                 println!("read everything");
                 loop {
@@ -489,11 +563,33 @@ on_event!(WlOutput, (), |seen, _output, event, _data| match event {
 });
 on_event!(WlKeyboard, (), |seen, _keyboard, event, _data| {
     match event {
-        wl_keyboard::Event::Keymap { size, .. } => seen.keymap |= size > 0,
-        wl_keyboard::Event::Modifiers { mods_depressed, .. } => {
-            println!("holds {mods_depressed}");
+        wl_keyboard::Event::Keymap { fd, size, .. } => {
+            seen.keys = Some(keyboard_state(fd, size));
         },
-        wl_keyboard::Event::Enter { .. } => println!("has the keyboard"),
+        wl_keyboard::Event::Modifiers {
+            mods_depressed,
+            mods_latched,
+            mods_locked,
+            group,
+            ..
+        } => {
+            println!("holds {mods_depressed}");
+            if let Some(keys) = &mut seen.keys {
+                keys.update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, group);
+            }
+        },
+        wl_keyboard::Event::Enter { keys, .. } => {
+            assert!(keys.is_empty(), "no key is held");
+            println!("has the keyboard");
+        },
+        wl_keyboard::Event::Leave { .. } => println!("loses the keyboard"),
+        wl_keyboard::Event::Key { key, state, .. } => {
+            let Some(keys) = &seen.keys else { return };
+            let pressed = state == WEnum::Value(wl_keyboard::KeyState::Pressed);
+            let what = if pressed { "key" } else { "up" };
+            println!("{what} {}", key_name(keys, key));
+            seen.typed = true;
+        },
         _ => {},
     }
 });

@@ -150,7 +150,10 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
     // crates.
     ("yinz-core", &[]),
     // The display of `yinz open`, and a window's end of it. Both pass in the paths it needs.
-    ("yinz-display", &["yinz-sys", "yinz-test-support"]),
+    (
+        "yinz-display",
+        &["yinz-key-codec", "yinz-sys", "yinz-test-support"],
+    ),
     // The QUIC endpoints, the remote relay and the local helper: no workspace crates, so whatever runs
     // either end can link them.
     ("yinz-tunnel", &[]),

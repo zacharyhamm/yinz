@@ -538,7 +538,7 @@ pub mod restart_fixture {
     };
     #[cfg(target_os = "linux")]
     pub use crate::window::successor::hooks::{queue_app_request, AppRequest};
-    pub use winit::keyboard::NamedKey;
+    pub use winit::keyboard::{Key, ModifiersState, NamedKey};
     #[cfg(target_os = "linux")]
     pub use yinz_display::{AppId, Event as AppEvent};
 

@@ -457,11 +457,42 @@ fn desktop_source(
     Ok(0)
 }
 
+/// Press a key by its name or character, with modifiers before it: `ctrl shift enter`.
+fn press(name: &str, chord: &str, repeats: usize) {
+    let (modifiers, key) = chord.rsplit_once(' ').unwrap_or(("", chord));
+    let mut held = fx::ModifiersState::empty();
+    for modifier in modifiers.split_whitespace() {
+        held |= match modifier {
+            "ctrl" => fx::ModifiersState::CONTROL,
+            "shift" => fx::ModifiersState::SHIFT,
+            "alt" => fx::ModifiersState::ALT,
+            "super" => fx::ModifiersState::SUPER,
+            _ => panic!("unknown modifier {modifier}"),
+        };
+    }
+    let key = match key {
+        "enter" => fx::Key::Named(fx::NamedKey::Enter),
+        "escape" => fx::Key::Named(fx::NamedKey::Escape),
+        "tab" => fx::Key::Named(fx::NamedKey::Tab),
+        "up" => fx::Key::Named(fx::NamedKey::ArrowUp),
+        "left" => fx::Key::Named(fx::NamedKey::ArrowLeft),
+        "delete" => fx::Key::Named(fx::NamedKey::Delete),
+        "f5" => fx::Key::Named(fx::NamedKey::F5),
+        character => fx::Key::Character(character.into()),
+    };
+    fx::queue_input(Input::Key {
+        key,
+        modifiers: held,
+        repeats,
+    });
+    report(serde_json::json!({ "event": "pressed", "key": name }));
+}
+
 /// Give the window the input that each stdin line names, until end of input: `type:<text>` types
-/// `<text>` and a newline, `field:<text>` omits the newline, and `key:enter` and `key:escape`
-/// press that key. Only a window without a surface takes those. The `app-` lines are for any
-/// window, see `main.rs`. Reads are unbuffered, as for held points, so what is written after an
-/// exec is the successor's.
+/// `<text>` and a newline, `field:<text>` omits the newline, `key:<key>` presses a key such as
+/// `enter` or `ctrl p`, and `hold:<count> <key>` lets it repeat. Only a window without a surface
+/// takes those. The `app-` lines are for any window, see `main.rs`. Reads are unbuffered, as for
+/// held points, so what is written after an exec is the successor's.
 fn read_input() {
     let mut line = Vec::new();
     loop {
@@ -482,23 +513,15 @@ fn read_input() {
                         fx::queue_input(Input::Text(format!("{text}{suffix}")));
                         report(serde_json::json!({ "event": "typed", "text": text }));
                     },
-                    Some(("key", "ctrl-shift-enter")) => {
-                        fx::queue_input(Input::CtrlShiftEnter);
-                        report(
-                            serde_json::json!({ "event": "pressed", "key": "ctrl-shift-enter" }),
-                        );
-                    },
+                    // A digit is a bookmark of the window.
                     Some(("key", key)) if matches!(key.as_bytes(), [b'1'..=b'9']) => {
-                        fx::queue_input(Input::Bookmark(key.as_bytes()[0] - b'0'));
-                        report(serde_json::json!({ "event": "pressed", "key": key }));
+                        press(key, &format!("ctrl shift {key}"), 0);
                     },
-                    Some(("key", key @ ("enter" | "escape"))) => {
-                        let named = match key {
-                            "enter" => fx::NamedKey::Enter,
-                            _ => fx::NamedKey::Escape,
-                        };
-                        fx::queue_input(Input::Key(named));
-                        report(serde_json::json!({ "event": "pressed", "key": key }));
+                    Some(("key", key)) => press(key, key, 0),
+                    Some(("hold", key)) => {
+                        // How often it repeats, and the key.
+                        let (repeats, key) = key.split_once(' ').expect("a count and a key");
+                        press(key, key, repeats.parse().expect("a count"));
                     },
                     _ => report(serde_json::json!({ "event": "ignored-line", "line": line })),
                 }
