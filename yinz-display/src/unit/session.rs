@@ -1,6 +1,6 @@
 use crate::{
     socket::Directory,
-    wire::{self, Packet, Request, Update, View},
+    wire::{self, Greeting, Packet, Request, Update, View},
     Apps, Launch, News, Pane, Picture, Session,
 };
 use nix::sys::termios::{tcflush, FlushArg};
@@ -18,6 +18,8 @@ use tempfile::TempDir;
 use test_app::{background, frame_pixel, CLOSED, MINIMUM, PART, PATCH, PATCH_PLACE, PATCH_SIZE};
 use yinz_test_support::{default_timeout, reexec_test, reexec_test_with, Watched};
 
+#[path = "pointer.rs"]
+mod pointer;
 #[path = "test_app.rs"]
 mod test_app;
 
@@ -181,7 +183,7 @@ impl Peer {
         let sockets = app_sockets(&app.sockets);
         let socket = Directory::open(&sockets).unwrap().connect(PANE).unwrap();
         let peer = Self(socket.expect("the app waits for windows"));
-        assert_eq!(peer.packet(app).greeting(), Some(wire::VERSION));
+        assert_eq!(peer.packet(app).greeting(), Some(Greeting::OWN));
         peer
     }
 

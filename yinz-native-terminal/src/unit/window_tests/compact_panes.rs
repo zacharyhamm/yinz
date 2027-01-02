@@ -2077,6 +2077,18 @@ fn unusable_glyphs_at_one_text_size_leave_the_other_panes_alone() {
     assert_eq!(fixture.app.selection.text(fixture.app.state.screen()), None);
 }
 
+/// An app fills its whole pane, so all of a selection in the pane's own cells is behind it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_selection_behind_an_app_is_forgotten() {
+    let (mut fixture, ..) = one_unusable_text_size();
+    fixture.app.drop_pane_selection(&[0]);
+    assert_eq!(fixture.app.selected_text().as_deref(), Some("cc"));
+    fixture.app.drop_pane_selection(&[0, PANE]);
+    assert_eq!(fixture.app.selected_text(), None);
+    assert!(!fixture.app.has_selection());
+}
+
 #[test]
 fn a_text_size_without_usable_glyphs_is_reported_as_normal_text() {
     let (mut fixture, small, id) = one_unusable_text_size();

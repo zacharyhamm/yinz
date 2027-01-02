@@ -15,6 +15,8 @@ use wayland_client::{
         wl_data_device_manager::WlDataDeviceManager,
         wl_keyboard::{self, WlKeyboard},
         wl_output::{self, WlOutput},
+        wl_pointer::{self, WlPointer},
+        wl_region::WlRegion,
         wl_registry::WlRegistry,
         wl_seat::WlSeat,
         wl_shm::{Format, WlShm},
@@ -23,17 +25,25 @@ use wayland_client::{
         wl_subsurface::WlSubsurface,
         wl_surface::WlSurface,
     },
-    Connection, Dispatch, EventQueue, QueueHandle,
+    Connection, Dispatch, EventQueue, QueueHandle, WEnum,
 };
-use wayland_protocols::xdg::shell::client::{
-    xdg_popup::{self, XdgPopup},
-    xdg_positioner::XdgPositioner,
-    xdg_surface::{self, XdgSurface},
-    xdg_toplevel::{self, XdgToplevel},
-    xdg_wm_base::{self, XdgWmBase},
+use wayland_protocols::{
+    wp::cursor_shape::v1::client::{
+        wp_cursor_shape_device_v1::{Shape, WpCursorShapeDeviceV1},
+        wp_cursor_shape_manager_v1::WpCursorShapeManagerV1,
+    },
+    xdg::shell::client::{
+        xdg_popup::{self, XdgPopup},
+        xdg_positioner::XdgPositioner,
+        xdg_surface::{self, XdgSurface},
+        xdg_toplevel::{self, XdgToplevel},
+        xdg_wm_base::{self, XdgWmBase},
+    },
 };
 
 pub(super) const PART: &str = "YINZ_DISPLAY_TEST_APP";
+/// The file whose contents let a busy app go on.
+pub(super) const GO_ON: &str = "YINZ_DISPLAY_TEST_GO_ON";
 /// Where the subsurface is in the window.
 pub(super) const PATCH_PLACE: (usize, usize) = (100, 50);
 pub(super) const PATCH_SIZE: (usize, usize) = (3, 2);
@@ -43,6 +53,17 @@ pub(super) const PATCH: u32 = 0x8080_0000;
 pub(super) const MINIMUM: (usize, usize) = (300, 200);
 /// The app's exit status after its window is asked to close.
 pub(super) const CLOSED: i32 = 3;
+/// The window in the part "pointer" has a shadow of this width around it.
+pub(super) const SHADOW: i32 = 10;
+/// Where the patch is in that window without its shadow, and its sides.
+pub(super) const POINTER_PATCH: (i32, i32) = (20, 10);
+pub(super) const POINTER_PATCH_SIDE: i32 = 16;
+/// What the window without its shadow leaves to others: this many columns at its left side.
+pub(super) const DEAD_COLUMNS: i32 = 5;
+/// The sides of the drawn cursor in buffer pixels, its scale, and its hotspot.
+pub(super) const CURSOR_SIDES: (usize, usize) = (16, 12);
+pub(super) const CURSOR_SCALE: i32 = 2;
+pub(super) const CURSOR_HOTSPOT: (i32, i32) = (3, 4);
 
 /// A different colour for every pixel, so that a shifted row or column shows. The top byte is
 /// not part of the colour in the window's format.
@@ -70,6 +91,20 @@ struct Seen {
     ignore_close: bool,
     activated: bool,
     suspended: bool,
+    pointer: PointerSeen,
+}
+
+/// What the part "pointer" keeps of the pointer's events.
+#[derive(Default)]
+struct PointerSeen {
+    /// The surfaces that have a name in what the app prints.
+    surfaces: Vec<(WlSurface, &'static str)>,
+    /// The events of a frame that is not complete.
+    frame: Vec<String>,
+    /// The serial of the last time that the pointer came.
+    entered: Option<u32>,
+    /// Buttons that went down since the app looked last.
+    clicks: Vec<u32>,
 }
 
 /// Which window a toplevel is.
@@ -124,6 +159,12 @@ pub(super) fn run(part: &str) {
     match part {
         "frames" => app.animate(&surface),
         "minimum" => app.keep_minimum(&surface),
+        "pointer" | "busy" => {
+            let pointer = seat.get_pointer(&handle, ());
+            let shapes: WpCursorShapeManagerV1 = globals.bind(&handle, 1..=1, ()).unwrap();
+            let shapes = shapes.get_pointer(&pointer, &handle, ());
+            app.record_pointer(&surface, &xdg_surface, &pointer, &shapes, part == "busy")
+        },
         _ => {},
     }
     println!("window {:?}", app.seen.size);
@@ -248,6 +289,86 @@ impl App {
         }
     }
 
+    /// Say what the pointer does over a window with a shadow and a subsurface. Each click on
+    /// another button asks for another cursor. A `busy` app does not read its events for a while
+    /// after the pointer came.
+    fn record_pointer(
+        &mut self,
+        surface: &WlSurface,
+        xdg_surface: &XdgSurface,
+        pointer: &WlPointer,
+        shapes: &WpCursorShapeDeviceV1,
+        busy: bool,
+    ) -> ! {
+        let (width, height) = self.seen.size;
+        let (width, height) = (width + 2 * SHADOW, height + 2 * SHADOW);
+        xdg_surface.set_window_geometry(SHADOW, SHADOW, self.seen.size.0, self.seen.size.1);
+        let takes = self.compositor.create_region(&self.handle, ());
+        takes.add(SHADOW + DEAD_COLUMNS, 0, width, height);
+        surface.set_input_region(Some(&takes));
+        let patch = self.compositor.create_surface(&self.handle, ());
+        let place = self
+            .subcompositor
+            .get_subsurface(&patch, surface, &self.handle, ());
+        place.set_position(SHADOW + POINTER_PATCH.0, SHADOW + POINTER_PATCH.1);
+        let side = POINTER_PATCH_SIDE as usize;
+        self.draw(&patch, (side, side), Format::Argb8888, |_, _| PATCH);
+        patch.commit();
+        let size = (width as usize, height as usize);
+        self.draw(surface, size, Format::Argb8888, |_, _| PATCH);
+        surface.commit();
+        self.seen.pointer.surfaces = vec![(surface.clone(), "window"), (patch.clone(), "patch")];
+        self.queue.roundtrip(&mut self.seen).unwrap();
+        println!("ready for the pointer");
+
+        let cursor = self.compositor.create_surface(&self.handle, ());
+        loop {
+            self.queue.blocking_dispatch(&mut self.seen).unwrap();
+            let Some(serial) = self.seen.pointer.entered else {
+                continue;
+            };
+            if busy {
+                // Until the test says so, by ending the program that waits.
+                println!("busy");
+                let mut go_on = String::new();
+                let path = std::env::var_os(GO_ON).unwrap();
+                while go_on.is_empty() {
+                    std::thread::park_timeout(std::time::Duration::from_millis(5));
+                    go_on = std::fs::read_to_string(&path).unwrap_or_default();
+                }
+                println!("goes on");
+                self.queue.roundtrip(&mut self.seen).unwrap();
+                println!("read everything");
+                loop {
+                    self.queue.blocking_dispatch(&mut self.seen).unwrap();
+                }
+            }
+            for button in std::mem::take(&mut self.seen.pointer.clicks) {
+                match button {
+                    0x110 => shapes.set_shape(serial, Shape::Text),
+                    0x111 => {
+                        cursor.set_buffer_scale(CURSOR_SCALE);
+                        self.draw(&cursor, CURSOR_SIDES, Format::Argb8888, |_, _| PATCH);
+                        cursor.commit();
+                        let (x, y) = CURSOR_HOTSPOT;
+                        pointer.set_cursor(serial, Some(&cursor), x, y);
+                    },
+                    0x112 => pointer.set_cursor(serial, None, 0, 0),
+                    // The window moves away from the pointer, or the patch does.
+                    0x113 => {
+                        place.set_position(SHADOW, SHADOW);
+                        surface.commit();
+                    },
+                    _ => {
+                        surface.attach(None, 0, 0);
+                        surface.commit();
+                    },
+                }
+                self.queue.flush().unwrap();
+            }
+        }
+    }
+
     fn window(&self, place: Place) -> (WlSurface, XdgSurface) {
         let surface = self.compositor.create_surface(&self.handle, ());
         let xdg_surface = self.shell.get_xdg_surface(&surface, &self.handle, ());
@@ -333,6 +454,9 @@ delegate_noop!(Seen: XdgPositioner);
 delegate_noop!(Seen: ignore WlShm);
 delegate_noop!(Seen: ignore WlSeat);
 delegate_noop!(Seen: ignore WlSurface);
+delegate_noop!(Seen: WlRegion);
+delegate_noop!(Seen: WpCursorShapeManagerV1);
+delegate_noop!(Seen: WpCursorShapeDeviceV1);
 
 /// What an event of `$object` changes. `$data` says which object it is.
 macro_rules! on_event {
@@ -364,7 +488,59 @@ on_event!(WlOutput, (), |seen, _output, event, _data| match event {
     _ => {},
 });
 on_event!(WlKeyboard, (), |seen, _keyboard, event, _data| {
-    seen.keymap |= matches!(event, wl_keyboard::Event::Keymap { size, .. } if size > 0);
+    match event {
+        wl_keyboard::Event::Keymap { size, .. } => seen.keymap |= size > 0,
+        wl_keyboard::Event::Modifiers { mods_depressed, .. } => {
+            println!("holds {mods_depressed}");
+        },
+        wl_keyboard::Event::Enter { .. } => println!("has the keyboard"),
+        _ => {},
+    }
+});
+on_event!(WlPointer, (), |seen, _pointer, event, _data| {
+    let seen = &mut seen.pointer;
+    let name = |surface: &WlSurface| {
+        let named = seen.surfaces.iter().find(|(named, _)| named == surface);
+        named.map_or("nothing", |(_, name)| *name)
+    };
+    let happened = match event {
+        wl_pointer::Event::Enter {
+            serial,
+            surface,
+            surface_x,
+            surface_y,
+        } => {
+            let happened = format!("enter {} {surface_x},{surface_y}", name(&surface));
+            seen.entered = Some(serial);
+            happened
+        },
+        wl_pointer::Event::Leave { surface, .. } => format!("leave {}", name(&surface)),
+        wl_pointer::Event::Motion {
+            surface_x,
+            surface_y,
+            ..
+        } => format!("motion {surface_x},{surface_y}"),
+        wl_pointer::Event::Button { button, state, .. } => {
+            let pressed = state == WEnum::Value(wl_pointer::ButtonState::Pressed);
+            if pressed {
+                seen.clicks.push(button);
+            }
+            format!("{} {button:#x}", if pressed { "press" } else { "release" })
+        },
+        wl_pointer::Event::Axis { axis, value, .. } => {
+            format!("scroll {} {value}", axis_name(axis))
+        },
+        wl_pointer::Event::AxisDiscrete { axis, discrete } => {
+            format!("steps {} {discrete}", axis_name(axis))
+        },
+        wl_pointer::Event::AxisStop { axis, .. } => format!("stop {}", axis_name(axis)),
+        wl_pointer::Event::Frame => {
+            println!("pointer: {}", std::mem::take(&mut seen.frame).join(", "));
+            return;
+        },
+        _ => return,
+    };
+    seen.frame.push(happened);
 });
 on_event!(WlBuffer, bool, |seen, _buffer, event, watched| {
     seen.released |= *watched && matches!(event, wl_buffer::Event::Release);
@@ -407,3 +583,10 @@ on_event!(XdgToplevel, Place, |seen, _toplevel, event, place| {
 on_event!(XdgPopup, (), |seen, _popup, event, _data| {
     seen.popup_done |= matches!(event, xdg_popup::Event::PopupDone);
 });
+
+fn axis_name(axis: WEnum<wl_pointer::Axis>) -> &'static str {
+    match axis {
+        WEnum::Value(wl_pointer::Axis::VerticalScroll) => "y",
+        _ => "x",
+    }
+}

@@ -83,6 +83,8 @@ mod blur;
 use blur::BlurState;
 
 #[cfg(target_os = "linux")]
+mod app_pointer;
+#[cfg(target_os = "linux")]
 mod detached_apps;
 mod notch;
 #[cfg(target_os = "linux")]
@@ -359,6 +361,8 @@ struct App {
     background: background::Background,
     #[cfg(target_os = "linux")]
     pane_apps: pane_apps::PaneApps,
+    #[cfg(target_os = "linux")]
+    app_pointer: app_pointer::AppPointer,
     #[cfg(target_os = "linux")]
     detached_apps: detached_apps::DetachedApps,
     picker: Option<picker::Picker>,
@@ -2885,6 +2889,8 @@ impl App {
             #[cfg(target_os = "linux")]
             pane_apps: Default::default(),
             #[cfg(target_os = "linux")]
+            app_pointer: Default::default(),
+            #[cfg(target_os = "linux")]
             detached_apps: Default::default(),
             picker: None,
             hooks: None,
@@ -5223,6 +5229,8 @@ impl App {
                     return Err(error).context("apply native render frame");
                 },
             };
+        #[cfg(target_os = "linux")]
+        self.hide_app_text();
         self.recorder.frame(frame)?;
         let had_frame = std::mem::replace(&mut self.connection_geometry.received_frame, true);
         // A failed first ACK can now trigger recovery with the applied frame visible.
@@ -6235,7 +6243,33 @@ impl App {
         self.event_at(event, Instant::now(), exit)
     }
 
+    #[cfg(target_os = "linux")]
     fn event_at(&mut self, event: WindowEvent, now: Instant, exit: impl FnOnce()) -> Result<()> {
+        let moved = match self.route_to_app(&event, now)? {
+            app_pointer::Route::Taken => return Ok(()),
+            app_pointer::Route::Session => None,
+            app_pointer::Route::SessionAt(at) => Some(std::mem::replace(&mut self.pointer, at)),
+        };
+        let result = self.session_event(event, now, exit);
+        if let Some(pointer) = moved {
+            self.pointer = pointer;
+        }
+        result?;
+        self.settle_app_pointer()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn event_at(&mut self, event: WindowEvent, now: Instant, exit: impl FnOnce()) -> Result<()> {
+        self.session_event(event, now, exit)
+    }
+
+    /// An event that no app in a pane takes.
+    fn session_event(
+        &mut self,
+        event: WindowEvent,
+        now: Instant,
+        exit: impl FnOnce(),
+    ) -> Result<()> {
         #[cfg(target_os = "macos")]
         if matches!(
             event,
@@ -7334,7 +7368,10 @@ impl ApplicationHandler<u64> for App {
         }
         self.follow_monitor_refresh();
         #[cfg(target_os = "linux")]
-        self.follow_pane_apps();
+        {
+            self.follow_pane_apps();
+            self.show_app_cursor(event_loop);
+        }
         let now = Instant::now();
         if self.startup_error.is_some() {
             self.wait_in_startup_error(event_loop, now);

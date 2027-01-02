@@ -50,9 +50,13 @@ yinz open gnome-calculator
 Many apps have a minimum size. If only the name stays, enlarge the pane or
 make it fullscreen.
 
-You cannot type or click in the app yet. Keys go to the terminal behind it,
-where `Ctrl+c` asks the app to close. You cannot see other text that you type
-there, and Yinz discards it when the app ends.
+Use the mouse in the app as on the desktop while its pane has the focus. The
+first click on an app in another pane only focuses that pane. Yinz opens no
+right-click menu over an app. Click the pane's frame or another pane for that.
+
+You cannot type in the app yet. Keys go to the terminal behind it, where
+`Ctrl+c` asks the app to close. You cannot see other text that you type there,
+and Yinz discards it when the app ends.
 
 Everything after the app's name goes to the app. The command ends with
 the app and has its exit status. Closing the pane asks the app to close.
@@ -65,7 +69,8 @@ See [requirements and limits](../native-terminal.md#graphical-apps-in-a-pane).
 ## Resize text
 
 In `yinz terminal`, hold `Ctrl` and scroll up to enlarge the focused
-pane's text or down to shrink it. The pointer can be over another pane.
+pane's text or down to shrink it. The pointer can be over another pane, but
+not over a graphical app.
 
 Hold the modifier keys below and press `+` to enlarge, `-` to shrink
 or `0` to reset.

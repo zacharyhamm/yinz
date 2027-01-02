@@ -5,7 +5,7 @@ Usage: yinz [OPTIONS] [COMMAND]
 Commands:
   terminal             Open a native GPU terminal window
   open                 Start a Wayland app that a yinz terminal window on this machine draws in this
-                       pane, without keyboard or pointer input yet (Linux)
+                       pane, with pointer input but no keyboard input yet (Linux)
   update               Install the latest stable GitHub release into the current installation
   bubblewrap           Prepare a persistent project Bubblewrap environment (Linux)
   agent                Find, launch and control agents in explicit terminal panes

@@ -50,6 +50,35 @@ fn the_right_half_of_a_wide_character_is_not_copied_twice() {
 }
 
 #[test]
+fn hidden_cells_are_copied_as_blanks() {
+    let mut state = screen(|p| {
+        p.text(0, 0, "abcdefgh");
+        p.text(1, 0, "ab");
+        p.wide(1, 2, '漢');
+        p.text(1, 4, "efgh");
+        p.text(2, 0, "abcdefgh");
+    });
+    let range = Selection::at(0, 1).extended_to(2, 7);
+    let mut local = selected(&state, range);
+    // The wide character is only half hidden, and cannot be copied in part.
+    local.hide(vec![(1..3, 3..6)]);
+    let text = "bcdefgh\nab    gh\nabc   gh";
+    assert_eq!(local.text(state.screen()).as_deref(), Some(text));
+    // A resize keeps the text of the old frame, with what was hidden there.
+    local.resizing(&state, 3, 12);
+    local.hide(Vec::new());
+    assert_eq!(local.text(state.screen()).as_deref(), Some(text));
+    local.start(&state, 0, 0);
+    local.extend(0, 1);
+    assert_eq!(local.text(state.screen()).as_deref(), Some("ab"));
+    local.hide(vec![(0..1, 0..1)]);
+    local
+        .apply_frame(&mut state, &wrapped_frame(3, 12, "other"))
+        .unwrap();
+    assert_eq!(local.text(state.screen()).as_deref(), Some(" b"));
+}
+
+#[test]
 fn a_selection_that_never_moved_covers_and_copies_nothing() {
     let state = screen(|p| p.text(0, 0, "hello"));
     let selection = Selection::at(0, 1);

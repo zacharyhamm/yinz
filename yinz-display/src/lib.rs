@@ -2,8 +2,8 @@
 //! process of its own for an app outside any pane.
 //!
 //! The display draws nothing to a screen. It waits at a socket for a window that shows its pane,
-//! and sends that window a picture each time the last one is on the screen. [`Apps`] is the
-//! window's end.
+//! and sends that window a picture each time the last one is on the screen. The window sends back
+//! what the pointer does over the picture. [`Apps`] is the window's end.
 #[cfg(target_os = "linux")]
 mod app;
 #[cfg(target_os = "linux")]
@@ -12,6 +12,8 @@ mod apps;
 mod detached;
 #[cfg(target_os = "linux")]
 mod display;
+#[cfg(target_os = "linux")]
+mod input;
 #[cfg(target_os = "linux")]
 mod picture;
 #[cfg(target_os = "linux")]
@@ -29,9 +31,11 @@ mod wire;
 pub use {
     apps::{Apps, Event, News},
     detached::{run_detached, Detached, Launcher},
+    input::{Cursor, Input, Modifiers, Unit},
     picture::Picture,
     record::{AppId, Owner},
     session::{check, run, Launch, Pane, Session},
+    smithay::input::pointer::CursorIcon,
     wire::View,
 };
 

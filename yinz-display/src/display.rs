@@ -1,4 +1,6 @@
 //! The Wayland side: the objects that the app sees, and what its requests do.
+mod pointer;
+
 use crate::{
     app::App,
     picture::MAX_SIDE,
@@ -7,10 +9,11 @@ use crate::{
     Picture,
 };
 use anyhow::Context;
+use pointer::{Placed, Pointer};
 use smithay::{
-    delegate_compositor, delegate_data_device, delegate_output, delegate_seat, delegate_shm,
-    delegate_xdg_shell,
-    input::{keyboard::XkbConfig, Seat, SeatHandler, SeatState},
+    delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_output,
+    delegate_seat, delegate_shm, delegate_xdg_shell,
+    input::{keyboard::XkbConfig, pointer::CursorImageStatus, Seat, SeatHandler, SeatState},
     output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
     reexports::{
         calloop::{
@@ -29,7 +32,7 @@ use smithay::{
             Client, DisplayHandle,
         },
     },
-    utils::{IsAlive, Logical, Point, Serial, Transform},
+    utils::{IsAlive, Logical, Point, Rectangle, Serial, Transform},
     wayland::{
         buffer::BufferHandler,
         compositor::{
@@ -37,6 +40,7 @@ use smithay::{
             CompositorHandler, CompositorState, SubsurfaceCachedState, SurfaceAttributes,
             SurfaceData, TraversalAction,
         },
+        cursor_shape::CursorShapeManagerState,
         output::OutputHandler,
         selection::{
             data_device::{
@@ -49,10 +53,11 @@ use smithay::{
             XdgShellHandler, XdgShellState,
         },
         shm::{ShmHandler, ShmState},
+        tablet_manager::TabletSeatHandler,
     },
 };
 use std::{
-    os::fd::OwnedFd,
+    os::{fd::OwnedFd, unix::net::UnixStream},
     path::Path,
     process::ExitStatus,
     rc::Rc,
@@ -93,8 +98,21 @@ impl Contents {
     }
 }
 
-#[derive(Default)]
-pub(crate) struct Connection(CompositorClientState);
+/// What the display keeps for a connection of the app.
+pub(crate) struct Connection {
+    compositor: CompositorClientState,
+    /// The display's end, to see whether the app reads its events.
+    stream: UnixStream,
+}
+
+impl Connection {
+    pub(crate) fn new(stream: UnixStream) -> Self {
+        Self {
+            compositor: CompositorClientState::default(),
+            stream,
+        }
+    }
+}
 
 impl ClientData for Connection {}
 
@@ -129,6 +147,11 @@ pub(crate) struct Display {
     pub(crate) hid_text: bool,
     /// The log has a picture of another size.
     size_logged: bool,
+    /// The log has a dismissed popup.
+    popup_logged: bool,
+    pointer: Pointer,
+    /// The surfaces below the pointer may have changed.
+    surfaces_changed: bool,
     closing: bool,
     /// None for an app in a pane, which has its pane from the start.
     opening: Option<Opening>,
@@ -159,6 +182,7 @@ pub(crate) struct Globals {
     xdg_shell: XdgShellState,
     data_device: DataDeviceState,
     seats: SeatState<Display>,
+    pointer: Pointer,
 }
 
 impl Globals {
@@ -173,8 +197,11 @@ impl Globals {
         );
         let mut seats = SeatState::new();
         let mut seat: Seat<Display> = seats.new_wl_seat(handle, "seat0");
-        seat.add_keyboard(XkbConfig::default(), 200, 25)
+        let keyboard = seat
+            .add_keyboard(XkbConfig::default(), 200, 25)
             .with_context(|| format!("load a keymap from {}", keymaps.display()))?;
+        let pointer = Pointer::new(seat.add_pointer(), keyboard);
+        CursorShapeManagerState::new::<Display>(handle);
         let output = Output::new(
             "yinz".to_owned(),
             PhysicalProperties {
@@ -206,6 +233,7 @@ impl Globals {
             // GTK 4 apps exit without it.
             data_device: DataDeviceState::new::<Display>(handle),
             seats,
+            pointer,
         })
     }
 }
@@ -223,6 +251,7 @@ impl Display {
             xdg_shell,
             data_device,
             seats,
+            pointer,
         } = globals;
         Self {
             handle,
@@ -249,6 +278,9 @@ impl Display {
             frame_ends: false,
             hid_text: false,
             size_logged: false,
+            popup_logged: false,
+            pointer,
+            surfaces_changed: false,
             closing: false,
             opening: None,
         }
@@ -370,6 +402,9 @@ impl Display {
             },
             (Heard::Request(Request::Opened), _) => self.finish_opening(connection.number, false),
             (Heard::Request(Request::Close), _) => self.close(),
+            (Heard::Request(Request::Input(input)), Some(_)) => {
+                self.point(connection.number, input);
+            },
             (Heard::Nothing | Heard::Request(_), _) => {},
         }
         PostAction::Continue
@@ -393,6 +428,7 @@ impl Display {
             },
             None => self.set_visible(Visibility::Hidden),
         }
+        self.check_pointer();
     }
 
     /// Give the app to this one of the windows.
@@ -493,6 +529,10 @@ impl Display {
     /// Send the window the latest picture if it waits for one, and see that no callback waits for
     /// a picture that will not come.
     pub(crate) fn advance(&mut self) {
+        if std::mem::take(&mut self.surfaces_changed) {
+            self.follow_surfaces();
+        }
+        self.show_cursor();
         // Again if that window is lost and another one gets the app.
         while self.is_asked() && std::mem::take(&mut self.stale) {
             let scene = self.scene();
@@ -542,14 +582,37 @@ impl Display {
 
     /// The app's window as it is now. Empty without one.
     fn scene(&self) -> Scene {
+        let layers = self.surfaces().into_iter();
+        Scene {
+            layers: layers
+                .map(|placed| (placed.place, placed.contents))
+                .collect(),
+            geometry: self.geometry(),
+        }
+    }
+
+    /// The part of its surfaces that the app calls its window.
+    fn geometry(&self) -> Option<Rectangle<i32, Logical>> {
+        let window = self.window.as_ref()?.wl_surface();
+        if !window.alive() {
+            return None;
+        }
+        with_states(window, |states| {
+            let mut cached = states.cached_state.get::<SurfaceCachedState>();
+            cached.current().geometry
+        })
+    }
+
+    /// The surfaces of the app's window that have contents, from the lowest to the highest.
+    fn surfaces(&self) -> Vec<Placed> {
+        let mut surfaces = Vec::new();
         let Some(window) = &self.window else {
-            return Scene::default();
+            return surfaces;
         };
         let window = window.wl_surface();
         if !window.alive() {
-            return Scene::default();
+            return surfaces;
         }
-        let mut layers = Vec::new();
         with_surface_tree_upward(
             window,
             Point::from((0, 0)),
@@ -562,16 +625,14 @@ impl Display {
             },
             |surface, states, place| {
                 if let Some(contents) = Contents::get(states) {
-                    layers.push((*place + offset(surface == window, states), contents));
+                    let place = *place + offset(surface == window, states);
+                    let mut cached = states.cached_state.get::<SurfaceAttributes>();
+                    surfaces.push(Placed::new(surface, place, contents, cached.current()));
                 }
             },
             |_, _, _| true,
         );
-        let geometry = with_states(window, |states| {
-            let mut cached = states.cached_state.get::<SurfaceCachedState>();
-            cached.current().geometry
-        });
-        Scene { layers, geometry }
+        surfaces
     }
 
     /// Whether the callbacks in `frames` have no picture to wait for.
@@ -608,8 +669,7 @@ impl Display {
     }
 
     fn answer(&self, frames: Vec<WlCallback>) {
-        // Wayland counts milliseconds from any start, in 32 bits that may wrap.
-        let now = self.started.elapsed().as_millis() as u32;
+        let now = self.now();
         for callback in frames {
             callback.done(now);
         }
@@ -631,10 +691,10 @@ impl CompositorHandler for Display {
     }
 
     fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
-        let Connection(state) = client
+        let Connection { compositor, .. } = client
             .get_data()
             .expect("every client is inserted with a Connection");
-        state
+        compositor
     }
 
     fn commit(&mut self, surface: &WlSurface) {
@@ -679,11 +739,15 @@ impl CompositorHandler for Display {
             }
         }
         self.stale = true;
+        self.surfaces_changed = true;
+        self.pointer.surface_changed(surface);
         self.frames.append(&mut callbacks);
     }
 
-    fn destroyed(&mut self, _surface: &WlSurface) {
+    fn destroyed(&mut self, surface: &WlSurface) {
         self.stale = true;
+        self.surfaces_changed = true;
+        self.pointer.surface_changed(surface);
     }
 }
 
@@ -713,14 +777,18 @@ impl XdgShellHandler for Display {
         if self.window.as_ref() == Some(&surface) {
             self.window = None;
             self.stale = true;
+            self.surfaces_changed = true;
         }
     }
 
     fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
-        log::warn!(
-            "dismissing a popup of {}: a pane shows only the window",
-            self.app.name()
-        );
+        // Tooltips are popups too, and come whenever the pointer rests.
+        if !std::mem::replace(&mut self.popup_logged, true) {
+            log::warn!(
+                "dismissing a popup of {}: a pane shows only the window",
+                self.app.name()
+            );
+        }
         surface.send_popup_done();
     }
 
@@ -755,11 +823,18 @@ impl SeatHandler for Display {
     fn seat_state(&mut self) -> &mut SeatState<Self> {
         &mut self.seats
     }
+
+    fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
+        self.pointer.set_cursor(image);
+    }
 }
+
+// Smithay needs it for cursor shapes. The seat has no tablet.
+impl TabletSeatHandler for Display {}
 
 impl OutputHandler for Display {}
 
-// Nothing is shared with the desktop's clipboard, and no pointer can start a drag.
+// Nothing is shared with the desktop's clipboard. What the user drags stays in the app.
 impl SelectionHandler for Display {
     type SelectionUserData = ();
 }
@@ -780,3 +855,4 @@ delegate_xdg_shell!(Display);
 delegate_seat!(Display);
 delegate_data_device!(Display);
 delegate_output!(Display);
+delegate_cursor_shape!(Display);

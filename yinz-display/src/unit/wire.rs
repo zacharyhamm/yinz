@@ -16,6 +16,15 @@ fn picture(width: usize, height: usize, pixel: u32) -> Picture {
     Picture::new(width, height, vec![pixel; width * height])
 }
 
+fn held([shift, ctrl, alt, logo]: [bool; 4]) -> Modifiers {
+    Modifiers {
+        shift,
+        ctrl,
+        alt,
+        logo,
+    }
+}
+
 #[test]
 fn requests_arrive_as_they_were_sent() {
     let (window, app) = pair();
@@ -35,6 +44,36 @@ fn requests_arrive_as_they_were_sent() {
         Request::Take,
         Request::Opened,
         Request::Close,
+        Request::Input(Input::Motion {
+            x: -3.5,
+            y: 70_000.25,
+            modifiers: held([true, false, false, true]),
+        }),
+        Request::Input(Input::Button {
+            button: 0x111,
+            pressed: true,
+            modifiers: held([false, true, false, false]),
+        }),
+        Request::Input(Input::Button {
+            button: 0x111,
+            pressed: false,
+            modifiers: held([false; 4]),
+        }),
+        Request::Input(Input::Wheel {
+            x: -1.0,
+            y: 2.5,
+            unit: Unit::Lines,
+            ended: false,
+            modifiers: held([true; 4]),
+        }),
+        Request::Input(Input::Wheel {
+            x: 0.0,
+            y: -7.75,
+            unit: Unit::Pixels,
+            ended: true,
+            modifiers: held([false, false, true, false]),
+        }),
+        Request::Input(Input::Leave),
     ] {
         request.send(&window).unwrap();
         let packet = receive(&app).unwrap().unwrap();
@@ -48,15 +87,98 @@ fn requests_arrive_as_they_were_sent() {
 #[test]
 fn a_greeting_is_understood_by_every_version() {
     let (window, app) = pair();
-    greet(&app, 7).unwrap();
-    // A later version can say more.
-    send(&app, b"yinz-app\x08\0\0\0and more", None).unwrap();
+    let later = Greeting {
+        version: 7,
+        takes_pointer: false,
+    };
+    greet(&app, later).unwrap();
+    greet(&app, Greeting::OWN).unwrap();
+    // An app from before the pointer, and a later version that says more.
+    send(&app, b"yinz-app\x01\0\0\0", None).unwrap();
+    send(&app, b"yinz-app\x08\0\0\0\x03\0\0\0and more", None).unwrap();
     send(&app, b"yinz-ap", None).unwrap();
     Request::Hide.send(&app).unwrap();
-    let greetings: Vec<_> = (0..4)
+    let greetings: Vec<_> = (0..6)
         .map(|_| receive(&window).unwrap().unwrap().greeting())
         .collect();
-    assert_eq!(greetings, [Some(7), Some(8), None, None]);
+    let greeting = |version, takes_pointer| {
+        Some(Greeting {
+            version,
+            takes_pointer,
+        })
+    };
+    assert_eq!(
+        greetings,
+        [
+            greeting(7, false),
+            greeting(VERSION, true),
+            greeting(1, false),
+            greeting(8, true),
+            None,
+            None
+        ]
+    );
+}
+
+/// The start of a greeting is all that a window from before the pointer reads.
+#[test]
+fn a_greeting_starts_as_it_always_did() {
+    let (window, app) = pair();
+    greet(&app, Greeting::OWN).unwrap();
+    let packet = receive(&window).unwrap().unwrap();
+    assert!(packet.bytes.starts_with(b"yinz-app\x01\0\0\0"));
+}
+
+#[test]
+fn cursors_arrive_as_they_were_sent() {
+    let (window, app) = pair();
+    let drawn = Cursor::Drawn {
+        picture: picture(MAX_CURSOR_SIDE, 3, 0x8040_2010),
+        hotspot: (MAX_CURSOR_SIDE - 1, 2),
+    };
+    let named = ICONS.into_iter().map(Cursor::Named);
+    for cursor in named.chain([Cursor::Hidden, drawn]) {
+        send_cursor(&app, &cursor).unwrap();
+        let packet = receive(&window).unwrap().unwrap();
+        assert_eq!(Update::read(packet).unwrap(), Update::Cursor(cursor));
+    }
+
+    // One that only a later version has a name for.
+    send(&app, &message(4, [999, 0, 0]), None).unwrap();
+    let packet = receive(&window).unwrap().unwrap();
+    let arrow = Update::Cursor(Cursor::Named(CursorIcon::Default));
+    assert_eq!(Update::read(packet).unwrap(), arrow);
+
+    let sealed = memory(&[0; 4 * 600]).unwrap();
+    for (numbers, error) in [
+        ([2 | 3 << 16, 2, 0], "outside its picture"),
+        ([2 | 3 << 16, 0, 3], "outside its picture"),
+        ([600 | 1 << 16, 0, 0], "a picture of 600x1"),
+        ([0, 0, 0], "a picture of 0x0"),
+    ] {
+        send(&app, &message(6, numbers), Some(&sealed)).unwrap();
+        let packet = receive(&window).unwrap().unwrap();
+        let refused = format!("{:#}", Update::read(packet).unwrap_err());
+        assert!(refused.contains(error), "{refused}");
+    }
+}
+
+/// Input stops long before the connection is full.
+#[test]
+fn a_connection_has_space_left_when_the_other_end_falls_behind() {
+    let (window, app) = pair();
+    let mut waiting = 0;
+    while keeps_up(&window) {
+        Request::Input(Input::Leave).send(&window).unwrap();
+        waiting += 1;
+    }
+    for _ in 0..waiting {
+        Request::Hide.send(&window).unwrap();
+    }
+    while let Ok(Some(_)) = receive(&app) {}
+    assert!(keeps_up(&window));
+    drop(app);
+    assert!(keeps_up(&window), "sending finds out that nobody is there");
 }
 
 #[test]
@@ -65,7 +187,7 @@ fn what_no_version_sends_is_refused() {
     for bytes in [
         message(1, [0, 48, 0]).as_slice(),
         &message(1, [64, 0, 0]),
-        &message(9, [1, 1, 1]),
+        &message(11, [1, 1, 1]),
         b"\x02",
     ] {
         send(&window, bytes, None).unwrap();

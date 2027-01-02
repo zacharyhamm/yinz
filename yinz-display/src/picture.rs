@@ -132,14 +132,8 @@ impl Picture {
         layers: &[(Point<i32, Logical>, &Picture)],
         geometry: Option<Rectangle<i32, Logical>>,
     ) -> Option<Self> {
-        let bounds = layers
-            .iter()
-            .map(|(place, layer)| Rectangle::new(*place, layer.size()))
-            .reduce(|all, layer| all.merge(layer))?;
-        let bounds = match geometry {
-            Some(geometry) => geometry.intersection(bounds)?,
-            None => bounds,
-        };
+        let sizes = layers.iter().map(|(place, layer)| (*place, layer.size()));
+        let bounds = bounds(sizes, geometry)?;
         let (width, height) = (
             bounds.size.w.clamp(0, MAX_SIDE) as usize,
             bounds.size.h.clamp(0, MAX_SIDE) as usize,
@@ -179,6 +173,20 @@ impl Picture {
                 *below = over(*above, *below);
             }
         }
+    }
+}
+
+/// The part of a window's surfaces that its picture shows.
+pub(crate) fn bounds(
+    layers: impl Iterator<Item = (Point<i32, Logical>, Size<i32, Logical>)>,
+    geometry: Option<Rectangle<i32, Logical>>,
+) -> Option<Rectangle<i32, Logical>> {
+    let all = layers
+        .map(|(place, size)| Rectangle::new(place, size))
+        .reduce(|all, layer| all.merge(layer))?;
+    match geometry {
+        Some(geometry) => geometry.intersection(all),
+        None => Some(all),
     }
 }
 

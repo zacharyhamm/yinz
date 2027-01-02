@@ -54,8 +54,8 @@ enum Connections {
     Failed,
 }
 
-struct Latest {
-    connection: u64,
+pub(super) struct Latest {
+    pub(super) connection: u64,
     /// The window has drawn a frame since this came.
     presented: bool,
     /// Which one of all pictures this is.
@@ -64,12 +64,19 @@ struct Latest {
 }
 
 /// Where a pane of the current frame has room for an app. Positions are from the grid's origin.
-struct Space {
+pub(super) struct Space {
     /// The whole content, whatever covers it.
     size: (u32, u32),
-    origin: (i32, i32),
+    pub(super) origin: (i32, i32),
     /// What nothing covers.
-    regions: Vec<PixelRect>,
+    pub(super) regions: Vec<PixelRect>,
+}
+
+/// An app whose picture has exactly the size of its pane. Other panes can cover all of it.
+pub(super) struct FittingApp<'a> {
+    pub(super) pane: usize,
+    pub(super) latest: &'a Latest,
+    pub(super) space: Space,
 }
 
 impl App {
@@ -160,9 +167,9 @@ impl App {
             .collect()
     }
 
-    /// The apps in the current frame. One that has not drawn the size of its pane yet is not
-    /// there, nor is one that is covered.
-    pub(super) fn app_pictures(&self) -> Vec<PanePicture<'_>> {
+    /// The apps of the current frame. One that has not drawn the size of its pane yet is not
+    /// there. Drawing and the pointer both use this, so they agree on where an app is.
+    pub(super) fn fitting_apps(&self) -> Vec<FittingApp<'_>> {
         if self.pane_apps.pictures.is_empty() {
             return Vec::new();
         }
@@ -170,17 +177,29 @@ impl App {
             .filter_map(|(reference, pane)| {
                 let latest = self.pane_apps.pictures.get(&name(&reference))?;
                 let space = self.app_space(pane)?;
-                let picture = &latest.picture;
-                let drawn = (picture.width(), picture.height());
+                let drawn = (latest.picture.width(), latest.picture.height());
                 let fits = drawn == (space.size.0 as usize, space.size.1 as usize);
-                (fits && !space.regions.is_empty()).then(|| PanePicture {
-                    source: latest.connection,
-                    revision: latest.number,
-                    size: space.size,
-                    pixels: picture.pixels(),
-                    origin: space.origin,
-                    regions: space.regions,
+                fits.then_some(FittingApp {
+                    pane,
+                    latest,
+                    space,
                 })
+            })
+            .collect()
+    }
+
+    /// What to draw of the apps in the current frame. One that is covered is not there.
+    pub(super) fn app_pictures(&self) -> Vec<PanePicture<'_>> {
+        self.fitting_apps()
+            .into_iter()
+            .filter(|app| !app.space.regions.is_empty())
+            .map(|app| PanePicture {
+                source: app.latest.connection,
+                revision: app.latest.number,
+                size: app.space.size,
+                pixels: app.latest.picture.pixels(),
+                origin: app.space.origin,
+                regions: app.space.regions,
             })
             .collect()
     }
@@ -200,6 +219,13 @@ impl App {
         self.follow_detached_apps();
         #[cfg(feature = "attachment-test-support")]
         self.obey_app_requests();
+        // The pointer leaves an app before the app's pane does.
+        self.follow_app_pointer();
+        self.show_pane_apps();
+    }
+
+    /// Tell the apps which panes are visible, and which of them the user is in.
+    pub(super) fn show_pane_apps(&mut self) {
         let shown = self.visible_app_panes();
         let focused = self.user_is_here();
         if !shown.is_empty() {
@@ -274,6 +300,9 @@ impl App {
                 },
             }
         }
+        let cursors: Vec<_> = apps.cursors().collect();
+        self.app_pointer.receive(cursors);
+        self.follow_app_pointer();
         self.schedule_for_apps();
     }
 
@@ -301,6 +330,18 @@ impl App {
 }
 
 impl PaneApps {
+    /// Whether any app has drawn something.
+    pub(super) fn drawn(&self) -> bool {
+        !self.pictures.is_empty()
+    }
+
+    /// Tell an app what the pointer did over it.
+    pub(super) fn point(&self, connection: u64, input: yinz_display::Input) {
+        if let Connections::Running(apps) = &self.apps {
+            apps.point(connection, input);
+        }
+    }
+
     /// The connections to apps, once there can be any.
     pub(super) fn running_mut(&mut self) -> Option<&mut Apps> {
         match &mut self.apps {

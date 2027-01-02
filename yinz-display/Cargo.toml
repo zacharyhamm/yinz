@@ -29,7 +29,7 @@ yinz-sys = { workspace = true }
 # The test app. Already locked through winit.
 libc = { workspace = true }
 wayland-client = { version = "0.31", default-features = false }
-wayland-protocols = { version = "0.32", default-features = false, features = ["client"] }
+wayland-protocols = { version = "0.32", default-features = false, features = ["client", "staging", "unstable"] }
 rustix = { workspace = true, features = ["process", "stdio"] }
 yinz-test-support = { path = "../yinz-test-support" }
 

@@ -8,7 +8,7 @@ use crate::{
     app::display_name,
     record::{AppId, Owner, Record},
     session::{take_signals, Session},
-    wire::{self, VERSION},
+    wire::{self, Greeting, VERSION},
 };
 use anyhow::{anyhow, bail, ensure, Context};
 use smithay::reexports::rustix::{
@@ -43,6 +43,7 @@ pub(crate) struct Running {
     pub(crate) app: AppId,
     pub(crate) program: String,
     pub(crate) socket: OwnedFd,
+    pub(crate) greeting: Greeting,
 }
 
 impl Launcher {
@@ -84,13 +85,14 @@ impl Launcher {
         if let Err(error) = child.wait() {
             log::warn!("could not wait for an app to detach: {error}");
         }
-        if greeting? {
+        if let Some(greeting) = greeting? {
             let Record { app, program, .. } = record;
             log::info!("{program} runs outside any pane as {app}");
             return Ok(Running {
                 app,
                 program,
                 socket,
+                greeting,
             });
         }
         // The process is gone, so this ends.
@@ -111,16 +113,16 @@ impl Launcher {
     }
 }
 
-/// Wait for the app to run. False if its process ended instead.
-fn greeting(socket: &OwnedFd) -> anyhow::Result<bool> {
+/// Wait for the app to run. None if its process ended instead.
+fn greeting(socket: &OwnedFd) -> anyhow::Result<Option<Greeting>> {
     let limit = Instant::now() + START_LIMIT;
     loop {
         match wire::receive(socket) {
             Ok(Some(packet)) => match packet.greeting() {
-                Some(VERSION) => return Ok(true),
+                Some(greeting) if greeting.version == VERSION => return Ok(Some(greeting)),
                 greeting => bail!("the app's process speaks another version: {greeting:?}"),
             },
-            Ok(None) => return Ok(false),
+            Ok(None) => return Ok(None),
             Err(Errno::WOULDBLOCK | Errno::INTR) => {},
             Err(error) => return Err(error).context("wait for the app to run"),
         }

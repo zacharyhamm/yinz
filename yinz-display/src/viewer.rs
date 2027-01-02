@@ -1,7 +1,8 @@
 //! The app's side of a window: which pictures the window has, and what it waits for.
 use crate::{
+    input::Cursor,
     picture::Picture,
-    wire::{self, Outbox, Request, View, VERSION},
+    wire::{self, Greeting, Outbox, Request, View},
 };
 use smithay::{
     reexports::{
@@ -133,6 +134,16 @@ impl Viewer {
         Ok(())
     }
 
+    /// Whether the window reads what it is sent.
+    pub(crate) fn keeps_up(&self) -> bool {
+        wire::keeps_up(&self.socket)
+    }
+
+    /// Only for a window that sends pointer input.
+    pub(crate) fn send_cursor(&self, cursor: &Cursor) -> anyhow::Result<()> {
+        wire::send_cursor(&self.socket, cursor)
+    }
+
     /// End the connection.
     pub(crate) fn dismiss(&self) {
         end(&self.socket);
@@ -165,7 +176,7 @@ pub(crate) enum Heard {
 
 impl Connection {
     pub(crate) fn new(number: u64, socket: OwnedFd) -> Result<Self, Errno> {
-        wire::greet(&socket, VERSION)?;
+        wire::greet(&socket, Greeting::OWN)?;
         Ok(Self {
             number,
             socket: Rc::new(socket),

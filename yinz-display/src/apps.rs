@@ -8,9 +8,10 @@
 //! session can name any app as visible, but that alone connects to nothing.
 use crate::{
     detached::{Launcher, Running},
+    input::{Cursor, Input, Queue},
     record::{AppId, Owner, Record},
     socket::{is_reference, Directory},
-    wire::{self, Request, Update, View, VERSION},
+    wire::{self, Greeting, Request, Update, View, VERSION},
     Picture,
 };
 use anyhow::{anyhow, Context};
@@ -50,6 +51,7 @@ pub struct Apps {
     sockets: PathBuf,
     tasks: channel::Sender<Task>,
     news: mpsc::Receiver<News>,
+    cursors: mpsc::Receiver<(u64, Cursor)>,
     events: mpsc::Receiver<(u64, Event)>,
     /// The session whose apps the window has.
     owner: Option<Owner>,
@@ -92,6 +94,7 @@ enum Task {
     Show(Views),
     Focus(bool),
     Presented(u64),
+    Input(u64, Input),
     Follow(u64, Option<Owner>),
     Rename { from: Owner, to: Owner },
     Started(Started),
@@ -117,12 +120,13 @@ impl Apps {
     ) -> anyhow::Result<Self> {
         let (tasks, queue) = channel::channel();
         let (sender, news) = mpsc::channel();
+        let (pointer, cursors) = mpsc::channel();
         let (teller, events) = mpsc::channel();
         let directory = sockets.clone();
         std::thread::Builder::new()
             .name("pane-apps".to_owned())
             .spawn(move || {
-                if let Err(error) = read(directory, queue, (sender, teller), wake) {
+                if let Err(error) = read(directory, queue, (sender, pointer, teller), wake) {
                     log::error!("could not go on showing the apps in panes: {error:#}");
                 }
             })
@@ -131,6 +135,7 @@ impl Apps {
             sockets,
             tasks,
             news,
+            cursors,
             events,
             owner: None,
             session: 0,
@@ -237,6 +242,19 @@ impl Apps {
         self.news.try_iter()
     }
 
+    /// The window's pointer did something over the app of `connection`, which has the pointer
+    /// until [`Input::Leave`]. An app that was started before Yinz could send it the pointer gets
+    /// nothing.
+    pub fn point(&self, connection: u64, input: Input) {
+        self.tell(Task::Input(connection, input));
+    }
+
+    /// What the pointer looks like over the app of a connection, as far as that changed since the
+    /// last call. Each time that the pointer comes to an app, it starts as the usual one.
+    pub fn cursors(&self) -> impl Iterator<Item = (u64, Cursor)> + '_ {
+        self.cursors.try_iter()
+    }
+
     fn tell(&self, task: Task) {
         // The thread logs why it ended.
         if self.tasks.send(task).is_err() {
@@ -245,10 +263,16 @@ impl Apps {
     }
 }
 
+type Senders = (
+    mpsc::Sender<News>,
+    mpsc::Sender<(u64, Cursor)>,
+    mpsc::Sender<(u64, Event)>,
+);
+
 fn read(
     sockets: PathBuf,
     tasks: Channel<Task>,
-    (news, events_out): (mpsc::Sender<News>, mpsc::Sender<(u64, Event)>),
+    (news, cursors, events_out): Senders,
     wake: impl Fn() -> bool + 'static,
 ) -> anyhow::Result<()> {
     let mut events = EventLoop::<Reader>::try_new().context("create an event loop")?;
@@ -264,6 +288,7 @@ fn read(
         session: 0,
         sources: events.handle(),
         news,
+        cursors,
         events: events_out,
         wake: Box::new(wake),
         done: false,
@@ -300,6 +325,7 @@ struct Reader {
     session: u64,
     sources: LoopHandle<'static, Self>,
     news: mpsc::Sender<News>,
+    cursors: mpsc::Sender<(u64, Cursor)>,
     events: mpsc::Sender<(u64, Event)>,
     wake: Box<dyn Fn() -> bool>,
     /// The window is gone.
@@ -327,12 +353,16 @@ struct Own {
 struct Connection {
     number: u64,
     socket: Rc<OwnedFd>,
-    /// The app speaks this version.
-    greeted: bool,
+    /// What the app said about itself. None before that, and every later message waits for it.
+    greeting: Option<Greeting>,
     /// What the app was told last. None before anything.
     told: Option<Request>,
     /// The app sent a picture that the window has not answered.
     owed: bool,
+    /// What the app has not been sent, because it does not keep up.
+    input: Queue,
+    /// The socket is watched for space.
+    waits: bool,
 }
 
 impl Reader {
@@ -359,13 +389,13 @@ impl Reader {
                 }
             },
             Task::Presented(number) => {
-                let name = self.panes.iter().find_map(|(name, pane)| {
-                    let connection = pane.connection.as_ref()?;
-                    (connection.number == number).then(|| name.clone())
-                });
-                // Otherwise the connection ended meanwhile.
-                if let Some(name) = name {
+                if let Some(name) = self.pane_of(number) {
                     self.answer(&name);
+                }
+            },
+            Task::Input(number, input) => {
+                if let Some(name) = self.pane_of(number) {
+                    self.point(&name, input);
                 }
             },
             Task::Follow(session, owner) => self.follow(session, owner),
@@ -396,6 +426,85 @@ impl Reader {
         }
     }
 
+    /// None if the connection ended meanwhile.
+    fn pane_of(&self, number: u64) -> Option<String> {
+        self.panes.iter().find_map(|(name, pane)| {
+            let connection = pane.connection.as_ref()?;
+            (connection.number == number).then(|| name.clone())
+        })
+    }
+
+    fn point(&mut self, name: &str, input: Input) {
+        let connection = self
+            .panes
+            .get_mut(name)
+            .and_then(|pane| pane.connection.as_mut())
+            .filter(|app| app.greeting.is_some_and(|greeting| greeting.takes_pointer));
+        if let Some(connection) = connection {
+            connection.input.push(input);
+            self.send_input(name);
+        }
+    }
+
+    /// Send the app what its pointer did, as long as it keeps up. Input alone never fills the
+    /// connection, which would end it.
+    fn send_input(&mut self, name: &str) {
+        let Some(connection) = self
+            .panes
+            .get_mut(name)
+            .and_then(|pane| pane.connection.as_mut())
+        else {
+            return;
+        };
+        let mut sent = Ok(());
+        while sent.is_ok() && wire::keeps_up(&connection.socket) {
+            let Some(input) = connection.input.pop() else {
+                return;
+            };
+            sent = Request::Input(input).send(&connection.socket);
+        }
+        if sent.is_err() {
+            self.check(name, sent);
+            return;
+        }
+        if connection.input.is_empty() || connection.waits {
+            return;
+        }
+        connection.waits = true;
+        let (number, pane) = (connection.number, name.to_owned());
+        // Each descriptor can be watched only once, and the other one is watched for updates.
+        let watched = connection
+            .socket
+            .try_clone()
+            .context("share a connection")
+            .and_then(|socket| {
+                let source = Generic::new(socket, Interest::WRITE, Mode::Level);
+                self.insert(source, move |_, _, reader| {
+                    reader.go_on(&pane, number);
+                    Ok(PostAction::Remove)
+                })
+            });
+        if let Err(error) = watched {
+            self.warn(&format!(
+                "could not wait for the app in pane {name}: {error:#}"
+            ));
+            self.lose(name, true);
+        }
+    }
+
+    /// The app has space for more input.
+    fn go_on(&mut self, name: &str, number: u64) {
+        let connection = self
+            .panes
+            .get_mut(name)
+            .and_then(|pane| pane.connection.as_mut())
+            .filter(|connection| connection.number == number);
+        if let Some(connection) = connection {
+            connection.waits = false;
+            self.send_input(name);
+        }
+    }
+
     /// Send a request to an app that runs outside any pane, if the window has it.
     fn ask(&mut self, app: &AppId, request: Request) {
         let connection = self
@@ -403,7 +512,7 @@ impl Reader {
             .get(app.as_str())
             .filter(|pane| pane.own.is_some())
             .and_then(|pane| pane.connection.as_ref())
-            .filter(|connection| connection.greeted);
+            .filter(|connection| connection.greeting.is_some());
         if let Some(connection) = connection {
             let sent = request.send(&connection.socket);
             self.check(app.as_str(), sent);
@@ -489,7 +598,7 @@ impl Reader {
         let connected = Directory::open(&self.sockets).and_then(|apps| {
             let socket = apps.connect(name)?;
             socket
-                .map(|socket| self.attach(name, socket, false))
+                .map(|socket| self.attach(name, socket, None))
                 .transpose()
         });
         match connected {
@@ -532,6 +641,7 @@ impl Reader {
             app,
             program,
             socket,
+            greeting,
         } = match result {
             Ok(running) => running,
             Err(error) => {
@@ -565,7 +675,7 @@ impl Reader {
             found: true,
             closing: false,
         });
-        let result = match self.attach(&name, socket, true) {
+        let result = match self.attach(&name, socket, Some(greeting)) {
             Ok(()) => Ok((app, program)),
             // The app then settles, and has no pane.
             Err(error) => Err(format!("{error:#}")),
@@ -682,13 +792,18 @@ impl Reader {
         // First, so that an app that starts now is noticed.
         self.watch()?;
         match Directory::open(&self.sockets)?.connect(name)? {
-            Some(socket) => self.attach(name, socket, false),
+            Some(socket) => self.attach(name, socket, None),
             None => Ok(()),
         }
     }
 
     /// Listen to the app in this pane, which can have sent its greeting already.
-    fn attach(&mut self, name: &str, socket: OwnedFd, greeted: bool) -> anyhow::Result<()> {
+    fn attach(
+        &mut self,
+        name: &str,
+        socket: OwnedFd,
+        greeting: Option<Greeting>,
+    ) -> anyhow::Result<()> {
         let socket = Rc::new(socket);
         self.connections += 1;
         let number = self.connections;
@@ -699,9 +814,11 @@ impl Reader {
             pane.connection = Some(Connection {
                 number,
                 socket,
-                greeted,
+                greeting,
                 told: None,
                 owed: false,
+                input: Queue::default(),
+                waits: false,
             });
         }
         Ok(())
@@ -813,15 +930,15 @@ impl Reader {
                 return PostAction::Remove;
             },
         };
-        if !connection.greeted {
+        if connection.greeting.is_none() {
             match packet.greeting() {
-                Some(VERSION) => {
-                    connection.greeted = true;
+                Some(greeting) if greeting.version == VERSION => {
+                    connection.greeting = Some(greeting);
                     self.meet(name);
                     self.tell(name);
                     return PostAction::Continue;
                 },
-                Some(version) => log::warn!(
+                Some(Greeting { version, .. }) => log::warn!(
                     "another version of Yinz started the app in pane {name}. Restart the app to \
                      show it in this window. (The app uses version {version} of the \
                      connection, and this window version {VERSION}.)"
@@ -860,6 +977,10 @@ impl Reader {
                 }
                 PostAction::Continue
             },
+            Ok(Update::Cursor(cursor)) => {
+                self.done |= self.cursors.send((number, cursor)).is_err() || !(self.wake)();
+                PostAction::Continue
+            },
             Err(error) => {
                 log::warn!("could not understand the app in pane {name}: {error:#}");
                 self.lose(name, true);
@@ -886,7 +1007,11 @@ impl Reader {
         let Some(pane) = self.panes.get_mut(name) else {
             return;
         };
-        let Some(connection) = pane.connection.as_mut().filter(|app| app.greeted) else {
+        let Some(connection) = pane
+            .connection
+            .as_mut()
+            .filter(|app| app.greeting.is_some())
+        else {
             return;
         };
         let request = pane.view.map_or(Request::Hide, Request::Show);

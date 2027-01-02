@@ -94,7 +94,7 @@ pub(crate) fn take_signals() -> anyhow::Result<UnixStream> {
     Ok(signals)
 }
 
-/// The app gets no input, so what the user types waits in the terminal. They could not see it
+/// The app gets no keys, so what the user types waits in the terminal. They could not see it
 /// there, and the shell would run it.
 fn discard_typed_text() {
     let terminal = std::io::stdin();
@@ -405,9 +405,8 @@ fn accept(listener: &UnixListener, display: &mut Display) {
     loop {
         let accepted = listener.accept().and_then(|(stream, _)| {
             stream.set_nonblocking(true)?;
-            display
-                .handle
-                .insert_client(stream, Arc::new(Connection::default()))
+            let connection = Connection::new(stream.try_clone()?);
+            display.handle.insert_client(stream, Arc::new(connection))
         });
         match accepted {
             Ok(_) => {},

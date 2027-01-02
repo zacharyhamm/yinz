@@ -37,8 +37,25 @@ A terminal window that shows the pane connects to the app, tells it the
 pane's size and draws its pictures over the pane's content. Floating panes,
 the command palette and messages cover the app as they cover text.
 
-The app gets no keyboard or pointer input yet. Keys go to the pane's
-terminal, where the picture hides what you type. When the app ends,
+The app has the pointer while its pane has the focus and nothing covers the
+app there. It then gets motion, all buttons, the wheel and the held modifier
+keys, so `Ctrl` and the wheel do not resize text there. The pointer looks as
+the app wants. The rest of the window works as without an app.
+
+- **First click.** A click on an app without the focus only focuses its pane,
+  with any button and modifier. If a menu or the palette is open, a click
+  beside it closes that instead. The wheel does nothing there.
+- **Drags.** The side that gets the press, the app or Yinz, also gets the
+  motion and the release, wherever the pointer goes. An app that is hidden
+  during a press is told that the pointer left, and nothing gets the rest.
+- **Hidden text.** No click or drag over an app selects or copies the text
+  behind it or opens a link there. A selection in the window that crosses an
+  app has blanks for it. There is no right-click menu over an app.
+- **Older apps.** One that an older `yinz open` started is drawn but gets no
+  pointer input. Restart it to use the pointer.
+
+The app gets no keyboard input yet. Keys go to the pane's terminal, where the
+picture hides what you type. When the app ends,
 `yinz open` discards text that no program has read, so that a shell does not
 run it. One drawn picture is enough for that, even if the pane showed its text
 again while you typed. `yinz open` keeps the text if no window has drawn the

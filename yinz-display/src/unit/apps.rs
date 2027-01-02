@@ -2,6 +2,7 @@
 //! a real app.
 use super::*;
 use crate::{
+    input::Modifiers,
     socket::Listener,
     wire::{greet, Outbox, Packet},
 };
@@ -46,7 +47,7 @@ impl App {
 
     fn greeted(listener: &Listener) -> Self {
         let app = Self::accept(listener);
-        greet(&app.0, VERSION).unwrap();
+        greet(&app.0, Greeting::OWN).unwrap();
         app
     }
 
@@ -55,7 +56,7 @@ impl App {
     fn asked(listener: &Listener) -> (Self, Request) {
         loop {
             let app = Self::accept(listener);
-            if greet(&app.0, VERSION).is_ok()
+            if greet(&app.0, Greeting::OWN).is_ok()
                 && let Some(packet) = app.packet()
             {
                 return (app, Request::read(&packet).unwrap());
@@ -156,7 +157,7 @@ fn a_pane_that_hides_before_the_greeting_takes_no_app() {
     let app = App::accept(&listener);
     window.show(&[]);
     window.settle(&[]);
-    greet(&app.0, VERSION).unwrap();
+    greet(&app.0, Greeting::OWN).unwrap();
     window.show(&[(PANE, VIEW)]);
     // Not `Hide`, which would take the app from the window that shows it.
     assert_eq!(app.request(), Request::Show(VIEW));
@@ -196,7 +197,11 @@ fn an_app_of_another_version_is_left_alone_until_it_restarts() {
     let listener = window.app(PANE);
     window.show(&[(PANE, VIEW)]);
     let app = App::accept(&listener);
-    greet(&app.0, VERSION + 1).unwrap();
+    let later = Greeting {
+        version: VERSION + 1,
+        ..Greeting::OWN
+    };
+    greet(&app.0, later).unwrap();
     app.assert_ended();
     assert!(window.news().picture.is_none());
     let advice = format!(
@@ -315,6 +320,109 @@ fn a_picture_waits_for_the_last_one() {
     outbox.send(&app.0, Some(&picture)).unwrap();
     assert!(window.news().picture.is_none());
     app.assert_ended();
+}
+
+fn motion(x: f64) -> Input {
+    Input::Motion {
+        x,
+        y: 2.0,
+        modifiers: Modifiers::default(),
+    }
+}
+
+fn button(pressed: bool) -> Input {
+    Input::Button {
+        button: 0x110,
+        pressed,
+        modifiers: Modifiers::default(),
+    }
+}
+
+/// An app that Yinz started before it could send the pointer.
+#[test]
+fn an_app_from_before_the_pointer_is_shown_and_hears_nothing_of_it() {
+    let window = Window::new();
+    let listener = window.app(PANE);
+    window.show(&[(PANE, VIEW)]);
+    let app = App::accept(&listener);
+    let old = Greeting {
+        takes_pointer: false,
+        ..Greeting::OWN
+    };
+    greet(&app.0, old).unwrap();
+    assert_eq!(app.request(), Request::Show(VIEW));
+    let mut outbox = Outbox::default();
+    let picture = Picture::new(1, 1, vec![7]);
+    outbox.send(&app.0, Some(&picture)).unwrap();
+    let news = window.news();
+    assert_eq!(news.picture, Some(picture));
+    window.apps.point(news.connection, motion(1.0));
+    window.apps.point(news.connection, Input::Leave);
+    window.apps.presented(news.connection);
+    assert_eq!(app.request(), Request::Presented);
+}
+
+#[test]
+fn input_waits_for_an_app_that_does_not_read_and_keeps_its_order() {
+    let window = Window::new();
+    let listener = window.app(PANE);
+    window.show(&[(PANE, VIEW)]);
+    let app = App::greeted(&listener);
+    assert_eq!(app.request(), Request::Show(VIEW));
+    Outbox::default()
+        .send(&app.0, Some(&Picture::new(1, 1, vec![7])))
+        .unwrap();
+    let connection = window.news().connection;
+    // Far more than the connection can hold.
+    for count in 0..5_000 {
+        window.apps.point(connection, motion(f64::from(count)));
+    }
+    window.apps.point(connection, button(true));
+    for count in 0..5_000 {
+        window.apps.point(connection, motion(f64::from(count)));
+    }
+    window.apps.point(connection, button(false));
+    // Everything else still gets through.
+    window.apps.presented(connection);
+    window.settle(&[(PANE, VIEW)]);
+    let mut requests = Vec::new();
+    while requests.last() != Some(&Request::Input(button(false))) {
+        requests.push(app.request());
+    }
+    assert!(requests.len() < 500, "{} requests", requests.len());
+    assert!(requests.contains(&Request::Presented));
+    requests.retain(|request| *request != Request::Presented);
+    let last = Request::Input(motion(4_999.0));
+    assert_eq!(
+        requests[requests.len() - 4..],
+        [
+            last,
+            Request::Input(button(true)),
+            last,
+            Request::Input(button(false))
+        ]
+    );
+
+    // A connection that is gone takes no input with it.
+    window.apps.point(connection + 1, button(true));
+    window.apps.point(connection, Input::Leave);
+    assert_eq!(app.request(), Request::Input(Input::Leave));
+}
+
+#[test]
+fn the_window_hears_which_cursor_an_app_wants() {
+    let window = Window::new();
+    let listener = window.app(PANE);
+    window.show(&[(PANE, VIEW)]);
+    let app = App::greeted(&listener);
+    assert_eq!(app.request(), Request::Show(VIEW));
+    Outbox::default()
+        .send(&app.0, Some(&Picture::new(1, 1, vec![7])))
+        .unwrap();
+    let connection = window.news().connection;
+    wire::send_cursor(&app.0, &Cursor::Hidden).unwrap();
+    let cursor = wait("a cursor", || window.apps.cursors().next());
+    assert_eq!(cursor, (connection, Cursor::Hidden));
 }
 
 #[test]

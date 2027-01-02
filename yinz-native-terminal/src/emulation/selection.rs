@@ -1,5 +1,6 @@
 use crate::emulation::{screen_buffer::ScreenBuffer, terminal::TerminalState};
 use serde::{Deserialize, Serialize};
+use std::ops::Range;
 use yinz_types::structured_render::{PaneAssociation, PaneRect, PANE_FOCUSED, PANE_WANTS_MOUSE};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,7 +60,13 @@ impl Selection {
         (start..=end).contains(&(row, col))
     }
 
+    #[cfg(test)]
     pub fn text(&self, buffer: &ScreenBuffer) -> String {
+        self.text_outside(buffer, &[])
+    }
+
+    /// The selected text, with blanks for the cells in `hidden`.
+    fn text_outside(&self, buffer: &ScreenBuffer, hidden: &[HiddenCells]) -> String {
         if self.is_empty() {
             return String::new();
         }
@@ -81,14 +88,25 @@ impl Selection {
             }
             while col <= last && col < size.cols {
                 let span = buffer.unit_span(row, col);
-                line.push_str(&buffer.unit_text(row, span));
-                col = span.end.max(col + 1);
+                let end = span.end.max(col + 1);
+                let covers = |(rows, cols): &HiddenCells| {
+                    rows.contains(&row) && cols.start < end && col < cols.end
+                };
+                if hidden.iter().any(covers) {
+                    line.extend(std::iter::repeat_n(' ', end - col));
+                } else {
+                    line.push_str(&buffer.unit_text(row, span));
+                }
+                col = end;
             }
             lines.push(line.trim_end().to_owned());
         }
         lines.join("\n")
     }
 }
+
+/// The rows and columns of cells whose text something else is drawn over, like an app in a pane.
+pub(crate) type HiddenCells = (Range<usize>, Range<usize>);
 
 /// Local selection ownership across asynchronous server resize repaints.
 /// The wire format has no stable line identity or soft-wrap metadata. Copy keeps
@@ -101,6 +119,8 @@ pub(crate) struct LocalSelection {
     captured: Option<CapturedSelection>,
     pending: Option<(usize, usize)>,
     finalized: Option<FinalizedSelection>,
+    /// Copy leaves these out, because nobody can see what is there.
+    hidden: Vec<HiddenCells>,
 }
 
 /// Selection text and neighboring display units from the release frame, bound to the
@@ -313,7 +333,10 @@ impl LocalSelection {
     }
 
     pub(crate) fn clear(&mut self) {
-        *self = Self::default();
+        *self = Self {
+            hidden: std::mem::take(&mut self.hidden),
+            ..Self::default()
+        };
     }
 
     /// Keep only `text` for Copy, from a grid that is gone. Nothing is highlighted, and no later
@@ -331,6 +354,7 @@ impl LocalSelection {
                 mappable: false,
                 location: None,
             }),
+            hidden: std::mem::take(&mut self.hidden),
             ..Self::default()
         };
     }
@@ -385,7 +409,7 @@ impl LocalSelection {
             .iter()
             .filter(|pane| !pane.popup())
             .count();
-        let capture = CapturedSelection::capture(state, range, Some(pane_index), true);
+        let capture = CapturedSelection::capture(state, range, Some(pane_index), None);
         if capture.mappable
             && capture.pattern.len() <= SourceSelection::MAX_UNITS
             && capture.pattern.iter().map(String::len).sum::<usize>() <= SourceSelection::MAX_BYTES
@@ -481,7 +505,16 @@ impl LocalSelection {
         self.captured
             .as_ref()
             .map(|capture| capture.text.clone())
-            .or_else(|| self.range.map(|range| range.text(buffer)))
+            .or_else(|| {
+                self.range
+                    .map(|range| range.text_outside(buffer, &self.hidden))
+            })
+    }
+
+    /// What the current frame hides. Text that was captured before stays.
+    #[cfg(any(test, target_os = "linux"))]
+    pub(crate) fn hide(&mut self, hidden: Vec<HiddenCells>) {
+        self.hidden = hidden;
     }
 
     pub(crate) fn resizing(
@@ -497,7 +530,7 @@ impl LocalSelection {
             && let Some(range) = self.range
             && !range.is_empty()
         {
-            self.captured = Some(CapturedSelection::new(state, range));
+            self.captured = Some(CapturedSelection::new(state, range, &self.hidden));
         }
         if self.captured.is_some() {
             self.pending = Some((rows, cols));
@@ -546,7 +579,7 @@ impl LocalSelection {
                 // A new drag may have canceled the request-time capture while
                 // the resize repaint was in flight. Read its latest old-frame
                 // units here, but do not commit ownership before apply succeeds.
-                candidate = Some(CapturedSelection::new(old, range));
+                candidate = Some(CapturedSelection::new(old, range, &self.hidden));
             }
         })?;
         // Failed frames never change selection ownership. Old-grid frames can
@@ -594,27 +627,29 @@ impl LocalSelection {
 }
 
 impl CapturedSelection {
-    fn new(state: &crate::emulation::terminal::TerminalState, range: Selection) -> Self {
+    fn new(
+        state: &crate::emulation::terminal::TerminalState,
+        range: Selection,
+        hidden: &[HiddenCells],
+    ) -> Self {
         let pane_index = scene_panes(state).position(|pane| {
             pane.content_contains(range.anchor.1 as u16, range.anchor.0 as u16)
                 && pane.content_contains(range.head.1 as u16, range.head.0 as u16)
         });
-        Self::capture(state, range, pane_index, false)
+        let text = range.text_outside(state.screen(), hidden);
+        Self::capture(state, range, pane_index, Some(text))
     }
 
     fn capture(
         state: &TerminalState,
         range: Selection,
         pane_index: Option<usize>,
-        bounded: bool,
+        text: Option<String>,
     ) -> Self {
         const CONTEXT: usize = 8;
+        let bounded = text.is_none();
         let mut capture = Self {
-            text: if bounded {
-                String::new()
-            } else {
-                range.text(state.screen())
-            },
+            text: text.unwrap_or_default(),
             pattern: Vec::new(),
             before: 0,
             selected: 0,

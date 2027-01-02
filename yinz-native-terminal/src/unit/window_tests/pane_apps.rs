@@ -16,7 +16,7 @@ use std::{
     io::{IoSlice, Write},
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
 };
-use yinz_display::View;
+use yinz_display::{Input, Modifiers, Unit, View};
 use yinz_types::{
     internal_ids::TerminalId,
     render_negotiation as caps,
@@ -26,6 +26,9 @@ use yinz_types::{
     },
 };
 
+#[path = "app_pointer.rs"]
+mod app_pointer;
+
 pub(in crate::window::tests) const PANE: [u8; 12] = *b"012345abcdef";
 pub(in crate::window::tests) const OTHER: [u8; 12] = *b"fedcba543210";
 
@@ -33,8 +36,10 @@ type Panes<'a> = &'a [(Option<[u8; 12]>, PaneRect)];
 /// Rectangles of cells, each as x, y, columns and rows.
 type Parts<'a> = &'a [(u32, u32, u32, u32)];
 
-/// What an app says to every window first.
+/// What an app says to every window first. One of an older version, which takes no pointer.
 pub(super) const GREETING: &[u8] = b"yinz-app\x01\0\0\0";
+/// The same from an app that takes the pointer.
+const POINTER_GREETING: &[u8] = b"yinz-app\x01\0\0\0\x01\0\0\0";
 
 /// A pane of the 18 by 2 window with a border on its left and right.
 pub(in crate::window::tests) fn pane(flags: u8) -> PaneRect {
@@ -258,6 +263,7 @@ pub(in crate::window::tests) enum Request {
     Take,
     Opened,
     Close,
+    Input(Input),
 }
 
 fn retry<T>(what: &str, mut call: impl FnMut() -> nix::Result<T>) -> T {
@@ -306,9 +312,13 @@ impl Listener {
     /// The connection that asks for the app, and what it asks. A window first connects to every
     /// socket once, to see whether its app still runs.
     pub(in crate::window::tests) fn asked(&self) -> (Link, Request) {
+        self.asked_after(GREETING)
+    }
+
+    fn asked_after(&self, greeting: &[u8]) -> (Link, Request) {
         loop {
             let link = retry("a connection", || self.accept());
-            if link.send(GREETING, None).is_ok()
+            if link.send(greeting, None).is_ok()
                 && let Some(request) = link.request()
             {
                 return (link, request);
@@ -390,8 +400,48 @@ impl Link {
             4 => Request::Take,
             5 => Request::Opened,
             6 => Request::Close,
+            kind @ 7..=10 => Request::Input(input(kind, [number(1), number(5), number(9)])),
             kind => panic!("unknown request {kind}"),
         }))
+    }
+}
+
+/// What a window tells an app about the pointer.
+fn input(kind: u8, [x, y, flags]: [u32; 3]) -> Input {
+    let held = |at: u32| flags & 1 << at != 0;
+    let modifiers = Modifiers {
+        shift: held(0),
+        ctrl: held(1),
+        alt: held(2),
+        logo: held(3),
+    };
+    let parts = |parts: u32, unit: f64| f64::from(parts.cast_signed()) / unit;
+    match kind {
+        7 => Input::Motion {
+            x: parts(x, 256.0),
+            y: parts(y, 256.0),
+            modifiers,
+        },
+        8 => Input::Button {
+            button: x,
+            pressed: y != 0,
+            modifiers,
+        },
+        9 => {
+            let (unit, size) = if held(4) {
+                (Unit::Lines, 120.0)
+            } else {
+                (Unit::Pixels, 256.0)
+            };
+            Input::Wheel {
+                x: parts(x, size),
+                y: parts(y, size),
+                unit,
+                ended: held(5),
+                modifiers,
+            }
+        },
+        _ => Input::Leave,
     }
 }
 

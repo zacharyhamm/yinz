@@ -1059,6 +1059,21 @@ impl App {
         self.scaled.selection = None;
     }
 
+    /// Forget a selection in the surface of one of these panes, by their index in the geometry.
+    #[cfg(target_os = "linux")]
+    pub(super) fn drop_pane_selection(&mut self, panes: &[usize]) {
+        let Some(id) = self.scaled.selection.as_ref().map(|(id, _)| *id) else {
+            return;
+        };
+        let pane = self
+            .surface(id)
+            .and_then(|surface| self.surface_area(surface));
+        if pane.is_some_and(|(pane, _)| panes.contains(&pane)) {
+            self.scaled.selection = None;
+            self.pacer.schedule();
+        }
+    }
+
     pub(super) fn selected_text(&self) -> Option<String> {
         match &self.scaled.selection {
             Some((id, selection)) => selection.text(self.surface(*id)?.state().screen()),

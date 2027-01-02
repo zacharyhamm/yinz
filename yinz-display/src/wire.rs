@@ -3,9 +3,16 @@
 //! Each packet is one message. The app greets every connection with the version that it speaks,
 //! and the window decides whether to go on. The greeting never changes, so that any two versions
 //! can tell each other apart.
-use crate::{picture::MAX_SIDE, record::Record, Picture};
+use crate::{
+    input::{Cursor, Input, Modifiers, Unit},
+    picture::MAX_SIDE,
+    record::Record,
+    Picture,
+};
 use anyhow::{bail, ensure, Context};
+use smithay::input::pointer::CursorIcon;
 use smithay::reexports::rustix::{
+    event::{poll, PollFd, PollFlags, Timespec},
     fs::{fcntl_add_seals, fcntl_get_seals, memfd_create, MemfdFlags, SealFlags},
     io::Errno,
     net::{
@@ -28,14 +35,69 @@ use std::{
 ///
 /// [`Request::Opened`], [`Request::Close`] and [`Update::Settled`] came later. Only an app outside
 /// any pane and its windows use them, and no such app is older.
+///
+/// Pointer input came later still, and an older app would end the connection over it. So an app
+/// says in its greeting that it takes the pointer, which older windows do not read. The cursor
+/// goes only to a window that has sent pointer input.
 pub(crate) const VERSION: u32 = 1;
 const GREETING: [u8; 8] = *b"yinz-app";
+/// The app takes pointer input. This is a bit of the number after the version.
+const TAKES_POINTER: u32 = 1;
 /// What the system needs to pass one file.
 const FILE_SPACE: usize = smithay::reexports::rustix::cmsg_space!(ScmRights(1));
 /// The names in a record are those of files and SSH hosts, which are short.
 const LONGEST_RECORD: usize = 16 * 1024;
 /// A kind and three numbers.
 const MESSAGE: usize = 1 + 3 * 4;
+/// Positions and distances in pixels are sent in parts of this size, as in Wayland.
+const PIXEL_PARTS: f64 = 256.0;
+/// Steps of a wheel are sent in parts of this size, as in Wayland.
+const LINE_PARTS: f64 = 120.0;
+/// What the third number of a wheel has besides the modifiers.
+const WHEEL_LINES: u32 = 1 << 4;
+const WHEEL_ENDED: u32 = 1 << 5;
+/// The largest side of a cursor. Desktops draw them with up to 256 pixels.
+pub(crate) const MAX_CURSOR_SIDE: usize = 512;
+/// The cursors that have a name, in the order of Wayland's cursor shapes. A cursor is sent as
+/// its place here, so new ones go to the end.
+const ICONS: [CursorIcon; 36] = [
+    CursorIcon::Default,
+    CursorIcon::ContextMenu,
+    CursorIcon::Help,
+    CursorIcon::Pointer,
+    CursorIcon::Progress,
+    CursorIcon::Wait,
+    CursorIcon::Cell,
+    CursorIcon::Crosshair,
+    CursorIcon::Text,
+    CursorIcon::VerticalText,
+    CursorIcon::Alias,
+    CursorIcon::Copy,
+    CursorIcon::Move,
+    CursorIcon::NoDrop,
+    CursorIcon::NotAllowed,
+    CursorIcon::Grab,
+    CursorIcon::Grabbing,
+    CursorIcon::EResize,
+    CursorIcon::NResize,
+    CursorIcon::NeResize,
+    CursorIcon::NwResize,
+    CursorIcon::SResize,
+    CursorIcon::SeResize,
+    CursorIcon::SwResize,
+    CursorIcon::WResize,
+    CursorIcon::EwResize,
+    CursorIcon::NsResize,
+    CursorIcon::NeswResize,
+    CursorIcon::NwseResize,
+    CursorIcon::ColResize,
+    CursorIcon::RowResize,
+    CursorIcon::AllScroll,
+    CursorIcon::ZoomIn,
+    CursorIcon::ZoomOut,
+    CursorIcon::DndAsk,
+    CursorIcon::AllResize,
+];
 
 /// The space that a pane has for its app.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -48,7 +110,7 @@ pub struct View {
 }
 
 /// From the window to the app.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Request {
     /// The pane is visible. The window gets the app if no other window shows it.
     Show(View),
@@ -63,6 +125,8 @@ pub(crate) enum Request {
     Opened,
     /// The app has no pane any more, so it has to close.
     Close,
+    /// What the pointer does. Only for an app that takes it.
+    Input(Input),
 }
 
 /// From the app to the window.
@@ -73,6 +137,23 @@ pub(crate) enum Update {
     NoPicture,
     /// No window is opening a pane for the app any more. Sent once to each window.
     Settled,
+    /// What the pointer looks like over the app. Only for a window that sends pointer input.
+    Cursor(Cursor),
+}
+
+/// What an app says about itself first.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Greeting {
+    pub(crate) version: u32,
+    pub(crate) takes_pointer: bool,
+}
+
+impl Greeting {
+    /// That of this version.
+    pub(crate) const OWN: Self = Self {
+        version: VERSION,
+        takes_pointer: true,
+    };
 }
 
 /// Tell the process that is about to run an app which one it is. This comes before the greeting.
@@ -133,6 +214,21 @@ fn receive_up_to(longest: usize, socket: impl AsFd) -> Result<Option<Packet>, Er
     Ok(Some(Packet { bytes, file }))
 }
 
+/// Whether the other end keeps up. The system says so as long as at most a quarter of the space
+/// for unread packets is in use. Input that is sent only then leaves the rest to everything that
+/// cannot wait.
+pub(crate) fn keeps_up(socket: impl AsFd) -> bool {
+    let now = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    match poll(&mut [PollFd::new(&socket, PollFlags::OUT)], Some(&now)) {
+        Ok(ready) => ready > 0,
+        // Sending says what is wrong.
+        Err(error) => error != Errno::INTR,
+    }
+}
+
 /// Send one packet, or fail without waiting.
 fn send(socket: impl AsFd, bytes: &[u8], file: Option<&File>) -> Result<(), Errno> {
     let mut space = [MaybeUninit::uninit(); FILE_SPACE];
@@ -158,11 +254,17 @@ fn message(kind: u8, numbers: [u32; 3]) -> [u8; MESSAGE] {
     bytes
 }
 
-/// Tell a new connection which version the app speaks.
-pub(crate) fn greet(socket: impl AsFd, version: u32) -> Result<(), Errno> {
+/// Tell a new connection which version the app speaks, and what else it can do.
+pub(crate) fn greet(socket: impl AsFd, greeting: Greeting) -> Result<(), Errno> {
+    let features = if greeting.takes_pointer {
+        TAKES_POINTER
+    } else {
+        0
+    };
+    let numbers = [greeting.version, features].map(u32::to_le_bytes);
     send(
         socket,
-        &[GREETING.as_slice(), &version.to_le_bytes()].concat(),
+        &[GREETING.as_slice(), numbers.as_flattened()].concat(),
         None,
     )
 }
@@ -181,10 +283,102 @@ impl Packet {
         Ok((self.bytes[0], [number(0), number(1), number(2)]))
     }
 
-    /// The version that the app speaks, if this is a greeting. A later version can add to it.
-    pub(crate) fn greeting(&self) -> Option<u32> {
-        let version = self.bytes.strip_prefix(&GREETING)?.first_chunk()?;
-        Some(u32::from_le_bytes(*version))
+    /// What the app says about itself, if this is a greeting. An earlier version ends after its
+    /// number, and a later one can add more.
+    pub(crate) fn greeting(&self) -> Option<Greeting> {
+        let (version, more) = self.bytes.strip_prefix(&GREETING)?.split_first_chunk()?;
+        let features = more
+            .first_chunk()
+            .map_or(0, |bytes| u32::from_le_bytes(*bytes));
+        Some(Greeting {
+            version: u32::from_le_bytes(*version),
+            takes_pointer: features & TAKES_POINTER != 0,
+        })
+    }
+
+    /// The memory of a picture with these sides, as a copy. The app can write to its own memory
+    /// at any time, so nothing else here depends on that memory.
+    fn picture(self, width: u32, height: u32, longest: usize) -> anyhow::Result<Picture> {
+        let (width, height) = (width as usize, height as usize);
+        let sides = 1..=longest;
+        ensure!(
+            sides.contains(&width) && sides.contains(&height),
+            "a picture of {width}x{height} pixels"
+        );
+        let file = File::from(self.file.context("a picture without its memory")?);
+        let seals = fcntl_get_seals(&file).context("read the seals of a picture")?;
+        ensure!(
+            seals.contains(SealFlags::SHRINK),
+            "a picture that can become shorter"
+        );
+        let mut pixels = vec![0_u32; width * height];
+        let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut pixels);
+        let length = file.metadata().context("read the size of a picture")?.len();
+        ensure!(
+            length >= bytes.len() as u64,
+            "a picture of {width}x{height} pixels in {length} bytes"
+        );
+        file.read_exact_at(bytes, 0).context("read a picture")?;
+        Ok(Picture::new(width, height, pixels))
+    }
+}
+
+impl Modifiers {
+    fn bits(self) -> u32 {
+        [self.shift, self.ctrl, self.alt, self.logo]
+            .into_iter()
+            .enumerate()
+            .fold(0, |bits, (at, held)| bits | u32::from(held) << at)
+    }
+
+    /// Any other bit has another meaning.
+    fn of_bits(bits: u32) -> Self {
+        let held = |at: u32| bits >> at & 1 != 0;
+        Self {
+            shift: held(0),
+            ctrl: held(1),
+            alt: held(2),
+            logo: held(3),
+        }
+    }
+}
+
+/// A distance in parts of a unit. One that no screen has is cut off.
+fn parts(distance: f64, unit: f64) -> u32 {
+    ((distance * unit).round() as i32).cast_unsigned()
+}
+
+fn distance(parts: u32, unit: f64) -> f64 {
+    f64::from(parts.cast_signed()) / unit
+}
+
+fn input_message(input: Input) -> [u8; MESSAGE] {
+    match input {
+        Input::Motion { x, y, modifiers } => {
+            let [x, y] = [x, y].map(|side| parts(side, PIXEL_PARTS));
+            message(7, [x, y, modifiers.bits()])
+        },
+        Input::Button {
+            button,
+            pressed,
+            modifiers,
+        } => message(8, [button, pressed.into(), modifiers.bits()]),
+        Input::Wheel {
+            x,
+            y,
+            unit,
+            ended,
+            modifiers,
+        } => {
+            let (unit, lines) = match unit {
+                Unit::Lines => (LINE_PARTS, WHEEL_LINES),
+                Unit::Pixels => (PIXEL_PARTS, 0),
+            };
+            let ended = if ended { WHEEL_ENDED } else { 0 };
+            let [x, y] = [x, y].map(|side| parts(side, unit));
+            message(9, [x, y, modifiers.bits() | lines | ended])
+        },
+        Input::Leave => message(10, [0; 3]),
     }
 }
 
@@ -201,6 +395,7 @@ impl Request {
             Self::Take => message(4, [0; 3]),
             Self::Opened => message(5, [0; 3]),
             Self::Close => message(6, [0; 3]),
+            Self::Input(input) => input_message(input),
         };
         send(socket, &message, None)
     }
@@ -219,43 +414,83 @@ impl Request {
             (4, _) => Self::Take,
             (5, _) => Self::Opened,
             (6, _) => Self::Close,
+            (7, [x, y, modifiers]) => Self::Input(Input::Motion {
+                x: distance(x, PIXEL_PARTS),
+                y: distance(y, PIXEL_PARTS),
+                modifiers: Modifiers::of_bits(modifiers),
+            }),
+            (8, [button, pressed, modifiers]) => Self::Input(Input::Button {
+                button,
+                pressed: pressed != 0,
+                modifiers: Modifiers::of_bits(modifiers),
+            }),
+            (9, [x, y, flags]) => {
+                let (unit, parts) = if flags & WHEEL_LINES != 0 {
+                    (Unit::Lines, LINE_PARTS)
+                } else {
+                    (Unit::Pixels, PIXEL_PARTS)
+                };
+                Self::Input(Input::Wheel {
+                    x: distance(x, parts),
+                    y: distance(y, parts),
+                    unit,
+                    ended: flags & WHEEL_ENDED != 0,
+                    modifiers: Modifiers::of_bits(flags),
+                })
+            },
+            (10, _) => Self::Input(Input::Leave),
             (kind, _) => bail!("unknown request {kind}"),
         })
     }
 }
 
 impl Update {
-    /// Read an update, with a copy of the picture that came with it. The app can write to its
-    /// own memory at any time, so nothing else here depends on that memory.
+    /// Read an update, with a copy of the picture that came with it.
     pub(crate) fn read(packet: Packet) -> anyhow::Result<Self> {
-        let (width, height) = match packet.message()? {
-            (1, [width, height, _]) => (width, height),
-            (2, _) => return Ok(Self::NoPicture),
-            (3, _) => return Ok(Self::Settled),
+        Ok(match packet.message()? {
+            (1, [width, height, _]) => {
+                Self::Picture(packet.picture(width, height, MAX_SIDE as usize)?)
+            },
+            (2, _) => Self::NoPicture,
+            (3, _) => Self::Settled,
+            (4, [name, _, _]) => {
+                // A later version can know more of them.
+                let icon = ICONS.get(name as usize).copied().unwrap_or_default();
+                Self::Cursor(Cursor::Named(icon))
+            },
+            (5, _) => Self::Cursor(Cursor::Hidden),
+            (6, [sides, x, y]) => {
+                let picture = packet.picture(sides & 0xffff, sides >> 16, MAX_CURSOR_SIDE)?;
+                let hotspot = (x as usize, y as usize);
+                ensure!(
+                    hotspot.0 < picture.width() && hotspot.1 < picture.height(),
+                    "a cursor that points outside its picture"
+                );
+                Self::Cursor(Cursor::Drawn { picture, hotspot })
+            },
             (kind, _) => bail!("unknown update {kind}"),
-        };
-        let sides = 1..=MAX_SIDE as u32;
-        ensure!(
-            sides.contains(&width) && sides.contains(&height),
-            "a picture of {width}x{height} pixels"
-        );
-        let file = File::from(packet.file.context("a picture without its memory")?);
-        let seals = fcntl_get_seals(&file).context("read the seals of a picture")?;
-        ensure!(
-            seals.contains(SealFlags::SHRINK),
-            "a picture that can become shorter"
-        );
-        let (width, height) = (width as usize, height as usize);
-        let mut pixels = vec![0_u32; width * height];
-        let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut pixels);
-        let length = file.metadata().context("read the size of a picture")?.len();
-        ensure!(
-            length >= bytes.len() as u64,
-            "a picture of {width}x{height} pixels in {length} bytes"
-        );
-        file.read_exact_at(bytes, 0).context("read a picture")?;
-        Ok(Self::Picture(Picture::new(width, height, pixels)))
+        })
     }
+}
+
+/// Tell a window what the pointer looks like over the app. A picture has at most
+/// [`MAX_CURSOR_SIDE`] on each side, and its hotspot is inside.
+pub(crate) fn send_cursor(socket: impl AsFd, cursor: &Cursor) -> anyhow::Result<()> {
+    let (message, file) = match cursor {
+        Cursor::Named(icon) => {
+            let name = ICONS.iter().position(|named| named == icon).unwrap_or(0);
+            (message(4, [name as u32, 0, 0]), None)
+        },
+        Cursor::Hidden => (message(5, [0; 3]), None),
+        Cursor::Drawn { picture, hotspot } => {
+            let sides = (picture.width() | picture.height() << 16) as u32;
+            (
+                message(6, [sides, hotspot.0 as u32, hotspot.1 as u32]),
+                Some(memory(bytemuck::cast_slice(picture.pixels()))?),
+            )
+        },
+    };
+    send(socket, &message, file.as_ref()).context("send a cursor")
 }
 
 /// Tell a window that no window is opening a pane for the app any more.
