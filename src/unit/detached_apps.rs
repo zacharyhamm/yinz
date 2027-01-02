@@ -106,16 +106,21 @@ fn assert_no_zombies(window: &Proc) {
 impl DetachedApp {
     /// Start the test app in `window`, as the `nth` one that it starts.
     pub(super) fn start(fixture: &Fixture, window: &mut Proc, nth: usize) -> Self {
+        Self::start_part(fixture, window, nth, "frames")
+    }
+
+    /// [`Self::start`] with a part of the test app.
+    pub(super) fn start_part(fixture: &Fixture, window: &mut Proc, nth: usize, part: &str) -> Self {
         let name = format!("detached-app-{}-{nth}", window.pid());
         let file = fixture.root.path().join(name);
         let script = "printf '%s %s\\n' $$ $PPID > \"$0.new\" && mv \"$0.new\" \"$0\"\n\
                       exec \"$1\" > \"$0.log\" 2>&1";
         let (path, shim) = (file.display().to_string(), shim_binary());
-        let part = "YINZ_DISPLAY_TEST_APP=frames";
+        let part = format!("YINZ_DISPLAY_TEST_APP={part}");
         let shim = shim.display().to_string();
         start(
             window,
-            &[PROGRAM, part, "sh", "-c", script, &path, &shim, SECRET],
+            &[PROGRAM, &part, "sh", "-c", script, &path, &shim, SECRET],
         );
         let id = window.nth("app-started", nth, |_| true).value["app"].clone();
         let pids = until("the app to start", || fs::read_to_string(&file).ok());

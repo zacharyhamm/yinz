@@ -66,8 +66,10 @@ cannot see the app, `Ctrl+c` can [end it](#end-an-app-that-you-cannot-see).
   window: paste, copy, zoom, [text size](#text-size-of-one-pane) and
   [bookmarks](features/sessions.md). The window does not read the clipboard
   then. In the other modes it keeps these keys, and what it pastes does not
-  reach the app. It also keeps them while the palette or another popup has the
-  focus, so you can paste there, and in panes without an app.
+  reach the app. Use the app's own paste key, such as `Ctrl+v`, for
+  [the shared clipboard](#clipboard-of-a-graphical-app). The window also keeps
+  its shortcuts while the palette or another popup has the focus, so you can
+  paste there, and in panes without an app.
 - **Exceptions.** The keys that close or answer a notice of the window stay
   with the window: `Esc`, those of the SSH prompt and the recovery keys.
   Bookmark shortcuts that a notice mentions go to the app in Locked mode. A
@@ -156,6 +158,37 @@ An app runs within these limits.
 
 If the app cannot start, the command exits with status 1 and prints the reason.
 
+### Clipboard of a graphical app
+
+The app shares the regular clipboard with the desktop, such as sway, and so
+with desktop programs, terminal panes and other apps. Text, images and every
+other type pass both ways unchanged. Copy and paste with the app's own keys or
+menus. In Locked mode the app gets all of those keys. In other modes it does
+not get a key that Yinz uses itself.
+
+- **Requirements.** The desktop needs the Wayland protocol
+  `ext-data-control-v1` or `wlr-data-control-unstable-v1`. sway and other
+  wlroots desktops and KDE Plasma have one of them. Some desktops, such as
+  older versions of GNOME, have neither.
+- **Which desktop.** `yinz open` connects to the one that `WAYLAND_DISPLAY`
+  names in its pane. A pane has the environment that its session's server
+  started with. If that started outside the desktop or before the last login,
+  set the variable in the shell before you run `yinz open`.
+- **Without one.** The app keeps a clipboard of its own, and the
+  [log](#diagnostics) says why. The same happens when the desktop goes away
+  while the app runs. What others copied there is then gone from the app.
+- **Focus.** As on any Wayland desktop, the app sees the clipboard and can copy
+  only while it has the keyboard.
+- **Order.** The last copy counts, wherever it was made. A program that never
+  hands over what it copied holds up only the paste that asked for it, until
+  something else is copied.
+- **Privacy.** Yinz passes on the list of types and a pipe between the two
+  programs. It does not read, keep or log what was copied.
+
+What the app copied is gone when the app exits, unless a clipboard manager
+saved it. Text that is only selected, as for a middle click, and drag and
+drop stay inside the app.
+
 ### End an app that you cannot see
 
 `Ctrl+c` and `Ctrl+\` ask the app to close, as they end other programs in a
@@ -242,6 +275,10 @@ a session says starts an app or shows one of another session.
   pane and then removes the record.
 - **Desktop.** The app is also asked to close when the desktop of the window
   that started it ends, as at a logout.
+- **Clipboard.** The app shares [the clipboard](#clipboard-of-a-graphical-app)
+  of that desktop while a window shows it with the focus. As it gets no keys
+  yet, it can copy and paste only with the mouse. Under X11 it has only a
+  clipboard of its own.
 
 This has some limits.
 
@@ -1067,11 +1104,15 @@ cargo x test -- -p yinz -E 'test(/detached_app_|app_pane_/)' --no-tests fail
 The Linux clipboard and restart suites start private headless desktops.
 Install `sway`, `Xwayland`, `wl-clipboard` and `wtype`. Tests that compare
 screenshots need `grim`. The source update fixture also uses `strip` from
-binutils.
+binutils. The last command runs only the tests of the
+[clipboard of apps](#clipboard-of-a-graphical-app), which the one before it
+includes. `yinz-display` tests both protocols against a desktop of its own.
 
 ```sh
 cargo x test -- -p yinz --test native_terminal --run-ignored only -j 4 -E 'test(/native_clipboard_/)' --no-tests fail
 cargo x test -- -p yinz --run-ignored only -j 2 -E 'binary(yinz) & test(/^(live_update::tests::client_update_real::restart_desktop|desktop_fixture)::/)' --no-tests fail
+cargo x test -- -p yinz --run-ignored only -j 2 -E 'binary(yinz) & test(/(pane|detached)_app_.*clipboard/)' --no-tests fail
+cargo x test -- -p yinz-display --no-tests fail
 ```
 
 ## Upstream source

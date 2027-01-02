@@ -1,6 +1,7 @@
 //! What the app is sent, in the order in which the user did it.
 use super::{Connection, Display};
 use crate::{
+    data_control::{Offer, Reader},
     input::{Input, Queue},
     wire,
 };
@@ -8,8 +9,11 @@ use smithay::reexports::{
     calloop::{generic::Generic, Interest, Mode, PostAction},
     wayland_server::{protocol::wl_surface::WlSurface, Client, Resource},
 };
-use std::collections::VecDeque;
+use std::{collections::VecDeque, os::unix::net::UnixStream};
 use yinz_key_codec::keys::KeyWithModifier;
+
+/// How many other programs can wait to read what the app copied. Each holds a descriptor.
+const MOST_READERS: usize = 64;
 
 /// What the app has not been sent, because it does not keep up.
 #[derive(Default)]
@@ -27,12 +31,18 @@ enum Step {
     /// The keyboard goes to this surface, or to none.
     Focus(Option<WlSurface>),
     Key(KeyWithModifier),
+    /// This is in the desktop's clipboard now.
+    Clipboard(Option<Offer>),
+    /// Another program reads what the app copied.
+    Reader(Reader),
 }
 
 enum Next {
     Pointer(Input),
     Focus(Option<WlSurface>),
     Key(KeyWithModifier),
+    Clipboard(Option<Offer>),
+    Reader(Reader),
 }
 
 impl Delivery {
@@ -63,6 +73,39 @@ impl Delivery {
         self.steps.retain(|step| !matches!(step, Step::Pointer(_)));
     }
 
+    /// Only the newest one waits. It takes the place of the one before, as a key that pastes reads
+    /// what is in the clipboard by then.
+    pub(super) fn push_clipboard(&mut self, offer: Option<Offer>) {
+        let waiting = self.steps.iter_mut().find_map(|step| match step {
+            Step::Clipboard(waiting) => Some(waiting),
+            _ => None,
+        });
+        match waiting {
+            Some(waiting) => *waiting = offer,
+            None => self.steps.push_back(Step::Clipboard(offer)),
+        }
+    }
+
+    pub(super) fn has_clipboard(&self) -> bool {
+        self.steps
+            .iter()
+            .any(|step| matches!(step, Step::Clipboard(_)))
+    }
+
+    /// Drop what the desktop copied before the app did.
+    pub(super) fn forget_clipboard(&mut self) {
+        self.steps
+            .retain(|step| !matches!(step, Step::Clipboard(_)));
+    }
+
+    /// One reader too many gets nothing.
+    pub(super) fn push_reader(&mut self, reader: Reader) {
+        let reads = |step: &&Step| matches!(step, Step::Reader(_));
+        if self.steps.iter().filter(reads).count() < MOST_READERS {
+            self.steps.push_back(Step::Reader(reader));
+        }
+    }
+
     /// How many keys wait.
     pub(super) fn keys(&self) -> usize {
         self.keys
@@ -82,6 +125,8 @@ impl Delivery {
                     self.keys -= 1;
                     return Some(Next::Key(key));
                 },
+                Step::Clipboard(offer) => return Some(Next::Clipboard(offer)),
+                Step::Reader(reader) => return Some(Next::Reader(reader)),
             }
         }
     }
@@ -97,6 +142,8 @@ impl Display {
                 Some(Next::Pointer(input)) => self.perform(input),
                 Some(Next::Focus(surface)) => self.focus(surface),
                 Some(Next::Key(key)) => self.press_key(&key),
+                Some(Next::Clipboard(offer)) => self.offer_to_app(offer),
+                Some(Next::Reader(reader)) => self.serve(reader),
                 None => {},
             }
             // Only what has been sent counts for the next one.
@@ -124,22 +171,32 @@ impl Display {
         if self.delivery.waits {
             return false;
         }
-        // Each descriptor can be watched only once, and the display watches the other one.
-        let watched = stream.try_clone().and_then(|stream| {
-            let source = Generic::new(stream, Interest::WRITE, Mode::Level);
-            self.timers
-                .insert_source(source, |_, _, display| {
-                    display.delivery.waits = false;
-                    display.deliver();
-                    Ok(PostAction::Remove)
-                })
-                .map_err(|error| std::io::Error::other(error.error))
+        let watched = self.when_read(stream, |display| {
+            display.delivery.waits = false;
+            display.deliver();
         });
         match watched {
-            Ok(_) => self.delivery.waits = true,
+            Ok(()) => self.delivery.waits = true,
             // The next input tries again.
             Err(error) => log::warn!("could not wait for {}: {error}", self.app.name()),
         }
         false
+    }
+
+    /// Go on once the other end of this connection has read enough, or is gone.
+    pub(super) fn when_read(
+        &self,
+        stream: &UnixStream,
+        go_on: impl Fn(&mut Self) + 'static,
+    ) -> std::io::Result<()> {
+        // Each descriptor can be watched only once, and the display watches the other one.
+        let source = Generic::new(stream.try_clone()?, Interest::WRITE, Mode::Level);
+        self.timers
+            .insert_source(source, move |_, _, display| {
+                go_on(display);
+                Ok(PostAction::Remove)
+            })
+            .map_err(|error| std::io::Error::other(error.error))?;
+        Ok(())
     }
 }

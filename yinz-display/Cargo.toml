@@ -23,6 +23,10 @@ signal-hook = { workspace = true }
 # Exact, because Smithay's API changes between minor releases.
 smithay = { version = "=0.7.1", default-features = false, features = ["wayland_frontend"] }
 tempfile = { workspace = true }
+# The desktop's clipboard. All three are already locked through Smithay and winit.
+wayland-client = { version = "0.31", default-features = false }
+wayland-protocols = { version = "0.32", default-features = false, features = ["client", "staging"] }
+wayland-protocols-wlr = { version = "0.3", default-features = false, features = ["client"] }
 yinz-key-codec = { workspace = true }
 yinz-sys = { workspace = true }
 
@@ -30,7 +34,6 @@ yinz-sys = { workspace = true }
 # The test app. Already locked through winit.
 libc = { workspace = true }
 nix = { workspace = true, features = ["signal"] }
-wayland-client = { version = "0.31", default-features = false }
 wayland-protocols = { version = "0.32", default-features = false, features = ["client", "staging", "unstable"] }
 rustix = { workspace = true, features = ["process", "stdio"] }
 xkbcommon = { version = "0.8", default-features = false }

@@ -80,8 +80,22 @@ impl OpenApp {
     }
 
     fn start_part(fixture: &Fixture, yinz: Command, session: &str, name: &str, part: &str) -> Self {
+        Self::start_with(fixture, yinz, session, name, part, &[])
+    }
+
+    /// Open a part of the app from a shell that has these variables too.
+    pub(super) fn start_with(
+        fixture: &Fixture,
+        yinz: Command,
+        session: &str,
+        name: &str,
+        part: &str,
+        environment: &[String],
+    ) -> Self {
         let file = fixture.root.path().join(name);
-        let mut command = vec![fixture.binary.display().to_string()];
+        let mut command = vec!["env".to_owned()];
+        command.extend_from_slice(environment);
+        command.push(fixture.binary.display().to_string());
         command.extend(open_args(&file, part));
         let pane = run_in_pane(yinz, session, &command);
         Self::started(fixture, &file, pane)
@@ -128,7 +142,7 @@ impl OpenApp {
     }
 
     /// The `yinz open` that runs the app.
-    fn display(&self) -> Pid {
+    pub(super) fn display(&self) -> Pid {
         let status = fs::read_to_string(format!("/proc/{}/status", self.app)).unwrap();
         let parent = status.lines().find_map(|line| line.strip_prefix("PPid:"));
         Pid::from_raw(parent.unwrap().trim().parse().unwrap())
@@ -483,20 +497,20 @@ fn open_for_keys(mode: &'static str) -> (Restart, OpenApp) {
 
 impl OpenApp {
     /// Move the focus to the app's pane where the user typed last.
-    fn focus(&self, restart: &Restart) {
+    pub(super) fn focus(&self, restart: &Restart) {
         let focus = ["--session", SESSION, "action", "focus-pane-id", self.pane()];
         restart.fixture.success(&focus);
     }
 
     /// What the app said, as far as it starts with this.
-    fn said(&self, start: &str) -> Vec<String> {
+    pub(super) fn said(&self, start: &str) -> Vec<String> {
         let log = fs::read_to_string(&self.log).unwrap_or_default();
         let said = log.lines().filter_map(|line| line.strip_prefix(start));
         said.map(|line| line.trim().to_owned()).collect()
     }
 
     /// Wait until the app said this for the `count`th time.
-    fn hears(&self, line: &str, count: usize) {
+    pub(super) fn hears(&self, line: &str, count: usize) {
         until(&format!("the app to say {line:?} {count} times"), || {
             let said = self.said(line).len();
             assert!(said <= count, "{said} times {line:?}");

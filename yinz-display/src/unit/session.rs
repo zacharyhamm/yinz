@@ -27,6 +27,10 @@ macro_rules! alone {
     };
 }
 
+#[path = "clipboard.rs"]
+mod clipboard;
+#[path = "desktop.rs"]
+mod desktop;
 #[path = "keyboard.rs"]
 mod keyboard;
 #[path = "pointer.rs"]
@@ -83,7 +87,7 @@ struct Opened {
 }
 
 fn start(command: &str, args: &[OsString], keymaps: &Path) -> (anyhow::Result<Session>, TempDir) {
-    start_in(command, args, keymaps, tempfile::tempdir().unwrap())
+    start_in(command, args, keymaps, tempfile::tempdir().unwrap(), None)
 }
 
 fn start_in(
@@ -91,6 +95,7 @@ fn start_in(
     args: &[OsString],
     keymaps: &Path,
     sockets: TempDir,
+    clipboard: Option<&Path>,
 ) -> (anyhow::Result<Session>, TempDir) {
     log_lines();
     let session = Session::start(&Launch {
@@ -102,6 +107,7 @@ fn start_in(
             reference: PANE,
             sockets: &app_sockets(&sockets),
         }),
+        clipboard,
     });
     (session, sockets)
 }
@@ -271,8 +277,18 @@ fn open(command: &str, args: &[&str]) -> Opened {
 }
 
 fn open_in(command: &str, args: &[&str], sockets: TempDir) -> Opened {
+    open_sharing(command, args, sockets, None)
+}
+
+/// Open an app that shares its clipboard with the desktop at this socket.
+fn open_sharing(
+    command: &str,
+    args: &[&str],
+    sockets: TempDir,
+    clipboard: Option<&Path>,
+) -> Opened {
     let args: Vec<_> = args.iter().map(OsString::from).collect();
-    let (session, sockets) = start_in(command, &args, KEYMAPS.as_ref(), sockets);
+    let (session, sockets) = start_in(command, &args, KEYMAPS.as_ref(), sockets, clipboard);
     Opened {
         session: session.unwrap(),
         sockets,

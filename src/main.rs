@@ -1136,6 +1136,7 @@ fn open_app(
                 reference,
                 sockets: &sockets,
             }),
+        clipboard: paths.wayland_display(),
     })
 }
 

@@ -1,4 +1,5 @@
 //! The Wayland side: the objects that the app sees, and what its requests do.
+mod clipboard;
 mod delivery;
 mod keyboard;
 mod keymap;
@@ -13,13 +14,14 @@ use crate::{
     Picture,
 };
 use anyhow::Context;
+use clipboard::Clipboard;
 use delivery::Delivery;
 use keyboard::{Keyboard, SOON};
 use keymap::Keymap;
 use pointer::{Placed, Pointer};
 use smithay::{
-    delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_output,
-    delegate_seat, delegate_shm, delegate_xdg_shell,
+    delegate_compositor, delegate_cursor_shape, delegate_output, delegate_seat, delegate_shm,
+    delegate_xdg_shell,
     input::{keyboard::XkbConfig, pointer::CursorImageStatus, Seat, SeatHandler, SeatState},
     output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
     reexports::{
@@ -49,11 +51,8 @@ use smithay::{
         },
         cursor_shape::CursorShapeManagerState,
         output::OutputHandler,
-        selection::{
-            data_device::{
-                ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
-            },
-            SelectionHandler,
+        selection::data_device::{
+            ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
         },
         shell::xdg::{
             PopupSurface, PositionerState, SurfaceCachedState, ToplevelState, ToplevelSurface,
@@ -135,6 +134,7 @@ pub(crate) struct Display {
     xdg_shell: XdgShellState,
     data_device: DataDeviceState,
     seats: SeatState<Self>,
+    seat: Seat<Self>,
     timers: LoopHandle<'static, Self>,
     started: Instant,
     window: Option<ToplevelSurface>,
@@ -164,6 +164,7 @@ pub(crate) struct Display {
     pointer: Pointer,
     keyboard: Keyboard,
     delivery: Delivery,
+    clipboard: Clipboard,
     /// None for an app whose keys do not come from a terminal.
     typing: Option<Typing>,
     /// The surfaces of the app's window may have changed.
@@ -200,6 +201,7 @@ pub(crate) struct Globals {
     xdg_shell: XdgShellState,
     data_device: DataDeviceState,
     seats: SeatState<Display>,
+    seat: Seat<Display>,
     pointer: Pointer,
     keyboard: Keyboard,
 }
@@ -253,6 +255,7 @@ impl Globals {
             // GTK 4 apps exit without it.
             data_device: DataDeviceState::new::<Display>(handle),
             seats,
+            seat,
             pointer,
             keyboard,
         })
@@ -272,6 +275,7 @@ impl Display {
             xdg_shell,
             data_device,
             seats,
+            seat,
             pointer,
             keyboard,
         } = globals;
@@ -284,6 +288,7 @@ impl Display {
             xdg_shell,
             data_device,
             seats,
+            seat,
             timers,
             started: Instant::now(),
             window: None,
@@ -305,6 +310,7 @@ impl Display {
             pointer,
             keyboard,
             delivery: Delivery::default(),
+            clipboard: Clipboard::default(),
             typing: None,
             surfaces_changed: false,
             closing: false,
@@ -577,6 +583,7 @@ impl Display {
             self.follow_surfaces();
             self.follow_focus();
         }
+        self.sync_clipboard();
         self.resume_reading();
         self.show_cursor();
         // Again if that window is lost and another one gets the app.
@@ -893,11 +900,7 @@ impl TabletSeatHandler for Display {}
 
 impl OutputHandler for Display {}
 
-// Nothing is shared with the desktop's clipboard. What the user drags stays in the app.
-impl SelectionHandler for Display {
-    type SelectionUserData = ();
-}
-
+// What the user drags stays in the app. Only the regular clipboard is shared, in `clipboard`.
 impl ClientDndGrabHandler for Display {}
 
 impl ServerDndGrabHandler for Display {}
@@ -912,6 +915,5 @@ delegate_compositor!(Display);
 delegate_shm!(Display);
 delegate_xdg_shell!(Display);
 delegate_seat!(Display);
-delegate_data_device!(Display);
 delegate_output!(Display);
 delegate_cursor_shape!(Display);

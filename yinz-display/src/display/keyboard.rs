@@ -136,6 +136,8 @@ impl Display {
         let keyboard = self.keyboard.handle.clone();
         // It can be gone by now, and an event cannot name it then.
         let surface = surface.filter(IsAlive::alive);
+        // The app hears what it can paste right before it gets the keyboard.
+        self.focus_clipboard(surface.as_ref());
         keyboard.set_focus(self, surface, SERIAL_COUNTER.next_serial());
     }
 

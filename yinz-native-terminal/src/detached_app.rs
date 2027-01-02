@@ -51,6 +51,7 @@ fn run(
         keymaps: paths.keymap_dir(),
         sockets,
         desktop: desktop()?,
+        clipboard: paths.wayland_display(),
     };
     yinz_display::run_detached(launch, window, release_output)
 }

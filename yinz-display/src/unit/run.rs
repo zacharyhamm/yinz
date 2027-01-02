@@ -62,6 +62,7 @@ fn run(
                 reference: PANE,
                 sockets: &apps,
             }),
+            clipboard: None,
         });
         user.join().unwrap();
         status

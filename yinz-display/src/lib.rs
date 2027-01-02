@@ -4,11 +4,13 @@
 //! The display draws nothing to a screen. It waits at a socket for a window that shows its pane,
 //! and sends that window a picture each time the last one is on the screen. The window sends back
 //! what the pointer does over the picture. [`Apps`] is the window's end. In a pane, the app's keys
-//! come from the pane's terminal.
+//! come from the pane's terminal. The app shares its clipboard with the desktop.
 #[cfg(target_os = "linux")]
 mod app;
 #[cfg(target_os = "linux")]
 mod apps;
+#[cfg(target_os = "linux")]
+mod data_control;
 #[cfg(target_os = "linux")]
 mod decoder;
 #[cfg(target_os = "linux")]

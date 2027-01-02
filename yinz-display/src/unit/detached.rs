@@ -33,6 +33,7 @@ fn process() {
             keymaps: "/usr/share/X11/xkb".as_ref(),
             sockets: sockets.as_ref(),
             desktop: desktop.map(OwnedFd::from),
+            clipboard: None,
         };
         let window = std::io::stdin().as_fd().try_clone_to_owned()?;
         run_detached(launch, window, || {

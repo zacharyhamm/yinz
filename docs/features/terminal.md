@@ -58,9 +58,13 @@ The app's own menus, drop-down lists and dialogs
 
 Type in the app while its pane has the focus. Yinz keeps its shortcuts, as
 with any program in a pane. In [Locked mode](configuration.md) the app gets
-those keys too, and the window's own shortcuts such as `Ctrl+Shift+V`. In the
-other modes the window pastes, and that text does not reach the app. The app
+those keys too, and the window's own shortcuts such as `Ctrl+Shift+V`. The app
 cannot see that you hold a key down.
+
+The app shares [the clipboard](../native-terminal.md#clipboard-of-a-graphical-app)
+with sway and similar desktops, and so with your other programs and panes. Use
+the app's own keys, such as `Ctrl+c` and `Ctrl+v`. In modes other than Locked,
+`Ctrl+Shift+V` pastes through the window, and that text does not reach the app.
 
 `Ctrl+c` is a key for the app too. To end the app, use its own menu or
 shortcut, or close the pane. Until a window has drawn the app, such as during

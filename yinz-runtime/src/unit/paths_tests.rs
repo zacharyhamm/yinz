@@ -283,3 +283,28 @@ fn keymaps_come_from_the_directory_that_was_given() {
     let paths = RuntimePaths::resolve(&inputs).unwrap();
     assert_eq!(paths.keymap_dir(), Path::new("/nix/xkb"));
 }
+
+#[test]
+fn the_wayland_display_is_a_path_or_a_name_in_the_runtime_dir() {
+    let mut inputs = inputs(Path::new("/r"));
+    for (display, runtime_dir, socket) in [
+        (None, Some("/run/user/1"), None),
+        (Some(""), Some("/run/user/1"), None),
+        (
+            Some("wayland-1"),
+            Some("/run/user/1"),
+            Some("/run/user/1/wayland-1"),
+        ),
+        (Some("wayland-1"), None, None),
+        (Some("/tmp/wayland"), None, Some("/tmp/wayland")),
+    ] {
+        inputs.wayland_display = display.map(PathBuf::from);
+        inputs.runtime_dir = runtime_dir.map(PathBuf::from);
+        let paths = RuntimePaths::resolve(&inputs).unwrap();
+        assert_eq!(
+            paths.wayland_display(),
+            socket.map(Path::new),
+            "{display:?}"
+        );
+    }
+}

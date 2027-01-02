@@ -2,20 +2,23 @@
 //! `PART`. It tells the test what it saw on stdout, which the display logs.
 use std::{
     fs::File,
+    io::{Read, Write},
     os::{
         fd::{AsFd, OwnedFd},
         unix::fs::FileExt,
     },
 };
 use wayland_client::{
-    delegate_noop,
+    delegate_noop, event_created_child,
     globals::{registry_queue_init, GlobalListContents},
     protocol::{
         wl_buffer::{self, WlBuffer},
         wl_callback::{self, WlCallback},
         wl_compositor::WlCompositor,
-        wl_data_device::WlDataDevice,
+        wl_data_device::{self, WlDataDevice},
         wl_data_device_manager::WlDataDeviceManager,
+        wl_data_offer::{self, WlDataOffer},
+        wl_data_source::{self, WlDataSource},
         wl_keyboard::{self, WlKeyboard},
         wl_output::{self, WlOutput},
         wl_pointer::{self, WlPointer},
@@ -64,6 +67,9 @@ pub(super) const POINTER_PATCH: (i32, i32) = (20, 10);
 pub(super) const POINTER_PATCH_SIDE: i32 = 16;
 /// What the window without its shadow leaves to others: this many columns at its left side.
 pub(super) const DEAD_COLUMNS: i32 = 5;
+/// The types of the text that the part "clipboard" copies.
+pub(super) const TEXT_TYPES: [&str; 2] = ["text/plain;charset=utf-8", "text/plain"];
+pub(super) const IMAGE_TYPE: &str = "image/png";
 /// The sides of the drawn cursor in buffer pixels, its scale, and its hotspot.
 pub(super) const CURSOR_SIDES: (usize, usize) = (16, 12);
 pub(super) const CURSOR_SCALE: i32 = 2;
@@ -78,6 +84,34 @@ pub(super) fn background(x: usize, y: usize) -> u32 {
 /// The colour of an animation's picture, which counts from 1.
 pub(super) fn frame_pixel(count: u32) -> u32 {
     0xff00_0000 | count
+}
+
+/// As the Linux kernel numbers it.
+const LEFT_BUTTON: u32 = 0x110;
+
+/// The text of the copy with this number, which counts from 1.
+pub(super) fn copied_text(count: u32) -> String {
+    format!("copied in the app {count} ✓")
+}
+
+/// An image, larger than a pipe, with every byte in it. Nobody here looks at its format.
+pub(super) fn image() -> Vec<u8> {
+    let byte = |at: u32| (at.wrapping_mul(0x9e37_79b9) >> 24) as u8;
+    (0..300_000).map(byte).collect()
+}
+
+/// How the app names what it pasted. An image is too long for a line.
+pub(super) fn pasted(mime_type: &str, content: &[u8]) -> String {
+    let what = match str::from_utf8(content) {
+        Ok(text) if !mime_type.starts_with("image/") => format!("{text:?}"),
+        _ => {
+            let sum = content.iter().fold(0u32, |sum, byte| {
+                sum.wrapping_mul(31).wrapping_add(u32::from(*byte))
+            });
+            format!("{} bytes {sum:08x}", content.len())
+        },
+    };
+    format!("pasted {mime_type}: {what}")
 }
 
 #[derive(Default)]
@@ -99,6 +133,28 @@ struct Seen {
     keys: Option<xkb::State>,
     /// A key came.
     typed: bool,
+    /// The keys that went down since the app looked last, with their serials.
+    strokes: Vec<(String, u32)>,
+    clipboard: ClipboardSeen,
+}
+
+/// What the part "clipboard" can paste, and what it has copied.
+#[derive(Default)]
+struct ClipboardSeen {
+    /// The types of an offer that is not in the clipboard yet.
+    types: Vec<String>,
+    offer: Option<(WlDataOffer, Vec<String>)>,
+    source: Option<WlDataSource>,
+    /// Readers of a copy that is never served.
+    ignored: Vec<OwnedFd>,
+}
+
+/// What a source of the app has.
+#[derive(Clone)]
+enum Copied {
+    Content(Vec<u8>),
+    /// It never answers.
+    Silence,
 }
 
 /// What the part "pointer" keeps of the pointer's events.
@@ -173,6 +229,12 @@ pub(super) fn run(part: &str) {
         "keys" | "keys-late" | "keys-busy" => {
             seat.get_pointer(&handle, ());
             app.record_keys(&surface, part == "keys-busy")
+        },
+        "clipboard" => {
+            let manager: WlDataDeviceManager = globals.bind(&handle, 1..=3, ()).unwrap();
+            let device = manager.get_data_device(&seat, &handle, ());
+            seat.get_pointer(&handle, ());
+            app.use_clipboard(&surface, &manager, &device)
         },
         "pointer" | "busy" => {
             let pointer = seat.get_pointer(&handle, ());
@@ -379,6 +441,64 @@ impl App {
         }
     }
 
+    /// Say what there is to paste, and do with the clipboard what the keys say: `c` copies a text,
+    /// `i` an image and `s` something that it never serves. `v` pastes a text, or else the first type
+    /// that there is. `x` clears the clipboard, and `d` destroys what the app copied. After `z`, the app does
+    /// not read its events for a while. `y` is the same, but then it copies before it reads them.
+    /// A click is `c`, or `v` with the right button.
+    fn use_clipboard(
+        &mut self,
+        surface: &WlSurface,
+        manager: &WlDataDeviceManager,
+        device: &WlDataDevice,
+    ) -> ! {
+        let mut count = 0;
+        loop {
+            if std::mem::take(&mut self.seen.configured) {
+                let (width, height) = self.seen.size;
+                let size = (width as usize, height as usize);
+                self.draw(surface, size, Format::Argb8888, |_, _| PATCH);
+                surface.commit();
+                println!("drew {width}x{height}");
+            }
+            for (key, serial) in std::mem::take(&mut self.seen.strokes) {
+                let mut copy = |types: &[&str], content: Copied| {
+                    let source = manager.create_data_source(&self.handle, content);
+                    for name in types {
+                        source.offer((*name).to_owned());
+                    }
+                    device.set_selection(Some(&source), serial);
+                    self.seen.clipboard.source = Some(source);
+                };
+                if matches!(key.as_str(), "y" | "z") {
+                    println!("busy");
+                    wait_to_go_on();
+                }
+                match key.as_str() {
+                    "c" | "y" => {
+                        count += 1;
+                        copy(
+                            &TEXT_TYPES,
+                            Copied::Content(copied_text(count).into_bytes()),
+                        );
+                    },
+                    "i" => copy(&[IMAGE_TYPE], Copied::Content(image())),
+                    "s" => copy(&TEXT_TYPES, Copied::Silence),
+                    "v" => self.seen.clipboard.paste(),
+                    "x" => device.set_selection(None, serial),
+                    "d" => {
+                        if let Some(source) = self.seen.clipboard.source.take() {
+                            source.destroy();
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            self.queue.flush().unwrap();
+            self.queue.blocking_dispatch(&mut self.seen).unwrap();
+        }
+    }
+
     /// Say what the pointer does over a window with a shadow and a subsurface. Each click on
     /// another button asks for another cursor. A `busy` app does not read its events for a while
     /// after the pointer came.
@@ -531,8 +651,6 @@ delegate_noop!(Seen: WlSubcompositor);
 delegate_noop!(Seen: WlSubsurface);
 delegate_noop!(Seen: WlShmPool);
 delegate_noop!(Seen: WlDataDeviceManager);
-// The display has no clipboard contents to announce.
-delegate_noop!(Seen: WlDataDevice);
 delegate_noop!(Seen: XdgPositioner);
 delegate_noop!(Seen: ignore WlShm);
 delegate_noop!(Seen: ignore WlSeat);
@@ -540,6 +658,58 @@ delegate_noop!(Seen: ignore WlSurface);
 delegate_noop!(Seen: WlRegion);
 delegate_noop!(Seen: WpCursorShapeManagerV1);
 delegate_noop!(Seen: WpCursorShapeDeviceV1);
+
+impl ClipboardSeen {
+    /// Read a text, or else the first type, on a thread, as the owner can take its time.
+    fn paste(&self) {
+        let Some((offer, types)) = &self.offer else {
+            println!("has nothing to paste");
+            return;
+        };
+        let text = types.iter().find(|name| *name == TEXT_TYPES[0]);
+        let name = text.unwrap_or(&types[0]).clone();
+        let (mut content, writer) = std::io::pipe().unwrap();
+        offer.receive(name.clone(), writer.as_fd());
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            content.read_to_end(&mut bytes).unwrap();
+            println!("{}", pasted(&name, &bytes));
+        });
+    }
+}
+
+impl Dispatch<WlDataDevice, ()> for Seen {
+    fn event(
+        seen: &mut Self,
+        _: &WlDataDevice,
+        event: wl_data_device::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let wl_data_device::Event::Selection { id } = event else {
+            return;
+        };
+        let seen = &mut seen.clipboard;
+        let types = std::mem::take(&mut seen.types);
+        if let [first, .., last] = &types[..]
+            && types.len() > 20
+        {
+            println!("can paste {} types {first} to {last}", types.len());
+        } else if id.is_some() {
+            println!("can paste {}", types.join(" "));
+        } else {
+            println!("can paste nothing");
+        }
+        if let Some((old, _)) = std::mem::replace(&mut seen.offer, id.map(|id| (id, types))) {
+            old.destroy();
+        }
+    }
+
+    event_created_child!(Seen, WlDataDevice, [
+        wl_data_device::EVT_DATA_OFFER_OPCODE => (WlDataOffer, ()),
+    ]);
+}
 
 /// What an event of `$object` changes. `$data` says which object it is.
 macro_rules! on_event {
@@ -592,17 +762,33 @@ on_event!(WlKeyboard, (), |seen, _keyboard, event, _data| {
             println!("has the keyboard");
         },
         wl_keyboard::Event::Leave { .. } => println!("loses the keyboard"),
-        wl_keyboard::Event::Key { key, state, .. } => {
+        wl_keyboard::Event::Key {
+            key, state, serial, ..
+        } => {
             let Some(keys) = &seen.keys else { return };
             let pressed = state == WEnum::Value(wl_keyboard::KeyState::Pressed);
             let what = if pressed { "key" } else { "up" };
-            println!("{what} {}", key_name(keys, key));
+            let name = key_name(keys, key);
+            println!("{what} {name}");
             seen.typed = true;
+            if pressed {
+                seen.strokes.push((name, serial));
+            }
         },
         _ => {},
     }
 });
 on_event!(WlPointer, (), |seen, _pointer, event, _data| {
+    if let wl_pointer::Event::Button {
+        button,
+        state: WEnum::Value(wl_pointer::ButtonState::Pressed),
+        serial,
+        ..
+    } = event
+    {
+        let key = if button == LEFT_BUTTON { "c" } else { "v" };
+        seen.strokes.push((key.to_owned(), serial));
+    }
     let seen = &mut seen.pointer;
     let name = |surface: &WlSurface| {
         let named = seen.surfaces.iter().find(|(named, _)| named == surface);
@@ -646,6 +832,32 @@ on_event!(WlPointer, (), |seen, _pointer, event, _data| {
         _ => return,
     };
     seen.frame.push(happened);
+});
+on_event!(WlDataOffer, (), |seen, _offer, event, _data| {
+    if let wl_data_offer::Event::Offer { mime_type } = event {
+        seen.clipboard.types.push(mime_type);
+    }
+});
+on_event!(WlDataSource, Copied, |seen, source, event, copied| {
+    match event {
+        wl_data_source::Event::Send { mime_type, fd } => match copied.clone() {
+            Copied::Content(content) => {
+                println!("serves {mime_type}");
+                // Whoever reads can take their time, or go away.
+                std::thread::spawn(move || File::from(fd).write_all(&content));
+            },
+            Copied::Silence => {
+                println!("ignores {mime_type}");
+                seen.clipboard.ignored.push(fd);
+            },
+        },
+        wl_data_source::Event::Cancelled => {
+            println!("lost the clipboard");
+            source.destroy();
+            seen.clipboard.source.take_if(|own| own == source);
+        },
+        _ => {},
+    }
 });
 on_event!(WlBuffer, bool, |seen, _buffer, event, watched| {
     seen.released |= *watched && matches!(event, wl_buffer::Event::Release);

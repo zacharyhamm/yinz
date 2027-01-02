@@ -54,6 +54,9 @@ pub struct Launch<'a> {
     pub keymaps: &'a Path,
     /// Without one, no window can show the app.
     pub pane: Option<Pane<'a>>,
+    /// The socket of the Wayland desktop whose clipboard the app shares. Without one, the app has a
+    /// clipboard of its own.
+    pub clipboard: Option<&'a Path>,
 }
 
 /// Run an app until it exits, and return its exit status. A hangup, interrupt, quit or
@@ -182,6 +185,7 @@ impl Session {
             .map(|pane| open_apps(pane.sockets)?.listen(pane.reference));
         let app = App::start(launch.command, launch.args, &socket.path, false)?;
         let mut session = Self::new(setup, app, socket.listener, Some(socket.directory))?;
+        session.display.share_clipboard(launch.clipboard);
         if let Some(windows) = windows {
             match windows.and_then(|windows| session.wait_for_windows(windows)) {
                 Ok(()) => session.in_pane = true,
@@ -213,6 +217,7 @@ impl Session {
                 PostAction::Remove
             })?;
         }
+        session.display.share_clipboard(launch.clipboard);
         Ok(session)
     }
 

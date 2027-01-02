@@ -155,6 +155,9 @@ pub struct Detached<'a> {
     /// A socket that leads to the desktop that the window is on. The app is asked to close when the
     /// other end is gone. Without one, the app goes on until it is closed.
     pub desktop: Option<OwnedFd>,
+    /// The socket of the Wayland desktop whose clipboard the app shares, as in a
+    /// [`Launch`](crate::Launch).
+    pub clipboard: Option<&'a Path>,
 }
 
 /// Run an app until it exits, and return its exit status. `window` is the standard input that

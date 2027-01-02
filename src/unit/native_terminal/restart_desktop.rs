@@ -4,6 +4,7 @@
 //! `pane_app_follows_a_real_window` and `pane_app_stays_in_the_focused_window` show apps that
 //! `yinz open` runs in panes (#1393). `detached_app_ends_with_a_real_desktop_*` start one in a process
 //! of its own and end the desktop (#1664). `app_pane_is_drawn_*` show such an app in its pane (#1665).
+//! `app_clipboard.rs` has the clipboard that apps share (#1402).
 //!
 //! S1 is the source update (#259), on a rootful Xwayland. The window's installation starts
 //! unprepared ([`Stage::Source`]): the coordinator streams it the stripped, marked real `yinz`
@@ -21,6 +22,9 @@ use super::native_restart::{shim_binary, Proc, Restart, Stage};
 use super::*;
 use crate::desktop_fixture::Desktop;
 use crate::live_update::journal::Phase;
+
+#[path = "app_clipboard.rs"]
+mod app_clipboard;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Backend {
@@ -410,9 +414,15 @@ struct Keyboard(Child);
 
 impl Keyboard {
     fn plug_in(desktop: &Desktop) -> Self {
+        Self::typing(desktop, &[])
+    }
+
+    /// Press keys, as the arguments of wtype, and keep the keyboard plugged in. The desktop takes
+    /// the focus from the window for a moment whenever a keyboard comes or goes.
+    fn typing(desktop: &Desktop, keys: &[&str]) -> Self {
         let mut command = desktop.wayland_client("wtype");
         // It keeps its keyboard while it waits to go on.
-        command.args(["-s", "3600000"]);
+        command.args(keys).args(["-s", "3600000"]);
         Self(command.spawn().expect("start wtype"))
     }
 

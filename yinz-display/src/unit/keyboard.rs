@@ -9,9 +9,9 @@ use smithay::reexports::rustix::io::ioctl_fionread;
 use std::os::unix::net::UnixStream;
 
 /// An app, a window that shows it, and the end of its terminal where keys come from.
-struct Typist {
-    app: Opened,
-    window: Peer,
+pub(super) struct Typist {
+    pub(super) app: Opened,
+    pub(super) window: Peer,
     keys: UnixStream,
     terminal: UnixStream,
 }
@@ -33,7 +33,11 @@ impl Typist {
 
     /// The user is in the app's pane, and the app knows.
     fn focused() -> Self {
-        let mut typist = Self::new(open_part("keys"));
+        Self::focused_in(open_part("keys"))
+    }
+
+    pub(super) fn focused_in(app: Opened) -> Self {
+        let mut typist = Self::new(app);
         typist.window.show(64, 48, true);
         // The app hears of the modifiers right after the focus, and says that in a line of its own.
         typist.app.wait_for("the app to have the keyboard", |_| {
@@ -48,7 +52,7 @@ impl Typist {
     }
 
     /// Type this, and wait until the display has read it.
-    fn types(&mut self, bytes: &str) {
+    pub(super) fn types(&mut self, bytes: &str) {
         self.keys.write_all(bytes.as_bytes()).unwrap();
         let terminal = &self.terminal;
         self.app.wait_for("the keys to be read", |_| {
@@ -64,7 +68,7 @@ impl Typist {
     }
 
     /// The display reads what the window sent, one packet at a time.
-    fn takes_packets(&mut self) {
+    pub(super) fn takes_packets(&mut self) {
         for _ in 0..4 {
             self.app.session.dispatch(Some(Duration::ZERO)).unwrap();
         }

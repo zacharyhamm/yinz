@@ -19,6 +19,8 @@ fn command(directory: &TempDir) -> Command {
     }
     command
         .env_remove("XKB_CONFIG_ROOT")
+        // The app would share the clipboard of whoever runs the tests.
+        .env_remove("WAYLAND_DISPLAY")
         .env_remove("YINZ_PANE_REF");
     command
 }

@@ -59,6 +59,8 @@ pub struct PathInputs {
     pub system_data_dir: PathBuf,
     /// `XKB_CONFIG_ROOT`, which libxkbcommon reads too, or the directory that it uses without.
     pub keymap_dir: PathBuf,
+    /// `WAYLAND_DISPLAY`: the socket of the Wayland desktop, or its name in `runtime_dir`.
+    pub wayland_display: Option<PathBuf>,
 }
 
 impl PathInputs {
@@ -91,6 +93,7 @@ impl PathInputs {
             keymap_dir: std::env::var_os("XKB_CONFIG_ROOT")
                 .unwrap_or_else(|| KEYMAP_DIR.into())
                 .into(),
+            wayland_display: std::env::var_os("WAYLAND_DISPLAY").map(PathBuf::from),
         })
     }
 
@@ -118,6 +121,7 @@ impl PathInputs {
             system_config_dir: root.join("etc/yinz"),
             system_data_dir: root.join("usr/share/yinz"),
             keymap_dir: KEYMAP_DIR.into(),
+            wayland_display: None,
         }
     }
 }
@@ -292,6 +296,7 @@ pub struct RuntimePaths {
     terminfo_dirs: Option<OsString>,
     host_id_env: Option<String>,
     keymap_dir: PathBuf,
+    wayland_display: Option<PathBuf>,
 }
 
 impl RuntimePaths {
@@ -351,6 +356,7 @@ impl RuntimePaths {
             terminfo_dirs: inputs.terminfo_dirs.clone(),
             host_id_env: inputs.host_id_env.clone(),
             keymap_dir: inputs.keymap_dir.clone(),
+            wayland_display: wayland_display(inputs),
         })
     }
 
@@ -419,6 +425,11 @@ impl RuntimePaths {
     /// The keymaps of this system, for the keyboard that graphical apps get.
     pub fn keymap_dir(&self) -> &Path {
         &self.keymap_dir
+    }
+
+    /// The socket of the Wayland desktop that this process was started on, if there is one.
+    pub fn wayland_display(&self) -> Option<&Path> {
+        self.wayland_display.as_deref()
     }
 
     /// `<temp>/yinz-<uid>`: the server log, pane dumps and agent markers.
@@ -545,6 +556,18 @@ fn tmp_dir(inputs: &PathInputs) -> PathBuf {
 #[cfg(not(unix))]
 fn tmp_dir(inputs: &PathInputs) -> PathBuf {
     inputs.temp_dir.join("yinz")
+}
+
+/// `WAYLAND_DISPLAY` as Wayland clients read it: a path, or a name in `XDG_RUNTIME_DIR`.
+fn wayland_display(inputs: &PathInputs) -> Option<PathBuf> {
+    let display = inputs.wayland_display.as_ref()?;
+    if display.as_os_str().is_empty() {
+        return None;
+    }
+    if display.is_absolute() {
+        return Some(display.clone());
+    }
+    Some(inputs.runtime_dir.as_ref()?.join(display))
 }
 
 /// `YINZ_SOCKET_DIR`, else the runtime dir's `yinz`, else `~/.yinz/run`. Never the temp dir:
